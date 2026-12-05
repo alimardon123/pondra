@@ -2759,13 +2759,15 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    colnames`: Postgres 16's names over psycopg three ways (extended, prepared, simple), the rows as HTTP
    answers them.
 
-400. **The Postgres port remembers an answer as HTTP does, from one definition** (`App::remembers`,
-   `App::remembered`, `pg::answer`): the same statement as bound, at the same catalog version, gets the
-   same answer, and identical statements asking at once share one run. Never inside a transaction, never
-   for what may answer otherwise (`remembers`' list), never for a user granted some tables. An answer
-   over 1 MB is its caller's alone. `harness.py remembered`: one run for five asks from two connections,
-   a commit, a transaction's own write, now() and temporary tables, a setting, parameters in text and
-   binary, a user's grants.
+400. **Every door remembers an answer from one cache** (`App::remembers`, `App::remembered`,
+   `statement::query`): the Postgres port asks phase 5 with `Takes::KeptRows`, so its answer is kept as
+   HTTP's Arrow answer and either door's is the other's. The same statement as bound, at the same catalog
+   version, gets the same answer, and identical statements asking at once share one run. Never inside a
+   transaction, never for what may answer otherwise (`remembers`' list), never under MAX_ROWS; a user
+   granted some tables has its answers kept under its grants' key (`Scope::key`). An answer over 1 MB is
+   its caller's alone. `harness.py remembered`: one run for five asks from two connections, one run for
+   HTTP's Arrow and the port, a commit, a transaction's own write, now() and temporary tables, a setting,
+   parameters in text and binary, a user's grants.
 401. **An INSERT's literal rows are DataFusion's, without its planner** (`literals.rs`, from `write::rows_of`):
    a `VALUES` of literals, casts of them and the statement's time functions is built as the planner would
    build it (its own `sql_to_expr` and `simplify`, one start time a statement, the session's
@@ -3418,6 +3420,24 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    hidden `__count` (`finish::split`, M18c2), so a change subtracts as any count view's. Files committed into a table
    views join (`adopt::file`: `/cluster/files`, Iceberg REST) rework them in that commit too, under `views::LOCKED`, the
    joining views' sources held. `cargo test --lib a_row_view_of_a_join a_distinct_is`
+492. **A view with a key keeps each key's newest row of its query** (`rerun::Newest`, M10a, SCD type 1, the default once a
+   materialized view has a `PRIMARY KEY`). `(PRIMARY KEY (u)) [WITH (sequence_by = ts, delete_when = gone)] AS <any
+   query>` is that query ranked within each key, newest first, the first kept (`Newest::query`), and is kept as such a
+   query is: by key, and while rows are only added its newest rows kept from the change (`top.rs`); over tables joined
+   on the key, by key too (`rerun::under` sees past the ranking's projection: each table's writes work out their keys),
+   over any other join, whole.
+   Newest by `sequence_by`, else by the commit that changed the row: `rerun::with_changed` adds `__changed`, the greatest
+   `_version` of the tables in its FROM, which `top.rs` reads as commit order (a row the change added is newer than any
+   kept) and the view never keeps. `delete_when` (a column, not kept, or a condition) ends a key whose newest row it holds
+   for. SHOW CREATE gives back the key and options. `cargo test --lib a_keyed_view_keeps a_rows_commit_is`
+493. **A view with a key and scd = 2 (no sequence_by) or scd = 0 keeps versions of that newest row** (`versions.rs`,
+   M10b). Its `sql` is type 1's answer; `Rerun::versions` makes its runs fold the answer into stored versions instead of
+   replacing rows: a run steps through the commits since its last that moved its tables, one by one (at most 64, its
+   progress as far as it got), each one's answer for the keys it touched (every key's when run whole) against their
+   open versions (`Fold`). Type 2: a new key opens a version (`__start_at` = the commit's time), a gone key closes it
+   (`__end_at`), a tracked change (`track`, else any column) closes and opens, an untracked one updates in place, no
+   change does nothing. Type 0: a new key's first row in, a gone key's out. Never placed on a member; REFRESH or a tick
+   with no commit does nothing. `cargo test --lib versions:: a_keyed_view_keeps_a_version`
 
 ```bash
 cargo build --release
@@ -3480,7 +3500,7 @@ python3 tools/harness.py constraints    # UNIQUE from every door and three nodes
 python3 tools/harness.py pkey           # a plain INSERT of a held key: 23505 at every door, two nodes at once, transactions and savepoints, upserts still upsert, CTAS, pondra sql
 python3 tools/harness.py returning      # INSERT/UPDATE/DELETE … RETURNING at every door == Postgres: ORMs (Django, SQLAlchemy), keys, UNIQUE, upserts, transactions, a follower, jobs (55000), grants (42501)
 python3 tools/harness.py colnames       # the Postgres port names answer columns as Postgres 16 does, three protocols, rows == HTTP's
-python3 tools/harness.py remembered     # the Postgres port's remembered answers: once for identical asks, a commit, transactions, now(), temp tables, settings, grants
+python3 tools/harness.py remembered     # the Postgres port's remembered answers: once for identical asks, a commit, transactions, now(), temp tables, settings, grants, one cache with HTTP's Arrow
 python3 tools/harness.py reached        # a reader's temporary secret reaches only public addresses (names as they resolve, redirects); scopes on a boundary
 python3 tools/harness.py sqla           # Postgres's catalog over HTTP (?catalog=postgres) == the port's; a user's grants in pg_class and information_schema
 python3 tools/sqla_check.py --bin <pondra> --lib <pondra_lib> [--postgres <url>]   # SQLAlchemy (ORM, Core, inspector, pandas, Alembic) and pondra.dbapi on every door == Postgres 16

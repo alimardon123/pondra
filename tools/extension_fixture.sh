@@ -3,7 +3,7 @@
 # scalars and tables), tests/extensions/clocked (clocked-0.1.wasm, the clock and the log: E5), extensions/hello
 # (hello-0.1.wasm, written with the kit, extensions/kit: E4; tools/smoke.py runs it on every platform), tests/extensions/widgets
 # (widgets-0.1.wasm, a kind of object and its statements: step 15-5), tests/extensions/folds (folds-0.1.wasm, an aggregate: step
-# 15-5c), and needs-http.wasm
+# 15-5c), tests/extensions/csvw (csvw-0.1.wasm, a file format: step 15-6), and needs-http.wasm
 # from tests/extensions/needs-http.wat (a part needing a capability 1.0 doesn't offer). Needs the wasm32-unknown-unknown target
 # (rustup target add wasm32-unknown-unknown) and wasm-tools (cargo install wasm-tools). Built for the bare target and made a
 # component here, so a part imports only the capabilities it uses: no WASI, as ADR-075 §2 asks. It never writes `released/`:
@@ -14,7 +14,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 target="${CARGO_TARGET_DIR:-$root/target}/extensions"
 out="$root/tests/fixtures/extensions"
 mkdir -p "$out"
-for crate in tests/extensions/words tests/extensions/clocked extensions/hello tests/extensions/widgets tests/extensions/folds; do
+for crate in tests/extensions/words tests/extensions/clocked extensions/hello tests/extensions/widgets tests/extensions/folds tests/extensions/csvw; do
   part="$(basename "$crate")"
   (cd "$root/$crate" && CARGO_TARGET_DIR="$target" cargo build --release --target wasm32-unknown-unknown)
   wasm-tools component new "$target/wasm32-unknown-unknown/release/$part.wasm" -o "$out/$part-0.1.wasm"

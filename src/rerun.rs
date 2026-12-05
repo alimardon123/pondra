@@ -70,6 +70,127 @@ pub struct Rerun {
     /// (each auction's winning bid: auction and bid), when it does. A change to one starts a run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub joins: Vec<String>,
+    /// Each key's newest row of its query (`(PRIMARY KEY (id)) AS …`, SCD type 1, M10a), which its `sql` picks
+    /// (`Newest::query`): what `SHOW CREATE`, `EXPLAIN` and `pondra.flows` say of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest: Option<Newest>,
+    /// Each key's versions from the commits that changed it, or its first row (`scd = 2 | 0`, M10b): its runs fold the
+    /// answer (`newest`'s) into them (`versions::run`) instead of putting it in place of the view's rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versions: Option<crate::versions::Versions>,
+}
+
+/// A view of each key's newest row (SCD type 1, the default once a view has a key: M10a, approved 12-02 02:11): `(PRIMARY
+/// KEY (user)) [WITH (sequence_by = ts, delete_when = gone)] AS <any query>`. Newest by `sequence_by`, else by the commit
+/// that changed the row (`CHANGED`); a key that leaves the answer leaves the view, and one whose newest row `delete_when`
+/// holds for is gone (the column itself isn't kept). It is that query, kept as any query is: by key, its newest rows kept
+/// from the change while rows are only added (`top.rs`), or whole.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Newest {
+    pub key: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_by: Option<String>,
+    /// A column of the query, or a condition over its columns, as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_when: Option<String>,
+}
+
+/// The column a view of each key's newest row orders them by when it has no `sequence_by`: the commit that changed the
+/// row (the greatest `_version` of the rows it was made of), carried under the window and never kept.
+pub const CHANGED: &str = "__changed";
+
+/// The rank a view of each key's newest row keeps the first of.
+const NEWEST: &str = "__newest";
+
+impl Newest {
+    /// The query that keeps each key's newest row of `sql` (the view's query, its columns `columns`), as the view's table
+    /// keeps it: `sql`'s rows ranked within each key, newest first, the first of each kept, without its `delete_when`
+    /// column. `changed`: `sql` with `CHANGED` added (`with_changed`), when there is no `sequence_by`.
+    pub fn query(&self, sql: &str, columns: &[String], changed: Option<&str>) -> String {
+        let q = |c: &str| crate::objects::ident(c);
+        let gone = self.delete_when.as_deref().map(|d| d.trim());
+        // (a column of the query isn't kept; a condition keeps every column)
+        let kept: Vec<String> = columns.iter().filter(|c| gone.is_none_or(|g| crate::text::object_of(g) != **c)).map(|c| format!("\"__keyed\".{}", q(c))).collect();
+        let inner = match (gone, changed) {
+            (Some(g), _) => crate::objects::history_wrapped(g, changed.unwrap_or(sql)),
+            (None, Some(c)) => c.to_string(),
+            (None, None) => sql.to_string(),
+        };
+        let by = self.key.iter().map(|k| format!("\"__rows\".{}", q(k))).collect::<Vec<_>>().join(", ");
+        let order = match (&self.sequence_by, changed) {
+            (Some(s), _) => format!(" ORDER BY \"__rows\".{} DESC NULLS LAST", q(s)),
+            (None, Some(_)) => format!(" ORDER BY \"__rows\".\"{CHANGED}\" DESC"),
+            (None, None) => String::new(),
+        };
+        let gone = if gone.is_some() { " AND NOT \"__keyed\".\"__delete\"" } else { "" };
+        format!("SELECT {} FROM (SELECT *, row_number() OVER (PARTITION BY {by}{order}) AS \"{NEWEST}\" FROM ({inner}) AS \"__rows\") AS \"__keyed\" WHERE \"__keyed\".\"{NEWEST}\" = 1{gone}", kept.join(", "))
+    }
+
+    /// `WITH (…)` as `SHOW CREATE` says it (scd = 1 is the default with a key): none for neither option.
+    pub fn with(&self) -> Vec<String> {
+        let mut with = vec![];
+        with.extend(self.sequence_by.as_ref().map(|s| format!("sequence_by = {}", crate::objects::ident(s))));
+        with.extend(self.delete_when.as_ref().map(|d| format!("delete_when = {}", match crate::text::object_of(d.trim()) == d.trim() {
+            true => crate::objects::ident(d.trim()),
+            false => crate::text::literal(d),
+        })));
+        with
+    }
+}
+
+/// `sql` (a view's query) with the commit that changed each of its rows as one more column, `CHANGED`: the greatest
+/// `_version` of the tables its FROM names. None when it is not one SELECT of rows (a UNION, a GROUP BY, DISTINCT: each of
+/// its keys has one row, or no commit says which is newer) or names no table.
+pub fn with_changed(sql: &str) -> Option<String> {
+    use datafusion::sql::sqlparser::ast::{Expr as AstExpr, Ident, ObjectName, SelectItem, SetExpr, TableFactor};
+    let mut stmts = datafusion::sql::sqlparser::parser::Parser::parse_sql(&datafusion::sql::sqlparser::dialect::GenericDialect {}, sql).ok()?;
+    let [datafusion::sql::sqlparser::ast::Statement::Query(q)] = &mut stmts[..] else { return None };
+    if q.with.is_some() || q.limit_clause.is_some() || q.fetch.is_some() {
+        return None;
+    }
+    let SetExpr::Select(s) = q.body.as_mut() else { return None };
+    let grouped = !matches!(&s.group_by, datafusion::sql::sqlparser::ast::GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty());
+    if s.distinct.is_some() || grouped || s.having.is_some() {
+        return None;
+    }
+    let mut named = vec![];
+    let mut add = |f: &TableFactor| {
+        if let TableFactor::Table { name, alias, args: None, .. } = f {
+            named.push(match alias {
+                Some(a) => ObjectName::from(vec![a.name.clone()]),
+                None => name.clone(),
+            });
+        }
+    };
+    for t in &s.from {
+        add(&t.relation);
+        t.joins.iter().for_each(|j| add(&j.relation));
+    }
+    let versions: Vec<AstExpr> = named.into_iter().map(|n| {
+        let mut parts: Vec<Ident> = n.0.iter().filter_map(|p| p.as_ident().cloned()).collect();
+        parts.push(Ident::with_quote('"', crate::text::VERSION));
+        AstExpr::CompoundIdentifier(parts)
+    }).collect();
+    let changed = match versions.len() {
+        0 => return None,
+        1 => versions.into_iter().next()?,
+        _ => AstExpr::Function(datafusion::sql::sqlparser::ast::Function {
+            name: ObjectName::from(vec![Ident::new("greatest")]),
+            uses_odbc_syntax: false,
+            parameters: datafusion::sql::sqlparser::ast::FunctionArguments::None,
+            args: datafusion::sql::sqlparser::ast::FunctionArguments::List(datafusion::sql::sqlparser::ast::FunctionArgumentList {
+                duplicate_treatment: None,
+                args: versions.into_iter().map(|e| datafusion::sql::sqlparser::ast::FunctionArg::Unnamed(datafusion::sql::sqlparser::ast::FunctionArgExpr::Expr(e))).collect(),
+                clauses: vec![],
+            }),
+            filter: None,
+            null_treatment: None,
+            over: None,
+            within_group: vec![],
+        }),
+    };
+    s.projection.push(SelectItem::ExprWithAlias { expr: changed, alias: Ident::with_quote('"', CHANGED) });
+    Some(stmts[0].to_string())
 }
 
 /// When a view that runs its query again moves, if not as its tables change (M17): `SCHEDULE 'cron 0 2 * * * UTC'`, at
@@ -229,8 +350,9 @@ fn partitioned(plan: &LogicalPlan) -> Option<(Vec<Column>, &LogicalPlan)> {
 /// read (under its alias) and its column equal to each key, through the joins' conditions and the
 /// filters over them (`a.id = b.auction`), of the key's type (strings of any kind alike: a table
 /// read from files has string views, one from the log plain strings). A key's rows then come from
-/// that key's rows of each table alone. None if a table has no such column, or the rows come any
-/// other way (one table, an outer join, a projection, a subquery, a keyed table's query).
+/// that key's rows of each table alone. Over the joins, projections and aliases that select each key
+/// as it is (`under`). None if a table has no such column, or the rows come any other way (one table,
+/// an outer join, a key worked out, a subquery, a keyed table's query).
 fn joined(input: &LogicalPlan, by: &[Column]) -> Option<Vec<(LogicalPlan, Vec<Column>)>> {
     fn equal(e: &Expr, pairs: &mut Vec<(Column, Column)>) -> Option<()> {
         if reads_other_rows(e) {
@@ -270,6 +392,8 @@ fn joined(input: &LogicalPlan, by: &[Column]) -> Option<Vec<(LogicalPlan, Vec<Co
             }
         }
     }
+    let (input, by) = under(input, by)?;
+    let by = &by[..];
     let (mut tables, mut pairs) = (vec![], vec![]);
     walk(input, &mut tables, &mut pairs)?;
     if tables.len() < 2 {
@@ -298,6 +422,26 @@ fn joined(input: &LogicalPlan, by: &[Column]) -> Option<Vec<(LogicalPlan, Vec<Co
         let cols = by.iter().zip(&classes).map(|(k, class)| class.iter().find(|c| t.schema().has_column(c) && typed(c, t.schema()) == typed(k, input.schema())).cloned());
         Some((t.clone(), cols.collect::<Option<Vec<_>>>()?))
     }).collect()
+}
+
+/// `input` past the projections and aliases over a join, and `by` as the columns under them: a view of
+/// each key's newest row selects its query's columns and the commit that wrote each over it
+/// (`Newest::query`), and a query may select its join's columns as it likes. None when a key is worked
+/// out there, not selected, or a projection reads other rows.
+fn under<'a>(mut input: &'a LogicalPlan, by: &[Column]) -> Option<(&'a LogicalPlan, Vec<Column>)> {
+    let mut by = by.to_vec();
+    loop {
+        let at = |c: &Column| input.schema().index_of_column(c).ok();
+        by = match input {
+            LogicalPlan::Projection(p) if !p.expr.iter().any(reads_other_rows) => by.iter().map(|c| match p.expr.get(at(c)?)?.clone().unalias_nested().data {
+                Expr::Column(c) => Some(c),
+                _ => None,
+            }).collect::<Option<_>>()?,
+            LogicalPlan::SubqueryAlias(a) => by.iter().map(|c| Some(Column::from(a.input.schema().qualified_field(at(c)?)))).collect::<Option<_>>()?,
+            _ => return Some((input, by)),
+        };
+        input = input.inputs()[0];
+    }
 }
 
 /// The table a plan reads, if it is one table under its aliases.
@@ -647,7 +791,7 @@ pub(crate) async fn table_columns(lake: &Lake, sql: &str, ctx: &datafusion::prel
 /// Make view `name` run again by key or whole (leader only): its table gets the query's columns,
 /// and its first run works every group out (`ddl::settle` waits for it). `why`: None when asked.
 #[allow(clippy::too_many_arguments)]
-pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: How, why: Option<String>, lag_secs: Option<u64>, mut moves: Moves, from: Vec<String>, written: Option<String>, scope: &crate::rights::Scope) -> Result<()> {
+pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: How, why: Option<String>, lag_secs: Option<u64>, mut moves: Moves, from: Vec<String>, written: Option<String>, newest: Option<Newest>, versions: Option<crate::versions::Versions>, scope: &crate::rights::Scope) -> Result<()> {
     let asked = why.is_none();
     for a in moves.after.iter_mut() {
         *a = crate::ddl::local(lake, a).with_context(|| format!("AFTER {a}: not this lake's"))?;
@@ -686,9 +830,10 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     };
     crate::format::require(lake, 2, "a materialized view that runs its query again (median, count(DISTINCT …), ORDER BY … LIMIT, …)").await?;
     let ctx = crate::query::session_for(lake, sql, "", None, scope).await?; // (the table's columns are the types the query runs with)
-    let (columns, sql_types) = table_columns(lake, sql, &ctx, plan, scope).await?;
+    let (mut columns, sql_types) = table_columns(lake, sql, &ctx, plan, scope).await?;
+    columns.extend(versions.iter().flat_map(|v| v.columns())); // (a version's times, M10b)
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.tiered = lake.visible(); entry };
-    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins };
+    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins, newest, versions };
     let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None, looks_up: vec![] };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (crate::views::view_key(name), json(&view))], &[]).await
 }
@@ -853,7 +998,7 @@ impl Drop for Turn {
 }
 
 /// `f`, its time added to what a run waited.
-async fn waiting<T>(waited: &std::sync::atomic::AtomicU64, f: impl std::future::Future<Output = T>) -> T {
+pub(crate) async fn waiting<T>(waited: &std::sync::atomic::AtomicU64, f: impl std::future::Future<Output = T>) -> T {
     let start = Instant::now();
     let out = f.await;
     waited.fetch_add(start.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1150,7 +1295,7 @@ pub fn follows(v: &View) -> Vec<String> {
 }
 
 /// Did commits (after, upto] change any of `tables`?
-async fn moved_since(lake: &Lake, after: u64, upto: u64, tables: &[String]) -> Result<bool> {
+pub(crate) async fn moved_since(lake: &Lake, after: u64, upto: u64, tables: &[String]) -> Result<bool> {
     Ok(lake.cat.segments(&seg_key(after + 1), &seg_key(upto + 1)).await?.iter().any(|(_, s)| tables.iter().any(|t| moved(s, t))))
 }
 
@@ -1166,7 +1311,7 @@ async fn run(app: &crate::app::App, seq: &crate::log::Sequencer, view: &str, v: 
     let r = v.rerun.as_ref().context("not run again")?;
     let done: Option<u64> = lake.cat.get(&producer_key(&producer(view))).await?;
     let now = lake.visible();
-    if now > 0 && done.is_none_or(|d| d < now) {
+    if now > 0 && done.is_none_or(|d| d < now) && r.versions.is_none() {
         // (`at`: a commit after the one `now` is in, which the member's reads take in first)
         let away = crate::views::Away::rerun(view, v, lake.cat.committed(), done, now, turn.due);
         if let Some(ran) = crate::views::placed(app, &away, crate::views::run_bound(turn.took)).await? {
@@ -1181,6 +1326,11 @@ async fn run(app: &crate::app::App, seq: &crate::log::Sequencer, view: &str, v: 
     here(lake, seq, &app.lock, view, v, turn).await
 }
 
+/// The views (by their run's id) whose first rows a run kept from the change (`Work::Top`): what a test reads to know
+/// the table wasn't read.
+#[cfg(test)]
+pub(crate) static FROM_CHANGE: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 /// What a run works out.
 enum Work {
     /// Every group (a first run, a full run, or changes no longer whole).
@@ -1191,31 +1341,33 @@ enum Work {
     Top(Top, Vec<RecordBatch>),
 }
 
+/// Do `tables` still hold whole what commits after `d` changed (none of it compacted away since: `past::kept_since`)?
+pub(crate) async fn whole(lake: &Lake, tables: &[String], d: u64) -> Result<bool> {
+    for t in tables {
+        let meta: TableMeta = lake.cat.get(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;
+        if crate::past::kept_since(&meta).is_some_and(|(kept, _)| kept > d) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// What a run as of `now` has to work out, from its last run's `done`: None when nothing (no run, no
 /// commit); else what commits (done, now] call for (`Work`).
 async fn to_run(lake: &Lake, v: &View, r: &Rerun, done: Option<u64>, now: u64, fresh: bool, due: bool) -> Result<Option<Work>> {
-    let whole = |tables: Vec<String>, d: u64| async move {
-        for t in &tables {
-            let meta: TableMeta = lake.cat.get(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;
-            if crate::past::kept_since(&meta).is_some_and(|(kept, _)| kept > d) {
-                return Ok::<_, anyhow::Error>(false);
-            }
-        }
-        Ok(true)
-    };
     Ok(Some(match (done, &r.full) {
         (Some(d), Some(f)) if !fresh => {
             if !due && !moved_since(lake, d, now, &f.reads).await? {
                 return Ok(None); // (nothing it reads changed: no run, no commit)
             }
-            match !f.timed && f.reads == [v.source.clone()] && whole(f.reads.clone(), d).await? {
+            match !f.timed && f.reads == [v.source.clone()] && whole(lake, &f.reads, d).await? {
                 true => added(lake, v, r, d, now).await?.unwrap_or(Work::Every),
                 false => Work::Every,
             }
         }
         (Some(d), None) => {
             let tables = follows(v);
-            match whole(tables.clone(), d).await? {
+            match whole(lake, &tables, d).await? {
                 true if !moved_since(lake, d, now, &tables).await? => return Ok(None),
                 true => match added(lake, v, r, d, now).await? {
                     Some(w) => w,
@@ -1264,6 +1416,8 @@ async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<
         }
         None => ctx.execute_logical_plan(over_rows(&plan)?).await?.collect().await?,
     };
+    #[cfg(test)]
+    FROM_CHANGE.lock().unwrap().insert(r.id.clone());
     Ok(Some(Work::Top(top, first)))
 }
 
@@ -1396,7 +1550,7 @@ async fn commit_away(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
 /// A run's change (`diff`) committed as of `now`, following its last run's `done`: its old rows out
 /// and the new ones in as upserts, and its progress (`rerun:{view}`'s seq) with them, whether or not
 /// anything came out different. Under the lake's lock.
-async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str, meta: &Arc<TableMeta>, old: RecordBatch, new: RecordBatch, done: Option<u64>, now: u64, waited: &std::sync::atomic::AtomicU64) -> Result<()> {
+pub(crate) async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str, meta: &Arc<TableMeta>, old: RecordBatch, new: RecordBatch, done: Option<u64>, now: u64, waited: &std::sync::atomic::AtomicU64) -> Result<()> {
     let producer = producer(view);
     let (mut pending, _) = crate::change::appends(lake, seq, view, meta, vec![old], vec![new], &producer, false, false, None).await?; // (a view's rows: upserts)
     if pending.is_empty() {
@@ -1436,6 +1590,15 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
     turn.upto.store(now, std::sync::atomic::Ordering::Relaxed);
     let mut fresh = done.is_some_and(|d| d >= now); // (nothing committed since its last run)
     if fresh && !due {
+        return Ok(());
+    }
+    if let Some(vs) = &r.versions {
+        // (each key's versions come from the commits since its last run, one by one: a timed run with none does nothing)
+        if !fresh {
+            if let Some(upto) = crate::versions::run(lake, seq, lock, view, v, r, vs, done, now, waited).await? {
+                turn.upto.store(upto, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         return Ok(());
     }
     let Some(work) = to_run(lake, v, r, done, now, fresh, due).await? else { return Ok(()) };
@@ -1492,7 +1655,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
 /// The keys commits (done, now] touched: the view's `GROUP BY` (or its windows' key) over the rows
 /// they changed (new ones, the old versions they replaced or deleted, the rows other engines took
 /// out), under its `WHERE`, each key once.
-async fn touched(lake: &Lake, v: &View, done: u64, now: u64) -> Result<Vec<RecordBatch>> {
+pub(crate) async fn touched(lake: &Lake, v: &View, done: u64, now: u64) -> Result<Vec<RecordBatch>> {
     let joins = v.rerun.as_ref().map_or(&[][..], |r| &r.joins);
     let ctx = run_session(lake, v, now).await?;
     if !joins.is_empty() {
@@ -1556,10 +1719,15 @@ async fn change(lake: &Lake, source: &str, after: u64, upto: u64) -> Result<(Dat
     let new = within(ctx.table(table_ref(source)).await?)?;
     let columns: Vec<(String, DataType)> = meta.logical_columns().iter().map(|(c, _)| Ok((c.clone(), new.schema().field_with_unqualified_name(c)?.data_type().clone()))).collect::<Result<_>>()?;
     let pick = |df: DataFrame| -> Result<DataFrame> {
-        let exprs = columns.iter().map(|(c, t)| match df.schema().has_column_with_unqualified_name(c) {
+        let mut exprs = columns.iter().map(|(c, t)| match df.schema().has_column_with_unqualified_name(c) {
             true => Ok(cast(ident(c), t.clone()).alias(c)),
             false => Ok(lit(ScalarValue::try_from(t)?).alias(c)), // (a column added since)
         }).collect::<Result<Vec<_>>>()?;
+        // (the commit that wrote each row, which a view of each key's newest row orders them by: `CHANGED`)
+        exprs.push(match df.schema().has_column_with_unqualified_name(VERSION) {
+            true => cast(ident(VERSION), DataType::Int64).alias(VERSION),
+            false => lit(ScalarValue::Int64(None)).alias(VERSION),
+        });
         Ok(df.select(exprs)?)
     };
     let wrote = pick(new)?;
@@ -1587,14 +1755,14 @@ async fn change(lake: &Lake, source: &str, after: u64, upto: u64) -> Result<(Dat
 
 /// The keys a run works out again: a table of them to join with, and each key's least and
 /// greatest value, when it holds no NULL and is of a type files keep ranges of (not a float).
-struct Touched {
+pub(crate) struct Touched {
     plan: LogicalPlan,
     ranges: Vec<Option<(ScalarValue, ScalarValue)>>,
 }
 
 /// The touched keys as a table to join with: one batch of their own (a `DISTINCT`'s batches are
 /// slices that each count the whole of what it held).
-fn scan(rows: Vec<RecordBatch>) -> Result<Touched> {
+pub(crate) fn scan(rows: Vec<RecordBatch>) -> Result<Touched> {
     let rows = datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows)?;
     let exact = |c: &ArrayRef| c.null_count() == 0 && crate::manifest::orderable(c.data_type()) && !c.data_type().is_floating();
     let ranges = rows.columns().iter().map(|c| exact(c).then(|| crate::sketch::min_max(std::slice::from_ref(c))).flatten()).collect();
@@ -1606,7 +1774,7 @@ fn key(i: usize) -> Expr { Expr::Column(Column::new(Some(TOUCHED), format!("__k{
 
 /// The view's rows as of `now`: of the touched keys only (their rows, and nothing else, go into
 /// the `GROUP BY` or the windows), or of every key.
-async fn worked_out(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<Vec<RecordBatch>> {
+pub(crate) async fn worked_out(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<Vec<RecordBatch>> {
     let ctx = run_session(lake, v, now).await?;
     let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
     let plan = match touched {
@@ -1691,7 +1859,7 @@ fn kept_as_written(ctx: &SessionContext) {
 
 /// The view's rows of the touched groups (or all of them) as of commit `at`, with their `_row_id`,
 /// `_created_at` and `_version`.
-async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: Option<&Touched>, at: u64) -> Result<Vec<RecordBatch>> {
+pub(crate) async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: Option<&Touched>, at: u64) -> Result<Vec<RecordBatch>> {
     let sql = format!("SELECT *, {ROW_ID}, {CREATED}, {VERSION} FROM {}", crate::write::sql_name(view));
     let ctx = session_for(lake, &sql, "", Some(at), &crate::auth::Principal::node().scope).await?;
     let mut plan = ctx.sql(&crate::sys::hide(&sql)).await?.into_unoptimized_plan(); // (`*` without the system columns)
@@ -1702,6 +1870,15 @@ async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: Option<&Tou
     Ok(ctx.execute_logical_plan(plan).await?.collect().await?)
 }
 
+/// The view's rows `old` as a run reads them (`old_rows`), in one batch of its table's columns, then `_row_id`,
+/// `_created_at` and `_version`.
+pub(crate) fn conformed(meta: &TableMeta, old: &[RecordBatch]) -> Result<RecordBatch> {
+    let mut fields = meta.schema()?.fields().to_vec();
+    fields.extend([Field::new(ROW_ID, DataType::Int64, true), Field::new(CREATED, crate::sys::time(), true), Field::new(VERSION, DataType::Int64, true)].map(Arc::new));
+    let olds = Arc::new(Schema::new(fields));
+    Ok(datafusion::arrow::compute::concat_batches(&olds, &old.iter().map(|b| crate::query::conform(b, &olds)).collect::<Result<Vec<_>>>()?)?)
+}
+
 /// What a run changes: the old rows (with their system columns) that aren't among the new ones,
 /// and the new rows that aren't among the old, each with the id and time of the old row of its
 /// key it replaces (an update in the change feed), or none (a new group). Rows compared whole, by
@@ -1710,11 +1887,8 @@ fn diff(meta: &TableMeta, keys: &[String], old: &[RecordBatch], new: &[RecordBat
     use datafusion::arrow::compute::{concat_batches, filter_record_batch, take, take_record_batch};
     use datafusion::arrow::row::{RowConverter, SortField};
     let s = meta.schema()?;
-    let mut fields = s.fields().to_vec();
-    let ts = crate::sys::time();
-    fields.extend([Field::new(ROW_ID, DataType::Int64, true), Field::new(CREATED, ts, true), Field::new(VERSION, DataType::Int64, true)].map(Arc::new));
-    let olds = Arc::new(Schema::new(fields));
-    let old = concat_batches(&olds, &old.iter().map(|b| crate::query::conform(b, &olds)).collect::<Result<Vec<_>>>()?)?;
+    let old = conformed(meta, old)?;
+    let olds = old.schema();
     let new = concat_batches(&s, &new.iter().map(|b| crate::query::cast_as(b, &s)).collect::<Result<Vec<_>>>()?)?;
     let all: Vec<usize> = (0..s.fields().len()).collect();
     let at: Vec<usize> = match keys.is_empty() {
@@ -2260,7 +2434,7 @@ mod tests {
     async fn a_view_made_again_under_its_name_starts_afresh() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-rerun-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), suspended: false, joins: vec![] };
+        let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), suspended: false, joins: vec![], newest: None, versions: None };
         let (a, b) = (made("a"), made("b"));
         let t = turn(&lake, "v", &a, None, None, false).expect("a's first turn");
         assert!(turn(&lake, "v", &b, None, None, false).is_none(), "while a's run is going, b's waits for it to end");
@@ -2277,6 +2451,22 @@ mod tests {
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// M10a: a view of each key's newest row with no sequence_by ranks its rows by the commit that changed each: the greatest
+    /// `_version` of the tables its FROM names. A query that isn't one SELECT of rows has none.
+    #[test]
+    fn a_rows_commit_is_its_tables_newest_version() {
+        assert_eq!(with_changed("SELECT u, page FROM clicks WHERE page <> 'x'").unwrap(), "SELECT u, page, clicks.\"_version\" AS \"__changed\" FROM clicks WHERE page <> 'x'");
+        assert_eq!(with_changed("SELECT c.id, a.city FROM s.customers c JOIN addresses AS a ON a.customer_id = c.id").unwrap(),
+            "SELECT c.id, a.city, greatest(c.\"_version\", a.\"_version\") AS \"__changed\" FROM s.customers c JOIN addresses AS a ON a.customer_id = c.id");
+        for none in ["SELECT g, count(*) FROM t GROUP BY g", "SELECT DISTINCT g FROM t", "SELECT 1 UNION ALL SELECT 2", "SELECT * FROM (SELECT 1 AS x) AS s", "SELECT * FROM t LIMIT 3"] {
+            assert_eq!(with_changed(none), None, "{none}");
+        }
+        let n = Newest { key: vec!["u".into()], sequence_by: None, delete_when: Some("gone".into()) };
+        let q = n.query("Q", &["u".into(), "page".into(), "gone".into()], Some("Q2"));
+        assert_eq!(q, "SELECT \"__keyed\".u, \"__keyed\".page FROM (SELECT *, row_number() OVER (PARTITION BY \"__rows\".u ORDER BY \"__rows\".\"__changed\" DESC) AS \"__newest\" FROM (SELECT *, coalesce((gone), false) AS \"__delete\" FROM (Q2) AS __history) AS \"__rows\") AS \"__keyed\" WHERE \"__keyed\".\"__newest\" = 1 AND NOT \"__keyed\".\"__delete\"");
+        assert_eq!(n.with(), ["delete_when = gone"]);
     }
 
     #[tokio::test]

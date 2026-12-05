@@ -605,8 +605,12 @@ impl Backend {
                 }
             }
         }
-        let sql = crate::routines::expand(&self.app.lake, sql, &self.who().scope).await.map_err(self.err())?; // (macros: ADR-023)
-        let sql = crate::sys::planned(&pg_dialect(&self.app.lake, &sql, user)).map_err(self.err())?.into_owned();
+        let front = crate::routines::expand_front(&self.app.lake, sql.trim().trim_end_matches(';'), &self.who().scope).await.map_err(self.err())?; // (macros: ADR-023; trimmed as `pg_dialect` trims, so its tree is kept)
+        let front = match pg_dialect(&self.app.lake, &front.text, user) {
+            d if d == front.text => front,
+            d => crate::front::Expanded::of_text(d), // (a driver's catalog query or version(), rewritten: its own text, no tree)
+        };
+        let sql = crate::sys::planned(&front.text).map_err(self.err())?.into_owned();
         if debug() {
             eprintln!("pg {user}: {sql}");
         }
@@ -699,7 +703,7 @@ impl Backend {
             true => crate::pg_catalog::answer(&self.app.lake, &sql, if user.is_empty() { "pondra" } else { user }, &self.who().scope).await.map_err(self.err())?,
             false => {
                 *self.shape.lock().unwrap() = Some(shape.clone());
-                self.answer(&sql).await.map_err(self.err())?
+                self.answer(&front).await.map_err(self.err())?
             }
         };
         if crate::query::handed().is_some() {
@@ -1097,39 +1101,17 @@ impl Backend {
         Ok(())
     }
 
-    /// A query's answer, remembered as HTTP's are (`App::remembers`): a dashboard's repeated query is a
-    /// lookup until the next commit, however many connections ask. Never in a transaction (its own
-    /// writes and snapshot). Kept as Arrow, so each connection sends it in its own formats.
-    async fn answer(&self, sql: &str) -> anyhow::Result<Vec<RecordBatch>> {
-        use crate::app::Kept;
+    /// A query's answer, from the results cache every door shares (`statement::query`, phase 5): a dashboard's
+    /// repeated query is a lookup until the next commit, however many connections or doors ask (`Takes::KeptRows`: kept
+    /// as HTTP's Arrow answer). No rows when they went to `told` as its plan made them (`query::handed`).
+    async fn answer(&self, front: &crate::front::Expanded) -> anyhow::Result<Vec<RecordBatch>> {
         let scope = self.signed().await?.scope; // (what its sign-in may read: planned for it, and its answer kept under its key)
-        let version = match crate::txn::open() || scope.max_rows().is_some() {
-            true => None, // (a cut answer says so each time it is asked: `answer::cut`)
-            false => self.app.remembers(sql, &scope).await,
-        };
         // (past `query::stream_bytes`, its rows go to `told` as its plan makes them: each waits for the client as long as an
         // idle session lives, so a portal suspended between Executes holds its answer until then)
-        let patience = || crate::env::secs("PONDRA_SESSION_IDLE_SECS");
-        let Some(version) = version else {
-            let _armed = crate::query::arm_rows(patience);
-            return crate::app::answering(self.app.query(sql, None, &scope)).await;
-        };
-        let run = || async {
-            let _armed = crate::query::arm_rows(patience);
-            let batches = crate::app::answering(self.app.query(sql, None, &scope)).await?;
-            if crate::query::handed().is_some() {
-                return Ok((None, batches)); // (its rows went to `told` as its plan made them: nothing to keep, `remembered`)
-            }
-            let keep = match crate::query::answer_bytes(&batches) <= crate::app::Results::BIGGEST {
-                true => Some(crate::answer::ipc(&batches)?.into()),
-                false => None, // (a big answer: `Results` keeps none past `Results::BIGGEST`, nor encodes it to find out)
-            };
-            Ok((keep, batches)) // (its own caller takes the batches as they are: never decoded again)
-        };
-        let key = scope.key(); // (`Scope::key`)
-        match self.app.remembered(format!("pg|{key}|{sql}"), sql, version, None, &scope, run).await? {
-            Kept::Bytes(b) => crate::query::read_ipc(&b),
-            Kept::Own(batches) => Ok(batches),
+        let _armed = crate::query::arm_rows(|| crate::env::secs("PONDRA_SESSION_IDLE_SECS"));
+        match crate::statement::query(&self.app, front, &crate::statement::How::NONE, false, &scope, crate::answer::Takes::KeptRows).await? {
+            Some(answer) => Ok(answer.whole().await?.rows),
+            None => Ok(vec![]), // (handed: `run` sends the statement's end)
         }
     }
 
@@ -1307,8 +1289,10 @@ fn field_type(f: &datafusion::arrow::datatypes::Field, format: FieldFormat) -> (
     }
 }
 
-/// The Postgres type for an Arrow type, and the Arrow type its values are sent as.
+/// The Postgres type for an Arrow type, and the Arrow type its values are sent as. The type is as Arrow's answer sends it
+/// (`answer::sent_type`: a dictionary as its values), so a column of an answer the results cache kept keeps its type.
 pub(crate) fn pg_type(t: &DataType, format: FieldFormat) -> (Type, DataType) {
+    let t = &crate::answer::sent_type(t); // (as Arrow's answer sends it: a dictionary as its values, a view as its string, at any depth)
     match t {
         DataType::Boolean => (Type::BOOL, DataType::Boolean),
         DataType::Int8 | DataType::Int16 | DataType::UInt8 => (Type::INT2, DataType::Int16),
@@ -2602,6 +2586,16 @@ mod tests {
         assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER 1)"), Some(("t".into(), "csv".into(), true)));
         assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER off, FREEZE 0)"), Some(("t".into(), "csv".into(), false)));
         assert!(matches!(Copy::of("COPY t FROM STDIN WITH (FREEZE maybe)"), Some(Err(_))), "not a boolean: refused as before");
+    }
+
+    /// A dictionary is typed as its values, as Arrow's answer sends it (`pg_type`): a Hive partition's column is TEXT, and a
+    /// list of them TEXT[].
+    #[test]
+    fn a_dictionary_is_typed_as_its_values() {
+        let dict = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        assert_eq!(pg_type(&dict, FieldFormat::Text), (Type::TEXT, DataType::Utf8));
+        let list = DataType::List(Arc::new(Field::new("item", dict, true)));
+        assert_eq!(pg_type(&list, FieldFormat::Text).0, Type::TEXT_ARRAY);
     }
 
     #[test]

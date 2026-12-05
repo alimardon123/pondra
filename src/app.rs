@@ -717,7 +717,8 @@ impl App {
             || crate::set::any() // (and its settings may change the answer)
             || crate::routines::with_views(&self.lake, query, scope).await.map_or(true, |t| t.len() > query.len() && asks(&t)) // (and so may a view it reads: `now()`, files)
             || crate::routines::volatile(&self.lake, query, scope).await // (a Python function may answer differently each time)
-            || (crate::path::current(&self.lake).is_some() && crate::path::reads_current(&self.lake, query).await); // (a view's current_schema() is its reader's: not one answer for every session)
+            || (crate::path::current(&self.lake).is_some() && crate::path::reads_current(&self.lake, query).await) // (a view's current_schema() is its reader's: not one answer for every session)
+            || scope.limits().and_then(|l| l.measure_checks()) == Some(crate::users::Checks::Off); // (a role that says MEASURE_CHECKS OFF is told nothing: an answer made for it isn't one for a reader the checks tell, or refuse)
         match volatile {
             true => None,
             false => self.version_for(query, scope).await,
@@ -729,7 +730,7 @@ impl App {
     /// no one gets an answer older than the lake they arrived at. A run gives its own caller's answer
     /// and the bytes to keep and share, when it has them; one that leaves none (an error, or a big
     /// answer) leaves each caller it covered to run on its own. Its own caller takes its answer as it
-    /// is: the Postgres port never decodes the bytes it just encoded.
+    /// is: a door that takes rows never decodes the bytes its own run just encoded (`Takes::KeptRows`).
     pub(crate) async fn remembered<T, F, Fut>(&self, key: String, query: &str, version: u64, stale: Option<Duration>, scope: &crate::rights::Scope, run: F) -> anyhow::Result<Kept<T>>
     where
         F: Fn() -> Fut,
@@ -753,6 +754,7 @@ impl App {
         (slot.0, slot.1) = (flight.0.load(std::sync::atomic::Ordering::Relaxed), None);
         let version = self.version_for(query, scope).await; // (read after `covers`: this run reads at least this)
         crate::query::mark("answer kept?");
+        let said = crate::routines::said();
         let run = run();
         tokio::pin!(run);
         let (keep, own) = tokio::select! {
@@ -765,7 +767,9 @@ impl App {
                 return Ok(Kept::Own(run.await?.1));
             }
         };
-        if let Some(body) = keep {
+        // (a run told something, a table tagged deprecated (`set::tell_checks`), is told it each time it is asked: its
+        // answer isn't kept, and those it covered run on their own)
+        if let Some(body) = keep.filter(|_| crate::routines::said() == said) {
             if let Some(v) = version {
                 self.results.put(key, v, body.clone());
             }
