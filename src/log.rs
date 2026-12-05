@@ -60,8 +60,9 @@ pub trait Owes: Send + Sync {
     fn owed(&self, table: &str) -> &[String];
     /// Whether the hook derives rows for `table`: a flush's derived rows are each for one a hook derives.
     fn derives(&self, table: &str) -> bool;
-    /// The tables the rows it derives for `table` read besides the flush's own (a GROUP BY view's joins, M18b2), and the
-    /// table they follow: a flush packed before one of those was written goes back to be packed again (`commit`, 0).
+    /// The tables the rows it derives for `table` read besides the flush's own (a GROUP BY view's joins and the rows taken
+    /// back from them, M18b2), and the table they follow: a flush packed before one of those was written goes back to be
+    /// packed again (`commit`, 0).
     fn joins(&self, _table: &str) -> Option<(&str, &[String])> { None }
 }
 
@@ -1200,7 +1201,7 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         let since = |t: &str| f.packed > 0 && (f.packed + 1 < written.since || touched.contains(t) || written.tables.get(t).is_some_and(|at| *at > f.packed));
         for p in f.parts.iter().filter(|p| p.src.is_none()) {
             for (source, joins) in owes.iter().filter_map(|o| o.joins(&p.table)) {
-                let reworks = p.rows > 0 && joins.iter().any(|t| writes.contains(t.as_str()) || writes.contains(crate::sys::deleted(t).as_str()));
+                let reworks = p.rows > 0 && joins.iter().any(|t| writes.contains(t.as_str()));
                 stale |= joins.iter().any(|t| since(t)) || reworks && since(source);
             }
         }

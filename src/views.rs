@@ -2306,7 +2306,7 @@ pub struct Inline {
     pub by_source: std::collections::HashMap<String, Vec<String>>, // table -> its views (and the GROUP BY views that join it)
     pub tables: std::collections::HashSet<String>,                  // the views' tables (and `$deleted`s)
     pub unbounded: Vec<(String, View)>,                             // views whose filling doesn't end yet
-    pub joins: std::collections::HashMap<String, (String, Vec<String>)>, // a GROUP BY view's table -> its source, the tables it joins (M18b)
+    pub joins: std::collections::HashMap<String, (String, Vec<String>)>, // a GROUP BY view's table -> its source, the tables it joins and their `$deleted`s (M18b)
 }
 
 pub fn forget(lake: &Lake) {
@@ -2340,7 +2340,7 @@ pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
         }
         i.tables.extend([crate::sys::deleted(&t), t.clone()]);
         if !v.looks_up.is_empty() {
-            i.joins.insert(t.clone(), (v.source.clone(), v.looks_up.clone()));
+            i.joins.insert(t.clone(), (v.source.clone(), v.looks_up.iter().flat_map(|j| [j.clone(), crate::sys::deleted(j)]).collect()));
         }
         if !v.expect.is_empty() || v.once.is_some() {
             i.tables.insert(EXPECTED.into()); // (their counts, and late rows')
@@ -2418,7 +2418,7 @@ pub async fn holding(lake: &Lake, seq: &crate::log::Sequencer, pending: &[crate:
         return Ok(None);
     }
     let inline = inline(lake).await?;
-    let writes = |t: &String| pending.iter().any(|a| a.table == *t || a.table == crate::sys::deleted(t));
+    let writes = |t: &String| pending.iter().any(|a| a.table == *t);
     let sources: std::collections::BTreeSet<String> = inline.joins.values().filter(|(_, joins)| joins.iter().any(writes)).map(|(s, _)| s.clone()).collect();
     match sources.is_empty() {
         true => Ok(None),
