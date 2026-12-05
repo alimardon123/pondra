@@ -861,6 +861,14 @@ pub fn split(text: &str) -> Vec<String> {
     out
 }
 
+/// One statement that another statement answered with, as a procedure's body is run: here, as its caller, one deeper
+/// (`Who::depth`, which a procedure's CALL counts too). An installed extension's statement answers with these
+/// (`extension::answered`, step 15-5).
+pub(crate) async fn deeper(app: &App, sql: &str, who: &Who, job: Option<String>) -> Result<Answer> {
+    ensure!(who.depth < 16, "statements answered with statements, 16 deep (a loop?)");
+    one(app, sql, Who { depth: who.depth + 1, ..who.clone() }, job).await
+}
+
 /// Run one statement here as the caller could have sent it (the audit log told: `audit.rs`).
 pub async fn one(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
     crate::context::scope(one_in(app, sql, who, job)).await // (each statement of a script or a procedure: read in a context of its own)
@@ -969,6 +977,9 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
     if let Some(stmt) = crate::write::parse(sql) {
         crate::rights::may_run(who.role, &stmt)?;
         return Ok(Answer::done(crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?));
+    }
+    if let Some(answer) = Box::pin(crate::statements::installed(app, sql, &who, job.clone())).await? {
+        return Ok(answer); // (a statement a lake's installed extension adds, none of the core's: step 15-5)
     }
     if let Some((rows, _)) = Box::pin(crate::txn::point_read(&app.lake, sql, &who.scope)).await? {
         return Ok(Answer::rows(rows)); // (a key lookup in a transaction: no planning)
@@ -1587,8 +1598,8 @@ mod tests {
     fn a_routines_types_are_spelled_as_a_columns_are() {
         let param = |ty: &str| Param { name: "x".into(), ty: Some(ty.into()), default: None };
         let r = |params: Vec<Param>, returns: &str| Routine { kind: Kind::Macro, params, language: "sql".into(), body: "x".into(), returns: Some(returns.into()), with: Options::default() };
-        let s = spelled(r(vec![param("DATETIME"), param("DECIMAL(10,2)")], "UBIGINT")).unwrap();
-        assert_eq!(s.params.iter().map(|p| p.ty.clone().unwrap()).collect::<Vec<_>>(), ["TIMESTAMP", "DECIMAL(10,2)"], "a type spell leaves stays as written");
+        let s = spelled(r(vec![param("DATETIME"), param("DECIMAL(10,2)"), param("TIMESTAMP")], "UBIGINT")).unwrap();
+        assert_eq!(s.params.iter().map(|p| p.ty.clone().unwrap()).collect::<Vec<_>>(), ["TIMESTAMP(6)", "DECIMAL(10,2)", "TIMESTAMP"], "a type spell leaves stays as written");
         assert_eq!(s.returns.as_deref(), Some("BIGINT UNSIGNED"));
         let s = spelled(r(vec![], r#"TABLE ("a" BLOB, "b" INT)"#)).unwrap();
         assert_eq!(s.returns.as_deref(), Some(r#"TABLE ("a" BYTEA, "b" INT)"#));

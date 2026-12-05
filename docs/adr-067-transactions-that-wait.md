@@ -47,7 +47,9 @@ Where a transaction's 3 ms in the node go (`PONDRA_TRACE_PG=1`): `BEGIN` 0.05 ms
    made between BEGIN and that statement is seen, one made after it isn't (`txn::gate`). Its statements
    read every table as of that snapshot, also once a tier round or a file commit has moved later rows
    into the table's files, as `AT (VERSION => n)` reads it (`query::table_read`, `past::in_snapshot`;
-   amended 12-02: those rows were read, round 7's N3 under load). A table with no past to read so (keyed
+   amended 12-02: those rows were read, round 7's N3 under load). So do its writes' reads: an INSERT …
+   SELECT's query and the rows an UPDATE, DELETE or MERGE reads (amended 12-04, audit H2: they read the
+   moved rows, and an UPDATE was refused 40001 where it should run). A table with no past to read so (keyed
    with a ttl, a merge table, published) refuses the statement then (40001).
 
 2. **In READ COMMITTED each statement reads the newest commit its node sees when the statement
@@ -234,6 +236,13 @@ round, DDL in a transaction was refused by name).
      (`table_def_as` names it for the table it is staged for), visible to other sessions before COMMIT (unlike Postgres's),
      and dropped with it at the transaction's end unless COMMIT named it (`seq::drop_owned`). Only a table that publishes
      still runs at once.
+   - **Amended 12-02 (step 10, T9: l3/step10-t9-t10-plan.md):** a write to a table a staged CREATE made (T8, T10) is kept
+     under its name, as any write (`renamed_first` and `renamed_unwritten` let it through); the transaction reads its rows
+     through its hidden name (`stored_as`: SQL's reads, a key's row, `constraints::held`). At COMMIT its rows go to the hidden
+     table first, in a commit of their own that nobody reads (`Commit::made_rows`), then its rename takes them into files and
+     names it with the rest (`ddl::still`, `ddl::moved`); a COMMIT that fails names nothing, and the transaction's end drops
+     the hidden table with them. An ALTER of it after such a write names it at once first, with a notice, as a write did
+     before T9, and is then kept (T3a); a RENAME of it after one runs at once, refused as DDL at once on a written table is.
    - A `CREATE TABLE … AS SELECT` that runs at once (T8's exceptions above) runs both its steps at once, so dbt's incremental model
      (`CREATE TEMP TABLE tmp AS …; DELETE … USING tmp; INSERT … SELECT FROM tmp; COMMIT`) has its
      DELETE and INSERT in one commit.
@@ -271,6 +280,12 @@ round, DDL in a transaction was refused by name).
     guard `txn::next` returns). A session name (`x-pondra-session`) that isn't 8 to 128 letters, digits,
     - or _ is refused (22023) with what a name is, and never ignored: `temp::of`. A lock wait that ends without a grant fails the transaction as any
     statement error does: 55P03 (lock_timeout, NOWAIT), 40P01 (a deadlock) or 57P01 (the node stops).
+
+**A cluster mid-upgrade (12-04 audit H1).** A commit that makes, drops, alters or renames tables, or
+holds a keyed COPY's rows, goes to the leader by a route of its own (`/cluster/txn/kept`, inbox kind
+`txn-kept`: `txn::Commit::kept`). A leader from before this step doesn't know it and refuses it, so in a
+rolling upgrade (ADR-039, the leader last) such a COMMIT fails whole, saying the leader runs an older
+release, instead of committing the rows alone and answering COMMIT. A commit of rows alone goes as before.
 
 ## Departures from Postgres
 

@@ -78,11 +78,28 @@ pub fn parse(here: &str, text: &str) -> Path {
     Path { here: here.to_string(), entries }
 }
 
-/// The path the current session set, if it set one other than this lake's public (else None).
+/// The path the current session set, if it set one other than this lake's public (else None). A session that set none,
+/// of a principal under WRITES TO BRANCH, starts in its branch once it is attached here (`home`).
 pub fn current(lake: &Lake) -> Option<Path> {
     let here = lake_name(lake);
-    let path = parse(&here, &crate::set::shown("search_path")?);
+    let path = match crate::set::shown("search_path") {
+        Some(text) => parse(&here, &text),
+        None => home(lake, &here)?,
+    };
     (path != Path::plain(&here)).then_some(path)
+}
+
+/// The request being served's principal: this file's one read of the task's caller (`tools/scope_check.py`), for the
+/// branch its sessions start in (`home`) and the door it came by (`current_word`).
+fn asker() -> Option<crate::auth::Principal> { crate::auth::current() }
+
+/// Where a principal under WRITES TO BRANCH starts (step 6 piece 6d): its branch's public, as `USE DATABASE` puts a
+/// session there, once its branch is attached here (`agent::ready` makes it as it signs in). None: this lake's.
+fn home(lake: &Lake, here: &str) -> Option<Path> {
+    let who = asker()?;
+    let branch = who.scope.branch()?;
+    let attached = lake.attached.read().unwrap().iter().any(|(n, _)| n == branch);
+    attached.then(|| Path { here: here.to_string(), entries: vec![(branch.to_string(), PUBLIC.to_string())] })
 }
 
 /// This lake's schemas on the current session's path (`public` when none is set): what Postgres's
@@ -955,7 +972,7 @@ fn current_word(e: &Expr) -> Option<String> {
         Expr::Identifier(i) if i.quote_style.is_none() => Some(i.value.to_lowercase()),
         _ => None,
     }?;
-    let port = || crate::auth::current().is_some_and(|p| p.door == "postgres");
+    let port = || asker().is_some_and(|p| p.door == "postgres");
     (CURRENT[..3].contains(&word.as_str()) || CURRENT.contains(&word.as_str()) && !port()).then_some(word)
 }
 
