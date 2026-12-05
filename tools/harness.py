@@ -8222,6 +8222,8 @@ def every_table():
     checks["listed: the tables that publish no Iceberg, not the keyed one"] = "default.s" in listed and "default.quiet" in listed and "default.kv" not in listed
     if not A.s3:
         checks["before a load: no Iceberg object"] = meta("s") == [] and meta("quiet") == []
+        if not checks["before a load: no Iceberg object"]:
+            print("before a load:", meta("s"), meta("quiet"))
     ts = server.load_table("default.s")
     tc = own.load_table("default.s")
     by_id = lambda tbl: sorted(r["id"] for r in tbl.to_pylist())
@@ -8244,9 +8246,11 @@ def every_table():
     q("CHECKPOINT")
     until(lambda: rows(_try(plan)), want + 1, 30)
     later = server.load_table("default.s")
-    checks["a version since: another snapshot; the earlier one, loaded, still read by its id, on the server and on its own"] = \
+    # (a load lists the version as the record holds it now, one snapshot: the clients that loaded the earlier one read it by
+    # its id, planning on the server, which finds its list by its name, and on their own)
+    checks["a version since: another snapshot; the earlier one still read by its id by the clients that loaded it, planning on the server and on their own"] = \
         later.metadata.current_snapshot_id != first and later.scan().to_arrow().num_rows == want + 1 \
-        and later.scan(snapshot_id=first).to_arrow().num_rows == want and tc.scan(snapshot_id=first).to_arrow().num_rows == want
+        and ts.scan(snapshot_id=first).to_arrow().num_rows == want and tc.scan(snapshot_id=first).to_arrow().num_rows == want
     keyed = _raises_text(lambda: server.load_table("default.kv"))
     checks["a keyed table refused by name"] = "keyed" in keyed
     write = _raises_text(lambda: later.append(pa.table({"id": pa.array([5000], pa.int64()), "day": pa.array([None], pa.date32()), "name": ["x"]})))

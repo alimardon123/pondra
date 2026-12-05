@@ -1054,7 +1054,7 @@ fn built(lake: &Lake, table: &str, meta: &TableMeta, st: &Published) -> Option<V
 /// look up the snapshot they started from in it: one let go of would fail the try.
 pub(crate) async fn served(lake: &Lake, table: &str, retain_ms: u64) -> Result<Value> {
     if !is_published(lake, table).await? {
-        return Ok(derived(lake, table).await?.context("no such table")?.1);
+        return Ok(derived(lake, table, true).await?.context("no such table")?.1);
     }
     let (st, mut out) = current(lake, table).await?;
     let listed = reaching_back(&st.snapshots, st.listed_from, crate::log::now_ms(), retain_ms);
@@ -1172,10 +1172,11 @@ async fn put_once(lake: &Lake, path: &str, bytes: Vec<u8>) -> Result<()> {
 /// written when it loads the version, each named for what it holds (`derived_name`) and put if absent, so every node
 /// writes the same objects and a later version names its unchanged manifests again. Every entry is sequence number 1, as
 /// is the snapshot (a delete file applies to a data file of the same number), its id the version's print: what it holds.
-/// A table nobody loads costs nothing. Refused (`Unserved`): a table `unserved` names.
-async fn derived(lake: &Lake, table: &str) -> Result<Option<(Published, Value)>> {
+/// A table nobody loads costs nothing, and a plan writes nothing (`load`: false), since it reads the record. Refused
+/// (`Unserved`): a table `unserved` names.
+async fn derived(lake: &Lake, table: &str, load: bool) -> Result<Option<(Published, Value)>> {
     let Some(meta) = lake.table_meta_if(table).await? else { return Ok(None) };
-    derive(lake, table, &meta, true).await
+    derive(lake, table, &meta, load).await
 }
 
 /// The objects the current version of a table served from its record names (`derived`): those the daily sweep keeps of
@@ -1391,7 +1392,7 @@ async fn published(lake: &Lake, table: &str) -> Result<Published, Refusal> {
     let no_table = || refused(404, "NoSuchTableException", format!("no table {table}"));
     match st.filter(|p| p.version > 0) {
         Some(st) => Ok(st),
-        None => match derived(lake, table).await {
+        None => match derived(lake, table, false).await { // (a plan: the version as the record holds it, nothing written)
             Ok(st) => st.map(|(st, _)| st).ok_or_else(no_table),
             Err(e) => Err(match e.downcast_ref::<Unserved>() {
                 Some(u) => bad(u.0.clone()),
@@ -2451,7 +2452,11 @@ mod tests {
         assert!(crate::manifest::seal(&lake, "t", &mut meta).await.unwrap(), "its oldest files sealed");
         let commit = async |name: &str, meta: &TableMeta| lake.cat.commit(vec![(table_key(name), json(meta))], &[]).await.unwrap();
         commit("t", &meta).await;
-        let (st, out) = derived(&lake, "t").await.unwrap().expect("the table");
+        let planned = plan(&lake, "t", &json!({})).await.unwrap();
+        assert_eq!(planned["file-scan-tasks"].as_array().unwrap().len(), crate::manifest::INLINE + 2, "a plan before any load reads the record");
+        let objects = async || lake.store.list(Some(&Path::from("data/t/metadata"))).map_ok(|o| o.location.to_string()).try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(objects().await, Vec::<String>::new(), "and writes nothing");
+        let (st, out) = derived(&lake, "t", true).await.unwrap().expect("the table");
         assert!(!is_published(&lake, "t").await.unwrap() && lake.cat.get::<Published>(&state_key("t", "iceberg")).await.unwrap().is_none(), "a read keeps nothing");
         assert_eq!((st.manifests.len(), st.inline.is_some()), (1, true), "its sealed manifest's, and its inline files'");
         let (snapshot, list) = st.snapshots[0].clone();
@@ -2470,13 +2475,13 @@ mod tests {
         // (another node, or one that forgot: the same objects, put if absent)
         let kept = lake.state::<Served>().unwrap();
         (kept.tables.lock().unwrap().clear(), kept.manifests.lock().unwrap().clear());
-        let (again, _) = derived(&lake, "t").await.unwrap().unwrap();
+        let (again, _) = derived(&lake, "t", true).await.unwrap().unwrap();
         assert_eq!(again.snapshots[0].1, list, "the same version, the same list");
         assert_eq!(again.manifests.values().map(|a| a.path.clone()).collect::<Vec<_>>(), st.manifests.values().map(|a| a.path.clone()).collect::<Vec<_>>());
         // (a later version: its sealed manifest's named again, its inline files' new)
         meta.files.push(file(500, None));
         commit("t", &meta).await;
-        let (later, _) = derived(&lake, "t").await.unwrap().unwrap();
+        let (later, _) = derived(&lake, "t", true).await.unwrap().unwrap();
         let later_id = later.snapshots[0].0["snapshot-id"].as_i64().unwrap();
         assert_ne!(later_id, id, "another version, another print");
         assert_eq!(later.manifests.values().map(|a| a.path.clone()).collect::<Vec<_>>(), st.manifests.values().map(|a| a.path.clone()).collect::<Vec<_>>(), "named again");
@@ -2489,10 +2494,10 @@ mod tests {
         let mut keyed = made();
         keyed.key = vec!["id".into()];
         commit("k", &keyed).await;
-        let e = derived(&lake, "k").await.err().unwrap();
+        let e = derived(&lake, "k", true).await.err().unwrap();
         assert!(e.downcast_ref::<Unserved>().is_some_and(|u| u.0.contains("keyed")), "{e}");
         assert_eq!(plan(&lake, "k", &json!({})).await.err().unwrap().0.as_u16(), 400);
-        assert!(derived(&lake, "nope").await.unwrap().is_none());
+        assert!(derived(&lake, "nope", true).await.unwrap().is_none());
         assert_eq!(plan(&lake, "nope", &json!({})).await.err().unwrap().0.as_u16(), 404);
     }
 
