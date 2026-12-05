@@ -234,6 +234,13 @@ round, DDL in a transaction was refused by name).
      (`table_def_as` names it for the table it is staged for), visible to other sessions before COMMIT (unlike Postgres's),
      and dropped with it at the transaction's end unless COMMIT named it (`seq::drop_owned`). Only a table that publishes
      still runs at once.
+   - **Amended 12-02 (step 10, T9: l3/step10-t9-t10-plan.md):** a write to a table a staged CREATE made (T8, T10) is kept
+     under its name, as any write (`renamed_first` and `renamed_unwritten` let it through); the transaction reads its rows
+     through its hidden name (`stored_as`: SQL's reads, a key's row, `constraints::held`). At COMMIT its rows go to the hidden
+     table first, in a commit of their own that nobody reads (`Commit::made_rows`), then its rename takes them into files and
+     names it with the rest (`ddl::still`, `ddl::moved`); a COMMIT that fails names nothing, and the transaction's end drops
+     the hidden table with them. An ALTER of it after such a write names it at once first, with a notice, as a write did
+     before T9, and is then kept (T3a); a RENAME of it after one runs at once, refused as DDL at once on a written table is.
    - A `CREATE TABLE … AS SELECT` that runs at once (T8's exceptions above) runs both its steps at once, so dbt's incremental model
      (`CREATE TEMP TABLE tmp AS …; DELETE … USING tmp; INSERT … SELECT FROM tmp; COMMIT`) has its
      DELETE and INSERT in one commit.
