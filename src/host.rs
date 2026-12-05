@@ -69,6 +69,25 @@ impl Host for Asking {
         Ok(Arc::new(all.iter().filter(|(name, _)| sees(name)).map(|(k, d)| (k.clone(), d.clone())).collect()))
     }
 
+    // (the checks the asker's role and this session set on measures: the strictest, `set::measure_checks`)
+    fn measure_checks(&self) -> crate::users::Checks { crate::set::measure_checks(self.scope.limits().as_ref()) }
+
+    async fn key_facts(&self, tables: BTreeSet<String>) -> Result<HashMap<String, Vec<crate::table_record::Constraint>>> {
+        let mut out = HashMap::new();
+        for n in tables {
+            // (a table's facts are in its entry, a view's in its own; a name in an attached lake, as a session's path writes
+            // one of the branch it is on (`bot_agent.public.t`), in that lake's, as `relation` reads it)
+            let Ok((other, local)) = crate::ddl::resolve(&self.lake, &n).await else { continue };
+            let lake = other.as_deref().unwrap_or(&self.lake);
+            if let Some(m) = lake.cat.meta(&crate::store::table_key(&local)).await? {
+                out.insert(n, m.constraints.clone());
+            } else if let Some(v) = lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&local)).await? {
+                out.insert(n, v.facts.clone());
+            }
+        }
+        Ok(out)
+    }
+
     async fn relation(&self, name: &str) -> Option<Relation<Self>> {
         Some(match relation(&self.lake, name).await? {
             Relation::Columns(c) => Relation::Columns(c),

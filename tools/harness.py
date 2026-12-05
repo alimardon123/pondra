@@ -13615,6 +13615,149 @@ def max_rows():
     return f"max_rows: a MAX_ROWS cap cuts every door's answer and says so, the tightest option wins, and a bad option is refused, all {len(checks)} checks pass"
 
 
+def measure_checks():
+    """The checks on a query's SQL (semantic S3-7): a sum across a one-to-many join (by key facts), a measure computed by
+    hand beside its measure view, and a read of a table tagged deprecated are told as a WARNING (x-pondra-notices over
+    HTTP, a notice over Postgres), the answer unchanged; MEASURE_CHECKS ERROR refuses them (42000), and is a WRITES TO
+    BRANCH role's unless the role says otherwise; a session's SET measure_checks tightens its role's, never loosens it;
+    a told answer is never served from a cache without its warning."""
+    import base64, psycopg
+    lake = new_lake()
+    a = Node(lake, A.port, pg=f"127.0.0.1:{A.port + 10}").start()
+    checks, info = {}, {"exceptions": []}
+    PW = "long enough pw"
+    basic = lambda u: "Basic " + base64.b64encode(f"{u}:{PW}".encode()).decode()
+    ann, bot, boss = basic("ann"), basic("bot"), basic("boss")
+    FAN = "SELECT sum(o.amount) AS s FROM orders o JOIN lines l ON l.order_id = o.id"
+    FAN_SAID = "sum(o.amount) counts each orders row once per lines row: lines.order_id is a foreign key to orders.id (one to many)"
+    HAND_SAID = "sum(amount) over orders is the measure revenue of sales: SELECT MEASURE(revenue)"
+    OLD_SAID = "orders_old is tagged deprecated: use orders"
+
+    def raw(auth, q, session=None):
+        """(status, headers, body); a failed call answers (None, {}, b'')."""
+        c = http.client.HTTPConnection("127.0.0.1", A.port, timeout=30)
+        try:
+            c.request("POST", "/sql", q.encode(), {**({"Authorization": auth} if auth else {}), **({"x-pondra-session": session} if session else {})})
+            r = c.getresponse()
+            return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+        except Exception as e:
+            info["exceptions"].append(f"{q[:60]}: {e}"[:300])
+            return None, {}, b""
+        finally:
+            c.close()
+
+    def told(auth, q, session=None):
+        """(rows or the error's text, the SQLSTATE, the notices)."""
+        s, h, body = raw(auth, q, session)
+        try:
+            out = json.loads(body) if s == 200 else body[:400].decode(errors="replace")
+        except Exception:
+            out = body[:400].decode(errors="replace")
+        return out, h.get("x-pondra-sqlstate"), json.loads(h.get("x-pondra-notices") or "[]")
+
+    def says(notes, words):
+        return any(words in n for n in notes)
+
+    def pg(user, *setup):
+        """Over Postgres as `user`: each statement run, the last one's rows (or its error's SQLSTATE), and the notices."""
+        notes, out = [], None
+        try:
+            with psycopg.connect(host="127.0.0.1", port=A.port + 10, user=user, password=PW, dbname="lake", connect_timeout=10, autocommit=True) as c:
+                c.add_notice_handler(lambda d: notes.append((d.severity, d.sqlstate, d.message_primary)))
+                for q in setup:
+                    try:
+                        cur = c.execute(q)
+                        out = cur.fetchall() if cur.description else None
+                    except psycopg.Error as e:
+                        out = ("error", e.sqlstate, str(e)[:300])
+        except Exception as e:
+            info["exceptions"].append(f"pg {user}: {e}"[:300])
+        return out, notes
+
+    try:
+        raw(None, f"CREATE USER boss PASSWORD '{PW}' SUPERUSER")
+        until(lambda: told(boss, "SELECT 1 AS x")[0], [{"x": 1}], 10)
+        setup = [told(boss, q)[:2] for q in [
+            "CREATE TABLE orders (id BIGINT PRIMARY KEY NOT ENFORCED, region TEXT, amount DOUBLE)",
+            "CREATE TABLE lines (id BIGINT, order_id BIGINT REFERENCES orders (id) NOT ENFORCED, qty BIGINT)",
+            "INSERT INTO orders VALUES (1, 'west', 10), (2, 'east', 20)",
+            "INSERT INTO lines VALUES (1, 1, 1), (2, 1, 2), (3, 2, 5)",
+            "CREATE VIEW sales AS SELECT region, sum(amount) AS MEASURE revenue FROM orders",
+            "CREATE TABLE orders_old (id BIGINT)",
+            "ALTER TABLE orders_old SET TAG deprecated = 'use orders'",
+            "CREATE ROLE agent WRITES TO BRANCH",
+            f"CREATE USER ann PASSWORD '{PW}'",
+            f"CREATE USER bot PASSWORD '{PW}'",
+            "GRANT agent TO bot"]
+            + [f"GRANT SELECT ON {t} TO {u}" for t in ("orders", "lines", "orders_old", "sales") for u in ("ann", "bot")]]
+        info["setup"] = setup
+        checks["a superuser makes orders (a key on id), lines (order_id a foreign key to it), the measure view sales over orders, orders_old tagged deprecated, ann, and bot in a WRITES TO BRANCH role"] = \
+            all(code is None for _, code in setup)
+
+        # Over HTTP as ann (NOTICE, the default): each is told, its answer unchanged
+        fan = told(ann, FAN)
+        info["fan"] = fan
+        checks["as ann, a sum of orders' amounts across the join to its lines answers 40 (each order once per line), and a notice says why"] = \
+            fan[0] == [{"s": 40}] and says(fan[2], FAN_SAID)
+        again = told(ann, FAN)
+        checks["...and again: the same answer, told again (a told answer is never served from a cache without its warning)"] = again[0] == [{"s": 40}] and says(again[2], FAN_SAID)
+        many = told(ann, "SELECT sum(l.qty) AS s FROM orders o JOIN lines l ON l.order_id = o.id")
+        checks["a sum of lines' own qty across the same join is not told"] = many[0] == [{"s": 8}] and many[2] == []
+        hand = told(ann, "SELECT region, sum(amount) AS s FROM orders GROUP BY region ORDER BY region")
+        info["hand"] = hand
+        checks["a sum of amount over orders by region, sales' measure revenue by hand, answers as written and is told the measure"] = \
+            hand[0] == [{"region": "east", "s": 20}, {"region": "west", "s": 10}] and says(hand[2], HAND_SAID)
+        old = [told(ann, "SELECT count(*) AS n FROM orders_old") for _ in range(2)]
+        info["old"] = old
+        checks["a read of orders_old is told it is tagged deprecated, each time it is asked"] = all(o[0] == [{"n": 0}] and says(o[2], OLD_SAID) for o in old)
+        plain = told(ann, "SELECT count(*) AS n FROM orders")
+        checks["a read of orders is told nothing"] = plain[0] == [{"n": 2}] and plain[2] == []
+
+        # bot's role WRITES TO BRANCH and says nothing of MEASURE_CHECKS: ERROR, 42000 with the warning's words
+        refused = told(bot, FAN)
+        info["bot"] = refused
+        checks["as bot (an agent's role), the fan-out query is refused, 42000, in the warning's words"] = refused[1] == "42000" and FAN_SAID in str(refused[0])
+        checks["...and so is a read of orders_old"] = (r := told(bot, "SELECT count(*) AS n FROM orders_old"))[1] == "42000" and OLD_SAID in str(r[0])
+        checks["...while a sum over the many side answers"] = told(bot, "SELECT sum(l.qty) AS s FROM orders o JOIN lines l ON l.order_id = o.id")[0] == [{"s": 8}]
+
+        # Postgres: a WARNING notice (01000) for ann; a session's SET tightens, never loosens
+        out, notes = pg("ann", FAN)
+        info["pg_ann"] = [out, notes]
+        checks["over Postgres as ann, the fan-out query answers 40 with a WARNING notice, 01000, in the same words"] = \
+            out == [(40.0,)] and any(sev == "WARNING" and code == "01000" and FAN_SAID in (msg or "") for sev, code, msg in notes)
+        out, notes = pg("ann", "SET measure_checks = 'off'", FAN)
+        checks["ann's session SET measure_checks = 'off': the same answer, told nothing"] = out == [(40.0,)] and notes == []
+        out, notes = pg("ann", "SET measure_checks = 'error'", FAN)
+        info["pg_ann_error"] = out
+        checks["ann's session SET measure_checks = 'error': refused, 42000"] = isinstance(out, tuple) and out[1] == "42000"
+        out, notes = pg("bot", "SET measure_checks = 'off'", FAN)
+        info["pg_bot_off"] = out
+        checks["bot's session SET measure_checks = 'off' doesn't loosen its role's ERROR: still 42000"] = isinstance(out, tuple) and out[1] == "42000"
+        bad = told(ann, "SET measure_checks = 'maybe'", session="mc-1234")
+        checks["SET measure_checks = 'maybe' is refused, 22023"] = bad[1] == "22023"
+
+        # The role says OFF: kept, over the agent's default
+        alter = told(boss, "ALTER ROLE agent MEASURE_CHECKS OFF")
+        shown = told(boss, "SELECT name, measure_checks FROM pondra.users WHERE name IN ('agent', 'bot') ORDER BY name")[0]
+        info["off"] = [alter, shown]
+        checks["ALTER ROLE agent MEASURE_CHECKS OFF; pondra.users shows agent off, bot unset"] = \
+            isinstance(shown, list) and [(r.get("name"), r.get("measure_checks")) for r in shown] == [("agent", "off"), ("bot", None)] # (a JSON row leaves out a NULL)
+        quiet = told(bot, FAN)
+        checks["bot's fan-out query now answers 40, told nothing"] = quiet[0] == [{"s": 40}] and quiet[2] == []
+        checks["...and ann's read of orders_old after bot's is still told (an answer made for an OFF role isn't one for ann)"] = \
+            told(bot, "SELECT count(*) AS n FROM orders_old")[2] == [] and says(told(ann, "SELECT count(*) AS n FROM orders_old")[2], OLD_SAID)
+        bad_role = told(boss, "ALTER ROLE agent MEASURE_CHECKS maybe")
+        checks["ALTER ROLE agent MEASURE_CHECKS maybe is refused, 22023, saying MEASURE_CHECKS is ERROR, NOTICE or OFF"] = \
+            bad_role[1] == "22023" and "MEASURE_CHECKS is ERROR, NOTICE or OFF" in str(bad_role[0])
+    finally:
+        a.kill()
+    ok = all(v is True for v in checks.values())
+    print(json.dumps({"measure_checks": checks, "ok": ok, "info": info}, indent=1, default=str))
+    if not ok:
+        sys.exit(1)
+    return f"measure_checks: told as a warning, refused under ERROR, an agent's role errs by default, all {len(checks)} checks pass"
+
+
 def max_memory():
     """A role or user option `MAX_MEMORY '<size>'` (`CREATE | ALTER USER | ROLE … MAX_MEMORY '16 MB'`, 0 lifts it): a user is
     held to the tightest (smallest nonzero) of its own and its roles' MAX_MEMORY, a superuser to none. It caps what ALL of that
@@ -37074,7 +37217,7 @@ SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, 
         "reached": 3, "sums": 3, "writes": 3, "adopted": 2, "answers": 2, "asof": 2, "constraints": 2, "external": 2,
         "filecols": 2, "jsonedits": 2, "kept": 2, "max_memory": 2, "returning": 2, "sealed": 2, "streams": 2,
         "bytea": 1, "colnames": 1, "connections": 1, "deal": 1, "described": 1, "diffs": 1, "enums": 1, "facts": 1,
-        "flight": 1, "inets": 1, "jsonfns": 1, "layouts": 1, "max_rows": 1, "names": 1, "otherviews": 1, "owned": 1,
+        "flight": 1, "inets": 1, "jsonfns": 1, "layouts": 1, "max_rows": 1, "measure_checks": 1, "names": 1, "otherviews": 1, "owned": 1,
         "point_upserts": 1, "pooled": 1, "prepared": 1, "read_only": 1, "remembered": 1, "renames": 1, "rewrites": 1,
         "row_filters": 1, "signed": 1, "synced": 1, "transactions": 1, "uuids": 1, "variables": 1, "versions": 1,
         "withwrites": 1}
@@ -37082,7 +37225,7 @@ SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, 
 
 def all_tests():
     A.runs, A.batches = min(A.runs, 5), min(A.batches, 30)
-    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, compacting, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, max_memory, agent_branch, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, duckdb_forms, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost)
+    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, compacting, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, measure_checks, max_memory, agent_branch, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, duckdb_forms, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost)
     k, n = (int(x) for x in A.shard.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"--shard {A.shard}: K/N, with K from 1 to N")
@@ -37288,7 +37431,7 @@ def shard(sections, k, n):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost"])
+    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "measure_checks", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost"])
     ap.add_argument("--s3", action="store_true", help="use s3://$PONDRA_BUCKET/test-… instead of a temp dir")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--runs", type=int, default=20)
@@ -37301,7 +37444,7 @@ if __name__ == "__main__":
     ap.add_argument("--shard", default="1/1", help="all: only the K-th of N shares of its sections, each about as long (CI runs them side by side)")
     A = ap.parse_args()
     try:
-        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost}[A.mode]()
+        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost}[A.mode]()
         if result is False:
             sys.exit(1)  # (a section that answers False failed: its checks are printed above)
     except BaseException as e:  # a failure ends the run, though threads may still wait on a node (crash's producers retry for ever)
