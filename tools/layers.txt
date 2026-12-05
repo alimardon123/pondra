@@ -116,6 +116,7 @@ ddl engine
 defaults engine
 dialect_fns engine
 dialect_stmts engine
+quantiles engine
 diff engine
 redirect engine
 diff_steps engine

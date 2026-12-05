@@ -150,6 +150,8 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("div0", 2) => format!("CASE WHEN {1} = 0 THEN 0 ELSE CAST({0} AS DOUBLE) / {1} END", a[0], a[1]),
         ("dayname", 1) => format!("to_char({}, '%A')", a[0]),
         ("n_unique", 1) => format!("count(DISTINCT {})", a[0]),
+        // (the weighted mean over the rows where both are not NULL, as a DOUBLE; weights that sum to 0 are NaN, as the division is)
+        ("weighted_avg" | "wavg", 2) => format!("(sum(CASE WHEN {0} IS NOT NULL AND {1} IS NOT NULL THEN CAST({0} AS DOUBLE) * CAST({1} AS DOUBLE) END) / sum(CASE WHEN {0} IS NOT NULL AND {1} IS NOT NULL THEN CAST({1} AS DOUBLE) END))", a[0], a[1]),
         // (DuckDB's bitwise XOR as `(a | b) - (a & b)`: the bits the two share are their AND, and the XOR is what is left,
         // exact for any two integers; `^` is Pondra's power, so the operator is not written)
         ("xor", 2) => format!("(({0} | {1}) - ({0} & {1}))", a[0], a[1]),
@@ -537,6 +539,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udaf(duck::moments4(duck::Which::KurtosisPop));
     ctx.register_udaf(duck::entropy());
     ctx.register_udf(duck::struct_insert());
+    crate::quantiles::register(ctx);
 }
 
 /// DuckDB's functions that its arguments' types decide (`len`, a list's or a string's; `epoch_ms`, both ways), or that DataFusion hasn't:
@@ -1355,6 +1358,14 @@ mod tests {
         assert_eq!(crate::codes::of(&try_said("DATE_FORMAT(d, '%u')").unwrap_err()), "22023");
         assert_eq!(said("COUNTIF(s = 'paid')").unwrap(), "count(CASE WHEN s = 'paid' THEN 1 END)");
         assert!(call("timestampdiff", &[&Expr::Identifier("hour".into()), &Expr::Identifier("a".into()), &Expr::Identifier("b".into())]).unwrap_err().to_string().contains("date_diff('hour', a, b)"));
+    }
+
+    /// `weighted_avg` and `wavg` are the one rewrite (`call`), so each says the same text.
+    #[test]
+    fn weighted_avg_and_wavg_are_one_rewrite() {
+        let rewrite = "(sum(CASE WHEN x IS NOT NULL AND w IS NOT NULL THEN CAST(x AS DOUBLE) * CAST(w AS DOUBLE) END) / sum(CASE WHEN x IS NOT NULL AND w IS NOT NULL THEN CAST(w AS DOUBLE) END))";
+        assert_eq!(said("weighted_avg(x, w)").unwrap(), rewrite);
+        assert_eq!(said("wavg(x, w)").unwrap(), rewrite);
     }
 
     /// DuckDB's skewness, kurtosis, kurtosis_pop and entropy, as DuckDB 2.0 answers them.
