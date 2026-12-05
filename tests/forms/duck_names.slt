@@ -127,6 +127,12 @@ SELECT CAST(strptime('2020', '%Y') AS VARCHAR), CAST(strptime('2020-05', '%Y-%m'
 ----
 2020-01-01T00:00:00 2020-05-01T00:00:00 1900-01-01T10:30:00
 
+# a two-digit year and a day of the year name their own year and date: nothing filled
+query TT
+SELECT CAST(strptime('20-05-01', '%y-%m-%d') AS VARCHAR), CAST(strptime('2020-100', '%Y-%j') AS VARCHAR)
+----
+2020-05-01T00:00:00 2020-04-09T00:00:00
+
 query I
 SELECT length_grapheme('🤦🏼‍♂️🤦🏽‍♀️')
 ----
@@ -171,3 +177,15 @@ query T
 SELECT equi_width_bins(0, 1000, 7, true)
 ----
 [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]
+
+# a BIGINT list past an INTEGER's; one bin where the max is the min; DuckDB's limits
+query TT
+SELECT equi_width_bins(0, 10000000000, 2, false), equi_width_bins(5, 5, 3, true)
+----
+[5000000000, 10000000000] [5]
+
+statement error 22023
+SELECT equi_width_bins(10, 0, 3, true)
+
+statement error 22023
+SELECT equi_width_bins(0, 10, 2000000, false)

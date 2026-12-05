@@ -5,7 +5,7 @@
 use crate::codes::{coded, for_datafusion};
 use chrono::format::{parse, Parsed, StrftimeItems};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, ListArray, StringArray, TimestampMicrosecondArray};
-use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Int32Type, Int64Type, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Int64Type, TimeUnit};
 use datafusion::common::{plan_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::prelude::SessionContext;
@@ -83,7 +83,8 @@ fn choose(n: i64, k: i64) -> Result<i64> {
 /// `n` steps of `(max - min) / n`, the last at `max`. `nice` steps by a round width (1, 2 or 5 times a power of ten, the
 /// step Heckbert's axis labels take for the even width) and bounds at the multiples of it above `min`, up to the first at
 /// or past `max`. A list of INTEGERs when `min` and `max` are whole, where each bound is cut to its whole part and a bound
-/// the same as the one before is dropped (`[0, 0, 1]` is `[0, 1]`); otherwise a list of DOUBLEs.
+/// the same as the one before is dropped (`[0, 0, 1]` is `[0, 1]`), of the wider of their types; otherwise a list of DOUBLEs.
+/// DuckDB's limits: at most 1000000 bins, a max no less than the min.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Bins(Signature);
 
@@ -92,7 +93,7 @@ impl ScalarUDFImpl for Bins {
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         let item = match args {
-            [lo, hi, n, _] if lo.is_integer() && hi.is_integer() && n.is_integer() => DataType::Int32,
+            [lo, hi, _, _] if lo.is_integer() && hi.is_integer() => if lo.primitive_width() >= hi.primitive_width() { lo.clone() } else { hi.clone() },
             [_, _, _, _] => DataType::Float64,
             _ => return plan_err!("equi_width_bins takes a min, a max, a bin count and nice"),
         };
@@ -105,16 +106,17 @@ impl ScalarUDFImpl for Bins {
             (Some(lo), Some(hi), Some(n), Some(nice)) => bins(lo, hi, n as i64, nice != 0.0).map(Some),
             _ => Ok(None),
         }).collect::<Result<Vec<Option<Vec<f64>>>>>()?;
-        let out: ArrayRef = match matches!(args.return_field.data_type(), DataType::List(f) if f.data_type() == &DataType::Int32) {
-            true => {
+        let out: ArrayRef = match args.return_field.data_type() {
+            DataType::List(f) if f.data_type().is_integer() => {
                 let lists = rows.into_iter().map(|r| r.map(|v| {
-                    let mut whole: Vec<i32> = v.into_iter().map(|x| x as i32).collect();
+                    let mut whole: Vec<i64> = v.into_iter().map(|x| x as i64).collect();
                     whole.dedup();
                     whole.into_iter().map(Some).collect::<Vec<_>>()
                 }));
-                Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(lists))
+                let wide: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(lists));
+                datafusion::arrow::compute::cast(&wide, args.return_field.data_type())?
             }
-            false => {
+            _ => {
                 let lists = rows.into_iter().map(|r| r.map(|v| v.into_iter().map(Some).collect::<Vec<_>>()));
                 Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(lists))
             }
@@ -128,13 +130,19 @@ fn bins(lo: f64, hi: f64, n: i64, nice: bool) -> Result<Vec<f64>> {
     if n <= 0 {
         return Err(refused("22023", "Invalid input for bin function - there must be > 0 bins"));
     }
+    if n > 1_000_000 {
+        return Err(refused("22023", "Invalid input for bin function - max bin count of 1000000 exceeded"));
+    }
     if !lo.is_finite() || !hi.is_finite() {
         return Err(refused("22003", "equi_width_bins takes finite bounds"));
     }
-    if hi <= lo {
-        return Ok(vec![hi]);
+    if hi < lo {
+        return Err(refused("22023", "Invalid input for bin function - max value is smaller than min value"));
     }
     let width = (hi - lo) / n as f64;
+    if !width.is_normal() {
+        return Ok(vec![hi]); // (a max at the min, or a span too small to divide: DuckDB's one bin)
+    }
     if !nice {
         return Ok((1..=n).map(|k| if k == n { hi } else { lo + k as f64 * width }).collect());
     }
@@ -195,16 +203,19 @@ impl ScalarUDFImpl for Strptime {
 fn parse_micros(text: &str, format: &str) -> Option<i64> {
     let mut p = Parsed::new();
     parse(&mut p, text, StrftimeItems::new(format)).ok()?;
-    if p.year().is_none() {
+    // (only a part no code read: a two-digit year (`%y`), a day of the year (`%j`) or a week's day each name their own)
+    if [p.year(), p.year_div_100(), p.year_mod_100(), p.isoyear(), p.isoyear_div_100(), p.isoyear_mod_100()].iter().all(Option::is_none) {
         p.set_year(1900).ok()?;
     }
-    if p.month().is_none() {
-        p.set_month(1).ok()?;
+    if [p.ordinal(), p.week_from_sun(), p.week_from_mon(), p.isoweek()].iter().all(Option::is_none) {
+        if p.month().is_none() {
+            p.set_month(1).ok()?;
+        }
+        if p.day().is_none() {
+            p.set_day(1).ok()?;
+        }
     }
-    if p.day().is_none() {
-        p.set_day(1).ok()?;
-    }
-    if p.hour_mod_12().is_none() {
+    if p.hour_mod_12().is_none() && p.hour_div_12().is_none() {
         p.set_hour(0).ok()?;
     }
     if p.minute().is_none() {
@@ -315,6 +326,12 @@ mod tests {
         assert_eq!(row("SELECT equi_width_bins(0, 7, 3, true), equi_width_bins(1.5, 9.25, 4, true)").await.unwrap(), ok(&["[2, 4, 6, 8]", "[2.0, 4.0, 6.0, 8.0, 10.0]"]));
         assert_eq!(row("SELECT equi_width_bins(0, 1, 3, true), equi_width_bins(0, 2, 3, true)").await.unwrap(), ok(&["[0, 1]", "[0, 1, 2]"]));
         assert_eq!(row("SELECT equi_width_bins(0, 1000, 7, true)").await.unwrap(), ok(&["[100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]"]));
+        // (DuckDB 2.0: a BIGINT list past an INTEGER; one bin where max is min; the limits refused)
+        assert_eq!(row("SELECT equi_width_bins(0, 10000000000, 2, false), arrow_typeof(equi_width_bins(0, 10000000000, 2, false)), equi_width_bins(5, 5, 3, true)").await.unwrap(), ok(&["[5000000000, 10000000000]", "List(Int64)", "[5]"]));
+        for (sql, words) in [("SELECT equi_width_bins(10, 0, 3, true)", "max value is smaller than min value"), ("SELECT equi_width_bins(0, 10, 2000000, false)", "max bin count of 1000000 exceeded")] {
+            let e = row(sql).await.unwrap_err();
+            assert!(e.contains(words), "{sql}: {e}");
+        }
     }
 
     #[tokio::test]
@@ -324,6 +341,7 @@ mod tests {
         let check = |t: &str| secs.replace("{}", t);
         assert_eq!(row(&format!("SELECT {}, {}", check("duck_strptime('2020', '%Y')"), check("duck_strptime('2020-05', '%Y-%m')"))).await.unwrap(), ok(&["1577836800", "1588291200"]));
         assert_eq!(row(&format!("SELECT {}", check("duck_strptime('10:30', '%H:%M')"))).await.unwrap(), ok(&["-2208951000"]));
+        assert_eq!(row(&format!("SELECT {}, {}", check("duck_strptime('20-05-01', '%y-%m-%d')"), check("duck_strptime('2020-100', '%Y-%j')"))).await.unwrap(), ok(&["1588291200", "1586390400"]));
         assert_eq!(row("SELECT try_strptime('nope', '%Y')").await.unwrap(), ok(&["NULL"]));
         let no_match = row("SELECT duck_strptime('nope', '%Y')").await.unwrap_err();
         assert!(no_match.contains("Could not parse"), "{no_match}");
