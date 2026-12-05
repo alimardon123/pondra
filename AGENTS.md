@@ -3387,14 +3387,37 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    fallen behind (16+ small files or generations, `tier::behind`) never wait. A slice that starts beside the foreground
    (it moved during the last slice or since) also plans on that share of the node's partitions (`pace::partitions`,
    round(n·s), at least 1), so a compaction leaves the foreground about 3/4 of the cores; an idle node's slice plans on
-   all of them. Gate: `python3 tools/harness.py compacting` (a commit's p99 beside a big compaction within 10% of its
-   p99 alone, or 50 ms; key lookups' and a dashboard's within 2x). `cargo test --lib pace merges_wait`
+   all of them. Gate: `python3 tools/harness.py compacting` (a commit's median beside a big compaction within 10% of
+   its median alone, or 5 ms, and none waits a tenth of it, or 1 s: not the p99, which a shared disk's syncs move;
+   key lookups' and a dashboard's p99 within 2x). `cargo test --lib pace merges_wait`
 489. **A merge or compaction never holds the lake's lock while it runs** (`tier::maintain`, R1b, step 11). A tiering
    round lets the lock go after its folds, purges and first publish; each table's merge reads its files as its entry
    named them and takes the lock only to swap them (`Swap::onto`): every file it read still there with the same record,
    and the table's key, columns, combining and publishing the same, or it is let go and its files deleted. So no commit
    waits for a big compaction. One round's merges at a time (`App::merging`); CHECKPOINT, and a table with struct ids to
    check or history to tidy, do it all under the lock. `cargo test --lib a_merge_runs_outside`
+490. **A view's rows read the tables it joins as of the commit they were packed as of** (`Flush::packed`, M18b2). A GROUP
+   BY view that joins other tables (`View::looks_up`) derives an append's rows from them as its node has them; a flush
+   packed before one of them was written since goes back to be packed again (`log::commit`, `Owes::joins`), and so does
+   a write to one that works the view's groups out again when the view's source was written since it was packed. While
+   such a write is packed and sequenced, the source's appends wait (`views::holding`: a `Sequencer::hold` that its own
+   flush passes), so it is never sent back for long. Rows for a joined table through a door (`Log::queued`) take the
+   leader's checked path (`constraints::queue`) and its lock, as an enforced UNIQUE's do, and rework the view there.
+   `cargo test --lib a_write_packed_before`
+491. **A row view of the tables it joins keeps each row's source row id** (`views::by_source`, M18c). A view without GROUP BY
+   over inner joins of this lake's plain tables gets `View::looks_up`, as a GROUP BY one does (M18b), and its `$deleted`
+   when made: its rows carry their source row's `_row_id` and `_created_at`, one source row's as many as it matched. A
+   change of its source, or a write to a table it joins, works the source rows it touches out again in its commit
+   (`rework_rows`: `rerun::after_writes` keyed by `_row_id`, the ids carried through the query): the rows it holds of
+   them go to `{view}$deleted` by the versions read from its table, never a version guessed from the source's, and
+   their rows now take their place. A row view of it carries those ids on. An outer join or a subquery keeps the lookup
+   as each write arrives (ADR-059 §2), except a LEFT JOIN of other tables to its source (M18d): each row still holds one
+   source row, and a write to the other table works out the source rows its written rows join, before or after
+   (`rerun::matched_through`: that join made inner, the filters above it left out). Whether a view's joins are plain is
+   read off its shape over empty tables (`rerun::shape`): a table's own plan, inlined, is never its view's. `SELECT DISTINCT …` with no GROUP BY is a GROUP BY of what it selects with a
+   hidden `__count` (`finish::split`, M18c2), so a change subtracts as any count view's. Files committed into a table
+   views join (`adopt::file`: `/cluster/files`, Iceberg REST) rework them in that commit too, under `views::LOCKED`, the
+   joining views' sources held. `cargo test --lib a_row_view_of_a_join a_distinct_is`
 
 ```bash
 cargo build --release

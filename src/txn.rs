@@ -3107,7 +3107,7 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
         false => {
             let _guard = lock.lock().await;
             match crate::locks::close(lake, &tables).await {
-                Ok(_gate) => write_changes(lake, seq, c, None).await,
+                Ok(_gate) => crate::views::LOCKED.scope(true, write_changes(lake, seq, c, None)).await, // (its views' reworks: `views::derive`)
                 Err(e) => Err(e),
             }
         }
@@ -3310,8 +3310,12 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
                 old.extend(held_rows(lake, name, &meta, b, lake.visible()).await?);
             }
         }
-        if old.iter().any(|b| b.num_rows() > 0) {
-            crate::views::can_follow(lake, name, append).await?;
+        let joined = meta.looked_up && (loading || new.iter().any(|b| b.num_rows() > 0)); // (GROUP BY views join it: M18b)
+        if old.iter().any(|b| b.num_rows() > 0) || joined {
+            match old.iter().any(|b| b.num_rows() > 0) {
+                true => crate::views::can_follow(lake, name, append).await?,
+                false => crate::views::can_follow_joined(lake, name).await?,
+            }
             if let Some(v) = crate::views::filling(lake, name).await? {
                 return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {name}'s rows")));
             }
@@ -3349,13 +3353,23 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
     if pending.is_empty() && defined.is_empty() && drops.is_empty() && altered.is_empty() && c.renamed.is_empty() {
         return Ok(j!({"committed": true}));
     }
+    // (what follows the tables it drops, renames and alters, their comments and indexes, as at once: `ddl::followers`, first, so
+    // the drops' and the renames' puts win a shared key)
+    // (a commit of rows alone scans nothing; a staged CREATE TABLE's rename from its hidden name moves nothing: a hidden name has no
+    // index or comment, and only a DROP COLUMN leaves an index or a comment on a column gone)
+    let moves: Vec<(&str, Option<&str>)> = drops.iter().map(|d| (d.name.as_str(), None)).chain(c.renamed.iter().filter(|r| !r.made).map(|r| (r.from.as_str(), Some(r.to.as_str())))).collect();
+    let dropped_columns: Vec<(String, Arc<TableMeta>)> = altered.iter().filter(|(n, _)| c.altered.iter().any(|a| a.name == *n && a.alters.iter().any(|x| matches!(x, Alter::Drop { .. })))).cloned().collect();
+    let (followed, followed_gone) = match moves.is_empty() && dropped_columns.is_empty() {
+        true => Default::default(),
+        false => crate::ddl::followers(lake, &moves, &dropped_columns).await?,
+    };
     // (the drops' records, the renames' and the ALTERs', one put a key, the last (a `$deleted` each ALTER followed; a share the
     // renames changed, which the drops' change too); a key put, or a table's made again under a dropped or renamed name, isn't
     // deleted, which would undo it: `Kv::write`)
-    let mut puts: BTreeMap<String, Vec<u8>> = drops.iter_mut().flat_map(|d| std::mem::take(&mut d.puts)).collect();
+    let mut puts: BTreeMap<String, Vec<u8>> = followed.into_iter().chain(drops.iter_mut().flat_map(|d| std::mem::take(&mut d.puts))).collect();
     puts.extend(moved);
     puts.extend(alter_puts);
-    let deletes: Vec<String> = drops.iter_mut().flat_map(|d| std::mem::take(&mut d.gone)).chain(moved_gone).filter(|k| !puts.contains_key(k) && !defined.iter().any(|(n, _)| table_key(n) == *k)).collect();
+    let deletes: Vec<String> = drops.iter_mut().flat_map(|d| std::mem::take(&mut d.gone)).chain(moved_gone).chain(followed_gone).filter(|k| !puts.contains_key(k) && !defined.iter().any(|(n, _)| table_key(n) == *k)).collect();
     let puts: Vec<(String, Vec<u8>)> = puts.into_iter().collect();
     // (an altered table's entry goes in as a made one's does: written in the commit, and its rows packed for it)
     let entries: Vec<(String, Arc<TableMeta>)> = defined.iter().chain(&altered).cloned().collect();
