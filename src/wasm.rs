@@ -417,12 +417,27 @@ pub enum Fold {
     Finish,
 }
 
+/// An aggregate's instance, kept by its accumulator between batches (step 15-5c): a batch then costs its rows, not a fresh
+/// instance's memory faulted in again. Its memory, time and log lines are the accumulator's, as a table function's are its
+/// call's (`Rows`). The extension keeps nothing between calls (the host passes each group's state), and an instance whose
+/// call failed or trapped is dropped, never called again.
+pub struct Folding {
+    store: Store<Held>,
+    instance: with_aggregates::ExtensionWithAggregates,
+    limits: Limits,
+}
+
+impl std::fmt::Debug for Folding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Folding") }
+}
+
 impl Loaded {
     /// One call of the aggregate `function`: given `states`, a row per group in its `state` columns, and for `Update` the
     /// rows' columns (one per argument) or for `Merge` other partials' state columns, each row's group in `groups` (a row
-    /// of `states`), it answers the groups' new states, or for `Finish` their answers (one column). Within `limits`; the
-    /// extension's own error is 38000 in its words, and an answer of the wrong shape fails the call.
-    pub fn fold(&self, step: Fold, function: &str, states: &[ArrayRef], rows: &[ArrayRef], groups: &datafusion::arrow::array::UInt32Array, limits: Limits) -> Result<Vec<ArrayRef>> {
+    /// of `states`), it answers the groups' new states, or for `Finish` their answers (one column). On the instance in
+    /// `kept` (one is made when there is none, or the limits have changed), which stays there if the call answers. Within
+    /// `limits`; the extension's own error is 38000 in its words, and an answer of the wrong shape fails the call.
+    pub fn fold(&self, kept: &mut Option<Folding>, step: Fold, function: &str, states: &[ArrayRef], rows: &[ArrayRef], groups: &datafusion::arrow::array::UInt32Array, limits: Limits) -> Result<Vec<ArrayRef>> {
         let f = self.functions.iter().find(|f| f.name == function && f.is_aggregate()).with_context(|| format!("{} has no aggregate {function}", self.name))?;
         let pre = self.folds.as_ref().with_context(|| format!("{} has no aggregate {function}", self.name))?;
         let n = states.first().map_or(0, |c| c.len());
@@ -439,20 +454,31 @@ impl Loaded {
             ipc(&RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), cast, &RecordBatchOptions::new().with_row_count(Some(rows)))?)
         };
         let held = batch(states, &f.state, None, n)?;
-        let mut store = store(limits, &self.name);
         let more = match step {
             Fold::Update => batch(rows, &f.arguments, Some(Arc::new(groups.clone())), groups.len())?,
             Fold::Merge => batch(rows, &f.state, Some(Arc::new(groups.clone())), groups.len())?,
             Fold::Finish => vec![],
         };
-        let answered = pre.instantiate(&mut store).and_then(|i| match step {
-            Fold::Update => i.call_update(&mut store, function, &held, &more),
-            Fold::Merge => i.call_merge(&mut store, function, &held, &more),
-            Fold::Finish => i.call_finish(&mut store, function, &held),
-        });
+        let mut on = match kept.take() {
+            Some(on) if on.limits.mb == limits.mb && on.limits.secs == limits.secs => on,
+            _ => {
+                let mut store = store(limits, &self.name);
+                match pre.instantiate(&mut store) {
+                    Ok(instance) => Folding { store, instance, limits },
+                    Err(e) => return Err(stopped(&store, limits, &self.name, function, e)),
+                }
+            }
+        };
+        on.store.set_epoch_deadline(ticks(limits.secs)); // (its time is each batch's)
+        let Folding { store, instance, .. } = &mut on;
+        let answered = match step {
+            Fold::Update => instance.call_update(&mut *store, function, &held, &more),
+            Fold::Merge => instance.call_merge(&mut *store, function, &held, &more),
+            Fold::Finish => instance.call_finish(&mut *store, function, &held),
+        };
         let out = match answered {
             Ok(out) => out,
-            Err(e) => return Err(stopped(&store, limits, &self.name, function, e)),
+            Err(e) => return Err(stopped(&on.store, limits, &self.name, function, e)), // (the instance as it stopped: dropped)
         };
         let out = out.map_err(|said| coded("38000", format!("{}'s {function}: {said}", self.name)))?;
         let columns = StreamReader::try_new(out.as_slice(), None)?.next().context("an answer with no batch")??.columns().to_vec();
@@ -461,6 +487,7 @@ impl Loaded {
             let got: Vec<String> = columns.iter().map(|c| format!("{} rows of {}", c.len(), c.data_type())).collect();
             bail!("{}'s {function} answered {}, not {n} rows of {}", self.name, got.join(", "), want.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "));
         }
+        *kept = Some(on);
         Ok(columns)
     }
 }
@@ -800,20 +827,25 @@ mod tests {
         let floats = |xs: Vec<Option<f64>>| -> ArrayRef { Arc::new(Float64Array::from(xs)) };
         // three new groups: 2 and 8 to the first, 3 to the second (a NULL row is skipped), none to the third
         let x = floats(vec![Some(2.0), Some(3.0), None, Some(8.0)]);
-        let ours = f.fold(Fold::Update, "geo_mean", &new(3), &[x], &UInt32Array::from(vec![0, 1, 1, 0]), Limits::now()).unwrap();
+        let (mut kept, mut other) = (None, None);
+        let ours = f.fold(&mut kept, Fold::Update, "geo_mean", &new(3), &[x], &UInt32Array::from(vec![0, 1, 1, 0]), Limits::now()).unwrap();
         assert_eq!(ours[1].as_any().downcast_ref::<Int64Array>().unwrap(), &Int64Array::from(vec![Some(2), Some(1), None]), "a group no row reached stays NULL");
         // another node's partial: 9 and 1 in its one group, merged into our second
-        let theirs = f.fold(Fold::Update, "geo_mean", &new(1), &[floats(vec![Some(9.0), Some(1.0)])], &UInt32Array::from(vec![0, 0]), Limits::now()).unwrap();
-        let merged = f.fold(Fold::Merge, "geo_mean", &ours, &theirs, &UInt32Array::from(vec![1]), Limits::now()).unwrap();
-        let done = f.fold(Fold::Finish, "geo_mean", &merged, &[], &UInt32Array::from(Vec::<u32>::new()), Limits::now()).unwrap();
+        let theirs = f.fold(&mut other, Fold::Update, "geo_mean", &new(1), &[floats(vec![Some(9.0), Some(1.0)])], &UInt32Array::from(vec![0, 0]), Limits::now()).unwrap();
+        assert!(kept.is_some() && other.is_some(), "each keeps its instance for its next batch");
+        let merged = f.fold(&mut kept, Fold::Merge, "geo_mean", &ours, &theirs, &UInt32Array::from(vec![1]), Limits::now()).unwrap();
+        let done = f.fold(&mut kept, Fold::Finish, "geo_mean", &merged, &[], &UInt32Array::from(Vec::<u32>::new()), Limits::now()).unwrap();
         let done = done[0].as_any().downcast_ref::<Float64Array>().unwrap();
         assert!((done.value(0) - 4.0).abs() < 1e-9 && (done.value(1) - 3.0).abs() < 1e-9 && done.is_null(2), "geo_mean(2, 8) = 4, geo_mean(3, 9, 1) = 3, none: {done:?}");
         // the extension's own error is its words; an aggregate isn't a scalar's call; an unknown one is named
-        let e = f.fold(Fold::Update, "geo_mean", &new(1), &[floats(vec![Some(-1.0)])], &UInt32Array::from(vec![0]), Limits::now()).unwrap_err();
+        let e = f.fold(&mut kept, Fold::Update, "geo_mean", &new(1), &[floats(vec![Some(-1.0)])], &UInt32Array::from(vec![0]), Limits::now()).unwrap_err();
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("38000", "folds's geo_mean: geo_mean takes positive numbers, not -1".to_string()));
+        assert!(kept.is_none(), "an instance whose call failed isn't called again");
+        let again = f.fold(&mut kept, Fold::Update, "geo_mean", &new(1), &[floats(vec![Some(5.0)])], &UInt32Array::from(vec![0]), Limits::now()).unwrap();
+        assert_eq!(again[1].as_any().downcast_ref::<Int64Array>().unwrap(), &Int64Array::from(vec![Some(1)]), "a new instance after it, from no state");
         assert!(f.call("geo_mean", &[floats(vec![Some(1.0)])], 1).unwrap_err().to_string().contains("folds has no function geo_mean"));
-        assert!(f.fold(Fold::Finish, "nope", &new(1), &[], &UInt32Array::from(Vec::<u32>::new()), Limits::now()).unwrap_err().to_string().contains("folds has no aggregate nope"));
+        assert!(f.fold(&mut None, Fold::Finish, "nope", &new(1), &[], &UInt32Array::from(Vec::<u32>::new()), Limits::now()).unwrap_err().to_string().contains("folds has no aggregate nope"));
         // a part of scalars alone has no aggregates to call
-        assert!(words().fold(Fold::Finish, "word_count", &new(1), &[], &UInt32Array::from(Vec::<u32>::new()), Limits::now()).is_err());
+        assert!(words().fold(&mut None, Fold::Finish, "word_count", &new(1), &[], &UInt32Array::from(Vec::<u32>::new()), Limits::now()).is_err());
     }
 }

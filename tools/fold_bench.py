@@ -16,12 +16,15 @@ TICK = os.sysconf("SC_CLK_TCK")
 OWNER = uuid.uuid4().hex  # (every /sql names it in x-pondra-owner)
 ENV = dict(os.environ, PONDRA_ALLOW_UNSIGNED_EXTENSIONS="true", PONDRA_OWNER_KEY=OWNER)
 CHUNK = 1_000_000
+# (each run's query has a literal of its own, `{n}`, a filter every row passes: a repeated statement's answer is the
+# node's cached one, which reads no row)
 CASES = {  # case: (extension query, built-in query)
-    "1 group": ("SELECT geo_mean(x) AS m FROM xs",
-                "SELECT exp(avg(ln(x))) AS m FROM xs"),
-    "100,000 groups": ("SELECT count(*) AS n, sum(m) AS s FROM (SELECT g, geo_mean(x) AS m FROM xs GROUP BY g)",
-                       "SELECT count(*) AS n, sum(m) AS s FROM (SELECT g, exp(avg(ln(x))) AS m FROM xs GROUP BY g)"),
+    "1 group": ("SELECT geo_mean(x) AS m FROM xs WHERE x > -{n}",
+                "SELECT exp(avg(ln(x))) AS m FROM xs WHERE x > -{n}"),
+    "100,000 groups": ("SELECT count(*) AS n, sum(m) AS s FROM (SELECT g, geo_mean(x) AS m FROM xs WHERE x > -{n} GROUP BY g)",
+                       "SELECT count(*) AS n, sum(m) AS s FROM (SELECT g, exp(avg(ln(x))) AS m FROM xs WHERE x > -{n} GROUP BY g)"),
 }
+RUN = iter(range(1, 1 << 30))
 
 
 def call(port, method, path, body=b"", timeout=30, headers=None):
@@ -78,11 +81,12 @@ def stop_node(p, secs=120):
 
 def timed(port, pid, text, runs):
     """(answer, median wall ms, median node CPU ms) over `runs` runs after one warm-up."""
-    sql(port, text)
+    sql(port, text.format(n=next(RUN)))
     walls, cpus, rows = [], [], []
     for _ in range(runs):
+        q = text.format(n=next(RUN))
         c0, t0 = cpu_s(pid), time.perf_counter()
-        rows = sql(port, text)
+        rows = sql(port, q)
         walls.append((time.perf_counter() - t0) * 1000)
         cpus.append((cpu_s(pid) - c0) * 1000)
     return rows, statistics.median(walls), statistics.median(cpus)

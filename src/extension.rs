@@ -776,22 +776,28 @@ mod fold {
         rows: usize,
         /// A group's place among the batch's touched groups while a batch is read, `u32::MAX` otherwise.
         place: Vec<u32>,
+        /// The part's instance, kept between this accumulator's batches (`wasm::Folding`).
+        kept: std::sync::Mutex<Option<crate::wasm::Folding>>,
     }
 
     impl States {
         fn new(f: &Folded) -> Self {
             let none = f.function.state.iter().map(|t| datafusion::arrow::array::new_null_array(t, 1)).collect();
-            States { part: f.part.clone(), function: f.function.clone(), chunks: vec![none], at: vec![], rows: 1, place: vec![] }
+            States { part: f.part.clone(), function: f.function.clone(), chunks: vec![none], at: vec![], rows: 1, place: vec![], kept: Default::default() }
         }
 
         /// No groups yet, for the same aggregate.
         fn fresh(&self) -> Self {
-            States { part: self.part.clone(), function: self.function.clone(), chunks: vec![self.chunks[0].clone()], at: vec![], rows: 1, place: vec![] }
+            States { part: self.part.clone(), function: self.function.clone(), chunks: vec![self.chunks[0].clone()], at: vec![], rows: 1, place: vec![], kept: Default::default() }
         }
 
-        /// A call of the part, on the node's runtime as a scalar's call is (`call::Call`'s `invoke_with_args`).
+        /// A call of the part, on the node's runtime as a scalar's call is (`call::Call`'s `invoke_with_args`), on the
+        /// instance this accumulator keeps.
         fn call(&self, step: Fold, states: &[ArrayRef], rows: &[ArrayRef], groups: &UInt32Array) -> datafusion::error::Result<Vec<ArrayRef>> {
-            let call = || calling(|| self.part.fold(step, &self.function.name, states, rows, groups, crate::wasm::Limits::now()));
+            let call = || calling(|| {
+                let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+                self.part.fold(&mut kept, step, &self.function.name, states, rows, groups, crate::wasm::Limits::now())
+            });
             let answer = match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
                 Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(call),
                 _ => call(),
