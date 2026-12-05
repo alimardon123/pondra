@@ -4,7 +4,7 @@ use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
-use datafusion::arrow::array::{ArrayRef, StringArray};
+use datafusion::arrow::array::{Array, ArrayRef, StringArray};
 use datafusion::arrow::datatypes::IntervalUnit;
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
@@ -25,13 +25,18 @@ pub static SPARK: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::front::Trees>().add(crate::sparksql::tree_pass());
         r.section_mut::<crate::passes::Passes>().add(super::rules::pass()); // (Spark's functions that are Pondra's SQL: `rules.rs`)
         r.section_mut::<crate::front::Trees>().add(super::rules::tree_pass());
+        r.section_mut::<crate::passes::Passes>().add(super::generate::pass()); // (a generator's columns, by its source's type: `generate.rs`)
+        r.section_mut::<crate::front::Trees>().add(super::generate::tree_pass());
         r.section_mut::<crate::passes::Passes>().add(crate::sparksql::schemas_pass());
         r.section_mut::<crate::front::Trees>().add(crate::sparksql::schemas_tree_pass());
         r.section_mut::<crate::languages::Languages>().add(&crate::sparksql::LANGUAGE);
     },
 };
 
-fn add(ctx: SessionContext) -> SessionContext {
+pub(super) fn add(ctx: SessionContext) -> SessionContext {
+    // (what one value built whole outside the pool may hold, as string_agg's group: sequence's arrays, an XML document's
+    // nodes; 12-02 audit M8)
+    let cap = crate::string_agg::cap(ctx.state_ref().read().config());
     let more = spark_functions();
     more.scalar.iter().chain(&more.shared).for_each(|f| { ctx.register_udf(f.clone()); });
     more.aggregate.iter().for_each(|f| { ctx.register_udaf(f.clone()); });
@@ -40,15 +45,24 @@ fn add(ctx: SessionContext) -> SessionContext {
     FIELDS.iter().for_each(|&(name, field)| ctx.register_udf(ScalarUDF::new_from_impl(DateField::new(name, field))));
     ctx.register_udf(ScalarUDF::new_from_impl(Mask::new()));
     [false, true].into_iter().for_each(|lenient| ctx.register_udf(ScalarUDF::new_from_impl(ToBinary::new(lenient))));
-    ["spark_try_element_at", "spark_element_at"].into_iter().for_each(|name| ctx.register_udf(ScalarUDF::new_from_impl(TryElementAt::new(name))));
+    ["spark_try_element_at", "spark_element_at", "spark_subscript"].into_iter().for_each(|name| ctx.register_udf(ScalarUDF::new_from_impl(TryElementAt::new(name))));
+    [false, true].into_iter().for_each(|zero_based| ctx.register_udf(ScalarUDF::new_from_impl(SparkIndex::new(zero_based))));
     AFFIXES.iter().for_each(|&name| ctx.register_udf(ScalarUDF::new_from_impl(Affix::new(name))));
     [TryOp::Add, TryOp::Subtract, TryOp::Multiply, TryOp::Divide].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::new(op))); });
+    [TryOp::Add, TryOp::Subtract, TryOp::Multiply].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::strict(op))); }); // (Spark's `+`, `-`, `*`)
+    ctx.register_udaf(super::sums::SparkSum::udaf()); // (Spark's `sum`, `sums.rs`)
     ctx.register_udaf(TryAvg::udaf());
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkArrayInsert::new()));
-    ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkSequence::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkSequence::new(cap)));
     ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMonthsBetween::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkToCsv::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkFromCsv::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkSchemaOfCsv::new()));
     super::dates::MAKE_TIMESTAMPS.iter().for_each(|&(name, strict, zoned)| { ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMakeTimestamp::new(name, strict, zoned))); });
     super::zones::ZONES.iter().for_each(|&(name, way)| ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkZone::new(name, way)))); // (spark_wall, spark_instant, spark_timestamp: the session's zone)
+    ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkCompared::new())); // (spark_compared: text or a date compared with a TIMESTAMP, in the zone)
+    ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkStored::new())); // (spark_stored: a written value, its text or date read in the zone)
+    ctx.register_udf(ScalarUDF::new_from_impl(super::SparkSqlText::new())); // (spark_sql_text: a write's text, in the zone)
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::SparkHash::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::RegexpExtractAll::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::round::SparkBround::new()));
@@ -66,9 +80,9 @@ fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkConv::new()));
     super::moments::MOMENTS.iter().for_each(|&(_, m)| ctx.register_udaf(super::moments::SparkMoment::udaf(m)));
     ctx.register_udaf(super::moments::SparkProduct::udaf());
-    super::xpath::XPATHS.iter().for_each(|&(n, a)| { ctx.register_udf(ScalarUDF::new_from_impl(super::xpath::SparkXPath::new(n, a))); });
-    ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkFromXml::new()));
-    ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkSchemaOfXml::new()));
+    super::xpath::XPATHS.iter().for_each(|&(n, a)| { ctx.register_udf(ScalarUDF::new_from_impl(super::xpath::SparkXPath::new(n, a, cap))); });
+    ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkFromXml::new(cap)));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkSchemaOfXml::new(cap)));
     ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkToXml::new()));
     ctx
 }
@@ -98,7 +112,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(FIELDS.iter().map(|(name, _)| (name.to_string(), format!("spark_{name}")))); // (and its date fields: `DateField`)
     names.extend(["mask", "to_binary", "try_to_binary", "try_element_at", "element_at"].into_iter().chain(AFFIXES).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `Mask`, `ToBinary`, `TryElementAt`, `Affix`)
     names.extend(["try_add", "try_subtract", "try_multiply", "try_divide", "try_avg"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `TryArith`, `TryAvg`)
-    names.extend(["array_insert", "sequence", "months_between"].into_iter().chain(super::dates::MAKE_TIMESTAMPS.map(|(n, ..)| n)).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `arrays::SparkArrayInsert`, `SparkSequence`, `dates::SparkMonthsBetween`, `SparkMakeTimestamp`)
+    names.extend(["array_insert", "sequence", "months_between", "to_csv", "from_csv", "schema_of_csv"].into_iter().chain(super::dates::MAKE_TIMESTAMPS.map(|(n, ..)| n)).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `arrays::SparkArrayInsert`, `SparkSequence`, `dates::SparkMonthsBetween`, `SparkMakeTimestamp`, `csv::SparkToCsv`, `SparkFromCsv`, `SparkSchemaOfCsv`)
     names.extend(["hash", "regexp_extract_all"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `hash::SparkHash`, `hash::RegexpExtractAll`)
     names.extend(["bround", "mode", "format_number"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `round::SparkBround`, `round::SparkMode`, `round::SparkFormatNumber`)
     names.extend(["aes_encrypt", "aes_decrypt", "try_aes_decrypt"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `aes::SparkAes`)
@@ -107,27 +121,51 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["reverse", "decode", "encode", "validate_utf8", "try_validate_utf8", "conv"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`)
     names.extend(super::moments::MOMENTS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `moments::SparkMoment`)
     names.insert("product".into(), "spark_product".into()); // (and this: `moments::SparkProduct`)
+    names.insert("sum".into(), super::sums::NAME.into()); // (and this: `sums::SparkSum`)
     names.extend(super::xpath::XPATHS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `xpath::SparkXPath`)
     names.extend(super::rules::names()); // (and Spark's functions that are Pondra's SQL around their arguments: `rules.rs`)
     names.extend(["from_xml", "schema_of_xml", "to_xml"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `xml`)
     Spark {
-        scalar: scalar.iter().map(|f| f.as_ref().clone()).collect(),
+        scalar: scalar.iter().map(|f| ScalarUDF::new_from_impl(Renamed { name: f.name().to_string(), inner: f.clone() })).collect(), // (as Spark 4 runs them: `Renamed`)
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),
         shared: shared.iter().map(renamed).collect(),
         names,
     }
 }
 
-/// Spark's version of a function DataFusion has too, under a name of its own (`spark_floor`):
-/// everything as Spark's, but the name.
+/// Spark's version of a function DataFusion has too, under a name of its own (`spark_floor`), and each of Spark's others
+/// under its own: everything as Spark's, but the name, run as Spark 4 runs it by default, with ANSI mode on (PySpark
+/// 4.0.1's `spark.sql.ansi.enabled` is `true`): `elt` past its values raises, as do `abs`, `mod`, `pmod`, `negative` and
+/// `round` where they overflow, and `size` of NULL is NULL (its -1 is Spark's legacy, with ANSI off). The session's own
+/// setting is DataFusion's, for Pondra's SQL, and stays off.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Renamed {
     name: String,
     inner: Arc<ScalarUDF>,
 }
 
+/// Spark's `size`, whose NULL `Renamed` keeps.
+const SIZE: &str = "size";
+
 fn renamed(f: &Arc<ScalarUDF>) -> ScalarUDF {
     ScalarUDF::new_from_impl(Renamed { name: format!("spark_{}", f.name()), inner: f.clone() })
+}
+
+/// datafusion-spark's ANSI errors as Spark names them: an index past `elt`'s values is `[INVALID_ARRAY_INDEX]` and an
+/// overflow (`abs`, `negative`, `mod`…) `[ARITHMETIC_OVERFLOW]`, both SQLSTATE 22003, as PySpark 4.0.1's are.
+fn spark_error(e: datafusion::common::DataFusionError) -> datafusion::common::DataFusionError {
+    let m = e.message().into_owned();
+    let m = m.strip_prefix("Compute error: ").unwrap_or(&m); // (Arrow's kind of error, not Spark's words)
+    let said = if m.starts_with('[') {
+        return e;
+    } else if m.contains(" is out of bounds. The array has ") {
+        format!("[INVALID_ARRAY_INDEX] {m} Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead.")
+    } else if m.to_lowercase().contains("overflow") {
+        format!("[ARITHMETIC_OVERFLOW] {m}")
+    } else {
+        return e;
+    };
+    datafusion::common::DataFusionError::External(Box::new(crate::codes::Coded("22003", said)))
 }
 
 impl ScalarUDFImpl for Renamed {
@@ -140,11 +178,31 @@ impl ScalarUDFImpl for Renamed {
     fn return_type(&self, types: &[DataType]) -> datafusion::common::Result<DataType> {
         self.inner.return_type(types)
     }
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> datafusion::common::Result<FieldRef> {
-        self.inner.return_field_from_args(args)
+    fn aliases(&self) -> &[String] {
+        if self.name == self.inner.name() { self.inner.aliases() } else { &[] } // (a renamed one is reached by Spark's names: `Spark::names`)
     }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
-        self.inner.invoke_with_args(args)
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> datafusion::common::Result<FieldRef> {
+        let field = self.inner.return_field_from_args(args)?;
+        Ok(match self.inner.name() == SIZE && !field.is_nullable() {
+            true => Arc::new(field.as_ref().clone().with_nullable(true)), // (NULL of NULL)
+            false => field,
+        })
+    }
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
+        if !args.config_options.execution.enable_ansi_mode {
+            let mut ansi = args.config_options.as_ref().clone();
+            ansi.execution.enable_ansi_mode = true;
+            args.config_options = Arc::new(ansi);
+        }
+        if self.inner.name() != SIZE {
+            return self.inner.invoke_with_args(args).map_err(spark_error);
+        }
+        let (of, n) = (args.args[0].clone(), args.number_rows);
+        let sizes = self.inner.invoke_with_args(args).map_err(spark_error)?.to_array(n)?;
+        let of = of.to_array(n)?;
+        let nulls = datafusion::arrow::buffer::NullBuffer::union(sizes.nulls(), of.logical_nulls().as_ref());
+        let sizes = sizes.to_data().into_builder().nulls(nulls).build()?;
+        Ok(ColumnarValue::Array(datafusion::arrow::array::make_array(sizes)))
     }
     fn coerce_types(&self, types: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
         self.inner.coerce_types(types)
@@ -419,8 +477,9 @@ fn unbase64(s: &str) -> Option<Vec<u8>> {
 /// Spark's `try_element_at(collection, extraction)` as `spark_try_element_at`: of an array, the element at a 1-based index
 /// (a negative one counts from the end), NULL where there is none (0 and out of range); of a map, the value at the key, NULL
 /// when the key is absent. Simplified to DataFusion's `array_element`, and of a map to `map_extract` then `array_element`
-/// at 1 (which gives NULL for an empty list), as `DateField` is simplified to `date_part`. Spark's `element_at` is the same
-/// one as `spark_element_at`, Spark's answer without ANSI (NULL past the end), but for index 0, NULL here where Spark raises.
+/// at 1 (which gives NULL for an empty list), as `DateField` is simplified to `date_part`. Spark's `element_at` is
+/// `spark_element_at`, and its `a[i]` `spark_subscript` (an array's index from 0): each an error past an array's end (and
+/// at `element_at`'s 0), as Spark's in ANSI mode, its default (`SparkIndex`); of a map, the same lookup.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct TryElementAt {
     name: &'static str,
@@ -485,7 +544,12 @@ impl ScalarUDFImpl for TryElementAt {
         let call = |f: Arc<ScalarUDF>, args: Vec<Expr>| Expr::ScalarFunction(ScalarFunction::new_udf(f, args));
         let element = datafusion::functions_nested::extract::array_element_udf();
         Ok(ExprSimplifyResult::Simplified(match info.get_data_type(&collection)? {
-            DataType::List(_) | DataType::LargeList(_) => call(element, vec![collection, cast(extraction, DataType::Int64)]),
+            DataType::List(_) | DataType::LargeList(_) if self.name == "spark_try_element_at" => call(element, vec![collection, cast(extraction, DataType::Int64)]),
+            DataType::List(_) | DataType::LargeList(_) => {
+                let size = cast(call(datafusion::functions_nested::cardinality::cardinality_udf(), vec![collection.clone()]), DataType::Int64);
+                let index = Arc::new(ScalarUDF::new_from_impl(SparkIndex::new(self.name == "spark_subscript")));
+                call(element, vec![collection, call(index, vec![size, cast(extraction, DataType::Int64)])])
+            }
             DataType::Map(entries, _) => {
                 let (key, _) = map_types(&entries).ok_or_else(|| datafusion::common::DataFusionError::Plan(format!("{short}: a map's entries are a struct of its key and value")))?;
                 let found = call(datafusion::functions_nested::map_extract::map_extract_udf(), vec![collection, cast(extraction, key)]);
@@ -493,6 +557,56 @@ impl ScalarUDFImpl for TryElementAt {
             }
             _ => lit(ScalarValue::Null),
         }))
+    }
+}
+
+/// An array's index as Spark's ANSI mode takes it, as the 1-based one `array_element` takes (`spark_index(size, index)`):
+/// `element_at`'s (`spark_element_index`), from 1 and from the end where negative, and `a[i]`'s (`spark_subscript_index`),
+/// from 0. Past either end, or `element_at`'s 0, an error with Spark's words (22003, as Spark's SQLSTATE); NULL in, NULL out.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SparkIndex {
+    zero_based: bool,
+    signature: Signature,
+}
+
+impl SparkIndex {
+    fn new(zero_based: bool) -> SparkIndex {
+        SparkIndex { zero_based, signature: Signature::exact(vec![DataType::Int64, DataType::Int64], Volatility::Immutable) }
+    }
+
+    /// The 1-based index of `i` into `n` elements, or Spark's error.
+    fn index(&self, n: i64, i: i64) -> std::result::Result<i64, String> {
+        match (self.zero_based, i) {
+            (true, i) if (0..n).contains(&i) => Ok(i + 1),
+            (true, i) => Err(format!("[INVALID_ARRAY_INDEX] The index {i} is out of bounds. The array has {n} elements. Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead.")),
+            (false, 0) => Err("[INVALID_INDEX_OF_ZERO] The index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1).".into()),
+            (false, i) if i.unsigned_abs() <= n.unsigned_abs() => Ok(i),
+            (false, i) => Err(format!("[INVALID_ARRAY_INDEX_IN_ELEMENT_AT] The index {i} is out of bounds. The array has {n} elements. Use `try_element_at` to tolerate accessing element at invalid index and return NULL instead.")),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SparkIndex {
+    fn name(&self) -> &str {
+        if self.zero_based { "spark_subscript_index" } else { "spark_element_index" }
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, _: &[DataType]) -> datafusion::common::Result<DataType> {
+        Ok(DataType::Int64)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
+        use datafusion::arrow::array::{AsArray, Int64Array};
+        use datafusion::arrow::datatypes::Int64Type;
+        let rows = args.number_rows;
+        let arrays = args.args.iter().map(|a| a.to_array(rows)).collect::<datafusion::common::Result<Vec<_>>>()?;
+        let (sizes, indexes) = (arrays[0].as_primitive::<Int64Type>(), arrays[1].as_primitive::<Int64Type>());
+        let out: Int64Array = sizes.iter().zip(indexes.iter())
+            .map(|(n, i)| n.zip(i).map(|(n, i)| self.index(n, i)).transpose())
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| datafusion::common::DataFusionError::External(Box::new(crate::codes::Coded("22003", e))))?;
+        Ok(ColumnarValue::Array(Arc::new(out)))
     }
 }
 
@@ -580,9 +694,15 @@ impl ScalarUDFImpl for Affix {
 /// is DataFusion's own operator on the types: a DECIMAL that overflows is DataFusion's error, not Spark's NULL. `/` is Spark's
 /// (`divide::spark`, fractional) and is NULL for a zero divisor, as the simplified `CASE` says. Spark SQL's `try_add(a, b)` is
 /// this one (`Spark::names`), and so is `pondra.spark`'s `F.try_add`.
+///
+/// Spark's `+`, `-` and `*` are the strict forms, `spark_add`, `spark_subtract` and `spark_multiply` (the Spark front and
+/// F's operators write them): the same, but an integer that overflows raises 22003 with Spark's words, as Spark 4's ANSI
+/// mode does, where DataFusion's operators would wrap round (12-04 audit M5). A pair of types no `try_` form takes is
+/// DataFusion's own operator on them, as Spark's `+` was here before.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct TryArith {
     op: TryOp,
+    strict: bool,
     signature: Signature,
 }
 
@@ -603,6 +723,15 @@ impl TryOp {
             TryOp::Divide => "spark_try_divide",
         }
     }
+    /// The strict form's name (no `/`: Spark's is `divide::spark`).
+    fn strict_name(self) -> &'static str {
+        match self {
+            TryOp::Add => "spark_add",
+            TryOp::Subtract => "spark_subtract",
+            TryOp::Multiply => "spark_multiply",
+            TryOp::Divide => crate::divide::SPARK_NAME,
+        }
+    }
     fn operator(self) -> datafusion::logical_expr::Operator {
         use datafusion::logical_expr::Operator;
         match self {
@@ -616,10 +745,23 @@ impl TryOp {
 
 impl TryArith {
     fn new(op: TryOp) -> TryArith {
-        TryArith { op, signature: Signature::user_defined(Volatility::Immutable) }
+        TryArith { op, strict: false, signature: Signature::user_defined(Volatility::Immutable) }
+    }
+    /// Spark's `+`, `-` or `*` (above).
+    fn strict(op: TryOp) -> TryArith {
+        TryArith { op, strict: true, signature: Signature::user_defined(Volatility::Immutable) }
     }
     fn short(&self) -> &str {
-        &self.op.spark_name()["spark_".len()..]
+        &self.name()["spark_".len()..]
+    }
+    /// A pair no `try_` form takes: refused there, and DataFusion's own operator's types in a strict form.
+    fn other_pair(&self, a: &DataType, b: &DataType) -> datafusion::common::Result<Vec<DataType>> {
+        use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
+        if !self.strict {
+            return refuse_pair(self.short(), a, b);
+        }
+        let (l, r) = BinaryTypeCoercer::new(a, &self.op.operator(), b).get_input_types()?;
+        Ok(vec![l, r])
     }
 }
 
@@ -655,7 +797,7 @@ fn refuse_pair(name: &str, a: &DataType, b: &DataType) -> datafusion::common::Re
 
 impl ScalarUDFImpl for TryArith {
     fn name(&self) -> &str {
-        self.op.spark_name()
+        if self.strict { self.op.strict_name() } else { self.op.spark_name() }
     }
     fn signature(&self) -> &Signature {
         &self.signature
@@ -674,7 +816,7 @@ impl ScalarUDFImpl for TryArith {
                     Ok(vec![w.clone(), w.clone()]) // (the wider of the two: int with bigint is bigint)
                 } else if matches!(x, Float32 | Float64) || matches!(y, Float32 | Float64) {
                     if is_decimal(x) || is_decimal(y) {
-                        return refuse_pair(name, a, b);
+                        return self.other_pair(a, b);
                     }
                     let t = if matches!(x, Float64) || matches!(y, Float64) { Float64 } else { Float32 }; // (Spark's: a float with a double is a double)
                     Ok(vec![t.clone(), t])
@@ -689,7 +831,7 @@ impl ScalarUDFImpl for TryArith {
             (Interval(_), Interval(_)) if matches!(op, TryOp::Add | TryOp::Subtract) => Ok(types.to_vec()),
             (Interval(_), y) if is_number(y) && matches!(op, TryOp::Multiply | TryOp::Divide) => Ok(vec![Interval(IntervalUnit::MonthDayNano), Float64]), // (`interval_scaled`)
             (x, Interval(_)) if is_number(x) && op == TryOp::Multiply => Ok(vec![Float64, Interval(IntervalUnit::MonthDayNano)]),
-            _ => refuse_pair(name, a, b),
+            _ => self.other_pair(a, b),
         }
     }
     fn return_type(&self, types: &[DataType]) -> datafusion::common::Result<DataType> {
@@ -707,8 +849,8 @@ impl ScalarUDFImpl for TryArith {
         if int_bits(a).is_some() && int_bits(b).is_some() {
             return Ok(if int_bits(a) >= int_bits(b) { a.clone() } else { b.clone() });
         }
-        if matches!(a, Date32) || matches!(b, Date32) {
-            return Ok(Date32);
+        if matches!(a, Date32) != matches!(b, Date32) {
+            return Ok(Date32); // (a date and days, or an interval; two dates are DataFusion's, in a strict form)
         }
         let op = self.op.operator();
         let coercer = BinaryTypeCoercer::new(a, &op, b);
@@ -720,9 +862,16 @@ impl ScalarUDFImpl for TryArith {
         let [a, b] = &arrays[..] else { return datafusion::common::internal_err!("{} takes two arguments", self.short()) };
         // (only what `simplify` keeps comes here, and a call of literals before it: anything else fails, so it is simplified)
         let out = match (self.op, a.data_type(), b.data_type()) {
-            (TryOp::Add | TryOp::Subtract, DataType::Date32, _) => date_plus(self.op == TryOp::Subtract, a, b)?,
-            (TryOp::Add, _, DataType::Date32) => date_plus(false, b, a)?,
-            (TryOp::Add | TryOp::Subtract | TryOp::Multiply, x, y) if int_bits(x).is_some() && x == y => checked_ints(self.op, a, b)?,
+            // (a date and days only: two dates, or a date and an interval, run as the operator `simplify` gives them)
+            (TryOp::Add | TryOp::Subtract, DataType::Date32, y) if int_bits(y).is_some() => date_plus(self.op == TryOp::Subtract, a, b)?,
+            (TryOp::Add, x, DataType::Date32) if int_bits(x).is_some() => date_plus(false, b, a)?,
+            (TryOp::Add | TryOp::Subtract | TryOp::Multiply, x, y) if int_bits(x).is_some() && x == y => {
+                let out = checked_ints(self.op, a, b)?;
+                if self.strict && out.null_count() > 0 {
+                    overflowed(self.op, a, b, &out)?;
+                }
+                out
+            }
             (TryOp::Multiply | TryOp::Divide, DataType::Interval(_), DataType::Float64) => interval_scaled(self.op == TryOp::Divide, a, b)?,
             (TryOp::Multiply, DataType::Float64, DataType::Interval(_)) => interval_scaled(false, b, a)?,
             (_, x, y) => return datafusion::common::internal_err!("{}({x}, {y}) runs as the expression it is simplified to", self.short()),
@@ -735,7 +884,7 @@ impl ScalarUDFImpl for TryArith {
         use DataType::*;
         let name = self.short();
         let [a, b] = <[Expr; 2]>::try_from(args).map_err(|_| datafusion::common::DataFusionError::Plan(format!("{name} takes two arguments")))?;
-        let (ta, tb) = (info.get_data_type(&a)?, info.get_data_type(&b)?);
+        let (Ok(ta), Ok(tb)) = (info.get_data_type(&a), info.get_data_type(&b)) else { return Ok(ExprSimplifyResult::Original(vec![a, b])) }; // (a parameter not typed yet: as it is)
         // (the expressions made here are past type coercion, so each operand is cast to the type the operation takes)
         let typed = |e: Expr, from: &DataType, to: &DataType| if from == to { e } else { cast(e, to.clone()) };
         let operation = |a: Expr, b: Expr| -> datafusion::common::Result<Expr> {
@@ -795,6 +944,29 @@ fn checked_ints(op: TryOp, a: &ArrayRef, b: &ArrayRef) -> datafusion::common::Re
         DataType::Int64 => on!(Int64Type),
         other => return datafusion::common::internal_err!("try arithmetic on integers of one type, not {other}"),
     })
+}
+
+/// A strict form's refusal of the first row where `out` is NULL and neither `a` nor `b` is: an overflow, in Spark's words
+/// (an INT's or a BIGINT's `[ARITHMETIC_OVERFLOW]`, a TINYINT's or a SMALLINT's `[BINARY_ARITHMETIC_OVERFLOW]`), 22003.
+fn overflowed(op: TryOp, a: &ArrayRef, b: &ArrayRef, out: &ArrayRef) -> datafusion::common::Result<()> {
+    let Some(r) = (0..out.len()).find(|&r| out.is_null(r) && a.is_valid(r) && b.is_valid(r)) else { return Ok(()) };
+    let try_name = &op.spark_name()["spark_".len()..];
+    let said = match a.data_type() {
+        DataType::Int32 | DataType::Int64 => {
+            let kind = if a.data_type() == &DataType::Int32 { "integer" } else { "long" };
+            format!("[ARITHMETIC_OVERFLOW] {kind} overflow. Use '{try_name}' to tolerate overflow and return NULL instead.")
+        }
+        _ => {
+            let value = |x: &ArrayRef| datafusion::common::ScalarValue::try_from_array(x, r).map(|v| v.to_string());
+            let sign = match op {
+                TryOp::Add => "+",
+                TryOp::Subtract => "-",
+                _ => "*",
+            };
+            format!("[BINARY_ARITHMETIC_OVERFLOW] {}S {sign} {}S caused overflow. Use `{try_name}` to ignore overflow problem and return NULL.", value(a)?, value(b)?)
+        }
+    };
+    Err(datafusion::common::DataFusionError::External(Box::new(crate::codes::Coded("22003", said))))
 }
 
 /// Each row's interval times (or over) its number, as Spark's `multiply` and `divide` of an interval answer: each of its
@@ -1047,6 +1219,30 @@ mod tests {
         assert!(refused.contains("year(bigint): Spark's year takes a date, a timestamp or text of one"), "{refused}");
     }
 
+    /// Spark's functions run as Spark 4 runs them, with ANSI mode on (`Renamed`): `elt` past its values and `abs` of the
+    /// least INT raise, as PySpark 4.0.1's do; `size` of NULL is NULL, of an array its length; the rest are as they were.
+    #[tokio::test]
+    async fn spark_s_functions_run_with_ansi_on() {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        for (sql, said) in [
+            ("SELECT elt(4, 'a', 'b')", "[INVALID_ARRAY_INDEX] The index 4 is out of bounds. The array has 2 elements. Use the SQL function `get()`"),
+            ("SELECT spark_abs(CAST(-2147483648 AS INT))", "[ARITHMETIC_OVERFLOW] Int32 overflow on abs"),
+        ] {
+            let e = text_of(&ctx, sql).await.err().map(|e| anyhow::anyhow!(e)).unwrap_or_else(|| anyhow::anyhow!(""));
+            assert!(e.to_string().contains(said), "{sql}: {e}");
+            assert_eq!(crate::codes::of(&e), "22003", "{sql}: Spark's SQLSTATE");
+        }
+        for (sql, said) in [
+            ("SELECT elt(2, 'a', 'b')", "b"),
+            ("SELECT size(CAST(NULL AS INT[]))", "NULL"),
+            ("SELECT size(make_array(1, 2))", "2"),
+            ("SELECT size(map(['a'], [1]))", "1"),
+            ("SELECT spark_abs(-3)", "3"),
+        ] {
+            assert_eq!(text_of(&ctx, sql).await.unwrap(), said, "{sql}");
+        }
+    }
+
     /// `spark_wall` reads a timestamp's wall-clock time in a zone, and leaves anything else as it was: a date, text, and a
     /// number that a cast to text reads (`CAST(n AS STRING)` in a session zone, through F or Spark SQL's text).
     #[tokio::test]
@@ -1061,6 +1257,99 @@ mod tests {
         ] {
             assert_eq!(text_of(&ctx, sql).await.unwrap(), said, "{sql}");
         }
+    }
+
+    /// A text or a date compared with a TIMESTAMP is read in the session's zone (`spark_compared`, simplified away as the query
+    /// is planned: the filter below compares with a literal). Los Angeles is UTC-8 on 2024-03-01, so its midnight is 08:00 UTC:
+    /// row 1 is 07:30 UTC, row 2 is 08:30 UTC on 03-01 with date 03-02.
+    #[tokio::test]
+    async fn text_or_a_date_compared_with_a_timestamp_reads_the_zone() -> anyhow::Result<()> {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        ctx.sql("CREATE TABLE t AS SELECT * FROM (VALUES (TIMESTAMP '2024-03-01 07:30:00', DATE '2024-03-01', 'x'), (TIMESTAMP '2024-03-01 08:30:00', DATE '2024-03-02', 'y')) AS v(ts, d, s)").await?.collect().await?;
+        let z = "'America/Los_Angeles'";
+        assert_eq!(text_of(&ctx, &format!("SELECT count(*) FROM t WHERE spark_compared(ts, '2024-03-01', {z}) >= spark_compared('2024-03-01', ts, {z})")).await?, "1", "(07:30 is before LA's midnight, 08:30 after)");
+        assert_eq!(text_of(&ctx, &format!("SELECT count(*) FROM t WHERE spark_compared(ts, DATE '2024-03-01', {z}) >= spark_compared(DATE '2024-03-01', ts, {z})")).await?, "1", "(a date, as text)");
+        assert_eq!(text_of(&ctx, &format!("SELECT count(*) FROM t WHERE ts >= spark_compared(d, ts, {z})")).await?, "0", "(row 1 is 07:30 before 03-01's 08:00 UTC; row 2 is 03-01 08:30, before 03-02's midnight)");
+        assert_eq!(text_of(&ctx, &format!("SELECT count(*) FROM t WHERE spark_compared(s, 'x', {z}) = spark_compared('x', s, {z})")).await?, "1", "(text with text stays text)");
+        let plan = ctx.sql(&format!("EXPLAIN SELECT count(*) FROM t WHERE spark_compared(ts, '2024-03-01', {z}) >= spark_compared('2024-03-01', ts, {z})")).await?.collect().await?;
+        let mut physical = String::new();
+        for b in &plan {
+            use datafusion::arrow::array::AsArray;
+            let (kinds, plans) = (b.column(0).as_string::<i32>(), b.column(1).as_string::<i32>());
+            for r in (0..b.num_rows()).filter(|&r| kinds.value(r).starts_with("physical_plan")) {
+                physical.push_str(plans.value(r));
+            }
+        }
+        assert!(!physical.is_empty(), "a physical plan");
+        assert!(!physical.contains("spark_compared") && !physical.contains("spark_timestamp"), "{physical}");
+        Ok(())
+    }
+
+    /// `spark_sql_text` reads a Spark statement as Pondra's SQL text in the zone where one is given, so a write's TIMESTAMP
+    /// text reads there as its queries do; Pondra's own statements are as written; a zone that isn't one is 22023.
+    #[tokio::test]
+    async fn a_spark_statement_reads_as_pondra_s_text_in_the_zone() {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        let zoned = text_of(&ctx, "SELECT spark_sql_text('INSERT INTO t VALUES (TIMESTAMP ''2024-01-01 10:00:00'')', 'America/Los_Angeles') AS t").await.unwrap();
+        assert!(zoned.contains("spark_timestamp('2024-01-01 10:00:00', 'America/Los_Angeles')"), "{zoned}");
+        let plain = text_of(&ctx, "SELECT spark_sql_text('INSERT INTO t VALUES (TIMESTAMP ''2024-01-01 10:00:00'')') AS t").await.unwrap();
+        assert!(!plain.contains("spark_timestamp"), "{plain}"); // (no zone: as the literal is)
+        assert_eq!(text_of(&ctx, "SELECT spark_sql_text('SHOW TABLES')").await.unwrap(), "SHOW TABLES"); // (Pondra's own statement, as written)
+        let refused = text_of(&ctx, "SELECT spark_sql_text('SELECT 1', 'Mars/Olympus')").await.err().map(|e| anyhow::anyhow!(e)).unwrap_or_else(|| anyhow::anyhow!(""));
+        assert!(refused.to_string().contains("isn't a time zone"), "{refused}");
+        assert_eq!(crate::codes::of(&refused), "22023", "a zone that isn't one");
+    }
+
+    /// A Spark session's write reads text and a date given for a TIMESTAMP column in its zone (12-05 audit H3): values marked
+    /// with it (`spark_stored`, as `zones::written` marks an INSERT's) keep the mark through a VALUES, a query of one and the
+    /// query an INSERT's rows are built with (`rows::rows_for`), and the write's cast reads them there (`casts::zoned`), as a
+    /// comparison with the column does (`spark_compared`). A text column keeps its text; an unmarked value is read as before.
+    /// Los Angeles is UTC-8 in January: its 10:00 is 18:00 UTC, its midnight 08:00 UTC.
+    #[tokio::test]
+    async fn a_write_in_a_zone_reads_its_text_and_dates_there() -> anyhow::Result<()> {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::{Field, Schema, TimeUnit, TimestampMicrosecondType};
+        use datafusion::execution::FunctionRegistry;
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        let target = std::sync::Arc::new(Schema::new(vec![Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true), Field::new("s", DataType::Utf8, true)]));
+        let utc = |text: &str| chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").unwrap().and_utc().timestamp_micros();
+        let written = |sql: String| {
+            let (ctx, target) = (&ctx, &target);
+            async move {
+                let batches = ctx.sql(&sql).await?.collect().await?;
+                let rows = datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+                let fitted = crate::rules::fit::fit(target, &rows)?;
+                let ts = fitted.column(0).as_primitive::<TimestampMicrosecondType>().iter().collect::<Vec<_>>();
+                let s = fitted.column(1).as_string::<i32>().iter().map(|s| s.map(str::to_string)).collect::<Vec<_>>();
+                anyhow::Ok((ts, s))
+            }
+        };
+        let z = "'America/Los_Angeles'";
+        let (ts, s) = written(format!("VALUES (spark_stored('2024-01-01 10:00:00', {z}), spark_stored('2024-01-01 10:00:00', {z})), (spark_stored(NULL, {z}), spark_stored(NULL, {z}))")).await?;
+        assert_eq!((ts, s), (vec![Some(utc("2024-01-01 18:00:00")), None], vec![Some("2024-01-01 10:00:00".to_string()), None]), "(text in the zone; a text column keeps it)");
+        let (ts, _) = written(format!("SELECT __pondra_q.c0 AS ts, __pondra_q.c1 AS s FROM (SELECT spark_stored(d, {z}), spark_stored(s, {z}) FROM (VALUES (DATE '2024-01-02', 'x')) AS v(d, s)) AS __pondra_q(c0, c1)")).await?;
+        assert_eq!(ts, vec![Some(utc("2024-01-02 08:00:00"))], "(a date: the zone's midnight, through rows_for's query)");
+        let (ts, _) = written(format!("VALUES (spark_stored('2024-01-01 10:00:00+02:00', {z}), 'x')")).await?;
+        assert_eq!(ts, vec![Some(utc("2024-01-01 08:00:00"))], "(text naming its own offset: that instant)");
+        let (ts, _) = written("VALUES ('2024-01-01 10:00:00', 'x')".to_string()).await?;
+        assert_eq!(ts, vec![Some(utc("2024-01-01 10:00:00"))], "(unmarked: UTC, as Pondra's own write reads it)");
+        let refused = written(format!("VALUES (spark_stored('not a time', {z}), 'x')")).await.err().map(|e| crate::codes::of(&e).to_string());
+        assert_eq!(refused.as_deref(), Some("22007"), "(text that is no timestamp, refused)");
+        // (the comparison it matches: the row written at LA's 10:00 is found by that text)
+        ctx.sql("CREATE TABLE w AS SELECT TIMESTAMP '2024-01-01 18:00:00' AS ts").await?.collect().await?;
+        assert_eq!(text_of(&ctx, &format!("SELECT count(*) FROM w WHERE ts = spark_compared('2024-01-01 10:00:00', ts, {z})")).await?, "1");
+        // (spark_compared, where nothing simplifies it away (an expression run alone): as what it would be, 12-05 audit M9)
+        let udf = ctx.udf("spark_compared")?;
+        let alone = datafusion::logical_expr::ScalarFunctionArgs {
+            args: vec![datafusion::logical_expr::ColumnarValue::from(datafusion::common::ScalarValue::from("2024-01-01 10:00:00")), datafusion::logical_expr::ColumnarValue::from(datafusion::common::ScalarValue::TimestampMicrosecond(Some(0), None)), datafusion::logical_expr::ColumnarValue::from(datafusion::common::ScalarValue::from("America/Los_Angeles"))],
+            arg_fields: vec![std::sync::Arc::new(Field::new("x", DataType::Utf8, true)), std::sync::Arc::new(Field::new("o", DataType::Timestamp(TimeUnit::Microsecond, None), true)), std::sync::Arc::new(Field::new("z", DataType::Utf8, true))],
+            number_rows: 1,
+            return_field: std::sync::Arc::new(Field::new("r", DataType::Timestamp(TimeUnit::Microsecond, None), true)),
+            config_options: std::sync::Arc::new(datafusion::config::ConfigOptions::default()),
+        };
+        let read = udf.invoke_with_args(alone)?.into_array(1)?;
+        assert_eq!(read.as_primitive::<TimestampMicrosecondType>().value(0), utc("2024-01-01 18:00:00"));
+        Ok(())
     }
 
     /// The first value of a query's first column as text (`NULL` where it is NULL).
@@ -1129,6 +1418,22 @@ mod tests {
         assert_eq!(text_of(&ctx, &format!("SELECT spark_try_element_at({map}, 'c')")).await.unwrap(), "NULL");
         assert_eq!(text_of(&ctx, &format!("SELECT spark_element_at({array}, 2)")).await.unwrap(), "b"); // (Spark's element_at, the same lookup)
         assert_eq!(text_of(&ctx, &format!("SELECT spark_element_at({map}, 'b')")).await.unwrap(), "2.0");
+        // (element_at past an array's end, or at 0, and a[i] from 0, past either end: errors, as Spark's in ANSI mode, its
+        // default; a map's missing key is NULL either way; a NULL array NULL)
+        let error = |sql: String| {
+            let ctx = &ctx;
+            async move { text_of(ctx, &sql).await.err().map(|e| e.to_string()).unwrap_or_default() }
+        };
+        assert!(error(format!("SELECT spark_element_at({array}, 4)")).await.contains("[INVALID_ARRAY_INDEX_IN_ELEMENT_AT] The index 4 is out of bounds. The array has 3 elements."));
+        assert!(error(format!("SELECT spark_element_at({array}, 0)")).await.contains("[INVALID_INDEX_OF_ZERO]"));
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_element_at({array}, -3)")).await.unwrap(), "a");
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_subscript({array}, 0)")).await.unwrap(), "a");
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_subscript({array}, 2)")).await.unwrap(), "c");
+        assert!(error(format!("SELECT spark_subscript({array}, 3)")).await.contains("[INVALID_ARRAY_INDEX] The index 3 is out of bounds. The array has 3 elements."));
+        assert!(error(format!("SELECT spark_subscript({array}, -1)")).await.contains("[INVALID_ARRAY_INDEX] The index -1"));
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_subscript({map}, 'c')")).await.unwrap(), "NULL");
+        assert_eq!(text_of(&ctx, "SELECT spark_subscript(CAST(NULL AS INT[]), 5)").await.unwrap(), "NULL");
+        assert_eq!(text_of(&ctx, &format!("SELECT spark_try_element_at({array}, 4)")).await.unwrap(), "NULL");
         let named = text_of(&ctx, "SELECT spark_element_at(1, 1)").await.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(named.contains("element_at(collection, extraction) takes an array or a map, not bigint") && !named.contains("try_"), "{named}");
         let not_a_collection = text_of(&ctx, "SELECT spark_try_element_at(1, 1)").await.err().map(|e| e.to_string()).unwrap_or_default();
@@ -1204,6 +1509,107 @@ mod tests {
         for sql in ["SELECT try_add(1, 2)", "SELECT try_subtract(1, 2)", "SELECT try_multiply(1, 2)", "SELECT try_divide(1, 2)", "SELECT try_avg(x) FROM (VALUES (1)) AS t(x)"] {
             let plain = text_of(&ctx, sql).await.err().map(|e| e.to_string()).unwrap_or_default();
             assert!(!plain.is_empty(), "Pondra's own SQL has no plain name: {sql}");
+        }
+    }
+
+    /// A query's error as its SQLSTATE (`codes::of`) and its text, or None where it answers.
+    async fn raised(ctx: &datafusion::prelude::SessionContext, sql: &str) -> Option<(&'static str, String)> {
+        let e = anyhow::anyhow!(text_of(ctx, sql).await.err()?);
+        Some((crate::codes::of(&e), e.to_string()))
+    }
+
+    /// Spark's `+`, `-` and `*` as Spark 4 runs them with ANSI on (`TryArith::strict`, which `spark_add`… name): a whole number
+    /// that overflows its type raises 22003 with Spark's words (the try form's name follows the op; a BIGINT or an INT says
+    /// `[ARITHMETIC_OVERFLOW]`, a SMALLINT or a TINYINT `[BINARY_ARITHMETIC_OVERFLOW]` with its values), also written with
+    /// literals; one step inside the edge is the number; NULL is NULL; a column raises where one row overflows; a date and
+    /// days, and a DECIMAL with an integer, are as Spark answers them; two dates are DataFusion's own `-`.
+    #[tokio::test]
+    async fn spark_s_arithmetic_raises_where_whole_numbers_overflow() {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        for (sql, said) in [
+            ("SELECT spark_add(9223372036854775807, 1)", "[ARITHMETIC_OVERFLOW] long overflow. Use 'try_add' to tolerate overflow and return NULL instead."),
+            ("SELECT spark_subtract(-9223372036854775807, 2)", "[ARITHMETIC_OVERFLOW] long overflow. Use 'try_subtract' to tolerate overflow and return NULL instead."),
+            ("SELECT spark_multiply(9223372036854775807, 2)", "[ARITHMETIC_OVERFLOW] long overflow. Use 'try_multiply' to tolerate overflow and return NULL instead."),
+            ("SELECT spark_add(CAST(2147483647 AS INT), CAST(1 AS INT))", "[ARITHMETIC_OVERFLOW] integer overflow. Use 'try_add' to tolerate overflow and return NULL instead."),
+            ("SELECT spark_subtract(CAST(-2147483648 AS INT), CAST(1 AS INT))", "[ARITHMETIC_OVERFLOW] integer overflow. Use 'try_subtract' to tolerate overflow and return NULL instead."),
+            ("SELECT spark_multiply(CAST(65536 AS INT), CAST(32768 AS INT))", "[ARITHMETIC_OVERFLOW] integer overflow. Use 'try_multiply' to tolerate overflow and return NULL instead."),
+            ("SELECT spark_add(CAST(32767 AS SMALLINT), CAST(1 AS SMALLINT))", "[BINARY_ARITHMETIC_OVERFLOW] 32767S + 1S caused overflow. Use `try_add` to ignore overflow problem and return NULL."),
+            ("SELECT spark_subtract(CAST(-32768 AS SMALLINT), CAST(1 AS SMALLINT))", "[BINARY_ARITHMETIC_OVERFLOW] -32768S - 1S caused overflow. Use `try_subtract` to ignore overflow problem and return NULL."),
+            ("SELECT spark_add(CAST(127 AS TINYINT), CAST(1 AS TINYINT))", "[BINARY_ARITHMETIC_OVERFLOW] 127S + 1S caused overflow. Use `try_add` to ignore overflow problem and return NULL."),
+            ("SELECT spark_multiply(CAST(-128 AS TINYINT), CAST(-1 AS TINYINT))", "[BINARY_ARITHMETIC_OVERFLOW] -128S * -1S caused overflow. Use `try_multiply` to ignore overflow problem and return NULL."),
+            ("SELECT spark_add(x, 1) FROM (VALUES (1), (9223372036854775807), (3)) AS t(x)", "[ARITHMETIC_OVERFLOW] long overflow. Use 'try_add' to tolerate overflow and return NULL instead."),
+        ] {
+            let (code, text) = raised(&ctx, sql).await.unwrap_or_else(|| panic!("{sql} answers, where Spark's raises"));
+            assert_eq!(code, "22003", "{sql}: Spark's SQLSTATE");
+            assert!(text.contains(said), "{sql}: {text}");
+        }
+        for (sql, want) in [
+            ("SELECT spark_add(9223372036854775806, 1)", "9223372036854775807"),
+            ("SELECT spark_subtract(-9223372036854775807, 1)", "-9223372036854775808"),
+            ("SELECT spark_multiply(4611686018427387903, 2)", "9223372036854775806"),
+            ("SELECT spark_add(CAST(2147483646 AS INT), CAST(1 AS INT))", "2147483647"),
+            ("SELECT spark_multiply(CAST(65535 AS INT), CAST(32768 AS INT))", "2147450880"),
+            ("SELECT spark_add(CAST(32766 AS SMALLINT), CAST(1 AS SMALLINT))", "32767"),
+            ("SELECT spark_subtract(CAST(-127 AS TINYINT), CAST(1 AS TINYINT))", "-128"),
+            ("SELECT spark_multiply(CAST(-64 AS TINYINT), CAST(2 AS TINYINT))", "-128"),
+            ("SELECT spark_add(CAST(NULL AS BIGINT), 9223372036854775807)", "NULL"),
+            ("SELECT spark_subtract(CAST(NULL AS INT), CAST(1 AS INT))", "NULL"),
+            ("SELECT spark_add(x, 1) FROM (VALUES (CAST(NULL AS BIGINT)), (9223372036854775806)) AS t(x)", "NULL"),
+            ("SELECT spark_add(DATE '2024-01-01', 1)", "2024-01-02"),
+            ("SELECT spark_add(1.5, 2)", "3.5"),
+        ] {
+            assert_eq!(text_of(&ctx, sql).await.unwrap(), want, "{sql}");
+        }
+        let dates = text_of(&ctx, "SELECT spark_subtract(DATE '2024-03-01', DATE '2024-01-01')").await.unwrap();
+        assert_eq!(dates, text_of(&ctx, "SELECT DATE '2024-03-01' - DATE '2024-01-01'").await.unwrap(), "two dates: DataFusion's own `-`");
+    }
+
+    /// Spark's `sum` as `spark_sum` (`sums.rs`) runs it: DataFusion's, but a BIGINT sum past its range raises 22003 with
+    /// Spark's words, plain, grouped (over 100 groups, one of them overflowing) and as a running window; a sum that fits is
+    /// DataFusion's answer, with NULLs too, and all NULL is NULL; a sum of INTs is a BIGINT; DISTINCT, DOUBLEs and DECIMALs
+    /// are DataFusion's own, of the same type and value.
+    #[tokio::test]
+    async fn spark_s_sum_raises_where_a_bigint_overflows() {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        let words = "[ARITHMETIC_OVERFLOW] long overflow";
+        let grouped_overflow = "SELECT k, spark_sum(x) FROM (SELECT value % 100 AS k, CASE WHEN value = 5 THEN 9223372036854775807 ELSE 1 END AS x FROM range(10000)) AS t GROUP BY k";
+        for sql in [
+            "SELECT spark_sum(x) FROM (VALUES (9223372036854775807), (1)) AS t(x)",
+            "SELECT k, spark_sum(x) FROM (VALUES (1, 1), (2, 9223372036854775807), (2, 1), (3, 5)) AS t(k, x) GROUP BY k",
+            grouped_overflow,
+            "SELECT spark_sum(x) OVER (ORDER BY y) FROM (VALUES (1, 9223372036854775807), (2, 1)) AS t(y, x)",
+        ] {
+            let (code, text) = raised(&ctx, sql).await.unwrap_or_else(|| panic!("{sql} answers, where Spark's raises"));
+            assert_eq!(code, "22003", "{sql}: Spark's SQLSTATE");
+            assert!(text.contains(words), "{sql}: {text}");
+        }
+        // (100 groups of 100 rows, each group's sum by `spark_sum` and by `sum`: all 100 the same)
+        let grouped = "SELECT k, spark_sum(x) AS s, sum(x) AS d FROM (SELECT value % 100 AS k, value AS x FROM range(10000)) AS t GROUP BY k";
+        assert_eq!(text_of(&ctx, &format!("SELECT count(*) FROM ({grouped}) AS g")).await.unwrap(), "100");
+        assert_eq!(text_of(&ctx, &format!("SELECT count(*) FROM ({grouped}) AS g WHERE s = d")).await.unwrap(), "100");
+        for (sql, want) in [
+            ("SELECT spark_sum(x) FROM (VALUES (1), (NULL), (2)) AS t(x)", "3"),
+            ("SELECT spark_sum(x) FROM (VALUES (9223372036854775806), (1)) AS t(x)", "9223372036854775807"),
+            ("SELECT spark_sum(x) FROM (VALUES (CAST(NULL AS BIGINT)), (CAST(NULL AS BIGINT))) AS t(x)", "NULL"),
+            ("SELECT s FROM (SELECT k, spark_sum(x) AS s FROM (VALUES (1, 1), (1, NULL), (2, 2)) AS t(k, x) GROUP BY k) AS g ORDER BY k", "1"),
+            ("SELECT spark_sum(x) FROM (VALUES (CAST(2147483647 AS INT)), (CAST(1 AS INT))) AS t(x)", "2147483648"),
+            ("SELECT arrow_typeof(spark_sum(x)) FROM (VALUES (CAST(1 AS INT))) AS t(x)", "Int64"),
+        ] {
+            assert_eq!(text_of(&ctx, sql).await.unwrap(), want, "{sql}");
+        }
+        // (DataFusion's own `sum` for a DOUBLE, a DECIMAL, a BIGINT that fits and an INT: the same value and the same type)
+        for values in [
+            "(VALUES (CAST(1.5 AS DOUBLE)), (CAST(2.25 AS DOUBLE)), (NULL)) AS t(x)",
+            "(VALUES (CAST(1.5 AS DECIMAL(10, 2))), (CAST(2.25 AS DECIMAL(10, 2)))) AS t(x)",
+            "(VALUES (CAST(1 AS BIGINT)), (CAST(2 AS BIGINT))) AS t(x)",
+            "(VALUES (CAST(1 AS INT)), (CAST(2 AS INT))) AS t(x)",
+            "(VALUES (CAST(1.5 AS DOUBLE)), (CAST(1.5 AS DOUBLE)), (CAST(2.25 AS DOUBLE))) AS t(x)",
+        ] {
+            for (ours, theirs) in [("spark_sum(x)", "sum(x)"), ("arrow_typeof(spark_sum(x))", "arrow_typeof(sum(x))"), ("spark_sum(DISTINCT x)", "sum(DISTINCT x)")] {
+                let a = text_of(&ctx, &format!("SELECT {ours} FROM {values}")).await.unwrap();
+                let b = text_of(&ctx, &format!("SELECT {theirs} FROM {values}")).await.unwrap();
+                assert_eq!(a, b, "{ours} of {values}");
+            }
         }
     }
 }

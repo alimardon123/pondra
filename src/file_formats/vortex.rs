@@ -8,7 +8,7 @@
 //! its own), blocks by their index (`blocks`: a keyed table, its key lookups and unique checks, are Parquet's), columns
 //! decoded for the hot tier (`columns`: its files are read from the files), each row's place (`numbers`: a scan of row
 //! ids, a file adopted with its lineage). Other engines read a published table's files, so a table in it publishes
-//! nothing (`delta::refused`).
+//! nothing (`outside::refused`).
 
 use super::{FileStats, Finished, Rows, TableFileFormat, TableWriter};
 use anyhow::{anyhow, Result};

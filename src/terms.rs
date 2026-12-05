@@ -71,6 +71,12 @@ pub async fn latest(store: &Store) -> Result<Option<Term>> {
     Ok(Some(record(store, &newest).await?))
 }
 
+/// The newest term's number, from the listing alone (one request): what a reader of the catalog's snapshot checks its
+/// term against (`kv::snapshot`).
+pub async fn newest(store: &Store) -> Result<Option<u64>> {
+    Ok(newest_listed(store).await?.and_then(|at| at.filename()?.parse().ok()))
+}
+
 /// The newest term's record in the listing, which names it by its number (`cluster/term/{n:020}`).
 async fn newest_listed(store: &Store) -> Result<Option<Path>> {
     let metas: Vec<_> = store.list(Some(&Path::from("cluster/term"))).try_collect().await?;

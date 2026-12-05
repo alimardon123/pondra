@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub struct Metrics {
     pub rows_in: AtomicU64,       // rows this node took into the log, by any door
     pub queries: AtomicU64,       // SQL queries run here (HTTP, Postgres, MCP, Flight)
+    pub begun: AtomicU64,         // statements begun here, queries and key lookups: what its background work's pacer watches (`pace`)
     pub query_errors: AtomicU64,
     pub query_us: AtomicU64,      // their total time
     pub spread: AtomicU64,        // queries run across the cluster from here
