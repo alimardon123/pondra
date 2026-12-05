@@ -85,7 +85,7 @@ impl crate::lake_state::LakeState for Publishing {
 pub async fn publish_all(lake: &Lake) -> Result<()> { publish_named(lake, &[]).await }
 
 /// `publish_all`, and the version of `named`'s table carries that engine's snapshot id (ADR-028).
-pub async fn publish_named(lake: &Lake, named: &[crate::iceberg::Named<'_>]) -> Result<()> {
+pub async fn publish_named(lake: &Lake, named: &[crate::outside::Named<'_>]) -> Result<()> {
     let kept = lake.state::<Publishing>()?;
     let _one = kept.one.lock().await;
     lake.cat.wait_durable(lake.cat.committed()).await; // (replicated acks: publish only what's in the bucket)
@@ -133,13 +133,9 @@ pub async fn publish_named(lake: &Lake, named: &[crate::iceberg::Named<'_>]) -> 
     // publish (a DDL or a writer's commit) still sees them.
     let done = futures::future::join_all(changed.iter().map(|(key, meta)| async move {
         let table = &key[2..];
-        // (not as Iceberg while its struct columns' files wait to be checked for their fields' ids: `tier::unchecked`)
-        let formats = futures::future::join_all(meta.publish.iter().filter(|f| refused(meta, f).is_none() && !(*f == "iceberg" && crate::tier::unchecked(meta))).map(|format| async move {
-            match format.as_str() {
-                "delta" => publish(lake, table, meta, at).await,
-                _ => crate::iceberg::publish(lake, table, meta, named.iter().find(|n| n.table == table), at).await,
-            }
-        }))
+        // (each outside format's entry: one that waits for something, Iceberg for its struct files' field ids, publishes later)
+        let views = meta.publish.iter().filter(|f| crate::outside::refused(meta, f).is_none()).filter_map(|f| crate::outside::named(f)).filter(|v| !(v.waits)(meta));
+        let formats = futures::future::join_all(views.map(|v| (v.publish)(lake, table, meta, named.iter().find(|n| n.table == table), at)))
         .await;
         let mut puts = vec![];
         for r in formats {
@@ -197,43 +193,6 @@ pub async fn publishable(lake: &Lake, meta: &TableMeta) -> Result<Option<Parts>>
     })
 }
 
-/// Why `meta` can't be published as `format`, if it can't. Asked wherever publishing is asked for
-/// (`write::create_table`, `ALTER SHARE … ADD TABLE`) and refused there by name; the node's own
-/// `--publish` leaves such a table out with a notice. A table refused is never published
-/// (`publish_named`): another engine would read rows that aren't the table's.
-pub fn refused(meta: &TableMeta, format: &str) -> Option<String> {
-    if !meta.file_format.is_empty() {
-        return Some(format!("its files are written in {} (file_format), and other engines read a published table's as Parquet", meta.file_format));
-    }
-    if meta.finish.is_some() {
-        return Some("its files hold partial rows, finished as they are read (an average, a variance, a HAVING)".into());
-    }
-    if meta.history.is_some() {
-        return Some("a history view's __start_at and __end_at are worked out as it is read".into());
-    }
-    let carried = |t: &str| match format {
-        "delta" => schema_string(&[(String::new(), t.to_string())]).is_some(),
-        _ => crate::iceberg::carries(t),
-    };
-    // (a part is named by the value as its type shows it, an INET's address, which neither format's partition values hold)
-    let parted = meta.partition.as_deref().and_then(|p| crate::partition::Spec::parse(p).ok()).map_or(vec![], |s| s.columns().into_iter().map(str::to_string).collect());
-    if let Some((_, name, held)) = meta.live().filter(|(s, _, _)| parted.iter().any(|p| p == s)).find_map(|(s, n, _)| Some((s, n, meta.held_of(s).filter(|h| crate::column_types::stored(h).is_some())?))) {
-        return Some(format!("it is partitioned by {name}, an {}, whose parts {format} doesn't name yet", held.to_uppercase()));
-    }
-    let (s, name, t) = meta.live().filter(|(s, _, _)| !meta.marker(s)).find(|(_, _, t)| !carried(t))?;
-    let t = meta.held_of(s).filter(|h| crate::column_types::stored(h).is_some()).map_or_else(|| t.to_string(), str::to_uppercase); // (a FILE, not its struct)
-    Some(format!("{format} has no type for {name} ({t})"))
-}
-
-/// What a new table's maker is told when the node's `--publish` asks for a format `refused` says it
-/// can't be published in (it is left out of that format).
-pub fn left_out(name: &str, meta: &TableMeta) -> Option<String> {
-    let no: Vec<(String, String)> = crate::store::default_publish().into_iter().filter_map(|f| refused(meta, &f).map(|why| (f, why))).collect();
-    let (formats, mut whys): (Vec<String>, Vec<String>) = no.into_iter().unzip();
-    whys.dedup(); // (a view's reason is the same for both)
-    (!formats.is_empty()).then(|| format!("{name} isn't published as {}, though --publish asks for it: {}", formats.join(" or "), whys.join("; ")))
-}
-
 /// The Delta log's records in the catalog (`records`); Iceberg's `i/` is iceberg's.
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "x/", owner: "delta", holds: "a table's published Delta log: its version and files (state_key)" }];
 
@@ -274,10 +233,8 @@ impl Copies {
     /// state names them any more, so they are garbage.
     pub async fn delete(&self, lake: &Lake) {
         for format in &self.formats {
-            let dir = match format.as_str() {
-                "delta" => format!("data/{}/_delta_log", self.folder),
-                _ => format!("data/{}/metadata", self.folder),
-            };
+            let Some(view) = crate::outside::named(format) else { continue };
+            let dir = format!("data/{}/{}", self.folder, view.folder);
             let listed: Result<Vec<_>, _> = futures::TryStreamExt::try_collect(lake.store.list(Some(&Path::from(dir)))).await;
             match listed {
                 Ok(objects) => drop(futures::future::join_all(objects.iter().map(|o| lake.delete(o.location.as_ref()))).await),
@@ -305,6 +262,19 @@ pub fn delta_log(path: &str) -> bool { path.contains("/_delta_log/") }
 pub fn decimal(t: &str) -> Option<(u8, i8)> {
     let (p, s) = t.strip_prefix("Decimal128(")?.strip_suffix(')')?.split_once(',')?;
     Some((p.trim().parse().ok()?, s.trim().parse().ok()?))
+}
+
+/// Delta's log as an outside format (`outside::View`).
+pub static VIEW: crate::outside::View = crate::outside::View {
+    name: "delta",
+    folder: "_delta_log",
+    carries: |t| schema_string(&[(String::new(), t.to_string())]).is_some(),
+    waits: |_| false,
+    publish: publish_view,
+};
+
+fn publish_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, _: Option<&'a crate::outside::Named<'a>>, at: u64) -> futures::future::BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> {
+    Box::pin(publish(lake, table, meta, at))
 }
 
 /// The table's next Delta commit, if its files changed; returns the new publish state to record. `at`: the version of ours it

@@ -38,7 +38,25 @@ pub const SIGNED_OUT: &str = "it can't sign in any more (dropped, NOLOGIN, its p
 /// which audits a refusal as "sign in again"), at every door (piece 5). Not counted, paused or audited here: a credential
 /// that signed in once is no guess. Why not: an identity provider's words, else `SIGNED_OUT`.
 pub async fn again(app: &App, credential: &Credential) -> Result<Principal, String> {
-    crate::users::who_or_why(&app.lake, &app.auth, credential, false).await.map_err(|why| why.unwrap_or_else(|| SIGNED_OUT.into()))
+    match crate::users::who_or_why(&app.lake, &app.auth, credential, false).await {
+        Ok(p) => Ok(placed(app, p).await),
+        Err(why) => Err(why.unwrap_or_else(|| SIGNED_OUT.into())),
+    }
+}
+
+/// Signed in: a principal under WRITES TO BRANCH has its branch here before its first statement (`agent::ready`, step 6
+/// piece 6d), at every door, and its session signs in again (`Principal::until`, `stale`) when its branch is due to be kept
+/// for its EXPIRING again, so a session in use keeps it (12-05 audit M2). One that can't be made is said on the node's log,
+/// and the principal signs in still: what its statements name is refused naming its branch (`path::home`), never read here.
+pub async fn placed(app: &App, mut p: Principal) -> Principal {
+    if p.scope.branch().is_some() {
+        let expiring = p.scope.limits().and_then(|l| l.branch_expiring);
+        match crate::agent::ready(app, &p.name, expiring).await {
+            Ok(again) => p.until = p.until.into_iter().chain(again).min(),
+            Err(e) => eprintln!("{}'s branch (WRITES TO BRANCH) isn't ready: {e:#}", p.name),
+        }
+    }
+    p
 }
 
 /// One sign-in at a door: from where, and what it is audited as.
@@ -113,7 +131,7 @@ impl Attempt<'_> {
                 if let Some(given) = credential.user() {
                     crate::audit::signed_as(self.app, &p.name, given, self.door, self.from, self.client);
                 }
-                Tried::Signed(p)
+                Tried::Signed(placed(self.app, p).await)
             }
             Err(why) => Tried::Nobody(why),
         }
@@ -173,7 +191,7 @@ impl Attempt<'_> {
             false => crate::users::principal(&self.app.lake, user).await.ok(),
         };
         match who {
-            Some(p) => Ok((p, reply)),
+            Some(p) => Ok((placed(self.app, p).await, reply)),
             None => Err(self.refused(Kind::Password, user, WRONG_PASSWORD.into()).await),
         }
     }
@@ -186,7 +204,7 @@ impl Attempt<'_> {
         match crate::users::who_or_why(&self.app.lake, &self.app.auth, &Credential::Token(token.into()), self.vouched).await {
             Ok(p) => {
                 crate::audit::signed_as(self.app, &p.name, user, self.door, self.from, self.client);
-                Ok(p)
+                Ok(placed(self.app, p).await)
             }
             Err(why) => Err(self.refused(Kind::Token, user, why.unwrap_or_else(|| format!("the token doesn't sign in {user}"))).await),
         }

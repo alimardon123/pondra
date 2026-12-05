@@ -169,8 +169,9 @@ when, before `AS`, in the words tasks take:
 Whatever it says, `CREATE` runs it once, so it answers at once with the rows there are now; from
 then on it moves as it says.
 
-`REFRESH MATERIALIZED VIEW v` runs it at once whatever it says, and `SHOW CREATE` and `pondra.flows`
-(`moves`) give the words back. A view kept in each write's commit moves with every commit; a
+`ALTER MATERIALIZED VIEW v SUSPEND` holds it still until `RESUME`, as a task is held, and
+`REFRESH MATERIALIZED VIEW v` runs it at once whatever it says or holds. `SHOW CREATE` and
+`pondra.flows` (`moves`, `suspended`) give the words back. A view kept in each write's commit moves with every commit; a
 schedule for it is refused (`0A000`) until a later release lets it hold still. `WITH (lag = '…')`,
 the older form, is refused naming `SCHEDULE`; a view made with it keeps it.
 
@@ -205,7 +206,8 @@ view may follow another, in the same commit: see [Flows](/pondra/guides/flows/).
 
 `EXPLAIN CREATE MATERIALIZED VIEW` says how a view would be kept, and why, and makes nothing. Each row
 says one thing: `kept` (from each change, by key, or run whole, and why), `key` (the groups it keeps
-a row of), `refuses` (a change of its source it couldn't follow) and `check` (each of its checks).
+a row of), `changes` (how it follows an `UPDATE` or `DELETE` of its source when it can't take rows back),
+`refuses` (a change of its source it couldn't follow) and `check` (each of its checks).
 
 ```sql
 EXPLAIN CREATE MATERIALIZED VIEW top_pages AS
@@ -216,7 +218,7 @@ EXPLAIN CREATE MATERIALIZED VIEW top_pages AS
 plan_type  plan
 kept       from each change: a write's rows are worked into it in the write's own commit
 key        page: one row each, most (max) combined as they are read
-refuses    an UPDATE or DELETE of clicks: the view keeps a min or max
+changes    an UPDATE or DELETE of clicks: the groups it touches are worked out again in its own commit
 ```
 
 `EXPLAIN ANALYZE CREATE MATERIALIZED VIEW` also runs its query once over the rows there are now, and

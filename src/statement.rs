@@ -359,6 +359,8 @@ async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>) -> R
     let Some(l) = lookup(&app.lake, sent, &req.params, &who.scope).await? else { return Ok(None) };
     crate::query::mark("a key lookup");
     let Some(row) = audit::statement(app, who.by.as_ref(), sent, l.row(&app.lake)).await? else { return Ok(None) };
+    crate::chosen::note(|| "a key lookup".into());
+    crate::metrics::add(&app.lake.node.metrics.begun, 1); // (the foreground the pacer watches: `pace::slice`)
     Ok(Some(crate::answer::Answer::written(Some("json"), empty(), crate::answer::json([&row])?.into())))
 }
 
@@ -487,9 +489,11 @@ pub(crate) fn refused(sql: &str) -> Option<anyhow::Error> {
 /// the key and what is audited).
 pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'_>, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let one = front.text.as_str();
-    if takes.takes_point_json() {
+    if takes.takes_point_json() && !crate::temp::mentioned(one) {
         if let Some(l) = lookup(&app.lake, one, &HashMap::new(), scope).await? {
             if let Some(row) = l.row(&app.lake).await? {
+                crate::chosen::note(|| "a key lookup, as the front wrote it".into());
+                crate::metrics::add(&app.lake.node.metrics.begun, 1); // (the foreground the pacer watches: `pace::slice`)
                 return Ok(Some(crate::answer::Answer::written(Some("json"), empty(), crate::answer::json([&row])?.into()))); // a key lookup: no planning (phase 0)
             }
         }

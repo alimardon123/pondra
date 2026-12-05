@@ -63,6 +63,9 @@ pub struct Rerun {
     /// When it moves, if not as its tables change (M17): at a schedule's ticks, or after tasks.
     #[serde(default, skip_serializing_if = "Moves::is_empty")]
     pub moves: Moves,
+    /// `ALTER MATERIALIZED VIEW … SUSPEND` (M17): no run until RESUME, but one `REFRESH` asks for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suspended: bool,
     /// The tables of this lake a view kept by key joins under its windows, its source among them
     /// (each auction's winning bid: auction and bid), when it does. A change to one starts a run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -652,6 +655,10 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
             return Err(coded("42704", format!("AFTER {a}: no task {a} (CREATE TASK {a} SCHEDULE … AS …)")));
         }
     }
+    if !moves.after.is_empty() {
+        let all: HashMap<String, crate::runs::Task> = crate::runs::tasks(lake).await?.iter().cloned().collect();
+        crate::runs::one_start(&all, &moves.after)?;
+    }
     if !moves.is_empty() {
         crate::format::require(lake, crate::format::MOVES, "a view that moves at a schedule's ticks or after tasks (SCHEDULE, AFTER)").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
     }
@@ -681,7 +688,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     let ctx = crate::query::session_for(lake, sql, "", None, scope).await?; // (the table's columns are the types the query runs with)
     let (columns, sql_types) = table_columns(lake, sql, &ctx, plan, scope).await?;
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.tiered = lake.visible(); entry };
-    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, joins };
+    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins };
     let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (crate::views::view_key(name), json(&view))], &[]).await
 }
@@ -891,6 +898,7 @@ fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>, tick: O
     let asked = !p.asked.is_empty(); // (REFRESH: now, past its lag, its pace and its schedule)
     let ticked = tick.filter(|&t| t > p.tick); // (a tick, or a run of the graph it follows, it hasn't moved for)
     let moves = match r.moves.is_empty() {
+        _ if r.suspended => asked, // (held still: only a REFRESH runs it)
         true => asked || paced || still && since.is_none_or(|s| s >= (p.took * 2).max(least)),
         false => asked || ticked.is_some() || first, // (then only: never as its tables change)
     };
@@ -948,7 +956,7 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
         let r = v.rerun.as_ref().expect("filtered");
         let tick = match (&r.moves.cron, &r.moves.after[..]) {
             (Some(cron), _) => cron_tick(lake, &name, cron).await?,
-            (None, [_, ..]) => crate::runs::ended_well(lake, &r.moves.after).await?,
+            (None, [_, ..]) => after_tick(lake, &name, &r.moves.after).await?,
             (None, []) => None,
         };
         let first = !r.moves.is_empty() && lake.cat.get::<u64>(&producer_key(&producer(&name))).await?.is_none();
@@ -1012,6 +1020,23 @@ pub async fn refresh(app: &crate::app::App, name: &str, who: crate::routines::Wh
     done()
 }
 
+/// Leader: `ALTER MATERIALIZED VIEW name SUSPEND | RESUME` (M17). A view that runs its query again holds still, as a task
+/// does: its pace stays (the same view, its id kept), and a `REFRESH` still runs it. One kept in each write's commit moves
+/// with every commit: refused (0A000) until the lake's versions are its kept state.
+pub async fn suspend(lake: &Lake, name: &str, suspended: bool) -> Result<serde_json::Value> {
+    let key = crate::views::view_key(name);
+    let mut v = lake.cat.get::<View>(&key).await?.ok_or_else(|| coded("42P01", format!("no materialized view {name}")))?;
+    let Some(r) = v.rerun.as_mut() else {
+        return Err(coded("0A000", format!("{name} is kept from each write's rows, in its commit, so it moves with every commit (holding such a view still comes in a later release); refresh = 'full' makes one that runs its query again, which SUSPEND holds")));
+    };
+    if suspended {
+        crate::format::require(lake, crate::format::SUSPENDED, "a suspended view").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
+    }
+    r.suspended = suspended;
+    lake.cat.commit(vec![(key, json(&v))], &[]).await?;
+    Ok(serde_json::json!({"view": name, "suspended": suspended}))
+}
+
 /// Leader: `REFRESH MATERIALIZED VIEW name`'s ask (`Ddl::RefreshView`). The view's next run starts at once, and this waits
 /// for it, outside the lake's lock (a run takes it). A view kept in each write's commit is current: nothing to wait for.
 pub async fn refresh_here(lake: &Lake, name: &str) -> Result<serde_json::Value> {
@@ -1042,6 +1067,23 @@ async fn cron_tick(lake: &Lake, view: &str, cron: &str) -> Result<Option<u64>> {
         t => t,
     };
     Ok(crate::runs::latest(&crate::runs::every(cron)?, since, crate::log::now_ms()))
+}
+
+/// The latest run of the graph that `after` (the tasks a view follows, `runs::ended_well`) may move the view for. A view
+/// first seen here (made, or led here since: its in-memory tick is 0) doesn't move for a run its last commit is later
+/// than: it moved for that run already. `runs::Tick` keeps no end time, so the run's start (`at`) is compared.
+async fn after_tick(lake: &Lake, view: &str, after: &[String]) -> Result<Option<u64>> {
+    let Some(at) = crate::runs::ended_well(lake, after).await? else { return Ok(None) };
+    let seen = lake.state::<Kept>()?.pace.lock().unwrap().get(view).map_or(0, |p| p.tick);
+    if seen == 0 {
+        if let Some(d) = lake.cat.get::<u64>(&producer_key(&producer(view))).await? {
+            let committed = lake.cat.segments(&seg_key(d), &seg_key(d + 1)).await?.first().map_or(0, |(_, s)| s.ts_ms);
+            if committed > at {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(at))
 }
 
 /// Brings `lake`'s tables' newest changes up to date (`Kept::changed`).
@@ -1735,6 +1777,83 @@ fn diff(meta: &TableMeta, keys: &[String], old: &[RecordBatch], new: &[RecordBat
     Ok((old, new))
 }
 
+/// The rows of `v`'s source after a change the view can't take from its rows alone (`views::rework`, M18a), as of commit
+/// `at`, of the groups the change's old and new rows touch: the source then without `old` (by `_row_id`; by key when the
+/// source is a GROUP BY view's table, whose old rows are its groups as they were) and with `new`, cut to those groups as
+/// a run by key cuts them (`semi`), in the table's columns as the view's query reads it. A key that doesn't trace to the
+/// table cuts nothing, so the view's rows of these may hold more groups: the caller keeps the touched ones.
+pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], at: u64, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
+    // (the view over its source as a plain table: how the source keeps its rows, a GROUP BY view's combining read with
+    // its markers, is the source's own, read below as of `at`)
+    let planned = crate::sys::planned(&v.sql)?;
+    let ctx = crate::query::over_ctx(lake, &v.source, crate::answer::schema(&src.sql_columns())?, vec![], &planned, scope).await?;
+    kept_as_written(&ctx);
+    let plan = crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan();
+    let k = keyed(peeled(&plan)).context("a GROUP BY view's groups")?;
+    let table = scan_of(&k.low).context("a GROUP BY view of one table")?;
+    let LogicalPlan::TableScan(t) = table else { bail!("a GROUP BY view of one table") };
+    let some = |b: &[RecordBatch]| b.iter().filter(|b| b.num_rows() > 0).cloned().collect::<Vec<_>>();
+    let shaped = |p: LogicalPlan| in_place_of(table, &p);
+    let rows = |b: &[RecordBatch]| -> Result<Option<LogicalPlan>> {
+        let b = some(b);
+        if b.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(shaped(ctx.read_batches(b)?.into_unoptimized_plan())?))
+    };
+    let union = |a: LogicalPlan, b: LogicalPlan| -> Result<LogicalPlan> { Ok(LogicalPlanBuilder::from(a).union(b)?.alias(t.table_name.clone())?.build()?) };
+    // (the groups: the lowest key node's keys over the change's rows, through the nodes under it, as `touched` reads them)
+    let Some(changed) = [rows(old)?, rows(new)?].into_iter().flatten().try_fold(None, |all: Option<LogicalPlan>, p| -> Result<_> {
+        Ok(Some(match all {
+            Some(a) => union(a, p)?,
+            None => p,
+        }))
+    })?
+    else {
+        return Ok(vec![]);
+    };
+    let low = cut_scan(&k.low, &|_: &LogicalPlan| Ok(changed.clone()))?;
+    let keys: Vec<Expr> = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}"))).collect();
+    let touched = some(&ctx.execute_logical_plan(LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?).await?.collect().await?);
+    if touched.is_empty() {
+        return Ok(vec![]);
+    }
+    let touched = scan(touched)?;
+    // (the source as of `at`, with its system columns, but the old rows; then the new ones)
+    let sys = session_for(lake, &format!("SELECT {ROW_ID} FROM {}", crate::write::sql_name(&v.source)), "", Some(at), scope).await?;
+    let then = sys.table(table_ref(&v.source)).await?.alias("__then")?;
+    let by: Vec<String> = match src.merge.is_empty() {
+        true => vec![ROW_ID.to_string()],
+        false => src.key.clone(),
+    };
+    let gone = some(old);
+    let kept = match gone.is_empty() {
+        true => then,
+        false => {
+            let ids = sys.read_batches(gone)?.select(by.iter().map(|c| ident(c)).collect::<Vec<_>>())?.alias("__old")?;
+            let on: Vec<Expr> = by.iter().map(|c| same(Expr::Column(Column::new(Some("__then"), c)), Expr::Column(Column::new(Some("__old"), c)))).collect();
+            then.join_on(ids, JoinType::LeftAnti, on)?
+        }
+    };
+    let after = shaped(kept.into_unoptimized_plan())?;
+    let after = match rows(new)? {
+        Some(n) => union(after, n)?,
+        None => after,
+    };
+    Ok(ctx.execute_logical_plan(semi(&after, &k.by, &touched)?).await?.collect().await?)
+}
+
+/// The table scan a stack of single-input nodes reads.
+fn scan_of(plan: &LogicalPlan) -> Option<&LogicalPlan> {
+    match plan {
+        LogicalPlan::TableScan(_) => Some(plan),
+        _ => match plan.inputs()[..] {
+            [one] => scan_of(one),
+            _ => None,
+        },
+    }
+}
+
 /// `l IS NOT DISTINCT FROM r`: a NULL key is a group of its own.
 fn same(l: Expr, r: Expr) -> Expr {
     Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(Box::new(l), datafusion::logical_expr::Operator::IsNotDistinctFrom, Box::new(r)))
@@ -1842,7 +1961,7 @@ mod tests {
     async fn a_view_made_again_under_its_name_starts_afresh() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-rerun-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), joins: vec![] };
+        let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), suspended: false, joins: vec![] };
         let (a, b) = (made("a"), made("b"));
         let t = turn(&lake, "v", &a, None, None, false).expect("a's first turn");
         assert!(turn(&lake, "v", &b, None, None, false).is_none(), "while a's run is going, b's waits for it to end");
