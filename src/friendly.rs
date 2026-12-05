@@ -3063,7 +3063,8 @@ fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
                 match (n.as_str(), vals.len()) {
                     ("lower" | "lcase", 1) => Held::Text(t(0)?.to_lowercase()),
                     ("upper" | "ucase", 1) => Held::Text(t(0)?.to_uppercase()),
-                    ("length" | "len" | "char_length" | "character_length" | "strlen", 1) => Held::Number(t(0)?.chars().count() as f64),
+                    ("length" | "len" | "char_length" | "character_length", 1) => Held::Number(t(0)?.chars().count() as f64),
+                    ("strlen" | "octet_length", 1) => Held::Number(t(0)?.len() as f64), // (bytes, as DuckDB's strlen counts them)
                     ("starts_with" | "prefix" | "startswith", 2) => Held::Bool(t(0)?.starts_with(&t(1)?)),
                     ("ends_with" | "suffix" | "endswith", 2) => Held::Bool(t(0)?.ends_with(&t(1)?)),
                     ("contains", 2) => Held::Bool(t(0)?.contains(&t(1)?)),
