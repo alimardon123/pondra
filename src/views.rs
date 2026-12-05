@@ -82,6 +82,10 @@ pub struct View {
     /// Its query as its author wrote it, comments and line breaks kept (`authored.rs`): `SHOW CREATE` gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored: Option<crate::authored::Authored>,
+    /// Its query as written, when an extension keeps another (M8: a query with measures, whose `sql` is its grain's GROUP
+    /// BY): SHOW CREATE and the listings show it, and the extension reads it back (its measures).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defined: Option<String>,
 }
 
 /// A view that keeps each group once, when it's over (`EMIT FINAL`). Its GROUP BY has one
@@ -227,8 +231,10 @@ pub fn view_key(name: &str) -> String { format!("v/{name}") }
 impl View {
     /// Its name as it was given (an `EMIT FINAL` view's entry is `{name}$open`).
     pub fn shown<'a>(&'a self, name: &'a str) -> &'a str { self.once.as_ref().map_or(name, |o| o.into.as_str()) }
-    /// Its query as it was written (`SHOW CREATE`, the listings).
+    /// Its query as it was written, as it runs (CTEs and plain views by name): what SHOW CREATE shows is `definition`.
     pub fn query(&self) -> &str { self.written.as_deref().unwrap_or(&self.sql) }
+    /// Its query as SHOW CREATE and the listings show it: as written, when an extension keeps another (`defined`), else `query`.
+    pub fn definition(&self) -> &str { self.defined.as_deref().unwrap_or_else(|| self.query()) }
     /// Does this view follow `table`'s rows (its source, either side of a stream join, or a table
     /// its windows join when kept by key)?
     pub fn follows(&self, table: &str) -> bool {
@@ -256,6 +262,16 @@ pub fn producers(name: &str) -> Vec<String> {
     p.extend([crate::rerun::producer(name), format!("{}:deleted", crate::rerun::producer(name))]);
     p.extend(crate::matches::producers(name));
     p
+}
+
+/// What an extension keeps of a materialized view's query as written, when not the query itself (M8): a query with
+/// measures keeps its grain's GROUP BY (the semantic extension's `measures::kept`). Each answers None for a query it
+/// leaves alone; a build with none keeps every query as written.
+#[derive(Default)]
+pub struct Keeps(pub Vec<fn(&str) -> Result<Option<String>>>);
+
+impl crate::registry::Section for Keeps {
+    const NAME: &'static str = "materialized view queries";
 }
 
 /// `CREATE MATERIALIZED VIEW … WITH (lateness = '10 seconds', idle = '1 minute') AS … EMIT FINAL`,
@@ -293,6 +309,8 @@ pub struct Options {
     /// `WITH (scd = 2[, track = (…)])` without `sequence_by`, or `scd = 0`: each key's versions of that newest row, from
     /// the commits that changed it, or its first (M10b).
     pub versions: Option<crate::versions::Versions>,
+    /// Its query as written, when an extension keeps another (`Keeps`): `create` sets it.
+    pub defined: Option<String>,
 }
 
 /// How a view is kept current, when asked for: from each write's rows in its commit, refused if it
@@ -478,7 +496,7 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
         }
     }
     let delete_when = kv.get("delete_when").cloned().filter(|_| newest.is_none()); // (a history view's; a view of each key's newest row keeps its own)
-    Ok(Options { emit, sessions, join, expect, history, delete_when, once, lateness_secs, idle_secs, keep: None, refresh, lag_secs, moves, from: vec![], written: None, newest, versions })
+    Ok(Options { emit, sessions, join, expect, history, delete_when, once, lateness_secs, idle_secs, keep: None, refresh, lag_secs, moves, from: vec![], written: None, newest, versions, defined: None })
 }
 
 /// A view's key and SCD type (M10, approved 12-02 02:11): `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when
@@ -856,6 +874,21 @@ pub(crate) async fn followed(lake: &Lake, table: &str) -> Result<String> {
 /// Register view `name` (leader only): its table gets the query's output columns; a GROUP BY
 /// query makes it a merge table keyed by the group columns.
 pub async fn create(lake: &Lake, name: &str, sql: &str, mut o: Options, scope: &crate::rights::Scope) -> Result<()> {
+    // (a query an extension keeps another way, M8: one with measures keeps its grain's GROUP BY, and shows as written)
+    let mut kept = None;
+    for keep in crate::registry::get().find::<Keeps>().map_or(&[][..], |k| &k.0[..]) {
+        if let Some(q) = keep(sql)? {
+            kept = Some(q);
+            break;
+        }
+    }
+    if kept.is_some() {
+        if o.emit.is_some() || o.sessions.is_some() || o.join.is_some() || o.once || o.history.is_some() || o.delete_when.is_some() || o.newest.is_some() || o.versions.is_some() {
+            return Err(coded("0A000", "a materialized view with measures keeps them by its grain (its other columns): not with windows, sessions, a stream join, a key's newest row or history"));
+        }
+        o.defined = Some(sql.to_string());
+    }
+    let sql = kept.as_deref().unwrap_or(sql);
     let (written_in, from) = writing_in(lake, sql, scope).await?; // (its CTEs and the plain views it reads, as subqueries: a view follows a table)
     o.from = from.clone(); // (made with what `as_written` sets after it, so the view is whole in its first commit)
     o.written = (written_in != sql).then(|| sql.to_string());
@@ -895,7 +928,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     if o.once {
         return crate::once::create(lake, name, sql, o, scope).await; // (`EMIT FINAL`)
     }
-    let Options { mut emit, sessions, join, expect, history, delete_when, keep, refresh, lag_secs, moves, from, written: query_written, newest, versions, .. } = o;
+    let Options { mut emit, sessions, join, expect, history, delete_when, keep, refresh, lag_secs, moves, from, written: query_written, newest, versions, defined, .. } = o;
     // (a history view's deletes: a column of its rows saying which versions end their key; a view of each key's newest
     // row, its query ranking them, M10a: kept as its query as written says, `View::written`)
     let wrapped;
@@ -922,7 +955,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         let kept = v.rerun.as_ref().map(|r| if r.full.is_some() { Refresh::Full } else { Refresh::ByKey }).unwrap_or(Refresh::Incremental);
         let same = (v.query() == sql || v.query() == as_written) && windows(&v.emit) == windows(&emit) && gaps(&v.sessions) == gaps(&sessions) && joins(&v.join) == joins(&join) && v.expect == expect && onces(&v.once) == onces(&keep)
             && refresh.is_none_or(|r| r == kept) && v.rerun.as_ref().and_then(|r| r.lag_secs) == lag_secs && v.rerun.as_ref().map(|r| &r.moves).unwrap_or(&Default::default()) == &moves
-            && v.rerun.as_ref().and_then(|r| r.newest.as_ref()) == newest.as_ref() && v.rerun.as_ref().and_then(|r| r.versions.as_ref()) == versions.as_ref();
+            && v.rerun.as_ref().and_then(|r| r.newest.as_ref()) == newest.as_ref() && v.rerun.as_ref().and_then(|r| r.versions.as_ref()) == versions.as_ref() && v.defined == defined;
         ensure!(same, "view {name} already exists, with other SQL or options");
         return Ok(()); // (asked again, the same: a notebook cell run twice)
     }
@@ -969,7 +1002,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     // Its query run again (ADR-056, ADR-059) when asked, or when the rows alone can't keep it: by
     // key when it can be (`median`, …), else whole (`ORDER BY … LIMIT`, a window, `now()`, …).
     let plain = emit.is_none() && keep.is_none() && history.is_none() && expect.is_empty();
-    let rerun = |how: crate::rerun::How, why: Option<String>| crate::rerun::create(lake, name, written, &source, &src, upstream.as_ref(), &plan, how, why, lag_secs, moves.clone(), from.clone(), query_written.clone(), newest.clone(), versions.clone(), scope);
+    let rerun = |how: crate::rerun::How, why: Option<String>| crate::rerun::create(lake, name, written, &source, &src, upstream.as_ref(), &plan, how, why, lag_secs, moves.clone(), from.clone(), query_written.clone(), newest.clone(), versions.clone(), defined.clone(), scope);
     let whole = |why: String| rerun(crate::rerun::How::Full, Some(format!("{why}: the whole query is run again")));
     if let Some(how) = refresh.filter(|r| *r != Refresh::Incremental) {
         ensure!(plain, "a view that runs its query again writes its rows as it works them out: not with windows, EMIT FINAL, history or checks");
@@ -1161,7 +1194,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         Some(w) if keep.is_none() => Some(w),
         _ => finish.is_some().then(|| written.to_string()),
     };
-    puts.push((view_key(name), json(&View { source, sql: sql.into(), emit, sessions: None, ids, join: None, fill, expect, once: keep, written, rerun: None, matches: None, from, authored: None, looks_up })));
+    puts.push((view_key(name), json(&View { source, sql: sql.into(), emit, sessions: None, ids, join: None, fill, expect, once: keep, written, rerun: None, matches: None, from, authored: None, looks_up, defined })));
     lake.cat.commit(puts, &[]).await
 }
 
@@ -1364,7 +1397,7 @@ async fn create_sessions(lake: &Lake, name: &str, sql: &str, source: String, src
     let mut sql_types = crate::write::query_types(lake, &with, &names, scope).await;
     sql_types.extend(crate::column_types::held_in(out.fields()));
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.tiered = lake.visible(); entry };
-    let view = View { source, sql: sql.into(), emit: None, sessions: Some(s), ids: false, join: None, fill: None, expect: vec![], once: None, written: None, rerun: None, matches: None, from, authored: None, looks_up: vec![] };
+    let view = View { source, sql: sql.into(), emit: None, sessions: Some(s), ids: false, join: None, fill: None, expect: vec![], once: None, written: None, rerun: None, matches: None, from, authored: None, looks_up: vec![], defined: None };
     lake.cat.commit(vec![(view_key(name), json(&view)), (table_key(name), json(&meta))], &[]).await
 }
 
@@ -3148,7 +3181,7 @@ async fn create_join(lake: &Lake, name: &str, sql: &str, source: String, mut j: 
     let mut sql_types = crate::write::query_types(lake, sql, &names, scope).await;
     sql_types.extend(crate::column_types::held_in(planned.fields()));
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.tiered = now; entry };
-    let view = View { source, sql: sql.into(), emit: None, sessions: None, ids: false, join: Some(j), fill: None, expect: vec![], once: None, written, rerun: None, matches: None, from, authored: None, looks_up: vec![] };
+    let view = View { source, sql: sql.into(), emit: None, sessions: None, ids: false, join: Some(j), fill: None, expect: vec![], once: None, written, rerun: None, matches: None, from, authored: None, looks_up: vec![], defined: None };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (view_key(name), json(&view)), (producer_key(&format!("join:{name}")), json(&now))], &[]).await
 }
 
@@ -3313,7 +3346,7 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, scope: &crate::rights
         ("checks", std::sync::Arc::new(views.iter().map(|(_, v)| v.expect.len() as i64).collect::<Int64Array>())),
         ("late_rows", std::sync::Arc::new(views.iter().map(|(_, v)| (v.once.is_some() || v.matches.is_some()).then(|| late(v))).collect::<Int64Array>())),
         ("error", s(&|_, (n, v)| code_for_caller(scope, || if v.rerun.is_some() { crate::rerun::failing(lake, n, identity(v)) } else { failing(lake, n, identity(v)) }).flatten())), // (an error names tables and keys: S27)
-        ("definition", s(&|_, (_, v)| code_for_caller(scope, || shown(v.query())))),
+        ("definition", s(&|_, (_, v)| code_for_caller(scope, || shown(v.definition())))),
     ])?;
     let all: Vec<(&String, &View, &Expect)> = views.iter().flat_map(|(n, v)| v.expect.iter().map(move |e| (n, v, e))).collect();
     let e = |f: &dyn Fn(&(&String, &View, &Expect)) -> String| std::sync::Arc::new(all.iter().map(|x| Some(f(x))).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef;
@@ -3456,7 +3489,7 @@ mod tests {
     fn a_dropped_row_is_kept_naming_its_first_rule_and_its_run() -> Result<()> {
         use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
         let e = |name: &str, check: &str, on| Expect { name: name.into(), check: check.into(), on };
-        let v = View { source: "t".into(), sql: String::new(), emit: None, sessions: None, ids: false, join: None, fill: Some(Fill { id: "f1".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![],
+        let v = View { source: "t".into(), sql: String::new(), emit: None, sessions: None, ids: false, join: None, fill: Some(Fill { id: "f1".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None,
             expect: vec![e("positive", "amount > 0", OnViolation::Drop), e("small", "amount < 10", OnViolation::Drop), e("seen", "amount <> 5", OnViolation::Keep)] };
         let rows = RecordBatch::try_from_iter(vec![("id", Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef), ("amount", Arc::new(Int64Array::from(vec![-1, 5, 50, 2])) as ArrayRef)])?;
         let (kept, counts, rejected) = expected("v", &v, rows.clone(), false, "load-1")?;
