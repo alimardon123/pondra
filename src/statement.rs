@@ -41,8 +41,9 @@ pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'
     let sent = req.sql.clone();
     let spread = how.spread == Some("1"); // (its writes' shuffles too: `spmd::SPREAD`)
     // (boxed: a statement's work held inline made every door's future several MB, and a Flight script's GetFlightInfo
-    // overflowed its worker's 8 MB stack, moving it from frame to frame, 12-02: `flight::kept` under `auth::reading`)
-    let answer = crate::spmd::SPREAD.scope(spread, Box::pin(crate::context::scope(run_in(app, req, how, who, takes)))).await.map_err(|e| crate::parsed::located(&sent, e))?;
+    // overflowed its worker's 8 MB stack, moving it from frame to frame, 12-02: `flight::kept` under `auth::reading`. Boxed
+    // where it is made, before the scopes take it by value, each holding it again)
+    let answer = crate::spmd::SPREAD.scope(spread, crate::context::scope(Box::pin(run_in(app, req, how, who, takes)))).await.map_err(|e| crate::parsed::located(&sent, e))?;
     acked(app, &sent).await?;
     Ok(answer)
 }
@@ -131,7 +132,8 @@ async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, 
         return Ok(Ran::Plain(Some(answer)));
     }
     if req.params.is_empty() && req.tables.is_empty() && req.views.is_empty() {
-        if let Some(ran) = one_statement(app, &req.sql, &how, &who, takes, as_sent).await? {
+        // (boxed: its 30 KB held inline was copied with every key lookup's future, which `point_first` answered)
+        if let Some(ran) = Box::pin(one_statement(app, &req.sql, &how, &who, takes, as_sent)).await? {
             return Ok(ran);
         }
     }
@@ -189,17 +191,18 @@ async fn one_statement(app: &App, sql: &str, how: &How<'_>, who: &Who, takes: Ta
     };
     if plain && !crate::txn::open() {
         crate::query::mark("request read and checked");
-        let answer = audit::statement(app, who.by.as_ref(), &sent, query(app, &one, how, who.files, &who.scope, takes)).await; // (the audit log and history keep it as it was sent)
+        // (the audit log and history keep it as it was sent; `query` boxed where made, as each layer that takes a future holds it)
+        let answer = audit::statement(app, who.by.as_ref(), &sent, Box::pin(query(app, &one, how, who.files, &who.scope, takes))).await;
         return answer.map(|a| Some(Ran::Plain(a))).map_err(place);
     }
     crate::dialect_stmts::refused(sql)?; // (as `routines::script` refuses another database's statement)
     if plain {
-        let read = routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), &sent, async {
+        let read = routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), &sent, Box::pin(async {
             match crate::txn::locked_read(app, &one.text, &who.scope).await? {
                 Some(rows) => Ok(Some(written(rows, takes, &app.lake)?.1)),
                 None => query(app, &one, how, who.files, &who.scope, takes).await,
             }
-        });
+        }));
         return crate::authored::sent(&sent, read).await.map(|a| Some(Ran::Plain(a))).map_err(place);
     }
     // (from its first word, as a script's statement is: its leading comment is no part of what is audited and kept in

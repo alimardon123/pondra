@@ -564,11 +564,13 @@ impl Backend {
     /// through the statement path every door takes (`pipelined`: `statement::run` acks what it runs as its session asked;
     /// the door's own SHOW, COPY TO and DEALLOCATE write nothing to wait for); in one, and a transaction's own words
     /// anywhere, by the door's chain (`chain`), acked here, until 3c-2 moves them too.
+    /// (The chain boxed where it is made: held inline, its 33 KB rode in every statement's future, which `caught` boxes,
+    /// copied at each move. Each future here is kept a few KB: a statement's heavy, rare branches are boxed where made.)
     async fn run(&self, user: &str, sql: &str, format: &Format) -> PgWireResult<Response> {
         if !crate::txn::open() && !controls(sql) {
             return self.pipelined(user, sql, format).await;
         }
-        let answer = self.chain(user, sql, format).await?;
+        let answer = Box::pin(self.chain(user, sql, format)).await?;
         crate::statement::acked(&self.app, sql).await.map_err(self.err())?; // (a session that asked for durable acks)
         Ok(answer)
     }
@@ -743,7 +745,8 @@ impl Backend {
             self.guarded(sql, async move { Ok(r) }).await
         } else if let Some(copy) = Copy::of(sql) {
             // (its query reads Postgres's catalog as `piped`'s do: `current_user` this connection's, rewritten once, by `over_http`)
-            self.guarded(sql, async move { crate::pg_catalog::speaking_as(user, false, self.copy_out(copy?)).await }).await
+            // (boxed: a future `guarded` takes by value is held at each layer it passes, its 19 KB made the door's 580 KB)
+            self.guarded(sql, Box::pin(async move { crate::pg_catalog::speaking_as(user, false, self.copy_out(copy?)).await })).await
         } else if self.protocols_only(forget.as_ref()) {
             self.guarded(sql, async { Ok(Response::Execution(tag(&Kind::new("DEALLOCATE"), None))) }).await
         } else {
@@ -828,7 +831,7 @@ impl Backend {
         let crate::answer::Whole { schema, rows: batches, status } = whole;
         let schema = match batches.first() {
             Some(b) => b.schema(),
-            None if schema.fields().is_empty() && status.kind.is_none() => self.planned_columns(sql, user).await?,
+            None if schema.fields().is_empty() && status.kind.is_none() => Box::pin(self.planned_columns(sql, user)).await?, // (rare, and planning's future is big: boxed)
             None => schema,
         };
         let schema = crate::pg_types::typed(&schema, &self.shape_of(sql).await);
@@ -1413,7 +1416,8 @@ fn session_command(sql: &str) -> Option<Response> {
         "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" if !commented => {
             Some(Response::Execution(tag(&Kind::new(first.clone()), None)))
         }
-        "SHOW" if show_column(sql).is_some() && crate::routines::show(sql).is_none() && !shows_create(sql) => {
+        // (a SHOW the registry refuses, 1.1's SHOW PIPELINES, is the front's to refuse: `refusals.rs`)
+        "SHOW" if show_column(sql).is_some() && crate::routines::show(sql).is_none() && !shows_create(sql) && crate::refusals::refusal_in(crate::registry::get(), sql).is_none() => {
             let (name, column) = show_column(sql)?;
             // (a setting a session may set, as SHOW says it everywhere: `set::now`; but the language, which a session here
             // reads as Pondra's SQL until it sets its own, whatever the node's: `set::own_language`)
@@ -3008,7 +3012,7 @@ mod tests {
     #[test]
     fn the_door_answers_only_a_show_and_a_word_that_does_nothing() {
         for sql in ["SET x = 1", "RESET x", "CLOSE c", "DEALLOCATE p", "SELECT 1", "/* dbt */ COMMIT", "BEGIN IF 1 = 1 THEN SELECT 1; END IF; END", "START CALL p()",
-                    "SHOW USERS", "SHOW CREATE TABLE t", "SHOW search_path", "SHOW ack", "SHOW TABLES"] {
+                    "SHOW USERS", "SHOW CREATE TABLE t", "SHOW search_path", "SHOW ack", "SHOW TABLES", "SHOW PIPELINES"] {
             assert!(session_command(sql).is_none(), "{sql}"); // (the front's SHOWs: `routines::show`, `set::show`, `objects::show_create`)
         }
         assert!(matches!(session_command("SHOW TRANSACTION ISOLATION LEVEL"), Some(Response::Query(_))));
