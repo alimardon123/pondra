@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Step 11's speed gate on the cluster's machines: TPC-H then TPC-DS at SF $SF (10), each on a lake of its own, every
 # query spread from node 0 (steps at once) and from node 1 (started with PONDRA_DEBUG_STEPPED=1: one after another),
-# best of 2 each in turns, and once on one node for the answer (tools/cloud/steps_gate.py).
+# and on one node alone for the answer, best of 2 each in turns (tools/cloud/steps_gate.py).
 #
 #   nohup bash tools/cloud/steps_gate.sh > ~/out/gate.log 2>&1 &
 #
