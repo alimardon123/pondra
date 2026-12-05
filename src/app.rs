@@ -276,6 +276,7 @@ impl App {
             return crate::pg_catalog::over_http(&self.lake, query, scope).await; // (a request that speaks Postgres, reading its catalog: `?catalog=postgres`)
         }
         let start = crate::clock::Instant::now();
+        add(&m.begun, 1); // (the foreground the pacer watches: `pace::slice`)
         crate::history::read_at(self.lake.visible()); // (its answer again: `t AT (VERSION => n)`)
         let explained = crate::explain::asked(query);
         let top = top && !explained; // (an explained query's operators' rows are kept whole)

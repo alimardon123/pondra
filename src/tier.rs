@@ -182,6 +182,10 @@ pub async fn all_to_files(lake: &Lake, table: &str, upto: u64, nodes: &[String],
 /// Returns whether anything changed.
 const MERGE_BYTES: u64 = 256 << 20; // input a merge job takes at most
 
+/// Has a table's tidying fallen behind its writes (R1)? Small files past twice a merge's width (8), or as many generations of
+/// a keyed table's files: then its merges and compactions aren't held back by the pacer (`pace`), so they keep up.
+fn behind(small: usize, generations: usize) -> bool { small >= 16 || generations >= 16 }
+
 /// `now_anyway` (`CHECKPOINT`): a keyed table that publishes is compacted whatever it holds, so
 /// other engines see its rows as they are now.
 pub async fn maintain(lake: &Lake, table: &str, nodes: &[String], me: &str, now_anyway: bool) -> Result<bool> {
@@ -196,15 +200,20 @@ pub async fn maintain(lake: &Lake, table: &str, nodes: &[String], me: &str, now_
     let small: Vec<DataFile> = meta.files.iter().filter(|f| f.bytes < 64 << 20 && f.rows < 4_000_000).cloned().collect();
     let generations = meta.files.iter().map(|f| f.ord).collect::<std::collections::BTreeSet<_>>().len();
     let stale = now_anyway && !meta.publish.is_empty() && (generations > 1 || meta.files.iter().any(|f| !f.whole)) || !meta.key.is_empty() && !older.is_empty();
-    let changed = if !meta.key.is_empty() && (generations >= 8 || stale) {
+    // (its merges and compactions wait out the pacer's rest while the node's foreground runs, unless it fell behind or the
+    // work is asked for now: `pace`, R1)
+    let paced = !now_anyway && !checking && !stale && !lake.node.pacer.due() && !behind(small.len(), generations);
+    let changed = if paced {
+        false
+    } else if !meta.key.is_empty() && (generations >= 8 || stale) {
         // Tables other engines read compact fully (they see keyed tables as of their last full
         // compaction); the rest merge size-tiered runs.
         let run = if meta.publish.is_empty() { run(&meta.files) } else { meta.files.clone() };
-        let job = match run.len() == meta.files.len() {
-            true => Kind::Compact { upto: meta.tiered, rows: 0 }, // everything: one row per key, deletes dropped
-            false => Kind::Squash { files: run.clone() },
+        let (job, kind) = match run.len() == meta.files.len() {
+            true => (Kind::Compact { upto: meta.tiered, rows: 0 }, "compact"), // everything: one row per key, deletes dropped
+            false => (Kind::Squash { files: run.clone() }, "squash"),
         };
-        let (history, merged): (Vec<DataFile>, Vec<DataFile>) = deal(lake, vec![Job::new(table, &meta, job)], nodes, me).await?.into_iter().partition(|f| f.until > 0);
+        let (history, merged): (Vec<DataFile>, Vec<DataFile>) = crate::pace::slice(&lake.node, kind, deal(lake, vec![Job::new(table, &meta, job)], nodes, me)).await?.into_iter().partition(|f| f.until > 0);
         meta.versions.extend(history);
         let new: Vec<String> = merged.iter().map(|f| f.path.clone()).collect();
         replace(&mut meta, &run, merged);
@@ -245,14 +254,14 @@ pub async fn maintain(lake: &Lake, table: &str, nodes: &[String], me: &str, now_
         groups.extend(meta.files.iter().filter(|f| (mostly_deleted(f) || older.contains(&f.path)) && !merged.contains(&f.path)).map(|f| vec![f.clone()]));
         if !groups.is_empty() {
             let jobs = groups.iter().map(|g| Job::new(table, &meta, Kind::Merge { files: g.clone() })).collect();
-            let merged = deal(lake, jobs, nodes, me).await?;
+            let merged = crate::pace::slice(&lake.node, "merge", deal(lake, jobs, nodes, me)).await?;
             replace(&mut meta, &groups.concat(), merged);
         }
         !groups.is_empty()
     } else {
         false
     };
-    let changed = match meta.versions.is_empty() {
+    let changed = match meta.versions.is_empty() || paced {
         true => changed,
         false => tidy_history(lake, table, &mut meta, nodes, me).await? || changed,
     };
@@ -470,7 +479,7 @@ async fn tidy_history(lake: &Lake, table: &str, meta: &mut TableMeta, nodes: &[S
             left = (left.0.max(v), left.1.max(ms));
         }
         let jobs = runs.iter().map(|r| Job::new(table, meta, Kind::History { files: r.clone(), from })).collect();
-        let merged = deal(lake, jobs, nodes, me).await?;
+        let merged = crate::pace::slice(&lake.node, "history", deal(lake, jobs, nodes, me)).await?;
         let old: std::collections::HashSet<String> = runs.concat().into_iter().map(|f| f.path).collect();
         meta.versions.retain(|f| !old.contains(&f.path));
         meta.garbage.extend(old.into_iter().map(|p| (p, now)));
@@ -553,7 +562,7 @@ pub async fn purge(lake: &Lake, table: &str, nodes: &[String], me: &str, retain_
             }
         }
         let jobs = groups.into_iter().map(|files| Job::new(table, &meta, Kind::Positions { files, gone: gone.clone(), after, upto })).collect();
-        for f in deal(lake, jobs, nodes, me).await? {
+        for f in crate::pace::slice(&lake.node, "positions", deal(lake, jobs, nodes, me)).await? { // (timed, never held back: a change's purge)
             if let Some(mine) = meta.files.iter_mut().find(|m| m.path == f.path) {
                 *mine = f; // (the same file, with the positions deleted from it)
             }
@@ -2413,4 +2422,43 @@ mod tests {
         }
         out
     }
+
+    /// A round's merges wait out the pacer's rest while the node's foreground runs (`pace`, R1), unless the table fell
+    /// behind its writes: its small files past twice a merge's width are merged at once.
+    #[tokio::test]
+    async fn merges_wait_out_the_pacers_rest_unless_the_table_fell_behind() -> Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        let dir = std::env::temp_dir().join(format!("pondra-paced-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "t", r#"{"columns": [["id", "Int64"]]}"#).await?;
+        let rows = RecordBatch::try_from_iter(vec![("id", std::sync::Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef)])?;
+        let add = |n: usize| {
+            let (lake, rows) = (&lake, rows.clone());
+            async move {
+                let mut meta = lake.cat.get::<TableMeta>(&table_key("t")).await?.unwrap();
+                for _ in 0..n {
+                    let stream = Box::pin(RecordBatchStreamAdapter::new(rows.schema(), futures::stream::iter([Ok::<_, datafusion::error::DataFusionError>(rows.clone())])));
+                    meta.files.extend(write_stream(lake, "t", stream, 1000, &[], None).await?);
+                }
+                lake.cat.commit(vec![(table_key("t"), json(&meta))], &[]).await?;
+                Ok::<_, anyhow::Error>(meta.files.len())
+            }
+        };
+        let me = ["me".to_string()];
+        assert_eq!(add(8).await?, 8);
+        lake.node.pacer.hold(std::time::Duration::from_secs(600)); // (a merge just ran beside the node's statements)
+        assert!(!maintain(&lake, "t", &me, "me", false).await?, "eight small files: their merge waits");
+        assert!(maintain(&lake, "t", &me, "me", true).await?, "asked for now (CHECKPOINT): it doesn't wait");
+        assert_eq!(lake.cat.get::<TableMeta>(&table_key("t")).await?.unwrap().files.len(), 1);
+        assert_eq!(add(15).await?, 16, "the merged file and fifteen small ones");
+        assert!(maintain(&lake, "t", &me, "me", false).await?, "behind: merged though the rest runs");
+        let after = lake.cat.get::<TableMeta>(&table_key("t")).await?.unwrap();
+        assert!(after.files.len() < 16 && after.files.iter().map(|f| f.rows).sum::<u64>() == 46, "{:?}", after.files.iter().map(|f| f.rows).collect::<Vec<_>>());
+        assert!(lake.node.pacer.times().iter().any(|(k, ran, _)| *k == "merge" && *ran > 0.0), "the merges' time is counted");
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
 }
