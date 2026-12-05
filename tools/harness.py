@@ -4167,8 +4167,9 @@ def refreshed():
         "REFRESH MATERIALIZED VIEW: a view that runs its query again runs now, past an hour's lag, and answers once it has; one kept in each commit at once; a table, extra words, a missing word refused":
             asked_now == [[{"n": 0}], [{"n": 1}], [200, 200, 400, 400, 400, 404]],
         "what follows it takes its rows back": follows,
-        "pondra.flows: refresh 'full', why, and every table it follows": all(listed[n]["refresh"] == "full" for n in FULL_VIEWS)
-            and "ORDER BY" in listed["top"]["reason"] and "window" in listed["ranks"]["reason"] and "DISTINCT" in listed["kinds"]["reason"]
+        # (a SELECT DISTINCT is kept from each write since M18c2, #1237: `kinds` stays beside them, read == its query)
+        "pondra.flows: refresh 'full', why, and every table it follows": all(listed[n]["refresh"] == "full" for n in FULL_VIEWS if n != "kinds")
+            and "ORDER BY" in listed["top"]["reason"] and "window" in listed["ranks"]["reason"] and listed["kinds"]["refresh"] == "incremental"
             and "twice" in listed["above"]["reason"] and "median()" in listed["by_tier"]["reason"] and "asked" in listed["asked"]["reason"]
             and sorted(listed["by_tier"]["follows"].split(", ")) == ["orders", "tiers"] and listed["by_tier"]["kind"] == "aggregate"
             and listed["price_med"]["follows"] == "prices" and "keyed" in listed["price_med"]["reason"],
