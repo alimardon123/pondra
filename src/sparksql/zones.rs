@@ -2,8 +2,8 @@
 //! it (UTC's microseconds), so the session's zone matters only where Spark reads wall-clock time as an instant, or an
 //! instant as wall-clock time (l2-wip/spark-tz-plan.md):
 //! - `spark_wall(x, zone)`: a TIMESTAMP as its wall-clock time in `zone` (what `hour`, `date_format`, `to_date` and a
-//!   shown row read); a date or text is wall-clock time already, and is as it was, as anything else is (a number a cast
-//!   to text reads).
+//!   shown row read), and a timestamp inside a struct, an array or a map too (one zone for the whole value); a date or
+//!   text is wall-clock time already, and is as it was, as anything else is (a number a cast to text reads).
 //! - `spark_instant(x, zone)`: wall-clock time in `zone` as its instant: a TIMESTAMP's own fields (what `date_trunc`
 //!   makes of `spark_wall`'s), a date's midnight, or text's date and time (`'2015-07-22 10:00:00'`); text that names its
 //!   own zone or offset (`…Z`, `…+02:00`) is that instant.
@@ -15,7 +15,7 @@
 //! in an overlap as the earlier instant, as Java's `ZonedDateTime.of` reads them.
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Utc};
 use datafusion::arrow::array::timezone::Tz;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, TimestampMicrosecondArray};
+use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, FixedSizeListArray, LargeListArray, ListArray, MapArray, StructArray, TimestampMicrosecondArray};
 use datafusion::arrow::compute::kernels::cast_utils::string_to_datetime;
 use datafusion::arrow::datatypes::{DataType, Date32Type, Float64Type, Int64Type, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::{exec_err, plan_err, Result};
@@ -110,6 +110,59 @@ fn naive(micros: i64) -> std::result::Result<NaiveDateTime, String> {
     DateTime::from_timestamp_micros(micros).map(|d| d.naive_utc()).ok_or_else(|| format!("{micros} microseconds since 1970 is no timestamp"))
 }
 
+/// Whether a type is a microsecond timestamp, or holds one at any depth (what `walled` converts).
+fn holds_timestamp(t: &DataType) -> bool {
+    match t {
+        DataType::Timestamp(TimeUnit::Microsecond, _) => true,
+        DataType::Struct(fields) => fields.iter().any(|f| holds_timestamp(f.data_type())),
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::Map(f, _) => holds_timestamp(f.data_type()),
+        _ => false,
+    }
+}
+
+/// `xs` with each microsecond timestamp inside it, at any depth, as its wall-clock time in `tz`: the same type, nulls,
+/// offsets and field names; a timestamp of another unit, or a type with none, is as it is.
+fn walled(xs: &ArrayRef, tz: &Tz) -> std::result::Result<ArrayRef, String> {
+    if !holds_timestamp(xs.data_type()) {
+        return Ok(xs.clone());
+    }
+    let nulls = xs.nulls().cloned();
+    let out: ArrayRef = match xs.data_type() {
+        DataType::Timestamp(TimeUnit::Microsecond, leaf_zone) => {
+            let leaves = xs.as_primitive::<TimestampMicrosecondType>();
+            let mut out = Vec::with_capacity(leaves.len());
+            for (r, &us) in leaves.values().iter().enumerate() {
+                out.push(if leaves.is_null(r) { us } else { wall(naive(us)?, tz).and_utc().timestamp_micros() });
+            }
+            Arc::new(TimestampMicrosecondArray::try_new(out.into(), nulls).map_err(|e| e.to_string())?.with_timezone_opt(leaf_zone.clone()))
+        }
+        DataType::Struct(fields) => {
+            let columns = xs.as_struct().columns().iter().map(|c| walled(c, tz)).collect::<std::result::Result<Vec<_>, _>>()?;
+            Arc::new(StructArray::try_new(fields.clone(), columns, nulls).map_err(|e| e.to_string())?)
+        }
+        DataType::List(field) => {
+            let list = xs.as_list::<i32>();
+            Arc::new(ListArray::try_new(field.clone(), list.offsets().clone(), walled(list.values(), tz)?, nulls).map_err(|e| e.to_string())?)
+        }
+        DataType::LargeList(field) => {
+            let list = xs.as_list::<i64>();
+            Arc::new(LargeListArray::try_new(field.clone(), list.offsets().clone(), walled(list.values(), tz)?, nulls).map_err(|e| e.to_string())?)
+        }
+        DataType::FixedSizeList(field, size) => {
+            let list = xs.as_fixed_size_list();
+            Arc::new(FixedSizeListArray::try_new(field.clone(), *size, walled(list.values(), tz)?, nulls).map_err(|e| e.to_string())?)
+        }
+        DataType::Map(field, ordered) => {
+            let map = xs.as_map();
+            let entries: ArrayRef = Arc::new(map.entries().clone());
+            let entries = walled(&entries, tz)?;
+            Arc::new(MapArray::try_new(field.clone(), map.offsets().clone(), entries.as_struct().clone(), nulls, *ordered).map_err(|e| e.to_string())?)
+        }
+        _ => xs.clone(),
+    };
+    Ok(out)
+}
+
 impl SparkZone {
     /// One value's answer in microseconds: `x` is row `r` of `xs`.
     fn one(&self, xs: &ArrayRef, r: usize, tz: &Tz, pattern: Option<&str>) -> std::result::Result<Option<i64>, String> {
@@ -130,6 +183,30 @@ impl SparkZone {
             },
             (t, _) => return Err(format!("{} reads a timestamp, a date or text, not {t}", self.name)),
         }))
+    }
+}
+
+impl SparkZone {
+    /// A nested value (a struct, an array or a map holding a timestamp) as `spark_wall` reads it: each timestamp in it
+    /// as its wall-clock time in one zone, the value's (a NULL zone's is an all-NULL result of its type).
+    fn walled_value(&self, args: &ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let n = args.number_rows;
+        let zones = args.args[1].to_array(n)?;
+        let zones = zones.as_string::<i32>();
+        if n > 0 && !(0..n).all(|r| zones.is_null(r) == zones.is_null(0) && (zones.is_null(r) || zones.value(r) == zones.value(0))) {
+            return exec_err!("{} of a nested value takes one zone", self.name);
+        }
+        if n == 0 || zones.is_null(0) {
+            return Ok(ColumnarValue::Array(new_null_array(&args.args[0].data_type(), n)));
+        }
+        let tz = match zone(zones.value(0)) {
+            Ok(tz) => tz,
+            Err(why) => return exec_err!("{}: {why}", self.name),
+        };
+        match walled(&args.args[0].to_array(n)?, &tz) {
+            Ok(xs) => Ok(ColumnarValue::Array(xs)),
+            Err(why) => exec_err!("{}: {why}", self.name),
+        }
     }
 }
 
@@ -165,7 +242,10 @@ impl ScalarUDFImpl for SparkZone {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let n = args.number_rows;
         if self.way == Way::Wall && !matches!(args.args[0].data_type(), DataType::Timestamp(..)) {
-            return Ok(args.args[0].clone());
+            return match holds_timestamp(&args.args[0].data_type()) {
+                true => self.walled_value(&args),
+                false => Ok(args.args[0].clone()),
+            };
         }
         let xs = args.args[0].to_array(n)?;
         let zones = args.args[1].to_array(n)?;
@@ -385,5 +465,44 @@ mod tests {
         let pattern = crate::dialect_fns::java_format("yyyy-MM-dd HH:mm:ss").unwrap();
         assert_eq!(text_instant("2015-04-08 12:12:12", &la, Some(&pattern)), Ok(1_428_520_332_000_000));
         assert!(text_instant("2015-04-08", &la, Some(&pattern)).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_timestamp_inside_a_struct_an_array_or_a_map_is_wall_clock_time_too() {
+        use datafusion::arrow::array::{Array, AsArray};
+        use datafusion::arrow::datatypes::TimestampMicrosecondType;
+        use datafusion::arrow::record_batch::RecordBatch;
+        let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
+        async fn run(ctx: &datafusion::prelude::SessionContext, sql: &str) -> RecordBatch {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap().remove(0)
+        }
+        // (a microsecond timestamp: DataFusion's TIMESTAMP literal is nanoseconds, which a nested value keeps)
+        let ts = |text: &str| format!("arrow_cast(TIMESTAMP '{text}', 'Timestamp(Microsecond, None)')");
+        let la = "'America/Los_Angeles'";
+        let struct_of = format!("named_struct('t', {})", ts("2024-01-01 18:00:00"));
+        let array_of = format!("make_array({})", ts("2024-07-01 18:00:00"));
+        let map_of = format!("map(['k'], [{}])", ts("2024-01-01 18:00:00"));
+
+        let s = run(&ctx, &format!("SELECT spark_wall({struct_of}, {la}) AS s")).await;
+        let t = s.column(0).as_struct().column_by_name("t").unwrap().as_primitive::<TimestampMicrosecondType>().value(0);
+        assert_eq!(t, utc("2024-01-01 10:00:00"));
+        let a = run(&ctx, &format!("SELECT spark_wall({array_of}, {la}) AS a")).await;
+        let a = a.column(0).as_list::<i32>().value(0);
+        assert_eq!(a.as_primitive::<TimestampMicrosecondType>().value(0), utc("2024-07-01 11:00:00")); // (PDT, -07:00)
+        let m = run(&ctx, &format!("SELECT spark_wall({map_of}, {la}) AS m")).await;
+        let m = m.column(0).as_map();
+        assert_eq!(m.entries().column(1).as_primitive::<TimestampMicrosecondType>().value(0), utc("2024-01-01 10:00:00"));
+
+        let nulls = run(&ctx, &format!("SELECT spark_wall(CASE WHEN 1 = 0 THEN {struct_of} END, {la}) AS s")).await;
+        assert!(nulls.column(0).is_null(0));
+
+        for (sql, plain) in [
+            (format!("SELECT spark_wall({struct_of}, {la}) AS x"), format!("SELECT {struct_of} AS x")),
+            (format!("SELECT spark_wall({array_of}, {la}) AS x"), format!("SELECT {array_of} AS x")),
+            (format!("SELECT spark_wall({map_of}, {la}) AS x"), format!("SELECT {map_of} AS x")),
+        ] {
+            let (walled, input) = (run(&ctx, &sql).await, run(&ctx, &plain).await);
+            assert_eq!(walled.schema().field(0).data_type(), input.schema().field(0).data_type(), "{sql}");
+        }
     }
 }

@@ -121,6 +121,9 @@ def _rekey(sql, name, new):
 
 # ---------------------------------------------------------------- columns
 
+_ARITHMETIC = {"+": "spark_add", "-": "spark_subtract", "*": "spark_multiply"}  # (the node's forms of Spark's `+`, `-` and `*`)
+
+
 class Column:
     """A PySpark column: its SQL, and the name PySpark gives it."""
 
@@ -139,6 +142,8 @@ class Column:
     def _op(self, op, other, right=False, label=None):
         o = other if isinstance(other, Column) else _lit(other)
         a, b = (o, self) if right else (self, o)
+        if op in _ARITHMETIC:  # (Spark's, which raise where whole numbers overflow, as ANSI's do; the node's wrap)
+            return Column(f"{_ARITHMETIC[op]}({a.sql}, {b.sql})", f"({a._name} {op} {b._name})")
         return Column(f"({a.sql} {op} {b.sql})", f"({a._name} {label or op} {b._name})")
 
     __add__ = lambda s, o: s._op("+", o)
@@ -157,7 +162,7 @@ class Column:
     __and__ = lambda s, o: s._op("AND", o)
     __or__ = lambda s, o: s._op("OR", o)
     __invert__ = lambda s: Column(f"(NOT {s.sql})", f"(NOT {s._name})")
-    __neg__ = lambda s: Column(f"(- {s.sql})", f"(- {s._name})")
+    __neg__ = lambda s: Column(f"negative({s.sql})", f"negative({s._name})")  # (Spark's, which raises where it overflows)
 
     def __truediv__(self, o):  # (Spark's `/`, the node's own: a double of whole numbers, a DECIMAL of decimals)
         o = o if isinstance(o, Column) else _lit(o)
@@ -967,6 +972,20 @@ def _converts(t):
     return pa.types.is_struct(t) or pa.types.is_map(t) or pa.types.is_binary(t) or pa.types.is_large_binary(t)
 
 
+def _holds_timestamp(t):
+    """Whether a value of Arrow type `t` is a timestamp, or holds one (in a struct, a list or a map), at any depth."""
+    import pyarrow as pa
+    if pa.types.is_timestamp(t):
+        return True
+    if pa.types.is_struct(t):
+        return any(_holds_timestamp(f.type) for f in t)
+    if pa.types.is_list(t) or pa.types.is_large_list(t) or pa.types.is_fixed_size_list(t):
+        return _holds_timestamp(t.value_type)
+    if pa.types.is_map(t):
+        return _holds_timestamp(t.key_type) or _holds_timestamp(t.item_type)
+    return False
+
+
 def _py(v, t):
     """A value of Arrow type `t` as PySpark's Python value: a struct a Row (its fields by name), a map a dict,
     binary a bytearray."""
@@ -1605,17 +1624,18 @@ class DataFrame:
 
     def _shown(self):
         """The frame as its rows leave it: in a session zone that isn't UTC, each TIMESTAMP column as its wall-clock time
-        there (`spark_wall`), as Spark shows and collects them. (A timestamp in a struct or an array is UTC's.)"""
+        there (`spark_wall`), as Spark shows and collects them; a timestamp inside a struct, an array or a map is walled in
+        that zone too."""
         from . import functions as F
         frame, zone = self._settled(), F._session_zone()
         if zone is None:
             return frame
         fields = list(frame.schema)
         names = [f.name for f in fields]
-        if not any(str(f.type).startswith("timestamp") for f in fields) or len(set(names)) != len(names):
+        if not any(_holds_timestamp(f.type) for f in fields) or len(set(names)) != len(names):
             return frame
         z = _literal(zone)
-        cols = ", ".join(f"spark_wall({_quote(f.name)}, {z}) AS {_quote(f.name)}" if str(f.type).startswith("timestamp") else _quote(f.name)
+        cols = ", ".join(f"spark_wall({_quote(f.name)}, {z}) AS {_quote(f.name)}" if _holds_timestamp(f.type) else _quote(f.name)
                          for f in fields)
         return frame._step(lambda r: f"SELECT {cols} FROM {r}", frame._kept())
 

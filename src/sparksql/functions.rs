@@ -33,7 +33,7 @@ pub static SPARK: crate::registry::BuiltIn = crate::registry::BuiltIn {
     },
 };
 
-fn add(ctx: SessionContext) -> SessionContext {
+pub(super) fn add(ctx: SessionContext) -> SessionContext {
     // (what one value built whole outside the pool may hold, as string_agg's group: sequence's arrays, an XML document's
     // nodes; 12-02 audit M8)
     let cap = crate::string_agg::cap(ctx.state_ref().read().config());
@@ -49,6 +49,8 @@ fn add(ctx: SessionContext) -> SessionContext {
     [false, true].into_iter().for_each(|zero_based| ctx.register_udf(ScalarUDF::new_from_impl(SparkIndex::new(zero_based))));
     AFFIXES.iter().for_each(|&name| ctx.register_udf(ScalarUDF::new_from_impl(Affix::new(name))));
     [TryOp::Add, TryOp::Subtract, TryOp::Multiply, TryOp::Divide].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::new(op))); });
+    [TryOp::Add, TryOp::Subtract, TryOp::Multiply].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::strict(op))); }); // (Spark's `+`, `-`, `*`)
+    ctx.register_udaf(super::sums::SparkSum::udaf()); // (Spark's `sum`, `sums.rs`)
     ctx.register_udaf(TryAvg::udaf());
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkArrayInsert::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkSequence::new(cap)));
@@ -115,6 +117,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["reverse", "decode", "encode", "validate_utf8", "try_validate_utf8", "conv"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`)
     names.extend(super::moments::MOMENTS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `moments::SparkMoment`)
     names.insert("product".into(), "spark_product".into()); // (and this: `moments::SparkProduct`)
+    names.insert("sum".into(), super::sums::NAME.into()); // (and this: `sums::SparkSum`)
     names.extend(super::xpath::XPATHS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `xpath::SparkXPath`)
     names.extend(super::rules::names()); // (and Spark's functions that are Pondra's SQL around their arguments: `rules.rs`)
     names.extend(["from_xml", "schema_of_xml", "to_xml"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `xml`)
@@ -687,9 +690,15 @@ impl ScalarUDFImpl for Affix {
 /// is DataFusion's own operator on the types: a DECIMAL that overflows is DataFusion's error, not Spark's NULL. `/` is Spark's
 /// (`divide::spark`, fractional) and is NULL for a zero divisor, as the simplified `CASE` says. Spark SQL's `try_add(a, b)` is
 /// this one (`Spark::names`), and so is `pondra.spark`'s `F.try_add`.
+///
+/// Spark's `+`, `-` and `*` are the strict forms, `spark_add`, `spark_subtract` and `spark_multiply` (the Spark front and
+/// F's operators write them): the same, but an integer that overflows raises 22003 with Spark's words, as Spark 4's ANSI
+/// mode does, where DataFusion's operators would wrap round (12-04 audit M5). A pair of types no `try_` form takes is
+/// DataFusion's own operator on them, as Spark's `+` was here before.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct TryArith {
     op: TryOp,
+    strict: bool,
     signature: Signature,
 }
 
@@ -710,6 +719,15 @@ impl TryOp {
             TryOp::Divide => "spark_try_divide",
         }
     }
+    /// The strict form's name (no `/`: Spark's is `divide::spark`).
+    fn strict_name(self) -> &'static str {
+        match self {
+            TryOp::Add => "spark_add",
+            TryOp::Subtract => "spark_subtract",
+            TryOp::Multiply => "spark_multiply",
+            TryOp::Divide => crate::divide::SPARK_NAME,
+        }
+    }
     fn operator(self) -> datafusion::logical_expr::Operator {
         use datafusion::logical_expr::Operator;
         match self {
@@ -723,10 +741,23 @@ impl TryOp {
 
 impl TryArith {
     fn new(op: TryOp) -> TryArith {
-        TryArith { op, signature: Signature::user_defined(Volatility::Immutable) }
+        TryArith { op, strict: false, signature: Signature::user_defined(Volatility::Immutable) }
+    }
+    /// Spark's `+`, `-` or `*` (above).
+    fn strict(op: TryOp) -> TryArith {
+        TryArith { op, strict: true, signature: Signature::user_defined(Volatility::Immutable) }
     }
     fn short(&self) -> &str {
-        &self.op.spark_name()["spark_".len()..]
+        &self.name()["spark_".len()..]
+    }
+    /// A pair no `try_` form takes: refused there, and DataFusion's own operator's types in a strict form.
+    fn other_pair(&self, a: &DataType, b: &DataType) -> datafusion::common::Result<Vec<DataType>> {
+        use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
+        if !self.strict {
+            return refuse_pair(self.short(), a, b);
+        }
+        let (l, r) = BinaryTypeCoercer::new(a, &self.op.operator(), b).get_input_types()?;
+        Ok(vec![l, r])
     }
 }
 
@@ -762,7 +793,7 @@ fn refuse_pair(name: &str, a: &DataType, b: &DataType) -> datafusion::common::Re
 
 impl ScalarUDFImpl for TryArith {
     fn name(&self) -> &str {
-        self.op.spark_name()
+        if self.strict { self.op.strict_name() } else { self.op.spark_name() }
     }
     fn signature(&self) -> &Signature {
         &self.signature
@@ -781,7 +812,7 @@ impl ScalarUDFImpl for TryArith {
                     Ok(vec![w.clone(), w.clone()]) // (the wider of the two: int with bigint is bigint)
                 } else if matches!(x, Float32 | Float64) || matches!(y, Float32 | Float64) {
                     if is_decimal(x) || is_decimal(y) {
-                        return refuse_pair(name, a, b);
+                        return self.other_pair(a, b);
                     }
                     let t = if matches!(x, Float64) || matches!(y, Float64) { Float64 } else { Float32 }; // (Spark's: a float with a double is a double)
                     Ok(vec![t.clone(), t])
@@ -796,7 +827,7 @@ impl ScalarUDFImpl for TryArith {
             (Interval(_), Interval(_)) if matches!(op, TryOp::Add | TryOp::Subtract) => Ok(types.to_vec()),
             (Interval(_), y) if is_number(y) && matches!(op, TryOp::Multiply | TryOp::Divide) => Ok(vec![Interval(IntervalUnit::MonthDayNano), Float64]), // (`interval_scaled`)
             (x, Interval(_)) if is_number(x) && op == TryOp::Multiply => Ok(vec![Float64, Interval(IntervalUnit::MonthDayNano)]),
-            _ => refuse_pair(name, a, b),
+            _ => self.other_pair(a, b),
         }
     }
     fn return_type(&self, types: &[DataType]) -> datafusion::common::Result<DataType> {
@@ -814,8 +845,8 @@ impl ScalarUDFImpl for TryArith {
         if int_bits(a).is_some() && int_bits(b).is_some() {
             return Ok(if int_bits(a) >= int_bits(b) { a.clone() } else { b.clone() });
         }
-        if matches!(a, Date32) || matches!(b, Date32) {
-            return Ok(Date32);
+        if matches!(a, Date32) != matches!(b, Date32) {
+            return Ok(Date32); // (a date and days, or an interval; two dates are DataFusion's, in a strict form)
         }
         let op = self.op.operator();
         let coercer = BinaryTypeCoercer::new(a, &op, b);
@@ -827,9 +858,16 @@ impl ScalarUDFImpl for TryArith {
         let [a, b] = &arrays[..] else { return datafusion::common::internal_err!("{} takes two arguments", self.short()) };
         // (only what `simplify` keeps comes here, and a call of literals before it: anything else fails, so it is simplified)
         let out = match (self.op, a.data_type(), b.data_type()) {
-            (TryOp::Add | TryOp::Subtract, DataType::Date32, _) => date_plus(self.op == TryOp::Subtract, a, b)?,
-            (TryOp::Add, _, DataType::Date32) => date_plus(false, b, a)?,
-            (TryOp::Add | TryOp::Subtract | TryOp::Multiply, x, y) if int_bits(x).is_some() && x == y => checked_ints(self.op, a, b)?,
+            // (a date and days only: two dates, or a date and an interval, run as the operator `simplify` gives them)
+            (TryOp::Add | TryOp::Subtract, DataType::Date32, y) if int_bits(y).is_some() => date_plus(self.op == TryOp::Subtract, a, b)?,
+            (TryOp::Add, x, DataType::Date32) if int_bits(x).is_some() => date_plus(false, b, a)?,
+            (TryOp::Add | TryOp::Subtract | TryOp::Multiply, x, y) if int_bits(x).is_some() && x == y => {
+                let out = checked_ints(self.op, a, b)?;
+                if self.strict && out.null_count() > 0 {
+                    overflowed(self.op, a, b, &out)?;
+                }
+                out
+            }
             (TryOp::Multiply | TryOp::Divide, DataType::Interval(_), DataType::Float64) => interval_scaled(self.op == TryOp::Divide, a, b)?,
             (TryOp::Multiply, DataType::Float64, DataType::Interval(_)) => interval_scaled(false, b, a)?,
             (_, x, y) => return datafusion::common::internal_err!("{}({x}, {y}) runs as the expression it is simplified to", self.short()),
@@ -842,7 +880,7 @@ impl ScalarUDFImpl for TryArith {
         use DataType::*;
         let name = self.short();
         let [a, b] = <[Expr; 2]>::try_from(args).map_err(|_| datafusion::common::DataFusionError::Plan(format!("{name} takes two arguments")))?;
-        let (ta, tb) = (info.get_data_type(&a)?, info.get_data_type(&b)?);
+        let (Ok(ta), Ok(tb)) = (info.get_data_type(&a), info.get_data_type(&b)) else { return Ok(ExprSimplifyResult::Original(vec![a, b])) }; // (a parameter not typed yet: as it is)
         // (the expressions made here are past type coercion, so each operand is cast to the type the operation takes)
         let typed = |e: Expr, from: &DataType, to: &DataType| if from == to { e } else { cast(e, to.clone()) };
         let operation = |a: Expr, b: Expr| -> datafusion::common::Result<Expr> {
@@ -902,6 +940,29 @@ fn checked_ints(op: TryOp, a: &ArrayRef, b: &ArrayRef) -> datafusion::common::Re
         DataType::Int64 => on!(Int64Type),
         other => return datafusion::common::internal_err!("try arithmetic on integers of one type, not {other}"),
     })
+}
+
+/// A strict form's refusal of the first row where `out` is NULL and neither `a` nor `b` is: an overflow, in Spark's words
+/// (an INT's or a BIGINT's `[ARITHMETIC_OVERFLOW]`, a TINYINT's or a SMALLINT's `[BINARY_ARITHMETIC_OVERFLOW]`), 22003.
+fn overflowed(op: TryOp, a: &ArrayRef, b: &ArrayRef, out: &ArrayRef) -> datafusion::common::Result<()> {
+    let Some(r) = (0..out.len()).find(|&r| out.is_null(r) && a.is_valid(r) && b.is_valid(r)) else { return Ok(()) };
+    let try_name = &op.spark_name()["spark_".len()..];
+    let said = match a.data_type() {
+        DataType::Int32 | DataType::Int64 => {
+            let kind = if a.data_type() == &DataType::Int32 { "integer" } else { "long" };
+            format!("[ARITHMETIC_OVERFLOW] {kind} overflow. Use '{try_name}' to tolerate overflow and return NULL instead.")
+        }
+        _ => {
+            let value = |x: &ArrayRef| datafusion::common::ScalarValue::try_from_array(x, r).map(|v| v.to_string());
+            let sign = match op {
+                TryOp::Add => "+",
+                TryOp::Subtract => "-",
+                _ => "*",
+            };
+            format!("[BINARY_ARITHMETIC_OVERFLOW] {}S {sign} {}S caused overflow. Use `{try_name}` to ignore overflow problem and return NULL.", value(a)?, value(b)?)
+        }
+    };
+    Err(datafusion::common::DataFusionError::External(Box::new(crate::codes::Coded("22003", said))))
 }
 
 /// Each row's interval times (or over) its number, as Spark's `multiply` and `divide` of an interval answer: each of its
@@ -1351,6 +1412,107 @@ mod tests {
         for sql in ["SELECT try_add(1, 2)", "SELECT try_subtract(1, 2)", "SELECT try_multiply(1, 2)", "SELECT try_divide(1, 2)", "SELECT try_avg(x) FROM (VALUES (1)) AS t(x)"] {
             let plain = text_of(&ctx, sql).await.err().map(|e| e.to_string()).unwrap_or_default();
             assert!(!plain.is_empty(), "Pondra's own SQL has no plain name: {sql}");
+        }
+    }
+
+    /// A query's error as its SQLSTATE (`codes::of`) and its text, or None where it answers.
+    async fn raised(ctx: &datafusion::prelude::SessionContext, sql: &str) -> Option<(&'static str, String)> {
+        let e = anyhow::anyhow!(text_of(ctx, sql).await.err()?);
+        Some((crate::codes::of(&e), e.to_string()))
+    }
+
+    /// Spark's `+`, `-` and `*` as Spark 4 runs them with ANSI on (`TryArith::strict`, which `spark_add`… name): a whole number
+    /// that overflows its type raises 22003 with Spark's words (the try form's name follows the op; a BIGINT or an INT says
+    /// `[ARITHMETIC_OVERFLOW]`, a SMALLINT or a TINYINT `[BINARY_ARITHMETIC_OVERFLOW]` with its values), also written with
+    /// literals; one step inside the edge is the number; NULL is NULL; a column raises where one row overflows; a date and
+    /// days, and a DECIMAL with an integer, are as Spark answers them; two dates are DataFusion's own `-`.
+    #[tokio::test]
+    async fn spark_s_arithmetic_raises_where_whole_numbers_overflow() {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        for (sql, said) in [
+            ("SELECT spark_add(9223372036854775807, 1)", "[ARITHMETIC_OVERFLOW] long overflow. Use 'try_add' to tolerate overflow and return NULL instead."),
+            ("SELECT spark_subtract(-9223372036854775807, 2)", "[ARITHMETIC_OVERFLOW] long overflow. Use 'try_subtract' to tolerate overflow and return NULL instead."),
+            ("SELECT spark_multiply(9223372036854775807, 2)", "[ARITHMETIC_OVERFLOW] long overflow. Use 'try_multiply' to tolerate overflow and return NULL instead."),
+            ("SELECT spark_add(CAST(2147483647 AS INT), CAST(1 AS INT))", "[ARITHMETIC_OVERFLOW] integer overflow. Use 'try_add' to tolerate overflow and return NULL instead."),
+            ("SELECT spark_subtract(CAST(-2147483648 AS INT), CAST(1 AS INT))", "[ARITHMETIC_OVERFLOW] integer overflow. Use 'try_subtract' to tolerate overflow and return NULL instead."),
+            ("SELECT spark_multiply(CAST(65536 AS INT), CAST(32768 AS INT))", "[ARITHMETIC_OVERFLOW] integer overflow. Use 'try_multiply' to tolerate overflow and return NULL instead."),
+            ("SELECT spark_add(CAST(32767 AS SMALLINT), CAST(1 AS SMALLINT))", "[BINARY_ARITHMETIC_OVERFLOW] 32767S + 1S caused overflow. Use `try_add` to ignore overflow problem and return NULL."),
+            ("SELECT spark_subtract(CAST(-32768 AS SMALLINT), CAST(1 AS SMALLINT))", "[BINARY_ARITHMETIC_OVERFLOW] -32768S - 1S caused overflow. Use `try_subtract` to ignore overflow problem and return NULL."),
+            ("SELECT spark_add(CAST(127 AS TINYINT), CAST(1 AS TINYINT))", "[BINARY_ARITHMETIC_OVERFLOW] 127S + 1S caused overflow. Use `try_add` to ignore overflow problem and return NULL."),
+            ("SELECT spark_multiply(CAST(-128 AS TINYINT), CAST(-1 AS TINYINT))", "[BINARY_ARITHMETIC_OVERFLOW] -128S * -1S caused overflow. Use `try_multiply` to ignore overflow problem and return NULL."),
+            ("SELECT spark_add(x, 1) FROM (VALUES (1), (9223372036854775807), (3)) AS t(x)", "[ARITHMETIC_OVERFLOW] long overflow. Use 'try_add' to tolerate overflow and return NULL instead."),
+        ] {
+            let (code, text) = raised(&ctx, sql).await.unwrap_or_else(|| panic!("{sql} answers, where Spark's raises"));
+            assert_eq!(code, "22003", "{sql}: Spark's SQLSTATE");
+            assert!(text.contains(said), "{sql}: {text}");
+        }
+        for (sql, want) in [
+            ("SELECT spark_add(9223372036854775806, 1)", "9223372036854775807"),
+            ("SELECT spark_subtract(-9223372036854775807, 1)", "-9223372036854775808"),
+            ("SELECT spark_multiply(4611686018427387903, 2)", "9223372036854775806"),
+            ("SELECT spark_add(CAST(2147483646 AS INT), CAST(1 AS INT))", "2147483647"),
+            ("SELECT spark_multiply(CAST(65535 AS INT), CAST(32768 AS INT))", "2147450880"),
+            ("SELECT spark_add(CAST(32766 AS SMALLINT), CAST(1 AS SMALLINT))", "32767"),
+            ("SELECT spark_subtract(CAST(-127 AS TINYINT), CAST(1 AS TINYINT))", "-128"),
+            ("SELECT spark_multiply(CAST(-64 AS TINYINT), CAST(2 AS TINYINT))", "-128"),
+            ("SELECT spark_add(CAST(NULL AS BIGINT), 9223372036854775807)", "NULL"),
+            ("SELECT spark_subtract(CAST(NULL AS INT), CAST(1 AS INT))", "NULL"),
+            ("SELECT spark_add(x, 1) FROM (VALUES (CAST(NULL AS BIGINT)), (9223372036854775806)) AS t(x)", "NULL"),
+            ("SELECT spark_add(DATE '2024-01-01', 1)", "2024-01-02"),
+            ("SELECT spark_add(1.5, 2)", "3.5"),
+        ] {
+            assert_eq!(text_of(&ctx, sql).await.unwrap(), want, "{sql}");
+        }
+        let dates = text_of(&ctx, "SELECT spark_subtract(DATE '2024-03-01', DATE '2024-01-01')").await.unwrap();
+        assert_eq!(dates, text_of(&ctx, "SELECT DATE '2024-03-01' - DATE '2024-01-01'").await.unwrap(), "two dates: DataFusion's own `-`");
+    }
+
+    /// Spark's `sum` as `spark_sum` (`sums.rs`) runs it: DataFusion's, but a BIGINT sum past its range raises 22003 with
+    /// Spark's words, plain, grouped (over 100 groups, one of them overflowing) and as a running window; a sum that fits is
+    /// DataFusion's answer, with NULLs too, and all NULL is NULL; a sum of INTs is a BIGINT; DISTINCT, DOUBLEs and DECIMALs
+    /// are DataFusion's own, of the same type and value.
+    #[tokio::test]
+    async fn spark_s_sum_raises_where_a_bigint_overflows() {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        let words = "[ARITHMETIC_OVERFLOW] long overflow";
+        let grouped_overflow = "SELECT k, spark_sum(x) FROM (SELECT value % 100 AS k, CASE WHEN value = 5 THEN 9223372036854775807 ELSE 1 END AS x FROM range(10000)) AS t GROUP BY k";
+        for sql in [
+            "SELECT spark_sum(x) FROM (VALUES (9223372036854775807), (1)) AS t(x)",
+            "SELECT k, spark_sum(x) FROM (VALUES (1, 1), (2, 9223372036854775807), (2, 1), (3, 5)) AS t(k, x) GROUP BY k",
+            grouped_overflow,
+            "SELECT spark_sum(x) OVER (ORDER BY y) FROM (VALUES (1, 9223372036854775807), (2, 1)) AS t(y, x)",
+        ] {
+            let (code, text) = raised(&ctx, sql).await.unwrap_or_else(|| panic!("{sql} answers, where Spark's raises"));
+            assert_eq!(code, "22003", "{sql}: Spark's SQLSTATE");
+            assert!(text.contains(words), "{sql}: {text}");
+        }
+        // (100 groups of 100 rows, each group's sum by `spark_sum` and by `sum`: all 100 the same)
+        let grouped = "SELECT k, spark_sum(x) AS s, sum(x) AS d FROM (SELECT value % 100 AS k, value AS x FROM range(10000)) AS t GROUP BY k";
+        assert_eq!(text_of(&ctx, &format!("SELECT count(*) FROM ({grouped}) AS g")).await.unwrap(), "100");
+        assert_eq!(text_of(&ctx, &format!("SELECT count(*) FROM ({grouped}) AS g WHERE s = d")).await.unwrap(), "100");
+        for (sql, want) in [
+            ("SELECT spark_sum(x) FROM (VALUES (1), (NULL), (2)) AS t(x)", "3"),
+            ("SELECT spark_sum(x) FROM (VALUES (9223372036854775806), (1)) AS t(x)", "9223372036854775807"),
+            ("SELECT spark_sum(x) FROM (VALUES (CAST(NULL AS BIGINT)), (CAST(NULL AS BIGINT))) AS t(x)", "NULL"),
+            ("SELECT s FROM (SELECT k, spark_sum(x) AS s FROM (VALUES (1, 1), (1, NULL), (2, 2)) AS t(k, x) GROUP BY k) AS g ORDER BY k", "1"),
+            ("SELECT spark_sum(x) FROM (VALUES (CAST(2147483647 AS INT)), (CAST(1 AS INT))) AS t(x)", "2147483648"),
+            ("SELECT arrow_typeof(spark_sum(x)) FROM (VALUES (CAST(1 AS INT))) AS t(x)", "Int64"),
+        ] {
+            assert_eq!(text_of(&ctx, sql).await.unwrap(), want, "{sql}");
+        }
+        // (DataFusion's own `sum` for a DOUBLE, a DECIMAL, a BIGINT that fits and an INT: the same value and the same type)
+        for values in [
+            "(VALUES (CAST(1.5 AS DOUBLE)), (CAST(2.25 AS DOUBLE)), (NULL)) AS t(x)",
+            "(VALUES (CAST(1.5 AS DECIMAL(10, 2))), (CAST(2.25 AS DECIMAL(10, 2)))) AS t(x)",
+            "(VALUES (CAST(1 AS BIGINT)), (CAST(2 AS BIGINT))) AS t(x)",
+            "(VALUES (CAST(1 AS INT)), (CAST(2 AS INT))) AS t(x)",
+            "(VALUES (CAST(1.5 AS DOUBLE)), (CAST(1.5 AS DOUBLE)), (CAST(2.25 AS DOUBLE))) AS t(x)",
+        ] {
+            for (ours, theirs) in [("spark_sum(x)", "sum(x)"), ("arrow_typeof(spark_sum(x))", "arrow_typeof(sum(x))"), ("spark_sum(DISTINCT x)", "sum(DISTINCT x)")] {
+                let a = text_of(&ctx, &format!("SELECT {ours} FROM {values}")).await.unwrap();
+                let b = text_of(&ctx, &format!("SELECT {theirs} FROM {values}")).await.unwrap();
+                assert_eq!(a, b, "{ours} of {values}");
+            }
         }
     }
 }
