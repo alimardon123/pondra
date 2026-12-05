@@ -423,6 +423,11 @@ class Pondra:
         """A table (or view) as a frame."""
         return Frame(self, f"SELECT * FROM {name}", rel=name, table=name)
 
+    def at(self, version=None, timestamp=None, offset=None):
+        """The database as it was at one moment: `db.at(version=5).sql("SELECT …")`, `.table("t")`. Give one of version, timestamp or offset (seconds back)."""
+        _at_clause(version, timestamp, offset)  # (checked now: a bad moment fails here, not at the first query)
+        return At(self, version=version, timestamp=timestamp, offset=offset)
+
     def from_arrow(self, data, name=None):
         """Rows of this machine as a frame: a pyarrow, pandas or Polars table (or a list of dicts),
         sent with each query that reads it (and only there: it runs on the node it reached)."""
@@ -1169,6 +1174,40 @@ def _is_query(sql):
     """One statement that returns rows (so it can wait): SELECT, WITH, VALUES, SHOW, DESCRIBE…"""
     text = _code(sql)
     return ";" not in text and re.match(r"(?i)\(*\s*(select|with|values|from|table|show|describe|desc|explain)\b", text) is not None
+
+
+class At:
+    """A database read as of one moment (`Pondra.at`): every table a query reads is read at that commit."""
+
+    def __init__(self, db, **moment):
+        self._db, self._moment = db, moment
+
+    def sql(self, query, **names):
+        """A query as it was at the moment, as a frame (names as `Pondra.sql` takes them)."""
+        return self._db._sql(_at_query(query, **self._moment), None, names, sys._getframe(1))
+
+    def table(self, name):
+        """A table (or view) as it was at the moment."""
+        return Frame(self._db, f"SELECT * FROM {name} AT ({_at_clause(**self._moment)})")
+
+
+def _at_clause(version=None, timestamp=None, offset=None):
+    """`VERSION => n`, `TIMESTAMP => '…'` or `OFFSET => -seconds`: exactly one moment."""
+    given = [(k, v) for k, v in (("VERSION", version), ("TIMESTAMP", timestamp), ("OFFSET", offset)) if v is not None]
+    if len(given) != 1:
+        raise ValueError("at() takes one of version, timestamp or offset")
+    kind, value = given[0]
+    return f"TIMESTAMP => '{str(value).replace(chr(39), chr(39) * 2)}'" if kind == "TIMESTAMP" else f"{kind} => {int(value)}"
+
+
+def _at_query(sql, version=None, timestamp=None, offset=None):
+    """The query read as of one moment: `SELECT * FROM (sql) AT (VERSION => n) AS q`. Only a query: a statement, or
+    several, is refused (0A000)."""
+    text = re.sub(r"[\s;]+$", "", sql)
+    code = _code(text)
+    if ";" in code or re.match(r"(?i)\(*\s*(select|with|values|from|table)\b", code) is None:
+        raise PondraError("AT reads a query (SELECT, WITH, VALUES, FROM or TABLE) as of a moment, not this statement", sqlstate="0A000")
+    return f"SELECT * FROM ({text}\n) AT ({_at_clause(version, timestamp, offset)}) AS q"  # (on its own line: a query ending in a -- comment)
 
 
 def _changes(sql):
