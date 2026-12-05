@@ -69,6 +69,22 @@ impl Host for Asking {
         Ok(Arc::new(all.iter().filter(|(name, _)| sees(name)).map(|(k, d)| (k.clone(), d.clone())).collect()))
     }
 
+    // (the checks the asker's role and this session set on measures: the strictest, `set::measure_checks`)
+    fn measure_checks(&self) -> crate::users::Checks { crate::set::measure_checks(self.scope.limits().as_ref()) }
+
+    async fn key_facts(&self, tables: BTreeSet<String>) -> Result<HashMap<String, Vec<crate::table_record::Constraint>>> {
+        let mut out = HashMap::new();
+        for n in tables {
+            // (a table's facts are in its entry, a view's in its own: the names `columns` takes, read the same way)
+            if let Some(m) = self.lake.cat.meta(&crate::store::table_key(&n)).await? {
+                out.insert(n, m.constraints.clone());
+            } else if let Some(v) = self.lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&n)).await? {
+                out.insert(n, v.facts.clone());
+            }
+        }
+        Ok(out)
+    }
+
     async fn relation(&self, name: &str) -> Option<Relation<Self>> {
         Some(match relation(&self.lake, name).await? {
             Relation::Columns(c) => Relation::Columns(c),
