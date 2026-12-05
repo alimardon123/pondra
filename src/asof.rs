@@ -79,10 +79,19 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
             e => out.push(e),
         }
     }
+    // (the name a FROM item's columns are qualified by: its alias, or a table's own name)
+    fn ident(t: &TableFactor) -> Option<Ident> {
+        match t {
+            TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } => Some(a.name.clone()),
+            TableFactor::Table { name, .. } => name.0.last().and_then(|p| p.as_ident()).cloned(),
+            _ => None,
+        }
+    }
     // DuckDB's `ASOF [LEFT] JOIN … ON a.k = b.k AND a.t >= b.t` (marked by `friendly::asof_on`):
     // the inequality is the match condition, and an ASOF JOIN without LEFT keeps only matched rows
-    // (`kept`: the looked-up side's operand isn't NULL where a row matched).
-    fn duckdb(j: &mut Join, kept: &mut Vec<Expr>) -> anyhow::Result<()> {
+    // (`kept`: the looked-up side's operand isn't NULL where a row matched). Its `USING (k, t)` is
+    // `ON a.k = b.k AND a.t >= b.t` (the last column the inequality's), `left` the FROM item before it.
+    fn duckdb(j: &mut Join, kept: &mut Vec<Expr>, left_item: Option<&TableFactor>, using: &mut Vec<Using>) -> anyhow::Result<()> {
         let JoinOperator::AsOf { match_condition, constraint } = &mut j.join_operator else { return Ok(()) };
         let Expr::Identifier(i) = &*match_condition else { return Ok(()) };
         let left = match i.value.as_str() {
@@ -90,7 +99,22 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
             "pondra_duckdb_asof_left" => true,
             _ => return Ok(()),
         };
-        let JoinConstraint::On(on) = std::mem::replace(constraint, JoinConstraint::None) else { anyhow::bail!("ASOF JOIN: its condition goes in ON a.k = b.k AND a.t >= b.t") };
+        let on = match std::mem::replace(constraint, JoinConstraint::None) {
+            JoinConstraint::On(on) => on,
+            JoinConstraint::Using(names) => {
+                let (Some(l), Some(r)) = (left_item.and_then(ident), ident(&j.relation)) else {
+                    anyhow::bail!("ASOF JOIN … USING: its two sides are the first FROM item and the table or aliased subquery it joins (or write ON a.k = b.k AND a.t >= b.t)")
+                };
+                let cols = names.iter().map(|n| match n.0.as_slice() { [p] => p.as_ident().cloned(), _ => None }).collect::<Option<Vec<Ident>>>().ok_or_else(|| anyhow::anyhow!("ASOF JOIN … USING names columns, one part each"))?;
+                let (t, keys) = cols.split_last().ok_or_else(|| anyhow::anyhow!("ASOF JOIN … USING names one column at least"))?;
+                let side = |s: &Ident, c: &Ident| Box::new(Expr::CompoundIdentifier(vec![s.clone(), c.clone()]));
+                let terms = keys.iter().map(|k| Expr::BinaryOp { left: side(&l, k), op: BinaryOperator::Eq, right: side(&r, k) });
+                let on = terms.chain([Expr::BinaryOp { left: side(&l, t), op: BinaryOperator::GtEq, right: side(&r, t) }]).reduce(|a, b| Expr::BinaryOp { left: Box::new(a), op: BinaryOperator::And, right: Box::new(b) });
+                using.push(Using { left: l, right: r, cols });
+                on.expect("one term at least")
+            }
+            _ => anyhow::bail!("ASOF JOIN: its condition goes in ON a.k = b.k AND a.t >= b.t"),
+        };
         let mut all = Vec::new();
         terms(on, &mut all);
         let (ineq, keys): (Vec<Expr>, Vec<Expr>) = all.into_iter().partition(inequality);
@@ -107,9 +131,9 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
         }
         Ok(())
     }
-    fn joins(t: &mut TableWithJoins, found: &mut bool, kept: &mut Vec<Expr>) -> anyhow::Result<()> {
-        for j in &mut t.joins {
-            duckdb(j, kept)?;
+    fn joins(t: &mut TableWithJoins, found: &mut bool, kept: &mut Vec<Expr>, using: &mut Vec<Using>) -> anyhow::Result<()> {
+        for (i, j) in t.joins.iter_mut().enumerate() {
+            duckdb(j, kept, (i == 0).then_some(&t.relation), using)?;
             let JoinOperator::AsOf { match_condition, constraint } = &j.join_operator else { continue };
             let mut cond = match_condition;
             while let Expr::Nested(e) = cond {
@@ -139,12 +163,66 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
         }
         Ok(())
     }
+    // A USING's columns as DuckDB shows them: once, the left side's, in `*` (each FROM item's columns, the right side's
+    // without them) and where a name stands alone in the select (not in its subqueries, which have their own FROM).
+    struct Using {
+        left: Ident,
+        right: Ident,
+        cols: Vec<Ident>,
+    }
+    struct Alone<'a>(&'a Using, usize);
+    impl VisitorMut for Alone<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.1 += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.1 -= 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+            if let Expr::Identifier(i) = e {
+                if self.1 == 0 && self.0.cols.iter().any(|c| c.value.eq_ignore_ascii_case(&i.value)) {
+                    *e = Expr::CompoundIdentifier(vec![self.0.left.clone(), i.clone()]);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    fn shown(s: &mut Select, u: &Using) -> anyhow::Result<()> {
+        let plain = |o: &WildcardAdditionalOptions| o.opt_ilike.is_none() && o.opt_exclude.is_none() && o.opt_except.is_none() && o.opt_replace.is_none() && o.opt_rename.is_none();
+        if s.projection.iter().any(|p| matches!(p, SelectItem::Wildcard(o) if plain(o))) {
+            let items = match s.from.as_slice() {
+                [t] => std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)).map(ident).collect::<Option<Vec<Ident>>>(),
+                _ => None,
+            };
+            let items = items.ok_or_else(|| anyhow::anyhow!("ASOF JOIN … USING with SELECT *: give each FROM item a name (a subquery an alias), or name the columns"))?;
+            let cols = u.cols.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ");
+            let stars = items.iter().map(|i| if *i == u.right { format!("{i}.* EXCLUDE ({cols})") } else { format!("{i}.*") }).collect::<Vec<_>>().join(", ");
+            let Statement::Query(q) = Parser::new(&GenericDialect {}).try_with_sql(&format!("SELECT {stars}"))?.parse_statement()? else { unreachable!() };
+            let SetExpr::Select(read) = *q.body else { unreachable!() };
+            s.projection = std::mem::take(&mut s.projection).into_iter().flat_map(|p| match p {
+                SelectItem::Wildcard(o) if plain(&o) => read.projection.clone(),
+                p => vec![p],
+            }).collect();
+        }
+        let mut alone = Alone(u, 0);
+        let _ = crate::walk::visit_mut(&mut s.projection, &mut alone);
+        let _ = crate::walk::visit_mut(&mut s.selection, &mut alone);
+        let _ = crate::walk::visit_mut(&mut s.group_by, &mut alone);
+        let _ = crate::walk::visit_mut(&mut s.having, &mut alone);
+        Ok(())
+    }
     struct Joins(bool);
     impl VisitorMut for Joins {
         type Break = anyhow::Error;
         fn post_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
-            let mut kept = Vec::new();
-            if let Err(e) = s.from.iter_mut().try_for_each(|t| joins(t, &mut self.0, &mut kept)) {
+            let (mut kept, mut using) = (Vec::new(), Vec::new());
+            if let Err(e) = s.from.iter_mut().try_for_each(|t| joins(t, &mut self.0, &mut kept, &mut using)) {
+                return ControlFlow::Break(e);
+            }
+            if let Err(e) = using.iter().try_for_each(|u| shown(s, u)) {
                 return ControlFlow::Break(e);
             }
             for k in kept {
@@ -156,9 +234,10 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
             ControlFlow::Continue(())
         }
         fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<anyhow::Error> {
-            let mut kept = Vec::new();
+            let (mut kept, mut using) = (Vec::new(), Vec::new());
             match t {
-                TableFactor::NestedJoin { table_with_joins, .. } => match joins(table_with_joins, &mut self.0, &mut kept) {
+                TableFactor::NestedJoin { table_with_joins, .. } => match joins(table_with_joins, &mut self.0, &mut kept, &mut using) {
+                    Ok(()) if !using.is_empty() => ControlFlow::Break(anyhow::anyhow!("ASOF JOIN … USING in parentheses: write ON a.k = b.k AND a.t >= b.t, or the join outside them")),
                     Ok(()) if kept.is_empty() => ControlFlow::Continue(()),
                     Ok(()) => ControlFlow::Break(anyhow::anyhow!("ASOF JOIN in parentheses: write it as ASOF LEFT JOIN, or outside them")),
                     Err(e) => ControlFlow::Break(e),
@@ -496,3 +575,23 @@ impl ExecutionPlan for AsOfJoinExec {
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// DuckDB's `USING (k, t)`: the keys' equalities and the last column's `>=`, each USING column shown once, the left
+    /// side's, where `*` or a name alone asks for it.
+    #[test]
+    fn duckdbs_using_is_its_keys_and_its_last_columns_inequality() {
+        let planned = |sql: &str| super::as_of(&crate::friendly::text(sql).unwrap()).unwrap().into_owned();
+        assert_eq!(planned("SELECT * FROM tr ASOF JOIN pr USING (sym, ts)"), "SELECT tr.*, pr.* EXCLUDE (sym, ts) FROM tr LEFT JOIN pr ON (tr.sym = pr.sym) AND pondra_asof(tr.ts >= pr.ts) WHERE pr.ts IS NOT NULL");
+        assert_eq!(
+            planned("SELECT sym, ts, p, pr.ts AS pts FROM tr ASOF LEFT JOIN pr USING (sym, ts) WHERE ts > (SELECT min(ts) FROM pr) ORDER BY ts"),
+            "SELECT tr.sym, tr.ts, p, pr.ts AS pts FROM tr LEFT JOIN pr ON (tr.sym = pr.sym) AND pondra_asof(tr.ts >= pr.ts) WHERE tr.ts > (SELECT min(ts) FROM pr) ORDER BY ts"
+        );
+        assert_eq!(planned("SELECT * FROM u ASOF JOIN (SELECT 2 AS id) v USING (id)"), "SELECT u.*, v.* EXCLUDE (id) FROM u LEFT JOIN (SELECT 2 AS id) v ON pondra_asof(u.id >= v.id) WHERE v.id IS NOT NULL");
+        let refused = |sql: &str| super::as_of(&crate::friendly::text(sql).unwrap()).unwrap_err().to_string();
+        assert!(refused("SELECT * FROM u ASOF JOIN (SELECT 2 AS id) USING (id)").contains("aliased subquery"));
+        assert!(refused("SELECT * FROM a JOIN b ON a.x = b.x ASOF JOIN c USING (t)").contains("first FROM item"));
+    }
+}
+
