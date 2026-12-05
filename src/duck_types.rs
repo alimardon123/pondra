@@ -96,6 +96,7 @@ fn duck_name(t: &DataType) -> String {
             TimeUnit::Microsecond => "TIMESTAMP".to_string(),
             TimeUnit::Nanosecond => "TIMESTAMP_NS".to_string(),
         },
+        DataType::Timestamp(_, Some(_)) => "TIMESTAMP WITH TIME ZONE".to_string(), // (DuckDB's one, in microseconds)
         DataType::List(f) | DataType::LargeList(f) => format!("{}[]", duck_name(f.data_type())),
         DataType::Struct(fields) => {
             let plain = |n: &str| n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
@@ -140,7 +141,8 @@ mod tests {
             ("VARCHAR", "CAST('a' AS VARCHAR)"),
             ("BOOLEAN", "CAST(true AS BOOLEAN)"),
             ("DATE", "CAST('2020-01-01' AS DATE)"),
-            ("TIMESTAMP", "CAST('2020-01-01' AS TIMESTAMP)"),
+            ("TIMESTAMP", "to_timestamp_micros(1577836800000000)"), // (Pondra's TIMESTAMP; a bare session's CAST is DataFusion's, in ns)
+            ("TIMESTAMP_NS", "to_timestamp_nanos(0)"),
             ("TIMESTAMP WITH TIME ZONE", "CAST('2020-01-01' AS TIMESTAMPTZ)"),
             ("TIME", "CAST('10:00' AS TIME)"),
             ("INTERVAL", "INTERVAL '1' DAY"),
