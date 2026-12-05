@@ -90,6 +90,10 @@ pub struct Attachment {
     pub read_only: bool, // (a lake on another server, read with a read-only key: ADR-058)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>, // (its server's URL, where its leader is asked for a pin)
+    /// A database as it was at a moment (`ATTACH shop AS shop_nov1 AT (…)`, `attach_at.rs`): no lake of its own to open
+    /// (`dir` is empty), read as its database's tables at the moment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<crate::attach_at::Moment>,
 }
 
 pub use crate::naming::{check, lake_name}; // (the catalog's: a lake's objects' names are its folders')
@@ -285,6 +289,9 @@ async fn attached(lake: &Lake, l: &str) -> Result<Option<Arc<Lake>>> {
         return Ok(here());
     }
     if let Some(a) = lake.cat.get::<Attachment>(&attachment_key(l)).await? {
+        if let Some(m) = &a.at {
+            return Err(crate::attach_at::refused(l, m)); // (no lake of its own: its tables are read by name, `query::session_reading`)
+        }
         openable(&lake.url, &a.dir)?; // (said to whoever named it, not only once on the node's log: 11-03 audit L4)
         for _ in 0..50 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -349,6 +356,7 @@ pub enum Ddl {
     DropView { name: String, if_exists: bool },
     Entry { words: String, object: String, tree: Value }, // an extension's statement, by its words (`statements.rs`): `object` is what it changes
     Attach { name: String, dir: String, #[serde(default, skip_serializing_if = "std::ops::Not::not")] read_only: bool, #[serde(default, skip_serializing_if = "Option::is_none")] endpoint: Option<String> }, // (READ_ONLY and ENDPOINT: a lake on another server, ADR-058)
+    AttachAt { name: String, of: String, at: String, expr: String }, // `ATTACH shop AS name AT (at => expr)`: shop as it was then, read-only (`attach_at.rs`)
     Detach { name: String, if_exists: bool },
     CreateDatabase { name: String, if_not_exists: bool, dir: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] clone: Option<crate::branch::CloneOf> }, // a new lake (beside this one unless `dir`), attached; a branch of another (ADR-047)
     Branch(crate::branch::Make),            // the new lake's leader: make it its base as that is now (ADR-047)
@@ -730,6 +738,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             ensure!(endpoint.is_none() || read_only, "ENDPOINT goes with READ_ONLY: a database on another server is read with its bucket's read-only key and asked through its leader's URL");
             ensure!(endpoint.as_deref().is_none_or(|e| e.starts_with("http://") || e.starts_with("https://")), "ENDPOINT is its server's URL: https://…");
             if let Some(a) = lake.cat.get::<Attachment>(&attachment_key(&name)).await? {
+                ensure!(a.at.is_none(), "{name} is attached already, as a database at a moment (ATTACH … AT)");
                 ensure!(a.dir == full(&dir)? && a.read_only == read_only && a.endpoint == endpoint, "{name} is attached already, to {}{}", a.dir, if a.read_only { " (READ_ONLY)" } else { "" });
                 return Ok(j!({"attached": name, "dir": a.dir, "unchanged": true}));
             }
@@ -750,13 +759,14 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                     lake_dir(&dir, &lake.node).await?
                 }
             };
-            lake.cat.commit(vec![(attachment_key(&name), json(&Attachment { dir: dir.clone(), read_only, endpoint }))], &[]).await?;
+            lake.cat.commit(vec![(attachment_key(&name), json(&Attachment { dir: dir.clone(), read_only, endpoint, at: None }))], &[]).await?;
             Ok(match (created, read_only) {
                 (true, _) => j!({"attached": name, "dir": dir, "created": true}),
                 (false, true) => j!({"attached": name, "dir": dir, "read_only": true}),
                 (false, false) => j!({"attached": name, "dir": dir}),
             })
         }
+        Ddl::AttachAt { name, of, at, expr } => crate::attach_at::attach(lake, &name, &of, &at, &expr, &by.scope).await,
         Ddl::CreateDatabase { name, if_not_exists, dir, clone: Some(of) } => crate::branch::create(lake, &name, if_not_exists, dir, of, by).await,
         Ddl::Branch(m) => crate::branch::make(lake, m, &by.scope).await,
         Ddl::Pin { lake: branch, ms, lease } => crate::branch::pin(lake, &branch, ms, lease, Some(by)).await,
@@ -1187,8 +1197,8 @@ pub async fn sync(lake: &Lake, follow: bool) -> Result<()> {
     let listed = lake.cat.scan::<Attachment>("a/", "a0").await?;
     for (key, a) in &listed {
         let name = &key[2..];
-        if lake.attached.read().unwrap().iter().any(|(n, _)| n == name) {
-            continue;
+        if a.at.is_some() || lake.attached.read().unwrap().iter().any(|(n, _)| n == name) {
+            continue; // (a database at a moment opens nothing: `attach_at.rs`)
         }
         if let Err(e) = openable(&lake.url, &a.dir) {
             let seen = format!("{key}={}", a.dir);
@@ -1347,7 +1357,7 @@ pub async fn settle(lake: &Lake, d: &Ddl) -> Result<()> {
         }
         return Ok(());
     }
-    let (Ddl::Attach { name, .. } | Ddl::Detach { name, .. } | Ddl::CreateDatabase { name, .. } | Ddl::RestoreDatabase { name, .. }) = d else { return Ok(()) };
+    let (Ddl::Attach { name, .. } | Ddl::AttachAt { name, .. } | Ddl::Detach { name, .. } | Ddl::CreateDatabase { name, .. } | Ddl::RestoreDatabase { name, .. }) = d else { return Ok(()) };
     let want = !matches!(d, Ddl::Detach { .. });
     for _ in 0..100 {
         if lake.cat.get::<Attachment>(&attachment_key(name)).await?.is_some() == want {

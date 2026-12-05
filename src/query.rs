@@ -2152,6 +2152,55 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             catalog.schema(s).expect("registered").register_table(t.to_string(), view)?;
         }
     }
+    // (a database as it was at a moment, attached by a name of its own, `ATTACH shop AS shop_nov1 AT (…)`: what the statement
+    // names there read as `shop.t AT (…)` reads it, `attach_at.rs`. Looked for only when it names something by a database's
+    // or a schema's name, or lists)
+    if listing || mentioned.as_ref().is_none_or(|m| m.tables.iter().any(|t| t.schema().is_some())) {
+        for (ns, m) in crate::attach_at::all(lake).await? {
+            let there = mentioned.as_ref().map(|m| names_in(&ns, &m.tables));
+            if !listing && !there.as_ref().map_or_else(|| mentions(&text, &ns), |n| !n.is_empty()) {
+                continue;
+            }
+            let of = match crate::ddl::database(lake, &m.of).await {
+                Ok(Some(of)) => of,
+                _ if listing => continue,
+                Ok(None) => return Err(crate::codes::coded("3D000", format!("{ns} is {} as it was at {}, and no database {} is attached now", m.of, m.said(), m.of))),
+                Err(e) => return Err(e),
+            };
+            let named = |n: &str| listing || there.as_ref().map_or_else(|| mentions(&text, n), |t| t.contains(&n.to_lowercase()));
+            let mut names = vec![];
+            for (key, raw) in of.cat.scan_raw("t/", "t0").await? {
+                // (a table made after the moment isn't there)
+                if !crate::sys::hidden(&key[2..]) && named(&key[2..]) && crate::past::there(&*of.cat.parsed(&key, &raw)?, m.when) {
+                    names.push(key[2..].to_string());
+                }
+            }
+            names.extend(of.cat.scan_raw("q/", "q0").await?.into_iter().map(|(k, _)| k[2..].to_string()).filter(|n| named(n)));
+            let catalog = Arc::new(MemoryCatalogProvider::new());
+            for s in crate::ddl::schemas(&of).await? {
+                catalog.register_schema(&s, Arc::new(MemorySchemaProvider::new()))?;
+            }
+            let old = default.schema(&ns).is_none();
+            if old {
+                default.register_schema(&ns, Arc::new(MemorySchemaProvider::new()))?;
+            }
+            let home = crate::ddl::lake_name(lake);
+            for name in names {
+                let read = match at_read(lake, &ctx, &m.read(&home, &name)?, upto, named_sys, scope, &asked, false).await {
+                    Ok(read) => read,
+                    Err(_) if listing => continue,
+                    Err(e) => return Err(e.context(format!("{ns}.{name}: {}.{name} as it was at {}", m.of, m.said()))),
+                };
+                let Some(view) = read else { continue }; // (one its reader may not see: not there, as a plain read's)
+                let (s, t) = split(&name);
+                if old && s == PUBLIC {
+                    default.schema(&ns).expect("registered").register_table(t.to_string(), view.clone())?;
+                }
+                catalog.schema(s).expect("registered").register_table(t.to_string(), view)?;
+            }
+            ctx.register_catalog(ns.clone(), catalog);
+        }
+    }
     if (crate::runs::mentioned(&text) || !crate::lists::mentioned(&text).is_empty()) && default.schema("pondra").is_none() {
         // (`pondra.runs`, `pondra.routines`, `pondra.tasks`, the lists; a lake's own schema called pondra is one made before 0.80, which wins as it did: 0.80 refuses a new one, 42939)
         use datafusion::catalog::SchemaProvider;

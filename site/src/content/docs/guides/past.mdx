@@ -101,6 +101,22 @@ A table the view, subquery or CTE itself reads `AT (…)` keeps its own moment. 
 a topic, which keep no past, is refused, naming them, and so is one over another lake's table read by
 this lake's version: read that one `AT (TIMESTAMP => …)`.
 
+A whole database can be read as it was, under a name of its own. `ATTACH` it `AT (…)`, by its name
+(this one's is `current_database()`): its tables and views are then read at that moment by their names
+under the new one, beside the tables as they are. A table made after that moment isn't there, nothing
+can be written into it, and `DETACH` lets it go:
+
+```python
+here = db.sql("SELECT current_database() AS d").rows()[0]["d"]
+db.sql(f"ATTACH {here} AS before_tea AT (VERSION => {v})")
+print(db.sql("SELECT item, price FROM before_tea.prices ORDER BY item").rows())
+db.sql("DETACH before_tea")
+```
+
+```text
+[{'item': 'cake', 'price': 4.0}, {'item': 'tea', 'price': 3.5}]
+```
+
 A keyed table is read as it was too. Its merges keep each key's newest row in its files, and put the
 versions they replace in history files of its own, which `AT` and `RESTORE` read:
 
