@@ -350,6 +350,12 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
             *op = UnaryOperator::Not;
             None
         }
+        // (a lambda prints as Spark writes one, `x -> …`: Pondra's SQL reads DuckDB's `LAMBDA x: …` as that arrow, so a
+        // body the turn changed prints as a text that reads back to it)
+        Expr::Lambda(l) if matches!(l.syntax, ast::LambdaSyntax::LambdaKeyword) => {
+            l.syntax = ast::LambdaSyntax::Arrow;
+            None
+        }
         // (Spark's `+`, `-` and `*` raise where whole numbers overflow, as ANSI's do: `spark_add`…, `functions::TryArith`;
         // and `-x` is Spark's `negative`, which does too. A number's own minus sign stays a literal's.)
         Expr::BinaryOp { left, op: op @ (BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply), right } => {
