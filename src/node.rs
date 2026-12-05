@@ -1478,6 +1478,143 @@ mod tests {
         .await
     }
 
+    /// M10b: a view with a key and `scd = 2` (no sequence_by) keeps a version of each key's row from each commit that changed
+    /// it, one only when a value changed: two commits in one run each give theirs; a gone key's version ends, and one back
+    /// opens another; `track` opens one only when its columns change, updating the open one in place for another column;
+    /// `scd = 0` keeps each key's first row until it leaves. A view over a join (run whole) steps through its commits too.
+    /// Each version's times are the commits' times; SHOW CREATE says it as written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_keyed_view_keeps_a_version_from_each_commit() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            // (each row as `id name city start end`, the times in µs, NULL as -)
+            let lines = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let bs = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    let mut out = vec![];
+                    for b in &bs {
+                        for i in 0..b.num_rows() {
+                            out.push(b.columns().iter().map(|c| match c.is_valid(i) {
+                                true => datafusion::arrow::util::display::array_value_to_string(c, i).unwrap(),
+                                false => "-".to_string(),
+                            }).collect::<Vec<_>>().join(" "));
+                        }
+                    }
+                    out
+                }
+            };
+            let progress = |name: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.get::<u64>(&crate::store::producer_key(&crate::rerun::producer(name))).await.unwrap().unwrap_or(0) }
+            };
+            let views = ["hist", "moves", "first", "lived"];
+            // (each view's runs up to the last commit that moved its tables: customers', or for lived either's)
+            let settle = |customers: u64, either: u64| {
+                let (app, progress) = (app.clone(), &progress);
+                async move {
+                    for name in views {
+                        let upto = if name == "lived" { either } else { customers };
+                        for i in 0.. {
+                            app.run_tasks().await.unwrap(); // (the leader's turn at its views: a guest runs no loop)
+                            if progress(name).await >= upto {
+                                break;
+                            }
+                            assert!(i < 400, "{name}: its runs never reached commit {upto}");
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        }
+                    }
+                }
+            };
+            // (a commit's time, in µs)
+            let at = |n: u64| {
+                let lake = lake.clone();
+                async move { lake.cat.segments(&crate::store::seg_key(n), &crate::store::seg_key(n + 1)).await.unwrap()[0].1.ts_ms as i64 * 1000 }
+            };
+            run("CREATE TABLE customers (id BIGINT, name VARCHAR, city VARCHAR)".into()).await;
+            run("CREATE TABLE addresses (customer_id BIGINT, street VARCHAR)".into()).await;
+            run("INSERT INTO customers VALUES (1, 'ann', 'oslo'), (2, 'bo', 'rome')".into()).await;
+            run("INSERT INTO addresses VALUES (1, 'main st')".into()).await;
+            let made = [
+                ("hist", "(PRIMARY KEY (id)) WITH (scd = 2)", "SELECT id, name, city FROM customers"),
+                ("moves", "(PRIMARY KEY (id)) WITH (scd = 2, track = (city))", "SELECT id, name, city FROM customers"),
+                ("first", "(PRIMARY KEY (id)) WITH (scd = 0)", "SELECT id, name, city FROM customers"),
+                ("lived", "(PRIMARY KEY (id)) WITH (scd = 2)", "SELECT c.id, a.street FROM customers c JOIN addresses a ON a.customer_id = c.id"),
+            ];
+            let v0 = lake.visible();
+            for (name, list, query) in &made {
+                run(format!("CREATE MATERIALIZED VIEW {name} {list} AS {query}")).await;
+            }
+            settle(v0, v0).await;
+            // (each view's first versions open as of its first run)
+            let mut s0 = std::collections::BTreeMap::new();
+            for name in ["hist", "moves", "lived"] {
+                s0.insert(name, lines(format!("SELECT CAST(min(__start_at) AS BIGINT) FROM {name}")).await[0].clone());
+            }
+            let mut c = vec![];
+            for sql in ["UPDATE customers SET city = 'bergen' WHERE id = 1", "UPDATE customers SET city = 'paris' WHERE id = 1"] {
+                run(sql.into()).await;
+                c.push(lake.visible());
+            }
+            settle(c[1], c[1]).await; // (both commits in one run: a version each)
+            for sql in ["UPDATE customers SET name = 'bob' WHERE id = 2", "DELETE FROM customers WHERE id = 1", "INSERT INTO customers VALUES (1, 'ann', 'oslo')",
+                "UPDATE customers SET city = city", "INSERT INTO addresses VALUES (2, 'side st')"] {
+                run(sql.into()).await;
+                c.push(lake.visible());
+                settle(c[c.len().min(6) - 1], c[c.len() - 1]).await;
+            }
+            _ = app.tier_all(0).await.unwrap();
+            for _ in 0..3 {
+                app.run_tasks().await.unwrap(); // (a run after the tables are tiered: nothing new)
+            }
+            let mut t = vec![];
+            for n in &c {
+                t.push(at(*n).await.to_string());
+            }
+            let (a, b, cc, d, e, g) = (&t[0], &t[1], &t[2], &t[3], &t[4], &t[6]);
+            let q = |name: &str, cols: &str| format!("SELECT {cols}, CAST(__start_at AS BIGINT), CAST(__end_at AS BIGINT) FROM {name} ORDER BY id, __start_at, __end_at NULLS LAST");
+            let h = &s0["hist"];
+            assert_eq!(lines(q("hist", "id, name, city")).await, [
+                format!("1 ann oslo {h} {a}"), format!("1 ann bergen {a} {b}"), format!("1 ann paris {b} {d}"), format!("1 ann oslo {e} -"),
+                format!("2 bo rome {h} {cc}"), format!("2 bob rome {cc} -"),
+            ], "hist: a version from each commit that changed a value, none from one that changed none");
+            let m = &s0["moves"];
+            assert_eq!(lines(q("moves", "id, name, city")).await, [
+                format!("1 ann oslo {m} {a}"), format!("1 ann bergen {a} {b}"), format!("1 ann paris {b} {d}"), format!("1 ann oslo {e} -"),
+                format!("2 bob rome {m} -"),
+            ], "moves: a name changed in place, only a city opens a version");
+            assert_eq!(lines("SELECT id, name, city FROM first ORDER BY id".into()).await, ["1 ann oslo", "2 bo rome"], "first: each key's first row, 1's again after it left");
+            let l = &s0["lived"];
+            assert_eq!(lines(q("lived", "id, street")).await, [format!("1 main st {l} {d}"), format!("1 main st {e} -"), format!("2 side st {g} -")], "lived: over a join, run whole");
+            for (name, list, query) in &made {
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                let meta = lake.cat.meta(&crate::store::table_key(name)).await.unwrap().unwrap();
+                let said = crate::objects::materialized_sql(name, &v, Some(&meta));
+                let with = list.split(" WITH ").nth(1).unwrap();
+                assert!(said.contains("(\n  PRIMARY KEY (id)\n)") && said.contains(&format!(" WITH {with} AS\n{query}")), "{name}: {said}");
+                let shown: Vec<String> = meta.columns().map(|(c, _)| c.to_string()).filter(|c| !c.starts_with("_") || c.starts_with("__")).collect();
+                assert_eq!(shown.iter().any(|c| c == "__end_at"), *name != "first", "{name}: {shown:?}");
+                run(format!("CREATE MATERIALIZED VIEW IF NOT EXISTS {name} {list} AS {query}")).await; // (asked again, the same: nothing)
+            }
+            for name in views {
+                run(format!("DROP MATERIALIZED VIEW {name}")).await;
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// M18b2: a flush whose GROUP BY view's rows read a joined table goes back to be packed again when that table was written
     /// after it was packed (an append to the view's source, packed before an UPDATE of the joined table commits); a write to the
     /// joined table that works the view's groups out again goes back when the source was written after it was packed; and while

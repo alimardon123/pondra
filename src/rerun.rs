@@ -74,6 +74,10 @@ pub struct Rerun {
     /// (`Newest::query`): what `SHOW CREATE`, `EXPLAIN` and `pondra.flows` say of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest: Option<Newest>,
+    /// Each key's versions from the commits that changed it, or its first row (`scd = 2 | 0`, M10b): its runs fold the
+    /// answer (`newest`'s) into them (`versions::run`) instead of putting it in place of the view's rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versions: Option<crate::versions::Versions>,
 }
 
 /// A view of each key's newest row (SCD type 1, the default once a view has a key: M10a, approved 12-02 02:11): `(PRIMARY
@@ -764,7 +768,7 @@ pub(crate) async fn table_columns(lake: &Lake, sql: &str, ctx: &datafusion::prel
 /// Make view `name` run again by key or whole (leader only): its table gets the query's columns,
 /// and its first run works every group out (`ddl::settle` waits for it). `why`: None when asked.
 #[allow(clippy::too_many_arguments)]
-pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: How, why: Option<String>, lag_secs: Option<u64>, mut moves: Moves, from: Vec<String>, written: Option<String>, newest: Option<Newest>, scope: &crate::rights::Scope) -> Result<()> {
+pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: How, why: Option<String>, lag_secs: Option<u64>, mut moves: Moves, from: Vec<String>, written: Option<String>, newest: Option<Newest>, versions: Option<crate::versions::Versions>, scope: &crate::rights::Scope) -> Result<()> {
     let asked = why.is_none();
     for a in moves.after.iter_mut() {
         *a = crate::ddl::local(lake, a).with_context(|| format!("AFTER {a}: not this lake's"))?;
@@ -799,9 +803,10 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     };
     crate::format::require(lake, 2, "a materialized view that runs its query again (median, count(DISTINCT …), ORDER BY … LIMIT, …)").await?;
     let ctx = crate::query::session_for(lake, sql, "", None, scope).await?; // (the table's columns are the types the query runs with)
-    let (columns, sql_types) = table_columns(lake, sql, &ctx, plan, scope).await?;
+    let (mut columns, sql_types) = table_columns(lake, sql, &ctx, plan, scope).await?;
+    columns.extend(versions.iter().flat_map(|v| v.columns())); // (a version's times, M10b)
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.tiered = lake.visible(); entry };
-    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins, newest };
+    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins, newest, versions };
     let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None, looks_up: vec![] };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (crate::views::view_key(name), json(&view))], &[]).await
 }
@@ -966,7 +971,7 @@ impl Drop for Turn {
 }
 
 /// `f`, its time added to what a run waited.
-async fn waiting<T>(waited: &std::sync::atomic::AtomicU64, f: impl std::future::Future<Output = T>) -> T {
+pub(crate) async fn waiting<T>(waited: &std::sync::atomic::AtomicU64, f: impl std::future::Future<Output = T>) -> T {
     let start = Instant::now();
     let out = f.await;
     waited.fetch_add(start.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1246,7 +1251,7 @@ pub fn follows(v: &View) -> Vec<String> {
 }
 
 /// Did commits (after, upto] change any of `tables`?
-async fn moved_since(lake: &Lake, after: u64, upto: u64, tables: &[String]) -> Result<bool> {
+pub(crate) async fn moved_since(lake: &Lake, after: u64, upto: u64, tables: &[String]) -> Result<bool> {
     Ok(lake.cat.segments(&seg_key(after + 1), &seg_key(upto + 1)).await?.iter().any(|(_, s)| tables.iter().any(|t| moved(s, t))))
 }
 
@@ -1262,7 +1267,7 @@ async fn run(app: &crate::app::App, seq: &crate::log::Sequencer, view: &str, v: 
     let r = v.rerun.as_ref().context("not run again")?;
     let done: Option<u64> = lake.cat.get(&producer_key(&producer(view))).await?;
     let now = lake.visible();
-    if now > 0 && done.is_none_or(|d| d < now) {
+    if now > 0 && done.is_none_or(|d| d < now) && r.versions.is_none() {
         // (`at`: a commit after the one `now` is in, which the member's reads take in first)
         let away = crate::views::Away::rerun(view, v, lake.cat.committed(), done, now, turn.due);
         if let Some(ran) = crate::views::placed(app, &away, crate::views::run_bound(turn.took)).await? {
@@ -1292,31 +1297,33 @@ enum Work {
     Top(Top, Vec<RecordBatch>),
 }
 
+/// Do `tables` still hold whole what commits after `d` changed (none of it compacted away since: `past::kept_since`)?
+pub(crate) async fn whole(lake: &Lake, tables: &[String], d: u64) -> Result<bool> {
+    for t in tables {
+        let meta: TableMeta = lake.cat.get(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;
+        if crate::past::kept_since(&meta).is_some_and(|(kept, _)| kept > d) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// What a run as of `now` has to work out, from its last run's `done`: None when nothing (no run, no
 /// commit); else what commits (done, now] call for (`Work`).
 async fn to_run(lake: &Lake, v: &View, r: &Rerun, done: Option<u64>, now: u64, fresh: bool, due: bool) -> Result<Option<Work>> {
-    let whole = |tables: Vec<String>, d: u64| async move {
-        for t in &tables {
-            let meta: TableMeta = lake.cat.get(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;
-            if crate::past::kept_since(&meta).is_some_and(|(kept, _)| kept > d) {
-                return Ok::<_, anyhow::Error>(false);
-            }
-        }
-        Ok(true)
-    };
     Ok(Some(match (done, &r.full) {
         (Some(d), Some(f)) if !fresh => {
             if !due && !moved_since(lake, d, now, &f.reads).await? {
                 return Ok(None); // (nothing it reads changed: no run, no commit)
             }
-            match !f.timed && f.reads == [v.source.clone()] && whole(f.reads.clone(), d).await? {
+            match !f.timed && f.reads == [v.source.clone()] && whole(lake, &f.reads, d).await? {
                 true => added(lake, v, r, d, now).await?.unwrap_or(Work::Every),
                 false => Work::Every,
             }
         }
         (Some(d), None) => {
             let tables = follows(v);
-            match whole(tables.clone(), d).await? {
+            match whole(lake, &tables, d).await? {
                 true if !moved_since(lake, d, now, &tables).await? => return Ok(None),
                 true => match added(lake, v, r, d, now).await? {
                     Some(w) => w,
@@ -1499,7 +1506,7 @@ async fn commit_away(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
 /// A run's change (`diff`) committed as of `now`, following its last run's `done`: its old rows out
 /// and the new ones in as upserts, and its progress (`rerun:{view}`'s seq) with them, whether or not
 /// anything came out different. Under the lake's lock.
-async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str, meta: &Arc<TableMeta>, old: RecordBatch, new: RecordBatch, done: Option<u64>, now: u64, waited: &std::sync::atomic::AtomicU64) -> Result<()> {
+pub(crate) async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str, meta: &Arc<TableMeta>, old: RecordBatch, new: RecordBatch, done: Option<u64>, now: u64, waited: &std::sync::atomic::AtomicU64) -> Result<()> {
     let producer = producer(view);
     let (mut pending, _) = crate::change::appends(lake, seq, view, meta, vec![old], vec![new], &producer, false, false, None).await?; // (a view's rows: upserts)
     if pending.is_empty() {
@@ -1539,6 +1546,15 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
     turn.upto.store(now, std::sync::atomic::Ordering::Relaxed);
     let mut fresh = done.is_some_and(|d| d >= now); // (nothing committed since its last run)
     if fresh && !due {
+        return Ok(());
+    }
+    if let Some(vs) = &r.versions {
+        // (each key's versions come from the commits since its last run, one by one: a timed run with none does nothing)
+        if !fresh {
+            if let Some(upto) = crate::versions::run(lake, seq, lock, view, v, r, vs, done, now, waited).await? {
+                turn.upto.store(upto, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         return Ok(());
     }
     let Some(work) = to_run(lake, v, r, done, now, fresh, due).await? else { return Ok(()) };
@@ -1595,7 +1611,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
 /// The keys commits (done, now] touched: the view's `GROUP BY` (or its windows' key) over the rows
 /// they changed (new ones, the old versions they replaced or deleted, the rows other engines took
 /// out), under its `WHERE`, each key once.
-async fn touched(lake: &Lake, v: &View, done: u64, now: u64) -> Result<Vec<RecordBatch>> {
+pub(crate) async fn touched(lake: &Lake, v: &View, done: u64, now: u64) -> Result<Vec<RecordBatch>> {
     let joins = v.rerun.as_ref().map_or(&[][..], |r| &r.joins);
     let ctx = run_session(lake, v, now).await?;
     if !joins.is_empty() {
@@ -1695,14 +1711,14 @@ async fn change(lake: &Lake, source: &str, after: u64, upto: u64) -> Result<(Dat
 
 /// The keys a run works out again: a table of them to join with, and each key's least and
 /// greatest value, when it holds no NULL and is of a type files keep ranges of (not a float).
-struct Touched {
+pub(crate) struct Touched {
     plan: LogicalPlan,
     ranges: Vec<Option<(ScalarValue, ScalarValue)>>,
 }
 
 /// The touched keys as a table to join with: one batch of their own (a `DISTINCT`'s batches are
 /// slices that each count the whole of what it held).
-fn scan(rows: Vec<RecordBatch>) -> Result<Touched> {
+pub(crate) fn scan(rows: Vec<RecordBatch>) -> Result<Touched> {
     let rows = datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows)?;
     let exact = |c: &ArrayRef| c.null_count() == 0 && crate::manifest::orderable(c.data_type()) && !c.data_type().is_floating();
     let ranges = rows.columns().iter().map(|c| exact(c).then(|| crate::sketch::min_max(std::slice::from_ref(c))).flatten()).collect();
@@ -1714,7 +1730,7 @@ fn key(i: usize) -> Expr { Expr::Column(Column::new(Some(TOUCHED), format!("__k{
 
 /// The view's rows as of `now`: of the touched keys only (their rows, and nothing else, go into
 /// the `GROUP BY` or the windows), or of every key.
-async fn worked_out(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<Vec<RecordBatch>> {
+pub(crate) async fn worked_out(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<Vec<RecordBatch>> {
     let ctx = run_session(lake, v, now).await?;
     let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
     let plan = match touched {
@@ -1799,7 +1815,7 @@ fn kept_as_written(ctx: &SessionContext) {
 
 /// The view's rows of the touched groups (or all of them) as of commit `at`, with their `_row_id`,
 /// `_created_at` and `_version`.
-async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: Option<&Touched>, at: u64) -> Result<Vec<RecordBatch>> {
+pub(crate) async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: Option<&Touched>, at: u64) -> Result<Vec<RecordBatch>> {
     let sql = format!("SELECT *, {ROW_ID}, {CREATED}, {VERSION} FROM {}", crate::write::sql_name(view));
     let ctx = session_for(lake, &sql, "", Some(at), &crate::auth::Principal::node().scope).await?;
     let mut plan = ctx.sql(&crate::sys::hide(&sql)).await?.into_unoptimized_plan(); // (`*` without the system columns)
@@ -1810,6 +1826,15 @@ async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: Option<&Tou
     Ok(ctx.execute_logical_plan(plan).await?.collect().await?)
 }
 
+/// The view's rows `old` as a run reads them (`old_rows`), in one batch of its table's columns, then `_row_id`,
+/// `_created_at` and `_version`.
+pub(crate) fn conformed(meta: &TableMeta, old: &[RecordBatch]) -> Result<RecordBatch> {
+    let mut fields = meta.schema()?.fields().to_vec();
+    fields.extend([Field::new(ROW_ID, DataType::Int64, true), Field::new(CREATED, crate::sys::time(), true), Field::new(VERSION, DataType::Int64, true)].map(Arc::new));
+    let olds = Arc::new(Schema::new(fields));
+    Ok(datafusion::arrow::compute::concat_batches(&olds, &old.iter().map(|b| crate::query::conform(b, &olds)).collect::<Result<Vec<_>>>()?)?)
+}
+
 /// What a run changes: the old rows (with their system columns) that aren't among the new ones,
 /// and the new rows that aren't among the old, each with the id and time of the old row of its
 /// key it replaces (an update in the change feed), or none (a new group). Rows compared whole, by
@@ -1818,11 +1843,8 @@ fn diff(meta: &TableMeta, keys: &[String], old: &[RecordBatch], new: &[RecordBat
     use datafusion::arrow::compute::{concat_batches, filter_record_batch, take, take_record_batch};
     use datafusion::arrow::row::{RowConverter, SortField};
     let s = meta.schema()?;
-    let mut fields = s.fields().to_vec();
-    let ts = crate::sys::time();
-    fields.extend([Field::new(ROW_ID, DataType::Int64, true), Field::new(CREATED, ts, true), Field::new(VERSION, DataType::Int64, true)].map(Arc::new));
-    let olds = Arc::new(Schema::new(fields));
-    let old = concat_batches(&olds, &old.iter().map(|b| crate::query::conform(b, &olds)).collect::<Result<Vec<_>>>()?)?;
+    let old = conformed(meta, old)?;
+    let olds = old.schema();
     let new = concat_batches(&s, &new.iter().map(|b| crate::query::cast_as(b, &s)).collect::<Result<Vec<_>>>()?)?;
     let all: Vec<usize> = (0..s.fields().len()).collect();
     let at: Vec<usize> = match keys.is_empty() {
@@ -2368,7 +2390,7 @@ mod tests {
     async fn a_view_made_again_under_its_name_starts_afresh() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-rerun-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), suspended: false, joins: vec![], newest: None };
+        let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), suspended: false, joins: vec![], newest: None, versions: None };
         let (a, b) = (made("a"), made("b"));
         let t = turn(&lake, "v", &a, None, None, false).expect("a's first turn");
         assert!(turn(&lake, "v", &b, None, None, false).is_none(), "while a's run is going, b's waits for it to end");

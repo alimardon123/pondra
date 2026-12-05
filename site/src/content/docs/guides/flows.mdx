@@ -218,6 +218,27 @@ The current version of each key is the one whose `__end_at` is NULL
 (`WHERE __end_at IS NULL`). The view's rows are worked out as it is read, so a materialized view
 can't follow it; a stored view can.
 
+### Versions from commits
+
+Without `sequence_by`, the view keeps a version of each key's row of any query from each commit
+that changed it, and its `__start_at` and `__end_at` are those commits' times. A commit that
+changes nothing the view shows opens no version. A key that leaves the answer ends its version, and
+one that comes back opens another. `track` names the columns whose change opens a version; a change
+to another column updates the current version in place. Its versions are stored, so a materialized
+view can follow it. `scd = 0` keeps each key's first row instead, until the key leaves.
+
+```sql
+CREATE TABLE customers (id BIGINT, name VARCHAR, city VARCHAR);
+INSERT INTO customers VALUES (1, 'ann', 'paris'), (2, 'bob', 'nyc');
+CREATE MATERIALIZED VIEW customer_moves (PRIMARY KEY (id)) WITH (scd = 2, track = (city))
+  AS SELECT id, name, city FROM customers;
+UPDATE customers SET city = 'oslo' WHERE id = 1;    -- ann's paris ends, oslo begins
+UPDATE customers SET name = 'bobby' WHERE id = 2;   -- not tracked: bob's version changes in place
+DELETE FROM customers WHERE id = 1;                 -- ann's oslo ends
+SELECT id, name, city, __end_at IS NULL AS current FROM customer_moves ORDER BY id, __start_at;
+-- 1 ann paris false, 1 ann oslo false, 2 bobby nyc true
+```
+
 ### A change log from elsewhere
 
 A change log copied out of another system is not a table of its rows: each of its rows is one

@@ -813,6 +813,7 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
             query = inner;
         }
     }
+    with.extend(v.rerun.as_ref().and_then(|r| r.versions.as_ref()).map(|vs| vs.with()).unwrap_or_default()); // (scd = 2 or 0 from commits, M10b)
     with.extend(newest.map(|n| n.with()).unwrap_or_default());
     if let Some(b) = v.rerun.as_ref().filter(|b| b.asked) {
         // (chosen, it is chosen again from the query; asked for, it is asked for again)
