@@ -146,32 +146,31 @@ fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn Exec
     .data()
 }
 
-/// The subplans (by `key`) a join meets with something other than a use of them: one of its sides reaches one through
-/// no other join, and its other side holds no use of it. A spread copy held across its exchanges serves its every use
-/// alike, so such a join can't filter one use's rows by its other side's keys before they are shuffled (`join_filters`,
-/// `skew`): TPC-DS q23's `frequent_ss_items`, its uses joined to catalog and web sales, sent 999 MB held, 505 MB each use
-/// its own (12-05, SF10 on 3 nodes). Uses joined only to each other, as q57's `v1` to its lag and lead, lose nothing.
+/// The subplans (by `key`) a join meets with something that may filter them: one of its sides reaches one, and its other
+/// side holds no use of it and isn't a whole table (`whole`, whose keys keep every row that can match). A spread copy
+/// held across its exchanges serves its every use alike, so such a join can't filter one use's rows by its other side's
+/// keys before they are shuffled (`join_filters`, `skew`), nor can a join above it, its filter passed down through the
+/// joins between: TPC-DS q23's `frequent_ss_items`, its uses joined to catalog and web sales, sent 999 MB held, 505 MB
+/// each use its own (12-05, SF10 on 3 nodes), and q59's `wss` joined to `store`, then to the weeks of a year. Uses joined
+/// only to each other, as q57's `v1` to its lag and lead, or to whole tables, as q65's `sa` to `store`, lose nothing.
 fn apart(plan: &Arc<dyn ExecutionPlan>, ids: &Ids) -> HashSet<usize> {
-    // (the subplans of a side, all of them or those it reaches through no other join)
-    fn walk(p: &Arc<dyn ExecutionPlan>, near: bool, ids: &Ids, out: &mut HashSet<usize>) {
-        out.extend(ids.of(p));
-        if !near || !p.name().contains("Join") {
-            p.children().into_iter().for_each(|c| walk(c, near, ids, out));
-        }
-    }
     let mut apart = HashSet::new();
     let _ = plan.apply(|j| {
         if j.name().contains("Join") {
-            let (mut all, mut near) = (vec![], vec![]);
+            let mut sides: Vec<HashSet<usize>> = vec![];
             for side in j.children() {
-                let (mut a, mut n) = (HashSet::new(), HashSet::new());
-                walk(side, false, ids, &mut a);
-                walk(side, true, ids, &mut n);
-                all.push(a);
-                near.push(n);
+                let mut all = HashSet::new();
+                let _ = side.apply(|p| {
+                    all.extend(ids.of(p));
+                    Ok(TreeNodeRecursion::Continue)
+                });
+                sides.push(all);
             }
-            for (i, n) in near.iter().enumerate() {
-                apart.extend(n.iter().filter(|k| !all.iter().enumerate().any(|(o, a)| o != i && a.contains(*k))));
+            let tables: Vec<bool> = j.children().into_iter().map(whole).collect();
+            for (i, side) in sides.iter().enumerate() {
+                // (a use another side may filter: it holds none of it, and isn't a whole table)
+                let filters = |k: &usize| sides.iter().zip(&tables).enumerate().any(|(o, (other, &table))| o != i && !table && !other.contains(k));
+                apart.extend(side.iter().filter(|k| filters(k)));
             }
         }
         Ok(TreeNodeRecursion::Continue)
@@ -376,11 +375,12 @@ fn passes(p: &Arc<dyn ExecutionPlan>) -> bool {
     p.is::<ProjectionExec>() || p.is::<BufferExec>() || p.is::<CoalescePartitionsExec>() || p.is::<RepartitionExec>() || p.is::<FilterExec>()
 }
 
-/// Is `p` a whole table: a scan with no filter, through what passes rows as they are?
+/// Is `p` a whole table: a scan with no filter, through what passes rows as they are? Spread, every node reads such a
+/// table whole (`WholeExec`), and TPC-DS q65's `store` is one.
 fn whole(p: &Arc<dyn ExecutionPlan>) -> bool {
     match p.downcast_ref::<DataSourceExec>() {
         Some(_) => !key(p).contains("predicate="),
-        None => !p.is::<FilterExec>() && passes(p) && p.children().first().is_some_and(|c| whole(c)),
+        None => !p.is::<FilterExec>() && (passes(p) || p.name() == "WholeExec") && p.children().first().is_some_and(|c| whole(c)),
     }
 }
 
