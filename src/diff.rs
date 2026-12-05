@@ -82,10 +82,10 @@ pub(crate) enum Side {
 }
 
 impl Side {
-    /// What a FROM reads it as.
+    /// What a FROM reads it as. A name is read through SELECT * (a view with measures would be read as its measures, M8b).
     fn from(&self) -> String {
         match self {
-            Side::Name(n) => n.clone(),
+            Side::Name(n) => format!("(SELECT * FROM {n})"),
             Side::Query(q) => format!("({q})"),
         }
     }

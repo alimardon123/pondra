@@ -177,6 +177,22 @@ async fn own_measure_views(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Defini
             out.insert(local.to_string(), Arc::new(d));
         }
     }
+    // A materialized view with measures (M8b): its rows keep each measure at its grain in every commit, so a measure that adds
+    // up is read from them, once it is filled. A view kept by key or on a schedule lags its commits: its measures read the base.
+    for (key, raw) in lake.cat.scan_raw("v/", "v0").await? {
+        let Some(local) = key.strip_prefix("v/") else { continue };
+        if !Definition::marked(&raw) || key.ends_with("$open") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<crate::views::View>(&raw) else { continue }; // (one bad entry must not fail every query)
+        let Some(defined) = v.defined.as_deref() else { continue };
+        if let Ok(Some(mut d)) = Definition::parse(defined) {
+            d.kept = v.rerun.is_none() && v.fill.as_ref().is_none_or(|f| f.upto.is_some());
+            if !out.contains_key(local) {
+                out.insert(local.to_string(), Arc::new(d));
+            }
+        }
+    }
     let all = Arc::new(out);
     if let Some(v) = version {
         *seen.0.lock().unwrap() = Some((v, all.clone()));

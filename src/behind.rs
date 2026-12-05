@@ -354,7 +354,7 @@ pub fn definition_of(sql: &str) -> Result<Definition> {
             }
         }
     }
-    Ok(Definition { select: (**s).clone(), dimensions, measures, time: None, over_time: Default::default(), links: vec![], private: Default::default() })
+    Ok(Definition { select: (**s).clone(), dimensions, measures, time: None, over_time: Default::default(), links: vec![], private: Default::default(), kept: false })
 }
 
 /// A condition, read whole: one expression, nothing after it.
