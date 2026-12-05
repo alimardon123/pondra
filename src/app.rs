@@ -730,7 +730,7 @@ impl App {
     /// no one gets an answer older than the lake they arrived at. A run gives its own caller's answer
     /// and the bytes to keep and share, when it has them; one that leaves none (an error, or a big
     /// answer) leaves each caller it covered to run on its own. Its own caller takes its answer as it
-    /// is: the Postgres port never decodes the bytes it just encoded.
+    /// is: a door that takes rows never decodes the bytes its own run just encoded (`Takes::KeptRows`).
     pub(crate) async fn remembered<T, F, Fut>(&self, key: String, query: &str, version: u64, stale: Option<Duration>, scope: &crate::rights::Scope, run: F) -> anyhow::Result<Kept<T>>
     where
         F: Fn() -> Fut,

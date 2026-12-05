@@ -4167,8 +4167,9 @@ def refreshed():
         "REFRESH MATERIALIZED VIEW: a view that runs its query again runs now, past an hour's lag, and answers once it has; one kept in each commit at once; a table, extra words, a missing word refused":
             asked_now == [[{"n": 0}], [{"n": 1}], [200, 200, 400, 400, 400, 404]],
         "what follows it takes its rows back": follows,
-        "pondra.flows: refresh 'full', why, and every table it follows": all(listed[n]["refresh"] == "full" for n in FULL_VIEWS)
-            and "ORDER BY" in listed["top"]["reason"] and "window" in listed["ranks"]["reason"] and "DISTINCT" in listed["kinds"]["reason"]
+        # (a SELECT DISTINCT is kept from each write since M18c2, #1237: `kinds` stays beside them, read == its query)
+        "pondra.flows: refresh 'full', why, and every table it follows": all(listed[n]["refresh"] == "full" for n in FULL_VIEWS if n != "kinds")
+            and "ORDER BY" in listed["top"]["reason"] and "window" in listed["ranks"]["reason"] and listed["kinds"]["refresh"] == "incremental"
             and "twice" in listed["above"]["reason"] and "median()" in listed["by_tier"]["reason"] and "asked" in listed["asked"]["reason"]
             and sorted(listed["by_tier"]["follows"].split(", ")) == ["orders", "tiers"] and listed["by_tier"]["kind"] == "aggregate"
             and listed["price_med"]["follows"] == "prices" and "keyed" in listed["price_med"]["reason"],
@@ -23133,7 +23134,8 @@ def remembered():
     remembered under what it may read: it is told a table another user's remembered answer read isn't there (it holds
     no privilege on it), a user granted fewer columns is refused, a REVOKE is another key; and its key lookups are answered of the columns it may
     read. Each connection sends the answer in its own formats (text, binary) and parameters are part of the text a
-    prepared statement runs."""
+    prepared statement runs. An answer HTTP's Arrow kept is the port's, and the port's HTTP's: one cache for every
+    door (`Takes::KeptRows`)."""
     import psycopg
     lake = new_lake()
     pg = A.port + 10
@@ -23169,6 +23171,19 @@ def remembered():
     before = ran()
     after = b.execute(Q).fetchall()
     checks["after a commit the next ask runs again, with the new row, as HTTP answers it"] = ran() - before == 1 and after[0][0] == 335 and q(Q) == [{"n": 335, "s": after[0][1]}]
+
+    # 2b. One results cache for every door: an answer HTTP's Arrow kept is the port's, and the port's is HTTP's Arrow's.
+    Q2, Q3 = "SELECT count(*) AS n FROM r_t WHERE id % 3 = 2", "SELECT count(*) AS n FROM r_t WHERE id % 3 = 0"
+    before = ran()
+    s2 = raw_sql(A.port, Q2, fmt="arrow")[0]
+    p2 = b.execute(Q2).fetchall()
+    first = ran() - before
+    before = ran()
+    p3 = b.execute(Q3).fetchall()
+    s3 = raw_sql(A.port, Q3, fmt="arrow")[0]
+    second = ran() - before
+    info["HTTP's Arrow then the port, the port then HTTP's Arrow: runs"] = [first, second]
+    checks["one results cache for every door: what HTTP's Arrow answer kept is the port's, and the port's is HTTP's Arrow's (one run each)"] = (first, second) == (1, 1) and (s2, s3) == (200, 200) and p2 == p3 == [(333,)]
 
     # 3. In a transaction: its own write is read, never the remembered answer; outside, the committed one.
     a.execute("BEGIN")
@@ -30034,7 +30049,9 @@ def sparksql():
                                     str(spark.sql("SELECT ts FROM zone_writes").collect()[0][0])],
                 "compared": [ts2.filter("ts >= '2024-03-01'").count(), ts2.filter(F.col("ts") >= "2024-03-01").count(),
                              ts2.filter(F.col("ts").between("2024-03-01", "2024-03-02")).count(), ts2.filter("ts >= DATE '2024-03-01'").count(),
-                             ts2.filter(F.col("ts").isin("2024-03-01 00:30:00")).count()],
+                             ts2.filter(F.col("ts").isin("2024-03-01 00:30:00")).count(),
+                             ts2.filter(F.col("ts") >= F.lit("2024-03-01").alias("d")).count(),
+                             ts2.filter(F.concat(F.lit("2024-03-"), F.lit("01")).alias("d") <= F.col("ts")).count()],
                 "F's cast": spark.range(1).select(F.lit(5).cast("string")).collect()[0][0],
                 # (from_xml, from_csv and their options' timeZone: the session's zone, as the wall-clock text is read in it)
                 # (each field's instant, its epoch seconds: how a struct's timestamp is shown is M8's)
@@ -30082,8 +30099,8 @@ def sparksql():
     checks["in the session's time zone, from_xml and from_csv read a TIMESTAMP's wall-clock text in it (F and spark.sql alike), as Spark's timeZone option defaults to the session's zone"] = \
         isinstance(sz, dict) and sz["from_xml"] == [1437584400] \
         and sz["from_csv"] == [1437584400, 1615717800, 1636273800] and sz["from_csv sql"] == [1437584400]
-    checks["a write through spark.sql reads TIMESTAMP text in the session's zone as its queries do, and text or a date compared with a TIMESTAMP is read there (a filter's text, F's operators, between, isin, a DATE literal), as Spark's (12-04 audit H3, H4)"] = \
-        isinstance(sz, dict) and sz["write then read"] == [1, "2024-01-01 10:00:00"] and sz["compared"] == [1, 1, 1, 1, 1]
+    checks["a write through spark.sql reads TIMESTAMP text in the session's zone as its queries do, and text or a date compared with a TIMESTAMP is read there (a filter's text, F's operators, between, isin, a DATE literal), as Spark's (12-04 audit H3, H4); an alias of either side changes nothing (12-05 audit L11)"] = \
+        isinstance(sz, dict) and sz["write then read"] == [1, "2024-01-01 10:00:00"] and sz["compared"] == [1, 1, 1, 1, 1, 1, 1]
     # (Los Angeles is UTC-8 in January: its 10:00 is 18:00 UTC, its midnight 08:00 UTC; Spark 4 writes a DATE so, and text so
     # where its store assignment is LEGACY)
     checks["text and a date written into a TIMESTAMP column are wall-clock time in the session's zone, by INSERT VALUES, INSERT SELECT (items and *), a DataFrame's insertInto, UPDATE and MERGE's SET and INSERT, so a row is found by the text it was written with (12-05 audit H3)"] = \
