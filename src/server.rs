@@ -118,6 +118,7 @@ pub fn router(app: App) -> Router {
         .route("/cluster/visible", get(|State(app): State<App>| async move { Json(app.lake.visible()) })) // (a follower's read-your-writes: `write::seen_here`)
         .route("/cluster/committed", get(committed))
         .route("/cluster/kafka", get(|State(app): State<App>| async move { Json(crate::kafka::me(&app.lake)) }))
+        .route("/cluster/list", get(list_here)) // (a list read now, as this member answers it: `each_node`)
         .merge(crate::iceberg_rest::rest())
         .merge(crate::sharing::routes()) // (recipients sign in there with their own tokens: `sharing.rs`)
         .layer(axum::extract::DefaultBodyLimit::max(1 << 30)) // batches up to 1 GiB
@@ -125,6 +126,14 @@ pub fn router(app: App) -> Router {
         .layer(middleware::from_fn_with_state(app.clone(), used))
         .layer(middleware::from_fn_with_state(Arc::new(crate::origins::ORIGINS.clone()), crate::origins::door)) // (outermost: a preflight is answered before guard, and guard's refusals carry the headers)
         .with_state(app)
+}
+
+/// `GET /cluster/list?name=metrics&process=true`: a list read now as this member answers it, its rows as JSON, for the
+/// member a query asked (`each_node`): the whole process's rows when that member's reader is given them (`process`).
+async fn list_here(State(app): State<App>, Query(p): Query<HashMap<String, String>>) -> Result<Json<Vec<Value>>, StatusCode> {
+    let name = p.get("name").map(String::as_str).unwrap_or_default();
+    let list = crate::lists::all().iter().find(|l| l.name == name && matches!(l.rows, crate::lists::Rows::Now(_))).ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(crate::lists::rows_on(list, app.lake.as_ref(), p.get("process").is_some_and(|v| v == "true"))))
 }
 
 /// `POST /functions/<name>`: a function this lake has, run by an Arrow Flight server of your own
@@ -650,8 +659,8 @@ async fn bucket(State(app): State<App>, Query(p): Query<BucketParams>) -> Result
 }
 
 /// A join's build keys, merged over every member, for a probe step of a shuffle whose steps run at once (`spmd::told`).
-async fn shuffle_filter(State(app): State<App>, Query(p): Query<FilterParams>, Json(keys): Json<crate::join_filters::Sent>) -> Result<Json<()>, E> {
-    crate::spmd::told(&app.lake, &p.id, p.step, Some(&keys))?;
+async fn shuffle_filter(State(app): State<App>, Query(p): Query<FilterParams>, Json(keys): Json<Option<crate::join_filters::Sent>>) -> Result<Json<()>, E> {
+    crate::spmd::told(&app.lake, &p.id, p.step, keys.as_ref())?;
     Ok(Json(()))
 }
 

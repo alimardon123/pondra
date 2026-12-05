@@ -1266,6 +1266,14 @@ fn attach_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Optio
             },
             false => connection.clone(),
         };
+        if p.parse_keyword(Keyword::AT) {
+            // (`ATTACH shop AS shop_nov1 AT (…)`: a database as it was at a moment, `attach_at.rs`)
+            return Some(match at_args(p) {
+                Some((at, expr)) if name != connection => crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::AttachAt { name, of: connection, at, expr }]),
+                Some(_) => crate::write::Stmt::Invalid(format!("ATTACH {connection} AS name AT (…): a name of its own, beside {connection}")),
+                None => crate::write::Stmt::Invalid(format!("ATTACH {connection} AS {name} AT (VERSION => n), AT (TIMESTAMP => '…') or AT (OFFSET => -seconds)")),
+            });
+        }
         while p.consume_token(&Token::SemiColon) {}
         if p.peek_token().token != Token::EOF {
             return Some(crate::write::Stmt::Invalid(format!("ATTACH {connection} [AS name]: a connection's options are its own (ALTER CONNECTION {connection} SET (…))")));
@@ -1275,6 +1283,9 @@ fn attach_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Optio
     let url = p.parse_literal_string().ok()?;
     let _ = p.parse_keyword(Keyword::AS);
     let name = p.parse_identifier().ok()?.value.to_lowercase();
+    if p.parse_keyword(Keyword::AT) {
+        return Some(crate::write::Stmt::Invalid(format!("ATTACH '{url}' AS {name} AT (…): a database is attached at a moment by its name: ATTACH '{url}' AS {name}, then ATTACH {name} AS another_name AT (…)")));
+    }
     if !p.consume_token(&Token::LParen) {
         return None;
     }
@@ -1320,6 +1331,25 @@ fn attach_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Optio
         url = endpoint.to_string();
     }
     Some(crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::AttachOutside { name, url, kind, options, connection: None }]))
+}
+
+/// `(VERSION | TIMESTAMP | OFFSET => expr)` after `ATTACH … AT`, to its end: (the word, lower-cased; the expression as
+/// written). None: not that.
+fn at_args(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<(String, String)> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    if !p.consume_token(&Token::LParen) {
+        return None;
+    }
+    let at = p.parse_identifier().ok()?.value.to_lowercase();
+    if !["version", "timestamp", "offset"].contains(&at.as_str()) || !p.consume_token(&Token::RArrow) {
+        return None;
+    }
+    let expr = p.parse_expr().ok()?.to_string();
+    if !p.consume_token(&Token::RParen) {
+        return None;
+    }
+    while p.consume_token(&Token::SemiColon) {}
+    (p.peek_token().token == Token::EOF).then_some((at, expr))
 }
 
 /// `COPY (query) TO 'url' (FORMAT parquet, PARTITION_BY (a, b), HEADER true, DELIMITER ';')` or

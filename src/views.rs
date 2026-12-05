@@ -426,7 +426,7 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
     let key = scd_key(kv)?.or_else(|| kv.get("history").cloned()); // (`history = 'id'`: a view made before M10)
     let history = key.map(|k| Ok::<_, anyhow::Error>(History {
         key: list(&k),
-        sequence_by: kv.get("sequence_by").map(|s| if s.starts_with('"') { crate::text::object_of(s) } else { s.clone() }).context("scd = 2 keeps each key's versions in an order: sequence_by = a column (a time, or a number that grows)")?,
+        sequence_by: kv.get("sequence_by").map(|s| crate::text::object_of(s.trim())).context("scd = 2 keeps each key's versions in an order: sequence_by = a column (a time, or a number that grows)")?,
         deletes: kv.contains_key("delete_when"),
     })).transpose()?;
     ensure!(history.is_some() || (!kv.contains_key("sequence_by") && !kv.contains_key("delete_when")), "sequence_by and delete_when go with a key: CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at) AS …");
@@ -2915,6 +2915,7 @@ mod tests {
         let h = options(&kv(&[(KEY, "id, region"), ("scd", "2"), ("sequence_by", "at"), ("delete_when", "op = 'D'")])).unwrap().history.unwrap();
         assert_eq!((h.key, h.sequence_by.as_str(), h.deletes), (vec!["id".to_string(), "region".to_string()], "at", true));
         assert_eq!(options(&kv(&[(KEY, "id"), ("scd", "2"), ("sequence_by", "\"At\"")])).unwrap().history.unwrap().sequence_by, "At", "a name in quotes");
+        assert_eq!(options(&kv(&[(KEY, "id"), ("scd", "2"), ("sequence_by", "At")])).unwrap().history.unwrap().sequence_by, "at", "one without, as SQL reads it (12-04 audit L6)");
         let old = options(&kv(&[("history", "id"), ("sequence_by", "at")])).unwrap().history.unwrap();
         assert_eq!(old.key, ["id"], "a view made with history = 'id' is read as before");
         let code = |pairs: &[(&str, &str)]| {

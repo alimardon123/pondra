@@ -336,7 +336,7 @@ fn create_database(w: &mut Words) -> Result<Stmt> {
             }
         }
         w.done()?;
-        let clone = crate::branch::CloneOf { from, schemas: schemas.unwrap_or_default(), data, owner: None };
+        let clone = crate::branch::CloneOf { from, schemas: schemas.unwrap_or_default(), data, owner: None, agent: None };
         Ok(Stmt::Ddl(vec![Ddl::CreateDatabase { name, if_not_exists, dir, clone: Some(clone) }]))
     })
 }
