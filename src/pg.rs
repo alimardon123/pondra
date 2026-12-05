@@ -591,23 +591,17 @@ impl Backend {
             });
         }
         let reader = self.who().role >= crate::auth::Role::Read;
-        if reader && crate::txn::open() && crate::txn::gate(&self.app.lake, sql).is_ok() {
-            if let Some((b, p)) = crate::txn::point_read(&self.app.lake, sql, &self.who().scope).await.map_err(self.err())? {
-                let schema = b.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
-                let schema = crate::pg_types::typed(&schema, &p.types().into()); // (its columns' types, as outside a transaction: no second parse)
-                return Ok(Response::Query(rows(&schema, b, format)?)); // (in a transaction: its own version, or its snapshot's)
-            }
-        }
-        if reader && !crate::txn::open() && !crate::temp::mentioned(sql) {
-            // A key lookup: the serving path, before anything else (ADR-036 §6), as `/lookup` answers it (of what its caller may read).
+        if reader {
+            // A key lookup: phase 0, before anything else (ADR-036 §6), as every door's (`statement::lookup`): in a transaction
+            // its own version or its snapshot's (of what its caller may read).
             let t0 = crate::clock::Instant::now();
-            if let Some(p) = crate::serve::point(&self.app.lake, sql.trim().trim_end_matches(';'), &self.who().scope).await.map_err(self.err())? {
+            if let Some(l) = crate::statement::lookup(&self.app.lake, sql, &Default::default(), &self.who().scope).await.map_err(self.err())? {
                 let t1 = t0.elapsed();
-                if let Some(b) = p.rows(&self.app.lake).await.map_err(self.err())? {
+                if let Some(b) = l.row(&self.app.lake).await.map_err(self.err())? {
                     if trace() {
                         eprintln!("pg point: parse {} µs, row {} µs", t1.as_micros(), (t0.elapsed() - t1).as_micros());
                     }
-                    return Ok(Response::Query(rows(&crate::pg_types::typed(&b.schema(), &p.types().into()), vec![b], format)?));
+                    return Ok(Response::Query(rows(&crate::pg_types::typed(&b.schema(), &l.point.types().into()), vec![b], format)?));
                 }
             }
         }
