@@ -577,7 +577,7 @@ one script's (statements sent together over HTTP).
 | Statement | Syntax |
 |---|---|
 | Set | `SET name = value`, `SET name TO value`, `SET TIME ZONE '+08:00'` |
-| Show | `SHOW name`, `SHOW TIME ZONE`, `SHOW ALL` (every setting, with what each is now: [`pondra.settings`](/pondra/sql/system-tables/#settings)) |
+| Show | `SHOW name`, `SHOW TIME ZONE`, `SHOW ALL` (every setting, with what each is now: [`pondra.settings`](/pondra/sql/system-tables/#settings)). `SHOW name` of a node's own setting is its value there (`SHOW cores`), and `SHOW threads` the threads a query runs on, as DuckDB names it |
 | Set back | `RESET name`, `RESET ALL` |
 | Use a schema or database | `USE s`, `USE db`, `USE db.s`; `USE DATABASE db`, `USE SCHEMA s` when a name is both |
 | Prepare | `PREPARE p [(type, …)] AS statement`, with `$1`, `$2`, … where the values go |
