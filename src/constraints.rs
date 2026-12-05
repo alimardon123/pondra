@@ -146,6 +146,9 @@ pub async fn key_check_over(lake: &Lake, table: &str, meta: &TableMeta, new: &Re
 pub async fn held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch) -> Result<Option<String>> {
     let point = meta.ids && meta.order.is_none() && keys.num_rows() <= 1000 && meta.key.iter().all(|k| meta.columns().any(|(c, t)| c == k && is_point_type(t)));
     if point {
+        // (a table a transaction's CREATE TABLE made under a hidden name: its rows in the log are there, step 10, T9)
+        let stored = crate::txn::stored_as(lake, table);
+        let table = stored.as_deref().unwrap_or(table);
         for i in 0..keys.num_rows() {
             let values = keys.columns().iter().map(|c| datafusion::arrow::util::display::array_value_to_string(c, i)).collect::<std::result::Result<Vec<_>, _>>()?;
             if crate::serve::lookup_versioned(lake, table, meta, &values).await?.is_some() {
@@ -361,7 +364,7 @@ pub fn without_column(m: &mut TableMeta, stored: &str) { m.constraints.retain(|c
 /// of the lake, so a checked append takes it too. `server::router` lends it (`share_lock`). The lake keeps its own
 /// lock, so two lakes in one process never share one.
 #[derive(Default)]
-pub struct ChangeLock(std::sync::Mutex<Option<Arc<tokio::sync::Mutex<()>>>>);
+pub struct ChangeLock(std::sync::Mutex<Option<Arc<crate::lake_lock::LakeLock>>>);
 
 impl crate::lake_state::LakeState for ChangeLock {
     const NAME: &'static str = "change_lock";
@@ -374,14 +377,14 @@ impl crate::lake_state::LakeState for ChangeLock {
 static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Lend `lake` its node's lock (`server::router` does, with its app's lock of that same lake).
-pub fn share_lock(lake: &Arc<Lake>, lock: Arc<tokio::sync::Mutex<()>>) {
+pub fn share_lock(lake: &Arc<Lake>, lock: Arc<crate::lake_lock::LakeLock>) {
     if let Ok(c) = lake.state::<ChangeLock>() {
         *c.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(lock);
     }
 }
 
 /// The lock lent for this lake, if its node's router has been made.
-fn lock_of(lake: &Arc<Lake>) -> Option<Arc<tokio::sync::Mutex<()>>> {
+fn lock_of(lake: &Arc<Lake>) -> Option<Arc<crate::lake_lock::LakeLock>> {
     let c = lake.state::<ChangeLock>().ok()?;
     let found = c.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
     found

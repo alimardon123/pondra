@@ -302,7 +302,7 @@ fn ddl(t: &Inferred) -> String {
 
 /// Spark's `schema_of_xml`: the DDL of the root element's fields.
 fn schema_of(xml: &str, o: &Options, cap: usize) -> Fallible<String> {
-    let doc = Doc::read(xml, cap).map_err(|e| if super::xpath::is_too_big(&e) { e } else { format!("Invalid XML: {e}") })?;
+    let doc = Doc::read(xml, cap).map_err(|e| if super::xpath::is_limit(&e) { e } else { format!("Invalid XML: {e}") })?;
     let t = infer_element(o, &doc, root_element(&doc), true);
     Ok(ddl(&canonical(t).unwrap_or(Inferred::Struct(vec![]))))
 }
@@ -373,11 +373,18 @@ fn ddl_tokens(text: &str) -> Fallible<Vec<Tok>> {
 pub(super) struct Ddl {
     toks: Vec<Tok>,
     at: usize,
+    /// How many ARRAYs and STRUCTs the parser is inside: at most `DEEPEST_TYPE`.
+    depth: usize,
 }
+
+/// How deep a schema's types may nest. Parsing it, reading a text as it and writing it (`to_xml`) recurse once a level,
+/// and an overflowed stack aborts the node (12-04 audit H5). Twice a document's elements (`xpath::DEEPEST`): an
+/// element's type is an ARRAY of a STRUCT at most, so what `schema_of_xml` infers is always read back.
+const DEEPEST_TYPE: usize = 2 * super::xpath::DEEPEST;
 
 impl Ddl {
     pub(super) fn parse(text: &str) -> Fallible<Fields> {
-        let mut p = Ddl { toks: ddl_tokens(text)?, at: 0 };
+        let mut p = Ddl { toks: ddl_tokens(text)?, at: 0, depth: 0 };
         let whole_struct = matches!((p.toks.first(), p.toks.get(1)), (Some(Tok::Word(w)), Some(Tok::Sym('<'))) if w.eq_ignore_ascii_case("struct"));
         let fields = if whole_struct {
             match p.data_type()? {
@@ -423,6 +430,17 @@ impl Ddl {
             Some(Tok::Number(n)) => Ok(n),
             _ => Err("a number was expected in the schema".into()),
         }
+    }
+
+    /// `f`, one ARRAY or STRUCT deeper: an error past `DEEPEST_TYPE`.
+    fn deeper<T>(&mut self, f: impl FnOnce(&mut Self) -> Fallible<T>) -> Fallible<T> {
+        if self.depth == DEEPEST_TYPE {
+            return Err(format!("the schema nests more than {DEEPEST_TYPE} types deep"));
+        }
+        self.depth += 1;
+        let t = f(self);
+        self.depth -= 1;
+        t
     }
 
     fn fields(&mut self, close: Option<char>) -> Fallible<Vec<Field>> {
@@ -488,13 +506,13 @@ impl Ddl {
             }
             "ARRAY" => {
                 self.expect('<')?;
-                let e = self.data_type()?;
+                let e = self.deeper(|p| p.data_type())?;
                 self.expect('>')?;
                 DataType::List(Arc::new(Field::new_list_field(e, true)))
             }
             "STRUCT" => {
                 self.expect('<')?;
-                let f = self.fields(Some('>'))?;
+                let f = self.deeper(|p| p.fields(Some('>')))?;
                 self.expect('>')?;
                 DataType::Struct(f.into())
             }
@@ -612,7 +630,7 @@ fn element_type(t: &DataType) -> &DataType {
 fn from_one(o: &Options, xml: &str, fields: &Fields, cap: usize) -> Result<ScalarValue> {
     match Doc::read(xml, cap) {
         Ok(doc) => read_struct(o, Some((&doc, root_element(&doc))), fields),
-        Err(e) if super::xpath::is_too_big(&e) => exec_err!("{e}"), // (past its memory: the query stops, never a row of NULLs)
+        Err(e) if super::xpath::is_limit(&e) => exec_err!("{e}"), // (past its memory or nested too deep: the query stops, never a row of NULLs)
         Err(_) => read_struct(o, None, fields),
     }
 }
@@ -1043,6 +1061,30 @@ mod tests {
         // (as Spark 4.0.1 writes it under America/Los_Angeles, and under UTC)
         assert_eq!(written(&opts(&[("timeZone", "America/Los_Angeles")])), "<ROW>\n    <t>2024-01-01T10:00:00.000-08:00</t>\n</ROW>");
         assert_eq!(written(&opts(&[])), "<ROW>\n    <t>2024-01-01T18:00:00.000Z</t>\n</ROW>");
+    }
+
+    #[test]
+    fn a_document_or_schema_nested_too_deep_is_refused_not_overflowed() {
+        use super::super::xpath::DEEPEST;
+        // (on a thread with 4 MiB of stack, half of a query worker's, as `xpath.rs`'s deep tests)
+        let run = std::thread::Builder::new().stack_size(4 << 20).spawn(move || {
+            let o = Options::default();
+            let fields = Ddl::parse("a STRING").unwrap();
+            let deep = format!("{}{}", "<a>".repeat(100_000), "</a>".repeat(100_000));
+            let e = schema_of(&deep, &o, usize::MAX).err().unwrap_or_default();
+            assert!(e.starts_with("an XML document nests"), "{e}");
+            assert!(from_one(&o, &deep, &fields, usize::MAX).is_err());
+            for k in [DEEPEST_TYPE + 1, 100_000] {
+                let arrays = format!("a {}INT{}", "ARRAY<".repeat(k), ">".repeat(k));
+                assert_eq!(Ddl::parse(&arrays).err(), Some(format!("the schema nests more than {DEEPEST_TYPE} types deep")), "{k}");
+                let structs = format!("{}{}", "STRUCT<a: ".repeat(k), ">".repeat(k));
+                assert_eq!(Ddl::parse(&structs).err(), Some(format!("the schema nests more than {DEEPEST_TYPE} types deep")), "{k}");
+            }
+            assert!(Ddl::parse(&format!("a {}INT{}", "ARRAY<".repeat(DEEPEST_TYPE), ">".repeat(DEEPEST_TYPE))).is_ok());
+            let doc = format!("<r>{}1{}</r>", "<a>".repeat(DEEPEST - 1), "</a>".repeat(DEEPEST - 1));
+            assert!(Ddl::parse(&schema_of(&doc, &o, usize::MAX).unwrap()).is_ok());
+        });
+        run.unwrap().join().unwrap();
     }
 
     #[test]

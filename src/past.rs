@@ -241,54 +241,62 @@ async fn was(lake: &Lake, t: &str, mut meta: Arc<TableMeta>, mut name: String, a
     Ok(Was { meta, deleted, name, upto })
 }
 
-/// Whether `at` is strictly before version `v`, made at `ms`.
 /// A view read at a moment (`v AT (…)`, V4 of the views design, his yes 12-02): its query as it is now, each table,
 /// materialized view and view it reads read at the one moment its `AT` comes to, worked out once (a version, or a time
 /// to the microsecond, which every table it reads is then read at). Read as a plain read of the view reads its
 /// tables: the caller plans `sql` over `inside`, registers each as it registers a view's tables, and takes them out
-/// after (`query::view_at`).
+/// after (`query::view_at`). A subquery or a CTE read at a moment (`(SELECT …) AT (…)`) is read the same way, its
+/// query as the statement has it (`past_names::queries`).
 pub(crate) struct ViewAt {
-    /// The view's name, as a grant names it.
+    /// The view's name, as a grant names it; a query's alias.
     pub(crate) name: String,
     /// Its query, each table in it read as it was (`"at:…"`, `Spec::within` the view) and each view in it inlined.
     pub(crate) sql: String,
     /// The names of those tables as they were.
     pub(crate) inside: Vec<String>,
+    /// A query's, which no grant names: each table in it is guarded as a plain read of it is.
+    pub(crate) query: bool,
 }
 
 /// How deep views may read views in a view read at a moment (`view`), as in one read over another database
 /// (`redirect.rs`).
 const DEEPEST: usize = 8;
 
-/// The view of this lake `name` (`at:…`) stands for, read at its moment (`ViewAt`); None for any other name, which
-/// `table` reads or says why not. A view that reads a file or a topic, which keep no past, a system or temporary
-/// table, or another database's table by this one's version, is refused, naming it (0A000).
-pub(crate) async fn view(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Result<Option<ViewAt>> {
+/// The view of this lake, or the query, that `name` (`at:…`) stands for, read at its moment (`ViewAt`); None for any
+/// other name, which `table` reads or says why not. A view that reads a file or a topic, which keep no past, a system
+/// or temporary table, or another database's table by this one's version, is refused, naming it (0A000). `inside`: one
+/// that a view or a query read at a moment reads at a moment of its own (`Spec::within`), as `table`'s.
+pub(crate) async fn view(lake: &Lake, name: &str, scope: &crate::rights::Scope, inside: bool) -> Result<Option<ViewAt>> {
     let spec = Spec::of(name)?;
-    let t = &spec.table;
-    if spec.within.is_some() {
-        return Ok(None);
+    if spec.within.is_some() && !inside {
+        return Ok(None); // (`table` says there is none)
     }
-    let (other, local) = crate::ddl::resolve(lake, t).await?;
-    // (one the caller holds nothing on: `table` says there is none, before anything is said of it)
-    if other.is_some() || !scope.knows(&local) || lake.cat.meta(&table_key(&local)).await?.is_some() {
-        return Ok(None);
-    }
-    let Some(raw) = lake.cat.get_raw(&crate::ddl::query_key(&local)).await? else { return Ok(None) };
+    let (shown, sql, query) = match &spec.query {
+        Some(sql) => (spec.table.clone(), sql.clone(), true), // (as every pass of the front left it)
+        None => {
+            let (other, local) = crate::ddl::resolve(lake, &spec.table).await?;
+            // (one the caller holds nothing on: `table` says there is none, before anything is said of it)
+            if other.is_some() || !(inside || scope.knows(&local)) || lake.cat.meta(&table_key(&local)).await?.is_some() {
+                return Ok(None);
+            }
+            let Some(raw) = lake.cat.get_raw(&crate::ddl::query_key(&local)).await? else { return Ok(None) };
+            let stored: crate::ddl::StoredView = serde_json::from_slice(&raw)?;
+            (local, crate::routines::expand_stored(lake, &stored.sql, scope).await?, false) // (its macros as they are now, as a plain read's)
+        }
+    };
     let (at, expr) = match when(lake, &spec, scope).await? {
         At::Version(n) => ("version", n.to_string()),
         At::Time(us) => ("timestamp", format!("to_timestamp_micros({us})")),
     };
-    let stored: crate::ddl::StoredView = serde_json::from_slice(&raw)?;
-    let (sql, mut inside) = read_at(lake, t, stored.sql, (at, &expr, &local), scope, 0).await?;
+    let (sql, mut inside) = read_at(lake, &shown, sql, (at, &expr, &shown), scope, 0).await?;
     inside.sort();
     inside.dedup();
-    Ok(Some(ViewAt { name: local, sql, inside }))
+    Ok(Some(ViewAt { name: shown, sql, inside, query }))
 }
 
-/// A view's query `sql` read at a moment (`view`; `at` => `expr`, `within` the view read): each name it reads looked up
-/// in the lake, a view's read the same way, then the query rewritten (`past_names::at_moment`). `shown`: the view
-/// read, as its reader named it. The query, and the names of the tables in it as they were.
+/// A view's query `sql` read at a moment (`view`; `at` => `expr`, `within` the view read), expanded: each name it reads
+/// looked up in the lake, a view's read the same way, then the query rewritten (`past_names::at_moment`). `shown`: the
+/// view read, as its reader named it. The query, and the names of the tables in it as they were.
 fn read_at<'a>(lake: &'a Lake, shown: &'a str, sql: String, (at, expr, within): (&'a str, &'a str, &'a str), scope: &'a crate::rights::Scope, depth: usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, Vec<String>)>> + Send + 'a>> {
     use crate::past_names::Inside;
     Box::pin(async move {
@@ -296,7 +304,6 @@ fn read_at<'a>(lake: &'a Lake, shown: &'a str, sql: String, (at, expr, within): 
         if depth > DEEPEST {
             return Err(crate::codes::coded("54000", format!("{shown} AT (…): its views read views more than {DEEPEST} deep")));
         }
-        let sql = crate::routines::expand_stored(lake, &sql, scope).await?; // (its macros as they are now, as a plain read's)
         let mut q = crate::expander::parse_query(&sql).with_context(|| format!("{shown} AT (…)"))?;
         let (mut found, mut inside) = (std::collections::HashMap::new(), vec![]);
         for name in crate::redirect::read_names(&q) {
@@ -324,7 +331,8 @@ fn read_at<'a>(lake: &'a Lake, shown: &'a str, sql: String, (at, expr, within): 
                 Ok((None, local)) => match lake.cat.get_raw(&crate::ddl::query_key(&local)).await? {
                     Some(raw) => {
                         let v: crate::ddl::StoredView = serde_json::from_slice(&raw)?;
-                        let (inner, theirs) = read_at(lake, &name, v.sql, (at, expr, within), scope, depth + 1).await?;
+                        let sql = crate::routines::expand_stored(lake, &v.sql, scope).await?;
+                        let (inner, theirs) = read_at(lake, &name, sql, (at, expr, within), scope, depth + 1).await?;
                         inside.extend(theirs);
                         found.insert(name, Inside::View(inner));
                     }
@@ -338,6 +346,7 @@ fn read_at<'a>(lake: &'a Lake, shown: &'a str, sql: String, (at, expr, within): 
     })
 }
 
+/// Whether `at` is strictly before version `v`, made at `ms`.
 fn before(at: &At, v: u64, ms: u64) -> bool {
     match at {
         At::Version(n) => *n < v as i64,

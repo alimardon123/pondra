@@ -20,9 +20,13 @@ use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, TimestampMicrosecondArray};
 use datafusion::arrow::compute::kernels::cast_utils::string_to_datetime;
 use datafusion::arrow::datatypes::{DataType, Date32Type, Float64Type, Int64Type, TimeUnit, TimestampMicrosecondType};
-use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
-use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion::arrow::datatypes::{Field, FieldRef};
+use datafusion::common::{exec_err, internal_err, plan_err, DataFusionError, Result, ScalarValue};
+use datafusion::logical_expr::expr::ScalarFunction;
+use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+use datafusion::logical_expr::{cast, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::sql::sqlparser::ast;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// Which way a function reads its value: see the module's words.
@@ -244,6 +248,73 @@ impl ScalarUDFImpl for SparkZone {
     }
 }
 
+/// `spark_compared(x, other, zone)`: `x` as Spark compares it with `other` in the session's zone (12-04 audit H4). Where
+/// `other` is a TIMESTAMP and `x` text or a date, Spark casts `x` in the session's zone, ANSI or not: `x`'s instant there,
+/// `spark_timestamp(x, zone)`; anything else is `x` as it is. The types pick, so it is simplified away as the query is
+/// planned (`simplify`), before a filter is pushed to a scan: a comparison with a literal stays one with a literal.
+/// `before` puts it around each side of a comparison, `BETWEEN` and `IN` that may be text or a date, and F's operators do
+/// (python/pondra/spark/__init__.py, `Column._op`).
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SparkCompared {
+    signature: Signature,
+}
+
+impl SparkCompared {
+    pub(super) fn new() -> Self {
+        SparkCompared { signature: Signature::user_defined(Volatility::Immutable) }
+    }
+}
+
+const COMPARED: &str = "spark_compared";
+
+/// Whether a value of type `t` compared with one of type `other` is read as its instant in the zone: text or a date,
+/// against a TIMESTAMP.
+fn read_as_instant(t: &DataType, other: &DataType) -> bool {
+    matches!(other, DataType::Timestamp(..)) && matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Date32 | DataType::Date64)
+}
+
+impl ScalarUDFImpl for SparkCompared {
+    fn name(&self) -> &str {
+        COMPARED
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [x, other, _] => Ok(vec![x.clone(), other.clone(), DataType::Utf8]),
+            _ => plan_err!("{COMPARED} takes a value, what it is compared with, and a time zone"),
+        }
+    }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        Ok(match read_as_instant(&types[0], &types[1]) {
+            true => DataType::Timestamp(TimeUnit::Microsecond, None),
+            false => types[0].clone(),
+        })
+    }
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let (x, other) = (&args.arg_fields[0], &args.arg_fields[1]);
+        let t = self.return_type(&[x.data_type().clone(), other.data_type().clone()])?;
+        let nullable = x.is_nullable() || t != *x.data_type(); // (as what it is simplified to: `x`, or spark_timestamp's)
+        Ok(Arc::new(Field::new(COMPARED, t, nullable)))
+    }
+    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        internal_err!("{COMPARED} runs as its first argument or spark_timestamp of it, which it is simplified to")
+    }
+    fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
+        let [x, other, zone] = <[Expr; 3]>::try_from(args).map_err(|_| DataFusionError::Plan(format!("{COMPARED} takes three arguments")))?;
+        let t = info.get_data_type(&x)?;
+        if !read_as_instant(&t, &info.get_data_type(&other)?) {
+            return Ok(ExprSimplifyResult::Simplified(x));
+        }
+        // (spark_timestamp takes Utf8 or Date32, as its own coercion gives it: none runs after this)
+        let want = if matches!(t, DataType::Date32 | DataType::Date64) { DataType::Date32 } else { DataType::Utf8 };
+        let x = if t == want { x } else { cast(x, want) };
+        let f = Arc::new(ScalarUDF::new_from_impl(SparkZone::new("spark_timestamp", Way::Cast)));
+        Ok(ExprSimplifyResult::Simplified(Expr::ScalarFunction(ScalarFunction::new_udf(f, vec![x, zone]))))
+    }
+}
+
 /// Spark SQL's text in a session zone (`sparksql::statements_in`), as the turn reads it before it renames Spark's
 /// functions: what F's functions write for the same call (python/pondra/spark/functions.py's `_wall`, `_instant` and
 /// `_timestamp` callers), so `spark.sql`, `F.expr` and a filter's text read the zone as F does.
@@ -271,8 +342,78 @@ pub(super) fn before(e: &mut ast::Expr, z: &str) -> anyhow::Result<Option<ast::E
             None
         }
         ast::Expr::Function(f) if f.name.0.len() == 1 && f.over.is_none() && f.filter.is_none() => function(f, z)?,
+        // (each side that may be text or a date, as Spark compares it with the other: `spark_compared`)
+        ast::Expr::BinaryOp { left, op, right } if compares(op) => {
+            let (l, r) = (compared(left, right, z)?, compared(right, left, z)?);
+            if let Some(l) = l {
+                **left = l;
+            }
+            if let Some(r) = r {
+                **right = r;
+            }
+            None
+        }
+        ast::Expr::Between { expr: x, low, high, .. } => {
+            for side in [low, high] {
+                if let Some(to) = compared(side, x, z)? {
+                    **side = to;
+                }
+            }
+            None
+        }
+        ast::Expr::InList { expr: x, list, .. } => {
+            for item in list.iter_mut() {
+                if let Some(to) = compared(item, x, z)? {
+                    *item = to;
+                }
+            }
+            None
+        }
         _ => None,
     })
+}
+
+/// A comparison's operator: `=`, `<>`, `<`, `<=`, `>`, `>=` and `<=>`.
+fn compares(op: &ast::BinaryOperator) -> bool {
+    use ast::BinaryOperator as B;
+    matches!(op, B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship)
+}
+
+/// `spark_compared(x, other, zone)` where `x` may be text or a date and `other` a TIMESTAMP, so the types pick when the
+/// query is planned; None where neither can be: `x` a number, a boolean, NULL, an interval or a timestamp's call, or
+/// `other` a literal. Two columns are left as they are (a join's key stays one before it is planned), and so is a side
+/// with a query in it (it would be written twice).
+fn compared(x: &ast::Expr, other: &ast::Expr, z: &str) -> anyhow::Result<Option<ast::Expr>> {
+    let column = |e: &ast::Expr| matches!(e, ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_));
+    let literal = |e: &ast::Expr| matches!(e, ast::Expr::Value(_) | ast::Expr::TypedString(_) | ast::Expr::Interval(_));
+    let maybe = match x {
+        ast::Expr::Value(v) => matches!(v.value, ast::Value::SingleQuotedString(_) | ast::Value::DoubleQuotedString(_)),
+        ast::Expr::TypedString(t) => type_name(&t.data_type) == "DATE",
+        ast::Expr::Interval(_) => false,
+        ast::Expr::Function(f) => !matches!(crate::text::object(&f.name).as_str(), "spark_timestamp" | "spark_instant" | COMPARED),
+        _ => true,
+    };
+    if !maybe || literal(other) || column(x) && column(other) || has_query(x) || has_query(other) {
+        return Ok(None);
+    }
+    let mut call = super::expr(&format!("{COMPARED}(x, y, {})", quoted(z)))?;
+    if let ast::Expr::Function(f) = &mut call {
+        if let ast::FunctionArguments::List(list) = &mut f.args {
+            for (arg, to) in list.args.iter_mut().zip([x, other]) {
+                *arg = ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(to.clone()));
+            }
+        }
+    }
+    Ok(Some(call))
+}
+
+/// Whether `e` holds a query (`(SELECT …)`, `EXISTS`, `IN (SELECT …)`).
+fn has_query(e: &ast::Expr) -> bool {
+    crate::walk::visit_expressions(e, |x| match x {
+        ast::Expr::Subquery(_) | ast::Expr::Exists { .. } | ast::Expr::InSubquery { .. } => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
 }
 
 /// Whether the turn's answer for this call is wall-clock time made in the zone, to be read as its instant there
