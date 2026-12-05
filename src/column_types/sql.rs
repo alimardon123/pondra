@@ -163,10 +163,21 @@ impl TypePlanner for Named {
 /// DuckDB's `MAP(K, V)`, a column's or a cast's type: a map from K (a key is never NULL) to V, typed as `MAP {…}` and
 /// `map(keys, values)` make one, so either is written to a column of it as it is.
 fn map(k: &ast::DataType, v: &ast::DataType, options: &Arc<ConfigOptions>) -> Result<FieldRef> {
-    let key = sql_type(k, options)?.as_ref().clone().with_name("key").with_nullable(false);
-    let value = sql_type(v, options)?.as_ref().clone().with_name("value").with_nullable(true);
-    let entries = Field::new("entries", DataType::Struct(vec![key, value].into()), false);
+    let typed = |t: &ast::DataType, name: &str| -> Result<Field> { Ok(Field::new(name, utf8(sql_type(t, options)?.data_type()), true)) };
+    let entries = Field::new("entries", DataType::Struct(vec![typed(k, "key")?.with_nullable(false), typed(v, "value")?].into()), false);
     Ok(Arc::new(Field::new("", DataType::Map(Arc::new(entries), false), true)))
+}
+
+/// A type with its strings Utf8, as a map literal's are (the session reads VARCHAR as Utf8View), so `m['a']` finds a key.
+fn utf8(t: &DataType) -> DataType {
+    let field = |f: &FieldRef| Arc::new(f.as_ref().clone().with_data_type(utf8(f.data_type())));
+    match t {
+        DataType::Utf8View => DataType::Utf8,
+        DataType::List(f) => DataType::List(field(f)),
+        DataType::Struct(fs) => DataType::Struct(fs.iter().map(field).collect()),
+        DataType::Map(e, sorted) => DataType::Map(field(e), *sorted),
+        t => t.clone(),
+    }
 }
 
 /// A type as DataFusion's SQL reads it, this planner's types too (a map's value can be a map): `CAST(NULL AS t)`'s, planned
