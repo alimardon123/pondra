@@ -2016,6 +2016,8 @@ pub(crate) fn plain_joins(plan: &LogicalPlan, rows_of: Option<&str>) -> bool {
     let below = input.exists(|p| {
         let node = match p {
             LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_) => true,
+            // (an as-of join looks each row up as of its own time, as it arrives: never worked out again, `asof.rs`)
+            LogicalPlan::Join(j) if crate::asof::marked(j) => false,
             LogicalPlan::Join(j) => j.join_type == JoinType::Inner || rows_of.is_some_and(|s| match j.join_type {
                 JoinType::Left => scans(&j.left, s) && !scans(&j.right, s),
                 JoinType::Right => scans(&j.right, s) && !scans(&j.left, s),
@@ -2209,6 +2211,28 @@ mod tests {
             ctx.register_table(name, Arc::new(table))?;
         }
         Ok(ctx.sql(&crate::pattern::rewritten(sql)?).await?.into_unoptimized_plan())
+    }
+
+    /// An as-of join gives each row of its source the other table's row as of the source row's own time, looked up as it
+    /// arrives: a row view of one keeps that lookup, never working its rows out again for the other table's writes (a LEFT
+    /// JOIN under the marker, which no other join kind can run).
+    #[tokio::test]
+    async fn an_asof_join_is_never_a_plain_join() -> Result<()> {
+        let ctx = SessionContext::new();
+        crate::asof::register(&ctx);
+        let trades = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true), Field::new("sym", DataType::Utf8, true), Field::new("ts", DataType::Int64, true)]));
+        let prices = Arc::new(Schema::new(vec![Field::new("sym", DataType::Utf8, true), Field::new("ts", DataType::Int64, true), Field::new("price", DataType::Float64, true)]));
+        for (name, schema) in [("trades", trades), ("prices", prices)] {
+            ctx.register_table(name, Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), vec![vec![RecordBatch::new_empty(schema)]])?))?;
+        }
+        let plan = |sql: String| {
+            let ctx = &ctx;
+            async move { Ok::<_, anyhow::Error>(ctx.sql(&sql).await?.into_unoptimized_plan()) }
+        };
+        let asof = crate::asof::as_of("SELECT t.id, p.price FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts >= p.ts) ON t.sym = p.sym")?.into_owned();
+        assert!(!plain_joins(&plan(asof).await?, Some("trades")), "an as-of join keeps its lookup");
+        assert!(plain_joins(&plan("SELECT t.id, p.price FROM trades t LEFT JOIN prices p ON t.sym = p.sym".into()).await?, Some("trades")), "a LEFT JOIN to the source is plain (M18d)");
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
