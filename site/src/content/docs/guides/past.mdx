@@ -97,6 +97,9 @@ print(db.sql(f"WITH c AS (SELECT item FROM prices WHERE price < 5) SELECT count(
 [{'n': 2}]
 ```
 
+A query wrapped whole, `SELECT * FROM (q) AT (…) AS s` with nothing else around it, answers in q's own
+order, as `SELECT * FROM (q) AS s` does: its `ORDER BY` holds outside too, with or without a `LIMIT`.
+
 A table the view, subquery or CTE itself reads `AT (…)` keeps its own moment. One that reads files or
 a topic, which keep no past, is refused, naming them, and so is one over another lake's table read by
 this lake's version: read that one `AT (TIMESTAMP => …)`.
