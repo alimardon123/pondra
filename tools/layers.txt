@@ -118,6 +118,7 @@ dialect_fns engine
 duck_dates engine
 duck_structs engine
 duck_math engine
+duck_aggs engine
 dialect_stmts engine
 quantiles engine
 diff engine

@@ -544,6 +544,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(duck::bit_not()); // pondra_bit_not(x): Postgres's and DuckDB's `~x` (`friendly`)
     crate::duck_math::register(ctx);
     crate::quantiles::register(ctx);
+    crate::duck_aggs::register(ctx);
 }
 
 /// DuckDB's functions that its arguments' types decide (`len`, a list's or a string's; `epoch_ms`, both ways), or that DataFusion hasn't:

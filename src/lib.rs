@@ -105,6 +105,7 @@ mod duck_dates;
 mod duck_structs;
 mod duck_math;
 mod quantiles;
+mod duck_aggs;
 mod dialect_stmts;
 mod friendly;
 mod matcher;

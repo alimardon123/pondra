@@ -192,6 +192,9 @@ FORMS = {
     "millisecond, microsecond, nanosecond, era": "SELECT millisecond(TIMESTAMP '2021-08-03 11:59:44.123456') AS a, microsecond(TIMESTAMP '2021-08-03 11:59:44.123456') AS b, nanosecond(TIMESTAMP '2021-08-03 11:59:44.123456') AS c, era(DATE '2021-01-01') AS d, era(DATE '0001-01-01' - INTERVAL 1 DAY) AS e",
     "make_timestamp_ms, make_timestamp_ns, to_quarters": "SELECT make_timestamp_ms(1732117793000) AS a, make_timestamp_ns(1732117793000000000) AS b, year(to_quarters(5)) AS c, month(to_quarters(5)) AS d",
     "timezone, timezone_hour, timezone_minute": "SELECT timezone(TIMESTAMP '2021-08-03 11:59:44') AS a, timezone_hour(TIMESTAMP '2021-08-03 11:59:44') AS b, timezone_minute(TIMESTAMP '2021-08-03 11:59:44') AS c",
+    "approx_quantile and approx_top_k": "SELECT approx_quantile(x, 0.5) AS q, approx_quantile(x, [0.25, 0.75]) AS qs, approx_top_k(k, 2) AS top FROM t",
+    "histogram_exact and sem": "SELECT histogram_exact(k, [0, 1]) AS h, round(sem(x), 9) AS e FROM t",
+    "lttb": "SELECT p.x AS px, p.y AS py FROM (SELECT unnest(lttb(id, x, 4 ORDER BY id)) AS p FROM t) AS u",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
