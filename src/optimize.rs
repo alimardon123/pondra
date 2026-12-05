@@ -124,6 +124,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.insert(pushed, Arc::new(ValuesRight)); // (just before: the filter pushdown merges one column's comparisons)
     let simplified = rules.iter().position(|r| r.name() == "simplify_expressions").unwrap_or(0);
     rules.insert(simplified, Arc::new(DecimalIdentities)); // (just before: the simplifier's `x * 0` and `x % 1` of a DECIMAL)
+    rules.insert(simplified, Arc::new(crate::checked::Constants)); // (before the simplifier folds a constant's overflow wrapped)
     rules.push(Arc::new(ScaledLiterals)); // (after the simplifier folds a literal's cast)
     rules.push(Arc::new(crate::zeros_in::ZerosIn)); // (after the simplifier, which makes ORed `=`s of a column one IN list)
     rules.push(Arc::new(crate::multiply::Products)); // (a DECIMAL product in native integers when its values are small)
@@ -1394,6 +1395,7 @@ fn waits(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
 /// DataFusion's physical rules, with Pondra's placed where they work best.
 pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     let mut rules = PhysicalOptimizer::new().rules;
+    rules.insert(0, Arc::new(crate::checked::Checked)); // (first: the rules after it move the checked `+`, `-` and `*`)
     for r in rules.iter_mut() {
         match r.name() {
             "ProjectionPushdown" => *r = Arc::new(GuardedPushdown(r.clone())),
