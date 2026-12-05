@@ -62,7 +62,7 @@ pub struct User {
 /// many rows, cut and said so: `App::run_query`), and `max_memory` (`MAX_MEMORY '2 GB'`, in bytes: what its running
 /// statements on a node hold together, at most; past it a spilling operator spills and anything else is refused naming
 /// it: `memory`), and `to_branch` (`WRITES TO BRANCH [EXPIRING '1 day']`: its writes go to a branch of its own, which
-/// lasts `branch_expiring` seconds, made at sign-in: `agent.rs`). Without its own: `PONDRA_USER_QUERIES`, `PONDRA_USER_STATEMENT_TIMEOUT`
+/// lasts `branch_expiring` seconds, made at sign-in: `agent.rs`), and `measure_checks` (`MEASURE_CHECKS ERROR | NOTICE | OFF`: how a query that likely counts wrong is told, a `Checks`: see `measure_checks()`). Without its own: `PONDRA_USER_QUERIES`, `PONDRA_USER_STATEMENT_TIMEOUT`
 /// (as `statement_timeout` is written).
 /// A principal is held to the tightest of its own, its roles' and public's (`tightest`); a superuser to none. None is
 /// unset, so a user with none sees no change.
@@ -82,6 +82,8 @@ pub struct Limits {
     pub to_branch: Option<bool>, // (WRITES TO BRANCH: Some(true); NO WRITES TO BRANCH: Some(false))
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_expiring: Option<u64>, // (EXPIRING, in seconds; 0 or None: never)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure_checks: Option<Checks>, // (MEASURE_CHECKS ERROR | NOTICE | OFF: its own; `measure_checks()` is what applies)
 }
 
 impl Limits {
@@ -97,6 +99,7 @@ impl Limits {
             max_memory: least(self.max_memory, other.max_memory),
             to_branch: (self.to_branch == Some(true) || other.to_branch == Some(true)).then_some(true),
             branch_expiring: least(self.branch_expiring, other.branch_expiring),
+            measure_checks: self.measure_checks.max(other.measure_checks), // (None < Some: the strictest, and an explicit OFF is kept)
         }
     }
 
@@ -105,6 +108,42 @@ impl Limits {
 
     /// Does its writes go to a branch of its own? READ ONLY wins: it writes nowhere, so it needs no branch.
     pub fn writes_to_branch(&self) -> bool { self.to_branch == Some(true) && !self.read_only() }
+
+    /// The level its checks on a query are at (`MEASURE_CHECKS`): its own, else ERROR when its writes go to a branch (an
+    /// agent's errors by default, semantic plan §9.2), else None. An explicit OFF is kept, so a role can say no to that default.
+    pub fn measure_checks(&self) -> Option<Checks> { self.measure_checks.or(self.writes_to_branch().then_some(Checks::Error)) }
+}
+
+/// How a query that likely counts wrong is told (`MEASURE_CHECKS`, semantic S3-7): as a warning (`Notice`), as an error that
+/// refuses it (`Error`), or not at all (`Off`). Derived in that order, least strict first, so the strictest of a role's,
+/// a user's and a session's levels is their `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Checks {
+    Off,
+    Notice,
+    Error,
+}
+
+impl Checks {
+    /// The level a word names (`off`, `notice` or `error`, in any case), or None.
+    pub fn of(word: &str) -> Option<Checks> {
+        match word.to_ascii_lowercase().as_str() {
+            "off" => Some(Checks::Off),
+            "notice" => Some(Checks::Notice),
+            "error" => Some(Checks::Error),
+            _ => None,
+        }
+    }
+
+    /// The word it is, as `MEASURE_CHECKS` and the session's `measure_checks` setting take it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Checks::Off => "off",
+            Checks::Notice => "notice",
+            Checks::Error => "error",
+        }
+    }
 }
 
 /// A password as SCRAM-SHA-256 keeps it (RFC 5802, 7677): what checks it, never what makes it.
@@ -243,7 +282,7 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
             let mut said: Vec<&str> = vec![]; // (each option once: a second is a mistake, not a change of mind)
             while !w.0.is_empty() {
                 let no_branch = w.peek_word().as_deref() == Some("no") && w.0.iter().rev().nth(1).is_some_and(|x| x.word() == "writes"); // (NO WRITES TO BRANCH: `no` is this only before `writes`)
-                let option = if no_branch || w.peek_word().as_deref() == Some("writes") { Some("writes to branch") } else { ["password", "superuser", "nosuperuser", "login", "nologin", "max_queries", "statement_timeout", "read", "max_rows", "max_memory"].into_iter().find(|o| w.peek_word().as_deref() == Some(*o)) };
+                let option = if no_branch || w.peek_word().as_deref() == Some("writes") { Some("writes to branch") } else { ["password", "superuser", "nosuperuser", "login", "nologin", "max_queries", "statement_timeout", "read", "max_rows", "max_memory", "measure_checks"].into_iter().find(|o| w.peek_word().as_deref() == Some(*o)) };
                 if let Some(o) = option {
                     let same = |x: &str| x == o || [("superuser", "nosuperuser"), ("login", "nologin")].iter().any(|(a, b)| (x == *a && o == *b) || (x == *b && o == *a));
                     if said.iter().any(|x| same(x)) {
@@ -289,6 +328,13 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
                         Some(W::Str(s)) => crate::ledger::size_of(&s).ok_or_else(form)?,
                         _ => return Err(form()),
                     });
+                } else if w.is("measure_checks") {
+                    w.sym('=');
+                    let level = match w.next() {
+                        Some(W::Word(c, false)) | Some(W::Str(c)) => Checks::of(&c),
+                        _ => None,
+                    };
+                    limits.measure_checks = Some(level.ok_or_else(|| anyhow!("MEASURE_CHECKS is ERROR, NOTICE or OFF"))?);
                 } else if w.is("read") {
                     limits.read_only = Some(if w.is("only") {
                         true
@@ -329,7 +375,7 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
                         _ => bail!("STATEMENT_TIMEOUT '5 minutes' (or seconds, hours; 0: none)"),
                     });
                 } else {
-                    bail!("expected PASSWORD '…', SUPERUSER, NOSUPERUSER, LOGIN, NOLOGIN, MAX_QUERIES n, STATEMENT_TIMEOUT '…', MAX_ROWS n, MAX_MEMORY '…', READ ONLY, READ WRITE, WRITES TO BRANCH [EXPIRING '…'] or NO WRITES TO BRANCH {}", w.near());
+                    bail!("expected PASSWORD '…', SUPERUSER, NOSUPERUSER, LOGIN, NOLOGIN, MAX_QUERIES n, STATEMENT_TIMEOUT '…', MAX_ROWS n, MAX_MEMORY '…', MEASURE_CHECKS ERROR|NOTICE|OFF, READ ONLY, READ WRITE, WRITES TO BRANCH [EXPIRING '…'] or NO WRITES TO BRANCH {}", w.near());
                 }
             }
             Ok(match verb.as_str() {
@@ -337,7 +383,7 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
                 _ => {
                     // (a usage error, 42601, as Postgres's syntax errors are: 11-08 audit M12)
                     if verifier.is_none() && superuser.is_none() && login2.is_none() && limits == Limits::default() {
-                        return Err(crate::codes::coded("42601", format!("ALTER USER {name} PASSWORD '…' | SUPERUSER | NOSUPERUSER | LOGIN | NOLOGIN | MAX_QUERIES n | STATEMENT_TIMEOUT '…' | MAX_ROWS n | MAX_MEMORY '…' | READ ONLY | READ WRITE | WRITES TO BRANCH [EXPIRING '…'] | NO WRITES TO BRANCH")));
+                        return Err(crate::codes::coded("42601", format!("ALTER USER {name} PASSWORD '…' | SUPERUSER | NOSUPERUSER | LOGIN | NOLOGIN | MAX_QUERIES n | STATEMENT_TIMEOUT '…' | MAX_ROWS n | MAX_MEMORY '…' | MEASURE_CHECKS ERROR|NOTICE|OFF | READ ONLY | READ WRITE | WRITES TO BRANCH [EXPIRING '…'] | NO WRITES TO BRANCH")));
                     }
                     Change::Alter { name, verifier, superuser, limits, login: login2 }
                 }
@@ -567,6 +613,9 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             }
             if let Some(n) = limits.max_memory {
                 u.limits.max_memory = Some(n).filter(|n| *n > 0);
+            }
+            if let Some(c) = limits.measure_checks {
+                u.limits.measure_checks = Some(c); // (kept as given, Off too: a role can say no to an agent's default)
             }
             if let Some(b) = limits.to_branch {
                 u.limits.to_branch = Some(b).filter(|b| *b);
@@ -1806,6 +1855,7 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec<(&'
         ("read_only", Arc::new(all.iter().map(|(_, u)| Some(u.limits.read_only())).collect::<BooleanArray>()) as ArrayRef), // (its own: a role's reaches its members)
         ("max_rows", Arc::new(all.iter().map(|(_, u)| u.limits.max_rows.map(|n| n as i64)).collect::<datafusion::arrow::array::Int64Array>()) as ArrayRef),
         ("max_memory", s(&|_, u| u.limits.max_memory.map(crate::ledger::size_text))),
+        ("measure_checks", s(&|_, u| u.limits.measure_checks.map(|c| c.word().to_string()))),
         ("writes_to_branch", Arc::new(all.iter().map(|(_, u)| Some(u.limits.to_branch == Some(true))).collect::<BooleanArray>()) as ArrayRef), // (its own, as read_only's is)
         ("branch_expiring", s(&|_, u| u.limits.branch_expiring.map(span))),
         ("created", Arc::new(all.iter().map(|(_, u)| (u.created_ms > 0).then_some(u.created_ms as i64 * 1000)).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef),
@@ -2074,6 +2124,8 @@ mod tests {
         assert_eq!(said("ALTER USER bot LOGIN NOLOGIN"), "42601: NOLOGIN is given twice: each option once");
         assert_eq!(said("ALTER USER bot MAX_MODEL_CALLS 10"), "0A000: MAX_MODEL_CALLS comes with ai_agent, in 1.1: a role's model calls aren't counted yet");
         assert_eq!(said("ALTER ROLE agent MAX_ROWS 'many'"), "22023: MAX_ROWS is a whole number: 1000 (0: no limit)");
+        assert_eq!(said("ALTER ROLE agent MEASURE_CHECKS maybe"), "MEASURE_CHECKS is ERROR, NOTICE or OFF");
+        assert_eq!(said("ALTER ROLE agent MEASURE_CHECKS = 'Error'"), "ok");
         for bad in ["ALTER ROLE agent MAX_MEMORY 1000", "ALTER ROLE agent MAX_MEMORY 'lots'", "ALTER ROLE agent MAX_MEMORY '1000'"] {
             assert_eq!(said(bad), "22023: MAX_MEMORY is a size: '2 GB' (or KB, MB, TB; 0: no limit)", "{bad}");
         }
@@ -2110,6 +2162,24 @@ mod tests {
             anyhow::Ok(())
         })
         .await
+    }
+
+    /// `MEASURE_CHECKS` (semantic S3-7): the strictest of a role's levels wins (ERROR over NOTICE over OFF), an explicit OFF is
+    /// kept, and unset on a role that writes to a branch is ERROR.
+    #[test]
+    fn measure_checks_is_the_strictest_and_an_agents_is_error() {
+        let level = |c: Option<Checks>| Limits { measure_checks: c, ..Default::default() };
+        let branch = |c: Option<Checks>| Limits { to_branch: Some(true), measure_checks: c, ..Default::default() };
+        assert_eq!(level(Some(Checks::Off)).tightest(&level(Some(Checks::Notice))).measure_checks, Some(Checks::Notice));
+        assert_eq!(level(None).tightest(&level(Some(Checks::Off))).measure_checks, Some(Checks::Off));
+        assert_eq!(level(Some(Checks::Error)).tightest(&level(Some(Checks::Notice))).measure_checks(), Some(Checks::Error));
+        assert_eq!(level(None).measure_checks(), None, "unset, on a role that writes nothing to a branch");
+        assert_eq!(branch(None).measure_checks(), Some(Checks::Error), "an agent's, unset");
+        assert_eq!(branch(Some(Checks::Off)).measure_checks(), Some(Checks::Off), "a role can say no to the default");
+        assert_eq!(branch(Some(Checks::Notice)).tightest(&level(Some(Checks::Off))).measure_checks(), Some(Checks::Notice));
+        assert_eq!(Checks::of("Notice"), Some(Checks::Notice));
+        assert_eq!(Checks::of("maybe"), None);
+        assert_eq!(Checks::Error.word(), "error");
     }
 
     /// `WRITES TO BRANCH` (step 6 piece 6d): an option of its own, given once with `NO WRITES TO BRANCH` (`EXPIRING` a span,

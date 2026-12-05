@@ -270,6 +270,8 @@ const SESSION: &[Setting] = &[
     // (DuckDB's: how many parts a query runs in at once; the node's, by its cores and memory, until set)
     own("threads", Int, No).kept_as("datafusion.execution.target_partitions").also(&["worker_threads"]),
     own("agent_answer_bytes", Int, Is("32768")), // (`answer.rs`'s `agent` format: the bytes an answer may take, the first row always sent)
+    // (how a query that likely counts wrong is told, as its role's MEASURE_CHECKS says; the strictest of the two wins: `measure_checks`)
+    own("measure_checks", Text, Is("notice")).only(&["error", "notice", "off"], "22023", "it is 'error', 'notice' or 'off' (the stricter of this and the role's holds)"),
     own("application_name", Text, No), // (`pg_catalog.rs`, the sessions' list)
     own("client_encoding", Text, Is("UTF8")).only(&["utf8", "utf-8", "unicode", "utf8mb4", "utf8mb3"], "22023", "text is UTF-8 here: SET client_encoding = 'UTF8'"),
     own("standard_conforming_strings", Bool, Is("on")).only(ON, "22023", "a backslash in '…' is itself here, as Postgres has it by default; E'a\\nb' writes an escape"),
@@ -628,6 +630,15 @@ pub fn durable() -> bool { shown("ack").is_some_and(|v| v.trim().eq_ignore_ascii
 /// The byte budget an `agent` answer is cut to in the current session (`agent_answer_bytes`), if the session sets one.
 pub fn agent_budget() -> Option<usize> { shown("agent_answer_bytes")?.trim().parse().ok() }
 
+/// The level a query that likely counts wrong is told at, in the current session (`measure_checks`, semantic S3-7): the
+/// strictest of the session's setting (NOTICE, unset) and its role's (`limits`: MEASURE_CHECKS, or ERROR for an agent's).
+/// So a session tightens what its role says and never loosens it.
+#[allow(dead_code)] // (until the checks pass reads it, semantic S3-7's next piece)
+pub(crate) fn measure_checks(limits: Option<&crate::users::Limits>) -> crate::users::Checks {
+    let session = shown("measure_checks").and_then(|v| crate::users::Checks::of(&v)).unwrap_or(crate::users::Checks::Notice);
+    session.max(limits.and_then(|l| l.measure_checks()).unwrap_or(crate::users::Checks::Off))
+}
+
 /// A setting the current session set (`SHOW name`): one set `TO DEFAULT` is unset, as Postgres's is.
 pub fn shown(n: &str) -> Option<String> {
     let s = crate::temp::current()?;
@@ -665,6 +676,20 @@ impl VisitorMut for Arguments {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `measure_checks` (semantic S3-7): with no session it is NOTICE, and the session's is the max of it and its role's, so
+    /// a role's OFF can't loosen NOTICE and an agent's ERROR can't be set off by a session.
+    #[test]
+    fn measure_checks_is_the_strictest_of_the_session_and_the_role() {
+        use crate::users::{Checks, Limits};
+        let role = |c: Option<Checks>| Limits { measure_checks: c, ..Default::default() };
+        assert_eq!(measure_checks(None), Checks::Notice, "no session, no role: the default");
+        assert_eq!(measure_checks(Some(&role(Some(Checks::Off)))), Checks::Notice);
+        assert_eq!(measure_checks(Some(&role(Some(Checks::Error)))), Checks::Error);
+        let agent = Limits { to_branch: Some(true), ..Default::default() };
+        assert_eq!(measure_checks(Some(&agent)), Checks::Error, "an agent's errors by default");
+        assert_eq!(measure_checks(Some(&Limits { to_branch: Some(true), measure_checks: Some(Checks::Off), ..Default::default() })), Checks::Notice);
+    }
 
     /// A session takes no other role or user by the setting's name either, as SET ROLE and SET SESSION AUTHORIZATION refuse
     /// them (0A000): `set_config('role', …)` doesn't answer what it didn't do (11-28 audit L1). NONE and DEFAULT keep.

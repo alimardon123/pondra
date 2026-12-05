@@ -552,6 +552,12 @@ ran
 [{'n': 0}] [{'n': 1}]
 ```
 
+**`MEASURE_CHECKS ERROR | NOTICE | OFF`** says how a query that likely counts wrong is told: as a warning (`NOTICE`), as an
+error that refuses it before it runs (`ERROR`, SQLSTATE 42000, with the warning's words), or not at all (`OFF`). The
+strictest of the role's level, its user's and the session's `measure_checks` setting wins, so a session may tighten
+what its role says but never loosen it. A member that `WRITES TO BRANCH` is `ERROR` unless the role says otherwise,
+and `MEASURE_CHECKS OFF` says otherwise.
+
 ## The audit log
 
 **`pondra.audit`** says who did what, through which door and from where, and what came of it.
