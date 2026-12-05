@@ -9,6 +9,7 @@ Options:
       --lake <LAKE>      The lake: a folder, s3://bucket/prefix, or `:memory:` for one held in this process's memory for its statements (with none, `:memory:`: files are read as they are, and what is written is gone at the end) [alias: --dir]
       --attach <ATTACH>  Other lakes to read as `name.table` (`name=dir`, repeatable)
       --format <FORMAT>  How the answer is printed: `table` for people; for a program `agent` (columns once, rows as arrays, within 32 KB), `json`, `csv` or another format of `POST /sql?format=`, alone on stdout (what the statement printed goes to stderr) [default: table] [possible values: json, table, typed, arrow, csv, tsv, ndjson, parquet, xlsx, agent]
+      --at <AT>          Read the query as of a moment: a version (5), a time ('2026-12-01 10:00:00') or seconds back (-30)
   -h, --help             Print help
 
 Examples:
