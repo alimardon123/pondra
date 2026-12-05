@@ -179,7 +179,7 @@ and it exports `infer`, `read-open`, `read-chunk`, `read-close`, `write-open`, `
 `extension-with-file-formats` world in `wit/extension.wit`). Once it is installed, its files are read as Parquet's and
 CSV's are, at every door:
 
-```sql
+```sql norun
 SELECT * FROM 'sales.csvw';
 SELECT * FROM read_csvw('exports/', delim => ';');
 CREATE EXTERNAL TABLE sales STORED AS csvw LOCATION 'exports/';
