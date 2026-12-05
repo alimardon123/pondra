@@ -116,6 +116,8 @@ mod measures;
 mod at;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the rows behind a number, written by the front's pass)
 mod behind;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (views with measures joined to each other: drill-across, the front's pass)
+mod across;
 #[cfg(feature = "lake")] mod publish; // (a schema as a diagram or a model file: SHOW CREATE's publishers)
 #[cfg(feature = "lake")] mod ossie; // (Apache Ossie's semantic model, written by the publisher `ossie`)
 mod about;

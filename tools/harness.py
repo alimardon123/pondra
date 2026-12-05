@@ -28385,6 +28385,128 @@ def measures():
     checks["semi-additive: Ossie leaves a balance out of its metrics and says so at the head; n, which adds, is a metric"] = \
         isinstance(semi_ossie, str) and "# left out: measure balance of bal_v" in semi_ossie and "- name: balance" not in semi_ossie and "- name: n" in semi_ossie
 
+    # 23. the rows behind a measure at another context, or over time (S3-8): the query's WHERE is the cell, and the rows are
+    # the ones its context makes. Each set sums to the measure's value at that cell.
+    WEEK = "DATE '2026-01-21'"  # (north has rows on the 14th, none on the 13th)
+    rb_week = answer_or_error(f"SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales_at.week_ago) WHERE region = 'north' AND day = {WEEK}")
+    rb_week_h = q(f"SELECT sum(o.amount) AS s, count(*) AS n {B} AND c.region = 'north' AND o.ordered_at::date = {WEEK} - INTERVAL '7 days'")
+    rb_week_m = answer_or_error(f"SELECT MEASURE(week_ago) AS w FROM sales_at WHERE region = 'north' AND day = {WEEK}")  # (one row: the cell has none of its own)
+    rb_share = answer_or_error("SELECT _measure, count(*) AS n, sum(amount) AS s FROM pondra.rows_behind(sales_at.share) WHERE region = 'north' GROUP BY _measure ORDER BY _measure")
+    rb_share_h = [q(f"SELECT 'revenue' AS _measure, count(*) AS n, sum(o.amount) AS s {B} AND c.region = 'north'")[0], q(f"SELECT 'revenue AT (ALL region)' AS _measure, count(*) AS n, sum(o.amount) AS s {B}")[0]]
+    rb_bal = answer_or_error("SELECT account, amount FROM pondra.rows_behind(bal_v.balance) WHERE region = 'north'")
+    rb_bal_m = answer_or_error("SELECT balance FROM bal_v WHERE region = 'north' GROUP BY region")
+    rb_current = http("SELECT * FROM pondra.rows_behind(sales_at.week_ago) WHERE region = 'north'")
+    info["rows_behind_at"] = {"week": [rb_week, rb_week_h, rb_week_m], "share": [rb_share, rb_share_h], "balance": [rb_bal, rb_bal_m], "current": [rb_current[0], rb_current[1][:200]]}
+    checks["rows behind at another context: a week ago's cell gives the rows of the week before, which sum to the measure's value"] = \
+        isinstance(rb_week, list) and same(rb_week, rb_week_h) and isinstance(rb_week_m, list) and len(rb_week_m) <= 1 \
+        and (rb_week_m[0].get("w") if rb_week_m else None) == rb_week[0].get("s") is not None
+    checks["rows behind at another context: a share gives the cell's rows and, beside them, every region's (AT (ALL region))"] = \
+        isinstance(rb_share, list) and same(rb_share, rb_share_h)
+    checks["rows behind over time: a balance's rows are the ones at the cell's last day, which sum to the balance"] = \
+        isinstance(rb_bal, list) and rb_bal == [{"account": "a1", "amount": 120.0}] and isinstance(rb_bal_m, list) and rb_bal_m == [{"balance": 120.0}]
+    checks["rows behind at another context: CURRENT of a dimension the cell doesn't name is refused by name (42803)"] = \
+        400 <= rb_current[0] != 500 and "CURRENT day is the cell's day" in rb_current[1]
+
+    # 24. drill-across (S3-5): views with measures joined to each other on dimensions that link to one key. Each view's
+    # measures at the query's grain, the answers joined as written (a NULL region matches a NULL region); a WHERE on the
+    # shared dimension filters every view; a WITH query filters one alone; a view's own key is a key too. Each equal to the
+    # query written by hand, on one node and spread over three. A join no fact allows is refused naming the fact to add, a
+    # view's own column in WHERE or GROUP BY by name; pondra.bus_matrix() lists the same links, only the views one may read.
+    for s in ["CREATE TABLE dx_regions (code VARCHAR, name VARCHAR)", "INSERT INTO dx_regions VALUES ('north', 'North'), ('south', 'South'), ('east', 'East'), ('west', 'West')",
+              "CREATE TABLE dx_o (region VARCHAR, channel VARCHAR, amount DOUBLE)",
+              "INSERT INTO dx_o VALUES ('north', 'web', 10), ('north', 'shop', 20), ('south', 'web', 5), (NULL, 'web', 1)",
+              "CREATE TABLE dx_t (region VARCHAR, id INT)", "INSERT INTO dx_t VALUES ('north', 1), ('north', 2), ('north', 3), ('east', 4), (NULL, 9)",
+              "CREATE TABLE dx_v (area VARCHAR, n INT)", "INSERT INTO dx_v VALUES ('north', 5), ('west', 7)",
+              "CREATE VIEW dx_sales AS SELECT region, channel, sum(amount) AS MEASURE revenue FROM dx_o",
+              "CREATE VIEW dx_support AS SELECT region, count(*) AS MEASURE tickets FROM dx_t",
+              "CREATE VIEW dx_calls AS SELECT region, sum(id) AS MEASURE id_sum FROM dx_t",
+              "CREATE VIEW dx_loose AS SELECT region, count(*) AS MEASURE calls FROM dx_t",
+              "CREATE VIEW dx_reg_v AS SELECT code, count(*) AS MEASURE regions_n FROM dx_regions",
+              "CREATE VIEW dx_visits AS SELECT area, sum(n) AS MEASURE visits FROM dx_v",
+              "ALTER VIEW dx_sales ADD CONSTRAINT dx_sales_region_fkey FOREIGN KEY (region) REFERENCES dx_regions (code) NOT ENFORCED",
+              "ALTER VIEW dx_support ADD FOREIGN KEY (region) REFERENCES dx_regions (code) NOT ENFORCED",
+              "ALTER VIEW dx_calls ADD FOREIGN KEY (region) REFERENCES dx_regions (code) NOT ENFORCED",
+              "ALTER VIEW dx_reg_v ADD PRIMARY KEY (code) NOT ENFORCED",
+              "ALTER VIEW dx_visits ADD FOREIGN KEY (area) REFERENCES dx_reg_v (code) NOT ENFORCED"]:
+        q(s)
+    S_ = "(SELECT region, sum(amount) AS revenue FROM dx_o {w} GROUP BY region)"
+    T_ = "(SELECT region, count(*) AS tickets FROM dx_t {w} GROUP BY region)"
+    ON = "ON s.region IS NOT DISTINCT FROM t.region"
+    NE, WEB = "WHERE region IN ('north', 'east')", "WHERE channel = 'web'"
+    dx_pairs = {
+        "FULL JOIN keeps both views' regions, a NULL region matched to a NULL region": (
+            "SELECT region, revenue, tickets FROM dx_sales FULL JOIN dx_support USING (region) GROUP BY region",
+            f"SELECT COALESCE(s.region, t.region) AS region, s.revenue, t.tickets FROM {S_.format(w='')} s FULL JOIN {T_.format(w='')} t {ON}"),
+        "JOIN keeps the regions both have": (
+            "SELECT s.region, s.revenue, t.tickets FROM dx_sales s JOIN dx_support t ON s.region = t.region GROUP BY s.region",
+            f"SELECT s.region, s.revenue, t.tickets FROM {S_.format(w='')} s JOIN {T_.format(w='')} t {ON}"),
+        "a WHERE on the shared dimension filters both views; an expression over both": (
+            "SELECT region, revenue / tickets AS per_ticket FROM dx_sales FULL JOIN dx_support USING (region) WHERE region IN ('north', 'east') GROUP BY region",
+            f"SELECT COALESCE(s.region, t.region) AS region, s.revenue / t.tickets AS per_ticket FROM {S_.format(w=NE)} s "
+            f"FULL JOIN {T_.format(w=NE)} t {ON}"),
+        "a measure at another context is worked out on its own view": (
+            "SELECT region, revenue / revenue AT (ALL region) AS share, tickets FROM dx_sales JOIN dx_support USING (region) GROUP BY region",
+            f"SELECT s.region, s.revenue / (SELECT sum(amount) FROM dx_o) AS share, t.tickets FROM {S_.format(w='')} s JOIN {T_.format(w='')} t {ON}"),
+        "a WITH query filters one view alone": (
+            "WITH web AS (SELECT * FROM dx_sales WHERE channel = 'web') SELECT region, revenue, tickets FROM web FULL JOIN dx_support USING (region) GROUP BY region",
+            f"SELECT COALESCE(s.region, t.region) AS region, s.revenue, t.tickets FROM {S_.format(w=WEB)} s FULL JOIN {T_.format(w='')} t {ON}"),
+        "three views, each joined to the ones before it": (
+            "SELECT region, revenue, tickets, id_sum FROM dx_sales FULL JOIN dx_support USING (region) FULL JOIN dx_calls USING (region) GROUP BY region",
+            f"SELECT COALESCE(s.region, t.region, c.region) AS region, s.revenue, t.tickets, c.id_sum FROM {S_.format(w='')} s FULL JOIN {T_.format(w='')} t {ON} "
+            "FULL JOIN (SELECT region, sum(id) AS id_sum FROM dx_t GROUP BY region) c ON c.region IS NOT DISTINCT FROM COALESCE(s.region, t.region)"),
+        "a view whose PRIMARY KEY is the key another links to": (
+            "SELECT code, regions_n, visits FROM dx_reg_v LEFT JOIN dx_visits ON code = area GROUP BY code",
+            "SELECT r.code, r.regions_n, v.visits FROM (SELECT code, count(*) AS regions_n FROM dx_regions GROUP BY code) r "
+            "LEFT JOIN (SELECT area, sum(n) AS visits FROM dx_v GROUP BY area) v ON v.area IS NOT DISTINCT FROM r.code"),
+    }
+    dx_got = {k: (answer_or_error(m), q(h)) for k, (m, h) in dx_pairs.items()}
+    dx_spread = {k: (_try(lambda m=m: q(m, "/sql?spread=0")), _try(lambda m=m: q(m, "/sql?spread=1"))) for k, (m, _) in dx_pairs.items()}
+    dx_refusals = [
+        ("SELECT region, revenue, calls FROM dx_sales JOIN dx_loose USING (region) GROUP BY region",
+         "dx_loose.region has no link to dx_regions.code, as dx_sales.region has: ALTER VIEW dx_loose ADD FOREIGN KEY (region) REFERENCES dx_regions (code) NOT ENFORCED"),
+        ("SELECT region, tickets, visits FROM dx_support JOIN dx_visits ON region = area GROUP BY region",
+         "dx_support.region links to dx_regions.code and dx_visits.area to dx_reg_v.code, two dimensions"),
+        ("SELECT region, revenue, tickets FROM dx_sales JOIN dx_support USING (region) WHERE channel = 'web' GROUP BY region",
+         "WITH dx_sales_kept AS (SELECT * FROM dx_sales WHERE channel = …)"),
+        ("SELECT channel, revenue, tickets FROM dx_sales JOIN dx_support USING (region) GROUP BY channel", "GROUP BY dx_sales.channel: channel is a dimension of dx_sales alone"),
+        ("SELECT region, revenue FROM dx_sales JOIN dx_support USING (region) WHERE revenue > 1 GROUP BY region", "measure revenue has no value per row"),
+        ("SELECT * FROM dx_sales JOIN dx_support USING (region)", "a * can't be used"),
+    ]
+    dx_refused = [http(s) for s, _ in dx_refusals]
+    # (the fact the refusal names, added: the join is taken)
+    dx_fixed = [http("ALTER VIEW dx_loose ADD FOREIGN KEY (region) REFERENCES dx_regions (code) NOT ENFORCED"),
+                answer_or_error("SELECT region, revenue, calls FROM dx_sales JOIN dx_loose USING (region) GROUP BY region ORDER BY region")]
+    dx_matrix = answer_or_error("SELECT * FROM pondra.bus_matrix() WHERE starts_with(\"view\", 'dx_') ORDER BY \"view\"")
+    # (a user granted one view sees its row alone, and no column of a key only others link to)
+    import base64
+    dx_admin = "harness-admin-token-dx"
+    dx_node = Node(new_lake(), A.port + 20, env={"PONDRA_ADMIN_TOKEN": dx_admin}).start()
+    for s in ["CREATE TABLE r (code VARCHAR)", "CREATE TABLE a (code VARCHAR)", "CREATE TABLE o (region VARCHAR, area VARCHAR, amount DOUBLE)",
+              "CREATE VIEW seen_v AS SELECT region, sum(amount) AS MEASURE revenue FROM o", "CREATE VIEW hidden_v AS SELECT area, sum(amount) AS MEASURE cost FROM o",
+              "ALTER VIEW seen_v ADD FOREIGN KEY (region) REFERENCES r (code) NOT ENFORCED", "ALTER VIEW hidden_v ADD FOREIGN KEY (area) REFERENCES a (code) NOT ENFORCED",
+              "CREATE USER dx_u PASSWORD 'dx-u-password'", "GRANT SELECT ON seen_v TO dx_u"]:
+        call(A.port + 20, "POST", "/sql", s.encode(), timeout=60, headers={"Authorization": f"Bearer {dx_admin}"})
+    dx_basic = {"Authorization": "Basic " + base64.b64encode(b"dx_u:dx-u-password").decode()}
+    dx_granted = _try(lambda: call(A.port + 20, "POST", "/sql", b"SELECT * FROM pondra.bus_matrix()", timeout=60, headers=dx_basic))
+    dx_all = _try(lambda: call(A.port + 20, "POST", "/sql", b"SELECT * FROM pondra.bus_matrix() ORDER BY \"view\"", timeout=60, headers={"Authorization": f"Bearer {dx_admin}"}))
+    dx_node.kill()
+    info["drill_across"] = {"got": {k: [m if isinstance(m, str) else m[:5], h[:5]] for k, (m, h) in dx_got.items()},
+                            "refused": [[c, t[:300]] for c, t in dx_refused], "fixed": [dx_fixed[0], dx_fixed[1] if isinstance(dx_fixed[1], str) else dx_fixed[1][:4]],
+                            "matrix": dx_matrix, "granted": dx_granted, "all": dx_all}
+    for k, (m, h) in dx_got.items():
+        checks[f"drill-across: {k}, as written by hand"] = isinstance(m, list) and len(m) == len(h) > 0 and same(m, h)
+    checks["drill-across: spread over three nodes == one node"] = all(isinstance(a, list) and isinstance(b, list) and same(a, b) for a, b in dx_spread.values())
+    checks["drill-across: a join no fact allows names the fact to add; a view's own column in WHERE or GROUP BY, a measure in WHERE and * refused by name"] = \
+        all(400 <= st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(dx_refused, dx_refusals))
+    checks["drill-across: with the fact the refusal named added, the join is taken"] = \
+        dx_fixed[0][0] == 200 and isinstance(dx_fixed[1], list) and [(r.get("region"), r.get("revenue"), r.get("calls")) for r in dx_fixed[1]] == [("north", 30.0, 3), (None, 1.0, 1)]
+    want_matrix = {"dx_calls": ("id_sum", "region", None), "dx_loose": ("calls", "region", None), "dx_reg_v": ("regions_n", None, "code"),
+                   "dx_sales": ("revenue", "region", None), "dx_support": ("tickets", "region", None), "dx_visits": ("visits", None, "area")}
+    checks["pondra.bus_matrix(): a row per view with measures, a column per key it links to (a view's own key too), each cell the dimension"] = \
+        isinstance(dx_matrix, list) and {r["view"]: (r.get("measures"), r.get("dx_regions"), r.get("dx_reg_v")) for r in dx_matrix} == want_matrix
+    checks["pondra.bus_matrix(): a user granted one view sees its row alone, and no column only another view links to"] = \
+        dx_granted == [{"view": "seen_v", "measures": "revenue", "r": "region"}] and isinstance(dx_all, list) and [r["view"] for r in dx_all] == ["hidden_v", "seen_v"]
+
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
     named = lambda s: s.replace(" AS pc ", f" AS pc_{next(fresh)} ")
