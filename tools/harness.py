@@ -22922,7 +22922,8 @@ def remembered():
     remembered under what it may read: it is told a table another user's remembered answer read isn't there (it holds
     no privilege on it), a user granted fewer columns is refused, a REVOKE is another key; and its key lookups are answered of the columns it may
     read. Each connection sends the answer in its own formats (text, binary) and parameters are part of the text a
-    prepared statement runs."""
+    prepared statement runs. An answer HTTP's Arrow kept is the port's, and the port's HTTP's: one cache for every
+    door (`Takes::KeptRows`)."""
     import psycopg
     lake = new_lake()
     pg = A.port + 10
@@ -22958,6 +22959,19 @@ def remembered():
     before = ran()
     after = b.execute(Q).fetchall()
     checks["after a commit the next ask runs again, with the new row, as HTTP answers it"] = ran() - before == 1 and after[0][0] == 335 and q(Q) == [{"n": 335, "s": after[0][1]}]
+
+    # 2b. One results cache for every door: an answer HTTP's Arrow kept is the port's, and the port's is HTTP's Arrow's.
+    Q2, Q3 = "SELECT count(*) AS n FROM r_t WHERE id % 3 = 2", "SELECT count(*) AS n FROM r_t WHERE id % 3 = 0"
+    before = ran()
+    s2 = raw_sql(A.port, Q2, fmt="arrow")[0]
+    p2 = b.execute(Q2).fetchall()
+    first = ran() - before
+    before = ran()
+    p3 = b.execute(Q3).fetchall()
+    s3 = raw_sql(A.port, Q3, fmt="arrow")[0]
+    second = ran() - before
+    info["HTTP's Arrow then the port, the port then HTTP's Arrow: runs"] = [first, second]
+    checks["one results cache for every door: what HTTP's Arrow answer kept is the port's, and the port's is HTTP's Arrow's (one run each)"] = (first, second) == (1, 1) and (s2, s3) == (200, 200) and p2 == p3 == [(333,)]
 
     # 3. In a transaction: its own write is read, never the remembered answer; outside, the committed one.
     a.execute("BEGIN")
