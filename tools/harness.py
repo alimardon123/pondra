@@ -3863,7 +3863,7 @@ def full_on_three():
     ok = all(_bykey_same(lambda s: retry(s, port), name, query, by, secs=60) for name, (query, by) in FULL_VIEWS.items() for port in (A.port, A.port + 1, A.port + 2))
     taken = max(taken, _taken(A.port + i for i in range(3)))
     # REFRESH on a follower: the leader runs the view now, past its hour's lag, and the follower answers once it has (M17)
-    retry("CREATE MATERIALIZED VIEW hourly WITH (refresh = 'full', lag = '1 hour') AS SELECT count(*) AS n FROM orders WHERE customer = 'now'", A.port + 1)
+    retry("CREATE MATERIALIZED VIEW hourly WITH (refresh = 'full') SCHEDULE '1 hour' AS SELECT count(*) AS n FROM orders WHERE customer = 'now'", A.port + 1)
     retry("INSERT INTO orders VALUES ('east', 'now', NULL, 1.0, TIMESTAMP '2026-10-06 00:00:00')", A.port + 2)
     held = retry("SELECT n FROM hourly", A.port + 2)
     retry("REFRESH MATERIALIZED VIEW hourly", A.port + 2)
@@ -3923,12 +3923,12 @@ def refreshed():
     soon = q("SELECT CAST(now() + INTERVAL '3 seconds' AS VARCHAR) AS t")[0]["t"]
     q(f"INSERT INTO orders VALUES ('east', 'later', NULL, 1.0, TIMESTAMP '{soon}')")
     clock_sql = "SELECT count(*) AS n FROM orders WHERE ts <= now() AND customer = 'later'"
-    q(f"CREATE MATERIALIZED VIEW clock WITH (lag = '1 second') AS {clock_sql}")
+    q(f"CREATE MATERIALIZED VIEW clock SCHEDULE '1 second' AS {clock_sql}")
     first = q("SELECT n FROM clock")[0]["n"]
     clock = first == 0 and until(lambda: q("SELECT n FROM clock")[0]["n"], 1, secs=20) == 1
     # REFRESH MATERIALIZED VIEW runs a view that runs its query again now, past its lag, and answers once it has (M17);
     # a view kept in each write's commit is current, so it answers at once
-    q("CREATE MATERIALIZED VIEW hourly WITH (refresh = 'full', lag = '1 hour') AS SELECT count(*) AS n FROM orders WHERE customer = 'now'")
+    q("CREATE MATERIALIZED VIEW hourly WITH (refresh = 'full') SCHEDULE '1 hour' AS SELECT count(*) AS n FROM orders WHERE customer = 'now'")
     q("INSERT INTO orders VALUES ('east', 'now', NULL, 1.0, TIMESTAMP '2026-10-06 00:00:00')")
     held = q("SELECT n FROM hourly")
     q("REFRESH MATERIALIZED VIEW hourly")
@@ -3937,6 +3937,30 @@ def refreshed():
     asked_now.append([_http_post(A.port, s)[0] for s in ("REFRESH MATERIALIZED VIEW in_commit", "REFRESH MATERIALIZED VIEW CONCURRENTLY hourly;", "REFRESH MATERIALIZED VIEW orders",
                                            "REFRESH MATERIALIZED VIEW hourly WITH NO DATA", "REFRESH hourly", "REFRESH MATERIALIZED VIEW nope")])
     q("DROP MATERIALIZED VIEW in_commit")
+    # When it moves (M17): AFTER a task, once it has ended well, never on a commit alone; at a cron schedule's tick; the words
+    # given back by SHOW CREATE and pondra.flows; a task a view follows isn't dropped
+    q("CREATE TABLE loaded (n BIGINT)")
+    q("CREATE TASK load_more SCHEDULE '1 day' AS INSERT INTO loaded VALUES (1)")
+    q("CREATE MATERIALIZED VIEW after_load WITH (refresh = 'full') AFTER load_more AS SELECT count(*) AS n FROM loaded")
+    q("CREATE MATERIALIZED VIEW at_minute WITH (refresh = 'full') SCHEDULE 'cron * * * * * UTC' AS SELECT count(*) AS n FROM loaded")
+    if 60 - time.time() % 60 < 12:
+        time.sleep(60 - time.time() % 60 + 1)  # (a minute's tick isn't to fall between the write and the reads that it moved neither)
+    q("INSERT INTO loaded VALUES (1), (1)")
+    time.sleep(3)
+    moved = [q("SELECT n FROM after_load"), q("SELECT n FROM at_minute")]  # (still: a commit alone moves neither)
+    q("EXECUTE TASK load_more")
+    moved.append(until(lambda: q("SELECT n FROM after_load"), [{"n": 3}], secs=30))
+    moved.append(until(lambda: q("SELECT n FROM at_minute"), [{"n": 3}], secs=75))
+    moves = {r["name"]: r["moves"] for r in q("SELECT name, moves FROM pondra.flows WHERE name IN ('after_load', 'at_minute', 'hourly', 'clock')")}
+    shown_moves = [q(f"SHOW CREATE MATERIALIZED VIEW {v}")[0]["definition"] for v in ("after_load", "at_minute", "clock")]
+    kept_task = _raises_text(lambda: q("DROP TASK load_more"))
+    moves_refused = {
+        "in commit": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r5 SCHEDULE '1 minute' AS SELECT region, sum(amount) AS t FROM orders GROUP BY region")),
+        "no task": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r6 WITH (refresh = 'full') AFTER nobody AS SELECT count(*) AS n FROM orders")),
+        "both": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r7 WITH (refresh = 'full') SCHEDULE '1 minute' AFTER load_more AS SELECT count(*) AS n FROM orders")),
+        "never": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r8 WITH (refresh = 'full') SCHEDULE 'now and then' AS SELECT count(*) AS n FROM orders")),
+    }
+    q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP TASK load_more")
     # What follows a full view takes its rows back.
     q("CREATE MATERIALIZED VIEW top_names AS SELECT customer FROM top WHERE amount > 150")
     q("INSERT INTO orders VALUES ('west', 'yy', NULL, 600.0, TIMESTAMP '2026-10-06 00:00:00')")
@@ -3986,7 +4010,7 @@ def refreshed():
             sql(A.port, "CREATE TABLE orders (region VARCHAR, customer VARCHAR, amount DOUBLE)")
             t = time.time()
             try:
-                call(A.port, "POST", "/sql", b"CREATE MATERIALIZED VIEW hourly WITH (refresh = 'full', lag = '1 hour') AS SELECT count(*) AS n FROM orders", timeout=15)
+                call(A.port, "POST", "/sql", b"CREATE MATERIALIZED VIEW hourly WITH (refresh = 'full') SCHEDULE '1 hour' AS SELECT count(*) AS n FROM orders", timeout=15)
                 first_runs.append([round(time.time() - t, 2), sql(A.port, "SELECT n FROM hourly")])
             except Exception as e:
                 first_runs.append([round(time.time() - t, 2), str(e)[:200]])
@@ -3997,7 +4021,14 @@ def refreshed():
         "ORDER BY … LIMIT, a window, DISTINCT, a subquery over its own table, a join with a median, a global aggregate, a keyed table's median, a sum asked == ad hoc after bulk and log INSERTs and upserts": all(inserted.values()),
         "UPDATEs and DELETEs, of the joined table alone too: == ad hoc": all(changed.values()),
         "a row that came out the same isn't written again": kept_as_is and any(r["customer"] == "zz" for r in after),
-        "a view calling now() follows the clock with no write (lag)": clock,
+        "a view calling now() follows the clock with no write (SCHEDULE '1 second')": clock,
+        "AFTER a task moves once it ended well, a cron SCHEDULE at its tick, neither on a commit alone; SHOW CREATE and pondra.flows give the words back; a task a view follows isn't dropped":
+            moved == [[{"n": 0}], [{"n": 0}], [{"n": 3}], [{"n": 3}]]
+            and moves == {"after_load": "AFTER load_more", "at_minute": "SCHEDULE 'cron * * * * * UTC'", "hourly": "SCHEDULE '1 hour'", "clock": "SCHEDULE '1 second'"}
+            and "AFTER load_more AS" in shown_moves[0] and "SCHEDULE 'cron * * * * * UTC' AS" in shown_moves[1] and "SCHEDULE '1 second' AS" in shown_moves[2]
+            and "after_load runs after load_more" in kept_task,
+        "refused by name: a schedule on a view kept in each commit, AFTER no task, SCHEDULE and AFTER both, a schedule that isn't one":
+            "in its commit" in moves_refused["in commit"] and "no task nobody" in moves_refused["no task"] and "SCHEDULE or AFTER" in moves_refused["both"] and "now and then" in moves_refused["never"],
         "REFRESH MATERIALIZED VIEW: a view that runs its query again runs now, past an hour's lag, and answers once it has; one kept in each commit at once; a table, extra words, a missing word refused":
             asked_now == [[{"n": 0}], [{"n": 1}], [200, 200, 400, 400, 400, 404]],
         "what follows it takes its rows back": follows,
@@ -4008,8 +4039,8 @@ def refreshed():
             and listed["price_med"]["follows"] == "prices" and "keyed" in listed["price_med"]["reason"],
         "SHOW CREATE gives back what makes it (refresh = 'full' when asked)": "refresh = 'full'" in shown and again,
         "a restart: the same rows, and it goes on": restarted and all(after_restart.values()),
-        "refused by name: a lag on an incremental view, ORDER BY … LIMIT asked incremental, EMIT FINAL run whole, an unknown way":
-            "lag" in refused["lag"] and "ORDER BY" in refused["incremental"] and "EMIT FINAL" in refused["final"] and "'full'" in refused["nonsense"],
+        "refused by name: lag (now SCHEDULE), ORDER BY … LIMIT asked incremental, EMIT FINAL run whole, an unknown way":
+            "SCHEDULE '1 minute'" in refused["lag"] and "ORDER BY" in refused["incremental"] and "EMIT FINAL" in refused["final"] and "'full'" in refused["nonsense"],
         "three nodes, rows written on followers through a leader kill: == ad hoc on every node; members worked out runs": full_on_three(),
         "a burst's last row is answered within a few seconds by a view whose runs take a second (ten apart while rows come in)": bool(burst) and burst < 5,
         "on a lake with no commit yet, CREATE of a view with a lag answers with its first run's rows (five fresh lakes)":
@@ -4019,7 +4050,8 @@ def refreshed():
     print(json.dumps({"refreshed": checks, "ok": ok}, indent=1))
     if not ok:
         print(json.dumps({"made": made, "inserted": inserted, "changed": changed, "before": before, "after": after, "first": first, "listed": listed,
-                          "shown": shown, "refused": refused, "asked_now": asked_now, "burst_s": burst, "first_runs": first_runs}, indent=1, default=str)[-12000:])
+                          "shown": shown, "refused": refused, "asked_now": asked_now, "moved": moved, "moves": moves, "shown_moves": shown_moves,
+                          "kept_task": kept_task, "moves_refused": moves_refused, "burst_s": burst, "first_runs": first_runs}, indent=1, default=str)[-12000:])
     return "views run whole again: ORDER BY/LIMIT, windows, DISTINCT, subqueries, joins, now(): == ad hoc, changes, restart, three nodes"
 
 
@@ -33732,9 +33764,9 @@ def matches():
         refused("WITH UNMATCHED ROWS", emit("r_u", mr(extra="ALL ROWS PER MATCH WITH UNMATCHED ROWS AFTER MATCH SKIP PAST LAST ROW")), ["can't take WITH UNMATCHED ROWS"])
     options = [("refresh = 'by key'", emit("r_k", mr(), "WITH (refresh = 'by key') "), "EMIT FINAL keeps each match once"),
                ("refresh = 'full'", emit("r_f", mr(), "WITH (refresh = 'full') "), "EMIT FINAL keeps each match once"),
-               ("lag", emit("r_l", mr(), "WITH (lag = '5 seconds') "), "EMIT FINAL keeps each match once"),
+               ("SCHEDULE", emit("r_l", mr(), "SCHEDULE '5 seconds' "), "EMIT FINAL keeps each match once"),
                ("EXPECT", emit("r_e", mr(), "(CONSTRAINT pos EXPECT (start_day > 0)) "), "put checks on a view of the rows before it")]
-    checks["refused 0A000, with its words: no refresh, lag or expectations in its WITH"] = \
+    checks["refused 0A000, with its words: no refresh, schedule or expectations"] = \
         all([refused(label, stmt, [words]) for label, stmt, words in options])
     sources = [("a keyed table", emit("r_keyed", mr("keyed_src")), "is keyed: a new row replaces its key's row"),
                ("a history view", emit("r_hist", mr("hist_src")), "is a history view"),
