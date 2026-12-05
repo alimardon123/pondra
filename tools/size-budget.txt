@@ -13,7 +13,12 @@
 # line, so main itself was red and the train waited on it. Main's own growth since 11-15 (3.4 MB, 2.1%), over the 646
 # commits that landed since; the lock file changed only for Vortex, behind its off-by-default feature, so the bytes are
 # our own code. Again about 2% for growth.
-linux-x64 167000000 60100000
+# 12-05, at d90149ba (main's own run 47445608623): the program 167,406,720 bytes, its download 60,397,433, 407 KB and
+# 297 KB past the line; main had been red on it since 3ec6a274 (12-03, run 47027393575, the download first). Main's own
+# growth since 12-01 (3.7 MB, 2.3%), over the 622 commits that landed since (steps 5, 6, 8, 9 and 11 of the redesign);
+# the lock file gained no crate (http-body, serde_yaml and quick-xml were built for others before and are now called
+# by our code too), so the bytes are our own code. Again about 2% for growth.
+linux-x64 170800000 61600000
 #
 # A pull request's own build is held to linux-x64-release (build.yml), so a pull request that adds bytes fails itself,
 # not main after it. That build is the release profile (no LTO, 16 codegen units, not stripped), about twice the
