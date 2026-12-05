@@ -173,6 +173,7 @@ FORMS = {
     "underscore digits": "SELECT 1_000_000 AS n",
     "starts with ^@": "SELECT 'abc' ^@ 'ab' AS a",
     "IN a list": "SELECT 2 IN [1, 2] AS a",
+    "~ bitwise NOT": "SELECT ~15 AS a, ~(-1) AS b",
     "GLOB operator": "SELECT y GLOB 'p*' AS a FROM u",
     "TABLESAMPLE 100 PERCENT": "SELECT count(*) AS n FROM t TABLESAMPLE 100%",
     "SHOW TABLES": "SHOW TABLES",  # (the current schema's names, after the forms above make theirs; a session's temp table is listed too on DuckDB)
