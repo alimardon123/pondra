@@ -137,7 +137,7 @@ SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, large
 2026-01-07 south 12 1 12 12 12 12
 
 # A GROUP BY in a view with measures is refused: its grain is its other columns.
-statement error XX000 has no GROUP BY
+statement error 42P17 has no GROUP BY
 CREATE MATERIALIZED VIEW bad AS SELECT region, sum(amount) AS MEASURE r FROM sold GROUP BY region
 
 statement ok

@@ -343,6 +343,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_HISTORY_DAYS", Days, Is("7")),
     node("PONDRA_HISTORY_RATE", Int, Is("500")),
     node("PONDRA_HOT_GB", Gb, No),
+    node("PONDRA_ICEBERG_FILES", Text, Is("round")),
     node("PONDRA_INLINE_KB", Kb, No), // (64, or 1024 while acks count followers' copies: `log::inline_bytes`)
     node("PONDRA_JOIN_ORDER", Int, Is("2")),
     node("PONDRA_KAFKA_GROUP_DAYS", Days, Is("7")),
