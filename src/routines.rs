@@ -999,8 +999,10 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
     if let Some(answer) = Box::pin(crate::statements::installed(app, sql, &who, job.clone())).await? {
         return Ok(answer); // (a statement a lake's installed extension adds, none of the core's: step 15-5)
     }
-    if let Some((rows, _)) = Box::pin(crate::txn::point_read(&app.lake, sql, &who.scope)).await? {
-        return Ok(Answer::rows(rows)); // (a key lookup in a transaction: no planning)
+    if let Some(l) = Box::pin(crate::statement::lookup(&app.lake, sql, &HashMap::new(), &who.scope)).await? {
+        if let Some(row) = l.row(&app.lake).await? {
+            return Ok(Answer::rows(vec![row])); // (a key lookup: phase 0, no planning)
+        }
     }
     // (the statement's own answer, as a script, a transaction or a CALL gives it to its door: what `MAX_ROWS` cuts,
     // `app::answering`. A FOR loop's query, a variable's and a writing WITH's reads never come here, and run whole)
@@ -1336,7 +1338,7 @@ tokio::task_local! {
 /// What a request's statements have said so far (`answer::Notice`), in order: a door takes them when it writes its answer's
 /// headers (`take`), and those said later go on to the run log of the procedure that said them.
 #[derive(Clone, Default)]
-pub struct Ear(Arc<Mutex<Vec<crate::answer::Notice>>>);
+pub struct Ear(Arc<Mutex<Vec<crate::answer::Notice>>>, Arc<std::sync::atomic::AtomicUsize>); // (and how many it has heard: `said`)
 
 impl Ear {
     /// `f`, its notices heard here.
@@ -1347,7 +1349,16 @@ impl Ear {
 }
 
 /// A notice for the request being answered (what a procedure or a file run printed, a RAISE, a write's note).
-pub fn heard(n: crate::answer::Notice) { let _ = NOTICES.try_with(|ear| ear.0.lock().unwrap().push(n)); }
+pub fn heard(n: crate::answer::Notice) {
+    let _ = NOTICES.try_with(|ear| {
+        ear.0.lock().unwrap().push(n);
+        ear.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// How many notices the request being answered has heard so far, taken or not: a run that adds one is told something
+/// each time it is asked, so its answer is not kept (`App::remembered`). 0 outside a request.
+pub fn said() -> usize { NOTICES.try_with(|ear| ear.1.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0) }
 
 /// Run `f`, and collect the notices its statements say: the Postgres port sends each with its severity, HTTP and Flight
 /// as the `x-pondra-notices` header, MCP with the tool's answer.

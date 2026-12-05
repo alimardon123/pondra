@@ -18,6 +18,12 @@ SELECT mid('abcdef', 2, 3)
 ----
 bcd
 
+# MySQL's mid: a start below 0 counts from the end; 0, or one before the first character, gives '' (12-05 audit M7)
+query TTTT
+SELECT mid('Sakila', -3), mid('Sakila', -5, 3), mid('Sakila', 0), mid('abc', -5)
+----
+ila aki (empty) (empty)
+
 query I
 SELECT locate('c', 'abcd')
 ----
@@ -58,10 +64,11 @@ SELECT to_varchar(12)
 ----
 12
 
-query II
-SELECT div0(1, 0), div0(6, 3)
+# Snowflake's div0 divides exactly: div0(1, 2) is 0.5 (12-05 audit M7)
+query RRR
+SELECT div0(1, 0), div0(6, 3), div0(1, 2)
 ----
-0 2
+0 2 0.5
 
 query T
 SELECT dayname(DATE '2024-01-01')

@@ -18,6 +18,7 @@ use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 pub fn key(name: &str) -> String { format!("ix/{name}") }
 
@@ -36,6 +37,11 @@ pub struct Index {
     pub predicate: Option<String>, // a partial index's WHERE
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub with: Vec<String>, // storage parameters, as written
+}
+
+impl Index {
+    /// The stored columns it names: its keys' expressions', its predicate's and its include.
+    fn columns(&self) -> Vec<String> { self.keys.iter().flat_map(|k| columns(&k.expr)).chain(self.predicate.iter().flat_map(|p| columns(p))).chain(self.include.iter().cloned()).collect() }
 }
 
 /// One of an index's keys: an expression, then its operator class and order as written.
@@ -338,8 +344,7 @@ pub async fn follow(lake: &Lake, out: &Value) -> Result<()> {
         }
         let meta = lake.cat.get::<TableMeta>(&table_key(&i.table)).await?;
         let live = |c: &String| meta.as_ref().is_some_and(|m| m.live().any(|(s, _, _)| s == c));
-        let named: Vec<String> = i.keys.iter().flat_map(|k| columns(&k.expr)).chain(i.predicate.iter().flat_map(|p| columns(p))).chain(i.include.iter().cloned()).collect();
-        if meta.is_none() || !named.iter().all(live) {
+        if meta.is_none() || !i.columns().iter().all(live) {
             put.retain(|(p, _)| *p != k);
             gone.push(k);
         }
@@ -348,4 +353,33 @@ pub async fn follow(lake: &Lake, out: &Value) -> Result<()> {
         lake.cat.commit(put, &gone).await?;
     }
     Ok(())
+}
+
+/// Indexes as a commit that drops and renames tables, and writes tables' new entries, leaves them (a transaction's COMMIT,
+/// from `ddl::followers`): one on a table `moves` renames (`Some(to)`) is on `to`, one on a table it drops (`None`) goes,
+/// and one naming a column the table's new entry in `entries` doesn't have goes, as `follow` does after each at once. Read
+/// before the commit, whose puts and deletes these are; the names of the indexes that go come back too.
+pub(crate) async fn followed(lake: &Lake, moves: &[(&str, Option<&str>)], entries: &[(String, Arc<TableMeta>)]) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+    let all = lake.cat.scan::<Index>("ix/", "ix0").await?;
+    let (mut put, mut gone) = (vec![], vec![]);
+    for (k, mut i) in all {
+        // (the moves are simultaneous: an index moves once, from the table it is on as it was)
+        match moves.iter().find(|(from, _)| *from == i.table) {
+            Some((_, None)) => {
+                gone.push(k);
+                continue;
+            }
+            Some((_, Some(to))) => {
+                i.table = to.to_string();
+                put.push((k.clone(), json(&i)));
+            }
+            None => {}
+        }
+        let lacks = entries.iter().find(|(n, _)| *n == i.table).is_some_and(|(_, m)| i.columns().iter().any(|c| !m.live().any(|(s, _, _)| s == c)));
+        if lacks {
+            put.retain(|(p, _)| *p != k);
+            gone.push(k);
+        }
+    }
+    Ok((put, gone.iter().map(|k| k.strip_prefix("ix/").unwrap_or(k.as_str()).to_string()).collect()))
 }

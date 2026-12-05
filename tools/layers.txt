@@ -127,6 +127,7 @@ explain_view engine
 ext engine
 ext_names engine
 table_formats engine
+outside engine
 facts engine
 about engine
 questions engine
@@ -220,6 +221,7 @@ types engine
 undrop engine
 users engine
 vars engine
+versions engine
 views engine
 view_when engine
 with_writes engine
@@ -260,7 +262,9 @@ pattern extensions:match_recognize
 mcp extensions:mcp
 measures extensions:semantic
 at extensions:semantic
+agent_checks extensions:semantic
 behind extensions:semantic
+across extensions:semantic
 publish extensions:semantic
 ossie extensions:semantic
 pg extensions:postgres

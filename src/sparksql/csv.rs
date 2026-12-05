@@ -16,6 +16,7 @@
 use super::xml::{is_date, is_timestamp, options_type, pairs_of, signature, text, typed_null, Ddl};
 use super::xpath::Fallible;
 use chrono::NaiveDate;
+use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, StringArray, StructArray};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{exec_datafusion_err, exec_err, internal_err, plan_err, Result, ScalarValue};
@@ -34,11 +35,13 @@ struct Options {
     nan: String,
     pos_inf: String,
     neg_inf: String,
+    /// The `timeZone` option: wall-clock text read as TIMESTAMPs is in it (None: UTC).
+    zone: Option<Tz>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { sep: ",".into(), lead: None, trail: None, null_value: String::new(), nan: "NaN".into(), pos_inf: "Inf".into(), neg_inf: "-Inf".into() }
+        Options { sep: ",".into(), lead: None, trail: None, null_value: String::new(), nan: "NaN".into(), pos_inf: "Inf".into(), neg_inf: "-Inf".into(), zone: None }
     }
 }
 
@@ -66,8 +69,9 @@ impl Options {
                 "nanvalue" => o.nan = v.clone(),
                 "positiveinf" => o.pos_inf = v.clone(),
                 "negativeinf" => o.neg_inf = v.clone(),
+                "timezone" => o.zone = Some(super::zones::zone(v).map_err(|_| format!("the option timeZone is a zone, not {v}"))?),
                 "mode" if v.eq_ignore_ascii_case("PERMISSIVE") => {}
-                _ => return Err(format!("the option {k} isn't read here: sep, ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace, nullValue, nanValue, positiveInf and negativeInf are")),
+                _ => return Err(format!("the option {k} isn't read here: sep, ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace, nullValue, nanValue, positiveInf, negativeInf and timeZone are")),
             }
         }
         Ok(o)
@@ -359,6 +363,9 @@ fn whole<T: std::str::FromStr>(text: &str) -> Option<T> {
 /// A field's value of type `t`: a typed NULL where there is none or it doesn't read as one (Spark's PERMISSIVE mode).
 fn value(cell: Option<&str>, t: &DataType, o: &Options) -> ScalarValue {
     let Some(c) = cell else { return typed_null(t) };
+    if let (DataType::Timestamp(..), Some(tz)) = (t, &o.zone) {
+        return super::zones::field_timestamp(c, tz).unwrap_or_else(|| typed_null(t));
+    }
     let v = match t {
         DataType::Utf8 => Some(ScalarValue::Utf8(Some(c.to_string()))),
         DataType::Int8 => whole(c).map(|x| ScalarValue::Int8(Some(x))),
@@ -574,6 +581,18 @@ mod tests {
     }
 
     #[test]
+    fn from_csv_reads_a_timestamp_in_the_time_zone_option() {
+        let micros = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap().and_utc().timestamp_micros();
+        let ts = DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None);
+        let zoned = opts(&[("timeZone", "America/Los_Angeles")]);
+        assert_eq!(value(Some("2024-01-01 10:00:00"), &ts, &zoned), ScalarValue::TimestampMicrosecond(Some(micros("2024-01-01 18:00:00")), None)); // (PST, -08:00)
+        assert_eq!(value(Some("2024-01-01 10:00:00"), &ts, &opts(&[])), ScalarValue::TimestampMicrosecond(Some(micros("2024-01-01 10:00:00")), None));
+        assert_eq!(value(Some("2024-01-01T10:00:00+02:00"), &ts, &zoned), ScalarValue::TimestampMicrosecond(Some(micros("2024-01-01 08:00:00")), None)); // (its own offset)
+        assert_eq!(value(Some("x"), &ts, &zoned), ScalarValue::TimestampMicrosecond(None, None));
+        assert!(Options::of(&[("timeZone".to_string(), "Mars/Olympus".to_string())]).unwrap_err().contains("the option timeZone is a zone, not Mars/Olympus"));
+    }
+
+    #[test]
     fn schema_of_csv_infers_as_spark_does() {
         let o = Options::default();
         // (PySpark's docstrings)
@@ -585,6 +604,6 @@ mod tests {
                    "STRUCT<_c0: BIGINT, _c1: DECIMAL(20,0), _c2: DOUBLE, _c3: DOUBLE, _c4: DATE, _c5: TIMESTAMP, _c6: STRING>");
         assert_eq!(schema_of("NaN;1e3;1.;-Infinity;FALSE;1,000", &opts(&[("sep", ";")])), "STRUCT<_c0: DOUBLE, _c1: DOUBLE, _c2: DECIMAL(1,0), _c3: DOUBLE, _c4: BOOLEAN, _c5: DECIMAL(4,0)>");
         assert_eq!(whole_decimal(&"9".repeat(39)), None);
-        assert_eq!(schema_text("1", &[("nope".to_string(), "x".to_string())]).unwrap_err(), "the option nope isn't read here: sep, ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace, nullValue, nanValue, positiveInf and negativeInf are");
+        assert_eq!(schema_text("1", &[("nope".to_string(), "x".to_string())]).unwrap_err(), "the option nope isn't read here: sep, ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace, nullValue, nanValue, positiveInf, negativeInf and timeZone are");
     }
 }
