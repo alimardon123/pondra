@@ -1218,7 +1218,8 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool) -> Resu
         (i64::from_be_bytes(crate::manifest::named_by(&held)[..8].try_into().expect("8 bytes")) & i64::MAX).max(1)
     };
     let kept = lake.state::<Served>()?;
-    let lock = |m: &Mutex<lru::LruCache<String, (i64, Arc<(Published, Value)>)>>| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(table).filter(|(p, _)| *p == print).map(|(_, x)| x.clone());
+    // (a load takes only what was written, and writes what wasn't; a plan takes either)
+    let lock = |m: &Mutex<lru::LruCache<String, (i64, bool, Arc<(Published, Value)>)>>| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(table).filter(|(p, w, _)| *p == print && (*w || !write)).map(|(_, _, x)| x.clone());
     if let Some(hit) = lock(&kept.tables) {
         return Ok(Some((*hit).clone()));
     }
@@ -1250,14 +1251,12 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool) -> Resu
     let mut st = Published { uuid, version: 1, shape, location: here.clone(), rows: (meta.rows_at, meta.purged()), derived: true, ..Default::default() };
     for m in &parts.manifests {
         let name = format!("{}\0{here}\0{shape}", m.path);
-        let known = kept.manifests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&name).cloned();
+        let known = kept.manifests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&name).filter(|(w, _)| *w || !write).map(|(_, a)| a.clone());
         let avros = match known {
             Some(a) => a,
             None => {
                 let a = Arc::new(made(m.path.as_bytes(), &crate::manifest::files(lake, m).await?).await?);
-                if write {
-                    kept.manifests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(name, a.clone());
-                }
+                kept.manifests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(name, (write, a.clone()));
                 a
             }
         };
@@ -1289,9 +1288,7 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool) -> Resu
     st.frame = Some(framed);
     let out = json!({"metadata-location": lake.full(&path), "metadata": metadata, "config": {}});
     let both = Arc::new((st, out));
-    if write {
-        kept.tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(table.to_string(), (print, both.clone()));
-    }
+    kept.tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(table.to_string(), (print, write, both.clone()));
     Ok(Some((*both).clone()))
 }
 
@@ -1312,12 +1309,13 @@ fn made_at(meta: &TableMeta, manifests: &[crate::manifest::Manifest]) -> u64 {
 }
 
 /// The tables this node served from their records lately (`derived`): each one's version (its print), state and answer, so
-/// a load of a version served already reads nothing; and the Iceberg manifests written for each manifest of ours (as of a
-/// place and shape), so a later version writes only its new ones. Never needed for a right answer: one forgotten is
-/// derived again, and its objects are put if absent.
+/// a load or plan of a version served already reads nothing; and the Iceberg manifests made for each manifest of ours (as
+/// of a place and shape), so a later version makes only its new ones. Each says whether its objects were written: a plan
+/// writes none, and a load takes only what was written (else it makes and writes it). Never needed for a right answer: one
+/// forgotten is derived again, and its objects are put if absent.
 pub struct Served {
-    tables: Mutex<lru::LruCache<String, (i64, Arc<(Published, Value)>)>>,
-    manifests: Mutex<lru::LruCache<String, Arc<Vec<Avro>>>>,
+    tables: Mutex<lru::LruCache<String, (i64, bool, Arc<(Published, Value)>)>>,
+    manifests: Mutex<lru::LruCache<String, (bool, Arc<Vec<Avro>>)>>,
 }
 
 impl crate::lake_state::LakeState for Served {
@@ -2523,6 +2521,10 @@ mod tests {
         assert_eq!(planned["file-scan-tasks"].as_array().unwrap().len(), crate::manifest::INLINE + 2, "a plan before any load reads the record");
         let objects = async || lake.store.list(Some(&Path::from("data/t/metadata"))).map_ok(|o| o.location.to_string()).try_collect::<Vec<_>>().await.unwrap();
         assert_eq!(objects().await, Vec::<String>::new(), "and writes nothing");
+        let written = || lake.state::<Served>().unwrap().tables.lock().unwrap().peek("t").map(|(_, w, _)| *w);
+        assert_eq!(written(), Some(false), "it keeps the version it made, as not written");
+        assert_eq!(plan(&lake, "t", &json!({})).await.unwrap()["file-scan-tasks"], planned["file-scan-tasks"], "a second plan reads what the first kept");
+        assert_eq!(objects().await, Vec::<String>::new(), "and writes nothing either");
         let (st, out) = derived(&lake, "t", true).await.unwrap().expect("the table");
         assert!(!is_published(&lake, "t").await.unwrap() && lake.cat.get::<Published>(&state_key("t", "iceberg")).await.unwrap().is_none(), "a read keeps nothing");
         assert_eq!((st.manifests.len(), st.inline.is_some()), (1, true), "its sealed manifest's, and its inline files'");
@@ -2533,6 +2535,7 @@ mod tests {
         assert_eq!(out["metadata-location"], json!(lake.full(&file_of)));
         assert_eq!(lake.object(&list).await.unwrap().to_vec(), list_bytes(&lake, &st, &snapshot), "its list, written on load");
         assert!(lake.object(&file_of).await.is_ok(), "its metadata, written on load");
+        assert_eq!(written(), Some(true), "a load writes what a plan kept, and keeps it as written");
         let names = |v: &[Task]| v.iter().map(|t| t.data["file-path"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>();
         let all = |n: usize| (0..n).map(|i| lake.full(&format!("data/t/data/f{i}.parquet"))).collect::<std::collections::BTreeSet<_>>();
         let tasks = from_manifests(&lake, &Layout::of(&meta), &lake.object(&list).await.unwrap()).await.unwrap();
