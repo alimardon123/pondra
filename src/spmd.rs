@@ -2127,13 +2127,19 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
     .or_else(|| refused(format!("{} over {kids:?}", line.trim())))
 }
 
-/// May a subplan named more than once be held by every node, each its own share, from the step that makes it to the
-/// steps that read it (`reuse`)? It splits over the nodes, within one step or across the exchanges in it: those run once
-/// for every use (`reuse::alike`, `add`), as one node groups a CTE named three times once. TPC-DS q57's `v1`, grouped by a
-/// shuffle and ranked by another, was held below its first shuffle, so it was shuffled, grouped and ranked again for each
-/// of its three uses: 0.99x on 3 nodes (12-05). But not where a join reads an exchange in the step that reads the copy:
-/// which use's step runs it first isn't known, and a shuffled join is adapted for its own step (`skew.rs`,
-/// `join_filters.rs`).
+/// Does `p` run within one step on every node, each node its own share or a whole copy, nothing exchanged in it: a
+/// subplan named more than once that a node may hold from the step that runs it to the steps that read it (`reuse`).
+pub(crate) fn stays(p: &Arc<dyn ExecutionPlan>) -> bool {
+    let mut exchanges = vec![];
+    spread(p, &mut exchanges).is_some() && exchanges.is_empty()
+}
+
+/// May a subplan named more than once be held by every node, each its own share, across the exchanges in it, from the
+/// step that makes it to the steps that read it (`reuse`)? Those exchanges run once for every use (`reuse::alike`,
+/// `add`), as one node groups a CTE named three times once. TPC-DS q57's `v1`, grouped by a shuffle and ranked by another,
+/// was held below its first shuffle (`stays`), so it was shuffled, grouped and ranked again for each of its three uses:
+/// 0.99x on 3 nodes (12-05). But not where a join reads an exchange in the step that reads the copy: which use's step
+/// runs it first isn't known, and a shuffled join is adapted for its own step (`skew.rs`, `join_filters.rs`).
 pub(crate) fn holds(p: &Arc<dyn ExecutionPlan>) -> bool {
     // (a join in the copy's last step with an exchange below it, which an earlier step runs)
     fn joined(p: &Arc<dyn ExecutionPlan>, exchanges: &[Exchange]) -> bool {

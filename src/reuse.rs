@@ -49,7 +49,7 @@ use datafusion::physical_plan::spill::SpillManager;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{displayable, ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties, StatisticsArgs};
 use futures::{StreamExt, TryStreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -65,15 +65,17 @@ impl PhysicalOptimizerRule for Reuse {
         if plan.exists(|p| Ok(p.is::<ReuseExec>()))? {
             return Ok(plan);
         }
-        // A spread query's slice holds a copy that splits over the nodes (`spmd::holds`), and each node holds its own
-        // share of it from the step that runs it to the steps that read it, as one node holds all of it: TPC-DS q27's and
-        // q36's `results`, named once by each side of a union, each side grouped and shuffled in a step of its own, read
-        // `store_sales` three times; q57's `v1`, grouped by a shuffle and ranked by another, was shuffled, grouped and
-        // ranked once a use. The exchanges in a copy run once for every use (`alike`). Every node decides alike: the
+        // A spread query's slice holds a copy that splits over the nodes, and each node holds its own share of it from the
+        // step that runs it to the steps that read it, as one node holds all of it: TPC-DS q27's and q36's `results`, named
+        // once by each side of a union, each side grouped and shuffled in a step of its own, read `store_sales` three
+        // times. A copy runs within one step (`spmd::stays`), or across the exchanges in it where its uses meet only each
+        // other in joins (`spmd::holds`, `apart`): q57's `v1`, grouped by a shuffle and ranked by another, was shuffled,
+        // grouped and ranked once a use. Its exchanges run once for every use (`alike`). Every node decides alike: the
         // copies are alike on each node or on none, and their statistics are the whole table's. A use a join filters
         // keeps its own copy there too (`keyed`): the joins of a step filter its scans as it runs (`spmd::filtered`).
         let spread = crate::optimize::spread(&plan)?;
-        hold(plan, spread || config.optimizer.enable_join_dynamic_filter_pushdown, &|p| !spread || crate::spmd::holds(p))
+        let apart = if spread { apart(&plan)? } else { HashSet::new() };
+        hold(plan, spread || config.optimizer.enable_join_dynamic_filter_pushdown, &|p| !spread || crate::spmd::stays(p) || (crate::spmd::holds(p) && !apart.contains(&key(p))))
     }
 
     fn name(&self) -> &str {
@@ -141,17 +143,59 @@ fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn Exec
     .data()
 }
 
-/// `plans` (a spread query's, then its subqueries') with every use of each held copy one plan, the first use's. A node
-/// runs only the copy that runs first, whichever use asks (`Held::input`), so this changes nothing it runs; but the
-/// exchanges in a copy held across them (`spmd::holds`) are then one plan wherever it is used, and `spmd::spread` adds
-/// each once: they run once for every use.
+/// The subplans (by `key`) a join meets with something other than a use of them: one of its sides reaches one through
+/// no other join, and its other side holds no use of it. A spread copy held across its exchanges serves its every use
+/// alike, so such a join can't filter one use's rows by its other side's keys before they are shuffled (`join_filters`,
+/// `skew`): TPC-DS q23's `frequent_ss_items`, its uses joined to catalog and web sales, sent 999 MB held, 505 MB each use
+/// its own (12-05, SF10 on 3 nodes). Uses joined only to each other, as q57's `v1` to its lag and lead, lose nothing.
+fn apart(plan: &Arc<dyn ExecutionPlan>) -> Result<HashSet<String>> {
+    let address = |p: &Arc<dyn ExecutionPlan>| Arc::as_ptr(p) as *const () as usize;
+    let mut keys: HashMap<usize, String> = HashMap::new();
+    plan.apply(|p| {
+        keys.insert(address(p), key(p));
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let joined = |p: &Arc<dyn ExecutionPlan>| p.name().contains("Join");
+    // (the keys of a side's subplans, all of them or those it reaches through no other join)
+    fn walk<'a>(p: &Arc<dyn ExecutionPlan>, near: bool, keys: &'a HashMap<usize, String>, out: &mut HashSet<&'a str>) {
+        out.insert(keys[&(Arc::as_ptr(p) as *const () as usize)].as_str());
+        if !near || !p.name().contains("Join") {
+            p.children().into_iter().for_each(|c| walk(c, near, keys, out));
+        }
+    }
+    let mut apart = HashSet::new();
+    plan.apply(|j| {
+        if joined(j) {
+            let sides = j.children();
+            let (mut all, mut near) = (vec![], vec![]);
+            for side in &sides {
+                let (mut a, mut n) = (HashSet::new(), HashSet::new());
+                walk(side, false, &keys, &mut a);
+                walk(side, true, &keys, &mut n);
+                all.push(a);
+                near.push(n);
+            }
+            for (i, n) in near.iter().enumerate() {
+                apart.extend(n.iter().filter(|k| !all.iter().enumerate().any(|(o, a)| o != i && a.contains(**k))).map(|k| k.to_string()));
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(apart)
+}
+
+/// `plans` (a spread query's, then its subqueries') with every use of each copy held across exchanges one plan, the
+/// first use's. A node runs only the copy that runs first, whichever use asks (`Held::input`), so this changes nothing it
+/// runs; but the exchanges in the copy (`spmd::holds`) are then one plan wherever it is used, and `spmd::spread` adds
+/// each once: they run once for every use. (A copy with none in it keeps each use's own plan: an EXPLAIN ANALYZE shows
+/// what ran under its first use alone.)
 pub(crate) fn alike(plans: Vec<Arc<dyn ExecutionPlan>>) -> Result<Vec<Arc<dyn ExecutionPlan>>> {
     let mut first: HashMap<*const Held, Arc<dyn ExecutionPlan>> = HashMap::new();
     plans
         .into_iter()
         .map(|plan| {
             plan.transform_up(|p| {
-                let Some(r) = p.downcast_ref::<ReuseExec>() else { return Ok(Transformed::no(p)) };
+                let Some(r) = p.downcast_ref::<ReuseExec>().filter(|r| !crate::spmd::stays(&r.input)) else { return Ok(Transformed::no(p)) };
                 match first.get(&Arc::as_ptr(&r.held)) {
                     Some(input) if !Arc::ptr_eq(input, &r.input) => Ok(Transformed::yes(Arc::new(ReuseExec { input: input.clone(), held: r.held.clone() }) as Arc<dyn ExecutionPlan>)),
                     Some(_) => Ok(Transformed::no(p)),
