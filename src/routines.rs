@@ -1600,8 +1600,8 @@ mod tests {
     fn a_routines_types_are_spelled_as_a_columns_are() {
         let param = |ty: &str| Param { name: "x".into(), ty: Some(ty.into()), default: None };
         let r = |params: Vec<Param>, returns: &str| Routine { kind: Kind::Macro, params, language: "sql".into(), body: "x".into(), returns: Some(returns.into()), with: Options::default() };
-        let s = spelled(r(vec![param("DATETIME"), param("DECIMAL(10,2)")], "UBIGINT")).unwrap();
-        assert_eq!(s.params.iter().map(|p| p.ty.clone().unwrap()).collect::<Vec<_>>(), ["TIMESTAMP", "DECIMAL(10,2)"], "a type spell leaves stays as written");
+        let s = spelled(r(vec![param("DATETIME"), param("DECIMAL(10,2)"), param("TIMESTAMP")], "UBIGINT")).unwrap();
+        assert_eq!(s.params.iter().map(|p| p.ty.clone().unwrap()).collect::<Vec<_>>(), ["TIMESTAMP(6)", "DECIMAL(10,2)", "TIMESTAMP"], "a type spell leaves stays as written");
         assert_eq!(s.returns.as_deref(), Some("BIGINT UNSIGNED"));
         let s = spelled(r(vec![], r#"TABLE ("a" BLOB, "b" INT)"#)).unwrap();
         assert_eq!(s.returns.as_deref(), Some(r#"TABLE ("a" BYTEA, "b" INT)"#));
