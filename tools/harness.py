@@ -18113,7 +18113,8 @@ def flows():
     q("INSERT INTO customer_changes VALUES (3, 'cy', 'kyiv', 'U', 6)")
     checks["…and follows it"] = until(lambda: q("SELECT id, city FROM h2 ORDER BY id"), [{"id": 1, "city": "rome"}, {"id": 3, "city": "kyiv"}], secs=20) == [{"id": 1, "city": "rome"}, {"id": 3, "city": "kyiv"}]
     # M10: the key in the view's list and scd = 2, as SHOW CREATE writes it back (its deletes' condition too), which makes
-    # the same view; the older history = '…' is refused naming that form, and a type the view can't keep yet by code.
+    # the same view; the older history = '…' is refused naming that form. A key alone keeps each key's newest row (scd = 1,
+    # M10a), newest by the commit that wrote it.
     shown = q("SHOW CREATE MATERIALIZED VIEW customers_history")[0]["definition"]
     q(shown.replace("customers_history", "customers_again", 1))
     again = lambda: [{k: r.get(k) for k in ("id", "city", "__start_at", "__end_at")} for r in q("SELECT id, city, __start_at, __end_at FROM customers_again ORDER BY id, __start_at")]
@@ -18121,10 +18122,12 @@ def flows():
         "PRIMARY KEY (id)" in shown and "scd = 2, sequence_by = at, delete_when = 'op = ''D'''" in shown and "__history" not in shown.lower() \
         and until(again, hist(A.port), secs=20) == hist(A.port)
     old = err("CREATE MATERIALIZED VIEW old_h WITH (history = 'id', sequence_by = 'at') AS SELECT id, city, at FROM customer_changes")
-    soon = err("CREATE MATERIALIZED VIEW newest (PRIMARY KEY (id)) AS SELECT id, city, at FROM customer_changes")
-    checks["history = '…' is retired, naming (PRIMARY KEY (id)) WITH (scd = 2, …); a key without scd = 2 waits for step 11, by code"] = \
+    made = err("CREATE MATERIALIZED VIEW newest (PRIMARY KEY (id)) AS SELECT id, city, at FROM customer_changes")
+    newest = lambda: [{k: r.get(k) for k in ("id", "city")} for r in q("SELECT id, city FROM newest ORDER BY id")]
+    want_n = [{"id": 1, "city": "oslo"}, {"id": 2, "city": None}, {"id": 3, "city": "kyiv"}]  # (oslo, the late one, came last)
+    checks["history = '…' is retired, naming (PRIMARY KEY (id)) WITH (scd = 2, …); a key alone keeps each key's newest row by its commit (scd = 1)"] = \
         old is not None and old.startswith("501") and "(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at)" in old \
-        and soon is not None and soon.startswith("501") and "scd = 1" in soon and "until then a keyed table keeps it" in soon  # (0A000 is 501 over HTTP)
+        and made is None and until(newest, want_n, secs=20) == want_n  # (0A000 is 501 over HTTP)
     # A view's or a task's plan is kept from one write to the next (src/fresh.rs, invariant 200):
     # nothing of the write it was made for stays in it, neither its count (DataFusion answers a
     # count(*) from exact statistics: 1, 1, 1, 1, 1) nor its time (now() is folded as it plans).
