@@ -22901,7 +22901,8 @@ def formats():
     inside a WebAssembly file, for `.csvw` files, with the options delim, header, quote, escape, comment and all_varchar) reads
     a file as the built-in CSV reader does, at the HTTP door, on one node and spread over three: once installed every node
     reads a `.csvw` file at once, its rows and column types are the built-in reader's, read_csvw answers as the path form
-    does, a folder and a file of many pieces count as they should, an external table stored as csvw reads a folder on every
+    does, a corpus of 22 tricky CSV files (quotes, CRLF, escapes, comments, delimiters, types, unicode, wide and long) reads
+    with read_csvw as with read_csv, rows and column types, a folder and a file of many pieces count as they should, an external table stored as csvw reads a folder on every
     node, a query spread over three nodes answers as one node does, a bad option or value is refused with its SQLSTATE and
     words, COPY … TO writes the format (a file by its ending, PARTITION_BY folders with its own options) and reads back as
     written, and UNINSTALL takes the format away on every node, so its files are no longer read."""
@@ -22969,6 +22970,65 @@ def formats():
             q(f"SELECT * FROM read_csvw('{d}/sales.csvw') ORDER BY id") == got
         checks["read_csvw with delim ';' and header 'false': columns column_1 and column_2, and WHERE column_2 = 'y' gives column_1 2"] = \
             q(f"SELECT * FROM read_csvw('{d}/semi.csvw', delim => ';', header => 'false') WHERE column_2 = 'y'") == [{"column_1": 2, "column_2": "y"}]
+        # The CSV corpus (step 15-6c): the same bytes as .csv and as .csvw, read by both readers with the same options. Per case:
+        # the rows and column types are the built-in reader's; where the built-in reader refuses, read_csvw refuses too.
+        CORPUS = [
+            ("plain", b"id,name,amount\n1,ann,10.5\n2,bo,3.25\n3,cy,7\n", {}),
+            ("no trailing newline", b"id,name,amount\n1,ann,10.5\n2,bo,3.25\n3,cy,7", {}),
+            ("CRLF line endings", b"id,name,amount\r\n1,ann,10.5\r\n2,bo,3.25\r\n3,cy,7\r\n", {}),
+            ("quoted fields", b'id,name,note\n1,"a, b","say ""hi"""\n2,"two\nlines",x\n3,c,"end"\n', {}),
+            ("empty fields", b"id,amount,name\n1,,x\n2,3.5,\n", {}),
+            ("header false", b"1;x\n2;y\n", {"delim": ";", "header": "false"}),
+            ("tab delimiter", b"id\tname\tamount\n1\tann\t10.5\n2\tbo\t3.25\n", {"delim": "\t"}),
+            ("pipe delimiter", b"id|name|amount\n1|ann|10.5\n2|bo|3.25\n", {"delim": "|"}),
+            ("single quote as quote", b"id,name\n1,'a,b'\n2,cy\n", {"quote": "'"}),
+            ("escape", b'id,name\n1,"say \\"hi\\""\n', {"escape": "\\"}),
+            ("comment lines", b"id,name\n1,ann\n# note\n2,bo\n", {"comment": "#"}),
+            ("all_varchar", b"id,amount\n1,10.5\n2,3\n", {"all_varchar": "true"}),
+            ("dates and timestamps", b"id,day,at\n1,2024-01-15,2024-01-15T10:30:00\n2,2024-02-01,2024-02-01T00:00:00\n", {}),
+            ("booleans and negative numbers", b"id,ok,n\n1,true,-5\n2,false,-0.25\n", {}),
+            ("unicode", "id,word\n1,café\n2,東京\n3,hi 🎉\n".encode("utf-8"), {}),
+            ("header only", b"id,name\n", {}),
+            ("one column", b"x\n1\n2\n3\n", {}),
+            ("fifty columns", (",".join(f"c{c}" for c in range(50)) + "\n" +
+                               "\n".join(",".join(str(r * 50 + c) for c in range(50)) for r in range(5)) + "\n").encode(), {}),
+            ("int column, last row a word", b"n\n1\n2\n3\n4\n5\nx\n", {}),
+            ("2,000 ints, the 1,500th a float", ("n\n" + "\n".join("1.5" if k == 1500 else str(k) for k in range(1, 2001)) + "\n").encode(), {}),
+            ("a long field", b"id,text\n1," + b"x" * 100_000 + b"\n", {}),
+            ("decimals with trailing zeros", b"id,price\n1,1.50\n2,2.00\n", {}),
+        ]
+
+        def opts_of(o):
+            """The read options as SQL named arguments, each value a quoted string (a ' written '')."""
+            out = ""
+            for k, v in o.items():
+                out += ", " + k + " => '" + v.replace("'", "''") + "'"
+            return out
+        os.mkdir(os.path.join(d, "corpus"))
+        for i, (name, data, options) in enumerate(CORPUS):
+            path = os.path.join(d, "corpus", f"c{i}")
+            check = f"CSV corpus: {name}: read_csvw's rows and column types are read_csv's"
+            try:
+                for ext in (".csv", ".csvw"):
+                    with open(path + ext, "wb") as fh:
+                        fh.write(data)
+                opts = opts_of(options)
+                csv_sql, csvw_sql = f"read_csv('{path}.csv'{opts})", f"read_csvw('{path}.csvw'{opts})"
+                built = refused(f"SELECT * FROM {csv_sql}")
+                if built:
+                    csvw_refusal = refused(f"SELECT * FROM {csvw_sql}")
+                    checks[check] = bool(built) and bool(csvw_refusal)
+                    if not checks[check]:
+                        print(f"formats corpus {name}: built-in refused {built} csvw {csvw_refusal or 'answers'}")
+                else:
+                    got_a, got_b = q(f"SELECT * FROM {csv_sql}"), q(f"SELECT * FROM {csvw_sql}")
+                    cols_a, cols_b = q(f"DESCRIBE SELECT * FROM {csv_sql}"), q(f"DESCRIBE SELECT * FROM {csvw_sql}")
+                    checks[check] = got_a == got_b and cols_a == cols_b
+                    if not checks[check]:
+                        print(f"formats corpus {name}: built-in {got_a[:3]} {cols_a} csvw {got_b[:3]} {cols_b}")
+            except Exception as err:
+                checks[check] = False
+                print(f"formats corpus {name}: raised {err!r}")
         checks["a folder of .csvw files counts six times one file's rows"] = \
             q(f"SELECT count(*) AS n FROM read_csvw('{d}/parts/')") == [{"n": 6 * N}]
         q(f"CREATE EXTERNAL TABLE ext_sales STORED AS csvw LOCATION '{d}/parts/'")
