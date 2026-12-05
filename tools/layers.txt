@@ -200,6 +200,7 @@ join_filters engine
 skew engine
 spill engine
 node_metrics engine
+each_node engine
 spmd engine
 statement engine
 statements engine

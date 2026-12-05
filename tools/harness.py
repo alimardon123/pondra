@@ -4676,6 +4676,10 @@ def scale():
     before = metrics_of(port)["pondra_ranged_queries_total"]
     by_ranges = call(port, "POST", "/sql?spread=1", self_join) == call(port, "POST", "/sql?spread=0", self_join) and metrics_of(port)["pondra_ranged_queries_total"] > before
     shuffles = shuffle_checks(port)
+    # (rst1204/N1) pondra.metrics answers for every member, each row's in `node`; a filter on node asks the one it names
+    by_node = {r["node"]: r["n"] for r in q("SELECT node, count(*) AS n FROM pondra.metrics GROUP BY node")}
+    other = sorted(by_node)[-1] if by_node else ""
+    named = [r["node"] for r in q(f"SELECT DISTINCT node FROM pondra.metrics WHERE node = '{other}'")]
     theirs = {**open_check.readers(lake, "ev"), **{f"iceberg/{k}": v for k, v in open_check.iceberg_readers(lake, "ev").items()}}
     checks = {
         "bad partition specs refused": all(refused),
@@ -4685,6 +4689,7 @@ def scale():
         "every file holds one day": len(files) > 0 and not mixed,
         "three nodes: same answer": was_spread and spread == {"n": n_rows, "s": total},
         "three nodes: a self-join on sealed files by their time ranges": by_ranges,
+        "three nodes: pondra.metrics has each member's rows, and WHERE node = … one member's (rst1204/N1)": len(by_node) == 3 and min(by_node.values()) > 0 and named == [other],
         "shuffles (GROUP BY, joins, windows) = one node": all(same for same, *_ in shuffles.values()) and sum(sh for _, sh, *_ in shuffles.values()) >= 10,
         "outer, semi and anti joins, subqueries, CTEs and unions run across the nodes": sum(sp for _, _, sp, _ in list(shuffles.values())[14:23]) >= 9,
         "tables that share a key meet where they are, by its ranges": sum(r for *_, r in list(shuffles.values())[23:29]) >= 4,
