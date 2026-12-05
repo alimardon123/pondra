@@ -861,6 +861,43 @@ impl<'a> Offsets<'a> {
     }
 }
 
+
+/// Which bytes of `sql` are code: not inside a string, a quoted name or a comment, as the tokenizer reads them
+/// (`text::tokens`: an `E'…'` string with an escaped quote, a `$$` body and a comment in a comment too; 11-06 audit M7),
+/// so a word there is not read. A text the tokenizer refuses holds no code: nothing in it is rewritten or refused here,
+/// and the parser says what is wrong with it.
+pub(crate) fn code_mask(sql: &str) -> Vec<bool> {
+    let Some(t) = tokens(sql) else { return vec![false; sql.len()] };
+    let mut mask = vec![true; sql.len()];
+    for j in 0..t.toks.len() {
+        if let Some((_, r)) = quiet_token(sql, &t, j) {
+            mask[r].fill(false);
+        }
+    }
+    mask
+}
+
+/// The `)` that closes the `(` at `open`, counting only the parentheses that are code.
+pub(crate) fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
+    let mut depth = 0;
+    for (i, c) in sql.bytes().enumerate().skip(open) {
+        if !code[i] {
+            continue;
+        }
+        match c {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

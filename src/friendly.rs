@@ -131,7 +131,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         // (`x IN [` and `x NOT IN [`: the marks `in` then `[`, as the list's text has them; `glob` is a word)
         Pass {
             name: "friendly.in_list",
-            order: 51,
+            order: 53,
             words: vec![],
             marks: vec![&["in", "["]],
             run: Run::Parse(Parse {
@@ -142,7 +142,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         },
         Pass {
             name: "friendly.glob",
-            order: 52,
+            order: 54,
             words: vec!["glob"],
             marks: vec![],
             run: Run::Parse(Parse {

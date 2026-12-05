@@ -26,8 +26,12 @@ pub fn branch_name(user: &str) -> String {
 
 /// Is `branch` (a database attached here) the branch made for `user` from the lake at `base` (its URL)? Its `Bases` mark
 /// names both: a branch of another database, or another user's, is not.
-pub async fn mine(branch: &Lake, user: &str, base: &str) -> Result<bool> {
-    Ok(branch.cat.get::<Bases>(BASES).await?.is_some_and(|b| b.base == base && b.agent.as_ref().is_some_and(|a| a.user == user)))
+pub async fn mine(branch: &Lake, user: &str, base: &str) -> Result<bool> { Ok(whose(branch, base).await?.is_some_and(|u| u == user)) }
+
+/// Whose branch `branch` is (a database attached here), made from the lake at `base` (its URL) under WRITES TO BRANCH:
+/// its `Bases` mark's user. None: not an agent's branch, or one of another database.
+pub async fn whose(branch: &Lake, base: &str) -> Result<Option<String>> {
+    Ok(branch.cat.get::<Bases>(BASES).await?.filter(|b| b.base == base).and_then(|b| b.agent).map(|a| a.user))
 }
 
 /// The refusal for a database named as `user`'s agent branch that isn't that branch.
