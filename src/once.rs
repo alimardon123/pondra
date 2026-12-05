@@ -91,6 +91,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
         if !src.columns().any(|(n, t)| *n == hop.time && t.starts_with("Timestamp")) {
             return Err(coded("42804", format!("HOP({}, …): a timestamp column of {source}", hop.time)));
         }
+        crate::format::require(lake, crate::format::WINDOWS, "a sliding window (HOP)").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
         let once = Once { into: name.to_string(), column: hop.start, time: hop.time, bucket: hop.bucket, lateness_secs: o.lateness_secs, idle_secs: o.idle_secs, hop: Some(hop.hop) };
         return Box::pin(crate::views::made(lake, &open(name), &panes, &panes, Options { keep: Some(once), from: o.from.clone(), ..Default::default() }, scope)).await;
     }

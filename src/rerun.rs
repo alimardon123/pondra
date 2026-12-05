@@ -63,6 +63,9 @@ pub struct Rerun {
     /// When it moves, if not as its tables change (M17): at a schedule's ticks, or after tasks.
     #[serde(default, skip_serializing_if = "Moves::is_empty")]
     pub moves: Moves,
+    /// `ALTER MATERIALIZED VIEW … SUSPEND` (M17): no run until RESUME, but one `REFRESH` asks for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suspended: bool,
     /// The tables of this lake a view kept by key joins under its windows, its source among them
     /// (each auction's winning bid: auction and bid), when it does. A change to one starts a run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -681,7 +684,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     let ctx = crate::query::session_for(lake, sql, "", None, scope).await?; // (the table's columns are the types the query runs with)
     let (columns, sql_types) = table_columns(lake, sql, &ctx, plan, scope).await?;
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.tiered = lake.visible(); entry };
-    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, joins };
+    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins };
     let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None, looks_up: vec![] };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (crate::views::view_key(name), json(&view))], &[]).await
 }
@@ -891,6 +894,7 @@ fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>, tick: O
     let asked = !p.asked.is_empty(); // (REFRESH: now, past its lag, its pace and its schedule)
     let ticked = tick.filter(|&t| t > p.tick); // (a tick, or a run of the graph it follows, it hasn't moved for)
     let moves = match r.moves.is_empty() {
+        _ if r.suspended => asked, // (held still: only a REFRESH runs it)
         true => asked || paced || still && since.is_none_or(|s| s >= (p.took * 2).max(least)),
         false => asked || ticked.is_some() || first, // (then only: never as its tables change)
     };
@@ -1010,6 +1014,23 @@ pub async fn refresh(app: &crate::app::App, name: &str, who: crate::routines::Wh
     crate::rights::may_run(who.role, &ask)?;
     app.keeping(crate::write::on_node_as(app, ask, None, who.files, &who.asker())).await?;
     done()
+}
+
+/// Leader: `ALTER MATERIALIZED VIEW name SUSPEND | RESUME` (M17). A view that runs its query again holds still, as a task
+/// does: its pace stays (the same view, its id kept), and a `REFRESH` still runs it. One kept in each write's commit moves
+/// with every commit: refused (0A000) until the lake's versions are its kept state.
+pub async fn suspend(lake: &Lake, name: &str, suspended: bool) -> Result<serde_json::Value> {
+    let key = crate::views::view_key(name);
+    let mut v = lake.cat.get::<View>(&key).await?.ok_or_else(|| coded("42P01", format!("no materialized view {name}")))?;
+    let Some(r) = v.rerun.as_mut() else {
+        return Err(coded("0A000", format!("{name} is kept from each write's rows, in its commit, so it moves with every commit (holding such a view still comes in a later release); refresh = 'full' makes one that runs its query again, which SUSPEND holds")));
+    };
+    if suspended {
+        crate::format::require(lake, crate::format::SUSPENDED, "a suspended view").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
+    }
+    r.suspended = suspended;
+    lake.cat.commit(vec![(key, json(&v))], &[]).await?;
+    Ok(serde_json::json!({"view": name, "suspended": suspended}))
 }
 
 /// Leader: `REFRESH MATERIALIZED VIEW name`'s ask (`Ddl::RefreshView`). The view's next run starts at once, and this waits
@@ -2088,7 +2109,7 @@ mod tests {
     async fn a_view_made_again_under_its_name_starts_afresh() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-rerun-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), joins: vec![] };
+        let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), suspended: false, joins: vec![] };
         let (a, b) = (made("a"), made("b"));
         let t = turn(&lake, "v", &a, None, None, false).expect("a's first turn");
         assert!(turn(&lake, "v", &b, None, None, false).is_none(), "while a's run is going, b's waits for it to end");

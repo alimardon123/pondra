@@ -957,7 +957,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             Stmt::Ddl(vec![unless(v.if_not_exists, &name, "relation", Ddl::CreateView { name: name.clone(), sql, replace: v.or_replace, facts: None, text, about })])
         }
         Statement::CreateDatabase { db_name, if_not_exists, location, clone, .. } => {
-            let clone = clone.map(|c| crate::branch::CloneOf { from: object(&c).to_lowercase(), schemas: vec![], data: true, owner: None });
+            let clone = clone.map(|c| crate::branch::CloneOf { from: object(&c).to_lowercase(), schemas: vec![], data: true, owner: None, agent: None });
             Stmt::Ddl(vec![Ddl::CreateDatabase { name: object(&db_name).to_lowercase(), if_not_exists, dir: location, clone }])
         }
         Statement::DetachDuckDBDatabase { if_exists, database_alias, .. } => Stmt::Ddl(vec![Ddl::Detach { name: ident(&database_alias), if_exists }]),
@@ -2873,7 +2873,7 @@ impl Request {
             Request::Ddl(d) => ("/cluster/ddl".into(), serde_json::to_vec(d)?),
             Request::Change(sql, job, sent) => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent))?),
             Request::Iceberg(c) => ("/cluster/iceberg".into(), serde_json::to_vec(c)?),
-            Request::Txn(c) => ("/cluster/txn".into(), serde_json::to_vec(c)?),
+            Request::Txn(c) => (if c.kept() { "/cluster/txn/kept" } else { "/cluster/txn" }.into(), serde_json::to_vec(c)?),
         })
     }
 
@@ -2885,7 +2885,7 @@ impl Request {
             Request::Ddl(_) => ("ddl".into(), self.http()?.1),
             Request::Change(..) => ("change".into(), self.http()?.1),
             Request::Iceberg(_) => ("iceberg".into(), self.http()?.1),
-            Request::Txn(_) => ("txn".into(), self.http()?.1),
+            Request::Txn(c) => (if c.kept() { "txn-kept" } else { "txn" }.into(), self.http()?.1),
         })
     }
 
@@ -2895,7 +2895,7 @@ impl Request {
             "flush" => Request::Flush(body),
             "iceberg" => Request::Iceberg(serde_json::from_slice(&body)?),
             "ddl" => Request::Ddl(serde_json::from_slice(&body)?),
-            "txn" => Request::Txn(serde_json::from_slice(&body)?),
+            "txn" | "txn-kept" => Request::Txn(serde_json::from_slice(&body)?),
             "change" => {
                 let (sql, job, sent): (String, String, crate::change::Sent) = serde_json::from_slice(&body)?;
                 Request::Change(sql, job, sent)
@@ -3008,6 +3008,7 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
     let (lake, lock) = (&app.lake, app.seq.is_some().then_some(&*app.lock));
     let mut out = j!({});
     for mut d in ddls {
+        crate::attach_at::into(lake, &d).await?; // (`DROP TABLE nov1.t`, a database at a moment's: 25006, not "no table")
         crate::branch::door(lake, &mut d, by).await?;
         out = match &d {
             crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => crate::backup::statement(lake, lock, d.clone(), &by.scope).await?,
@@ -3276,7 +3277,7 @@ pub async fn post(node: &NodeState, addr: &str, r: &Request) -> Result<Value> { 
 /// (`auth::AS_USER`). Never to another lake's: it has users of its own.
 async fn post_as(node: &NodeState, addr: &str, r: &Request, user: Option<String>) -> Result<Value> {
     let (path, body) = r.http()?;
-    let mut call = crate::dial::Call::post(path, body).as_json();
+    let mut call = crate::dial::Call::post(path.clone(), body).as_json();
     if let Ok(k) = BEARER.try_with(|k| k.clone()) {
         call = call.bearer(k); // (a branch's key, sent as this request's own Authorization)
     }
@@ -3286,6 +3287,11 @@ async fn post_as(node: &NodeState, addr: &str, r: &Request, user: Option<String>
     let res = crate::dial::call(node, addr, call).await?;
     if res.status == 401 {
         bail!("the leader at {addr} asks for a sign-in: set PONDRA_TOKEN to one of the lake's tokens ({})", res.text().await?);
+    }
+    if res.status == 404 && res.sqlstate.is_none() {
+        // (no route: an older release, as in a rolling upgrade, which moves the leader last (ADR-039); it refuses a request it
+        // can't carry out whole rather than dropping what it doesn't know: `txn::Commit::kept`)
+        bail!("the leader at {addr} runs an older release, which doesn't take {path}: nothing was written; try again once it runs this one");
     }
     if !res.ok() {
         // (the leader's refusal keeps its SQLSTATE: a follower's client tells it apart as the leader's would)
