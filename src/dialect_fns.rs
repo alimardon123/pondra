@@ -51,9 +51,26 @@ pub(crate) static OURS: &[RefusedName] = &[
 /// A planning error that names a function the session hasn't, with Pondra's hint in place of DataFusion's (pcli1202 C3):
 /// the one of `names` `text::nearest` takes it for, or none, where DataFusion's bare edit distance said `ln` for `len`
 /// and `now` for `nope`. Other databases' names come first, before planning: translated or refused by name (`call`,
-/// `OURS`). Where the call stood stays, and any other error is as it was.
+/// `OURS`). An Arrow type's name in a cast (`Utf8`) is hinted with the SQL name CAST takes (`VARCHAR`). Where the call
+/// stood stays, and any other error is as it was.
 pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterator<Item = &'a str>) -> datafusion::error::DataFusionError {
     use datafusion::{common::{Column, Diagnostic, SchemaError}, error::DataFusionError};
+    // (an Arrow type's name in a cast, `CAST(x AS Utf8)`: the SQL name CAST takes, `VARCHAR`; another type name is as it was)
+    let arrow = match e.find_root() {
+        DataFusionError::NotImplemented(said) => said.strip_prefix("Unsupported SQL type "),
+        _ => None,
+    };
+    if let Some(t) = arrow {
+        let named = crate::answer::sql_named(t);
+        if named == t {
+            return e;
+        }
+        let plain = DataFusionError::Plan(format!("type \"{t}\" does not exist: write {named} ({t} is Arrow's name for it)"));
+        return match e.diagnostic().cloned() {
+            Some(d) => plain.with_diagnostic(d),
+            None => plain,
+        };
+    }
     // (a column named alone that isn't there: the ones that are, and the one it may have meant, named as a query writes
     // them, `category` and not `s.category`, where no other has that name)
     if let DataFusionError::SchemaError(s, _) = e.find_root() {
@@ -539,6 +556,18 @@ mod tests {
             let named = hinted(missing(file, field(None, "categry")), names).to_string();
             assert!(named.contains(file) && !named.contains("are id, category"), "a file's columns keep its name: {named}");
         }
+    }
+
+    /// An Arrow type's name in a cast is hinted with the SQL name CAST takes; any other type name is left as it was.
+    #[test]
+    fn an_arrow_type_name_is_hinted_as_cast_takes_it() {
+        use datafusion::error::DataFusionError;
+        let names = ["length"];
+        let said = |t: &str| hinted(DataFusionError::NotImplemented(format!("Unsupported SQL type {t}")), names).to_string();
+        assert!(said("Utf8").contains("type \"Utf8\" does not exist: write VARCHAR"), "{}", said("Utf8"));
+        assert!(said("Decimal128(10, 2)").contains("write DECIMAL(10, 2)"), "{}", said("Decimal128(10, 2)"));
+        let plain = DataFusionError::NotImplemented("Unsupported SQL type foo".into()).to_string();
+        assert_eq!(said("foo"), plain, "not an Arrow name: as it was");
     }
 
     fn said(sql: &str) -> Option<String> { try_said(sql).unwrap() }

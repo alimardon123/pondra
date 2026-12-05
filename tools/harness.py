@@ -2865,6 +2865,16 @@ def clients():
         and rows_x[0] == ("n", "s", "even", "half") and len(rows_x) == 12346 and rows_x[1] == (1, "r1", False, 0.5) and rows_x[-1] == (12345, "r12345", False, 6172.5)
     if not checks["downloads: CSV, TSV, JSON lines, Parquet and Excel, every row (12,345, past the console's 10,000), read back"]:
         print("downloads:", csv_lines[:2], len(csv_lines), tsv_lines[:2], len(nd), nd[-1:], pt.num_rows, rows_x[:2], len(rows_x), rows_x[-1:])
+    # db.at(version=n): a query and a table read at the first commit, and a statement refused (AT reads a query)
+    admin.sql("CREATE TABLE at_t (id BIGINT)")
+    writer.sql("INSERT INTO at_t VALUES (1), (2), (3)")
+    first = admin.sql("SELECT max(_version) AS v FROM at_t").rows()[0]["v"]
+    writer.sql("INSERT INTO at_t VALUES (4), (5)")
+    past = admin.at(version=first)
+    checks["db.at(version=n).sql: a query reads its table at that commit (the first commit's top 3 ids, descending)"] = \
+        past.sql("SELECT id FROM at_t ORDER BY id DESC LIMIT 3").rows() == [{"id": 3}, {"id": 2}, {"id": 1}]
+    checks["db.at(version=n).table: the table as that commit (3 rows, not the 5 it has now)"] = len(past.table("at_t").rows()) == 3
+    checks["db.at(version=n).sql refuses a statement: AT reads a query"] = "AT reads a query" in _raises_text(lambda: past.sql("INSERT INTO at_t VALUES (99)"))
     a.kill(); b.kill()
     ok = all(checks.values())
     print(json.dumps({"clients": checks, "inbox_s": round(inbox_s, 2), "ok": ok}, indent=1))
@@ -4676,6 +4686,10 @@ def scale():
     before = metrics_of(port)["pondra_ranged_queries_total"]
     by_ranges = call(port, "POST", "/sql?spread=1", self_join) == call(port, "POST", "/sql?spread=0", self_join) and metrics_of(port)["pondra_ranged_queries_total"] > before
     shuffles = shuffle_checks(port)
+    # (rst1204/N1) pondra.metrics answers for every member, each row's in `node`; a filter on node asks the one it names
+    by_node = {r["node"]: r["n"] for r in q("SELECT node, count(*) AS n FROM pondra.metrics GROUP BY node")}
+    other = sorted(by_node)[-1] if by_node else ""
+    named = [r["node"] for r in q(f"SELECT DISTINCT node FROM pondra.metrics WHERE node = '{other}'")]
     theirs = {**open_check.readers(lake, "ev"), **{f"iceberg/{k}": v for k, v in open_check.iceberg_readers(lake, "ev").items()}}
     checks = {
         "bad partition specs refused": all(refused),
@@ -4685,6 +4699,7 @@ def scale():
         "every file holds one day": len(files) > 0 and not mixed,
         "three nodes: same answer": was_spread and spread == {"n": n_rows, "s": total},
         "three nodes: a self-join on sealed files by their time ranges": by_ranges,
+        "three nodes: pondra.metrics has each member's rows, and WHERE node = … one member's (rst1204/N1)": len(by_node) == 3 and min(by_node.values()) > 0 and named == [other],
         "shuffles (GROUP BY, joins, windows) = one node": all(same for same, *_ in shuffles.values()) and sum(sh for _, sh, *_ in shuffles.values()) >= 10,
         "outer, semi and anti joins, subqueries, CTEs and unions run across the nodes": sum(sp for _, _, sp, _ in list(shuffles.values())[14:23]) >= 9,
         "tables that share a key meet where they are, by its ranges": sum(r for *_, r in list(shuffles.values())[23:29]) >= 4,
@@ -6457,6 +6472,7 @@ def streams():
     q("CREATE TABLE clicks (user VARCHAR, ts TIMESTAMP)")
     q("""CREATE MATERIALIZED VIEW per5 AS
          SELECT window_start AS w, user, count(*) AS n FROM clicks GROUP BY user, HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL""")
+    hop_format = call(A.port, "GET", "/stats", timeout=5).get("format")  # (a sliding window needs the lake at format 14: `format::WINDOWS`)
     clicks = [("a" if i % 3 else "b", base + i * 13) for i in range(100)]  # (21 minutes)
     q("INSERT INTO clicks VALUES " + ", ".join(f"('{u}', TIMESTAMP '{iso(t)}')" for u, t in clicks))
     q(f"INSERT INTO clicks VALUES ('z', TIMESTAMP '{iso(base + 3600)}')")  # (the watermark an hour on: every window closes)
@@ -6474,7 +6490,8 @@ def streams():
     checks = {"stream join: each pair once, whichever side came first": pairs == sorted(want),
               "sliding windows: every window, every click it covers": windows == model,
               "a sliding window ends its size after it starts, and SHOW CREATE writes its HOP back":
-                  ends == [{"n": 0}] and "HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes')" in json.dumps(shown) and "EMIT FINAL" in json.dumps(shown)}
+                  ends == [{"n": 0}] and "HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes')" in json.dumps(shown) and "EMIT FINAL" in json.dumps(shown),
+              "a sliding window moves the lake to format 14, which a node from before refuses to open (12-04 audit M1)": (hop_format or 0) >= 14}
     out = {"passed": all(checks.values()), "checks": checks, "pairs": len(want), "windows": len(model)}
     print(json.dumps({"streams": out}))
     if not out["passed"]:
@@ -13711,6 +13728,297 @@ def max_memory():
     if not ok:
         sys.exit(1)
     return f"max_memory: a MAX_MEMORY cap holds a user's query memory across its statements, spills a sort or refuses the rest, the tightest option wins, a superuser takes none, and a bad size is refused, all {len(checks)} checks pass"
+
+
+def agent_branch():
+    """A role option `WRITES TO BRANCH [EXPIRING '…']` (step 6 piece 6d): a user under it writes only to its own branch, `<name>_agent`,
+    which the node makes when it signs in and drops when it expires. Its sessions start there, and it reads and writes it with the
+    grants it holds in main. Every write it sends to main is refused 42501 (403 over HTTP) naming the branch, and main is never changed
+    by it. READ ONLY beside it wins, a superuser takes no role options, and NO WRITES TO BRANCH takes the option back."""
+    import base64, psycopg
+    import adbc_driver_flightsql.dbapi as adbc
+    import pyarrow as pa, pyarrow.flight as fl
+    from kafka import KafkaProducer
+    from kafka.errors import KafkaTimeoutError, TopicAuthorizationFailedError
+    lake = new_lake()
+    a = Node(lake, A.port, pg=f"127.0.0.1:{A.port + 10}", flight=f"127.0.0.1:{A.port + 30}", kafka=f"127.0.0.1:{A.port + 20}",
+             env={"PONDRA_PIN_RENEW_SECS": "2"}).start()
+    checks, info = {}, {"exceptions": []}
+    PW = "long enough pw"
+    BRANCH = "writes go to its branch bot_agent"
+    basic = lambda u: "Basic " + base64.b64encode(f"{u}:{PW}".encode()).decode()
+    boss, bot = basic("boss"), basic("bot")
+    schema = pa.schema([("x", pa.int32())])
+
+    def as_(auth, q, path="/sql"):
+        """the answer as JSON, or "ERROR <what it raised>" (as max_memory's `as_`)."""
+        try:
+            return call(A.port, "POST", path, q.encode() if isinstance(q, str) else q, headers={"Authorization": auth} if auth else {})
+        except Exception as e:
+            return f"ERROR {e}"
+
+    def raw(auth, q, path="/sql"):
+        """(status, text) of a request as `auth`: a refusal's status and text too (as max_memory's `raw`). A failed call answers (None, '')."""
+        c = http.client.HTTPConnection("127.0.0.1", A.port, timeout=30)
+        try:
+            c.request("POST", path, q.encode() if isinstance(q, str) else q, {"Authorization": auth} if auth else {})
+            r = c.getresponse()
+            return r.status, r.read().decode(errors="replace")
+        except Exception as e:
+            info["exceptions"].append(f"{path} {str(q)[:60]}: {e}"[:300])
+            return None, ""
+        finally:
+            c.close()
+
+    def pg(user="bot"):
+        return psycopg.connect(host="127.0.0.1", port=A.port + 10, user=user, password=PW, dbname=here, connect_timeout=10, autocommit=True)
+
+    def pg_run(user, q):
+        """(sqlstate, text, rows) of a statement over Postgres as `user`: the error it raises (None, None when it answers), its rows."""
+        pc = None
+        try:
+            pc = pg(user)
+            cur = pc.execute(q)
+            return None, None, (cur.fetchall() if cur.description else None)
+        except psycopg.Error as e:
+            return e.sqlstate, str(e), None
+        finally:
+            if pc is not None:
+                pc.close()
+
+    def flight_rows(user, q):
+        """the rows of a statement over Flight SQL as `user` (as max_memory's `flight_run`), or "ERROR <what it raised>"."""
+        conn = adbc.connect(f"grpc://127.0.0.1:{A.port + 30}", db_kwargs={"username": user, "password": PW})
+        try:
+            cur = conn.cursor()
+            cur.execute(q)
+            return cur.fetch_arrow_table().to_pylist()
+        except Exception as e:
+            return f"ERROR {e}"
+        finally:
+            conn.close()
+
+    def mcp_write(auth, q):
+        """the `write` tool over MCP (a tools/call, as users' `mcp_text` sends it): its answer's text, or "ERROR <what it raised>"."""
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "write", "arguments": {"sql": q}}}).encode()
+        try:
+            out = call(A.port, "POST", "/mcp", body, headers={"Authorization": auth, "content-type": "application/json"})
+            return out["result"]["content"][0]["text"]
+        except Exception as e:
+            return f"ERROR {e}"
+
+    def produce(value):
+        """a row produced to topic t as bot over SASL PLAIN (as users' `produce`): "ok", or how it was refused."""
+        pr = KafkaProducer(value_serializer=lambda v: json.dumps(v).encode(), max_block_ms=3000, bootstrap_servers=f"127.0.0.1:{A.port + 20}",
+                           security_protocol="SASL_PLAINTEXT", sasl_mechanism="PLAIN", sasl_plain_username="bot", sasl_plain_password=PW)
+        try:
+            return pr.send("t", value).get(timeout=15) and "ok"
+        except TopicAuthorizationFailedError:
+            return "refused"
+        except KafkaTimeoutError:
+            return "no such topic"
+        except Exception as e:
+            return f"refused: {e}"[:200]
+        finally:
+            pr.close()
+
+    def put_t(auth):
+        """one row DoPut into t as `auth` (Basic, as users' flown sends it): "ok", or the error it raised."""
+        try:
+            w, r = fl.FlightClient(f"grpc://127.0.0.1:{A.port + 30}").do_put(fl.FlightDescriptor.for_path("t"), schema,
+                                                                          options=fl.FlightCallOptions(headers=[(b"authorization", auth.encode())]))
+            w.write_batch(pa.record_batch([pa.array([40], pa.int32())], schema=schema))
+            w.done_writing()
+            while r.read() is not None:
+                pass
+            w.close()  # (the call's status: a refusal that came after the batch was sent is raised here)
+            return "ok"
+        except Exception as e:
+            return f"ERROR {e}"
+
+    def xs(auth, q="SELECT x FROM t ORDER BY x"):
+        ans = as_(auth, q)
+        return [r["x"] for r in ans] if isinstance(ans, list) else ans
+
+    def branches():
+        ans = as_(boss, "SELECT name FROM pondra.databases")
+        return [r["name"] for r in ans] if isinstance(ans, list) else ans
+
+    try:
+        # Setup as the admin, the way max_memory does it: the first answer (no sign-in) makes boss, a superuser
+        as_(None, f"CREATE USER boss PASSWORD '{PW}' SUPERUSER")
+        until(lambda: as_(boss, "SELECT 1 AS x"), [{"x": 1}], 10)
+        here = as_(boss, "SELECT current_database() AS d")[0]["d"]  # (main's name: its folder's)
+        setup = [as_(boss, q) for q in [
+            "CREATE TABLE t (x INT)", "INSERT INTO t VALUES (1)",
+            "CREATE TABLE kt (k INT PRIMARY KEY, v TEXT)", "INSERT INTO kt VALUES (1, 'a')",
+            "CREATE TABLE hidden (x INT)",
+            "CREATE ROLE agent WRITES TO BRANCH",
+            f"CREATE USER bot PASSWORD '{PW}'", "GRANT agent TO bot",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON t TO bot", "GRANT SELECT, INSERT, UPDATE, DELETE ON kt TO bot",
+            f"CREATE USER eve PASSWORD '{PW}'"]]
+        checks["as a superuser, t and kt are made with a row each, role agent WRITES TO BRANCH is made, bot holds agent with its grants on t and kt, and user eve is made"] = \
+            all("ERROR" not in str(r) for r in setup)
+        info["setup"] = setup
+
+        # 1-2: the option shows, and bot's sessions start on bot_agent, which the node makes when bot signs in
+        try:
+            wtb = {r["name"]: r["writes_to_branch"] for r in as_(boss, "SELECT name, writes_to_branch FROM pondra.users WHERE name IN ('agent', 'bot')")}
+            info["writes_to_branch"] = wtb
+            checks["pondra.users shows writes_to_branch true for agent and false for bot, whose own option is unset"] = wtb.get("agent") is True and not wtb.get("bot")
+            d = as_(bot, "SELECT current_database() AS d")
+            info["bot_db"] = d
+            checks["over HTTP as bot, current_database() is bot_agent: its sessions start on its branch"] = d == [{"d": "bot_agent"}]
+            checks["pondra.databases, as boss, lists bot_agent once bot has signed in"] = "bot_agent" in branches()
+        except Exception as e:
+            info["exceptions"].append(f"option and branch: {e}"[:300])
+
+        # 3: writes over HTTP land on the branch, main is not changed
+        try:
+            writes = [as_(bot, q) for q in [
+                "INSERT INTO t VALUES (2)", "UPDATE t SET x = 20 WHERE x = 2", "INSERT INTO kt VALUES (2, 'b')",
+                "UPDATE kt SET v = 'B' WHERE k = 2", "DELETE FROM kt WHERE k = 1",
+                "MERGE INTO t USING (SELECT 3 AS x) s ON t.x = s.x WHEN NOT MATCHED THEN INSERT VALUES (s.x)"]]
+            info["branch_writes"] = writes
+            checks["over HTTP as bot, the inserts, updates, deletes and MERGE into t and kt all answer 200 on its branch"] = not any(isinstance(w, str) for w in writes)
+            checks["as bot, its branch reads t as {1, 3, 20} and kt as (2, 'B')"] = xs(bot) == [1, 3, 20] and as_(bot, "SELECT k, v FROM kt ORDER BY k") == [{"k": 2, "v": "B"}]
+            # (bot_agent signs in on its own, as every branch of a lake with users: from here it opens to bot and to the nodes'
+            # tokens, `users::across`; a superuser's review of it from main is step 6 piece 6d-2's)
+            seen = [xs(boss), as_(boss, "SELECT k, v FROM kt ORDER BY k")]
+            info["main_and_branch"] = seen
+            checks["as boss, main still reads t as {1} and kt as (1, 'a')"] = seen == [[1], [{"k": 1, "v": "a"}]]
+        except Exception as e:
+            info["exceptions"].append(f"HTTP writes: {e}"[:300])
+
+        # 4-6: the same branch over Postgres, MCP and Flight SQL
+        try:
+            pg_db = pg_run("bot", "SELECT current_database()")
+            info["pg_db"] = pg_db
+            checks["over Postgres as bot (psycopg, autocommit), current_database() is bot_agent"] = pg_db[0] is None and pg_db[2] == [("bot_agent",)]
+            pg_ins = pg_run("bot", "INSERT INTO t VALUES (4)")
+            info["pg_insert"] = pg_ins[:2]
+            checks["over Postgres as bot, INSERT INTO t VALUES (4) lands on its branch, which reads t as {1, 3, 4, 20}"] = pg_ins[0] is None and xs(bot) == [1, 3, 4, 20]
+            mcp = mcp_write(bot, "INSERT INTO t VALUES (5)")
+            info["mcp_insert"] = mcp[:200]
+            checks["over MCP's write tool as bot, INSERT INTO t VALUES (5) lands on its branch, which reads t as {1, 3, 4, 5, 20}"] = xs(bot) == [1, 3, 4, 5, 20]
+            checks["after the Postgres and MCP inserts as bot, main's t still reads {1}"] = xs(boss) == [1]
+            cnt = flight_rows("bot", "SELECT count(*) AS n FROM t")
+            info["flight_count"] = cnt
+            checks["over Flight SQL as bot, SELECT count(*) FROM t answers the branch's count, 5"] = cnt == [{"n": 5}]
+        except Exception as e:
+            info["exceptions"].append(f"pg, MCP, Flight: {e}"[:300])
+
+        # 7: writes to main by name are refused, naming the branch
+        try:
+            s7, b7 = raw(bot, f"INSERT INTO \"{here}\".public.t VALUES (9)")
+            st7, text7, _ = pg_run("bot", f"INSERT INTO \"{here}\".public.t VALUES (9)")
+            info["to_main"] = {"http": [s7, b7[:300]], "pg": [st7, text7]}
+            checks["a write to main by name, over HTTP as bot (INSERT INTO <main>.public.t), is 403 with text saying writes go to its branch bot_agent"] = \
+                s7 == 403 and BRANCH in b7
+            checks["a write to main by name, over Postgres as bot, is sqlstate 42501 with the same text"] = st7 == "42501" and BRANCH in (text7 or "")
+            checks["after the writes to main by name, main's t still reads {1}"] = xs(boss) == [1]
+        except Exception as e:
+            info["exceptions"].append(f"to main by name: {e}"[:300])
+
+        # 8: the row doors (HTTP /append, Kafka, Flight DoPut, COPY) write main, so they are refused and main is unchanged
+        try:
+            s8, b8 = raw(bot, '{"x": 30}\n', path="/append/t?producer=bot&seq=1")
+            k8 = produce({"x": 40})
+            d8 = put_t(bot)
+            copy8 = "accepted"
+            pc = None
+            try:
+                pc = pg("bot")
+                with pc.cursor().copy("COPY t FROM STDIN") as cp:
+                    cp.write(b"50\n")
+            except psycopg.Error as e:
+                copy8 = f"{e.sqlstate} {e}"
+            finally:
+                if pc is not None:
+                    pc.close()
+            info["row_doors"] = {"append": [s8, b8[:300]], "kafka": k8, "doput": d8[:300], "copy": copy8[:300]}
+            checks["POST /append/t as bot is refused 403, its text saying writes go to its branch bot_agent"] = s8 == 403 and BRANCH in b8
+            checks["a Kafka produce to topic t as bot (SASL PLAIN) is refused, not acked"] = k8 != "ok"
+            checks["a Flight DoPut into t as bot is refused, its error naming writes go to its branch bot_agent"] = d8.startswith("ERROR") and BRANCH in d8
+            checks["COPY t FROM STDIN as bot over Postgres is refused"] = copy8 != "accepted"
+            checks["after the row doors' refusals, main's t still reads {1}"] = xs(boss) == [1]
+        except Exception as e:
+            info["exceptions"].append(f"row doors: {e}"[:300])
+
+        # 9-10: a table bot holds no grant on is unseen; READ ONLY beside WRITES TO BRANCH wins
+        try:
+            s9, b9 = raw(bot, "SELECT * FROM hidden")
+            info["hidden"] = [s9, b9[:200]]
+            checks["as bot, SELECT * FROM hidden is unseen (404, 42P01), as it is in main, since bot holds no grant on it"] = s9 == 404 or "42P01" in b9
+            as_(boss, "ALTER ROLE agent READ ONLY")
+            s10, b10 = raw(bot, "INSERT INTO t VALUES (6)")
+            ro_db = as_(bot, "SELECT current_database() AS d")
+            as_(boss, "ALTER ROLE agent READ WRITE")
+            info["read_only"] = [s10, b10[:200], ro_db]
+            checks["READ ONLY beside WRITES TO BRANCH wins: bot's INSERT is 403 with text saying is READ ONLY"] = s10 == 403 and "is READ ONLY" in b10
+            checks["READ ONLY beside WRITES TO BRANCH wins: bot's current_database() is main's"] = ro_db == [{"d": here}]
+        except Exception as e:
+            info["exceptions"].append(f"hidden, READ ONLY: {e}"[:300])
+
+        # 11: a superuser takes no role options: boss, granted agent, writes to main
+        try:
+            g11 = as_(boss, "GRANT agent TO boss")
+            ins11 = as_(boss, "INSERT INTO t VALUES (7)")
+            seen11 = xs(boss, "SELECT x FROM t WHERE x = 7")
+            as_(boss, "DELETE FROM t WHERE x = 7")
+            as_(boss, "REVOKE agent FROM boss")
+            info["superuser"] = [g11, ins11, seen11]
+            checks["a superuser takes no role options: boss, granted agent, INSERT INTO t VALUES (7) lands on main, where boss reads it"] = \
+                "ERROR" not in str(g11) and "ERROR" not in str(ins11) and seen11 == [7]
+        except Exception as e:
+            info["exceptions"].append(f"superuser: {e}"[:300])
+
+        # 12: a database named for another user's branch is reserved; an ordinary clone is not
+        try:
+            s12, b12 = raw(boss, f"CREATE DATABASE eve_agent CLONE \"{here}\"")
+            other = as_(boss, f"CREATE DATABASE other_db CLONE \"{here}\"")
+            as_(boss, "DROP DATABASE other_db PURGE")
+            info["reserved"] = [s12, b12[:200]]
+            checks["CREATE DATABASE eve_agent CLONE main is refused, its text saying eve's agent branch (a reserved name)"] = \
+                s12 not in (None, 200) and "eve's agent branch" in b12
+            checks["CREATE DATABASE other_db CLONE main is not refused: a name that is no one's branch is made"] = not str(other).startswith("ERROR")
+        except Exception as e:
+            info["exceptions"].append(f"reserved name: {e}"[:300])
+
+        # 13: EXPIRING: the branch is dropped by the leader's loop once it expires, and the next sign-in starts a fresh one
+        try:
+            as_(boss, "DROP DATABASE bot_agent PURGE")
+            exp = as_(boss, "ALTER ROLE agent WRITES TO BRANCH EXPIRING '3 seconds'")
+            ins13 = as_(bot, "INSERT INTO t VALUES (8)")
+            on13 = xs(bot)
+            gone = until(lambda: "bot_agent" in branches(), False, 30)
+            fresh = xs(bot)
+            back = "bot_agent" in branches()
+            info["expiring"] = {"alter": exp, "insert": ins13, "on_branch": on13, "gone": gone is False, "fresh": fresh, "listed_again": back}
+            checks["EXPIRING '3 seconds': bot's INSERT of 8 lands on its branch, which reads {1, 8}"] = not str(ins13).startswith("ERROR") and on13 == [1, 8]
+            checks["EXPIRING: bot_agent is no longer listed by pondra.databases within 30 s of expiring"] = gone is False
+            checks["EXPIRING: bot's next SELECT reads a fresh branch of main, {1}, and bot_agent is listed again"] = fresh == [1] and back
+        except Exception as e:
+            info["exceptions"].append(f"expiring: {e}"[:300])
+
+        # 14: NO WRITES TO BRANCH: bot's writes go to main again
+        try:
+            as_(boss, "ALTER ROLE agent NO WRITES TO BRANCH")
+            ins14 = as_(bot, "INSERT INTO t VALUES (10)")
+            db14 = as_(bot, "SELECT current_database() AS d")
+            info["no_writes_to_branch"] = [ins14, db14]
+            checks["NO WRITES TO BRANCH: bot's INSERT of 10 lands on main, where boss reads it, and bot's current_database() is main's"] = \
+                not str(ins14).startswith("ERROR") and xs(boss, "SELECT x FROM t WHERE x = 10") == [10] and db14 == [{"d": here}]
+        except Exception as e:
+            info["exceptions"].append(f"NO WRITES TO BRANCH: {e}"[:300])
+    finally:
+        a.stop()
+
+    ok = all(v is True for v in checks.values()) and not info["exceptions"]
+    print(json.dumps({"agent_branch": checks, "ok": ok, "info": info}, indent=1, default=str))
+    if not ok:
+        sys.exit(1)
+    return f"agent_branch: WRITES TO BRANCH sends a user's writes to its own branch (bot_agent), every door and main's refusals included, EXPIRING drops it, READ ONLY wins, a superuser takes no option, all {len(checks)} checks pass"
 
 
 def idle_cost():
@@ -36036,7 +36344,7 @@ SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, 
 
 def all_tests():
     A.runs, A.batches = min(A.runs, 5), min(A.batches, 30)
-    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, max_memory, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost)
+    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, max_memory, agent_branch, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost)
     k, n = (int(x) for x in A.shard.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"--shard {A.shard}: K/N, with K from 1 to N")
@@ -36242,7 +36550,7 @@ def shard(sections, k, n):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "max_memory", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost"])
+    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost"])
     ap.add_argument("--s3", action="store_true", help="use s3://$PONDRA_BUCKET/test-… instead of a temp dir")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--runs", type=int, default=20)
@@ -36255,7 +36563,7 @@ if __name__ == "__main__":
     ap.add_argument("--shard", default="1/1", help="all: only the K-th of N shares of its sections, each about as long (CI runs them side by side)")
     A = ap.parse_args()
     try:
-        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "max_memory": max_memory, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost}[A.mode]()
+        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost}[A.mode]()
         if result is False:
             sys.exit(1)  # (a section that answers False failed: its checks are printed above)
     except BaseException as e:  # a failure ends the run, though threads may still wait on a node (crash's producers retry for ever)
