@@ -98,7 +98,7 @@ UPDATE/DELETE` on an append table:
   and drops its rows of old versions into `{view}$deleted` — so it is changed exactly as its
   source is. A GROUP BY view that can't subtract (a min or max, no count, an unsigned sum) has
   the groups the change touches worked out again from the source as of the change, in the same
-  commit, behind markers in its table (M18a, `views::rework`, format 13). What can't follow at
+  commit, behind markers in its table (M18a, `views::rework`, format 14). What can't follow at
   all: a view that emits windows or sessions once, one that reads another table (it would find
   that table as it is now, not as it was), and streaming tasks. While one of them follows a
   table, a change of the table is refused, with the reason (`views::can_follow`).

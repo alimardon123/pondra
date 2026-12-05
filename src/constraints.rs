@@ -146,6 +146,9 @@ pub async fn key_check_over(lake: &Lake, table: &str, meta: &TableMeta, new: &Re
 pub async fn held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch) -> Result<Option<String>> {
     let point = meta.ids && meta.order.is_none() && keys.num_rows() <= 1000 && meta.key.iter().all(|k| meta.columns().any(|(c, t)| c == k && is_point_type(t)));
     if point {
+        // (a table a transaction's CREATE TABLE made under a hidden name: its rows in the log are there, step 10, T9)
+        let stored = crate::txn::stored_as(lake, table);
+        let table = stored.as_deref().unwrap_or(table);
         for i in 0..keys.num_rows() {
             let values = keys.columns().iter().map(|c| datafusion::arrow::util::display::array_value_to_string(c, i)).collect::<std::result::Result<Vec<_>, _>>()?;
             if crate::serve::lookup_versioned(lake, table, meta, &values).await?.is_some() {
