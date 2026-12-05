@@ -704,6 +704,34 @@ fn whole(arrays: Vec<ArrayRef>) -> Vec<ArrayRef> {
     datas.iter().map(|d| make_array(rebuild(d, &piece))).collect()
 }
 
+/// Whether `files` hold `column` in about its order: each batch's range is on average at most an eighth of the
+/// column's own (a table written in date order, a key loaded sorted), so a narrow range of it rules most batches out.
+fn in_order(files: &[Held], column: &str) -> bool {
+    let (mut lo, mut hi, mut widths, mut n) = (f64::INFINITY, f64::NEG_INFINITY, 0.0, 0usize);
+    for file in files {
+        let Some(r) = file.ranges.get(column) else { return false };
+        let (Some(mins), Some(maxes)) = (numbers(&r[0]), numbers(&r[1])) else { return false };
+        for (a, b) in mins.iter().zip(maxes.iter()) {
+            if let (Some(a), Some(b)) = (a, b) {
+                (lo, hi, widths, n) = (lo.min(a), hi.max(b), widths + (b - a), n + 1);
+            }
+        }
+    }
+    n > 1 && hi > lo && widths / n as f64 <= (hi - lo) / 8.0
+}
+
+/// A column's ranges as numbers (`ranges` keeps integers, dates and times).
+fn numbers(a: &ArrayRef) -> Option<datafusion::arrow::array::Float64Array> {
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::compute::cast;
+    let wide = match a.data_type() {
+        DataType::Date32 => cast(a, &DataType::Int32).ok()?,
+        t if t.is_temporal() => cast(a, &DataType::Int64).ok()?,
+        _ => a.clone(),
+    };
+    Some(cast(&wide, &DataType::Float64).ok()?.as_primitive::<datafusion::arrow::datatypes::Float64Type>().clone())
+}
+
 /// Each batch's least and greatest value, for a column whose order can rule a batch out: not
 /// floats (a NaN sorts apart, invariant 65) or strings (rarely in order, and costly to keep).
 fn ranges(arrays: &[ArrayRef]) -> Option<Ranges> {
@@ -1024,6 +1052,11 @@ struct HotSource {
     pruning: Arc<std::sync::OnceLock<Option<Arc<PruningPredicate>>>>,
     /// Its node's counters: the batches its scans skip are counted there (`Metrics::hot_skipped`).
     metrics: Arc<crate::metrics::Metrics>,
+    /// The dynamic filters pushed in that a column of theirs could skip batches by (`shows`): the plan is shown them
+    /// (`apply_expressions`), so the join making one fills it.
+    shown: Arc<Vec<Arc<dyn PhysicalExpr>>>,
+    /// Whether the batches hold a column in about its order (`in_order`), by name, once worked out: the copies share it.
+    ordered: Arc<Mutex<HashMap<String, bool>>>,
 }
 
 impl HotSource {
@@ -1043,7 +1076,19 @@ impl HotSource {
             known,
             pruning: Default::default(),
             metrics,
+            shown: Default::default(),
+            ordered: Default::default(),
         }
+    }
+
+    /// Whether a join filling `filter`, a dynamic filter pushed in, may rule batches out by their ranges: a column of
+    /// its keys is held in about its order (`in_order`), so a narrow range of the keys is a few of the batches.
+    fn shows(&self, filter: &Arc<dyn PhysicalExpr>) -> bool {
+        DynamicFilterTracking::classify(filter).contains_dynamic_filter()
+            && datafusion::physical_expr::utils::collect_columns(filter).iter().any(|c| {
+                let mut ordered = self.ordered.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                *ordered.entry(c.name().to_string()).or_insert_with(|| in_order(&self.files, c.name()))
+            })
     }
 
     /// The scan's columns the source reads: its projection, or all of them.
@@ -1245,13 +1290,22 @@ impl DataSource for HotSource {
         if useful.is_empty() {
             return Ok(FilterPushdownPropagation::with_parent_pushdown_result(below));
         }
+        let shown: Vec<_> = self.shown.iter().cloned().chain(useful.iter().filter(|f| self.shows(f)).cloned()).collect();
         let predicate = datafusion::physical_expr::conjunction(self.predicate.iter().cloned().chain(useful));
-        Ok(FilterPushdownPropagation::with_parent_pushdown_result(below).with_updated_node(Arc::new(HotSource { predicate: Some(predicate), pruning: Default::default(), ..self.clone() }) as Arc<dyn DataSource>))
+        Ok(FilterPushdownPropagation::with_parent_pushdown_result(below).with_updated_node(Arc::new(HotSource { predicate: Some(predicate), pruning: Default::default(), shown: Arc::new(shown), ..self.clone() }) as Arc<dyn DataSource>))
     }
-    fn apply_expressions(&self, _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>) -> datafusion::error::Result<TreeNodeRecursion> {
-        // (the predicate isn't shown: a join or an aggregate builds its dynamic filter only for a
-        // plan below it that shows it, and building a join's cost TPC-H from memory a tenth, for
-        // batches a key range never rules out; a top-N keeps its bound up whoever reads it)
+    fn apply_expressions(&self, f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>) -> datafusion::error::Result<TreeNodeRecursion> {
+        // Only the dynamic filters whose keys' ranges may skip batches are shown: a join or an aggregate builds its
+        // dynamic filter only for a plan below it that shows it, and building every join's cost TPC-H from memory a
+        // tenth, for batches a key range never rules out (a top-N keeps its bound up whoever reads it). Hidden, the
+        // join's filter on a column held in order never filled: TPC-DS q72's inventory, held in date order, was read
+        // whole past a join that keeps one year of its five (44.4 M rows of a member's 44.4 M, where Parquet's row
+        // groups skipped to 8.4 M: GCP 12-05, SF10 on 3 nodes, the query 1.9 s cold and 2.5-3.2 s once its columns were held).
+        for e in self.shown.iter() {
+            if f(e)? == TreeNodeRecursion::Stop {
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
         Ok(TreeNodeRecursion::Continue)
     }
 }
@@ -1813,6 +1867,50 @@ mod tests {
         assert_eq!(rows(filtered, 1), [12, 13, 14, 15]); // (4..8 is skipped; 12..16 is kept whole, as no filter above it runs here)
         assert!(matches!(filtered.pruning.get(), Some(Some(_)))); // (built by the first partition read, and the second shares it)
         assert_eq!(metrics.hot_skipped.load(std::sync::atomic::Ordering::Relaxed), 3, "the three batches skipped, counted on the source's node");
+    }
+
+    /// A join's keys skip the batches of a hot column held in their order, as Parquet's row groups do: the source shows
+    /// the join's dynamic filter on such a column (`HotSource::shows`), so the join fills it, and the batches its range
+    /// rules out are skipped. Hidden, the filter stayed empty and every batch was read (TPC-DS q72's inventory, held in
+    /// date order: 44.4 M rows a member, where Parquet read 8.4 M). A column whose every batch spans its whole range is
+    /// not shown: its batches can't be ruled out, and the join builds no filter for it.
+    #[tokio::test]
+    async fn a_joins_keys_skip_the_batches_of_a_column_held_in_order() -> Result<()> {
+        use datafusion::catalog::{Session, TableProvider};
+        use datafusion::datasource::{MemTable, TableType};
+        #[derive(Debug)]
+        struct Table(HotSource);
+        #[async_trait::async_trait]
+        impl TableProvider for Table {
+            fn schema(&self) -> SchemaRef { self.0.schema.clone() }
+            fn table_type(&self) -> TableType { TableType::Base }
+            async fn scan(&self, _: &dyn Session, _: Option<&Vec<usize>>, _: &[datafusion::prelude::Expr], _: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+                Ok(DataSourceExec::from_data_source(self.0.clone()))
+            }
+        }
+        // Sixty-four batches of a thousand keys: in order (0..1000, 1000..2000, ...), or each batch's keys spread over all
+        // 64,000 (the same keys, dealt by a stride).
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let held = |key: &dyn Fn(i64) -> i64| {
+            let arrays: Vec<ArrayRef> = (0..64i64).map(|b| Arc::new(Int64Array::from_iter_values((b * 1000..b * 1000 + 1000).map(key))) as ArrayRef).collect();
+            let ranges_of = HashMap::from([("k".to_string(), ranges(&arrays).expect("a range for k"))]);
+            vec![Held { columns: vec![Arc::new(arrays)], rows: Arc::new(vec![1000; 64]), ranges: Arc::new(ranges_of) }]
+        };
+        let small = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(5000..5010))])?;
+        for (name, files, skipped) in [("in order", held(&|k| k), true), ("spread", held(&|k| k * 7919 % 64_000), false)] {
+            let metrics: Arc<crate::metrics::Metrics> = Default::default();
+            let ctx = datafusion::prelude::SessionContext::new();
+            ctx.register_table("big", Arc::new(Table(HotSource::new(schema.clone(), files, 2, Default::default(), metrics.clone()))))?;
+            ctx.register_table("small", Arc::new(MemTable::try_new(schema.clone(), vec![vec![small.clone()]])?))?;
+            let n = ctx.sql("SELECT count(*) AS n FROM big JOIN small USING (k)").await?.collect().await?;
+            assert_eq!(n[0].column(0).as_primitive::<Int64Type>().value(0), 10, "{name}: the join's ten keys");
+            let skips = metrics.hot_skipped.load(std::sync::atomic::Ordering::Relaxed);
+            match skipped {
+                true => assert_eq!(skips, 63, "{name}: every batch but the one holding 5000..5010 skipped"),
+                false => assert_eq!(skips, 0, "{name}: no batch to skip"),
+            }
+        }
+        Ok(())
     }
 
     #[test]
