@@ -514,7 +514,7 @@ def settle(names, read, want, t0, sent):
 
 def result(engine, n, t0, sent, done, got, want, refused):
     secs = time.time() - t0
-    return {"engine": engine, "events": n, "secs": round(secs, 2), "events_per_s": round(n / secs), "sent_s": round(sent, 2),
+    return {"engine": engine, "events": n, "t0_wall": round(t0, 2), "secs": round(secs, 2), "events_per_s": round(n / secs), "sent_s": round(sent, 2),
             "done_s": done, "wrong": {k: {"got": got.get(k), "duckdb": w} for k, w in want.items() if k not in done}, "refused": refused}
 
 

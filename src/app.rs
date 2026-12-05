@@ -250,10 +250,11 @@ impl App {
     /// a Python table function's call; and a user granted some tables has its grants checked where
     /// the query is planned, here. So does a view that says `current_schema()` read under a path of
     /// the session's own: the other nodes read it with no session, as its reader's path says. And
-    /// so do a session's queries while it holds temporary secrets, which only this node has.
-    /// `here_only_for`, for a query planned for `scope`.
+    /// so do a session's queries while it holds temporary secrets, which only this node has, and one
+    /// that reads a list read now (`pondra.metrics`), whose rows this node gathers from every member
+    /// (`each_node`). `here_only_for`, for a query planned for `scope`.
     pub async fn here_only_for(&self, query: &str, scope: &crate::rights::Scope) -> bool {
-        crate::query::sent() || crate::temp::mentioned(query) || crate::temp::called(query).is_some() || crate::temp::holds_secrets() || crate::past_names::mentioned(query) || crate::change_feed::read(query) || crate::txn::open() || crate::set::any() || crate::vars::mentioned(query) || crate::routines::pinned(&self.lake, query, scope).await || !scope.whole()
+        crate::query::sent() || crate::lists::now(query) || crate::temp::mentioned(query) || crate::temp::called(query).is_some() || crate::temp::holds_secrets() || crate::past_names::mentioned(query) || crate::change_feed::read(query) || crate::txn::open() || crate::set::any() || crate::vars::mentioned(query) || crate::routines::pinned(&self.lake, query, scope).await || !scope.whole()
             || (crate::path::current(&self.lake).is_some() && crate::path::reads_current(&self.lake, query).await)
     }
 
@@ -303,7 +304,8 @@ impl App {
                 Err(e) => eprintln!("distributed query failed, running it here: {e:#}"),
             }
             let here = crate::clock::Instant::now();
-            let ctx = crate::query::session_for(&self.lake, query, "", None, scope).await?;
+            let members = (crate::lists::now(query) && self.members.nodes().len() > 1).then(|| (self.members.me().to_string(), self.members.nodes())); // (a list read now answers for every member: `each_node`)
+            let ctx = crate::each_node::within(members, crate::query::session_for(&self.lake, query, "", None, scope)).await?;
             crate::query::mark("session with its tables");
             let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
             crate::explain::prepare(&ctx, query); // (each operator's expected rows: `explain::expected`)

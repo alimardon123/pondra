@@ -128,8 +128,35 @@ function typeOfColumn(name, values) {
 /** The columns of some rows: each name any row has, in the order they first come, with its type. */
 const columnsOf = (rows) => [...new Set(rows.flatMap((r) => Object.keys(r)))].map((name) => [name, typeOfColumn(name, rows.map((r) => r[name]))]);
 
+// The clause of one moment: `VERSION => n`, `TIMESTAMP => '…'` or `OFFSET => -seconds`; exactly one of the three.
+const atClause = ({ version, timestamp, offset } = {}) => {
+  const given = [["VERSION", version], ["TIMESTAMP", timestamp], ["OFFSET", offset]].filter(([, v]) => v !== undefined && v !== null);
+  if (given.length !== 1) throw new Error("at() takes one of version, timestamp or offset");
+  const [kind, value] = given[0];
+  return kind === "TIMESTAMP" ? `TIMESTAMP => '${String(value).replace(/'/g, "''")}'` : `${kind} => ${Math.trunc(Number(value))}`;
+};
+
+/** A query read as of one moment: `SELECT * FROM (sql) AT (VERSION => n) AS q`. Only a query: a statement, or several, is refused (0A000). */
+export const atQuery = (sql, moment) => {
+  const text = sql.replace(/[\s;]+$/, "");
+  const c = code(text);
+  if (c.includes(";") || !/^\(*\s*(select|with|values|from|table)\b/i.test(c)) throw Object.assign(new Error("AT reads a query (SELECT, WITH, VALUES, FROM or TABLE) as of a moment, not this statement"), { sqlstate: "0A000" });
+  return `SELECT * FROM (${text}\n) AT (${atClause(moment)}) AS q`; // (on its own line: a query ending in a -- comment)
+};
+
+/** A database read as of one moment (`db.at({ version: 5 })`): every table a query reads is read at that commit. */
+class At {
+  constructor(db, moment) { this._db = db; this._moment = moment; }
+
+  /** A query as it was at the moment, as a frame (`params`: `$name` values, as `Pondra.sql` takes them). */
+  sql(query, params) { return this._db.sql(atQuery(query, this._moment), params); }
+
+  /** A table (or a view) as it was at the moment. */
+  table(name) { return new Frame(this._db, `SELECT * FROM ${name} AT (${atClause(this._moment)})`); }
+}
+
 export class Pondra {
-  /** `url`: a node, or several (an array, or separated by commas): any of a cluster's nodes
+  /** `url`: a node, or several (an array, or separated by commas): any of a cluster's nodes (an array, or separated by commas): any of a cluster's nodes
    * answers, and a node that goes away or turns work away (stopping, or a leader cut off from its
    * bucket) hands the work to the next, for up to `retrySecs` (a request it may have run goes again
    * only if that can't apply it twice: a query, an `append`, a single INSERT, UPDATE, DELETE or
@@ -230,6 +257,12 @@ export class Pondra {
   /** A table (or a view) as a frame: `db.table("orders").filter(col("qty").gt(2))`. */
   table(name) {
     return new Frame(this, `SELECT * FROM ${name}`, { rel: name, table: name });
+  }
+
+  /** The database as it was at one moment: `db.at({ version: 5 }).sql("SELECT …")`, `.table("t")`. Give one of version, timestamp or offset (seconds back). */
+  at(moment) {
+    atClause(moment); // (checked now: a bad moment fails here, not at the first query)
+    return new At(this, moment);
   }
 
   // Files as frames, read where the node runs each time the frame runs (ADR-026). `source`: a path, a
