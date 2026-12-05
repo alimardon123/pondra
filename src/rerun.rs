@@ -655,6 +655,10 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
             return Err(coded("42704", format!("AFTER {a}: no task {a} (CREATE TASK {a} SCHEDULE … AS …)")));
         }
     }
+    if !moves.after.is_empty() {
+        let all: HashMap<String, crate::runs::Task> = crate::runs::tasks(lake).await?.iter().cloned().collect();
+        crate::runs::one_start(&all, &moves.after)?;
+    }
     if !moves.is_empty() {
         crate::format::require(lake, crate::format::MOVES, "a view that moves at a schedule's ticks or after tasks (SCHEDULE, AFTER)").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
     }
@@ -952,7 +956,7 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
         let r = v.rerun.as_ref().expect("filtered");
         let tick = match (&r.moves.cron, &r.moves.after[..]) {
             (Some(cron), _) => cron_tick(lake, &name, cron).await?,
-            (None, [_, ..]) => crate::runs::ended_well(lake, &r.moves.after).await?,
+            (None, [_, ..]) => after_tick(lake, &name, &r.moves.after).await?,
             (None, []) => None,
         };
         let first = !r.moves.is_empty() && lake.cat.get::<u64>(&producer_key(&producer(&name))).await?.is_none();
@@ -1063,6 +1067,23 @@ async fn cron_tick(lake: &Lake, view: &str, cron: &str) -> Result<Option<u64>> {
         t => t,
     };
     Ok(crate::runs::latest(&crate::runs::every(cron)?, since, crate::log::now_ms()))
+}
+
+/// The latest run of the graph that `after` (the tasks a view follows, `runs::ended_well`) may move the view for. A view
+/// first seen here (made, or led here since: its in-memory tick is 0) doesn't move for a run its last commit is later
+/// than: it moved for that run already. `runs::Tick` keeps no end time, so the run's start (`at`) is compared.
+async fn after_tick(lake: &Lake, view: &str, after: &[String]) -> Result<Option<u64>> {
+    let Some(at) = crate::runs::ended_well(lake, after).await? else { return Ok(None) };
+    let seen = lake.state::<Kept>()?.pace.lock().unwrap().get(view).map_or(0, |p| p.tick);
+    if seen == 0 {
+        if let Some(d) = lake.cat.get::<u64>(&producer_key(&producer(view))).await? {
+            let committed = lake.cat.segments(&seg_key(d), &seg_key(d + 1)).await?.first().map_or(0, |(_, s)| s.ts_ms);
+            if committed > at {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(at))
 }
 
 /// Brings `lake`'s tables' newest changes up to date (`Kept::changed`).

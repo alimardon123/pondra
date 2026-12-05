@@ -754,6 +754,23 @@ fn roots(all: &HashMap<String, Task>, name: &str, task: &Task, seen: &mut Vec<St
     Ok(out)
 }
 
+/// The one schedule that the tasks `after` start from, through what they follow (`roots`): refused (42P17) unless there is
+/// exactly one, as they would never run in one graph's run. Nothing to check when `after` is empty.
+pub(crate) fn one_start(all: &HashMap<String, Task>, after: &[String]) -> Result<()> {
+    if after.is_empty() {
+        return Ok(());
+    }
+    let mut graphs = HashSet::new();
+    for a in after {
+        let t = all.get(a).with_context(|| format!("AFTER {a}: no task {a}"))?;
+        graphs.extend(roots(all, a, t, &mut vec![])?);
+    }
+    if graphs.len() != 1 {
+        return Err(crate::codes::coded("42P17", format!("AFTER: those tasks start from {} different schedules, so they never run in one graph's run", graphs.len())));
+    }
+    Ok(())
+}
+
 /// Leader: keep a task (`ddl::apply`); its first tick is the first after now.
 pub async fn create_task(lake: &Lake, name: &str, mut task: Task, replace: bool) -> Result<serde_json::Value> {
     let name = crate::ddl::new_name(lake, name).await?;
@@ -770,8 +787,7 @@ pub async fn create_task(lake: &Lake, name: &str, mut task: Task, replace: bool)
         *a = crate::ddl::local(lake, a).with_context(|| format!("AFTER {a}: not this lake's"))?;
     }
     all.insert(name.clone(), task.clone());
-    let graphs = roots(&all, &name, &task, &mut vec![])?;
-    ensure!(graphs.len() == 1, "AFTER: those tasks start from {} different schedules, so they never run in one graph's run", graphs.len());
+    one_start(&all, &task.after)?;
     for (other, t) in all.iter().filter(|(n, t)| **n != name && t.after.contains(&name)) {
         roots(&all, other, t, &mut vec![])?; // (replaced: what follows it still has one start, no loop)
     }
@@ -1379,6 +1395,27 @@ mod tests {
         // (the schedule text refuses what it doesn't know: room for event triggers, kept free)
         assert!(every("on files drop/").is_err());
         assert!(every("on change raw.orders").is_err());
+    }
+
+    #[test]
+    fn one_start_takes_one_schedule_and_refuses_two() {
+        let task = |schedule: &str, after: &[&str]| Task { schedule: schedule.into(), sql: "SELECT 1".into(), after: after.iter().map(|a| a.to_string()).collect(), ..Default::default() };
+        // (a and b are scheduled, c follows a, d follows a and b, f and g follow each other)
+        let all: HashMap<String, Task> = [("a", task("1 hour", &[])), ("b", task("1 day", &[])), ("c", task("", &["a"])), ("d", task("", &["a", "b"])), ("f", task("", &["g"])), ("g", task("", &["f"]))]
+            .into_iter()
+            .map(|(n, t)| (n.to_string(), t))
+            .collect();
+        let names = |ns: &[&str]| ns.iter().map(|n| n.to_string()).collect::<Vec<String>>();
+        assert!(one_start(&all, &names(&["c"])).is_ok(), "one root");
+        assert!(one_start(&all, &names(&["a", "c"])).is_ok(), "the same root twice is one");
+        assert!(one_start(&all, &[]).is_ok(), "nothing to follow");
+        for after in [vec!["a", "b"], vec!["d"], vec!["c", "b"]] {
+            let e = one_start(&all, &names(&after)).unwrap_err();
+            assert!(e.to_string().contains("2 different schedules"), "{after:?}: {e}");
+            assert_eq!(crate::codes::of(&e).to_string(), "42P17", "{after:?}");
+        }
+        assert!(one_start(&all, &names(&["f"])).unwrap_err().to_string().contains("follow itself"), "a loop");
+        assert!(one_start(&all, &names(&["nobody"])).unwrap_err().to_string().contains("no task nobody"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
