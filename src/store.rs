@@ -4559,6 +4559,7 @@ impl Catalog {
         for (key, new) in changed {
             let old = self.kv.get(&key, false).await.map_err(|e| self.fenced(e))?;
             crate::metrics::add(&self.metrics.catalog_reads, 1);
+            if old == new { continue; } // (an entry written as it was: its records are as they were)
             for h in hooks.iter().filter(|h| h.reads.iter().any(|p| key.starts_with(p))) {
                 let before = old.as_ref().map(|o| (h.derive)(&key, o)).unwrap_or_default();
                 let after = new.as_ref().map(|n| (h.derive)(&key, n)).unwrap_or_default();
@@ -5737,6 +5738,11 @@ pub(crate) mod tests {
             // (each round a flushed file of its own: the later ones move a third of the tables and drop an eleventh)
             let mut puts: Vec<_> = (0..2000).filter(|i| round == 0 || i % 3 == round).map(|i| (format!("t/k{i:05}"), entry(i + round))).collect();
             let deletes: Vec<String> = (0..2000).filter(|i| round > 0 && i % 11 == round).map(|i| format!("t/k{i:05}")).collect();
+            if round == 0 { // (views and tasks: the records of who reads what, `ddl::depends_hook`)
+                puts.extend((0..2000).map(|i| (format!("q/s{i:05}"), serde_json::json!({"sql": format!("SELECT * FROM t{i:05}")}).to_string().into_bytes())));
+                puts.push(("v/mv".to_string(), br#"{"source": "t00001", "sql": "SELECT * FROM t00001 JOIN public.t00002 ON 1 = 1"}"#.to_vec()));
+                puts.push(("k/feed".to_string(), br#"{"source": "t00003", "target": "feed", "sql": "SELECT * FROM t00003"}"#.to_vec()));
+            }
             if round == 1 {
                 puts.push(("dt/gone/7".to_string(), br#"{"meta": {"folder": "kept"}, "deleted": {}}"#.to_vec())); // (a dropped table, kept)
                 puts.extend(hooks.iter().map(|h| (format!("{}stale/t/old", h.records), b"\"own\"".to_vec()))); // (no entry makes it now)
@@ -5765,6 +5771,28 @@ pub(crate) mod tests {
             assert!(want.len() > 1500, "{}: {} records", h.name, want.len());
             assert_eq!(kept, want, "{}: the records the store's entries make", h.name);
         }
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// The time a leader's `keep_records` takes over 100,000 views (and the commits that wrote them, which derive their records
+    /// too): a timing, run with `--ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn keep_records_over_100k_views_timed() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-keep-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let t0 = std::time::Instant::now();
+        for chunk in 0..100 {
+            let puts: Vec<_> = (chunk * 1000..(chunk + 1) * 1000).map(|i| (format!("q/v{i:06}"), serde_json::json!({"sql": format!("SELECT * FROM t{i} JOIN u ON t{i}.id = u.id")}).to_string().into_bytes())).collect();
+            lake.cat.commit(puts, &[]).await?;
+        }
+        lake.cat.checkpoint().await?;
+        eprintln!("100,000 views written: {:?}", t0.elapsed());
+        let t1 = std::time::Instant::now();
+        lake.cat.keep_records().await?;
+        eprintln!("keep_records over 100,000 views: {:?}", t1.elapsed());
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())
