@@ -1756,6 +1756,83 @@ fn diff(meta: &TableMeta, keys: &[String], old: &[RecordBatch], new: &[RecordBat
     Ok((old, new))
 }
 
+/// The rows of `v`'s source after a change the view can't take from its rows alone (`views::rework`, M18a), as of commit
+/// `at`, of the groups the change's old and new rows touch: the source then without `old` (by `_row_id`; by key when the
+/// source is a GROUP BY view's table, whose old rows are its groups as they were) and with `new`, cut to those groups as
+/// a run by key cuts them (`semi`), in the table's columns as the view's query reads it. A key that doesn't trace to the
+/// table cuts nothing, so the view's rows of these may hold more groups: the caller keeps the touched ones.
+pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], at: u64, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
+    // (the view over its source as a plain table: how the source keeps its rows, a GROUP BY view's combining read with
+    // its markers, is the source's own, read below as of `at`)
+    let planned = crate::sys::planned(&v.sql)?;
+    let ctx = crate::query::over_ctx(lake, &v.source, crate::answer::schema(&src.sql_columns())?, vec![], &planned, scope).await?;
+    kept_as_written(&ctx);
+    let plan = crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan();
+    let k = keyed(peeled(&plan)).context("a GROUP BY view's groups")?;
+    let table = scan_of(&k.low).context("a GROUP BY view of one table")?;
+    let LogicalPlan::TableScan(t) = table else { bail!("a GROUP BY view of one table") };
+    let some = |b: &[RecordBatch]| b.iter().filter(|b| b.num_rows() > 0).cloned().collect::<Vec<_>>();
+    let shaped = |p: LogicalPlan| in_place_of(table, &p);
+    let rows = |b: &[RecordBatch]| -> Result<Option<LogicalPlan>> {
+        let b = some(b);
+        if b.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(shaped(ctx.read_batches(b)?.into_unoptimized_plan())?))
+    };
+    let union = |a: LogicalPlan, b: LogicalPlan| -> Result<LogicalPlan> { Ok(LogicalPlanBuilder::from(a).union(b)?.alias(t.table_name.clone())?.build()?) };
+    // (the groups: the lowest key node's keys over the change's rows, through the nodes under it, as `touched` reads them)
+    let Some(changed) = [rows(old)?, rows(new)?].into_iter().flatten().try_fold(None, |all: Option<LogicalPlan>, p| -> Result<_> {
+        Ok(Some(match all {
+            Some(a) => union(a, p)?,
+            None => p,
+        }))
+    })?
+    else {
+        return Ok(vec![]);
+    };
+    let low = cut_scan(&k.low, &|_: &LogicalPlan| Ok(changed.clone()))?;
+    let keys: Vec<Expr> = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}"))).collect();
+    let touched = some(&ctx.execute_logical_plan(LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?).await?.collect().await?);
+    if touched.is_empty() {
+        return Ok(vec![]);
+    }
+    let touched = scan(touched)?;
+    // (the source as of `at`, with its system columns, but the old rows; then the new ones)
+    let sys = session_for(lake, &format!("SELECT {ROW_ID} FROM {}", crate::write::sql_name(&v.source)), "", Some(at), scope).await?;
+    let then = sys.table(table_ref(&v.source)).await?.alias("__then")?;
+    let by: Vec<String> = match src.merge.is_empty() {
+        true => vec![ROW_ID.to_string()],
+        false => src.key.clone(),
+    };
+    let gone = some(old);
+    let kept = match gone.is_empty() {
+        true => then,
+        false => {
+            let ids = sys.read_batches(gone)?.select(by.iter().map(|c| ident(c)).collect::<Vec<_>>())?.alias("__old")?;
+            let on: Vec<Expr> = by.iter().map(|c| same(Expr::Column(Column::new(Some("__then"), c)), Expr::Column(Column::new(Some("__old"), c)))).collect();
+            then.join_on(ids, JoinType::LeftAnti, on)?
+        }
+    };
+    let after = shaped(kept.into_unoptimized_plan())?;
+    let after = match rows(new)? {
+        Some(n) => union(after, n)?,
+        None => after,
+    };
+    Ok(ctx.execute_logical_plan(semi(&after, &k.by, &touched)?).await?.collect().await?)
+}
+
+/// The table scan a stack of single-input nodes reads.
+fn scan_of(plan: &LogicalPlan) -> Option<&LogicalPlan> {
+    match plan {
+        LogicalPlan::TableScan(_) => Some(plan),
+        _ => match plan.inputs()[..] {
+            [one] => scan_of(one),
+            _ => None,
+        },
+    }
+}
+
 /// `l IS NOT DISTINCT FROM r`: a NULL key is a group of its own.
 fn same(l: Expr, r: Expr) -> Expr {
     Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(Box::new(l), datafusion::logical_expr::Operator::IsNotDistinctFrom, Box::new(r)))
