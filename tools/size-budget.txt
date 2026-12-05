@@ -43,4 +43,9 @@ linux-x64 170800000 61600000
 # 12-05, the train of six on 594211a1's main (run 47457238335): 347,176,336 bytes, its download 101,633,041, 133 KB past the
 # line; each PR alone about 100.1 MB to download (#1199's run 52a7ab80: 100,146,281). The car is 1.5 MB more, the 16 codegen
 # units inlining differently together, as on 11-09 and 12-01. Again about 2%.
-linux-x64-release 354500000 103500000
+# 12-05, #1238 alone on main (the train's run 47506617798): 352,284,936 bytes, its download 103,537,321, 37 KB past the
+# line. Main's own newest car was 103,317,289 to download (#1242's count), 183 KB under it, and #1238 on 08:00's main
+# (run 47497180853) was 103,310,534, so main's own growth since 02:57 left it 220 KB of room. #1238's own bytes are the
+# functions it adds (entropy, kurtosis, kurtosis_pop, skewness and the DuckDB forms of D1's January list); the download
+# line only: the program stays under its own. Again about 2% over main's car.
+linux-x64-release 354500000 105400000
