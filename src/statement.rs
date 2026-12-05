@@ -151,7 +151,7 @@ async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, 
 }
 
 /// One statement sent alone (`single_statement`), run as the script runner would run it but without it, its front
-/// expanded once (`front_of`): a transaction's word as it was sent (`routines::one`); a plain read through the plain
+/// expanded once (`front_of`): a transaction's word as it was sent, from its first word (`routines::one`); a plain read through the plain
 /// path, outside a transaction audited as sent with its remembered answer (`query`), in one as the transaction takes a
 /// statement (`routines::guarded`): a locking read's rows (`txn::locked_read`), else `query` (a transaction's reads
 /// run here: `App::here_only_for`); any other statement as a script's statement is, under its text as sent
@@ -162,7 +162,7 @@ async fn one_statement(app: &App, sql: &str, how: &How<'_>, who: &Who, takes: Ta
     let job = || how.job.map(str::to_string);
     if crate::text::control(&sent).is_some() {
         crate::dialect_stmts::refused(sql)?; // (as `routines::script` refuses another database's statement)
-        let answer = Box::pin(routines::one(app, &sent, who.clone(), job())).await?;
+        let answer = Box::pin(routines::one(app, crate::text::first_word(&sent), who.clone(), job())).await?;
         return Ok(Some(Ran::Script(answer.whole().await?)));
     }
     let Some(one) = front_of(app, &sent, &who.scope).await? else { return Ok(None) };
@@ -190,7 +190,13 @@ async fn one_statement(app: &App, sql: &str, how: &How<'_>, who: &Who, takes: Ta
         });
         return crate::authored::sent(&sent, read).await.map(|a| Some(Ran::Plain(a))).map_err(place);
     }
-    let answer = crate::authored::sent(&sent, Box::pin(routines::one(app, &one.text, who.clone(), job()))).await.map_err(place)?;
+    // (from its first word, as a script's statement is: its leading comment is no part of what is audited and kept in
+    // history; a read keeps it, as the plain path's does)
+    let (stated, run) = (crate::text::first_word(&sent), crate::text::first_word(&one.text));
+    let answer = crate::authored::sent(stated, Box::pin(routines::one(app, run, who.clone(), job()))).await.map_err(|e| match as_sent {
+        true => spanned(sql, stated, places, e),
+        false => e,
+    })?;
     Ok(Some(Ran::Script(answer.whole().await?)))
 }
 
