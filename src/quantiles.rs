@@ -19,8 +19,10 @@ use datafusion::prelude::SessionContext;
 /// Registers `percentile_disc` (with `quantile_disc` and `quantile`), `reservoir_quantile` and `mad` in `ctx`.
 pub fn register(ctx: &SessionContext) {
     let two = || Signature::any(2, Volatility::Immutable);
-    ctx.register_udaf(AggregateUDF::from(PercentileDisc { name: "percentile_disc", aliases: vec!["quantile_disc".into(), "quantile".into()], reservoir: false, signature: two() }));
-    ctx.register_udaf(AggregateUDF::from(PercentileDisc { name: "reservoir_quantile", aliases: vec![], reservoir: true, signature: two() }));
+    ctx.register_udaf(AggregateUDF::from(PercentileDisc { name: "percentile_disc", aliases: vec!["quantile_disc".into(), "quantile".into()], reservoir: false, double: false, signature: two() }));
+    ctx.register_udaf(AggregateUDF::from(PercentileDisc { name: "reservoir_quantile", aliases: vec![], reservoir: true, double: false, signature: two() }));
+    // (Spark's percentile_disc, a DOUBLE of a number: Spark SQL's turn names its call this, `sparksql::functions`)
+    ctx.register_udaf(AggregateUDF::from(PercentileDisc { name: "spark_percentile_disc", aliases: vec![], reservoir: false, double: true, signature: two() }));
     ctx.register_udaf(AggregateUDF::from(Mad(Signature::numeric(1, Volatility::Immutable))));
 }
 
@@ -28,11 +30,13 @@ pub fn register(ctx: &SessionContext) {
 /// x's type. Its rule is Postgres's: the non-NULL values in the ORDER BY's direction (ascending without one), `n` of them, and
 /// the value at index `max(ceil(p * n) - 1, 0)`. `p` is a literal number from 0 to 1 (22003 otherwise). `reservoir_quantile`
 /// is the same function with DuckDB's own index for it, `floor(p * (n - 1))` (DuckDB's sample is exact below 8192 rows).
+/// `double`: a number's percentile is a DOUBLE, as Spark answers it.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct PercentileDisc {
     name: &'static str,
     aliases: Vec<String>,
     reservoir: bool,
+    double: bool,
     signature: Signature,
 }
 
@@ -44,6 +48,7 @@ impl AggregateUDFImpl for PercentileDisc {
         let [t, p] = args else { return plan_err!("{} takes a value and a percentile", self.name) };
         Ok(match p {
             DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => DataType::List(Arc::new(Field::new_list_field(t.clone(), true))),
+            _ if self.double && t.is_numeric() => DataType::Float64,
             _ => t.clone(),
         })
     }
@@ -51,7 +56,7 @@ impl AggregateUDFImpl for PercentileDisc {
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         let (percentiles, list) = percentiles_of(&args.exprs[1])?;
         let descending = args.order_bys.first().is_some_and(|sort| sort.options.descending);
-        Ok(Box::new(Discrete { percentiles, list, descending, reservoir: self.reservoir, ty: args.expr_fields[0].data_type().clone(), values: vec![] }))
+        Ok(Box::new(Discrete { percentiles, list, descending, reservoir: self.reservoir, ty: args.expr_fields[0].data_type().clone(), out: args.return_field.data_type().clone(), values: vec![] }))
     }
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         let list = DataType::List(Arc::new(Field::new_list_field(args.input_fields[0].data_type().clone(), true)));
@@ -90,6 +95,7 @@ struct Discrete {
     descending: bool,
     reservoir: bool,
     ty: DataType,
+    out: DataType,
     values: Vec<ArrayRef>,
 }
 
@@ -136,7 +142,7 @@ impl Accumulator for Discrete {
     fn evaluate(&mut self) -> Result<ScalarValue> {
         let all = self.joined()?;
         if all.is_empty() {
-            return ScalarValue::try_from(&if self.list { DataType::List(Arc::new(Field::new_list_field(self.ty.clone(), true))) } else { self.ty.clone() });
+            return ScalarValue::try_from(&self.out);
         }
         let options = SortOptions { descending: self.descending, nulls_first: false };
         let order = sort_to_indices(all.as_ref(), Some(options), None)?;
@@ -145,7 +151,7 @@ impl Accumulator for Discrete {
         let values = self.percentiles.iter().map(|&p| ScalarValue::try_from_array(all.as_ref(), order.value(rank(p)) as usize)).collect::<Result<Vec<_>>>()?;
         match self.list {
             true => Ok(ScalarValue::List(ScalarValue::new_list_nullable(&values, &self.ty))),
-            false => Ok(values.into_iter().next().expect("one percentile")),
+            false => values.into_iter().next().expect("one percentile").cast_to(&self.out),
         }
     }
 
@@ -260,6 +266,9 @@ mod tests {
         assert_eq!(answers(&format!("SELECT percentile_disc(0.25) WITHIN GROUP (ORDER BY x DESC) {four}")).await, vec![ScalarValue::Int64(Some(4))]);
         assert_eq!(answers(&format!("SELECT reservoir_quantile(x, 0.5) {four}")).await, vec![ScalarValue::Int64(Some(2))]);
         assert_eq!(answers(&format!("SELECT reservoir_quantile(x, 0.9) {four}")).await, vec![ScalarValue::Int64(Some(3))]);
+        // (Spark's: a DOUBLE of a number, as Spark answers `percentile_disc(0.25) WITHIN GROUP (ORDER BY col)`; NULL for no value)
+        assert_eq!(answers(&format!("SELECT spark_percentile_disc(0.25) WITHIN GROUP (ORDER BY x) {four}")).await, vec![ScalarValue::Float64(Some(1.0))]);
+        assert_eq!(answers("SELECT spark_percentile_disc(0.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (CAST(NULL AS INT))) AS t(x)").await, vec![ScalarValue::Float64(None)]);
         let five = "FROM (VALUES (1), (2), (3), (4), (5)) AS t(x)";
         assert_eq!(answers(&format!("SELECT percentile_disc(x, 0.5) {five}")).await, vec![ScalarValue::Int64(Some(3))]);
         assert_eq!(answers(&format!("SELECT percentile_disc(x, 0.6) {five}")).await, vec![ScalarValue::Int64(Some(3))]);
