@@ -1831,7 +1831,7 @@ mod tests {
         copy(format!("SELECT * FROM '{}'", lf("big.csvw")), o("many/"), &[("format", "csvw")]).await?;
         let got = run(&lake, true, &format!("SELECT count(*) AS n, sum(n) AS s FROM read_csvw('{}')", o("many/"))).await?;
         assert_eq!((int(&got, 0), int(&got, 1)), (600_000, 599_999 * 600_000 / 2), "a folder of the format's files");
-        copy(format!("SELECT id, name, amount, id % 2 AS odd FROM '{}'", lf("sales.csv")), o("parted/"), &[("partition_by", "odd"), ("delim", ";")]).await?;
+        copy(format!("SELECT id, name, amount, id % 2 AS odd FROM '{}'", lf("sales.csv")), o("parted/"), &[("format", "csvw"), ("partition_by", "odd"), ("delim", ";")]).await?;
         assert!(std::fs::read_dir(out.join("parted"))?.count() == 2, "a folder a value");
         let got = run(&lake, true, &format!("SELECT sum(id) AS s FROM read_csvw('{}', delim => ';') WHERE odd = 1", o("parted/"))).await?;
         assert_eq!(int(&got, 0), 4, "its own options, by value");
