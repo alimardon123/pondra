@@ -588,10 +588,13 @@ one script's (statements sent together over HTTP).
   `datafusion.sql_parser.dialect`, …), checked as it is set. The session's queries are planned with
   it; they run on its node, and aren't answered from the results other queries left.
 - `agent_answer_bytes` is how many bytes an `?format=agent` answer may take in this session (32768 by default; the first row is always sent).
+- `measure_checks` is how a query that likely counts wrong is told in this session: `notice`, `error` (it is refused
+  before it runs, `42000`) or `off`. The stricter of it and the role's `MEASURE_CHECKS` holds, so a session tightens what its
+  role says and never loosens it; where neither says, `notice`.
 - The settings Pondra reads are checked as they are set: `search_path`, `lock_timeout` and `statement_timeout`
   (a time as Postgres writes one: `500ms`, `2s`, `1min`), `default_transaction_read_only` (`on` or `off`),
   `default_transaction_isolation`, `client_encoding`, `standard_conforming_strings`, `autocommit`, `role`,
-  `timezone`, `threads`, `language`. A value not of its kind is refused (`22023`), naming what it takes, and so is
+  `timezone`, `threads`, `language`, `measure_checks`. A value not of its kind is refused (`22023`), naming what it takes, and so is
   one Pondra does another way (`SET client_encoding = 'LATIN1'`: text is UTF-8 here). `SET name TO DEFAULT` is as
   if unset. A node's own setting is refused by its name (`SET memory_gb = 4`) and by another engine's
   (`memory_limit`, `max_memory`, `temp_directory`), saying how a node is given it (`55P02`).
@@ -985,8 +988,8 @@ DROP CONNECTION drop_zone;
 
 | Statement | Syntax |
 |---|---|
-| Make a user or a role | `CREATE USER [IF NOT EXISTS] name [WITH] [PASSWORD 'at least 8'] [SUPERUSER] [MAX_QUERIES n] [STATEMENT_TIMEOUT '5 minutes'] [MAX_ROWS n] [MAX_MEMORY '2 GB'] [READ ONLY] [WRITES TO BRANCH [EXPIRING '1 day']]`, `CREATE ROLE name [WITH] [MAX_QUERIES n] [STATEMENT_TIMEOUT '…'] [MAX_ROWS n] [MAX_MEMORY '…'] [READ ONLY] [WRITES TO BRANCH [EXPIRING '1 day']]` (each option once, in any order) |
-| Change one | `ALTER USER name [WITH] PASSWORD '…' \| SUPERUSER \| NOSUPERUSER \| MAX_QUERIES n \| STATEMENT_TIMEOUT '…' \| MAX_ROWS n \| MAX_MEMORY '…' \| READ ONLY \| READ WRITE \| WRITES TO BRANCH [EXPIRING '…'] \| NO WRITES TO BRANCH` (`0`: no limit); `ALTER ROLE` takes the same words |
+| Make a user or a role | `CREATE USER [IF NOT EXISTS] name [WITH] [PASSWORD 'at least 8'] [SUPERUSER] [MAX_QUERIES n] [STATEMENT_TIMEOUT '5 minutes'] [MAX_ROWS n] [MAX_MEMORY '2 GB'] [MEASURE_CHECKS ERROR\|NOTICE\|OFF] [READ ONLY] [WRITES TO BRANCH [EXPIRING '1 day']]`, `CREATE ROLE name [WITH] [MAX_QUERIES n] [STATEMENT_TIMEOUT '…'] [MAX_ROWS n] [MAX_MEMORY '…'] [MEASURE_CHECKS ERROR\|NOTICE\|OFF] [READ ONLY] [WRITES TO BRANCH [EXPIRING '1 day']]` (each option once, in any order) |
+| Change one | `ALTER USER name [WITH] PASSWORD '…' \| SUPERUSER \| NOSUPERUSER \| MAX_QUERIES n \| STATEMENT_TIMEOUT '…' \| MAX_ROWS n \| MAX_MEMORY '…' \| MEASURE_CHECKS ERROR\|NOTICE\|OFF \| READ ONLY \| READ WRITE \| WRITES TO BRANCH [EXPIRING '…'] \| NO WRITES TO BRANCH` (`0`: no limit); `ALTER ROLE` takes the same words |
 | Drop one | `DROP USER [IF EXISTS] name`, `DROP ROLE [IF EXISTS] name` |
 | Grant | `GRANT SELECT [(col, …)] \| INSERT \| UPDATE \| DELETE \| ALL [PRIVILEGES] ON [TABLE] t \| SCHEMA s \| ALL TABLES [IN SCHEMA s] TO name, …` (Snowflake's `TO ROLE name` is the same) |
 | Grant some rows | `GRANT SELECT [(col, …)] ON [TABLE] t TO name, … WHERE condition`: only the rows where `condition` holds, over the table's own columns, literals, immutable functions and `current_user`, the reader; `GRANT UPDATE` or `DELETE … WHERE condition`: the rows a writer changes, and an UPDATE's new versions; `GRANT INSERT … WHERE condition`: the rows it may add; `GRANT ALL … WHERE condition`: the four ([rows](/pondra/guides/security/#a-grants-rows)) |
@@ -1010,7 +1013,7 @@ DROP ROLE analysts;
 
 `public` is every user: `GRANT SELECT ON t TO public`. A grant on a schema covers its tables made later
 too. Only a superuser (or the admin token) runs these. `MAX_QUERIES` and `STATEMENT_TIMEOUT` are a user's
-[quota](/pondra/guides/security/#quotas) on each node, `MAX_ROWS` cuts each answer it is sent, saying so, `MAX_MEMORY` holds what its running statements hold of a node's query memory together, and `READ ONLY` keeps it from writing; a role's reach its members, the
+[quota](/pondra/guides/security/#quotas) on each node, `MAX_ROWS` cuts each answer it is sent, saying so, `MAX_MEMORY` holds what its running statements hold of a node's query memory together, `MEASURE_CHECKS` says how a query that likely counts wrong is told (`ERROR`, `NOTICE` or `OFF`), and `READ ONLY` keeps it from writing; a role's reach its members, the
 tightest winning. See [security](/pondra/guides/security/#users-roles-and-grants).
 
 ```bash
