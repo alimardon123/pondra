@@ -329,7 +329,7 @@ fn sliceable(m: &TableMeta) -> bool { m.key.is_empty() && m.history.is_none() }
 
 async fn sliced(lake: &Lake, nodes: usize, sql: &str, force: bool, scope: &crate::rights::Scope) -> Result<Option<Main>> {
     let Some(tables) = read(lake, sql).await? else { return Ok(refused("not a single query")) };
-    if tables.iter().any(|t| crate::ext::local(t)) {
+    if tables.iter().any(|t| crate::ext::local(lake, t)) {
         return Ok(refused("it reads files on this machine"));
     }
     let ext = crate::ext::of(lake, &tables, scope).await?; // (tables of files outside the lake, listed once: every node reads these)

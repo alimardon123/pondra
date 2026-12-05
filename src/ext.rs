@@ -271,8 +271,12 @@ fn located(l: &str) -> Result<String> {
 /// knows its caller and may answer a routine's error words it for that caller instead (`codes::told(e, scope.shows_code())`).
 pub fn said(e: &anyhow::Error) -> String { crate::codes::told(e, false) }
 
-/// Does this table read files on the node's machine? (Such a query stays on it.)
-pub fn local(table: &str) -> bool { spec(table).is_some_and(|s| s.format == "share" || s.urls.iter().any(|u| scheme(u).is_none_or(|s| s == "file"))) } // (a share's links: as its node got them)
+/// Does this table read files only the node's machine has: a path its owner gave, or a share's links (as its node got
+/// them)? Such a query stays on it. The lake's own files, which a reader's relative name reads (`for_caller`), every node
+/// reads, so a query of them spreads as one of its tables does.
+pub fn local(lake: &Lake, table: &str) -> bool {
+    spec(table).is_some_and(|s| s.format == "share" || for_caller(lake, s).map_or(true, |s| s.urls.iter().any(|u| scheme(u).is_none_or(|s| s == "file") && !own_file(lake, u))))
+}
 
 /// A table by name: this lake's, or the files an `ext:` name reads (checked: see `check`).
 pub async fn meta(lake: &Lake, table: &str, scope: &crate::rights::Scope) -> Result<Option<TableMeta>> {
@@ -2087,6 +2091,24 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
         }
+        Ok(())
+    }
+
+    /// A query of files stays on the node only where they are its machine's: a reader's relative name is the lake's files,
+    /// which every node reads, so it spreads as a table does; an owner's is a path on the machine, as an absolute path is,
+    /// and a share's links are its node's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_files_the_machine_alone_has_keep_a_query_on_it() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-local-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let named = |url: &str, format: &str| crate::ext_names::name(&Spec { urls: vec![url.to_string()], format: format.to_string(), options: Default::default() });
+        assert!(!scope(false, async { local(&lake, &named("spread/", "csvw")) }).await, "(a reader's relative name: the lake's files)");
+        assert!(scope(true, async { local(&lake, &named("spread/", "csvw")) }).await, "(the owner's: a path on the machine)");
+        assert!(scope(false, async { local(&lake, &named("/etc/x.csv", "csv")) }).await, "(an absolute path)");
+        assert!(!scope(false, async { local(&lake, &named("s3://b/x.parquet", "parquet")) }).await, "(a bucket's)");
+        assert!(scope(false, async { local(&lake, &named("s3://b/x", "share")) }).await, "(a share's links)");
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
