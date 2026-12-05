@@ -390,8 +390,8 @@ fn lock_of(lake: &Arc<Lake>) -> Option<Arc<crate::lake_lock::LakeLock>> {
     found
 }
 
-/// An append a loading door queues, for a table with an enforced UNIQUE (`Log::queued` calls this in place of its own
-/// path, which such a table's rows never take, once it has checked the rows). The future answers once the leader has
+/// An append a loading door queues, for a table with an enforced UNIQUE, or one GROUP BY views join (`Log::queued` calls
+/// this in place of its own path, which such a table's rows never take, once it has checked the rows). The future answers once the leader has
 /// committed the rows (`leader`), or refused them. The guard of `TURN` is taken when the future is first polled: a
 /// producer that awaits its batches in order (Flight, Kafka) sends them in order, one answered before the next goes.
 pub fn queue(lake: Arc<Lake>, table: String, src: Src, batch: RecordBatch) -> Result<impl Future<Output = Result<Ack>> + use<>> {
@@ -416,7 +416,7 @@ pub async fn leader(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Sr
     // (the check is the node's own work, whoever's rows: a UNIQUE or a key reads every row, granted or not: `auth::as_node`)
     let task = node.tasks.spawn_node(crate::spawns::Vital::Own, crate::panics::door(&node, async move {
         let _one = lock.lock().await;
-        append(&lake, &seq, &table, src, batch).await
+        crate::views::LOCKED.scope(true, append(&lake, &seq, &table, src, batch)).await // (its views' reworks: `views::derive`)
     }));
     match task.await {
         Ok(Ok(ack)) => ack,
@@ -439,6 +439,13 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
         }
         if src.prev.is_some_and(|p| p != last) {
             return Ok(Ack { conflict: true, ..Default::default() });
+        }
+    }
+    // (a table GROUP BY views join: they work the groups its rows touch out again in its commit, as for an INSERT: M18b2)
+    if meta.looked_up && batch.num_rows() > 0 {
+        crate::views::can_follow_joined(lake, table).await?;
+        if let Some(v) = crate::views::filling(lake, table).await? {
+            return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {table}'s rows: send them again once it is (in a moment)")));
         }
     }
     // (an empty batch still moves its producer's seq: `change::appends` has nothing to append for it)

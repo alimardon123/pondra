@@ -93,6 +93,9 @@ async fn explained(lake: &Lake, stmt: &str, analyze: bool, scope: &Scope) -> Res
         }
         None => {}
     }
+    if !view.looks_up.is_empty() {
+        rows.push(("changes".into(), format!("a write to {}: the groups it touches are worked out again in its own commit", view.looks_up.join(", "))));
+    }
     if taken {
         rows.push(("note".into(), format!("{name} exists: CREATE makes nothing when it is this view, else is refused; CREATE OR REPLACE makes it again")));
     }
@@ -133,6 +136,15 @@ fn kept_as(v: &View, meta: &TableMeta) -> Vec<(String, String)> {
     match () {
         _ if v.rerun.is_some() => {
             let r = v.rerun.as_ref().expect("a rerun");
+            if let Some(n) = &r.newest {
+                let by = n.sequence_by.as_ref().map_or_else(|| "the commit that changed it".to_string(), |s| s.clone());
+                let gone = n.delete_when.as_ref().map_or(String::new(), |d| format!("; a key whose newest row {d} holds for is gone"));
+                let key = n.key.join(", ");
+                say("history", match &r.versions {
+                    Some(vs) => format!("{}{gone}", vs.said(&key)), // (M10b)
+                    None => format!("the newest row of each {key}, by {by}{gone} (scd = 1)"),
+                });
+            }
             match &r.full {
                 Some(f) => {
                     say("kept", format!("run whole: {}", r.reason));
@@ -227,8 +239,12 @@ mod tests {
         crate::write::create_table(&lake, "orders", r#"{"columns": [["id", "Int64"], ["region", "Utf8"], ["amount", "Int64"]]}"#).await?;
         let said = |sql: &'static str, analyze: bool| { let (lake, scope) = (lake.clone(), scope.clone()); async move { Box::pin(explained(&lake, sql, analyze, &scope)).await } };
         let get = |rows: &[(String, String)], k: &str| rows.iter().filter(|(r, _)| r == k).map(|(_, v)| v.clone()).collect::<Vec<_>>();
-        let sums = said("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total, count(*) AS n FROM orders GROUP BY region", false).await?;
+        let sums = said("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(coalesce(amount, 0)) AS total, count(*) AS n FROM orders GROUP BY region", false).await?;
         assert!(get(&sums, "kept")[0].starts_with("from each change") && get(&sums, "key")[0].starts_with("region: one row each") && get(&sums, "refuses").is_empty() && get(&sums, "changes").is_empty(), "{sums:?}");
+        // (a sum of what may be NULL doesn't subtract a change: a group whose values all go has the sum NULL, not 0, so its
+        // groups are worked out again, `TableMeta::null_sums`)
+        let nullable = said("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total, count(*) AS n FROM orders GROUP BY region", false).await?;
+        assert!(get(&nullable, "changes")[0].ends_with("worked out again in its own commit"), "{nullable:?}");
         let most = said("CREATE MATERIALIZED VIEW top AS SELECT region, max(amount) AS most FROM orders GROUP BY region", false).await?;
         assert!(get(&most, "refuses").is_empty() && get(&most, "changes")[0].ends_with("worked out again in its own commit"), "{most:?}");
         let median = said("CREATE MATERIALIZED VIEW mid AS SELECT region, median(amount) AS m FROM orders GROUP BY region", false).await?;

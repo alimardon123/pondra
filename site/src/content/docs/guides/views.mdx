@@ -193,9 +193,12 @@ shows only what moved. `pondra.flows` says how each view is kept (`refresh`: `in
 view this way; `WITH (refresh = 'incremental')` refuses a view the rows alone can't keep.
 
 <Aside type="caution">
-A view kept from each write's rows, not run again, can't take a row back if it keeps a `min` or
-`max`, reads another table, or is a window, session or stream join. An `UPDATE` or `DELETE` that changes
-rows of its source is refused while it exists. One that matches no row answers `0`, and a `MERGE` that
+A view kept from each write's rows, not run again, can't take a row back if it is a window, session
+or stream join, or a view without `GROUP BY` of a join. An `UPDATE` or `DELETE` that changes
+rows of its source is refused while it exists. A `GROUP BY` view works out again the groups a change
+touches, in the change's own commit, and so does a `GROUP BY` view of a join when a table it joins is
+written (an `INSERT` into that table then runs on the leader, as a change does). Rows a joined table
+gets from a topic or a bulk load don't change the groups already kept. One that matches no row answers `0`, and a `MERGE` that
 only inserts is followed as an `INSERT`. `DROP MATERIALIZED VIEW name` first, or change a copy of the table.
 A view that runs its query again follows any change. To change a view's query,
 `CREATE OR REPLACE MATERIALIZED VIEW` makes it again from the rows already there. A materialized

@@ -189,6 +189,13 @@ pub type About = BTreeMap<String, serde_json::Value>;
 /// for none. Reserved: no `SET (…)` key takes it. `tags` is its one reader and `about::changed` its one writer.
 pub const TAGS: &str = "tags";
 
+/// The alias a view's measure is stored under in its SQL: `sum(x) AS MEASURE m` is kept as `sum(x) AS "pondra_measure:m"`
+/// (`measures.rs`), so what its columns mean tells its measures from its dimensions (`about.rs`).
+pub const MEASURE: &str = "pondra_measure:";
+
+/// Is `column` one of the measures of the view whose stored SQL is `sql` (`MEASURE`)?
+pub fn measured(sql: &str, column: &str) -> bool { sql.contains(&format!("\"{MEASURE}{}\"", column.replace('"', "\"\""))) }
+
 /// An `About`'s tags (`TAGS`): each name, and its value if it has one, in name order.
 pub fn tags(about: &About) -> impl Iterator<Item = (&str, Option<&str>)> {
     about.get(TAGS).and_then(|t| t.as_object()).into_iter().flatten().map(|(name, value)| (name.as_str(), value.as_str()))
@@ -912,6 +919,15 @@ pub struct TableMeta {
     /// columns: added as its rows are read (`reading`). A node from before would combine markers as rows (format 16).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resets: bool,
+    /// A GROUP BY view joins this table (`View::looks_up`, M18b): an INSERT into it is carried out as a change, under the
+    /// lake's lock, so the view works out the groups it touches again in its commit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub looked_up: bool,
+    /// A GROUP BY view with a sum of what may be NULL (a nullable column, or a sum with a FILTER): a change it took back from
+    /// its rows could leave a group's sum 0 where SQL says NULL (every value it summed gone), so it doesn't subtract one, it
+    /// works the groups out again (`views::subtracts`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub null_sums: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub purges: Vec<(u64, u64)>, // changed tables: (commit, when): the old rows of every change up to it are out of the files (`tier::purge`)
     /// Where its files, manifests and Delta and Iceberg copies are: `data/{folder}/`. None: its

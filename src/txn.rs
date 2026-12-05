@@ -3107,7 +3107,7 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
         false => {
             let _guard = lock.lock().await;
             match crate::locks::close(lake, &tables).await {
-                Ok(_gate) => write_changes(lake, seq, c, None).await,
+                Ok(_gate) => crate::views::LOCKED.scope(true, write_changes(lake, seq, c, None)).await, // (its views' reworks: `views::derive`)
                 Err(e) => Err(e),
             }
         }
@@ -3310,8 +3310,12 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
                 old.extend(held_rows(lake, name, &meta, b, lake.visible()).await?);
             }
         }
-        if old.iter().any(|b| b.num_rows() > 0) {
-            crate::views::can_follow(lake, name, append).await?;
+        let joined = meta.looked_up && (loading || new.iter().any(|b| b.num_rows() > 0)); // (GROUP BY views join it: M18b)
+        if old.iter().any(|b| b.num_rows() > 0) || joined {
+            match old.iter().any(|b| b.num_rows() > 0) {
+                true => crate::views::can_follow(lake, name, append).await?,
+                false => crate::views::can_follow_joined(lake, name).await?,
+            }
             if let Some(v) = crate::views::filling(lake, name).await? {
                 return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {name}'s rows")));
             }
@@ -3349,13 +3353,23 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
     if pending.is_empty() && defined.is_empty() && drops.is_empty() && altered.is_empty() && c.renamed.is_empty() {
         return Ok(j!({"committed": true}));
     }
+    // (what follows the tables it drops, renames and alters, their comments and indexes, as at once: `ddl::followers`, first, so
+    // the drops' and the renames' puts win a shared key)
+    // (a commit of rows alone scans nothing; a staged CREATE TABLE's rename from its hidden name moves nothing: a hidden name has no
+    // index or comment, and only a DROP COLUMN leaves an index or a comment on a column gone)
+    let moves: Vec<(&str, Option<&str>)> = drops.iter().map(|d| (d.name.as_str(), None)).chain(c.renamed.iter().filter(|r| !r.made).map(|r| (r.from.as_str(), Some(r.to.as_str())))).collect();
+    let dropped_columns: Vec<(String, Arc<TableMeta>)> = altered.iter().filter(|(n, _)| c.altered.iter().any(|a| a.name == *n && a.alters.iter().any(|x| matches!(x, Alter::Drop { .. })))).cloned().collect();
+    let (followed, followed_gone) = match moves.is_empty() && dropped_columns.is_empty() {
+        true => Default::default(),
+        false => crate::ddl::followers(lake, &moves, &dropped_columns).await?,
+    };
     // (the drops' records, the renames' and the ALTERs', one put a key, the last (a `$deleted` each ALTER followed; a share the
     // renames changed, which the drops' change too); a key put, or a table's made again under a dropped or renamed name, isn't
     // deleted, which would undo it: `Kv::write`)
-    let mut puts: BTreeMap<String, Vec<u8>> = drops.iter_mut().flat_map(|d| std::mem::take(&mut d.puts)).collect();
+    let mut puts: BTreeMap<String, Vec<u8>> = followed.into_iter().chain(drops.iter_mut().flat_map(|d| std::mem::take(&mut d.puts))).collect();
     puts.extend(moved);
     puts.extend(alter_puts);
-    let deletes: Vec<String> = drops.iter_mut().flat_map(|d| std::mem::take(&mut d.gone)).chain(moved_gone).filter(|k| !puts.contains_key(k) && !defined.iter().any(|(n, _)| table_key(n) == *k)).collect();
+    let deletes: Vec<String> = drops.iter_mut().flat_map(|d| std::mem::take(&mut d.gone)).chain(moved_gone).chain(followed_gone).filter(|k| !puts.contains_key(k) && !defined.iter().any(|(n, _)| table_key(n) == *k)).collect();
     let puts: Vec<(String, Vec<u8>)> = puts.into_iter().collect();
     // (an altered table's entry goes in as a made one's does: written in the commit, and its rows packed for it)
     let entries: Vec<(String, Arc<TableMeta>)> = defined.iter().chain(&altered).cloned().collect();
@@ -3624,28 +3638,36 @@ fn joined(alias: &str, row: &RecordBatch, proposed: &RecordBatch) -> Result<(Rec
     Ok((RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?, schema))
 }
 
-/// In a transaction, a key lookup (`serve::Point`) answered from the transaction's own version of the row or the snapshot's,
-/// without planning, with the lookup (its columns' types: the Postgres port's answer, as outside a transaction). None: not
-/// one, or the row changed since the snapshot (SQL reads it as of then).
-pub async fn point_read(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<(Vec<RecordBatch>, Arc<crate::serve::Point>)>> {
-    let Some(snapshot) = snapshot() else { return Ok(None) };
-    // (a locking read takes its locks first, and is planned over the rows it locked: `lock_reads`)
-    if crate::temp::mentioned(sql) || LOCKING.is_match(sql) {
+/// A key lookup in this session's transaction (phase 0, `statement::lookup`, which trims `sql` and leaves temporary tables
+/// to SQL): its point and its key as text (`key_text`). None: SQL reads it: no transaction (no snapshot), a locking read
+/// (`LOCKING`), a table the transaction made, dropped or altered (`own_in`), a parameter in the key, or a key the text
+/// can't say.
+pub(crate) async fn lookup_key(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<(Arc<crate::serve::Point>, Vec<String>)>> {
+    if snapshot().is_none() {
         return Ok(None);
     }
-    let Some(p) = crate::serve::point(lake, sql.trim().trim_end_matches(';'), scope).await? else { return Ok(None) };
+    // (a locking read takes its locks first, and is planned over the rows it locked: `lock_reads`)
+    if LOCKING.is_match(sql) {
+        return Ok(None);
+    }
+    let Some(p) = crate::serve::point(lake, sql, scope).await? else { return Ok(None) };
     if own_in(lake, &p.table).is_some() {
         return Ok(None); // (a table it made, dropped or altered: SQL reads it as the transaction has it, not the lake's row)
     }
     let Some(key) = p.key.iter().cloned().collect::<Option<Vec<String>>>() else { return Ok(None) };
     let Ok(key) = key_text(&p.meta, &key) else { return Ok(None) }; // (a key the text can't say: SQL answers it)
-    let schema = p.schema()?;
-    let rows = match current(lake, &p.table, &p.meta, &key, Some(snapshot)).await? {
-        Current::Row(r) => vec![crate::query::conform(&r, &schema)?],
-        Current::Gone => vec![RecordBatch::new_empty(schema)],
-        Current::Changed => return Ok(None),
-    };
-    Ok(Some((rows, p)))
+    Ok(Some((p, key)))
+}
+
+/// The row of `key` (`lookup_key`'s text) as this session's transaction has it, as `p`'s columns: its own version or its
+/// snapshot's, and no rows when it is gone. None: SQL reads it (the row changed since the snapshot).
+pub(crate) async fn lookup_row(lake: &Lake, p: &crate::serve::Point, key: &[String]) -> Result<Option<RecordBatch>> {
+    let Some(snapshot) = snapshot() else { return Ok(None) };
+    Ok(match current(lake, &p.table, &p.meta, key, Some(snapshot)).await? {
+        Current::Row(r) => Some(p.shaped(&r)?),
+        Current::Gone => Some(RecordBatch::new_empty(p.schema()?)),
+        Current::Changed => None,
+    })
 }
 
 #[cfg(test)]
