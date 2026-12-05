@@ -133,11 +133,15 @@ print(db.at(version=v).sql("SELECT item, price FROM prices ORDER BY item").rows(
 ```
 
 ```js
+import { connect } from "pondra";
+const db = connect("http://localhost:8080");
+const [{ v }] = await db.sql("SELECT min(_version) AS v FROM prices");  // (the commit that first wrote prices)
 console.log(await db.at({ version: v }).sql("SELECT item, price FROM prices ORDER BY item"));
 ```
 
 ```sh
-pondra sql --lake lake --at 5 "SELECT item, price FROM prices ORDER BY item"
+v=$(pondra sql --lake lake --format csv "SELECT min(_version) AS v FROM prices" | tail -1)
+pondra sql --lake lake --at "$v" "SELECT item, price FROM prices ORDER BY item"
 ```
 
 ## Put back what a change did
