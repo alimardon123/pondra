@@ -329,7 +329,7 @@ fn sliceable(m: &TableMeta) -> bool { m.key.is_empty() && m.history.is_none() }
 
 async fn sliced(lake: &Lake, nodes: usize, sql: &str, force: bool, scope: &crate::rights::Scope) -> Result<Option<Main>> {
     let Some(tables) = read(lake, sql).await? else { return Ok(refused("not a single query")) };
-    if tables.iter().any(|t| crate::ext::local(t)) {
+    if tables.iter().any(|t| crate::ext::local(lake, t)) {
         return Ok(refused("it reads files on this machine"));
     }
     let ext = crate::ext::of(lake, &tables, scope).await?; // (tables of files outside the lake, listed once: every node reads these)
@@ -411,7 +411,9 @@ pub async fn copy_share(lake: &Lake, s: &Slice, target: &crate::copy::Target, sc
     crate::ext::register(lake, &target.to, scope).await?;
     crate::learned::given(lake, &s.learned, crate::ext::scope(true, async {
         crate::ext::prime(lake, &s.ext, scope).await?;
-        crate::copy::write(shared(lake, s, scope).await?.1, target).await
+        let (ctx, df) = shared(lake, s, scope).await?;
+        crate::ext_names::formats_into(lake, &ctx, &target.format).await?; // (an extension's file format: its part, step 15-6)
+        crate::copy::write(datafusion::prelude::DataFrame::new(ctx.state(), df.into_parts().1), target).await
     }))
     .await
 }

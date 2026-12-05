@@ -1,0 +1,29 @@
+# A Pondra extension for the host's tests and the harness's `formats` part: a file format of its own, `csvw`, read and written
+# by arrow-csv inside the extension (step 15-6). Built to tests/fixtures/extensions/csvw-0.1.wasm by tools/extension_fixture.sh;
+# a guest of its own, outside the node's workspace.
+[package]
+name = "csvw"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { version = "0.63", default-features = false, features = ["macros", "realloc"] }
+arrow-array = { version = "59", default-features = false }
+arrow-csv = { version = "59", default-features = false }
+arrow-ipc = { version = "59", default-features = false }
+arrow-schema = { version = "59", default-features = false }
+csv-core = "0.1"
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[workspace]

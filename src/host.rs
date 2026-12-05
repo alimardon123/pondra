@@ -42,6 +42,8 @@ impl Host for Asking {
 
     async fn attached(&self) -> Result<Vec<(String, Attached)>> { crate::ext::attached(&self.lake).await }
 
+    async fn formats(&self) -> Result<Vec<crate::ext_names::FormatAdded>> { crate::ext_names::installed_formats(&self.lake).await }
+
     async fn columns(&self, tables: BTreeSet<String>) -> Result<HashMap<String, Vec<String>>> {
         let mut out = HashMap::new();
         for n in tables {
