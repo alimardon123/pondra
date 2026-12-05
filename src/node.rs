@@ -478,11 +478,14 @@ pub fn keep(app: &crate::app::App, s: &Start) {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });
-        let (l, c) = (app.lake.clone(), app.members.clone());
+        let (a, c) = (app.clone(), app.members.clone());
         app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
-            // (a branch's pins in bases on other servers, renewed while it is used here: `branch::lapse`)
+            // (a branch's pins in bases on other servers, renewed while it is used here: `branch::lapse`; the agent branches that expired go: `agent::expire`)
             while c.is_leader() {
-                branch::renew(&l).await;
+                branch::renew(&a.lake).await;
+                if let Err(e) = crate::agent::expire(&a).await {
+                    eprintln!("agent branches not expired: {e:#}");
+                }
                 tokio::time::sleep(branch::renew_every()).await;
             }
         });
@@ -1005,9 +1008,8 @@ mod tests {
             assert_eq!(pairs(listed, 0, 1), expected, "information_schema.columns");
             let casts = types.iter().enumerate().map(|(i, t)| format!("CAST({} AS {t}) AS {}", named(i), named(i))).collect::<Vec<_>>().join(", ");
             run(format!("CREATE VIEW cast_back AS SELECT {casts} FROM every")).await.unwrap_or_else(|e| panic!("{casts}: {e:#}"));
-            // (a query's bare TIMESTAMP is DataFusion's, nanoseconds: named so, as `TIMESTAMP(9)`, which casts back to itself)
-            let nanos: Vec<(String, String)> = expected.iter().map(|(c, t)| (c.clone(), t.replacen("TIMESTAMP", "TIMESTAMP(9)", 1))).collect();
-            assert_eq!(pairs(ask("DESCRIBE cast_back").await.unwrap(), 0, 1), nanos, "each name cast back");
+            // (a query's bare TIMESTAMP is microseconds, as a table's column: `friendly::spell`, so each name casts back to itself)
+            assert_eq!(pairs(ask("DESCRIBE cast_back").await.unwrap(), 0, 1), expected, "each name cast back");
         })
         .await;
     }
@@ -1090,6 +1092,11 @@ mod tests {
                 let around = format!("WITH j AS (SELECT a.id, a.v, b.w FROM a JOIN b ON a.id = b.id) SELECT id, s FROM (SELECT id, v + w AS s FROM j WHERE v > 0) AT (VERSION => {v}) AS q ORDER BY id");
                 assert_eq!(rows(around).await, want, "a subquery reading the query's CTE, as of version {v}");
                 assert_eq!(rows(format!("SELECT id, s FROM (SELECT * FROM top) AT (VERSION => {v}) AS q ORDER BY id")).await, want, "a view in a subquery as of version {v}");
+                // (a door's wrap of a statement for its version, `SELECT * FROM (<q>) AT (…) AS q`: an ORDER BY with a LIMIT holds, its
+                // rows and their order; a bare ORDER BY in a derived table isn't kept, AT or not: DataFusion's
+                // `sql_parser.enable_subquery_sort_elimination`)
+                let then = written(&format!("VERSION => {v}")).replace("ORDER BY id", "ORDER BY id DESC LIMIT 2");
+                assert_eq!(rows(format!("SELECT * FROM ({joined} ORDER BY id DESC LIMIT 2) AT (VERSION => {v}) AS q")).await, rows(then).await, "a LIMIT in a subquery as of version {v}");
             }
             // (a table's own AT in one wins, and a view's own AT; a CTE named as a table reads the table in its own query)
             let own = format!("SELECT * FROM (SELECT a.id, a.v, b.w FROM a JOIN b AT (VERSION => {first}) AS b ON a.id = b.id) AT (VERSION => {last}) AS q ORDER BY id");
@@ -1102,9 +1109,95 @@ mod tests {
             let both = format!("SELECT q.id, q.s, a.v FROM ({joined}) AT (VERSION => {first}) AS q JOIN a AT (VERSION => {first}) AS a ON q.id = a.id ORDER BY q.id");
             let inline = format!("SELECT q.id, q.s, a.v FROM ({}) AS q JOIN a AT (VERSION => {first}) AS a ON q.id = a.id ORDER BY q.id", written(&format!("VERSION => {first}")).replace(" ORDER BY id", ""));
             assert_eq!(rows(both).await, rows(inline).await);
+            // (a query wrapped whole answers in its order, read at a moment or not, by a key it selects or one it doesn't, a
+            // LIMIT in it or not: `wrap_order`, the doors' `SELECT * FROM (<q>) AT (…) AS q`)
+            for tail in ["ORDER BY id DESC", "ORDER BY id DESC LIMIT 2", "ORDER BY a.v DESC, id"] {
+                let then = written(&format!("VERSION => {first}")).replace("ORDER BY id", tail);
+                assert_eq!(rows(format!("SELECT * FROM ({joined} {tail}) AT (VERSION => {first}) AS q")).await, rows(then).await, "{tail}, as of version {first}");
+                assert_eq!(rows(format!("SELECT * FROM ({joined} {tail}) AS q")).await, rows(format!("{joined} {tail}")).await, "{tail}, as it is");
+            }
             // (one its reader holds nothing on: none, as a plain read says)
             let e = query("SELECT * FROM nothing_here AT (VERSION => 1)".into()).await.unwrap_err().to_string();
             assert!(e.contains("no table nothing_here"), "{e}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// `ATTACH memory AS nov1 AT (…)` (V4 piece 3): this database as it was at a moment, by a name of its own. Its tables
+    /// (a schema's too) and its views read as `t AT (…)` reads them, by a version and by a time, beside the tables as
+    /// they are; one made after isn't there; nothing is written into it; SHOW CREATE says it; DETACH lets it go.
+    #[tokio::test]
+    async fn a_database_is_attached_as_it_was_at_a_moment() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let said = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let text = crate::routines::expand_front(&app.lake, &sql, &node.scope).await?.text;
+                    let stmt = crate::write::parse(&text).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    let out = crate::write::on_node(&app, stmt, None, &node).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(3)).await; // (each commit its own millisecond)
+                    out
+                }
+            };
+            let run = |sql: &str| {
+                let (said, sql) = (&said, sql.to_string());
+                async move { said(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let query = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move { app.query_front(&crate::routines::expand_front(&app.lake, &sql, &scope).await?, &[], Some("0"), &scope).await }
+            };
+            let rows = |sql: String| {
+                let query = &query;
+                async move {
+                    let b = query(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE a (id BIGINT, v BIGINT)").await;
+            run("CREATE SCHEMA s").await;
+            run("CREATE TABLE s.b (id BIGINT, w BIGINT)").await;
+            run("CREATE VIEW ab AS SELECT a.id, a.v, b.w FROM a JOIN s.b AS b ON a.id = b.id").await;
+            run("INSERT INTO a VALUES (1, 10), (2, 20)").await;
+            run("INSERT INTO s.b VALUES (1, 100), (2, 200)").await;
+            let (v, ms) = (lake.visible(), crate::log::now_ms());
+            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            run("UPDATE a SET v = 11 WHERE id = 1").await;
+            run("DELETE FROM s.b WHERE id = 2").await;
+            run("CREATE TABLE later (x BIGINT)").await;
+            run(&format!("ATTACH memory AS nov1 AT (VERSION => {v})")).await;
+            run(&format!("ATTACH memory AS back AT (TIMESTAMP => to_timestamp_millis({ms}))")).await;
+            for db in ["nov1", "back"] {
+                for (then, at) in [("a", "a"), ("s.b", "s.b"), ("ab", "ab")] {
+                    let want = rows(format!("SELECT * FROM {at} AT (VERSION => {v}) ORDER BY id")).await;
+                    assert_eq!(rows(format!("SELECT * FROM {db}.{then} ORDER BY id")).await, want, "{db}.{then}");
+                }
+                let beside = format!("SELECT n.id, n.v AS now, t.v AS then FROM a AS n JOIN {db}.a AS t ON n.id = t.id ORDER BY n.id");
+                assert!(rows(beside).await.contains("| 1  | 11  | 10   |"), "{db}: beside the table as it is");
+                let e = query(format!("SELECT * FROM {db}.later")).await.unwrap_err();
+                assert!(format!("{e:#}").contains("later"), "{db}: a table made after isn't there: {e:#}");
+            }
+            assert_ne!(rows("SELECT * FROM a ORDER BY id".into()).await, rows("SELECT * FROM nov1.a ORDER BY id".into()).await, "the rows moved");
+            for sql in ["INSERT INTO nov1.a VALUES (9, 9)", "UPDATE nov1.a SET v = 0", "DELETE FROM nov1.s.b", "CREATE TABLE nov1.c (x INT)", "DROP TABLE nov1.a", "ALTER TABLE nov1.a ADD COLUMN x INT"] {
+                let e = said(sql.into()).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "25006", "{sql}: {e:#}");
+            }
+            let shown = rows("SHOW CREATE DATABASE nov1".into()).await;
+            assert!(shown.contains(&format!("ATTACH memory AS nov1 AT (VERSION => {v})")), "{shown}");
+            let e = said(format!("ATTACH memory AS soon AT (VERSION => {})", v + 100)).await.expect_err("a version to come");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            let e = said("ATTACH nowhere AS x AT (VERSION => 1)".into()).await.expect_err("no database");
+            assert_eq!(crate::codes::of(&e), "3D000", "{e:#}");
+            let e = said("ATTACH nov1 AS x AT (VERSION => 1)".into()).await.expect_err("a moment's moment");
+            assert_eq!(crate::codes::of(&e), "42809", "{e:#}");
+            run("DETACH nov1").await;
+            assert!(query("SELECT * FROM nov1.a".into()).await.is_err(), "detached");
+            assert_eq!(rows("SELECT * FROM back.a ORDER BY id".into()).await, rows(format!("SELECT * FROM a AT (VERSION => {v}) ORDER BY id")).await, "the other stays");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })
@@ -1533,6 +1626,44 @@ mod tests {
             crate::format::as_if_a_node_knew(&lake, crate::format::MOVES);
             run(SCHEDULED).await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
             assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::MOVES, "every node knows the format: the schedule is kept");
+            // (and one held still, format 15: a node from before would run it on)
+            crate::format::as_if_a_node_knew(&lake, crate::format::SUSPENDED - 1);
+            let (code, msg) = run("ALTER MATERIALIZED VIEW hourly SUSPEND").await.unwrap_err();
+            assert!(code == "0A000" && msg.contains("format 15"), "{code} {msg}");
+            crate::format::as_if_a_node_knew(&lake, crate::format::SUSPENDED);
+            run("ALTER MATERIALIZED VIEW hourly SUSPEND").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+            run("ALTER MATERIALIZED VIEW hourly RESUME").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+        })
+        .await
+    }
+
+    /// 12-04 audit M1: an EMIT FINAL view that slides (HOP) waits for every node to know format 14 (`format::WINDOWS`): a
+    /// node from before reads it as a tumbling window and writes wrong rows. A tumbling one doesn't wait.
+    #[tokio::test]
+    async fn a_sliding_window_waits_for_every_node_to_know_its_format() {
+        crate::auth::as_node(async {
+            let url = format!("memory://windows-format-{}", uuid::Uuid::new_v4().simple());
+            let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = crate::node::start_app(lake.clone(), alone, None, &crate::node::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.map_err(|e| (crate::codes::of(&e), format!("{e:#}"))) }
+            };
+            run("CREATE TABLE clicks (u VARCHAR, ts TIMESTAMP)").await.unwrap();
+            const HOP: &str = "CREATE MATERIALIZED VIEW per5 AS SELECT window_start AS w, u, count(*) AS n FROM clicks GROUP BY u, HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL";
+            crate::format::as_if_a_node_knew(&lake, crate::format::WINDOWS - 1);
+            let (code, msg) = run(HOP).await.unwrap_err();
+            assert_eq!(code, "0A000", "{msg}");
+            assert!(msg.contains("format 14"), "{msg}");
+            run("CREATE MATERIALIZED VIEW per1 AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, u, count(*) AS n FROM clicks GROUP BY 1, 2 EMIT FINAL").await
+                .unwrap_or_else(|e| panic!("a tumbling window: {e:?}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::WINDOWS, "and the lake stays where that node reads it");
+            crate::format::as_if_a_node_knew(&lake, crate::format::WINDOWS);
+            run(HOP).await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::WINDOWS, "every node knows the format: the window slides");
         })
         .await
     }
@@ -1820,6 +1951,36 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// 12-04 audit L4: an attached lake's view with measures is one its asker sees by grants naming it, as a read of it asks
+    /// (`Scope::sees_named`): this lake's ON ALL TABLES shows none of it, even with the table under it granted by name.
+    #[tokio::test]
+    async fn an_attached_lakes_view_with_measures_takes_grants_naming_it() {
+        use crate::front::Host;
+        use crate::users::{Access, Grant, On};
+        crate::auth::as_node(async {
+            let ((app, _marks), (other, _its)) = (lake_app().await, lake_app().await);
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE orders (region VARCHAR, amount BIGINT)", "CREATE VIEW sales AS SELECT region, sum(amount) AS MEASURE revenue FROM orders"] {
+                crate::write::on_node(&other, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            app.lake.attach("shop", other.lake.clone()).unwrap();
+            let seen = |on: Vec<On>| {
+                let grants = on.into_iter().map(|on| Grant { privilege: "select".into(), on, columns: vec![], rows: None }).collect();
+                let host = crate::host::Asking::of(&app.lake, &crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(grants))));
+                async move {
+                    let mut names: Vec<String> = host.measure_views("SELECT region, MEASURE(revenue) FROM shop.sales GROUP BY region").await.unwrap().keys().cloned().collect();
+                    names.sort();
+                    names
+                }
+            };
+            let whole = crate::host::Asking::of(&app.lake, &node.scope).measure_views("SELECT * FROM shop.sales").await.unwrap();
+            assert!(whole.contains_key("shop.sales") && whole.contains_key("shop.public.sales"), "{:?}", whole.keys());
+            assert!(seen(vec![On::Lake, On::Table("shop.orders".into())]).await.is_empty(), "this lake's ON ALL TABLES shows none of another's");
+            assert_eq!(seen(vec![On::Table("shop.sales".into())]).await, ["shop.public.sales", "shop.sales"], "granted by name, under both its names");
         })
         .await
     }

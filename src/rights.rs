@@ -39,6 +39,11 @@ pub enum Action {
 /// database's or a schema's (ADR-058); APPLY, a database's; and an extension kind's own (`Of`: READ on a connection,
 /// `objects::Kind::privileges`). A grant keeps it as its lower-case word, as grants always were (`word`, serde), and SQL
 /// shows it in upper case (`Display`).
+///
+/// Room is kept for two more of the core's (the connections design, designs/etl-and-bi-tools.md §3.7, approved 12-02, built
+/// after 1.0): a secret's REVEAL beside its USAGE (USAGE lends it to a connection, REVEAL shows its value: C22), and a
+/// role's RUN AS (a pipeline or job works as that role: C26). Each comes as a variant here, so no kind may take their
+/// words as its own (`RESERVED`).
 #[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub enum Privilege {
     Select,
@@ -54,6 +59,9 @@ pub enum Privilege {
 impl Privilege {
     /// A table's privileges: what `ALL` gives on one, and those a filter on rows may hold.
     pub const TABLE: [Privilege; 4] = [Privilege::Select, Privilege::Insert, Privilege::Update, Privilege::Delete];
+
+    /// The words kept for the core's privileges to come (REVEAL on a secret, RUN AS on a role): no kind's own.
+    pub const RESERVED: [&'static str; 3] = ["reveal", "run", "run as"];
 
     /// The privilege a word names, in any case: a core one, else an extension kind's own.
     pub fn of(word: &str) -> Privilege {
@@ -251,6 +259,21 @@ fn reads_only(who: &Principal, action: Action) -> Result<(), Refusal> {
     }
 }
 
+/// WRITES TO BRANCH (step 6 piece 6d): its writes land on its branch alone. A write to anything but its branch's tables
+/// (this database's tables and the lake itself, another database's) is refused naming its branch, at every door: the row
+/// doors write this database, so they refuse it before a row is read. Its branch's tables it writes with its grants here.
+fn outside_branch(who: &Principal, action: Action, object: Object) -> Result<(), Refusal> {
+    let Some(branch) = who.scope.branch() else { return Ok(()) };
+    if matches!(action, Action::Select | Action::SelectAll) || matches!(object, Object::Table(t) if who.scope.own(t).is_some()) {
+        return Ok(());
+    }
+    let what = match object {
+        Object::Table(t) => format!("{} {t}", action.words()),
+        Object::Lake => action.words().to_string(),
+    };
+    Err(Refusal::new(format!("permission denied: {}'s writes go to its branch {branch} (WRITES TO BRANCH), so it may not {what} here: its sessions start in {branch}, where SQL's INSERT, UPDATE, DELETE and MERGE write", who.name)))
+}
+
 /// May `who` do `action` to `object`?
 pub fn may(who: &Principal, action: Action, object: Object) -> Result<(), Refusal> { may_in(who, action, object, Via::Door) }
 
@@ -284,6 +307,7 @@ pub fn may_via(who: Option<&Principal>, action: Action, object: Object, via: Via
 fn may_in(who: &Principal, action: Action, object: Object, via: Via) -> Result<(), Refusal> {
     let superuser = who.superuser();
     reads_only(who, action)?;
+    outside_branch(who, action, object)?;
     // (a role first: a token's, a user's for what no grant names, and whoever isn't signed in, which sees nothing)
     let need = action.role();
     let token = who.scope.whole() || who.role == Role::None;
@@ -296,7 +320,7 @@ fn may_in(who: &Principal, action: Action, object: Object, via: Via) -> Result<(
         return Err(Refusal::new(format!("this {} may not {}: it needs {needs}", if token { "token" } else { "user" }, action.words())));
     }
     let Object::Table(name) = object else { return Ok(()) };
-    let table = catalog_name(name);
+    let table = who.scope.own(name).unwrap_or_else(|| catalog_name(name)); // (its branch's table: its grants here, `Scope::own`)
     // (the lake's records and a table's old versions: Pondra writes them, and only a superuser streams their rows; SQL
     // reads the records through `pondra.audit` and `pondra.history`, which show a user its own statements only)
     if crate::sys::hidden(&table) && (action.writes() || action == Action::Define) {
@@ -387,6 +411,7 @@ pub fn may_run(role: Role, stmt: &Stmt) -> anyhow::Result<()> {
     // (CLONE is enough to make a branch, and its owner drops it: `branch::door` checks. Not READ ONLY's: 11-20 audit L1)
     if !who.scope.whole() && matches!(stmt, Stmt::Ddl(ds) if ds.len() == 1 && matches!(ds[0], crate::ddl::Ddl::CreateDatabase { clone: Some(_), .. } | crate::ddl::Ddl::DropDatabase { .. })) {
         reads_only(&who, first)?;
+        outside_branch(&who, first, Object::Lake)?;
         return Ok(());
     }
     let object = if table.is_empty() { Object::Lake } else { Object::Table(&table) };
@@ -494,6 +519,21 @@ impl Scope {
     /// `Principal::operator`)? A scope made without a principal is not.
     pub fn operator(&self) -> bool { self.asker.as_ref().is_some_and(|a| a.operator) }
 
+    /// The branch its writes land on (`WRITES TO BRANCH`, its own or a role's, and not READ ONLY: step 6 piece 6d), by its
+    /// name here, and the lake it is a branch of (`users::principal_with` sets it). None: it writes where it is granted, as
+    /// a superuser and the node do.
+    pub fn home(&self) -> Option<&crate::users::Home> { self.access.as_ref().and_then(|a| a.branch.as_ref()) }
+
+    /// Its branch's name here (`home`).
+    pub fn branch(&self) -> Option<&str> { self.home().map(|h| h.name.as_str()) }
+
+    /// A table of its branch (`b.t`, `b.s.t`), by its name there as the catalog names it (`t`, `s.t`): its grants here
+    /// are its grants on its branch's tables of the same names, never more (step 6 piece 6d). None for any other name.
+    pub fn own(&self, table: &str) -> Option<String> {
+        let rest = table.strip_prefix(self.branch()?)?.strip_prefix('.')?;
+        Some(catalog_name(rest))
+    }
+
     /// The folder name its principal stages a joined page's rows under (`auth::slug`, as `auth::page_creates` checks): none
     /// for whoever runs the nodes, for a nameless one, and for a scope made without a principal.
     pub fn slug(&self) -> Option<String> {
@@ -514,7 +554,12 @@ impl Scope {
     pub fn rows(&self, privilege: &Privilege, table: &str) -> Option<String> { self.rows_of(privilege, table, false) }
 
     /// The same, for a table of another lake attached here (`l.t`, `l.s.t`): only grants naming it count (`named`).
-    pub fn rows_named(&self, privilege: &Privilege, table: &str) -> Option<String> { self.rows_of(privilege, table, true) }
+    pub fn rows_named(&self, privilege: &Privilege, table: &str) -> Option<String> {
+        match self.own(table) {
+            Some(t) => self.rows(privilege, &t), // (its branch's: its grants here, `own`)
+            None => self.rows_of(privilege, table, true),
+        }
+    }
 
     fn rows_of(&self, privilege: &Privilege, table: &str, named: bool) -> Option<String> {
         let granted = self.granted_rows(privilege, table, named);
@@ -577,7 +622,12 @@ impl Scope {
 
     /// The same, for a table or view of another lake attached here (`l.t`, `l.s.t`): only grants naming it count, as its
     /// reads ask (`named`). ON ALL TABLES and ON SCHEMA are this lake's, so they show none of another's.
-    pub fn sees_named(&self, table: &str) -> bool { self.access.as_ref().is_none_or(|a| a.named(&Privilege::Select, table).is_some()) }
+    pub fn sees_named(&self, table: &str) -> bool {
+        match self.own(table) {
+            Some(t) => self.sees(Object::Table(&t)),
+            None => self.access.as_ref().is_none_or(|a| a.named(&Privilege::Select, table).is_some()),
+        }
+    }
 
     /// Does it know `table` (as the catalog names it) is there? Whole, or holding any privilege on it (SELECT, INSERT,
     /// UPDATE or DELETE, on it, its schema or the lake). A table it doesn't know is answered as one that isn't there,
@@ -586,7 +636,12 @@ impl Scope {
     pub fn knows(&self, table: &str) -> bool { self.access.as_ref().is_none_or(|a| a.knows(table)) }
 
     /// The same, for a table of another lake attached here (`l.t`, `l.s.t`): only grants naming it count (`named`).
-    pub fn knows_named(&self, table: &str) -> bool { self.access.as_ref().is_none_or(|a| a.knows_named(table)) }
+    pub fn knows_named(&self, table: &str) -> bool {
+        match self.own(table) {
+            Some(t) => self.knows(&t),
+            None => self.access.as_ref().is_none_or(|a| a.knows_named(table)),
+        }
+    }
 
     /// The columns of `table` (as the catalog names it) it reads: None, none; Some(None), every column; Some(these).
     pub fn columns(&self, table: &str) -> Option<Option<std::collections::HashSet<String>>> { self.access.as_ref().map_or(Some(None), |a| a.columns(&Privilege::Select, table)) }
@@ -604,7 +659,12 @@ impl Scope {
 
     /// `privilege`'s columns of `table`, a table of another lake attached here (`l.t`, `l.s.t`): only grants naming it count;
     /// ON ALL TABLES and ON SCHEMA are this lake's.
-    pub fn named(&self, privilege: &Privilege, table: &str) -> Option<Option<std::collections::HashSet<String>>> { self.access.as_ref().map_or(Some(None), |a| a.named(privilege, table)) }
+    pub fn named(&self, privilege: &Privilege, table: &str) -> Option<Option<std::collections::HashSet<String>>> {
+        match (self.own(table), &self.access) {
+            (Some(t), Some(a)) => a.columns(privilege, &t), // (its branch's: its grants here, `own`)
+            (_, a) => a.as_ref().map_or(Some(None), |a| a.named(privilege, table)),
+        }
+    }
 
     /// May it use the secret `name` (GRANT USAGE ON SECRET)?
     pub fn secret(&self, name: &str) -> bool { self.access.as_ref().is_none_or(|a| a.secret(name)) }
@@ -760,6 +820,53 @@ mod tests {
         assert_eq!((g.privilege.clone(), serde_json::to_string(&g).unwrap().as_str()), (Privilege::Select, r#"{"privilege":"select","on":{"kind":"table","name":"t"}}"#));
         assert!(Privilege::TABLE.iter().all(Privilege::of_tables) && !Privilege::Usage.of_tables() && !Privilege::of("read").of_tables());
         assert_eq!(Privilege::TABLE.iter().filter_map(Action::of).filter_map(Action::privilege).collect::<Vec<_>>(), Privilege::TABLE);
+    }
+
+    /// The core's privileges to come (REVEAL, RUN AS: the connections design's C22 and C26) are no kind's own word.
+    #[test]
+    fn no_kind_takes_a_word_kept_for_the_core() {
+        for k in crate::objects::all_kinds() {
+            assert!(k.privileges.iter().all(|p| !Privilege::RESERVED.contains(&p.to_ascii_lowercase().as_str())), "{} takes a word kept for the core's privileges", k.name);
+        }
+    }
+
+    /// WRITES TO BRANCH (step 6 piece 6d): a user's writes go to its branch alone, with its grants here on its branch's
+    /// tables of the same names, never more; it reads here as granted; READ ONLY wins; a superuser has no branch.
+    #[test]
+    fn a_principal_under_writes_to_branch_writes_its_branch_alone() {
+        let agent = |read_only: bool| {
+            let mut a = Access::granted(vec![
+                Grant { privilege: Privilege::Select, on: On::Table("t".into()), columns: vec![], rows: None },
+                Grant { privilege: Privilege::Insert, on: On::Table("t".into()), columns: vec![], rows: None },
+            ]);
+            a.limits = crate::users::Limits { to_branch: Some(true), read_only: read_only.then_some(true), ..Default::default() };
+            a.branch = a.limits.writes_to_branch().then(|| crate::users::Home { name: crate::agent::branch_name("Bot"), base: "/lake".into() }); // (as `users::principal_with` sets it)
+            Principal { name: "Bot".into(), scope: Scope::granted(Arc::new(a)), ..Principal::of(Role::Write) }.asking()
+        };
+        let bot = agent(false);
+        assert_eq!(bot.scope.branch(), Some("bot_agent"));
+        assert_eq!((bot.scope.own("bot_agent.t"), bot.scope.own("bot_agent.public.t"), bot.scope.own("bot_agent.s.t")), (Some("t".into()), Some("t".into()), Some("s.t".into())));
+        assert_eq!((bot.scope.own("t"), bot.scope.own("bot_agentx.t"), bot.scope.own("other.t")), (None, None, None));
+        // (its branch's t, with its grants on t here; its branch's u, which it holds nothing on, unseen as here)
+        assert_eq!(said(may(&bot, Action::Insert, Object::Table("bot_agent.public.t"))), "ok");
+        assert_eq!(said(may(&bot, Action::Select, Object::Table("bot_agent.t"))), "ok");
+        assert_eq!(said(may(&bot, Action::Update, Object::Table("bot_agent.t"))), "permission denied: UPDATE on t (GRANT UPDATE ON t TO Bot)");
+        assert_eq!(may(&bot, Action::Insert, Object::Table("bot_agent.u")).err().map(|r| r.code), Some("42P01"));
+        assert!(bot.scope.sees_named("bot_agent.t") && !bot.scope.sees_named("bot_agent.u") && bot.scope.knows_named("bot_agent.public.t"));
+        assert_eq!(bot.scope.named(&Privilege::Insert, "bot_agent.t"), Some(None));
+        assert_eq!(bot.scope.named(&Privilege::Insert, "other.t"), None, "another database's: only grants naming it, as before");
+        // (here: it reads as granted, and writes nothing, whatever it holds)
+        assert_eq!(said(may(&bot, Action::Select, Object::Table("t"))), "ok");
+        let refused = "permission denied: Bot's writes go to its branch bot_agent (WRITES TO BRANCH), so it may not write t here: its sessions start in bot_agent, where SQL's INSERT, UPDATE, DELETE and MERGE write";
+        assert_eq!(said(may(&bot, Action::Insert, Object::Table("t"))), refused);
+        assert_eq!(said(may(&bot, Action::Insert, Object::Table("other.t"))), refused.replace("write t", "write other.t"));
+        assert!(said(may(&bot, Action::Write, Object::Lake)).starts_with("permission denied: Bot's writes go to its branch bot_agent"));
+        // (READ ONLY wins: no branch, and no write anywhere)
+        let ro = agent(true);
+        assert_eq!(ro.scope.branch(), None);
+        assert!(said(may(&ro, Action::Insert, Object::Table("bot_agent.t"))).contains("is READ ONLY"));
+        // (a superuser and the node take no options: no branch)
+        assert_eq!((Principal::node().scope.branch(), Principal::token(Role::Admin).scope.branch()), (None, None));
     }
 
     /// Every action, by a token of each role, a superuser and a user with grants: what `may` answers, in its words.
