@@ -3389,8 +3389,9 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    fallen behind (16+ small files or generations, `tier::behind`) never wait. A slice that starts beside the foreground
    (it moved during the last slice or since) also plans on that share of the node's partitions (`pace::partitions`,
    round(n·s), at least 1), so a compaction leaves the foreground about 3/4 of the cores; an idle node's slice plans on
-   all of them. Gate: `python3 tools/harness.py compacting` (a commit's p99 beside a big compaction within 10% of its
-   p99 alone, or 50 ms; key lookups' and a dashboard's within 2x). `cargo test --lib pace merges_wait`
+   all of them. Gate: `python3 tools/harness.py compacting` (a commit's median beside a big compaction within 10% of
+   its median alone, or 5 ms, and none waits a tenth of it, or 1 s: not the p99, which a shared disk's syncs move;
+   key lookups' and a dashboard's p99 within 2x). `cargo test --lib pace merges_wait`
 489. **A merge or compaction never holds the lake's lock while it runs** (`tier::maintain`, R1b, step 11). A tiering
    round lets the lock go after its folds, purges and first publish; each table's merge reads its files as its entry
    named them and takes the lock only to swap them (`Swap::onto`): every file it read still there with the same record,
@@ -3419,6 +3420,24 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    hidden `__count` (`finish::split`, M18c2), so a change subtracts as any count view's. Files committed into a table
    views join (`adopt::file`: `/cluster/files`, Iceberg REST) rework them in that commit too, under `views::LOCKED`, the
    joining views' sources held. `cargo test --lib a_row_view_of_a_join a_distinct_is`
+492. **A view with a key keeps each key's newest row of its query** (`rerun::Newest`, M10a, SCD type 1, the default once a
+   materialized view has a `PRIMARY KEY`). `(PRIMARY KEY (u)) [WITH (sequence_by = ts, delete_when = gone)] AS <any
+   query>` is that query ranked within each key, newest first, the first kept (`Newest::query`), and is kept as such a
+   query is: by key, and while rows are only added its newest rows kept from the change (`top.rs`); over tables joined
+   on the key, by key too (`rerun::under` sees past the ranking's projection: each table's writes work out their keys),
+   over any other join, whole.
+   Newest by `sequence_by`, else by the commit that changed the row: `rerun::with_changed` adds `__changed`, the greatest
+   `_version` of the tables in its FROM, which `top.rs` reads as commit order (a row the change added is newer than any
+   kept) and the view never keeps. `delete_when` (a column, not kept, or a condition) ends a key whose newest row it holds
+   for. SHOW CREATE gives back the key and options. `cargo test --lib a_keyed_view_keeps a_rows_commit_is`
+493. **A view with a key and scd = 2 (no sequence_by) or scd = 0 keeps versions of that newest row** (`versions.rs`,
+   M10b). Its `sql` is type 1's answer; `Rerun::versions` makes its runs fold the answer into stored versions instead of
+   replacing rows: a run steps through the commits since its last that moved its tables, one by one (at most 64, its
+   progress as far as it got), each one's answer for the keys it touched (every key's when run whole) against their
+   open versions (`Fold`). Type 2: a new key opens a version (`__start_at` = the commit's time), a gone key closes it
+   (`__end_at`), a tracked change (`track`, else any column) closes and opens, an untracked one updates in place, no
+   change does nothing. Type 0: a new key's first row in, a gone key's out. Never placed on a member; REFRESH or a tick
+   with no commit does nothing. `cargo test --lib versions:: a_keyed_view_keeps_a_version`
 
 ```bash
 cargo build --release

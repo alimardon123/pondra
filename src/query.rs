@@ -1866,6 +1866,10 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], sc
                 break;
             }
             let round: Vec<String> = names.iter().flat_map(|n| [crate::store::table_key(n), format!("q/{n}")]).collect();
+            let own_round = first.is_none(); // (the names the statement's own texts name, not its views')
+            if own_round {
+                named.direct = names.iter().cloned().collect();
+            }
             let (got, at) = lake.cat.get_many(&round).await?;
             let since = *first.get_or_insert(at);
             if at != since && lake.cat.moved_since("", "\u{10ffff}", since, at, |k| keys.iter().any(|m: &String| m == k)) {
@@ -1887,6 +1891,9 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], sc
                     }
                     Some((_, name)) => {
                         let v: crate::ddl::StoredView = serde_json::from_slice(&raw)?;
+                        if own_round {
+                            named.told.extend(crate::about::deprecated(name, &v.own)); // (a view it names tagged deprecated: `session_reading`)
+                        }
                         let sql = crate::about::without_hidden(&v.about, crate::routines::expand_stored(lake, &v.sql, scope).await?); // (macros as they are now, as `stored_views`)
                         pending.push(sql.clone());
                         named.views.push((name.to_string(), sql));
@@ -1908,6 +1915,11 @@ pub struct Named {
     pub tables: std::collections::BTreeMap<String, bytes::Bytes>,
     pub views: Vec<(String, String)>,
     pub(crate) mentioned: crate::mentioned::Mentioned,
+    /// The tables and views the statement's own texts name (not the ones only its views read): what it is told of when
+    /// tagged deprecated (`about::deprecated`, semantic S3-7).
+    pub(crate) direct: std::collections::BTreeSet<String>,
+    /// What it is told of the views it names: each one tagged deprecated.
+    pub(crate) told: Vec<String>,
 }
 
 /// The names in a lake attached as `ns` of what `tables` names there (`ns.t`, a public table, and `ns.s.t`), as that lake
@@ -1980,10 +1992,11 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         Some(n) => n.mentioned.every,
         None => ["information_schema", "show tables", "show columns"].iter().any(|w| sql.to_lowercase().contains(w)),
     };
-    let (found, mentioned) = match records {
-        Some(n) if !listing => (Some((n.tables, n.views)), Some(n.mentioned)),
-        _ => (None, None),
+    let (found, mentioned, (own_names, mut told)) = match records {
+        Some(n) if !listing => (Some((n.tables, n.views)), Some(n.mentioned), (n.direct, n.told)),
+        _ => (None, None, Default::default()),
     };
+    let checks = crate::set::measure_checks(scope.limits().as_ref()); // (how it is told of an object tagged deprecated: semantic S3-7)
     let mut views = match &found {
         Some((_, views)) => views.clone(),
         None => stored_views(lake, &seen, listing, scope).await?, // (their tables are wanted too)
@@ -2056,6 +2069,9 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                 Some(m) => (crate::txn::read_in(lake, name, m).await?, crate::txn::stored_as(lake, name)),
                 None => (lake.cat.parsed(&key, &raw)?, None), // (only the tables it names: decoding every one was half of a small query's time)
             };
+            if checks != crate::users::Checks::Off && own_names.contains(name) && scope.sees(crate::rights::Object::Table(name)) {
+                told.extend(crate::about::deprecated(name, &meta.about)); // (of one it may read: a tag's words are its about's)
+            }
             let stored = stored.as_deref().unwrap_or(name);
             let touched = crate::txn::touched(name);
             if let Some((_, _, reads_itself)) = target {
@@ -2117,6 +2133,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             continue;
         }
         let locked = crate::users::across(lake, &other, &ns, scope).await.err().map(|e| e.to_string()); // (its own sign-in: `users::across`)
+        let named_here = there.clone().filter(|_| checks != crate::users::Checks::Off && !listing && locked.is_none()); // (what it names there itself: told if tagged deprecated, as this lake's above)
         let catalog = Arc::new(MemoryCatalogProvider::new());
         for s in crate::ddl::schemas(&other).await? {
             catalog.register_schema(&s, Arc::new(MemorySchemaProvider::new()))?;
@@ -2129,7 +2146,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         other.cat.settle().await?; // (as this lake's own, above)
         let upto = Some(other.visible()); // (one end for its tables too, as this lake's above)
         // (its views the statement names: the tables they read are named then, below)
-        let theirs = their_views(&other, &ns, &|n| there.as_ref().map_or_else(|| mentions(&text, n), |t| t.contains(&n.to_lowercase())), listing, scope).await?;
+        let theirs = their_views(&other, &ns, &|n| there.as_ref().map_or_else(|| mentions(&text, n), |t| t.contains(&n.to_lowercase())), listing, scope, named_here.is_some().then_some(&mut told)).await?;
         let read = theirs.iter().fold(text.clone(), |t, (_, s)| format!("{t} {s}"));
         for (_, sql) in &theirs {
             match (&mut there, crate::mentioned::Mentioned::of_text(sql, normalize)) {
@@ -2143,6 +2160,9 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                 continue;
             }
             let meta = other.cat.parsed(&key, &raw)?;
+            if named_here.as_ref().is_some_and(|d| d.contains(&name.to_lowercase())) && scope.sees_named(&format!("{ns}.{name}")) {
+                told.extend(crate::about::deprecated(name, &meta.about)); // (by its name there: on the branch a session's path is on, as it wrote it)
+            }
             let view = named(&ctx, table_view(&other, &ctx, name, &meta, named_sys, upto, scope).await?, &meta, deleted)?;
             let Some(view) = across(scope, &format!("{ns}.{name}"), view, listing, &locked, &asked) else { continue };
             let (s, t) = split(name);
@@ -2168,6 +2188,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             catalog.schema(s).expect("registered").register_table(t.to_string(), view)?;
         }
     }
+    crate::set::tell_checks(checks, told)?; // (before it runs: ERROR refuses it)
     // (a database as it was at a moment, attached by a name of its own, `ATTACH shop AS shop_nov1 AT (…)`: what the statement
     // names there read as `shop.t AT (…)` reads it, `attach_at.rs`. Looked for only when it names something by a database's
     // or a schema's name, or lists)
@@ -2499,7 +2520,8 @@ pub async fn stored_views(lake: &Lake, sql: &str, listing: bool, scope: &crate::
 /// The stored views of `other`, attached as `ns`, that a statement names (`named`, by their names in `other`; every one, for
 /// a listing), each as the query it reads there: its macros expanded as its own lake's views are (`stored_views`), its tables
 /// named in `ns` and the views of `other` it reads inlined (`redirect.rs`). So `ns.sales.v` reads as `sales.v` does in `other`.
-async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Sync), listing: bool, scope: &crate::rights::Scope) -> Result<Vec<(String, String)>> {
+/// `told`: where each one tagged deprecated is told (`about::deprecated`, semantic S3-7), when the statement's checks are on.
+async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Sync), listing: bool, scope: &crate::rights::Scope, mut told: Option<&mut Vec<String>>) -> Result<Vec<(String, String)>> {
     let host = crate::host::Asking::of(other, scope);
     let mut out = vec![];
     for (key, raw) in other.cat.scan_raw("q/", "q0").await? {
@@ -2508,6 +2530,9 @@ async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Syn
             continue;
         }
         let v: crate::ddl::StoredView = serde_json::from_slice(&raw)?;
+        if let Some(told) = told.as_mut().filter(|_| scope.sees_named(&format!("{ns}.{name}"))) {
+            told.extend(crate::about::deprecated(name, &v.own)); // (one the statement names, tagged deprecated: `session_reading`)
+        }
         let sql = crate::about::without_hidden(&v.about, crate::routines::expand_stored(other, &v.sql, scope).await?); // (its private measures left out: `about::hidden`)
         out.push((name.to_string(), crate::redirect::redirect(&host, sql, ns.to_string(), 0).await?));
     }

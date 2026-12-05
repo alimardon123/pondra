@@ -402,17 +402,14 @@ async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>) -> R
     let Some(row) = audit::statement(app, who.by.as_ref(), sent, l.row(&app.lake)).await? else { return Ok(None) };
     crate::chosen::note(|| "a key lookup".into());
     crate::metrics::add(&app.lake.node.metrics.begun, 1); // (the foreground the pacer watches: `pace::slice`)
-    Ok(Some(point_answer(takes, &l, row)?))
+    Ok(Some(point_answer(takes, row)?))
 }
 
 /// A key lookup's row as `takes` takes an answer (phase 0): written as JSON, or for the Postgres door (`KeptRows`) the
-/// row, its columns typed by its point's (`pg_types::typed_here`), as the door typed it before it asked here.
-fn point_answer(takes: Takes<'_>, l: &Lookup, row: RecordBatch) -> Result<crate::answer::Answer> {
+/// row, which the door types as it types any query's (`pg_types::typed`, by the statement's columns).
+fn point_answer(takes: Takes<'_>, row: RecordBatch) -> Result<crate::answer::Answer> {
     Ok(match takes {
-        Takes::KeptRows => {
-            let schema = crate::pg_types::typed_here(&row.schema(), &l.point.types().into());
-            crate::answer::Answer::rows(vec![row.with_schema(schema)?])
-        }
+        Takes::KeptRows => crate::answer::Answer::rows(vec![row]),
         _ => crate::answer::Answer::written(Some("json"), empty(), crate::answer::json([&row])?.into()),
     })
 }
@@ -555,7 +552,7 @@ pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'
             if let Some(row) = l.row(&app.lake).await? {
                 crate::chosen::note(|| "a key lookup, as the front wrote it".into());
                 crate::metrics::add(&app.lake.node.metrics.begun, 1); // (the foreground the pacer watches: `pace::slice`)
-                return Ok(Some(point_answer(takes, &l, row)?)); // a key lookup: no planning (phase 0)
+                return Ok(Some(point_answer(takes, row)?)); // a key lookup: no planning (phase 0)
             }
         }
     }

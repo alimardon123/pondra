@@ -1360,7 +1360,7 @@ tokio::task_local! {
 /// What a request's statements have said so far (`answer::Notice`), in order: a door takes them when it writes its answer's
 /// headers (`take`), and those said later go on to the run log of the procedure that said them.
 #[derive(Clone, Default)]
-pub struct Ear(Arc<Mutex<Vec<crate::answer::Notice>>>);
+pub struct Ear(Arc<Mutex<Vec<crate::answer::Notice>>>, Arc<std::sync::atomic::AtomicUsize>); // (and how many it has heard: `said`)
 
 impl Ear {
     /// `f`, its notices heard here.
@@ -1371,7 +1371,16 @@ impl Ear {
 }
 
 /// A notice for the request being answered (what a procedure or a file run printed, a RAISE, a write's note).
-pub fn heard(n: crate::answer::Notice) { let _ = NOTICES.try_with(|ear| ear.0.lock().unwrap().push(n)); }
+pub fn heard(n: crate::answer::Notice) {
+    let _ = NOTICES.try_with(|ear| {
+        ear.0.lock().unwrap().push(n);
+        ear.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// How many notices the request being answered has heard so far, taken or not: a run that adds one is told something
+/// each time it is asked, so its answer is not kept (`App::remembered`). 0 outside a request.
+pub fn said() -> usize { NOTICES.try_with(|ear| ear.1.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0) }
 
 /// Run `f`, and collect the notices its statements say: the Postgres port sends each with its severity, HTTP and Flight
 /// as the `x-pondra-notices` header, MCP with the tool's answer.
