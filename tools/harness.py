@@ -8094,7 +8094,7 @@ def files_asked():
     """Iceberg files on request (redesign step 14d, PONDRA_ICEBERG_FILES=asked), on two nodes: a table's rounds write its
     manifests but no manifest list, metadata file or version hint; a load (PyIceberg's, through the follower) writes the
     lists of the versions it lists and the version's metadata, once, every node the same bytes; PyIceberg planning on the
-    server and on its own, and DuckDB through the catalog, read Pondra's rows, every version by id the same; a version
+    server and on its own, and DuckDB through the catalog, read Pondra's rows, every version listed by id the same; a version
     committed since has no list until a load asks for it."""
     import glob as g
     from pyiceberg.catalog import load_catalog
@@ -8130,8 +8130,10 @@ def files_asked():
     by_id = lambda tbl: sorted(r["id"] for r in tbl.to_pylist())
     ids = [s.snapshot_id for s in tp.metadata.snapshots]
     tc = own.load_table("default.p")
-    checks["PyIceberg, planning on the server and on its own (reading the lists a load wrote), reads Pondra's rows, every version by id the same"] = \
-        tp.scan().to_arrow().num_rows == want and len(ids) >= 4 and all(by_id(tp.scan(snapshot_id=i).to_arrow()) == by_id(tc.scan(snapshot_id=i).to_arrow()) for i in ids)
+    # (the metadata lists the versions from the last that let a file go on, `iceberg::listed_from`: here the rounds merge
+    # each insert's rows into files and the DELETE rewrites some, so it may list the newest alone)
+    checks["PyIceberg, planning on the server and on its own (reading the lists a load wrote), reads Pondra's rows, every version listed by id the same"] = \
+        tp.scan().to_arrow().num_rows == want and len(ids) >= 1 and all(by_id(tp.scan(snapshot_id=i).to_arrow()) == by_id(tc.scan(snapshot_id=i).to_arrow()) for i in ids)
     con = duckdb.connect()
     for ext in ("avro", "iceberg", "httpfs"):  # (from pip packages, duckdb-extension-…, when there are some: as open_check.py)
         found = [f for d in site.getsitepackages() for f in g.glob(f"{d}/duckdb_extension_{ext}/**/{ext}.duckdb_extension", recursive=True)]
@@ -8143,8 +8145,10 @@ def files_asked():
         loaded = meta()
         written = {n: open(f"{lake}/data/p/metadata/{n}", "rb").read() for n in loaded if n.startswith("snap-") or n.endswith(".metadata.json")}
         k = kinds(loaded)
-        checks["after the loads: a list for each version listed, the version's metadata once, still no hint, every list named for its version"] = \
-            k[0] >= 4 and k[1] == 1 and not k[2] and all(re.fullmatch(r"snap-\d+\.avro", n) for n in loaded if n.startswith("snap-"))
+        # (a background round may make a version between the two loads: each loaded version's metadata, with its list)
+        versions = [n[1:-len(".metadata.json")] for n in loaded if n.endswith(".metadata.json")]
+        checks["after the loads: a list for each version listed, each loaded version's metadata with its own list, still no hint, every list named for its version"] = \
+            k[0] >= len(ids) and 1 <= k[1] <= 2 and not k[2] and all(re.fullmatch(r"snap-\d+\.avro", n) for n in loaded if n.startswith("snap-")) and all(f"snap-{v}.avro" in loaded for v in versions)
         q("INSERT INTO p VALUES (1000, DATE '2024-02-09', 'later')")
         q("CHECKPOINT")
         until(lambda: q("SELECT count(*) AS n FROM p")[0]["n"] == want + 1 and len(meta()) > len(loaded), True, 30)
