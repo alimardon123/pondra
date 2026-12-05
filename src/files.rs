@@ -533,9 +533,10 @@ mod tests {
         assert!(deleted(&lake).await.unwrap().is_empty(), "a file that is there is no deleted one");
         let code = |e: anyhow::Error| crate::codes::of(&e).to_string();
         let by = ""; // (the node's own: `who`)
+        let node = crate::auth::Principal { name: by.into(), ..crate::auth::Principal::node() };
         assert_eq!(undrop(&lake, "notes/a.txt", by).await.map_err(code).unwrap_err(), "42710", "refused while the file is there");
 
-        remove(&lake, "notes/a.txt", &crate::auth::Principal::node()).await.unwrap();
+        remove(&lake, "notes/a.txt", &node).await.unwrap();
         let gone = deleted(&lake).await.unwrap();
         assert_eq!(gone.iter().map(|d| (d.path.as_str(), d.bytes, d.by.as_str())).collect::<Vec<_>>(), [("notes/a.txt", 6, "node")]);
         assert_eq!(gone[0].kept_until(), gone[0].at_ms + 90 * 86_400_000);
@@ -551,7 +552,7 @@ mod tests {
         assert_eq!(undrop(&lake, ".deleted/notes/a.txt", by).await.map_err(code).unwrap_err(), "42501", "and so is a note");
         // (deleted again and saved again: the save lets its note go, after it answers)
         let second = versions(&lake, "files/notes/a.txt").await.unwrap().remove(1).id;
-        remove(&lake, "notes/a.txt", &crate::auth::Principal::node()).await.unwrap();
+        remove(&lake, "notes/a.txt", &node).await.unwrap();
         let noted = || async { lake.store.list(Some(&object_store::path::Path::from(DELETED))).try_collect::<Vec<_>>().await.unwrap().len() };
         assert_eq!(noted().await, 1);
         save(&lake, "notes/a.txt", b"third").await;
@@ -563,7 +564,7 @@ mod tests {
         }
         assert_eq!(noted().await, 0, "a save lets its file's notes go");
         // (a note named by a later version than a save kept is a later deletion's: it stays)
-        remove(&lake, "notes/a.txt", &crate::auth::Principal::node()).await.unwrap();
+        remove(&lake, "notes/a.txt", &node).await.unwrap();
         forget_deleted(&lake, "files/notes/a.txt", &second).await.unwrap();
         let gone = deleted(&lake).await.unwrap();
         assert_eq!((gone.len(), gone[0].bytes), (1, 5), "the later deletion's note, of the third version (5 bytes)");

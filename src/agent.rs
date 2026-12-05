@@ -26,9 +26,7 @@ pub fn branch_name(user: &str) -> String {
 
 /// Is `branch` (a database attached here) the branch made for `user` from the lake at `base` (its URL)? Its `Bases` mark
 /// names both: a branch of another database, or another user's, is not.
-pub async fn mine(branch: &Lake, user: &str, base: &str) -> Result<bool> {
-    Ok(branch.cat.get::<Bases>(BASES).await?.is_some_and(|b| b.base == base && b.agent.as_ref().is_some_and(|a| a.user == user)))
-}
+pub async fn mine(branch: &Lake, user: &str, base: &str) -> Result<bool> { Ok(agent(branch, base).await?.is_some_and(|a| a.user == user)) }
 
 /// The refusal for a database named as `user`'s agent branch that isn't that branch.
 fn refused(name: &str, user: &str, here: &str) -> anyhow::Error {
@@ -36,21 +34,29 @@ fn refused(name: &str, user: &str, here: &str) -> anyhow::Error {
 }
 
 /// `user`'s branch, made if it isn't attached here (by the node, through the leader as any DDL: `write::ddl_now`, which
-/// runs it as the node), and checked to be its (`mine`). `expiring`: EXPIRING's seconds, its expiry counted from now.
-/// Returns its name. Never called under the lake's lock (`ddl_here` takes it). On a guest whose leader is reached only
-/// through the bucket, `ddl_now` can't post it, and it is refused (said by the caller).
-pub async fn ready(app: &crate::app::App, user: &str, expiring: Option<u64>) -> Result<String> {
+/// runs it as the node), and checked to be its (`mine`). `expiring`: EXPIRING's seconds, counted from its last use: a
+/// sign-in once half of them have passed keeps it for all of them again (`due`), through the same CREATE DATABASE IF NOT
+/// EXISTS, which renews its mark (`keep`), as does one after EXPIRING changed. Returns when a session of `user` signs in
+/// again to keep it so (`signin::placed`: a session in use keeps its branch, 12-05 audit M2); None: kept for good. Never
+/// called under the lake's lock (`ddl_here` takes it). On a guest whose leader is reached only through the bucket,
+/// `ddl_now` can't post it, and it is refused (said by the caller).
+pub async fn ready(app: &crate::app::App, user: &str, expiring: Option<u64>) -> Result<Option<u64>> {
     let name = branch_name(user);
     let here = crate::ddl::lake_name(&app.lake);
-    if let Some(l) = crate::ddl::database(&app.lake, &name).await? {
-        if !mine(&l, user, &app.lake.url).await? {
-            return Err(refused(&name, user, &here));
+    let (now, span) = (crate::log::now_ms(), expiring.filter(|s| *s > 0).map(|s| s.saturating_mul(1000)));
+    let dir = match crate::ddl::database(&app.lake, &name).await? {
+        Some(l) => {
+            let Some(a) = agent(&l, &app.lake.url).await?.filter(|a| a.user == user) else { return Err(refused(&name, user, &here)) };
+            if !due(a.expires_ms, span, now) {
+                return Ok(again(a.expires_ms, span));
+            }
+            l.url.clone() // (kept where it is)
         }
-        return Ok(name);
-    }
-    // (in a folder of this base's own: two databases in one folder each make their own, beside this lake)
-    let dir = crate::ddl::full(&crate::ddl::beside(&app.lake.url, &format!("{here}_{name}")))?;
-    let agent = Agent { user: user.into(), expires_ms: expiring.filter(|s| *s > 0).map(|s| crate::log::now_ms() + s.saturating_mul(1000)) };
+        // (in a folder of this base's own: two databases in one folder each make their own, beside this lake)
+        None => crate::ddl::full(&crate::ddl::beside(&app.lake.url, &format!("{here}_{name}")))?,
+    };
+    let expires_ms = span.map(|s| now.saturating_add(s));
+    let agent = Agent { user: user.into(), expires_ms };
     let d = Ddl::CreateDatabase {
         name: name.clone(),
         if_not_exists: true,
@@ -65,7 +71,33 @@ pub async fn ready(app: &crate::app::App, user: &str, expiring: Option<u64>) -> 
     if !mine(&l, user, &app.lake.url).await? {
         return Err(refused(&name, user, &here)); // (an existing folder there, attached by IF NOT EXISTS)
     }
-    Ok(name)
+    Ok(again(expires_ms, span))
+}
+
+/// Is a branch whose mark says it goes at `expires_ms` due its renewal at a sign-in now? Once half of EXPIRING's `span` is
+/// left, or when EXPIRING was put on or taken off since: one write each half span, at most.
+fn due(expires_ms: Option<u64>, span: Option<u64>, now: u64) -> bool {
+    match (expires_ms, span) {
+        (Some(t), Some(s)) => now >= t.saturating_sub(s / 2),
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+/// When a session signs in again to keep its branch (`due` then): None, never.
+fn again(expires_ms: Option<u64>, span: Option<u64>) -> Option<u64> { expires_ms.zip(span).map(|(t, s)| t.saturating_sub(s / 2)) }
+
+/// The agent mark of `branch` (a database attached here) made from the lake at `base` (its URL): None, not an agent's
+/// branch, or one of another database.
+async fn agent(branch: &Lake, base: &str) -> Result<Option<Agent>> { Ok(branch.cat.get::<Bases>(BASES).await?.filter(|b| b.base == base).and_then(|b| b.agent)) }
+
+/// The node's CREATE DATABASE IF NOT EXISTS of an agent's branch attached as `name` already (`ready`, through
+/// `branch::create`): its mark takes the expiry `a` sends, if it is `a.user`'s branch of `lake`. Run where the DDL is.
+pub async fn keep(lake: &Lake, name: &str, a: &Agent) -> Result<()> {
+    let Some(l) = crate::ddl::database(lake, name).await? else { return Ok(()) };
+    let Some(mut b) = l.cat.get::<Bases>(BASES).await?.filter(|b| b.base == lake.url && b.agent.as_ref().is_some_and(|m| m.user == a.user)) else { return Ok(()) };
+    b.agent = Some(a.clone());
+    l.cat.commit(vec![(BASES.into(), crate::store::json(&b))], &[]).await
 }
 
 /// Leader, each `branch::renew_every()` (hourly; node.rs): the agent branches of this lake attached here whose expiry has
@@ -100,8 +132,8 @@ pub async fn expire(app: &crate::app::App) -> Result<usize> {
     Ok(dropped)
 }
 
-/// A database named as a user's agent branch is that user's, made by the node alone: a CREATE DATABASE, ATTACH, an
-/// outside catalog's ATTACH, a RESTORE or a CREATE SCHEMA that names one (`<u>_agent` for a user u here who signs in)
+/// A database named as a user's agent branch is that user's, made by the node alone: a CREATE DATABASE, ATTACH (… AT too:
+/// 12-05 audit L2), an outside catalog's ATTACH, a RESTORE or a CREATE SCHEMA that names one (`<u>_agent` for a user u here who signs in)
 /// is refused, 42710.
 pub async fn reserved(lake: &Lake, name: &str) -> Result<()> {
     if !name.ends_with("_agent") {
@@ -119,6 +151,19 @@ pub async fn reserved(lake: &Lake, name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// EXPIRING counts from a branch's last use (12-05 audit M2): a sign-in once half its span is left keeps it for the
+    /// whole span again, and a session signs in again then (`again`); EXPIRING put on or taken off is due at once.
+    #[test]
+    fn a_branch_is_kept_from_its_last_use() {
+        let (expires, span) = (Some(100_000), Some(10_000));
+        assert!(!due(expires, span, 94_999), "more than half its span left: no write");
+        assert!(due(expires, span, 95_000), "half of it left: kept again");
+        assert_eq!(again(expires, span), Some(95_000));
+        assert!(due(expires, None, 0) && due(None, span, 0), "EXPIRING taken off, or put on");
+        assert!(!due(None, None, 0));
+        assert_eq!((again(None, None), again(expires, None)), (None, None), "kept for good: never signed in again for it");
+    }
 
     #[test]
     fn a_users_branch_name_is_its_name_with_the_rest_as_underscores() {

@@ -13996,26 +13996,45 @@ def agent_branch():
         # 12: a database named for another user's branch is reserved; an ordinary clone is not
         try:
             s12, b12 = raw(boss, f"CREATE DATABASE eve_agent CLONE \"{here}\"")
+            s12at, b12at = raw(boss, f"ATTACH \"{here}\" AS eve_agent AT (OFFSET => 0)")
             other = as_(boss, f"CREATE DATABASE other_db CLONE \"{here}\"")
             as_(boss, "DROP DATABASE other_db PURGE")
-            info["reserved"] = [s12, b12[:200]]
+            info["reserved"] = [s12, b12[:200], s12at, b12at[:200]]
             checks["CREATE DATABASE eve_agent CLONE main is refused, its text saying eve's agent branch (a reserved name)"] = \
                 s12 not in (None, 200) and "eve's agent branch" in b12
+            checks["ATTACH main AS eve_agent AT (…) is refused the same way (12-05 audit L2)"] = s12at not in (None, 200) and "eve's agent branch" in b12at
             checks["CREATE DATABASE other_db CLONE main is not refused: a name that is no one's branch is made"] = not str(other).startswith("ERROR")
         except Exception as e:
             info["exceptions"].append(f"reserved name: {e}"[:300])
 
         # 13: EXPIRING: the branch is dropped by the leader's loop once it expires, and the next sign-in starts a fresh one
         try:
-            as_(boss, "DROP DATABASE bot_agent PURGE")
+            # (a session whose branch went is refused 3D000 by name, never read in main: 12-05 audit M2)
+            with pg() as c:
+                c.execute("SELECT x FROM t").fetchall()
+                as_(boss, "DROP DATABASE bot_agent PURGE")
+                try:
+                    c.execute("SELECT x FROM t ORDER BY x").fetchall()
+                    went = None
+                except psycopg.Error as e:
+                    went = (e.sqlstate, str(e)[:200])
+            info["branch_went"] = went
+            checks["bot's Postgres session, its branch dropped under it, is refused 3D000 saying its branch isn't attached, not read in main"] = \
+                went is not None and went[0] == "3D000" and "isn't attached here" in went[1]
             exp = as_(boss, "ALTER ROLE agent WRITES TO BRANCH EXPIRING '3 seconds'")
             ins13 = as_(bot, "INSERT INTO t VALUES (8)")
             on13 = xs(bot)
+            # (kept from its last use, 12-05 audit M2: read each 2 s, past twice its 3 s, it keeps its 8)
+            kept13 = []
+            for _ in range(3):
+                time.sleep(2)
+                kept13.append(xs(bot))
             gone = until(lambda: "bot_agent" in branches(), False, 30)
             fresh = xs(bot)
             back = "bot_agent" in branches()
-            info["expiring"] = {"alter": exp, "insert": ins13, "on_branch": on13, "gone": gone is False, "fresh": fresh, "listed_again": back}
+            info["expiring"] = {"alter": exp, "insert": ins13, "on_branch": on13, "kept": kept13, "gone": gone is False, "fresh": fresh, "listed_again": back}
             checks["EXPIRING '3 seconds': bot's INSERT of 8 lands on its branch, which reads {1, 8}"] = not str(ins13).startswith("ERROR") and on13 == [1, 8]
+            checks["EXPIRING counts from its last use: bot's reads each 2 s for 6 s keep its branch, each reading {1, 8}"] = kept13 == [[1, 8]] * 3
             checks["EXPIRING: bot_agent is no longer listed by pondra.databases within 30 s of expiring"] = gone is False
             checks["EXPIRING: bot's next SELECT reads a fresh branch of main, {1}, and bot_agent is listed again"] = fresh == [1] and back
         except Exception as e:

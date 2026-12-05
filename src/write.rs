@@ -2870,7 +2870,10 @@ impl Request {
             Request::Ddl(d) => ("/cluster/ddl".into(), serde_json::to_vec(d)?),
             Request::Change(sql, job, sent) => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent))?),
             Request::Iceberg(c) => ("/cluster/iceberg".into(), serde_json::to_vec(c)?),
-            Request::Txn(c) => (if c.kept() { "/cluster/txn/kept" } else { "/cluster/txn" }.into(), serde_json::to_vec(c)?),
+            Request::Txn(c) => {
+                let sent = serde_json::to_value(c)?;
+                (if crate::txn::Commit::kept(&sent) { "/cluster/txn/kept" } else { "/cluster/txn" }.into(), serde_json::to_vec(&sent)?)
+            }
         })
     }
 
@@ -2882,7 +2885,10 @@ impl Request {
             Request::Ddl(_) => ("ddl".into(), self.http()?.1),
             Request::Change(..) => ("change".into(), self.http()?.1),
             Request::Iceberg(_) => ("iceberg".into(), self.http()?.1),
-            Request::Txn(c) => (if c.kept() { "txn-kept" } else { "txn" }.into(), self.http()?.1),
+            Request::Txn(_) => {
+                let (route, body) = self.http()?;
+                (if route.ends_with("/kept") { "txn-kept" } else { "txn" }.into(), body)
+            }
         })
     }
 
