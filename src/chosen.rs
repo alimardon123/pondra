@@ -87,7 +87,8 @@ fn chose(p: &Arc<dyn ExecutionPlan>) -> Option<String> {
 }
 
 /// How a scan reads: the hot columns, a file format, the log tail (memory), or another leaf by its name; its columns (a
-/// table's, which say which table it is), and whether a filter was pushed into it, a join's (dynamic) or the query's.
+/// table's, which say which table it is), and whether a filter was pushed into it: a dynamic one (a join's build keys, a top
+/// n's bound) or the query's.
 fn scan(p: &Arc<dyn ExecutionPlan>) -> String {
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::physical_plan::FileScanConfig;
@@ -103,7 +104,7 @@ fn scan(p: &Arc<dyn ExecutionPlan>) -> String {
     };
     let columns: Vec<String> = p.schema().fields().iter().map(|f| f.name().clone()).collect();
     let filter = match filter {
-        Some(f) if f.contains("DynamicFilter") => ", with a join's filter",
+        Some(f) if f.contains("DynamicFilter") => ", with a dynamic filter", // (a join's build keys, or a top n's bound)
         Some(_) => ", filtered",
         None => "",
     };
