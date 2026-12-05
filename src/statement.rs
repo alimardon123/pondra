@@ -482,8 +482,9 @@ pub(crate) fn refused(sql: &str) -> Option<anyhow::Error> {
     })
 }
 
-/// Step 2's inside, on a statement already expanded (`run` makes it, inside `audit::statement`): the key lookup, the
-/// remembered answer or the run, on the front's `Expanded` (its text is the key and what is audited).
+/// Step 2's inside, on a statement already expanded (`run` makes it, inside `audit::statement`; the Postgres door's query,
+/// inside its own: `pg::caught`): the key lookup, the remembered answer or the run, on the front's `Expanded` (its text is
+/// the key and what is audited).
 pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'_>, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let one = front.text.as_str();
     if takes.takes_point_json() {
@@ -497,19 +498,20 @@ pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'
     // rights: a file here it reads is named in the statement as expanded, or in a view it reads, and
     // so never remembered.
     let remembered = match takes.kept_as() {
-        Some(_) if scope.max_rows().is_some() => None, // (a cut answer says so each time it is asked: `answer::cut`)
+        Some(_) if scope.max_rows().is_some() || crate::txn::open() => None, // (a cut answer says so each time it is asked: `answer::cut`; a transaction reads its own writes and snapshot)
         Some(kept) => app.remembers(one, scope).await.map(|version| (kept, version)),
         None => None,
     };
     let Some((kept, version)) = remembered else {
         crate::query::mark("answer kept?");
+        let takes = match takes { Takes::KeptRows => Takes::Rows, takes => takes }; // (rows no cache keeps: never encoded)
         return Ok(run_once(app, how, front, files, scope, takes).await?.1);
     };
     // (a user granted some tables: kept under what it may read, `Scope::key`, so an answer made under other grants is never its)
     let key = format!("{kept}|{}|{}|{}|{one}", how.spread.unwrap_or(""), if files { "owner" } else { "" }, scope.key());
     let stale = how.stale.filter(|_| how.after.is_none()); // (read-your-writes wins)
     Ok(match app.remembered(key, one, version, stale, scope, || run_once(app, how, front, files, scope, takes)).await? {
-        Kept::Bytes(body) => Some(crate::answer::Answer::written(takes.format(), empty(), body)),
+        Kept::Bytes(body) => Some(takes.kept(body)?),
         Kept::Own(answer) => answer,
     })
 }
@@ -536,7 +538,11 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, file
     if crate::query::handed().is_some() {
         return Ok((None, None)); // (its answer went to the door in pieces as its plan made them)
     }
-    let (keep, answer) = written(batches, takes, &app.lake)?;
+    let (keep, answer) = match takes {
+        // (rows, kept as HTTP's Arrow answer's bytes, which the two share; none past what the cache keeps: `big`)
+        Takes::KeptRows => ((!big(&batches)).then(|| crate::answer::render(&batches, Some("arrow"), &|_| None)).transpose()?, crate::answer::Answer::rows(batches)),
+        takes => written(batches, takes, &app.lake)?,
+    };
     crate::query::mark("answer rendered");
     Ok((keep, Some(answer)))
 }

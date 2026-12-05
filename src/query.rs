@@ -1759,13 +1759,7 @@ pub fn mark(stage: &'static str) {
 use crate::answer::schema;
 use crate::engine::sql;
 
-/// An Arrow IPC stream's batches (none for no bytes).
-pub fn read_ipc(bytes: &[u8]) -> Result<Vec<RecordBatch>> {
-    if bytes.is_empty() {
-        return Ok(vec![]);
-    }
-    Ok(datafusion::arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)?.collect::<Result<Vec<_>, _>>()?)
-}
+pub use crate::answer::read_ipc;
 
 /// The schema a plan's rows have as they run: the analyzer's types, not the SQL planner's. The planner
 /// types a literal such as `1e15` as a decimal with a negative scale, which no table can hold; the
