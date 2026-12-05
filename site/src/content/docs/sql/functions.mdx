@@ -60,7 +60,10 @@ Spark's `array_insert(arr, pos, value)` is `spark_array_insert`: a negative `pos
 element), and past either end the array is padded with NULLs. Spark's `months_between(t1, t2[, roundOff])` is
 `spark_months_between`, as Spark answers it in UTC, and its `sequence(start, stop[, step])` of whole numbers is
 `spark_sequence`. Its `make_timestamp` family is `spark_make_timestamp`, `spark_try_make_timestamp`, and the `_ltz` and `_ntz`
-forms likewise.
+forms likewise. Its `to_csv(struct)`, `from_csv(text, 'a INT, b STRING')` and `schema_of_csv(text)` are `spark_to_csv`,
+`spark_from_csv` and `spark_schema_of_csv`, with Spark's CSV defaults (a quote in a quoted field written `\"`, an empty field
+read as NULL) and its options as a last map argument (`map('sep', ';')`); a `spark_schema_of_csv` of a literal is written as
+its schema before the query is planned, as `schema_of_xml`'s is.
 Spark's `raise_error(message)` and `assert_true(condition, message)` are `spark_raise_error` and `spark_assert_true`:
 NULL, or the query fails with the message (`assert_true` where its condition is false or NULL).
 Spark's `sentences(text[, language[, country]])` is `spark_sentences`: the text's sentences, each an array of its words.
@@ -70,6 +73,7 @@ aren't the charset's) and `encode(text, charset)` `spark_encode` (an error for a
 `validate_utf8` and `try_validate_utf8` are `spark_validate_utf8` and `spark_try_validate_utf8`, and
 `conv(n, from_base, to_base)` is `spark_conv`. Its `skewness` and `kurtosis` are the aggregates `spark_skewness` and
 `spark_kurtosis`, the population's, where DuckDB's are the sample's, and its `product` is `spark_product`.
+Pondra's own `skewness(x)` and `kurtosis(x)` are DuckDB's, the sample's, and `kurtosis_pop(x)` the population's; `entropy(x)` is the base-2 entropy of x's values.
 Spark's `xpath(xml, path)`, `xpath_string`, `xpath_boolean`, `xpath_double`, `xpath_number`, `xpath_float`,
 `xpath_int`, `xpath_long` and `xpath_short` are `spark_xpath`, …: an XPath 1.0 path evaluated on XML text, its nodes'
 values as an array, or its answer as text, a boolean or a number.
@@ -112,6 +116,10 @@ of the week counts Sunday as 1, not 0:
 SET language = 'spark';
 SELECT floor(2.5) AS f, substring('Spark SQL', -3) AS tail, extract(dow FROM DATE '2020-01-05') AS sunday;
 ```
+
+`spark_sql_text('…'[, zone])` gives the Pondra SQL that statements in Spark's grammar run as, Pondra's own statements
+as written. With a time zone, the text is read in it, as Spark reads a session's zone: `pondra.spark` runs `spark.sql`'s
+writes this way.
 
 ```text
 f  tail  sunday

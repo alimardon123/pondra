@@ -396,24 +396,32 @@ UPDATE orders SET qty = 9 WHERE id = 1;
 
 `tea_orders` now holds order 1 with `qty` 9. Change an order's `item` and it leaves the view or joins it.
 
-Some views can't take a row back: one that keeps a `min` or `max`, one that emits windows or sessions,
-one that joins another table, and streaming tasks. While one of them reads a table, a change that takes
-rows back is refused, with the reason. Drop the view, or make it one that adds up. A change that matches
-no row isn't refused: an `UPDATE` or `DELETE` that matches nothing answers `0`, and a `MERGE` that only
-inserts is followed as an `INSERT`.
+A view that keeps a `min` or `max` (or adds up without a `count(*)`) can't take a row back, so the
+change works the groups it touches out again from the table, in the change's own commit:
 
-```python
-db.sql("CREATE MATERIALIZED VIEW biggest AS SELECT item, max(qty) AS most FROM orders GROUP BY item")
-try:
-    db.sql("UPDATE orders SET qty = 1 WHERE id = 3")
-except Exception as e:
-    print(e)
-db.sql("DROP VIEW biggest")
+```sql
+CREATE MATERIALIZED VIEW biggest AS SELECT item, max(qty) AS most FROM orders GROUP BY item;
+UPDATE orders SET qty = 1 WHERE id = 1;
+SELECT * FROM biggest ORDER BY item;
 ```
 
 ```text
-409: orders's rows can't change while these follow it: view biggest (keeps a min or max). Drop them first, or change a copy of the table
++------+------+
+| item | most |
++------+------+
+| tea  | 2    |
++------+------+
 ```
+
+Order 1 held the biggest `tea`, so `tea` is worked out again from the orders it has now. An `INSERT`
+costs no more than before: only a change that takes rows back works its groups out again.
+
+Some views can't follow a change: one that emits windows, sessions or matches once, one that pairs two
+streams' rows as they arrive, a `GROUP BY` view that joins another table (it would find that table as it
+is now, not as it was), and streaming tasks. While one of them reads a table, a change that takes rows
+back is refused with SQLSTATE `2BP01`, naming the view and why. Drop the view, or change a copy of the
+table. A change that matches no row isn't refused: an `UPDATE` or `DELETE` that matches nothing answers
+`0`, and a `MERGE` that only inserts is followed as an `INSERT`.
 
 A merge table takes `INSERT`s only. Its rows add up as they are read: that covers a table with `MERGE`
 columns, and a `GROUP BY` view's table. `UPDATE` and `DELETE` on one are refused with SQLSTATE `0A000`, so
@@ -619,6 +627,22 @@ print(db.sql("SELECT count(*) AS n FROM fees").rows())
 If another session made a table of the same name and committed first, the `COMMIT` is refused with
 `42P07` and nothing of the transaction is written.
 
+`CREATE TABLE … AS` in a transaction belongs to it the same way. Its rows go to files as the statement runs,
+as they do outside a transaction, so a table of any size takes no more memory; other sessions don't see the
+table until `COMMIT`, which names it in the same commit as the rest of the transaction. `ROLLBACK`, a failed
+statement or a `ROLLBACK TO` leaves no table and lets its files go. A write to the new table in the same
+transaction (`INSERT`, `UPDATE`, `DELETE`, `COPY`) is the transaction's too: `COMMIT` writes its rows and
+names the table in one step, and `ROLLBACK` leaves neither. An `ALTER TABLE` of the new table after such a
+write makes the table at once first, with a notice, and is then the transaction's as any table's is.
+
+A `CREATE TABLE` with a primary key, an identity or `serial` column, a `CHECK` or `UNIQUE`, `partition_by`
+or another file format belongs to the transaction the same way: the empty table is made as the statement
+runs, under a name nobody else reads, and `COMMIT` names it. So a migration's
+`CREATE TABLE users (id bigserial PRIMARY KEY, …)`, and the rows it seeds the table with, are all or
+nothing with the rest of it. An identity's
+sequence is made with the table, under the name it takes after `COMMIT`; other sessions can see that
+sequence before `COMMIT`, and `ROLLBACK` drops it with the table.
+
 A `DROP TABLE` in a transaction belongs to it too. From then on the transaction's statements see no such
 table, while other sessions read it as it was until `COMMIT`, which drops it in the same commit as the
 rest of the transaction. `ROLLBACK` keeps the table. So a migration that replaces a table works as on
@@ -637,17 +661,59 @@ with it, and `UNDROP TABLE` brings it back whole. If another session drops the t
 new one under its name first, the `COMMIT` is refused with `40001` and nothing of the transaction is written:
 run it again.
 
-A plain table here is one with no key, identity, constraint, `partition_by`, publishing or file format
-other than Parquet, made without a query, under `READ COMMITTED`. The rest of DDL isn't part of a
-transaction yet: `CREATE TABLE … AS`, a keyed table's `CREATE`, `ALTER`, views and the rest each run
-at once as a commit of their own, and `ROLLBACK` doesn't undo them.
+`ALTER TABLE`'s column changes belong to the transaction as well: `ADD COLUMN`, `RENAME COLUMN`,
+`DROP COLUMN`, a type that widens (`ALTER COLUMN … TYPE`), a move (`ALTER COLUMN … FIRST | AFTER`), and
+`SET DEFAULT`, `DROP DEFAULT` and `DROP NOT NULL`. That holds whether the transaction made the table or not,
+and even after it wrote to it. Its statements see each change at once: rows it wrote before hold `NULL` in
+a new column, go by a column's new name and type, and lose a dropped column, so one added again under its
+name is `NULL` in them, as on Postgres. Its inserts take a new default. Other sessions see the table as it
+was until `COMMIT`, which writes the change with the transaction's rows. So a migration's step and the rows
+it writes land together, or not at all:
+
+```sql
+BEGIN;
+ALTER TABLE parcels ADD COLUMN signed BOOLEAN;
+UPDATE parcels SET signed = true WHERE status = 'delivered';
+COMMIT;
+```
+
+These take no lock either. If another session adds, drops or moves a column of the table first, or drops
+it, the `COMMIT` is refused with `40001`: run it again. So is any transaction's `COMMIT` whose rows hold a
+column another session renamed or dropped meanwhile, rather than their values going nowhere.
+
+`ALTER TABLE … RENAME TO` belongs to the transaction too, for a table it hasn't written, made or altered.
+Its statements read the table by its new name, and no table by the old one; other sessions read it by its
+old name until `COMMIT`, which renames it. So dbt's table model, which makes `x__dbt_tmp`, renames `x` to
+`x__dbt_backup` and `x__dbt_tmp` to `x` and commits, swaps them in one commit: readers see the old `x` until
+then and the new one after, never no table, and a run that fails leaves `x` as it was:
+
+```sql
+CREATE TABLE totals (day DATE, total BIGINT);
+BEGIN;
+CREATE TABLE totals__dbt_tmp AS SELECT DATE '2026-12-01' AS day, 42::BIGINT AS total;
+ALTER TABLE totals RENAME TO totals__dbt_backup;
+ALTER TABLE totals__dbt_tmp RENAME TO totals;
+COMMIT;
+```
+
+`totals__dbt_tmp` is the transaction's own, so other sessions never see it, and a run that fails anywhere leaves
+no `totals__dbt_tmp` behind. Three renames that swap two names are one commit the same way. A write to a renamed table runs the
+transaction's renames at once first, as DDL that runs at once does, with a notice; the write stays the
+transaction's. Other sessions' writes to it meanwhile land, and are renamed with it. If another session
+drops or renames it, or takes its new name, first, the `COMMIT` is refused with `40001`.
+
+A `CREATE TABLE` of a table that publishes (to Delta or Iceberg) runs at once.
+The rest of DDL isn't part of a transaction yet: `CREATE OR REPLACE TABLE`, `CREATE TABLE … LIKE` or
+`CLONE`, `SET NOT NULL`, the `ALTER`s of the table itself
+(keys, constraints, options), a view's rename, views and the rest each
+run at once as a commit of their own, and `ROLLBACK` doesn't undo them.
 The client gets a notice that says so:
 
 ```text
 CREATE TABLE ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it
 ```
 
-DDL that runs at once first runs the transaction's drops and makes its tables at once too, as before: the
+DDL that runs at once first runs the transaction's drops, renames, tables and `ALTER`s at once too, as before: the
 notice names them, and `ROLLBACK` won't undo them. The rows the transaction wrote to them stay its own until `COMMIT`.
 
 A `COPY … FROM STDIN` in a transaction keeps its rows until `COMMIT`, as an `INSERT` does. So pgbench's load
@@ -660,8 +726,8 @@ in memory until `COMMIT`, up to a quarter of the node's memory for queries: a bi
 (`53200`), and runs outside a transaction, where its rows stream. A `COPY` into a merge table or one with an
 enforced `UNIQUE` runs at once, with a notice that says so.
 
-Two kinds of DDL are refused (`0A000`): DDL on a table the transaction has already written to, and any
-DDL under `REPEATABLE READ`. `COMMIT` first, or run the DDL before `BEGIN`.
+Two kinds of DDL are refused (`0A000`): DDL that runs at once on a table the transaction has already written
+to, and any DDL under `REPEATABLE READ`. `COMMIT` first, or run the DDL before `BEGIN`.
 
 ### Idle transactions
 

@@ -701,6 +701,22 @@ def cars_at_most_two(path):
 
 
 @case
+def a_rider_taken_off_the_train_leaves_its_car_at_once(path):
+    """A lane takes train off its riding PR: the car is cut again without it now, not after its run fails and halves."""
+    with Scenario(path) as sc:
+        for n in (1, 2, 3):
+            sc.open_pr(n, f"pr {n}", {f"f{n}.txt": f"{n}\n"})
+        sc.step()
+        sc.add_run(9, sc.tip(), status="in_progress", conclusion=None)
+        sc.gh.unlabel(1, "train")   # (its lane found it breaks the suite: riding stays, as a lane's unlabel leaves it)
+        out = sc.step()
+        expect("#1 left the train: cutting it again without it" in out, out)
+        expect(sc.train_heads() == [2, 3] and sc.gh.cancels == [9], f"train {sc.train_heads()}, cancels {sc.gh.cancels}")
+        expect(sc.labels(1) == [] and sc.labels(2) == ["riding", "train"] and sc.labels(3) == ["riding", "train"],
+               f"labels {sc.labels(1)} {sc.labels(2)} {sc.labels(3)}")
+
+
+@case
 def red_attempt_2_halves(path):
     """Red run, attempt 2, three riding: a new train of the first two; the third keeps train without riding."""
     with Scenario(path) as sc:
@@ -827,6 +843,47 @@ def red_as_main_from_before_the_cut(path):
         sc.gh.runs[0].update(status="completed", conclusion="success")
         out = sc.step()   # (green: the failure is the train's)
         expect("halved the train: 2 to 1" in out, out)
+
+
+# Main's own run over its size line, as size_check.py says it (12-05: the train's car went over its own line too).
+SIZE_LOG = """2026-12-05T01:18:46.7438057Z ##[error]the program is 167,694,432 bytes, over its budget of 167,000,000 (tools/size-budget.txt)
+2026-12-05T01:18:46.7463804Z ##[error]Process completed with exit code 1.
+"""
+
+
+@case
+def main_s_fix_queued_behind_a_train_waiting_on_main_is_cut_alone(path):
+    """The train waits on main's red; a queued PR changes the file main's failure names: it is cut alone, then waits."""
+    with Scenario(path) as sc:
+        sc.riders()
+        sc.open_pr(3, "main's size line", {"tools/size-budget.txt": "linux-x64 168000000 61000000\n"})
+        sc.open_pr(4, "other", {"d.txt": "four\n"})
+        sc.add_run(9, sc.tip(), attempt=2, failed=("linux-x64",))
+        sc.add_run(3, sc.main_sha(), branch="main", failed=("linux-x64",), logs={"linux-x64": SIZE_LOG})
+        out = sc.step()
+        expect("#3 changes tools/size-budget.txt, which main's linux-x64 names: cutting the train with it alone" in out
+               and sc.train_heads() == [3], f"train {sc.train_heads()}: {out}")
+        expect(sc.labels(1) == ["train"] and sc.labels(3) == ["riding", "train"] and sc.labels(4) == ["train"],
+               f"labels {sc.labels(1)} {sc.labels(3)} {sc.labels(4)}")
+        sc.add_run(10, sc.tip(), attempt=2, failed=("linux-x64",))
+        tip, cuts = sc.tip(), sc.gh.dispatches.count(("train", "train"))
+        out = sc.step()   # (it alone fails as main does: it fixes nothing, and the train waits)
+        expect("waiting: main fails the same way: linux-x64" in out and sc.tip() == tip
+               and sc.gh.dispatches.count(("train", "train")) == cuts, out)
+
+
+@case
+def main_s_fix_riding_with_others_is_cut_alone_mid_run(path):
+    """A final failure mid-run that main has too, main's fix riding with others: their run stops, the fix rides alone."""
+    with Scenario(path) as sc:
+        sc.open_pr(1, "first", {"a.txt": "one\n"})
+        sc.open_pr(2, "fix", {"src/m.rs": "fixed\n"})
+        sc.step()
+        sc.add_run(9, sc.tip(), status="in_progress", conclusion=None, failed=("unit tests",))
+        sc.add_run(3, sc.main_sha(), branch="main", failed=("unit tests",), logs={"unit tests": UNIT_LOG})
+        out = sc.step()
+        expect(sc.gh.cancels == [9] and sc.train_heads() == [2], f"cancels {sc.gh.cancels}, train {sc.train_heads()}")
+        expect("#2 changes src/m.rs, which main's unit tests names: cutting the train with it alone" in out, out)
 
 
 @case

@@ -12,6 +12,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use datafusion::arrow::record_batch::RecordBatch;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,12 +40,29 @@ pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'
     // (boxed: a statement's work held inline made every door's future several MB, and a Flight script's GetFlightInfo
     // overflowed its worker's 8 MB stack, moving it from frame to frame, 12-02: `flight::kept` under `auth::reading`)
     let answer = crate::spmd::SPREAD.scope(spread, Box::pin(crate::context::scope(run_in(app, req, how, who, takes)))).await.map_err(|e| crate::parsed::located(&sent, e))?;
-    if crate::set::durable() && !crate::txn::open() && is_write(&sent) {
-        // (a session that asked for durable acks: its write is answered once it is in the bucket, not once the nodes
-        // the node's `--ack` counts hold it; one in a transaction at its COMMIT)
+    acked(app, &sent).await?;
+    Ok(answer)
+}
+
+/// A statement a door answers, answered once its writes are in the bucket when its session asked for durable acks (`SET
+/// ack = 'durable'`), not once the nodes the node's `--ack` counts hold them: a write, a prepared one at its EXECUTE, one
+/// in a transaction at its COMMIT (`durably`). Every door calls it where it answers a statement: `run` (HTTP, MCP,
+/// Flight's statements) and the Postgres door's every statement; its COPY and Flight's EndTransaction call `durably`.
+/// (12-02 audit H4: the Postgres door answered its writes, COMMIT and COPY without it, so two nodes lost could lose one.)
+pub(crate) async fn acked(app: &App, sql: &str) -> Result<()> {
+    if crate::set::durable() && (is_write(sql) || crate::set::executed(sql).is_some_and(|run| is_write(&run))) {
+        durably(app).await?;
+    }
+    Ok(())
+}
+
+/// A write just answered, once every write acknowledged so far is in the bucket, when its session asked for durable acks
+/// (`set::durable`); in a transaction, nothing until its COMMIT.
+pub(crate) async fn durably(app: &App) -> Result<()> {
+    if crate::set::durable() && !crate::txn::open() {
         app.durable().await.map_err(|e| e.context("written and acknowledged by its nodes, but not yet known to be in the bucket, which this session asked for (SET ack = 'durable')"))?;
     }
-    Ok(answer)
+    Ok(())
 }
 
 async fn run_in(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
@@ -84,15 +102,19 @@ enum Ran {
     Script(crate::answer::Whole),
 }
 
-/// Phases 2 to 8 on a request in Pondra's SQL: read-your-writes' wait, then one plain statement through the plain path
-/// (the point lookup, the front, its class, the gate, the remembered answer, the run, its record), or anything else as
-/// a script whose statements each take theirs (`routines::script`). `as_sent`: the text is the caller's own (no language
+/// Phases 2 to 8 on a request in Pondra's SQL: read-your-writes' wait, then a key lookup ahead of everything
+/// (`point_first`), one plain statement through the plain path (the front, its class, the gate, the point lookup of a
+/// text the front made one, the remembered answer, the run, its record), or anything else as a script whose statements
+/// each take theirs (`routines::script`). `as_sent`: the text is the caller's own (no language
 /// read changed it), so a plan error may say where it stood: a plain statement's (`spanned`), or a script's statement's
 /// (`codes::placed`), E1.
 async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, as_sent: bool) -> Result<Ran> {
     if let Some(seg) = how.after {
         let mut hwm = app.lake.hwm.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(30), async { while app.lake.visible() < seg { hwm.changed().await.ok()?; } Some(()) }).await;
+    }
+    if let Some(answer) = point_first(app, &req, &who, takes).await? {
+        return Ok(Ran::Plain(Some(answer)));
     }
     if req.params.is_empty() && req.tables.is_empty() && req.views.is_empty() {
         if let Some((sent, one)) = plain_of(app, &req.sql, &who.scope).await? {
@@ -182,6 +204,12 @@ pub(crate) fn in_its_language(language: &str, req: &mut crate::routines::Request
 /// every language (`pondra_s_own`). None: Pondra's SQL throughout, or the cluster's own call (`auth::operator`), which is.
 /// Not a routine's or a task's body, kept as Pondra's SQL: those run as they are (`routines::one`).
 pub(crate) fn in_language(name: &str, sql: &str) -> Result<Option<String>> {
+    in_language_at(name, sql, None)
+}
+
+/// `in_language`, in the time zone `zone` where one is given (a language that reads one: Spark's session zone, as
+/// `spark_sql_text('…', zone)` asks for it; 12-04 audit H3).
+pub(crate) fn in_language_at(name: &str, sql: &str, zone: Option<&str>) -> Result<Option<String>> {
     let languages = crate::languages::get();
     let other = |name: &str| languages.named(name).filter(|l| !std::ptr::eq(*l, &crate::parsed::LANGUAGE));
     let mut language = other(name);
@@ -201,7 +229,7 @@ pub(crate) fn in_language(name: &str, sql: &str) -> Result<Option<String>> {
             }
             // (what it carries, in the session's language: DECLARE's query, PREPARE's statement, COPY's query, a
             // variable's value, so a cursor's or a prepared query's answer is the one the query sent alone gives, 11-13 audit H1)
-            let carried = language.zip(carried(one)).map(|(l, (from, to, value))| read_carried(l, &one[from..to], value).map(|c| (from, to, c)));
+            let carried = language.zip(carried(one)).map(|(l, (from, to, value))| read_carried(l, &one[from..to], value, zone).map(|c| (from, to, c)));
             match carried.transpose()? {
                 Some((from, to, c)) if c != one[from..to] => {
                     read = true;
@@ -216,7 +244,7 @@ pub(crate) fn in_language(name: &str, sql: &str) -> Result<Option<String>> {
             continue;
         };
         read = true;
-        out.push(match (l.parse)(one) {
+        out.push(match parse(l, one, zone) {
             Ok(stmts) => crate::text::text_kept(stmts),
             Err(e) if e.downcast_ref::<datafusion::sql::sqlparser::parser::ParserError>().is_some() => return Err(crate::codes::coded("42601", format!("{e:#}"))),
             Err(e) => return Err(e),
@@ -250,16 +278,24 @@ fn carried(one: &str) -> Option<(usize, usize, bool)> {
 
 /// What one of Pondra's own statements carries (`carried`), read with `l`'s parse and printed as Pondra's SQL: a
 /// statement as it is, a value as the one item of `SELECT value`.
-fn read_carried(l: &crate::languages::Language, text: &str, value: bool) -> Result<String> {
+/// Text in language `l` as Pondra's statements: in `zone` where one is given and `l` reads one.
+fn parse(l: &crate::languages::Language, text: &str, zone: Option<&str>) -> Result<Vec<datafusion::sql::sqlparser::ast::Statement>> {
+    match zone.zip(l.zoned) {
+        Some((z, zoned)) => zoned(text, z),
+        None => (l.parse)(text),
+    }
+}
+
+fn read_carried(l: &crate::languages::Language, text: &str, value: bool, zone: Option<&str>) -> Result<String> {
     use datafusion::sql::sqlparser::ast::{SelectItem, SetExpr, Statement};
     let refused = |e: anyhow::Error| match e.downcast_ref::<datafusion::sql::sqlparser::parser::ParserError>() {
         Some(_) => crate::codes::coded("42601", format!("{e:#}")),
         None => e,
     };
     if !value {
-        return (l.parse)(text).map(|stmts| stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n")).map_err(refused);
+        return parse(l, text, zone).map(|stmts| stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n")).map_err(refused);
     }
-    let stmts = (l.parse)(&format!("SELECT {text}")).map_err(refused)?;
+    let stmts = parse(l, &format!("SELECT {text}"), zone).map_err(refused)?;
     let item = match &stmts[..] {
         [Statement::Query(q)] => match q.body.as_ref() {
             SetExpr::Select(s) if s.projection.len() == 1 => match &s.projection[0] {
@@ -284,7 +320,7 @@ pub(crate) fn as_pondra(sql: &str) -> Result<Cow<'_, str>> {
 /// CHECKPOINT, and the statements section's (`statements::claims`: COPY, ATTACH, CREATE SEQUENCE, …).
 pub(crate) fn pondra_s_own(one: &str) -> bool {
     crate::set::is(one) || crate::text::head(one).eq_ignore_ascii_case("show") || crate::text::control(one).is_some() || crate::vars::change(one).is_some()
-        || crate::cursors::of(one).is_some() || crate::write::checkpoint(one) || crate::statements::claims(one)
+        || crate::rerun::refresh_of(one).is_some() || crate::cursors::of(one).is_some() || crate::write::checkpoint(one) || crate::statements::claims(one)
 }
 
 /// The text as sent, when it is one statement that is no variable's change and no script: the first half of the test
@@ -308,11 +344,82 @@ pub(crate) fn reads_only(sql: &str) -> bool {
     single_statement(sql).is_some_and(|one| plain_statement(&one)) || matches!(crate::write::parse(sql), Some(crate::write::Stmt::CopyTo(..)))
 }
 
+/// A key lookup sent as SQL (`serve::Point`), answered ahead of the front, a plan and a script: its parameters bound from
+/// the request (a prepared point plan, worked out once for its text whatever values it is sent with), audited as sent.
+/// Only where nothing the front writes in could change what it reads, and its door takes JSON: no search path of the
+/// session's (`path.rs`), no temporary table, no client's tables or frames, no transaction (in one, `routines::one` asks
+/// `lookup`). A text the front makes a lookup still is one, after it (`query`). L2's numbers, 12-02: a lookup sent with
+/// its key as a parameter took the script's path (2.9 ms to 5.6 at p50, 16 while writes landed), one sent as a literal
+/// the front's (3.4 ms where `/lookup` took 2.9).
+async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
+    if !takes.takes_point_json() || !req.tables.is_empty() || !req.views.is_empty() || crate::txn::open() || crate::path::current(&app.lake).is_some() {
+        return Ok(None);
+    }
+    let sent = req.sql.trim().trim_end_matches(';');
+    let Some(l) = lookup(&app.lake, sent, &req.params, &who.scope).await? else { return Ok(None) };
+    crate::query::mark("a key lookup");
+    let Some(row) = audit::statement(app, who.by.as_ref(), sent, l.row(&app.lake)).await? else { return Ok(None) };
+    crate::chosen::note(|| "a key lookup".into());
+    crate::metrics::add(&app.lake.node.metrics.begun, 1); // (the foreground the pacer watches: `pace::slice`)
+    Ok(Some(crate::answer::Answer::written(Some("json"), empty(), crate::answer::json([&row])?.into())))
+}
+
+/// Phase 0 (ADR-036 §6): `sql` as a key lookup, answered with no planning, the same at every door and for every caller
+/// (`point_first`, `query`, `routines::one`, the Postgres door): recognized here, read by `Lookup::row`. In a transaction,
+/// the row as it has it (`txn::lookup_row`; a failed one's statements are SQL's, which refuses them); outside one, the lake's
+/// newest, its key's parameters from `params` (`Point::key_by`). Of what `scope` may read (`serve::point`). None: SQL
+/// answers it. `sql`'s names are as the session's search path places them: a caller that hasn't placed them asks only
+/// with no path set (`point_first`).
+pub(crate) async fn lookup(lake: &crate::store::Lake, sql: &str, params: &HashMap<String, serde_json::Value>, scope: &crate::rights::Scope) -> Result<Option<Lookup>> {
+    let sql = sql.trim().trim_end_matches(';');
+    if temp::mentioned(sql) || crate::query::sent() {
+        return Ok(None); // (a request's own tables, `query::SENT`, come before the lake's: SQL reads them; `routines::one` can't see the request)
+    }
+    if crate::txn::open() {
+        if crate::txn::gate(lake, sql).is_err() {
+            return Ok(None);
+        }
+        return Ok(crate::txn::lookup_key(lake, sql, scope).await?.map(|(point, key)| Lookup { point, by: By::Txn(key) }));
+    }
+    let Some(point) = crate::serve::point(lake, sql, scope).await? else { return Ok(None) };
+    let Some(key) = point.key_by(params) else { return Ok(None) };
+    let key = key.into_iter().map(|(c, v)| (c.to_string(), v)).collect();
+    Ok(Some(Lookup { point, by: By::Lake(key) }))
+}
+
+/// A key lookup phase 0 recognized (`lookup`).
+pub(crate) struct Lookup {
+    pub point: Arc<crate::serve::Point>,
+    by: By,
+}
+
+/// Where its row is read from.
+enum By {
+    /// Outside a transaction: the lake's newest row of this key (`Point::row`).
+    Lake(Vec<(String, datafusion::scalar::ScalarValue)>),
+    /// In one: the key as text, read as the transaction has it (`txn::lookup_row`).
+    Txn(Vec<String>),
+}
+
+impl Lookup {
+    /// Its row, or no rows, as its point's columns. None: SQL answers it after all (in a transaction, the row changed since
+    /// its snapshot).
+    pub(crate) async fn row(&self, lake: &crate::store::Lake) -> Result<Option<RecordBatch>> {
+        match &self.by {
+            By::Lake(key) => self.point.row(lake, &key.iter().map(|(c, v)| (c.as_str(), v.clone())).collect::<Vec<_>>()).await.map(Some),
+            By::Txn(key) => crate::txn::lookup_row(lake, &self.point, key).await,
+        }
+    }
+}
+
 /// A plain query's text as sent, and the statement it runs as (its `$name`s and macros expanded, `vars::bound` and
 /// `expand`): the pair when `sql` is one plain statement (`single_statement`, `plain_statement`); None for a script, a
 /// change or a write, which `run` runs whole. Flight plans a query from the second half without running it.
 pub(crate) async fn plain_of(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<Option<(String, crate::front::Expanded)>> {
     let Some(sent) = single_statement(sql) else { return Ok(None) };
+    if crate::statements::claimed(&app.lake, &sent).await? {
+        return Ok(None); // (an installed extension's statement, which `routines::one` carries out: never a query to plan)
+    }
     crate::query::mark("one statement");
     let bound = crate::vars::bound(&sent)?;
     let mut one = routines::expand_front(&app.lake, &bound, scope).await?; // (`$name`: the session's variables)
@@ -382,8 +489,12 @@ pub(crate) fn refused(sql: &str) -> Option<anyhow::Error> {
 pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'_>, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let one = front.text.as_str();
     if takes.takes_point_json() && !crate::temp::mentioned(one) {
-        if let Some(body) = crate::serve::point_sql(&app.lake, one, scope).await? {
-            return Ok(Some(crate::answer::Answer::written(Some("json"), empty(), body.into()))); // a key lookup: no planning (of the columns its caller may read: `serve::point`)
+        if let Some(l) = lookup(&app.lake, one, &HashMap::new(), scope).await? {
+            if let Some(row) = l.row(&app.lake).await? {
+                crate::chosen::note(|| "a key lookup, as the front wrote it".into());
+                crate::metrics::add(&app.lake.node.metrics.begun, 1); // (the foreground the pacer watches: `pace::slice`)
+                return Ok(Some(crate::answer::Answer::written(Some("json"), empty(), crate::answer::json([&row])?.into()))); // a key lookup: no planning (phase 0)
+            }
         }
     }
     // The program that started the node (`files`) has its answers remembered apart, run with its

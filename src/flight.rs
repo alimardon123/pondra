@@ -33,7 +33,6 @@ use arrow_flight::sql::{Any, ActionBeginTransactionRequest, ActionBeginTransacti
 use arrow_flight::{Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::execution::memory_pool::MemoryReservation;
 use bytes::Bytes;
 use futures::{Stream, StreamExt, TryStreamExt};
 use prost::Message;
@@ -391,8 +390,8 @@ async fn rows_of(got: Option<crate::answer::Answer>) -> anyhow::Result<Vec<Recor
 }
 
 /// A script, a CALL or a write with RETURNING, as a statement's info: run now, as every door runs a statement, and its
-/// answer kept for the ticket to read back (`kept:`, `Kept`, until `KEPT_FOR`). The answer counts in the query memory while
-/// it is kept. The info's schema is the answer's.
+/// answer held for the ticket to read back once (`kept:`, `pages::hold`). The answer counts in the query memory while it
+/// is held. The info's schema is the answer's.
 async fn kept(app: &App, sql: &str, who: crate::routines::Who, txn: Option<String>, descriptor: FlightDescriptor) -> Result<Response<FlightInfo>, Status> {
     let pool = app.lake.rt.memory_pool.clone();
     let (app, sql, w) = (app.clone(), sql.to_string(), Worded::of(&who.scope));
@@ -404,11 +403,7 @@ async fn kept(app: &App, sql: &str, who: crate::routines::Who, txn: Option<Strin
     }))
     .await?;
     let schema = first_announced(&batches);
-    // (a read token's script could keep answers that no ticket reads: counted here, they are bounded by the query memory)
-    let reserved = crate::query::kept_memory(&pool, &batches).ok_or_else(|| w.status(crate::query::too_big(&pool)))?;
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    let answers = lake.state::<Kept>().map_err(w.err())?;
-    answers.0.lock().unwrap().insert(id.clone(), (batches, crate::clock::Instant::now(), reserved));
+    let id = crate::pages::hold(&lake, batches, &pool).map_err(w.err())?;
     let ticket = TicketStatementQuery { statement_handle: format!("kept:{id}").into_bytes().into() };
     info(w, &schema, ticket.as_any().encode_to_vec(), descriptor)
 }
@@ -429,10 +424,9 @@ fn rows_schema() -> Schema { Schema::new(vec![Field::new("rows", DataType::Int64
 /// query run now, as `who`.
 async fn answer(app: &App, sql: &str, who: crate::routines::Who) -> anyhow::Result<crate::answer::Answer> {
     if let Some(id) = sql.strip_prefix("kept:") {
-        // (the entry's memory goes with it: the batches stream out from here, as a query's answer does once it is returned)
-        // (another lake's answers are not this lake's: a ticket read at its door finds none)
-        let taken = app.lake.state::<Kept>().ok().and_then(|answers| answers.0.lock().unwrap().remove(id));
-        let Some((batches, _, _)) = taken else { return Err(crate::codes::coded("34000", "that answer was read already, or is gone")) };
+        // (its memory goes as it is taken: the batches stream out from here, as a query's answer does once it is returned)
+        // (another lake's answers are not this lake's, nor another asker's: a ticket read there finds none)
+        let Some(batches) = crate::pages::take(&app.lake, id) else { return Err(crate::codes::coded("34000", "that answer was read already, or is gone")) };
         return Ok(rows_answer(Arc::new(first_announced(&batches)), batches));
     }
     if let Some(n) = sql.strip_prefix("rows:").and_then(|n| n.parse::<i64>().ok()) {
@@ -456,9 +450,7 @@ type Work<T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, Stat
 /// GetFlightInfo of a script, on a node with a follower (its query planned for `spmd` too), took over 8 MB of one
 /// worker's stack in those copies and the node died of a stack overflow (CI, PR #1100; `harness.py flight`).
 async fn worked<T: Send + 'static>(w: Worded, lake: Arc<crate::store::Lake>, session: Option<crate::temp::Named>, f: Work<T>) -> Result<T, Status> {
-    if let Ok(answers) = lake.state::<Kept>() {
-        prune_kept(&answers); // (every Flight call that runs work lets go of the kept answers that expired, not only a script's)
-    }
+    crate::pages::expire(&lake); // (every Flight call that runs work lets go of the held answers that expired, not only a script's)
     let failing = session.clone();
     let f = crate::auth::carried(in_session(session, f));
     match crate::panics::work(&lake.node, true, f).await {
@@ -562,27 +554,6 @@ fn unlike(piece: &RecordBatch, schema: &Schema) -> Option<String> {
     }
     None
 }
-
-/// A script's or CALL's answer, run when its flight was asked for, until its ticket reads it (`KEPT_FOR`), with the query
-/// memory its batches hold while it is kept. One lake's: a ticket read at another lake's door finds none (`answer`).
-#[derive(Default)]
-pub struct Kept(std::sync::Mutex<std::collections::HashMap<String, (Vec<RecordBatch>, crate::clock::Instant, MemoryReservation)>>);
-
-impl crate::lake_state::LakeState for Kept {
-    const NAME: &'static str = "flight_answers";
-    const ABOUT: &'static str = "the answers of scripts and CALLs, kept for their Flight tickets to read until they expire";
-    fn make() -> Self { Kept::default() }
-}
-
-/// Flight, as a door: what its lakes keep (`Kept`).
-pub static FLIGHT: crate::registry::BuiltIn = crate::registry::BuiltIn { name: "flight", requires: &[], register: |r| r.section_mut::<crate::lake_state::Registered>().add::<Kept>() };
-
-/// How long a kept answer waits for its ticket to read it.
-const KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(600);
-
-/// Lets go of the kept answers older than `KEPT_FOR`, and with them their memory. `worked` calls it, so every Flight call that
-/// runs work does.
-fn prune_kept(answers: &Kept) { answers.0.lock().unwrap().retain(|_, (_, at, _)| at.elapsed() < KEPT_FOR); }
 
 /// A write sent as SQL: a CREATE, INSERT, UPDATE, DELETE or ALTER (or a CALL). Returns the rows written. It runs as every
 /// door runs a statement (`statement::run`): its `$name`s bound from the session (a Flight transaction's `DECLARE $x` is
@@ -946,7 +917,14 @@ impl FlightSqlService for Sql {
         // (no statement text: COMMIT and ROLLBACK take none, only BEGIN's modes do)
         let (app, w) = (self.0.clone(), worded(&req));
         let home = crate::temp::named(&app.lake, Some(session));
-        let out = worked(w, app.lake.clone(), home.clone(), Box::pin(async move { crate::txn::protocol(&app, word).await.map_err(w.err()) })).await;
+        let out = worked(w, app.lake.clone(), home.clone(), Box::pin(async move {
+            let ended = crate::txn::protocol(&app, word).await.map_err(w.err())?;
+            if word == "COMMIT" {
+                crate::statement::durably(&app).await.map_err(w.err())?; // (a session that asked for durable acks)
+            }
+            Ok(ended)
+        }))
+        .await;
         // (the session ends with its transaction, committed or not)
         if let Some(n) = &home {
             n.at.end(&n.name);
@@ -1033,6 +1011,8 @@ impl FlightSqlService for Sql {
             [t, p, s] => (t.clone(), p.clone(), s.parse().map_err(|_| refused("22023", "the first seq is a number"))?),
             _ => return Err(refused("22023", "DoPut to a path: [table] or [table, producer, first seq]")),
         };
+        // (as its caller's path places it: an agent's `t` is its branch's, step 6 piece 6d-2)
+        let table = crate::auth::WHO.scope(who.clone(), crate::path::table(&self.0.lake, &table)).await.map_err(w.err())?;
         crate::writer::may(Some(&who), &crate::auth::catalog_name(&table), None, false).map_err(|e| {
             crate::writer::Load::refused(&self.0, who.clone(), "Flight DoPut", &table, &e); // (in the audit log, as every refusal at a door is)
             w.denied(e)
