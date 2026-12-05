@@ -1268,7 +1268,7 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool) -> Resu
     (st.inlined, st.deleted) = inline_of(&parts.inline);
     let data = |a: &&Avro| a.content == 0;
     let all = named_at(&st, 1);
-    let (files, rows) = (all.iter().filter(data).map(|a| a.files).sum::<u64>(), all.iter().filter(data).map(|a| a.rows).sum::<u64>());
+    let (files, rows) = (all.iter().copied().filter(data).map(|a| a.files).sum::<u64>(), all.iter().copied().filter(data).map(|a| a.rows).sum::<u64>());
     let (list, now) = (format!("{dir}/d-snap-{print}.avro"), crate::log::now_ms());
     let summary = json!({"operation": "append", "added-data-files": files.to_string(), "total-data-files": files.to_string(), "total-records": rows.to_string()});
     let snapshot = json!({"snapshot-id": print, "sequence-number": 1, "timestamp-ms": now, "manifest-list": lake.full(&list), "schema-id": 0, "summary": summary});
