@@ -43,4 +43,9 @@ linux-x64 170800000 61600000
 # 12-05, the train of six on 594211a1's main (run 47457238335): 347,176,336 bytes, its download 101,633,041, 133 KB past the
 # line; each PR alone about 100.1 MB to download (#1199's run 52a7ab80: 100,146,281). The car is 1.5 MB more, the 16 codegen
 # units inlining differently together, as on 11-09 and 12-01. Again about 2%.
+# Since 12-05 the line follows main (tools/size_line.py): a pull request is held to the larger of this number and the
+# release build main's newest car measured plus 2% (size_check.py's ROOM), so it answers for what it adds over main, and
+# main's own growth over many changes no longer fails the next one (12-05: main's car at 103,317,289 to download, 183 KB
+# under this line, and the next change of 244 KB failed for it). This number is a floor; a change that needs more than
+# 2% over main raises it past main's plus 2%, saying why. The shipped program is still held by linux-x64 above.
 linux-x64-release 354500000 103500000

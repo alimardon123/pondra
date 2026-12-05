@@ -20,19 +20,9 @@ moved on by the time its web job runs. Main's newer files of `tools/web-wasm/` a
 off its line: #1199's run merged before #1192's 337 KB file and measured against main after it got a line 61 KB under
 main's own module (12-04).
 """
-import io, json, os, subprocess, sys, zipfile
+import json, sys
 
-DEPTH = 200
-
-
-def git(*args):
-    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
-
-
-def api(path, raw=False):
-    """A GET of the repository's `path` through `gh` (GH_TOKEN): it follows an artifact's redirect without the token."""
-    body = subprocess.run(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"], check=True, capture_output=True).stdout
-    return body if raw else json.loads(body)
+from size_line import git, newest
 
 
 def ledger(sha):
@@ -45,26 +35,11 @@ def ledger(sha):
 
 
 def main():
-    head = git("rev-parse", "HEAD").strip()
-    git("fetch", "--quiet", "--no-tags", f"--depth={DEPTH}", "origin", head)  # (the checkout's own history: one commit)
-    history = git("rev-list", "--first-parent", f"--max-count={DEPTH}", head).split()
-    kept = {}
-    for page in (1, 2, 3):
-        listed = api(f"actions/artifacts?name=wasm-bytes&per_page=100&page={page}")["artifacts"]
-        for a in listed:
-            if not a.get("expired"):
-                kept.setdefault(a["workflow_run"]["head_sha"], a)
-        if len(listed) < 100:
-            break
-    for sha in history:
-        if sha in kept:
-            a = kept[sha]
-            with zipfile.ZipFile(io.BytesIO(api(f"actions/artifacts/{a['id']}/zip", raw=True))) as z:
-                size = int(z.read(z.namelist()[0]).decode().split()[0])
-            run = a["workflow_run"]["id"]
-            return {"sha": sha, "wasm_bytes": size, "ledger": ledger(sha),
-                    "run": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run}"}
-    return {}
+    found = newest("wasm-bytes")
+    if not found:
+        return {}
+    sha, (size, *_), run = found
+    return {"sha": sha, "wasm_bytes": size, "ledger": ledger(sha), "run": run}
 
 
 if __name__ == "__main__":
