@@ -221,6 +221,51 @@ pub fn head(sql: &str) -> String {
     first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default().to_ascii_lowercase()
 }
 
+/// The one of `names` a word that names none of them most likely meant, when one is near enough (pcli1202 C3): the one
+/// it is without its `_`s (`startswith`: `starts_with`); else the shortest that begins with it (`len`: `length`); else,
+/// for a word of five letters or more, the nearest by letters added, taken away, changed or two swapped, a fourth of its
+/// length at most (`lenght`: `length`, `memry_gb`: `memory_gb`). A short word is never guessed at by letters (`len` was
+/// DataFusion's `ln`, `nope` its `now`): None. Settings, the shell's commands, functions and columns all ask it.
+pub fn nearest<'a>(word: &str, names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let word = word.to_lowercase();
+    let bare = |s: &str| s.replace('_', "");
+    let names: Vec<(&str, String)> = names.into_iter().map(|n| (n, n.to_lowercase())).filter(|(_, l)| *l != word).collect();
+    let shortest = |of: &mut dyn Iterator<Item = &(&'a str, String)>| of.min_by_key(|(n, l)| (l.len(), *n)).map(|(n, _)| *n);
+    if let Some(n) = shortest(&mut names.iter().filter(|(_, l)| bare(l) == bare(&word))) {
+        return Some(n);
+    }
+    if word.chars().count() >= 3 {
+        if let Some(n) = shortest(&mut names.iter().filter(|(_, l)| l.starts_with(&word))) {
+            return Some(n);
+        }
+    }
+    let most = word.chars().count() / 4;
+    (most >= 1).then(|| names.iter().map(|(n, l)| (distance(&word, l), l.len(), *n)).filter(|(d, ..)| *d <= most).min().map(|(.., n)| n)).flatten()
+}
+
+/// The letters to add, take away or change, or two side by side to swap, to make one name the other (Damerau's distance,
+/// in its restricted form).
+pub fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for j in 0..=b.len() {
+        d[0][j] = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let change = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + change);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
+}
+
 /// Does `hay` hold `needle`, whatever its case? (A byte scan: a query is not lower-cased to ask.)
 pub fn contains_ci(hay: &str, needle: &str) -> bool { hay.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes())) }
 
@@ -816,9 +861,56 @@ impl<'a> Offsets<'a> {
     }
 }
 
+
+/// Which bytes of `sql` are code: not inside a string, a quoted name or a comment, as the tokenizer reads them
+/// (`text::tokens`: an `E'…'` string with an escaped quote, a `$$` body and a comment in a comment too; 11-06 audit M7),
+/// so a word there is not read. A text the tokenizer refuses holds no code: nothing in it is rewritten or refused here,
+/// and the parser says what is wrong with it.
+pub(crate) fn code_mask(sql: &str) -> Vec<bool> {
+    let Some(t) = tokens(sql) else { return vec![false; sql.len()] };
+    let mut mask = vec![true; sql.len()];
+    for j in 0..t.toks.len() {
+        if let Some((_, r)) = quiet_token(sql, &t, j) {
+            mask[r].fill(false);
+        }
+    }
+    mask
+}
+
+/// The `)` that closes the `(` at `open`, counting only the parentheses that are code.
+pub(crate) fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
+    let mut depth = 0;
+    for (i, c) in sql.bytes().enumerate().skip(open) {
+        if !code[i] {
+            continue;
+        }
+        match c {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name's nearest: without its `_`s, then by its start, then by letters for a long enough word, never a short one's.
+    #[test]
+    fn the_nearest_name_is_meant_or_none() {
+        let fns = ["length", "ln", "now", "count", "cot", "substring", "starts_with", "levenshtein", "lower", "char_length"];
+        let near = |w: &str| nearest(w, fns.iter().copied());
+        assert_eq!(["len", "lenght", "cuont", "substirng", "startswith", "LEN"].map(near), [Some("length"), Some("length"), Some("count"), Some("substring"), Some("starts_with"), Some("length")]);
+        assert_eq!(["nope", "lcase", "ln", "xyz", "le"].map(near), [None, None, None, None, None], "a short word by letters, the name itself, nothing near");
+        assert_eq!((distance("lenght", "length"), distance("ab", "ba"), distance("kitten", "sitting")), (1, 1, 3));
+    }
 
     #[test]
     fn the_first_word_is_past_comments_as_the_tokenizer_reads_them() {

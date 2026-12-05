@@ -89,7 +89,7 @@ src/      82,000 lines of Rust in 131 files, one per concern (see the table in R
           table with another company)), xlsx.rs (a download as an Excel workbook); round 32 fresh.rs (a view's plan kept from one write to
           the next); round 33 format.rs (the lake's format, ADR-039), drain.rs (stopping without
           dropping work), service.rs (`pondra service`: systemd, launchd, a Windows service;
-          ADR-041), past.rs (a table's past: `AT (…)`, `RESTORE`, ADR-043; a view's, a subquery's and a CTE's, their tables' at one moment: invariant 482), past_names.rs (its syntax, in every build) and history.rs (every
+          ADR-041), past.rs (a table's past: `AT (…)`, `RESTORE`, ADR-043; a view's, a subquery's and a CTE's, their tables' at one moment: invariant 482), attach_at.rs (a database as it was at a moment, `ATTACH shop AS nov1 AT (…)`: invariant 483), past_names.rs (its syntax, in every build) and history.rs (every
           statement a row of `pondra.history`, slow ones with plans and traces, ADR-048; requests.rs its bucket requests,
           invariant 484); round 34
           friendly.rs (DuckDB's spellings, rewritten where SQL comes in: invariant 225), objects.rs
@@ -159,7 +159,7 @@ tools/    harness.py, cluster.py (tests), open_check.py (Delta + Iceberg readers
           serve_bench.py + loadgen.go (serving), bench/tpch.py (TPC-H vs DuckDB and Spark),
           sizes.py, sim_r2.py (local S3 with R2 latency), udf_server.py (a function of your own,
           in Python, over Arrow Flight), bench/singlenode.py (TPC-H and ClickBench vs DuckDB, Polars, Daft, Bodo; bench/clickbench_ties.py: its answers that differ are ties),
-          metadata_bench.py (a table with a million files), flight_bench.py (Arrow Flight),
+          metadata_bench.py (a table with a million files), plan_bench.py (Iceberg scan plans of 100,000 files), flight_bench.py (Arrow Flight),
           shuffle_spill.py (a shuffle bigger than memory, and one that loses a node),
           join_order.py (the same queries written badly: same answers, no slower),
           spread_tpch.py (all 22 TPC-H queries across N nodes == one node, and why not),
@@ -3331,6 +3331,16 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    table in it is guarded as a plain read of it is; a table's, view's or subquery's own AT in it keeps its moment
    (`query::at_read`, which reads each name inside before registering any). `cargo test --lib past_names::
    a_view_is_read_at_a_moment`; tests/forms/past.slt; `harness.py schemas`, `users` (W50)
+483. **A database attached at a moment is its database's tables read AT that moment, and nothing more** (`attach_at.rs`;
+   V4 of the views design, his yes 12-02). `ATTACH shop AS nov1 AT (VERSION | TIMESTAMP | OFFSET => …)` names this
+   database or an attached Pondra one; its moment is worked out once, on the leader (VERSION is shop's commit, up to its
+   newest; a time still to come is refused), and kept in the attachment (`ddl::Attachment::at`, `dir` empty). No lake is
+   opened for it (`ddl::sync` skips it): `query::session_reading` registers each table and view a statement names under
+   nov1 as the `"at:…"` read of `shop.t AT (…)` (`Moment::read`, `query::at_read`), by the grants that read shop's, and
+   a table made after the moment isn't there (`past::there`). Anything that takes it for a lake of its own (a write, DDL
+   into it, `nov1.t AT (…)`) is refused at `ddl::attached` (25006). The text pass leaves an ATTACH alone. Another
+   database's view through it is refused as `shop.v AT (…)` is, for now. `cargo test --lib attach_at::`,
+   `node::tests::a_database_is_attached_as_it_was_at_a_moment`
 
 484. **A statement says the bucket requests it made** (`requests.rs`, the catalog's measure, his 12-02 pick). The lake's
    store (`store::Counted`) counts each read (a HEAD too), list, write and delete into its node's metrics and into the
@@ -3354,6 +3364,37 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    a WAL file, so a one-off writer, an older release or a crashed leader's last commits shut it out whoever wrote them.
    Anything else, or any failure, opens SlateDB as before. The newest two are kept. Two round trips where SlateDB's open
    waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
+486. **A query wrapped whole answers in its own order** (`wrap_order.rs`, L2's doors' `AT` wrap). `SELECT * FROM (q) AS s`
+   or `SELECT * FROM (q) AT (…) AS s`, with nothing else around it, says q's ORDER BY again outside (a selected key by its
+   column, a position as it is, another key selected under `__pondra_order_N` and left out by `* EXCLUDE`), because
+   DataFusion drops a derived table's ORDER BY without a LIMIT. q keeps its own, so its LIMIT takes the same rows. Left as
+   it is where that can't be said outside (DISTINCT or a set operation with a key it doesn't select, a key naming one of
+   q's aliases inside an expression, WITH FILL, renamed columns). A front tree pass after the expander (a view named
+   alone), before `past_names`. `cargo test --lib wrap_order`
+487. **Every pinned statement takes the path `tests/paths/choices.txt` says** (`chosen.rs`, P1, step 8). The phase that
+   answered it (a key lookup, remembered, a run), here or spread (and the shuffle), and its plan's choices: each scan
+   (hot, a file format, the log tail; filtered, a dynamic filter (a join's keys, a top n's bound), a first n), join (kind, partition mode, whether it
+   filters its probe side), sort or top n, aggregate (its input's order) and operator of ours, without the numbers that
+   move from run to run, as a warm node takes it (the statements run until two runs agree, the hot columns they started
+   loading loaded and the answers they left remembered let go in between). Noted where each is made, only while `chosen::recorded` runs (one task-local lookup otherwise).
+   A change that flips one fails `every_statement_takes_its_pinned_path`, showing the flipped statements; review them,
+   then `PONDRA_BLESS=1` writes the file and its PR says why. New statements go in `tests/paths/statements.sql`.
+488. **Background work takes a share of a busy node, all of an idle one** (`pace.rs`, R1a, step 11). Each merge,
+   compaction, squash, history merge and purge is timed as a slice (`pace::slice`); when the node's foreground moved
+   meanwhile (statements begun or ended, rows taken in), merges and compactions wait d·(1−s)/s before the next
+   (`PONDRA_BACKGROUND_SHARE`, s = 0.25). The wait is never a sleep:
+   `tier::maintain` leaves them to a later round (`Pacer::due`). Folds, purges, CHECKPOINT, struct-id rewrites and a table
+   fallen behind (16+ small files or generations, `tier::behind`) never wait. A slice that starts beside the foreground
+   (it moved during the last slice or since) also plans on that share of the node's partitions (`pace::partitions`,
+   round(n·s), at least 1), so a compaction leaves the foreground about 3/4 of the cores; an idle node's slice plans on
+   all of them. Gate: `python3 tools/harness.py compacting` (a commit's p99 beside a big compaction within 10% of its
+   p99 alone, or 50 ms; key lookups' and a dashboard's within 2x). `cargo test --lib pace merges_wait`
+489. **A merge or compaction never holds the lake's lock while it runs** (`tier::maintain`, R1b, step 11). A tiering
+   round lets the lock go after its folds, purges and first publish; each table's merge reads its files as its entry
+   named them and takes the lock only to swap them (`Swap::onto`): every file it read still there with the same record,
+   and the table's key, columns, combining and publishing the same, or it is let go and its files deleted. So no commit
+   waits for a big compaction. One round's merges at a time (`App::merging`); CHECKPOINT, and a table with struct ids to
+   check or history to tidy, do it all under the lock. `cargo test --lib a_merge_runs_outside`
 
 ```bash
 cargo build --release
@@ -3505,6 +3546,7 @@ python3 tools/spread_tpch.py --expect 22 [--broadcast-mb 0]  # TPC-H SF1 on 3 no
 python3 tools/skew_check.py                     # a hot join key: same answers, the busiest node's work shared out
 python3 tools/harness.py flight                # Arrow Flight (pyarrow) and Flight SQL (ADBC): exactly-once DoPut, SQL, the log stream
 python3 tools/metadata_bench.py [--files 1000000]   # a million files: commits, pruning, a restart, 3 nodes
+python3 tools/plan_bench.py [--files 100000] [--versions 1000]   # Iceberg scans planned on the server vs PyIceberg's own planning
 python3 tools/flight_bench.py                  # Flight in, out, and the log as a stream
 python3 tools/kafka_bench.py [--flag ack=replicated] [--kafka ~/kafka_2.13-4.3.1]   # Kafka ingest throughput and latency, 3 nodes; --kafka: the same producers into an Apache Kafka broker
 python3 tools/kafka_bench.py --s3 --steady 30 [--nodes 3]   # a steady 30 MiB/s through the Kafka port: the bucket's requests a second by class and dollars a month on S3 and R2

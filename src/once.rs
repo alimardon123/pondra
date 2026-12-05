@@ -62,8 +62,8 @@ pub(crate) fn final_options(o: &Options, each: &str) -> Result<()> {
     if !o.expect.is_empty() {
         return Err(coded("0A000", format!("EMIT FINAL keeps {each}: put checks on a view of the rows before it")));
     }
-    if !(matches!(o.refresh, None | Some(Refresh::Incremental)) && o.lag_secs.is_none()) {
-        return Err(coded("0A000", format!("EMIT FINAL keeps {each}, from the rows as they come: not by key, run whole or with a lag")));
+    if !(matches!(o.refresh, None | Some(Refresh::Incremental)) && o.lag_secs.is_none() && o.moves.is_empty()) {
+        return Err(coded("0A000", format!("EMIT FINAL keeps {each}, from the rows as they come: not by key, run whole or on a schedule")));
     }
     Ok(())
 }
@@ -91,6 +91,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
         if !src.columns().any(|(n, t)| *n == hop.time && t.starts_with("Timestamp")) {
             return Err(coded("42804", format!("HOP({}, …): a timestamp column of {source}", hop.time)));
         }
+        crate::format::require(lake, crate::format::WINDOWS, "a sliding window (HOP)").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
         let once = Once { into: name.to_string(), column: hop.start, time: hop.time, bucket: hop.bucket, lateness_secs: o.lateness_secs, idle_secs: o.idle_secs, hop: Some(hop.hop) };
         return Box::pin(crate::views::made(lake, &open(name), &panes, &panes, Options { keep: Some(once), from: o.from.clone(), ..Default::default() }, scope)).await;
     }

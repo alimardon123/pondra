@@ -57,13 +57,57 @@ pub struct Rerun {
     /// Asked for (`refresh = 'by key' | 'full'` or a `lag`), not chosen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asked: bool,
-    /// At most one run a lag (`lag = '1 minute'`).
+    /// At most one run a lag (`SCHEDULE '1 minute'`, or the older `lag = '1 minute'`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lag_secs: Option<u64>,
+    /// When it moves, if not as its tables change (M17): at a schedule's ticks, or after tasks.
+    #[serde(default, skip_serializing_if = "Moves::is_empty")]
+    pub moves: Moves,
+    /// `ALTER MATERIALIZED VIEW … SUSPEND` (M17): no run until RESUME, but one `REFRESH` asks for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suspended: bool,
     /// The tables of this lake a view kept by key joins under its windows, its source among them
     /// (each auction's winning bid: auction and bid), when it does. A change to one starts a run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub joins: Vec<String>,
+}
+
+/// When a view that runs its query again moves, if not as its tables change (M17): `SCHEDULE 'cron 0 2 * * * UTC'`, at
+/// each tick (when something it reads changed since its last run, or it is timed), or `AFTER load [, …]`, once the
+/// tasks it follows have each ended well in a run of their graph. Neither: as its tables change (at most once a lag).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Moves {
+    /// The schedule as written (`runs::every`), a cron one: one of seconds is a lag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    /// The tasks it runs after, this lake's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+}
+
+impl Moves {
+    pub fn is_empty(&self) -> bool { self.cron.is_none() && self.after.is_empty() }
+
+    /// The words that say it, as CREATE takes them (`SCHEDULE '…'`, `AFTER a, b`), with a lag's: None for neither.
+    pub fn words(&self, lag_secs: Option<u64>) -> Option<String> {
+        match (&self.cron, &self.after[..], lag_secs) {
+            (Some(c), _, _) => Some(format!("SCHEDULE {}", crate::text::literal(c))),
+            (None, [_, ..], _) => Some(format!("AFTER {}", self.after.iter().map(|a| crate::objects::ident(a)).collect::<Vec<_>>().join(", "))),
+            (None, [], Some(s)) => Some(format!("SCHEDULE '{}'", every_words(s))),
+            (None, [], None) => None,
+        }
+    }
+}
+
+/// A lag as a schedule says it: `1 minute`, `90 seconds`, `2 hours`.
+fn every_words(secs: u64) -> String {
+    let (n, unit) = match secs {
+        s if s % 86_400 == 0 => (s / 86_400, "day"),
+        s if s % 3600 == 0 => (s / 3600, "hour"),
+        s if s % 60 == 0 => (s / 60, "minute"),
+        s => (s, "second"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 /// What a full run reads.
@@ -603,8 +647,17 @@ pub(crate) async fn table_columns(lake: &Lake, sql: &str, ctx: &datafusion::prel
 /// Make view `name` run again by key or whole (leader only): its table gets the query's columns,
 /// and its first run works every group out (`ddl::settle` waits for it). `why`: None when asked.
 #[allow(clippy::too_many_arguments)]
-pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: How, why: Option<String>, lag_secs: Option<u64>, from: Vec<String>, written: Option<String>, scope: &crate::rights::Scope) -> Result<()> {
+pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: How, why: Option<String>, lag_secs: Option<u64>, mut moves: Moves, from: Vec<String>, written: Option<String>, scope: &crate::rights::Scope) -> Result<()> {
     let asked = why.is_none();
+    for a in moves.after.iter_mut() {
+        *a = crate::ddl::local(lake, a).with_context(|| format!("AFTER {a}: not this lake's"))?;
+        if lake.cat.get::<crate::runs::Task>(&crate::runs::task_key(a)).await?.is_none() {
+            return Err(coded("42704", format!("AFTER {a}: no task {a} (CREATE TASK {a} SCHEDULE … AS …)")));
+        }
+    }
+    if !moves.is_empty() {
+        crate::format::require(lake, crate::format::MOVES, "a view that moves at a schedule's ticks or after tasks (SCHEDULE, AFTER)").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
+    }
     let (keys, joins, full, reason) = match how {
         How::ByKey => {
             let keys = keys(plan).map_err(|e| anyhow::anyhow!("{name} can't be kept by key: {e:#}. refresh = 'full' runs its query whole again"))?;
@@ -631,7 +684,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     let ctx = crate::query::session_for(lake, sql, "", None, scope).await?; // (the table's columns are the types the query runs with)
     let (columns, sql_types) = table_columns(lake, sql, &ctx, plan, scope).await?;
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.tiered = lake.visible(); entry };
-    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, joins };
+    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins };
     let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (crate::views::view_key(name), json(&view))], &[]).await
 }
@@ -745,6 +798,8 @@ struct Pace {
     /// Those waiting in `REFRESH MATERIALIZED VIEW` (`refresh_here`): its next run starts at once, past its pace,
     /// and tells each how it went.
     asked: Vec<Asked>,
+    /// The tick (ms), or run of the graph it follows, it last moved for (`Moves`; 0: none here yet).
+    tick: u64,
 }
 
 /// How an asked run went, for its `REFRESH`.
@@ -816,8 +871,10 @@ impl Turn {
     }
 }
 
-/// `changed`: the newest commit that changed a table the view follows, and when it was made.
-fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>) -> Option<Turn> {
+/// `changed`: the newest commit that changed a table the view follows, and when it was made. `tick`, for a view that moves
+/// at a schedule's ticks or after tasks (`Moves`): the latest tick, or run of their graph, that it may move for. `first`:
+/// such a view has never run, so it runs now, filling it as CREATE waits for (`ddl::filled`), with every tick up to now.
+fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>, tick: Option<u64>, first: bool) -> Option<Turn> {
     let kept = lake.state::<Kept>().ok()?;
     let mut pace = kept.pace.lock().unwrap();
     let p = pace.entry(view.to_string()).or_default();
@@ -834,13 +891,27 @@ fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>) -> Opti
     let overtaken = |ms: u64| !p.early || ms <= p.ended; // (after an early run, a change made while it ran)
     let still = changed.is_some_and(|(n, ms)| n > p.upto && crate::log::now_ms().saturating_sub(ms) >= STILL.as_millis() as u64 && overtaken(ms));
     p.asked.retain(|a| !a.is_closed()); // (a REFRESH that stopped waiting asks nothing)
-    let asked = !p.asked.is_empty(); // (REFRESH: now, past its lag and its pace)
-    if p.running || !(asked || paced || still && since.is_none_or(|s| s >= (p.took * 2).max(least))) {
+    let asked = !p.asked.is_empty(); // (REFRESH: now, past its lag, its pace and its schedule)
+    let ticked = tick.filter(|&t| t > p.tick); // (a tick, or a run of the graph it follows, it hasn't moved for)
+    let moves = match r.moves.is_empty() {
+        _ if r.suspended => asked, // (held still: only a REFRESH runs it)
+        true => asked || paced || still && since.is_none_or(|s| s >= (p.took * 2).max(least)),
+        false => asked || ticked.is_some() || first, // (then only: never as its tables change)
+    };
+    if p.running || !moves {
         return None;
     }
     p.early = !paced;
+    p.tick = match first {
+        true => tick.map_or(p.tick, |t| t.max(p.tick)), // (its first run reads every tick's rows there are now)
+        false => ticked.unwrap_or(p.tick),
+    };
     let every = r.lag_secs.map_or(TIMED, Duration::from_secs);
-    let due = r.full.as_ref().is_some_and(|f| f.timed) && (asked || p.timed.is_none_or(|t| t.elapsed() >= every));
+    let timely = match r.moves.is_empty() {
+        true => p.timed.is_none_or(|t| t.elapsed() >= every),
+        false => ticked.is_some(),
+    };
+    let due = r.full.as_ref().is_some_and(|f| f.timed) && (asked || timely);
     (p.running, p.started) = (true, Some(Instant::now()));
     if due {
         p.timed = p.started;
@@ -878,7 +949,14 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
     }
     look(lake).await?;
     for (name, v) in views {
-        let Some(turn) = turn(lake, &name, v.rerun.as_ref().expect("filtered"), last_change(lake, &follows(&v))) else { continue };
+        let r = v.rerun.as_ref().expect("filtered");
+        let tick = match (&r.moves.cron, &r.moves.after[..]) {
+            (Some(cron), _) => cron_tick(lake, &name, cron).await?,
+            (None, [_, ..]) => crate::runs::ended_well(lake, &r.moves.after).await?,
+            (None, []) => None,
+        };
+        let first = !r.moves.is_empty() && lake.cat.get::<u64>(&producer_key(&producer(&name))).await?.is_none();
+        let Some(turn) = turn(lake, &name, r, last_change(lake, &follows(&v)), tick, first) else { continue };
         let (app, seq) = (app.clone(), seq.clone());
         lake.node.tasks.aside(crate::spawns::Node, async move { // (the node's own work, as a view's refresh is: `auth::as_node`)
             let r = crate::views::bounded(run(&app, &seq, &name, &v, &turn)).await;
@@ -938,6 +1016,23 @@ pub async fn refresh(app: &crate::app::App, name: &str, who: crate::routines::Wh
     done()
 }
 
+/// Leader: `ALTER MATERIALIZED VIEW name SUSPEND | RESUME` (M17). A view that runs its query again holds still, as a task
+/// does: its pace stays (the same view, its id kept), and a `REFRESH` still runs it. One kept in each write's commit moves
+/// with every commit: refused (0A000) until the lake's versions are its kept state.
+pub async fn suspend(lake: &Lake, name: &str, suspended: bool) -> Result<serde_json::Value> {
+    let key = crate::views::view_key(name);
+    let mut v = lake.cat.get::<View>(&key).await?.ok_or_else(|| coded("42P01", format!("no materialized view {name}")))?;
+    let Some(r) = v.rerun.as_mut() else {
+        return Err(coded("0A000", format!("{name} is kept from each write's rows, in its commit, so it moves with every commit (holding such a view still comes in a later release); refresh = 'full' makes one that runs its query again, which SUSPEND holds")));
+    };
+    if suspended {
+        crate::format::require(lake, crate::format::SUSPENDED, "a suspended view").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
+    }
+    r.suspended = suspended;
+    lake.cat.commit(vec![(key, json(&v))], &[]).await?;
+    Ok(serde_json::json!({"view": name, "suspended": suspended}))
+}
+
 /// Leader: `REFRESH MATERIALIZED VIEW name`'s ask (`Ddl::RefreshView`). The view's next run starts at once, and this waits
 /// for it, outside the lake's lock (a run takes it). A view kept in each write's commit is current: nothing to wait for.
 pub async fn refresh_here(lake: &Lake, name: &str) -> Result<serde_json::Value> {
@@ -953,6 +1048,21 @@ pub async fn refresh_here(lake: &Lake, name: &str) -> Result<serde_json::Value> 
         Ok(Err(why)) => bail!("REFRESH MATERIALIZED VIEW {name}: its run failed: {why}"),
         Err(_) => bail!("REFRESH MATERIALIZED VIEW {name}: its run stopped (the view was dropped or made again, or another node leads the lake now): try again"),
     }
+}
+
+/// The latest tick of a view's cron schedule it may move for: one after the tick it last moved for here, or, first seen
+/// here (made, or led here since), after the commit its last run was as of, so a tick that fell as the leader changed
+/// is run late rather than lost.
+async fn cron_tick(lake: &Lake, view: &str, cron: &str) -> Result<Option<u64>> {
+    let seen = lake.state::<Kept>()?.pace.lock().unwrap().get(view).map_or(0, |p| p.tick);
+    let since = match seen {
+        0 => match lake.cat.get::<u64>(&producer_key(&producer(view))).await? {
+            Some(d) => lake.cat.segments(&seg_key(d), &seg_key(d + 1)).await?.first().map_or(0, |(_, s)| s.ts_ms),
+            None => crate::log::now_ms(),
+        },
+        t => t,
+    };
+    Ok(crate::runs::latest(&crate::runs::every(cron)?, since, crate::log::now_ms()))
 }
 
 /// Brings `lake`'s tables' newest changes up to date (`Kept::changed`).
@@ -1646,6 +1756,83 @@ fn diff(meta: &TableMeta, keys: &[String], old: &[RecordBatch], new: &[RecordBat
     Ok((old, new))
 }
 
+/// The rows of `v`'s source after a change the view can't take from its rows alone (`views::rework`, M18a), as of commit
+/// `at`, of the groups the change's old and new rows touch: the source then without `old` (by `_row_id`; by key when the
+/// source is a GROUP BY view's table, whose old rows are its groups as they were) and with `new`, cut to those groups as
+/// a run by key cuts them (`semi`), in the table's columns as the view's query reads it. A key that doesn't trace to the
+/// table cuts nothing, so the view's rows of these may hold more groups: the caller keeps the touched ones.
+pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], at: u64, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
+    // (the view over its source as a plain table: how the source keeps its rows, a GROUP BY view's combining read with
+    // its markers, is the source's own, read below as of `at`)
+    let planned = crate::sys::planned(&v.sql)?;
+    let ctx = crate::query::over_ctx(lake, &v.source, crate::answer::schema(&src.sql_columns())?, vec![], &planned, scope).await?;
+    kept_as_written(&ctx);
+    let plan = crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan();
+    let k = keyed(peeled(&plan)).context("a GROUP BY view's groups")?;
+    let table = scan_of(&k.low).context("a GROUP BY view of one table")?;
+    let LogicalPlan::TableScan(t) = table else { bail!("a GROUP BY view of one table") };
+    let some = |b: &[RecordBatch]| b.iter().filter(|b| b.num_rows() > 0).cloned().collect::<Vec<_>>();
+    let shaped = |p: LogicalPlan| in_place_of(table, &p);
+    let rows = |b: &[RecordBatch]| -> Result<Option<LogicalPlan>> {
+        let b = some(b);
+        if b.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(shaped(ctx.read_batches(b)?.into_unoptimized_plan())?))
+    };
+    let union = |a: LogicalPlan, b: LogicalPlan| -> Result<LogicalPlan> { Ok(LogicalPlanBuilder::from(a).union(b)?.alias(t.table_name.clone())?.build()?) };
+    // (the groups: the lowest key node's keys over the change's rows, through the nodes under it, as `touched` reads them)
+    let Some(changed) = [rows(old)?, rows(new)?].into_iter().flatten().try_fold(None, |all: Option<LogicalPlan>, p| -> Result<_> {
+        Ok(Some(match all {
+            Some(a) => union(a, p)?,
+            None => p,
+        }))
+    })?
+    else {
+        return Ok(vec![]);
+    };
+    let low = cut_scan(&k.low, &|_: &LogicalPlan| Ok(changed.clone()))?;
+    let keys: Vec<Expr> = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}"))).collect();
+    let touched = some(&ctx.execute_logical_plan(LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?).await?.collect().await?);
+    if touched.is_empty() {
+        return Ok(vec![]);
+    }
+    let touched = scan(touched)?;
+    // (the source as of `at`, with its system columns, but the old rows; then the new ones)
+    let sys = session_for(lake, &format!("SELECT {ROW_ID} FROM {}", crate::write::sql_name(&v.source)), "", Some(at), scope).await?;
+    let then = sys.table(table_ref(&v.source)).await?.alias("__then")?;
+    let by: Vec<String> = match src.merge.is_empty() {
+        true => vec![ROW_ID.to_string()],
+        false => src.key.clone(),
+    };
+    let gone = some(old);
+    let kept = match gone.is_empty() {
+        true => then,
+        false => {
+            let ids = sys.read_batches(gone)?.select(by.iter().map(|c| ident(c)).collect::<Vec<_>>())?.alias("__old")?;
+            let on: Vec<Expr> = by.iter().map(|c| same(Expr::Column(Column::new(Some("__then"), c)), Expr::Column(Column::new(Some("__old"), c)))).collect();
+            then.join_on(ids, JoinType::LeftAnti, on)?
+        }
+    };
+    let after = shaped(kept.into_unoptimized_plan())?;
+    let after = match rows(new)? {
+        Some(n) => union(after, n)?,
+        None => after,
+    };
+    Ok(ctx.execute_logical_plan(semi(&after, &k.by, &touched)?).await?.collect().await?)
+}
+
+/// The table scan a stack of single-input nodes reads.
+fn scan_of(plan: &LogicalPlan) -> Option<&LogicalPlan> {
+    match plan {
+        LogicalPlan::TableScan(_) => Some(plan),
+        _ => match plan.inputs()[..] {
+            [one] => scan_of(one),
+            _ => None,
+        },
+    }
+}
+
 /// `l IS NOT DISTINCT FROM r`: a NULL key is a group of its own.
 fn same(l: Expr, r: Expr) -> Expr {
     Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(Box::new(l), datafusion::logical_expr::Operator::IsNotDistinctFrom, Box::new(r)))
@@ -1753,18 +1940,18 @@ mod tests {
     async fn a_view_made_again_under_its_name_starts_afresh() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-rerun-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, joins: vec![] };
+        let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), suspended: false, joins: vec![] };
         let (a, b) = (made("a"), made("b"));
-        let t = turn(&lake, "v", &a, None).expect("a's first turn");
-        assert!(turn(&lake, "v", &b, None).is_none(), "while a's run is going, b's waits for it to end");
+        let t = turn(&lake, "v", &a, None, None, false).expect("a's first turn");
+        assert!(turn(&lake, "v", &b, None, None, false).is_none(), "while a's run is going, b's waits for it to end");
         t.ended(&Err(anyhow::anyhow!("boom")));
         drop(t);
         lake.state::<Kept>()?.pace.lock().unwrap().get_mut("v").expect("a's pace").started = None; // (past a's pace)
-        let t = turn(&lake, "v", &a, None).expect("a's next turn");
+        let t = turn(&lake, "v", &a, None, None, false).expect("a's next turn");
         t.ended(&Err(anyhow::anyhow!("boom")));
         drop(t);
         assert_eq!(failing(&lake, "v", "a").as_deref(), Some("boom"));
-        let t = turn(&lake, "v", &b, None).expect("b's first turn, with none of a's backoff");
+        let t = turn(&lake, "v", &b, None, None, false).expect("b's first turn, with none of a's backoff");
         assert_eq!(failing(&lake, "v", "a"), None, "a is gone: its failures went with it");
         drop(t);
         lake.cat.close().await?;

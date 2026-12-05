@@ -29,10 +29,8 @@ pub fn router(app: App) -> Router {
         .route("/tier", post(tier_now))
         .route("/cluster/ddl", post(ddl))
         .route("/cluster/change", post(change))
-        .route("/cluster/txn", post(|State(app): State<App>, Json(c): Json<crate::txn::Commit>| async move {
-            let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
-            Ok::<_, E>(Json(crate::txn::commit_here(&app.lake, seq, &app.lock, c).await?))
-        }))
+        .route("/cluster/txn", post(txn))
+        .route("/cluster/txn/kept", post(txn)) // (one that makes, drops, alters or renames tables, or holds a keyed COPY's rows: `txn::Commit::kept`)
         .route("/cluster/checked", post(|State(app): State<App>, body: Bytes| async move {
             let seq = app.seq.clone().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
             let (table, src, batch) = crate::constraints::decode(body)?;
@@ -118,6 +116,7 @@ pub fn router(app: App) -> Router {
         .route("/cluster/visible", get(|State(app): State<App>| async move { Json(app.lake.visible()) })) // (a follower's read-your-writes: `write::seen_here`)
         .route("/cluster/committed", get(committed))
         .route("/cluster/kafka", get(|State(app): State<App>| async move { Json(crate::kafka::me(&app.lake)) }))
+        .route("/cluster/list", get(list_here)) // (a list read now, as this member answers it: `each_node`)
         .merge(crate::iceberg_rest::rest())
         .merge(crate::sharing::routes()) // (recipients sign in there with their own tokens: `sharing.rs`)
         .layer(axum::extract::DefaultBodyLimit::max(1 << 30)) // batches up to 1 GiB
@@ -125,6 +124,14 @@ pub fn router(app: App) -> Router {
         .layer(middleware::from_fn_with_state(app.clone(), used))
         .layer(middleware::from_fn_with_state(Arc::new(crate::origins::ORIGINS.clone()), crate::origins::door)) // (outermost: a preflight is answered before guard, and guard's refusals carry the headers)
         .with_state(app)
+}
+
+/// `GET /cluster/list?name=metrics&process=true`: a list read now as this member answers it, its rows as JSON, for the
+/// member a query asked (`each_node`): the whole process's rows when that member's reader is given them (`process`).
+async fn list_here(State(app): State<App>, Query(p): Query<HashMap<String, String>>) -> Result<Json<Vec<Value>>, StatusCode> {
+    let name = p.get("name").map(String::as_str).unwrap_or_default();
+    let list = crate::lists::all().iter().find(|l| l.name == name && matches!(l.rows, crate::lists::Rows::Now(_))).ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(crate::lists::rows_on(list, app.lake.as_ref(), p.get("process").is_some_and(|v| v == "true"))))
 }
 
 /// `POST /functions/<name>`: a function this lake has, run by an Arrow Flight server of your own
@@ -156,7 +163,17 @@ async fn drop_function(State(app): State<App>, Path(name): Path<String>) -> Resu
 /// (`files::keep`, ADR-035 §8).
 async fn put_file(State(app): State<App>, Path(path): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap, body: Bytes) -> Result<Response, E> {
     let if_match = headers.get("if-match").and_then(|v| v.to_str().ok());
-    Ok(filed(crate::files::put(&app.lake, &path, if_match, body, &signed_of(who)).await?))
+    Ok(filed(crate::files::put(&app.lake, &path, if_match, body, &file_changer(who)?).await?))
+}
+
+/// Whoever changes the lake's files here (`PUT`, `POST ?restore`, `DELETE`), if it may: a write to the lake where no
+/// table is named (`rights::Action::Write`), refused as every write is at every door, to a READ ONLY role and to one
+/// whose writes go to its branch (WRITES TO BRANCH), since the files are the main database's (12-05 audit H1). The
+/// page's door runs as the lake's owner (`page::lake_principal`), whom it never refuses.
+fn file_changer(who: Option<axum::Extension<crate::auth::Principal>>) -> Result<crate::auth::Principal, E> {
+    let by = signed_of(who);
+    crate::rights::may(&by, crate::rights::Action::Write, crate::rights::Object::Lake).map_err(anyhow::Error::from)?;
+    Ok(by)
 }
 
 /// A `Filed` as the node's HTTP answer: its status, its content type and, when it is the file's bytes, its version as
@@ -180,12 +197,12 @@ async fn get_file(State(app): State<App>, Path(path): Path<String>, Query(q): Qu
 
 /// `POST /files/<path>?restore=<id>`: that version made the file again (itself kept as the newest).
 async fn restore_file(State(app): State<App>, Path(path): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>, Query(q): Query<HashMap<String, String>>) -> Result<Response, E> {
-    Ok(filed(crate::files::restore(&app.lake, &path, &q, &signed_of(who)).await?))
+    Ok(filed(crate::files::restore(&app.lake, &path, &q, &file_changer(who)?).await?))
 }
 
 /// `DELETE /files/<path>`: that object gone (a writer's, as `PUT`); its versions stay. A path no file is at: 404.
 async fn delete_file(State(app): State<App>, Path(path): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>) -> Result<Response, E> {
-    Ok(filed(crate::files::remove(&app.lake, &path, &signed_of(who).name).await?))
+    Ok(filed(crate::files::remove(&app.lake, &path, &file_changer(who)?.name).await?))
 }
 
 /// `GET /sessions/{id}/python`: the variables a session's Python holds, as the console's panel
@@ -650,8 +667,8 @@ async fn bucket(State(app): State<App>, Query(p): Query<BucketParams>) -> Result
 }
 
 /// A join's build keys, merged over every member, for a probe step of a shuffle whose steps run at once (`spmd::told`).
-async fn shuffle_filter(State(app): State<App>, Query(p): Query<FilterParams>, Json(keys): Json<crate::join_filters::Sent>) -> Result<Json<()>, E> {
-    crate::spmd::told(&app.lake, &p.id, p.step, Some(&keys))?;
+async fn shuffle_filter(State(app): State<App>, Query(p): Query<FilterParams>, Json(keys): Json<Option<crate::join_filters::Sent>>) -> Result<Json<()>, E> {
+    crate::spmd::told(&app.lake, &p.id, p.step, keys.as_ref())?;
     Ok(Json(()))
 }
 
@@ -887,6 +904,7 @@ async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap,
     if !p.producer.is_empty() && p.seq == 0 {
         return Err(E(anyhow::anyhow!(crate::log::SEQ_FROM_1))); // (0 is "nothing yet": its batch would be taken for a retry)
     }
+    let name = &crate::path::table(&app.lake, name).await?; // (an agent's `t` is its branch's: step 6 piece 6d-2)
     let writer = crate::writer::Writer::open(app, None, name, crate::rules::How::Load, crate::writer::Ask::Load { deletes: false }).await?; // (the caller's rights first: `writer::may`)
     let (meta, rules) = (writer.meta(), writer.rules());
     let schema = rules.schema.clone(); // (rows come under SQL's names; the log keeps stored ones: ADR-022)
@@ -1109,6 +1127,12 @@ async fn create_view(State(app): State<App>, Path(name): Path<String>, Query(mut
 }
 
 /// An UPDATE, DELETE or MERGE a follower's SQL asked for (`change.rs`): `[sql, job]`.
+/// Leader: a transaction's writes from a follower, one commit (ADR-036 §5).
+async fn txn(State(app): State<App>, Json(c): Json<crate::txn::Commit>) -> Result<Json<Value>, E> {
+    let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
+    Ok(Json(crate::txn::commit_here(&app.lake, seq, &app.lock, c).await?))
+}
+
 async fn change(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json((sql, job, sent)): Json<(String, String, crate::change::Sent)>) -> Result<Json<Value>, E> {
     let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
     let _guard = app.lock.lock().await;
@@ -1195,7 +1219,12 @@ async fn lookup(State(app): State<App>, who: Option<axum::Extension<crate::auth:
         // Upsert table: the newest version of the key wins (no window over the whole table).
         true => format!("SELECT * FROM (SELECT {cols} FROM __raw WHERE {where_} ORDER BY {}\"_ord\" DESC LIMIT 1){}", meta.order.as_ref().map(|o| format!("\"{o}\" DESC NULLS LAST, ")).unwrap_or_default(), crate::query::live(&meta)),
         // Merge table: combine that key's partial rows.
-        false => format!("{} ", latest_sql(&meta, "__raw", false, false)).replace(" GROUP BY ", &format!(" WHERE {where_} GROUP BY ")),
+        false if !meta.resets => format!("{} ", latest_sql(&meta, "__raw", false, false)).replace(" GROUP BY ", &format!(" WHERE {where_} GROUP BY ")),
+        // (one with markers, `_reset`: the key's rows, then combined as every read combines them)
+        false => {
+            ctx.register_table("__key", ctx.sql(&format!("SELECT * FROM __raw WHERE {where_}")).await?.into_view())?;
+            latest_sql(&meta, "__key", false, false)
+        }
     };
     let shown = |b: &RecordBatch| b.project(&(0..b.num_columns()).filter(|&i| b.schema().field(i).name() != "_deleted").collect::<Vec<_>>());
     let batches = ctx.sql(&sql).await?.collect().await?.iter().map(|b| meta.to_logical(&shown(b)?).and_then(in_order)).collect::<anyhow::Result<Vec<_>>>()?;
@@ -1399,15 +1428,20 @@ async fn watch(State(app): State<App>, Path(name): Path<String>, Query(p): Query
     let marks = p.marks;
     let node = app.lake.node.clone(); // (its door closing ends the watch: `Drain::endless`)
     let lake = app.lake.clone();
-    let rows = crate::follow::rows(app.lake.clone(), name.clone(), after, kind).then(move |step| {
+    let rows = crate::follow::steps(app.lake.clone(), name.clone(), after, kind).then(move |step| {
         let (lake, name) = (lake.clone(), name.clone());
         async move {
-            let (rows, now) = step?;
-            let mut b = ndjson(&sql_ordered(&lake, &name, rows).await?)?; // (a table that moved a column: SQL's order)
-            if marks && !b.is_empty() {
-                b.extend(format!("{{\"_after\":{now}}}\n").into_bytes());
-            }
-            Ok::<_, anyhow::Error>(b)
+            let crate::follow::Step { rows, from, to } = step?;
+            // (written once for every watch at this step: `follow::Shared`; a table that moved a column in SQL's order)
+            let write = {
+                let (lake, name) = (lake.clone(), name.clone());
+                move || async move { Ok::<_, anyhow::Error>(bytes::Bytes::from(ndjson(&sql_ordered(&lake, &name, rows).await?)?)) }
+            };
+            let lines = lake.state::<crate::follow::Watched>()?.0.once(&lake, &name, (from, to, kind), bytes::Bytes::len, write).await?;
+            Ok::<_, anyhow::Error>(match marks && !lines.is_empty() {
+                true => bytes::Bytes::from([lines.as_ref(), format!("{{\"_after\":{to}}}\n").as_bytes()].concat()),
+                false => lines,
+            })
         }
     });
     let rows = futures::TryStreamExt::map_err(rows, |e| std::io::Error::other(e.to_string())).filter(|c| std::future::ready(!matches!(c, Ok(b) if b.is_empty())));
@@ -1422,6 +1456,7 @@ async fn sql_ordered(lake: &crate::store::Lake, table: &str, batches: Vec<Record
 }
 
 fn ndjson(batches: &[RecordBatch]) -> anyhow::Result<Vec<u8>> { crate::answer::json_lines(batches) }
+
 
 async fn tier_now(State(app): State<App>) -> Result<Json<Value>, E> {
     Ok(Json(j!({"rows_tiered": app.tier_all(0).await?})))

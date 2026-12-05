@@ -28,6 +28,7 @@ mod sentences;
 mod moments;
 mod round;
 mod rules;
+mod sums;
 mod text;
 mod xpath;
 mod xml;
@@ -39,6 +40,56 @@ pub use functions::{spark_functions, SPARK};
 /// expression where Pondra's statement has one: pondra.spark's `F.expr`, `selectExpr` and `filter` text). `databricks`
 /// names it too, as DataFusion's dialect setting does.
 pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "spark", names: &["databricks"], parse: statements, zoned: Some(statements_in), inline: Some("spark_sql"), expr: Some("spark_expr"), about: "Spark SQL" };
+
+/// `spark_sql_text(text[, zone])`: Spark SQL's statements as Pondra's SQL text, read as a Spark session reads them
+/// (`statement::in_language_at`: Pondra's own statements as written), in the session's time zone where one is given.
+/// pondra.spark's `spark.sql` runs a statement that isn't a query (INSERT, CREATE TABLE … AS, UPDATE, MERGE) as this text,
+/// so a write reads text, parts and fields in the zone as its queries do (12-04 audit H3).
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SparkSqlText {
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl SparkSqlText {
+    pub(crate) fn new() -> Self {
+        use datafusion::arrow::datatypes::DataType::Utf8;
+        use datafusion::logical_expr::{Signature, Volatility};
+        SparkSqlText { signature: Signature::one_of(vec![datafusion::logical_expr::TypeSignature::Exact(vec![Utf8]), datafusion::logical_expr::TypeSignature::Exact(vec![Utf8, Utf8])], Volatility::Immutable) }
+    }
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for SparkSqlText {
+    fn name(&self) -> &str {
+        "spark_sql_text"
+    }
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+    fn return_type(&self, _: &[datafusion::arrow::datatypes::DataType]) -> datafusion::common::Result<datafusion::arrow::datatypes::DataType> {
+        Ok(datafusion::arrow::datatypes::DataType::Utf8)
+    }
+    fn invoke_with_args(&self, args: datafusion::logical_expr::ScalarFunctionArgs) -> datafusion::common::Result<datafusion::logical_expr::ColumnarValue> {
+        use datafusion::arrow::array::{Array, AsArray, StringArray};
+        let n = args.number_rows;
+        let texts = args.args[0].to_array(n)?;
+        let zones = args.args.get(1).map(|z| z.to_array(n)).transpose()?;
+        let (texts, zones) = (texts.as_string::<i32>(), zones.as_ref().map(|z| z.as_string::<i32>()));
+        let mut out = Vec::with_capacity(n);
+        for r in 0..n {
+            if texts.is_null(r) || zones.is_some_and(|z| z.is_null(r)) {
+                out.push(None);
+                continue;
+            }
+            let (text, zone) = (texts.value(r), zones.map(|z| z.value(r)));
+            if let Some(z) = zone {
+                zones::zone(z).map_err(|why| crate::codes::for_datafusion(crate::codes::coded("22023", format!("spark_sql_text: {why}"))))?;
+            }
+            let read = crate::statement::in_language_at(LANGUAGE.name, text, zone).map_err(crate::codes::for_datafusion)?;
+            out.push(Some(read.unwrap_or_else(|| text.to_string())));
+        }
+        Ok(datafusion::logical_expr::ColumnarValue::Array(std::sync::Arc::new(StringArray::from(out))))
+    }
+}
 
 /// The front's look of this module (`passes.rs`): `spark_sql` or `spark_expr` in the text means its tree pass may have a
 /// query or an expression to inline.
@@ -92,6 +143,11 @@ fn turned(text: &str, zone: Option<&str>) -> Result<Vec<ast::Statement>> {
     let mut t = Turn { names: &spark_functions().names, zone };
     if let ControlFlow::Break(e) = crate::walk::visit_mut(&mut stmts, &mut t) {
         return Err(e);
+    }
+    if let Some(z) = zone {
+        for s in stmts.iter_mut() {
+            zones::written(s, z)?; // (what a write gives a TIMESTAMP column, read in the zone too: 12-05 audit H3)
+        }
     }
     Ok(stmts)
 }
@@ -261,6 +317,24 @@ fn indexed(a: &ast::AccessExpr) -> bool {
     }
 }
 
+/// A number as written, or as the turn writes one (`1e10`'s `CAST(1e10 AS DOUBLE)`): its minus sign stays its own.
+fn number(x: &Expr) -> bool {
+    match x {
+        Expr::Value(v) => matches!(v.value, ast::Value::Number(..)),
+        Expr::Cast { expr, .. } => matches!(&**expr, Expr::Value(v) if matches!(v.value, ast::Value::Number(..))),
+        Expr::Nested(x) => number(x),
+        _ => false,
+    }
+}
+
+/// An operand as a call's argument: its parentheses go, as the call's own hold it (`-(-k)`'s `negative(negative(k))`).
+fn bare(x: &Expr) -> Expr {
+    match x {
+        Expr::Nested(x) => bare(x),
+        x => x.clone(),
+    }
+}
+
 /// One expression, its parts turned already: Spark's meaning as Pondra's SQL (None: as it is).
 fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
     let spark = |name: &str| names.get(name).cloned();
@@ -281,6 +355,25 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
             *op = UnaryOperator::Not;
             None
         }
+        // (a lambda prints as Spark writes one, `x -> …`: Pondra's SQL reads DuckDB's `LAMBDA x: …` as that arrow, so a
+        // body the turn changed prints as a text that reads back to it)
+        Expr::Lambda(l) if matches!(l.syntax, ast::LambdaSyntax::LambdaKeyword) => {
+            l.syntax = ast::LambdaSyntax::Arrow;
+            None
+        }
+        // (Spark's `+`, `-` and `*` raise where whole numbers overflow, as ANSI's do: `spark_add`…, `functions::TryArith`;
+        // and `-x` is Spark's `negative`, which does too. A number's own minus sign stays a literal's.)
+        Expr::BinaryOp { left, op: op @ (BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply), right } => {
+            let f = match op {
+                BinaryOperator::Plus => "spark_add",
+                BinaryOperator::Minus => "spark_subtract",
+                _ => "spark_multiply",
+            };
+            Some(crate::text::function(f, vec![bare(left), bare(right)]))
+        }
+        Expr::UnaryOp { op: UnaryOperator::Minus, expr: x } if !number(x) => {
+            Some(crate::text::function(&spark("negative").unwrap_or_else(|| "negative".into()), vec![bare(x)]))
+        }
         Expr::BinaryOp { left, op: BinaryOperator::MyIntegerDivide, right } => Some(expr(&format!("CAST(pondra_truncate(({left}) / ({right})) AS BIGINT)"))?), // (DIV: a whole number, toward zero: the cut first, as Pondra's cast would round)
         // (Spark's cast to an integer cuts a fraction toward zero; Pondra's would round it, so the cut goes in first)
         Expr::Cast { kind, expr: x, data_type, array: false, format: None } if whole_number(data_type) => {
@@ -293,6 +386,9 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
         // (Spark's `/` is always fractional, and two DECIMALs have Spark's places: `spark_divide`, `divide.rs`)
         Expr::BinaryOp { left, op: BinaryOperator::Divide, right } => Some(expr(&format!("{}({left}, {right})", crate::divide::SPARK_NAME))?),
         Expr::BinaryOp { left, op: BinaryOperator::Spaceship, right } => Some(expr(&format!("({left}) IS NOT DISTINCT FROM ({right})"))?),
+        // (Spark's `^` is a bitwise XOR, Pondra's a power as in Postgres and DuckDB: the XOR as | and &, exactly, the two
+        // never overflowing apart)
+        Expr::BinaryOp { left, op: BinaryOperator::BitwiseXor, right } => Some(expr(&format!("((({left}) | ({right})) - (({left}) & ({right})))"))?),
         Expr::RLike { negated, expr: x, pattern, .. } => Some(expr(&format!("{}regexp_like({x}, {pattern})", if *negated { "NOT " } else { "" }))?),
         // (Spark's `a[i]`: an array's element from 0, an error past its end, or a map's value at the key: `spark_subscript`;
         // a struct's field by its name in quotes, `s['f']`, stays as it is)
@@ -582,15 +678,16 @@ mod tests {
     fn spark_becomes_pondra() {
         let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
         assert_eq!(q(r#"SELECT "a", `b c` FROM t WHERE !x AND y <=> 1"#), r#"SELECT 'a' AS "a", `b c` FROM t WHERE NOT x AND (y) IS NOT DISTINCT FROM (1)"#);
+        assert_eq!(q("SELECT 5 ^ 3 AS x"), "SELECT (((5) | (3)) - ((5) & (3))) AS x"); // (Spark's XOR, not Pondra's power, D1)
         // (a select's generator: the marker its columns are written out from, by the source's type, `generate::MARKER`)
         assert_eq!(q("SELECT explode(xs) FROM t"), "SELECT spark_generator('explode', make_array(), xs) FROM t");
         assert_eq!(q("SELECT explode(m) AS (k, v), inline_outer(s) AS x FROM t"), "SELECT spark_generator('explode', make_array('k', 'v'), m), spark_generator('inline_outer', make_array('x'), s) FROM t");
-        assert_eq!(q("SELECT 1e10 AS d, -2.5E-3 AS e, 2.5 AS m FROM t"), "SELECT CAST(1e10 AS DOUBLE) AS d, -CAST(2.5E-3 AS DOUBLE) AS e, 2.5 AS m FROM t");
+        assert_eq!(q("SELECT 1e10 AS d, -2.5E-3 AS e, 2.5 AS m FROM t"), "SELECT CAST(1e10 AS DOUBLE) AS d, -CAST(2.5E-3 AS DOUBLE) AS e, 2.5 AS m FROM t"); // (a number's own `-` stays its own, a DOUBLE's written as a cast too)
         assert_eq!(q("SELECT MAP() AS m, map(1, 2) AS n FROM VALUES (map()) AS t(x)"), "SELECT map(make_array(), make_array()) AS m, map(1, 2) AS n FROM (VALUES (map(make_array(), make_array()))) AS t (x)"); // (an empty map)
         assert_eq!(q("SELECT id FROM RANGE(10)"), "SELECT id FROM (SELECT value AS id FROM range(10)) AS range"); // (Spark's range: `id`)
         // (an array's [i] from 0, ANSI's error past its end: spark_subscript; a name in quotes, a struct's field, as it is)
         assert_eq!(q("SELECT a[0] AS x, a[1][i + 1] AS y, m['k'] AS z, s['f'].g AS w FROM t"),
-                   "SELECT spark_subscript(a, 0) AS x, spark_subscript(spark_subscript(a, 1), i + 1) AS y, m['k'] AS z, s['f'].g AS w FROM t");
+                   "SELECT spark_subscript(a, 0) AS x, spark_subscript(spark_subscript(a, 1), spark_add(i, 1)) AS y, m['k'] AS z, s['f'].g AS w FROM t");
         // (grouping_id(): the GROUP BY's columns, each once, named as Spark names it; decode's CASE form, NULL matching NULL)
         assert_eq!(q("SELECT c2, grouping_id(), grouping_id(c3) AS g FROM t GROUP BY CUBE(c2, c3)"),
             r#"SELECT c2, CAST(grouping(c2, c3) AS BIGINT) AS "grouping_id()", CAST(grouping(c3) AS BIGINT) AS g FROM t GROUP BY CUBE (c2, c3)"#);
@@ -634,7 +731,8 @@ mod tests {
         assert_eq!(q("SELECT a.id, v.x FROM t a LATERAL VIEW OUTER explode(a.xs) v AS x"),
             "SELECT a.id, a.x FROM (SELECT a.*, unnest(CASE WHEN cardinality(a.xs) > 0 THEN a.xs ELSE make_array(NULL) END) AS x FROM t a) AS a");
         assert!(super::statements("SELECT * FROM a JOIN b LATERAL VIEW explode(xs) v AS x").is_err());
-        assert_eq!(q("SELECT - -k AS m, - - -1 AS n, 2 - -k AS o FROM t"), "SELECT -(-k) AS m, -(-(-1)) AS n, 2 - -k AS o FROM t"); // (a sign's sign: `--` would be a comment)
+        assert_eq!(q("SELECT - -k AS m, - - -1 AS n, 2 - -k AS o FROM t"), "SELECT negative(negative(k)) AS m, negative(negative(-1)) AS n, spark_subtract(2, negative(k)) AS o FROM t"); // (`-x` is Spark's `negative` and `-` is `spark_subtract`, which raise on overflow; a number's own sign stays)
+        assert_eq!(q("SELECT a + b AS s, a - b * c AS d, -a AS n, -1 AS m, sum(a) AS t FROM t"), "SELECT spark_add(a, b) AS s, spark_subtract(a, spark_multiply(b, c)) AS d, negative(a) AS n, -1 AS m, spark_sum(a) AS t FROM t"); // (Spark's `+`, `-`, `*`, `-x` and `sum`: `TryArith::strict`, `negative`, `sums.rs`)
         let hex = super::statements(r"SELECT X'\'' AS b").unwrap_err(); // (Spark's \' read into a hex literal: its quote would print past its end)
         assert_eq!((crate::codes::of(&hex), q("SELECT X'0aFF' AS b")), ("42601", "SELECT X'0aFF' AS b".to_string()));
         assert_eq!(q("INSERT INTO t SELECT a DIV 2 AS h FROM s WHERE b = \"x\""), "INSERT INTO t SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) AS h FROM s WHERE b = 'x'"); // (a statement's queries are turned too)
@@ -660,8 +758,39 @@ mod tests {
                      CAST(spark_wall(now(), {z}) AS DATE) AS c, spark_make_timestamp(2014, 12, 28, 6, 30, 45.887, {z}) AS m, spark_wall(spark_timestamp(s, {z}), 'Asia/Seoul') AS g FROM t"));
         // (a column Spark names by its text keeps that name)
         assert_eq!(q("SELECT hour(ts) FROM t"), format!("SELECT hour({w}) AS \"hour(ts)\" FROM t"));
+        // (text or a date compared with a TIMESTAMP is read in the zone as Spark reads it: each side that may be one, `spark_compared`)
+        assert_eq!(q("SELECT * FROM t WHERE ts >= '2024-03-01'"), format!("SELECT * FROM t WHERE ts >= spark_compared('2024-03-01', ts, {z})"));
+        assert_eq!(q("SELECT * FROM t WHERE ts BETWEEN '2024-03-01' AND DATE '2024-03-02'"),
+            format!("SELECT * FROM t WHERE ts BETWEEN spark_compared('2024-03-01', ts, {z}) AND spark_compared(DATE '2024-03-02', ts, {z})"));
+        assert_eq!(q("SELECT * FROM t WHERE ts IN ('2024-03-01 10:00:00')"), format!("SELECT * FROM t WHERE ts IN (spark_compared('2024-03-01 10:00:00', ts, {z}))"));
+        // (two columns, a number, and a literal beside a column: the literal is read against the column, `s` may be text)
+        assert_eq!(q("SELECT * FROM t WHERE a = b AND n > 5 AND s = 'x'"), format!("SELECT * FROM t WHERE a = b AND n > 5 AND s = spark_compared('x', s, {z})"));
+        // (a query on the other side: as it is)
+        assert_eq!(q("SELECT * FROM t WHERE ts >= (SELECT max(ts) FROM u)"), "SELECT * FROM t WHERE ts >= (SELECT max(ts) FROM u)");
         assert!(super::statements_in("SELECT 1", "Mars/Olympus").unwrap_err().to_string().contains("'Mars/Olympus' isn't a time zone"));
         assert_eq!(super::statements("SELECT year(ts) AS y FROM t").unwrap()[0].to_string(), "SELECT spark_year(ts) AS y FROM t"); // (no zone: as it was)
+    }
+
+    /// In a session's zone, what a write gives a TIMESTAMP column is read there too (12-05 audit H3, `zones::written`): an
+    /// INSERT's and a MERGE's INSERT's values marked (`spark_stored`; a VALUES column that says DEFAULT somewhere left as it
+    /// is, any other query wrapped whole), an UPDATE's and a MERGE's SET read as a comparison with the column reads them
+    /// (`spark_compared`, the column in the target's name in a MERGE). Without a zone, as written.
+    #[test]
+    fn a_session_zone_reads_what_a_write_gives() {
+        let q = |s: &str| super::statements_in(s, "America/Los_Angeles").unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        let z = "'America/Los_Angeles'";
+        assert_eq!(q("INSERT INTO t VALUES (1, '2024-01-01 10:00:00'), (2, DEFAULT)"),
+            format!("INSERT INTO t VALUES (spark_stored(1, {z}), '2024-01-01 10:00:00'), (spark_stored(2, {z}), DEFAULT)"));
+        assert_eq!(q("INSERT INTO t (id, ts) VALUES (1, '2024-01-01 10:00:00')"), format!("INSERT INTO t (id, ts) VALUES (spark_stored(1, {z}), spark_stored('2024-01-01 10:00:00', {z}))"));
+        assert_eq!(q("INSERT INTO t SELECT id, d AS ts FROM s"), format!("INSERT INTO t SELECT spark_stored(id, {z}), spark_stored(d, {z}) AS ts FROM s"));
+        assert_eq!(q("INSERT INTO t SELECT * FROM s"), format!("INSERT INTO t SELECT spark_stored(COLUMNS(*), {z}) FROM (SELECT * FROM s) AS __spark_written"));
+        assert_eq!(q("INSERT INTO t SELECT id, d FROM s UNION ALL SELECT id, d FROM u"),
+            format!("INSERT INTO t SELECT spark_stored(COLUMNS(*), {z}) FROM (SELECT id, d FROM s UNION ALL SELECT id, d FROM u) AS __spark_written"));
+        assert_eq!(q("UPDATE t SET ts = '2024-01-01 10:00:00', n = 5 WHERE id = 1"), format!("UPDATE t SET ts = spark_compared('2024-01-01 10:00:00', ts, {z}), n = 5 WHERE id = 1"));
+        assert_eq!(q("MERGE INTO t AS x USING s ON x.id = s.id WHEN MATCHED THEN UPDATE SET ts = s.v WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (s.id, s.v)"),
+            format!("MERGE INTO t AS x USING s ON x.id = s.id WHEN MATCHED THEN UPDATE SET ts = spark_compared(s.v, x.ts, {z}) WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (spark_stored(s.id, {z}), spark_stored(s.v, {z}))"));
+        assert_eq!(q("CREATE TABLE c AS SELECT d FROM s"), "CREATE TABLE c AS SELECT d FROM s", "(a new table's columns take the query's types: nothing to read)");
+        assert_eq!(super::statements("INSERT INTO t VALUES (1, '2024-01-01 10:00:00')").unwrap()[0].to_string(), "INSERT INTO t VALUES (1, '2024-01-01 10:00:00')"); // (no zone)
     }
 
     /// The front inlines `spark_sql('…')` on the statement's tree (its tree pass, step 8): a text the door never placed,
@@ -729,7 +858,11 @@ mod tests {
                 for s in stmts.into_iter().filter(printed_here) {
                     trees += 1;
                     let printed = s.to_string();
-                    let reads = crate::parsed::generic(&printed).is_ok_and(|back| back == [s.clone()] || back.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(";\n") == printed);
+                    // (read back as the generic parser reads it, or as Pondra's SQL does, its dialect's hooks after: a lambda's
+                    // `LAMBDA x: …` is the arrow there, and `unnest(…) AS u (v)` in FROM is another tree, which prints the same
+                    // words but its keyword's case, `UNNEST(…)`)
+                    let same = |back: Vec<super::ast::Statement>| back == [s.clone()] || tokens(&back.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(";\n")).is_some_and(|b| tokens(&printed) == Some(b));
+                    let reads = crate::parsed::generic(&printed).is_ok_and(|b| same(b)) || crate::parsed::pondra(&printed).is_ok_and(|b| same(b));
                     let as_written = tokens(&printed).is_some_and(|p| tokens(&one) == Some(p));
                     if !reads && !as_written {
                         differ.push((one.clone(), printed));
