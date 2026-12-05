@@ -1247,6 +1247,7 @@ mod tests {
     async fn a_write_in_a_zone_reads_its_text_and_dates_there() -> anyhow::Result<()> {
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::{Field, Schema, TimeUnit, TimestampMicrosecondType};
+        use datafusion::execution::FunctionRegistry;
         let ctx = super::add(datafusion::prelude::SessionContext::new());
         let target = std::sync::Arc::new(Schema::new(vec![Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true), Field::new("s", DataType::Utf8, true)]));
         let utc = |text: &str| chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").unwrap().and_utc().timestamp_micros();
