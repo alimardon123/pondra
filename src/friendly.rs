@@ -2556,6 +2556,34 @@ fn expression(e: &mut Expr) -> Result<()> {
                     }).collect::<Result<Vec<_>>>()?;
                     *e = grouped(expr(&format!("struct_insert({})", parts.join(", ")))?);
                 }
+                // (DuckDB's `unnest(x, max_depth := n)`, n levels of a list of lists, and `unnest(x, recursive := true)`, every
+                // level: x flattened, once for each level after the first (a list of no lists is its own flatten) or to its
+                // last (`unnest_deep`), and unnested once. With max_depth, recursive says nothing more, as in DuckDB)
+                ("unnest", 1) if matches!(&f.args, FunctionArguments::List(l) if l.args.iter().any(|x| matches!(x, FunctionArg::Named { .. }))) => {
+                    let FunctionArguments::List(l) = &f.args else { unreachable!() };
+                    let (mut depth, mut every) = (None, false);
+                    for x in &l.args {
+                        let FunctionArg::Named { name, arg: FunctionArgExpr::Expr(v), .. } = x else { continue };
+                        match (name.value.to_lowercase().as_str(), v) {
+                            ("recursive", Expr::Value(ValueWithSpan { value: Value::Boolean(b), .. })) => every = *b,
+                            ("recursive", Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. })) => every = n.parse::<f64>().is_ok_and(|n| n != 0.0),
+                            ("max_depth", Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. })) => match n.parse::<u32>() {
+                                Ok(n @ 1..) => depth = Some(n),
+                                _ => return Err(crate::codes::coded("22023", format!("unnest's max_depth is a whole number of levels, from 1: not {n}"))),
+                            },
+                            _ => return Err(crate::codes::coded("42601", format!("unnest(x, …) takes recursive := true or false, and max_depth := n: not {x}"))),
+                        }
+                    }
+                    let x = a[0].to_string();
+                    let inner = match depth {
+                        Some(n) => (1..n).fold(x, |x, _| format!("flatten({x})")),
+                        None if every => format!("pondra_unnest_deep({x})"),
+                        None => x,
+                    };
+                    if let FunctionArguments::List(l) = &mut f.args {
+                        l.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(expr(&inner)?))];
+                    }
+                }
                 // (DuckDB's dates and patterns, and the part-first DATEDIFF and DATEADD of Snowflake and SQL Server: `dates`)
                 ("strftime" | "strptime" | "epoch" | "regexp_extract" | "date_diff" | "datediff" | "dateadd" | "date_add" | "date_sub" | "timestampadd" | "timeadd", _) => {
                     if let Some(text) = dates(&n, &a)? {

@@ -106,6 +106,7 @@ mod friendly;
 mod matcher;
 mod pattern;
 mod lateral;
+mod unnest_deep;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
 mod lateral_join;
 mod tried;
