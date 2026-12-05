@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Step 11's speed gate on machines of its own (step 11's plan, "Gates"; L7's real-machine plan, R4): every query of
 TPC-H or TPC-DS spread over the nodes from node 0, whose shuffles run their steps at once, and from the node
---stepped-at, whose shuffles run them one after another (PONDRA_DEBUG_STEPPED=1 in that node's environment alone).
-Best of --runs each, taken in turns (at once, then one after another, then the other way round), so a slow minute of
-the machines falls on both; and once on one node (`?spread=0`), the answer both are checked against.
+--stepped-at, whose shuffles run them one after another (PONDRA_DEBUG_STEPPED=1 in that node's environment alone),
+and on one node alone (`?spread=0`), the answer both are checked against. Best of --runs each, taken in turns (one node
+first, then at once and one after another, then those two the other way round), so a slow minute of the machines falls
+on all three. One node's time is a best of runs too: one cold run made the speedups look larger than they are (12-05,
+TPC-DS SF10: q28 took 7.6 s on one node at its first run, 1.4 s once warm).
 
   steps_gate.py --nodes 10.0.0.1:8080,10.0.0.2:8080,10.0.0.3:8080 --stepped-at 1 --suite tpch \\
                 --queries tools/bench/tpch-queries [--runs 2] [--only 9,18] [--out gate-tpch.json]
@@ -123,19 +125,19 @@ def main():
         qs = {k: v for k, v in qs.items() if k.lstrip("q") in A.only.split(",")}
     results = {}
     for name, sql in qs.items():
-        one = timed(head, sql, 0)
-        at_once, steps = [], []
-        for r in range(A.runs):  # (in turns, the first one swapped each run)
+        ones, at_once, steps = [], [], []
+        for r in range(A.runs):  # (in turns: one node first, then the other two, swapped each run)
+            ones.append(timed(head, sql, 0))
             for which in ((at_once, head), (steps, stepped))[:: 1 if r % 2 == 0 else -1]:
                 which[0].append(timed(which[1], sql, 1))
-        a, s = best(at_once), best(steps)
+        one, a, s = best(ones), best(at_once), best(steps)
         err = next((x["error"] for x in (one, a, s) if "error" in x), None)
         same = err is None and driver.same(one["rows"], a["rows"]) and driver.same(one["rows"], s["rows"])
         slower = err is None and a["s"] > s["s"] * (1 + A.slack) + A.slack_s
         r = results[name] = {"one_node_s": one["s"], "at_once_s": a["s"], "stepped_s": s["s"], "how": a.get("how"), "stepped_how": s.get("how"),
                              "same": same, "slower": slower, "at_once_over_stepped": round(a["s"] / max(s["s"], 0.001), 2),
                              "wire_mb": a.get("wire_mb"), "wait_s": a.get("wait_s"), "stepped_wire_mb": s.get("wire_mb"), "stepped_wait_s": s.get("wait_s"),
-                             "at_once_runs": [x["s"] for x in at_once], "stepped_runs": [x["s"] for x in steps]}
+                             "one_node_runs": [x["s"] for x in ones], "at_once_runs": [x["s"] for x in at_once], "stepped_runs": [x["s"] for x in steps]}
         if err:
             r["error"] = err
         over = f"  x{one['s'] / a['s']:.2f} over one node" if err is None and a["s"] else ""
