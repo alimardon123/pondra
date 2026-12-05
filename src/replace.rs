@@ -262,9 +262,9 @@ async fn copy_rows(app: &crate::app::App, from: &str, to: &str, at: u64, job: &s
 /// How many bytes of rows a rewrite writes in one commit (`copy_rows`): a COPY's set (`pg.rs`) is up to 32 MB of text.
 const REWRITE_SET: usize = 16 << 20;
 
-/// An error of a replace's steps, said of the table the statement named: the staged name (`t$new-…`) becomes `t`, and its code
+/// An error of a replace's steps (or a transaction's CREATE TABLE … AS's, `txn::made_as`), said of the table the statement named: the staged name (`t$new-…`) becomes `t`, and its code
 /// stays. An error that doesn't name the staged table goes on as it is.
-fn named(e: anyhow::Error, staged: &str, name: &str) -> anyhow::Error {
+pub(crate) fn named(e: anyhow::Error, staged: &str, name: &str) -> anyhow::Error {
     if !format!("{e:#}").contains(staged) {
         return e;
     }
@@ -370,7 +370,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
             }
         }
     }
-    let dropped: Vec<String> = ["delta", "iceberg"].into_iter().map(String::from).filter(|f| !new.publish.contains(f)).collect();
+    let dropped: Vec<String> = crate::outside::all().into_iter().map(|v| v.name.to_string()).filter(|f| !new.publish.contains(f)).collect();
     let dropped = crate::delta::Copies::of(lake, name, &folder, &dropped).await?; // (the formats the new table doesn't publish)
     gone.extend(dropped.keys());
     let mut stale = vec![]; // (the snapshots Iceberg let go: deleted once the new version is written)

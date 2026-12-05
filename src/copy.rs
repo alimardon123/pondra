@@ -20,6 +20,9 @@ use std::collections::{BTreeMap, HashSet};
 
 const KNOWN: &[&str] = &["format", "partition_by", "header", "delimiter", "delim", "sep", "compression", "row_group_size", "overwrite", "append", "overwrite_or_ignore", "key"];
 
+/// The options of a COPY's own, whatever its format: how the files are named and put.
+const COPYING: &[&str] = &["format", "partition_by", "overwrite", "append", "overwrite_or_ignore"];
+
 /// Where a COPY writes, and how, checked once: every node writing a share of it writes alike.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Target {
@@ -34,13 +37,15 @@ impl Target {
     pub fn folder(&self) -> bool { self.to.ends_with('/') || !self.partition.is_empty() }
 }
 
-/// `COPY … TO` a file or folder outside the lake: Parquet, CSV or JSON lines, by `FORMAT` or the
-/// name's extension. A name ending in `/` is a folder of files; otherwise one file, replaced if it
+/// `COPY … TO` a file or folder outside the lake: Parquet, CSV, JSON lines, Arrow or an installed extension's format
+/// (`ext_format`), by `FORMAT` or the name's extension. A name ending in `/` is a folder of files; otherwise one file, replaced if it
 /// is there. A folder that holds files already takes `OVERWRITE` (replace them) or `APPEND`
 /// (DuckDB's). With the secret covering it (an admin's statement anyway: `rights::may_run`), or, on
 /// the node's machine, from its owner. `over`: the cluster's members it may spread over, `me` among them.
 pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<String, String>, over: &crate::spmd::Over, me: &str, scope: &crate::rights::Scope) -> Result<serde_json::Value> {
-    if let Some(k) = options.iter().find(|(k, v)| !KNOWN.contains(&k.as_str()) && writer(k, v).is_none()) {
+    let formats = crate::ext_names::installed_formats(lake).await?; // (the file formats installed extensions add, their options and endings: step 15-6)
+    let theirs = |k: &str| formats.iter().any(|f| f.options.iter().any(|o| o == k));
+    if let Some(k) = options.iter().find(|(k, v)| !KNOWN.contains(&k.as_str()) && writer(k, v).is_none() && !theirs(k)) {
         bail!("COPY … TO has no option {}: {} (or DataFusion's writers' own: 'format.data_page_row_count_limit', …)", k.0, KNOWN.join(", "));
     }
     let on = |k: &str| options.get(k).is_some_and(|v| !v.eq_ignore_ascii_case("false"));
@@ -71,7 +76,7 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
     ensure!(!options.contains_key("key"), "KEY is a Kafka topic's (COPY … TO 'kafka://brokers/topic')");
     let format = match options.get("format") {
         Some(f) => f.to_lowercase(),
-        None => format_of(to.trim_end_matches('/')).map(|f| f.0).with_context(|| format!("COPY … TO {to}: which FORMAT? (parquet, csv, json, delta, iceberg)"))?,
+        None => format_of(to.trim_end_matches('/'), &formats).map(|f| f.0).with_context(|| format!("COPY … TO {to}: which FORMAT? (parquet, csv, json, delta, iceberg, or a format an installed extension adds)"))?,
     };
     if crate::table_formats::is(&format) {
         crate::table_formats::may(to.trim_end_matches('/'), &format, crate::table_formats::Ability::CopyTo)?; // (11-14 audit L8)
@@ -90,11 +95,22 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
             }
         }).await; // (a table, not files: ADR-028)
     }
-    ensure!(["parquet", "csv", "json", "arrow"].contains(&format.as_str()), "COPY … TO as {format}: parquet, csv, json, arrow, delta or iceberg");
+    let added = formats.iter().find(|f| f.name == format); // (an extension's: its own options, and its files as they are)
+    ensure!(["parquet", "csv", "json", "arrow"].contains(&format.as_str()) || added.is_some(), "COPY … TO as {format}: parquet, csv, json, arrow, delta, iceberg, or a format an installed extension adds");
     let text = matches!(format.as_str(), "csv" | "json"); // (the formats a compression is written in as well as Parquet)
-    ensure!(format == "parquet" || !options.contains_key("row_group_size") && (text || !options.contains_key("compression")), "COPY … TO as {format}: COMPRESSION and ROW_GROUP_SIZE are Parquet's (CSV and JSON take COMPRESSION gzip, zstd, bzip2 or xz)");
-    if let Some((k, _)) = options.iter().find(|(k, v)| !KNOWN.contains(&k.as_str()) && writer(k, v) != Some(format.as_str())) {
-        bail!("COPY … TO as {format}: {k} isn't {format}'s option");
+    match added {
+        Some(a) => {
+            if let Some(k) = options.keys().find(|k| !COPYING.contains(&k.as_str()) && !a.options.contains(k)) {
+                bail!("COPY … TO as {format}: {k} isn't {format}'s option ({})", a.options.join(", "));
+            }
+            ensure!(options.contains_key("format") || compression_of(to).is_none(), "COPY … TO {to}: {format} files are written as they are, not compressed: name the file without its compression's ending");
+        }
+        None => {
+            ensure!(format == "parquet" || !options.contains_key("row_group_size") && (text || !options.contains_key("compression")), "COPY … TO as {format}: COMPRESSION and ROW_GROUP_SIZE are Parquet's (CSV and JSON take COMPRESSION gzip, zstd, bzip2 or xz)");
+            if let Some((k, _)) = options.iter().find(|(k, v)| !KNOWN.contains(&k.as_str()) && writer(k, v) != Some(format.as_str())) {
+                bail!("COPY … TO as {format}: {k} isn't {format}'s option");
+            }
+        }
     }
     // A CSV or JSON file is compressed as COMPRESSION says, or as the name's ending says (`out.csv.gz`). Named here, before a
     // folder that holds files is emptied, so a name the writer can't take is refused with the folder as it was.
@@ -133,6 +149,7 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
         }
     }
     let ctx = crate::query::session_for(lake, &query, "", None, scope).await?; // (made once: a try that runs out of memory retries on a copy of it)
+    crate::ext_names::formats_into(lake, &ctx, &target.format).await?; // (an extension's format: its part, for `write`)
     let stopped = std::sync::Mutex::new(HashSet::new()); // (the writes of the tries stopped: `write_of`)
     let rows = crate::query::frugally(&lake.node, &ctx, |ctx| {
         let (query, target, kept, stopped) = (&query, &target, &kept, &stopped);
@@ -258,10 +275,41 @@ pub async fn write(mut df: DataFrame, t: &Target) -> Result<u64> {
             let plan = datafusion::logical_expr::LogicalPlanBuilder::copy_to(plan, t.to.clone(), format_as_file_type(std::sync::Arc::new(ArrowFormatFactory::new())), single, t.partition.clone())?.build()?;
             DataFrame::new(state, plan).collect().await?
         }
-        f => bail!("COPY … TO as {f}: parquet, csv, json or arrow"),
+        // (an installed extension's format, which `copy_to` put in the session: DataFusion's COPY, through the part)
+        f if df.task_ctx().session_config().get_extension::<crate::ext_names::Formats>().is_some_and(|a| a.0.contains_key(f)) => {
+            let (state, plan) = df.into_parts();
+            let spec = crate::table_record::Spec { urls: vec![], format: f.to_string(), options: options.clone() };
+            let format = crate::ext_names::file_format(&spec, &state)?;
+            write_as(DataFrame::new(state, plan), format, &t.to, !t.folder(), t.partition.clone()).await?
+        }
+        f => bail!("COPY … TO as {f}: parquet, csv, json, arrow, or a format an installed extension adds"),
     };
     use datafusion::arrow::array::AsArray;
     Ok(out.iter().map(|b| b.column(0).as_primitive::<datafusion::arrow::datatypes::UInt64Type>().iter().flatten().sum::<u64>()).sum())
+}
+
+/// A query's rows written to `to` in a format a session makes (an installed extension's: `ext_names::file_format`, made for
+/// the write's options), by DataFusion's COPY: one file, or a folder of them (`single`: false), in `partition` folders by value. Its
+/// answer: how many rows, as the built-in formats' COPY gives it.
+async fn write_as(df: DataFrame, format: Arc<dyn datafusion::datasource::file_format::FileFormat>, to: &str, single: bool, partition: Vec<String>) -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
+    let (state, plan) = df.into_parts();
+    let single = std::collections::HashMap::from([("single_file_output".to_string(), single.to_string())]);
+    let plan = datafusion::logical_expr::LogicalPlanBuilder::copy_to(plan, to.to_string(), datafusion::datasource::file_format::format_as_file_type(Arc::new(Factory(format))), single, partition)?.build()?;
+    Ok(DataFrame::new(state, plan).collect().await?)
+}
+
+/// The write's format for DataFusion's COPY, made already (its options are the write's).
+#[derive(Debug)]
+struct Factory(Arc<dyn datafusion::datasource::file_format::FileFormat>);
+
+impl datafusion::common::GetExt for Factory {
+    fn get_ext(&self) -> String { self.0.get_ext() }
+}
+
+impl datafusion::datasource::file_format::FileFormatFactory for Factory {
+    fn create(&self, _: &dyn datafusion::catalog::Session, _: &std::collections::HashMap<String, String>) -> datafusion::error::Result<Arc<dyn datafusion::datasource::file_format::FileFormat>> { Ok(self.0.clone()) }
+
+    fn default(&self) -> Arc<dyn datafusion::datasource::file_format::FileFormat> { self.0.clone() }
 }
 
 // ---------------------------------------------------------------- COPY INTO: each file loaded once
@@ -418,7 +466,7 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
             let p = if scheme(p).is_none() && owner() { crate::ddl::full(p)? } else { p.clone() };
             let (format, mut reader) = match options.get("format") {
                 Some(f) => (f.to_lowercase(), name_options(&f.to_lowercase(), &p)?),
-                None => format_of(p.trim_end_matches('/')).context("COPY INTO: which FORMAT? (csv, parquet, json or arrow)")?,
+                None => format_of(p.trim_end_matches('/'), &[]).context("COPY INTO: which FORMAT? (csv, parquet, json or arrow)")?,
             };
             reader.extend(options.iter().filter(|(k, _)| !matches!(k.as_str(), "format" | "force")).map(|(k, v)| (k.clone(), v.clone())));
             let dialect = (format == "csv").then(|| dialect_of(&reader)).flatten();

@@ -70,19 +70,47 @@ impl Node {
 
 pub(super) struct Doc {
     pub(super) nodes: Vec<Node>,
+    /// The bytes its nodes hold, about: each node, its place in its parent's list, and its texts.
+    bytes: usize,
+}
+
+/// What a document past its share of memory answers (`Doc::read`'s `cap`): "out of memory", 53200 at every door.
+pub(super) fn too_big(cap: usize) -> String {
+    format!(
+        "out of memory: an XML document's nodes pass {} MB, an eighth of a partition's share of this node's memory for queries: {}",
+        cap >> 20,
+        crate::env::raise_memory()
+    )
+}
+
+/// What a document nested deeper than `DEEPEST` elements answers: reading it, inferring its schema and reading it as one
+/// recurse once a level, and an overflowed stack aborts the node, not the query (12-04 audit H5).
+fn too_deep_doc() -> String {
+    format!("an XML document nests more than {DEEPEST} elements deep")
+}
+
+/// Whether `Doc::read`'s error is one of its limits (`too_big`'s or `too_deep_doc`'s), which no caller reads as text
+/// that isn't XML: the query stops, never a row of NULLs.
+pub(super) fn is_limit(e: &str) -> bool {
+    e.starts_with("out of memory: an XML document") || e.starts_with("an XML document nests more than")
 }
 
 /// The namespaces declared on each open element, innermost last.
 type Scopes = Vec<Vec<(String, String)>>;
 
 impl Doc {
-    /// The document of `xml`, or why it isn't one (the JDK's words where it has them).
-    pub(super) fn read(xml: &str) -> Fallible<Doc> {
-        let mut doc = Doc { nodes: vec![Node::new(Kind::Root, 0, 0, String::new(), String::new(), String::new())] };
+    /// The document of `xml`, or why it isn't one (the JDK's words where it has them). Its nodes are held to `cap` bytes,
+    /// a share of the session's query memory (`string_agg::cap`): they are built whole, outside the pool, and a node
+    /// takes about 40 times the bytes of `<a/>` (12-02 audit M8).
+    pub(super) fn read(xml: &str, cap: usize) -> Fallible<Doc> {
+        let mut doc = Doc { nodes: vec![Node::new(Kind::Root, 0, 0, String::new(), String::new(), String::new())], bytes: 0 };
         let mut reader = quick_xml::Reader::from_str(xml);
         let (mut open, mut text, mut roots) = (vec![0usize], String::new(), 0);
         let mut scopes: Scopes = vec![vec![("xml".into(), XML_NS.into())]];
         loop {
+            if doc.bytes.saturating_add(text.len()) > cap {
+                return Err(too_big(cap));
+            }
             let top = *open.last().expect("the document is open");
             let inside = open.len() > 1;
             match reader.read_event().map_err(|e| e.to_string())? {
@@ -97,6 +125,7 @@ impl Doc {
                 Event::CData(t) if inside => text.push_str(&t.xml10_content().map_err(|e| e.to_string())?),
                 Event::GeneralRef(r) if inside => text.push_str(&entity(&r)?),
                 Event::CData(_) | Event::GeneralRef(_) => return Err("Content is not allowed outside the root element.".into()),
+                Event::Start(_) | Event::Empty(_) if open.len() > DEEPEST => return Err(too_deep_doc()),
                 Event::Start(e) => open.push(doc.element(top, &e, &mut scopes, &mut text, &mut roots)?),
                 Event::Empty(e) => {
                     let id = doc.element(top, &e, &mut scopes, &mut text, &mut roots)?;
@@ -135,6 +164,7 @@ impl Doc {
 
     fn push(&mut self, parent: usize, kind: Kind, name: String, ns: String, value: String) -> usize {
         let id = self.nodes.len();
+        self.bytes += std::mem::size_of::<Node>() + std::mem::size_of::<usize>() + name.len() + ns.len() + value.len();
         self.nodes.push(Node::new(kind, parent, id, name, ns, value));
         let p = &mut self.nodes[parent];
         if kind == Kind::Attribute { p.attrs.push(id) } else { p.children.push(id) }
@@ -483,10 +513,11 @@ struct Parser {
     depth: usize,
 }
 
-/// How deep a path may nest. The parser, `eval` and an `Expr`'s drop each recurse once a level, and an overflowed
-/// stack aborts the node, not the query; so a path nested deeper is refused (as `((…1…))` with 10,000 brackets, or
-/// `1 + 1 + …` with 10,000 terms).
-const DEEPEST: usize = 256;
+/// How deep a path, or a document's elements, may nest. The parser, `eval` and an `Expr`'s drop each recurse once a
+/// level, and an overflowed stack aborts the node, not the query; so a path nested deeper is refused (as `((…1…))` with
+/// 10,000 brackets, or `1 + 1 + …` with 10,000 terms), and so is a document (`Doc::read`; `xml.rs` recurses once an
+/// element, and finding a namespace's prefix looks through every open element).
+pub(super) const DEEPEST: usize = 256;
 
 fn too_deep() -> String {
     format!("the path nests more than {DEEPEST} deep")
@@ -1094,8 +1125,8 @@ enum Got {
     Number(f64),
 }
 
-fn got(xml: &str, path: &Expr, answer: Answer) -> Fallible<Got> {
-    let doc = Doc::read(xml).map_err(|e| format!("Invalid XML document: {e}\n{xml}"))?;
+fn got(xml: &str, path: &Expr, answer: Answer, cap: usize) -> Fallible<Got> {
+    let doc = Doc::read(xml, cap).map_err(|e| if is_limit(&e) { e } else { format!("Invalid XML document: {e}\n{xml}") })?;
     let v = doc.answer(path)?;
     Ok(match (answer, v) {
         (Answer::Nodes, Value::Nodes(n)) => Got::Nodes(n.iter().map(|&n| doc.node_value(n)).collect()),
@@ -1118,11 +1149,13 @@ pub(super) struct SparkXPath {
     name: String,
     answer: Answer,
     signature: Signature,
+    /// A document's bytes at most (`Doc::read`).
+    cap: usize,
 }
 
 impl SparkXPath {
-    pub(super) fn new(spark: &str, answer: Answer) -> Self {
-        SparkXPath { name: format!("spark_{spark}"), answer, signature: Signature::user_defined(Volatility::Immutable) }
+    pub(super) fn new(spark: &str, answer: Answer, cap: usize) -> Self {
+        SparkXPath { name: format!("spark_{spark}"), answer, signature: Signature::user_defined(Volatility::Immutable), cap }
     }
 }
 
@@ -1171,7 +1204,7 @@ impl ScalarUDFImpl for SparkXPath {
         let xml = xml.as_string::<i32>();
         let rows = (0..n)
             .map(|r| match &path {
-                Some(path) if !xml.is_null(r) && !xml.value(r).is_empty() => got(xml.value(r), path, self.answer).map(Some).map_err(|e| exec_datafusion_err!("{e}")),
+                Some(path) if !xml.is_null(r) && !xml.value(r).is_empty() => got(xml.value(r), path, self.answer, self.cap).map(Some).map_err(|e| exec_datafusion_err!("{e}")),
                 _ => Ok(None),
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1214,7 +1247,7 @@ mod tests {
     use super::*;
 
     fn at(xml: &str, path: &str) -> Fallible<(Doc, Value)> {
-        let doc = Doc::read(xml)?;
+        let doc = Doc::read(xml, usize::MAX)?;
         let v = doc.answer(&compile(path)?)?;
         Ok((doc, v))
     }
@@ -1225,7 +1258,7 @@ mod tests {
     }
 
     fn values(xml: &str, path: &str) -> Vec<Option<String>> {
-        match got(xml, &compile(path).unwrap(), Answer::Nodes).unwrap() {
+        match got(xml, &compile(path).unwrap(), Answer::Nodes, usize::MAX).unwrap() {
             Got::Nodes(v) => v,
             _ => unreachable!(),
         }
@@ -1260,7 +1293,7 @@ mod tests {
     #[test]
     fn xpath_casts_as_java_does() {
         let cast = |xml: &str, path: &str, a: Answer| {
-            let udf = SparkXPath::new("xpath_any", a);
+            let udf = SparkXPath::new("xpath_any", a, usize::MAX);
             let field = Arc::new(Field::new("x", DataType::Utf8, true));
             let args = ScalarFunctionArgs {
                 args: vec![ColumnarValue::Array(Arc::new(StringArray::from(vec![Some(xml), None, Some("")]))), ColumnarValue::Scalar(ScalarValue::Utf8(Some(path.into())))],
@@ -1287,12 +1320,12 @@ mod tests {
     #[test]
     fn bad_xml_and_bad_paths_are_errors() {
         for xml in ["<a>", "<a></b>", "<a/><b/>", "x<a/>", "<a/>x", "<!DOCTYPE a><a/>", "<p:a/>", "<a>&nbsp;</a>", "<a x='1' x='2'/>", ""] {
-            assert!(Doc::read(xml).is_err(), "{xml}");
+            assert!(Doc::read(xml, usize::MAX).is_err(), "{xml}");
         }
         for path in ["a[", "p:a", "$x", "foo()", "count()", "a/", "1 +", "'a"] {
             assert!(compile(path).is_err(), "{path}");
         }
-        assert!(got("<a/>", &compile("1 + 1").unwrap(), Answer::Nodes).is_err());
+        assert!(got("<a/>", &compile("1 + 1").unwrap(), Answer::Nodes, usize::MAX).is_err());
     }
 
     #[test]
@@ -1304,14 +1337,15 @@ mod tests {
             |k| format!("{}a{}", "a[".repeat(k), "]".repeat(k)),
             |k| format!("{}1{}", "floor(".repeat(k), ")".repeat(k)),
         ];
-        // (on a thread with 1 MiB of stack, an eighth of a worker's: a path as deep as allowed answers there)
-        let run = std::thread::Builder::new().stack_size(1 << 20).spawn(move || {
+        // (on a thread with 4 MiB of stack, half of a query worker's (`spawns.rs`): a path as deep as allowed answers there
+        // with room for a build's bigger frames, as a local incremental build's; 1 MiB was too few there, 12-02)
+        let run = std::thread::Builder::new().stack_size(4 << 20).spawn(move || {
             for shape in shapes {
                 for k in [DEEPEST, 10_000, 100_000] {
                     assert_eq!(compile(&shape(k)), Err(too_deep()), "{}", &shape(k)[..20]);
                 }
                 let path = compile(&shape(DEEPEST - 1)).unwrap();
-                got("<a><a>1</a></a>", &path, Answer::Text).unwrap();
+                got("<a><a>1</a></a>", &path, Answer::Text, usize::MAX).unwrap();
             }
         });
         run.unwrap().join().unwrap();
@@ -1319,11 +1353,45 @@ mod tests {
 
     #[test]
     fn a_step_keeps_each_node_once_in_document_order() {
-        let deep = format!("{}{}", "<a>".repeat(2_000), "</a>".repeat(2_000));
-        assert_eq!(text(&deep, "count(//*//*)"), "1999");
-        assert_eq!(text(&deep, "count(//a/descendant::a[1])"), "1999");
+        let deep = format!("{}{}", "<a>".repeat(DEEPEST), "</a>".repeat(DEEPEST));
+        assert_eq!(text(&deep, "count(//*//*)"), (DEEPEST - 1).to_string());
+        assert_eq!(text(&deep, "count(//a/descendant::a[1])"), (DEEPEST - 1).to_string());
         // (an attribute is no descendant of its element, so a step from it isn't skipped as one already gone under)
         assert_eq!(values("<r><a x='1'><b/></a><c/></r>", "(//a | //a/@x)/descendant-or-self::node()"), [None, Some("1".to_string()), None]);
         assert_eq!(values("<r><b>1</b><a><b>2</b></a><b>3</b></r>", "//b/text() | //a//b/text()"), ["1", "2", "3"].map(|v| Some(v.to_string())));
+    }
+
+    #[test]
+    fn a_document_nested_too_deep_is_refused_not_overflowed() {
+        // (on a thread with 4 MiB of stack, half of a query worker's, as `a_path_nested_too_deep_is_refused_not_overflowed`)
+        let run = std::thread::Builder::new().stack_size(4 << 20).spawn(move || {
+            let nested = |k: usize| format!("{}{}", "<a>".repeat(k), "</a>".repeat(k));
+            for k in [DEEPEST + 1, 100_000] {
+                let e = Doc::read(&nested(k), usize::MAX).err().unwrap_or_default();
+                assert!(is_limit(&e) && e == too_deep_doc(), "{k}: {e}");
+            }
+            // (the empty element is one level more than the open `<a>`s)
+            let xml = format!("{}<b/>{}", "<a>".repeat(DEEPEST), "</a>".repeat(DEEPEST));
+            let e = Doc::read(&xml, usize::MAX).err().unwrap_or_default();
+            assert!(is_limit(&e) && e == too_deep_doc(), "{e}");
+            assert!(Doc::read(&nested(DEEPEST), usize::MAX).is_ok());
+            assert_eq!(crate::codes::of(&anyhow::anyhow!(too_deep_doc())), "54001");
+            let said = got(&nested(100_000), &compile("count(//a)").unwrap(), Answer::Double, usize::MAX).err().unwrap_or_default();
+            assert!(said.starts_with("an XML document nests"), "{said}");
+        });
+        run.unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn a_document_is_held_to_its_share_of_memory() {
+        // (counted as it is read: 1,000 elements pass 10 KB, and the query stops by name, at every door 53200)
+        let xml = format!("<a>{}</a>", "<b/>".repeat(1000));
+        assert!(Doc::read(&xml, 1 << 20).is_ok());
+        let e = Doc::read(&xml, 10_000).err().unwrap_or_default();
+        assert!(is_limit(&e) && e.contains("out of memory: an XML document's nodes pass 0 MB"), "{e}");
+        assert_eq!(crate::codes::of(&anyhow::anyhow!(e.clone())), "53200");
+        let path = compile("count(//b)").unwrap();
+        let said = got(&xml, &path, Answer::Double, 10_000).err().unwrap_or_default();
+        assert!(said.starts_with("out of memory") && !said.contains("<b/>"), "not 'Invalid XML document' with the text: {said}");
     }
 }

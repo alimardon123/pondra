@@ -22,13 +22,23 @@ use crate::ledger::{ByteLru, Charged};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// The SSD tier's size limit (`Disk::resize`): what it holds, plus the disk's free room, less a fifth of the disk (`total`)
+/// kept free for spills and the lake's own upkeep, so the tier never takes the disk past 80% full; `cap` (PONDRA_CACHE_GB)
+/// caps it. Never below 0.
+pub(crate) fn tier_most(cap: Option<u64>, held: u64, free: u64, total: u64) -> u64 {
+    let most = held.saturating_add(free).saturating_sub(total / 5);
+    cap.map_or(most, |cap| most.min(cap))
+}
+
 /// The local SSD tier: whole lake objects under `dir`, at their lake paths, least recently used
-/// evicted past `max` bytes.
+/// evicted past its limit (`resize`).
 pub struct Disk {
     pub dir: PathBuf,
-    pub max: u64,
+    cap: Option<u64>,                                // PONDRA_CACHE_GB: a cap on the limit (None: the disk's room alone)
+    most: AtomicU64,                                 // the limit now, in bytes
     index: Mutex<ByteLru<String, u64>>,              // lake path -> bytes
     store: Arc<dyn object_store::ObjectStore>,       // the lake (for background fetches)
     busy: Mutex<HashSet<String>>,                     // fetches in flight
@@ -37,8 +47,9 @@ pub struct Disk {
 }
 
 impl Disk {
-    /// Open (and index) the tier; what an earlier run left there is still good.
-    pub fn open(dir: PathBuf, max: u64, store: Arc<dyn object_store::ObjectStore>, node: Arc<crate::node_state::NodeState>) -> std::io::Result<Arc<Disk>> {
+    /// Open (and index) the tier; what an earlier run left there is still good. Its limit is the disk's room (`tier_most`),
+    /// or `cap` (or 20 GB) where the disk's space can't be read.
+    pub fn open(dir: PathBuf, cap: Option<u64>, store: Arc<dyn object_store::ObjectStore>, node: Arc<crate::node_state::NodeState>) -> std::io::Result<Arc<Disk>> {
         std::fs::create_dir_all(&dir)?;
         let mut found = vec![];
         let mut todo = vec![dir.clone()];
@@ -53,10 +64,48 @@ impl Disk {
             }
         }
         found.sort(); // oldest first, so they are evicted first
-        let index = Mutex::new(ByteLru::new(usize::try_from(max).unwrap_or(usize::MAX)));
-        let disk = Disk { dir, max, index, store, busy: Default::default(), slots: Arc::new(tokio::sync::Semaphore::new(4)), node };
+        let index = Mutex::new(ByteLru::new(usize::MAX)); // (no limit until `resize` sets it, so no file found is let go early)
+        let disk = Arc::new(Disk { dir, cap, most: AtomicU64::new(u64::MAX), index, store, busy: Default::default(), slots: Arc::new(tokio::sync::Semaphore::new(4)), node });
         found.into_iter().for_each(|(_, key, len)| disk.index_put(key, len));
-        Ok(Arc::new(disk))
+        disk.resize(Some(cap.unwrap_or(20 << 30)));
+        Ok(disk)
+    }
+
+    /// The tier's size limit now, in bytes (`resize`).
+    pub fn limit(&self) -> u64 { self.most.load(Ordering::Relaxed) }
+
+    /// Sizes the tier to the disk's room now (`tier_most`), and lets go of the least recently used past it. Where the disk's
+    /// space can't be read, the limit becomes `fallback`; with none, it stays.
+    fn resize(&self, fallback: Option<u64>) {
+        let space = crate::machine::process().space(&self.dir);
+        let mut ix = self.index.lock().unwrap(); // (under the lock, as `index_put`: a put of the same key waits for the delete)
+        let most = match (space, fallback) {
+            (Some((free, total)), _) => tier_most(self.cap, ix.bytes() as u64, free, total),
+            (None, Some(most)) => most,
+            (None, None) => return,
+        };
+        self.most.store(most, Ordering::Relaxed);
+        for (old, _) in ix.set_most(usize::try_from(most).unwrap_or(usize::MAX)) {
+            std::fs::remove_file(self.dir.join(old)).ok();
+        }
+    }
+
+    /// Re-sizes the tier every second, so spills and other files that take the disk's room give it back. The loop holds the
+    /// tier weakly and ends when it is dropped.
+    pub fn watch(self: &Arc<Self>) {
+        let tier = Arc::downgrade(self);
+        self.background(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let Some(disk) = tier.upgrade() else { break };
+                disk.resize(None);
+            }
+        });
+    }
+
+    /// The tier's own work in the background (its fetches, its re-sizing), as its node's: the node's stop ends it.
+    fn background(&self, work: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.node.tasks.spawn_node(crate::spawns::Vital::Stop, work);
     }
 
     /// Where `key` is on disk, and its size — if it's here.
@@ -100,7 +149,7 @@ impl Disk {
             return;
         }
         let disk = self.clone();
-        self.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
+        self.background(async move {
             let _slot = disk.slots.clone().acquire_owned().await;
             let path = object_store::path::Path::from(key.as_str());
             if let Ok(r) = disk.store.get_opts(&path, Default::default()).await {
@@ -533,6 +582,16 @@ impl Drop for DiskWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tier_takes_the_disks_room_up_to_80_percent_and_yields_it_to_spills() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(tier_most(None, 0, 375 * GB, 375 * GB), 300 * GB, "an empty disk: all but a fifth");
+        assert_eq!(tier_most(Some(20 * GB), 0, 375 * GB, 375 * GB), 20 * GB, "a cap");
+        assert_eq!(tier_most(None, 50 * GB, 10 * GB, 100 * GB), 40 * GB, "free below a fifth: what it holds less the shortfall");
+        assert_eq!(tier_most(None, 0, 0, 375 * GB), 0, "a full disk: nothing");
+        assert_eq!(tier_most(None, 0, 0, 0), 0, "no disk: nothing, no underflow");
+    }
 
     /// A range of a lake's file longer than a block, not on disk, is fetched in pieces and put together in order; one
     /// shorter as it is.

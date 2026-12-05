@@ -121,11 +121,15 @@ def _rekey(sql, name, new):
 
 # ---------------------------------------------------------------- columns
 
+_ARITHMETIC = {"+": "spark_add", "-": "spark_subtract", "*": "spark_multiply"}  # (the node's forms of Spark's `+`, `-` and `*`)
+
+
 class Column:
     """A PySpark column: its SQL, and the name PySpark gives it."""
 
     __hash__ = None
     _named = False  # (a column or an alias: PySpark names a struct's field after it; any other value is `colN`)
+    _column = False  # (a column's own name, as col("x"), df.x and df["x"] give it, or an alias of one: `_compared`)
 
     def __init__(self, sql, name, sort=None):
         self.sql, self._name, self._sort = sql, name, sort
@@ -139,7 +143,10 @@ class Column:
     def _op(self, op, other, right=False, label=None):
         o = other if isinstance(other, Column) else _lit(other)
         a, b = (o, self) if right else (self, o)
-        return Column(f"({a.sql} {op} {b.sql})", f"({a._name} {label or op} {b._name})")
+        if op in _ARITHMETIC:  # (Spark's, which raise where whole numbers overflow, as ANSI's do; the node's wrap)
+            return Column(f"{_ARITHMETIC[op]}({a.sql}, {b.sql})", f"({a._name} {op} {b._name})")
+        sa, sb = (_compared(a, b), _compared(b, a)) if op in _COMPARES else (a.sql, b.sql)
+        return Column(f"({sa} {op} {sb})", f"({a._name} {label or op} {b._name})")
 
     __add__ = lambda s, o: s._op("+", o)
     __radd__ = lambda s, o: s._op("+", o, True)
@@ -157,7 +164,7 @@ class Column:
     __and__ = lambda s, o: s._op("AND", o)
     __or__ = lambda s, o: s._op("OR", o)
     __invert__ = lambda s: Column(f"(NOT {s.sql})", f"(NOT {s._name})")
-    __neg__ = lambda s: Column(f"(- {s.sql})", f"(- {s._name})")
+    __neg__ = lambda s: Column(f"negative({s.sql})", f"negative({s._name})")  # (Spark's, which raises where it overflows)
 
     def __truediv__(self, o):  # (Spark's `/`, the node's own: a double of whole numbers, a DECIMAL of decimals)
         o = o if isinstance(o, Column) else _lit(o)
@@ -179,6 +186,7 @@ class Column:
             raise NotImplementedError(f"alias({', '.join(options)}=…): pondra keeps no column metadata; an alias keeps only the name")
         out = Column(self.sql, names[0] if names else self._name)
         out._named, out._ordered = True, getattr(self, "_ordered", None)
+        _same_sql(self, out)
         _generator(self, out)
         if gen:  # (a generator's columns, named in order once select knows how many it has)
             out._gen_names = names
@@ -215,10 +223,10 @@ class Column:
 
     def isin(self, *values):
         vs = values[0] if len(values) == 1 and isinstance(values[0], (list, tuple, set)) else values
-        return Column(f"({self.sql} IN ({', '.join(_literal(v) for v in vs)}))", f"({self._name} IN ({', '.join(map(str, vs))}))")
+        return Column(f"({self.sql} IN ({', '.join(_compared(_lit(v), self) for v in vs)}))", f"({self._name} IN ({', '.join(map(str, vs))}))")
 
     def between(self, lo, hi):
-        return Column(f"({self.sql} BETWEEN {_lit(lo).sql} AND {_lit(hi).sql})", f"(({self._name} >= {lo}) AND ({self._name} <= {hi}))")
+        return Column(f"({self.sql} BETWEEN {_compared(_lit(lo), self)} AND {_compared(_lit(hi), self)})", f"(({self._name} >= {lo}) AND ({self._name} <= {hi}))")
 
     def like(self, pattern):
         return Column(f"({self.sql} LIKE {_literal(pattern)})", f"{self._name} LIKE {pattern}")
@@ -273,7 +281,10 @@ class Column:
         return Column._case(self._cases, value)
 
     def getItem(self, key):
-        return Column(f"{self.sql}[{_literal(key if not isinstance(key, int) else key + 1)}]", f"{self._name}[{key}]")
+        # (an array's item from 0, an error past its end as in ANSI mode: the node's spark_subscript, as spark.sql's a[i])
+        if isinstance(key, int):
+            return Column(f"spark_subscript({self.sql}, {key})", f"{self._name}[{key}]")
+        return Column(f"{self.sql}[{_literal(key)}]", f"{self._name}[{key}]")
 
 
 # A plain name a column reference names is marked until a step takes it (`_bound`): the frame's column is then the one
@@ -331,6 +342,7 @@ def _bind_text(text, names, label=False):
 def _bind_col(c, names):
     out = Column(_bind_text(c.sql, names), _bind_text(c._name, names, label=True), _bind_text(c._sort, names))
     out._named = c._named
+    _same_sql(c, out)
     ordered = getattr(c, "_ordered", None)
     if ordered is not None:
         out._ordered = lambda order: _bind_text(ordered(order), names)
@@ -341,6 +353,13 @@ def _bind_col(c, names):
         src, kind = out._gen
         out._gen = (_bind_text(src, names), kind)
     return out
+
+
+def _same_sql(c, out):
+    """`out`, whose SQL is `c`'s, compared as `c` is (`_compared`): a column's own name, or a literal of the same value."""
+    out._column = c._column
+    if hasattr(c, "_literal_of"):
+        out._literal_of = c._literal_of
 
 
 def _generator(c, out):
@@ -358,10 +377,10 @@ def _col(name):
         return Column("*", "*")
     if _SIMPLE.match(name):  # (its case is the frame's: see _bind_text)
         c = Column(_mark(name), _mark(name))
-        c._named = True
+        c._named = c._column = True
         return c
     c = Column(_name_sql(name), _label(name))
-    c._named = True
+    c._named = c._column = True
     return c
 
 
@@ -371,7 +390,33 @@ def _label(name):
 
 
 def _lit(v):
-    return v if isinstance(v, Column) else Column(_literal(v), _value_name(v))
+    if isinstance(v, Column):
+        return v
+    c = Column(_literal(v), _value_name(v))
+    c._literal_of = v  # (what it is a literal of: `_compared` reads whether it may be text or a date)
+    return c
+
+
+# A comparison's operators, whose sides `_compared` reads as Spark compares them.
+_COMPARES = {"=", "<>", "<", "<=", ">", ">="}
+_NO_VALUE = object()  # (a Column that is no literal's)
+
+
+def _compared(x, other):
+    """`x`'s SQL as Spark compares it with `other` in the session's time zone: the node's spark_compared, which reads text
+    or a date compared with a TIMESTAMP as its instant in the zone, as Spark SQL's comparisons and `spark.sql` read it
+    (src/sparksql/zones.rs). As it is where no zone is set, where `x` can't be text or a date (a number, a boolean, None,
+    a datetime), where `other` is a literal (no TIMESTAMP column to compare with), or where both are columns' own names (a
+    join's keys): the rule the node's Spark front applies to SQL text (zones.rs `compared`), on the SQL each side is, so an
+    alias changes nothing (12-05 audit L11: an alias of any value counted as a column here)."""
+    from . import functions as F
+    import datetime
+    z = F._session_zone()
+    value = getattr(x, "_literal_of", _NO_VALUE)
+    maybe = value is _NO_VALUE or isinstance(value, (str, datetime.date)) and not isinstance(value, datetime.datetime)
+    if z is None or not maybe or hasattr(other, "_literal_of") or getattr(x, "_column", False) and getattr(other, "_column", False):
+        return x.sql
+    return f"spark_compared({x.sql}, {other.sql}, {_literal(z)})"
 
 
 def _value_name(v):
@@ -403,8 +448,8 @@ def _struct_star(c):
 
 
 def _named(c):
-    """A column in a SELECT, named as PySpark names it."""
-    if c.sql == "*" or c.sql.endswith(".*"):
+    """A column in a SELECT, named as PySpark names it (a generator's, by the node: `DataFrame._generated`)."""
+    if c.sql == "*" or c.sql.endswith(".*") or c.sql.startswith("spark_generator("):
         return c.sql
     return c.sql if c.sql == _name_sql(c._name) else f"{c.sql} AS {_quote(c._name)}"
 
@@ -545,16 +590,22 @@ class SparkSession:
         """A DataFrame for a query, read as Spark SQL: `"text"` a string, `LATERAL VIEW explode`,
         `DIV`, `<=>`, and Spark's answers where Spark and Pondra share a function's name (`floor`,
         `substring`…), through the node's `spark_sql('…')`; DataFrames by keyword as `{name}`,
-        `args` as `:name` or `$name` parameters. Other statements run now, as PySpark's do, in
-        Pondra's SQL."""
+        `args` as `:name` or `$name` parameters. Other statements run now, as PySpark's do, read
+        as a Spark session reads them (`spark_sql_text`: Pondra's own statements as written)."""
         names = {k: (v._f if isinstance(v, DataFrame) else v) for k, v in kwargs.items()}
         params = dict(args or {})
         query = re.sub(r":(\w+)\b", lambda m: f"${m.group(1)}" if m.group(1) in params else m.group(0), query)
         order = None
+        from . import functions as F
         if _client._is_query(query):
-            from . import functions as F
             order = trailing_order(re.sub(r"`([^`]*)`", r'"\1"', query))
             query = f"SELECT * FROM spark_sql({F._zoned(query)})"  # (the node runs it as the query itself, its sort included; in the session's zone)
+        else:
+            # (a write, DDL or several statements: read as a Spark session reads them, in the session's zone, so an INSERT
+            # reads TIMESTAMP '…' as its queries do; Pondra's own statements as written)
+            frames = {k for k, v in names.items() if _client._data(v) or isinstance(v, Frame)}
+            text = re.sub(r"\{(\w+)\}", lambda m: m.group(1) if m.group(1) in frames else m.group(0), query)  # (as `con.sql` reads them)
+            query = self.con.sql(f"SELECT spark_sql_text({F._zoned(text)}) AS t").rows()[0]["t"]
         caller = sys._getframe(1)
         while caller.f_globals.get("__name__") == errors.__name__:  # (past the wrapper that surfaces errors)
             caller = caller.f_back
@@ -789,8 +840,8 @@ def _schema(schema):
     return list(schema), []
 
 
-_CONF_DEFAULTS = {"spark.sql.ansi.enabled": "false", "spark.sql.mapKeyDedupPolicy": "EXCEPTION", "spark.sql.session.timeZone": "UTC"}  # (pondra's timestamps are UTC)
-_CONF_ANSWERS = {"spark.sql.ansi.enabled": {"false"}, "spark.sql.mapKeyDedupPolicy": {"exception"}}  # (the values the node's answers keep)
+_CONF_DEFAULTS = {"spark.sql.ansi.enabled": "true", "spark.sql.mapKeyDedupPolicy": "EXCEPTION", "spark.sql.session.timeZone": "UTC"}  # (pondra's timestamps are UTC)
+_CONF_ANSWERS = {"spark.sql.ansi.enabled": {"true"}, "spark.sql.mapKeyDedupPolicy": {"exception"}}  # (the values the node's answers keep)
 
 
 class _Conf:
@@ -964,6 +1015,20 @@ def _converts(t):
     return pa.types.is_struct(t) or pa.types.is_map(t) or pa.types.is_binary(t) or pa.types.is_large_binary(t)
 
 
+def _holds_timestamp(t):
+    """Whether a value of Arrow type `t` is a timestamp, or holds one (in a struct, a list or a map), at any depth."""
+    import pyarrow as pa
+    if pa.types.is_timestamp(t):
+        return True
+    if pa.types.is_struct(t):
+        return any(_holds_timestamp(f.type) for f in t)
+    if pa.types.is_list(t) or pa.types.is_large_list(t) or pa.types.is_fixed_size_list(t):
+        return _holds_timestamp(t.value_type)
+    if pa.types.is_map(t):
+        return _holds_timestamp(t.key_type) or _holds_timestamp(t.item_type)
+    return False
+
+
 def _py(v, t):
     """A value of Arrow type `t` as PySpark's Python value: a struct a Row (its fields by name), a map a dict,
     binary a bytearray."""
@@ -1065,7 +1130,7 @@ class DataFrame:
             c = Column(f"{self._alias}.{_ident(found)}", found)
         else:
             c = Column(f"{self._alias}.{_name_sql(name)}", inner)
-        c._named = True
+        c._named = c._column = True
         return c
 
     def __dir__(self):
@@ -1216,20 +1281,14 @@ class DataFrame:
         return self._step(f"{sql} AS x")._f.schema.field(0).type  # (a step of this frame's: its joins' and aliases' names)
 
     def _generated(self, c):
-        """A generator's columns, each a field of the one `unnest` of `spark_generate(src, kind)` (Spark's rule, in
-        `sparksql/generate.rs`), named by its type: an array's element as it is, a map's `key` and `value`, an array of
-        structs' fields (inline); posexplode's position is the column beside it."""
+        """A generator's columns: the node's marker, `spark_generator(kind, names, src)`, which it writes out as the columns
+        the generator makes, named by the source's type (`sparksql/generate.rs`, the rule Spark SQL's select calls too): an
+        array's element, a map's `key` and `value`, an array of structs' fields (inline), posexplode's `pos` first, stack's
+        `col0`…; the names `.alias` gave them, in order."""
         src, kind = c._gen
-        gen = f"spark_generate({src}, {_literal(kind)})"
-        rows = self._typed(gen).value_type
-        names = [rows.field(i).name for i in range(rows.num_fields)][1 if kind.startswith("pos") else 0:]
-        given = getattr(c, "_gen_names", None)
-        if names == ["col"] and not given:
-            return [c]  # (an array's element: the column as it is)
-        if given and len(given) != len(names):
-            raise errors.AnalysisException(f"[UDTF_ALIAS_NUMBER_MISMATCH] {kind} gives {len(names)} columns ({', '.join(names)}), "
-                                           f"and the alias names {len(given)}", "42802")
-        return [Column(f"get_field(unnest({gen}), {_literal(n)})", g) for n, g in zip(names, given or names)]
+        names = ", ".join(_literal(n) for n in getattr(c, "_gen_names", None) or ())
+        sql = f"spark_generator({_literal(kind)}, make_array({names}), {src})"
+        return [Column(sql, sql)]
 
     def _fields(self, c):
         """`s.*`: the struct's fields, each a column named as the struct names it."""
@@ -1246,7 +1305,7 @@ class DataFrame:
     # columns
     def select(self, *cols):
         cs = self._expand(self._bound(_cols(cols)))
-        _distinct(cs, self._names())
+        _distinct(cs, self._names(), lambda c: [f.name for f in self._step(c.sql)._f.schema])
         order = self._sort_after(cs)
         return self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))
 
@@ -1608,17 +1667,18 @@ class DataFrame:
 
     def _shown(self):
         """The frame as its rows leave it: in a session zone that isn't UTC, each TIMESTAMP column as its wall-clock time
-        there (`spark_wall`), as Spark shows and collects them. (A timestamp in a struct or an array is UTC's.)"""
+        there (`spark_wall`), as Spark shows and collects them; a timestamp inside a struct, an array or a map is walled in
+        that zone too."""
         from . import functions as F
         frame, zone = self._settled(), F._session_zone()
         if zone is None:
             return frame
         fields = list(frame.schema)
         names = [f.name for f in fields]
-        if not any(str(f.type).startswith("timestamp") for f in fields) or len(set(names)) != len(names):
+        if not any(_holds_timestamp(f.type) for f in fields) or len(set(names)) != len(names):
             return frame
         z = _literal(zone)
-        cols = ", ".join(f"spark_wall({_quote(f.name)}, {z}) AS {_quote(f.name)}" if str(f.type).startswith("timestamp") else _quote(f.name)
+        cols = ", ".join(f"spark_wall({_quote(f.name)}, {z}) AS {_quote(f.name)}" if _holds_timestamp(f.type) else _quote(f.name)
                          for f in fields)
         return frame._step(lambda r: f"SELECT {cols} FROM {r}", frame._kept())
 
@@ -1728,14 +1788,17 @@ def _strip(sql, alias=None):
     return re.sub(rf"""('(?:[^']|'')*')|"((?:[^"]|"")*)"(\.)?|\b(?:{names})\.""", cut, sql)
 
 
-def _distinct(cs, columns):
+def _distinct(cs, columns, generated=None):
     """A select's columns must have distinct names: the node refuses two of one name, which PySpark keeps (`columns`: the frame's,
-    for `*`). Whether two names are the same is found in the text; a `t.*` whose names aren't known isn't checked."""
+    for `*`). Whether two names are the same is found in the text, and a generator's names from the node (`generated`, beside
+    other columns); a `t.*` whose names aren't known isn't checked."""
     out = []
     for c in cs:
         if c.sql == "*":
             out += columns
-        elif c.sql.endswith(".*"):
+        elif c.sql.startswith("spark_generator(") and generated and len(cs) > 1:
+            out += generated(c)
+        elif c.sql.endswith(".*") or c.sql.startswith("spark_generator("):  # (names the node gives)
             return
         else:
             out.append(c._name)
@@ -1859,7 +1922,7 @@ class GroupedData:
             exprs = [getattr(F, {"mean": "avg"}.get(fn, fn))(c) for c, fn in exprs[0].items()]
         cols = [*self.keys, *self.df._bound(_cols(exprs))]
         if any("grouping_id()" in c.sql for c in cols):  # (F.grouping_id(): the bits of every column grouped by)
-            bits = f"CAST(grouping({', '.join(self.df._group_sql(k) for k in self.keys)}) AS BIGINT)"
+            bits = f"grouping_id({', '.join(self.df._group_sql(k) for k in self.keys)})"
             cols = [_resql(c, c.sql.replace("grouping_id()", bits)) for c in cols]
         _distinct(cols, self.df._names())
         order = None if self.df._join else self.df._f._kept()  # (after a sort, first and last are in its order)
@@ -1924,7 +1987,7 @@ class _Writer:
         return self
 
     def saveAsTable(self, name):
-        f, con = self.df._f, self.df.spark.con
+        f, con = _written(self.df._f), self.df.spark.con
         if self.parts:
             raise ValueError("saveAsTable with partitionBy: make the table with partition_by (CREATE TABLE … WITH (partition_by = '…'))")
         if self.how == "append":
@@ -1935,10 +1998,10 @@ class _Writer:
                     raise
         if self.how == "ignore" and self.df.spark.catalog.tableExists(name):
             return None
-        return f.write_table(name, "overwrite" if self.how == "overwrite" else "create")
+        return self.df._f.write_table(name, "overwrite" if self.how == "overwrite" else "create")  # (a new table: the frame's own types)
 
     def insertInto(self, name, overwrite=False):
-        f = self.df._f
+        f = _written(self.df._f)
         if not overwrite:
             return f.write_table(name, "append")
         # The table kept, its rows replaced by the frame's in one statement, as PySpark's overwrite is: a MERGE that inserts
@@ -2022,14 +2085,24 @@ class DeltaTable:
         return self.spark.table(self.name)
 
     def update(self, condition=None, set=None):
+        from . import functions as F
         cond = f" WHERE {_as_sql(condition)}" if condition is not None else ""
-        return self.spark.con._run(f"UPDATE {self.name} SET {', '.join(f'{_name_sql(k)} = {_as_sql(v)}' for k, v in (set or {}).items())}{cond}")
+        return self.spark.con._run(f"UPDATE {self.name} SET {', '.join(f'{_name_sql(k)} = {F._set(_as_sql(v), _name_sql(k))}' for k, v in (set or {}).items())}{cond}")
 
     def delete(self, condition=None):
         return self.spark.con._run(f"DELETE FROM {self.name}" + (f" WHERE {_as_sql(condition)}" if condition is not None else ""))
 
     def merge(self, source, condition):
         return _MergeBuilder(self, source, condition)
+
+
+def _written(f):
+    """A frame's rows as a write into a table gives them, in the session's zone where it isn't UTC: each column marked with
+    it (`spark_stored`), so text or a date written into a TIMESTAMP column is wall-clock time there, as the node reads Spark
+    SQL's INSERT (12-05 audit H3)."""
+    from . import functions as F
+    z = F._session_zone()
+    return f if z is None else f._step(lambda r: f"SELECT {F._stored('COLUMNS(*)')} FROM {r}")
 
 
 def _as_sql(v):
@@ -2045,7 +2118,10 @@ class _MergeBuilder:
         return self
 
     def _set(self, d):
-        return ", ".join(f"{_name_sql(k)} = {_as_sql(v)}" for k, v in d.items())
+        from . import functions as F
+        t = self.t._alias or self.t.name.split(".")[-1]  # (the target's column: the source may have one of that name)
+        column = lambda k: _name_sql(k) if "." in _name_sql(k) else f"{t}.{_name_sql(k)}"
+        return ", ".join(f"{_name_sql(k)} = {F._set(_as_sql(v), column(k))}" for k, v in d.items())
 
     def whenMatchedUpdate(self, condition=None, set=None):
         return self._add(f"WHEN MATCHED{_when(condition)} THEN UPDATE SET {self._set(set)}")
@@ -2058,7 +2134,8 @@ class _MergeBuilder:
         return self._add(f"WHEN MATCHED{_when(condition)} THEN DELETE")
 
     def whenNotMatchedInsert(self, condition=None, values=None):
-        return self._add(f"WHEN NOT MATCHED{_when(condition)} THEN INSERT ({', '.join(map(_name_sql, values))}) VALUES ({', '.join(_as_sql(v) for v in values.values())})")
+        from . import functions as F
+        return self._add(f"WHEN NOT MATCHED{_when(condition)} THEN INSERT ({', '.join(map(_name_sql, values))}) VALUES ({', '.join(F._stored(_as_sql(v)) for v in values.values())})")
 
     def whenNotMatchedInsertAll(self, condition=None):
         cols = [c for c in self.t.toDF().columns if c in self.s.columns]

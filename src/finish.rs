@@ -55,12 +55,14 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
         ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } => Some(e.clone()),
         _ => None,
     }).collect();
-    if by.is_empty() || !modifiers.is_empty() || items.len() != s.projection.len() || items.len() != names.len() {
+    // (`SELECT DISTINCT a, b …`: a GROUP BY of every column it selects, whose count says when a change empties one, M18c2)
+    let all_keys = by.is_empty() && matches!(s.distinct, Some(ast::Distinct::Distinct)) && !items.iter().any(|e| aggregating(e, aggregates));
+    if (by.is_empty() && !all_keys) || !modifiers.is_empty() || items.len() != s.projection.len() || items.len() != names.len() {
         return Ok(None);
     }
     // Each GROUP BY item: one the SELECT names (by alias, position or the same text), or a key of
     // its own, named as its column if it is one.
-    let mut key = vec![false; items.len()];
+    let mut key = vec![all_keys; items.len()];
     let mut hidden: Vec<(ast::Expr, String)> = vec![];
     for g in by {
         let at = match g {
@@ -88,11 +90,11 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
         _ => false,
     };
     let needed = s.having.is_some() || s.qualify.is_some() || q.order_by.is_some() || q.limit_clause.is_some() || q.fetch.is_some() || !hidden.is_empty()
-        || items.iter().zip(&key).any(|(e, k)| !k && !plain(e));
+        || items.iter().zip(&key).any(|(e, k)| !k && !plain(e)) || all_keys;
     if !needed {
         return Ok(None);
     }
-    if s.distinct.is_some() {
+    if s.distinct.is_some() && !all_keys {
         bail!("SELECT DISTINCT … GROUP BY: the GROUP BY gives each group once already");
     }
     // The finish: every aggregate a column (or columns) of the partial table, everything else as written.
@@ -147,6 +149,7 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
     projection.extend(parts.columns.iter().map(|(call, n, _)| alias(call.clone(), n)));
     ps.projection = projection;
     ps.group_by = ast::GroupByExpr::Expressions((1..=keys).map(|i| number(&i.to_string())).collect(), vec![]);
+    ps.distinct = None; // (a DISTINCT's rows: one per group)
     (ps.having, ps.qualify, ps.named_window, partial.order_by, partial.limit_clause, partial.fetch) = (None, None, vec![], None, None, None);
     // …and the finish over it.
     let mut finish = parse_query(&format!("SELECT 1 FROM {PARTIAL}"))?;
@@ -156,6 +159,21 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
     let ordered = q.order_by.is_some() || q.limit_clause.is_some() || q.fetch.is_some();
     let parts = parts.columns.iter().any(|(_, _, kind)| [crate::fvar::MEAN_PARTS, crate::fvar::VAR_PARTS].contains(kind));
     Ok(Some(Split { partial: partial.to_string(), ordered, parts, finish }))
+}
+
+/// Whether `e` calls an aggregate or a window function: a DISTINCT over it is not a GROUP BY of what it selects.
+fn aggregating(e: &ast::Expr, aggregates: &HashSet<String>) -> bool {
+    let mut found = false;
+    let _ = crate::walk::visit_expressions(e, |x| {
+        if let ast::Expr::Function(f) = x {
+            if f.over.is_some() || aggregates.contains(&lower(&f.name)) {
+                found = true;
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    found
 }
 
 impl Split {
@@ -492,6 +510,17 @@ mod tests {
         let finish = s.finish(|_| false, &[]);
         let show = |q: String| { let ctx = ctx.clone(); async move { datafusion::arrow::util::pretty::pretty_format_batches(&ctx.sql(&q).await.unwrap().collect().await.unwrap()).unwrap().to_string() } };
         assert_eq!(show(format!("{finish} ORDER BY k")).await, show(format!("{sql} ORDER BY k")).await, "{finish}");
+    }
+
+    #[test]
+    fn a_distinct_is_a_group_by_of_what_it_selects() {
+        // (M18c2: its count says when a change empties a group, so a DELETE or an UPDATE subtracts, as any count view's)
+        let (partial, finish) = split_of("SELECT DISTINCT o.g, upper(c) AS u FROM o WHERE x > 1", &["g", "u"]).unwrap();
+        assert_eq!(partial, "SELECT o.g AS \"g\", upper(c) AS \"u\", count(*) AS \"__count\" FROM o WHERE x > 1 GROUP BY 1, 2");
+        assert_eq!(finish, "SELECT \"g\" AS \"g\", \"u\" AS \"u\" FROM __partial");
+        assert!(split_of("SELECT DISTINCT count(*) AS n FROM o", &["n"]).is_none(), "one row: not a GROUP BY");
+        assert!(split_of("SELECT DISTINCT g, row_number() OVER (ORDER BY x) AS r FROM o", &["g", "r"]).is_none());
+        assert!(split_of("SELECT DISTINCT ON (g) g, x FROM o", &["g", "x"]).is_none(), "DISTINCT ON keeps one row of each: not a GROUP BY");
     }
 
     #[test]

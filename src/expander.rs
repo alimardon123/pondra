@@ -576,6 +576,7 @@ pub(crate) struct Expander<'a> {
     pub(crate) lake: &'a HashMap<String, Routine>, // (the lake's own: what a lake function's body calls, `front::Routines`)
     pub(crate) views: &'a HashMap<String, String>, // (a request's own: `FROM name` is its query)
     pub(crate) outside: &'a [(String, crate::ext_names::Attached)], // other engines' tables attached (`ext.rs`)
+    pub(crate) formats: &'a [crate::ext_names::FormatAdded], // (the file formats the lake's installed extensions add: step 15-6)
     pub(crate) depth: usize,
     pub(crate) own: usize, // (an INSERT's own VALUES: `values_apart`)
     pub(crate) columns: &'a HashMap<String, Vec<String>>, // (the lake's tables named, for an argument's columns: `owner`)
@@ -746,7 +747,10 @@ fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Stat
         let columns = columns(front, stmts, all).await?;
         for s in stmts.iter_mut() {
             if !matches!(s, Statement::CreateMacro { .. } | Statement::CreateFunction(_) | Statement::CreateView(ast::CreateView { materialized: false, .. })) {
-                let mut expander = Expander { name: &facts.name, all, lake: &facts.routines.lake, views: facts.views, outside: &facts.outside, depth: 0, own: 0, columns: &columns, scopes: vec![] };
+                if facts.sql.contains("pondra_at(") {
+                    crate::past_names::ctes(s)?; // (a CTE read AT (…) as a subquery, before `pondra_at(c, …)` is read as a table here)
+                }
+                let mut expander = Expander { name: &facts.name, all, lake: &facts.routines.lake, views: facts.views, outside: &facts.outside, formats: &facts.formats, depth: 0, own: 0, columns: &columns, scopes: vec![] };
                 if let ControlFlow::Break(e) = crate::walk::visit_mut(s, &mut expander) {
                     return Err(e);
                 }
@@ -947,7 +951,7 @@ impl VisitorMut for Expander<'_> {
                 }
             }
         }
-        match crate::ext_names::table(t) {
+        match crate::ext_names::table(t, self.formats) {
             Ok(Some(files)) => {
                 if let TableFactor::Table { name, args, .. } = t {
                     (*name, *args) = (ast::ObjectName::from(vec![ast::Ident::with_quote('"', files)]), None); // (files anywhere: `ext.rs`)

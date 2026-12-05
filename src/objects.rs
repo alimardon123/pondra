@@ -11,6 +11,7 @@
 //! editing for it to be listed, described and shown. Comments are kept apart (`cm/{family}/{name}`,
 //! `cm/column/{table}/{stored column}`, a view's column by its name), and follow a rename or go with a drop (`follow`, from
 //! `ddl::apply`).
+use crate::branch::{Bases, BASES};
 use crate::ddl::Ddl;
 use crate::rights::Scope;
 use crate::text::{join, split, PUBLIC};
@@ -307,6 +308,15 @@ pub async fn list(lake: &Lake, scope: &Scope) -> Result<Vec<Object>> {
     } else {
         all.retain(|o| o.kind != "secret");
     }
+    // (nor what an agent's branch holds: a superuser reads it from here to review it, `users::across`, but it is the node's,
+    // made again at the agent's next sign-in, as `databases` leaves the branch itself out)
+    let (attached, mut agents): (Vec<(String, Arc<Lake>)>, Vec<String>) = (lake.attached.read().unwrap().clone(), vec![]);
+    for (name, _) in attached {
+        if agent_branch(bases_of(lake, &name).await.as_ref()) {
+            agents.push(name);
+        }
+    }
+    all.retain(|o| !agents.contains(&o.lake));
     let mut notes = HashMap::new();
     for (name, l) in lakes(lake, scope).await {
         let cm: BTreeMap<String, String> = l.cat.scan::<String>("cm/", "cm0").await?.into_iter().map(|(k, v)| (k[3..].to_string(), v)).collect();
@@ -314,6 +324,14 @@ pub async fn list(lake: &Lake, scope: &Scope) -> Result<Vec<Object>> {
     }
     for o in &mut all {
         o.comment = notes.get(&o.lake).and_then(|n| n.get(&format!("{}/{}", o.family(), o.local()))).cloned();
+    }
+    // (what an object of another kind means, on its own record: `about::of_kind`)
+    let mut meant: HashMap<String, BTreeMap<String, About>> = HashMap::new();
+    for (name, l) in lakes(lake, scope).await {
+        meant.insert(name, l.cat.scan::<About>("ab/", "ab0").await?.into_iter().map(|(k, v)| (k[3..].to_string(), v)).collect());
+    }
+    for o in all.iter_mut().filter(|o| o.about.is_none()) {
+        o.about = meant.get(&o.lake).and_then(|m| m.get(&format!("{}/{}", o.family(), o.local()))).cloned();
     }
     Ok(all)
 }
@@ -324,7 +342,7 @@ pub(crate) async fn lakes(lake: &Lake, scope: &Scope) -> Vec<(String, Arc<Lake>)
     let mut all = vec![(crate::naming::lake_name(lake), lake.arc())];
     let attached: Vec<(String, Arc<Lake>)> = lake.attached.read().unwrap().clone();
     for (name, l) in attached {
-        if crate::users::across(&l, &name, scope).await.is_ok() {
+        if crate::users::across(lake, &l, &name, scope).await.is_ok() {
             all.push((name, l));
         }
     }
@@ -544,7 +562,14 @@ fn databases<'a>(lake: &'a Lake, _scope: &'a Scope) -> BoxFuture<'a, Result<Vec<
         let here = crate::naming::lake_name(lake);
         let mut all = vec![];
         for (k, a) in lake.cat.scan::<crate::ddl::Attachment>("a/", "a0").await? {
-            let made = branched(lake, &k[2..], &a.dir).await.unwrap_or_else(|| format!("ATTACH {} AS {}", literal(&a.dir), ident(&k[2..])));
+            let bases = bases_of(lake, &k[2..]).await;
+            if agent_branch(bases.as_ref()) {
+                continue; // (an agent's branch is the node's, made at its sign-in, `agent::ready`: replayed, its CLONE is refused, 42710)
+            }
+            let made = match &a.at {
+                Some(m) => format!("ATTACH {} AS {} AT ({})", ident(&m.of), ident(&k[2..]), m.said()), // (`attach_at.rs`)
+                None => bases.and_then(|b| branched(lake, &k[2..], &a.dir, b)).unwrap_or_else(|| format!("ATTACH {} AS {}", literal(&a.dir), ident(&k[2..]))),
+            };
             let made = match attached_protected(lake, &k[2..]).await {
                 true => format!("{made};\nALTER DATABASE {} SET (protected = true)", ident(&k[2..])), // (its protection is its own: `protect.rs`)
                 false => made,
@@ -566,18 +591,27 @@ fn databases<'a>(lake: &'a Lake, _scope: &'a Scope) -> BoxFuture<'a, Result<Vec<
 
 /// Whether an attached database is protected, read from its own catalog (`protect.rs`).
 async fn attached_protected(lake: &Lake, name: &str) -> bool {
-    let db = lake.attached.read().unwrap().iter().find(|(n, _)| n == name).map(|(_, l)| l.clone());
-    match db {
+    match attached_db(lake, name) {
         Some(db) => crate::protect::protected(&db).await.unwrap_or(false),
         None => false,
     }
 }
 
+/// The database attached here as `name`.
+fn attached_db(lake: &Lake, name: &str) -> Option<std::sync::Arc<Lake>> { lake.attached.read().unwrap().iter().find(|(n, _)| n == name).map(|(_, l)| l.clone()) }
+
+/// The record of the branch attached as `name` (None: not a branch, or not attached).
+async fn bases_of(lake: &Lake, name: &str) -> Option<Bases> {
+    attached_db(lake, name)?.cat.get::<Bases>(BASES).await.ok()?
+}
+
+/// Is the branch whose record this is an agent's (`agent::ready` made it at a sign-in, under WRITES TO BRANCH)?
+fn agent_branch(bases: Option<&Bases>) -> bool { bases.is_some_and(|b| b.agent.is_some()) }
+
 /// A branch is made by the clone that made it (ADR-047), never by its `ATTACH`: `DROP DATABASE`
 /// deletes a branch, so there would be nothing left to attach.
-async fn branched(lake: &Lake, name: &str, dir: &str) -> Option<String> {
+fn branched(lake: &Lake, name: &str, dir: &str, branch: Bases) -> Option<String> {
     let lakes = lake.attached.read().unwrap().clone();
-    let branch = lakes.iter().find(|(n, _)| n == name)?.1.cat.get::<crate::branch::Bases>(crate::branch::BASES).await.ok()??;
     let base = match branch.base == lake.url {
         true => crate::naming::lake_name(lake),
         false => lakes.iter().find(|(_, l)| l.url == branch.base)?.0.clone(), // (a base not attached here can't be named)
@@ -651,40 +685,9 @@ pub(crate) fn span(s: u64) -> String {
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
-/// An Arrow type, as the lake records it, in SQL.
-pub(crate) fn sql_type(t: &str) -> String {
-    use datafusion::arrow::datatypes::{DataType as D, TimeUnit as U};
-    fn of(d: &D) -> String {
-        match d {
-            D::Boolean => "BOOLEAN".into(),
-            D::Int8 => "TINYINT".into(),
-            D::Int16 => "SMALLINT".into(),
-            D::Int32 => "INT".into(),
-            D::Int64 => "BIGINT".into(),
-            D::UInt8 => "TINYINT UNSIGNED".into(),
-            D::UInt16 => "SMALLINT UNSIGNED".into(),
-            D::UInt32 => "INT UNSIGNED".into(),
-            D::UInt64 => "BIGINT UNSIGNED".into(),
-            D::Float16 | D::Float32 => "REAL".into(),
-            D::Float64 => "DOUBLE".into(),
-            D::Utf8 | D::LargeUtf8 | D::Utf8View => "VARCHAR".into(),
-            D::Binary | D::LargeBinary | D::BinaryView | D::FixedSizeBinary(_) => "BYTEA".into(),
-            D::Date32 | D::Date64 => "DATE".into(),
-            D::Time32(_) | D::Time64(_) => "TIME".into(),
-            D::Timestamp(u, tz) => {
-                let p = match u { U::Second => "(0)", U::Millisecond => "(3)", U::Microsecond => "", U::Nanosecond => "(9)" };
-                format!("TIMESTAMP{p}{}", if tz.is_some() { " WITH TIME ZONE" } else { "" })
-            }
-            D::Decimal128(p, s) | D::Decimal256(p, s) => format!("DECIMAL({p}, {s})"),
-            D::Interval(_) => "INTERVAL".into(),
-            D::FixedSizeList(f, n) if *f.data_type() == D::Float32 => format!("VECTOR({n})"), // (FLOAT[n]: one spelling, pgvector's)
-            D::FixedSizeList(f, n) => format!("{}[{n}]", of(f.data_type())),
-            D::List(f) | D::LargeList(f) => format!("{}[]", of(f.data_type())),
-            d => d.to_string(),
-        }
-    }
-    crate::answer::dtype(t).map_or_else(|_| t.to_string(), |d| of(&d))
-}
+/// An Arrow type, as the lake records it, in SQL (`answer::sql_name`); a text that isn't one stays as it is.
+pub(crate) fn sql_type(t: &str) -> String { crate::answer::sql_named(t) }
+
 
 /// The NOT NULL columns, by the names the entry keeps them under, in field-id order: as a table's spec and its listing
 /// write them.
@@ -757,10 +760,30 @@ pub(crate) fn expect_sql(e: &crate::views::Expect) -> String {
     }
 }
 
+// A history view's deletes (M10): a column of its rows saying which versions end their key, around its query as written.
+// Here, beside SHOW CREATE, which takes it apart again; `views.rs` puts it around the query.
+const HISTORY_HEAD: &str = "SELECT *, coalesce((";
+const HISTORY_MID: &str = "), false) AS \"__delete\" FROM (";
+const HISTORY_TAIL: &str = ") AS __history";
+
+/// A history view's query with its deletes' condition `gone` around it, as it is stored.
+pub(crate) fn history_wrapped(gone: &str, sql: &str) -> String { format!("{HISTORY_HEAD}{gone}{HISTORY_MID}{sql}{HISTORY_TAIL}") }
+
+/// A history view's stored query, apart: its `delete_when` condition and its query as written (`SHOW CREATE`). None: no
+/// deletes column around it.
+pub(crate) fn history_written(sql: &str) -> Option<(&str, &str)> {
+    let rest = sql.strip_prefix(HISTORY_HEAD)?.strip_suffix(HISTORY_TAIL)?;
+    let at = rest.find(HISTORY_MID)?;
+    Some((&rest[..at], &rest[at + HISTORY_MID.len()..]))
+}
+
 /// `CREATE MATERIALIZED VIEW`: its expectations, its options and its query.
 pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<&TableMeta>) -> String {
     // (its expectations, then its key facts (ADR-065 §2): one list, which `facts::parse` reads back)
-    let mut expect: Vec<String> = v.expect.iter().map(|e| format!("CONSTRAINT {} {}", ident(&e.name), expect_sql(e))).collect();
+    let newest = v.rerun.as_ref().and_then(|r| r.newest.as_ref()); // (each key's newest row, M10a)
+    let key = meta.and_then(|m| m.history.as_ref()).map(|h| &h.key).or(newest.map(|n| &n.key));
+    let mut expect: Vec<String> = key.map(|k| format!("PRIMARY KEY ({})", k.iter().map(|k| ident(k)).collect::<Vec<_>>().join(", "))).into_iter().collect();
+    expect.extend(v.expect.iter().map(|e| format!("CONSTRAINT {} {}", ident(&e.name), expect_sql(e))));
     expect.extend(meta.map(|m| m.described().constraints).unwrap_or_default().iter().filter(|c| !c.enforced).map(|c| c.sql(&ident)));
     let list = if expect.is_empty() { String::new() } else { format!(" (\n  {}\n)", expect.join(",\n  ")) };
     if let Some((sql, with)) = crate::once::written(v) {
@@ -781,17 +804,25 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
         with.extend((!jn.time.is_empty()).then(|| format!("time = {}", literal(&jn.time.join(", ")))));
         with.extend(jn.within_secs.map(|w| format!("within_secs = {w}")));
     }
+    // (a history view: its key in its list and SCD type 2 (M10), its deletes' condition taken back out of its query)
+    let mut query = v.query();
     if let Some(h) = meta.and_then(|m| m.history.as_ref()) {
-        with.push(format!("history = {}, sequence_by = {}", literal(&h.key.join(", ")), literal(&h.sequence_by)));
+        with.push(format!("scd = 2, sequence_by = {}", ident(&h.sequence_by)));
+        if let Some((gone, inner)) = history_written(query).filter(|_| h.deletes) {
+            with.push(format!("delete_when = {}", literal(gone)));
+            query = inner;
+        }
     }
+    with.extend(v.rerun.as_ref().and_then(|r| r.versions.as_ref()).map(|vs| vs.with()).unwrap_or_default()); // (scd = 2 or 0 from commits, M10b)
+    with.extend(newest.map(|n| n.with()).unwrap_or_default());
     if let Some(b) = v.rerun.as_ref().filter(|b| b.asked) {
         // (chosen, it is chosen again from the query; asked for, it is asked for again)
         with.push(format!("refresh = '{}'", if b.full.is_some() { "full" } else { "by key" }));
-        with.extend(b.lag_secs.map(|s| format!("lag = '{s} seconds'")));
     }
     let with = if with.is_empty() { String::new() } else { format!(" WITH ({})", with.join(", ")) };
-    let query = crate::authored::Authored::of(&v.authored, v.query()).map_or_else(|| crate::views::shown(v.query()), str::to_string); // (as written: `authored.rs`)
-    format!("CREATE MATERIALIZED VIEW {name}{list}{with} AS\n{query}{after}")
+    let moves = v.rerun.as_ref().and_then(|b| b.moves.words(b.lag_secs)).map(|w| format!(" {w}")).unwrap_or_default(); // (SCHEDULE or AFTER: M17; an older lag as its schedule)
+    let query = crate::authored::Authored::of(&v.authored, query).map_or_else(|| crate::views::shown(query), str::to_string); // (as written: `authored.rs`)
+    format!("CREATE MATERIALIZED VIEW {name}{list}{with}{moves} AS\n{query}{after}")
 }
 
 /// `CREATE FUNCTION`, `CREATE MACRO` or `CREATE PROCEDURE`, in the form it was made in.
@@ -953,6 +984,18 @@ async fn local(lake: &Lake, name: &str, family: &str) -> Result<String> {
     Ok(local)
 }
 
+/// The kinds whose meaning is kept on their own entries, `about.rs` reading their statements by entries of their own:
+/// every other kind's is kept apart, `ab/{family}/{name}`, by one rule over the kinds (`about::of_kind`).
+pub(crate) const MEANT_ON_ENTRY: &[&str] = &["table", "view", "materialized view", "schema"];
+
+/// The key a `kind`'s object `name` is noted by (`family/name`, as its comment is), if it is there: what `ALTER <kind> name
+/// SET (…)` of a kind with no entry of its own for it keeps what it means by (`about::of_kind`).
+pub(crate) async fn noted_as(lake: &Lake, kind: &str, name: &str) -> Result<Option<String>> {
+    let family = self::kind(kind).with_context(|| format!("{kind}: a kind of object"))?.family;
+    let key = format!("{family}/{}", local(lake, name, family).await?);
+    Ok(there(lake, &key).await?.then_some(key))
+}
+
 /// Is the object a comment key names (`family/name`, `column/table/stored`) there?
 async fn there(lake: &Lake, key: &str) -> Result<bool> {
     let (family, name) = key.split_once('/').unwrap_or((key, ""));
@@ -1049,43 +1092,75 @@ pub fn moves(d: &Ddl) -> bool {
         | Ddl::Shares(crate::shares::Change::DropShare { .. } | crate::shares::Change::DropRecipient { .. }) | Ddl::Entry { .. })
 }
 
+/// The key a comment at `{prefix}{rest}` moves to when `family`'s `from` is renamed `to`: `{family}/{from}` as it is, and for a
+/// relation its columns (`column/{from}/{c}`). None where the comment is not about `from`.
+fn moved_key(prefix: &str, rest: &str, family: &str, from: &str, to: &str) -> Option<String> {
+    if rest == format!("{family}/{from}") {
+        Some(format!("{prefix}{family}/{to}"))
+    } else {
+        rest.strip_prefix(&format!("column/{from}/")).filter(|_| family == "relation").map(|c| format!("{prefix}column/{to}/{c}"))
+    }
+}
+
 /// After a drop or a rename (`out`: what it answered): comments follow a renamed table or view, and
 /// go with what is gone. (One commit after the statement's own; until then a comment on what
 /// went is only left over, never shown: `list` reads comments by what is there.)
 pub async fn follow(lake: &Lake, out: &Value) -> Result<()> {
-    let notes = lake.cat.scan::<String>("cm/", "cm0").await?;
-    if notes.is_empty() {
-        return Ok(());
-    }
-    let (mut put, mut gone) = (vec![], vec![]);
     let relation = out["table"].as_str().or(out["view"].as_str()).or(out["sequence"].as_str()).or(out["index"].as_str()).map(|n| ("relation", n));
     let added = all_kinds().filter(|k| k.shown.is_some()).find_map(|k| out[k.name].as_str().map(|n| (k.family, n))); // (an extension's kind answers by its name)
     let renamed = match (relation.or(out["type"].as_str().map(|n| ("type", n))).or(added), out["renamed"].as_str()) {
         (Some((family, from)), Some(to)) => Some((family, from.to_string(), to.to_string())),
         _ => None,
     };
-    for (k, text) in notes {
-        let moved = renamed.as_ref().and_then(|(family, from, to)| {
-            let rest = k.strip_prefix("cm/")?;
-            if rest == format!("{family}/{from}") {
-                Some(format!("cm/{family}/{to}"))
-            } else {
-                rest.strip_prefix(&format!("column/{from}/")).filter(|_| *family == "relation").map(|c| format!("cm/column/{to}/{c}"))
+    let (mut put, mut gone) = (vec![], vec![]);
+    // (comments, and what an object of another kind means: `about::of_kind`)
+    for prefix in ["cm/", "ab/"] {
+        let end = format!("{}0", prefix.trim_end_matches('/'));
+        for (k, v) in lake.cat.scan::<Value>(prefix, &end).await? {
+            let moved = renamed.as_ref().and_then(|(family, from, to)| moved_key(prefix, k.strip_prefix(prefix)?, family, from, to));
+            match moved {
+                Some(to) => {
+                    put.push((to, json(&v)));
+                    gone.push(k);
+                }
+                None if !there(lake, &k[prefix.len()..]).await? => gone.push(k),
+                None => {}
             }
-        });
-        match moved {
-            Some(to) => {
-                put.push((to, json(&text)));
-                gone.push(k);
-            }
-            None if !there(lake, &k[3..]).await? => gone.push(k),
-            None => {}
         }
     }
     if !put.is_empty() || !gone.is_empty() {
         lake.cat.commit(put, &gone).await?;
     }
     Ok(())
+}
+
+/// Comments (and `ab/`'s meanings) as a commit that drops and renames relations, and writes tables' new entries, leaves them
+/// (a transaction's COMMIT, from `ddl::followers`): on a relation `moves` renames, under its new name, its columns' too; on
+/// one it drops (`None`), gone, its columns' too; on a column the table's new entry in `entries` doesn't have (by stored
+/// name, as `there` reads it), gone. Read before the commit, whose puts and deletes these are.
+pub(crate) async fn followed(lake: &Lake, moves: &[(&str, Option<&str>)], entries: &[(String, Arc<TableMeta>)]) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+    let (mut put, mut gone) = (vec![], vec![]);
+    for prefix in ["cm/", "ab/"] {
+        let end = format!("{}0", prefix.trim_end_matches('/'));
+        for (k, v) in lake.cat.scan::<Value>(prefix, &end).await? {
+            let rest = &k[prefix.len()..];
+            let moved = moves.iter().find_map(|&(from, to)| moved_key(prefix, rest, "relation", from, to.unwrap_or(from)).map(|new| (new, to)));
+            match moved {
+                Some((_, None)) => gone.push(k),
+                Some((new, Some(_))) => {
+                    put.push((new, json(&v)));
+                    gone.push(k);
+                }
+                None => {
+                    let dropped = rest.strip_prefix("column/").and_then(|tc| tc.rsplit_once('/')).is_some_and(|(t, c)| entries.iter().find(|(n, _)| n == t).is_some_and(|(_, m)| !m.live().any(|(s, _, _)| s == c)));
+                    if dropped {
+                        gone.push(k);
+                    }
+                }
+            }
+        }
+    }
+    Ok((put, gone))
 }
 
 /// `CREATE OR ALTER TABLE`: the table made, or the one there brought to this definition — columns
@@ -1310,6 +1385,9 @@ pub async fn script(lake: &Lake, o: &Object, name: &str, scope: &Scope) -> Resul
             script.extend(said_as(&format!("ALTER {word} {named} ALTER COLUMN {}", ident(&column)), &about));
         }
         script.extend(questions_sql(&format!("ALTER {word} {named}"), entry.as_ref())); // (a view's questions: `questions.rs`)
+    }
+    if let Some(about) = o.about.as_ref().filter(|_| !MEANT_ON_ENTRY.contains(&o.kind)) {
+        script.extend(said_as(&format!("ALTER {} {named}", o.kind.to_uppercase()), about)); // (another kind's: `about::of_kind`)
     }
     Ok(format!("{};", script.join(";\n")))
 }

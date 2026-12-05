@@ -126,6 +126,14 @@ impl Held {
         tr("door");
         self.abort_tasks();
         tr("tasks");
+        // (the catalog's snapshot, for a `pondra sql` read to open from: once nothing of the node's can commit, and before
+        // its writer closes; `Catalog::snapshot`)
+        if let (Some((_, n)), Some(l)) = (term, lake.filter(|l| !crate::memory_lake::in_memory(&l.url))) {
+            if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(10), l.cat.snapshot(*n)).await {
+                eprintln!("the catalog's snapshot at the stop: {e:#}");
+            }
+            tr("snapshot");
+        }
         if let Some(l) = lake {
             if self.detach.get().is_some() {
                 // (untracked: the next `abort_all` of this process must not stop a close half done)

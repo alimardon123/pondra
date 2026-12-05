@@ -537,6 +537,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has(FULL) => "53100",                                                              // disk_full (a page's browser storage is over its quota: `FULL`, `web/`'s words)
         _ if has("or move the lake to a folder (alter database") => "53100", // a lake in memory past its spill cap or the disk's room (memory::full)
         _ if has("resources exhausted") || has("out of memory") || has("memory limit") => "53200", // out_of_memory
+        _ if has("nests more than") && has(" deep") => "54001", // statement_too_complex (an XPath, an XML document or a schema nested past its limit: `sparksql::xpath::DEEPEST`)
         _ if has("too many") && has("at once") => "53300",                                      // too_many_connections (a user's queries at once)
         _ if has("come in 1.1") || has("comes in 1.1") || has("coming in 1.1") => "0A000", // feature_not_supported (a statement 1.1 brings, refused by name where it is read as text: `kept.rs`)
         _ if has("come with extensions") || has("with vector indexes") => "0A000", // feature_not_supported (a table's format or a vector's type, kept free for 1.2 and after 1.0: `kept.rs`)
@@ -840,7 +841,7 @@ mod tests {
         assert_eq!(of("cannot drop type mood because column t.m uses it"), "2BP01");
         assert_eq!(of("cannot drop type mood because columns use it: a.m, b.n; drop or change them first"), "2BP01");
         assert_eq!(of("t is read by view v: DROP TABLE t CASCADE drops them too, or drop them first"), "2BP01");
-        assert_eq!(of("orders's rows can't change while these follow it: view biggest (keeps a min or max). Drop them first, or change a copy of the table"), "2BP01");
+        assert_eq!(of("orders's rows can't change while these follow it: view hourly (emits windows, sessions or matches once). Drop them first, or change a copy of the table"), "2BP01");
         assert_eq!(of("no view nov"), "42P01");
         assert_eq!(of("column \"d2\" of relation \"at2\" does not exist"), "42703");
         assert_eq!(of("constraint \"c\" of relation \"t\" does not exist"), "42704");

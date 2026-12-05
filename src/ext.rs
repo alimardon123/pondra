@@ -110,13 +110,17 @@ pub fn external(c: &datafusion::sql::parser::CreateExternalTable) -> Result<crat
     use datafusion::sql::sqlparser::ast::Value as V;
     let name = crate::text::object(&c.name);
     ensure!(!c.temporary, "CREATE TEMPORARY EXTERNAL TABLE: make a temporary view of the files (CREATE TEMP VIEW {name} AS SELECT * FROM read_parquet('…'))");
-    let (format, function) = match c.file_type.to_lowercase().as_str() {
-        "parquet" => ("parquet", "read_parquet"),
-        "csv" => ("csv", "read_csv"),
-        "json" | "ndjson" => ("json", "read_json"),
-        "arrow" => ("arrow", "read_arrow"),
-        f => bail!("files stored as {f}: Pondra reads Parquet, CSV, JSON (a value a line) and Arrow"),
+    let stored = c.file_type.to_lowercase();
+    let (format, function) = match stored.as_str() {
+        "parquet" => ("parquet", "read_parquet".to_string()),
+        "csv" => ("csv", "read_csv".to_string()),
+        "json" | "ndjson" => ("json", "read_json".to_string()),
+        "arrow" => ("arrow", "read_arrow".to_string()),
+        // (a format an installed extension adds, read by its `read_<format>(…)`, which names it when none does: step 15-6)
+        f if crate::ext_names::word_ok(f) && !["delta", "iceberg", "kafka", "share"].contains(&f) => (f, format!("read_{f}")),
+        f => bail!("files stored as {f}: Pondra reads Parquet, CSV, JSON (a value a line), Arrow, and the formats installed extensions add"),
     };
+    let added = !["parquet", "csv", "json", "arrow"].contains(&format);
     let text = |s: &str| format!("'{}'", s.replace('\'', "''"));
     let mut args: Vec<String> = vec![];
     for (k, v) in &c.options {
@@ -137,6 +141,7 @@ pub fn external(c: &datafusion::sql::parser::CreateExternalTable) -> Result<crat
             ("csv", "double_quote") => {} // (how quotes inside quotes are written: read either way)
             ("json", "newline_delimited") if yes => {} // (as Pondra reads them)
             ("csv" | "json", "compression" | "file_compression_type") => args.push(format!("compression => {}", text(&v))), // (read as its reader reads: `ext_names::compression`)
+            (_, k) if added && crate::ext_names::word_ok(k) => args.push(format!("{k} => {}", text(&v))), // (the extension's format's own: checked as `read_<format>(…)` is read)
             (_, k) if WRITING.contains(&k) || (format == "parquet" && (PARQUET_WRITING.contains(&k) || k.starts_with("content_defined_chunking") || PARQUET_TUNING.contains(&k))) => {} // (how files are written, or read faster: not what is read)
             _ => bail!("CREATE EXTERNAL TABLE … OPTIONS ('{k}' …): Pondra doesn't read files with it{}", if format == "csv" { " (CSV takes format.has_header, format.delimiter, format.quote, format.escape, format.comment and format.terminator)" } else { "" }),
         }
@@ -266,8 +271,12 @@ fn located(l: &str) -> Result<String> {
 /// knows its caller and may answer a routine's error words it for that caller instead (`codes::told(e, scope.shows_code())`).
 pub fn said(e: &anyhow::Error) -> String { crate::codes::told(e, false) }
 
-/// Does this table read files on the node's machine? (Such a query stays on it.)
-pub fn local(table: &str) -> bool { spec(table).is_some_and(|s| s.format == "share" || s.urls.iter().any(|u| scheme(u).is_none_or(|s| s == "file"))) } // (a share's links: as its node got them)
+/// Does this table read files only the node's machine has: a path its owner gave, or a share's links (as its node got
+/// them)? Such a query stays on it. The lake's own files, which a reader's relative name reads (`for_caller`), every node
+/// reads, so a query of them spreads as one of its tables does.
+pub fn local(lake: &Lake, table: &str) -> bool {
+    spec(table).is_some_and(|s| s.format == "share" || for_caller(lake, s).map_or(true, |s| s.urls.iter().any(|u| scheme(u).is_none_or(|s| s == "file") && !own_file(lake, u))))
+}
 
 /// A table by name: this lake's, or the files an `ext:` name reads (checked: see `check`).
 pub async fn meta(lake: &Lake, table: &str, scope: &crate::rights::Scope) -> Result<Option<TableMeta>> {
@@ -500,6 +509,7 @@ async fn resolve(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Resu
         return Ok(entry);
     }
     let ctx = lake.session();
+    crate::ext_names::formats_into(lake, &ctx, &spec.format).await?; // (a format an installed extension adds: its part, step 15-6)
     let state = ctx.state();
     file_format(spec, &state)?; // (a format or an option no file is read by is refused before anything is registered)
     // Columns declared (`columns => {'id': 'BIGINT', …}`, CREATE EXTERNAL TABLE's): the table's.
@@ -549,6 +559,7 @@ pub async fn read(lake: &Lake, ctx: &datafusion::prelude::SessionContext, files:
     if spec.format == "kafka" {
         return crate::kafka_client::read(lake, ctx, files, schema, scope).await; // (a topic)
     }
+    crate::ext_names::formats_into(lake, ctx, &spec.format).await?; // (a format an installed extension adds: its part, step 15-6)
     crate::ext_names::read(ctx, files, schema, spec).await
 }
 
@@ -1266,6 +1277,14 @@ fn attach_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Optio
             },
             false => connection.clone(),
         };
+        if p.parse_keyword(Keyword::AT) {
+            // (`ATTACH shop AS shop_nov1 AT (…)`: a database as it was at a moment, `attach_at.rs`)
+            return Some(match at_args(p) {
+                Some((at, expr)) if name != connection => crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::AttachAt { name, of: connection, at, expr }]),
+                Some(_) => crate::write::Stmt::Invalid(format!("ATTACH {connection} AS name AT (…): a name of its own, beside {connection}")),
+                None => crate::write::Stmt::Invalid(format!("ATTACH {connection} AS {name} AT (VERSION => n), AT (TIMESTAMP => '…') or AT (OFFSET => -seconds)")),
+            });
+        }
         while p.consume_token(&Token::SemiColon) {}
         if p.peek_token().token != Token::EOF {
             return Some(crate::write::Stmt::Invalid(format!("ATTACH {connection} [AS name]: a connection's options are its own (ALTER CONNECTION {connection} SET (…))")));
@@ -1275,6 +1294,9 @@ fn attach_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Optio
     let url = p.parse_literal_string().ok()?;
     let _ = p.parse_keyword(Keyword::AS);
     let name = p.parse_identifier().ok()?.value.to_lowercase();
+    if p.parse_keyword(Keyword::AT) {
+        return Some(crate::write::Stmt::Invalid(format!("ATTACH '{url}' AS {name} AT (…): a database is attached at a moment by its name: ATTACH '{url}' AS {name}, then ATTACH {name} AS another_name AT (…)")));
+    }
     if !p.consume_token(&Token::LParen) {
         return None;
     }
@@ -1320,6 +1342,25 @@ fn attach_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Optio
         url = endpoint.to_string();
     }
     Some(crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::AttachOutside { name, url, kind, options, connection: None }]))
+}
+
+/// `(VERSION | TIMESTAMP | OFFSET => expr)` after `ATTACH … AT`, to its end: (the word, lower-cased; the expression as
+/// written). None: not that.
+fn at_args(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<(String, String)> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    if !p.consume_token(&Token::LParen) {
+        return None;
+    }
+    let at = p.parse_identifier().ok()?.value.to_lowercase();
+    if !["version", "timestamp", "offset"].contains(&at.as_str()) || !p.consume_token(&Token::RArrow) {
+        return None;
+    }
+    let expr = p.parse_expr().ok()?.to_string();
+    if !p.consume_token(&Token::RParen) {
+        return None;
+    }
+    while p.consume_token(&Token::SemiColon) {}
+    (p.peek_token().token == Token::EOF).then_some((at, expr))
 }
 
 /// `COPY (query) TO 'url' (FORMAT parquet, PARTITION_BY (a, b), HEADER true, DELIMITER ';')` or
@@ -2080,6 +2121,24 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
         }
+        Ok(())
+    }
+
+    /// A query of files stays on the node only where they are its machine's: a reader's relative name is the lake's files,
+    /// which every node reads, so it spreads as a table does; an owner's is a path on the machine, as an absolute path is,
+    /// and a share's links are its node's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_files_the_machine_alone_has_keep_a_query_on_it() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-local-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let named = |url: &str, format: &str| crate::ext_names::name(&Spec { urls: vec![url.to_string()], format: format.to_string(), options: Default::default() });
+        assert!(!scope(false, async { local(&lake, &named("spread/", "csvw")) }).await, "(a reader's relative name: the lake's files)");
+        assert!(scope(true, async { local(&lake, &named("spread/", "csvw")) }).await, "(the owner's: a path on the machine)");
+        assert!(scope(false, async { local(&lake, &named("/etc/x.csv", "csv")) }).await, "(an absolute path)");
+        assert!(!scope(false, async { local(&lake, &named("s3://b/x.parquet", "parquet")) }).await, "(a bucket's)");
+        assert!(scope(false, async { local(&lake, &named("s3://b/x", "share")) }).await, "(a share's links)");
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 

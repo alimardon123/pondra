@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 mod arrays;
+mod csv;
 mod dates;
 mod functions;
 mod generate;
@@ -28,6 +29,7 @@ mod moments;
 mod numformat;
 mod round;
 mod rules;
+mod sums;
 mod text;
 mod xpath;
 mod xml;
@@ -40,6 +42,56 @@ pub use functions::{spark_functions, SPARK};
 /// names it too, as DataFusion's dialect setting does.
 pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "spark", names: &["databricks"], parse: statements, zoned: Some(statements_in), inline: Some("spark_sql"), expr: Some("spark_expr"), about: "Spark SQL" };
 
+/// `spark_sql_text(text[, zone])`: Spark SQL's statements as Pondra's SQL text, read as a Spark session reads them
+/// (`statement::in_language_at`: Pondra's own statements as written), in the session's time zone where one is given.
+/// pondra.spark's `spark.sql` runs a statement that isn't a query (INSERT, CREATE TABLE … AS, UPDATE, MERGE) as this text,
+/// so a write reads text, parts and fields in the zone as its queries do (12-04 audit H3).
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SparkSqlText {
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl SparkSqlText {
+    pub(crate) fn new() -> Self {
+        use datafusion::arrow::datatypes::DataType::Utf8;
+        use datafusion::logical_expr::{Signature, Volatility};
+        SparkSqlText { signature: Signature::one_of(vec![datafusion::logical_expr::TypeSignature::Exact(vec![Utf8]), datafusion::logical_expr::TypeSignature::Exact(vec![Utf8, Utf8])], Volatility::Immutable) }
+    }
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for SparkSqlText {
+    fn name(&self) -> &str {
+        "spark_sql_text"
+    }
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+    fn return_type(&self, _: &[datafusion::arrow::datatypes::DataType]) -> datafusion::common::Result<datafusion::arrow::datatypes::DataType> {
+        Ok(datafusion::arrow::datatypes::DataType::Utf8)
+    }
+    fn invoke_with_args(&self, args: datafusion::logical_expr::ScalarFunctionArgs) -> datafusion::common::Result<datafusion::logical_expr::ColumnarValue> {
+        use datafusion::arrow::array::{Array, AsArray, StringArray};
+        let n = args.number_rows;
+        let texts = args.args[0].to_array(n)?;
+        let zones = args.args.get(1).map(|z| z.to_array(n)).transpose()?;
+        let (texts, zones) = (texts.as_string::<i32>(), zones.as_ref().map(|z| z.as_string::<i32>()));
+        let mut out = Vec::with_capacity(n);
+        for r in 0..n {
+            if texts.is_null(r) || zones.is_some_and(|z| z.is_null(r)) {
+                out.push(None);
+                continue;
+            }
+            let (text, zone) = (texts.value(r), zones.map(|z| z.value(r)));
+            if let Some(z) = zone {
+                zones::zone(z).map_err(|why| crate::codes::for_datafusion(crate::codes::coded("22023", format!("spark_sql_text: {why}"))))?;
+            }
+            let read = crate::statement::in_language_at(LANGUAGE.name, text, zone).map_err(crate::codes::for_datafusion)?;
+            out.push(Some(read.unwrap_or_else(|| text.to_string())));
+        }
+        Ok(datafusion::logical_expr::ColumnarValue::Array(std::sync::Arc::new(StringArray::from(out))))
+    }
+}
+
 /// The front's look of this module (`passes.rs`): `spark_sql` or `spark_expr` in the text means its tree pass may have a
 /// query or an expression to inline.
 pub(crate) fn pass() -> crate::passes::Pass {
@@ -51,13 +103,13 @@ pub(crate) fn pass() -> crate::passes::Pass {
 /// statement; on the tree, nothing before the front's own print rewrites the text (step 8).
 pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "sparksql.inline", order: 5, looks: &["sparksql.calls"], run: tree } }
 
-/// The look for `spark_schema_of_xml(…)` in a text, which `schemas_tree_pass` writes as its schema.
+/// The look for `spark_schema_of_xml(…)` or `spark_schema_of_csv(…)` in a text, which `schemas_tree_pass` writes as its schema.
 pub(crate) fn schemas_pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "sparksql.schemas", order: 6, words: vec![], marks: vec![&["spark_schema_of_xml"]], run: crate::passes::Run::Wants(|t| t.to_ascii_lowercase().contains("spark_schema_of_xml")) }
+    crate::passes::Pass { name: "sparksql.schemas", order: 6, words: vec![], marks: vec![&["spark_schema_of_xml"], &["spark_schema_of_csv"]], run: crate::passes::Run::Wants(|t| t.to_ascii_lowercase().contains("spark_schema_of_")) }
 }
 
-/// The front's tree pass that writes `spark_schema_of_xml` of a literal as its answer (`xml::fold`), after Spark SQL is
-/// inlined (whose `schema_of_xml` is it) and before the query is planned: `from_xml`'s schema is then a literal, as Spark's.
+/// The front's tree pass that writes `spark_schema_of_xml` (or `_csv`) of a literal as its answer (`xml::fold`), after Spark
+/// SQL is inlined (whose `schema_of_xml` is it) and before the query is planned: `from_xml`'s schema is then a literal, as Spark's.
 pub(crate) fn schemas_tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "sparksql.schemas", order: 6, looks: &["sparksql.schemas"], run: schemas_tree } }
 
 fn schemas_tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
@@ -92,6 +144,11 @@ fn turned(text: &str, zone: Option<&str>) -> Result<Vec<ast::Statement>> {
     let mut t = Turn { names: &spark_functions().names, zone };
     if let ControlFlow::Break(e) = crate::walk::visit_mut(&mut stmts, &mut t) {
         return Err(e);
+    }
+    if let Some(z) = zone {
+        for s in stmts.iter_mut() {
+            zones::written(s, z)?; // (what a write gives a TIMESTAMP column, read in the zone too: 12-05 audit H3)
+        }
     }
     Ok(stmts)
 }
@@ -177,6 +234,9 @@ impl VisitorMut for Turn<'_> {
         let _ = selects(&mut q.body, &mut |s| {
             for item in s.projection.iter_mut() {
                 let SelectItem::UnnamedExpr(e) = item else { continue };
+                if matches!(&*e, Expr::Function(f) if crate::text::object(&f.name) == generate::MARKER) {
+                    continue; // (a generator: its columns are named as it is written out)
+                }
                 let was = e.to_string();
                 let mut now = e.clone();
                 if let ControlFlow::Break(_) = crate::walk::visit_mut(&mut now, &mut Turn { names, zone }) {
@@ -187,7 +247,6 @@ impl VisitorMut for Turn<'_> {
                 }
                 let name = match &*e {
                     Expr::Value(v) => v.value.clone().into_string().unwrap_or(was), // (a literal: named its value, as Spark names it)
-                    Expr::Function(f) if ["explode", "explode_outer"].contains(&crate::text::object(&f.name).as_str()) => "col".into(),
                     _ => was,
                 };
                 // (the expression as written: the walk turns it once, as a named one; a zone's wrap isn't turned twice)
@@ -229,7 +288,7 @@ impl VisitorMut for Turn<'_> {
                     *e = to;
                     return ControlFlow::Continue(());
                 }
-                Ok(None) => instant = zones::after(e).then_some(z),
+                Ok(None) => instant = zones::after(e).map(|near| (z, near)),
                 Err(err) => return ControlFlow::Break(err),
             }
         }
@@ -238,13 +297,42 @@ impl VisitorMut for Turn<'_> {
             Ok(None) => {}
             Err(err) => return ControlFlow::Break(err),
         }
-        if let Some(z) = instant {
-            match zones::called("spark_instant", e, z) {
+        if let Some((z, near)) = instant {
+            match zones::instant_of(e, z, near.as_ref()) {
                 Ok(to) => *e = to,
                 Err(err) => return ControlFlow::Break(err),
             }
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// An `[i]` of Spark's that `spark_subscript` takes: any but a name in quotes (a struct's field, or a map's text key, which
+/// the node's own `[…]` reads alike).
+fn indexed(a: &ast::AccessExpr) -> bool {
+    match a {
+        ast::AccessExpr::Subscript(ast::Subscript::Index { index }) => {
+            !matches!(index, Expr::Value(v) if matches!(v.value, ast::Value::SingleQuotedString(_) | ast::Value::DoubleQuotedString(_)))
+        }
+        _ => false,
+    }
+}
+
+/// A number as written, or as the turn writes one (`1e10`'s `CAST(1e10 AS DOUBLE)`): its minus sign stays its own.
+fn number(x: &Expr) -> bool {
+    match x {
+        Expr::Value(v) => matches!(v.value, ast::Value::Number(..)),
+        Expr::Cast { expr, .. } => matches!(&**expr, Expr::Value(v) if matches!(v.value, ast::Value::Number(..))),
+        Expr::Nested(x) => number(x),
+        _ => false,
+    }
+}
+
+/// An operand as a call's argument: its parentheses go, as the call's own hold it (`-(-k)`'s `negative(negative(k))`).
+fn bare(x: &Expr) -> Expr {
+    match x {
+        Expr::Nested(x) => bare(x),
+        x => x.clone(),
     }
 }
 
@@ -255,6 +343,7 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
         Expr::Value(v) => {
             match &v.value {
                 ast::Value::DoubleQuotedString(s) => v.value = ast::Value::SingleQuotedString(s.clone()), // ("text" is a string in Spark)
+                ast::Value::Number(n, _) if n.contains(['e', 'E']) => return Ok(Some(expr(&format!("CAST({n} AS DOUBLE)"))?)), // (1e10 is a DOUBLE in Spark; Pondra's would be a DECIMAL)
                 // (Spark's strings take a \' that its X'…' reads too, and a quote in one would print past its end)
                 ast::Value::HexStringLiteral(s) if !s.chars().all(|c| c.is_ascii_hexdigit()) => {
                     bail!(crate::codes::coded("42601", format!("Spark SQL: X'{s}' is not hex: X'…' takes the digits 0-9 and a-f, as Spark's does")))
@@ -266,6 +355,25 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
         Expr::UnaryOp { op, .. } if *op == UnaryOperator::BangNot => {
             *op = UnaryOperator::Not;
             None
+        }
+        // (a lambda prints as Spark writes one, `x -> …`: Pondra's SQL reads DuckDB's `LAMBDA x: …` as that arrow, so a
+        // body the turn changed prints as a text that reads back to it)
+        Expr::Lambda(l) if matches!(l.syntax, ast::LambdaSyntax::LambdaKeyword) => {
+            l.syntax = ast::LambdaSyntax::Arrow;
+            None
+        }
+        // (Spark's `+`, `-` and `*` raise where whole numbers overflow, as ANSI's do: `spark_add`…, `functions::TryArith`;
+        // and `-x` is Spark's `negative`, which does too. A number's own minus sign stays a literal's.)
+        Expr::BinaryOp { left, op: op @ (BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply), right } => {
+            let f = match op {
+                BinaryOperator::Plus => "spark_add",
+                BinaryOperator::Minus => "spark_subtract",
+                _ => "spark_multiply",
+            };
+            Some(crate::text::function(f, vec![bare(left), bare(right)]))
+        }
+        Expr::UnaryOp { op: UnaryOperator::Minus, expr: x } if !number(x) => {
+            Some(crate::text::function(&spark("negative").unwrap_or_else(|| "negative".into()), vec![bare(x)]))
         }
         Expr::BinaryOp { left, op: BinaryOperator::MyIntegerDivide, right } => Some(expr(&format!("CAST(pondra_truncate(({left}) / ({right})) AS BIGINT)"))?), // (DIV: a whole number, toward zero: the cut first, as Pondra's cast would round)
         // (Spark's cast to an integer cuts a fraction toward zero; Pondra's would round it, so the cut goes in first)
@@ -279,7 +387,27 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
         // (Spark's `/` is always fractional, and two DECIMALs have Spark's places: `spark_divide`, `divide.rs`)
         Expr::BinaryOp { left, op: BinaryOperator::Divide, right } => Some(expr(&format!("{}({left}, {right})", crate::divide::SPARK_NAME))?),
         Expr::BinaryOp { left, op: BinaryOperator::Spaceship, right } => Some(expr(&format!("({left}) IS NOT DISTINCT FROM ({right})"))?),
+        // (Spark's `^` is a bitwise XOR, Pondra's a power as in Postgres and DuckDB: the XOR as | and &, exactly, the two
+        // never overflowing apart)
+        Expr::BinaryOp { left, op: BinaryOperator::BitwiseXor, right } => Some(expr(&format!("((({left}) | ({right})) - (({left}) & ({right})))"))?),
         Expr::RLike { negated, expr: x, pattern, .. } => Some(expr(&format!("{}regexp_like({x}, {pattern})", if *negated { "NOT " } else { "" }))?),
+        // (Spark's `a[i]`: an array's element from 0, an error past its end, or a map's value at the key: `spark_subscript`;
+        // a struct's field by its name in quotes, `s['f']`, stays as it is)
+        Expr::CompoundFieldAccess { root, access_chain } if access_chain.iter().any(indexed) => {
+            let (mut at, mut kept) = ((**root).clone(), vec![]);
+            for a in access_chain.iter() {
+                match a {
+                    ast::AccessExpr::Subscript(ast::Subscript::Index { index }) if indexed(a) => {
+                        if !kept.is_empty() {
+                            at = Expr::CompoundFieldAccess { root: Box::new(at), access_chain: std::mem::take(&mut kept) };
+                        }
+                        at = crate::text::function("spark_subscript", vec![at, index.clone()]);
+                    }
+                    a => kept.push(a.clone()),
+                }
+            }
+            Some(if kept.is_empty() { at } else { Expr::CompoundFieldAccess { root: Box::new(at), access_chain: kept } })
+        }
         Expr::Substring { expr: x, substring_from, substring_for, .. } => match spark("substring") {
             Some(f) => {
                 let from = substring_from.as_ref().map_or("1".to_string(), |f| f.to_string());
@@ -315,7 +443,7 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
                 ("map", []) => Some(expr("map(make_array(), make_array())")?), // (Spark's map(): no entries, which Pondra's map takes as two empty lists)
                 ("explode", [a]) => Some(expr(&format!("unnest({a})"))?), // (a row for each of an array's values; none for an empty or NULL one)
                 ("grouping_id", []) => bail!("grouping_id(): a select grouped by columns (GROUP BY, CUBE, ROLLUP, GROUPING SETS) gives them"),
-                ("grouping_id", columns) => Some(expr(&format!("CAST(grouping({}) AS BIGINT)", columns.join(", ")))?), // (Spark's bits, the first column the highest, as a BIGINT)
+                ("grouping_id", columns) => Some(expr(&crate::dialect_fns::grouping_id(&columns.join(", ")))?), // (Spark's bits, DuckDB's too)
                 // (`decode(x, search, result, …[, default])`: the first result whose search is x, NULL matching NULL; the
                 // two-argument form is `decode(bytes, charset)`, Spark's own, `text::SparkDecode`)
                 ("decode", [x, rest @ ..]) if plain && rest.len() >= 2 => {
@@ -324,8 +452,8 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
                     Some(expr(&format!("CASE{pairs}{default} END"))?)
                 }
                 ("explode_outer", [a]) => Some(expr(&format!("unnest(CASE WHEN cardinality({a}) > 0 THEN {a} ELSE make_array(NULL) END)"))?), // (…and a NULL for those)
-                ("explode" | "explode_outer" | "posexplode" | "posexplode_outer" | "inline" | "stack", _) => {
-                    bail!("{name}({}): Pondra takes explode and posexplode (and their _outer) of an array, and stack(n, …), each alone in a select's list", args.join(", "))
+                ("explode" | "explode_outer" | "posexplode" | "posexplode_outer" | "inline" | "inline_outer" | "stack", _) => {
+                    bail!("{name}({}): a generator (explode, posexplode, inline, each one's _outer, and stack) goes alone in a select's list, as Spark's does", args.join(", "))
                 }
                 _ => {
                     if let Some(to) = spark(&name) {
@@ -423,40 +551,34 @@ fn selects(body: &mut SetExpr, f: &mut dyn FnMut(&mut ast::Select) -> Result<()>
     }
 }
 
-/// Spark's generators of more than one column, called in a select's list: `posexplode(a)` its `pos` and `col` (and
-/// `posexplode_outer`, a row of NULLs for a NULL or empty array), `stack(n, v…)` its `col0`, `col1`, … over `n` rows, NULL
-/// past the last value. Each column is an `unnest` of its own, which DataFusion pairs row by row, as `F.posexplode` and
-/// `F.stack` write them.
+/// A select's generators (`explode`, `posexplode`, `inline`, each one's `_outer`, and `stack(n, …)`), each alone in its
+/// list, as the marker the front's pass writes out by its source's type (`generate::MARKER`): the one rule pondra.spark's
+/// select calls too. An alias names its columns: `AS x`, or `AS (k, v)`.
 fn generators(s: &mut ast::Select) -> Result<()> {
-    let mut out = Vec::with_capacity(s.projection.len());
-    for item in std::mem::take(&mut s.projection) {
-        let SelectItem::UnnamedExpr(Expr::Function(f)) = &item else {
-            out.push(item);
-            continue;
+    for item in s.projection.iter_mut() {
+        let (e, names): (&Expr, Vec<String>) = match &*item {
+            SelectItem::UnnamedExpr(e) => (e, vec![]),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, vec![alias.value.clone()]),
+            SelectItem::ExprWithAliases { expr, aliases } => (expr, aliases.iter().map(|a| a.value.clone()).collect()),
+            _ => continue,
         };
+        let Expr::Function(f) = e else { continue };
         let args = match &f.args {
-            FunctionArguments::List(l) if f.name.0.len() == 1 && f.over.is_none() => l.args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
-            _ => vec![],
+            FunctionArguments::List(l) if f.name.0.len() == 1 && f.over.is_none() && l.duplicate_treatment.is_none() && l.clauses.is_empty() => l.args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            _ => continue,
         };
-        let columns = match (crate::text::object(&f.name).as_str(), &args[..]) {
-            ("posexplode", [a]) => posexplode_of(a),
-            ("posexplode_outer", [a]) => posexplode_outer(a),
-            ("stack", [n, values @ ..]) if !values.is_empty() => {
-                let n = n.parse::<usize>().ok().filter(|&n| n >= 1).with_context(|| format!("stack({n}, …): its rows are a number, at least 1"))?;
-                let width = values.len().div_ceil(n);
-                let slot = |i: usize, j: usize| values.get(i * width + j).map_or("NULL", String::as_str);
-                (0..width).map(|j| (format!("col{j}"), format!("unnest(make_array({}))", (0..n).map(|i| slot(i, j)).collect::<Vec<_>>().join(", ")))).collect()
-            }
-            _ => {
-                out.push(item);
-                continue;
-            }
+        let kind = crate::text::object(&f.name);
+        let marked = match (kind.as_str(), &args[..]) {
+            ("explode" | "explode_outer" | "posexplode" | "posexplode_outer" | "inline" | "inline_outer", [_]) => true,
+            ("stack", [_, values @ ..]) => !values.is_empty(),
+            _ => false,
         };
-        for (name, e) in columns {
-            out.push(SelectItem::ExprWithAlias { expr: expr(&e)?, alias: ast::Ident::with_quote('"', name) });
+        if !marked {
+            continue;
         }
+        let names = names.iter().map(|n| format!("'{}'", n.replace('\'', "''"))).collect::<Vec<_>>().join(", ");
+        *item = SelectItem::UnnamedExpr(expr(&format!("{}('{kind}', make_array({names}), {})", generate::MARKER, args.join(", ")))?);
     }
-    s.projection = out;
     Ok(())
 }
 
@@ -529,6 +651,17 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
                 let parts = if v.outer || name.ends_with("_outer") { posexplode_outer(&a.to_string()) } else { posexplode_of(&a.to_string()) };
                 parts.into_iter().zip(&v.lateral_col_alias).map(|((_, e), name)| format!("{e} AS {name}")).collect::<Vec<_>>().join(", ")
             }
+            // (an array's element: its `unnest`, as the turn writes explode, so a select's own generator rule, which plans
+            // the source's type, isn't needed here)
+            Expr::Function(f) => {
+                let FunctionArguments::List(l) = &f.args else { bail!("LATERAL VIEW {call}: explode of an array") };
+                let [a] = &l.args[..] else { bail!("LATERAL VIEW {call}: explode of one array") };
+                let rows = match crate::text::object(&f.name).as_str() {
+                    "explode_outer" => format!("unnest(CASE WHEN cardinality({a}) > 0 THEN {a} ELSE make_array(NULL) END)"),
+                    _ => format!("unnest({a})"),
+                };
+                format!("{rows} AS {}", v.lateral_col_alias[0])
+            }
             _ => format!("{call} AS {}", v.lateral_col_alias[0]),
         };
         let mut inner = *Parser::new(&Spark).try_with_sql(&format!("SELECT {alias}.*, {made} FROM t"))?.parse_query()?;
@@ -546,9 +679,16 @@ mod tests {
     fn spark_becomes_pondra() {
         let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
         assert_eq!(q(r#"SELECT "a", `b c` FROM t WHERE !x AND y <=> 1"#), r#"SELECT 'a' AS "a", `b c` FROM t WHERE NOT x AND (y) IS NOT DISTINCT FROM (1)"#);
-        assert_eq!(q("SELECT explode(xs) FROM t"), r#"SELECT unnest(xs) AS "col" FROM t"#);
+        assert_eq!(q("SELECT 5 ^ 3 AS x"), "SELECT (((5) | (3)) - ((5) & (3))) AS x"); // (Spark's XOR, not Pondra's power, D1)
+        // (a select's generator: the marker its columns are written out from, by the source's type, `generate::MARKER`)
+        assert_eq!(q("SELECT explode(xs) FROM t"), "SELECT spark_generator('explode', make_array(), xs) FROM t");
+        assert_eq!(q("SELECT explode(m) AS (k, v), inline_outer(s) AS x FROM t"), "SELECT spark_generator('explode', make_array('k', 'v'), m), spark_generator('inline_outer', make_array('x'), s) FROM t");
+        assert_eq!(q("SELECT 1e10 AS d, -2.5E-3 AS e, 2.5 AS m FROM t"), "SELECT CAST(1e10 AS DOUBLE) AS d, -CAST(2.5E-3 AS DOUBLE) AS e, 2.5 AS m FROM t"); // (a number's own `-` stays its own, a DOUBLE's written as a cast too)
         assert_eq!(q("SELECT MAP() AS m, map(1, 2) AS n FROM VALUES (map()) AS t(x)"), "SELECT map(make_array(), make_array()) AS m, map(1, 2) AS n FROM (VALUES (map(make_array(), make_array()))) AS t (x)"); // (an empty map)
         assert_eq!(q("SELECT id FROM RANGE(10)"), "SELECT id FROM (SELECT value AS id FROM range(10)) AS range"); // (Spark's range: `id`)
+        // (an array's [i] from 0, ANSI's error past its end: spark_subscript; a name in quotes, a struct's field, as it is)
+        assert_eq!(q("SELECT a[0] AS x, a[1][i + 1] AS y, m['k'] AS z, s['f'].g AS w FROM t"),
+                   "SELECT spark_subscript(a, 0) AS x, spark_subscript(spark_subscript(a, 1), spark_add(i, 1)) AS y, m['k'] AS z, s['f'].g AS w FROM t");
         // (grouping_id(): the GROUP BY's columns, each once, named as Spark names it; decode's CASE form, NULL matching NULL)
         assert_eq!(q("SELECT c2, grouping_id(), grouping_id(c3) AS g FROM t GROUP BY CUBE(c2, c3)"),
             r#"SELECT c2, CAST(grouping(c2, c3) AS BIGINT) AS "grouping_id()", CAST(grouping(c3) AS BIGINT) AS g FROM t GROUP BY CUBE (c2, c3)"#);
@@ -575,8 +715,8 @@ mod tests {
         assert_eq!(q("SELECT try_add(a, b) AS s, try_divide(a, 0) AS d, try_avg(a) AS v FROM t"), "SELECT spark_try_add(a, b) AS s, spark_try_divide(a, 0) AS d, spark_try_avg(a) AS v FROM t"); // (and these: `TryArith`, `TryAvg`)
         assert_eq!(q("SELECT id, x FROM t LATERAL VIEW explode(xs) v AS x"), "SELECT id, x FROM (SELECT t.*, unnest(xs) AS x FROM t) AS t");
         // (Spark's generators of more columns than one: an `unnest` each, which DataFusion pairs row by row)
-        assert_eq!(q("SELECT id, posexplode(xs) FROM t"), r#"SELECT id, unnest(range(0, cardinality(xs))) AS "pos", unnest(xs) AS "col" FROM t"#);
-        assert_eq!(q("SELECT stack(2, a, b, c) FROM t"), r#"SELECT unnest(make_array(a, c)) AS "col0", unnest(make_array(b, NULL)) AS "col1" FROM t"#);
+        assert_eq!(q("SELECT id, posexplode(xs / 2) FROM t"), "SELECT id, spark_generator('posexplode', make_array(), spark_divide(xs, 2)) FROM t");
+        assert_eq!(q("SELECT stack(2, a, b, c) FROM t"), "SELECT spark_generator('stack', make_array(), 2, a, b, c) FROM t");
         assert_eq!(q("SELECT id, p, x FROM t LATERAL VIEW posexplode(xs) v AS p, x"),
             "SELECT id, p, x FROM (SELECT t.*, unnest(range(0, cardinality(xs))) AS p, unnest(xs) AS x FROM t) AS t");
         let outer = q("SELECT p FROM t LATERAL VIEW OUTER posexplode(xs) v AS p, x");
@@ -586,13 +726,14 @@ mod tests {
             "SELECT id, k, v FROM (SELECT t.*, get_field(unnest(spark_generate(m, 'explode')), 'key') AS k, get_field(unnest(spark_generate(m, 'explode')), 'value') AS v FROM t) AS t");
         let outer = q("SELECT p FROM t LATERAL VIEW OUTER posexplode(m) e AS p, k, v");
         assert!(outer.contains("get_field(unnest(spark_generate(m, 'posexplode_outer')), 'pos') AS p") && outer.contains("'value') AS v"), "{outer}");
-        for refused in ["SELECT stack(0, a) FROM t", "SELECT stack(n, a) FROM t", "SELECT 1 + posexplode(xs) FROM t", "SELECT x FROM t LATERAL VIEW posexplode(xs) v AS x"] {
+        for refused in ["SELECT 1 + posexplode(xs) FROM t", "SELECT x FROM t LATERAL VIEW posexplode(xs) v AS x"] {
             assert!(super::statements(refused).is_err(), "{refused}");
         }
         assert_eq!(q("SELECT a.id, v.x FROM t a LATERAL VIEW OUTER explode(a.xs) v AS x"),
             "SELECT a.id, a.x FROM (SELECT a.*, unnest(CASE WHEN cardinality(a.xs) > 0 THEN a.xs ELSE make_array(NULL) END) AS x FROM t a) AS a");
         assert!(super::statements("SELECT * FROM a JOIN b LATERAL VIEW explode(xs) v AS x").is_err());
-        assert_eq!(q("SELECT - -k AS m, - - -1 AS n, 2 - -k AS o FROM t"), "SELECT -(-k) AS m, -(-(-1)) AS n, 2 - -k AS o FROM t"); // (a sign's sign: `--` would be a comment)
+        assert_eq!(q("SELECT - -k AS m, - - -1 AS n, 2 - -k AS o FROM t"), "SELECT negative(negative(k)) AS m, negative(negative(-1)) AS n, spark_subtract(2, negative(k)) AS o FROM t"); // (`-x` is Spark's `negative` and `-` is `spark_subtract`, which raise on overflow; a number's own sign stays)
+        assert_eq!(q("SELECT a + b AS s, a - b * c AS d, -a AS n, -1 AS m, sum(a) AS t FROM t"), "SELECT spark_add(a, b) AS s, spark_subtract(a, spark_multiply(b, c)) AS d, negative(a) AS n, -1 AS m, spark_sum(a) AS t FROM t"); // (Spark's `+`, `-`, `*`, `-x` and `sum`: `TryArith::strict`, `negative`, `sums.rs`)
         let hex = super::statements(r"SELECT X'\'' AS b").unwrap_err(); // (Spark's \' read into a hex literal: its quote would print past its end)
         assert_eq!((crate::codes::of(&hex), q("SELECT X'0aFF' AS b")), ("42601", "SELECT X'0aFF' AS b".to_string()));
         assert_eq!(q("INSERT INTO t SELECT a DIV 2 AS h FROM s WHERE b = \"x\""), "INSERT INTO t SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) AS h FROM s WHERE b = 'x'"); // (a statement's queries are turned too)
@@ -611,15 +752,54 @@ mod tests {
                      (CASE WHEN TRY_CAST(s AS TIMESTAMP) IS NULL THEN NULL ELSE spark_timestamp(s, {z}) END) AS r FROM t"));
         assert_eq!(q("SELECT year(ts) AS y, CAST(ts AS DATE) AS d, string(ts) AS s, date_add(ts, 1) AS a, EXTRACT(DAY FROM ts) AS e, date_trunc('DAY', ts) AS r FROM t"),
             format!("SELECT spark_year({w}) AS y, CAST({w} AS DATE) AS d, CAST({w} AS VARCHAR) AS s, date_add({w}, 1) AS a, spark_date_part('DAY', {w}) AS e, \
-                     spark_instant(spark_date_trunc('DAY', {w}), {z}) AS r FROM t"));
+                     spark_instant(spark_date_trunc('DAY', {w}), {z}, ts) AS r FROM t"));
+        // (to a week or longer, its date's midnight: the earlier offset in an overlap, so no instant's to keep)
+        assert_eq!(q("SELECT date_trunc('MONTH', ts) AS m FROM t"), format!("SELECT spark_instant(spark_date_trunc('MONTH', {w}), {z}) AS m FROM t"));
         assert_eq!(q("SELECT unix_timestamp(s, 'yyyy-MM-dd') AS u, from_unixtime(n) AS f, current_date() AS c, make_timestamp(2014, 12, 28, 6, 30, 45.887) AS m, \
                       from_utc_timestamp(s, 'Asia/Seoul') AS g FROM t"),
             format!("SELECT unix_seconds(spark_timestamp(s, {z}, 'yyyy-MM-dd')) AS u, date_format(spark_wall(to_timestamp_seconds(CAST(n AS BIGINT)), {z}), 'yyyy-MM-dd HH:mm:ss') AS f, \
                      CAST(spark_wall(now(), {z}) AS DATE) AS c, spark_make_timestamp(2014, 12, 28, 6, 30, 45.887, {z}) AS m, spark_wall(spark_timestamp(s, {z}), 'Asia/Seoul') AS g FROM t"));
         // (a column Spark names by its text keeps that name)
         assert_eq!(q("SELECT hour(ts) FROM t"), format!("SELECT hour({w}) AS \"hour(ts)\" FROM t"));
+        // (the XML and CSV functions' timeZone option: added where there is none, to a literal map that has none, else as it is)
+        assert_eq!(q("SELECT from_xml(x, 't TIMESTAMP') AS a, from_csv(c, 't TIMESTAMP', map('sep', ';')) AS b, from_xml(x, 't TIMESTAMP', map(make_array('rowTag'), make_array('p'))) AS d, \
+                      from_xml(x, 't TIMESTAMP', map('timeZone', 'UTC')) AS e, to_xml(s) AS f FROM t"),
+            "SELECT spark_from_xml(x, 't TIMESTAMP', map('timeZone', 'America/Los_Angeles')) AS a, spark_from_csv(c, 't TIMESTAMP', map('sep', ';', 'timeZone', 'America/Los_Angeles')) AS b, \
+             spark_from_xml(x, 't TIMESTAMP', map('rowTag', 'p', 'timeZone', 'America/Los_Angeles')) AS d, spark_from_xml(x, 't TIMESTAMP', map('timeZone', 'UTC')) AS e, \
+             spark_to_xml(s, map('timeZone', 'America/Los_Angeles')) AS f FROM t");
+        // (text or a date compared with a TIMESTAMP is read in the zone as Spark reads it: each side that may be one, `spark_compared`)
+        assert_eq!(q("SELECT * FROM t WHERE ts >= '2024-03-01'"), format!("SELECT * FROM t WHERE ts >= spark_compared('2024-03-01', ts, {z})"));
+        assert_eq!(q("SELECT * FROM t WHERE ts BETWEEN '2024-03-01' AND DATE '2024-03-02'"),
+            format!("SELECT * FROM t WHERE ts BETWEEN spark_compared('2024-03-01', ts, {z}) AND spark_compared(DATE '2024-03-02', ts, {z})"));
+        assert_eq!(q("SELECT * FROM t WHERE ts IN ('2024-03-01 10:00:00')"), format!("SELECT * FROM t WHERE ts IN (spark_compared('2024-03-01 10:00:00', ts, {z}))"));
+        // (two columns, a number, and a literal beside a column: the literal is read against the column, `s` may be text)
+        assert_eq!(q("SELECT * FROM t WHERE a = b AND n > 5 AND s = 'x'"), format!("SELECT * FROM t WHERE a = b AND n > 5 AND s = spark_compared('x', s, {z})"));
+        // (a query on the other side: as it is)
+        assert_eq!(q("SELECT * FROM t WHERE ts >= (SELECT max(ts) FROM u)"), "SELECT * FROM t WHERE ts >= (SELECT max(ts) FROM u)");
         assert!(super::statements_in("SELECT 1", "Mars/Olympus").unwrap_err().to_string().contains("'Mars/Olympus' isn't a time zone"));
         assert_eq!(super::statements("SELECT year(ts) AS y FROM t").unwrap()[0].to_string(), "SELECT spark_year(ts) AS y FROM t"); // (no zone: as it was)
+    }
+
+    /// In a session's zone, what a write gives a TIMESTAMP column is read there too (12-05 audit H3, `zones::written`): an
+    /// INSERT's and a MERGE's INSERT's values marked (`spark_stored`; a VALUES column that says DEFAULT somewhere left as it
+    /// is, any other query wrapped whole), an UPDATE's and a MERGE's SET read as a comparison with the column reads them
+    /// (`spark_compared`, the column in the target's name in a MERGE). Without a zone, as written.
+    #[test]
+    fn a_session_zone_reads_what_a_write_gives() {
+        let q = |s: &str| super::statements_in(s, "America/Los_Angeles").unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        let z = "'America/Los_Angeles'";
+        assert_eq!(q("INSERT INTO t VALUES (1, '2024-01-01 10:00:00'), (2, DEFAULT)"),
+            format!("INSERT INTO t VALUES (spark_stored(1, {z}), '2024-01-01 10:00:00'), (spark_stored(2, {z}), DEFAULT)"));
+        assert_eq!(q("INSERT INTO t (id, ts) VALUES (1, '2024-01-01 10:00:00')"), format!("INSERT INTO t (id, ts) VALUES (spark_stored(1, {z}), spark_stored('2024-01-01 10:00:00', {z}))"));
+        assert_eq!(q("INSERT INTO t SELECT id, d AS ts FROM s"), format!("INSERT INTO t SELECT spark_stored(id, {z}), spark_stored(d, {z}) AS ts FROM s"));
+        assert_eq!(q("INSERT INTO t SELECT * FROM s"), format!("INSERT INTO t SELECT spark_stored(COLUMNS(*), {z}) FROM (SELECT * FROM s) AS __spark_written"));
+        assert_eq!(q("INSERT INTO t SELECT id, d FROM s UNION ALL SELECT id, d FROM u"),
+            format!("INSERT INTO t SELECT spark_stored(COLUMNS(*), {z}) FROM (SELECT id, d FROM s UNION ALL SELECT id, d FROM u) AS __spark_written"));
+        assert_eq!(q("UPDATE t SET ts = '2024-01-01 10:00:00', n = 5 WHERE id = 1"), format!("UPDATE t SET ts = spark_compared('2024-01-01 10:00:00', ts, {z}), n = 5 WHERE id = 1"));
+        assert_eq!(q("MERGE INTO t AS x USING s ON x.id = s.id WHEN MATCHED THEN UPDATE SET ts = s.v WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (s.id, s.v)"),
+            format!("MERGE INTO t AS x USING s ON x.id = s.id WHEN MATCHED THEN UPDATE SET ts = spark_compared(s.v, x.ts, {z}) WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (spark_stored(s.id, {z}), spark_stored(s.v, {z}))"));
+        assert_eq!(q("CREATE TABLE c AS SELECT d FROM s"), "CREATE TABLE c AS SELECT d FROM s", "(a new table's columns take the query's types: nothing to read)");
+        assert_eq!(super::statements("INSERT INTO t VALUES (1, '2024-01-01 10:00:00')").unwrap()[0].to_string(), "INSERT INTO t VALUES (1, '2024-01-01 10:00:00')"); // (no zone)
     }
 
     /// The front inlines `spark_sql('…')` on the statement's tree (its tree pass, step 8): a text the door never placed,
@@ -687,7 +867,11 @@ mod tests {
                 for s in stmts.into_iter().filter(printed_here) {
                     trees += 1;
                     let printed = s.to_string();
-                    let reads = crate::parsed::generic(&printed).is_ok_and(|back| back == [s.clone()] || back.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(";\n") == printed);
+                    // (read back as the generic parser reads it, or as Pondra's SQL does, its dialect's hooks after: a lambda's
+                    // `LAMBDA x: …` is the arrow there, and `unnest(…) AS u (v)` in FROM is another tree, which prints the same
+                    // words but its keyword's case, `UNNEST(…)`)
+                    let same = |back: Vec<super::ast::Statement>| back == [s.clone()] || tokens(&back.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(";\n")).is_some_and(|b| tokens(&printed) == Some(b));
+                    let reads = crate::parsed::generic(&printed).is_ok_and(|b| same(b)) || crate::parsed::pondra(&printed).is_ok_and(|b| same(b));
                     let as_written = tokens(&printed).is_some_and(|p| tokens(&one) == Some(p));
                     if !reads && !as_written {
                         differ.push((one.clone(), printed));

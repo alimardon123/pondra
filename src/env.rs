@@ -269,31 +269,15 @@ fn full(key: &str) -> String {
 }
 
 /// The node's setting nearest a name not known, written as the name was (`memory_gb` or
-/// `PONDRA_MEMORY_GB`), when one is near enough to be what was meant.
+/// `PONDRA_MEMORY_GB`), when one is near enough to be what was meant (`text::nearest`).
 fn nearest(key: &str) -> Option<String> {
     let name = full(key);
     let short = &name["PONDRA_".len()..];
-    let (far, best) = crate::settings::all().iter().filter(|s| s.who == Node).map(|s| (distance(short, &s.var["PONDRA_".len()..]), s.var)).min()?;
-    (far <= (short.len() / 3).max(1)).then(|| match key.trim().to_ascii_uppercase().starts_with("PONDRA_") {
-        true => best.to_string(),
-        false => best["PONDRA_".len()..].to_ascii_lowercase(),
+    let best = crate::text::nearest(short, crate::settings::all().iter().filter(|s| s.who == Node).map(|s| &s.var["PONDRA_".len()..]))?;
+    Some(match key.trim().to_ascii_uppercase().starts_with("PONDRA_") {
+        true => format!("PONDRA_{best}"),
+        false => best.to_ascii_lowercase(),
     })
-}
-
-/// Levenshtein's distance: the letters to add, take away or change to make one name the other.
-fn distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, x) in a.chars().enumerate() {
-        let mut last = row[0];
-        row[0] = i + 1;
-        for (j, y) in b.iter().enumerate() {
-            let next = (row[j + 1] + 1).min(row[j] + 1).min(last + usize::from(x != *y));
-            last = row[j + 1];
-            row[j + 1] = next;
-        }
-    }
-    row[b.len()]
 }
 
 #[cfg(test)]

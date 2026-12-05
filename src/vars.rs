@@ -500,23 +500,25 @@ fn above(stmt: &str) -> Option<String> {
 /// `pondra.parameters('etl/orders.sql')` in a query: the file's parameters, as rows (name, type,
 /// default, required, description) put in its place where SQL comes in.
 pub async fn parameters_in(lake: &crate::store::Lake, sql: &str) -> Result<String> {
-    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\.parameters\s*\(\s*'((?:[^']|'')*)'\s*\)").expect("a regex"));
-    if !sql.as_bytes().windows(10).any(|w| w.eq_ignore_ascii_case(b"parameters")) || !CALL.is_match(sql) {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    if !sql.as_bytes().windows(10).any(|w| w.eq_ignore_ascii_case(b"parameters")) {
         return Ok(sql.to_string());
     }
     let mut out = String::new();
     let mut last = 0;
-    for c in CALL.captures_iter(sql) {
-        let m = c.get(0).expect("a match");
-        let path = crate::lake_files::under_files(&c[1].replace("''", "'"))?;
+    for (at, args) in crate::find::calls_of(sql, "parameters") {
+        let [Token::SingleQuotedString(file)] = &args[..] else {
+            return Err(crate::codes::coded("42601", "pondra.parameters('path'): a file's path, in quotes"));
+        };
+        let path = crate::lake_files::under_files(file)?;
         let (bytes, _) = lake.file(&path).await.map_err(|e| match e.downcast_ref::<object_store::Error>() {
             Some(object_store::Error::NotFound { .. }) => anyhow::anyhow!("pondra.parameters: no file {path}"),
             _ => e,
         })?;
         let text = String::from_utf8(bytes.to_vec()).with_context(|| format!("pondra.parameters: {path} is not text"))?;
-        out.push_str(&sql[last..m.start()]);
+        out.push_str(&sql[last..at.start]);
         out.push_str(&rows(&crate::workspace::parameters(&path, &text)?.unwrap_or_default()));
-        last = m.end();
+        last = at.end;
     }
     out.push_str(&sql[last..]);
     Ok(out)

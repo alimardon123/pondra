@@ -16,8 +16,9 @@
 //! `from_xml(x, schema_of_xml('…'))` takes its schema from a literal, as Spark's does: `fold` writes the schema in its
 //! place before the query is planned, so `spark_from_xml` sees a DDL string.
 use super::xpath::{Doc, Fallible, Kind};
+use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, MapArray, StringArray, StructArray};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::scalar::ScalarStructBuilder;
 use datafusion::common::{exec_datafusion_err, exec_err, internal_err, plan_err, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
@@ -35,11 +36,13 @@ struct Options {
     trim: bool,
     infer: bool,
     row_tag: String,
+    /// The `timeZone` option: wall-clock text and TIMESTAMPs are read and written in it (None: UTC).
+    zone: Option<Tz>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { prefix: "_".into(), value_tag: "_VALUE".into(), exclude_attributes: false, trim: true, infer: true, row_tag: "ROW".into() }
+        Options { prefix: "_".into(), value_tag: "_VALUE".into(), exclude_attributes: false, trim: true, infer: true, row_tag: "ROW".into(), zone: None }
     }
 }
 
@@ -60,7 +63,8 @@ impl Options {
                 "ignoresurroundingspaces" => o.trim = flag()?,
                 "inferschema" => o.infer = flag()?,
                 "rowtag" => o.row_tag = v.clone(),
-                _ => return Err(format!("the option {k} isn't read here (attributePrefix, valueTag, excludeAttribute, ignoreSurroundingSpaces, inferSchema and rowTag are)")),
+                "timezone" => o.zone = Some(super::zones::zone(v).map_err(|_| format!("the option timeZone is a zone, not {v}"))?),
+                _ => return Err(format!("the option {k} isn't read here (attributePrefix, valueTag, excludeAttribute, ignoreSurroundingSpaces, inferSchema, rowTag and timeZone are)")),
             }
         }
         Ok(o)
@@ -88,7 +92,7 @@ fn options(arg: Option<&ColumnarValue>, name: &str) -> Result<Options> {
     Options::of(&pairs).map_err(|e| exec_datafusion_err!("{name}: {e}"))
 }
 
-fn pairs_of(m: &MapArray) -> Result<Vec<(String, String)>> {
+pub(super) fn pairs_of(m: &MapArray) -> Result<Vec<(String, String)>> {
     if m.is_empty() || m.is_null(0) {
         return Ok(vec![]);
     }
@@ -144,12 +148,12 @@ fn is_double(v: &str) -> bool {
 }
 
 /// `yyyy-MM-dd`.
-fn is_date(v: &str) -> bool {
+pub(super) fn is_date(v: &str) -> bool {
     v.len() == 10 && v.as_bytes()[4] == b'-' && v.as_bytes()[7] == b'-' && chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d").is_ok()
 }
 
 /// `yyyy-MM-dd'T'HH:mm:ss`, with a fraction and a zone (`Z`, `+01:00`) or not; a space for the `T` too.
-fn is_timestamp(v: &str) -> bool {
+pub(super) fn is_timestamp(v: &str) -> bool {
     let (Some(date), Some(rest)) = (v.get(..10), v.get(11..)) else { return false };
     if !is_date(date) || !matches!(v.as_bytes()[10], b'T' | b' ') {
         return false;
@@ -277,7 +281,7 @@ fn canonical(t: Inferred) -> Option<Inferred> {
 }
 
 /// A name as Spark's DDL writes it: in backquotes unless it is letters, digits and `_` (and not digits alone).
-fn quoted(n: &str) -> String {
+pub(super) fn quoted(n: &str) -> String {
     let plain = !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !n.bytes().all(|b| b.is_ascii_digit());
     if plain { n.to_string() } else { format!("`{}`", n.replace('`', "``")) }
 }
@@ -297,8 +301,8 @@ fn ddl(t: &Inferred) -> String {
 }
 
 /// Spark's `schema_of_xml`: the DDL of the root element's fields.
-fn schema_of(xml: &str, o: &Options) -> Fallible<String> {
-    let doc = Doc::read(xml).map_err(|e| format!("Invalid XML: {e}"))?;
+fn schema_of(xml: &str, o: &Options, cap: usize) -> Fallible<String> {
+    let doc = Doc::read(xml, cap).map_err(|e| if super::xpath::is_limit(&e) { e } else { format!("Invalid XML: {e}") })?;
     let t = infer_element(o, &doc, root_element(&doc), true);
     Ok(ddl(&canonical(t).unwrap_or(Inferred::Struct(vec![]))))
 }
@@ -366,14 +370,21 @@ fn ddl_tokens(text: &str) -> Fallible<Vec<Tok>> {
 }
 
 /// Spark's DDL: `STRUCT<a: BIGINT, …>`, or its fields alone (`a BIGINT, b ARRAY<STRING>`), as the schema of `from_xml`.
-struct Ddl {
+pub(super) struct Ddl {
     toks: Vec<Tok>,
     at: usize,
+    /// How many ARRAYs and STRUCTs the parser is inside: at most `DEEPEST_TYPE`.
+    depth: usize,
 }
 
+/// How deep a schema's types may nest. Parsing it, reading a text as it and writing it (`to_xml`) recurse once a level,
+/// and an overflowed stack aborts the node (12-04 audit H5). Twice a document's elements (`xpath::DEEPEST`): an
+/// element's type is an ARRAY of a STRUCT at most, so what `schema_of_xml` infers is always read back.
+const DEEPEST_TYPE: usize = 2 * super::xpath::DEEPEST;
+
 impl Ddl {
-    fn parse(text: &str) -> Fallible<Fields> {
-        let mut p = Ddl { toks: ddl_tokens(text)?, at: 0 };
+    pub(super) fn parse(text: &str) -> Fallible<Fields> {
+        let mut p = Ddl { toks: ddl_tokens(text)?, at: 0, depth: 0 };
         let whole_struct = matches!((p.toks.first(), p.toks.get(1)), (Some(Tok::Word(w)), Some(Tok::Sym('<'))) if w.eq_ignore_ascii_case("struct"));
         let fields = if whole_struct {
             match p.data_type()? {
@@ -419,6 +430,17 @@ impl Ddl {
             Some(Tok::Number(n)) => Ok(n),
             _ => Err("a number was expected in the schema".into()),
         }
+    }
+
+    /// `f`, one ARRAY or STRUCT deeper: an error past `DEEPEST_TYPE`.
+    fn deeper<T>(&mut self, f: impl FnOnce(&mut Self) -> Fallible<T>) -> Fallible<T> {
+        if self.depth == DEEPEST_TYPE {
+            return Err(format!("the schema nests more than {DEEPEST_TYPE} types deep"));
+        }
+        self.depth += 1;
+        let t = f(self);
+        self.depth -= 1;
+        t
     }
 
     fn fields(&mut self, close: Option<char>) -> Fallible<Vec<Field>> {
@@ -484,30 +506,33 @@ impl Ddl {
             }
             "ARRAY" => {
                 self.expect('<')?;
-                let e = self.data_type()?;
+                let e = self.deeper(|p| p.data_type())?;
                 self.expect('>')?;
                 DataType::List(Arc::new(Field::new_list_field(e, true)))
             }
             "STRUCT" => {
                 self.expect('<')?;
-                let f = self.fields(Some('>'))?;
+                let f = self.deeper(|p| p.fields(Some('>')))?;
                 self.expect('>')?;
                 DataType::Struct(f.into())
             }
-            "MAP" => return Err("a MAP isn't read from XML here: read its entries as a STRUCT".into()),
-            "BINARY" => return Err("BINARY isn't read from XML here".into()),
+            "MAP" => return Err("a MAP isn't read from text here: read its entries as a STRUCT".into()),
+            "BINARY" => return Err("BINARY isn't read from text here".into()),
             other => return Err(format!("{other} isn't a type of Spark's")),
         })
     }
 }
 
-fn typed_null(t: &DataType) -> ScalarValue {
+pub(super) fn typed_null(t: &DataType) -> ScalarValue {
     ScalarValue::try_from(t).unwrap_or(ScalarValue::Null)
 }
 
 /// A text as a value of `t`, NULL where it is empty or isn't one (Spark's PERMISSIVE mode).
 fn value_of(o: &Options, text: &str, t: &DataType) -> ScalarValue {
     let v = o.text(text);
+    if let (DataType::Timestamp(..), Some(tz)) = (t, &o.zone) {
+        return super::zones::field_timestamp(v, tz).unwrap_or_else(|| typed_null(t));
+    }
     match t {
         _ if v.is_empty() => typed_null(t),
         DataType::Utf8 => ScalarValue::Utf8(Some(v.to_string())),
@@ -602,9 +627,10 @@ fn element_type(t: &DataType) -> &DataType {
 }
 
 /// Spark's `from_xml` of one text.
-fn from_one(o: &Options, xml: &str, fields: &Fields) -> Result<ScalarValue> {
-    match Doc::read(xml) {
+fn from_one(o: &Options, xml: &str, fields: &Fields, cap: usize) -> Result<ScalarValue> {
+    match Doc::read(xml, cap) {
         Ok(doc) => read_struct(o, Some((&doc, root_element(&doc))), fields),
+        Err(e) if super::xpath::is_limit(&e) => exec_err!("{e}"), // (past its memory or nested too deep: the query stops, never a row of NULLs)
         Err(_) => read_struct(o, None, fields),
     }
 }
@@ -624,28 +650,31 @@ fn escaped(s: &str, attribute: bool) -> String {
     out
 }
 
-/// A double as Java's `toString` writes it: `1.0`, `1.0E20`, `1.5E-5`.
-fn java_double(x: f64) -> String {
-    if x.is_nan() {
-        "NaN".into()
-    } else if x.is_infinite() {
-        (if x > 0.0 { "Infinity" } else { "-Infinity" }).into()
-    } else if x == 0.0 || (1e-3..1e7).contains(&x.abs()) {
-        format!("{x:?}")
-    } else {
-        let s = format!("{x:e}");
-        let (m, e) = s.split_once('e').expect("an exponent");
-        format!("{}E{e}", if m.contains('.') { m.to_string() } else { format!("{m}.0") })
-    }
-}
-
 /// A value's text in XML, as Spark writes it.
-fn text_of(a: &ArrayRef, r: usize) -> Result<String> {
+fn text_of(o: &Options, a: &ArrayRef, r: usize) -> Result<String> {
+    if let DataType::Timestamp(TimeUnit::Microsecond, None) = a.data_type() {
+        return timestamp_text(a.as_primitive::<TimestampMicrosecondType>().value(r), o.zone.as_ref());
+    }
     Ok(match a.data_type() {
-        DataType::Float64 => java_double(a.as_primitive::<datafusion::arrow::datatypes::Float64Type>().value(r)),
-        DataType::Float32 => java_double(a.as_primitive::<datafusion::arrow::datatypes::Float32Type>().value(r) as f64),
+        DataType::Float64 => super::csv::java(a.as_primitive::<datafusion::arrow::datatypes::Float64Type>().value(r)),
+        DataType::Float32 => super::csv::java(a.as_primitive::<datafusion::arrow::datatypes::Float32Type>().value(r)), // (Java's Float.toString: a FLOAT's own shortest digits)
         _ => datafusion::arrow::util::display::array_value_to_string(a, r)?,
     })
+}
+
+/// A TIMESTAMP's text as Spark's XML writes it, `yyyy-MM-dd'T'HH:mm:ss.SSSXXX`: its wall-clock time in the zone (UTC where
+/// there is none) and the zone's offset there, `Z` where it is UTC's.
+fn timestamp_text(micros: i64, zone: Option<&Tz>) -> Result<String> {
+    use chrono::Offset;
+    let utc = chrono::DateTime::from_timestamp_micros(micros).ok_or_else(|| exec_datafusion_err!("to_xml: {micros} microseconds since 1970 is no timestamp"))?;
+    let tz = zone.copied().unwrap_or_else(|| "UTC".parse().expect("UTC is a zone"));
+    let local = utc.with_timezone(&tz);
+    let off = local.offset().fix().local_minus_utc();
+    let xxx = match off {
+        0 => "Z".to_string(),
+        _ => format!("{}{:02}:{:02}", if off < 0 { '-' } else { '+' }, off.abs() / 3600, off.abs() % 3600 / 60),
+    };
+    Ok(format!("{}{xxx}", local.naive_local().format("%Y-%m-%dT%H:%M:%S%.3f")))
 }
 
 /// Spark's `to_xml` of one struct: `tag` and its fields, a line each, indented by four spaces a level.
@@ -660,9 +689,9 @@ fn write_struct(o: &Options, out: &mut String, tag: &str, s: &StructArray, r: us
             continue;
         }
         if *f.name() == o.value_tag {
-            value = Some(text_of(col, r)?);
+            value = Some(text_of(o, col, r)?);
         } else if let Some(name) = f.name().strip_prefix(o.prefix.as_str()).filter(|_| !o.prefix.is_empty()) {
-            out.push_str(&format!(" {name}=\"{}\"", escaped(&text_of(col, r)?, true)));
+            out.push_str(&format!(" {name}=\"{}\"", escaped(&text_of(o, col, r)?, true)));
         } else {
             inner.push((f.name().as_str(), col));
         }
@@ -704,25 +733,25 @@ fn write_field(o: &Options, out: &mut String, name: &str, col: &ArrayRef, r: usi
             let (k, v) = (entries.column(0).clone(), entries.column(1).clone());
             out.push_str(&format!("\n{indent}<{name}>"));
             for i in (0..k.len()).filter(|&i| !v.is_null(i)) {
-                write_field(o, out, &text_of(&k, i)?, &v, i, depth + 1)?;
+                write_field(o, out, &text_of(o, &k, i)?, &v, i, depth + 1)?;
             }
             out.push_str(&format!("\n{indent}</{name}>"));
         }
-        _ => out.push_str(&format!("\n{indent}<{name}>{}</{name}>", escaped(&text_of(col, r)?, false))),
+        _ => out.push_str(&format!("\n{indent}<{name}>{}</{name}>", escaped(&text_of(o, col, r)?, false))),
     }
     Ok(())
 }
 
-fn signature() -> Signature {
+pub(super) fn signature() -> Signature {
     Signature::user_defined(Volatility::Immutable)
 }
 
-fn text(t: &DataType) -> bool {
+pub(super) fn text(t: &DataType) -> bool {
     matches!(t, DataType::Null | DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
 }
 
 /// The options' types as they are: a map (or NULL).
-fn options_type(name: &str, t: &DataType) -> Result<DataType> {
+pub(super) fn options_type(name: &str, t: &DataType) -> Result<DataType> {
     match t {
         DataType::Map(..) | DataType::Null => Ok(t.clone()),
         _ => plan_err!("{name}: the options are a map of text to text, not {}", super::functions::spark_type(t)),
@@ -733,11 +762,13 @@ fn options_type(name: &str, t: &DataType) -> Result<DataType> {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkSchemaOfXml {
     signature: Signature,
+    /// A document's bytes at most (`Doc::read`).
+    cap: usize,
 }
 
 impl SparkSchemaOfXml {
-    pub(super) fn new() -> Self {
-        SparkSchemaOfXml { signature: signature() }
+    pub(super) fn new(cap: usize) -> Self {
+        SparkSchemaOfXml { signature: signature(), cap }
     }
 }
 
@@ -767,7 +798,7 @@ impl ScalarUDFImpl for SparkSchemaOfXml {
             ColumnarValue::Array(_) => return exec_err!("schema_of_xml(xml): the xml is a literal, as Spark's"),
         };
         let ddl = match xml {
-            Some(x) => Some(schema_of(&x, &o).map_err(|e| exec_datafusion_err!("schema_of_xml: {e}"))?),
+            Some(x) => Some(schema_of(&x, &o, self.cap).map_err(|e| exec_datafusion_err!("schema_of_xml: {e}"))?),
             None => None,
         };
         Ok(ColumnarValue::Scalar(ScalarValue::Utf8(ddl)))
@@ -778,11 +809,13 @@ impl ScalarUDFImpl for SparkSchemaOfXml {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkFromXml {
     signature: Signature,
+    /// A document's bytes at most (`Doc::read`).
+    cap: usize,
 }
 
 impl SparkFromXml {
-    pub(super) fn new() -> Self {
-        SparkFromXml { signature: signature() }
+    pub(super) fn new(cap: usize) -> Self {
+        SparkFromXml { signature: signature(), cap }
     }
 }
 
@@ -819,7 +852,7 @@ impl ScalarUDFImpl for SparkFromXml {
         let xml = args.args[0].to_array(n)?;
         let xml = xml.as_string::<i32>();
         let rows = (0..n)
-            .map(|r| if xml.is_null(r) { Ok(ScalarStructBuilder::new_null(fields.clone())) } else { from_one(&o, xml.value(r), &fields) })
+            .map(|r| if xml.is_null(r) { Ok(ScalarStructBuilder::new_null(fields.clone())) } else { from_one(&o, xml.value(r), &fields, self.cap) })
             .collect::<Result<Vec<_>>>()?;
         Ok(ColumnarValue::Array(ScalarValue::iter_to_array(rows)?))
     }
@@ -893,7 +926,7 @@ fn arguments(f: &ast::Function) -> Option<&[FunctionArg]> {
 }
 
 /// A literal map's pairs: `map(make_array('k', …), make_array('v', …))`, as F writes it, or `map('k', 'v', …)`.
-fn literal_map(e: &FunctionArg) -> Option<Vec<(String, String)>> {
+pub(super) fn literal_map(e: &FunctionArg) -> Option<Vec<(String, String)>> {
     let FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(f))) = e else { return None };
     let args = arguments(f)?;
     if crate::text::object(&f.name) != "map" {
@@ -910,23 +943,31 @@ fn literal_map(e: &FunctionArg) -> Option<Vec<(String, String)>> {
     }
 }
 
-/// `spark_schema_of_xml('…'[, options])` of literals, written as its answer: a schema `spark_from_xml` reads when its
-/// query is planned, as Spark's `from_xml` folds its schema. Anything else is left to the function (which says why).
+/// The functions whose schema of a literal is folded (`fold`): each name, and its answer of a text and its options.
+type Infers = fn(&str, &[(String, String)]) -> Fallible<String>;
+/// (An XML literal is read as the statement is planned: held to the process's share, no session's at hand.)
+const SCHEMAS: [(&str, Infers); 2] = [
+    ("spark_schema_of_xml", |x, pairs| Options::of(pairs).and_then(|o| schema_of(x, &o, crate::string_agg::cap(&Default::default())))),
+    ("spark_schema_of_csv", super::csv::schema_text),
+];
+
+/// `spark_schema_of_xml('…'[, options])` (and `spark_schema_of_csv`'s) of literals, written as its answer: a schema
+/// `spark_from_xml` (`spark_from_csv`) reads when its query is planned, as Spark's `from_xml` folds its schema. Anything
+/// else is left to the function (which says why).
 pub(super) fn fold(stmts: &mut [ast::Statement]) -> anyhow::Result<bool> {
     let mut changed = false;
     for s in stmts.iter_mut() {
         if let ControlFlow::Break(e) = crate::walk::visit_expressions_mut(s, |e: &mut Expr| {
             let Expr::Function(f) = e else { return ControlFlow::Continue(()) };
-            if crate::text::object(&f.name) != "spark_schema_of_xml" {
-                return ControlFlow::Continue(());
-            }
+            let name = crate::text::object(&f.name);
+            let Some(&(_, infer)) = SCHEMAS.iter().find(|(n, _)| *n == name) else { return ControlFlow::Continue(()) };
             let (xml, pairs) = match arguments(f) {
                 Some([x]) => (literal(x), Some(vec![])),
                 Some([x, m]) => (literal(x), literal_map(m)),
                 _ => (None, None),
             };
             let (Some(xml), Some(pairs)) = (xml, pairs) else { return ControlFlow::Continue(()) };
-            match Options::of(&pairs).and_then(|o| schema_of(&xml, &o)) {
+            match infer(&xml, &pairs) {
                 Ok(schema) => match super::expr(&format!("'{}'", schema.replace('\'', "''"))) {
                     Ok(x) => {
                         *e = x;
@@ -935,7 +976,7 @@ pub(super) fn fold(stmts: &mut [ast::Statement]) -> anyhow::Result<bool> {
                     }
                     Err(err) => ControlFlow::Break(err),
                 },
-                Err(m) => ControlFlow::Break(anyhow::anyhow!("schema_of_xml: {m}")),
+                Err(m) => ControlFlow::Break(anyhow::anyhow!("{}: {m}", name.trim_start_matches("spark_"))),
             }
         }) {
             return Err(e);
@@ -950,7 +991,7 @@ mod tests {
 
     fn schema(xml: &str, pairs: &[(&str, &str)]) -> String {
         let pairs: Vec<_> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        schema_of(xml, &Options::of(&pairs).unwrap()).unwrap()
+        schema_of(xml, &Options::of(&pairs).unwrap(), usize::MAX).unwrap()
     }
 
     #[test]
@@ -965,7 +1006,7 @@ mod tests {
         assert_eq!(schema("<p id='7'><a attr=\"2\">1</a><b>1.5</b><b>2</b><c/><d>true</d><e>2020-01-31</e><f>2020-01-31T10:00:00Z</f><g>x y</g></p>", &[]),
                    "STRUCT<_id: BIGINT, a: STRUCT<_VALUE: BIGINT, _attr: BIGINT>, b: ARRAY<DOUBLE>, c: STRING, d: BOOLEAN, e: DATE, f: TIMESTAMP, g: STRING>");
         assert_eq!(schema("<p><a>1</a><a>x</a><b x='1'/><b>2</b><my-c>3</my-c></p>", &[]), "STRUCT<a: ARRAY<STRING>, b: ARRAY<STRUCT<_VALUE: BIGINT, _x: BIGINT>>, `my-c`: BIGINT>");
-        assert!(schema_of("<p>", &Options::default()).is_err());
+        assert!(schema_of("<p>", &Options::default(), usize::MAX).is_err());
     }
 
     #[test]
@@ -988,10 +1029,62 @@ mod tests {
             ScalarValue::Struct(s) => (0..s.num_columns()).map(|i| datafusion::arrow::util::display::array_value_to_string(s.column(i), 0).unwrap()).collect::<Vec<_>>(),
             _ => unreachable!(),
         };
-        let v = from_one(&o, "<p><a>1</a><a> 2 </a><b x='3'>t</b><c>oops</c><d>TRUE</d></p>", &fields).unwrap();
+        let v = from_one(&o, "<p><a>1</a><a> 2 </a><b x='3'>t</b><c>oops</c><d>TRUE</d></p>", &fields, usize::MAX).unwrap();
         assert_eq!(cells(v), ["[1, 2]", "{_x: 3, _VALUE: t}", "", "true"]);
-        assert_eq!(cells(from_one(&o, "<p>", &fields).unwrap()), ["", "", "", ""]); // (text that isn't XML: NULL fields)
-        assert_eq!(cells(from_one(&o, "<p/>", &fields).unwrap()), ["", "", "", ""]);
+        assert_eq!(cells(from_one(&o, "<p>", &fields, usize::MAX).unwrap()), ["", "", "", ""]); // (text that isn't XML: NULL fields)
+        assert_eq!(cells(from_one(&o, "<p/>", &fields, usize::MAX).unwrap()), ["", "", "", ""]);
+        // (past its share of memory the query stops, as Spark's would run out: never a row of NULLs, 12-02 audit M8)
+        let e = from_one(&o, "<p><a>1</a><a>2</a></p>", &fields, 100).unwrap_err().to_string();
+        assert!(e.contains("out of memory: an XML document's nodes"), "{e}");
+    }
+
+    #[test]
+    fn from_xml_and_to_xml_read_a_timestamp_in_the_time_zone_option() {
+        let opts = |pairs: &[(&str, &str)]| Options::of(&pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>()).unwrap();
+        let micros = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap().and_utc().timestamp_micros();
+        let fields = Ddl::parse("t TIMESTAMP").unwrap();
+        let read = |o: &Options| match from_one(o, "<a><t>2024-01-01 10:00:00</t></a>", &fields, usize::MAX).unwrap() {
+            ScalarValue::Struct(s) => ScalarValue::try_from_array(s.column(0), 0).unwrap(),
+            _ => unreachable!("a struct"),
+        };
+        let ts = |us: i64| ScalarValue::TimestampMicrosecond(Some(us), None);
+        assert_eq!(read(&opts(&[("timeZone", "America/Los_Angeles")])), ts(micros("2024-01-01 18:00:00"))); // (PST, -08:00)
+        assert_eq!(read(&opts(&[])), ts(micros("2024-01-01 10:00:00")));
+        assert!(Options::of(&[("timeZone".into(), "Mars/Olympus".into())]).unwrap_err().contains("the option timeZone is a zone, not Mars/Olympus"));
+        // (to_xml writes the instant's wall-clock time in the zone, as its text)
+        let s = StructArray::from(vec![(Arc::new(Field::new("t", DataType::Timestamp(TimeUnit::Microsecond, None), true)), Arc::new(datafusion::arrow::array::TimestampMicrosecondArray::from(vec![micros("2024-01-01 18:00:00")])) as ArrayRef)]);
+        let written = |o: &Options| {
+            let mut out = String::new();
+            write_struct(o, &mut out, &o.row_tag, &s, 0, 0).unwrap();
+            out
+        };
+        // (as Spark 4.0.1 writes it under America/Los_Angeles, and under UTC)
+        assert_eq!(written(&opts(&[("timeZone", "America/Los_Angeles")])), "<ROW>\n    <t>2024-01-01T10:00:00.000-08:00</t>\n</ROW>");
+        assert_eq!(written(&opts(&[])), "<ROW>\n    <t>2024-01-01T18:00:00.000Z</t>\n</ROW>");
+    }
+
+    #[test]
+    fn a_document_or_schema_nested_too_deep_is_refused_not_overflowed() {
+        use super::super::xpath::DEEPEST;
+        // (on a thread with 4 MiB of stack, half of a query worker's, as `xpath.rs`'s deep tests)
+        let run = std::thread::Builder::new().stack_size(4 << 20).spawn(move || {
+            let o = Options::default();
+            let fields = Ddl::parse("a STRING").unwrap();
+            let deep = format!("{}{}", "<a>".repeat(100_000), "</a>".repeat(100_000));
+            let e = schema_of(&deep, &o, usize::MAX).err().unwrap_or_default();
+            assert!(e.starts_with("an XML document nests"), "{e}");
+            assert!(from_one(&o, &deep, &fields, usize::MAX).is_err());
+            for k in [DEEPEST_TYPE + 1, 100_000] {
+                let arrays = format!("a {}INT{}", "ARRAY<".repeat(k), ">".repeat(k));
+                assert_eq!(Ddl::parse(&arrays).err(), Some(format!("the schema nests more than {DEEPEST_TYPE} types deep")), "{k}");
+                let structs = format!("{}{}", "STRUCT<a: ".repeat(k), ">".repeat(k));
+                assert_eq!(Ddl::parse(&structs).err(), Some(format!("the schema nests more than {DEEPEST_TYPE} types deep")), "{k}");
+            }
+            assert!(Ddl::parse(&format!("a {}INT{}", "ARRAY<".repeat(DEEPEST_TYPE), ">".repeat(DEEPEST_TYPE))).is_ok());
+            let doc = format!("<r>{}1{}</r>", "<a>".repeat(DEEPEST - 1), "</a>".repeat(DEEPEST - 1));
+            assert!(Ddl::parse(&schema_of(&doc, &o, usize::MAX).unwrap()).is_ok());
+        });
+        run.unwrap().join().unwrap();
     }
 
     #[test]
@@ -1005,7 +1098,5 @@ mod tests {
         let o = Options::of(&[("rowTag".into(), "person".into())]).unwrap();
         write_struct(&o, &mut out, &o.row_tag, &s, 0, 0).unwrap();
         assert_eq!(out, "<person id=\"1.0E20\">\n    <age>2</age>\n    <name>Al&lt;ice</name>\n</person>");
-        assert_eq!(java_double(1.5e-5), "1.5E-5");
-        assert_eq!(java_double(0.25), "0.25");
     }
 }

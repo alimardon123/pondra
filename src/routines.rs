@@ -676,11 +676,29 @@ fn show_defined(sql: &str) -> Option<String> {
 /// `SHOW SCHEMAS`, `SHOW DATABASES`, `SHOW SECRETS`, `SHOW EXTENSIONS`, `SHOW USERS`, `SHOW ROLES`, `SHOW GRANTS`
 /// (`[LIKE 'pattern']`; shares and recipients: `show_shares`): this lake's own, from `pondra.routines`, `pondra.tasks`, `pondra.tables`,
 /// `information_schema.schemata`, `secrets()`, `pondra.users` and `pondra.grants`, as Snowflake has them. (`SHOW FUNCTIONS` is every function a query may call,
-/// as DataFusion lists them: its own, and the Python ones; `SHOW TABLES` is DataFusion's.)
+/// as DataFusion lists them: its own, and the Python ones.) `SHOW TABLES` answers as DuckDB does: the current schema's
+/// tables and views by name, and the session's temporary ones; `SHOW ALL TABLES` every schema's, with their columns and
+/// types (`pondra.tables`, `information_schema.columns`).
 pub(crate) fn show(sql: &str) -> Option<String> {
     // (SHOW, and DESCRIBE / DESC SHARE: the only words the regexes below can start with; any other statement skips them.)
     if !matches!(crate::text::head(sql).as_str(), "show" | "describe" | "desc") {
         return None;
+    }
+    static TABLES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*show\s+(all\s+)?tables\s*;?\s*$").expect("a regex"));
+    if let Some(m) = TABLES.captures(sql) {
+        return Some(match m.get(1) {
+            Some(_) => "SELECT t.lake AS database, t.schema, t.name, array_agg(c.column_name ORDER BY c.ordinal_position) AS column_names, array_agg(c.data_type ORDER BY c.ordinal_position) AS column_types, false AS temporary FROM pondra.tables t LEFT JOIN information_schema.columns c ON c.table_catalog = t.lake AND c.table_schema = t.schema AND c.table_name = t.name GROUP BY t.lake, t.schema, t.name ORDER BY 1, 2, 3".to_string(),
+            None => {
+                // (and the session's temporary tables and views, as DuckDB lists them: `temp.rs`)
+                let (tables, views) = crate::temp::listed();
+                let temp: Vec<String> = tables.into_iter().map(|(n, _)| n).chain(views.into_iter().map(|(n, _)| n)).map(|n| format!("('{}')", n.replace('\'', "''"))).collect();
+                let lake = "SELECT name FROM pondra.tables WHERE lake = current_database() AND schema = current_schema()";
+                match temp.is_empty() {
+                    true => format!("{lake} ORDER BY name"),
+                    false => format!("{lake} UNION SELECT name FROM (VALUES {}) AS this_session(name) ORDER BY name", temp.join(", ")),
+                }
+            }
+        });
     }
     if let Some(q) = crate::set::show(sql) {
         return Some(q); // (`SHOW search_path`, `SHOW application_name`: the session's)
@@ -861,6 +879,14 @@ pub fn split(text: &str) -> Vec<String> {
     out
 }
 
+/// One statement that another statement answered with, as a procedure's body is run: here, as its caller, one deeper
+/// (`Who::depth`, which a procedure's CALL counts too). An installed extension's statement answers with these
+/// (`extension::answered`, step 15-5).
+pub(crate) async fn deeper(app: &App, sql: &str, who: &Who, job: Option<String>) -> Result<Answer> {
+    ensure!(who.depth < 16, "statements answered with statements, 16 deep (a loop?)");
+    one(app, sql, Who { depth: who.depth + 1, ..who.clone() }, job).await
+}
+
 /// Run one statement here as the caller could have sent it (the audit log told: `audit.rs`).
 pub async fn one(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
     crate::context::scope(one_in(app, sql, who, job)).await // (each statement of a script or a procedure: read in a context of its own)
@@ -944,6 +970,9 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
     if let Some((name, args)) = crate::runs::execute_of(sql) {
         return Box::pin(crate::runs::execute(app, name, args, who)).await; // (EXECUTE TASK: a tick now, ADR-045)
     }
+    if let Some(name) = crate::rerun::refresh_of(sql) {
+        return Box::pin(crate::rerun::refresh(app, &name?, who)).await; // (REFRESH MATERIALIZED VIEW: a run now, M17)
+    }
     if crate::set::is(sql) {
         // SET, RESET, PREPARE, EXECUTE, DEALLOCATE: the session's (round 31)
         return match Box::pin(crate::set::statement(&app.lake, sql, &who.scope)).await? {
@@ -967,8 +996,13 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
         crate::rights::may_run(who.role, &stmt)?;
         return Ok(Answer::done(crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?));
     }
-    if let Some((rows, _)) = Box::pin(crate::txn::point_read(&app.lake, sql, &who.scope)).await? {
-        return Ok(Answer::rows(rows)); // (a key lookup in a transaction: no planning)
+    if let Some(answer) = Box::pin(crate::statements::installed(app, sql, &who, job.clone())).await? {
+        return Ok(answer); // (a statement a lake's installed extension adds, none of the core's: step 15-5)
+    }
+    if let Some(l) = Box::pin(crate::statement::lookup(&app.lake, sql, &HashMap::new(), &who.scope)).await? {
+        if let Some(row) = l.row(&app.lake).await? {
+            return Ok(Answer::rows(vec![row])); // (a key lookup: phase 0, no planning)
+        }
     }
     // (the statement's own answer, as a script, a transaction or a CALL gives it to its door: what `MAX_ROWS` cuts,
     // `app::answering`. A FOR loop's query, a variable's and a writing WITH's reads never come here, and run whole)
@@ -1163,7 +1197,7 @@ pub fn start_of(sql: &str) -> Option<(String, Vec<FunctionArg>, String)> {
 }
 
 /// Does `sql` run a procedure (`CALL`, `pondra.start`)? Then it goes to `one`, not to a query.
-pub fn runs_procedure(sql: &str) -> bool { call_of(sql).is_some() || start_of(sql).is_some() || do_of(sql).is_some() || crate::script::is(sql) || crate::runs::execute_of(sql).is_some() }
+pub fn runs_procedure(sql: &str) -> bool { call_of(sql).is_some() || start_of(sql).is_some() || do_of(sql).is_some() || crate::script::is(sql) || crate::runs::execute_of(sql).is_some() || crate::rerun::refresh_of(sql).is_some() }
 
 /// `DO LANGUAGE python $$ … $$` (Postgres's anonymous code block; the language may come after
 /// the code): (language, body). What a console's Python cell sends (ADR-030).
@@ -1304,7 +1338,7 @@ tokio::task_local! {
 /// What a request's statements have said so far (`answer::Notice`), in order: a door takes them when it writes its answer's
 /// headers (`take`), and those said later go on to the run log of the procedure that said them.
 #[derive(Clone, Default)]
-pub struct Ear(Arc<Mutex<Vec<crate::answer::Notice>>>);
+pub struct Ear(Arc<Mutex<Vec<crate::answer::Notice>>>, Arc<std::sync::atomic::AtomicUsize>); // (and how many it has heard: `said`)
 
 impl Ear {
     /// `f`, its notices heard here.
@@ -1315,7 +1349,16 @@ impl Ear {
 }
 
 /// A notice for the request being answered (what a procedure or a file run printed, a RAISE, a write's note).
-pub fn heard(n: crate::answer::Notice) { let _ = NOTICES.try_with(|ear| ear.0.lock().unwrap().push(n)); }
+pub fn heard(n: crate::answer::Notice) {
+    let _ = NOTICES.try_with(|ear| {
+        ear.0.lock().unwrap().push(n);
+        ear.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// How many notices the request being answered has heard so far, taken or not: a run that adds one is told something
+/// each time it is asked, so its answer is not kept (`App::remembered`). 0 outside a request.
+pub fn said() -> usize { NOTICES.try_with(|ear| ear.1.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0) }
 
 /// Run `f`, and collect the notices its statements say: the Postgres port sends each with its severity, HTTP and Flight
 /// as the `x-pondra-notices` header, MCP with the tool's answer.
@@ -1584,8 +1627,8 @@ mod tests {
     fn a_routines_types_are_spelled_as_a_columns_are() {
         let param = |ty: &str| Param { name: "x".into(), ty: Some(ty.into()), default: None };
         let r = |params: Vec<Param>, returns: &str| Routine { kind: Kind::Macro, params, language: "sql".into(), body: "x".into(), returns: Some(returns.into()), with: Options::default() };
-        let s = spelled(r(vec![param("DATETIME"), param("DECIMAL(10,2)")], "UBIGINT")).unwrap();
-        assert_eq!(s.params.iter().map(|p| p.ty.clone().unwrap()).collect::<Vec<_>>(), ["TIMESTAMP", "DECIMAL(10,2)"], "a type spell leaves stays as written");
+        let s = spelled(r(vec![param("DATETIME"), param("DECIMAL(10,2)"), param("TIMESTAMP")], "UBIGINT")).unwrap();
+        assert_eq!(s.params.iter().map(|p| p.ty.clone().unwrap()).collect::<Vec<_>>(), ["TIMESTAMP(6)", "DECIMAL(10,2)", "TIMESTAMP"], "a type spell leaves stays as written");
         assert_eq!(s.returns.as_deref(), Some("BIGINT UNSIGNED"));
         let s = spelled(r(vec![], r#"TABLE ("a" BLOB, "b" INT)"#)).unwrap();
         assert_eq!(s.returns.as_deref(), Some(r#"TABLE ("a" BYTEA, "b" INT)"#));
@@ -1645,5 +1688,13 @@ mod tests {
         assert_eq!(named_apart("SELECT id + 1, id + 1, id + 1 FROM t").unwrap(), "SELECT id + 1, id + 1 AS \"id + 1\", id + 1 AS \"id + 1_1\" FROM t");
         assert_eq!(named_apart("INSERT INTO t SELECT value, NULL, NULL FROM r").unwrap(), "INSERT INTO t SELECT value, NULL, NULL AS \"NULL_1\" FROM r");
         assert_eq!(named_apart("SELECT count(*), count(*) FROM t").unwrap(), "SELECT count(*), count(*) AS \"count(*)_1\" FROM t");
+    }
+
+    /// SHOW TABLES is the current schema's tables and views by name, as DuckDB answers it; SHOW ALL TABLES every schema's.
+    #[test]
+    fn show_tables_answers_as_duckdb() {
+        assert_eq!(show("SHOW TABLES").unwrap(), "SELECT name FROM pondra.tables WHERE lake = current_database() AND schema = current_schema() ORDER BY name");
+        assert_eq!(show("show all tables;").unwrap(), "SELECT t.lake AS database, t.schema, t.name, array_agg(c.column_name ORDER BY c.ordinal_position) AS column_names, array_agg(c.data_type ORDER BY c.ordinal_position) AS column_types, false AS temporary FROM pondra.tables t LEFT JOIN information_schema.columns c ON c.table_catalog = t.lake AND c.table_schema = t.schema AND c.table_name = t.name GROUP BY t.lake, t.schema, t.name ORDER BY 1, 2, 3");
+        assert_eq!(show("SHOW TABLES LIKE 'a%'"), None);
     }
 }

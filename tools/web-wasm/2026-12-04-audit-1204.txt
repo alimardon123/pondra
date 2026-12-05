@@ -1,0 +1,5 @@
++10_074
+
+The 12-04 audit's Spark Highs (#1191): a deep XML document or DDL schema refused (`Doc::read`'s depth, the DDL parser's),
+`spark_sql_text` for spark.sql's writes in the session's zone, and `spark_compared` for text or a date compared with a
+TIMESTAMP. Measured on CI's web job (run of 17ea18a7): 62,830,957 B, 10,074 B over the line of 62,820,883 B.

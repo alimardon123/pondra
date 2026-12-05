@@ -60,6 +60,10 @@ pub trait Owes: Send + Sync {
     fn owed(&self, table: &str) -> &[String];
     /// Whether the hook derives rows for `table`: a flush's derived rows are each for one a hook derives.
     fn derives(&self, table: &str) -> bool;
+    /// The tables the rows it derives for `table` read besides the flush's own (a GROUP BY view's joins and the rows taken
+    /// back from them, M18b2), and the table they follow: a flush packed before one of those was written goes back to be
+    /// packed again (`commit`, 0).
+    fn joins(&self, _table: &str) -> Option<(&str, &[String])> { None }
 }
 
 /// The registry's commit hooks, in the order their extensions add them.
@@ -173,16 +177,25 @@ pub struct Flush {
     /// never checked.
     #[serde(skip)]
     pub checked: bool,
-    /// New tables' entries to write in this commit (a transaction's CREATE TABLEs, made by the leader under the lake's lock:
-    /// `txn::write_changes`), whose rows its parts carry: the flush is then written whole or not at all. Never sent.
+    /// Tables' entries to write in this commit (a transaction's CREATE TABLEs and ALTER TABLEs, made by the leader under the
+    /// lake's lock: `txn::write_changes`), whose rows its parts carry, packed for them (`pack_as`): the flush is then written
+    /// whole or not at all. Never sent.
     #[serde(skip)]
     pub defined: Vec<(String, Arc<TableMeta>)>,
-    /// Catalog records to put and to delete in this commit (a transaction's DROP TABLEs, worked out by the leader under the lake's
-    /// lock: `txn::write_changes`): the flush is then written whole or not at all, as with `defined`. Never sent.
+    /// Catalog records to put and to delete in this commit (a transaction's DROP TABLEs, and what goes with its ALTER TABLEs,
+    /// worked out by the leader under the lake's lock: `txn::write_changes`): the flush is then written whole or not at all, as with `defined`. Never sent.
     #[serde(skip)]
     pub puts: Vec<(String, Vec<u8>)>,
     #[serde(skip)]
     pub deletes: Vec<String>,
+    /// The commit its views' rows were derived as of (`Lake::visible` as it was packed): what they read of the tables a view
+    /// joins is that commit's (M18b2). 0: not said (a node from before).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub packed: u64,
+    /// The appends to these tables held while it is sequenced (`views::holding`: the sources of the GROUP BY views that join
+    /// a table it writes, M18b2), it alone let through. Never sent.
+    #[serde(skip)]
+    pub hold: Option<Hold>,
 }
 
 impl Flush {
@@ -452,8 +465,10 @@ impl Log {
                     true => batch,
                     false => crate::rules::checked(&rules, &table, batch, true, crate::defaults::base())?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
                 };
-                if crate::constraints::checked(&m) {
-                    return Ok(Either::Right(crate::constraints::queue(self.lake.clone(), table, src, batch)?)); // (an enforced UNIQUE: checked on the leader, `constraints.rs`)
+                if crate::constraints::checked(&m) || m.looked_up {
+                    // (an enforced UNIQUE: checked on the leader, `constraints.rs`; a table GROUP BY views join: their groups
+                    // worked out again there, under the lake's lock, as an INSERT's are: M18b2)
+                    return Ok(Either::Right(crate::constraints::queue(self.lake.clone(), table, src, batch)?));
                 }
                 batch
             }
@@ -604,12 +619,20 @@ pub fn moved(table: &str) -> String {
 }
 
 /// Encode the producers' batches and their views' output into one flush.
-pub async fn pack(lake: &Lake, pending: &[Append]) -> Result<Flush> { pack_with(lake, pending, BTreeMap::new(), BTreeMap::new()).await }
+pub async fn pack(lake: &Lake, pending: &[Append]) -> Result<Flush> { pack_as(lake, pending, &[]).await }
+
+/// `pack`, each table of `entries` packed for its entry there, not the lake's: a transaction's tables it makes or alters, whose
+/// entries its commit writes (`Flush::defined`, `txn::write_changes`).
+pub async fn pack_as(lake: &Lake, pending: &[Append], entries: &[(String, Arc<TableMeta>)]) -> Result<Flush> { pack_seeded(lake, pending, BTreeMap::new(), BTreeMap::new(), entries).await }
 
 /// `pack`, the views deriving from `followed` too: rows a file commit puts into tables (and a
 /// change's old ones, under `{t}$deleted`), which the flush doesn't carry itself; `followed_by`, the
 /// producer whose commit put each table's there (`job:{job}`), as an append's is its `src.producer`.
-pub async fn pack_with(lake: &Lake, pending: &[Append], followed: BTreeMap<String, Vec<RecordBatch>>, followed_by: BTreeMap<String, String>) -> Result<Flush> {
+pub async fn pack_with(lake: &Lake, pending: &[Append], followed: BTreeMap<String, Vec<RecordBatch>>, followed_by: BTreeMap<String, String>) -> Result<Flush> { pack_seeded(lake, pending, followed, followed_by, &[]).await }
+
+/// `pack_with`, and `pack_as`'s `entries`.
+async fn pack_seeded(lake: &Lake, pending: &[Append], followed: BTreeMap<String, Vec<RecordBatch>>, followed_by: BTreeMap<String, String>, entries: &[(String, Arc<TableMeta>)]) -> Result<Flush> {
+    let packed = lake.visible(); // (its views read the tables they join as of this commit, or a later one: M18b2)
     let (mut data, mut parts) = (vec![], vec![]);
     let mut add = |table: &str, batch: &RecordBatch, src: Option<Src>, placed: Option<u64>| -> Result<()> {
         let off = data.len() as u64;
@@ -622,7 +645,7 @@ pub async fn pack_with(lake: &Lake, pending: &[Append], followed: BTreeMap<Strin
     // (each batch's producer, in its place: a view names the run its dropped rows came with, its hook's `derive`)
     let mut by: BTreeMap<String, Vec<String>> = followed.iter().map(|(t, b)| (t.clone(), vec![followed_by.get(t).cloned().unwrap_or_default(); b.len()])).collect();
     let mut by_table = followed;
-    let mut metas: BTreeMap<String, Option<Arc<TableMeta>>> = BTreeMap::new(); // (the log keeps columns under their stored names: ADR-022)
+    let mut metas: BTreeMap<String, Option<Arc<TableMeta>>> = entries.iter().map(|(t, m)| (t.clone(), Some(m.clone()))).collect(); // (the log keeps columns under their stored names: ADR-022)
     for a in pending {
         if !metas.contains_key(&a.table) {
             metas.insert(a.table.clone(), lake.cat.meta(&table_key(&a.table)).await?);
@@ -638,7 +661,7 @@ pub async fn pack_with(lake: &Lake, pending: &[Append], followed: BTreeMap<Strin
     for (table, batch) in derived(lake, &by_table, &by).await? {
         add(&table, &batch, None, None)?;
     }
-    let mut f = Flush { parts, ..Default::default() };
+    let mut f = Flush { parts, packed, ..Default::default() };
     if data.len() > inline_bytes(lake) {
         f.path = format!("log/{}-{:015}.seg", uuid::Uuid::new_v4().simple(), now_ms()); // (a random first part: every node's flushes spread over the key range, C5; the catalog holds each path)
         lake.put(&f.path, data).await?;
@@ -676,7 +699,7 @@ pub struct Sequencer {
 /// commits pause, so writers slow to what tiering sustains instead of memory growing.
 pub struct Pace {
     pub rows: u64,
-    pub lock: Arc<tokio::sync::Mutex<()>>, // the lake's, which tiering takes (`App::tier_all`)
+    pub lock: Arc<crate::lake_lock::LakeLock>, // the lake's, which tiering takes (`App::tier_all`)
 }
 
 /// While kept, a tiering round holds the lake's lock (`Sequencer::tiering`).
@@ -743,7 +766,7 @@ impl Sequencer {
         let node = lake.node.clone();
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
             let mut sequences = crate::seq::Held::default(); // (the counters it moved: it alone writes them)
-            let mut written = Written::default();
+            let mut written = Written { since: next, ..Default::default() };
             let in_flight = Arc::new(tokio::sync::Semaphore::new(COMMITS_IN_FLIGHT));
             let disk = (!lake.url.contains("://")).then(|| std::path::PathBuf::from(&lake.url)); // (a lake on local disk)
             loop {
@@ -1085,6 +1108,10 @@ async fn tend(lake: &Lake, producers: &mut Producers) -> Result<Option<oneshot::
 struct Written {
     issued: u64,
     acked: Arc<Mutex<Acked>>,
+    /// Each table's last commit with rows or files for it, since `since` (this leader's first): what a flush whose views
+    /// read a table it doesn't carry was packed before (`Owes::joins`, M18b2).
+    tables: HashMap<String, u64>,
+    since: u64,
 }
 
 /// The last commit whose acks went out, and the barriers each waiting for a commit to (the commit, its answer).
@@ -1133,6 +1160,7 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         owes.push(owed);
         puts.extend(put);
     }
+    let mut touched = std::collections::HashSet::new(); // (the tables this commit writes: `Written::tables`)
     let mut takes = None; // (only numbers taken, sequences' blocks, row ids' blocks, a bulk write's commit: a commit no read sees)
     for (mut f, reply) in batch {
         if let Some(op) = f.sequence.take() {
@@ -1160,9 +1188,21 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         let filed = f.filed.iter().filter(|x| !x.added.is_empty() || !x.removed.is_empty() || !x.deleted.is_empty()).map(|x| x.table.as_str()); // (a file commit's rows: its views derived theirs too)
         // (a view's own rows are owed to the views that follow it: a flow, ADR-036 §1)
         let mut stale = derived.iter().any(|t| !owes.iter().any(|o| o.derives(t)));
-        for t in f.parts.iter().filter(|p| p.rows > 0).map(|p| p.table.as_str()).chain(filed) {
+        let writes: std::collections::HashSet<&str> = f.parts.iter().filter(|p| p.rows > 0).map(|p| p.table.as_str()).chain(filed).collect();
+        for t in &writes {
             for o in &owes {
                 stale |= o.owed(t).iter().any(|v| !derived.contains(v.as_str()));
+            }
+        }
+        // A view's rows that read a table the flush doesn't carry (a GROUP BY view's joins, M18b2) read it as of `packed`:
+        // written since, it goes back to be packed again. And a flush that writes one works the groups it touches out again
+        // from the view's source as of `packed` (`views::rework`): written since too (rows that read the joined table as it
+        // was, past its markers), it goes back as well. (Packed before this leader's first commit but one: not known.)
+        let since = |t: &str| f.packed > 0 && (f.packed + 1 < written.since || touched.contains(t) || written.tables.get(t).is_some_and(|at| *at > f.packed));
+        for p in f.parts.iter().filter(|p| p.src.is_none()) {
+            for (source, joins) in owes.iter().filter_map(|o| o.joins(&p.table)) {
+                let reworks = p.rows > 0 && joins.iter().any(|t| writes.contains(t.as_str()));
+                stale |= joins.iter().any(|t| since(t)) || reworks && since(source);
             }
         }
         if stale {
@@ -1174,7 +1214,8 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         // (a table this flush makes is a new one under the name, not the held one: a transaction that dropped and made it again)
         let written = |p: &&Part| p.src.is_some() && p.rows > 0;
         let made_here = |p: &&Part| f.defined.iter().any(|(n, _)| *n == p.table);
-        if f.parts.iter().filter(written).filter(|p| !made_here(p)).any(|p| held.lock().unwrap().contains_key(&p.table)) {
+        let others = |t: &str| held.lock().unwrap().get(t).is_some_and(|n| *n > f.hold.as_ref().is_some_and(|h| h.tables.iter().any(|h| h == t)) as usize); // (its own hold lets it through)
+        if f.parts.iter().filter(written).filter(|p| !made_here(p)).any(|p| others(&p.table)) {
             replies.push((reply, Outcome::Retry(vec![])));
             continue;
         }
@@ -1235,6 +1276,8 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
             continue;
         }
         seqs.extend(mine);
+        touched.extend(f.parts.iter().enumerate().filter(|(i, p)| p.rows > 0 && !bad.contains(i)).map(|(_, p)| p.table.clone()));
+        touched.extend(f.filed.iter().filter(|x| !x.added.is_empty() || !x.removed.is_empty() || !x.deleted.is_empty()).map(|x| x.table.clone()));
         // (new tables' entries, in the commit that appends their first rows: `txn::write_changes`)
         for (table, meta) in std::mem::take(&mut f.defined) {
             puts.push((table_key(&table), json(&*meta)));
@@ -1296,6 +1339,7 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
             }
         }
     }
+    written.tables.extend(touched.into_iter().map(|t| (t, *next - 1))); // (this commit's last number: `since`)
     // 5. One catalog write for everything; acks once it's committed (see `Lake::commits`).
     puts.extend(producers.keyed(&seqs)); // (the marks' expiries: those due go in an upkeep commit, `tend`)
     puts.extend(seqs.iter().map(|(p, s)| (producer_key(p), json(s))));
@@ -1370,7 +1414,7 @@ fn stamp_file(d: &mut DataFile, seg: u64, ms: u64) {
 
 // ---------------------------------------------------------------- encoding
 
-/// Batches as one Arrow IPC stream, ZSTD-compressed unless they hold under 1 KB of values: a row or
+/// Batches as one Arrow IPC stream, ZSTD-compressed unless they hold under 1 KB of values (or a page writes them): a row or
 /// two doesn't compress (Arrow then writes its buffers as they are anyway), and each stream makes a
 /// ZSTD context of its own, which cost a one-row batch 28–45 µs against 3–5 µs written plain. A batch
 /// is cut into a row slice per `SLICE` bytes of values, up to the node's partitions, and the slices are encoded
@@ -1405,7 +1449,10 @@ fn slices_here() -> usize {
 /// dictionaries, which a reader takes as replacements of the first.
 pub(crate) fn encode_sliced(batches: &[RecordBatch], slices: impl Fn(usize) -> usize) -> Result<Vec<u8>> {
     let values: usize = batches.iter().map(values_of).fold(0, usize::saturating_add);
-    let opts = IpcWriteOptions::default().try_with_compression((values >= 1024).then_some(CompressionType::ZSTD))?;
+    // (compressed only where a usize is 8 bytes: arrow-ipc 59 writes a compressed buffer's length as a `usize`, 4 bytes on a
+    // page's wasm32, and reads it back as 8, so a page's log couldn't be read ("Invalid uncompressed length"); 60 fixes it,
+    // as for a page's spill, `optimize.rs`)
+    let opts = IpcWriteOptions::default().try_with_compression((values >= 1024 && usize::BITS == 64).then_some(CompressionType::ZSTD))?;
     let schema = batches[0].schema();
     let dictionaries = schema.fields().iter().any(|f| has_dictionary(f.data_type()));
     let generator = IpcDataGenerator {};
