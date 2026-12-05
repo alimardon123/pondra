@@ -1999,7 +1999,7 @@ fn sorted_everywhere(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPl
         };
         let mut new: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(order, Arc::new(CoalescePartitionsExec::new(gathered))));
         for up in path.iter().rev() {
-            new = up.clone().with_new_children(vec![new])?;
+            new = replace_children_if_necessary(up.clone(), vec![new])?;
         }
         Ok(match spread(&new, &mut vec![]) {
             Some(_) => Transformed::yes(new),
