@@ -294,12 +294,16 @@ impl App {
             };
             match spread_out {
                 Ok(Some(batches)) => {
+                    crate::chosen::note(|| format!("spread over {} nodes", over.nodes.len()));
                     crate::guard::ran_spread(&self.lake, spread_sql, start.elapsed()); // (an EXPLAIN ANALYZE's time is its query's: it ran its spread plan)
                     crate::history::spread(over.nodes.len());
                     return Ok((batches, true));
                 }
-                Ok(None) => {}
-                Err(e) => eprintln!("distributed query failed, running it here: {e:#}"),
+                Ok(None) => crate::chosen::note(|| "here".into()),
+                Err(e) => {
+                    crate::chosen::note(|| "here, its spread having failed".into());
+                    eprintln!("distributed query failed, running it here: {e:#}");
+                }
             }
             let here = crate::clock::Instant::now();
             let ctx = crate::query::session_for(&self.lake, query, "", None, scope).await?;
@@ -317,6 +321,7 @@ impl App {
                 crate::query::mark("optimized plan");
                 let plan = state.query_planner().create_physical_plan(&logical, &state).await?;
                 crate::query::mark("physical plan");
+                crate::chosen::planned(&plan);
                 let out = if top && cap.is_none() { crate::query::collect_or_send(plan.clone(), task).await? } else { crate::query::collect(plan.clone(), task).await? };
                 crate::query::mark("run to the end");
                 crate::history::planned(&logical, &plan, peak.peak_reserved()); // (its shape; a slow statement's plan, with what each operator did; what it learned; its cost)
@@ -719,6 +724,7 @@ impl App {
         Fut: std::future::Future<Output = anyhow::Result<(Option<bytes::Bytes>, T)>>,
     {
         if let Some(body) = self.results.get(&key, version, stale) {
+            crate::chosen::note(|| "remembered".into());
             return Ok(Kept::Bytes(body));
         }
         let flight = self.results.flight(&key);
@@ -729,6 +735,7 @@ impl App {
                 drop(slot); // (each it covered runs on its own, beside the others)
                 return Ok(Kept::Own(run().await?.1));
             };
+            crate::chosen::note(|| "remembered, from the run beside it".into());
             return Ok(Kept::Bytes(body.clone()));
         }
         (slot.0, slot.1) = (flight.0.load(std::sync::atomic::Ordering::Relaxed), None);

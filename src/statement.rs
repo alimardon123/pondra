@@ -361,6 +361,7 @@ async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>) -> R
     let Some(p) = crate::serve::point(&app.lake, sent, &who.scope).await? else { return Ok(None) };
     let Some(key) = p.key_by(&req.params) else { return Ok(None) };
     crate::query::mark("a key lookup");
+    crate::chosen::note(|| "a key lookup".into());
     let row = audit::statement(app, who.by.as_ref(), sent, p.row(&app.lake, &key)).await?;
     Ok(Some(crate::answer::Answer::written(Some("json"), empty(), crate::answer::json([&row])?.into())))
 }
@@ -440,6 +441,7 @@ pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'
     let one = front.text.as_str();
     if takes.takes_point_json() && !crate::temp::mentioned(one) {
         if let Some(body) = crate::serve::point_sql(&app.lake, one, scope).await? {
+            crate::chosen::note(|| "a key lookup, as the front wrote it".into());
             return Ok(Some(crate::answer::Answer::written(Some("json"), empty(), body.into()))); // a key lookup: no planning (of the columns its caller may read: `serve::point`)
         }
     }
