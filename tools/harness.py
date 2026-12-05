@@ -18496,7 +18496,7 @@ def begin():
             r["exists"] = (again, mid, rows(o, t("ex")), rows(o, t("ie")))
             c.execute("BEGIN")
             c.execute(f"CREATE TABLE {t('w')} AS SELECT 1 AS id")
-            c.execute(f"INSERT INTO {t('w')} VALUES (2)")  # (named at once first, with a notice: then kept, as any table's write)
+            c.execute(f"INSERT INTO {t('w')} VALUES (2)")  # (kept under the name, the table still the transaction's: T9)
             mid = (rows(o, t("w")), any("before this write" in m for m in notes))
             c.execute("COMMIT")
             r["written"] = (mid, rows(o, t("w")))
@@ -18522,17 +18522,17 @@ def begin():
     info["t8"] = t8
     want8 = {"made": (([(1,), (2,)], "42P01", 1), [(1,), (2,)], 1, True), "rolled": ("42P01", "22012", "42P01", "42P01", "42P01", True),
              "dbt": (("42P01", [(2, "new")]), [(2, "new")], [(1, "old")], "42P01"), "taken": ("42P07", []),
-             "exists": ("42P07", ([(5,)], [(1,)]), [(5,)], [(1,)]), "written": (([(1,)], True), [(1,), (2,)]),
+             "exists": ("42P07", ([(5,)], [(1,)]), [(5,)], [(1,)]), "written": (("42P01", False), [(1,), (2,)]),
              "dropped": ("42P01", "42P01", True), "made again": (([(2,)], [(1,)]), [(2,)]), "big": ((100000, 4999950000), "42P01", (100000, 4999950000))}
     checks["CREATE TABLE … AS in a transaction is its own until COMMIT (T8, leader and follower): its statements read it, others read no table until COMMIT, then its rows, in one commit; ROLLBACK, a failed statement and ROLLBACK TO leave no table, nor the hidden one its rows went to; a dbt run's __dbt_tmp is never seen; 100,000 rows go the same way; no notice"] = \
         all({k: t8[d][k] for k in ("made", "rolled", "dbt", "big")} == {k: want8[k] for k in ("made", "rolled", "dbt", "big")} for d in ("leader", "follower"))
-    checks["… another session's CREATE of its name meanwhile refuses the COMMIT (42P07); IF NOT EXISTS of a name taken does nothing; a write to it names it at once first, with a notice; a DROP of it forgets it; one under a name the transaction dropped replaces that table at COMMIT"] = \
+    checks["… another session's CREATE of its name meanwhile refuses the COMMIT (42P07); IF NOT EXISTS of a name taken does nothing; a write to it is the transaction's too (T9); a DROP of it forgets it; one under a name the transaction dropped replaces that table at COMMIT"] = \
         all({k: t8[d][k] for k in ("taken", "exists", "written", "dropped", "made again")} == {k: want8[k] for k in ("taken", "exists", "written", "dropped", "made again")} for d in ("leader", "follower"))
     # (step 10, T10) A CREATE TABLE in a transaction that `table_def` can't keep (a key, an identity, a CHECK, partitions) is made
     # empty at once under a hidden name, as T8's CREATE TABLE … AS is, and named at COMMIT: a migration's
     # `CREATE TABLE … (id bigserial PRIMARY KEY, …)` is the transaction's, ROLLBACK leaves neither the table nor its identity's
     # sequence (dropped after the answer), and no notice. Another session's CREATE of the name meanwhile refuses the COMMIT
-    # (42P07); a write to it names it at once first, with a notice (until T9).
+    # (42P07); a write to it is kept with it (T9: ROLLBACK leaves neither).
     t10 = {}
     for port, door in ((pga, "leader"), (pgb, "follower")):
         d, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}10_{door}_{tag}"
@@ -18582,9 +18582,68 @@ def begin():
         t10[door] = r
     info["t10"] = t10
     want10 = {"made": (([], "42P01", 1), [], [(1, "a")], True), "rolled": ("42P01", "42P01", True, "42P01"), "again": ([(1, 5)], None),
-              "partitioned": ("42P01", [(1, 2)]), "taken": ("42P07", []), "written": (True, [])}
+              "partitioned": ("42P01", [(1, 2)]), "taken": ("42P07", []), "written": (False, "42P01")}
     checks["A CREATE TABLE with a key, an identity, a CHECK or partitions in a transaction is its own until COMMIT (T10, leader and follower): others read no table until COMMIT, then the table, its identity numbering from 1; ROLLBACK leaves neither the table nor its sequence; no notice; another session's CREATE of its name meanwhile refuses the COMMIT (42P07)"] = \
         all(t10[d] == want10 for d in ("leader", "follower"))
+    # (step 10, T9) A write to a table the transaction's CREATE TABLE made under a hidden name is kept under the name, as any
+    # write: its statements read it, nobody else does, and COMMIT writes its rows to the hidden table, then names it, so a
+    # migration's seed rows and dbt's first incremental run land with the table or not at all. No notice. Its rows there
+    # through the log (a CREATE TABLE … AS VALUES) are read by a key's UPDATE and the key check. An ALTER after the write
+    # names it at once first, with a notice, as before T9, and is then kept (T3a).
+    t9 = {}
+    for port, door in ((pga, "leader"), (pgb, "follower")):
+        d, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}9_{door}_{tag}"
+        r = {}
+        with psycopg.connect(d, autocommit=True) as c, psycopg.connect(d, autocommit=True) as o:
+            notes = []
+            c.add_notice_handler(lambda n: notes.append(n.message_primary))
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('s')} (id bigserial PRIMARY KEY, name TEXT NOT NULL)")
+            c.execute(f"INSERT INTO {t('s')} (name) VALUES ('a'), ('b')")
+            mid = (rows(c, t("s")), rows(o, t("s")))
+            c.execute("COMMIT")
+            r["seeded"] = (mid, rows(o, t("s")), notes == [])
+            n0 = tables_now()
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('rb')} (id bigserial PRIMARY KEY, name TEXT NOT NULL)")
+            c.execute(f"INSERT INTO {t('rb')} (name) VALUES ('a')")
+            c.execute("ROLLBACK")
+            r["rolled"] = (rows(o, t("rb")), settled(n0))
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('ch')} AS SELECT 1 AS id, 'x' AS v UNION ALL SELECT 2, 'y'")
+            c.execute(f"UPDATE {t('ch')} SET v = 'z' WHERE id = 1")
+            c.execute(f"DELETE FROM {t('ch')} WHERE id = 2")
+            c.execute(f"INSERT INTO {t('ch')} VALUES (3, 'w')")
+            mid = (rows(c, t("ch")), rows(o, t("ch")))
+            c.execute("COMMIT")
+            r["changed"] = (mid, rows(o, t("ch")))
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('kv')} (id INT PRIMARY KEY, v INT) AS VALUES (1, 10), (2, 20)")
+            c.execute(f"UPDATE {t('kv')} SET v = 11 WHERE id = 1")
+            c.execute("SAVEPOINT p")
+            dup = err(c, f"INSERT INTO {t('kv')} VALUES (2, 21)")
+            c.execute("ROLLBACK TO SAVEPOINT p")
+            c.execute(f"INSERT INTO {t('kv')} VALUES (3, 30)")
+            mid = rows(c, t("kv"))
+            c.execute("COMMIT")
+            r["keyed"] = (dup, mid, rows(o, t("kv")))
+            c.execute("BEGIN")
+            c.execute(f"CREATE TABLE {t('al')} AS SELECT 1 AS id")
+            c.execute(f"INSERT INTO {t('al')} VALUES (2)")
+            c.execute(f"ALTER TABLE {t('al')} ADD COLUMN w INT")
+            noted = any("before this ALTER" in m for m in notes)
+            c.execute(f"INSERT INTO {t('al')} VALUES (3, 30)")
+            c.execute("ROLLBACK")
+            r["altered"] = (noted, rows(o, t("al")))
+        t9[door] = r
+    info["t9"] = t9
+    want9 = {"seeded": (([(1, "a"), (2, "b")], "42P01"), [(1, "a"), (2, "b")], True), "rolled": ("42P01", True),
+             "changed": (([(1, "z"), (3, "w")], "42P01"), [(1, "z"), (3, "w")]), "keyed": ("23505", [(1, 11), (2, 20), (3, 30)], [(1, 11), (2, 20), (3, 30)]),
+             "altered": (True, [(1,)])}
+    checks["A write to a table the transaction's CREATE TABLE made is the transaction's (T9, leader and follower): its statements read it, others read no table until COMMIT, then the table with its rows; ROLLBACK leaves neither; an UPDATE, DELETE and INSERT of a CREATE TABLE … AS's rows; a key's UPDATE and the key check read its rows in the log; no notice"] = \
+        all({k: t9[dd][k] for k in ("seeded", "rolled", "changed", "keyed")} == {k: want9[k] for k in ("seeded", "rolled", "changed", "keyed")} for dd in ("leader", "follower"))
+    checks["… an ALTER after the write names it at once first, with a notice, and is then kept; ROLLBACK undoes the rows and the ALTER, the table stays as its CREATE made it"] = \
+        all(t9[dd]["altered"] == want9["altered"] for dd in ("leader", "follower"))
     # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
     # each, COMMIT (at scale 1: 100,000 accounts), then ALTER TABLE … ADD PRIMARY KEY of three of them, filled (`p`, T5: each
     # made again as a keyed table). Its default steps add a VACUUM ANALYZE of each table (`v`, which waits for VACUUM, step
