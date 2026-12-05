@@ -8186,12 +8186,15 @@ def planned():
     hours = {tuple(t["data-file"]["partition"]) for t in call(A.port + 1, "POST", "/v1/namespaces/default/tables/h/plan", b"{}")["file-scan-tasks"]}
     import re as _re
     sid = own.load_table("default.p").metadata.current_snapshot_id
-    token = json.dumps({"snapshot": sid, "filter": None, "case": True, "from": 0}).encode().hex()  # (a big plan's own: past 10,000 files)
+    # (a big plan's own token, past 10,000 files: the files after one path, up to another, here from the first to the last)
+    token = json.dumps({"snapshot": sid, "filter": None, "case": True, "after": "", "until": None}).encode().hex()
     fetched = call(A.port + 1, "POST", "/v1/namespaces/default/tables/p/tasks", json.dumps({"plan-task": token}).encode())
     unknown = _raises_text(lambda: call(A.port + 1, "POST", "/v1/namespaces/default/tables/p/tasks", b'{"plan-task": "zz"}'))
+    by_place = json.dumps({"snapshot": sid, "filter": None, "case": True, "from": 0}).encode().hex()  # (a page by place: before 12-05)
+    old_form = _raises_text(lambda: call(A.port + 1, "POST", "/v1/namespaces/default/tables/p/tasks", json.dumps({"plan-task": by_place}).encode()))
     paths = lambda answer: sorted(t["data-file"]["file-path"] for t in answer["file-scan-tasks"])
-    checks["a page of a big plan, fetched by its token (fetchScanTasks): the plan's files; a token it never gave is no such plan task"] = \
-        paths(fetched) == paths(plan) and "status" not in fetched and "NoSuchPlanTaskException" in unknown
+    checks["a page of a big plan, fetched by its token (fetchScanTasks): the plan's files; a token it never gave, or one by place, is no such plan task (12-05 audit H2)"] = \
+        paths(fetched) == paths(plan) and "status" not in fetched and "NoSuchPlanTaskException" in unknown and "NoSuchPlanTaskException" in old_form
     planned_with = lambda t, f: call(A.port + 1, "POST", f"/v1/namespaces/default/tables/{t}/plan", json.dumps({"filter": f}).encode())["file-scan-tasks"]
     high, one_day = planned_with("p", {"type": "gt-eq", "term": "id", "value": 150}), planned_with("p", {"type": "eq", "term": "day", "value": "2024-01-31"})
     either = planned_with("p", {"type": "or", "left": {"type": "eq", "term": "day", "value": "2024-01-31"}, "right": {"type": "not-eq", "term": "id", "value": 1}})
@@ -23258,8 +23261,14 @@ def extensions():
         made, e = q("CREATE WIDGET w1 SIZE 3 COLOR red", 1), refused("CREATE WIDGET w2 SIZE big", 2)
         checks["CREATE WIDGET keeps a widget, asked of any node; one whose definition doesn't fit the kind's schema is refused (22023)"] = \
             "w1" in json.dumps(made) and "22023" in e and "widget w2: size: not an integer" in e
+        # (under a job, as a script, a task or `?job=` runs it: its CREATE TABLE and INSERT each get their own, `{job}:{i}`, so the
+        # INSERT isn't answered as the CREATE's duplicate; sent again, each is that job's duplicate: 12-05 audit H4)
+        logged = [call(A.port + 2, "POST", "/sql?job=log-w0", b"LOG WIDGET w0", headers=signed, timeout=120) for _ in range(2)]
         q("LOG WIDGET w1", 2)
-        checks["an extension's statement may answer with SQL, run as its caller"] = until(lambda: q("SELECT name FROM widget_log"), [{"name": "w1"}], 15) == [{"name": "w1"}]
+        names = lambda: q("SELECT name FROM widget_log ORDER BY name")
+        checks["an extension's statement may answer with SQL, run as its caller"] = until(names, [{"name": "w0"}, {"name": "w1"}], 15) == [{"name": "w0"}, {"name": "w1"}]
+        checks["an extension's statement answered with two writes, under one job (?job=), makes both, and sent again neither (12-05 audit H4)"] = \
+            len(logged) == 2 and names() == [{"name": "w0"}, {"name": "w1"}]
         checks["a reader may not run an extension's statement (42501)"] = "42501" in refused("CREATE WIDGET w3 SIZE 1", 1, headers=reader)
         checks["an extension's statement runs on its own, not inside BEGIN … COMMIT (0A000)"] = "0A000" in refused("BEGIN; CREATE WIDGET w4 SIZE 1; COMMIT")
         e = refused("UNINSTALL widgets")
@@ -29477,7 +29486,25 @@ def sparksql():
             spark.sql("CREATE TABLE zone_writes (ts TIMESTAMP)")
             spark.sql("INSERT INTO zone_writes VALUES (TIMESTAMP '2024-01-01 10:00:00')")
             ts2 = spark.createDataFrame([("2024-02-29 23:30:00",), ("2024-03-01 00:30:00",)], ["s"]).select(F.to_timestamp("s").alias("ts"))
+            # (text and a date written into a TIMESTAMP column are wall-clock time in the zone, by every way a write gives them,
+            # so a row is found by the text it was written with: 12-05 audit H3)
+            for t in ("zone_texts", "zone_src"):
+                spark.sql(f"DROP TABLE IF EXISTS {t}")
+            spark.sql("CREATE TABLE zone_texts (id INT, ts TIMESTAMP)")
+            spark.sql("CREATE TABLE zone_src (id INT, s STRING, d DATE)")
+            spark.sql("INSERT INTO zone_src VALUES (3, '2024-01-03 10:00:00', DATE '2024-01-03')")
+            spark.sql("INSERT INTO zone_texts VALUES (1, '2024-01-01 10:00:00')")
+            spark.sql("INSERT INTO zone_texts VALUES (2, DATE '2024-01-02')")
+            spark.sql("INSERT INTO zone_texts SELECT id, s FROM zone_src")
+            spark.sql("INSERT INTO zone_texts SELECT id + 1, d FROM zone_src")
+            spark.sql("INSERT INTO zone_texts SELECT * FROM (SELECT id + 2 AS id, d FROM zone_src)")
+            spark.createDataFrame([(6, "2024-01-06 10:00:00")], "id INT, x STRING").write.insertInto("zone_texts")
+            spark.sql("UPDATE zone_texts SET ts = '2024-01-07 10:00:00' WHERE id = 1")
+            spark.sql("MERGE INTO zone_texts AS t USING (SELECT 8 AS id, '2024-01-08 10:00:00' AS v UNION ALL SELECT 2, '2024-01-09 10:00:00') AS s "
+                      "ON t.id = s.id WHEN MATCHED THEN UPDATE SET ts = s.v WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (s.id, s.v)")
             return {
+                "writes": [[r[0], r[1]] for r in spark.sql("SELECT id, unix_seconds(ts) FROM zone_texts ORDER BY id").collect()],
+                "found by its text": [r[0] for r in spark.sql("SELECT id FROM zone_texts WHERE ts = '2024-01-06 10:00:00' OR ts = '2024-01-03 00:00:00' ORDER BY id").collect()],
                 "epoch": [r[0] for r in ts.select(F.unix_seconds("ts")).collect()],
                 "rows": [str(r[0]) for r in ts.collect()],
                 "fields": [[r[0], r[1], r[2], str(r[3])] for r in ts.select(F.hour("ts"), F.dayofmonth("ts"), F.date_format("ts", "yyyy-MM-dd HH:mm"), F.to_date("ts")).collect()],
@@ -29510,7 +29537,8 @@ def sparksql():
                            spark.sql("SELECT array(TIMESTAMP '2024-01-01 10:00:00') AS a").collect()[0].a[0]],
             }
         finally:
-            spark.sql("DROP TABLE IF EXISTS zone_writes")
+            for t in ("zone_writes", "zone_texts", "zone_src"):
+                spark.sql(f"DROP TABLE IF EXISTS {t}")
             spark.conf.unset("spark.sql.session.timeZone")
             SparkSession._active = was
     got["session zone"] = tried(zoned)
@@ -29535,6 +29563,11 @@ def sparksql():
         and sz["today"] is True and sz["F's cast"] == "5"
     checks["a write through spark.sql reads TIMESTAMP text in the session's zone as its queries do, and text or a date compared with a TIMESTAMP is read there (a filter's text, F's operators, between, isin, a DATE literal), as Spark's (12-04 audit H3, H4)"] = \
         isinstance(sz, dict) and sz["write then read"] == [1, "2024-01-01 10:00:00"] and sz["compared"] == [1, 1, 1, 1, 1]
+    # (Los Angeles is UTC-8 in January: its 10:00 is 18:00 UTC, its midnight 08:00 UTC; Spark 4 writes a DATE so, and text so
+    # where its store assignment is LEGACY)
+    checks["text and a date written into a TIMESTAMP column are wall-clock time in the session's zone, by INSERT VALUES, INSERT SELECT (items and *), a DataFrame's insertInto, UPDATE and MERGE's SET and INSERT, so a row is found by the text it was written with (12-05 audit H3)"] = \
+        isinstance(sz, dict) and sz["writes"] == [[1, 1704650400], [2, 1704823200], [3, 1704304800], [4, 1704268800], [5, 1704268800], [6, 1704564000], [8, 1704736800]] \
+        and sz["found by its text"] == [4, 5, 6]
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"sparksql": checks, "ok": ok, "info": info}, indent=1, default=str))
