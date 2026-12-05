@@ -633,10 +633,26 @@ pub fn agent_budget() -> Option<usize> { shown("agent_answer_bytes")?.trim().par
 /// The level a query that likely counts wrong is told at, in the current session (`measure_checks`, semantic S3-7): the
 /// strictest of the session's own SET and its role's (`limits`: MEASURE_CHECKS, or ERROR for an agent's), so a session
 /// tightens what its role says and never loosens it; NOTICE where neither says.
-#[allow(dead_code)] // (until the checks pass reads it, semantic S3-7's next piece)
 pub(crate) fn measure_checks(limits: Option<&crate::users::Limits>) -> crate::users::Checks {
     let session = shown("measure_checks").and_then(|v| crate::users::Checks::of(&v));
     session.max(limits.and_then(|l| l.measure_checks())).unwrap_or(crate::users::Checks::Notice)
+}
+
+/// Tell what the checks on a query found (semantic S3-7) at `level`: each as a warning (01000) under NOTICE, the first as
+/// the query's refusal (42000) under ERROR, nothing under OFF. The answer is never changed.
+pub(crate) fn tell_checks(level: crate::users::Checks, found: impl IntoIterator<Item = String>) -> Result<()> {
+    use crate::users::Checks;
+    let mut found = found.into_iter();
+    match level {
+        Checks::Off => {}
+        Checks::Notice => found.for_each(|f| crate::routines::heard(crate::answer::Notice::warning(f))),
+        Checks::Error => {
+            if let Some(f) = found.next() {
+                return Err(crate::codes::coded("42000", f));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A setting the current session set (`SHOW name`): one set `TO DEFAULT` is unset, as Postgres's is.
