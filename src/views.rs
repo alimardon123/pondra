@@ -2306,6 +2306,7 @@ pub struct Inline {
     pub by_source: std::collections::HashMap<String, Vec<String>>, // table -> its views (and the GROUP BY views that join it)
     pub tables: std::collections::HashSet<String>,                  // the views' tables (and `$deleted`s)
     pub unbounded: Vec<(String, View)>,                             // views whose filling doesn't end yet
+    pub joins: std::collections::HashMap<String, (String, Vec<String>)>, // a GROUP BY view's table -> its source, the tables it joins (M18b)
 }
 
 pub fn forget(lake: &Lake) {
@@ -2338,6 +2339,9 @@ pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
             i.by_source.entry(read.clone()).or_default().push(t.clone()); // (a GROUP BY view is owed the rows of the tables it joins too: M18b)
         }
         i.tables.extend([crate::sys::deleted(&t), t.clone()]);
+        if !v.looks_up.is_empty() {
+            i.joins.insert(t.clone(), (v.source.clone(), v.looks_up.clone()));
+        }
         if !v.expect.is_empty() || v.once.is_some() {
             i.tables.insert(EXPECTED.into()); // (their counts, and late rows')
         }
@@ -2369,7 +2373,7 @@ fn bound(lake: &Lake, inline: &Inline, next: u64) -> Vec<(String, Vec<u8>)> {
         let mut cache = k.inline.lock().unwrap();
         if cache.as_ref().is_some_and(|c| std::ptr::eq(c.as_ref(), inline)) {
             // (unless a view was made or dropped meanwhile: then the next commit reads them all again)
-            let bounded = Inline { by_source: inline.by_source.clone(), tables: inline.tables.clone(), unbounded: vec![] };
+            let bounded = Inline { by_source: inline.by_source.clone(), tables: inline.tables.clone(), unbounded: vec![], joins: inline.joins.clone() };
             *cache = Some(std::sync::Arc::new(bounded));
         }
     }
@@ -2400,6 +2404,25 @@ impl crate::log::Owes for Inline {
     }
     fn derives(&self, table: &str) -> bool {
         self.tables.contains(table)
+    }
+    fn joins(&self, table: &str) -> Option<(&str, &[String])> {
+        self.joins.get(table).map(|(s, j)| (s.as_str(), j.as_slice()))
+    }
+}
+
+/// A write under the lake's lock (`LOCKED`) to a table GROUP BY views join (`pending`'s, M18b): it works their groups out
+/// again from their sources as of the commit it is packed as of, so their sources' appends are held from then until it is
+/// sequenced (`log::Flush::hold`); none lands between, read as the joined table was. None when it writes no such table.
+pub async fn holding(lake: &Lake, seq: &crate::log::Sequencer, pending: &[crate::log::Append]) -> Result<Option<crate::log::Hold>> {
+    if !LOCKED.try_with(|l| *l).unwrap_or(false) {
+        return Ok(None);
+    }
+    let inline = inline(lake).await?;
+    let writes = |t: &String| pending.iter().any(|a| a.table == *t || a.table == crate::sys::deleted(t));
+    let sources: std::collections::BTreeSet<String> = inline.joins.values().filter(|(_, joins)| joins.iter().any(writes)).map(|(s, _)| s.clone()).collect();
+    match sources.is_empty() {
+        true => Ok(None),
+        false => Ok(Some(seq.hold(&sources.into_iter().collect::<Vec<_>>()).await?)),
     }
 }
 

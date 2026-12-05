@@ -3354,6 +3354,14 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    a WAL file, so a one-off writer, an older release or a crashed leader's last commits shut it out whoever wrote them.
    Anything else, or any failure, opens SlateDB as before. The newest two are kept. Two round trips where SlateDB's open
    waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
+490. **A view's rows read the tables it joins as of the commit they were packed as of** (`Flush::packed`, M18b2). A GROUP
+   BY view that joins other tables (`View::looks_up`) derives an append's rows from them as its node has them; a flush
+   packed before one of them was written since goes back to be packed again (`log::commit`, `Owes::joins`), and so does
+   a write to one that works the view's groups out again when the view's source was written since it was packed. While
+   such a write is packed and sequenced, the source's appends wait (`views::holding`: a `Sequencer::hold` that its own
+   flush passes), so it is never sent back for long. Rows for a joined table through a door (`Log::queued`) take the
+   leader's checked path (`constraints::queue`) and its lock, as an enforced UNIQUE's do, and rework the view there.
+   `cargo test --lib a_write_packed_before`
 
 ```bash
 cargo build --release

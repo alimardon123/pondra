@@ -1278,8 +1278,10 @@ pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], d
 /// `submit_defining`'s flush, packed and queued in the log: its outcome is to be waited for (a transaction's commit in its turn
 /// of the lake's lock, `txn::write_changes`).
 pub async fn queue_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<tokio::sync::oneshot::Receiver<Outcome>> {
-    // (its rows met the UNIQUE constraints: `appends`)
-    seq.enqueue(crate::log::Flush { checked: true, defined: defined.to_vec(), puts: puts.to_vec(), deletes: deletes.to_vec(), ..crate::log::pack_as(lake, pending, defined).await? }).await
+    // (its rows met the UNIQUE constraints: `appends`. A write to a table GROUP BY views join holds their sources' appends
+    // before it is packed, M18b2)
+    let hold = crate::views::holding(lake, seq, pending).await?;
+    seq.enqueue(crate::log::Flush { checked: true, defined: defined.to_vec(), puts: puts.to_vec(), deletes: deletes.to_vec(), hold, ..crate::log::pack_as(lake, pending, defined).await? }).await
 }
 
 /// A change of `table` as appends, stamped (producer `{producer}` and `{producer}:deleted`, seq 1):

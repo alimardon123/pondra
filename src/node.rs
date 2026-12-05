@@ -1247,6 +1247,102 @@ mod tests {
         .await
     }
 
+    /// M18b2: a flush whose GROUP BY view's rows read a joined table goes back to be packed again when that table was written
+    /// after it was packed (an append to the view's source, packed before an UPDATE of the joined table commits); a write to the
+    /// joined table that works the view's groups out again goes back when the source was written after it was packed; and while
+    /// such a write is packed and sequenced, appends to the source wait (`views::holding`). Packed again, each is right.
+    #[tokio::test]
+    async fn a_write_packed_before_a_joined_table_changed_is_packed_again() {
+        use crate::log::{Append, Outcome, Src};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (lake, seq) = (app.lake.clone(), app.seq.clone().expect("the leader's sequencer"));
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            let rows = |sql: &'static str| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            let right = || {
+                let rows = &rows;
+                async move { assert_eq!(rows("SELECT who, n, s FROM w ORDER BY who").await, rows("SELECT m.who, count(*) AS n, sum(o.v) AS s FROM o JOIN m ON o.g = m.g GROUP BY m.who ORDER BY who").await) }
+            };
+            run("CREATE TABLE o (g VARCHAR, v BIGINT)").await;
+            run("CREATE TABLE m (g VARCHAR, who VARCHAR)").await;
+            run("INSERT INTO m VALUES ('east', 'p'), ('west', 'q')").await;
+            run("CREATE MATERIALIZED VIEW w AS SELECT m.who, count(*) AS n, sum(o.v) AS s FROM o JOIN m ON o.g = m.g GROUP BY m.who").await;
+            run("INSERT INTO o VALUES ('east', 1), ('west', 2)").await;
+            let mut n = 0;
+            let mut append = |table: &str, sql_rows: Vec<(&str, &str)>| {
+                n += 1;
+                let schema = std::sync::Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+                    datafusion::arrow::datatypes::Field::new("g", datafusion::arrow::datatypes::DataType::Utf8, true),
+                    match table {
+                        "o" => datafusion::arrow::datatypes::Field::new("v", datafusion::arrow::datatypes::DataType::Int64, true),
+                        _ => datafusion::arrow::datatypes::Field::new("who", datafusion::arrow::datatypes::DataType::Utf8, true),
+                    },
+                ]));
+                let g = datafusion::arrow::array::StringArray::from(sql_rows.iter().map(|r| r.0).collect::<Vec<_>>());
+                let second: datafusion::arrow::array::ArrayRef = match table {
+                    "o" => std::sync::Arc::new(datafusion::arrow::array::Int64Array::from(sql_rows.iter().map(|r| r.1.parse::<i64>().unwrap()).collect::<Vec<_>>())),
+                    _ => std::sync::Arc::new(datafusion::arrow::array::StringArray::from(sql_rows.iter().map(|r| r.1).collect::<Vec<_>>())),
+                };
+                let batch = datafusion::arrow::record_batch::RecordBatch::try_new(schema, vec![std::sync::Arc::new(g), second]).unwrap();
+                Append { table: table.into(), src: Src { producer: format!("m18b2-{n}"), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None }
+            };
+            let outcome = |f: crate::log::Flush| {
+                let seq = seq.clone();
+                async move { seq.enqueue(f).await.unwrap().await.unwrap() }
+            };
+            let retried = |o: &Outcome| matches!(o, Outcome::Retry(r) if r.is_empty());
+
+            // An append to o packed as m was, then m changes: it goes back, and packed again it reads m as it is.
+            let early = append("o", vec![("east", "10")]);
+            let packed = crate::log::pack(&lake, std::slice::from_ref(&early)).await.unwrap();
+            assert!(packed.packed > 0, "packed as of a commit");
+            run("UPDATE m SET who = 'q' WHERE g = 'east'").await;
+            assert!(retried(&outcome(packed).await), "packed before m changed: packed again");
+            assert!(matches!(outcome(crate::log::pack(&lake, &[early]).await.unwrap()).await, Outcome::Acks(_)));
+            right().await;
+
+            // A write to m that works w's groups out again, packed before an append to o commits: it goes back too.
+            let write = append("m", vec![("east", "r")]);
+            let reworked = crate::views::LOCKED.scope(true, crate::log::pack(&lake, std::slice::from_ref(&write))).await.unwrap();
+            assert!(reworked.parts.iter().any(|p| p.table == "w" && p.rows > 0), "w's groups worked out again");
+            run("INSERT INTO o VALUES ('east', 100)").await;
+            assert!(retried(&outcome(reworked).await), "o written since: packed again");
+
+            // While such a write holds o's appends (packed and sequenced), an append to o goes back; once it's in, it's taken.
+            let hold = crate::views::LOCKED.scope(true, crate::views::holding(&lake, &seq, std::slice::from_ref(&write))).await.unwrap();
+            assert!(hold.is_some(), "o, the source of a view that joins m, held");
+            let waits = crate::log::pack(&lake, &[append("o", vec![("west", "1000")])]).await.unwrap();
+            assert!(retried(&outcome(waits).await), "held");
+            let reworked = crate::views::LOCKED.scope(true, crate::log::pack(&lake, std::slice::from_ref(&write))).await.unwrap();
+            assert!(matches!(outcome(crate::log::Flush { hold, ..reworked }).await, Outcome::Acks(_)), "its own hold lets it through");
+            assert!(matches!(outcome(crate::log::pack(&lake, &[append("o", vec![("west", "1000")])]).await.unwrap()).await, Outcome::Acks(_)), "let go");
+            right().await;
+
+            // Rows for m through a door (`Log::append`: HTTP, Kafka, Flight) go to the leader's lock, and w's groups are
+            // worked out again there, as an INSERT's are.
+            let door = append("m", vec![("west", "p"), ("north", "q")]);
+            app.log().unwrap().append(door.table, door.src, door.batch).await.unwrap();
+            right().await;
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// `ALTER TABLE … ADD PRIMARY KEY` (step 10, T5): a key two rows give is refused (23505) and so is a NULL one (23502), the
     /// table as it was; then the table is made again as a keyed one with its rows, its ALWAYS identity numbering on by its own
     /// sequence, and from then on a plain INSERT of a key it holds is refused. A second key is refused (42P16), and so is a column
