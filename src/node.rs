@@ -391,7 +391,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
     if s.auth.on() {
         lake.node.tokens.store(true, std::sync::atomic::Ordering::Relaxed); // (this node's doors take tokens: `auth::tokens_on`)
     }
-    let app = app::App { lake: lake.clone(), members: members.clone(), log, seq, lock, retain_ms: s.retain_secs * 1000, results: Default::default(), replica: replica.clone(), auth: s.auth.clone(), tables: Default::default(), log_pass: Default::default() };
+    let app = app::App { lake: lake.clone(), members: members.clone(), log, seq, lock, retain_ms: s.retain_secs * 1000, results: Default::default(), replica: replica.clone(), auth: s.auth.clone(), tables: Default::default(), log_pass: Default::default(), merging: Default::default() };
     if let Some(ledger) = lake.ledger() {
         ledger.charge("answers", Arc::downgrade(&app.results) as std::sync::Weak<dyn crate::ledger::Charged>); // (the remembered answers: `/metrics`' `cache_bytes`)
         // (the lake's state its doors use, made as it starts, so `/metrics` names it before its first use: what lookups
@@ -1620,7 +1620,7 @@ mod tests {
             lake.cat.commit(vec![(crate::store::table_key("k"), crate::store::json(&m))], &[]).await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             let me = app.members.me().to_string();
-            assert!(crate::tier::maintain(&lake, "k", std::slice::from_ref(&me), &me, false).await.unwrap(), "maintain changed it");
+            assert!(crate::tier::maintain(&lake, "k", std::slice::from_ref(&me), &me, false, None).await.unwrap(), "maintain changed it");
             let after = meta().await;
             assert!(after.versions.is_empty(), "its history went");
             assert!(m.versions.iter().all(|f| after.garbage.iter().any(|(p, _)| *p == f.path)), "to garbage, deleted after the grace");

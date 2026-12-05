@@ -37,6 +37,7 @@ pub struct App {
     pub auth: Arc<crate::auth::Auth>,
     pub tables: Arc<tokio::sync::Mutex<crate::tier::Tables>>, // what this node knows of each table: for the leader's tiering rounds and /metrics (`tier::refresh`)
     pub log_pass: Arc<tokio::sync::Mutex<crate::tier::LogPass>>, // the log as far as the leader's last round read it (`tier::LogPass`)
+    pub merging: Arc<tokio::sync::Mutex<()>>, // held by a round's merges, run outside the lake's lock: one round's at a time (`tier_all`)
 }
 
 /// Recent query results. By default a result is reused only at exactly the catalog version it
@@ -502,9 +503,17 @@ impl App {
             self.lake.node.metrics.job_failed("publish");
         }
         let first_publish = start.elapsed();
-        // Then merges and compactions (published too, once done).
-        let maintain: Vec<_> = untidy.iter().map(|t| async move { (t, crate::tier::maintain(&self.lake, t, nodes, self.members.me(), false).await) }).collect();
-        if each(maintain, &mut failed).await.contains(&true) {
+        // Then merges and compactions, outside the lake's lock: each takes it only to swap its files in (`tier::maintain`,
+        // R1b), so a commit never waits for a big compaction. One round's at a time: a round waits for another's to finish
+        // (its own lock let go), then finds the tables as that one left them. Published too, once done, under the lock.
+        drop((_tiering, _guard));
+        let merged = {
+            let _merging = self.merging.lock().await;
+            let maintain: Vec<_> = untidy.iter().map(|t| async move { (t, crate::tier::maintain(&self.lake, t, nodes, self.members.me(), false, Some(&self.lock)).await) }).collect();
+            each(maintain, &mut failed).await.contains(&true)
+        };
+        let _guard = self.lock.lock().await;
+        if merged {
             if let Err(e) = crate::delta::publish_all(&self.lake).await {
                 failed.push(format!("publish: {e:#}"));
                 self.lake.node.metrics.job_failed("publish");
@@ -544,7 +553,7 @@ impl App {
                 let done = match m.key.is_empty() {
                     true if !m.changed => Ok(false),
                     true => crate::tier::purge(&self.lake, &k[2..], &nodes, self.members.me(), self.retain_ms, true).await,
-                    false => crate::tier::maintain(&self.lake, &k[2..], &nodes, self.members.me(), true).await,
+                    false => crate::tier::maintain(&self.lake, &k[2..], &nodes, self.members.me(), true, None).await, // (under the lock held here)
                 };
                 // (a table this build can't rewrite, one in a file format it wasn't built with, is named and left as it
                 // is: it stops no other table's round)
