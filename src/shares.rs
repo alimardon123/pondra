@@ -8,9 +8,10 @@
 //! Snowflake, a share follows its table through a rename and loses it with a drop (`tables_moved`),
 //! so a new table under a dropped one's name is shared only once it is granted.
 //!
-//! A shared table publishes Delta (`delta.rs`): the door hands out the files of a version of its
-//! log, so a recipient sees what Delta's readers see — deletion vectors, renamed columns, purged
-//! changes — and nothing that isn't durable yet (invariant 16).
+//! The door hands out a shared table as Delta: a table shared without its history straight from its record, made as a
+//! recipient asks with nothing written (`read_delta::served`); one shared WITH HISTORY, or a keyed one, from the Delta log it
+//! publishes (`delta.rs`). Either way a recipient sees what Delta's readers see (deletion vectors, renamed columns) and
+//! nothing that isn't durable yet (invariant 16).
 use crate::store::{json, table_key, Lake, TableMeta};
 use crate::words::{Words, W};
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -341,9 +342,12 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
             ensure!(!s.tables.iter().any(|x| x.schema == schema && x.name == as_table), "share {name} already has a table {schema}.{as_table} (ALTER SHARE {name} REMOVE TABLE {schema}.{as_table})");
             let partitions = partitions_of(&t, &meta, partitions)?;
             let mut puts = vec![];
-            let publish = !meta.publish.iter().any(|f| f == "delta");
+            // (the door serves a table shared without its history from its record, as a recipient asks, with nothing
+            // written; a table shared WITH HISTORY, or a keyed one, whose merged versions only a log holds, publishes
+            // Delta, and the door hands out a version of that log)
+            let publish = (history || !meta.key.is_empty()) && !meta.publish.iter().any(|f| f == "delta");
             if publish {
-                meta.publish.push("delta".into()); // (the door hands out a version of its Delta log)
+                meta.publish.push("delta".into());
                 puts.push((table_key(&t), json(&meta)));
             }
             s.tables.push(Shared { id: id(), table: t.clone(), schema: schema.clone(), name: as_table.clone(), partitions, history });
@@ -428,7 +432,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
     })
 }
 
-/// A table a share can hand out: one of this lake's, publishable as Delta whole files.
+/// A table a share can hand out: one of this lake's, which Delta carries as whole files.
 async fn shareable(lake: &Lake, table: &str) -> Result<(String, TableMeta)> {
     let t = crate::ddl::local(lake, table).with_context(|| format!("{table}: a table of this lake (an attached lake's tables are shared by that lake)"))?;
     ensure!(!crate::sys::hidden(&t), "{table} is Pondra's own");
@@ -437,7 +441,7 @@ async fn shareable(lake: &Lake, table: &str) -> Result<(String, TableMeta)> {
     };
     ensure!(meta.ext.is_none() && meta.shares.is_empty(), "{table} is a clone, whose files are partly another table's: share the table it was cloned from, or a copy (CREATE TABLE … AS SELECT * FROM {table})");
     if let Some(why) = crate::outside::refused(&meta, "delta") {
-        bail!("{table} can't be shared: a share hands out its Delta log, and {why}"); // (one check: `outside::refused`)
+        bail!("{table} can't be shared: a share hands it out as Delta, and {why}"); // (one check: `outside::refused`)
     }
     ensure!(meta.merge.is_empty() && meta.order.is_none(), "{table}'s rows combine as they are read (merge, order_by), which files can't carry: share a materialized view of it");
     Ok((t, Arc::unwrap_or_clone(meta)))
