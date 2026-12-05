@@ -176,6 +176,76 @@ view's rows, joined to the query's groups on their keys. A `WHERE` that reads `C
 rows it keeps, so its cost grows with the groups times their rows. So a measure such as `count(DISTINCT …)` stays
 exact at any context, and a query with no `AT` costs what it did before.
 
+## A calendar for running totals
+
+A running total by day has one row for each day that has rows. Name the view's time column, and a running or
+rolling total takes its days from a calendar instead, so a day with no rows is still a row:
+
+```sql
+CREATE TABLE page_views (seen_at TIMESTAMP, page VARCHAR);
+INSERT INTO page_views VALUES ('2026-03-01 10:00', 'home'), ('2026-03-01 11:00', 'home'), ('2026-03-03 09:00', 'docs');
+CREATE VIEW traffic AS SELECT seen_at::date AS day, page, count(*) AS MEASURE views FROM page_views;
+ALTER VIEW traffic SET (time = 'day');
+```
+
+<Ways sql={`SELECT day, MEASURE(views) AS views, MEASURE(views) AT (WHERE day <= CURRENT day) AS so_far FROM traffic GROUP BY day ORDER BY day`} />
+
+```text
+[{"day":"2026-03-01","views":2,"so_far":2},{"day":"2026-03-02","views":null,"so_far":2},{"day":"2026-03-03","views":1,"so_far":3}]
+```
+
+The calendar runs from the first day the query's rows have to the last, crossed with the other columns it
+groups by. It is on when the query groups by the time column and a measure's `AT (WHERE …)` reads
+`CURRENT` of it. Its step is read from the time column's expression: `x::date` is a day, and
+`date_trunc('month', x)` is a month (also `week`, `quarter` and `year`). For a column whose expression doesn't
+say, such as a `DATE` column as it is, write `x::date` in the view, or there is no calendar and the rows'
+days are the groups. `pondra.calendar` lists the days, so a dashboard can use the same ones:
+
+<Ways sql={`SELECT * FROM pondra.calendar(traffic)`} />
+
+```text
+[{"day":"2026-03-01"},{"day":"2026-03-02"},{"day":"2026-03-03"}]
+```
+
+`pondra.calendar(traffic, 'month')` gives the months instead. `SHOW CREATE VIEW` writes the time column back,
+and `CREATE OR REPLACE VIEW` keeps it while the view still has the column.
+
+## A balance at its last day
+
+Most measures add up: a week's revenue is the sum of its days'. A balance, a stock level or a head count
+doesn't: a week's balance is the balance on its last day. Say how such a measure adds up over the view's time
+column with `over_time`, after the measure's name or by `ALTER VIEW … ALTER COLUMN … SET (over_time = …)`:
+
+```sql
+CREATE TABLE balances (day DATE, account VARCHAR, region VARCHAR, amount DOUBLE);
+INSERT INTO balances VALUES ('2026-03-01', 'a1', 'north', 100), ('2026-03-01', 'a2', 'north', 50),
+  ('2026-03-02', 'a1', 'north', 120), ('2026-03-02', 'a3', 'south', 20), ('2026-03-03', 'a3', 'south', 30);
+CREATE VIEW accounts AS SELECT day, region, account, sum(amount) AS MEASURE balance WITH (over_time = 'last') FROM balances;
+ALTER VIEW accounts SET (time = 'day');
+```
+
+<Ways sql={`SELECT region, balance FROM accounts GROUP BY region ORDER BY region`} />
+
+```text
+[{"region":"north","balance":120.0},{"region":"south","balance":30.0}]
+```
+
+North's last day is the 2nd, where only a1 has a row, so north's balance is a1's 120: the total at the
+group's last day, not each account's own last row. `over_time` takes one of three words:
+
+| `over_time` | A group's value |
+|---|---|
+| `'last'` | the measure over the rows at the group's last time |
+| `'first'` | the measure over the rows at its first time |
+| `'avg'` | the average of the measure at each of its times |
+
+Grouped by the time column itself, each group has one time, so the measure is worked out as any other. A row
+whose time is NULL is at no time and is left out. A measure that reads one (`balance / accounts`) takes its
+value, and `AT (…)` works with it: `MEASURE(balance) AT (ALL region)` is the whole view's balance on its last
+day. A view with no time column can't say which day is last, so a query of such a measure is refused (42P17)
+until `ALTER VIEW … SET (time = …)` names one. An Ossie model leaves it out of its metrics and says so at
+its head: only Pondra's own statements, which it carries, make it again.
+
 ## Ask for measures by name
 
 `pondra.measures` writes the query above for you. Give it the view, the measures by name, and, if you
@@ -378,11 +448,11 @@ lists the keys:
 | `hierarchy` | columns, coarsest first: 'a > b; c > d' | tables and views | its drill levels, coarsest first, which dashboards and agents break a number down along |
 | `instructions` | text | columns, tables, views, schemas and every other kind | guidance for agents (only paid orders count; the fiscal year starts in April) |
 | `label` | text | columns, tables, views, schemas and every other kind | the name people see (Net revenue) |
+| `over_time` | one of 'last', 'first' or 'avg' | columns | how a measure of a balance or a level adds up over the view's time column: its value at the group's last or first time, or the average over its times, not the sum over every row |
 | `synonyms` | a list of text | columns, tables, views, schemas and every other kind | other words people use for it, which find matches |
+| `time` | a column | views | its time column, a dimension of the view: running and rolling totals (AT (WHERE day &lt;= CURRENT day)) take their periods from its calendar, so a period with no rows is still one |
 | `unit` | text | columns | what a number counts (USD, ms, orders) |
-| `over_time` | text | columns | how a measure adds up over time; refused by name until it comes in a later step of the semantic layer (S3): today a measure adds over every row it reads |
 | `private` | text | columns | a measure only other measures read; refused by name until it comes in a later step of the semantic layer (S3): today a measure adds over every row it reads |
-| `time` | text | columns and views | the time column a measure is semi-additive over; refused by name until it comes in a later step of the semantic layer (S3): today a measure adds over every row it reads |
 {/* /about:options */}
 
 `comment` is a key of every one of them too: `SET (comment = '…')` writes what `COMMENT ON` writes, so
@@ -471,6 +541,7 @@ what to write instead:
 | `SELECT region FROM sales WHERE MEASURE(revenue) AT (ALL) > 50 GROUP BY region` | `AT (…) gives a measure's value: use it in the SELECT list, HAVING or ORDER BY, not WHERE` | `HAVING MEASURE(revenue) AT (ALL) > 50` |
 | `SELECT region, MEASURE(revenue) AT (ALL city) FROM sales GROUP BY region` | `AT (ALL city): no dimension city in sales (its dimensions: day, region, status)` | One of the view's dimensions |
 | `SELECT region, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS r FROM sales GROUP BY region` | `CURRENT day needs day in GROUP BY, or WHERE day = …: it is the group's value of day` | `GROUP BY region, day`, or a `WHERE day = …` that pins the day |
+| `SELECT region, balance FROM accounts GROUP BY region` (no time column) | `measure balance adds up over time as over_time = 'last' says, and accounts has no time column to say which time is last: ALTER VIEW accounts SET (time = 'day')` | Name the view's time column |
 
 <Aside type="caution">
 A materialized view can't have measures yet (`AS MEASURE` there is refused). Make a view with measures,

@@ -3371,6 +3371,30 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    it is where that can't be said outside (DISTINCT or a set operation with a key it doesn't select, a key naming one of
    q's aliases inside an expression, WITH FILL, renamed columns). A front tree pass after the expander (a view named
    alone), before `past_names`. `cargo test --lib wrap_order`
+487. **Every pinned statement takes the path `tests/paths/choices.txt` says** (`chosen.rs`, P1, step 8). The phase that
+   answered it (a key lookup, remembered, a run), here or spread (and the shuffle), and its plan's choices: each scan
+   (hot, a file format, the log tail; filtered, a dynamic filter (a join's keys, a top n's bound), a first n), join (kind, partition mode, whether it
+   filters its probe side), sort or top n, aggregate (its input's order) and operator of ours, without the numbers that
+   move from run to run, as a warm node takes it (the statements run until two runs agree, the hot columns they started
+   loading loaded and the answers they left remembered let go in between). Noted where each is made, only while `chosen::recorded` runs (one task-local lookup otherwise).
+   A change that flips one fails `every_statement_takes_its_pinned_path`, showing the flipped statements; review them,
+   then `PONDRA_BLESS=1` writes the file and its PR says why. New statements go in `tests/paths/statements.sql`.
+488. **Background work takes a share of a busy node, all of an idle one** (`pace.rs`, R1a, step 11). Each merge,
+   compaction, squash, history merge and purge is timed as a slice (`pace::slice`); when the node's foreground moved
+   meanwhile (statements begun or ended, rows taken in), merges and compactions wait d·(1−s)/s before the next
+   (`PONDRA_BACKGROUND_SHARE`, s = 0.25). The wait is never a sleep:
+   `tier::maintain` leaves them to a later round (`Pacer::due`). Folds, purges, CHECKPOINT, struct-id rewrites and a table
+   fallen behind (16+ small files or generations, `tier::behind`) never wait. A slice that starts beside the foreground
+   (it moved during the last slice or since) also plans on that share of the node's partitions (`pace::partitions`,
+   round(n·s), at least 1), so a compaction leaves the foreground about 3/4 of the cores; an idle node's slice plans on
+   all of them. Gate: `python3 tools/harness.py compacting` (a commit's p99 beside a big compaction within 10% of its
+   p99 alone, or 50 ms; key lookups' and a dashboard's within 2x). `cargo test --lib pace merges_wait`
+489. **A merge or compaction never holds the lake's lock while it runs** (`tier::maintain`, R1b, step 11). A tiering
+   round lets the lock go after its folds, purges and first publish; each table's merge reads its files as its entry
+   named them and takes the lock only to swap them (`Swap::onto`): every file it read still there with the same record,
+   and the table's key, columns, combining and publishing the same, or it is let go and its files deleted. So no commit
+   waits for a big compaction. One round's merges at a time (`App::merging`); CHECKPOINT, and a table with struct ids to
+   check or history to tidy, do it all under the lock. `cargo test --lib a_merge_runs_outside`
 
 ```bash
 cargo build --release

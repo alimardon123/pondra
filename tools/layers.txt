@@ -25,6 +25,7 @@ reaches base
 buckets base
 memo base
 metrics base
+pace base
 requests base
 parsed base
 context base
@@ -104,6 +105,7 @@ branch engine
 backup engine
 casts engine
 change engine
+chosen engine
 change_feed engine
 follow engine
 constraints engine
