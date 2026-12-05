@@ -206,3 +206,115 @@ NULL 3
 
 statement error 0A000 TRY_CAST
 SELECT TRY(1 + 1) AS a
+
+# DuckDB's text functions DataFusion hasn't (D1): a list's text is its items in brackets, a match of nothing is []
+query T
+SELECT regexp_extract_all('a1b22', '\d+')::text
+----
+[1, 22]
+
+query T
+SELECT regexp_extract_all('a1b22c', '([a-z])(\d+)', 2)::text
+----
+[1, 22]
+
+query T
+SELECT regexp_extract_all('AbA', 'a', 0, 'i')::text
+----
+[A, A]
+
+query T
+SELECT regexp_extract_all('xyz', '\d')::text
+----
+[]
+
+query T
+SELECT regexp_extract_all('héllo', '.')::text
+----
+[h, é, l, l, o]
+
+query TT
+SELECT array_element(regexp_extract_all('ab', '(a)|(b)', 2), 1) IS NULL, array_element(regexp_extract_all('ab', '(a)|(b)', 2), 2)
+----
+true b
+
+query II
+SELECT len(regexp_extract_all('aaa', 'a*')), len(regexp_extract_all('abc', ''))
+----
+2 4
+
+statement error 22023 Pattern has 0 groups. Cannot access group 1
+SELECT regexp_extract_all('abc', 'a', 1)
+
+statement error 22023 Unrecognized Regex option e
+SELECT regexp_extract_all('abc', 'a', 0, 'e')
+
+query RR
+SELECT round(jaro_similarity('martha', 'marhta'), 6), round(jaro_winkler_similarity('martha', 'marhta'), 6)
+----
+0.944444 0.961111
+
+query RRR
+SELECT jaro_winkler_similarity('martha', 'marhta', 0.97), jaro_winkler_similarity('abc', 'abc', 1.0), round(jaro_similarity('hello', 'héllo'), 6)
+----
+0 1 0.822222
+
+query II
+SELECT damerau_levenshtein('CA', 'ABC'), hamming('karolin', 'kathrin')
+----
+2 3
+
+query IR
+SELECT mismatches('abc', 'abd'), jaccard('abc', 'abd')
+----
+1 0.5
+
+query RR
+SELECT jaccard('aab', 'ab'), round(jaccard('é', 'è'), 6)
+----
+1 0.333333
+
+statement error 22023 Mismatch Function: Strings must be of equal length!
+SELECT hamming('héllo', 'hello')
+
+statement error 22023 Mismatch Function: Strings must be of length > 0!
+SELECT hamming('', '')
+
+statement error 22023 Jaccard Function: An argument too short!
+SELECT jaccard('', 'abc')
+
+query TTTT
+SELECT format_bytes(1), format_bytes(1000), format_bytes(1023), format_bytes(0)
+----
+1 byte 1000 bytes 1023 bytes 0 bytes
+
+query TTTT
+SELECT format_bytes(1024), format_bytes(1536), format_bytes(1048575), format_bytes(-1024)
+----
+1.0 KiB 1.5 KiB 1023.9 KiB -1.0 KiB
+
+query TTTT
+SELECT format_bytes(1073741824), format_bytes(9223372036854775807), formatreadablesize(1024), format_bytes(-1)
+----
+1.0 GiB 8191.9 PiB 1.0 KiB -1 byte
+
+query TTTT
+SELECT formatreadabledecimalsize(999), formatreadabledecimalsize(1000), formatreadabledecimalsize(999999), formatreadabledecimalsize(1234567)
+----
+999 bytes 1.0 kB 999.9 kB 1.2 MB
+
+query TTTT
+SELECT formatreadabledecimalsize(-1500), formatreadabledecimalsize(1000000000000), formatreadabledecimalsize(9223372036854775807), format_bytes(NULL)
+----
+-1.5 kB 1.0 TB 9223.3 PB NULL
+
+query TTTTT
+SELECT to_base(10, 2), to_base(255, 16), to_base(5, 2, 8), to_base(0, 36), to_base(35, 36)
+----
+1010 FF 00000101 0 Z
+
+statement error 22023 'to_base' number must be greater than or equal to 0
+SELECT to_base(-1, 2)
+
+statement error 22023 'to_base' radix must be between 2 and 36
+SELECT to_base(10, 37)
