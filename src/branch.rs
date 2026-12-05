@@ -43,6 +43,16 @@ pub struct Bases {
     pub data: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>, // (who made it: it or an admin drops it, `door`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Agent>, // (whose WRITES TO BRANCH branch it is, and when it expires: `agent::mine`, `agent::expire`)
+}
+
+/// A branch made for a principal under WRITES TO BRANCH (step 6 piece 6d, `agent.rs`): whose it is, and when it goes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Agent {
+    pub user: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ms: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -122,6 +132,8 @@ pub struct CloneOf {
     pub data: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>, // (who makes it, stamped where the statement comes in: `door`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Agent>, // (the node's own making of an agent branch, `agent::ready`; `stamp` clears it from any other)
 }
 
 /// What the new lake's leader is asked to make of itself.
@@ -139,6 +151,8 @@ pub struct Make {
     pub owner: Option<crate::users::User>, // (its maker, as the database making it has it: a superuser in the branch)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Agent>, // (its mark, carried from the statement's `CloneOf` by `create`)
 }
 
 fn yes() -> bool { true }
@@ -275,7 +289,7 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
         // (the bucket keys of the bases on other servers, which the branch reads with)
         let urls: Vec<String> = lakes.values().filter(|b| b.read_only).map(|b| b.url.clone()).collect();
         let secrets = crate::ext::lent(lake, &urls).await?;
-        let make = Make { base: base.clone(), me: dir.clone(), lakes, schemas, data: of.data, secrets, owner, owner_name };
+        let make = Make { base: base.clone(), me: dir.clone(), lakes, schemas, data: of.data, secrets, owner, owner_name, agent: of.agent.clone() };
         Box::pin(crate::write::send(&dir, Request::Ddl(Ddl::Branch(make)), &lake.node)).await
     }.await;
     let made = match made {
@@ -452,6 +466,9 @@ pub async fn may(lake: &Lake, d: &Ddl, scope: &crate::rights::Scope) -> Result<(
 /// one; a branch is dropped by its owner and by nobody else. Admins and superusers are checked as
 /// before (`may`). `asker`: who sends it, as its door signed it in.
 pub async fn door(lake: &Lake, d: &mut Ddl, asker: &crate::auth::Principal) -> Result<()> {
+    if let Ddl::CreateDatabase { name, .. } | Ddl::Attach { name, .. } | Ddl::AttachOutside { name, .. } | Ddl::RestoreDatabase { name, .. } | Ddl::CreateSchema { name, .. } = &*d {
+        crate::agent::reserved(lake, name).await?; // (an agent branch's name is the node's to make)
+    }
     places(d)?;
     match asker.scope.whole() {
         true => may(lake, d, &asker.scope).await?,
@@ -535,6 +552,7 @@ async fn drop_as(lake: &Lake, name: &str, if_exists: bool, me: &str) -> Result<(
 /// no owner. `create` reads the maker's record, and `make` makes it the branch's superuser.
 fn stamp(d: &mut Ddl, asker: &crate::auth::Principal) {
     let Ddl::CreateDatabase { clone: Some(of), .. } = d else { return };
+    of.agent = None; // (a person's clone never carries the mark, even from a raw request)
     if !asker.name.is_empty() && !asker.operator && !crate::users::BUILT_IN.contains(&asker.name.as_str()) {
         of.owner = Some(asker.name.clone());
     }
@@ -743,7 +761,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     futures::stream::iter(objects).map(|p| copy(&base, lake, p)).buffer_unordered(16).try_collect::<Vec<_>>().await?;
     puts.push(("n".into(), json(&next.max(lake.cat.get::<u64>("n").await?.unwrap_or(0)))));
     puts.push(("b".into(), json(&block.max(lake.cat.get::<u64>("b").await?.unwrap_or(0)))));
-    let me = Bases { base: m.base.clone(), at_ms: crate::log::now_ms(), me: m.me.clone(), lakes: m.lakes.clone(), schemas: m.schemas.clone(), data: m.data, owner: m.owner_name.clone() };
+    let me = Bases { base: m.base.clone(), at_ms: crate::log::now_ms(), me: m.me.clone(), lakes: m.lakes.clone(), schemas: m.schemas.clone(), data: m.data, owner: m.owner_name.clone(), agent: m.agent.clone() };
     puts.push((BASES.into(), json(&me)));
     if m.lakes.values().any(|b| b.sealed.is_some()) || m.secrets.iter().any(|(_, s)| s.lent) {
         // (a release before it finds no key in a base, and can't renew its pin; and would let a statement use a lent key)
@@ -984,5 +1002,22 @@ mod tests {
         let made = Pin { by: Some("ann".into()), ..p };
         let back: Pin = serde_json::from_value(serde_json::to_value(&made).unwrap()).unwrap();
         assert_eq!(back.by.as_deref(), Some("ann"));
+    }
+
+    #[test]
+    fn the_agent_mark_reads_back_and_an_old_record_has_none() {
+        let old: Bases = serde_json::from_str(r#"{"base":"/a","at_ms":1,"me":"/b","lakes":{}}"#).unwrap();
+        assert!(old.agent.is_none(), "an old record reads with no mark");
+        let v = serde_json::to_value(&old).unwrap();
+        assert!(v.get("agent").is_none(), "{v}");
+        let mark = Agent { user: "bot".into(), expires_ms: Some(9) };
+        let marked = Bases { agent: Some(mark.clone()), ..old };
+        let back: Bases = serde_json::from_value(serde_json::to_value(&marked).unwrap()).unwrap();
+        assert_eq!(back.agent, Some(mark));
+        let c: CloneOf = serde_json::from_str(r#"{"from":"prod"}"#).unwrap();
+        assert!(c.agent.is_none());
+        let of = CloneOf { agent: Some(Agent { user: "bot".into(), expires_ms: None }), ..c };
+        let back: CloneOf = serde_json::from_value(serde_json::to_value(&of).unwrap()).unwrap();
+        assert_eq!(back.agent.as_ref().map(|a| a.user.as_str()), Some("bot"));
     }
 }

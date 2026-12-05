@@ -90,6 +90,7 @@ files catalog
 
 # engine: request, statements, rights, planning and running, writes, follow, the runner and its jobs
 adopt engine
+agent engine
 app engine
 asof engine
 audit engine
