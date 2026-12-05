@@ -723,7 +723,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                 return Err(e);
             }
             let mut out = j!({"view": name, "materialized": true});
-            if let Some(n) = lake.cat.get::<TableMeta>(&table_key(&name)).await?.and_then(|m| crate::delta::left_out(&name, &m)) {
+            if let Some(n) = lake.cat.get::<TableMeta>(&table_key(&name)).await?.and_then(|m| crate::outside::left_out(&name, &m)) {
                 out["notice"] = n.into();
             } else if unwritten {
                 out["notice"] = crate::authored::UNKEPT.into();
