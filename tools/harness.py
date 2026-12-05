@@ -4029,6 +4029,7 @@ def refreshed():
     # given back by SHOW CREATE and pondra.flows; a task a view follows isn't dropped
     q("CREATE TABLE loaded (n BIGINT)")
     q("CREATE TASK load_more SCHEDULE '1 day' AS INSERT INTO loaded VALUES (1)")
+    q("CREATE TASK moves_hour SCHEDULE '1 hour' AS INSERT INTO loaded VALUES (2)")  # (another schedule: a view can't follow both)
     q("CREATE MATERIALIZED VIEW after_load WITH (refresh = 'full') AFTER load_more AS SELECT count(*) AS n FROM loaded")
     q("CREATE MATERIALIZED VIEW at_minute WITH (refresh = 'full') SCHEDULE 'cron * * * * * UTC' AS SELECT count(*) AS n FROM loaded")
     if 60 - time.time() % 60 < 12:
@@ -4047,8 +4048,9 @@ def refreshed():
         "no task": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r6 WITH (refresh = 'full') AFTER nobody AS SELECT count(*) AS n FROM orders")),
         "both": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r7 WITH (refresh = 'full') SCHEDULE '1 minute' AFTER load_more AS SELECT count(*) AS n FROM orders")),
         "never": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r8 WITH (refresh = 'full') SCHEDULE 'now and then' AS SELECT count(*) AS n FROM orders")),
+        "two schedules": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r9 WITH (refresh = 'full') AFTER load_more, moves_hour AS SELECT count(*) AS n FROM orders")),
     }
-    q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP TASK load_more")
+    q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP TASK load_more"); q("DROP TASK moves_hour")
     # SUSPEND holds a view that runs its query again still, REFRESH still runs it, RESUME lets it move; one kept in each commit refused
     q("CREATE MATERIALIZED VIEW held WITH (refresh = 'full') AS SELECT count(*) AS n FROM loaded")
     q("ALTER MATERIALIZED VIEW held SUSPEND")
@@ -4134,8 +4136,9 @@ def refreshed():
             and "after_load runs after load_more" in kept_task,
         "SUSPEND holds a view still, REFRESH still runs it, RESUME lets it move; pondra.flows says suspended; one kept in each commit refused (501), no such view 404, an unknown word 400":
             held_rows == [[{"n": 3}], [{"suspended": True}], [{"n": 4}], [{"n": 4}], [{"n": 5}], [{"suspended": False}], [501, 404, 400]],
-        "refused by name: a schedule on a view kept in each commit, AFTER no task, SCHEDULE and AFTER both, a schedule that isn't one":
-            "in its commit" in moves_refused["in commit"] and "no task nobody" in moves_refused["no task"] and "SCHEDULE or AFTER" in moves_refused["both"] and "now and then" in moves_refused["never"],
+        "refused by name: a schedule on a view kept in each commit, AFTER no task, SCHEDULE and AFTER both, a schedule that isn't one, AFTER two tasks on two schedules (as CREATE TASK says it)":
+            "in its commit" in moves_refused["in commit"] and "no task nobody" in moves_refused["no task"] and "SCHEDULE or AFTER" in moves_refused["both"] and "now and then" in moves_refused["never"]
+            and "2 different schedules" in moves_refused["two schedules"],
         "REFRESH MATERIALIZED VIEW: a view that runs its query again runs now, past an hour's lag, and answers once it has; one kept in each commit at once; a table, extra words, a missing word refused":
             asked_now == [[{"n": 0}], [{"n": 1}], [200, 200, 400, 400, 400, 404]],
         "what follows it takes its rows back": follows,
@@ -27630,7 +27633,7 @@ def measures():
 
     # 15b. what a column means (semantic layer S1): set on a view's measure and on a table's column, at the HTTP and the Postgres
     # doors; written back by SHOW CREATE; kept by CREATE OR REPLACE for the columns still there, and through a column's rename;
-    # RESET takes a key off; a key no one knows, one for later, the wrong kind and a column not there refused by name
+    # RESET takes a key off; a key no one knows, a value its key doesn't take, the wrong kind and a column not there refused by name
     show = lambda kind, n: q(f"SHOW CREATE {kind} {n}")[0]["definition"]
     q("CREATE VIEW meant AS SELECT c.region, o.status, sum(o.amount) AS MEASURE revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
     q("ALTER VIEW meant ALTER COLUMN revenue SET (label = 'Net revenue', synonyms = ['sales', 'turnover'], unit = 'USD')")
@@ -27665,13 +27668,13 @@ def measures():
         and {"name": "territory", "type": "VARCHAR", "synonyms": ["area"]} in listed["meant_t"]["columns"]
     meaning_refusals = [
         ("ALTER VIEW meant ALTER COLUMN revenue SET (labl = 'x')", "a column's meaning takes"),
-        ("ALTER VIEW meant ALTER COLUMN revenue SET (private = 'true')", "S3"),
+        ("ALTER VIEW meant ALTER COLUMN revenue SET (private = 'true')", "private takes true or false"),
         ("ALTER TABLE meant ALTER COLUMN revenue SET (label = 'x')", "is a view: ALTER VIEW"),
         ("ALTER VIEW meant ALTER COLUMN nothing SET (label = 'x')", "has no column nothing"),
     ]
     meaning_refused = [http(s) for s, _ in meaning_refusals]
     info["meaning_refused"] = meaning_refused
-    checks["a column's meaning: a key no one knows, one for later, the wrong kind and a missing column refused by name, each with its own code (never a server error)"] = \
+    checks["a column's meaning: a key no one knows, a value its key doesn't take, the wrong kind and a missing column refused by name, each with its own code (never a server error)"] = \
         all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(meaning_refused, meaning_refusals))
 
     # 15c. what a table, a view, a materialized view and a schema mean (S1-3): set without ALTER COLUMN at both doors, written
@@ -27772,12 +27775,12 @@ def measures():
         ("CREATE VIEW said_l (s) AS SELECT status AS st WITH (label = 'x') FROM orders", "in a list after its name"),
         ("CREATE VIEW said_k AS SELECT status AS s WITH (labl = 'x') FROM orders", "a column's meaning takes"),
         ("CREATE VIEW said_h AS SELECT status AS s WITH (hierarchy = 's') FROM orders", "a column's meaning takes"),
-        ("CREATE VIEW said_3 AS SELECT sum(amount) AS MEASURE m WITH (private = 'true') FROM orders", "S3"),
+        ("CREATE VIEW said_3 AS SELECT sum(amount) AS MEASURE m WITH (private = 'true') FROM orders", "private takes true or false"),
     ]
     inline_refused = [http(s) for s, _ in inline_refusals]
     none_made = q("SELECT count(*) AS n FROM pondra.objects WHERE name IN ('said_n', 'said_mk', 'said_t', 'said_l', 'said_k', 'said_h', 'said_3')")
     info["inline_meaning_refused"] = [inline_refused, none_made]
-    checks["inline meaning: outside a view's own SELECT, in a temporary or column-listed view, or a key not said of a column, refused by name and nothing made"] = \
+    checks["inline meaning: outside a view's own SELECT, in a temporary or column-listed view, a key not said of a column, or a value its key doesn't take, refused by name and nothing made"] = \
         all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(inline_refused, inline_refusals)) \
         and none_made == [{"n": 0}]
 

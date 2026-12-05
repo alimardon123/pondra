@@ -610,6 +610,8 @@ pub(crate) mod tests {
                 (Phase::Parse, "measures.as_measure"),
                 (Phase::Parse, "at.at"),
                 (Phase::Parse, "at.current"),
+                (Phase::Parse, "friendly.in_list"),
+                (Phase::Parse, "friendly.glob"),
             ]
         );
     }

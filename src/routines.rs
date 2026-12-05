@@ -999,8 +999,10 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
     if let Some(answer) = Box::pin(crate::statements::installed(app, sql, &who, job.clone())).await? {
         return Ok(answer); // (a statement a lake's installed extension adds, none of the core's: step 15-5)
     }
-    if let Some((rows, _)) = Box::pin(crate::txn::point_read(&app.lake, sql, &who.scope)).await? {
-        return Ok(Answer::rows(rows)); // (a key lookup in a transaction: no planning)
+    if let Some(l) = Box::pin(crate::statement::lookup(&app.lake, sql, &HashMap::new(), &who.scope)).await? {
+        if let Some(row) = l.row(&app.lake).await? {
+            return Ok(Answer::rows(vec![row])); // (a key lookup: phase 0, no planning)
+        }
     }
     // (the statement's own answer, as a script, a transaction or a CALL gives it to its door: what `MAX_ROWS` cuts,
     // `app::answering`. A FOR loop's query, a variable's and a writing WITH's reads never come here, and run whole)
