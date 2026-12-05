@@ -527,16 +527,20 @@ ran
 ```
 
 **`WRITES TO BRANCH`** sends a member's writes to a branch of its own, never to the lake. The branch is
-named `<name>_agent`, with the member's name lower-cased and every other character written as `_`. It is
-a clone of this database that the node makes when the member signs in, and its files are shared until
-they are written. The member's sessions start there (`current_database()` names it), and it reads and
-writes the branch with the grants it holds here. A write it sends to this database by name, or through a
-door that writes rows straight to a table (`/append`, Kafka, Flight's DoPut, `COPY`), is refused (SQLSTATE
-42501) and the refusal names the branch. Its branch is read like any database: `ann_agent.public.notes`.
-**`EXPIRING '1 day'`** drops the branch with its files once that long has passed since it was made (the
-leader checks hourly), and the next sign-in makes a fresh one. **`NO WRITES TO BRANCH`** takes the option
-back. **`READ ONLY`** beside it wins: such a member writes nowhere and gets no branch. A superuser takes no
-role options. No one else may make, attach or restore a database by a member's branch name (SQLSTATE 42710).
+named `<name>_agent`, with the member's name lower-cased and every other character written as `_`. It is a
+clone of this database that the node makes when the member signs in, and its files are shared until they
+are written. The member's sessions start there (`current_database()` names it), and it reads and writes
+the branch with the grants it holds here. A write it sends to this database by name is refused (SQLSTATE
+42501) and the refusal names the branch. The doors that write rows straight to a table write its branch
+too: `/append`, Flight's DoPut, and `COPY … FROM STDIN`. A Kafka topic is this database's table, so a
+produce is refused. In a transaction, a write to its branch runs at once, as a commit of its own, and a
+notice says that `ROLLBACK` won't undo it: the branch is the member's sandbox already. Its branch is read
+like any database, `ann_agent.public.notes`, by the member and by this database's superusers, who review
+its work from here. **`EXPIRING '1 day'`** drops the branch with its files once that long has passed since
+it was made (the leader checks hourly), and the next sign-in makes a fresh one. **`NO WRITES TO BRANCH`**
+takes the option back. **`READ ONLY`** beside it wins: such a member writes nowhere and gets no branch. A
+superuser takes no role options. No one else may make, attach or restore a database by a member's branch
+name (SQLSTATE 42710).
 
 ```python
 admin.sql("ALTER ROLE agent MAX_MEMORY '0' WRITES TO BRANCH")

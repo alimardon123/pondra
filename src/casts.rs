@@ -484,6 +484,74 @@ fn rounded(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     }))
 }
 
+/// The mark on a written value's field that says its text or date is wall-clock time in a zone, the zone its value (a region,
+/// `America/Los_Angeles`, or an offset, `-08:00`): Spark's session zone puts it on what a write gives (`spark_stored`,
+/// `sparksql::zones::written`). Given for a TIMESTAMP column, such a value is its instant there (`zoned`), as a comparison
+/// with the column reads it (12-05 audit H3); any other value, or column, is as it is.
+pub const ZONE_MARK: &str = "pondra.zone";
+
+/// The instant of wall-clock time `local` in `tz`: in a gap (the hour a spring skips), with the offset before it, so it moves
+/// past the gap; in an overlap, the earlier, as Java's `ZonedDateTime.of` reads them.
+pub fn instant(local: chrono::NaiveDateTime, tz: &datafusion::arrow::array::timezone::Tz) -> chrono::DateTime<chrono::Utc> {
+    use chrono::{Offset, TimeZone};
+    match tz.from_local_datetime(&local).earliest() {
+        Some(at) => at.to_utc(),
+        None => (local - tz.from_utc_datetime(&(local - chrono::Duration::days(1))).offset().fix()).and_utc(),
+    }
+}
+
+/// The microseconds since 1970 of text, read in `tz` unless it names its own zone or offset; in chrono's `pattern` (a
+/// date alone in one is its midnight) where one is given.
+pub fn text_instant(s: &str, tz: &datafusion::arrow::array::timezone::Tz, pattern: Option<&str>) -> std::result::Result<i64, String> {
+    use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+    use datafusion::arrow::compute::kernels::cast_utils::string_to_datetime;
+    let s = s.trim();
+    if let Some(p) = pattern {
+        let local = NaiveDateTime::parse_from_str(s, p)
+            .or_else(|e| NaiveDate::parse_from_str(s, p).map(|d| d.and_time(NaiveTime::MIN)).map_err(|_| e))
+            .map_err(|e| format!("'{s}' isn't a timestamp in its pattern ({e})"))?;
+        return Ok(instant(local, tz).timestamp_micros());
+    }
+    let fixed = crate::optimize::seconds(s); // (`10:30` as `10:30:00`, as every reader of a timestamp's text takes it)
+    let s = fixed.as_deref().unwrap_or(s);
+    let read = |e: ArrowError| format!("'{s}' isn't a timestamp ({e})");
+    let utc = string_to_datetime(&Utc, s).map_err(read)?;
+    let east = string_to_datetime(&FixedOffset::east_opt(3600).expect("an offset"), s).map_err(read)?;
+    Ok(match utc.timestamp_micros() == east.timestamp_micros() {
+        true => utc.timestamp_micros(), // (the same instant read in two zones: the text names its own)
+        false => instant(utc.naive_utc(), tz).timestamp_micros(),
+    })
+}
+
+/// `c`, written from a field marked with a zone (`ZONE_MARK`) into a column of type `to`: text or a date going into a
+/// TIMESTAMP is the instants of its wall-clock times there (a date its midnight), cast to the column's own unit as any value
+/// is (`into`). None for any other value or column, which the write casts as it does every value. Text that is no timestamp
+/// is refused (22007), never a quiet NULL.
+pub fn zoned(c: &ArrayRef, from: &datafusion::arrow::datatypes::Field, to: &DataType) -> Option<anyhow::Result<ArrayRef>> {
+    let zone = from.metadata().get(ZONE_MARK)?;
+    let date = matches!(c.data_type(), DataType::Date32 | DataType::Date64);
+    if !matches!(to, DataType::Timestamp(..)) || !(date || matches!(c.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)) {
+        return None;
+    }
+    Some((|| -> anyhow::Result<ArrayRef> {
+        use datafusion::arrow::array::TimestampMicrosecondArray;
+        let tz: datafusion::arrow::array::timezone::Tz = zone.parse().map_err(|_| crate::codes::coded("22023", format!("'{zone}' isn't a time zone")))?;
+        let micros: Vec<Option<i64>> = match date {
+            true => {
+                let days = cast(c, &DataType::Date32)?;
+                let midnight = |d: i32| chrono::NaiveDate::from_num_days_from_ce_opt(d.checked_add(719_163)?).map(|d| instant(d.and_time(chrono::NaiveTime::MIN), &tz).timestamp_micros());
+                days.as_primitive::<datafusion::arrow::datatypes::Date32Type>().iter().map(|d| d.and_then(midnight)).collect()
+            }
+            false => {
+                let text = cast(c, &DataType::Utf8)?;
+                let read = text.as_string::<i32>().iter().map(|s| s.map(|s| text_instant(s, &tz, None)).transpose()).collect::<std::result::Result<_, _>>();
+                read.map_err(|why| crate::codes::coded("22007", format!("invalid input syntax for type timestamp: {why}")))?
+            }
+        };
+        Ok(into(&(Arc::new(TimestampMicrosecondArray::from(micros)) as ArrayRef), to)?)
+    })())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -37,6 +37,7 @@ pub struct App {
     pub auth: Arc<crate::auth::Auth>,
     pub tables: Arc<tokio::sync::Mutex<crate::tier::Tables>>, // what this node knows of each table: for the leader's tiering rounds and /metrics (`tier::refresh`)
     pub log_pass: Arc<tokio::sync::Mutex<crate::tier::LogPass>>, // the log as far as the leader's last round read it (`tier::LogPass`)
+    pub merging: Arc<tokio::sync::Mutex<()>>, // held by a round's merges, run outside the lake's lock: one round's at a time (`tier_all`)
 }
 
 /// Recent query results. By default a result is reused only at exactly the catalog version it
@@ -277,6 +278,7 @@ impl App {
             return crate::pg_catalog::over_http(&self.lake, query, scope).await; // (a request that speaks Postgres, reading its catalog: `?catalog=postgres`)
         }
         let start = crate::clock::Instant::now();
+        add(&m.begun, 1); // (the foreground the pacer watches: `pace::slice`)
         crate::history::read_at(self.lake.visible()); // (its answer again: `t AT (VERSION => n)`)
         let explained = crate::explain::asked(query);
         let top = top && !explained; // (an explained query's operators' rows are kept whole)
@@ -295,12 +297,16 @@ impl App {
             };
             match spread_out {
                 Ok(Some(batches)) => {
+                    crate::chosen::note(|| format!("spread over {} nodes", over.nodes.len()));
                     crate::guard::ran_spread(&self.lake, spread_sql, start.elapsed()); // (an EXPLAIN ANALYZE's time is its query's: it ran its spread plan)
                     crate::history::spread(over.nodes.len());
                     return Ok((batches, true));
                 }
-                Ok(None) => {}
-                Err(e) => eprintln!("distributed query failed, running it here: {e:#}"),
+                Ok(None) => crate::chosen::note(|| "here".into()),
+                Err(e) => {
+                    crate::chosen::note(|| "here, its spread having failed".into());
+                    eprintln!("distributed query failed, running it here: {e:#}");
+                }
             }
             let here = crate::clock::Instant::now();
             let members = (crate::lists::now(query) && self.members.nodes().len() > 1).then(|| (self.members.me().to_string(), self.members.nodes())); // (a list read now answers for every member: `each_node`)
@@ -319,6 +325,7 @@ impl App {
                 crate::query::mark("optimized plan");
                 let plan = state.query_planner().create_physical_plan(&logical, &state).await?;
                 crate::query::mark("physical plan");
+                crate::chosen::planned(&plan);
                 let out = if top && cap.is_none() { crate::query::collect_or_send(plan.clone(), task).await? } else { crate::query::collect(plan.clone(), task).await? };
                 crate::query::mark("run to the end");
                 crate::history::planned(&logical, &plan, peak.peak_reserved()); // (its shape; a slow statement's plan, with what each operator did; what it learned; its cost)
@@ -503,9 +510,17 @@ impl App {
             self.lake.node.metrics.job_failed("publish");
         }
         let first_publish = start.elapsed();
-        // Then merges and compactions (published too, once done).
-        let maintain: Vec<_> = untidy.iter().map(|t| async move { (t, crate::tier::maintain(&self.lake, t, nodes, self.members.me(), false).await) }).collect();
-        if each(maintain, &mut failed).await.contains(&true) {
+        // Then merges and compactions, outside the lake's lock: each takes it only to swap its files in (`tier::maintain`,
+        // R1b), so a commit never waits for a big compaction. One round's at a time: a round waits for another's to finish
+        // (its own lock let go), then finds the tables as that one left them. Published too, once done, under the lock.
+        drop((_tiering, _guard));
+        let merged = {
+            let _merging = self.merging.lock().await;
+            let maintain: Vec<_> = untidy.iter().map(|t| async move { (t, crate::tier::maintain(&self.lake, t, nodes, self.members.me(), false, Some(&self.lock)).await) }).collect();
+            each(maintain, &mut failed).await.contains(&true)
+        };
+        let _guard = self.lock.lock().await;
+        if merged {
             if let Err(e) = crate::delta::publish_all(&self.lake).await {
                 failed.push(format!("publish: {e:#}"));
                 self.lake.node.metrics.job_failed("publish");
@@ -545,7 +560,7 @@ impl App {
                 let done = match m.key.is_empty() {
                     true if !m.changed => Ok(false),
                     true => crate::tier::purge(&self.lake, &k[2..], &nodes, self.members.me(), self.retain_ms, true).await,
-                    false => crate::tier::maintain(&self.lake, &k[2..], &nodes, self.members.me(), true).await,
+                    false => crate::tier::maintain(&self.lake, &k[2..], &nodes, self.members.me(), true, None).await, // (under the lock held here)
                 };
                 // (a table this build can't rewrite, one in a file format it wasn't built with, is named and left as it
                 // is: it stops no other table's round)
@@ -679,7 +694,7 @@ impl App {
             crate::query::stored_views(&self.lake, sql, false, scope).await.ok()?.iter().for_each(|(_, v)| text.push_str(&format!(" {v}")));
         }
         for (name, other) in self.lake.attached.read().unwrap().iter().filter(|(n, _)| crate::text::mentions(&text, n)) {
-            (name, other.cat.version()?, scope.operator()).hash(&mut h); // (whoever runs the nodes may read what a user may not: `users::across`, which reads the same scope)
+            (name, other.cat.version()?, scope.operator(), scope.superuser()).hash(&mut h); // (whoever runs the nodes may read what a user may not, and a superuser an agent's branch: `users::across`, which reads the same scope)
         }
         Some(h.finish())
     }
@@ -722,6 +737,7 @@ impl App {
         Fut: std::future::Future<Output = anyhow::Result<(Option<bytes::Bytes>, T)>>,
     {
         if let Some(body) = self.results.get(&key, version, stale) {
+            crate::chosen::note(|| "remembered".into());
             return Ok(Kept::Bytes(body));
         }
         let flight = self.results.flight(&key);
@@ -732,6 +748,7 @@ impl App {
                 drop(slot); // (each it covered runs on its own, beside the others)
                 return Ok(Kept::Own(run().await?.1));
             };
+            crate::chosen::note(|| "remembered, from the run beside it".into());
             return Ok(Kept::Bytes(body.clone()));
         }
         (slot.0, slot.1) = (flight.0.load(std::sync::atomic::Ordering::Relaxed), None);

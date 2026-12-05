@@ -121,6 +121,9 @@ def _rekey(sql, name, new):
 
 # ---------------------------------------------------------------- columns
 
+_ARITHMETIC = {"+": "spark_add", "-": "spark_subtract", "*": "spark_multiply"}  # (the node's forms of Spark's `+`, `-` and `*`)
+
+
 class Column:
     """A PySpark column: its SQL, and the name PySpark gives it."""
 
@@ -139,6 +142,8 @@ class Column:
     def _op(self, op, other, right=False, label=None):
         o = other if isinstance(other, Column) else _lit(other)
         a, b = (o, self) if right else (self, o)
+        if op in _ARITHMETIC:  # (Spark's, which raise where whole numbers overflow, as ANSI's do; the node's wrap)
+            return Column(f"{_ARITHMETIC[op]}({a.sql}, {b.sql})", f"({a._name} {op} {b._name})")
         sa, sb = (_compared(a, b), _compared(b, a)) if op in _COMPARES else (a.sql, b.sql)
         return Column(f"({sa} {op} {sb})", f"({a._name} {label or op} {b._name})")
 
@@ -158,7 +163,7 @@ class Column:
     __and__ = lambda s, o: s._op("AND", o)
     __or__ = lambda s, o: s._op("OR", o)
     __invert__ = lambda s: Column(f"(NOT {s.sql})", f"(NOT {s._name})")
-    __neg__ = lambda s: Column(f"(- {s.sql})", f"(- {s._name})")
+    __neg__ = lambda s: Column(f"negative({s.sql})", f"negative({s._name})")  # (Spark's, which raises where it overflows)
 
     def __truediv__(self, o):  # (Spark's `/`, the node's own: a double of whole numbers, a DECIMAL of decimals)
         o = o if isinstance(o, Column) else _lit(o)
@@ -998,6 +1003,20 @@ def _converts(t):
     return pa.types.is_struct(t) or pa.types.is_map(t) or pa.types.is_binary(t) or pa.types.is_large_binary(t)
 
 
+def _holds_timestamp(t):
+    """Whether a value of Arrow type `t` is a timestamp, or holds one (in a struct, a list or a map), at any depth."""
+    import pyarrow as pa
+    if pa.types.is_timestamp(t):
+        return True
+    if pa.types.is_struct(t):
+        return any(_holds_timestamp(f.type) for f in t)
+    if pa.types.is_list(t) or pa.types.is_large_list(t) or pa.types.is_fixed_size_list(t):
+        return _holds_timestamp(t.value_type)
+    if pa.types.is_map(t):
+        return _holds_timestamp(t.key_type) or _holds_timestamp(t.item_type)
+    return False
+
+
 def _py(v, t):
     """A value of Arrow type `t` as PySpark's Python value: a struct a Row (its fields by name), a map a dict,
     binary a bytearray."""
@@ -1636,17 +1655,18 @@ class DataFrame:
 
     def _shown(self):
         """The frame as its rows leave it: in a session zone that isn't UTC, each TIMESTAMP column as its wall-clock time
-        there (`spark_wall`), as Spark shows and collects them. (A timestamp in a struct or an array is UTC's.)"""
+        there (`spark_wall`), as Spark shows and collects them; a timestamp inside a struct, an array or a map is walled in
+        that zone too."""
         from . import functions as F
         frame, zone = self._settled(), F._session_zone()
         if zone is None:
             return frame
         fields = list(frame.schema)
         names = [f.name for f in fields]
-        if not any(str(f.type).startswith("timestamp") for f in fields) or len(set(names)) != len(names):
+        if not any(_holds_timestamp(f.type) for f in fields) or len(set(names)) != len(names):
             return frame
         z = _literal(zone)
-        cols = ", ".join(f"spark_wall({_quote(f.name)}, {z}) AS {_quote(f.name)}" if str(f.type).startswith("timestamp") else _quote(f.name)
+        cols = ", ".join(f"spark_wall({_quote(f.name)}, {z}) AS {_quote(f.name)}" if _holds_timestamp(f.type) else _quote(f.name)
                          for f in fields)
         return frame._step(lambda r: f"SELECT {cols} FROM {r}", frame._kept())
 
@@ -1955,7 +1975,7 @@ class _Writer:
         return self
 
     def saveAsTable(self, name):
-        f, con = self.df._f, self.df.spark.con
+        f, con = _written(self.df._f), self.df.spark.con
         if self.parts:
             raise ValueError("saveAsTable with partitionBy: make the table with partition_by (CREATE TABLE … WITH (partition_by = '…'))")
         if self.how == "append":
@@ -1966,10 +1986,10 @@ class _Writer:
                     raise
         if self.how == "ignore" and self.df.spark.catalog.tableExists(name):
             return None
-        return f.write_table(name, "overwrite" if self.how == "overwrite" else "create")
+        return self.df._f.write_table(name, "overwrite" if self.how == "overwrite" else "create")  # (a new table: the frame's own types)
 
     def insertInto(self, name, overwrite=False):
-        f = self.df._f
+        f = _written(self.df._f)
         if not overwrite:
             return f.write_table(name, "append")
         # The table kept, its rows replaced by the frame's in one statement, as PySpark's overwrite is: a MERGE that inserts
@@ -2053,14 +2073,24 @@ class DeltaTable:
         return self.spark.table(self.name)
 
     def update(self, condition=None, set=None):
+        from . import functions as F
         cond = f" WHERE {_as_sql(condition)}" if condition is not None else ""
-        return self.spark.con._run(f"UPDATE {self.name} SET {', '.join(f'{_name_sql(k)} = {_as_sql(v)}' for k, v in (set or {}).items())}{cond}")
+        return self.spark.con._run(f"UPDATE {self.name} SET {', '.join(f'{_name_sql(k)} = {F._set(_as_sql(v), _name_sql(k))}' for k, v in (set or {}).items())}{cond}")
 
     def delete(self, condition=None):
         return self.spark.con._run(f"DELETE FROM {self.name}" + (f" WHERE {_as_sql(condition)}" if condition is not None else ""))
 
     def merge(self, source, condition):
         return _MergeBuilder(self, source, condition)
+
+
+def _written(f):
+    """A frame's rows as a write into a table gives them, in the session's zone where it isn't UTC: each column marked with
+    it (`spark_stored`), so text or a date written into a TIMESTAMP column is wall-clock time there, as the node reads Spark
+    SQL's INSERT (12-05 audit H3)."""
+    from . import functions as F
+    z = F._session_zone()
+    return f if z is None else f._step(lambda r: f"SELECT {F._stored('COLUMNS(*)')} FROM {r}")
 
 
 def _as_sql(v):
@@ -2076,7 +2106,10 @@ class _MergeBuilder:
         return self
 
     def _set(self, d):
-        return ", ".join(f"{_name_sql(k)} = {_as_sql(v)}" for k, v in d.items())
+        from . import functions as F
+        t = self.t._alias or self.t.name.split(".")[-1]  # (the target's column: the source may have one of that name)
+        column = lambda k: _name_sql(k) if "." in _name_sql(k) else f"{t}.{_name_sql(k)}"
+        return ", ".join(f"{_name_sql(k)} = {F._set(_as_sql(v), column(k))}" for k, v in d.items())
 
     def whenMatchedUpdate(self, condition=None, set=None):
         return self._add(f"WHEN MATCHED{_when(condition)} THEN UPDATE SET {self._set(set)}")
@@ -2089,7 +2122,8 @@ class _MergeBuilder:
         return self._add(f"WHEN MATCHED{_when(condition)} THEN DELETE")
 
     def whenNotMatchedInsert(self, condition=None, values=None):
-        return self._add(f"WHEN NOT MATCHED{_when(condition)} THEN INSERT ({', '.join(map(_name_sql, values))}) VALUES ({', '.join(_as_sql(v) for v in values.values())})")
+        from . import functions as F
+        return self._add(f"WHEN NOT MATCHED{_when(condition)} THEN INSERT ({', '.join(map(_name_sql, values))}) VALUES ({', '.join(F._stored(_as_sql(v)) for v in values.values())})")
 
     def whenNotMatchedInsertAll(self, condition=None):
         cols = [c for c in self.t.toDF().columns if c in self.s.columns]
