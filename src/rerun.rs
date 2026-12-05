@@ -350,8 +350,9 @@ fn partitioned(plan: &LogicalPlan) -> Option<(Vec<Column>, &LogicalPlan)> {
 /// read (under its alias) and its column equal to each key, through the joins' conditions and the
 /// filters over them (`a.id = b.auction`), of the key's type (strings of any kind alike: a table
 /// read from files has string views, one from the log plain strings). A key's rows then come from
-/// that key's rows of each table alone. None if a table has no such column, or the rows come any
-/// other way (one table, an outer join, a projection, a subquery, a keyed table's query).
+/// that key's rows of each table alone. Over the joins, projections and aliases that select each key
+/// as it is (`under`). None if a table has no such column, or the rows come any other way (one table,
+/// an outer join, a key worked out, a subquery, a keyed table's query).
 fn joined(input: &LogicalPlan, by: &[Column]) -> Option<Vec<(LogicalPlan, Vec<Column>)>> {
     fn equal(e: &Expr, pairs: &mut Vec<(Column, Column)>) -> Option<()> {
         if reads_other_rows(e) {
@@ -391,6 +392,8 @@ fn joined(input: &LogicalPlan, by: &[Column]) -> Option<Vec<(LogicalPlan, Vec<Co
             }
         }
     }
+    let (input, by) = under(input, by)?;
+    let by = &by[..];
     let (mut tables, mut pairs) = (vec![], vec![]);
     walk(input, &mut tables, &mut pairs)?;
     if tables.len() < 2 {
@@ -419,6 +422,26 @@ fn joined(input: &LogicalPlan, by: &[Column]) -> Option<Vec<(LogicalPlan, Vec<Co
         let cols = by.iter().zip(&classes).map(|(k, class)| class.iter().find(|c| t.schema().has_column(c) && typed(c, t.schema()) == typed(k, input.schema())).cloned());
         Some((t.clone(), cols.collect::<Option<Vec<_>>>()?))
     }).collect()
+}
+
+/// `input` past the projections and aliases over a join, and `by` as the columns under them: a view of
+/// each key's newest row selects its query's columns and the commit that wrote each over it
+/// (`Newest::query`), and a query may select its join's columns as it likes. None when a key is worked
+/// out there, not selected, or a projection reads other rows.
+fn under<'a>(mut input: &'a LogicalPlan, by: &[Column]) -> Option<(&'a LogicalPlan, Vec<Column>)> {
+    let mut by = by.to_vec();
+    loop {
+        let at = |c: &Column| input.schema().index_of_column(c).ok();
+        by = match input {
+            LogicalPlan::Projection(p) if !p.expr.iter().any(reads_other_rows) => by.iter().map(|c| match p.expr.get(at(c)?)?.clone().unalias_nested().data {
+                Expr::Column(c) => Some(c),
+                _ => None,
+            }).collect::<Option<_>>()?,
+            LogicalPlan::SubqueryAlias(a) => by.iter().map(|c| Some(Column::from(a.input.schema().qualified_field(at(c)?)))).collect::<Option<_>>()?,
+            _ => return Some((input, by)),
+        };
+        input = input.inputs()[0];
+    }
 }
 
 /// The table a plan reads, if it is one table under its aliases.

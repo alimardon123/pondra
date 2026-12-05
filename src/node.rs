@@ -1457,6 +1457,11 @@ mod tests {
                 assert!(ran.contains(&r.id), "{name}: its newest rows were kept from the change while rows were only added ({})", r.reason);
                 assert!(r.reason.contains(if name == "cur" { "newest row" } else { "first row" }), "{name}: {}", r.reason);
             }
+            // (a key's newest row over tables joined on the key: that key's rows of each, so kept by key too, each table's
+            // writes working out the keys they touched)
+            let v: crate::views::View = lake.cat.get(&crate::views::view_key("cust")).await.unwrap().unwrap();
+            let r = v.rerun.as_ref().expect("kept by key");
+            assert!(r.full.is_none() && r.keys == ["id"] && r.joins.len() == 2, "cust: by key over its join, {r:?}");
             for (name, list, query, columns, _) in &views {
                 let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
                 let meta = lake.cat.meta(&crate::store::table_key(name)).await.unwrap().unwrap();

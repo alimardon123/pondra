@@ -3420,7 +3420,9 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
 492. **A view with a key keeps each key's newest row of its query** (`rerun::Newest`, M10a, SCD type 1, the default once a
    materialized view has a `PRIMARY KEY`). `(PRIMARY KEY (u)) [WITH (sequence_by = ts, delete_when = gone)] AS <any
    query>` is that query ranked within each key, newest first, the first kept (`Newest::query`), and is kept as such a
-   query is: by key, and while rows are only added its newest rows kept from the change (`top.rs`); over a join, whole.
+   query is: by key, and while rows are only added its newest rows kept from the change (`top.rs`); over tables joined
+   on the key, by key too (`rerun::under` sees past the ranking's projection: each table's writes work out their keys),
+   over any other join, whole.
    Newest by `sequence_by`, else by the commit that changed the row: `rerun::with_changed` adds `__changed`, the greatest
    `_version` of the tables in its FROM, which `top.rs` reads as commit order (a row the change added is newer than any
    kept) and the view never keeps. `delete_when` (a column, not kept, or a condition) ends a key whose newest row it holds
