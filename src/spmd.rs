@@ -512,7 +512,7 @@ async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &
 /// gathers them (no cut: its members run all of it; or a merge of their partitions at its top), so the rows they write
 /// are its rows. A final ORDER BY, LIMIT or aggregate on the coordinator: no.
 fn writable(job: &Job) -> bool {
-    job.cut.as_ref().is_none_or(|c| Arc::ptr_eq(c, &job.plan) && c.name() == "CoalescePartitionsExec")
+    !job.whole && job.cut.as_ref().is_none_or(|c| Arc::ptr_eq(c, &job.plan) && c.name() == "CoalescePartitionsExec") // (whole: each would write them all)
 }
 
 /// A table's columns as written: stored names and types.
@@ -1144,7 +1144,10 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
     let end = async |last: Last| match &write {
         Some(table) => written(lake, last, table).map(|(columns, files)| (Out::Written(columns, files), None)),
         None => {
-            let parts = last.into_iter().flat_map(|(_, parts)| parts).collect();
+            let parts = match job.whole {
+                true => last.into_iter().nth(mine).map(|(_, parts)| parts).unwrap_or_default(), // (every member's are the same)
+                false => last.into_iter().flat_map(|(_, parts)| parts).collect(),
+            };
             let (rows, finish) = timed("the finish", &nodes[mine], finished(&job.ctx, &job.plan, job.cut.as_ref(), parts)).await?;
             Ok((Out::Rows(rows), Some(finish)))
         }
@@ -1652,6 +1655,9 @@ struct Job {
     plan: Arc<dyn ExecutionPlan>,
     exchanges: Vec<Exchange>, // the exchanges below the cut, bottom-up
     cut: Option<Arc<dyn ExecutionPlan>>,     // the first gather on the plan's path down (None: nodes run it all)
+    // Below the cut every node ends with the same rows, sent all of them by an exchange (`everywhere`, `sorted_everywhere`):
+    // the coordinator finishes its own alone.
+    whole: bool,
     shape: String,
     id: String,
     // What may answer otherwise below an exchange (`random()`, `uuid()`, a sequence's `nextval`, a volatile user function:
@@ -1668,6 +1674,10 @@ struct Job {
     at: crate::clock::Instant,
     done: std::sync::atomic::AtomicBool, // its last step ran here (others may still fetch)
     node: Arc<NodeState>, // its lake's node: its folder (`spill::dir`), and the counters of what its steps spill, take in and wait for
+    // The exchanges a copy held for its uses reads (`holds`), which every step that uses the copy reads, and what each
+    // brought this node, by try: one take serves them all (a second would fetch the same pieces into the same files).
+    shared: std::collections::HashSet<usize>,
+    taken: Mutex<HashMap<(usize, String), Arc<dyn ExecutionPlan>>>,
 }
 
 /// A job's kept buckets (`Job::buckets`): each step's output here, by exchange and member, a `Spill` per partition, kept
@@ -1854,7 +1864,11 @@ impl Job {
     async fn open(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<Option<Arc<Job>>> {
         let (ctx, plan) = plan(lake, s, scope).await?;
         let (plan, hoisted) = hoist(plan)?;
-        let plan = by_key(plan, ctx.state().config().target_partitions())?;
+        let plan = sorted_everywhere(by_key(plan, ctx.state().config().target_partitions())?)?;
+        // (each copy held for its uses one plan wherever it is used, so the exchanges in it run once: `holds`)
+        let mut plans = crate::reuse::alike(std::iter::once(plan).chain(hoisted.iter().map(|h| h.0.clone())).collect())?.into_iter();
+        let plan = plans.next().context("a plan")?;
+        let hoisted: Vec<Hoisted> = hoisted.into_iter().zip(plans).map(|((_, index, results), plan)| (plan, index, results)).collect();
         // The subqueries first: their exchanges are the job's first steps, and every step after
         // them can use their answers.
         let (mut exchanges, mut subqueries) = (vec![], vec![]);
@@ -1877,11 +1891,14 @@ impl Job {
             p = child.clone();
         }
         let region = cut.as_ref().map_or(plan.clone(), |c| c.children()[0].clone());
-        // What reaches the coordinator must be split between the nodes (a whole copy from each
-        // would count everything once per node).
-        if !matches!(spread(&region, &mut exchanges), Some(Spread::Split | Spread::Keyed | Spread::Ranged)) {
-            return Ok(None); // (no exchanges is fine: every node runs its share, the coordinator merges)
-        }
+        // What reaches the coordinator is split between the nodes, or the same on every node once an exchange sent them
+        // all of it (a whole copy from each would count everything once per node: the coordinator finishes its own).
+        let before = exchanges.len();
+        let whole = match spread(&region, &mut exchanges) {
+            Some(Spread::Split | Spread::Keyed | Spread::Ranged) => false, // (no exchanges is fine: every node runs its share, the coordinator merges)
+            Some(Spread::Whole) if exchanges.len() > before => true,
+            _ => return Ok(None),
+        };
         let (id, key, in_store) = s.shuffle.as_ref().map(|sh| (sh.id.clone(), sh.key(), sh.in_store)).expect("a shuffle");
         let which = |p: &Arc<dyn ExecutionPlan>| exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, p)).map(|k| (k, hashed(p) && !exchanges[k].own));
         let joins = crate::skew::joins(&region, &which, exchanges.len());
@@ -1893,6 +1910,16 @@ impl Job {
             _ => None,
         }).collect();
         let shape = shape(&region);
+        let mut reads: HashMap<usize, usize> = HashMap::new(); // (how many places in the plan read each exchange)
+        for p in std::iter::once(&plan).chain(subqueries.iter().map(|q| &q.plan)) {
+            p.apply(|n| {
+                if let Some(k) = exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, n)) {
+                    *reads.entry(k).or_default() += 1;
+                }
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+            })?;
+        }
+        let shared = reads.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k).collect();
         held(lake, |held| {
             // (a shuffle given up on while this one was being planned must not be left behind)
             ensure!(!held.dropped.contains_key(&id), "shuffle abandoned");
@@ -1907,7 +1934,7 @@ impl Job {
                 line.charge_first("shuffle", Arc::downgrade(&buckets) as std::sync::Weak<dyn crate::ledger::Charged>); // (it goes with the job)
             }
             let volatile = exchanges.iter().any(|x| crate::reuse::answers_otherwise(&x.plan).unwrap_or(true));
-            let job = Arc::new(Job { id: key.clone(), ctx, plan, exchanges, cut, shape, volatile, buckets, steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, filters, runs, probes, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone() });
+            let job = Arc::new(Job { id: key.clone(), ctx, plan, exchanges, cut, whole, shape, volatile, buckets, steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, filters, runs, probes, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone(), shared, taken: Default::default() });
             held.jobs.insert(key, job.clone());
             Ok(Some(job))
         })
@@ -2005,6 +2032,42 @@ fn by_key(plan: Arc<dyn ExecutionPlan>, parts: usize) -> Result<Arc<dyn Executio
     })?.data)
 }
 
+/// A window over all rows (`rank() OVER (ORDER BY …)`, no PARTITION BY) over rows spread across the nodes: TPC-DS q49
+/// ranks each channel's items by their return ratio, its items grouped by a shuffle. DataFusion sorts each partition and
+/// merges them in order (`SortPreservingMergeExec`), which is all the rows on one node only, so the query ran on one node:
+/// 0.56x on 3 nodes (12-04). The merge becomes a sort of all the rows over their gather, which `spread` sends to every
+/// node, and each node ranks them alike: what a window over all rows ranks has been grouped, so it is small, and the
+/// guard weighs what it sends (`Job::pays`). Only a window that fails as it is, and splits so, changes.
+fn sorted_everywhere(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    use datafusion::physical_plan::{coalesce_partitions::CoalescePartitionsExec, sorts::sort::SortExec, sorts::sort_preserving_merge::SortPreservingMergeExec};
+    Ok(plan.transform_up(|p| {
+        if !matches!(p.name(), "BoundedWindowAggExec" | "WindowAggExec") || spread(&p, &mut vec![]).is_some() {
+            return Ok(Transformed::no(p));
+        }
+        let mut path = vec![p.clone()]; // (through what only counts a window's memory: `held.rs`)
+        while matches!(path[path.len() - 1].children()[..], [c] if matches!(c.name(), "HeldInExec" | "HeldOutExec" | "LeanExec")) {
+            path.push(path[path.len() - 1].children()[0].clone());
+        }
+        // (its input in order in one partition: each partition sorted, then merged in order, or one partition sorted)
+        let below = path[path.len() - 1].children()[0].clone();
+        let Some(order) = below.output_ordering().filter(|_| below.output_partitioning().partition_count() == 1 && below.fetch().is_none()).cloned() else {
+            return Ok(Transformed::no(p));
+        };
+        let gathered = match below.downcast_ref::<SortPreservingMergeExec>() {
+            Some(m) => m.input().clone(),
+            None => below,
+        };
+        let mut new: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(order, Arc::new(CoalescePartitionsExec::new(gathered))));
+        for up in path.iter().rev() {
+            new = replace_children_if_necessary(up.clone(), vec![new])?;
+        }
+        Ok(match spread(&new, &mut vec![]) {
+            Some(_) => Transformed::yes(new),
+            None => Transformed::no(p),
+        })
+    })?.data)
+}
+
 /// One scalar subquery's answer, worked out from its plan: NULL for no row, an error for two.
 async fn scalar(plan: Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::TaskContext>) -> Result<datafusion::common::ScalarValue> {
     let schema = plan.schema();
@@ -2055,7 +2118,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
         if has("preserve_order=true") {
             return refused(format!("{} (a shuffle keeps no order)", line.trim()));
         }
-        exchanges.push(Exchange { plan: p.clone(), own: false, whole: false }); // (over a whole copy it stays within the node: shuffled, each row would arrive N times)
+        add(exchanges, Exchange { plan: p.clone(), own: false, whole: false }); // (over a whole copy it stays within the node: shuffled, each row would arrive N times)
         return Some(Keyed);
     }
     if p.name() == "ScalarSubqueryExec" {
@@ -2092,7 +2155,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
                 (Keyed, Whole) => p.children()[1],
                 _ => return None,
             };
-            hashed(whole).then(|| exchanges.push(Exchange { plan: whole.clone(), own: true, whole: false }))?;
+            hashed(whole).then(|| add(exchanges, Exchange { plan: whole.clone(), own: true, whole: false }))?;
             join(&line, Keyed, Keyed, true)
         }),
         "HashJoinExec" | "CrossJoinExec" | "NestedLoopJoinExec" => join(&line, kids[0], kids[1], false).or_else(|| collected(p, &line, &kids, exchanges)),
@@ -2107,6 +2170,13 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
         "UnionExec" => (!kids.contains(&Whole)).then_some(Split),
         "InterleaveExec" => kids.iter().all(|k| *k == Keyed).then_some(Keyed),
         "SortExec" | "SortExec(TopK)" if has("preserve_partitioning=[true]") => one,
+        // (a sort of all the rows over their gather, below a window over them all, `sorted_everywhere`: every node is sent
+        // all of them, an all-gather, and sorts them alike)
+        "SortExec" if !has("fetch=") && p.children()[0].name() == "CoalescePartitionsExec" => {
+            let g = p.children()[0];
+            (!displayable(g.as_ref()).one_line().to_string().contains("fetch=")).then(|| add(exchanges, Exchange { plan: g.clone(), own: false, whole: true }))?;
+            Some(Whole)
+        }
         "SortExec" | "SortExec(TopK)" | "GlobalLimitExec" => (one? == Whole).then_some(Whole),
         "BoundedWindowAggExec" | "WindowAggExec" => match single {
             true => (one? == Whole).then_some(Whole), // (a window over all rows)
@@ -2122,6 +2192,33 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
 pub(crate) fn stays(p: &Arc<dyn ExecutionPlan>) -> bool {
     let mut exchanges = vec![];
     spread(p, &mut exchanges).is_some() && exchanges.is_empty()
+}
+
+/// May a subplan named more than once be held by every node, each its own share, across the exchanges in it, from the
+/// step that makes it to the steps that read it (`reuse`)? Those exchanges run once for every use (`reuse::alike`,
+/// `add`), as one node groups a CTE named three times once. TPC-DS q57's `v1`, grouped by a shuffle and ranked by another,
+/// was held below its first shuffle (`stays`), so it was shuffled, grouped and ranked again for each of its three uses:
+/// 0.99x on 3 nodes (12-05). But not where a join reads an exchange in the step that reads the copy: which use's step
+/// runs it first isn't known, and a shuffled join is adapted for its own step (`skew.rs`, `join_filters.rs`).
+pub(crate) fn holds(p: &Arc<dyn ExecutionPlan>) -> bool {
+    // (a join in the copy's last step with an exchange below it, which an earlier step runs)
+    fn joined(p: &Arc<dyn ExecutionPlan>, exchanges: &[Exchange]) -> bool {
+        let exchanged = |n: &Arc<dyn ExecutionPlan>| exchanges.iter().any(|x| Arc::ptr_eq(&x.plan, n));
+        match exchanged(p) {
+            true => false,
+            false => (p.name().contains("Join") && p.exists(|n| Ok(exchanged(n))).unwrap_or(true)) || p.children().into_iter().any(|c| joined(c, exchanges)),
+        }
+    }
+    let mut exchanges = vec![];
+    spread(p, &mut exchanges).is_some() && !joined(p, &exchanges)
+}
+
+/// Exchange `x` added, unless it is there already: the exchanges in a copy held for its uses (`holds`) are one plan
+/// wherever it is used (`reuse::alike`), and run once.
+fn add(exchanges: &mut Vec<Exchange>, x: Exchange) {
+    if !exchanges.iter().any(|e| Arc::ptr_eq(&e.plan, &x.plan) && (e.own, e.whole) == (x.own, x.whole)) {
+        exchanges.push(x);
+    }
 }
 
 /// A join over rows spread across the nodes (the left side builds, the right probes). Whatever a
@@ -2233,14 +2330,14 @@ fn collected(p: &Arc<dyn ExecutionPlan>, line: &str, kids: &[Spread], exchanges:
         // NOT IN: a NULL anywhere in the subquery empties the answer, so every node needs all of
         // it — it is usually small — while each keeps its own share of the other side.
         let out = join(line, kids[0], Spread::Whole, false)?;
-        exchanges.push(Exchange { plan: p.children()[1].clone(), own: false, whole: true });
+        add(exchanges, Exchange { plan: p.children()[1].clone(), own: false, whole: true });
         return Some(out);
     }
     if c.name() != "CoalescePartitionsExec" || kids[0] == Spread::Whole || displayable(c.as_ref()).one_line().to_string().contains("fetch=") {
         return None;
     }
     let out = join(line, Spread::Whole, kids[1], false)?;
-    exchanges.push(Exchange { plan: c.clone(), own: false, whole: false });
+    add(exchanges, Exchange { plan: c.clone(), own: false, whole: false });
     Some(out)
 }
 
@@ -2307,7 +2404,7 @@ fn asof(p: &Arc<dyn ExecutionPlan>, line: &str, kids: &[Spread], exchanges: &mut
         (k, Whole) => k, // (hashed alike: a whole copy's partition i holds the keys a node's partition i does)
         (Keyed, Keyed) if partitioned => Keyed,
         (k, _) if !partitioned => {
-            exchanges.push(Exchange { plan: p.children()[1].clone(), own: false, whole: true });
+            add(exchanges, Exchange { plan: p.children()[1].clone(), own: false, whole: true });
             k
         }
         _ => return None,
@@ -2324,7 +2421,7 @@ fn everywhere(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Opti
     if g.name() != "CoalescePartitionsExec" || !partial(g.children()[0]) {
         return None;
     }
-    exchanges.push(Exchange { plan: g.clone(), own: false, whole: false });
+    add(exchanges, Exchange { plan: g.clone(), own: false, whole: false });
     Some(Spread::Whole)
 }
 
@@ -2665,6 +2762,11 @@ async fn received(job: &Arc<Job>, sh: &Shuffle, top: &Arc<dyn ExecutionPlan>) ->
     let (mut replaced, waits) = (vec![], crate::spill::Waits::new(&job.node.metrics));
     for x in inputs {
         let k = job.exchanges.iter().position(|e| Arc::ptr_eq(&e.plan, &x)).context("an unknown exchange")?;
+        let tried = (k, sh.tried());
+        if let Some(input) = job.shared.contains(&k).then(|| job.taken.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&tried).cloned()).flatten() {
+            replaced.push((x.clone(), input)); // (taken already, for another use of a held copy: `Job::taken`)
+            continue;
+        }
         let (own, n, members) = (job.exchanges[k].own, x.output_partitioning().partition_count(), sh.nodes.len());
         // Each sender's bucket for this node. But a join gone broadcast after all (`skew::adapt`, step 11.7): on the side
         // that stays, this node's own buckets for every node, so it joins every row it hashed itself and none moves; on
@@ -2698,7 +2800,11 @@ async fn received(job: &Arc<Job>, sh: &Shuffle, top: &Arc<dyn ExecutionPlan>) ->
             parts[q].extend(more);
         }
         let kind = if sh.splits.iter().any(|sp| sp.exchange == k || sp.with == k) { "hash, a hot partition shared out" } else { kind };
-        replaced.push((x.clone(), ExchangeExec::new(&x, k, kind, parts, &waits)));
+        let input = ExchangeExec::new(&x, k, kind, parts, &waits);
+        if job.shared.contains(&k) {
+            job.taken.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(tried, input.clone());
+        }
+        replaced.push((x.clone(), input));
     }
     let top = top.clone().transform_down(|p| match replaced.iter().find(|(x, _)| Arc::ptr_eq(x, &p)) {
         Some((_, input)) => Ok(Transformed::yes(input.clone())),

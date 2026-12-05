@@ -27593,7 +27593,7 @@ def measures():
 
     # 15b. what a column means (semantic layer S1): set on a view's measure and on a table's column, at the HTTP and the Postgres
     # doors; written back by SHOW CREATE; kept by CREATE OR REPLACE for the columns still there, and through a column's rename;
-    # RESET takes a key off; a key no one knows, one for later, the wrong kind and a column not there refused by name
+    # RESET takes a key off; a key no one knows, a value its key doesn't take, the wrong kind and a column not there refused by name
     show = lambda kind, n: q(f"SHOW CREATE {kind} {n}")[0]["definition"]
     q("CREATE VIEW meant AS SELECT c.region, o.status, sum(o.amount) AS MEASURE revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id")
     q("ALTER VIEW meant ALTER COLUMN revenue SET (label = 'Net revenue', synonyms = ['sales', 'turnover'], unit = 'USD')")
@@ -27628,13 +27628,13 @@ def measures():
         and {"name": "territory", "type": "VARCHAR", "synonyms": ["area"]} in listed["meant_t"]["columns"]
     meaning_refusals = [
         ("ALTER VIEW meant ALTER COLUMN revenue SET (labl = 'x')", "a column's meaning takes"),
-        ("ALTER VIEW meant ALTER COLUMN revenue SET (private = 'true')", "S3"),
+        ("ALTER VIEW meant ALTER COLUMN revenue SET (private = 'true')", "private takes true or false"),
         ("ALTER TABLE meant ALTER COLUMN revenue SET (label = 'x')", "is a view: ALTER VIEW"),
         ("ALTER VIEW meant ALTER COLUMN nothing SET (label = 'x')", "has no column nothing"),
     ]
     meaning_refused = [http(s) for s, _ in meaning_refusals]
     info["meaning_refused"] = meaning_refused
-    checks["a column's meaning: a key no one knows, one for later, the wrong kind and a missing column refused by name, each with its own code (never a server error)"] = \
+    checks["a column's meaning: a key no one knows, a value its key doesn't take, the wrong kind and a missing column refused by name, each with its own code (never a server error)"] = \
         all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(meaning_refused, meaning_refusals))
 
     # 15c. what a table, a view, a materialized view and a schema mean (S1-3): set without ALTER COLUMN at both doors, written
@@ -27735,12 +27735,12 @@ def measures():
         ("CREATE VIEW said_l (s) AS SELECT status AS st WITH (label = 'x') FROM orders", "in a list after its name"),
         ("CREATE VIEW said_k AS SELECT status AS s WITH (labl = 'x') FROM orders", "a column's meaning takes"),
         ("CREATE VIEW said_h AS SELECT status AS s WITH (hierarchy = 's') FROM orders", "a column's meaning takes"),
-        ("CREATE VIEW said_3 AS SELECT sum(amount) AS MEASURE m WITH (private = 'true') FROM orders", "S3"),
+        ("CREATE VIEW said_3 AS SELECT sum(amount) AS MEASURE m WITH (private = 'true') FROM orders", "private takes true or false"),
     ]
     inline_refused = [http(s) for s, _ in inline_refusals]
     none_made = q("SELECT count(*) AS n FROM pondra.objects WHERE name IN ('said_n', 'said_mk', 'said_t', 'said_l', 'said_k', 'said_h', 'said_3')")
     info["inline_meaning_refused"] = [inline_refused, none_made]
-    checks["inline meaning: outside a view's own SELECT, in a temporary or column-listed view, or a key not said of a column, refused by name and nothing made"] = \
+    checks["inline meaning: outside a view's own SELECT, in a temporary or column-listed view, a key not said of a column, or a value its key doesn't take, refused by name and nothing made"] = \
         all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(inline_refused, inline_refusals)) \
         and none_made == [{"n": 0}]
 

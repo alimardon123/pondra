@@ -202,7 +202,7 @@ impl Across<'_> {
         let at: Vec<usize> = (0..=upto).filter(|&k| named(k) && self.sides[k].d.dimensions.iter().any(|(n, _)| *n == c)).collect();
         match at.as_slice() {
             [k] => Ok(Some((*k, c))),
-            [] => match (0..=upto).find(|&k| named(k) && self.sides[k].d.measures.iter().any(|(n, _)| *n == c)) {
+            [] => match (0..=upto).find(|&k| named(k) && self.sides[k].d.shown().any(|n| *n == c)) {
                 Some(k) => Err(coded("0A000", format!("{}.{c} is a measure: views with measures join on the dimensions they share", self.sides[k].alias))),
                 None => Ok(None),
             },
@@ -536,7 +536,7 @@ pub(crate) fn matrix(views: &HashMap<String, Arc<Definition>>, seen: &dyn Fn(&st
     let values: Vec<String> = rows
         .iter()
         .map(|(n, d)| {
-            let measures = d.measures.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>().join(", ");
+            let measures = d.shown().map(String::as_str).collect::<Vec<_>>().join(", ");
             let cells = keys.iter().map(|k| {
                 let dims: Vec<&str> = d.links.iter().filter(|(_, x)| x == k).map(|(n, _)| n.as_str()).collect();
                 if dims.is_empty() { "CAST(NULL AS VARCHAR)".to_string() } else { lit(&dims.join(", ")) }
