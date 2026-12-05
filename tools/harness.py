@@ -29914,6 +29914,28 @@ def sparksql():
         and br["mode"] == [["a", 1], ["b", 3], ["c", None]] \
         and br["mode names"] == ["g", "mode(v)", "mode() WITHIN GROUP (ORDER BY v DESC)"] and br["spark.sql"] == [[2]] \
         and br["Pondra's SQL"] == [{"b": 2.0, "m": 1}]
+    # (Spark's format_number: d places, half even, the whole part grouped by commas, on a DOUBLE's exact value and a DECIMAL's;
+    # and PySpark 4's correlated subqueries, Column.outer in a scalar() or an exists())
+    numbered = spark.createDataFrame([(5, 1234567.891)], "a int, x double")
+    people = spark.createDataFrame([(1, "a", 10), (2, "a", 30), (3, "b", 5)], "id int, g string, v int")
+    got["format_number and outer"] = tried(lambda: {
+        "numbers": [list(r) for r in numbered.select(F.format_number("a", 4), F.format_number(numbered.x, 2), F.format_number("x", 0),
+                                                     F.format_number(F.lit(-0.001), 2), F.format_number("a", -1)).collect()],
+        "names": numbered.select(F.format_number("a", 4), F.format_number(numbered.x, 6)).columns,
+        "spark.sql": [list(r) for r in spark.sql("SELECT format_number(CAST(2.345 AS DECIMAL(5, 3)), 2) AS a, "
+                                                 "format_number(CAST(0.125 AS DOUBLE), 2) AS b, format_number(12345, 1) AS c").collect()],
+        "scalar": [list(r) for r in people.alias("p").select("id", (F.col("v") * 100 / people.alias("q").where(
+            F.col("q.g") == F.col("p.g").outer()).select(F.sum("v")).scalar()).alias("pct")).orderBy("id").collect()],
+        "exists": [r[0] for r in people.alias("p").where(people.alias("q").where(
+            (F.col("q.g") == F.col("p.g").outer()) & (F.col("q.id") != F.col("p.id").outer())).exists()).select("id").orderBy("id").collect()],
+        "Pondra's SQL": q("SELECT spark_format_number(1234.5, 1) AS f"),
+    })
+    fo = got["format_number and outer"]
+    checks["Spark's format_number gives d places, rounded half even, the whole part grouped by commas (1,234,567.89; 0.125 is 0.12; -0.001 is -0.00; a DECIMAL rounds on its digits; a negative d is NULL); a subquery's outer() column correlates its scalar() and exists() with the query around it; Pondra's SQL has spark_format_number"] = \
+        isinstance(fo, dict) and fo["numbers"] == [["5.0000", "1,234,567.89", "1,234,568", "-0.00", None]] \
+        and fo["names"] == ["format_number(a, 4)", "format_number(x, 6)"] and fo["spark.sql"] == [["2.34", "0.12", "12,345.0"]] \
+        and fo["scalar"] == [[1, 25.0], [2, 75.0], [3, 100.0]] and fo["exists"] == [1, 2] \
+        and fo["Pondra's SQL"] == [{"f": "1,234.5"}]
     # (Spark's AES: the bytes Spark writes (PySpark's docstring: GCM under a 32-byte key and a zero IV, with an AAD and without),
     # each mode's round trip under each key length, try_aes_decrypt's NULL, and the errors Spark gives)
     sealed = spark.createDataFrame([("Spark", "abcdefghijklmnop12345678ABCDEFGH", "GCM", "DEFAULT", "000000000000000000000000",
