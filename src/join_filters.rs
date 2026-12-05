@@ -478,9 +478,9 @@ impl Bloom {
 
 /// A probe row's keys (`keys`, in the build side's key order) in a build side's Bloom filter: false where they aren't,
 /// or where one is null. One that has checked `Tally::LOOKED` rows and let nearly all through (`Tally::useless`) stops
-/// checking: every row passes, as with no filter, and the probe no longer pays its hashes for nothing. TPC-DS at SF10 on
-/// 3 nodes (12-04): no shuffled query sent fewer bytes with the filter, and q64, whose sides each send 74 MB, took 8%
-/// longer.
+/// checking for `Tally::SKIPPED` rows: they pass, as with no filter, and the probe no longer pays its hashes for nothing.
+/// Then it looks again, as a probe's rows may differ further on (a table sorted by its key). TPC-DS at SF10 on 3 nodes
+/// (12-04): q64 and q29's filters sent no fewer bytes, and q64, whose sides each send 74 MB, took 8% longer.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct BloomExpr {
     keys: Vec<Arc<dyn PhysicalExpr>>,
@@ -488,17 +488,22 @@ pub(crate) struct BloomExpr {
     tally: Arc<Tally>, // (the probe step's partitions', on this node: they share the expression)
 }
 
-/// The rows a Bloom filter has checked and let through (`BloomExpr`). Every tally is equal to any other: what a filter is
-/// doesn't depend on what it has seen.
+/// The rows a Bloom filter has checked and let through since it last looked afresh, and those it let through unchecked
+/// since (`BloomExpr`). Its partitions count into it at once, so the counts are close, not exact: enough to decide by.
+/// Every tally is equal to any other: what a filter is doesn't depend on what it has seen.
 #[derive(Debug, Default)]
 pub(crate) struct Tally {
     checked: std::sync::atomic::AtomicU64,
     passed: std::sync::atomic::AtomicU64,
+    skipped: std::sync::atomic::AtomicU64,
 }
 
 impl Tally {
     /// The rows a filter checks before it may stop.
     const LOOKED: u64 = 1 << 16;
+    /// The rows it then lets through unchecked before it looks again: it checks about one row in seventeen while it
+    /// drops almost nothing.
+    const SKIPPED: u64 = 1 << 20;
 
     /// Whether it has checked enough rows and let 90% or more of them through: what it drops then saves less than its
     /// hashes cost.
@@ -506,6 +511,27 @@ impl Tally {
         use std::sync::atomic::Ordering::Relaxed;
         let checked = self.checked.load(Relaxed);
         checked >= Tally::LOOKED && self.passed.load(Relaxed).saturating_mul(10) >= checked.saturating_mul(9)
+    }
+
+    /// Whether `rows` rows pass unchecked: while it is useless, until `SKIPPED` rows have, when it starts to look afresh.
+    fn skips(&self, rows: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.useless() {
+            return false;
+        }
+        if self.skipped.fetch_add(rows as u64, Relaxed) < Tally::SKIPPED {
+            return true;
+        }
+        self.checked.store(0, Relaxed);
+        self.passed.store(0, Relaxed);
+        self.skipped.store(0, Relaxed);
+        false
+    }
+
+    fn saw(&self, rows: usize, passed: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.checked.fetch_add(rows as u64, Relaxed);
+        self.passed.fetch_add(passed as u64, Relaxed);
     }
 }
 
@@ -539,14 +565,13 @@ impl PhysicalExpr for BloomExpr {
 
     fn evaluate(&self, batch: &datafusion::arrow::array::RecordBatch) -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
         let rows = batch.num_rows();
-        if self.tally.useless() {
+        if self.tally.skips(rows) {
             return Ok(datafusion::logical_expr::ColumnarValue::Array(Arc::new(datafusion::arrow::array::BooleanArray::new(datafusion::arrow::buffer::BooleanBuffer::new_set(rows), None))));
         }
         let columns = self.keys.iter().map(|k| k.evaluate(batch)?.into_array(rows)).collect::<datafusion::error::Result<Vec<_>>>()?;
         let (hashes, nulls) = Bloom::hashes(&columns).map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
         let kept = datafusion::arrow::buffer::BooleanBuffer::collect_bool(rows, |i| nulls.as_ref().is_none_or(|n| n.is_valid(i)) && self.bloom.holds(hashes[i]));
-        self.tally.checked.fetch_add(rows as u64, std::sync::atomic::Ordering::Relaxed);
-        self.tally.passed.fetch_add(kept.count_set_bits() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.tally.saw(rows, kept.count_set_bits());
         Ok(datafusion::logical_expr::ColumnarValue::Array(Arc::new(datafusion::arrow::array::BooleanArray::new(kept, None))))
     }
 
@@ -584,9 +609,10 @@ mod tests {
     }
 
     /// A Bloom filter that lets nearly every probe row through stops checking once it has seen `Tally::LOOKED` rows:
-    /// every row passes after, as with no filter. One that drops most rows keeps dropping them.
+    /// the next `Tally::SKIPPED` rows pass, as with no filter, and then it looks again. One that drops most rows keeps
+    /// dropping them.
     #[test]
-    fn a_bloom_filter_that_drops_almost_nothing_stops_checking() {
+    fn a_bloom_filter_that_drops_almost_nothing_checks_only_now_and_then() {
         let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
         let filter = |keys: std::ops::Range<i64>| -> Arc<dyn PhysicalExpr> {
             let mut bloom = Bloom::new(Bloom::sized(keys.clone().count()));
@@ -600,6 +626,10 @@ mod tests {
         assert!(passes(&matches_all, &[rows + 7]) == [false], "before: a key not built is dropped");
         assert!(passes(&matches_all, &every).iter().all(|&p| p));
         assert_eq!(passes(&matches_all, &[rows + 7]), [true], "after: it no longer checks");
+        // Until it has let `SKIPPED` rows through unchecked: then it looks again, and drops what it should.
+        let unbuilt: Vec<i64> = (rows..rows + Tally::SKIPPED as i64).collect();
+        assert!(passes(&matches_all, &unbuilt).iter().all(|&p| p), "unchecked, every row passes");
+        assert_eq!(passes(&matches_all, &[rows + 7]), [false], "it looks again");
         // A tenth of them: it keeps dropping the rest.
         let matches_few = filter(0..rows / 10);
         assert!(passes(&matches_few, &every).iter().filter(|&&p| p).count() < every.len() / 5);
@@ -719,19 +749,21 @@ mod tests {
         assert!(sent.list.is_none() && sent.bloom.as_ref().is_some_and(|b| b.len() < 400_000), "a Bloom filter of 2 M bits, not a list");
         let sent: Sent = serde_json::from_str(&serde_json::to_string(&sent).unwrap()).unwrap();
         one.merge(Keys::from_sent(&sent, &[DataType::Int64], cap).unwrap().unwrap()).unwrap();
-        let filter = one.filter(&key, &schema, 150).unwrap();
+        // (a filter for each probe below: one that saw 100 K keys pass would stop checking for a while, `Tally`)
+        let mut filter = || one.filter(&key, &schema, 150).unwrap();
         let evens: Vec<i64> = (0..100_000).map(|i| i * 2).collect();
-        assert!(passes(&filter, &evens).into_iter().all(|p| p), "every key built passes");
+        assert!(passes(&filter(), &evens).into_iter().all(|p| p), "every key built passes");
         let odds: Vec<i64> = (0..100_000).map(|i| i * 2 + 1).collect();
-        let passed = passes(&filter, &odds).into_iter().filter(|p| *p).count();
+        let before = passes(&filter(), &odds);
+        let passed = before.iter().filter(|p| **p).count();
         assert!(passed < 1_000, "{passed} of 100 K rows matching no key passed, where about 270 should");
-        assert_eq!(passes(&filter, &[-2, 200_000]), [false, false], "out of the bounds");
+        assert_eq!(passes(&filter(), &[-2, 200_000]), [false, false], "out of the bounds");
         // A merged filter goes on too: what a coordinator tells the members probing.
         let told: Sent = serde_json::from_str(&serde_json::to_string(&one.sent().unwrap().unwrap()).unwrap()).unwrap();
         let mut back = Keys::from_sent(&told, &[DataType::Int64], cap).unwrap().unwrap();
-        let again = back.filter(&key, &schema, 150).unwrap();
-        assert_eq!(passes(&again, &odds), passes(&filter, &odds), "the same rows pass after the wire");
-        assert!(passes(&again, &evens).into_iter().all(|p| p));
+        let mut again = || back.filter(&key, &schema, 150).unwrap();
+        assert_eq!(passes(&again(), &odds), before, "the same rows pass after the wire");
+        assert!(passes(&again(), &evens).into_iter().all(|p| p));
     }
 
     #[test]
