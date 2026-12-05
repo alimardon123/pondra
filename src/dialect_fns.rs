@@ -537,6 +537,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udaf(duck::moments4(duck::Which::KurtosisPop));
     ctx.register_udaf(duck::entropy());
     ctx.register_udf(duck::struct_insert());
+    crate::duck_lists::register(ctx);
 }
 
 /// DuckDB's functions that its arguments' types decide (`len`, a list's or a string's; `epoch_ms`, both ways), or that DataFusion hasn't:
