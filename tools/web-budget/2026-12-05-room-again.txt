@@ -1,0 +1,8 @@
++130_000
+
+Room above main again, as the README keeps it (128 KB above main's module). Measured on CI at brotli 11 as
+web_check.mjs runs it: main's train car through 1a1c8853 (run 47549930512) is 10,312,840 B, only 4,732 B under the
+line of 10,317,572 B. #1259 (Iceberg metadata the same bytes on every node, step 14d-1 and 14d-2) alone on main (the
+train's run 47554006372) is 10,317,751 B for 22,673 more wasm bytes (64,064,277 B), which fits its gate
+(tools/web-wasm/: the line follows main by 256 KB) but goes 179 B past this ceiling. This puts the line at
+10,447,572 B, 134,732 B above main's module and 129,821 B above #1259's.
