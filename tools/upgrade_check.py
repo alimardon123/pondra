@@ -220,6 +220,10 @@ class Node:
     def q(self, sql):
         return self.call("POST", "/sql", sql)
 
+    def read_after(self, sql, seg):
+        """`sql` once this node has seen segment `seg` (an ack's): read-your-writes, on any node."""
+        return self.call("POST", f"/sql?after={seg}", sql)
+
     def append(self, table, producer, seq, rows):
         return self.post(f"/append/{table}?producer={producer}&seq={seq}", "".join(json.dumps(r) + "\n" for r in rows))
 
@@ -886,6 +890,7 @@ class Load:
         self.nodes, self.table, self.size, self.rate = nodes, table, size, rate  # (rate: a producer's batches a second; None: flat out)
         # (acked: each producer's last acknowledged batch so far, to go on from: a soak's next leg)
         self.stop_, self.acked, self.torn, self.reads = threading.Event(), collections.defaultdict(int, acked or {}), [], [0]
+        self.seg = 0  # (the newest acknowledged batch's segment: `finish` reads after it)
         self.waits = collections.deque(maxlen=500_000)  # (wait, sent at): the recent ones
         self.sending = {}  # producer -> when its batch still waiting was first sent
         self.threads = [threading.Thread(target=self.write, args=(f"p{i}",), daemon=True) for i in range(producers)]
@@ -903,7 +908,8 @@ class Load:
             t0 = self.sending[producer] = time.time()
             while True:
                 try:
-                    random.choice(self.nodes).call("POST", f"/append/{self.table}?producer={producer}&seq={seq}", body, timeout=20)
+                    ack = random.choice(self.nodes).call("POST", f"/append/{self.table}?producer={producer}&seq={seq}", body, timeout=20)
+                    self.seg = max(self.seg, ack.get("seg", 0) if isinstance(ack, dict) else 0)
                     break
                 except Exception:
                     time.sleep(0.1)
@@ -926,10 +932,12 @@ class Load:
             time.sleep(0.05)
 
     def finish(self, node):
-        """Stop; then what `node` holds against what was acknowledged."""
+        """Stop; then what `node` holds against what was acknowledged, read once it has seen the newest acknowledged batch
+        (`?after=`, read-your-writes: ADR-004). A plain read on a follower may not have the last few batches yet: on
+        12-05 one read 5 of 21,058 short, each producer's whole run there, no gap, and failed as "lost"."""
         self.stop_.set()
         [t.join(30) for t in self.threads]
-        held = {r["producer"]: r for r in node.q(f"SELECT producer, count(*) AS n, count(DISTINCT seq) AS d, max(seq) AS mx FROM {self.table} GROUP BY producer")}
+        held = {r["producer"]: r for r in node.read_after(f"SELECT producer, count(*) AS n, count(DISTINCT seq) AS d, max(seq) AS mx FROM {self.table} GROUP BY producer", self.seg)}
         wrong = {p: held.get(p) for p, seq in self.acked.items() if not held.get(p) or held[p]["d"] != held[p]["mx"] or held[p]["n"] != held[p]["mx"] * self.size or held[p]["mx"] < seq}
         return {"batches acknowledged": sum(self.acked.values()), "lost or twice": wrong, "torn reads": self.torn[:5], "reads": self.reads[0]}
 
@@ -1073,7 +1081,7 @@ def drain_check(new_bin, work, port):
     result = load.finish(live[0])
     info["a leader stopped under load"] = {"longest wait for an ack, s": stalls, "stopped, it exited after, s": exited, **result}
     checks["a leader stopped under load: every acknowledged batch once, no torn read, on every node"] = not result["lost or twice"] and not result["torn reads"] and all(
-        x.q("SELECT count(*) AS n FROM ev2") == live[0].q("SELECT count(*) AS n FROM ev2") for x in live)
+        x.read_after("SELECT count(*) AS n FROM ev2", load.seg) == live[0].read_after("SELECT count(*) AS n FROM ev2", load.seg) for x in live)
     checks["…its followers take over sooner than when it is killed"] = stalls["stopped (SIGTERM)"] < stalls["killed (kill -9)"]
     # (its followers keep sending it flushes until it steps down; on a bucket one is always in
     # flight, and a leader that waited for none waited out PONDRA_DRAIN_SECS: run with --s3)
