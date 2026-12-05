@@ -587,7 +587,7 @@ pub fn snapshot() -> Option<u64> { with_txn(|t| t.snapshot) }
 pub fn repeatable() -> Option<u64> { with_txn(|t| (t.level == Level::Repeatable).then_some(t.snapshot)).flatten() }
 
 /// Is a transaction open in this session, ended by the idle timeout or not? Its statements go through `gate`.
-pub fn open() -> bool { crate::temp::here().is_some_and(|n| held(&n.at, &n.name)) }
+pub fn open() -> bool { crate::temp::SESSION.try_with(|s| s.as_ref().is_some_and(|n| held(&n.at, &n.name))).unwrap_or(false) }
 
 /// Does the session have a transaction in `at`'s book (open, or ended)? Keeps its temporary tables.
 pub fn held(at: &crate::temp::Sessions, session: &str) -> bool { at.book.lock().unwrap().txns.contains_key(session) }

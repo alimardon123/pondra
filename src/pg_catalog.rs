@@ -23,17 +23,34 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 tokio::task_local! {
-    /// A request that speaks Postgres over HTTP (`POST /sql?catalog=postgres`: the DB-API and SQLAlchemy's
-    /// dialect, in process too): its queries that read Postgres's catalog are answered as the port answers them.
-    static POSTGRES: ();
+    /// A request that speaks Postgres (`POST /sql?catalog=postgres`: the DB-API and SQLAlchemy's dialect, in process too; and
+    /// the Postgres port's statements outside a transaction, `pg::Backend::piped`): its queries that read Postgres's catalog
+    /// are answered as the port answers them, as its `Spoken` says.
+    static POSTGRES: Spoken;
 }
 
-/// `f`, speaking Postgres's catalog when `yes`.
+/// How a request speaks Postgres (`POSTGRES`): the user its `current_user` is (None: its principal's, `auth::name`), and
+/// whether its door rewrote its text for the catalog already. `rewrite` is no identity on its own output (a `vector`
+/// column's `[0]` becomes `[(0 + 1)]`, then `[((0 + 1) + 1)]`), so `over_http` answers such a text as it comes.
+#[derive(Clone, Default)]
+struct Spoken {
+    user: Option<Arc<str>>,
+    rewritten: bool,
+}
+
+/// `f`, speaking Postgres's catalog when `yes` (HTTP's `?catalog=postgres`), as its principal.
 pub async fn speaking<F: std::future::Future>(yes: bool, f: F) -> F::Output {
     match yes {
-        true => POSTGRES.scope((), f).await,
+        true => POSTGRES.scope(Spoken::default(), f).await,
         false => f.await,
     }
+}
+
+/// `f`, speaking Postgres's catalog as the Postgres port's `user` (none: "pondra", as `rewrite` says it), its text
+/// rewritten for the catalog already when `rewritten` (`pg::Backend::piped`, Q2).
+pub async fn speaking_as<F: std::future::Future>(user: &str, rewritten: bool, f: F) -> F::Output {
+    let user = Some(Arc::from(if user.is_empty() { "pondra" } else { user }));
+    POSTGRES.scope(Spoken { user, rewritten }, f).await
 }
 
 /// Does this request speak Postgres, and this query read its catalog? Or does the query name the catalog itself
@@ -75,19 +92,38 @@ pub async fn answer(lake: &Lake, sql: &str, user: &str, scope: &crate::rights::S
     }
 }
 
-/// `answer` for a request over HTTP that speaks Postgres (`asked`): its SQL rewritten as the port rewrites
-/// it, its principal as `current_user`, the session's schema as `current_schema()`.
+/// `answer` for a request that speaks Postgres (`asked`): over HTTP, its SQL rewritten as the port rewrites it, its principal
+/// as `current_user`, the session's schema as `current_schema()`; at the port, as `speaking_as` says (`spoken`).
 pub async fn over_http(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
-    let user = crate::auth::name();
-    let schema = crate::path::current(lake).map_or_else(|| "public".to_string(), |p| p.schema().to_string());
-    answer(lake, &rewrite(sql, &user, &schema), &user, scope).await
+    let (sql, user) = spoken(sql, || schema_of(crate::path::current(lake).as_ref()));
+    answer(lake, &sql, &user, scope).await
 }
 
-/// Does this query read Postgres's catalog, or say something only Postgres says?
+/// The session's current schema as Postgres's catalog says it, by its search path (`path::current`): `public` with none.
+/// One definition for `over_http` and the Postgres door (`pg::pg_said`), which reads the path once.
+pub(crate) fn schema_of(path: Option<&crate::path::Path>) -> String { path.map_or_else(|| "public".to_string(), |p| p.schema().to_string()) }
+
+/// The text `over_http` answers and the user it says: as `POSTGRES` says (`Spoken`), else the principal's, and the text
+/// rewritten here (`schema`: the session's current one, asked only then).
+fn spoken<'a>(sql: &'a str, schema: impl FnOnce() -> String) -> (std::borrow::Cow<'a, str>, String) {
+    let s = POSTGRES.try_with(Spoken::clone).unwrap_or_default();
+    let user = s.user.map_or_else(crate::auth::name, |u| u.to_string());
+    match s.rewritten {
+        true => (std::borrow::Cow::Borrowed(sql), user),
+        false => (std::borrow::Cow::Owned(rewrite(sql, &user, &schema())), user),
+    }
+}
+
+/// Does this query read Postgres's catalog, or say something only Postgres says? (One case-blind pass, nothing allocated:
+/// the Postgres door asks it of every statement.)
 pub fn wanted(sql: &str) -> bool {
-    let s = sql.to_lowercase();
-    ["pg_", "information_schema", "::reg", "operator(", "format_type(", "current_user", "session_user", "current_role", "current_schemas", "to_regtype", "to_regclass", "collate", "obj_description", "col_description", "current_setting", "set_config", "has_table_privilege", "has_schema_privilege"]
-        .iter().any(|w| s.contains(w))
+    static WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync::LazyLock::new(|| {
+        aho_corasick::AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(["pg_", "information_schema", "::reg", "operator(", "format_type(", "current_user", "session_user", "current_role", "current_schemas", "to_regtype", "to_regclass", "collate", "obj_description", "col_description", "current_setting", "set_config", "has_table_privilege", "has_schema_privilege"])
+            .expect("the catalog's words")
+    });
+    WORDS.is_match(sql)
 }
 
 // ---------------------------------------------------------------- types
@@ -2298,5 +2334,29 @@ mod tests {
         // (`table` refuses a row of the wrong width: this builds every table with rows in it)
         let l = sample();
         assert!(tables(&l, &|_| true).is_ok() && information_schema(&l, &|_| true).is_ok());
+    }
+
+    #[test]
+    fn the_catalogs_words_are_found_whatever_their_case() {
+        for sql in ["SELECT * FROM PG_CLASS", "select Current_User", "SELECT x::RegClass", "SELECT 1 FROM Information_Schema.tables", "SELECT a COLLATE \"C\""] {
+            assert!(wanted(sql), "{sql}");
+        }
+        assert!(!wanted("SELECT abalance FROM pgbench_accounts WHERE aid = 7"));
+    }
+
+    /// Who `current_user` is, and whether the text is rewritten again (`over_http`'s `spoken`): HTTP's `?catalog=postgres` its
+    /// principal's, rewritten here; the port's its sign-in's (Q2), its text as its door rewrote it, once (`rewrite` is no identity on its own output), or rewritten
+    /// here when the door's rewrite changed nothing (a CALL's body, a macro's).
+    #[tokio::test]
+    async fn the_port_says_its_user_and_rewrites_once() {
+        let me = crate::auth::name();
+        let (text, user) = speaking(true, async { spoken("SELECT current_user", || "public".into()) }).await;
+        assert_eq!((&*text, user.as_str()), (rewrite("SELECT current_user", &me, "public").as_str(), me.as_str()));
+        let (text, user) = speaking_as("ann", true, async { spoken("SELECT current_user", || unreachable!("rewritten already: no schema asked")) }).await;
+        assert_eq!((&*text, user.as_str()), ("SELECT current_user", "ann"));
+        let (text, user) = speaking_as("ann", false, async { spoken("SELECT current_user", || "public".into()) }).await;
+        assert_eq!((&*text, user.as_str()), ("SELECT 'ann' AS current_user", "ann"));
+        assert_eq!(speaking_as("", false, async { spoken("SELECT 1", || "public".into()).1 }).await, "pondra");
+        assert!(speaking_as("ann", true, async { asked("SELECT current_user") }).await && !asked("SELECT current_user"));
     }
 }

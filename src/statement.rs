@@ -16,17 +16,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How a door asks, beyond the text: a write's `job`, where it may run, and how fresh it must be.
+/// How a door asks, beyond the text: a write's `job`, where it may run, how fresh it must be, and what its door did to the
+/// text already.
 pub struct How<'a> {
     pub job: Option<&'a str>,    // writes: a retry with the same job id is applied once
     pub spread: Option<&'a str>, // "1": run across the cluster even for small tables; "0": only here
     pub after: Option<u64>,      // read-your-writes: first wait until this node has seen segment `after` (from an ack)
     pub stale: Option<Duration>, // accept a cached result up to this old (see `Results`)
+    pub read: Option<bool>,      // phase 1: Some(whether the door's own language read changed the text: the Postgres door reads its session's); None: `run_in` reads it (H2)
+    pub placed: bool,            // its names placed by the session's search path already, or no path to place them by (the Postgres door's: `point_first` may look it up without asking, Q4)
 }
 
 impl How<'_> {
     /// Asking nothing beyond the text: no job, where the node decides, as fresh as it is.
-    pub const NONE: How<'static> = How { job: None, spread: None, after: None, stale: None };
+    pub const NONE: How<'static> = How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
 }
 
 /// Runs one statement a door was sent, for `who`, as `how` asks, and gives its answer as its door `takes` it (None: it
@@ -66,7 +69,12 @@ pub(crate) async fn durably(app: &App) -> Result<()> {
 }
 
 async fn run_in(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
-    let read = in_its_language(crate::set::language(), &mut req)?; // (phase 1: the session's language read once, as the request arrives; what follows reads Pondra's SQL)
+    // (phase 1: the session's language read once, as the request arrives, unless its door read it already (`How::read`: the
+    // Postgres door reads its own, `pg::Backend::language`); what follows reads Pondra's SQL)
+    let read = match how.read {
+        Some(changed) => changed,
+        None => in_its_language(crate::set::language(), &mut req)?,
+    };
     Ok(match ran(app, req, how, who, takes, !read).await? {
         Ran::Plain(answer) => answer,
         // (a script's last answer as it said it, its status whole (kind, transaction), for a taker of rows; a door that
@@ -119,7 +127,7 @@ async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, 
         let mut hwm = app.lake.hwm.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(30), async { while app.lake.visible() < seg { hwm.changed().await.ok()?; } Some(()) }).await;
     }
-    if let Some(answer) = point_first(app, &req, &who, takes).await? {
+    if let Some(answer) = point_first(app, &req, &who, takes, how.placed).await? {
         return Ok(Ran::Plain(Some(answer)));
     }
     if req.params.is_empty() && req.tables.is_empty() && req.views.is_empty() {
@@ -127,6 +135,9 @@ async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, 
             return Ok(ran);
         }
     }
+    // (a block sent alone, `BEGIN … END`, is a CALL to its caller, as `routines::one_of` says one inside a script: its body's
+    // last statement's kind is no tag of its own. Only the Postgres door reads a kind)
+    let block = crate::script::is(&req.sql) && routines::split(&req.sql).len() == 1;
     // A script sent without a session is one of its own while it runs: its SET, PREPARE, BEGIN
     // and temporary tables last to its end.
     let own = (temp::current().is_none() && routines::split(&req.sql).len() > 1).then(|| temp::of_script(who.name()));
@@ -147,7 +158,8 @@ async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, 
         true => crate::codes::placed(e, &req.sql),
         false => e,
     });
-    Ok(Ran::Script(out?.whole().await?))
+    let out = out?;
+    Ok(Ran::Script(match block { true => routines::called(out), false => out }.whole().await?))
 }
 
 /// One statement sent alone (`single_statement`), run as the script runner would run it but without it, its front
@@ -394,12 +406,12 @@ pub(crate) fn reads_only(sql: &str) -> bool {
 /// A key lookup sent as SQL (`serve::Point`), answered ahead of the front, a plan and a script: its parameters bound from
 /// the request (a prepared point plan, worked out once for its text whatever values it is sent with), audited as sent.
 /// Only where nothing the front writes in could change what it reads, and its door takes JSON or the Postgres door's rows (`takes_point`): no search path of the
-/// session's (`path.rs`), no temporary table, no client's tables or frames, no transaction (in one, `routines::one` asks
+/// session's (`path.rs`) unless its door placed the text's names by it, or found none, already (`How::placed`: the Postgres door's, Q4), no temporary table, no client's tables or frames, no transaction (in one, `routines::one` asks
 /// `lookup`). A text the front makes a lookup still is one, after it (`query`). L2's numbers, 12-02: a lookup sent with
 /// its key as a parameter took the script's path (2.9 ms to 5.6 at p50, 16 while writes landed), one sent as a literal
 /// the front's (3.4 ms where `/lookup` took 2.9).
-async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
-    if !takes.takes_point() || !req.tables.is_empty() || !req.views.is_empty() || crate::txn::open() || crate::path::current(&app.lake).is_some() {
+async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>, placed: bool) -> Result<Option<crate::answer::Answer>> {
+    if !takes.takes_point() || !req.tables.is_empty() || !req.views.is_empty() || crate::txn::open() || (!placed && crate::path::current(&app.lake).is_some()) {
         return Ok(None);
     }
     let sent = req.sql.trim().trim_end_matches(';');
@@ -764,7 +776,7 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
     let lent = crate::auth::lent(&app.lake, crate::auth::Credential::of_headers(&headers).token()).is_some();
     let depth = headers.get("x-pondra-depth").filter(|_| lent).and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0);
     let who = Who { depth, ..Who::signed(by, role, owner(&app.lake, &app.auth, &headers)) };
-    let how = How { job: p.job.as_deref(), spread: p.spread.as_deref(), after: p.after, stale: p.stale_ms.map(Duration::from_millis) };
+    let how = How { job: p.job.as_deref(), spread: p.spread.as_deref(), after: p.after, stale: p.stale_ms.map(Duration::from_millis), read: None, placed: false };
     crate::statement::run(&app, req, how, who, Takes::Format { format: p.format.as_deref(), rows: p.rows }).await
 }
 

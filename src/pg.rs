@@ -133,7 +133,7 @@ struct Backend {
     me: std::sync::Weak<Backend>,                          // (a statement runs on the queries' runtime: `told`)
     parsed: std::sync::Mutex<std::collections::HashSet<String>>, // (the names its Parses gave, which pgwire's store can't list: `forgotten`)
     forget: std::sync::Mutex<Option<Forget>>,              // (what the statement just run dropped of them: `forgets`)
-    shape: std::sync::Mutex<Option<crate::pg_types::Shape>>, // (the columns of the query whose rows may go to `told` as its plan makes them: `streamed`)
+    shape: std::sync::Mutex<Option<crate::pg_types::Shape>>, // (the chain's query's columns, read before its rows may go to `told` as its plan makes them: `streamed`; 3c-2 deletes it)
     ended: std::sync::Mutex<Option<crate::answer::Ended>>, // (the End of the answer `told` just gave as it is made: what its statement said after its rows, `rows_out`)
     late: std::sync::Mutex<Vec<crate::answer::Ended>>,     // (the Ends of answers pgwire writes a few rows an Execute: written once their rows are, `on_execute`)
 }
@@ -149,6 +149,9 @@ enum Forget {
 /// DEALLOCATE drops a statement the protocol prepared as well as one PREPARE made, so a pooled connection's next client
 /// can't run what the last one parsed (under its settings, its language among them).
 fn forgets(sql: &str) -> Option<Forget> {
+    if !crate::text::first_word(sql).bytes().next().is_some_and(|b| b.eq_ignore_ascii_case(&b'd')) {
+        return None; // (only DEALLOCATE and DISCARD drop anything: no words gathered for another statement, L3)
+    }
     let words = crate::text::first_word(sql).trim_end_matches(';').split_whitespace().collect::<Vec<_>>();
     let is = |w: &str, as_: &str| w.eq_ignore_ascii_case(as_);
     let named = |n: &str| match n.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
@@ -557,8 +560,21 @@ impl Backend {
         }
     }
 
-    /// Run one statement the way `POST /sql` does, for a client whose role comes from its user name.
+    /// Run one statement the way `POST /sql` does, for a client whose role comes from its user name. Outside a transaction,
+    /// through the statement path every door takes (`pipelined`: `statement::run` acks what it runs as its session asked;
+    /// the door's own SHOW, COPY TO and DEALLOCATE write nothing to wait for); in one, and a transaction's own words
+    /// anywhere, by the door's chain (`chain`), acked here, until 3c-2 moves them too.
     async fn run(&self, user: &str, sql: &str, format: &Format) -> PgWireResult<Response> {
+        if !crate::txn::open() && !controls(sql) {
+            return self.pipelined(user, sql, format).await;
+        }
+        let answer = self.chain(user, sql, format).await?;
+        crate::statement::acked(&self.app, sql).await.map_err(self.err())?; // (a session that asked for durable acks)
+        Ok(answer)
+    }
+
+    /// Today's chain, for a statement in a transaction and a transaction's words (BEGIN, COMMIT…): 3c-2 deletes it.
+    async fn chain(&self, user: &str, sql: &str, format: &Format) -> PgWireResult<Response> {
         crate::dialect_stmts::refused(sql).map_err(self.err())?; // (as every door refuses them: `dialect_stmts.rs`)
         if let Some(c) = crate::vars::change(sql) {
             // DECLARE $day …, $day = …: this connection's variable (`vars.rs`)
@@ -638,7 +654,7 @@ impl Backend {
             // SET, RESET, PREPARE, EXECUTE, DEALLOCATE, DISCARD: this connection's (round 31)
             let out = match crate::set::statement(&self.app.lake, &sql, &self.who().scope).await {
                 Ok(crate::set::Done::Said(kind)) => Ok(Response::Execution(tag(&kind, None))),
-                Ok(crate::set::Done::Run(sql)) => Box::pin(self.run(user, &sql, format)).await,
+                Ok(crate::set::Done::Run(sql)) => Box::pin(self.chain(user, &sql, format)).await,
                 Err(_) if crate::text::first_word(&sql).to_uppercase().starts_with("DEALLOCATE") => Ok(Response::Execution(tag(&Kind::new("DEALLOCATE"), None))), // (a statement the protocol prepared: pgwire's)
                 Err(e) => Err(self.err()(e)),
             };
@@ -717,6 +733,143 @@ impl Backend {
         Ok(Response::Query(rows(&schema, batches, format)?))
     }
 
+    /// One statement outside a transaction (3c-1): the door's own, each as a transaction takes a statement
+    /// (`Backend::guarded`, M2): a session's SHOW and a word that does nothing here (`session_command`), `COPY … TO STDOUT`
+    /// (`copy_out`), a DEALLOCATE of a statement only the protocol prepared (`protocols_only`); anything else through the
+    /// statement path (`piped`). What it drops of pgwire's store, once it ran (`forgets`).
+    async fn pipelined(&self, user: &str, sql: &str, format: &Format) -> PgWireResult<Response> {
+        let forget = forgets(sql);
+        let out = if let Some(r) = session_command(sql) {
+            self.guarded(sql, async move { Ok(r) }).await
+        } else if let Some(copy) = Copy::of(sql) {
+            // (its query reads Postgres's catalog as `piped`'s do: `current_user` this connection's, rewritten once, by `over_http`)
+            self.guarded(sql, async move { crate::pg_catalog::speaking_as(user, false, self.copy_out(copy?)).await }).await
+        } else if self.protocols_only(forget.as_ref()) {
+            self.guarded(sql, async { Ok(Response::Execution(tag(&Kind::new("DEALLOCATE"), None))) }).await
+        } else {
+            self.piped(user, sql, format).await
+        };
+        if let Some(f) = forget.filter(|_| out.is_ok()) {
+            *self.forget.lock().unwrap() = Some(f); // (dropped from pgwire's store once the message is answered: `forgotten`)
+        }
+        out
+    }
+
+    /// `f`, a statement the door answers itself (`pipelined`), as a transaction takes one (`routines::guarded`, M2): another
+    /// database's statement refused first, as the chain refused it (`dialect_stmts`: SHOW VOLUMES, COPY INTO), gated
+    /// (`txn::next`: `default_transaction_read_only`), busy while it runs. (`caught` audits it: one line, however deep.)
+    async fn guarded(&self, sql: &str, f: impl std::future::Future<Output = PgWireResult<Response>>) -> PgWireResult<Response> {
+        crate::dialect_stmts::refused(sql).map_err(self.err())?;
+        let by = self.who();
+        let shows = by.scope.shows_code();
+        crate::routines::guarded(&self.app, Some(&by), shows, sql, async move { anyhow::Ok(f.await) }).await.map_err(self.err())?
+    }
+
+    /// A DEALLOCATE of a statement only the protocol prepared (a Parse's name: psycopg's `_pg3_0`): pgwire's, which
+    /// `forgotten` drops once it is answered. The statement path's DEALLOCATE (`set.rs`) knows PREPARE's only, and refuses
+    /// another name (26000); a name both gave goes there, and `forgotten` drops the Parse's too.
+    fn protocols_only(&self, forget: Option<&Forget>) -> bool {
+        let Some(Forget::One(name)) = forget else { return false };
+        self.parsed.lock().unwrap().contains(name) && !crate::set::prepared(&name.to_lowercase())
+    }
+
+    /// A statement outside a transaction through the statement path every door takes (`statement::run`): read in the
+    /// session's language already (`How::read`: the door reads its own, `language`), under Postgres's catalog as this
+    /// connection's user (`pg_catalog::speaking_as`), taken as the Postgres door takes rows (`Takes::KeptRows`: a key lookup's
+    /// row unplanned, a query's kept as HTTP's Arrow answer, a big one handed to `told` as its plan makes it).
+    async fn piped(&self, user: &str, sql: &str, format: &Format) -> PgWireResult<Response> {
+        let err = self.err(); // (once: S3)
+        let (text, placed, rewritten) = self.read_for_run(sql, user).await?;
+        if debug() {
+            eprintln!("pg {user}: {text}");
+        }
+        let by = self.who();
+        let role = by.role;
+        let who = crate::routines::Who::signed(by, role, false); // (planned for its sign-in)
+        // (`read: Some(true)`: the door's text is never the client's as sent, so no spot is said in it, E1)
+        let how = crate::statement::How { read: Some(true), placed, ..crate::statement::How::NONE };
+        let req = crate::routines::Request { sql: text, ..Default::default() };
+        let run = crate::statement::run(&self.app, req, how, who, crate::answer::Takes::KeptRows);
+        match Box::pin(crate::pg_catalog::speaking_as(user, rewritten, run)).await.map_err(&err)? {
+            Some(answer) => self.response(answer.whole().await.map_err(&err)?, sql, user, format).await,
+            None => Ok(Response::EmptyQuery), // (its rows went to `told` as its plan made them, typed there: only the statement's end is left)
+        }
+    }
+
+    /// `sql` as the door sends it to the statement path: placed by the session's search path first where a key lookup or
+    /// Postgres's catalog reads its names (`placed`: ahead of `point_first`, `How::placed`, and of the catalog's rewrite, as
+    /// the chain placed them), then said Pondra's way (`pg_said`). Any other text the front places as it expands it, so a
+    /// view's authored text stays the client's. With whether its names are placed (or there's no path to place them by: then
+    /// `point_first` doesn't ask again), and whether the catalog's rewrite changed it (never for a CALL or a DO, whose body's
+    /// texts are its own).
+    async fn read_for_run(&self, sql: &str, user: &str) -> PgWireResult<(String, bool, bool)> {
+        if sql.contains("/*!") {
+            crate::dialect_stmts::hint_refused(sql).map_err(self.err())?; // (a byte search first, S4)
+        }
+        // (MySQL's `/*! … */`: the rewrite prints the text back without it, and the front would never see it: 11-07 audit M2)
+        let path = crate::path::current(&self.app.lake); // (once: `point_first` and the catalog's schema ask no more, S2)
+        let place = path.is_some() && (looks_up(sql) || crate::pg_catalog::wanted(sql));
+        let placed = match place {
+            true => std::borrow::Cow::Owned(self.placed(sql.to_string()).await?),
+            false => std::borrow::Cow::Borrowed(sql),
+        };
+        let (text, rewritten) = pg_said(&placed, user, || crate::pg_catalog::schema_of(path.as_ref()));
+        let rewritten = rewritten && !crate::routines::runs_procedure(&text); // (a CALL's or a DO's body reads the catalog by texts of its own, rewritten once by `over_http`: D3)
+        Ok((text.into_owned(), place || path.is_none(), rewritten))
+    }
+
+    /// A statement's whole answer as the door sends it: rows typed as the client wrote the statement (`shape_of`), under its
+    /// kind's tag where it counts and isn't SELECT (`rows_tag`: pgwire adds the count); else what it did (`done`). An empty
+    /// answer with no columns (a plan that made no batch, a remembered empty answer) is planned for them (`planned_columns`).
+    async fn response(&self, whole: crate::answer::Whole, sql: &str, user: &str, format: &Format) -> PgWireResult<Response> {
+        if !whole.is_rows() {
+            return Ok(done(&whole.status, sql));
+        }
+        let crate::answer::Whole { schema, rows: batches, status } = whole;
+        let schema = match batches.first() {
+            Some(b) => b.schema(),
+            None if schema.fields().is_empty() && status.kind.is_none() => self.planned_columns(sql, user).await?,
+            None => schema,
+        };
+        let schema = crate::pg_types::typed(&schema, &self.shape_of(sql).await);
+        let mut answer = rows(&schema, batches, format)?;
+        if let Some(prefix) = rows_tag(status.kind.as_ref()) {
+            answer.command_tag = prefix;
+        }
+        Ok(Response::Query(answer))
+    }
+
+    /// The Postgres types of `sql`'s rows as the client wrote it (its uuids, enums and names, which the plan's Arrow types
+    /// lose): an EXECUTE's by the statement it runs (M3), its `$name`s bound and its names placed as the run reads them; a key
+    /// lookup's by its point plan, which `point_first` worked out already (`serve::point` keeps it by text: no parse on
+    /// pgbench -S), else by tracing the statement (`pg_types::columns`). Nothing known: the plan's types.
+    async fn shape_of(&self, sql: &str) -> crate::pg_types::Shape {
+        let executed = crate::set::executed(sql);
+        let Ok(bound) = crate::vars::bound(executed.as_deref().unwrap_or(sql)) else { return Default::default() };
+        let written = match crate::path::current(&self.app.lake) {
+            Some(_) => match crate::path::door(&self.app.lake, &bound, &Default::default()).await {
+                Ok(placed) => std::borrow::Cow::Owned(placed),
+                Err(_) => return Default::default(),
+            },
+            None => bound,
+        };
+        let scope = self.who().scope;
+        if let Ok(Some(p)) = crate::serve::point(&self.app.lake, written.trim().trim_end_matches(';'), &scope).await {
+            return p.types().into();
+        }
+        crate::pg_types::columns(&self.app.lake, &written, &scope).await
+    }
+
+    /// The columns of a query that answered no rows and no schema, planned and not run, as the run read it (the door's text,
+    /// its `$name`s bound, its macros expanded); an EXECUTE's statement with each `$i` as NULL, as Describe plans one.
+    async fn planned_columns(&self, sql: &str, user: &str) -> PgWireResult<Arc<Schema>> {
+        let executed = crate::set::executed(sql).map(|s| nulled(&s));
+        let (text, _, _) = self.read_for_run(executed.as_deref().unwrap_or(sql), user).await?;
+        let bound = crate::vars::bound(&text).map_err(self.err())?;
+        let expanded = crate::routines::expand(&self.app.lake, &bound, &self.who().scope).await.map_err(self.err())?;
+        self.schema(&expanded, user).await
+    }
+
     /// `run`, the notices its procedures send (what they print) sent first: psql shows NOTICE. They wait in the client's
     /// buffer (`feed`) and leave with the answer, in its one write (pgwire feeds an answer and writes it at ReadyForQuery):
     /// a write each, a DO that printed 8 lines took 9 writes, and a connection idle a while sends its first ones slowly
@@ -750,7 +903,13 @@ impl Backend {
                 done.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m))))
             }
             Err(answer) => {
-                let (rows, ended) = self.streamed(answer, shape.unwrap_or_default(), format);
+                // (the chain read its query's columns before its rows, `shape`; a statement the statement path ran is read here,
+                // as the client wrote it, in the statement's session and sign-in: `shape_of`)
+                let shape = match shape {
+                    Some(shape) => shape,
+                    None => crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.who(), self.shape_of(sql))).await,
+                };
+                let (rows, ended) = self.streamed(answer, shape, format);
                 *self.ended.lock().unwrap() = Some(ended);
                 Ok(Response::Query(rows))
             }
@@ -762,7 +921,7 @@ impl Backend {
     }
 
     /// An answer handed to `told` as its plan makes it: its rows as DataRows, encoded a batch at a time as the client takes
-    /// them, typed as `run` read the statement's columns (`shape`). One whose statement fails after its rows ends with that
+    /// them, typed by the statement's columns (`shape`: the chain's, or `shape_of`). One whose statement fails after its rows ends with that
     /// error, an ErrorResponse after them, never as if whole; a suspended portal holds it between Executes.
     fn streamed(&self, answer: crate::answer::Answer, shape: crate::pg_types::Shape, format: &Format) -> (QueryResponse, crate::answer::Ended) {
         let schema = crate::pg_types::typed(&answer.schema, &shape);
@@ -793,11 +952,7 @@ impl Backend {
         // (boxed where it is made, as each statement future here is: moved by value through `panics::door`,
         // `audit::statement` and `authored::door`, its 100 KB and more were copied at each, 60% of a remembered answer's
         // instructions at this door)
-        let answered = Box::pin(async {
-            let answer = self.run(user, sql, format).await?;
-            crate::statement::acked(&self.app, sql).await.map_err(self.err())?; // (a session that asked for durable acks)
-            Ok(answer)
-        });
+        let answered = Box::pin(self.run(user, sql, format));
         let run = async { crate::panics::door(&self.app.lake.node, answered).await.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))) };
         let by = self.who();
         let out = crate::audit::statement(&self.app, Some(&by), sql, run).await;
@@ -908,13 +1063,14 @@ impl Backend {
             None if c.columns.is_empty() => format!("SELECT * FROM {}", c.table),
             None => format!("SELECT {} FROM {}", c.columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", "), c.table),
         };
-        let batches = crate::app::answering(self.app.query(&sql, None, &self.who().scope)).await.map_err(self.err())?; // (its rows are the answer)
+        let scope = self.who().scope;
+        let (batches, ran) = self.copied(&sql, &scope).await.map_err(self.err())?; // (its rows are the answer)
         let schema = match batches.first() {
             Some(b) => b.schema(),
-            None => self.schema(&sql, "").await?,
+            None => self.schema(&ran, "").await?,
         };
         // (typed as RowDescription types an answer, so binary COPY sends a jsonb's version byte and a uuid's 16 bytes)
-        let schema = crate::pg_types::typed(&schema, &crate::pg_types::columns(&self.app.lake, &sql, &self.who().scope).await);
+        let schema = crate::pg_types::typed(&schema, &crate::pg_types::columns(&self.app.lake, &ran, &scope).await); // (the text it ran: its names placed, so a table found under the session's search path is typed)
         let format = if c.format == "binary" { FieldFormat::Binary } else { FieldFormat::Text };
         let (info, types) = fields(&schema, &|_| format);
         let pg_types: Vec<Type> = info.iter().map(|f| f.datatype().clone()).collect();
@@ -942,6 +1098,20 @@ impl Backend {
         };
         let data = stream::iter(first.into_iter().chain(rows));
         Ok(Response::CopyOut(CopyResponse::new(if c.format == "binary" { 1 } else { 0 }, schema.fields().len(), data)))
+    }
+
+    /// A `COPY … TO STDOUT`'s query's rows, as the statement path runs a plain query (`statement::plain_of`: its `$name`s
+    /// bound, its macros expanded, its names placed; then `statement::query`), with the text it ran (its columns, when it
+    /// has no rows). Taken whole (`Takes::Rows`): never handed to `told` as DataRows, which a COPY's client doesn't read, and
+    /// kept in no results cache, as before. What `plain_of` doesn't take runs as before (`App::query`).
+    async fn copied(&self, sql: &str, scope: &crate::rights::Scope) -> anyhow::Result<(Vec<RecordBatch>, String)> {
+        match crate::statement::plain_of(&self.app, sql, scope).await? {
+            Some((_, one)) => {
+                let answer = crate::statement::query(&self.app, &one, &crate::statement::How::NONE, false, scope, crate::answer::Takes::Rows).await?;
+                Ok((crate::statement::whole(answer).await?.rows, one.text))
+            }
+            None => Ok((crate::app::answering(self.app.query(sql, None, scope)).await?, sql.to_string())),
+        }
     }
 
     /// `COPY t FROM STDIN`: what is to come, noted on the connection (`on_copy_data` gathers it). Its line in the audit log
@@ -1132,18 +1302,77 @@ impl Backend {
     }
 }
 
-/// psql, JDBC and SQLAlchemy ask for a few Postgres-only things on connect.
-fn pg_dialect(lake: &crate::store::Lake, sql: &str, user: &str) -> String {
+/// psql, JDBC and SQLAlchemy ask for a few Postgres-only things on connect (`pg_said`), as the chain and Describe read them.
+fn pg_dialect(lake: &crate::store::Lake, sql: &str, user: &str) -> String { pg_said(sql, user, || crate::pg_catalog::schema_of(crate::path::current(lake).as_ref())).0.into_owned() }
+
+/// `sql` as Pondra reads what only Postgres says (what psql, JDBC and SQLAlchemy ask on connect, a driver's catalog query,
+/// a write's `current_user` or `'s'::regclass`: H1): trimmed, Postgres's catalog rewritten where it is read
+/// (`pg_catalog::rewrite`: `current_user` as `user`, `current_schema()` as `schema`, asked only then), `version()` as
+/// Postgres's, ADBC's list of types. With whether the rewrite changed it (`pg_catalog::speaking_as`). A text with none of
+/// these comes back borrowed: nothing allocated (pgbench -S, L3).
+fn pg_said<'a>(sql: &'a str, user: &str, schema: impl FnOnce() -> String) -> (std::borrow::Cow<'a, str>, bool) {
+    use std::borrow::Cow;
     let sql = sql.trim().trim_end_matches(';');
-    let schema = crate::path::current(lake).map_or_else(|| "public".to_string(), |p| p.schema().to_string()); // (the session's current schema)
-    let sql = match crate::pg_catalog::wanted(sql) {
-        true => crate::pg_catalog::rewrite(sql, user, &schema),
-        false => sql.to_string(),
+    let (mut said, rewritten) = match crate::pg_catalog::wanted(sql) {
+        true => {
+            let r = crate::pg_catalog::rewrite(sql, user, &schema());
+            let changed = r != sql;
+            (Cow::Owned(r), changed)
+        }
+        false => (Cow::Borrowed(sql), false),
     };
-    let sql = if sql.eq_ignore_ascii_case("select version()") { "SELECT version() AS version".into() } else { sql }; // (the column's name in Postgres)
-    // (the ADBC driver's list of types: receive functions are names here, not function ids)
-    let sql = sql.replace("(typreceive != 0 OR typsend != 0)", "true").replace("typreceive::TEXT", "typreceive");
-    sql.replace("version()", "'PostgreSQL 16.0 (Pondra on Apache DataFusion)'") // (current_schema() and current_database() are `path::door`'s, at every door)
+    if said.eq_ignore_ascii_case("select version()") {
+        said = Cow::Borrowed("SELECT version() AS version"); // (the column's name in Postgres)
+    }
+    if said.contains("typreceive") {
+        // (the ADBC driver's list of types: receive functions are names here, not function ids)
+        said = Cow::Owned(said.replace("(typreceive != 0 OR typsend != 0)", "true").replace("typreceive::TEXT", "typreceive"));
+    }
+    if said.contains("version()") {
+        said = Cow::Owned(said.replace("version()", "'PostgreSQL 16.0 (Pondra on Apache DataFusion)'")); // (current_schema() and current_database() are `path::door`'s, at every door)
+    }
+    (said, rewritten)
+}
+
+/// Is `sql` one of a transaction's words (`text::control`: BEGIN, START TRANSACTION, COMMIT, END, ROLLBACK [TO], ABORT,
+/// SAVEPOINT, RELEASE), past a comment before it? They stay on the chain until 3c-2. Three letters are read first, so
+/// another statement allocates nothing here (L3).
+fn controls(sql: &str) -> bool {
+    const HEADS: [&[u8]; 8] = [b"BEG", b"STA", b"COM", b"END", b"ROL", b"ABO", b"SAV", b"REL"];
+    let head = crate::text::first_word(sql).as_bytes();
+    head.get(..3).is_some_and(|h| HEADS.iter().any(|w| h.eq_ignore_ascii_case(w))) && crate::text::control(sql).is_some()
+}
+
+/// Does `sql` begin with SELECT (past a comment), so a key lookup may answer it (`serve::point` reads no other)?
+fn looks_up(sql: &str) -> bool { crate::text::first_word(sql).get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")) }
+
+/// What a statement that sent no rows did, as Postgres's command tag says it (L1): its kind (`Status::kind`; an installed
+/// extension's statement may say none: then its first word), its count where the kind counts (MOVE's rows moved, else the
+/// write's `rows`, 0 when it said none), as a transaction's start or end where it began or ended one (`Status::txn`: the
+/// status byte, as the chain answered BEGIN and COMMIT).
+fn done(status: &crate::answer::Status, sql: &str) -> Response {
+    if status.kind.is_none() && crate::text::first_word(sql).is_empty() {
+        return Response::EmptyQuery; // (only comments: Postgres's EmptyQueryResponse, as the chain answered, D6)
+    }
+    let kind = status.kind.clone().unwrap_or_else(|| Kind::new(crate::text::first_words(sql, 1).concat()));
+    let rows = status.rows.or_else(|| status.said.as_ref().and_then(|s| s["rows"].as_u64())).unwrap_or(0);
+    let tag = tag(&kind, Some(rows));
+    match status.txn {
+        Some(crate::answer::Txn::Started) => Response::TransactionStart(tag),
+        Some(crate::answer::Txn::Ended) => Response::TransactionEnd(tag),
+        None => Response::Execution(tag),
+    }
+}
+
+/// The tag rows go out under, before the count pgwire adds, where their kind counts and isn't SELECT: FETCH, a
+/// RETURNING's `INSERT 0`, `UPDATE`, `DELETE`, `MERGE`. None: pgwire's SELECT.
+fn rows_tag(kind: Option<&Kind>) -> Option<String> { kind.filter(|k| k.counts() && k.words() != "SELECT").map(Kind::prefix) }
+
+/// `sql` with each `$i` as NULL, as Describe plans a statement it hasn't the values of (each `$i` once: `$1` is not the
+/// start of `$10`).
+fn nulled(sql: &str) -> String {
+    let n = (1..).take_while(|i| sql.contains(&format!("${i}"))).count();
+    crate::pg_values::substitute(sql, &vec!["NULL".to_string(); n])
 }
 
 /// Postgres's command tag for a statement of `kind` that changed or sent `rows` (`INSERT 0 3`, `UPDATE 2`, `CREATE TABLE`).
@@ -1159,15 +1388,20 @@ fn tag(kind: &Kind, rows: Option<u64>) -> Tag {
 }
 
 /// Postgres's session commands: `SHOW` of a Postgres setting (what the session set, or what
-/// clients expect), and `CLOSE` accepted. (`SET`, `DISCARD` and the rest: `set.rs`.)
+/// clients expect), and a transaction's word `text::control` declines (COMMIT PREPARED) accepted. (`SET`, `CLOSE`, `DISCARD`
+/// and the rest: `set.rs`, `cursors.rs`.)
 fn session_command(sql: &str) -> Option<Response> {
+    let word = crate::text::first_word(sql).split_whitespace().next()?;
+    if !["SHOW", "BEGIN", "START", "COMMIT", "END", "ROLLBACK"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
+        return None; // (any other statement: no word upper-cased, no script read, L3)
+    }
     if crate::script::is(sql) {
         return None; // (`BEGIN … END` that opens a block is a script's)
     }
     // (past a comment: dbt's. A word that is only a no-op here is refused when a comment came before it,
     // as it was before this: a `BEGIN` answered as if it began a transaction would autocommit what follows.)
     let commented = crate::text::first_word(sql) != sql.trim_start();
-    let first = crate::text::first_word(sql).split_whitespace().next()?.to_uppercase();
+    let first = word.to_uppercase();
     let setting = |column: &str, v: &str| {
         let field = Arc::new(vec![FieldInfo::new(column.into(), None, None, Type::VARCHAR, FieldFormat::Text)]);
         let mut row = DataRowEncoder::new(field.clone());
@@ -1176,10 +1410,10 @@ fn session_command(sql: &str) -> Option<Response> {
     };
     match first.as_str() {
         "START" if crate::routines::start_of(sql).is_some() => None, // (`START CALL p(…)`: a run started)
-        "SET" | "RESET" | "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "DEALLOCATE" | "CLOSE" if !commented => {
+        "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" if !commented => {
             Some(Response::Execution(tag(&Kind::new(first.clone()), None)))
         }
-        "SHOW" if show_column(sql).is_some() => {
+        "SHOW" if show_column(sql).is_some() && crate::routines::show(sql).is_none() && !shows_create(sql) => {
             let (name, column) = show_column(sql)?;
             // (a setting a session may set, as SHOW says it everywhere: `set::now`; but the language, which a session here
             // reads as Pondra's SQL until it sets its own, whatever the node's: `set::own_language`)
@@ -1197,6 +1431,9 @@ fn session_command(sql: &str) -> Option<Response> {
         _ => None,
     }
 }
+
+/// Is `sql` a `SHOW CREATE …` (`objects::show_create`'s, which the front answers)? Two words read, nothing allocated.
+fn shows_create(sql: &str) -> bool { crate::text::first_word(sql).split_whitespace().nth(1).is_some_and(|w| w.eq_ignore_ascii_case("create")) }
 
 /// A `SHOW` that `session_command` answers: the setting's name, and the column its one row comes back in.
 /// Postgres names that column after the parameter (`SHOW TRANSACTION ISOLATION LEVEL` is
@@ -2605,7 +2842,7 @@ mod tests {
         };
         let cases = [("DISCARD ALL", "(everything)"), ("/* a pooler's */ discard all;", "(everything)"), ("DEALLOCATE ALL", "(all)"),
             ("DEALLOCATE PREPARE ALL", "(all)"), ("DEALLOCATE _pg3_0", "_pg3_0"), ("deallocate prepare P1", "p1"), (r#"DEALLOCATE "P1""#, "P1"),
-            (r#"DEALLOCATE "all""#, "all"), ("DISCARD TEMP", "-"), ("DEALLOCATE", "-"), ("SELECT 1", "-")];
+            (r#"DEALLOCATE "all""#, "all"), ("DISCARD TEMP", "-"), ("DEALLOCATE", "-"), ("SELECT 1", "-"), ("DROP TABLE t", "-"), ("-- a pooler's\ndeallocate x", "x")];
         for (sql, drops) in cases {
             assert_eq!(said(sql), drops, "{sql}");
         }
@@ -2707,5 +2944,93 @@ mod tests {
     fn arithmetic_leaves_what_it_cannot_read() {
         assert_eq!(typed("SELECT $1 + 1; SELECT 2", 1), [Type::TEXT]);
         assert_eq!(typed("NOT SQL $1 +", 1), [Type::TEXT]);
+    }
+
+    /// What a statement that sent no rows did, as its tag says it (`done`, L1): a counting kind's count from its status or its
+    /// write's `rows` (0 when it said none), a transaction's start and end, an installed statement's first word.
+    #[test]
+    fn a_statement_done_says_its_tag() {
+        use crate::answer::{Status, Txn};
+        let st = |kind: Option<&'static str>, said: serde_json::Value, rows: Option<u64>, txn: Option<Txn>| Status { said: Some(said), kind: kind.map(Kind::new), rows, txn, ..Default::default() };
+        let none = || serde_json::json!({});
+        let cases = [
+            (st(Some("INSERT"), serde_json::json!({"rows": 3}), None, None), "INSERT INTO t VALUES (1), (2), (3)", "Execution", "INSERT 0 3"),
+            (st(Some("UPDATE"), serde_json::json!({"rows": 2}), None, None), "UPDATE t SET a = 1", "Execution", "UPDATE 2"),
+            (st(Some("SELECT"), serde_json::json!({"rows": 5}), None, None), "CREATE TABLE u AS SELECT * FROM t", "Execution", "SELECT 5"),
+            (st(Some("MOVE"), none(), Some(4), None), "MOVE 4 IN c", "Execution", "MOVE 4"),
+            (st(Some("DELETE"), none(), None, None), "DELETE FROM t WHERE false", "Execution", "DELETE 0"),
+            (st(Some("CREATE TABLE"), none(), None, None), "CREATE TABLE u (a INT)", "Execution", "CREATE TABLE"),
+            (st(Some("SET"), none(), None, None), "SET x = 1", "Execution", "SET"),
+            (st(Some("BEGIN"), none(), None, Some(Txn::Started)), "BEGIN", "TransactionStart", "BEGIN"),
+            (st(Some("COMMIT"), none(), None, Some(Txn::Ended)), "COMMIT", "TransactionEnd", "COMMIT"),
+            (st(None, none(), None, None), "/* x */ create widget w", "Execution", "CREATE"),
+        ];
+        for (status, sql, variant, said) in cases {
+            let (v, t) = match done(&status, sql) {
+                Response::Execution(t) => ("Execution", t),
+                Response::TransactionStart(t) => ("TransactionStart", t),
+                Response::TransactionEnd(t) => ("TransactionEnd", t),
+                _ => panic!("{sql}: no command's answer"),
+            };
+            assert_eq!((v, pgwire::messages::response::CommandComplete::from(t).tag.as_str()), (variant, said), "{sql}");
+        }
+        assert!(matches!(done(&Default::default(), "-- only a comment"), Response::EmptyQuery));
+    }
+
+    /// Rows go out under their kind's tag where it counts and isn't SELECT (`rows_tag`); pgwire adds the count.
+    #[test]
+    fn rows_go_out_under_their_statements_tag() {
+        let t = |k: Option<&'static str>| rows_tag(k.map(Kind::new).as_ref());
+        assert_eq!(t(Some("FETCH")).as_deref(), Some("FETCH"));
+        assert_eq!(t(Some("INSERT")).as_deref(), Some("INSERT 0"));
+        for k in ["UPDATE", "DELETE", "MERGE"] {
+            assert_eq!(t(Some(k)).as_deref(), Some(k));
+        }
+        for k in [Some("SELECT"), Some("CALL"), Some("DO"), None] {
+            assert_eq!(t(k), None, "{k:?}");
+        }
+    }
+
+    /// A transaction's word is told apart by three letters first, then `text::control` (`controls`); a block, a run started
+    /// and COMMIT PREPARED are none.
+    #[test]
+    fn a_transactions_word_stays_on_the_chain() {
+        for sql in ["BEGIN", "begin;", "/* dbt */ commit;", "START TRANSACTION", "BEGIN ISOLATION LEVEL SERIALIZABLE", "END", "ABORT", "ROLLBACK TO SAVEPOINT a", "SAVEPOINT a", "RELEASE a"] {
+            assert!(controls(sql), "{sql}");
+        }
+        for sql in ["SELECT 1", "START CALL p()", "BEGIN IF 1 = 1 THEN SELECT 1; END IF; END", "COMMIT PREPARED 'x'", "INSERT INTO t VALUES (1)", "SHOW search_path", "DECLARE c CURSOR FOR SELECT 1", "EN", ""] {
+            assert!(!controls(sql), "{sql}");
+        }
+    }
+
+    /// The door answers a SHOW of a Postgres setting no session keeps and a word that does nothing here; SET, RESET, CLOSE and DEALLOCATE are the
+    /// statement path's (`set.rs`, `cursors.rs`), and a commented COMMIT, a block and a run started are no session command.
+    #[test]
+    fn the_door_answers_only_a_show_and_a_word_that_does_nothing() {
+        for sql in ["SET x = 1", "RESET x", "CLOSE c", "DEALLOCATE p", "SELECT 1", "/* dbt */ COMMIT", "BEGIN IF 1 = 1 THEN SELECT 1; END IF; END", "START CALL p()",
+                    "SHOW USERS", "SHOW CREATE TABLE t", "SHOW search_path", "SHOW ack", "SHOW TABLES"] {
+            assert!(session_command(sql).is_none(), "{sql}"); // (the front's SHOWs: `routines::show`, `set::show`, `objects::show_create`)
+        }
+        assert!(matches!(session_command("SHOW TRANSACTION ISOLATION LEVEL"), Some(Response::Query(_))));
+        assert!(matches!(session_command("COMMIT PREPARED 'x'"), Some(Response::Execution(_))));
+    }
+
+    /// What only Postgres says, said Pondra's way before the statement path reads it (`pg_said`): a plain statement borrowed and
+    /// its schema never asked; `version()`; the catalog's words rewritten, a write's too (H1), and said so.
+    #[test]
+    fn postgres_is_said_pondras_way_and_a_plain_statement_untouched() {
+        let (text, rewritten) = pg_said(" SELECT abalance FROM pgbench_accounts WHERE aid = 7; ", "ann", || unreachable!("no catalog: no schema asked"));
+        assert!(matches!(text, std::borrow::Cow::Borrowed("SELECT abalance FROM pgbench_accounts WHERE aid = 7")) && !rewritten);
+        let said = |sql: &str| {
+            let (text, rewritten) = pg_said(sql, "ann", || "public".to_string());
+            (text.into_owned(), rewritten)
+        };
+        assert_eq!(said("select version()"), ("SELECT 'PostgreSQL 16.0 (Pondra on Apache DataFusion)' AS version".to_string(), false));
+        assert_eq!(said("SELECT version() AS v, 1"), ("SELECT 'PostgreSQL 16.0 (Pondra on Apache DataFusion)' AS v, 1".to_string(), false)); // (no catalog word: owned, not `rewritten`)
+        assert_eq!(said("SELECT current_user"), ("SELECT 'ann' AS current_user".to_string(), true));
+        let (insert, rewritten) = said("INSERT INTO t SELECT current_user");
+        assert!(insert.contains("'ann'") && rewritten, "{insert}");
+        let (cast, rewritten) = said("SELECT 't'::regclass");
+        assert!(cast.contains("pondra_regclass('t')") && rewritten, "{cast}");
     }
 }
