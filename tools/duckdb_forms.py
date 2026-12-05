@@ -153,6 +153,8 @@ FORMS = {
     "struct_insert": "SELECT struct_insert({'a': 1}, b := 2) AS b, struct_insert(s, c := id) AS c FROM t WHERE id < 2",
     "age, Postgres's too": "SELECT age(TIMESTAMP '2026-12-01', TIMESTAMP '2026-01-01') AS a, age(TIMESTAMP '2026-12-01 10:00', TIMESTAMP '2026-01-15 12:00') AS b, age(DATE '2026-01-15', DATE '2026-03-01') AS c",
     "string_split_regex": "SELECT string_split_regex('a1b2c', '[0-9]') AS a, string_split_regex('abc', '') AS b, string_split_regex('', ',') AS c",
+    "prefix alias x: expr": "SELECT d: id * 2 FROM u",
+    "prefix alias in FROM": "SELECT v.id FROM v: u",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
@@ -160,8 +162,6 @@ FORMS = {
 # the rest, 2027-03-01 what the duckdb2 review put after 1.0, 2027-06-01 where Postgres's meaning is kept on purpose.
 GAPS = {
     "POSITIONAL JOIN": ("SELECT * FROM u POSITIONAL JOIN w", "2027-01-15", "refused", "refused by name with the row_number() form to write: a table's rows have no order of their own here (it was read as `u AS positional JOIN w`, every row with every row, until D1)"),
-    "prefix alias x: expr": ("SELECT d: id * 2 FROM u", "2026-12-15", "refused", "DuckDB 1.2's `name: expr` in a SELECT list"),
-    "prefix alias in FROM": ("SELECT v.id FROM v: u", "2026-12-15", "refused", "DuckDB 1.2's `name: table` in a FROM"),
     "positional column #1": ("SELECT #1, #2 FROM u", "2027-01-15", "refused", "`#n` for the n-th column"),
     "list_reduce": ("SELECT list_reduce([1,2,3], (a, b) -> a + b) AS d", "2027-01-15", "refused", "list_reduce: DataFusion's lambdas take one value"),
     "IN a list": ("SELECT 2 IN [1, 2] AS a", "2027-01-15", "refused", "x IN [list]"),

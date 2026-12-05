@@ -34,3 +34,20 @@ query I
 SELECT x * 10 AS big FROM f WHERE big > 20 ORDER BY big
 ----
 50
+
+# DuckDB 1.2's prefix aliases
+query IT
+SELECT d: 1 + 2, e: 'x'
+----
+3 x
+
+query I
+SELECT v.n FROM v: (SELECT 1 AS n)
+----
+1
+
+query I
+SELECT d: n * 2 FROM (VALUES (1), (2)) AS t(n) ORDER BY d
+----
+2
+4
