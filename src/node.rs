@@ -1620,6 +1620,37 @@ mod tests {
         .await
     }
 
+    /// 12-04 audit M1: an EMIT FINAL view that slides (HOP) waits for every node to know format 14 (`format::WINDOWS`): a
+    /// node from before reads it as a tumbling window and writes wrong rows. A tumbling one doesn't wait.
+    #[tokio::test]
+    async fn a_sliding_window_waits_for_every_node_to_know_its_format() {
+        crate::auth::as_node(async {
+            let url = format!("memory://windows-format-{}", uuid::Uuid::new_v4().simple());
+            let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = crate::node::start_app(lake.clone(), alone, None, &crate::node::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.map_err(|e| (crate::codes::of(&e), format!("{e:#}"))) }
+            };
+            run("CREATE TABLE clicks (u VARCHAR, ts TIMESTAMP)").await.unwrap();
+            const HOP: &str = "CREATE MATERIALIZED VIEW per5 AS SELECT window_start AS w, u, count(*) AS n FROM clicks GROUP BY u, HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL";
+            crate::format::as_if_a_node_knew(&lake, crate::format::WINDOWS - 1);
+            let (code, msg) = run(HOP).await.unwrap_err();
+            assert_eq!(code, "0A000", "{msg}");
+            assert!(msg.contains("format 14"), "{msg}");
+            run("CREATE MATERIALIZED VIEW per1 AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, u, count(*) AS n FROM clicks GROUP BY 1, 2 EMIT FINAL").await
+                .unwrap_or_else(|e| panic!("a tumbling window: {e:?}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::WINDOWS, "and the lake stays where that node reads it");
+            crate::format::as_if_a_node_knew(&lake, crate::format::WINDOWS);
+            run(HOP).await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::WINDOWS, "every node knows the format: the window slides");
+        })
+        .await
+    }
+
     /// 12-01 audit M8: a table's, a view's or a schema's own meaning is kept on its catalog entry, which a node from before
     /// drops when it writes the entry again, so it waits for every node to know format 12; a column's meaning does not.
     #[tokio::test]
@@ -1903,6 +1934,36 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// 12-04 audit L4: an attached lake's view with measures is one its asker sees by grants naming it, as a read of it asks
+    /// (`Scope::sees_named`): this lake's ON ALL TABLES shows none of it, even with the table under it granted by name.
+    #[tokio::test]
+    async fn an_attached_lakes_view_with_measures_takes_grants_naming_it() {
+        use crate::front::Host;
+        use crate::users::{Access, Grant, On};
+        crate::auth::as_node(async {
+            let ((app, _marks), (other, _its)) = (lake_app().await, lake_app().await);
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE orders (region VARCHAR, amount BIGINT)", "CREATE VIEW sales AS SELECT region, sum(amount) AS MEASURE revenue FROM orders"] {
+                crate::write::on_node(&other, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            app.lake.attach("shop", other.lake.clone()).unwrap();
+            let seen = |on: Vec<On>| {
+                let grants = on.into_iter().map(|on| Grant { privilege: "select".into(), on, columns: vec![], rows: None }).collect();
+                let host = crate::host::Asking::of(&app.lake, &crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(grants))));
+                async move {
+                    let mut names: Vec<String> = host.measure_views("SELECT region, MEASURE(revenue) FROM shop.sales GROUP BY region").await.unwrap().keys().cloned().collect();
+                    names.sort();
+                    names
+                }
+            };
+            let whole = crate::host::Asking::of(&app.lake, &node.scope).measure_views("SELECT * FROM shop.sales").await.unwrap();
+            assert!(whole.contains_key("shop.sales") && whole.contains_key("shop.public.sales"), "{:?}", whole.keys());
+            assert!(seen(vec![On::Lake, On::Table("shop.orders".into())]).await.is_empty(), "this lake's ON ALL TABLES shows none of another's");
+            assert_eq!(seen(vec![On::Table("shop.sales".into())]).await, ["shop.public.sales", "shop.sales"], "granted by name, under both its names");
         })
         .await
     }
