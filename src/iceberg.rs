@@ -9,7 +9,7 @@
 //! rewritten. Pondra's Parquet files carry each column's Iceberg field id (`tier.rs`, `field_ids`);
 //! files written before round 26 carry none, so the metadata also maps columns by name
 //! (`schema.name-mapping.default`).
-use crate::delta::{columns, file_ranges, Column, Range};
+use crate::delta::{columns, file_ranges, publishable, state_key, Column, Parts, Range};
 use crate::store::*;
 use crate::write_outside::bound_bytes;
 use anyhow::{Context, Result};
@@ -20,6 +20,11 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 const HISTORY: usize = 100; // snapshots (and metadata files) kept
+
+/// A snapshot's summary key for the version of ours its publish read (`delta::publish_named`'s `at`): the table as Pondra held
+/// it then, which the snapshot showed up to a tier round behind. A rollback to the snapshot restores that version
+/// (`rollback`; redesign step 14a). Kept with the snapshot, so it goes when the snapshot does.
+pub(crate) const OURS: &str = "pondra.version";
 
 /// The Iceberg metadata's records in the catalog (`records`).
 /// Iceberg's metadata a table publishes: open-format files Pondra writes but never reads (`store::Published`).
@@ -78,6 +83,22 @@ pub(crate) struct Published {
     /// the readers already reading them. (0: published before this was kept, or never let a file go.)
     #[serde(default)]
     listed_from: u64,
+}
+
+impl Published {
+    /// Do the inline files (their paths and rows, and the rows deleted from them) differ from those its last version listed?
+    fn inline_changed(&self, inline: &[DataFile]) -> bool {
+        let (inlined, deleted) = inline_of(inline);
+        self.inline.is_none() != inline.is_empty() || self.inlined != inlined || self.deleted != deleted
+    }
+
+    /// Was it published somewhere else than `here` (`location`)?
+    fn moved(&self, here: &str) -> bool { !self.location.is_empty() && self.location.trim_end_matches('/') != here.trim_end_matches('/') }
+}
+
+/// Inline files as a version records them (`Published::inlined`, `deleted`).
+fn inline_of(inline: &[DataFile]) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
+    (inline.iter().map(|f| (f.path.clone(), f.rows)).collect(), inline.iter().filter(|f| f.deleted > 0).map(|f| (f.path.clone(), f.deleted)).collect())
 }
 
 /// An Iceberg manifest this lake wrote.
@@ -248,9 +269,19 @@ fn avro_of(parts: &[Part]) -> Vec<Value> {
     }).collect()
 }
 
-/// A file's partition record under its spec's fields, Avro-encoded, from its partition value (`DataFile::part`: the
-/// text `partition::split` gives it, a value a field).
-fn record_of(parts: &[Part], part: &str) -> Result<Vec<u8>> {
+/// A partition value as a manifest holds it: none, a string, a boolean, or a whole number (an int or a long: a date as days,
+/// a timestamp as microseconds, a transform's result).
+#[derive(Clone, Debug, PartialEq)]
+enum Pv {
+    Null,
+    Text(String),
+    Bool(bool),
+    Long(i64),
+}
+
+/// A file's partition values under its spec's fields, from its partition value (`DataFile::part`: the text
+/// `partition::split` gives it, a value a field).
+fn values_of(parts: &[Part], part: &str) -> Result<Vec<Pv>> {
     use crate::partition::Transform;
     use datafusion::arrow::array::{AsArray, StringArray};
     use datafusion::arrow::datatypes::{Date32Type, TimestampMicrosecondType};
@@ -259,34 +290,53 @@ fn record_of(parts: &[Part], part: &str) -> Result<Vec<u8>> {
     }
     let values = crate::partition::values(part, parts.len());
     anyhow::ensure!(values.len() == parts.len(), "a file's part {part} holds {} values, its spec {} fields", values.len(), parts.len());
-    let mut b = vec![];
-    for (p, v) in parts.iter().zip(&values) {
+    parts.iter().zip(&values).map(|(p, v)| {
         if v == "null" {
-            b.push(0); // (the union's null)
-            continue;
+            return Ok(Pv::Null);
         }
-        long(&mut b, 1);
         let text: datafusion::arrow::array::ArrayRef = std::sync::Arc::new(StringArray::from(vec![v.as_str()]));
         let micros = |a: datafusion::arrow::array::ArrayRef| a.as_primitive::<TimestampMicrosecondType>().value(0);
         let whole = || -> Result<i64> { v.parse::<i64>().with_context(|| format!("a part's value {v} is not a whole number")) };
-        match (&p.transform, &p.dt) {
-            (Transform::Identity | Transform::Truncate(_), DataType::Utf8) => bytes(&mut b, v.as_bytes()),
-            (Transform::Identity, DataType::Boolean) => b.push((v == "true") as u8),
-            (Transform::Identity | Transform::Truncate(_), DataType::Int32 | DataType::Int64) | (Transform::Bucket(_), _) => long(&mut b, whole()?),
-            (Transform::Identity, DataType::Date32) => long(&mut b, datafusion::arrow::compute::cast(&text, &p.dt)?.as_primitive::<Date32Type>().value(0) as i64),
-            (Transform::Identity, _) => long(&mut b, micros(datafusion::arrow::compute::cast(&text, &p.dt)?)),
+        Ok(match (&p.transform, &p.dt) {
+            (Transform::Identity | Transform::Truncate(_), DataType::Utf8) => Pv::Text(v.clone()),
+            (Transform::Identity, DataType::Boolean) => Pv::Bool(v == "true"),
+            (Transform::Identity | Transform::Truncate(_), DataType::Int32 | DataType::Int64) | (Transform::Bucket(_), _) => Pv::Long(whole()?),
+            (Transform::Identity, DataType::Date32) => Pv::Long(datafusion::arrow::compute::cast(&text, &p.dt)?.as_primitive::<Date32Type>().value(0) as i64),
+            (Transform::Identity, _) => Pv::Long(micros(datafusion::arrow::compute::cast(&text, &p.dt)?)),
             (Transform::Time(unit), _) => {
                 use chrono::Datelike;
                 let us = micros(datafusion::arrow::compute::cast(&text, &DataType::Timestamp(TimeUnit::Microsecond, None))?);
                 let d = chrono::DateTime::from_timestamp_micros(us).context("a time out of range")?.naive_utc();
-                long(&mut b, match *unit {
+                Pv::Long(match *unit {
                     "year" => d.year() as i64 - 1970,
                     "month" => (d.year() as i64 - 1970) * 12 + d.month0() as i64,
                     "day" => us.div_euclid(86_400_000_000),
                     _ => us.div_euclid(3_600_000_000),
-                });
+                })
             }
             (Transform::Truncate(_), _) => anyhow::bail!("truncate of a {} isn't published", p.dt),
+        })
+    }).collect()
+}
+
+/// A file's partition record under its spec's fields, Avro-encoded (`values_of`).
+fn record_of(parts: &[Part], part: &str) -> Result<Vec<u8>> {
+    let mut b = vec![];
+    for v in values_of(parts, part)? {
+        match v {
+            Pv::Null => b.push(0), // (the union's null)
+            Pv::Text(s) => {
+                long(&mut b, 1);
+                bytes(&mut b, s.as_bytes());
+            }
+            Pv::Bool(x) => {
+                long(&mut b, 1);
+                b.push(x as u8);
+            }
+            Pv::Long(n) => {
+                long(&mut b, 1);
+                long(&mut b, n);
+            }
         }
     }
     Ok(b)
@@ -294,20 +344,19 @@ fn record_of(parts: &[Part], part: &str) -> Result<Vec<u8>> {
 
 /// The table's next Iceberg version, if its files changed (or `named`: another engine's commit
 /// is in them, and its version carries that engine's snapshot id); returns the new state to record.
-pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&Named<'_>>) -> Result<Option<(String, Vec<u8>)>> {
+pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&Named<'_>>, at: u64) -> Result<Option<(String, Vec<u8>)>> {
     let Some(fields) = fields(meta) else { return Ok(None) }; // a type Iceberg can't carry
     let Some(parts) = crate::delta::publishable(lake, meta).await? else { return Ok(None) };
     let cols = columns(meta);
     let key = crate::delta::state_key(table, "iceberg");
     let mut st: Published = lake.cat.get(&key).await?.unwrap_or_default();
     let here = lake.full(&format!("data/{}", meta.folder(table)));
-    let moved = !st.location.is_empty() && st.location.trim_end_matches('/') != here.trim_end_matches('/');
+    let moved = st.moved(&here);
     let stale = if moved { forget(&mut st) } else { vec![] };
-    let inlined: BTreeMap<String, u64> = parts.inline.iter().map(|f| (f.path.clone(), f.rows)).collect();
-    let deleted: BTreeMap<String, u64> = parts.inline.iter().filter(|f| f.deleted > 0).map(|f| (f.path.clone(), f.deleted)).collect();
+    let (inlined, deleted) = inline_of(&parts.inline);
     let fresh: Vec<&crate::manifest::Manifest> = parts.manifests.iter().filter(|m| !st.manifests.contains_key(&m.path)).collect();
     let went: Vec<String> = st.manifests.keys().filter(|p| !parts.manifests.iter().any(|m| m.path == **p)).cloned().collect();
-    let inline_changed = st.inline.is_none() != parts.inline.is_empty() || st.inlined != inlined || st.deleted != deleted;
+    let inline_changed = st.inline_changed(&parts.inline);
     let layout = Layout::of(meta);
     let shape = std::hash::BuildHasher::hash_one(&std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default(),
         json!([fields, layout.spec(), layout.sort, layout.keys, meta.columns().map(|(c, _)| meta.name_of(c)).collect::<Vec<_>>(), meta.properties]).to_string()); // (a rename, say)
@@ -316,7 +365,7 @@ pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&
     }
     if st.uuid.is_empty() {
         // (a table another engine's staged create made keeps the uuid it was given: the job that made it, `iceberg_rest::made`)
-        st.uuid = meta.made_by.as_deref().and_then(|j| j.strip_prefix(MADE)).map_or_else(|| uuid::Uuid::new_v4().to_string(), String::from);
+        st.uuid = meta.made_by.as_deref().and_then(|j| j.strip_prefix(MADE)).map_or_else(|| crate::table_formats::outside_id(&lake.url, table, meta.made, "iceberg"), String::from);
     }
     let (dir, now, mut v) = (metadata_dir(meta.folder(table)), crate::log::now_ms(), st.version + 1);
     // (a version already there was written by an attempt that crashed before recording it: it's
@@ -414,7 +463,8 @@ pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&
         _ => "overwrite",
     };
     let mut summary = named.map(|n| n.summary.clone()).unwrap_or_default(); // (the writer's own keys, `pondra.job` say)
-    for (k, val) in [("operation", op.to_string()), ("added-data-files", added.to_string()), ("total-data-files", files.to_string()), ("total-records", rows.to_string())] {
+    // (and the version of ours it stands for, `OURS`: what a rollback to it restores)
+    for (k, val) in [("operation", op.to_string()), ("added-data-files", added.to_string()), ("total-data-files", files.to_string()), ("total-records", rows.to_string()), (OURS, at.to_string())] {
         summary.insert(k.into(), val.into());
     }
     let mut snapshot = json!({"snapshot-id": id, "sequence-number": v, "timestamp-ms": now, "manifest-list": lake.full(&list), "schema-id": 0, "summary": summary});
@@ -851,6 +901,222 @@ fn reaching_back(snapshots: &[(Value, String)], from: u64, now: u64, retain_ms: 
     &snapshots[first..]
 }
 
+// ---------------------------------------------------------------- scan planning from the catalog (redesign step 14)
+
+/// A scan's plan as the REST catalog's `planTableScan` answers it: the files of the snapshot asked (the current one when
+/// none is), each a file-scan task naming the position-delete files that delete its rows, the scan's filter its residual
+/// (the client filters the rows it reads by it). The current snapshot, while the table's files are those it published, is
+/// answered from the catalog's record of them (`in_step`), reading no Iceberg manifest, its files pruned by the filter; another
+/// from the manifests it lists, every file. A client that plans on the server (PyIceberg 0.12, Iceberg's Java library from 1.11) so reads no
+/// manifest of ours.
+pub(crate) async fn plan(lake: &Lake, table: &str, asked: &Value) -> Result<Value, Refusal> {
+    if !asked["start-snapshot-id"].is_null() {
+        return Err(bad(format!("an incremental scan of {table} (start-snapshot-id): plan the scan of each snapshot instead")));
+    }
+    let failed = |e: anyhow::Error| refused(500, "ServiceFailureException", crate::ext::said(&e));
+    let no_table = || refused(404, "NoSuchTableException", format!("no table {table}"));
+    let st: Published = lake.cat.get(&state_key(table, "iceberg")).await.map_err(failed)?.filter(|p: &Published| p.version > 0).ok_or_else(no_table)?;
+    let meta = lake.table_meta_if(table).await.map_err(failed)?.ok_or_else(no_table)?;
+    let current = st.snapshots.last().and_then(|(s, _)| s["snapshot-id"].as_i64());
+    let id = asked["snapshot-id"].as_i64().or(current);
+    let (layout, filter) = (Layout::of(&meta), Some(&asked["filter"]).filter(|f| !f.is_null()));
+    if id == current {
+        if let Some(parts) = in_step(lake, table, &meta, &st).await.map_err(failed)? {
+            let case = asked["case-sensitive"].as_bool().unwrap_or(true);
+            return from_record(lake, &meta, &layout, &parts, filter, case).await.map_err(failed);
+        }
+    }
+    let (_, list) = st.snapshots.iter().find(|(s, _)| s["snapshot-id"].as_i64() == id).ok_or_else(|| bad(format!("{table} has no snapshot {}", id.map_or("at all".into(), |i| i.to_string()))))?;
+    from_manifests(lake, &layout, list, filter).await.map_err(failed)
+}
+
+/// The table's files as the catalog records them, if they are still those its last version published: its manifests of
+/// ours, its inline files and their deleted rows, in the same place.
+async fn in_step(lake: &Lake, table: &str, meta: &TableMeta, st: &Published) -> Result<Option<Parts>> {
+    let Some(parts) = publishable(lake, meta).await? else { return Ok(None) };
+    let same = parts.manifests.len() == st.manifests.len() && parts.manifests.iter().all(|m| st.manifests.contains_key(&m.path));
+    Ok((same && !st.moved(&lake.full(&format!("data/{}", meta.folder(table)))) && !st.inline_changed(&parts.inline)).then_some(parts))
+}
+
+/// The plan from the catalog's record of the table's files (`plan`): those the filter may match by their ranges and
+/// partitions, as a query's are found (`manifest::pruned`, the inline files being the table's own); each file's delete
+/// files those it names.
+async fn from_record(lake: &Lake, meta: &TableMeta, layout: &Layout, parts: &Parts, filter: Option<&Value>, case: bool) -> Result<Value> {
+    let schema = meta.schema()?;
+    let filters: Vec<datafusion::prelude::Expr> = filter.and_then(|f| pruning(meta, &schema, f, case)).into_iter().collect();
+    let files = crate::manifest::pruned(lake, meta, Some(&parts.manifests), &filters, &schema).await?;
+    let mut plan = Plan::default();
+    for f in &files {
+        crate::file_formats::published(f)?; // (a file kept in another format: no client reads it as Parquet)
+        let spec = layout.id_of(f.spec);
+        let fields = layout.parts_of(spec);
+        let partition: Vec<Value> = fields.iter().zip(values_of(fields, &f.part)?).map(|(p, v)| json_of(p, &v)).collect();
+        let mut named = vec![];
+        for d in &f.deletes {
+            if let crate::scan::Delete::Positions { path, rows, bytes, .. } = d {
+                let full = lake.full(path);
+                named.push(plan.delete(&full, || content_file("position-deletes", spec, &partition, &full, *rows, *bytes)));
+            }
+        }
+        plan.task(content_file("data", spec, &partition, &lake.full(&f.path), f.rows, f.bytes), named, filter);
+    }
+    Ok(plan.answer())
+}
+
+/// A scan's filter (Iceberg's JSON expression) as a filter on the table's stored columns, to prune its files by:
+/// each side of an AND that can be said (so the files kept are a superset of those it matches), anything else said in
+/// full (`said`) or not at all. None: every file.
+fn pruning(meta: &TableMeta, schema: &datafusion::arrow::datatypes::SchemaRef, e: &Value, case: bool) -> Option<datafusion::prelude::Expr> {
+    if e["type"] == "and" {
+        return match (pruning(meta, schema, &e["left"], case), pruning(meta, schema, &e["right"], case)) {
+            (Some(l), Some(r)) => Some(l.and(r)),
+            (l, r) => l.or(r),
+        };
+    }
+    said(meta, schema, e, case)
+}
+
+/// `e` in full as a filter on stored columns, if it can be said: a comparison a file's range decides the same way for
+/// Iceberg as for SQL (=, <, <=, >, >=, IN: a NULL matches none), of a column by its name and a value of its type, and an
+/// AND or an OR of such. Not NOT, !=, NOT IN (Iceberg's match a NULL), a NaN's or a prefix's test, a transform's term.
+fn said(meta: &TableMeta, schema: &datafusion::arrow::datatypes::SchemaRef, e: &Value, case: bool) -> Option<datafusion::prelude::Expr> {
+    use datafusion::prelude::{lit, Expr};
+    if *e == Value::Bool(false) || e["type"] == "false" {
+        return Some(lit(false));
+    }
+    let kind = e["type"].as_str()?;
+    if let Some(op) = match kind {
+        "and" => Some(Expr::and as fn(Expr, Expr) -> Expr),
+        "or" => Some(Expr::or as fn(Expr, Expr) -> Expr),
+        _ => None,
+    } {
+        return Some(op(said(meta, schema, &e["left"], case)?, said(meta, schema, &e["right"], case)?));
+    }
+    let name = e["term"].as_str()?;
+    let list = meta.column_list();
+    let c = list.stored_order().find(|c| if case { c.name == name } else { c.name.eq_ignore_ascii_case(name) })?;
+    let t = schema.field_with_name(&c.stored).ok()?.data_type().clone();
+    let value = |v: &Value| -> Option<Expr> {
+        let text = match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => return None,
+        };
+        Some(lit(datafusion::common::ScalarValue::try_from_string(text, &t).ok()?))
+    };
+    let column = Expr::Column(datafusion::common::Column::new_unqualified(c.stored.clone()));
+    Some(match kind {
+        "eq" => column.eq(value(&e["value"])?),
+        "lt" => column.lt(value(&e["value"])?),
+        "lt-eq" => column.lt_eq(value(&e["value"])?),
+        "gt" => column.gt(value(&e["value"])?),
+        "gt-eq" => column.gt_eq(value(&e["value"])?),
+        "in" => column.in_list(e["values"].as_array()?.iter().map(value).collect::<Option<Vec<_>>>()?, false),
+        _ => return None,
+    })
+}
+
+/// The plan from the Iceberg manifests a snapshot lists (its manifest list `list`, a path in the lake): a position-delete
+/// file applies to the data files of its spec and partition added at or before its sequence number, as Iceberg has it.
+async fn from_manifests(lake: &Lake, layout: &Layout, list: &str, filter: Option<&Value>) -> Result<Value> {
+    let manifests = crate::avro::records(&lake.object(list).await?)?;
+    let read = futures::future::try_join_all(manifests.iter().map(async |m| -> Result<Vec<Value>> {
+        let path = inside(lake, m["manifest_path"].as_str().unwrap_or_default()).context("a manifest outside the lake")?;
+        crate::avro::records(&lake.object(&path).await?)
+    })).await?;
+    let (mut data, mut deletes) = (vec![], vec![]); // (spec, sequence number, file)
+    for (m, entries) in manifests.iter().zip(&read) {
+        let spec = m["partition_spec_id"].as_i64().unwrap_or(0) as i32;
+        let fields = layout.parts_of(spec);
+        for e in entries.iter().filter(|e| e["status"].as_i64() != Some(2)) {
+            let d = &e["data_file"];
+            let seq = e["sequence_number"].as_u64().or_else(|| m["sequence_number"].as_u64()).unwrap_or(0); // (none: the manifest's)
+            let partition: Vec<Value> = fields.iter().map(|p| json_of(p, &raw(&d["partition"][&p.name]))).collect();
+            let (path, rows, bytes) = (d["file_path"].as_str().unwrap_or_default(), d["record_count"].as_u64().unwrap_or(0), d["file_size_in_bytes"].as_u64().unwrap_or(0));
+            match d["content"].as_i64().unwrap_or(0) {
+                0 => data.push((spec, seq, content_file("data", spec, &partition, path, rows, bytes))),
+                1 => deletes.push((spec, seq, content_file("position-deletes", spec, &partition, path, rows, bytes))),
+                _ => anyhow::bail!("{path}: an equality-delete file, which Pondra's snapshots don't list"),
+            }
+        }
+    }
+    let mut plan = Plan::default();
+    for (spec, seq, file) in data {
+        let mut named = vec![];
+        for (s, q, d) in &deletes {
+            if *s == spec && *q >= seq && d["partition"] == file["partition"] {
+                named.push(plan.delete(d["file-path"].as_str().unwrap_or_default(), || d.clone()));
+            }
+        }
+        plan.task(file, named, filter);
+    }
+    Ok(plan.answer())
+}
+
+/// A plan as it is put together: its file-scan tasks, and the delete files they name, each listed once (by its place).
+#[derive(Default)]
+struct Plan {
+    tasks: Vec<Value>,
+    deletes: Vec<Value>,
+    at: std::collections::HashMap<String, usize>,
+}
+
+impl Plan {
+    /// The place in the plan's delete files of the one at `path` (`file` gives it, the first time).
+    fn delete(&mut self, path: &str, file: impl FnOnce() -> Value) -> usize {
+        *self.at.entry(path.to_string()).or_insert_with(|| {
+            self.deletes.push(file());
+            self.deletes.len() - 1
+        })
+    }
+
+    fn task(&mut self, data: Value, deletes: Vec<usize>, filter: Option<&Value>) {
+        let mut task = json!({"data-file": data});
+        if !deletes.is_empty() {
+            task["delete-file-references"] = json!(deletes);
+        }
+        if let Some(f) = filter {
+            task["residual-filter"] = f.clone();
+        }
+        self.tasks.push(task);
+    }
+
+    fn answer(self) -> Value { json!({"status": "completed", "delete-files": self.deletes, "file-scan-tasks": self.tasks}) }
+}
+
+/// A data or delete file as the REST catalog's plans name it.
+fn content_file(content: &str, spec: i32, partition: &[Value], path: &str, rows: u64, bytes: u64) -> Value {
+    json!({"spec-id": spec, "partition": partition, "content": content, "file-path": path, "file-format": "parquet", "file-size-in-bytes": bytes, "record-count": rows})
+}
+
+/// A partition value as the REST catalog's JSON has it (Iceberg's single-value serialization): a date (a date's identity,
+/// or a day) as `2024-01-31`, a timestamp's identity as `2024-01-31T10:00:00.000001` (`+00:00` with a zone), the rest as they are.
+fn json_of(p: &Part, v: &Pv) -> Value {
+    use crate::partition::Transform;
+    let day = |n: i64| chrono::DateTime::from_timestamp(n * 86_400, 0).map_or(Value::Null, |t| json!(t.format("%Y-%m-%d").to_string()));
+    match (v, &p.transform, &p.dt) {
+        (Pv::Null, ..) => Value::Null,
+        (Pv::Text(s), ..) => json!(s),
+        (Pv::Bool(b), ..) => json!(b),
+        (Pv::Long(n), Transform::Time("day"), _) | (Pv::Long(n), Transform::Identity, DataType::Date32) => day(*n),
+        (Pv::Long(n), Transform::Identity, DataType::Timestamp(_, zone)) => chrono::DateTime::from_timestamp_micros(*n).map_or(Value::Null, |t| {
+            json!(format!("{}{}", t.format("%Y-%m-%dT%H:%M:%S%.6f"), if zone.is_some() { "+00:00" } else { "" }))
+        }),
+        (Pv::Long(n), ..) => json!(n),
+    }
+}
+
+/// A partition value as a manifest's record holds it, read back (`crate::avro::records`).
+fn raw(v: &Value) -> Pv {
+    match v {
+        Value::String(s) => Pv::Text(s.clone()),
+        Value::Bool(b) => Pv::Bool(*b),
+        Value::Number(n) => n.as_i64().map_or(Pv::Null, Pv::Long),
+        _ => Pv::Null,
+    }
+}
+
 // ---------------------------------------------------------------- other engines' appends (ADR-028)
 
 /// Another engine's commit whose version is being published: its snapshot id, and its summary's
@@ -928,17 +1194,22 @@ pub(crate) fn bad(message: String) -> Refusal { refused(400, "BadRequestExceptio
 pub(crate) fn conflict(message: String) -> Refusal { refused(409, "CommitFailedException", message) }
 
 /// A rollback, main set to an older snapshot alone (Spark's `rollback_to_snapshot`, `set_current_snapshot`,
-/// `rollback_to_timestamp`; PyIceberg's `manage_snapshots`), as the snapshot and its time: the door takes it as Pondra's
-/// `RESTORE TABLE … TO TIMESTAMP AS OF` that time, the table as it was then (the Iceberg review's I6). None: the commit
-/// asks something else.
-pub(crate) fn rollback(meta: &Value, asked: &Value) -> Option<Result<(i64, i64), Refusal>> {
+/// `rollback_to_timestamp`; PyIceberg's `manage_snapshots`), as the snapshot and what the door restores for it, Pondra's
+/// `RESTORE TABLE … TO` that (the Iceberg review's I6): the version of ours the snapshot was published at (`OURS`, redesign
+/// step 14a), the table as Pondra held it then, which the snapshot showed up to a tier round behind; or, for a snapshot
+/// published before that was kept, its time. None: the commit asks something else.
+pub(crate) fn rollback(meta: &Value, asked: &Value) -> Option<Result<(i64, String), Refusal>> {
     let [u] = asked["updates"].as_array()?.as_slice() else { return None };
     if u["action"] != "set-snapshot-ref" || u["ref-name"] != "main" {
         return None;
     }
     let to = u["snapshot-id"].as_i64()?;
-    let at = meta["snapshots"].as_array().into_iter().flatten().find(|s| s["snapshot-id"].as_i64() == Some(to)).and_then(|s| s["timestamp-ms"].as_i64());
-    Some(at.map(|ms| (to, ms)).ok_or_else(|| bad(format!("a rollback to snapshot {to}: not one the table lists (it lists those whose files are still there)"))))
+    let snapshot = meta["snapshots"].as_array().into_iter().flatten().find(|s| s["snapshot-id"].as_i64() == Some(to));
+    let ours = snapshot.and_then(|s| s["summary"][OURS].as_str()?.parse::<u64>().ok()).map(|v| format!("VERSION AS OF {v}"));
+    // (to the end of that millisecond: a snapshot's time is when it was published, at or after its commit, which Pondra keeps
+    // to the microsecond)
+    let then = || snapshot.and_then(|s| s["timestamp-ms"].as_i64()).map(|ms| format!("TIMESTAMP AS OF to_timestamp_micros({})", ms * 1000 + 999));
+    Some(ours.or_else(then).map(|back| (to, back)).ok_or_else(|| bad(format!("a rollback to snapshot {to}: not one the table lists (it lists those whose files are still there)"))))
 }
 
 /// A commit that asks what Pondra's SQL does another way, refused naming that way (the Iceberg review's I6): a replace
@@ -1100,7 +1371,7 @@ async fn parse(lake: &Lake, table: &str, meta: &Value, asked: &Value) -> Result<
         }
     }
     if let (true, Some(to)) = (snapshots.is_empty(), main) {
-        return Err(bad(format!("a rollback to snapshot {to} in a transaction: Pondra takes a rollback on its own, as RESTORE TABLE {table} TO TIMESTAMP AS OF that snapshot's time (`rollback`), not with other changes")));
+        return Err(bad(format!("a rollback to snapshot {to} in a transaction: Pondra takes a rollback on its own, as RESTORE TABLE {table} TO the version that snapshot was published at (`rollback`), not with other changes")));
     }
     let s = snapshots.last().cloned().ok_or_else(|| bad("a commit with no snapshot: other engines append to Pondra's tables and change their rows".into()))?;
     let id = s["snapshot-id"].as_i64().ok_or_else(|| bad("a snapshot without its snapshot-id".into()))?;
@@ -1504,5 +1775,84 @@ mod tests {
         assert_eq!(seqs(4, 100_000, 60_000), [4, 5], "long past: as the metadata lists them");
         assert_eq!(seqs(4, 50_000, 0), [4, 5], "no retention: a file let go is gone at once");
         assert_eq!(seqs(0, 100_000, 60_000), [1, 2, 3, 4, 5]);
+    }
+
+    /// A plan from the catalog's record names the files, deletes and partitions the version's manifests list: a delete file
+    /// once, named by the file it deletes from only; a date's partition as a date. A change since the version: not in step.
+    #[tokio::test]
+    async fn a_plan_from_the_record_is_the_plan_from_the_versions_manifests() {
+        let lake = Lake::open(&format!("memory://plan-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let mut meta = TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into()), ("day".into(), "Date32".into())], ..Default::default() });
+        meta.partition = Some("day".into());
+        // (a delete file holds one partition's deletes, as the files it names do)
+        let file = |name: &str, day: &str, by: Option<&str>| DataFile {
+            path: format!("data/t/data/{name}.parquet"), rows: 3, bytes: 100, part: day.into(), deleted: by.is_some() as u64,
+            deletes: by.map(|d| crate::scan::Delete::Positions { path: format!("data/t/data/{d}.parquet"), file: lake.full(&format!("data/t/data/{name}.parquet")), rows: 1, bytes: 10 }).into_iter().collect(),
+            ..Default::default()
+        };
+        meta.files = vec![file("a", "2024-01-31", Some("d")), file("b", "2024-01-31", None), file("c", "2024-02-01", Some("d2"))];
+        let (_, state) = publish(&lake, "t", &meta, None, 1).await.unwrap().unwrap();
+        let st: Published = serde_json::from_slice(&state).unwrap();
+        let layout = Layout::of(&meta);
+        let parts = in_step(&lake, "t", &meta, &st).await.unwrap().expect("the record is the version's");
+        let filter = json!({"type": "eq", "term": "id", "value": 1});
+        let sorted = |mut v: Value| {
+            v["file-scan-tasks"].as_array_mut().unwrap().sort_by_key(|t| t["data-file"]["file-path"].as_str().unwrap().to_string());
+            v
+        };
+        let record = sorted(from_record(&lake, &meta, &layout, &parts, Some(&filter), true).await.unwrap());
+        let listed = sorted(from_manifests(&lake, &layout, &st.snapshots.last().unwrap().1, Some(&filter)).await.unwrap());
+        assert_eq!(record["delete-files"].as_array().unwrap().len(), 2, "{record}");
+        let named = |v: &Value| v["file-scan-tasks"].as_array().unwrap().iter().map(|t| t["delete-file-references"].clone()).collect::<Vec<_>>();
+        assert_eq!(named(&record), [json!([0]), Value::Null, json!([1])], "each file its own");
+        assert_eq!(named(&listed), [json!([0]), json!([0]), json!([1])], "by the manifests, every file of the delete file's partition (as Iceberg reads them)");
+        assert_eq!(record["file-scan-tasks"][0]["data-file"]["partition"], json!(["2024-01-31"]));
+        assert_eq!(record["file-scan-tasks"][0]["residual-filter"], filter);
+        let tasks = |v: &Value| v["file-scan-tasks"].as_array().unwrap().iter().map(|t| t["data-file"].clone()).collect::<Vec<_>>();
+        assert_eq!(tasks(&record), tasks(&listed));
+        assert_eq!(record["delete-files"], listed["delete-files"]);
+        meta.files.push(file("e", "2024-02-02", None));
+        assert!(in_step(&lake, "t", &meta, &st).await.unwrap().is_none(), "a file since: the version's manifests answer");
+    }
+
+    /// A scan's filter prunes files only by what a file's range decides the same way for Iceberg as for SQL: an AND's
+    /// sides each, an OR whole, not a NOT or a !=; a value of the column's type, a name as asked (or any case).
+    #[test]
+    fn a_scans_filter_prunes_only_where_iceberg_and_sql_agree() {
+        use datafusion::common::ScalarValue;
+        use datafusion::prelude::{lit, Expr};
+        let meta = TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into()), ("day".into(), "Date32".into())], ..Default::default() });
+        let schema = meta.schema().unwrap();
+        let p = |e: Value, case: bool| pruning(&meta, &schema, &e, case);
+        let id = || Expr::Column(datafusion::common::Column::new_unqualified("id"));
+        let eq = json!({"type": "eq", "term": "id", "value": 5});
+        let prefix = json!({"type": "starts-with", "term": "id", "value": "1"});
+        assert_eq!(p(eq.clone(), true), Some(id().eq(lit(5i64))));
+        assert_eq!(p(json!({"type": "and", "left": eq, "right": prefix}), true), Some(id().eq(lit(5i64))), "the side it can say");
+        assert_eq!(p(json!({"type": "or", "left": eq, "right": prefix}), true), None, "an OR whole or not at all");
+        assert_eq!(p(json!({"type": "not", "child": eq}), true), None, "Iceberg's NOT matches a NULL");
+        assert_eq!(p(json!({"type": "not-eq", "term": "id", "value": 5}), true), None);
+        assert_eq!(p(json!({"type": "in", "term": "id", "values": [1, 2]}), true), Some(id().in_list(vec![lit(1i64), lit(2i64)], false)));
+        assert_eq!(p(json!({"type": "lt", "term": "day", "value": "2024-01-31"}), true).map(|e| e.to_string()), Some(Expr::Column(datafusion::common::Column::new_unqualified("day")).lt(lit(ScalarValue::Date32(Some(19753)))).to_string()));
+        assert_eq!(p(json!({"type": "eq", "term": "ID", "value": 5}), true), None, "case-sensitive: no such column");
+        assert_eq!(p(json!({"type": "eq", "term": "ID", "value": 5}), false), Some(id().eq(lit(5i64))));
+        assert_eq!(p(json!({"type": "eq", "term": "id", "value": "x"}), true), None, "not a value of its type");
+        assert_eq!(p(json!(false), true), Some(lit(false)));
+        assert_eq!(p(json!(true), true), None);
+    }
+
+    /// A rollback restores the version of ours its snapshot was published at; a snapshot published before that was kept, its
+    /// time; one the metadata doesn't list is refused; any other commit isn't a rollback (redesign step 14a).
+    #[test]
+    fn a_rollback_restores_the_version_its_snapshot_stands_for() {
+        let meta = json!({"snapshots": [
+            {"snapshot-id": 1, "timestamp-ms": 1_000, "summary": {"operation": "append"}},
+            {"snapshot-id": 2, "timestamp-ms": 2_000, "summary": {"operation": "append", OURS: "41"}}]});
+        let to = |id: i64| json!({"updates": [{"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": id}]});
+        let back = |id: i64| rollback(&meta, &to(id)).map(|r| r.map_err(|e| format!("{e:?}")));
+        assert_eq!(back(2), Some(Ok((2, "VERSION AS OF 41".to_string()))));
+        assert_eq!(back(1), Some(Ok((1, "TIMESTAMP AS OF to_timestamp_micros(1000999)".to_string()))), "published before: its time");
+        assert!(back(3).is_some_and(|r| r.is_err()), "not listed");
+        assert!(rollback(&meta, &json!({"updates": [{"action": "add-snapshot"}]})).is_none());
     }
 }

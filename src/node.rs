@@ -373,7 +373,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
         None => {}
     }
     lake.node.trace("followers' changes recovered");
-    let lock: Arc<tokio::sync::Mutex<()>> = Default::default(); // (the lake's: everything that rewrites table metadata)
+    let lock: Arc<crate::lake_lock::LakeLock> = Default::default(); // (the lake's: everything that rewrites table metadata)
     let pace = (s.tier_secs > 0.0).then(|| log::Pace { rows: s.backlog, lock: lock.clone() }); // rows waiting to be tiered
     if leader && lives {
         lake.cat.keep_records().await?; // (its catalog hooks' records made whole, then kept by every write: a guest's statement reads past them)
@@ -921,6 +921,29 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// A node started again at its own address after it stepped down leads the next term, and reads two objects to decide
+    /// it (the newest term's record and its alive mark, side by side): whether that term stepped down (`cluster/left`) is
+    /// asked only by a node that may be coming back from its own restart (`cluster::coming_back`: its lock still held
+    /// here), a round trip and a request less a plain restart. One that is coming back asks, and takes its term back.
+    #[tokio::test]
+    async fn a_restart_at_its_own_address_asks_whether_its_term_left_only_when_coming_back() {
+        use std::sync::{atomic::Ordering::Relaxed, Arc};
+        let (before, after) = (crate::node_state::NodeState::unhosted(), crate::node_state::NodeState::unhosted());
+        let store = crate::store::counted(Arc::new(object_store::memory::InMemory::new()), &after.metrics);
+        let (addr, reads) = ("127.0.0.1:9", || after.metrics.object_reads.load(Relaxed));
+        let first = crate::terms::claim(&store, 1, addr, before.at("memory://r")).await.unwrap().expect("term 1");
+        crate::terms::step_down(&store, first.n, &before.claims).await;
+        drop(before); // (the process that led it ended)
+        let start = reads();
+        let again = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, after.clone()).await.unwrap();
+        assert_eq!(again.leader.n, 2, "the next term, claimed");
+        assert_eq!(reads() - start, 2, "the term's record and its mark: not `left`");
+        let start = reads();
+        let back = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, after.clone()).await.unwrap(); // (its lock held here: an exec's restart)
+        assert_eq!(back.leader.n, 2, "its own term, taken back");
+        assert!(reads() - start > 2, "and `left` asked: {}", reads() - start);
+    }
+
     /// A node's host is its own value, handed to it (`Options::host`), not the process's: the node tells it of a failure
     /// and hands it a move while it is there, and can't move once it is gone. A node with none can't move.
     #[test]
@@ -952,6 +975,41 @@ mod tests {
         let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
         let app = super::start_app(lake, alone, None, &super::Start::default()).await.unwrap();
         (app, marks)
+    }
+
+    /// One name for each type (pcli1202 C2, `type_names.rs`): `DESCRIBE`, `SHOW COLUMNS` and `information_schema.columns`
+    /// name a table's column types by their SQL names, as an answer's header does, and each is a name `CAST` takes: cast
+    /// to the names `DESCRIBE` said, the columns are described by the same names again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_type_is_described_by_a_name_cast_takes() {
+        use datafusion::arrow::array::AsArray;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| crate::write::on_node(&app, crate::write::parse(&sql).unwrap(), None, &node);
+            // (`VECTOR(3)` is the SQL door's word for `REAL[3]`, `friendly::spell`, which a statement here doesn't pass through)
+            let types = ["INT", "BIGINT", "SMALLINT", "TINYINT", "VARCHAR", "DOUBLE", "REAL", "DECIMAL(10, 2)", "DATE", "TIME", "TIMESTAMP",
+                "TIMESTAMP WITH TIME ZONE", "BOOLEAN", "BYTEA", "INTERVAL", "INT[]", "VARCHAR[]", "REAL[3]", "STRUCT<a INT, \"B\" VARCHAR>"];
+            let shown = |t: &str| if t == "REAL[3]" { "VECTOR(3)".to_string() } else { t.to_string() };
+            let named = |i: usize| format!("c{i}");
+            let columns = types.iter().enumerate().map(|(i, t)| format!("{} {t}", named(i))).collect::<Vec<_>>().join(", ");
+            run(format!("CREATE TABLE every ({columns})")).await.unwrap_or_else(|e| panic!("{columns}: {e:#}"));
+            let expected: Vec<(String, String)> = types.iter().enumerate().map(|(i, t)| (named(i), shown(t))).collect();
+            let pairs = |b: Vec<datafusion::arrow::array::RecordBatch>, n: usize, t: usize| -> Vec<(String, String)> {
+                b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| (b.column(n).as_string::<i32>().value(i).to_string(), b.column(t).as_string::<i32>().value(i).to_string()))).collect()
+            };
+            let ask = |sql: &'static str| app.query(sql, Some("0"), &node.scope);
+            assert_eq!(pairs(ask("DESCRIBE every").await.unwrap(), 0, 1), expected, "DESCRIBE");
+            assert_eq!(pairs(ask("SHOW COLUMNS FROM every").await.unwrap(), 3, 4), expected, "SHOW COLUMNS");
+            let listed = ask("SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'every' ORDER BY ordinal_position").await.unwrap();
+            assert_eq!(pairs(listed, 0, 1), expected, "information_schema.columns");
+            let casts = types.iter().enumerate().map(|(i, t)| format!("CAST({} AS {t}) AS {}", named(i), named(i))).collect::<Vec<_>>().join(", ");
+            run(format!("CREATE VIEW cast_back AS SELECT {casts} FROM every")).await.unwrap_or_else(|e| panic!("{casts}: {e:#}"));
+            // (a query's bare TIMESTAMP is DataFusion's, nanoseconds: named so, as `TIMESTAMP(9)`, which casts back to itself)
+            let nanos: Vec<(String, String)> = expected.iter().map(|(c, t)| (c.clone(), t.replacen("TIMESTAMP", "TIMESTAMP(9)", 1))).collect();
+            assert_eq!(pairs(ask("DESCRIBE cast_back").await.unwrap(), 0, 1), nanos, "each name cast back");
+        })
+        .await;
     }
 
     /// V4 of the views design (his yes 12-02): a view read AT (…) is its query as it is now, each table and view in it read
@@ -1019,6 +1077,31 @@ mod tests {
             let twice = format!("SELECT t.id, t.s, x.s AS then FROM top AS t JOIN top AT (VERSION => {first}) AS x ON t.id = x.id ORDER BY t.id");
             let then = format!("({})", written(&format!("VERSION => {first}")).replace(" ORDER BY id", ""));
             assert_eq!(rows(twice).await, rows(format!("SELECT t.id, t.s, x.s AS then FROM top AS t JOIN {then} AS x ON t.id = x.id ORDER BY t.id")).await);
+            // (V4 piece 2: a subquery and a CTE read AT (…) as their tables were then, a view in one too)
+            let joined = "SELECT a.id, a.v + b.w AS s FROM a JOIN b ON a.id = b.id WHERE a.v > 0";
+            for (v, ms) in &seen {
+                let want = rows(written(&format!("VERSION => {v}"))).await;
+                assert_eq!(rows(format!("SELECT id, s FROM ({joined}) AT (VERSION => {v}) AS q ORDER BY id")).await, want, "a subquery as of version {v}");
+                let then = format!("({})", written(&format!("VERSION => {v}")).replace(" ORDER BY id", ""));
+                let now = |q: &str| format!("SELECT q.id, q.s, b.w FROM b JOIN {q} AS q ON b.id = q.id ORDER BY q.id");
+                assert_eq!(rows(now(&format!("({joined}) AT (TIMESTAMP => to_timestamp_millis({ms}))"))).await, rows(now(&then)).await, "joined to a table as it is, by the time after version {v}");
+                let cte = format!("WITH j AS (SELECT a.id, a.v, b.w FROM a JOIN b ON a.id = b.id), q AS (SELECT id, v + w AS s FROM j WHERE v > 0) SELECT id, s FROM q AT (VERSION => {v}) ORDER BY id");
+                assert_eq!(rows(cte).await, want, "a CTE, and the CTE it reads, as of version {v}");
+                let around = format!("WITH j AS (SELECT a.id, a.v, b.w FROM a JOIN b ON a.id = b.id) SELECT id, s FROM (SELECT id, v + w AS s FROM j WHERE v > 0) AT (VERSION => {v}) AS q ORDER BY id");
+                assert_eq!(rows(around).await, want, "a subquery reading the query's CTE, as of version {v}");
+                assert_eq!(rows(format!("SELECT id, s FROM (SELECT * FROM top) AT (VERSION => {v}) AS q ORDER BY id")).await, want, "a view in a subquery as of version {v}");
+            }
+            // (a table's own AT in one wins, and a view's own AT; a CTE named as a table reads the table in its own query)
+            let own = format!("SELECT * FROM (SELECT a.id, a.v, b.w FROM a JOIN b AT (VERSION => {first}) AS b ON a.id = b.id) AT (VERSION => {last}) AS q ORDER BY id");
+            assert_eq!(rows(own).await, rows(held(&format!("VERSION => {last}"))).await);
+            let views = format!("SELECT * FROM (SELECT * FROM held AT (VERSION => {})) AT (VERSION => {last}) AS q ORDER BY id", seen[2].0);
+            assert_eq!(rows(views).await, rows(held(&format!("VERSION => {}", seen[2].0))).await, "the view's own moment");
+            let shadow = format!("WITH a AS (SELECT * FROM a AT (VERSION => {first})) SELECT id, v FROM a AT (VERSION => {last}) ORDER BY id");
+            assert_eq!(rows(shadow).await, rows(format!("SELECT id, v FROM a AT (VERSION => {first}) ORDER BY id")).await);
+            // (the subquery and one of its tables read by the query too, in one query: each by a name of its own)
+            let both = format!("SELECT q.id, q.s, a.v FROM ({joined}) AT (VERSION => {first}) AS q JOIN a AT (VERSION => {first}) AS a ON q.id = a.id ORDER BY q.id");
+            let inline = format!("SELECT q.id, q.s, a.v FROM ({}) AS q JOIN a AT (VERSION => {first}) AS a ON q.id = a.id ORDER BY q.id", written(&format!("VERSION => {first}")).replace(" ORDER BY id", ""));
+            assert_eq!(rows(both).await, rows(inline).await);
             // (one its reader holds nothing on: none, as a plain read says)
             let e = query("SELECT * FROM nothing_here AT (VERSION => 1)".into()).await.unwrap_err().to_string();
             assert!(e.contains("no table nothing_here"), "{e}");
@@ -1649,6 +1732,61 @@ mod tests {
             crate::statement::run_rows(&app, req, crate::statement::How::NONE, who).await.unwrap_or_else(|e| panic!("RESTORE: {e:#}"));
             assert_eq!(rows("SELECT id, v FROM k ORDER BY id".into()).await, want, "restored to version {at}");
             assert_eq!(rows(format!("SELECT id, v FROM k AT (VERSION => {last}) ORDER BY id")).await, model, "and its past before the restore stays");
+        })
+        .await
+    }
+
+    /// L2's numbers, 12-02: a key lookup sent as SQL with its key as a parameter is answered as a lookup, ahead of the
+    /// front and a script (`statement::point_first`), and answers what SQL answers it, as one with its key written in
+    /// does: a key holding a comma is that key's, not the one before the comma. What SQL reads otherwise than the text
+    /// written in its place (a number for a text key, NULL, an expression) is SQL's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_lookup_sent_with_its_key_as_a_parameter_answers_as_sql_does() {
+        use futures::TryStreamExt;
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE kv (k VARCHAR PRIMARY KEY, v BIGINT, note VARCHAR)", "INSERT INTO kv VALUES ('a', 1, 'x'), ('a,b', 2, 'y'), ('O''Brien', 3, NULL)",
+                        "CREATE TABLE ids (id BIGINT PRIMARY KEY, name VARCHAR)", "INSERT INTO ids VALUES (1, 'one'), (-2, 'minus two')"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            // (as the HTTP door asks: `{"sql": …, "params": {…}}`, its answer in JSON)
+            let json = |sql: String, params: serde_json::Value| {
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let params = params.as_object().cloned().unwrap_or_default().into_iter().collect();
+                    let req = crate::routines::Request { sql, params, ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let answer = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None }).await?.expect("an answer");
+                    let parts: Vec<bytes::Bytes> = answer.encoded().try_collect().await?;
+                    anyhow::Ok(serde_json::from_slice::<serde_json::Value>(&parts.concat())?)
+                }
+            };
+            let plans = app.lake.state::<crate::serve::PointPlans>().unwrap();
+            for (sql, params, written) in [
+                ("SELECT v, note FROM kv WHERE k = $1", j!({"1": "a,b"}), "SELECT v, note FROM kv WHERE k = 'a,b'"),
+                ("SELECT * FROM kv WHERE k = $1", j!({"1": "O'Brien"}), "SELECT * FROM kv WHERE k = 'O''Brien'"),
+                ("SELECT name FROM ids WHERE id = $1", j!({"1": -2}), "SELECT name FROM ids WHERE id = -2"),
+                ("SELECT name AS n, ids.id FROM ids WHERE id = $id", j!({"id": 1}), "SELECT name AS n, ids.id FROM ids WHERE id = 1"),
+                ("SELECT name FROM ids WHERE id = $1", j!({"1": 7}), "SELECT name FROM ids WHERE id = 7"),
+            ] {
+                let want = json(format!("{written} AND true"), j!({})).await.unwrap_or_else(|e| panic!("{written}: {e:#}")); // (planned: SQL's answer)
+                assert_eq!(json(sql.into(), params.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")), want, "{sql} {params}");
+                assert!(plans.holds(sql), "{sql}: answered as a lookup, its text as sent");
+                assert_eq!(json(written.into(), j!({})).await.unwrap(), want, "{written}");
+            }
+            assert_eq!(json("SELECT v FROM kv WHERE k = 'a'".into(), j!({})).await.unwrap(), j!([{"v": 1}]), "the key before the comma, its own");
+            for params in [j!({"1": 1}), j!({"1": null}), j!({"1": {"sql": "'a' || ''"}}), j!({"2": "a"})] {
+                let sql = "SELECT v FROM kv WHERE k = $1";
+                match (json(sql.into(), params.clone()).await, json(format!("{sql} AND true"), params.clone()).await) {
+                    (Ok(got), Ok(want)) => assert_eq!(got, want, "{params}: as SQL answers it"),
+                    (Err(_), Err(_)) => {} // (refused, as SQL refuses it)
+                    (got, want) => panic!("{params}: {got:?}, where SQL answers {want:?}"),
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
         })
         .await
     }
