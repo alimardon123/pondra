@@ -14036,6 +14036,27 @@ def agent_branch():
         except Exception as e:
             info["exceptions"].append(f"reserved name: {e}"[:300])
 
+        # 12b: the lake's files (/files) are the main database's: bot reads them, and changes none (12-05 audit H1)
+        try:
+            def req(auth, method, path, body=b""):
+                c = http.client.HTTPConnection("127.0.0.1", A.port, timeout=30)
+                try:
+                    c.request(method, path, body, {"Authorization": auth})
+                    r = c.getresponse()
+                    return r.status, r.read().decode(errors="replace")
+                finally:
+                    c.close()
+            made = req(boss, "PUT", "/files/agent/note.txt", b"main's")
+            tries = {m: req(bot, m, p, b"bot's") for m, p in (("PUT", "/files/agent/other.txt"), ("POST", "/files/agent/note.txt?restore=1"), ("DELETE", "/files/agent/note.txt"))}
+            read = req(bot, "GET", "/files/agent/note.txt")
+            kept = req(boss, "GET", "/files/agent/note.txt")
+            info["files"] = {"made": made, "tries": tries, "read": read, "kept": kept}
+            checks["bot's PUT, POST ?restore and DELETE on /files are refused 403 saying its writes go to its branch"] = \
+                made[0] == 200 and all(s == 403 and BRANCH in t for s, t in tries.values())
+            checks["bot reads main's file, which stays as boss saved it"] = read == (200, "main's") and kept == (200, "main's")
+        except Exception as e:
+            info["exceptions"].append(f"files: {e}"[:300])
+
         # 13: EXPIRING: the branch is dropped by the leader's loop once it expires, and the next sign-in starts a fresh one
         try:
             # (a session whose branch went is refused 3D000 by name, never read in main: 12-05 audit M2)
