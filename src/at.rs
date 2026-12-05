@@ -276,6 +276,9 @@ fn ours(e: &Expr) -> Option<(String, Vec<&Expr>)> {
 /// Is `e` a measure at a changed context (`pondra_at(…)`)?
 pub(crate) fn is_at(e: &Expr) -> bool { ours(e).is_some_and(|(n, _)| n == AT) }
 
+/// The measure a use at a changed context reads (`revenue` of `revenue AT (ALL region)`), when `e` is one.
+pub(crate) fn at_measure(e: &Expr) -> Option<&Expr> { ours(e).filter(|(n, _)| n == AT).and_then(|(_, args)| args.first().copied()) }
+
 /// Does `e`, or anything inside it, hold `AT (…)`?
 pub(crate) fn holds_at(e: &Expr) -> bool {
     crate::walk::visit_expressions(e, |x| if is_at(x) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
@@ -388,7 +391,7 @@ fn lifted(d: &Definition, name: &str, outer: &[Modifier], semi: &dyn Fn(&str) ->
 }
 
 /// The measure of the view an `AT` follows in the view's own text: its bare name, or `MEASURE(name)`.
-fn own_measure(d: &Definition, e: &Expr) -> Result<String> {
+pub(crate) fn own_measure(d: &Definition, e: &Expr) -> Result<String> {
     let name = match e {
         Expr::Identifier(i) => Some(text::ident(i)),
         Expr::Nested(inner) => return own_measure(d, inner),
@@ -399,7 +402,7 @@ fn own_measure(d: &Definition, e: &Expr) -> Result<String> {
 
 /// `e` with each outermost part `f` answers for replaced by its answer, which isn't walked again. Subqueries are left
 /// alone: they have their own rewrite.
-fn replaced(e: &Expr, f: &mut dyn FnMut(&Expr) -> Result<Option<Expr>>) -> Result<Expr> {
+pub(crate) fn replaced(e: &Expr, f: &mut dyn FnMut(&Expr) -> Result<Option<Expr>>) -> Result<Expr> {
     struct Outer<'a> {
         f: &'a mut dyn FnMut(&Expr) -> Result<Option<Expr>>,
         depth: usize,
@@ -909,11 +912,115 @@ pub(crate) fn rewrite(d: &Definition, alias: &str, s: &mut ast::Select, order: O
     Ok(())
 }
 
+// The rows behind a measure at a changed context (S3-8, `behind.rs`).
+
+/// The outermost `AT` uses of a view's measure expression taken out: the expression with each one NULL, and each one's
+/// use and modifiers, as written.
+pub(crate) fn outer_ats(e: &Expr) -> Result<(Expr, Vec<(Expr, Vec<Modifier>)>)> {
+    let mut found = vec![];
+    let rest = replaced(e, &mut |x| match parts(x)? {
+        Some(p) => {
+            found.push(p);
+            Ok(Some(Expr::value(ast::Value::Null)))
+        }
+        None => Ok(None),
+    })?;
+    Ok((rest, found))
+}
+
+/// `m AT (…)` as written: a measure's name and its modifiers, for a row's `_measure`.
+pub(crate) fn written_at(m: &str, mods: &[Modifier]) -> String {
+    match mods.is_empty() {
+        true => m.to_string(),
+        false => shown(&joined(Expr::Identifier(measures::ident_of(m)), mods).to_string()),
+    }
+}
+
+/// A cell's conditions as a context leaves them: `cell` holds the cell's (each dimension's value, then any condition on
+/// the view's columns), and the modifiers apply left to right as they do in a query (`rewrite`). `ALL` takes off the
+/// conditions on its dimensions (every one, alone), `SET d = e` takes off d's and adds `d = e`, `WHERE p` is p alone,
+/// and `VISIBLE` puts the cell's back. `CURRENT d` is the cell's value of d, which a condition `d = value` gives; a
+/// cell without one is refused by name (42803).
+pub(crate) fn cell_at(d: &Definition, cell: &[Expr], mods: &[Modifier]) -> Result<Vec<Expr>> {
+    let dims_of = |e: &Expr| -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        let _ = crate::walk::visit_expressions(e, |x| {
+            let n = match x {
+                Expr::Identifier(i) => Some(text::ident(i)),
+                Expr::CompoundIdentifier(p) => p.last().map(text::ident),
+                _ => None,
+            };
+            if let Some(n) = n.filter(|n| d.dimensions.iter().any(|(dn, _)| dn == n)) {
+                out.insert(n);
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        out
+    };
+    let pinned = pins(cell, "", d);
+    let current = |e: &Expr| replaced(e, &mut |x| {
+        let Some((n, args)) = ours(x) else { return Ok(None) };
+        if n != CURRENT {
+            return Ok(None);
+        }
+        let dim = match args.as_slice() {
+            [Expr::Identifier(i)] => text::ident(i),
+            _ => return Err(refused("42601", format!("CURRENT names a dimension, not {x}"))),
+        };
+        pinned.get(&dim).cloned().map(Some).ok_or_else(|| refused("42803", format!("CURRENT {dim} is the cell's {dim}: name it, pondra.rows_behind(…) WHERE {dim} = …")))
+    });
+    let not_a_dimension = |dim: &str| -> anyhow::Error {
+        let names = d.dimensions.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+        refused("42703", format!("AT (… {dim}): no dimension {dim} (its dimensions: {names})"))
+    };
+    let mut kept: Vec<bool> = vec![true; cell.len()];
+    let mut terms: Vec<(std::collections::HashSet<String>, Expr)> = vec![];
+    for m in mods {
+        match m {
+            Modifier::All(dims) if dims.is_empty() => {
+                kept.fill(false);
+                terms.clear();
+            }
+            Modifier::All(dims) => {
+                for dim in dims {
+                    if !d.dimensions.iter().any(|(n, _)| n == dim) {
+                        return Err(not_a_dimension(dim));
+                    }
+                    for (k, c) in kept.iter_mut().zip(cell) {
+                        *k = *k && !dims_of(c).contains(dim);
+                    }
+                    terms.retain(|(on, _)| !on.contains(dim));
+                }
+            }
+            Modifier::Visible => kept.fill(true),
+            Modifier::Set(dim, e) => {
+                if !d.dimensions.iter().any(|(n, _)| n == dim) {
+                    return Err(not_a_dimension(dim));
+                }
+                for (k, c) in kept.iter_mut().zip(cell) {
+                    *k = *k && !dims_of(c).contains(dim);
+                }
+                terms.retain(|(on, _)| !on.contains(dim));
+                let e = current(e)?;
+                let mut on = dims_of(&e);
+                on.insert(dim.clone());
+                let term = Expr::BinaryOp { left: Box::new(Expr::Identifier(measures::ident_of(dim))), op: ast::BinaryOperator::Eq, right: Box::new(Expr::Nested(Box::new(e))) };
+                terms.push((on, term));
+            }
+            Modifier::Where(p) => {
+                kept.fill(false);
+                terms = vec![(dims_of(p), current(p)?)];
+            }
+        }
+    }
+    Ok(cell.iter().zip(&kept).filter(|(_, k)| **k).map(|(c, _)| c.clone()).chain(terms.into_iter().map(|(_, t)| t)).collect())
+}
+
 // Semi-additive measures (S3-4): a balance or a level, which doesn't add up over time.
 
 /// The time column a semi-additive measure (`WITH (over_time = …)`) is worked out over: the view's; None for a measure
 /// that adds over every row. A view with no time column can't say which time is last (42P17).
-fn time_of<'d>(d: &'d Definition, m: &str, alias: &str) -> Result<Option<&'d str>> {
+pub(crate) fn time_of<'d>(d: &'d Definition, m: &str, alias: &str) -> Result<Option<&'d str>> {
     let Some(how) = d.over_time.get(m) else { return Ok(None) };
     match &d.time {
         Some(t) => Ok(Some(t)),
@@ -1088,7 +1195,7 @@ fn plain_name(e: &Expr) -> Option<String> {
 }
 
 /// The conjuncts of a WHERE.
-fn conjuncts(e: &Expr) -> Vec<Expr> {
+pub(crate) fn conjuncts(e: &Expr) -> Vec<Expr> {
     match e {
         Expr::BinaryOp { left, op: ast::BinaryOperator::And, right } => conjuncts(left).into_iter().chain(conjuncts(right)).collect(),
         Expr::Nested(inner) if matches!(**inner, Expr::BinaryOp { op: ast::BinaryOperator::And, .. }) => conjuncts(inner),

@@ -18,9 +18,9 @@ pub fn conform_with(b: &RecordBatch, s: &SchemaRef, mut made: impl FnMut(&str) -
     if b.schema().fields() == s.fields() {
         return Ok(b.clone());
     }
-    let columns = s.fields().iter().map(|f| match b.column_by_name(f.name()) {
-        Some(c) => strict_to(c, f),
-        None => Ok(made(f.name()).unwrap_or_else(|| datafusion::arrow::array::new_null_array(f.data_type(), b.num_rows()))),
+    let columns = s.fields().iter().map(|f| match b.schema().index_of(f.name()) {
+        Ok(i) => strict_from(b.column(i), b.schema().field(i), f),
+        Err(_) => Ok(made(f.name()).unwrap_or_else(|| datafusion::arrow::array::new_null_array(f.data_type(), b.num_rows()))),
     });
     Ok(RecordBatch::try_new(s.clone(), columns.collect::<Result<Vec<_>>>()?)?)
 }
@@ -42,6 +42,15 @@ pub fn strict_to(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field) -> Resul
     match crate::column_types::parsed(c, f) {
         Some(read) => read,
         None => strict(c, f.data_type()),
+    }
+}
+
+/// `strict_to`, from a column of field `from`: text or a date marked with a zone (`casts::ZONE_MARK`, what a Spark session's
+/// write gives) going into a TIMESTAMP column is its instant there (`casts::zoned`); anything else as `strict_to` casts it.
+pub fn strict_from(c: &ArrayRef, from: &datafusion::arrow::datatypes::Field, f: &datafusion::arrow::datatypes::Field) -> Result<ArrayRef> {
+    match crate::casts::zoned(c, from, f.data_type()) {
+        Some(read) => read,
+        None => strict_to(c, f),
     }
 }
 
@@ -119,7 +128,8 @@ pub fn fit_with(target: &SchemaRef, all: &RecordBatch) -> Result<(RecordBatch, V
     let values: Vec<usize> = (0..all.num_columns()).filter(|i| !kept.contains(i) && Some(*i) != marker).collect();
     let (ids, given_cols) = (all.project(&kept)?, all.project(&values)?);
     // The given columns fill the table's others in order, the first few (later ones, such as added columns, are null).
-    let mut given = given_cols.columns().iter();
+    let from = given_cols.schema().fields().clone(); // (each one's field: a Spark session's zone marks it, `strict_from`)
+    let mut given = given_cols.columns().iter().zip(from.iter());
     let mut padded = vec![];
     let columns = target.fields().iter().map(|f| {
         if f.name() == "_deleted" {
@@ -130,7 +140,10 @@ pub fn fit_with(target: &SchemaRef, all: &RecordBatch) -> Result<(RecordBatch, V
             };
         }
         match given.len() > 0 {
-            true => strict_to(given.next().expect("counted"), f),
+            true => {
+                let (c, from) = given.next().expect("counted");
+                strict_from(c, from, f)
+            }
             false => {
                 padded.push(f.name().clone()); // (left out by the row: its DEFAULT, if it has one, in `shape`)
                 Ok(datafusion::arrow::array::new_null_array(f.data_type(), all.num_rows()))
