@@ -560,8 +560,8 @@ ran
 error that refuses it before it runs (`ERROR`, SQLSTATE 42000, with the warning's words), or not at all (`OFF`): see
 the measures guide's [checks on a query](/pondra/guides/measures/#checks-on-a-query). The
 strictest of the role's level, its user's and the session's `measure_checks` setting wins, so a session may tighten
-what its role says but never loosen it. A member that `WRITES TO BRANCH` is `ERROR` unless the role says otherwise,
-and `MEASURE_CHECKS OFF` says otherwise.
+what its role says but never loosen it. A user or role that `WRITES TO BRANCH` is `ERROR` unless it says otherwise
+itself (`MEASURE_CHECKS OFF` beside it): another role's `OFF` doesn't undo that default.
 
 ## The audit log
 

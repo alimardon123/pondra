@@ -99,7 +99,9 @@ impl Limits {
             max_memory: least(self.max_memory, other.max_memory),
             to_branch: (self.to_branch == Some(true) || other.to_branch == Some(true)).then_some(true),
             branch_expiring: least(self.branch_expiring, other.branch_expiring),
-            measure_checks: self.measure_checks.max(other.measure_checks), // (None < Some: the strictest, and an explicit OFF is kept)
+            // (each side's own level, else its agent's ERROR: the strictest, so another role's OFF never undoes an agent's default,
+            // while an OFF written beside WRITES TO BRANCH is kept; None < Some)
+            measure_checks: self.measure_checks().max(other.measure_checks()),
         }
     }
 
@@ -2183,6 +2185,10 @@ mod tests {
         assert_eq!(branch(None).measure_checks(), Some(Checks::Error), "an agent's, unset");
         assert_eq!(branch(Some(Checks::Off)).measure_checks(), Some(Checks::Off), "a role can say no to the default");
         assert_eq!(branch(Some(Checks::Notice)).tightest(&level(Some(Checks::Off))).measure_checks(), Some(Checks::Notice));
+        // (an agent granted another role that says OFF is still at ERROR: L3's review of #1255; its own OFF is kept)
+        assert_eq!(branch(None).tightest(&level(Some(Checks::Off))).measure_checks(), Some(Checks::Error));
+        assert_eq!(level(Some(Checks::Off)).tightest(&branch(None)).measure_checks(), Some(Checks::Error));
+        assert_eq!(branch(Some(Checks::Off)).tightest(&level(None)).measure_checks(), Some(Checks::Off));
         assert_eq!(Checks::of("Notice"), Some(Checks::Notice));
         assert_eq!(Checks::of("maybe"), None);
         assert_eq!(Checks::Error.word(), "error");
