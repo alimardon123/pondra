@@ -1,0 +1,3 @@
++32000
+A materialized view that moves on a schedule or after tasks (SCHEDULE, AFTER: rerun::Moves, view_when, cron ticks) and
+its lake format: 30,893 wasm bytes measured by the web job of #1170 against main (62,851,760 with main at 62,820,867).

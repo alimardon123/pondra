@@ -29,6 +29,26 @@ pub enum Rows {
     Now(fn(&dyn std::any::Any, bool) -> Vec<Value>),
 }
 
+/// Rows a lake adds to a list of the build's (`Rows::Built`), as a query on that lake reads it: an installed extension's
+/// kinds in `pondra.kinds` and its statements in `pondra.statements` (step 15-5). The lake comes as `Any`, as for
+/// `Rows::Now`. A docs page, which has no lake, lists the build's alone.
+pub struct More {
+    pub list: &'static str,
+    pub rows: fn(&dyn std::any::Any) -> Vec<Value>,
+}
+
+/// The registry's section of `More`.
+#[derive(Default)]
+pub struct Mores(Vec<More>);
+
+impl Section for Mores {
+    const NAME: &'static str = "lists' lake rows";
+}
+
+impl Mores {
+    pub fn add(&mut self, more: More) { self.0.push(more); }
+}
+
 /// One list: `pondra.<name>`, its columns in order, and its rows, each a JSON object of those columns.
 pub struct List {
     pub name: &'static str,
@@ -79,10 +99,18 @@ pub fn rows(list: &List) -> Vec<Value> {
     }
 }
 
-/// A list's rows as a query on `lake` reads them, for a reader given the whole process's rows or not (`process`).
+/// A list's rows as a query on `lake` reads them, for a reader given the whole process's rows or not (`process`): a list of
+/// the build's with the rows the lake adds to it (`More`).
 pub fn rows_on(list: &List, lake: &dyn std::any::Any, process: bool) -> Vec<Value> {
     match list.rows {
-        Rows::Built(rows) => rows(crate::registry::get()),
+        Rows::Built(rows) => {
+            let r = crate::registry::get();
+            let mut all = rows(r);
+            for more in r.find::<Mores>().map_or(&[][..], |m| &m.0).iter().filter(|m| m.list == list.name) {
+                all.extend((more.rows)(lake));
+            }
+            all
+        }
         Rows::Now(rows) => rows(lake, process),
     }
 }
