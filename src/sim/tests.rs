@@ -1459,7 +1459,11 @@ async fn a_spread_join_gives_its_kept_buckets_back_first_and_answers_alike() {
                         covered.fetch_add(1, Relaxed);
                     }
                 }
-                tokio::task::yield_now().await; // (a member's steps and its takes run between two looks: the sim's net waits on no clock)
+                // (a millisecond of the paused clock between two looks: a member's steps and its takes run meanwhile, and a
+                // bucket's trip, `far`, ends. A yield instead never lets the clock move: tokio advances a paused clock only
+                // when nothing is ready, and the yield is always ready, so a step waiting on a timer waited for ever: 20
+                // minutes at full CPU in one container on 12-05, while CI ran it in seconds)
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         };
         let ((status, spread), ()) = futures::join!(async { ask.await.unwrap() }, squeeze);
