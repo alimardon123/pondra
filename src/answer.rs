@@ -835,13 +835,11 @@ pub fn typed(batches: &[RecordBatch], shown: usize, keep: Keep<'_>) -> anyhow::R
 /// The budget of an `agent` answer when its session sets none.
 pub const AGENT_BYTES: usize = 32 << 10;
 
-/// What an `agent` answer takes from the layers above it, as the registry's section (`Shown` is the same): a column's SQL
-/// type for its Arrow type's text (`objects::sql_type`), and the session's byte budget (`set::agent_budget`: the session's
-/// `agent_answer_bytes`, read while the statement runs). The engine fills it (`engine.rs`); a build without it writes the
-/// Arrow type's text and the default budget.
+/// What an `agent` answer takes from the layers above it, as the registry's section (`Shown` is the same): the session's
+/// byte budget (`set::agent_budget`: the session's `agent_answer_bytes`, read while the statement runs). The engine fills it
+/// (`engine.rs`); a build without it has the default budget. A column's type is its SQL name (`sql_name`) in every form.
 #[derive(Default)]
 pub struct Agent {
-    sql_type: Option<fn(&str) -> String>,
     budget: Option<fn() -> Option<usize>>,
 }
 
@@ -850,10 +848,7 @@ impl crate::registry::Section for Agent {
 }
 
 impl Agent {
-    pub fn set(&mut self, sql_type: fn(&str) -> String, budget: fn() -> Option<usize>) {
-        self.sql_type = Some(sql_type);
-        self.budget = Some(budget);
-    }
+    pub fn set(&mut self, budget: fn() -> Option<usize>) { self.budget = Some(budget); }
 }
 
 /// The byte budget an `agent` answer is cut to now: the session's, else `AGENT_BYTES` (a render with no session, a page or a
@@ -908,16 +903,7 @@ fn agent(schema: &SchemaRef, batches: &[RecordBatch], budget: usize) -> Result<V
 /// `agent`'s answer of `batches` from row `from` on (a page of a kept answer: positions count from its first row), with
 /// `with`'s fields, and how many rows it sent.
 fn agent_with(schema: &SchemaRef, batches: &[RecordBatch], from: usize, budget: usize, with: &[(&str, Value)]) -> Result<(Vec<u8>, usize)> {
-    let sql_type = crate::registry::get().find::<Agent>().and_then(|a| a.sql_type);
-    let columns: Vec<Value> = schema
-        .fields()
-        .iter()
-        .map(|f| {
-            let arrow = type_name(f.data_type());
-            let sql = sql_type.map_or_else(|| arrow.clone(), |sql| sql(&arrow));
-            j!({"name": f.name(), "type": sql})
-        })
-        .collect();
+    let columns: Vec<Value> = schema.fields().iter().map(|f| j!({"name": f.name(), "type": sql_name(f.data_type())})).collect();
     let total: usize = batches.iter().map(|b| b.num_rows()).sum();
     let mut out = format!("{{\"columns\":{},\"rows\":[", serde_json::to_string(&columns)?).into_bytes();
     let mut tail = String::new(); // (`with`'s fields, after `total` and `next`)
@@ -1110,6 +1096,57 @@ pub fn compact(b: RecordBatch) -> RecordBatch {
 /// The name a table's columns record a type under (what `dtype` reads back): a list as `T[]`, a fixed-size list too
 /// (`fixed_name` keeps its size, where the lake records it).
 pub fn type_name(t: &DataType) -> String { fixed_name(t, false) }
+
+/// A type by its SQL name: the one name every door prints for it (an answer's header, `DESCRIBE`, `SHOW COLUMNS`,
+/// `information_schema.columns`: `type_names.rs`), and one `CAST` takes, but a map's (no cast makes one).
+/// Storage's detail goes (a string's view, a dictionary's keys, a list's width in bits); what changes values stays (a
+/// decimal's precision and scale, a timestamp's unit and zone).
+pub fn sql_name(d: &DataType) -> String {
+    use datafusion::arrow::datatypes::{DataType as D, TimeUnit as U};
+    match d {
+        D::Boolean => "BOOLEAN".into(),
+        D::Int8 => "TINYINT".into(),
+        D::Int16 => "SMALLINT".into(),
+        D::Int32 => "INT".into(),
+        D::Int64 => "BIGINT".into(),
+        D::UInt8 => "TINYINT UNSIGNED".into(),
+        D::UInt16 => "SMALLINT UNSIGNED".into(),
+        D::UInt32 => "INT UNSIGNED".into(),
+        D::UInt64 => "BIGINT UNSIGNED".into(),
+        D::Float16 | D::Float32 => "REAL".into(),
+        D::Float64 => "DOUBLE".into(),
+        D::Utf8 | D::LargeUtf8 | D::Utf8View => "VARCHAR".into(),
+        D::Binary | D::LargeBinary | D::BinaryView | D::FixedSizeBinary(_) => "BYTEA".into(),
+        D::Date32 | D::Date64 => "DATE".into(),
+        D::Time32(_) | D::Time64(_) => "TIME".into(),
+        D::Timestamp(u, tz) => {
+            let p = match u { U::Second => "(0)", U::Millisecond => "(3)", U::Microsecond => "", U::Nanosecond => "(9)" };
+            format!("TIMESTAMP{p}{}", if tz.is_some() { " WITH TIME ZONE" } else { "" })
+        }
+        D::Decimal32(p, s) | D::Decimal64(p, s) => format!("DECIMAL({p}, {s})"),
+        D::Decimal128(p, s) | D::Decimal256(p, s) => format!("DECIMAL({p}, {s})"),
+        D::Interval(_) | D::Duration(_) => "INTERVAL".into(),
+        D::FixedSizeList(f, n) if *f.data_type() == D::Float32 => format!("VECTOR({n})"), // (FLOAT[n]: one spelling, pgvector's)
+        D::FixedSizeList(f, n) => format!("{}[{n}]", sql_name(f.data_type())),
+        D::List(f) | D::LargeList(f) | D::ListView(f) | D::LargeListView(f) => format!("{}[]", sql_name(f.data_type())),
+        D::Dictionary(_, v) => sql_name(v),
+        D::RunEndEncoded(_, v) => sql_name(v.data_type()),
+        D::Struct(fields) => {
+            let plain = |n: &str| n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            let named = |n: &str| if plain(n) { n.to_string() } else { format!("\"{}\"", n.replace('"', "\"\"")) };
+            format!("STRUCT<{}>", fields.iter().map(|f| format!("{} {}", named(f.name()), sql_name(f.data_type()))).collect::<Vec<_>>().join(", "))
+        }
+        D::Map(entries, _) => match entries.data_type() {
+            D::Struct(kv) if kv.len() == 2 => format!("MAP({}, {})", sql_name(kv[0].data_type()), sql_name(kv[1].data_type())),
+            d => d.to_string(),
+        },
+        d => d.to_string(),
+    }
+}
+
+/// An Arrow type's text (as the lake records it, `type_name`) by its SQL name (`sql_name`); a text that isn't one stays as
+/// it is, so a name read twice reads the same.
+pub fn sql_named(t: &str) -> String { dtype(t).map_or_else(|_| t.to_string(), |d| sql_name(&d)) }
 
 /// `type_name`, a fixed-size list of a type that isn't a list kept as one when `fixed` (`FLOAT[3]`, `VECTOR(3)`:
 /// `FixedSizeList(3 x Float32)`, as Arrow writes and reads it): a lake at format 8 records it so (`format::FIXED`), a node
@@ -1535,6 +1572,30 @@ mod tests {
     fn agent_of(batches: &[RecordBatch], budget: usize) -> Value {
         let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
         serde_json::from_slice(&agent(&schema, batches, budget).unwrap()).unwrap()
+    }
+
+    /// One name for each type (`sql_name`): storage's detail goes (a view, a dictionary's keys, a large list), what changes
+    /// values stays (precision and scale, a timestamp's unit and zone); a struct's field names are quoted where SQL needs
+    /// it; a text that isn't an Arrow type's reads as it is, so a name read twice reads the same.
+    #[test]
+    fn a_type_has_one_sql_name() {
+        use DataType as D;
+        let field = |n: &str, t: D| Arc::new(Field::new(n, t, true));
+        let cases = [
+            (D::Utf8View, "VARCHAR"),
+            (D::Dictionary(Box::new(D::Int32), Box::new(D::Utf8)), "VARCHAR"),
+            (D::LargeList(field("item", D::Int64)), "BIGINT[]"),
+            (D::Decimal128(10, 2), "DECIMAL(10, 2)"),
+            (D::Timestamp(TimeUnit::Millisecond, Some("UTC".into())), "TIMESTAMP(3) WITH TIME ZONE"),
+            (D::FixedSizeList(field("item", D::Float32), 3), "VECTOR(3)"),
+            (D::Struct(vec![field("a", D::Int32), field("Big name", D::Utf8)].into()), "STRUCT<a INT, \"Big name\" VARCHAR>"),
+            (D::Map(Arc::new(Field::new("entries", D::Struct(vec![Field::new("key", D::Utf8, false), Field::new("value", D::Int64, true)].into()), false)), false), "MAP(VARCHAR, BIGINT)"),
+        ];
+        for (t, name) in cases {
+            assert_eq!(sql_name(&t), name, "{t}");
+            assert_eq!(sql_named(&t.to_string()), name, "{t}, as information_schema writes it");
+        }
+        assert_eq!(sql_named("VARCHAR"), "VARCHAR");
     }
 
     #[test]

@@ -227,3 +227,6 @@ DROP TABLE sw1
 
 statement ok
 DROP TABLE sw2
+
+statement ok
+CHECKPOINT
