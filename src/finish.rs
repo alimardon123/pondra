@@ -56,13 +56,13 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
         _ => None,
     }).collect();
     // (`SELECT DISTINCT a, b …`: a GROUP BY of every column it selects, whose count says when a change empties one, M18c2)
-    let distinct = by.is_empty() && matches!(s.distinct, Some(ast::Distinct::Distinct)) && !items.iter().any(|e| aggregating(e, aggregates));
-    if (by.is_empty() && !distinct) || !modifiers.is_empty() || items.len() != s.projection.len() || items.len() != names.len() {
+    let all_keys = by.is_empty() && matches!(s.distinct, Some(ast::Distinct::Distinct)) && !items.iter().any(|e| aggregating(e, aggregates));
+    if (by.is_empty() && !all_keys) || !modifiers.is_empty() || items.len() != s.projection.len() || items.len() != names.len() {
         return Ok(None);
     }
     // Each GROUP BY item: one the SELECT names (by alias, position or the same text), or a key of
     // its own, named as its column if it is one.
-    let mut key = vec![distinct; items.len()];
+    let mut key = vec![all_keys; items.len()];
     let mut hidden: Vec<(ast::Expr, String)> = vec![];
     for g in by {
         let at = match g {
@@ -90,11 +90,11 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
         _ => false,
     };
     let needed = s.having.is_some() || s.qualify.is_some() || q.order_by.is_some() || q.limit_clause.is_some() || q.fetch.is_some() || !hidden.is_empty()
-        || items.iter().zip(&key).any(|(e, k)| !k && !plain(e)) || distinct;
+        || items.iter().zip(&key).any(|(e, k)| !k && !plain(e)) || all_keys;
     if !needed {
         return Ok(None);
     }
-    if s.distinct.is_some() && !distinct {
+    if s.distinct.is_some() && !all_keys {
         bail!("SELECT DISTINCT … GROUP BY: the GROUP BY gives each group once already");
     }
     // The finish: every aggregate a column (or columns) of the partial table, everything else as written.
