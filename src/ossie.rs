@@ -15,7 +15,7 @@
 //!   `PONDRA`, so a model read back in (S1-8c) is made exactly again, labels, formats, tags and questions too.
 //!
 //! What Ossie can't hold is said in comments at the document's head, never left out unsaid (a link to another schema's
-//! table, a link to a table with no key).
+//! table, a link to a table with no key, a semi-additive measure, a measure at a changed context or naming one).
 
 use crate::measures::Definition;
 use crate::publish::{Entity, Model};
@@ -109,6 +109,20 @@ fn dataset(m: &Model, e: &Entity, said: &mut Vec<String>) -> Result<Y> {
     let mut fields = vec![];
     let mut metrics = vec![];
     for c in &e.columns {
+        // A semi-additive measure (its value at the last time, not a sum over every row) is no metric Ossie can say: only
+        // the PONDRA extension's statements make it again, and the head says so.
+        if let Some(how) = c.about.as_ref().and_then(|a| a.get("over_time")).and_then(|v| v.as_str()).filter(|_| c.is_measure) {
+            said.push(format!("measure {} of {}: its value over time is the one at a group's {} (over_time = '{how}'), which an Ossie metric can't say; the {VENDOR} extension makes it again",
+                c.name, e.name, match how { "first" => "first time", "avg" => "times, averaged", _ => "last time" }));
+            continue;
+        }
+        // So is a measure at a changed context (`AT (…)`), or one naming such a measure or a semi-additive one: it is worked
+        // out over other rows than its group's
+        if c.is_measure && definition.as_ref().is_some_and(|d| crate::at::measure_holds_at(d, &c.name)) {
+            said.push(format!("measure {} of {}: it is worked out over other rows than its group's (AT, or a measure over time), which an Ossie metric can't say; the {VENDOR} extension makes it again",
+                c.name, e.name));
+            continue;
+        }
         let mut f = Mapping::new();
         put(&mut f, "name", text(&c.name));
         let expression = match (c.is_measure, &over, &definition) {
@@ -627,7 +641,7 @@ fn our_statements(sql: &str, full: &str) -> std::result::Result<String, String> 
     const NAME: &str = r#"((?:"(?:[^"]|"")*"|\w+)(?:\s*\.\s*(?:"(?:[^"]|"")*"|\w+))*)"#;
     const KIND: &str = r"(?:TABLE|VIEW|MATERIALIZED\s+VIEW)";
     static OURS: LazyLock<[regex::Regex; 4]> = LazyLock::new(|| [
-        format!(r"(?is)^CREATE\s+(?:OR\s+REPLACE\s+)?{KIND}\s+(?:IF\s+NOT\s+EXISTS\s+)?{NAME}[\s(]"),
+        format!(r"(?is)^CREATE\s+{KIND}\s+(?:IF\s+NOT\s+EXISTS\s+)?{NAME}[\s(]"), // (never OR REPLACE, which SHOW CREATE doesn't write: run, it would replace a table's rows, 12-04 audit L3)
         format!(r"(?is)^COMMENT\s+ON\s+{KIND}\s+{NAME}\s+IS\s"),
         format!(r#"(?is)^COMMENT\s+ON\s+COLUMN\s+{NAME}\s*\.\s*(?:"(?:[^"]|"")*"|\w+)\s+IS\s"#),
         format!(r#"(?is)^ALTER\s+{KIND}\s+{NAME}\s+(?:ALTER\s+(?:COLUMN\s+)?(?:"(?:[^"]|"")*"|\w+)\s+)?(?:SET\s*\(|SET\s+TAG\s|ADD\s+QUESTION\s)"#),
@@ -912,6 +926,22 @@ mod tests {
     }
 
     #[test]
+    fn a_measure_at_a_changed_context_is_no_metric_and_the_head_says_so() {
+        let mut m = shop();
+        m.entities[2].columns.extend([measure("day_total", "DECIMAL(20,2)", "revenue AT (ALL region)"), measure("share", "DECIMAL(38,10)", "revenue / day_total")]);
+        m.entities[2].sql = Some(stored("SELECT upper(o.status) AS region, o.day, sum(o.amount) AS MEASURE revenue@, count(*) AS MEASURE orders_n@, \
+            revenue / orders_n AS MEASURE per_order@, pondra_at(revenue, pondra_all(region)) AS MEASURE day_total@, revenue / day_total AS MEASURE share@ \
+            FROM shop.orders AS o WHERE o.status <> 'void'"));
+        let doc = ossie(&m).unwrap();
+        for name in ["day_total", "share"] {
+            assert!(doc.contains(&format!("# left out: measure {name} of sales: it is worked out over other rows than its group's (AT")), "{doc}");
+        }
+        let y: serde_yaml::Value = serde_yaml::from_str(&doc).unwrap();
+        let metrics: Vec<&str> = y["datasets"][2]["metrics"].as_sequence().unwrap().iter().filter_map(|m| m["name"].as_str()).collect();
+        assert_eq!(metrics, ["revenue", "orders_n", "per_order"]);
+    }
+
+    #[test]
     fn what_a_caller_may_not_see_is_its_own_source() {
         let mut m = shop();
         m.entities[2].sql = None; // (a caller who may not see code: no definition to write it over its table)
@@ -967,7 +997,8 @@ mod tests {
         let mine = "CREATE VIEW shop.orders AS SELECT id FROM t;\nCOMMENT ON VIEW shop.orders IS 'a; b';\nALTER VIEW shop.orders ALTER COLUMN id SET (label = 'Id');";
         let rows = read(&doc("t", mine), None).unwrap();
         assert_eq!(statements(&rows), ["CREATE VIEW shop.orders AS SELECT id FROM t;\nCOMMENT ON VIEW shop.orders IS 'a; b';\nALTER VIEW shop.orders ALTER COLUMN id SET (label = 'Id')"], "{rows:#?}");
-        for smuggled in [format!("{mine}\nDROP TABLE customers;"), "CREATE VIEW shop.other AS SELECT 1".into(), "GRANT ALL ON shop.orders TO bob".into(), "ALTER TABLE shop.orders DROP COLUMN id".into()] {
+        let replaced = ["CREATE OR REPLACE TABLE shop.orders AS SELECT 1 AS id".to_string(), "CREATE OR REPLACE VIEW shop.orders AS SELECT id FROM t".into()]; // (12-04 audit L3)
+        for smuggled in [format!("{mine}\nDROP TABLE customers;"), "CREATE VIEW shop.other AS SELECT 1".into(), "GRANT ALL ON shop.orders TO bob".into(), "ALTER TABLE shop.orders DROP COLUMN id".into()].into_iter().chain(replaced) {
             let rows = read(&doc("t", &smuggled), None).unwrap();
             assert_eq!(statements(&rows), ["CREATE VIEW shop.orders AS SELECT id FROM t AS source"], "{smuggled}: {rows:#?}");
             assert!(outcome(&rows, "dataset", "shop.orders")[0].1.starts_with("its PONDRA statements hold one that isn't one SHOW CREATE writes for shop.orders"), "{rows:#?}");

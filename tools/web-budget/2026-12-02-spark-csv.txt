@@ -1,0 +1,10 @@
++35_500
+
+Spark's to_csv, from_csv and schema_of_csv as one Rust rule each (#1154: `sparksql/csv.rs`, Spark's CSV writer, reader and
+inference), in the page as in the node. Its wasm is 144 KB either way: 62,106,195 B to 62,250,329 B on ff674a12 (runs
+46903346630, 46903858899) and 62,557,508 B to 62,701,671 B on ceb8b682 (train run 46975098435, #1154's run 46980822015).
+At brotli 11 the same bytes cost 11,206 B on ff674a12 but 70,595 B on ceb8b682 (10,033,928 B to 10,104,523 B; gzip
++27,038 B): brotli's layout jump, as on 11-09. Main's next five commits, none with a budget of its own, grew the module with
+#1154 by 1,231 B of wasm and 3,966 B of brotli (10,108,489 B on 9373cf0d, train run 47012992299), past the 3,077 B of room
+left. This moves the line to 10,111,600 B, 3,111 B above #1154's module on 9373cf0d, the least that keeps the README's 3 KB
+of room.

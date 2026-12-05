@@ -81,6 +81,21 @@ pub fn answered(batches: Vec<RecordBatch>) -> anyhow::Result<Vec<RecordBatch>> {
     }).collect()
 }
 
+/// An `EXPLAIN ANALYZE`'s answer with one more row: `Bucket requests`, the requests the query made of the lake's bucket
+/// on this node as it ran (`requests.rs`), reads, lists, writes and deletes. Any other EXPLAIN, and an answer not in
+/// DataFusion's two columns (Postgres's JSON), is as it was.
+pub fn with_requests(mut batches: Vec<RecordBatch>, sql: &str, counts: crate::requests::Counts) -> anyhow::Result<Vec<RecordBatch>> {
+    let Some(schema) = batches.first().map(|b| b.schema()) else { return Ok(batches) };
+    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    let texts = schema.fields().iter().all(|f| f.data_type() == &DataType::Utf8);
+    if names != ["plan_type", "plan"] || !texts || !crate::text::begins(&crate::text::first_words(sql, 2), &["EXPLAIN", "ANALYZE"]) {
+        return Ok(batches);
+    }
+    let row = |t: &str| Arc::new(StringArray::from(vec![t.to_string()])) as ArrayRef;
+    batches.push(RecordBatch::try_new(schema, vec![row("Bucket requests"), row(&counts.said())])?);
+    Ok(batches)
+}
+
 /// One text of an EXPLAIN as it is shown: a plan's estimates made readable first, then the files' names.
 fn shown(text: &str, plan: bool) -> String {
     let text = if plan { expected(text) } else { text.to_string() };
@@ -99,7 +114,26 @@ mod tests {
         let Ok(mut stmts) = Parser::parse_sql(&GenericDialect {}, &format!("SELECT * FROM '{url}'")) else { panic!("{url}") };
         let Statement::Query(q) = stmts.remove(0) else { panic!("a query") };
         let SetExpr::Select(s) = *q.body else { panic!("a select") };
-        crate::ext_names::table(&s.from[0].relation).unwrap().unwrap()
+        crate::ext_names::table(&s.from[0].relation, &[]).unwrap().unwrap()
+    }
+
+    /// EXPLAIN ANALYZE's answer says the query's bucket requests in a row of its own; a plain EXPLAIN's, and one in
+    /// another shape, is as it was.
+    #[test]
+    fn explain_analyze_says_its_bucket_requests() -> anyhow::Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("plan_type", DataType::Utf8, false), Field::new("plan", DataType::Utf8, false)]));
+        let plan = |t: &str| Arc::new(StringArray::from(vec![t])) as ArrayRef;
+        let answer = || RecordBatch::try_new(schema.clone(), vec![plan("Plan with Metrics"), plan("ProjectionExec: …")]).unwrap();
+        let counts = crate::requests::Counts { reads: 3, lists: 1, writes: 0, deletes: 0 };
+        let told = with_requests(vec![answer()], "explain  analyze SELECT 1", counts)?;
+        assert_eq!(told.len(), 2);
+        let last = &told[1];
+        assert_eq!((last.column(0).as_string::<i32>().value(0), last.column(1).as_string::<i32>().value(0)), ("Bucket requests", "4 (reads=3, lists=1, writes=0, deletes=0)"));
+        assert_eq!(with_requests(vec![answer()], "EXPLAIN SELECT 1", counts)?.len(), 1, "a plain EXPLAIN ran nothing");
+        let json = RecordBatch::try_new(Arc::new(Schema::new(vec![Field::new("QUERY PLAN", DataType::Utf8, false)])), vec![plan("[]")])?;
+        assert_eq!(with_requests(vec![json], "EXPLAIN ANALYZE SELECT 1", counts)?.len(), 1, "another shape: as it was");
+        assert!(with_requests(vec![], "EXPLAIN ANALYZE SELECT 1", counts)?.is_empty());
+        Ok(())
     }
 
     /// A plain EXPLAIN ANALYZE of a query gives its query, which spreads as it would alone (step 11.2); any other EXPLAIN

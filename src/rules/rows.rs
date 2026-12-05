@@ -94,7 +94,7 @@ fn body_width(body: &ast::SetExpr) -> Option<usize> {
 
 /// `*`, `t.*`, DuckDB's `COLUMNS(…)` and `unnest(…)` (a struct's fields, several columns): the items a query's width
 /// isn't known from until it is planned.
-fn is_wildcard(item: &ast::SelectItem) -> bool {
+pub(crate) fn is_wildcard(item: &ast::SelectItem) -> bool {
     let expr = match item {
         ast::SelectItem::Wildcard(_) | ast::SelectItem::QualifiedWildcard(..) => return true,
         ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } => e,

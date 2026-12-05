@@ -38,3 +38,81 @@ world extension-with-tables {
   /// Lets the call go: asked once its rows are read, or its query stops reading.
   export close: func(handle: u32);
 }
+
+/// An extension that adds statements as well (step 15-5): `describe` names each by its leading words, upper-cased,
+/// `"statements": [{"words": ["CREATE", "WIDGET"], "about": "…"}]`, and the kinds of object they keep, `"kinds":
+/// [{"name": "widget", "about": "…", "schema": {"type": "object", …}}]`, a JSON Schema each object's definition is checked
+/// against. A host calls an extension by this world only when `describe` names a statement.
+world extension-with-statements {
+  include extension;
+
+  /// Carries out one of the statements `describe` names: `words` are its leading words as `describe` gave them, joined by
+  /// a space (`CREATE WIDGET`), and `text` the whole statement as its caller wrote it. The answer is JSON, one of
+  /// `{"sql": ["…", …]}`, statements Pondra runs in order as the caller, with the caller's rights;
+  /// `{"put": {"kind": "widget", "name": "w1", "definition": {…}}}`, an object of one of this extension's kinds, kept in
+  /// the catalog once its definition fits the kind's schema; or `{"drop": {"kind": "widget", "name": "w1"}}`. An error is
+  /// the statement's refusal, in the extension's words.
+  export statement: func(words: string, text: string) -> result<string, string>;
+}
+
+/// An extension that adds aggregate functions as well (step 15-5c): `describe` names each with the columns of a group's
+/// state, `"aggregates": [{"name": "geo_mean", "arguments": ["Float64"], "returns": "Float64", "state": ["Float64",
+/// "Int64"]}]`. A group's state is a row of those columns, all NULL for a group not yet seen, so there is no `init`. The
+/// extension keeps nothing between calls: each is given the states of the groups it touches, numbered from 0 in its order,
+/// and answers their new states, so a partial aggregate on one node and its final one on another need nothing more. All
+/// are Arrow IPC stream bytes, as `call`'s are, and one call is made a batch, never a row. A host calls an extension by
+/// this world only when `describe` names an aggregate.
+world extension-with-aggregates {
+  include extension;
+
+  /// Adds rows to their groups' states: `states` has a row per group, the `state` columns; `rows` a column per argument
+  /// in the types `describe` gave, and last a `UInt32` column naming each row's group (a row of `states`). The answer is
+  /// the new states, as many rows as `states` has.
+  export update: func(name: string, states: list<u8>, rows: list<u8>) -> result<list<u8>, string>;
+
+  /// Adds other partial aggregates' states to their groups' (`partials`: the `state` columns, and last the `UInt32` group
+  /// column, as `update`'s rows): the new states, as many rows as `states` has.
+  export merge: func(name: string, states: list<u8>, partials: list<u8>) -> result<list<u8>, string>;
+
+  /// Each group's answer: one column in the `returns` type, a row for each row of `states`.
+  export finish: func(name: string, states: list<u8>) -> result<list<u8>, string>;
+}
+
+/// An extension that reads and writes files of formats of its own (step 15-6): `describe` names each, `"file_formats":
+/// [{"name": "csvw", "suffixes": ["csvw"], "options": ["delim", "header"], "about": "…"}]`, a lower-case word no built-in
+/// format has; a path ending in one of its `suffixes` is read as it, and so are `read_csvw('…', delim => ';')` and
+/// `STORED AS csvw`. A host calls an extension by this world only when `describe` names a file format. Every `options` is
+/// JSON, an object of the options the caller gave (each among the format's `options`), their values as strings:
+/// `{"delim": ";", "header": "false"}`. A file's `columns` are JSON too, `[{"name": "a", "type": "Int64"}, …]`, each type
+/// written as `describe`'s are. A host makes an instance for each file it reads or writes and drops it after, so an
+/// extension needn't let go of anything; its time is each call's.
+world extension-with-file-formats {
+  include extension;
+
+  /// A file's columns, from its first bytes: `head` is the whole file when it is at most 1 MiB, else its first 1 MiB, which
+  /// may end inside a row. The answer is the columns, as JSON.
+  export infer: func(format: string, head: list<u8>, options: string) -> result<string, string>;
+
+  /// Starts a read of one file, whose rows are to have `columns` (as `infer` gave them, or as a table declares them): a
+  /// handle naming the read to `read-chunk` and `read-close`.
+  export read-open: func(format: string, columns: string, options: string) -> result<u32, string>;
+
+  /// The file's next bytes, in order, `last` with its end (an empty file: one call, no bytes, `last`). The answer is Arrow IPC
+  /// stream bytes of the rows these bytes complete, in `columns`, in any number of batches, or an empty list when they
+  /// complete none: a row cut by the end of `bytes` is kept by the extension until the next call completes it. A host reads
+  /// a file in pieces (8 MiB), so an extension holds at most one piece and a row.
+  export read-chunk: func(handle: u32, bytes: list<u8>, last: bool) -> result<list<u8>, string>;
+
+  /// Ends a read: asked once its file is read, or its query stops reading.
+  export read-close: func(handle: u32);
+
+  /// Starts writing one file of rows of `columns`: a handle naming the write to `write-batch` and `write-finish`.
+  export write-open: func(format: string, columns: string, options: string) -> result<u32, string>;
+
+  /// The bytes that write one batch of rows (Arrow IPC stream bytes, in `columns`), to be put after the file's bytes so far
+  /// (the first batch's begin the file: a header, if the format has one).
+  export write-batch: func(handle: u32, batch: list<u8>) -> result<list<u8>, string>;
+
+  /// The file's last bytes (a footer, if the format has one; a header, if no batch came), and the write's end.
+  export write-finish: func(handle: u32) -> result<list<u8>, string>;
+}

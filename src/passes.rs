@@ -592,11 +592,13 @@ pub(crate) mod tests {
                 (Phase::Wants, "sparksql.calls"), // (a tree pass's look since step 8: `spark_sql('…')` inlined on the tree)
                 (Phase::Wants, "sparksql.schemas"), // (a tree pass's look: Spark's `schema_of_xml` of a literal, folded to its own)
                 (Phase::Wants, "sparksql.rules"), // (Spark's functions that are Pondra's SQL, `spark_count_if(…)` written out)
+                (Phase::Wants, "sparksql.generators"), // (a tree pass's look: a select's generator, its columns by its source's type)
                 (Phase::Wants, "friendly.forms"),
                 (Phase::Wants, "friendly.marked"),
                 (Phase::Wants, "friendly.aliases"),
                 (Phase::Wants, "diff.diffs"), // (a tree pass since Trellis T1a: the parse reads a side that is a query)
                 (Phase::Wants, "measures.asked"), // (`pondra.measures(…)`: its query in its place, S1-7c)
+                (Phase::Wants, "agent_checks.joins"), // (an aggregate across a join, told of its fan-out: semantic S3-7)
                 (Phase::Wants, "pattern.wanted"),
                 (Phase::Wants, "text.names_a_type"),
                 (Phase::Wants, "grouping.regroups"),
@@ -604,8 +606,13 @@ pub(crate) mod tests {
                 (Phase::Parse, "friendly.lambda"),
                 (Phase::Parse, "friendly.pivot"),
                 (Phase::Parse, "friendly.unpivot"),
+                (Phase::Parse, "friendly.power"),
                 (Phase::Parse, "about.inline"),
                 (Phase::Parse, "measures.as_measure"),
+                (Phase::Parse, "at.at"),
+                (Phase::Parse, "at.current"),
+                (Phase::Parse, "friendly.in_list"),
+                (Phase::Parse, "friendly.glob"),
             ]
         );
     }

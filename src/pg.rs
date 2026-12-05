@@ -591,28 +591,26 @@ impl Backend {
             });
         }
         let reader = self.who().role >= crate::auth::Role::Read;
-        if reader && crate::txn::open() && crate::txn::gate(&self.app.lake, sql).is_ok() {
-            if let Some((b, p)) = crate::txn::point_read(&self.app.lake, sql, &self.who().scope).await.map_err(self.err())? {
-                let schema = b.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
-                let schema = crate::pg_types::typed(&schema, &p.types().into()); // (its columns' types, as outside a transaction: no second parse)
-                return Ok(Response::Query(rows(&schema, b, format)?)); // (in a transaction: its own version, or its snapshot's)
-            }
-        }
-        if reader && !crate::txn::open() && !crate::temp::mentioned(sql) {
-            // A key lookup: the serving path, before anything else (ADR-036 §6), as `/lookup` answers it (of what its caller may read).
+        if reader {
+            // A key lookup: phase 0, before anything else (ADR-036 §6), as every door's (`statement::lookup`): in a transaction
+            // its own version or its snapshot's (of what its caller may read).
             let t0 = crate::clock::Instant::now();
-            if let Some(p) = crate::serve::point(&self.app.lake, sql.trim().trim_end_matches(';'), &self.who().scope).await.map_err(self.err())? {
+            if let Some(l) = crate::statement::lookup(&self.app.lake, sql, &Default::default(), &self.who().scope).await.map_err(self.err())? {
                 let t1 = t0.elapsed();
-                if let Some(b) = p.rows(&self.app.lake).await.map_err(self.err())? {
+                if let Some(b) = l.row(&self.app.lake).await.map_err(self.err())? {
                     if trace() {
                         eprintln!("pg point: parse {} µs, row {} µs", t1.as_micros(), (t0.elapsed() - t1).as_micros());
                     }
-                    return Ok(Response::Query(rows(&crate::pg_types::typed(&b.schema(), &p.types().into()), vec![b], format)?));
+                    return Ok(Response::Query(rows(&crate::pg_types::typed(&b.schema(), &l.point.types().into()), vec![b], format)?));
                 }
             }
         }
-        let sql = crate::routines::expand(&self.app.lake, sql, &self.who().scope).await.map_err(self.err())?; // (macros: ADR-023)
-        let sql = crate::sys::planned(&pg_dialect(&self.app.lake, &sql, user)).map_err(self.err())?.into_owned();
+        let front = crate::routines::expand_front(&self.app.lake, sql.trim().trim_end_matches(';'), &self.who().scope).await.map_err(self.err())?; // (macros: ADR-023; trimmed as `pg_dialect` trims, so its tree is kept)
+        let front = match pg_dialect(&self.app.lake, &front.text, user) {
+            d if d == front.text => front,
+            d => crate::front::Expanded::of_text(d), // (a driver's catalog query or version(), rewritten: its own text, no tree)
+        };
+        let sql = crate::sys::planned(&front.text).map_err(self.err())?.into_owned();
         if debug() {
             eprintln!("pg {user}: {sql}");
         }
@@ -664,7 +662,7 @@ impl Backend {
             let whole = async { crate::routines::one(&self.app, &sql, who, None).await?.whole().await };
             return match whole.await.map_err(self.err())? {
                 w if w.is_rows() => Ok(Response::Query(rows(&w.schema, w.rows, format)?)),
-                _ => Ok(Response::Execution(tag(&Kind::new(if crate::routines::do_of(&sql).is_some() { "DO" } else { "CALL" }), None))),
+                _ => Ok(Response::Execution(tag(&Kind::new(if crate::routines::do_of(&sql).is_some() { "DO" } else if crate::rerun::refresh_of(&sql).is_some() { "REFRESH MATERIALIZED VIEW" } else { "CALL" }), None))),
             };
         }
         if let Some(w) = crate::with_writes::of(&sql) {
@@ -705,7 +703,7 @@ impl Backend {
             true => crate::pg_catalog::answer(&self.app.lake, &sql, if user.is_empty() { "pondra" } else { user }, &self.who().scope).await.map_err(self.err())?,
             false => {
                 *self.shape.lock().unwrap() = Some(shape.clone());
-                self.answer(&sql).await.map_err(self.err())?
+                self.answer(&front).await.map_err(self.err())?
             }
         };
         if crate::query::handed().is_some() {
@@ -730,8 +728,9 @@ impl Backend {
         let me = self.me.upgrade().expect("its connection holds it");
         let (u, q, f) = (user.to_string(), sql.to_string(), format.clone());
         let who = self.signed().await?;
-        // (boxed where it is made: a statement's future is big, and the scopes around it would each move it)
-        let statement = Box::pin(crate::temp::SESSION.scope(me.named(), crate::auth::WHO.scope(who, async move { me.caught(&u, &q, &f).await })));
+        // (boxed where it is made: a statement's future is big, and the scopes around it would each move it; `query::told`
+        // takes it boxed)
+        let statement = Box::pin(crate::temp::SESSION.scope(me.named(), crate::auth::WHO.scope(who, Box::pin(async move { me.caught(&u, &q, &f).await }))));
         let node = self.app.lake.node.clone();
         // (stoppable for memory, `oom.rs`, until its answer is handed over; then its rest is, aside: `query::told`)
         let told = crate::panics::work(&self.app.lake.node, true, async move { crate::query::told(&node, statement, streams, statement_end).await });
@@ -791,12 +790,15 @@ impl Backend {
             // (stopping: the statement goes to another node, as a new connection does; `drain.rs`)
             return Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57P01".into(), "this node is stopping: connect to another node".into()))));
         }
-        let answered = async {
+        // (boxed where it is made, as each statement future here is: moved by value through `panics::door`,
+        // `audit::statement` and `authored::door`, its 100 KB and more were copied at each, 60% of a remembered answer's
+        // instructions at this door)
+        let answered = Box::pin(async {
             let answer = self.run(user, sql, format).await?;
             crate::statement::acked(&self.app, sql).await.map_err(self.err())?; // (a session that asked for durable acks)
             Ok(answer)
-        };
-        let run = async { crate::panics::door(&self.app.lake.node, Box::pin(answered)).await.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))) };
+        });
+        let run = async { crate::panics::door(&self.app.lake.node, answered).await.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))) };
         let by = self.who();
         let out = crate::audit::statement(&self.app, Some(&by), sql, run).await;
         if let Err(e) = &out {
@@ -877,7 +879,10 @@ impl Backend {
             Again::Token(credential) => crate::signin::again(&self.app, credential).await,
             // (a password signed it in, so it had a verifier: none now, or none then, signs no one in)
             Again::User { user, verifier } => match crate::users::verifier(lake, user).await {
-                Some(v) if Some(&v) == verifier.as_ref() => crate::users::principal(lake, user).await.map_err(|e| format!("{e:#}")),
+                Some(v) if Some(&v) == verifier.as_ref() => match crate::users::principal(lake, user).await {
+                    Ok(p) => Ok(crate::signin::placed(&self.app, p).await), // (its branch kept, as at every sign-in)
+                    Err(e) => Err(format!("{e:#}")),
+                },
                 None => Err("it can't sign in any more (dropped, or NOLOGIN)".into()),
                 Some(_) => Err("its password was changed".into()),
             },
@@ -964,15 +969,31 @@ impl Backend {
             return refuse("COPY FROM STDIN takes a table, in text or CSV");
         }
         crate::write::parse(&format!("INSERT INTO {} SELECT 1", c.table)).ok_or_else(|| self.err()(anyhow::anyhow!("COPY: no table {}", c.table)))?; // (a name SQL takes)
-        crate::writer::may(None, &crate::auth::catalog_name(&c.table), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
+        let placed = crate::path::table(&self.app.lake, &c.table).await.map_err(self.err())?; // (as the session's path places it: an agent's `t` is its branch's, step 6 piece 6d-2)
+        crate::writer::may(None, &crate::auth::catalog_name(&placed), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
         // In a transaction its rows are the transaction's, kept as an INSERT's (step 10, T4: `txn::copy_kept`), and into a keyed
         // table each replaces its key's at COMMIT (T7: `txn::copied`). Into a merge table or one with an enforced UNIQUE, they go to the
         // log as they come, as before (as DDL does, ADR-067 §7), and a notice says it ran at once. READ ONLY and a failed
         // transaction refuse the COPY (25006, 25P02).
         crate::txn::gate(&self.app.lake, &format!("COPY {} FROM STDIN", c.table)).map_err(self.err())?;
-        let (other, table) = crate::ddl::resolve(&self.app.lake, &c.table).await.map_err(self.err())?;
+        let (other, table) = crate::ddl::resolve(&self.app.lake, &placed).await.map_err(self.err())?;
         if other.is_some() {
-            return refuse("COPY into an attached lake: INSERT INTO it instead");
+            // (another database's table: its rows go to its own leader a chunk at a time, `Writer::open`. A transaction here
+            // doesn't keep them yet: into an agent's own branch it runs at once with a notice, `txn::on_branch`, step 6 piece
+            // 6d-2 D; into any other database's, it is refused)
+            if crate::txn::open() {
+                let Some(note) = crate::txn::on_branch("COPY", &placed, &self.who().scope).map_err(self.err())? else {
+                    return Err(self.err()(crate::codes::coded("0A000", format!("COPY into another database's table ({placed}) runs outside a transaction for now: run it with autocommit on"))));
+                };
+                let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
+            }
+            let writer = copy_writer(&self.app, None, &placed, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
+            let n = if c.columns.is_empty() { writer.rules().width() } else { c.columns.len() };
+            return Ok((Copy { table: placed, ..c }, n, None));
+        }
+        // (into a table this transaction renamed: its renames at once first, and the COPY kept as into any table: T3c)
+        if let Some(note) = Box::pin(crate::txn::renamed_first(&self.app, &table)).await.map_err(self.err())? {
+            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await;
         }
         let kept = crate::txn::copy_kept(&self.app.lake, &table).await.map_err(self.err())?;
         if kept.is_none() && crate::txn::open() {
@@ -1080,39 +1101,17 @@ impl Backend {
         Ok(())
     }
 
-    /// A query's answer, remembered as HTTP's are (`App::remembers`): a dashboard's repeated query is a
-    /// lookup until the next commit, however many connections ask. Never in a transaction (its own
-    /// writes and snapshot). Kept as Arrow, so each connection sends it in its own formats.
-    async fn answer(&self, sql: &str) -> anyhow::Result<Vec<RecordBatch>> {
-        use crate::app::Kept;
+    /// A query's answer, from the results cache every door shares (`statement::query`, phase 5): a dashboard's
+    /// repeated query is a lookup until the next commit, however many connections or doors ask (`Takes::KeptRows`: kept
+    /// as HTTP's Arrow answer). No rows when they went to `told` as its plan made them (`query::handed`).
+    async fn answer(&self, front: &crate::front::Expanded) -> anyhow::Result<Vec<RecordBatch>> {
         let scope = self.signed().await?.scope; // (what its sign-in may read: planned for it, and its answer kept under its key)
-        let version = match crate::txn::open() || scope.max_rows().is_some() {
-            true => None, // (a cut answer says so each time it is asked: `answer::cut`)
-            false => self.app.remembers(sql, &scope).await,
-        };
         // (past `query::stream_bytes`, its rows go to `told` as its plan makes them: each waits for the client as long as an
         // idle session lives, so a portal suspended between Executes holds its answer until then)
-        let patience = || crate::env::secs("PONDRA_SESSION_IDLE_SECS");
-        let Some(version) = version else {
-            let _armed = crate::query::arm_rows(patience);
-            return crate::app::answering(self.app.query(sql, None, &scope)).await;
-        };
-        let run = || async {
-            let _armed = crate::query::arm_rows(patience);
-            let batches = crate::app::answering(self.app.query(sql, None, &scope)).await?;
-            if crate::query::handed().is_some() {
-                return Ok((None, batches)); // (its rows went to `told` as its plan made them: nothing to keep, `remembered`)
-            }
-            let keep = match crate::query::answer_bytes(&batches) <= crate::app::Results::BIGGEST {
-                true => Some(crate::answer::ipc(&batches)?.into()),
-                false => None, // (a big answer: `Results` keeps none past `Results::BIGGEST`, nor encodes it to find out)
-            };
-            Ok((keep, batches)) // (its own caller takes the batches as they are: never decoded again)
-        };
-        let key = scope.key(); // (`Scope::key`)
-        match self.app.remembered(format!("pg|{key}|{sql}"), sql, version, None, &scope, run).await? {
-            Kept::Bytes(b) => crate::query::read_ipc(&b),
-            Kept::Own(batches) => Ok(batches),
+        let _armed = crate::query::arm_rows(|| crate::env::secs("PONDRA_SESSION_IDLE_SECS"));
+        match crate::statement::query(&self.app, front, &crate::statement::How::NONE, false, &scope, crate::answer::Takes::KeptRows).await? {
+            Some(answer) => Ok(answer.whole().await?.rows),
+            None => Ok(vec![]), // (handed: `run` sends the statement's end)
         }
     }
 
@@ -1290,8 +1289,10 @@ fn field_type(f: &datafusion::arrow::datatypes::Field, format: FieldFormat) -> (
     }
 }
 
-/// The Postgres type for an Arrow type, and the Arrow type its values are sent as.
+/// The Postgres type for an Arrow type, and the Arrow type its values are sent as. The type is as Arrow's answer sends it
+/// (`answer::sent_type`: a dictionary as its values), so a column of an answer the results cache kept keeps its type.
 pub(crate) fn pg_type(t: &DataType, format: FieldFormat) -> (Type, DataType) {
+    let t = &crate::answer::sent_type(t); // (as Arrow's answer sends it: a dictionary as its values, a view as its string, at any depth)
     match t {
         DataType::Boolean => (Type::BOOL, DataType::Boolean),
         DataType::Int8 | DataType::Int16 | DataType::UInt8 => (Type::INT2, DataType::Int16),
@@ -1977,13 +1978,13 @@ impl SimpleQueryHandler for Backend {
         // makes it, written here; each of several is collected, as before answers streamed)
         let streams = statements.len() == 1;
         for q in statements.iter().map(|q| q.trim()) {
-            let one = async {
+            let one = Box::pin(async {
                 let q = &self.in_language(self.language(), q)?; // (each read in the language the session has when it comes to it: a SET language before it counts)
                 PgWireResult::Ok(match Copy::of(q) {
                     Some(Ok(c)) if !c.to => crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, &user, c))).await?,
                     _ => self.told(client, &user, q, &Format::UnifiedText, streams).await?,
                 })
-            };
+            });
             match crate::context::scope(one).await? {
                 // (each statement in a context of its own)
                 Response::Query(mut rows) if streams && self.ended.lock().unwrap().is_some() => {
@@ -2140,10 +2141,10 @@ impl ExtendedQueryHandler for Backend {
             return crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, &user, c))).await;
         }
         let who = self.signed().await?; // (a key lookup's and a plan's types, of what it may read: as whoever signed in)
-        let run = async {
+        let run = Box::pin(async {
             let inferred = crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, self.types(statement, false))).await;
             self.told(client, &user, &bind(portal, inferred)?, &portal.result_column_format, true).await
-        };
+        });
         let out = crate::context::carried(statement.found.context.clone(), run).await?;
         let ended = self.ended.lock().unwrap().take(); // (a portal's: pgwire writes its rows, and what came after them is the run log's)
         match statement.answered(&out, &portal.result_column_format) {
@@ -2177,7 +2178,7 @@ impl ExtendedQueryHandler for Backend {
             Ok(who) => who,
             Err(e) => return self.noted(&stmt.statement.sql, Err(e)).await,
         };
-        let described = async { Ok(DescribeStatementResponse::new(self.types(&stmt.statement, true).await.to_vec(), self.describe(&sql, &stmt.statement.sql, &Format::UnifiedText).await?.0)) };
+        let described = Box::pin(async { Ok(DescribeStatementResponse::new(self.types(&stmt.statement, true).await.to_vec(), self.describe(&sql, &stmt.statement.sql, &Format::UnifiedText).await?.0)) });
         let out = crate::context::carried(stmt.statement.found.context.clone(), crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, described))).await; // (its temporary tables too)
         self.noted(&stmt.statement.sql, out).await
     }
@@ -2195,13 +2196,13 @@ impl ExtendedQueryHandler for Backend {
             Ok(who) => who,
             Err(e) => return self.noted(&sent, Err(e)).await,
         };
-        let described = async {
+        let described = Box::pin(async {
             let inferred = self.types(statement, false).await;
             sent = bind(portal, inferred)?;
             let (fields, columns) = self.describe(&pg_dialect(&self.app.lake, &sent, ""), &sent, &portal.result_column_format).await?;
             statement.keep(columns);
             Ok(DescribePortalResponse::new(fields))
-        };
+        });
         let out = crate::context::carried(statement.found.context.clone(), crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, described))).await; // (as whoever signed in, as above)
         self.noted(&sent, out).await
     }
@@ -2332,7 +2333,7 @@ impl Backend {
             }
         }
         let point = crate::serve::point(&self.app.lake, sql, &self.who().scope).await.ok().flatten().and_then(|p| Some(crate::pg_types::typed(&p.schema().ok()?, &p.types().into()))); // (a key lookup's columns, unplanned, first)
-        if point.is_none() && (session_command(sql).is_some() || crate::set::is(sql) || crate::vars::change(sql).is_some() || crate::write::parse(sql).is_some() || Copy::of(sql).is_some() || crate::script::is(sql)) {
+        if point.is_none() && (session_command(sql).is_some() || crate::set::is(sql) || crate::rerun::refresh_of(sql).is_some() || crate::vars::change(sql).is_some() || crate::write::parse(sql).is_some() || Copy::of(sql).is_some() || crate::script::is(sql)) {
             return Ok((vec![], Columns::None)); // (a COPY's columns come with its data)
         }
         let marks = match point {
@@ -2585,6 +2586,16 @@ mod tests {
         assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER 1)"), Some(("t".into(), "csv".into(), true)));
         assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER off, FREEZE 0)"), Some(("t".into(), "csv".into(), false)));
         assert!(matches!(Copy::of("COPY t FROM STDIN WITH (FREEZE maybe)"), Some(Err(_))), "not a boolean: refused as before");
+    }
+
+    /// A dictionary is typed as its values, as Arrow's answer sends it (`pg_type`): a Hive partition's column is TEXT, and a
+    /// list of them TEXT[].
+    #[test]
+    fn a_dictionary_is_typed_as_its_values() {
+        let dict = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        assert_eq!(pg_type(&dict, FieldFormat::Text), (Type::TEXT, DataType::Utf8));
+        let list = DataType::List(Arc::new(Field::new("item", dict, true)));
+        assert_eq!(pg_type(&list, FieldFormat::Text).0, Type::TEXT_ARRAY);
     }
 
     #[test]

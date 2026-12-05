@@ -58,6 +58,8 @@ version for up to `--tier-secs`. `POST /tier` (with the admin token) writes the 
 | `GET /v1/namespaces/{ns}/tables` | the tables of a namespace that publish Iceberg |
 | `GET`, `HEAD /v1/namespaces/{ns}/tables/{table}` | load a table: `metadata-location`, the current metadata, and `config`. `404 NoSuchTableException` if there is none |
 | `POST /v1/namespaces/{ns}/tables/{table}` | commit an append or a change of rows. See [appending](#appending) |
+| `POST /v1/namespaces/{ns}/tables/{table}/plan` | plan a scan: the files to read and their delete files. See [planning on the server](#planning-on-the-server) |
+| `POST /v1/namespaces/{ns}/tables/{table}/tasks` | a later page of a big plan, by the token the plan gave for it |
 | `POST /v1/transactions/commit` | commit changes to several tables of a database at once: all or none. `204` |
 | `POST /v1/namespaces/{ns}/tables` | make a table, as `CREATE TABLE … WITH (publish = 'iceberg')` does. See [making tables](#making-tables) |
 | `DELETE /v1/namespaces/{ns}/tables/{table}` | `DROP TABLE`, its files with it. `204` |
@@ -107,6 +109,40 @@ print(table.scan().to_arrow().sort_by("id").to_pydict())
 ```text
 [('default',), ('sales',)]
 [('default', 'events')]
+{'id': [1, 2], 'kind': ['view', 'buy'], 'amount': [0.0, 9.5]}
+```
+
+## Planning on the server
+
+`GET /v1/config` asks clients to plan their scans on the server (`scan-planning-mode` is `server` in its
+`defaults`). A client that can, such as PyIceberg 0.12 and later, sends `POST …/tables/{table}/plan` with
+the snapshot and filter, and the node answers with the files to read. The client reads no manifest.
+
+- **The current snapshot comes from the catalog.** The node lists the table's files from its own record, as
+  its queries do, and leaves out the files whose ranges or partition can't match the filter. Pruning uses
+  `=`, `<`, `<=`, `>`, `>=` and `IN`, each side of an `AND`, and an `OR` of these. Anything else keeps every
+  file, because Iceberg's `NOT` and `!=` match NULLs. Each file comes back with the scan's filter, which the
+  client applies to the rows it reads.
+- **An older snapshot, read by its id, comes from that snapshot's manifests.** The node reads them, not the
+  client.
+- **A big plan comes in pages.** Past 10,000 files, the answer holds the first ones and a token for each later
+  page. The client fetches each page with `POST …/tables/{table}/tasks`, so no answer holds every file at once.
+- **Each node keeps the files of the snapshots it planned lately.** A snapshot's files never change, so a plan
+  and its pages read them once, and each plan prunes them by its own filter in memory. They count against the
+  node's memory, which takes them back when queries need it.
+- **An incremental scan (`start-snapshot-id`) is refused.** Plan each snapshot's scan instead.
+
+To plan on the client, as before, set the client's own `scan-planning-mode` to `client`. It reads the
+same rows:
+
+```python
+own = load_catalog("own", uri="http://localhost:8080", type="rest", **{"scan-planning-mode": "client"})
+print(catalog.supports_server_side_planning(), own.supports_server_side_planning())
+print(own.load_table("default.events").scan().to_arrow().sort_by("id").to_pydict())
+```
+
+```text
+True False
 {'id': [1, 2], 'kind': ['view', 'buy'], 'amount': [0.0, 9.5]}
 ```
 
