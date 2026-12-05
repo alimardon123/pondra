@@ -84,7 +84,7 @@ pub fn current(lake: &Lake) -> Option<Path> {
     let here = lake_name(lake);
     let path = match crate::set::shown("search_path") {
         Some(text) => parse(&here, &text),
-        None => home(lake, &here)?,
+        None => home(&here)?,
     };
     (path != Path::plain(&here)).then_some(path)
 }
@@ -94,12 +94,20 @@ pub fn current(lake: &Lake) -> Option<Path> {
 fn asker() -> Option<crate::auth::Principal> { crate::auth::current() }
 
 /// Where a principal under WRITES TO BRANCH starts (step 6 piece 6d): its branch's public, as `USE DATABASE` puts a
-/// session there, once its branch is attached here (`agent::ready` makes it as it signs in). None: this lake's.
-fn home(lake: &Lake, here: &str) -> Option<Path> {
-    let who = asker()?;
-    let branch = who.scope.branch()?;
-    let attached = lake.attached.read().unwrap().iter().any(|(n, _)| n == branch);
-    attached.then(|| Path { here: here.to_string(), entries: vec![(branch.to_string(), PUBLIC.to_string())] })
+/// session there (`agent::ready` makes it as it signs in). Its branch, attached or not: one that isn't (it couldn't be
+/// made, or it expired unused) is refused by name (`world`), never read as this lake's (12-05 audit M2). None: this lake's.
+fn home(here: &str) -> Option<Path> {
+    let branch = asker()?.scope.branch()?.to_string();
+    Some(Path { here: here.to_string(), entries: vec![(branch, PUBLIC.to_string())] })
+}
+
+/// The refusal of a path's database that isn't attached (detached or dropped since the path was set, or a WRITES TO
+/// BRANCH principal's branch that isn't here: `home`), 3D000.
+fn unattached(db: &str) -> anyhow::Error {
+    match asker().filter(|who| who.scope.branch() == Some(db)) {
+        Some(who) => coded("3D000", format!("{db}, {}'s branch (WRITES TO BRANCH), isn't attached here: it couldn't be made as it signed in, or it expired unused; sign in again to make a fresh one", who.name)),
+        None => coded("3D000", format!("no database {db} (the session's path names it: USE another)")),
+    }
 }
 
 /// This lake's schemas on the current session's path (`public` when none is set): what Postgres's
@@ -176,6 +184,22 @@ pub fn set_schema(sql: &str) -> Option<String> {
 /// change comes back as it came.
 pub async fn door(lake: &Lake, sql: &str, skip: &HashSet<String>) -> Result<String> {
     Ok(door_placed(lake, sql, skip).await?.0)
+}
+
+/// A table's name as a row door is sent it (COPY FROM STDIN's, `/append`'s, a DoPut's, a topic's), placed by the session's
+/// path as SQL's names are (`door`): `t`, in an agent's session, is its branch's `bot_agent.public.t` (step 6 piece 6d-2).
+/// With no path, or a name in full, it comes back as it came.
+pub async fn table(lake: &Lake, name: &str) -> Result<String> {
+    let Some(path) = current(lake) else { return Ok(name.to_string()) };
+    let Some((mut stmts, _)) = parse_text(&format!("INSERT INTO {name} SELECT 1")) else { return Ok(name.to_string()) };
+    let skip = HashSet::new();
+    let wanted = collect(&path, &skip, &mut stmts);
+    let w = world(lake, &path, &wanted).await?;
+    apply(&path, &skip, &w, &mut stmts);
+    Ok(match stmts.first() {
+        Some(Statement::Insert(i)) => i.table.to_string(),
+        _ => name.to_string(),
+    })
 }
 
 /// `door`'s text, and where a place in its parse stands in `sql` (E1, `codes::Places`): `Sent` for `sql` as it came;
@@ -610,8 +634,10 @@ fn apply(path: &Path, skip: &HashSet<String>, w: &World, stmts: &mut [Statement]
 async fn world(lake: &Lake, path: &Path, wanted: &[(Fam, String)]) -> Result<World> {
     let mut w = World::default();
     if path.database() != path.here {
-        if let Some(db) = ddl::database(lake, path.database()).await? {
-            w.schemas = ddl::schemas(&db).await?.into_iter().map(|s| (path.database().to_string(), s)).collect();
+        match ddl::database(lake, path.database()).await? {
+            Some(db) => w.schemas = ddl::schemas(&db).await?.into_iter().map(|s| (path.database().to_string(), s)).collect(),
+            None if !wanted.is_empty() => return Err(unattached(path.database())), // (its names would be placed in a database that isn't here)
+            None => {}
         }
     }
     let single = path.entries.len() == 1;

@@ -65,7 +65,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
     ];
     forms.extend(tables);
     vec![
-        Pass { name: "friendly.text", order: 40, words: vec!["for", "asof", "sample", "tblproperties", "top", "positional", "materialized", "filter", "struct"], marks: vec![&["@@"], &["^"]], run: Run::Text(text) },
+        Pass { name: "friendly.text", order: 40, words: vec!["for", "asof", "sample", "tblproperties", "top", "positional", "materialized", "filter", "struct"], marks: vec![&["@@"], &["^"], &[":"]], run: Run::Text(text) },
         // (`json_extract…` is a word's start, so a mark; `).a`, Snowflake's `payload:page`)
         Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &[":"], &["//"], &[".", "*"]], run: Run::Wants(wants_forms) },
         Pass {
@@ -211,14 +211,14 @@ fn alias_after_table(sql: &str) -> bool {
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\^|\bstruct\s*\(\s*(?:"[^"]*"|\w+)\s+["\w]|\bas\s+(?:not\s+)?materialized\b|\)\s*filter\s*\(|\basof\b|\bpositional\s+join\b|\busing\s+sample\b|\bfor\s+(?:no\s+key\s+update|key\s+share)\b|\btblproperties\b|@@\w|\btop\b"#).expect("a regex"));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\^|\bstruct\s*\(\s*(?:"[^"]*"|\w+)\s+["\w]|\bas\s+(?:not\s+)?materialized\b|\)\s*filter\s*\(|\basof\b|\bpositional\s+join\b|\busing\s+sample\b|\bfor\s+(?:no\s+key\s+update|key\s+share)\b|\btblproperties\b|@@\w|\btop\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)\s*:[^:=]"#).expect("a regex"));
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
     }
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [positional_join, carets, struct_types, materialized, filter_where, asof_on, using_sample, lock_words, at_at_words, property_keys, top_alias];
+    let passes = [prefix_aliases, positional_join, carets, struct_types, materialized, filter_where, asof_on, using_sample, lock_words, at_at_words, property_keys, top_alias];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -660,6 +660,129 @@ fn positional_join(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
         true => Err(crate::codes::coded("0A000", "POSITIONAL JOIN is DuckDB's: a table's rows have no order of their own in Pondra, so number each side's rows by what orders them and join on the number: SELECT * FROM (SELECT *, row_number() OVER (ORDER BY …) AS n FROM a) FULL JOIN (SELECT *, row_number() OVER (ORDER BY …) AS n FROM b) USING (n)")),
         false => Ok(Vec::new()),
     }
+}
+
+/// DuckDB 1.2's prefix alias, `name: expr` in a SELECT list and `name: table` in a FROM list, as the AS form DuckDB reads
+/// it to be: `SELECT d: id * 2 FROM u` is `SELECT id * 2 AS d FROM u`, `SELECT v.id FROM v: u` is `SELECT v.id FROM u AS v`,
+/// `SELECT d:1+2` is `SELECT 1+2 AS d`. A name before a colon is one when a space follows the colon, or the value after it
+/// starts with neither a word nor `[`: Snowflake's path `payload:page` and `payload:[0]` are left as they are, and so are a
+/// cast `x::INT`, a named argument `a := 1`, and a colon in braces, brackets, parentheses or a string.
+fn prefix_aliases(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum List {
+        Neither,
+        Select,
+        From,
+    }
+    // (one frame per open bracket, the statement's at the bottom: the list its items are in, and whether the next
+    // significant token starts an item)
+    let mut frames = vec![(List::Neither, false)];
+    let mut edits = Vec::new();
+    for i in 0..t.toks.len() {
+        if matches!(t.toks[i], Token::Whitespace(_)) {
+            continue;
+        }
+        let top = frames.len() - 1;
+        let (list, item) = frames[top];
+        if item && list != List::Neither {
+            if let Some(alias) = prefix_alias_at(t, i, list == List::From) {
+                edits.extend(alias);
+            }
+        }
+        match &t.toks[i] {
+            Token::LParen | Token::LBracket | Token::LBrace => {
+                frames[top].1 = false;
+                frames.push((List::Neither, false));
+            }
+            Token::RParen | Token::RBracket | Token::RBrace => {
+                if top > 0 {
+                    frames.pop();
+                }
+                let top = frames.len() - 1;
+                frames[top].1 = false;
+            }
+            Token::Comma => frames[top].1 = list != List::Neither,
+            Token::SemiColon => frames[top] = (List::Neither, false),
+            Token::Word(w) if w.quote_style.is_none() => match w.value.to_uppercase().as_str() {
+                "SELECT" => frames[top] = (List::Select, true),
+                "FROM" if !preceded_by(t, i, "DISTINCT") => frames[top] = (List::From, true),
+                "JOIN" => frames[top].1 = list == List::From,
+                "DISTINCT" | "ALL" => frames[top].1 = preceded_by(t, i, "SELECT"),
+                "WHERE" | "GROUP" | "HAVING" | "QUALIFY" | "WINDOW" | "ORDER" | "LIMIT" | "OFFSET" | "FETCH" | "UNION" | "EXCEPT" | "INTERSECT" | "INTO" | "RETURNING" => {
+                    frames[top] = (List::Neither, false)
+                }
+                _ => frames[top].1 = false,
+            },
+            _ => frames[top].1 = false,
+        }
+    }
+    Ok(edits)
+}
+
+/// The edits that make the prefix alias at `i` (a word, unquoted or double-quoted) the AS form, or None when the word is
+/// not one. Its item runs from the value after the colon to the first comma or clause word that ends an item of its list
+/// (`from`: a FROM list, else a SELECT list) at the same bracket depth; the AS goes after the item's last token.
+fn prefix_alias_at(t: &Tokens, i: usize, from: bool) -> Option<[(usize, usize, String); 2]> {
+    let Token::Word(w) = &t.toks[i] else { return None };
+    if matches!(w.quote_style, Some(q) if q != '"') {
+        return None;
+    }
+    let colon = t.next(i);
+    if !matches!(t.toks.get(colon), Some(Token::Colon)) {
+        return None;
+    }
+    let value = t.next(colon);
+    if value >= t.toks.len() {
+        return None;
+    }
+    let spaced = matches!(t.toks.get(colon + 1), Some(Token::Whitespace(_)));
+    let path = matches!(t.toks[value], Token::Word(_) | Token::LBracket);
+    if !spaced && path {
+        return None;
+    }
+    let mut depth = 0usize;
+    let end = (value..t.toks.len())
+        .find(|&k| match &t.toks[k] {
+            Token::LParen | Token::LBracket | Token::LBrace => {
+                depth += 1;
+                false
+            }
+            Token::RParen | Token::RBracket | Token::RBrace if depth == 0 => true,
+            Token::RParen | Token::RBracket | Token::RBrace => {
+                depth -= 1;
+                false
+            }
+            _ if depth > 0 => false,
+            Token::Comma | Token::SemiColon => true,
+            _ => ends_item(t, k, from),
+        })
+        .unwrap_or(t.toks.len());
+    if end == value {
+        return None;
+    }
+    let last = (value..end).rev().find(|&k| !matches!(t.toks[k], Token::Whitespace(_))).unwrap_or(value);
+    let name = &t.sql[t.start[i]..t.end(i)];
+    Some([(t.start[i], t.start[value], String::new()), (t.end(last), t.end(last), format!(" AS {name}"))])
+}
+
+/// Whether the token at `k` ends an item of a prefix alias's list: in a FROM list, a join or a clause; in a SELECT list, a
+/// FROM (not one after DISTINCT, as in `a IS DISTINCT FROM b`) or a clause.
+fn ends_item(t: &Tokens, k: usize, from: bool) -> bool {
+    let Token::Word(w) = &t.toks[k] else { return false };
+    if w.quote_style.is_some() {
+        return false;
+    }
+    let word = w.value.to_uppercase();
+    if from {
+        ["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "ON", "USING", "WHERE", "GROUP", "HAVING", "QUALIFY", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "EXCEPT", "INTERSECT", "PIVOT", "UNPIVOT", "TABLESAMPLE", "POSITIONAL", "ASOF", "SEMI", "ANTI"].contains(&word.as_str())
+    } else {
+        ["WHERE", "GROUP", "HAVING", "QUALIFY", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "EXCEPT", "INTERSECT", "INTO"].contains(&word.as_str()) || (word == "FROM" && !preceded_by(t, k, "DISTINCT"))
+    }
+}
+
+/// Whether the significant token before `i` is the unquoted word `word` (in any case).
+fn preceded_by(t: &Tokens, i: usize, word: &str) -> bool {
+    (0..i).rev().find(|&j| !matches!(t.toks[j], Token::Whitespace(_))).is_some_and(|j| matches!(&t.toks[j], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word)))
 }
 
 /// Postgres's and DuckDB's `^`, a power, written `**` (DuckDB's other spelling of it), which the fallback dialect reads
@@ -3069,6 +3192,30 @@ mod tests {
         assert_eq!(text("SELECT @@VERSION AS version, @@Version").unwrap(), "SELECT version() AS version, version()");
         assert_eq!(text("SELECT '@@x', 1 -- @@y").unwrap(), "SELECT '@@x', 1 -- @@y");
         assert!(text("SELECT @@spid").unwrap_err().to_string().contains("@@spid is SQL Server's: Pondra's settings are SHOW spid"));
+    }
+
+    /// DuckDB 1.2's prefix alias, in a SELECT list and a FROM: the AS form; a Snowflake path, a cast, a named argument,
+    /// a struct, a slice and a lambda are left as they are.
+    #[test]
+    fn a_prefix_alias_is_read_as_an_as() {
+        assert_eq!(text("SELECT d: id * 2 FROM u").unwrap(), "SELECT id * 2 AS d FROM u");
+        assert_eq!(text("SELECT e: 1 + 2, f: len('asdf')").unwrap(), "SELECT 1 + 2 AS e, len('asdf') AS f");
+        assert_eq!(text("SELECT v.id FROM v: u").unwrap(), "SELECT v.id FROM u AS v");
+        assert_eq!(text("SELECT * FROM a: (SELECT x: 1) JOIN b: w ON a.x = b.id").unwrap(), "SELECT * FROM (SELECT 1 AS x) AS a JOIN w AS b ON a.x = b.id");
+        assert_eq!(text(r#"SELECT "my col": 1"#).unwrap(), r#"SELECT 1 AS "my col""#);
+        assert_eq!(text("SELECT DISTINCT d: k FROM u").unwrap(), "SELECT DISTINCT k AS d FROM u");
+        assert_eq!(text("SELECT d: a IS DISTINCT FROM b FROM t").unwrap(), "SELECT a IS DISTINCT FROM b AS d FROM t");
+        assert_eq!(text("SELECT d:1+2").unwrap(), "SELECT 1+2 AS d");
+        assert_eq!(text("SELECT payload:page FROM t").unwrap(), "SELECT payload:page FROM t");
+        assert_eq!(text(r#"SELECT payload:"page" FROM t"#).unwrap(), r#"SELECT payload:"page" FROM t"#);
+        assert_eq!(text("SELECT payload:[0] FROM t").unwrap(), "SELECT payload:[0] FROM t");
+        assert_eq!(text("SELECT x::INT FROM t").unwrap(), "SELECT x::INT FROM t");
+        assert_eq!(text("SELECT struct_pack(a := 1)").unwrap(), "SELECT struct_pack(a := 1)");
+        assert_eq!(text("SELECT {'a': 1, 'b': 2}").unwrap(), "SELECT {'a': 1, 'b': 2}");
+        assert_eq!(text("SELECT l[1:2] FROM t").unwrap(), "SELECT l[1:2] FROM t");
+        assert_eq!(text("SELECT list_transform(l, LAMBDA x: x + 1) FROM t").unwrap(), "SELECT list_transform(l, LAMBDA x: x + 1) FROM t");
+        assert_eq!(text("SELECT 'a: b' AS s").unwrap(), "SELECT 'a: b' AS s");
+        assert_eq!(text("SELECT a, :p FROM t").unwrap(), "SELECT a, :p FROM t");
     }
 
     #[test]

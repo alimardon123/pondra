@@ -212,10 +212,12 @@ mod table_record;
 #[cfg(feature = "lake")] mod hilbert;
 #[cfg(feature = "lake")] mod partition;
 #[cfg(feature = "lake")] mod history;
+#[cfg(feature = "lake")] mod chosen; // (P1: the path each statement takes, pinned by tests/paths/choices.txt)
 #[cfg(feature = "lake")] mod ddl;
 #[cfg(feature = "lake")] mod apply;
 #[cfg(feature = "lake")] mod defaults;
 #[cfg(feature = "lake")] mod delta;
+#[cfg(feature = "lake")] mod outside; // (the formats a table is published in: Delta, Iceberg; step 14b)
 #[cfg(feature = "lake")] pub mod calls;
 #[cfg(feature = "lake")] pub mod dial;
 #[cfg(feature = "lake")] mod ext;
@@ -275,6 +277,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod matches;
 #[cfg(feature = "doors")] mod origins;
 #[cfg(feature = "lake")] mod metrics;
+#[cfg(feature = "lake")] mod pace; // (R1: one pacer for background work)
 #[cfg(feature = "lake")] mod requests; // (the bucket requests a statement makes: `store::Counted` counts them)
 #[cfg(feature = "lake")] mod node_metrics;
 #[cfg(feature = "lake")] mod each_node; // (a list read now, `pondra.metrics`: every member's rows, rst1204/N1)

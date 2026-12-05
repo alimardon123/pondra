@@ -187,7 +187,7 @@ async fn backup(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, database
         Some(n) => {
             let other = lake.attached.read().unwrap().iter().find(|(a, _)| *a == n).map(|(_, l)| l.clone());
             let other = other.with_context(|| format!("no database {n} here: a backup is of this database or one attached to it"))?;
-            crate::users::across(&other, &n, scope).await?; // (another database's own sign-in: invariant 240)
+            crate::users::across(lake, &other, &n, scope).await?; // (another database's own sign-in: invariant 240)
             other
         }
     };

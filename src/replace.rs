@@ -370,7 +370,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
             }
         }
     }
-    let dropped: Vec<String> = ["delta", "iceberg"].into_iter().map(String::from).filter(|f| !new.publish.contains(f)).collect();
+    let dropped: Vec<String> = crate::outside::all().into_iter().map(|v| v.name.to_string()).filter(|f| !new.publish.contains(f)).collect();
     let dropped = crate::delta::Copies::of(lake, name, &folder, &dropped).await?; // (the formats the new table doesn't publish)
     gone.extend(dropped.keys());
     let mut stale = vec![]; // (the snapshots Iceberg let go: deleted once the new version is written)
