@@ -155,6 +155,11 @@ FORMS = {
     "string_split_regex": "SELECT string_split_regex('a1b2c', '[0-9]') AS a, string_split_regex('abc', '') AS b, string_split_regex('', ',') AS c",
     "prefix alias x: expr": "SELECT d: id * 2 FROM u",
     "prefix alias in FROM": "SELECT v.id FROM v: u",
+    "underscore digits": "SELECT 1_000_000 AS n",
+    "starts with ^@": "SELECT 'abc' ^@ 'ab' AS a",
+    "IN a list": "SELECT 2 IN [1, 2] AS a",
+    "GLOB operator": "SELECT y GLOB 'p*' AS a FROM u",
+    "TABLESAMPLE 100 PERCENT": "SELECT count(*) AS n FROM t TABLESAMPLE 100%",
     "SHOW TABLES": "SHOW TABLES",  # (the current schema's names, after the forms above make theirs; a session's temp table is listed too on DuckDB)
 }
 
@@ -165,7 +170,6 @@ GAPS = {
     "POSITIONAL JOIN": ("SELECT * FROM u POSITIONAL JOIN w", "2027-01-15", "refused", "refused by name with the row_number() form to write: a table's rows have no order of their own here (it was read as `u AS positional JOIN w`, every row with every row, until D1)"),
     "positional column #1": ("SELECT #1, #2 FROM u", "2027-01-15", "refused", "`#n` for the n-th column"),
     "list_reduce": ("SELECT list_reduce([1,2,3], (a, b) -> a + b) AS d", "2027-01-15", "refused", "list_reduce: DataFusion's lambdas take one value"),
-    "IN a list": ("SELECT 2 IN [1, 2] AS a", "2027-01-15", "refused", "x IN [list]"),
     "TRY(expr)": ("SELECT TRY(CAST('x' AS INTEGER)) AS a", "2027-01-15", "refused", "TRY(expression): NULL where it fails"),
     "MAP(VARCHAR, INTEGER) column type": (["CREATE TABLE mt (m MAP(VARCHAR, INTEGER))", "INSERT INTO mt VALUES (MAP {'a': 1})", "SELECT m['a'] AS a FROM mt"], "2027-01-15", "refused", "DuckDB's MAP(k, v) as a column's type: DataFusion's SQL reads no MAP type, so it waits for Pondra's own type names (STRUCT(…) is read as STRUCT<…>)"),
     "unnest a struct": ("SELECT unnest({'a': 1, 'b': 2})", "2027-01-15", "named", "the columns are named by the struct's expression, not its fields"),
@@ -177,13 +181,9 @@ GAPS = {
     "list_zip, list_concat, flatten": ("SELECT list_zip([1, 2], ['a', 'b']) AS a, list_concat([1], [2]) AS b, flatten([[1], [2, 3]]) AS c", "2027-01-15", "differs", "list_zip's struct fields are named '1', '2'"),
     "bit_count, xor, shifts": ("SELECT bit_count(7) AS a, 5 & 3 AS b, 5 | 3 AS c, xor(5, 3) AS x, 1 << 3 AS d", "2027-01-15", "refused", "xor(a, b)"),
     "dot function chaining": ("SELECT y.upper() AS a, 'abc'.length() AS b FROM u", "2027-01-15", "refused", "x.upper(): a function called as a method"),
-    "underscore digits": ("SELECT 1_000_000 AS n", "2027-01-15", "refused", "1_000_000"),
-    "starts with ^@": ("SELECT 'abc' ^@ 'ab' AS a", "2027-01-15", "refused", "^@, starts with"),
-    "GLOB operator": ("SELECT y GLOB 'p*' AS a FROM u", "2027-01-15", "refused", "a GLOB b"),
     "SELECT * LIKE pattern": ("SELECT * LIKE 'i%' FROM t", "2027-01-15", "refused", "SELECT * LIKE 'pattern'"),
     "SELECT * SIMILAR TO": ("SELECT * SIMILAR TO '(id|k)' FROM t", "2027-01-15", "refused", "SELECT * SIMILAR TO 'regex'"),
     "LIMIT percent": ("SELECT id FROM t ORDER BY id LIMIT 25%", "2027-01-15", "refused", "LIMIT 25%"),
-    "TABLESAMPLE 100 PERCENT": ("SELECT count(*) AS n FROM t TABLESAMPLE 100%", "2027-01-15", "refused", "TABLESAMPLE n% (Pondra reads n PERCENT)"),
     "ASOF JOIN USING": ("SELECT * FROM u ASOF JOIN (SELECT 2 AS id, 'w' AS q) v USING (id)", "2027-01-15", "refused", "ASOF JOIN … USING (…)"),
     "window EXCLUDE CURRENT ROW": ("SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS v FROM t", "2027-01-15", "refused", "a window frame's EXCLUDE"),
     "implicit LATERAL": ("SELECT u.id, r.v FROM u, (SELECT u.id * 10 AS v) r", "2027-01-15", "refused", "a FROM subquery reading an earlier FROM item's columns (DataFusion can't plan it yet)"),

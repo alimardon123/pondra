@@ -67,3 +67,40 @@ SHOW TABLES
 ----
 f
 st_shown
+
+# DuckDB's digit groups, ^@, IN [list] and GLOB
+query I
+SELECT 1_000_000
+----
+1000000
+
+query B
+SELECT 'abc' ^@ 'ab'
+----
+true
+
+query B
+SELECT 'abc' ^@ 'b'
+----
+false
+
+query BBB
+SELECT 2 IN [1, 2], 3 IN [1, 2], 2 NOT IN [1, 2]
+----
+true false false
+
+query BBBBB
+SELECT 'pq' GLOB 'p*', 'pq' GLOB 'P*', 'a*' GLOB 'a\*', 'ab' GLOB 'a\*', 'abc' GLOB '[!x]?c'
+----
+true false true false true
+
+statement ok
+CREATE TABLE tsp (x INT)
+
+statement ok
+INSERT INTO tsp VALUES (1), (2), (3)
+
+query I
+SELECT count(*) FROM tsp TABLESAMPLE 100%
+----
+3

@@ -439,6 +439,10 @@ struct NullConcat;
 
 impl ExprPlanner for NullConcat {
     fn plan_binary_op(&self, mut e: RawBinaryExpr, schema: &DFSchema) -> Result<PlannerResult<RawBinaryExpr>> {
+        // (Postgres's and DuckDB's `^@`, starts with: DataFusion's `starts_with`, which its SQL has no operator for)
+        if matches!(e.op, BinaryOperator::PGStartsWith) {
+            return Ok(PlannerResult::Planned(datafusion::functions::string::expr_fn::starts_with(e.left, e.right)));
+        }
         let null = |x: &Expr| x.get_type(schema).is_ok_and(|t| t == DataType::Null);
         if matches!(e.op, BinaryOperator::StringConcat) && null(&e.left) && null(&e.right) {
             e.left = datafusion::logical_expr::cast(e.left, DataType::Utf8);
