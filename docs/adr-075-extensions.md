@@ -93,6 +93,8 @@ functions, `register.*`, settings, the MCP tools. There is no second listing of 
 
 ### 2. The contract: what ADR-068 keeps, plus one small world
 
+(The contract as built, for extension authors: `docs/extension-contract.md`.)
+
 An extension never links against Pondra's Rust. That is the whole reason no rebuild is needed: the
 contract is versioned, not the build.
 

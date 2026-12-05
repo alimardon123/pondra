@@ -1696,8 +1696,9 @@ pub(crate) fn cache_base() -> std::io::Result<std::path::PathBuf> {
 }
 
 /// The local SSD tier for a lake on object storage (`serve --cache-dir/--cache-gb`, or env
-/// PONDRA_CACHE_DIR / PONDRA_CACHE_GB): under `cache_base`, 20 GB, or a quarter of the free disk
-/// if that is less (a notebook's sandbox may have a few GB). 0 GB turns it off.
+/// PONDRA_CACHE_DIR / PONDRA_CACHE_GB): under `cache_base`, sized to the disk's room, up to 80% of
+/// the disk (`cache::tier_most`), which spills and other files take back as they grow. PONDRA_CACHE_GB
+/// caps it. 0 GB turns it off.
 fn disk_tier(url: &str, store: &Store, node: &Arc<NodeState>) -> Option<Arc<crate::cache::Disk>> {
     let dir = match cache_base() {
         Ok(dir) => dir,
@@ -1707,12 +1708,14 @@ fn disk_tier(url: &str, store: &Store, node: &Arc<NodeState>) -> Option<Arc<crat
             return None;
         }
     };
-    let bytes = match crate::env::gib("PONDRA_CACHE_GB") {
-        Some(bytes) => bytes as u64,
-        None => crate::machine::process().space(&dir).map_or(20 << 30, |(free, _)| (free / 4).min(20 << 30)),
-    };
+    let cap = crate::env::gib("PONDRA_CACHE_GB").map(|bytes| bytes as u64);
+    if cap == Some(0) {
+        return None;
+    }
     let dir = dir.join(url.trim_start_matches("s3://").replace(['/', ':', '\\'], "_")); // one folder per lake
-    (bytes > 0).then(|| crate::cache::Disk::open(dir, bytes, store.clone(), node.clone()).ok()).flatten()
+    let disk = crate::cache::Disk::open(dir, cap, store.clone(), node.clone()).ok()?;
+    disk.watch(); // (re-sized every second: the room spills leave it)
+    Some(disk)
 }
 
 /// Room a lake on local disk keeps for its own upkeep: a quarter of the disk, 256 MB at most (of
@@ -2760,7 +2763,7 @@ impl Lake {
                 disk.fetch_later(seg.path.clone());
             }
         }
-        let mut budget = disk.max / 2;
+        let mut budget = disk.limit() / 2;
         for f in tables.iter().flat_map(|(_, m)| m.files.iter().rev()) {
             if f.bytes <= budget && !f.path.starts_with("_base/") {
                 budget -= f.bytes;
