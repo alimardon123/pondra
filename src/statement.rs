@@ -12,6 +12,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use datafusion::arrow::record_batch::RecordBatch;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -346,8 +347,8 @@ pub(crate) fn reads_only(sql: &str) -> bool {
 /// A key lookup sent as SQL (`serve::Point`), answered ahead of the front, a plan and a script: its parameters bound from
 /// the request (a prepared point plan, worked out once for its text whatever values it is sent with), audited as sent.
 /// Only where nothing the front writes in could change what it reads, and its door takes JSON: no search path of the
-/// session's (`path.rs`), no temporary table, no client's tables or frames, no transaction (`txn::point_read` answers
-/// there). A text the front makes a lookup still is one, after it (`query`). L2's numbers, 12-02: a lookup sent with
+/// session's (`path.rs`), no temporary table, no client's tables or frames, no transaction (in one, `routines::one` asks
+/// `lookup`). A text the front makes a lookup still is one, after it (`query`). L2's numbers, 12-02: a lookup sent with
 /// its key as a parameter took the script's path (2.9 ms to 5.6 at p50, 16 while writes landed), one sent as a literal
 /// the front's (3.4 ms where `/lookup` took 2.9).
 async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
@@ -355,15 +356,60 @@ async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>) -> R
         return Ok(None);
     }
     let sent = req.sql.trim().trim_end_matches(';');
-    if temp::mentioned(sent) {
-        return Ok(None);
-    }
-    let Some(p) = crate::serve::point(&app.lake, sent, &who.scope).await? else { return Ok(None) };
-    let Some(key) = p.key_by(&req.params) else { return Ok(None) };
+    let Some(l) = lookup(&app.lake, sent, &req.params, &who.scope).await? else { return Ok(None) };
     crate::query::mark("a key lookup");
+    let Some(row) = audit::statement(app, who.by.as_ref(), sent, l.row(&app.lake)).await? else { return Ok(None) };
     crate::chosen::note(|| "a key lookup".into());
-    let row = audit::statement(app, who.by.as_ref(), sent, p.row(&app.lake, &key)).await?;
+    crate::metrics::add(&app.lake.node.metrics.begun, 1); // (the foreground the pacer watches: `pace::slice`)
     Ok(Some(crate::answer::Answer::written(Some("json"), empty(), crate::answer::json([&row])?.into())))
+}
+
+/// Phase 0 (ADR-036 §6): `sql` as a key lookup, answered with no planning, the same at every door and for every caller
+/// (`point_first`, `query`, `routines::one`, the Postgres door): recognized here, read by `Lookup::row`. In a transaction,
+/// the row as it has it (`txn::lookup_row`; a failed one's statements are SQL's, which refuses them); outside one, the lake's
+/// newest, its key's parameters from `params` (`Point::key_by`). Of what `scope` may read (`serve::point`). None: SQL
+/// answers it. `sql`'s names are as the session's search path places them: a caller that hasn't placed them asks only
+/// with no path set (`point_first`).
+pub(crate) async fn lookup(lake: &crate::store::Lake, sql: &str, params: &HashMap<String, serde_json::Value>, scope: &crate::rights::Scope) -> Result<Option<Lookup>> {
+    let sql = sql.trim().trim_end_matches(';');
+    if temp::mentioned(sql) || crate::query::sent() {
+        return Ok(None); // (a request's own tables, `query::SENT`, come before the lake's: SQL reads them; `routines::one` can't see the request)
+    }
+    if crate::txn::open() {
+        if crate::txn::gate(lake, sql).is_err() {
+            return Ok(None);
+        }
+        return Ok(crate::txn::lookup_key(lake, sql, scope).await?.map(|(point, key)| Lookup { point, by: By::Txn(key) }));
+    }
+    let Some(point) = crate::serve::point(lake, sql, scope).await? else { return Ok(None) };
+    let Some(key) = point.key_by(params) else { return Ok(None) };
+    let key = key.into_iter().map(|(c, v)| (c.to_string(), v)).collect();
+    Ok(Some(Lookup { point, by: By::Lake(key) }))
+}
+
+/// A key lookup phase 0 recognized (`lookup`).
+pub(crate) struct Lookup {
+    pub point: Arc<crate::serve::Point>,
+    by: By,
+}
+
+/// Where its row is read from.
+enum By {
+    /// Outside a transaction: the lake's newest row of this key (`Point::row`).
+    Lake(Vec<(String, datafusion::scalar::ScalarValue)>),
+    /// In one: the key as text, read as the transaction has it (`txn::lookup_row`).
+    Txn(Vec<String>),
+}
+
+impl Lookup {
+    /// Its row, or no rows, as its point's columns. None: SQL answers it after all (in a transaction, the row changed since
+    /// its snapshot).
+    pub(crate) async fn row(&self, lake: &crate::store::Lake) -> Result<Option<RecordBatch>> {
+        match &self.by {
+            By::Lake(key) => self.point.row(lake, &key.iter().map(|(c, v)| (c.as_str(), v.clone())).collect::<Vec<_>>()).await.map(Some),
+            By::Txn(key) => crate::txn::lookup_row(lake, &self.point, key).await,
+        }
+    }
 }
 
 /// A plain query's text as sent, and the statement it runs as (its `$name`s and macros expanded, `vars::bound` and
@@ -443,9 +489,12 @@ pub(crate) fn refused(sql: &str) -> Option<anyhow::Error> {
 pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'_>, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let one = front.text.as_str();
     if takes.takes_point_json() && !crate::temp::mentioned(one) {
-        if let Some(body) = crate::serve::point_sql(&app.lake, one, scope).await? {
-            crate::chosen::note(|| "a key lookup, as the front wrote it".into());
-            return Ok(Some(crate::answer::Answer::written(Some("json"), empty(), body.into()))); // a key lookup: no planning (of the columns its caller may read: `serve::point`)
+        if let Some(l) = lookup(&app.lake, one, &HashMap::new(), scope).await? {
+            if let Some(row) = l.row(&app.lake).await? {
+                crate::chosen::note(|| "a key lookup, as the front wrote it".into());
+                crate::metrics::add(&app.lake.node.metrics.begun, 1); // (the foreground the pacer watches: `pace::slice`)
+                return Ok(Some(crate::answer::Answer::written(Some("json"), empty(), crate::answer::json([&row])?.into()))); // a key lookup: no planning (phase 0)
+            }
         }
     }
     // The program that started the node (`files`) has its answers remembered apart, run with its

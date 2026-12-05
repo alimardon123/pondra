@@ -439,6 +439,10 @@ struct NullConcat;
 
 impl ExprPlanner for NullConcat {
     fn plan_binary_op(&self, mut e: RawBinaryExpr, schema: &DFSchema) -> Result<PlannerResult<RawBinaryExpr>> {
+        // (Postgres's and DuckDB's `^@`, starts with: DataFusion's `starts_with`, which its SQL has no operator for)
+        if matches!(e.op, BinaryOperator::PGStartsWith) {
+            return Ok(PlannerResult::Planned(datafusion::functions::string::expr_fn::starts_with(e.left, e.right)));
+        }
         let null = |x: &Expr| x.get_type(schema).is_ok_and(|t| t == DataType::Null);
         if matches!(e.op, BinaryOperator::StringConcat) && null(&e.left) && null(&e.right) {
             e.left = datafusion::logical_expr::cast(e.left, DataType::Utf8);
@@ -803,9 +807,10 @@ type Pool = Arc<dyn datafusion::execution::memory_pool::MemoryPool>;
 
 #[cfg(feature = "lake")]
 impl crate::store::Lake {
-    /// A fresh SQL session on the shared runtime, in its node's partitions (`Lake::partitions`).
+    /// A fresh SQL session on the shared runtime, in its node's partitions (`Lake::partitions`), or a share of them in a
+    /// slice of background work beside the foreground (`pace::partitions`).
     pub fn session(&self) -> SessionContext {
-        self.session_with(self.partitions())
+        self.session_with(crate::pace::partitions(self.partitions()))
     }
 
     /// A session with a fixed number of partitions: 1 for point lookups, where splitting the work

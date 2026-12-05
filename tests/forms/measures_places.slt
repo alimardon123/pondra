@@ -1,0 +1,121 @@
+# Measures read wherever a query is (V6): a derived table, a scalar subquery, IN and EXISTS, UNION, a WITH, CREATE TABLE
+# AS, INSERT … SELECT, MERGE, a macro, a SQL function, a procedure; and a view with measures whose parts are a WITH.
+statement ok
+CREATE TABLE mp_orders (id BIGINT, region VARCHAR, amount BIGINT)
+
+statement ok
+INSERT INTO mp_orders VALUES (1, 'eu', 10), (2, 'eu', 20), (3, 'us', 5)
+
+statement ok
+CREATE VIEW mp_sales AS SELECT region, sum(amount) AS MEASURE revenue, count(*) AS MEASURE n FROM mp_orders
+
+query TI
+SELECT * FROM (SELECT region, revenue FROM mp_sales) d ORDER BY region
+----
+eu 30
+us 5
+
+query I
+SELECT (SELECT revenue FROM mp_sales WHERE region = 'eu') AS x
+----
+30
+
+query T
+SELECT region FROM mp_orders WHERE region IN (SELECT region FROM mp_sales GROUP BY region HAVING revenue > 10) GROUP BY region
+----
+eu
+
+query B
+SELECT EXISTS (SELECT region FROM mp_sales GROUP BY region HAVING revenue > 100) AS e
+----
+false
+
+query TI
+SELECT region, revenue FROM mp_sales UNION ALL SELECT 'all', revenue FROM mp_sales ORDER BY 1
+----
+all 35
+eu 30
+us 5
+
+query TI
+WITH s AS (SELECT region, revenue FROM mp_sales) SELECT * FROM s ORDER BY 1
+----
+eu 30
+us 5
+
+statement ok
+CREATE TABLE mp_kept AS SELECT region, revenue FROM mp_sales
+
+statement ok
+INSERT INTO mp_kept SELECT 'all', revenue FROM mp_sales
+
+query TI
+SELECT * FROM mp_kept ORDER BY 1
+----
+all 35
+eu 30
+us 5
+
+statement ok
+CREATE TABLE mp_merged (region VARCHAR, revenue BIGINT)
+
+statement ok
+MERGE INTO mp_merged t USING (SELECT region, revenue FROM mp_sales) s ON t.region = s.region WHEN NOT MATCHED THEN INSERT VALUES (s.region, s.revenue)
+
+query TI
+SELECT * FROM mp_merged ORDER BY 1
+----
+eu 30
+us 5
+
+statement ok
+CREATE MACRO mp_rev(r) AS (SELECT revenue FROM mp_sales WHERE region = r)
+
+query I
+SELECT mp_rev('eu') AS x
+----
+30
+
+statement ok
+CREATE MACRO mp_revs() AS TABLE SELECT region, revenue FROM mp_sales
+
+query TI
+SELECT * FROM mp_revs() ORDER BY 1
+----
+eu 30
+us 5
+
+statement ok
+CREATE FUNCTION mp_f(r VARCHAR) RETURNS BIGINT LANGUAGE SQL AS $$ SELECT revenue FROM mp_sales WHERE region = r $$
+
+query I
+SELECT mp_f('us') AS x
+----
+5
+
+statement ok
+CREATE PROCEDURE mp_keep() LANGUAGE SQL AS $$ INSERT INTO mp_merged SELECT region, revenue FROM mp_sales $$
+
+statement ok
+CALL mp_keep()
+
+query I
+SELECT count(*) FROM mp_merged
+----
+4
+
+statement ok
+CREATE VIEW mp_paid AS WITH paid AS (SELECT * FROM mp_orders WHERE amount > 5), eu(r, a) AS (SELECT region, amount FROM paid WHERE region = 'eu') SELECT r AS region, sum(a) AS MEASURE revenue, max(a) AS MEASURE biggest FROM eu
+
+query TII
+SELECT region, revenue, biggest FROM mp_paid ORDER BY 1
+----
+eu 30 20
+
+query I
+SELECT revenue FROM mp_paid
+----
+30
+
+statement error 0A000
+CREATE VIEW mp_rec AS WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n, count(*) AS MEASURE c FROM r
