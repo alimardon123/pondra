@@ -650,8 +650,8 @@ async fn bucket(State(app): State<App>, Query(p): Query<BucketParams>) -> Result
 }
 
 /// A join's build keys, merged over every member, for a probe step of a shuffle whose steps run at once (`spmd::told`).
-async fn shuffle_filter(State(app): State<App>, Query(p): Query<FilterParams>, Json(keys): Json<crate::join_filters::Sent>) -> Result<Json<()>, E> {
-    crate::spmd::told(&app.lake, &p.id, p.step, Some(&keys))?;
+async fn shuffle_filter(State(app): State<App>, Query(p): Query<FilterParams>, Json(keys): Json<Option<crate::join_filters::Sent>>) -> Result<Json<()>, E> {
+    crate::spmd::told(&app.lake, &p.id, p.step, keys.as_ref())?;
     Ok(Json(()))
 }
 
