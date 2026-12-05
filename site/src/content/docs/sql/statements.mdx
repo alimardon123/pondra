@@ -135,7 +135,7 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `SUMMARIZE t`, `SUMMARIZE SELECT …` | a row per column: its type, min and max, distinct values about, mean, spread, quartiles, count and NULLs |
 | `FROM t USING SAMPLE 10%` (or `n ROWS`), `FROM t TABLESAMPLE (10)` (or `(n ROWS)`) | a sample: each row kept on its own, or `n` of them |
 | `EXPLAIN SELECT …`, `EXPLAIN ANALYZE SELECT …` | the estimated plan, each step with the rows it expects (`expected_rows`), and whether it would spread over the nodes; run, the actual plan: each step's rows (`output_rows`) and time beside what it expected, and, run on one node, a `Bucket requests` row: the requests it made of the lake's bucket (reads, lists, writes, deletes) |
-| `DESCRIBE t`, `SHOW TABLES`, `SHOW COLUMNS FROM t` | what the lake holds |
+| `DESCRIBE t`, `SHOW TABLES`, `SHOW ALL TABLES`, `SHOW COLUMNS FROM t` | what the lake holds: SHOW TABLES the current schema's tables and views and the session's temporary ones, SHOW ALL TABLES every schema's with their columns |
 | `SHOW VIEWS`, `SHOW MATERIALIZED VIEWS [LIKE 'p%']`, `SELECT … FROM pondra.tables` | each table and view with its kind (see [system tables](/pondra/sql/system-tables/#tables-and-views)) |
 | `SHOW SCHEMAS`, `SHOW DATABASES`, `SHOW SECRETS`, `SHOW USERS`, `SHOW ROLES`, `SHOW GRANTS` (each `[LIKE 'p%']`) | the schemas, the lakes a query can name, the secrets (never their values), users, roles and grants |
 | `SELECT … FROM 'file.parquet'` | a file or URL as a table (see [names](/pondra/reference/names/)) |
@@ -1363,13 +1363,13 @@ stands in a script. The node lists them with what it takes in
 | `SHOW CREATE DASHBOARD` | `SHOW CREATE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `SHOW CREATE PIPELINE` | `SHOW CREATE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
 | `SHOW DASHBOARDS` | `SHOW DASHBOARDS: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
-| `SHOW FULL TABLES LIKE 'ord%'` | `SHOW TABLES LIKE … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists them all, and SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ord%' picks` (`0A000`) |
+| `SHOW FULL TABLES LIKE 'ord%'` | `SHOW TABLES LIKE … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists the current schema's tables, SHOW ALL TABLES every schema's, and SELECT name FROM pondra.tables WHERE schema = 'public' AND name LIKE 'ord%' picks` (`0A000`) |
 | `SHOW PIPELINES` | `SHOW PIPELINES: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
 | `SHOW TABLES DROPPED` | `SHOW TABLES DROPPED is Databricks': SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back` (`0A000`) |
-| `SHOW TABLES FROM sales` | `SHOW TABLES FROM … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists them all, and SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ord%' picks` (`0A000`) |
+| `SHOW TABLES FROM sales` | `SHOW TABLES FROM … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists the current schema's tables, SHOW ALL TABLES every schema's, and SELECT name FROM pondra.tables WHERE schema = 'public' AND name LIKE 'ord%' picks` (`0A000`) |
 | `SHOW TABLES HISTORY` | `SHOW TABLES HISTORY is Snowflake's: SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back` (`0A000`) |
-| `SHOW TABLES IN sales` | `SHOW TABLES IN … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists them all, and SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ord%' picks` (`0A000`) |
-| `SHOW TABLES LIKE 'ord%'` | `SHOW TABLES LIKE … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists them all, and SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ord%' picks` (`0A000`) |
+| `SHOW TABLES IN sales` | `SHOW TABLES IN … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists the current schema's tables, SHOW ALL TABLES every schema's, and SELECT name FROM pondra.tables WHERE schema = 'public' AND name LIKE 'ord%' picks` (`0A000`) |
+| `SHOW TABLES LIKE 'ord%'` | `SHOW TABLES LIKE … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists the current schema's tables, SHOW ALL TABLES every schema's, and SELECT name FROM pondra.tables WHERE schema = 'public' AND name LIKE 'ord%' picks` (`0A000`) |
 | `SHOW TERSE TABLES HISTORY` | `SHOW TABLES HISTORY is Snowflake's: SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back` (`0A000`) |
 | `SHOW VOLUMES IN main.raw` | `SHOW VOLUMES is Databricks': here a volume's files are the lake's own (files/), SELECT * FROM files() lists them, and SELECT * FROM pondra.dropped WHERE kind = 'file' those deleted, with the UNDROP FILE that brings each back` (`0A000`) |
 | `UNLISTEN` | `UNLISTEN: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
