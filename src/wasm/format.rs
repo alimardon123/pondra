@@ -44,7 +44,7 @@ const HEAD: u64 = 1 << 20;
 
 /// DataFusion's format of `added`, an extension's file format in `part`, for a read with `given` (the format's own options,
 /// as the caller wrote them: `delim => ';'`). An option the format doesn't take is refused before the part is asked.
-pub fn format(part: Arc<Loaded>, added: &crate::extension::FormatAdded, given: &BTreeMap<String, String>) -> Result<Arc<dyn FileFormat>> {
+pub fn format(part: Arc<Loaded>, added: &crate::ext_names::FormatAdded, given: &BTreeMap<String, String>) -> Result<Arc<dyn FileFormat>> {
     if let Some(k) = given.keys().find(|k| !added.options.contains(k)) {
         return Err(crate::codes::coded("22023", format!("{} files have no option {k}: {}", added.name, added.options.join(", "))));
     }

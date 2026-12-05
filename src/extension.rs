@@ -14,7 +14,7 @@ use crate::store::{json, Lake};
 #[cfg(feature = "lake")]
 use crate::write::{Request, Stmt};
 use crate::codes::coded;
-use crate::ext_names::{word_ok, FormatAdded};
+use crate::ext_names::FormatAdded;
 #[cfg(feature = "lake")]
 use anyhow::Context;
 use anyhow::Result;

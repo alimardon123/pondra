@@ -95,7 +95,7 @@ pub struct Loaded {
     pub functions: Vec<Function>,
     pub kinds: Vec<crate::extension::KindAdded>,
     pub statements: Vec<crate::extension::StatementAdded>,
-    pub formats: Vec<crate::extension::FormatAdded>,
+    pub formats: Vec<crate::ext_names::FormatAdded>,
     pre: ExtensionPre<Held>,
     tables: Option<tables::ExtensionWithTablesPre<Held>>,
     said: Option<with_statements::ExtensionWithStatementsPre<Held>>,
@@ -351,7 +351,7 @@ struct Said {
     functions: Vec<Function>,
     kinds: Vec<crate::extension::KindAdded>,
     statements: Vec<crate::extension::StatementAdded>,
-    formats: Vec<crate::extension::FormatAdded>,
+    formats: Vec<crate::ext_names::FormatAdded>,
 }
 
 /// `describe()`'s JSON: the name, version and functions, each type Arrow's as written (`Int64`, `Utf8`), and the kinds of
@@ -413,7 +413,7 @@ fn described(json: &str) -> Result<Said> {
         if let Some(bad) = std::iter::once(&name).chain(&suffixes).chain(&options).find(|w| !crate::ext_names::word_ok(w)) {
             return Err(coded("22023", format!("describe()'s file format {name} names {bad:?}: a format's name, suffixes and options are lower-case words of letters, digits and _")));
         }
-        formats.push(crate::extension::FormatAdded { name, suffixes, options, about: d["about"].as_str().unwrap_or_default().to_string() });
+        formats.push(crate::ext_names::FormatAdded { name, suffixes, options, about: d["about"].as_str().unwrap_or_default().to_string() });
     }
     Ok(Said { name: text(&v, "name")?, version: text(&v, "version")?, functions, kinds, statements, formats })
 }
@@ -1081,7 +1081,7 @@ mod tests {
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
         let c = load(CSVW, "csvw-test").unwrap();
-        assert_eq!(c.formats, [crate::extension::FormatAdded { name: "csvw".into(), suffixes: vec!["csvw".into()], options: ["delim", "header", "quote", "escape", "comment", "all_varchar"].map(String::from).to_vec(), about: "CSV, read and written by arrow-csv inside an extension".into() }]);
+        assert_eq!(c.formats, [crate::ext_names::FormatAdded { name: "csvw".into(), suffixes: vec!["csvw".into()], options: ["delim", "header", "quote", "escape", "comment", "all_varchar"].map(String::from).to_vec(), about: "CSV, read and written by arrow-csv inside an extension".into() }]);
         let file = b"id,name,amount\n1,ann,2.5\n2,\"bo,\njr\",3\n3,cy,";
         let schema = Arc::new(c.infer("csvw", file, "{}", Limits::now()).unwrap());
         let types: Vec<String> = schema.fields().iter().map(|f| format!("{} {}", f.name(), f.data_type())).collect();
