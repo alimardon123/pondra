@@ -889,6 +889,20 @@ def _zoned(text):
     return _literal(text) if z is None else f"{_literal(text)}, {_literal(z)}"
 
 
+def _stored(sql):
+    """A value a write gives, in the session's zone where it isn't UTC: marked with it (`spark_stored`), so text or a date
+    written into a TIMESTAMP column is wall-clock time there, as the node reads an INSERT's in Spark SQL (12-05 audit H3)."""
+    z = _session_zone()
+    return sql if z is None else f"spark_stored({sql}, {_lit(z).sql})"
+
+
+def _set(sql, column):
+    """A SET's value for `column`, in the session's zone where it isn't UTC: as a comparison with the column reads it
+    (`spark_compared`: text or a date is its instant there where the column is a TIMESTAMP), as the node reads Spark SQL's."""
+    z = _session_zone()
+    return sql if z is None else f"spark_compared({sql}, {column}, {_lit(z).sql})"
+
+
 def _wall(sql):
     """`sql` as its wall-clock time in the session's zone where it is a TIMESTAMP; a date or text is wall-clock time already."""
     z = _session_zone()

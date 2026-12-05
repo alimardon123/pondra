@@ -116,6 +116,8 @@ mod measures;
 mod at;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the rows behind a number, written by the front's pass)
 mod behind;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (views with measures joined to each other: drill-across, the front's pass)
+mod across;
 #[cfg(feature = "lake")] mod publish; // (a schema as a diagram or a model file: SHOW CREATE's publishers)
 #[cfg(feature = "lake")] mod ossie; // (Apache Ossie's semantic model, written by the publisher `ossie`)
 mod about;
@@ -215,6 +217,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod apply;
 #[cfg(feature = "lake")] mod defaults;
 #[cfg(feature = "lake")] mod delta;
+#[cfg(feature = "lake")] mod outside; // (the formats a table is published in: Delta, Iceberg; step 14b)
 #[cfg(feature = "lake")] pub mod calls;
 #[cfg(feature = "lake")] pub mod dial;
 #[cfg(feature = "lake")] mod ext;
@@ -274,6 +277,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod matches;
 #[cfg(feature = "doors")] mod origins;
 #[cfg(feature = "lake")] mod metrics;
+#[cfg(feature = "lake")] mod pace; // (R1: one pacer for background work)
 #[cfg(feature = "lake")] mod requests; // (the bucket requests a statement makes: `store::Counted` counts them)
 #[cfg(feature = "lake")] mod node_metrics;
 #[cfg(feature = "lake")] mod each_node; // (a list read now, `pondra.metrics`: every member's rows, rst1204/N1)

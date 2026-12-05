@@ -163,7 +163,17 @@ async fn drop_function(State(app): State<App>, Path(name): Path<String>) -> Resu
 /// (`files::keep`, ADR-035 §8).
 async fn put_file(State(app): State<App>, Path(path): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap, body: Bytes) -> Result<Response, E> {
     let if_match = headers.get("if-match").and_then(|v| v.to_str().ok());
-    Ok(filed(crate::files::put(&app.lake, &path, if_match, body, &signed_of(who)).await?))
+    Ok(filed(crate::files::put(&app.lake, &path, if_match, body, &file_changer(who)?).await?))
+}
+
+/// Whoever changes the lake's files here (`PUT`, `POST ?restore`, `DELETE`), if it may: a write to the lake where no
+/// table is named (`rights::Action::Write`), refused as every write is at every door, to a READ ONLY role and to one
+/// whose writes go to its branch (WRITES TO BRANCH), since the files are the main database's (12-05 audit H1). The
+/// page's door runs as the lake's owner (`page::lake_principal`), whom it never refuses.
+fn file_changer(who: Option<axum::Extension<crate::auth::Principal>>) -> Result<crate::auth::Principal, E> {
+    let by = signed_of(who);
+    crate::rights::may(&by, crate::rights::Action::Write, crate::rights::Object::Lake).map_err(anyhow::Error::from)?;
+    Ok(by)
 }
 
 /// A `Filed` as the node's HTTP answer: its status, its content type and, when it is the file's bytes, its version as
@@ -187,12 +197,12 @@ async fn get_file(State(app): State<App>, Path(path): Path<String>, Query(q): Qu
 
 /// `POST /files/<path>?restore=<id>`: that version made the file again (itself kept as the newest).
 async fn restore_file(State(app): State<App>, Path(path): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>, Query(q): Query<HashMap<String, String>>) -> Result<Response, E> {
-    Ok(filed(crate::files::restore(&app.lake, &path, &q, &signed_of(who)).await?))
+    Ok(filed(crate::files::restore(&app.lake, &path, &q, &file_changer(who)?).await?))
 }
 
 /// `DELETE /files/<path>`: that object gone (a writer's, as `PUT`); its versions stay. A path no file is at: 404.
 async fn delete_file(State(app): State<App>, Path(path): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>) -> Result<Response, E> {
-    Ok(filed(crate::files::remove(&app.lake, &path, &signed_of(who).name).await?))
+    Ok(filed(crate::files::remove(&app.lake, &path, &file_changer(who)?.name).await?))
 }
 
 /// `GET /sessions/{id}/python`: the variables a session's Python holds, as the console's panel
@@ -1209,7 +1219,12 @@ async fn lookup(State(app): State<App>, who: Option<axum::Extension<crate::auth:
         // Upsert table: the newest version of the key wins (no window over the whole table).
         true => format!("SELECT * FROM (SELECT {cols} FROM __raw WHERE {where_} ORDER BY {}\"_ord\" DESC LIMIT 1){}", meta.order.as_ref().map(|o| format!("\"{o}\" DESC NULLS LAST, ")).unwrap_or_default(), crate::query::live(&meta)),
         // Merge table: combine that key's partial rows.
-        false => format!("{} ", latest_sql(&meta, "__raw", false, false)).replace(" GROUP BY ", &format!(" WHERE {where_} GROUP BY ")),
+        false if !meta.resets => format!("{} ", latest_sql(&meta, "__raw", false, false)).replace(" GROUP BY ", &format!(" WHERE {where_} GROUP BY ")),
+        // (one with markers, `_reset`: the key's rows, then combined as every read combines them)
+        false => {
+            ctx.register_table("__key", ctx.sql(&format!("SELECT * FROM __raw WHERE {where_}")).await?.into_view())?;
+            latest_sql(&meta, "__key", false, false)
+        }
     };
     let shown = |b: &RecordBatch| b.project(&(0..b.num_columns()).filter(|&i| b.schema().field(i).name() != "_deleted").collect::<Vec<_>>());
     let batches = ctx.sql(&sql).await?.collect().await?.iter().map(|b| meta.to_logical(&shown(b)?).and_then(in_order)).collect::<anyhow::Result<Vec<_>>>()?;

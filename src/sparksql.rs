@@ -144,6 +144,11 @@ fn turned(text: &str, zone: Option<&str>) -> Result<Vec<ast::Statement>> {
     if let ControlFlow::Break(e) = crate::walk::visit_mut(&mut stmts, &mut t) {
         return Err(e);
     }
+    if let Some(z) = zone {
+        for s in stmts.iter_mut() {
+            zones::written(s, z)?; // (what a write gives a TIMESTAMP column, read in the zone too: 12-05 audit H3)
+        }
+    }
     Ok(stmts)
 }
 
@@ -772,6 +777,28 @@ mod tests {
         assert_eq!(q("SELECT * FROM t WHERE ts >= (SELECT max(ts) FROM u)"), "SELECT * FROM t WHERE ts >= (SELECT max(ts) FROM u)");
         assert!(super::statements_in("SELECT 1", "Mars/Olympus").unwrap_err().to_string().contains("'Mars/Olympus' isn't a time zone"));
         assert_eq!(super::statements("SELECT year(ts) AS y FROM t").unwrap()[0].to_string(), "SELECT spark_year(ts) AS y FROM t"); // (no zone: as it was)
+    }
+
+    /// In a session's zone, what a write gives a TIMESTAMP column is read there too (12-05 audit H3, `zones::written`): an
+    /// INSERT's and a MERGE's INSERT's values marked (`spark_stored`; a VALUES column that says DEFAULT somewhere left as it
+    /// is, any other query wrapped whole), an UPDATE's and a MERGE's SET read as a comparison with the column reads them
+    /// (`spark_compared`, the column in the target's name in a MERGE). Without a zone, as written.
+    #[test]
+    fn a_session_zone_reads_what_a_write_gives() {
+        let q = |s: &str| super::statements_in(s, "America/Los_Angeles").unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        let z = "'America/Los_Angeles'";
+        assert_eq!(q("INSERT INTO t VALUES (1, '2024-01-01 10:00:00'), (2, DEFAULT)"),
+            format!("INSERT INTO t VALUES (spark_stored(1, {z}), '2024-01-01 10:00:00'), (spark_stored(2, {z}), DEFAULT)"));
+        assert_eq!(q("INSERT INTO t (id, ts) VALUES (1, '2024-01-01 10:00:00')"), format!("INSERT INTO t (id, ts) VALUES (spark_stored(1, {z}), spark_stored('2024-01-01 10:00:00', {z}))"));
+        assert_eq!(q("INSERT INTO t SELECT id, d AS ts FROM s"), format!("INSERT INTO t SELECT spark_stored(id, {z}), spark_stored(d, {z}) AS ts FROM s"));
+        assert_eq!(q("INSERT INTO t SELECT * FROM s"), format!("INSERT INTO t SELECT spark_stored(COLUMNS(*), {z}) FROM (SELECT * FROM s) AS __spark_written"));
+        assert_eq!(q("INSERT INTO t SELECT id, d FROM s UNION ALL SELECT id, d FROM u"),
+            format!("INSERT INTO t SELECT spark_stored(COLUMNS(*), {z}) FROM (SELECT id, d FROM s UNION ALL SELECT id, d FROM u) AS __spark_written"));
+        assert_eq!(q("UPDATE t SET ts = '2024-01-01 10:00:00', n = 5 WHERE id = 1"), format!("UPDATE t SET ts = spark_compared('2024-01-01 10:00:00', ts, {z}), n = 5 WHERE id = 1"));
+        assert_eq!(q("MERGE INTO t AS x USING s ON x.id = s.id WHEN MATCHED THEN UPDATE SET ts = s.v WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (s.id, s.v)"),
+            format!("MERGE INTO t AS x USING s ON x.id = s.id WHEN MATCHED THEN UPDATE SET ts = spark_compared(s.v, x.ts, {z}) WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (spark_stored(s.id, {z}), spark_stored(s.v, {z}))"));
+        assert_eq!(q("CREATE TABLE c AS SELECT d FROM s"), "CREATE TABLE c AS SELECT d FROM s", "(a new table's columns take the query's types: nothing to read)");
+        assert_eq!(super::statements("INSERT INTO t VALUES (1, '2024-01-01 10:00:00')").unwrap()[0].to_string(), "INSERT INTO t VALUES (1, '2024-01-01 10:00:00')"); // (no zone)
     }
 
     /// The front inlines `spark_sql('…')` on the statement's tree (its tree pass, step 8): a text the door never placed,

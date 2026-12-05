@@ -36,6 +36,8 @@ SHAPES = [
     ("incremental", "SELECT id, g, amount FROM o WHERE amount > {x}"),
     ("incremental", "SELECT g, count(*) AS n, sum(amount) AS s FROM o WHERE c <> '{c}' GROUP BY g"),
     ("incremental", "SELECT g, c, count(*) AS n, count(amount) AS na, sum(amount) AS s FROM o GROUP BY g, c"),
+    ("incremental", "SELECT g, max(amount) AS hi, min(amount) AS lo, sum(amount) AS s FROM o GROUP BY g"),  # (M18a: a change works its groups out again)
+    ("incremental", "SELECT g, c, sum(amount) AS s, max(ts) AS last FROM o WHERE amount > {x} GROUP BY g, c"),
     ("by key", "SELECT g, max(amount) AS hi, min(amount) AS lo, count(DISTINCT c) AS cs FROM o GROUP BY g"),
     ("by key", "SELECT g, median(amount) AS med, count(*) AS n FROM o WHERE amount IS NOT NULL GROUP BY g"),
     ("by key", "SELECT g, c, amount, ts FROM (SELECT *, row_number() OVER (PARTITION BY g, c ORDER BY ts DESC, id DESC) AS rn FROM o) WHERE rn <= 1"),
