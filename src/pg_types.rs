@@ -66,6 +66,18 @@ pub fn typed(schema: &SchemaRef, shape: &Shape) -> SchemaRef {
     Arc::new(Schema::new_with_metadata(fields, marked.metadata().clone()))
 }
 
+/// The schema metadata an answer's schema carries once its columns are typed where it was made (`typed_here`): a door
+/// that types an answer from its text (the Postgres door) leaves such an answer as it is, and doesn't trace its text.
+pub const TYPED: &str = "pondra.pg_typed";
+
+/// `typed`, its schema marked as typed (`TYPED`): a key lookup's row, typed by its point's columns.
+pub fn typed_here(schema: &SchemaRef, shape: &Shape) -> SchemaRef {
+    let typed = typed(schema, shape);
+    let mut meta = typed.metadata().clone();
+    meta.insert(TYPED.into(), "1".into());
+    Arc::new(Schema::new_with_metadata(typed.fields().clone(), meta))
+}
+
 /// `schema` with each column `marks` gives a type marked with it. Only when there is a mark for each column
 /// and each one marked holds text: anything else is a trace gone wrong, and marks nothing.
 fn marked(schema: &SchemaRef, marks: &[Option<Ty>]) -> SchemaRef {
@@ -128,4 +140,23 @@ async fn read(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Option<(S
     let stmt = one(sql)?;
     let known = known(&crate::host::Asking::of(lake, scope), &stmt).await; // (names and types, traced for the asker)
     Some((stmt, known))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::{RecordBatch, StringArray};
+
+    #[test]
+    fn a_typed_answer_says_so() {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, true)]));
+        let shape: Shape = vec![Some(Ty::Uuid)].into();
+        let here = typed_here(&schema, &shape);
+        assert!(here.metadata().contains_key(TYPED));
+        assert_eq!(marked_type(here.field(0)), Some(Ty::Uuid));
+        assert!(!typed(&schema, &shape).metadata().contains_key(TYPED));
+        let id = "8f14e45f-ceea-467a-9f5e-5b1e3d1b2c3d";
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec![id]))]).unwrap();
+        assert!(batch.with_schema(here).is_ok());
+    }
 }
