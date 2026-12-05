@@ -116,8 +116,8 @@ ddl engine
 defaults engine
 dialect_fns engine
 duck_dates engine
-
 duck_structs engine
+duck_math engine
 dialect_stmts engine
 diff engine
 redirect engine
