@@ -1291,7 +1291,9 @@ impl crate::lake_state::LakeState for Served {
     const NAME: &'static str = "iceberg_served";
     const ABOUT: &'static str = "the tables it served through the Iceberg catalog from their records, and the Iceberg manifests it wrote for them";
     fn make() -> Self {
-        let n = |k: usize| Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(k).expect("not 0")));
+        fn n<V>(k: usize) -> Mutex<lru::LruCache<String, V>> {
+            Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(k).expect("not 0")))
+        }
         Served { tables: n(1 << 10), manifests: n(1 << 16) }
     }
 }
