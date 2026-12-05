@@ -498,6 +498,13 @@ def bround(c, scale=None):
     return Column(f"spark_bround({x.sql}, {s.sql})", f"bround({x._name}, {_name_of(scale)})")
 
 
+def format_number(col, d):
+    """The number with `d` places, rounded half even, its whole part grouped by commas (`1,234,567.89`), as Spark's: text, a
+    NULL for a negative `d`. `spark_format_number` on the node."""
+    x = _col(col)
+    return Column(f"spark_format_number({x.sql}, {_lit(int(d)).sql})", f"format_number({x._name}, {int(d)})")
+
+
 def abs(c):  # noqa: A001
     return _f("abs", c)
 

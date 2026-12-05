@@ -271,6 +271,7 @@ pub static VIEW: crate::outside::View = crate::outside::View {
     carries: |t| schema_string(&[(String::new(), t.to_string())]).is_some(),
     waits: |_| false,
     publish: publish_view,
+    in_use: crate::outside::none_in_use,
 };
 
 fn publish_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, _: Option<&'a crate::outside::Named<'a>>, at: u64) -> futures::future::BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> {
@@ -374,10 +375,10 @@ async fn publish(lake: &Lake, table: &str, meta: &TableMeta, at: u64) -> Result<
 }
 
 /// A file's path inside the table's folder, as Delta lists it.
-fn name(dir: &str, f: &DataFile) -> String { f.path.strip_prefix(dir).unwrap_or(&f.path).to_string() }
+pub(crate) fn name(dir: &str, f: &DataFile) -> String { f.path.strip_prefix(dir).unwrap_or(&f.path).to_string() }
 
 /// The files of these manifests (a manifest is immutable, so this is read once per manifest).
-async fn load(lake: &Lake, manifests: Vec<crate::manifest::Manifest>) -> Result<Vec<DataFile>> {
+pub(crate) async fn load(lake: &Lake, manifests: Vec<crate::manifest::Manifest>) -> Result<Vec<DataFile>> {
     let mut out = vec![];
     for m in &manifests {
         out.extend(crate::manifest::files(lake, m).await?);
@@ -481,7 +482,7 @@ const MAPPING_ID: &str = "delta.columnMapping.id";
 /// A table's Delta schema: its columns as they are stored, or (`mapped`: ADR-022) the columns SQL
 /// sees, under SQL's names, each with its id (its place among the stored columns) and the name
 /// the files hold it under — Delta's column mapping, by name.
-fn table_schema(meta: &TableMeta, mapped: bool) -> Option<String> {
+pub(crate) fn table_schema(meta: &TableMeta, mapped: bool) -> Option<String> {
     // (listed in SQL's order, the column list's: a reader finds a column by its name, or by its physical name when mapped)
     let list = meta.column_list();
     let live: Vec<&crate::column::Column> = list.sql().filter(|c| !meta.marker(&c.stored)).collect();
@@ -501,7 +502,7 @@ fn table_schema(meta: &TableMeta, mapped: bool) -> Option<String> {
 
 /// A file into the log, with its rows and statistics (`stats`) and its deletion vector, if rows of
 /// it were deleted by position; `change`: false when the commit only rewrote files.
-fn add(path: &str, f: &DataFile, cols: &[Column], at: u64, dv: Option<&Value>, change: bool) -> Value {
+pub(crate) fn add(path: &str, f: &DataFile, cols: &[Column], at: u64, dv: Option<&Value>, change: bool) -> Value {
     let mut a = json!({"add": {"path": path, "partitionValues": {}, "size": f.bytes, "modificationTime": at, "dataChange": change, "stats": stats(f, cols, dv.is_none()).to_string()}});
     if let Some(dv) = dv {
         a["add"]["deletionVector"] = dv.clone();
@@ -568,7 +569,7 @@ fn remove(path: &str, at: u64, dv: Option<&Value>, change: bool) -> Value {
 }
 
 /// A deletion vector for these rows (positions, sorted), inline in the log: the bitmap in Z85.
-fn vector(rows: &[u64]) -> Value {
+pub(crate) fn vector(rows: &[u64]) -> Value {
     let bitmap = crate::scan::roaring_bytes(rows);
     json!({"storageType": "i", "pathOrInlineDv": crate::scan::z85_of(&bitmap), "sizeInBytes": bitmap.len(), "cardinality": rows.len()})
 }
