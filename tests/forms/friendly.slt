@@ -99,3 +99,34 @@ query TTTTTT
 DESCRIBE lt
 ----
 total INTEGER YES NULL NULL NULL
+
+# DuckDB's `* LIKE`, `* ILIKE`, `* SIMILAR TO` and their NOT: the select's columns by name. Snowflake's `* ILIKE` was read
+# and ignored before (every column)
+statement ok
+CREATE TABLE sp (id INT, idx INT, name TEXT)
+
+statement ok
+INSERT INTO sp VALUES (1, 10, 'a')
+
+query II
+SELECT * LIKE 'id%' FROM sp
+----
+1 10
+
+query I
+SELECT * ILIKE 'ID' FROM sp
+----
+1
+
+query T
+SELECT * NOT LIKE 'id%' FROM sp
+----
+a
+
+query IIT
+SELECT * SIMILAR TO 'id|name' FROM sp
+----
+1 10 a
+
+statement error COLUMNS
+SELECT * LIKE 'zz%' FROM sp
