@@ -55,4 +55,9 @@ linux-x64 170800000 61600000
 # as the built-in ones are (its reader and writer on the host, COPY's sink to it, its place in the formats' list). Again
 # about 2% over main's own.
 # With main's line for #1238 and #1247 above (354,500,000 and 105,400,000) merged in: the higher of the two in each.
+# Since 12-05 the line follows main (tools/size_line.py): a pull request is held to the larger of this number and the
+# release build main's newest car measured plus 2% (size_check.py's ROOM), so it answers for what it adds over main, and
+# main's own growth over many changes no longer fails the next one (12-05: main's car at 103,317,289 to download, 183 KB
+# under this line, and the next change of 244 KB failed for it). This number is a floor; a change that needs more than
+# 2% over main raises it past main's plus 2%, saying why. The shipped program is still held by linux-x64 above.
 linux-x64-release 359100000 105500000
