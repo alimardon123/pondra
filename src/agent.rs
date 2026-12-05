@@ -46,7 +46,7 @@ pub async fn ready(app: &crate::app::App, user: &str, expiring: Option<u64>) -> 
     let (now, span) = (crate::log::now_ms(), expiring.filter(|s| *s > 0).map(|s| s.saturating_mul(1000)));
     let dir = match crate::ddl::database(&app.lake, &name).await? {
         Some(l) => {
-            let Some(a) = agent(&l, &app.lake.url).await?.filter(|a| a.user == user) else { return Err(refused(&name, user, &here)) };
+            let Some(a) = kept(&app.lake, &name, &l).await?.filter(|a| a.user == user) else { return Err(refused(&name, user, &here)) };
             if !due(a.expires_ms, span, now) {
                 return Ok(again(a.expires_ms, span));
             }
@@ -91,16 +91,27 @@ fn again(expires_ms: Option<u64>, span: Option<u64>) -> Option<u64> { expires_ms
 /// branch, or one of another database.
 async fn agent(branch: &Lake, base: &str) -> Result<Option<Agent>> { Ok(branch.cat.get::<Bases>(BASES).await?.filter(|b| b.base == base).and_then(|b| b.agent)) }
 
-/// The node's CREATE DATABASE IF NOT EXISTS of an agent's branch attached as `name` already (`ready`, through
-/// `branch::create`): its mark takes the expiry `a` sends, if it is `a.user`'s branch of `lake`. Run where the DDL is.
-pub async fn keep(lake: &Lake, name: &str, a: &Agent) -> Result<()> {
-    let Some(l) = crate::ddl::database(lake, name).await? else { return Ok(()) };
-    let Some(mut b) = l.cat.get::<Bases>(BASES).await?.filter(|b| b.base == lake.url && b.agent.as_ref().is_some_and(|m| m.user == a.user)) else { return Ok(()) };
-    b.agent = Some(a.clone());
-    l.cat.commit(vec![(BASES.into(), crate::store::json(&b))], &[]).await
+/// The agent mark of `branch`, attached to `lake` as `name`, as it is kept now: `lake`'s renewal of it (its attachment's,
+/// `keep`) over the one it was made with.
+async fn kept(lake: &Lake, name: &str, branch: &Lake) -> Result<Option<Agent>> {
+    let Some(made) = agent(branch, &lake.url).await? else { return Ok(None) };
+    let renewed = lake.cat.get::<crate::ddl::Attachment>(&crate::ddl::attachment_key(name)).await?.and_then(|a| a.agent);
+    Ok(Some(renewed.filter(|r| r.user == made.user).unwrap_or(made)))
 }
 
-/// Leader, each `branch::renew_every()` (hourly; node.rs): the agent branches of this lake attached here whose expiry has
+/// The node's CREATE DATABASE IF NOT EXISTS of an agent's branch attached as `name` already (`ready`, through
+/// `branch::create`, on `lake`'s leader): if it is `a.user`'s branch of `lake`, its attachment keeps `a`'s expiry (`kept`).
+pub async fn keep(lake: &Lake, name: &str, a: &Agent) -> Result<()> {
+    let key = crate::ddl::attachment_key(name);
+    let (Some(mut at), Some(l)) = (lake.cat.get::<crate::ddl::Attachment>(&key).await?, crate::ddl::database(lake, name).await?) else { return Ok(()) };
+    if !mine(&l, &a.user, &lake.url).await? {
+        return Ok(());
+    }
+    at.agent = Some(a.clone());
+    lake.cat.commit(vec![(key, crate::store::json(&at))], &[]).await
+}
+
+/// Leader, each `branch::renew_every()` (hourly; node.rs): the agent branches of this lake attached here whose expiry (`kept`) has
 /// passed are dropped with their files (PURGE: a kept copy would hold this lake's files through its pin, and the next
 /// sign-in's CLONE takes its folder anyway); the next sign-in makes a fresh one (`ready`). How many went.
 pub async fn expire(app: &crate::app::App) -> Result<usize> {
@@ -108,19 +119,18 @@ pub async fn expire(app: &crate::app::App) -> Result<usize> {
     let now = crate::log::now_ms();
     let mut dropped = 0;
     for (name, l) in attached {
-        let b = match l.cat.get::<Bases>(BASES).await {
-            Ok(Some(b)) => b,
+        let a = match kept(&app.lake, &name, &l).await {
+            Ok(Some(a)) => a,
             Ok(None) => continue,
             Err(e) => {
                 eprintln!("agent branch {name} not checked: {e:#}");
                 continue;
             }
         };
-        let Some(a) = b.agent.as_ref() else { continue };
-        if b.base != app.lake.url || !a.expires_ms.is_some_and(|t| t <= now) {
+        if !a.expires_ms.is_some_and(|t| t <= now) {
             continue;
         }
-        let user = a.user.clone();
+        let user = a.user;
         match Box::pin(crate::write::ddl_now(app, Ddl::DropDatabase { name: name.clone(), if_exists: true, purge: true })).await {
             Ok(_) => {
                 eprintln!("{name}, {user}'s agent branch, expired: dropped with its files; the next sign-in makes a fresh one");

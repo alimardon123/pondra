@@ -94,6 +94,10 @@ pub struct Attachment {
     /// (`dir` is empty), read as its database's tables at the moment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<crate::attach_at::Moment>,
+    /// An agent's branch kept past what its own mark says (WRITES TO BRANCH's EXPIRING, counted from its last use:
+    /// `agent::keep`), kept here, by this lake's leader: the branch's catalog is its own node's to write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<crate::branch::Agent>,
 }
 
 pub use crate::naming::{check, lake_name}; // (the catalog's: a lake's objects' names are its folders')
@@ -762,7 +766,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                     lake_dir(&dir, &lake.node).await?
                 }
             };
-            lake.cat.commit(vec![(attachment_key(&name), json(&Attachment { dir: dir.clone(), read_only, endpoint, at: None }))], &[]).await?;
+            lake.cat.commit(vec![(attachment_key(&name), json(&Attachment { dir: dir.clone(), read_only, endpoint, at: None, agent: None }))], &[]).await?;
             Ok(match (created, read_only) {
                 (true, _) => j!({"attached": name, "dir": dir, "created": true}),
                 (false, true) => j!({"attached": name, "dir": dir, "read_only": true}),
