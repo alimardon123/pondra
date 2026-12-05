@@ -181,6 +181,10 @@ FORMS = {
     "paths: path_join, parse_path, parse_filename": "SELECT path_join('dir', 'subdir', 'file') AS j, parse_path('path/to/file.csv', 'system') AS p, parse_filename('path/to/file.csv', true) AS f, parse_dirpath('path/to/file.csv') AS d",
     "sizes, digests and escapes": "SELECT parse_formatted_bytes('16 KiB') AS b, parse_formatted_bytes('16 KB') AS k, md5_number_lower('abc') AS lo, md5_number_upper('abc') AS up, regexp_escape('https://duckdb.org') AS e",
     "uuid and interval functions": "SELECT uuid_extract_version('019482e4-1441-7aad-8127-eec99573b0a0') AS v, normalized_interval(INTERVAL '40 days') AS i",
+    "quantile_disc, quantile, reservoir_quantile": "SELECT quantile_disc(id, 0.5) AS a, quantile(k, 0.25) AS b, reservoir_quantile(id, 0.9) AS c FROM t",
+    "quantile_disc of a list of percentiles": "SELECT quantile_disc(id, [0.25, 0.75]) AS a FROM t",
+    "percentile_disc WITHIN GROUP": "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY id) AS a, percentile_disc(0.25) WITHIN GROUP (ORDER BY id DESC) AS b FROM t",
+    "mad": "SELECT mad(id) AS a, mad(k) AS b FROM t",
     "SHOW TABLES": "SHOW TABLES",  # (the current schema's names, after the forms above make theirs; a session's temp table is listed too on DuckDB)
     "year, month, day, quarter, week, isoyear": "SELECT year(DATE '2021-01-01') AS a, month(TIMESTAMP '2021-08-03 11:59:44') AS b, day(INTERVAL '40 days') AS c, quarter(DATE '2021-08-03') AS d, week(DATE '2021-01-01') AS e, isoyear(DATE '2021-01-01') AS f",
     "millisecond, microsecond, nanosecond, era": "SELECT millisecond(TIMESTAMP '2021-08-03 11:59:44.123456') AS a, microsecond(TIMESTAMP '2021-08-03 11:59:44.123456') AS b, nanosecond(TIMESTAMP '2021-08-03 11:59:44.123456') AS c, era(DATE '2021-01-01') AS d, era(DATE '0001-01-01' - INTERVAL 1 DAY) AS e",

@@ -119,6 +119,7 @@ duck_dates engine
 duck_structs engine
 duck_math engine
 dialect_stmts engine
+quantiles engine
 diff engine
 redirect engine
 diff_steps engine
