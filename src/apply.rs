@@ -604,7 +604,8 @@ pub async fn export(lake: &Lake) -> Result<BTreeMap<String, String>> {
     }
     let name = crate::ddl::lake_name(lake);
     let mut toml = format!("[project]\nname = \"{name}\"\n# server = \"https://pondra.example.com\"   # where the databases are (pondra serve --lakes)\n\n[env.{name}]\n# values = {{ min_order = 10 }}             # $name values its statements are given\n");
-    for (n, a) in lake.cat.scan::<crate::ddl::Attachment>("a/", "a0").await? {
+    for (n, a) in lake.cat.scan::<crate::ddl::Attachment>("a/", "a0").await?.into_iter().filter(|(_, a)| a.at.is_none()) {
+        // (a database at a moment, `attach_at.rs`, is a database of this one's as it was: not an environment's)
         toml.push_str(&format!("attach.{} = {{ url = {} }}\n", &n[2..], serde_json::to_string(&a.dir)?));
     }
     files.insert("pondra.toml".into(), toml);

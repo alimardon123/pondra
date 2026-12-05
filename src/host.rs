@@ -62,7 +62,13 @@ impl Host for Asking {
         // (only the views the asker may read: one it may not is no view with measures to it, so a read of it, a
         // `pondra.measures` or a `pondra.rows_behind` of it is answered as any read of it is, 42P01 or 42501, and never
         // rewritten over its tables, which would show its measures and rows its own rights hide: 12-02 audit M1)
-        Ok(Arc::new(all.iter().filter(|(name, _)| self.scope.sees(crate::rights::Object::Table(name))).map(|(k, d)| (k.clone(), d.clone())).collect()))
+        // (an attached lake's, `l.v` or `l.s.v`, by grants naming it as its reads ask, `Scope::sees_named`: 12-04 audit L4)
+        let attached: Vec<String> = self.lake.attached.read().unwrap().iter().map(|(n, _)| format!("{n}.")).collect();
+        let sees = |name: &str| match attached.iter().find_map(|a| name.strip_prefix(a.as_str()).map(|v| (a, v))) {
+            Some((a, v)) => self.scope.sees_named(&format!("{a}{}", v.strip_prefix("public.").unwrap_or(v))), // (`l.public.v` is `l.v`)
+            None => self.scope.sees(crate::rights::Object::Table(name)),
+        };
+        Ok(Arc::new(all.iter().filter(|(name, _)| sees(name)).map(|(k, d)| (k.clone(), d.clone())).collect()))
     }
 
     async fn relation(&self, name: &str) -> Option<Relation<Self>> {
@@ -142,7 +148,13 @@ async fn own_measure_views(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Defini
         }
         let view: ddl::StoredView = serde_json::from_slice(&raw)?;
         // A stored view that won't parse can't be read either way: it is skipped, not a failure of every query.
-        if let Ok(Some(d)) = Definition::parse(&view.sql) {
+        if let Ok(Some(mut d)) = Definition::parse(&view.sql) {
+            // (its time column is what its entry says: `ALTER VIEW v SET (time = 'day')`)
+            d.time = view.own.get("time").and_then(|t| t.as_str()).map(str::to_string);
+            // (and how each semi-additive measure adds up over it: `WITH (over_time = 'last')`)
+            d.over_time = d.measures.iter().filter_map(|(m, _)| Some((m.clone(), view.about.get(m)?.get("over_time")?.as_str()?.to_string()))).collect();
+            // (and the keys its dimensions link to, by its key facts: what a drill-across joins on, `across.rs`)
+            d.linked(local, &view.facts);
             out.insert(local.to_string(), Arc::new(d));
         }
     }

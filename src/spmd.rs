@@ -1098,6 +1098,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
                 forget(lake, &job.id);
                 return Ok(refused("it wouldn't pay"));
             }
+            crate::chosen::note(|| format!("shuffled {how:?}{}", scheme.as_ref().map(|s| format!(", by ranges of {:?}", s.columns)).unwrap_or_default()));
             if crate::env::is_set("PONDRA_DEBUG_SPREAD") {
                 let over = job.exchanges.iter().map(|x| displayable(x.plan.as_ref()).one_line().to_string().trim().to_string()).collect::<Vec<_>>();
                 eprintln!("spread: shuffled {how:?}{}: {over:?}", scheme.map(|s| format!(", by ranges of {:?}", s.columns)).unwrap_or_default());
@@ -1515,7 +1516,8 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
 /// A run of steps' cells (`cells`, each a step and a member), all at once (`runs`), answered in cell order. As the last
 /// member's part of a join's build step answers, the members' keys merged are told to every member running the join's
 /// probe step in the same run (`tell`, step 11.8b): its scans prune what they have not read yet by them, and its rows not
-/// yet sent are dropped. No step waits for them; a build step that failed tells nothing.
+/// yet sent are dropped. A probe step that waits for them (`waits`) is told too where there are none (a member said
+/// nothing, or a build part failed), and then reads unfiltered.
 async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(lake: &Lake, job: &Job, here: &str, hosts: &[String], cells: &[(usize, usize)], steps: &std::ops::Range<usize>, runs: impl Iterator<Item = F>) -> Vec<Result<(String, Vec<Spill>)>> {
     use futures::StreamExt;
     let mut outs: Vec<Option<Result<(String, Vec<Spill>)>>> = (0..cells.len()).map(|_| None).collect();
@@ -1533,12 +1535,13 @@ async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(la
                     if built.clone().any(|o| o.is_none()) {
                         return true; // (a member's part still running)
                     }
-                    let Some(keys) = built.by_ref().map(Option::flatten).collect::<Option<Vec<&str>>>() else { return false }; // (one failed)
-                    if let Ok(Some(merged)) = merged_keys(job, f, keys.into_iter()) {
+                    let keys = built.by_ref().map(Option::flatten).collect::<Option<Vec<&str>>>(); // (None: one failed)
+                    let merged = keys.and_then(|keys| merged_keys(job, f, keys.into_iter()).ok().flatten());
+                    if merged.is_some() {
                         crate::metrics::add(&lake.node.metrics.join_filters, 1);
-                        let probe = f.probe;
-                        telling.push(async move { tell(lake, job, here, hosts, probe, &merged).await });
                     }
+                    let probe = f.probe;
+                    telling.push(async move { tell(lake, job, here, hosts, probe, merged.as_ref()).await });
                     false
                 });
             }
@@ -2384,15 +2387,47 @@ fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<
     let top = match job.probes.get(&sh.step) {
         None => datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new_post_optimization().optimize(top, &config)?,
         Some(filter) => {
+            let mut wait = None;
             match sh.filters.iter().find(|(k, _)| *k == sh.step) {
                 Some((_, sent)) => give(job, sh.step, Some(sent))?,
                 None if !sh.streamed => filter.mark_complete(),
-                None => {}
+                None => wait = (!sh.again && !sh.stands_in && waits(job, sh.step)).then_some(KEYS_WAITED),
             }
-            crate::join_filters::offered(top, filter.clone(), &config)?
+            crate::join_filters::offered(top, filter.clone(), wait, &config)?
         }
     };
     Ok(crate::keys_below::KeysUnused.optimize(top, &config)?)
+}
+
+/// How long a probe step that waits for its join's build keys (`waits`) waits at most: past it, it runs as it would
+/// have, reading them as they come.
+const KEYS_WAITED: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether streamed probe step `step` waits for its join's merged build keys before it reads (`join_filters::OfferExec`):
+/// when its build step runs at once with it (`segments`: the coordinator tells it once that step is in, `built`), and
+/// its plans say the wait pays (`worth_waiting`).
+fn waits(job: &Job, step: usize) -> bool {
+    let Some(f) = job.filters.iter().find(|f| f.probe == step) else { return false };
+    let together = segments(&job.joins, job.exchanges.len()).iter().any(|r| r.contains(&f.build) && r.contains(&f.probe));
+    together && worth_waiting(&job.exchanges[f.build].plan, &job.exchanges[f.probe].plan)
+}
+
+/// Whether a probe step `probe` gains by waiting for the keys of build step `build`: the plans expect the build to fit
+/// a Bloom filter that drops much (2 M rows or fewer), the probe to be four times its size or more, and the build to
+/// keep at most half the rows of the tables it reads (`tables_rows`). The build then answers before long, and a probe joined
+/// on those tables' keys, as a fact table on a dimension's, drops half its rows or more. A build of a whole table
+/// passes every such probe row, and the probe would only have waited: TPC-H q13's all 1.5 M customers against its
+/// orders, 1.90 s at once without the wait and 2.60 s with it (3 nodes, SF10, 12-04).
+fn worth_waiting(build: &Arc<dyn ExecutionPlan>, probe: &Arc<dyn ExecutionPlan>) -> bool {
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+    // (computed down the plan: DataFusion 55's `partition_statistics` of a plan's top says nothing of its inputs)
+    let rows = |p: &Arc<dyn ExecutionPlan>| StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new()).ok().and_then(|s| s.num_rows.get_value().copied());
+    matches!((rows(build), rows(probe)), (Some(b), Some(p)) if b <= 2_000_000 && p >= b.saturating_mul(4) && b.saturating_mul(2) as u64 <= tables_rows(build))
+}
+
+/// The rows of the tables `plan` reads (its shares' and whole tables', before their filters: `ShareExec`).
+fn tables_rows(plan: &Arc<dyn ExecutionPlan>) -> u64 {
+    plan.downcast_ref::<ShareExec>().map_or_else(|| plan.children().into_iter().map(tables_rows).sum(), |s| s.rows)
 }
 
 /// A shuffled job's session's switch for joins' filters (`enable_join_dynamic_filter_pushdown`), which its planning turns
@@ -2424,9 +2459,10 @@ pub fn told(lake: &Lake, id: &str, step: usize, keys: Option<&crate::join_filter
     jobs.iter().try_for_each(|job| give(job, step, keys))
 }
 
-/// Tell every member that runs probe step `step` of `job` its join's merged build keys (`told`), each host once: the
-/// coordinator's own job here directly. A member that can't be told runs its step unfiltered, which is still right.
-async fn tell(lake: &Lake, job: &Job, here: &str, hosts: &[String], step: usize, keys: &crate::join_filters::Sent) {
+/// Tell every member that runs probe step `step` of `job` its join's merged build keys (`told`; None: there are none, and
+/// its probe reads unfiltered), each host once: the coordinator's own job here directly. A member that can't be told
+/// runs its step unfiltered, which is still right (one that waits, once `KEYS_WAITED` has passed).
+async fn tell(lake: &Lake, job: &Job, here: &str, hosts: &[String], step: usize, keys: Option<&crate::join_filters::Sent>) {
     let id = shuffle_of(&job.id).to_string();
     let mut to: Vec<&String> = hosts.iter().collect();
     (to.sort(), to.dedup());
@@ -2434,8 +2470,8 @@ async fn tell(lake: &Lake, job: &Job, here: &str, hosts: &[String], step: usize,
         let id = id.clone();
         async move {
             let out = match host == here {
-                true => told(lake, &id, step, Some(keys)),
-                false => ask::<_, ()>(&lake.node, host, &format!("shuffle/filter?id={id}&step={step}"), keys).await,
+                true => told(lake, &id, step, keys),
+                false => ask::<_, ()>(&lake.node, host, &format!("shuffle/filter?id={id}&step={step}"), &keys).await,
             };
             if let Err(e) = out {
                 eprintln!("shuffle: {host} was not told step {step}'s join filter: {e:#}");
@@ -2640,7 +2676,7 @@ async fn scatter(plan: &Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::
         let (plan, ctx, dir, exprs, tag, summed) = (plan.clone(), ctx.clone(), dir.clone(), exprs.clone(), tag.to_string(), summed.clone());
         async move {
             let mut into = crate::spill::Buckets::new((0..n).map(|i| Spill::new(dir.clone(), format!("{tag}-{i}-p{p}"), metrics)).collect(), format!("shuffle buckets {tag}-p{p}"), ctx.memory_pool());
-            let (mut keys, by) = (summed.map(|(types, cap)| crate::join_filters::Keys::new(&types, cap)).transpose()?, exprs.clone());
+            let (mut keys, by) = (summed.map(|(types, cap)| crate::join_filters::Keys::new(&types, cap).map(|k| k.with_members(nodes))).transpose()?, exprs.clone());
             let (mut split, mut rows) = (BatchPartitioner::try_new(Partitioning::Hash(exprs, n), Default::default(), p, 1)?, plan.execute(p, ctx)?);
             while let Some(b) = futures::StreamExt::next(&mut rows).await {
                 let (mut wrote, b) = (Ok(()), b?);
@@ -2844,6 +2880,7 @@ pub struct ShareExec {
     input: Arc<dyn ExecutionPlan>,
     table: String,
     stats: Arc<datafusion::common::Statistics>,
+    rows: u64, // (the table's, before any filter: what a step's build keeps of what it reads, `worth_waiting`)
     whole: bool,
     range: Option<String>, // sliced by this column's ranges (`ranges.rs`)
     props: Arc<datafusion::physical_plan::PlanProperties>,
@@ -2874,7 +2911,7 @@ impl ShareExec {
     fn of(input: Arc<dyn ExecutionPlan>, table: &str, rows: u64, whole: bool) -> ShareExec {
         let mut stats = datafusion::common::Statistics::new_unknown(&input.schema());
         stats.num_rows = datafusion::common::stats::Precision::Inexact(rows as usize);
-        ShareExec { props: ShareExec::props(&input), input, table: table.into(), stats: Arc::new(stats), whole, range: None }
+        ShareExec { props: ShareExec::props(&input), input, table: table.into(), stats: Arc::new(stats), rows, whole, range: None }
     }
 
     /// The input's properties, but no orders or constant columns: what a node's files happen to
@@ -2933,7 +2970,7 @@ impl ExecutionPlan for ShareExec {
         Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
     }
     fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(ShareExec { props: ShareExec::props(&children[0]), input: children[0].clone(), table: self.table.clone(), stats: self.stats.clone(), whole: self.whole, range: self.range.clone() }))
+        Ok(Arc::new(ShareExec { props: ShareExec::props(&children[0]), input: children[0].clone(), table: self.table.clone(), stats: self.stats.clone(), rows: self.rows, whole: self.whole, range: self.range.clone() }))
     }
     fn execute(&self, partition: usize, ctx: Arc<datafusion::execution::TaskContext>) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> { self.input.execute(partition, ctx) }
     fn statistics_from_inputs(&self, _: &[Arc<datafusion::common::Statistics>], args: &datafusion::physical_plan::statistics::StatisticsArgs) -> datafusion::error::Result<Arc<datafusion::common::Statistics>> {
@@ -2958,7 +2995,7 @@ impl ExecutionPlan for ShareExec {
             false => Arc::new(datafusion::physical_plan::filter::FilterExec::try_new(datafusion::physical_expr::utils::conjunction(left), self.input.clone())?) as Arc<dyn ExecutionPlan>,
         };
         let stats = self.filtered(datafusion::physical_expr::utils::conjunction(filters.clone()))?;
-        let share = ShareExec { stats, props: ShareExec::props(&input), input, table: self.table.clone(), whole: self.whole, range: self.range.clone() };
+        let share = ShareExec { stats, props: ShareExec::props(&input), input, table: self.table.clone(), rows: self.rows, whole: self.whole, range: self.range.clone() };
         Ok(FilterPushdownPropagation { filters: vec![PushedDown::Yes; filters.len()], updated_node: Some(Arc::new(share) as Arc<dyn ExecutionPlan>) })
     }
 }
@@ -3441,6 +3478,35 @@ mod tests {
             let over_keyed = datafusion::physical_plan::execution_plan::replace_children_if_necessary(counts.clone(), vec![keyed(counts.children()[0], l)?, keyed(counts.children()[1], r)?])?;
             assert_eq!(spread(&over_keyed, &mut vec![]), (partitions > 1).then_some(Spread::Keyed), "over {partitions} partitions");
         }
+        Ok(())
+    }
+
+    /// A probe step waits for its join's build keys only when the build keeps at most half the rows of the tables it reads
+    /// (`worth_waiting`): filtered customers against every order do (TPC-H q22), the whole customer table doesn't (q13: its
+    /// keys pass every order, and the orders' step only waited, 1.90 s at once without the wait and 2.60 s with it).
+    #[test]
+    fn a_probe_waits_for_a_filtered_builds_keys_but_not_for_a_whole_tables() -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{stats::Precision, ColumnStatistics, ScalarValue};
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{col, lit, BinaryExpr};
+        use datafusion::physical_optimizer::{filter_pushdown::FilterPushdown, PhysicalOptimizerRule};
+        use datafusion::physical_plan::filter::FilterExec;
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false), Field::new("balance", DataType::Int64, false)]));
+        // (each column's range from the catalog, as a spread plan has it: a filter's estimate then follows the range it keeps)
+        let balance = ColumnStatistics { distinct_count: Precision::Inexact(100), min_value: Precision::Inexact(ScalarValue::Int64(Some(0))), max_value: Precision::Inexact(ScalarValue::Int64(Some(99))), ..Default::default() };
+        let share = |table: &str, rows| -> Result<Arc<dyn ExecutionPlan>> {
+            let columns = Some(vec![ColumnStatistics::new_unknown(), balance.clone()]);
+            Ok(Arc::new(ShareExec::new(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema.clone()).with_partitions(2)), table, rows, None, columns)?))
+        };
+        let orders = share("orders", 15_000_000)?;
+        let customers = share("customer", 1_500_000)?;
+        let query: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(Arc::new(BinaryExpr::new(col("balance", &schema)?, Operator::Lt, lit(10i64))), customers.clone())?);
+        let filtered = FilterPushdown::new().optimize(query, &Default::default())?;
+        assert_eq!(filtered.name(), "ShareExec", "the query's filter went into the share, as in a spread step");
+        assert!(worth_waiting(&filtered, &orders), "filtered customers (a tenth of them, by the filter's estimate): the orders wait");
+        assert!(!worth_waiting(&customers, &orders), "every customer: the orders don't wait");
+        assert!(!worth_waiting(&filtered, &share("part", 500_000)?), "a probe under four times the build (150 K) doesn't");
         Ok(())
     }
 

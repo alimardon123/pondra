@@ -279,7 +279,7 @@ def system_tables(base):
         except RuntimeError:
             continue
         if rows:
-            found[full] = [f"{r['column_name']} {r['data_type']}" for r in rows]
+            found[full] = [f"{r['column_name']} {r['column_type']}" for r in rows]
     how = f"information_schema.columns, then DESCRIBE of the {len(names)} pondra.* names in src/*.rs: {len(found)} tables"
     return found, how
 

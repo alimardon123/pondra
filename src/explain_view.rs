@@ -40,7 +40,7 @@ async fn explained(lake: &Lake, stmt: &str, analyze: bool, scope: &Scope) -> Res
     };
     let Ddl::CreateMaterialized { name, sql, mut options, .. } = made else { return Err(coded("42601", SHAPE)) };
     let name = crate::ddl::new_name(lake, &name).await?;
-    crate::facts::taken(&mut options)?; // (its facts say nothing of how it is kept)
+    crate::about::said_apart(&mut options)?; // (its facts and its outputs' meaning say nothing of how it is kept)
     let outside = crate::ext_names::names(&sql);
     if let [topic] = &outside[..] {
         if crate::ext_names::spec(topic).is_some_and(|s| s.format == "kafka") {
@@ -85,8 +85,13 @@ async fn explained(lake: &Lake, stmt: &str, analyze: bool, scope: &Scope) -> Res
     };
     let mut rows = kept_as(&view, &meta);
     let source = lake.cat.meta(&table_key(&view.source)).await?;
-    if let Some(why) = crate::views::unfollowable(lake, &view, &meta, source.as_ref().is_none_or(|s| s.key.is_empty())).await? {
-        rows.push(("refuses".into(), format!("an UPDATE or DELETE of {}: the view {why}", view.source)));
+    let append = source.as_ref().is_none_or(|s| s.key.is_empty());
+    match crate::views::unfollowable(lake, &view, &meta, append).await? {
+        Some(why) => rows.push(("refuses".into(), format!("an UPDATE or DELETE of {}: the view {why}", view.source))),
+        None if append && view.inline() && !meta.merge.is_empty() && !crate::views::subtracts(&meta) => {
+            rows.push(("changes".into(), format!("an UPDATE or DELETE of {}: the groups it touches are worked out again in its own commit", view.source)))
+        }
+        None => {}
     }
     if taken {
         rows.push(("note".into(), format!("{name} exists: CREATE makes nothing when it is this view, else is refused; CREATE OR REPLACE makes it again")));
@@ -223,9 +228,9 @@ mod tests {
         let said = |sql: &'static str, analyze: bool| { let (lake, scope) = (lake.clone(), scope.clone()); async move { Box::pin(explained(&lake, sql, analyze, &scope)).await } };
         let get = |rows: &[(String, String)], k: &str| rows.iter().filter(|(r, _)| r == k).map(|(_, v)| v.clone()).collect::<Vec<_>>();
         let sums = said("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total, count(*) AS n FROM orders GROUP BY region", false).await?;
-        assert!(get(&sums, "kept")[0].starts_with("from each change") && get(&sums, "key")[0].starts_with("region: one row each") && get(&sums, "refuses").is_empty(), "{sums:?}");
+        assert!(get(&sums, "kept")[0].starts_with("from each change") && get(&sums, "key")[0].starts_with("region: one row each") && get(&sums, "refuses").is_empty() && get(&sums, "changes").is_empty(), "{sums:?}");
         let most = said("CREATE MATERIALIZED VIEW top AS SELECT region, max(amount) AS most FROM orders GROUP BY region", false).await?;
-        assert!(get(&most, "refuses")[0].contains("keeps a min or max"), "{most:?}");
+        assert!(get(&most, "refuses").is_empty() && get(&most, "changes")[0].ends_with("worked out again in its own commit"), "{most:?}");
         let median = said("CREATE MATERIALIZED VIEW mid AS SELECT region, median(amount) AS m FROM orders GROUP BY region", false).await?;
         assert!(get(&median, "kept")[0].starts_with("by key: ") && get(&median, "key")[0].starts_with("region"), "{median:?}");
         let ranked = said("CREATE MATERIALIZED VIEW ranked AS SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", false).await?;
@@ -240,7 +245,7 @@ mod tests {
         let Some(Stmt::Ddl(d)) = crate::write::parse("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total, count(*) AS n FROM orders GROUP BY region") else { panic!("a statement") };
         crate::ddl::apply(&lake, d.into_iter().next().unwrap(), &node).await?;
         let again = said("CREATE OR REPLACE MATERIALIZED VIEW by_region AS SELECT region, min(amount) AS least FROM orders GROUP BY region", false).await?;
-        assert!(get(&again, "refuses")[0].contains("keeps a min or max") && get(&again, "note")[0].starts_with("by_region exists") && !format!("{again:?}").contains("explained_"), "{again:?}");
+        assert!(get(&again, "changes")[0].starts_with("an UPDATE or DELETE of orders") && get(&again, "note")[0].starts_with("by_region exists") && !format!("{again:?}").contains("explained_"), "{again:?}");
         let e = said("CREATE MATERIALIZED VIEW orders AS SELECT nope FROM orders", false).await.unwrap_err();
         assert!(!format!("{e:#}").contains("explained_"), "said with its own name: {e:#}");
         assert!(answer(&lake, "SELECT 1", &scope).await?.is_none());

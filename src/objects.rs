@@ -11,6 +11,7 @@
 //! editing for it to be listed, described and shown. Comments are kept apart (`cm/{family}/{name}`,
 //! `cm/column/{table}/{stored column}`, a view's column by its name), and follow a rename or go with a drop (`follow`, from
 //! `ddl::apply`).
+use crate::branch::{Bases, BASES};
 use crate::ddl::Ddl;
 use crate::rights::Scope;
 use crate::text::{join, split, PUBLIC};
@@ -307,6 +308,15 @@ pub async fn list(lake: &Lake, scope: &Scope) -> Result<Vec<Object>> {
     } else {
         all.retain(|o| o.kind != "secret");
     }
+    // (nor what an agent's branch holds: a superuser reads it from here to review it, `users::across`, but it is the node's,
+    // made again at the agent's next sign-in, as `databases` leaves the branch itself out)
+    let (attached, mut agents): (Vec<(String, Arc<Lake>)>, Vec<String>) = (lake.attached.read().unwrap().clone(), vec![]);
+    for (name, _) in attached {
+        if agent_branch(bases_of(lake, &name).await.as_ref()) {
+            agents.push(name);
+        }
+    }
+    all.retain(|o| !agents.contains(&o.lake));
     let mut notes = HashMap::new();
     for (name, l) in lakes(lake, scope).await {
         let cm: BTreeMap<String, String> = l.cat.scan::<String>("cm/", "cm0").await?.into_iter().map(|(k, v)| (k[3..].to_string(), v)).collect();
@@ -332,7 +342,7 @@ pub(crate) async fn lakes(lake: &Lake, scope: &Scope) -> Vec<(String, Arc<Lake>)
     let mut all = vec![(crate::naming::lake_name(lake), lake.arc())];
     let attached: Vec<(String, Arc<Lake>)> = lake.attached.read().unwrap().clone();
     for (name, l) in attached {
-        if crate::users::across(&l, &name, scope).await.is_ok() {
+        if crate::users::across(lake, &l, &name, scope).await.is_ok() {
             all.push((name, l));
         }
     }
@@ -552,7 +562,14 @@ fn databases<'a>(lake: &'a Lake, _scope: &'a Scope) -> BoxFuture<'a, Result<Vec<
         let here = crate::naming::lake_name(lake);
         let mut all = vec![];
         for (k, a) in lake.cat.scan::<crate::ddl::Attachment>("a/", "a0").await? {
-            let made = branched(lake, &k[2..], &a.dir).await.unwrap_or_else(|| format!("ATTACH {} AS {}", literal(&a.dir), ident(&k[2..])));
+            let bases = bases_of(lake, &k[2..]).await;
+            if agent_branch(bases.as_ref()) {
+                continue; // (an agent's branch is the node's, made at its sign-in, `agent::ready`: replayed, its CLONE is refused, 42710)
+            }
+            let made = match &a.at {
+                Some(m) => format!("ATTACH {} AS {} AT ({})", ident(&m.of), ident(&k[2..]), m.said()), // (`attach_at.rs`)
+                None => bases.and_then(|b| branched(lake, &k[2..], &a.dir, b)).unwrap_or_else(|| format!("ATTACH {} AS {}", literal(&a.dir), ident(&k[2..]))),
+            };
             let made = match attached_protected(lake, &k[2..]).await {
                 true => format!("{made};\nALTER DATABASE {} SET (protected = true)", ident(&k[2..])), // (its protection is its own: `protect.rs`)
                 false => made,
@@ -574,18 +591,27 @@ fn databases<'a>(lake: &'a Lake, _scope: &'a Scope) -> BoxFuture<'a, Result<Vec<
 
 /// Whether an attached database is protected, read from its own catalog (`protect.rs`).
 async fn attached_protected(lake: &Lake, name: &str) -> bool {
-    let db = lake.attached.read().unwrap().iter().find(|(n, _)| n == name).map(|(_, l)| l.clone());
-    match db {
+    match attached_db(lake, name) {
         Some(db) => crate::protect::protected(&db).await.unwrap_or(false),
         None => false,
     }
 }
 
+/// The database attached here as `name`.
+fn attached_db(lake: &Lake, name: &str) -> Option<std::sync::Arc<Lake>> { lake.attached.read().unwrap().iter().find(|(n, _)| n == name).map(|(_, l)| l.clone()) }
+
+/// The record of the branch attached as `name` (None: not a branch, or not attached).
+async fn bases_of(lake: &Lake, name: &str) -> Option<Bases> {
+    attached_db(lake, name)?.cat.get::<Bases>(BASES).await.ok()?
+}
+
+/// Is the branch whose record this is an agent's (`agent::ready` made it at a sign-in, under WRITES TO BRANCH)?
+fn agent_branch(bases: Option<&Bases>) -> bool { bases.is_some_and(|b| b.agent.is_some()) }
+
 /// A branch is made by the clone that made it (ADR-047), never by its `ATTACH`: `DROP DATABASE`
 /// deletes a branch, so there would be nothing left to attach.
-async fn branched(lake: &Lake, name: &str, dir: &str) -> Option<String> {
+fn branched(lake: &Lake, name: &str, dir: &str, branch: Bases) -> Option<String> {
     let lakes = lake.attached.read().unwrap().clone();
-    let branch = lakes.iter().find(|(n, _)| n == name)?.1.cat.get::<crate::branch::Bases>(crate::branch::BASES).await.ok()??;
     let base = match branch.base == lake.url {
         true => crate::naming::lake_name(lake),
         false => lakes.iter().find(|(_, l)| l.url == branch.base)?.0.clone(), // (a base not attached here can't be named)

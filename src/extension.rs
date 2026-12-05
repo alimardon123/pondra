@@ -1304,7 +1304,8 @@ mod asked {
 }
 
 /// What an extension's statement answered, carried out as its caller: `{"sql": […]}` run in order through
-/// `routines::one`, one deeper, the last one's answer given; `{"put": …}` or `{"drop": …}` of an object of one of its kinds,
+/// `routines::one`, one deeper, the last one's answer given, each under a job of its own (`{job}:{i}`, as a script's
+/// statements are: one job for all of them answered every write after the first a duplicate, 12-05 audit H4); `{"put": …}` or `{"drop": …}` of an object of one of its kinds,
 /// sent to the leader (`keep_object`). Anything else is refused in the extension's name (38000).
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]
@@ -1313,9 +1314,9 @@ async fn answered(app: &crate::app::App, name: &str, r: &Installed, words: &str,
     if let Some(all) = answer.get("sql") {
         let all = all.as_array().ok_or_else(|| wrong("\"sql\" that isn't a list of statements"))?;
         let mut last = crate::answer::Answer::done(serde_json::json!({"command": words}));
-        for s in all {
+        for (i, s) in all.iter().enumerate() {
             let s = s.as_str().ok_or_else(|| wrong("a statement that isn't text"))?;
-            last = Box::pin(crate::routines::deeper(app, s, who, job.clone())).await?;
+            last = Box::pin(crate::routines::deeper(app, s, who, job.as_ref().map(|j| format!("{j}:{i}")))).await?;
         }
         return Ok(last);
     }

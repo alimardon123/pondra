@@ -127,6 +127,9 @@ static CORE: &[Metric] = &[
             by("op", [("write", get(&m.object_writes)), ("list", get(&m.object_lists)), ("delete", get(&m.object_deletes)), ("read", get(&m.object_reads))])
         },
     ),
+    counter("background_seconds_total", "time its merges and compactions ran (`ran`), and the rest they owed after running beside its statements and writes (`rested`: later merges waited it out), by kind; see PONDRA_BACKGROUND_SHARE", |l| {
+        l.node.pacer.times().into_iter().flat_map(|(kind, ran, rested)| [(vec![("kind", kind.to_string()), ("spent", "ran".to_string())], ran), (vec![("kind", kind.to_string()), ("spent", "rested".to_string())], rested)]).collect()
+    }),
     counter("background_failures_total", "background jobs (tiering, publishing, emission, tasks, checkpoints) that failed; a rising count is a stall to look at", |l| {
         by("job", l.node.metrics.failures().into_iter().map(|(k, n)| (k, n as f64)))
     }),
@@ -255,7 +258,8 @@ mod tests {
         assert_eq!(row("queries_running", Value::Null)["kind"], "gauge");
         assert!(rows.iter().any(|r| r["name"] == "ai_requests_total" && r["labels"] == "result=answered"), "an extension's metric is listed too");
         let b = crate::lists::batch(list, &rows).expect("its columns");
-        assert_eq!(b.schema().field(3).data_type(), &datafusion::arrow::datatypes::DataType::Float64);
+        assert_eq!(b.schema().field(0).name(), "node", "each row's member first (`each_node`)");
+        assert_eq!(b.schema().field_with_name("value").unwrap().data_type(), &datafusion::arrow::datatypes::DataType::Float64);
         assert!(crate::lists::rows(list).is_empty(), "a docs page has no node's lake to read");
     }
 

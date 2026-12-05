@@ -46,6 +46,10 @@ pub enum Holds {
     /// Drill levels, columns from the coarsest down, `>` between them and `;` between hierarchies: `'category >
     /// product; region > country'`. Every column must be the table's or the view's (42703).
     Levels,
+    /// One of the object's own columns: `time = 'day'`. It must be the table's or the view's (42703), and goes with it.
+    Column,
+    /// One of these words: `over_time = 'last'` (22023 for another).
+    OneOf(&'static [&'static str]),
 }
 
 /// What a key may be said of. A materialized view is a table here.
@@ -123,7 +127,7 @@ pub(crate) fn rows(r: &crate::registry::Registry) -> Vec<Value> {
     let mut keys: Vec<&Key> = r.find::<Keys>().map(|k| k.all().to_vec()).unwrap_or_default();
     keys.sort_by_key(|k| k.name);
     let on = |k: &Key| and_listed(&k.on.iter().map(|p| match p { Part::Object => "every other kind".into(), p => format!("{}s", p.word()) }).collect::<Vec<_>>());
-    keys.iter().map(|k| j!({"option": k.name, "holds": match k.holds { Holds::Text => "text", Holds::Texts => "a list of text", Holds::Levels => "columns, coarsest first: 'a > b; c > d'" }, "about": k.about, "on": on(k), "later": k.later})).collect()
+    keys.iter().map(|k| j!({"option": k.name, "holds": match k.holds { Holds::Text => "text".to_string(), Holds::Texts => "a list of text".to_string(), Holds::Levels => "columns, coarsest first: 'a > b; c > d'".to_string(), Holds::Column => "a column".to_string(), Holds::OneOf(words) => one_of(words) }, "about": k.about, "on": on(k), "later": k.later})).collect()
 }
 
 /// Where the statement names its object: the kind as written, which the object must be.
@@ -580,9 +584,11 @@ fn valued(k: &Key, value: ast::Expr) -> Result<Value> {
         _ => None,
     };
     let refused = || crate::codes::coded("22023", format!("{} takes {}, not {value}", k.name, match k.holds {
-        Holds::Text => "a quoted string",
-        Holds::Texts => "a list of quoted strings (['a', 'b'])",
-        Holds::Levels => "columns in a quoted string, coarsest first ('category > product; region > country')",
+        Holds::Text => "a quoted string".to_string(),
+        Holds::Texts => "a list of quoted strings (['a', 'b'])".to_string(),
+        Holds::Levels => "columns in a quoted string, coarsest first ('category > product; region > country')".to_string(),
+        Holds::Column => "a column's name in a quoted string ('day')".to_string(),
+        Holds::OneOf(words) => one_of(words),
     }));
     // (a list as written, `['a', 'b']` or `ARRAY['a', 'b']`, or as the dialect's pass wrote it before sqlparser reads a
     // table's options: `make_array('a', 'b')`)
@@ -608,8 +614,17 @@ fn valued(k: &Key, value: ast::Expr) -> Result<Value> {
             ensure!(said.trim().is_empty() || levels.iter().flatten().all(|l| !l.is_empty()), crate::codes::coded("42601", format!("{}: a level is a column's name, with > between levels and ; between hierarchies ('category > product; region > country'), not '{said}'", k.name)));
             j!(levels.iter().map(|h| h.join(" > ")).collect::<Vec<_>>().join("; "))
         }
+        (Holds::Column, e) => j!(text(e).ok_or_else(refused)?.trim()),
+        (Holds::OneOf(words), e) => {
+            let said = text(e).ok_or_else(refused)?.trim().to_ascii_lowercase();
+            ensure!(said.is_empty() || words.contains(&said.as_str()), refused());
+            j!(said)
+        }
     })
 }
+
+/// `one of 'a', 'b' or 'c'`: what a key that holds one of some words takes.
+fn one_of(words: &[&str]) -> String { format!("one of {}", and_listed(&words.iter().map(|w| format!("'{w}'")).collect::<Vec<_>>()).replacen(" and ", " or ", 1)) }
 
 /// A hierarchy's levels (`Holds::Levels`): each hierarchy's columns, coarsest first. Empty for an empty one.
 pub fn levels(said: &str) -> Vec<Vec<&str>> {
@@ -619,22 +634,30 @@ pub fn levels(said: &str) -> Vec<Vec<&str>> {
     }
 }
 
-/// The columns `c`'s levels name that `has` doesn't: each one named (42703).
+/// The columns a key's value names (`Holds::Levels`, `Holds::Column`); none for any other key.
+fn columns_named<'a>(key: &str, said: &'a Value) -> Vec<&'a str> {
+    let text = said.as_str().unwrap_or_default();
+    match keys().iter().find(|k| k.name == key).map(|k| k.holds) {
+        Some(Holds::Levels) => levels(text).into_iter().flatten().collect(),
+        Some(Holds::Column) => Some(text.trim()).filter(|t| !t.is_empty()).into_iter().collect(),
+        _ => vec![],
+    }
+}
+
+/// The columns `c`'s levels and columns name that `has` doesn't: each one named (42703).
 fn levels_there(c: &Change, name: &str, has: &dyn Fn(&str) -> bool) -> Result<()> {
-    let levelled = |k: &str| keys().iter().any(|key| key.name == k && key.holds == Holds::Levels);
-    for (_, said) in c.set.iter().filter(|(k, _)| levelled(k)) {
-        if let Some(gone) = levels(said.as_str().unwrap_or_default()).into_iter().flatten().find(|l| !has(l)) {
+    for (k, said) in &c.set {
+        if let Some(gone) = columns_named(k, said).into_iter().find(|l| !has(l)) {
             return Err(crate::codes::coded("42703", crate::rules::alter::no_column(name, gone)));
         }
     }
     Ok(())
 }
 
-/// What an object means, kept through a replace of it (`CREATE OR REPLACE`): a hierarchy that names a column it no
-/// longer has goes.
+/// What an object means, kept through a replace of it (`CREATE OR REPLACE`): a hierarchy or a time column that names a
+/// column it no longer has goes.
 pub fn kept(mut own: About, has: &dyn Fn(&str) -> bool) -> About {
-    let levelled = |k: &str| keys().iter().any(|key| key.name == k && key.holds == Holds::Levels);
-    own.retain(|k, v| !levelled(k) || levels(v.as_str().unwrap_or_default()).into_iter().flatten().all(|l| has(l)));
+    own.retain(|k, v| columns_named(k, v).into_iter().all(|l| has(l)));
     own
 }
 
@@ -1005,6 +1028,13 @@ pub(crate) fn taken(options: &mut std::collections::BTreeMap<String, String>) ->
     serde_json::from_str(&text).context("what a view's outputs say")
 }
 
+/// What a materialized view's statement says beside how it is kept, taken out of its options: its facts (`facts::taken`)
+/// and what its outputs say inline (`taken`). The one taking for each place that reads such a statement, so none is left
+/// for `views::options` to refuse (CREATE, EXPLAIN, a reorder in place: 12-04 audit L5).
+pub(crate) fn said_apart(options: &mut std::collections::BTreeMap<String, String>) -> Result<(Vec<crate::constraints::Constraint>, Vec<Change>)> {
+    Ok((crate::facts::taken(options)?, taken(options)?))
+}
+
 /// Leader, once materialized view `name` is made (and what it meant carried over, for OR REPLACE): what its outputs
 /// said inline, put on its columns as `ALTER MATERIALIZED VIEW … ALTER COLUMN c SET (…)` puts it.
 pub(crate) async fn said_on(lake: &Lake, name: &str, said: Vec<Change>) -> Result<()> {
@@ -1062,6 +1092,7 @@ pub(crate) fn said_inline(view: &str, about: &mut std::collections::BTreeMap<Str
         if !has(&col) {
             return Err(crate::codes::coded("42703", crate::rules::alter::no_column(view, &col)));
         }
+        levels_there(&c, view, has)?;
         let noted = crate::objects::comment_key("column", &format!("{view}/{col}"));
         match comment_of(&mut c) {
             Some(Some(text)) => puts.push((noted, crate::store::json(&text))),
