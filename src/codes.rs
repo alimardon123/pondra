@@ -537,6 +537,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has(FULL) => "53100",                                                              // disk_full (a page's browser storage is over its quota: `FULL`, `web/`'s words)
         _ if has("or move the lake to a folder (alter database") => "53100", // a lake in memory past its spill cap or the disk's room (memory::full)
         _ if has("resources exhausted") || has("out of memory") || has("memory limit") => "53200", // out_of_memory
+        _ if has("nests more than") && has(" deep") => "54001", // statement_too_complex (an XPath, an XML document or a schema nested past its limit: `sparksql::xpath::DEEPEST`)
         _ if has("too many") && has("at once") => "53300",                                      // too_many_connections (a user's queries at once)
         _ if has("come in 1.1") || has("comes in 1.1") || has("coming in 1.1") => "0A000", // feature_not_supported (a statement 1.1 brings, refused by name where it is read as text: `kept.rs`)
         _ if has("come with extensions") || has("with vector indexes") => "0A000", // feature_not_supported (a table's format or a vector's type, kept free for 1.2 and after 1.0: `kept.rs`)

@@ -312,7 +312,7 @@ fn key(name: &str) -> String { format!("xt/{name}") }
 /// through the store of the secret that covers it), checked, and kept under its hash, so any node can read it; then the record
 /// goes to the leader: under this node's lock when it leads, else sent to it, as `backup::statement` sends its attach.
 #[cfg(feature = "lake")]
-pub async fn fetch(lake: &Lake, lock: Option<&tokio::sync::Mutex<()>>, d: Ddl, by: &str, scope: &crate::rights::Scope) -> Result<serde_json::Value> {
+pub async fn fetch(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, d: Ddl, by: &str, scope: &crate::rights::Scope) -> Result<serde_json::Value> {
     let Ddl::FetchExtension { name, from, version } = d else { anyhow::bail!("only INSTALL … FROM is read on the node") };
     if cfg!(target_arch = "wasm32") {
         return Err(coded("0A000", format!("{name}: extensions in the page come after 1.0 (X3 in the plan)")));

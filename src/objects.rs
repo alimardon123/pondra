@@ -659,40 +659,9 @@ pub(crate) fn span(s: u64) -> String {
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
-/// An Arrow type, as the lake records it, in SQL.
-pub(crate) fn sql_type(t: &str) -> String {
-    use datafusion::arrow::datatypes::{DataType as D, TimeUnit as U};
-    fn of(d: &D) -> String {
-        match d {
-            D::Boolean => "BOOLEAN".into(),
-            D::Int8 => "TINYINT".into(),
-            D::Int16 => "SMALLINT".into(),
-            D::Int32 => "INT".into(),
-            D::Int64 => "BIGINT".into(),
-            D::UInt8 => "TINYINT UNSIGNED".into(),
-            D::UInt16 => "SMALLINT UNSIGNED".into(),
-            D::UInt32 => "INT UNSIGNED".into(),
-            D::UInt64 => "BIGINT UNSIGNED".into(),
-            D::Float16 | D::Float32 => "REAL".into(),
-            D::Float64 => "DOUBLE".into(),
-            D::Utf8 | D::LargeUtf8 | D::Utf8View => "VARCHAR".into(),
-            D::Binary | D::LargeBinary | D::BinaryView | D::FixedSizeBinary(_) => "BYTEA".into(),
-            D::Date32 | D::Date64 => "DATE".into(),
-            D::Time32(_) | D::Time64(_) => "TIME".into(),
-            D::Timestamp(u, tz) => {
-                let p = match u { U::Second => "(0)", U::Millisecond => "(3)", U::Microsecond => "", U::Nanosecond => "(9)" };
-                format!("TIMESTAMP{p}{}", if tz.is_some() { " WITH TIME ZONE" } else { "" })
-            }
-            D::Decimal128(p, s) | D::Decimal256(p, s) => format!("DECIMAL({p}, {s})"),
-            D::Interval(_) => "INTERVAL".into(),
-            D::FixedSizeList(f, n) if *f.data_type() == D::Float32 => format!("VECTOR({n})"), // (FLOAT[n]: one spelling, pgvector's)
-            D::FixedSizeList(f, n) => format!("{}[{n}]", of(f.data_type())),
-            D::List(f) | D::LargeList(f) => format!("{}[]", of(f.data_type())),
-            d => d.to_string(),
-        }
-    }
-    crate::answer::dtype(t).map_or_else(|_| t.to_string(), |d| of(&d))
-}
+/// An Arrow type, as the lake records it, in SQL (`answer::sql_name`); a text that isn't one stays as it is.
+pub(crate) fn sql_type(t: &str) -> String { crate::answer::sql_named(t) }
+
 
 /// The NOT NULL columns, by the names the entry keeps them under, in field-id order: as a table's spec and its listing
 /// write them.
@@ -819,11 +788,11 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
     if let Some(b) = v.rerun.as_ref().filter(|b| b.asked) {
         // (chosen, it is chosen again from the query; asked for, it is asked for again)
         with.push(format!("refresh = '{}'", if b.full.is_some() { "full" } else { "by key" }));
-        with.extend(b.lag_secs.map(|s| format!("lag = '{s} seconds'")));
     }
     let with = if with.is_empty() { String::new() } else { format!(" WITH ({})", with.join(", ")) };
+    let moves = v.rerun.as_ref().and_then(|b| b.moves.words(b.lag_secs)).map(|w| format!(" {w}")).unwrap_or_default(); // (SCHEDULE or AFTER: M17; an older lag as its schedule)
     let query = crate::authored::Authored::of(&v.authored, query).map_or_else(|| crate::views::shown(query), str::to_string); // (as written: `authored.rs`)
-    format!("CREATE MATERIALIZED VIEW {name}{list}{with} AS\n{query}{after}")
+    format!("CREATE MATERIALIZED VIEW {name}{list}{with}{moves} AS\n{query}{after}")
 }
 
 /// `CREATE FUNCTION`, `CREATE MACRO` or `CREATE PROCEDURE`, in the form it was made in.
