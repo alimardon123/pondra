@@ -12,7 +12,7 @@ use crate::table_record::{Constraint, Kind};
 use crate::text;
 use crate::users::Checks;
 use anyhow::Result;
-use datafusion::sql::sqlparser::ast::{self, BinaryOperator, DuplicateTreatment, Expr, JoinConstraint, JoinOperator, Select, SelectItem, SetExpr, Statement, TableFactor, Visitor};
+use datafusion::sql::sqlparser::ast::{self, BinaryOperator, DuplicateTreatment, Expr, JoinConstraint, JoinOperator, Select, SelectItem, Statement, TableFactor, Visitor};
 use futures::future::BoxFuture;
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
@@ -24,74 +24,84 @@ use std::sync::{Arc, LazyLock};
 /// same whatever is repeated, so they are not here.
 const COUNTING: &[&str] = &["sum", "avg", "count", "string_agg", "array_agg", "listagg", "group_concat"];
 
-/// The look of `tree_pass`: a text with a JOIN (or a comma between two FROM items) and a call of one of `COUNTING`.
+/// A call of one of `COUNTING`.
+static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\b({})\s*\(", COUNTING.join("|"))).expect("a regex"));
+
+/// The look that has the front read a text for `fan_out`: a call of one of `COUNTING` and a JOIN, or a comma between two
+/// FROM items. Its trigger is the aggregates' names, so the look is asked only of a text that names one.
 pub(crate) fn look() -> crate::passes::Pass {
-    // (`from` is a trigger too: a comma join has no word of its own, so every FROM text is asked, and the look says yes only to a join or a comma between items with a call)
-    crate::passes::Pass { name: "agent_checks.joins", order: 46, words: vec!["join", "from"], marks: vec![], run: crate::passes::Run::Wants(joins) }
+    crate::passes::Pass { name: "agent_checks.joins", order: 46, words: COUNTING.to_vec(), marks: vec![], run: crate::passes::Run::Wants(joins) }
 }
 
 /// Does `sql` join two things and call one of `COUNTING`? A comma between two items after a FROM counts as a join.
 fn joins(sql: &str) -> bool {
-    static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\b({})\s*\(", COUNTING.join("|"))).expect("a regex"));
     static JOINED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bjoin\b|\bfrom\s+[^;()]*?\w\s*,\s*\w").expect("a regex"));
     CALL.is_match(sql) && JOINED.is_match(sql)
 }
 
-/// The pass (`agent_checks.check`): it reads each query of the statements and tells what `fan_out` and `hand_measures`
-/// find in it, under the lake's `MEASURE_CHECKS` level (`Checks`): a notice for each, or the first refused with SQLSTATE 42000.
-pub(crate) fn tree_pass() -> TreePass {
-    TreePass { name: "agent_checks.check", order: 17, looks: &["agent_checks.joins"], run: tree }
+/// Whether the front reads `sql` for `hand_measures` (through `measures::wanted`): it calls one of `COUNTING` and names a
+/// table that a view with measures reads alone (`alone`). A lake with no such view never reads a text for it.
+pub(crate) fn hand_wanted(sql: &str, views: &HashMap<String, Arc<Definition>>) -> bool {
+    !views.is_empty() && CALL.is_match(sql) && views.values().any(|d| alone(d).is_some_and(|t| text::mentions(sql, last_name(&t))))
 }
+
+/// The pass (`agent_checks.check`): it reads each query of the statements and tells what `fan_out` and `hand_measures`
+/// find in it at the session's `MEASURE_CHECKS` level (`set::tell_checks`): a warning for each, or the first refused with
+/// SQLSTATE 42000. It runs on every tree the front reads (its looks are the reasons the front reads one: `look`,
+/// `hand_wanted`), and never changes it.
+pub(crate) fn tree_pass() -> TreePass { TreePass { name: "agent_checks.check", order: 17, looks: &[], run: tree } }
 
 fn tree<'a, 'f>(front: &'a (dyn Front + 'static), stmts: &'a mut [Statement], facts: &'a Facts<'f>) -> BoxFuture<'a, Result<bool>> {
     Box::pin(async move {
         let level = front.measure_checks();
-        if matches!(level, Checks::Off) {
+        if level == Checks::Off {
             return Ok(false);
         }
-        let mut found = Vec::new();
-        for stmt in stmts.iter() {
-            if !matches!(stmt, Statement::Query(_)) {
-                continue;
-            }
-            let mut selects = Selects(vec![]);
-            let _ = crate::walk::visit(stmt, &mut selects); // (every SELECT of the query: its CTEs and subqueries too)
-            for select in &selects.0 {
-                // (a join's keys are read only where there are two items to join)
-                let tables: BTreeSet<String> = items(select).into_iter().filter_map(|(_, t)| t).collect();
-                let keyed = if tables.len() >= 2 { front.key_facts(tables).await? } else { HashMap::new() };
-                found.extend(fan_out(select, &keyed));
-                if !facts.measure_views.is_empty() {
-                    found.extend(hand_measures(select, &facts.measure_views));
-                }
-            }
+        let mut seen = Seen { views: &facts.measure_views, found: vec![], joined: vec![] };
+        for stmt in stmts.iter().filter(|s| matches!(s, Statement::Query(_))) {
+            let _ = crate::walk::visit(stmt, &mut seen); // (every SELECT of the query: its CTEs and subqueries too)
         }
-        match level {
-            Checks::Off => Ok(false),
-            Checks::Notice => {
-                for msg in found {
-                    crate::routines::heard(crate::answer::Notice::warning(msg));
-                }
-                Ok(false)
-            }
-            Checks::Error => match found.into_iter().next() {
-                Some(msg) => Err(crate::codes::coded("42000", msg)),
-                None => Ok(false),
-            },
+        let Seen { mut found, joined, .. } = seen;
+        if !joined.is_empty() {
+            let tables: BTreeSet<String> = joined.iter().flat_map(items).filter_map(|(_, t)| t).collect();
+            let keyed = front.key_facts(tables).await?; // (one read for every join of the statement)
+            found.extend(joined.iter().flat_map(|s| fan_out(s, &keyed)));
         }
+        crate::set::tell_checks(level, found)?;
+        Ok(false)
     })
 }
 
-/// Every SELECT of a statement, each as a copy, in the order the walk meets them.
-struct Selects(Vec<Select>);
+/// What a walk of a statement's SELECTs finds: `hand_measures`' findings, and a copy of each SELECT that joins two items
+/// and calls one of `COUNTING` (what `fan_out` reads, once their key facts are read).
+struct Seen<'v> {
+    views: &'v HashMap<String, Arc<Definition>>,
+    found: Vec<String>,
+    joined: Vec<Select>,
+}
 
-impl Visitor for Selects {
+impl Visitor for Seen<'_> {
     type Break = ();
 
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
-        self.0.push(select.clone());
+        if !self.views.is_empty() {
+            self.found.extend(hand_measures(select, self.views));
+        }
+        let joined = select.from.iter().map(|f| 1 + f.joins.len()).sum::<usize>() >= 2;
+        if joined && !counted(select).is_empty() {
+            self.joined.push(select.clone());
+        }
         ControlFlow::Continue(())
     }
+}
+
+/// The calls of `COUNTING` a select shows or its HAVING reads (`counting_calls`).
+fn counted(select: &Select) -> Vec<ast::Function> {
+    let mut calls = vec![];
+    for e in projected(select).into_iter().chain(select.having.iter()) {
+        counting_calls(e, &mut calls);
+    }
+    calls
 }
 
 /// The FROM items of a select, each by the name the query knows it by (its alias, or its table's last name part), with
@@ -146,12 +156,8 @@ fn fan_out(select: &Select, facts: &HashMap<String, Vec<Constraint>>) -> Vec<Str
             edges.push(Edge { one: b.clone(), one_table: tb, key: bc.clone(), many_table: ta, fk: ac.clone() });
         }
     }
-    let mut calls = vec![];
-    for e in projected(select).into_iter().chain(select.having.iter()) {
-        counting_calls(e, &mut calls);
-    }
     let mut out = vec![];
-    for f in &calls {
+    for f in &counted(select) {
         let Some(alias) = one_alias(f) else { continue };
         if let Some(edge) = edges.iter().find(|e| e.one == alias) {
             out.push(format!(
@@ -283,7 +289,8 @@ fn one_alias(f: &ast::Function) -> Option<String> {
 }
 
 /// Finding 2: an aggregate over one table `t` whose text, with every qualifier cut, is a measure's expression of a view
-/// with measures over `t` alone (no FROM but `t`, no WHERE of its own). A query that reads such a view itself is not told.
+/// with measures over `t` alone (no FROM but `t`, no WHERE of its own: `alone`). A query that reads such a view itself is
+/// not told, and a private measure (one only the view's other measures read) is never offered.
 fn hand_measures(select: &Select, views: &HashMap<String, Arc<Definition>>) -> Vec<String> {
     let [from] = select.from.as_slice() else { return vec![] };
     let TableFactor::Table { name, args: None, .. } = &from.relation else { return vec![] };
@@ -294,23 +301,26 @@ fn hand_measures(select: &Select, views: &HashMap<String, Arc<Definition>>) -> V
     if views.keys().any(|v| v.eq_ignore_ascii_case(&table)) {
         return vec![];
     }
+    let calls = {
+        let mut calls = vec![];
+        projected(select).into_iter().for_each(|e| counting_calls(e, &mut calls));
+        calls
+    };
     let mut names: Vec<&String> = views.keys().collect();
     names.sort(); // (a view's name, so the words come in the same order every time)
-    let mut calls = vec![];
-    for e in projected(select) {
-        counting_calls(e, &mut calls);
-    }
-    let mut out = vec![];
+    let mut out: Vec<String> = vec![];
     for call in &calls {
         let want = cut(&Expr::Function(call.clone()));
+        let mut told: Vec<&Arc<Definition>> = vec![]; // (a view of another lake is in `views` by two names: told once)
         for view in &names {
-            let Some(def) = views.get(*view) else { continue };
-            if !over_alone(def, last_name(&table)) {
+            let def = &views[*view];
+            if told.iter().any(|d| Arc::ptr_eq(d, def)) || alone(def).is_none_or(|t| !last_name(&t).eq_ignore_ascii_case(last_name(&table))) {
                 continue;
             }
-            for (m, e) in &def.measures {
+            for (m, e) in def.measures.iter().filter(|(m, _)| !def.private.contains(m)) {
                 if cut(e) == want {
                     out.push(format!("{call} over {table} is the measure {m} of {view}: SELECT MEASURE({m}) … FROM {view}"));
+                    told.push(def);
                 }
             }
         }
@@ -318,15 +328,14 @@ fn hand_measures(select: &Select, views: &HashMap<String, Arc<Definition>>) -> V
     out
 }
 
-/// Whether a view with measures reads `table` alone, with no WHERE of its own.
-fn over_alone(def: &Definition, table: &str) -> bool {
+/// The table a view with measures reads alone, with no WHERE of its own: None for one that joins, or filters its rows.
+fn alone(def: &Definition) -> Option<String> {
     match def.select.from.as_slice() {
-        [only] => {
-            only.joins.is_empty()
-                && matches!(&only.relation, TableFactor::Table { name, args: None, .. } if last_name(&text::object(name)) == table)
-                && def.select.selection.is_none()
-        }
-        _ => false,
+        [only] if only.joins.is_empty() && def.select.selection.is_none() => match &only.relation {
+            TableFactor::Table { name, args: None, .. } => Some(text::object(name)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -350,7 +359,7 @@ fn cut(e: &Expr) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    use datafusion::sql::sqlparser::{ast::SetExpr, dialect::GenericDialect, parser::Parser};
 
     /// The one SELECT of `sql`.
     fn select(sql: &str) -> Select {
@@ -444,5 +453,23 @@ mod tests {
     fn a_sum_over_another_table_or_a_read_of_the_view_is_not_told() {
         assert!(hand_measures(&select("SELECT sum(amount) FROM lines"), &sales()).is_empty());
         assert!(hand_measures(&select("SELECT sum(amount) FROM sales"), &sales()).is_empty());
+        let mut private = sales();
+        Arc::get_mut(private.get_mut("sales").unwrap()).unwrap().private.insert("revenue".into());
+        assert!(hand_measures(&select("SELECT sum(amount) FROM orders"), &private).is_empty(), "a private measure is not offered");
+    }
+
+    /// The front reads a text for the checks only where it could find something: a JOIN (or a comma join) beside a
+    /// counting aggregate, or a counting aggregate over a table a view with measures reads alone.
+    #[test]
+    fn the_front_reads_a_text_only_where_a_check_may_find_something() {
+        assert!(joins("SELECT sum(o.amount) FROM orders o JOIN lines l ON l.order_id = o.id"));
+        assert!(joins("select COUNT(l.id) from orders o, lines l where l.order_id = o.id"));
+        assert!(!joins("SELECT max(o.amount) FROM orders o JOIN lines l ON l.order_id = o.id"), "no counting aggregate");
+        assert!(!joins("SELECT sum(amount) FROM orders"), "no join");
+        assert!(!joins("SELECT sum(amount), 'a, b' FROM orders"), "a comma in the select list");
+        assert!(hand_wanted("SELECT region, sum(amount) FROM orders GROUP BY region", &sales()));
+        assert!(!hand_wanted("SELECT sum(qty) FROM lines", &sales()), "a table no measure view reads alone");
+        assert!(!hand_wanted("SELECT amount FROM orders", &sales()), "no aggregate");
+        assert!(!hand_wanted("SELECT sum(amount) FROM orders", &HashMap::new()), "no measure views");
     }
 }

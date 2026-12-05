@@ -674,6 +674,35 @@ To find every measure and key in a lake, use `pondra.find` (see the [system tabl
 or let an agent do it through MCP (see [agents](/pondra/guides/agents/#find-what-the-data-means)).
 To see one measure in full, `pondra.describe('sales.revenue')` gives its expression, what it means, its view's tags and the tables the view reads ([describing a name](/pondra/sql/system-tables/#describing-a-name)).
 
+## Checks on a query
+
+A query can be good SQL and still count wrong. Pondra reads each query for three such slips and tells you with a
+warning (SQLSTATE `01000`), leaving the answer as it is:
+
+| The query | What it is told |
+|---|---|
+| `SELECT sum(o.amount) FROM orders o JOIN lines l ON l.order_id = o.id` | `sum(o.amount) counts each orders row once per lines row: lines.order_id is a foreign key to orders.id (one to many). Add it up before the join, or ask a measure view` |
+| `SELECT region, sum(amount) FROM orders GROUP BY region`, where `sales` has `sum(amount) AS MEASURE revenue` over `orders` | `sum(amount) over orders is the measure revenue of sales: SELECT MEASURE(revenue) … FROM sales` |
+| `SELECT * FROM orders_old`, after `ALTER TABLE orders_old SET TAG deprecated = 'use orders'` | `orders_old is tagged deprecated: use orders` |
+
+- Only key facts say a join is one to many: a `PRIMARY KEY` or `UNIQUE` on `orders.id`, and a `FOREIGN KEY` on
+  `lines.order_id` that references it (`NOT ENFORCED` is enough). A join no fact speaks of is never told, and neither
+  is `min`, `max`, `count(*)` or `count(DISTINCT …)`, which a repeated row doesn't change.
+- A measure is offered only where its view reads that table alone, with no `WHERE` of its own, and the query doesn't
+  read the view. A private measure is never offered.
+- A deprecated table or view is told where the query names it, not where a view the query reads does.
+
+The warning is a Postgres `WARNING` notice, HTTP's `x-pondra-notices` header and part of MCP's answer. How strongly
+a query is told is the `measure_checks` setting and the role option
+[`MEASURE_CHECKS`](/pondra/guides/security/#quotas): `notice` (the default), `error` (the query is refused before it
+runs, SQLSTATE `42000`, in the warning's words) or `off`. The strictest of the role's and the session's holds, so a
+session may make itself stricter and never looser, and a role that `WRITES TO BRANCH`, an agent's, is `ERROR` unless
+it says otherwise:
+
+```sql
+SET measure_checks = 'error';
+```
+
 ## Draw the schema
 
 `SHOW CREATE SCHEMA` writes a schema again as SQL. With `WITH (format = 'mermaid')` it draws it instead, as one
