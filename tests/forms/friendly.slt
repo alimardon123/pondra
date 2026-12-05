@@ -120,4 +120,4 @@ INSERT INTO mom VALUES (1), (2), (4), (9)
 query RRR
 SELECT round(skewness(x), 6), round(kurtosis(x), 6), round(entropy(x), 6) FROM mom
 ----
-1.330938 1.5 2.0
+1.330938 1.5 2

@@ -608,6 +608,8 @@ pub(crate) mod tests {
                 (Phase::Parse, "friendly.power"),
                 (Phase::Parse, "about.inline"),
                 (Phase::Parse, "measures.as_measure"),
+                (Phase::Parse, "friendly.in_list"),
+                (Phase::Parse, "friendly.glob"),
             ]
         );
     }
