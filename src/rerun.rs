@@ -1837,12 +1837,20 @@ pub(crate) struct Written {
 /// too). Right when each output row a write changes holds a written row: inner joins only, no subquery (`plain`); else
 /// `whole`: every group the view (`target`) holds as of `at` and every group it would. Their rows: the query
 /// over the tables after the write (each written one as of `at` without its old rows, plus its new ones), cut to those
-/// groups.
-pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[String], writes: &[Written], at: u64, scope: &crate::rights::Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+/// groups. `carried`: system columns of the view's source that its query carries through (a row view of the tables it
+/// joins, M18c: its rows keep their source row's `_row_id` and `_created_at`, its `keys` then), its source read with them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[String], writes: &[Written], at: u64, scope: &crate::rights::Scope, carried: &[&str]) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
     use datafusion::datasource::{MemTable, ViewTable};
     let sql = crate::sys::planned(&v.sql)?;
     let some = |b: &[RecordBatch]| b.iter().filter(|b| b.num_rows() > 0).cloned().collect::<Vec<_>>();
-    let columns = |m: &TableMeta| crate::answer::schema(&m.sql_columns());
+    let columns = |w: &Written| {
+        let mut named = w.meta.sql_columns();
+        if w.table == v.source {
+            named.extend(crate::sys::columns().into_iter().filter(|(c, _)| carried.contains(&c.as_str())));
+        }
+        crate::answer::schema(&named)
+    };
     // (rows as a table's columns, by name: what it lacks is NULL)
     let shaped = |p: LogicalPlan, schema: &Schema| -> Result<LogicalPlan> {
         let cols = schema.fields().iter().map(|f| Ok(match p.schema().has_column_with_unqualified_name(f.name()) {
@@ -1859,7 +1867,7 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
     };
     let mut after = vec![]; // (each written table after the write; as of `at` with its new rows; its old rows and new)
     for w in writes {
-        let schema = columns(&w.meta)?;
+        let schema = columns(w)?;
         // (the table as of `at`, with its system columns: the ids its old rows are matched by)
         let sys = session_for(lake, &format!("SELECT {ROW_ID} FROM {}", crate::write::sql_name(&w.table)), "", Some(at), scope).await?;
         let then = sys.table(table_ref(&w.table)).await?.alias("__then")?;
@@ -1915,7 +1923,11 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
                 let _ = ctx.deregister_table(table_ref(&t));
                 ctx.register_table(table_ref(&t), provider)?;
             }
-            anyhow::Ok(crate::engine::sql(&ctx, &sql).await?)
+            let df = crate::engine::sql(&ctx, &sql).await?;
+            anyhow::Ok(match carried.is_empty() {
+                true => df,
+                false => DataFrame::new(ctx.state(), crate::views::carry(df.into_unoptimized_plan(), carried, &v.source)?),
+            })
         }
     };
     let view = |p: &LogicalPlan| -> Arc<dyn datafusion::catalog::TableProvider> { Arc::new(ViewTable::new(p.clone(), None)) };
@@ -1925,6 +1937,9 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
     if plain {
         for (w, schema, _, _, old, new) in &after {
             let rows: Vec<RecordBatch> = old.iter().chain(new).map(|b| crate::query::conform(b, schema)).collect::<Result<_>>()?;
+            if rows.is_empty() {
+                continue; // (a table read as it was, written by none of these rows: a row view's source, always listed)
+            }
             let mut read: Vec<(String, Arc<dyn datafusion::catalog::TableProvider>)> = vec![(w.table.clone(), Arc::new(MemTable::try_new(schema.clone(), vec![rows])?))];
             read.extend(after.iter().filter(|(o, ..)| o.table != w.table).map(|(o, _, _, both, ..)| (o.table.clone(), view(both))));
             let df = with(read).await?;
@@ -1967,9 +1982,10 @@ fn live(b: &RecordBatch) -> Result<RecordBatch> {
     Ok(datafusion::arrow::compute::filter_record_batch(b, &keep)?)
 }
 
-/// Is a view's plan one GROUP BY (under projections alone: no HAVING) over inner joins, filters and projections of its
-/// tables, with no subquery: then each output row a write changes holds a written row (`after_writes`).
-fn plain_joins(plan: &LogicalPlan) -> bool {
+/// Is a view's plan one GROUP BY (under projections alone: no HAVING), or none (a row view, M18c), over inner joins,
+/// filters and projections of its tables, with no subquery: then each output row a write changes holds a written row
+/// (`after_writes`).
+pub(crate) fn plain_joins(plan: &LogicalPlan) -> bool {
     use datafusion::common::tree_node::TreeNode;
     let subquery = |e: &Expr| e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true);
     let mut top = plan;
@@ -1979,8 +1995,11 @@ fn plain_joins(plan: &LogicalPlan) -> bool {
         }
         top = top.inputs()[0];
     }
-    let LogicalPlan::Aggregate(a) = top else { return false };
-    let below = a.input.exists(|p| {
+    let input = match top {
+        LogicalPlan::Aggregate(a) => a.input.as_ref(),
+        _ => top, // (a row view's: what an aggregate below would be is refused there)
+    };
+    let below = input.exists(|p| {
         let node = match p {
             LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_) => true,
             LogicalPlan::Join(j) => j.join_type == JoinType::Inner,

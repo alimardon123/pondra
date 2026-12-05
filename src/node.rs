@@ -1228,13 +1228,20 @@ mod tests {
                 assert!(v.inline() && !v.looks_up.is_empty(), "{name}: kept from each write, following the tables it joins");
             }
             run("CREATE MATERIALIZED VIEW top AS SELECT who, max(hi) AS hi, min(lo) AS lo FROM hi GROUP BY who".into()).await;
+            let mut filed = 0;
             for sql in ["INSERT INTO o VALUES (1, 'east', 'a', 5), (2, 'west', 'b', 9), (3, 'north', 'a', 4), (4, 'east', 'b', 7)",
                 "INSERT INTO m VALUES ('north', 'r')", "INSERT INTO r VALUES ('p', 1), ('q', 2), ('r', 1)", "UPDATE m SET who = 'q' WHERE g = 'east'", "tier",
                 "DELETE FROM m WHERE g = 'west'", "INSERT INTO o VALUES (5, 'west', 'c', 3)", "INSERT INTO m VALUES ('west', 'p'), ('west', 'r')",
                 "UPDATE r SET w = 3 WHERE who = 'p'", "DELETE FROM o WHERE id = 1", "UPDATE o SET v = 100 WHERE id = 4", "tier", "DELETE FROM r WHERE who = 'r'",
-                "DELETE FROM m", "INSERT INTO m VALUES ('east', 'p')", "tier"] {
+                "files", "DELETE FROM m", "INSERT INTO m VALUES ('east', 'p')", "files", "tier"] {
                 match sql {
                     "tier" => _ = app.tier_all(0).await.unwrap(),
+                    "files" => {
+                        // (files written apart and committed into m, as `/cluster/files` and Iceberg REST commits are: `adopt::file`)
+                        filed += 1;
+                        let f = crate::write::write_files(&lake, &lake.session(), "m", "SELECT 'north' AS g, 'q' AS who UNION ALL SELECT 'west', 'p'", &format!("files-{filed}"), None).await.unwrap().expect("files to record");
+                        app.record_files(f).await.unwrap();
+                    }
                     _ => run(sql.into()).await,
                 }
                 for (name, columns, query, by) in views {
@@ -1255,6 +1262,94 @@ mod tests {
                 run(format!("DROP MATERIALIZED VIEW {name}")).await;
             }
             assert!(!looked_up("m").await);
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// M18c: a row view of tables it joins (no GROUP BY, inner joins) keeps each row's source row id, so an UPDATE, DELETE or
+    /// MERGE of its source goes through and a write to a table it joins (an append one with two rows for a key, a keyed
+    /// one) works the source rows it touches out again in its commit. Each view, a row view of one of them and two GROUP BYs
+    /// of one (sums and counts; a max), holds its query after every write and tiering round.
+    #[tokio::test]
+    async fn a_row_view_of_a_join_follows_writes_to_the_tables_it_joins() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE o (id BIGINT, g VARCHAR, v BIGINT)".into()).await;
+            run("CREATE TABLE m (g VARCHAR, who VARCHAR)".into()).await;
+            run("CREATE TABLE r (who VARCHAR PRIMARY KEY, w BIGINT)".into()).await;
+            run("INSERT INTO m VALUES ('east', 'p'), ('west', 'q')".into()).await;
+            run("INSERT INTO o VALUES (1, 'east', 5), (2, 'west', 9)".into()).await; // (rows it fills from)
+            let views = [
+                ("j", "id, v, who", "SELECT o.id, o.v, m.who FROM o JOIN m ON o.g = m.g"),
+                ("j3", "id, who, w", "SELECT o.id, m.who, r.w FROM o JOIN m ON o.g = m.g JOIN r ON m.who = r.who WHERE o.v > 3"),
+                ("jf", "id, who", "SELECT id, who FROM (SELECT o.id, o.v, m.who FROM o JOIN m ON o.g = m.g) WHERE v > 4"),
+                ("jn", "who, n, s", "SELECT who, count(*) AS n, sum(v) AS s FROM (SELECT o.id, o.v, m.who FROM o JOIN m ON o.g = m.g) GROUP BY who"),
+                ("jx", "who, hi", "SELECT who, max(v) AS hi FROM (SELECT o.id, o.v, m.who FROM o JOIN m ON o.g = m.g) GROUP BY who"),
+                ("jd", "who, g", "SELECT DISTINCT m.who, o.g FROM o JOIN m ON o.g = m.g"),
+                ("od", "g", "SELECT DISTINCT g FROM o WHERE v > 3"),
+            ];
+            run(format!("CREATE MATERIALIZED VIEW j AS {}", views[0].2)).await;
+            run(format!("CREATE MATERIALIZED VIEW j3 AS {}", views[1].2)).await;
+            run("CREATE MATERIALIZED VIEW jf AS SELECT id, who FROM j WHERE v > 4".into()).await;
+            run("CREATE MATERIALIZED VIEW jn AS SELECT who, count(*) AS n, sum(v) AS s FROM j GROUP BY who".into()).await;
+            run("CREATE MATERIALIZED VIEW jx AS SELECT who, max(v) AS hi FROM j GROUP BY who".into()).await;
+            for (name, _, sql) in &views[5..] {
+                run(format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert!(v.inline(), "{name}: a DISTINCT is a GROUP BY of what it selects, kept from each write (M18c2)");
+            }
+            for name in ["j", "j3"] {
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert!(v.inline() && !v.looks_up.is_empty() && !v.ids, "{name}: kept from each write, following the tables it joins");
+                assert!(lake.cat.meta(&crate::store::table_key(&format!("{name}$deleted"))).await.unwrap().is_some(), "{name}: its $deleted from the start");
+            }
+            let jf: crate::views::View = lake.cat.get(&crate::views::view_key("jf")).await.unwrap().unwrap();
+            assert!(jf.ids, "a row view of a row view of a join carries its ids");
+            assert!(crate::views::cannot_follow(&lake, "o", true).await.unwrap().is_empty(), "nothing is refused for a change of o");
+            let mut filed = 0;
+            for sql in ["tier", "INSERT INTO o VALUES (3, 'north', 4), (4, 'east', 7)", "INSERT INTO m VALUES ('north', 'r'), ('west', 'p')",
+                "INSERT INTO r VALUES ('p', 1), ('q', 2), ('r', 1)", "UPDATE m SET who = 'q' WHERE g = 'east'", "tier",
+                "UPDATE o SET v = 100 WHERE id = 4", "DELETE FROM m WHERE who = 'p'", "INSERT INTO o VALUES (5, 'west', 3), (6, 'south', 8)", "files",
+                "MERGE INTO o t USING (VALUES (2, 'south', 1), (7, 'west', 6)) AS s(id, g, v) ON t.id = s.id WHEN MATCHED THEN UPDATE SET g = s.g, v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.g, s.v)",
+                "UPDATE r SET w = 3 WHERE who = 'q'", "DELETE FROM o WHERE id = 1", "tier", "INSERT INTO m VALUES ('south', 'q')", "DELETE FROM r WHERE who = 'r'",
+                "DELETE FROM m", "files", "INSERT INTO m VALUES ('east', 'p'), ('west', 'q')", "tier", "tier"] {
+                match sql {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    "files" => {
+                        // (files written apart and committed into m, as `/cluster/files` and Iceberg REST commits are: `adopt::file`)
+                        filed += 1;
+                        let f = crate::write::write_files(&lake, &lake.session(), "m", "SELECT 'south' AS g, 'r' AS who UNION ALL SELECT 'west', 'p'", &format!("files-{filed}"), None).await.unwrap().expect("files to record");
+                        app.record_files(f).await.unwrap();
+                    }
+                    _ => run(sql.into()).await,
+                }
+                for (name, columns, query) in views {
+                    assert_eq!(rows(format!("SELECT {columns} FROM {name} ORDER BY {columns}")).await, rows(format!("SELECT {columns} FROM ({query}) ORDER BY {columns}")).await, "{name}, after {sql}");
+                }
+            }
+            for name in ["od", "jd", "jx", "jn", "jf", "j3", "j"] {
+                run(format!("DROP MATERIALIZED VIEW {name}")).await;
+            }
+            assert!(!lake.cat.meta(&crate::store::table_key("m")).await.unwrap().unwrap().looked_up, "no view joins m now");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })

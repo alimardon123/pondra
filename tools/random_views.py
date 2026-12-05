@@ -27,6 +27,9 @@ TABLES = ("CREATE TABLE o (id BIGINT, g VARCHAR, c VARCHAR, amount DECIMAL(10,2)
 # Each shape: (the way it is meant to be kept, its query; `{x}` a random amount, `{c}` a random code).
 SHAPES = [
     ("incremental", "SELECT id, g, amount FROM o WHERE amount > {x}"),
+    ("incremental", "SELECT o.id, o.c, o.amount, m.who FROM o JOIN m ON o.g = m.g WHERE o.c <> '{c}'"),  # (M18c: a write to m or a change of o works the o rows it touches out again)
+    ("incremental", "SELECT DISTINCT g, c FROM o WHERE amount > {x}"),  # (M18c2: a GROUP BY of what it selects, with a count)
+    ("incremental", "SELECT DISTINCT m.who, o.c FROM o JOIN m ON o.g = m.g"),
     ("incremental", "SELECT g, count(*) AS n, sum(amount) AS s FROM o WHERE c <> '{c}' GROUP BY g"),
     ("incremental", "SELECT g, c, count(*) AS n, count(amount) AS na, sum(amount) AS s FROM o GROUP BY g, c"),
     ("incremental", "SELECT g, max(amount) AS hi, min(amount) AS lo, sum(amount) AS s FROM o GROUP BY g"),  # (M18a: a change works its groups out again)

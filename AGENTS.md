@@ -3379,6 +3379,17 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    flush passes), so it is never sent back for long. Rows for a joined table through a door (`Log::queued`) take the
    leader's checked path (`constraints::queue`) and its lock, as an enforced UNIQUE's do, and rework the view there.
    `cargo test --lib a_write_packed_before`
+491. **A row view of the tables it joins keeps each row's source row id** (`views::by_source`, M18c). A view without GROUP BY
+   over inner joins of this lake's plain tables gets `View::looks_up`, as a GROUP BY one does (M18b), and its `$deleted`
+   when made: its rows carry their source row's `_row_id` and `_created_at`, one source row's as many as it matched. A
+   change of its source, or a write to a table it joins, works the source rows it touches out again in its commit
+   (`rework_rows`: `rerun::after_writes` keyed by `_row_id`, the ids carried through the query): the rows it holds of
+   them go to `{view}$deleted` by the versions read from its table, never a version guessed from the source's, and
+   their rows now take their place. A row view of it carries those ids on. An outer join or a subquery keeps the lookup
+   as each write arrives (ADR-059 §2). `SELECT DISTINCT …` with no GROUP BY is a GROUP BY of what it selects with a
+   hidden `__count` (`finish::split`, M18c2), so a change subtracts as any count view's. Files committed into a table
+   views join (`adopt::file`: `/cluster/files`, Iceberg REST) rework them in that commit too, under `views::LOCKED`, the
+   joining views' sources held. `cargo test --lib a_row_view_of_a_join a_distinct_is`
 
 ```bash
 cargo build --release
