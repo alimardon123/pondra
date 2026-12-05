@@ -13590,7 +13590,7 @@ def measure_checks():
             + [f"GRANT SELECT ON {t} TO {u}" for t in ("orders", "lines", "orders_old", "sales") for u in ("ann", "bot")]]
         info["setup"] = setup
         checks["a superuser makes orders (a key on id), lines (order_id a foreign key to it), the measure view sales over orders, orders_old tagged deprecated, ann, and bot in a WRITES TO BRANCH role"] = \
-            all(isinstance(r, list) or r is None for r, _ in setup) and not any(isinstance(r, str) and "ERROR" in r for r, _ in setup)
+            all(code is None for _, code in setup)
 
         # Over HTTP as ann (NOTICE, the default): each is told, its answer unchanged
         fan = told(ann, FAN)
@@ -13639,7 +13639,7 @@ def measure_checks():
         shown = told(boss, "SELECT name, measure_checks FROM pondra.users WHERE name IN ('agent', 'bot') ORDER BY name")[0]
         info["off"] = [alter, shown]
         checks["ALTER ROLE agent MEASURE_CHECKS OFF; pondra.users shows agent off, bot unset"] = \
-            shown == [{"name": "agent", "measure_checks": "off"}, {"name": "bot", "measure_checks": None}]
+            isinstance(shown, list) and [(r.get("name"), r.get("measure_checks")) for r in shown] == [("agent", "off"), ("bot", None)] # (a JSON row leaves out a NULL)
         quiet = told(bot, FAN)
         checks["bot's fan-out query now answers 40, told nothing"] = quiet[0] == [{"s": 40}] and quiet[2] == []
         checks["...and ann's read of orders_old after bot's is still told (an answer made for an OFF role isn't one for ann)"] = \

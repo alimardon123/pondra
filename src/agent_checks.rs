@@ -160,9 +160,11 @@ fn fan_out(select: &Select, facts: &HashMap<String, Vec<Constraint>>) -> Vec<Str
     for f in &counted(select) {
         let Some(alias) = one_alias(f) else { continue };
         if let Some(edge) = edges.iter().find(|e| e.one == alias) {
+            // (each table by its own name, as the query most likely wrote it: a session's path writes `orders` in full)
+            let (one, many) = (last_name(&edge.one_table), last_name(&edge.many_table));
             out.push(format!(
-                "{f} counts each {} row once per {} row: {}.{} is a foreign key to {}.{} (one to many). Add it up before the join, or ask a measure view",
-                edge.one_table, edge.many_table, edge.many_table, edge.fk, edge.one_table, edge.key
+                "{f} counts each {one} row once per {many} row: {many}.{} is a foreign key to {one}.{} (one to many). Add it up before the join, or ask a measure view",
+                edge.fk, edge.key
             ));
         }
     }
@@ -306,21 +308,25 @@ fn hand_measures(select: &Select, views: &HashMap<String, Arc<Definition>>) -> V
         projected(select).into_iter().for_each(|e| counting_calls(e, &mut calls));
         calls
     };
+    // (the shortest name first, then by name, so the words come in the same order every time: a view of another lake is in
+    // `views` by two names, `l.v` and `l.public.v`, and one of the branch a session's path is on besides by the base's `v`)
     let mut names: Vec<&String> = views.keys().collect();
-    names.sort(); // (a view's name, so the words come in the same order every time)
+    names.sort_by_key(|v| (v.matches('.').count(), v.as_str()));
+    let table = last_name(&table); // (by its own name, as the query most likely wrote it: a session's path writes it in full)
     let mut out: Vec<String> = vec![];
     for call in &calls {
         let want = cut(&Expr::Function(call.clone()));
-        let mut told: Vec<&Arc<Definition>> = vec![]; // (a view of another lake is in `views` by two names: told once)
+        let mut told: Vec<String> = vec![]; // (a view's measure once, by its shortest name)
         for view in &names {
             let def = &views[*view];
-            if told.iter().any(|d| Arc::ptr_eq(d, def)) || alone(def).is_none_or(|t| !last_name(&t).eq_ignore_ascii_case(last_name(&table))) {
+            if alone(def).is_none_or(|t| !last_name(&t).eq_ignore_ascii_case(table)) {
                 continue;
             }
             for (m, e) in def.measures.iter().filter(|(m, _)| !def.private.contains(m)) {
-                if cut(e) == want {
+                let said = format!("{}.{m}", last_name(view)).to_lowercase();
+                if cut(e) == want && !told.contains(&said) {
                     out.push(format!("{call} over {table} is the measure {m} of {view}: SELECT MEASURE({m}) … FROM {view}"));
-                    told.push(def);
+                    told.push(said);
                 }
             }
         }
@@ -456,6 +462,26 @@ mod tests {
         let mut private = sales();
         Arc::get_mut(private.get_mut("sales").unwrap()).unwrap().private.insert("revenue".into());
         assert!(hand_measures(&select("SELECT sum(amount) FROM orders"), &private).is_empty(), "a private measure is not offered");
+    }
+
+    /// A session on a branch (an agent's, `bot_agent`) has its names written in full by its path: each check reads them
+    /// there, and tells them by the names the query wrote.
+    #[test]
+    fn names_a_session_path_writes_in_full_are_told_as_written() {
+        let facts = HashMap::from([
+            ("bot_agent.public.orders".to_string(), vec![key(Kind::PrimaryKey, &["id"])]),
+            ("bot_agent.public.lines".to_string(), vec![fk(&["order_id"], "orders", &["id"])]),
+        ]);
+        let found = fan("SELECT sum(o.amount) FROM bot_agent.public.orders o JOIN bot_agent.public.lines l ON l.order_id = o.id", &facts);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("sum(o.amount) counts each orders row once per lines row: lines.order_id is a foreign key to orders.id"), "{found:?}");
+        let theirs = sales()["sales"].clone();
+        let mut views = sales();
+        views.insert("bot_agent.sales".into(), theirs.clone());
+        views.insert("bot_agent.public.sales".into(), theirs);
+        let found = hand_measures(&select("SELECT sum(amount) FROM bot_agent.public.orders"), &views);
+        assert_eq!(found, vec!["sum(amount) over orders is the measure revenue of sales: SELECT MEASURE(revenue) … FROM sales".to_string()], "one view, told once");
+        assert!(hand_measures(&select("SELECT sum(amount) FROM bot_agent.public.sales"), &views).is_empty(), "a read of the branch's view");
     }
 
     /// The front reads a text for the checks only where it could find something: a JOIN (or a comma join) beside a

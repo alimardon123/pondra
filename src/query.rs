@@ -2055,8 +2055,8 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                 Some(m) => (crate::txn::read_in(lake, name, m).await?, crate::txn::stored_as(lake, name)),
                 None => (lake.cat.parsed(&key, &raw)?, None), // (only the tables it names: decoding every one was half of a small query's time)
             };
-            if checks != crate::users::Checks::Off && own_names.contains(name) {
-                told.extend(crate::about::deprecated(name, &meta.about));
+            if checks != crate::users::Checks::Off && own_names.contains(name) && scope.sees(crate::rights::Object::Table(name)) {
+                told.extend(crate::about::deprecated(name, &meta.about)); // (of one it may read: a tag's words are its about's)
             }
             let stored = stored.as_deref().unwrap_or(name);
             let touched = crate::txn::touched(name);
@@ -2092,7 +2092,6 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             }
         }
     }
-    crate::set::tell_checks(checks, told)?; // (before it runs: ERROR refuses it)
     let (names, direct) = (crate::ext_names::names(&text), crate::ext_names::names(sql));
     let metas = futures::future::join_all(names.iter().map(|n| crate::ext::meta(lake, n, scope))).await; // (listed at once)
     for (name, meta) in names.into_iter().zip(metas) {
@@ -2120,6 +2119,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             continue;
         }
         let locked = crate::users::across(&other, &ns, scope).await.err().map(|e| e.to_string()); // (its own sign-in: `users::across`)
+        let named_here = there.clone().filter(|_| checks != crate::users::Checks::Off && !listing && locked.is_none()); // (what it names there itself: told if tagged deprecated, as this lake's above)
         let catalog = Arc::new(MemoryCatalogProvider::new());
         for s in crate::ddl::schemas(&other).await? {
             catalog.register_schema(&s, Arc::new(MemorySchemaProvider::new()))?;
@@ -2132,7 +2132,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         other.cat.settle().await?; // (as this lake's own, above)
         let upto = Some(other.visible()); // (one end for its tables too, as this lake's above)
         // (its views the statement names: the tables they read are named then, below)
-        let theirs = their_views(&other, &ns, &|n| there.as_ref().map_or_else(|| mentions(&text, n), |t| t.contains(&n.to_lowercase())), listing, scope).await?;
+        let theirs = their_views(&other, &ns, &|n| there.as_ref().map_or_else(|| mentions(&text, n), |t| t.contains(&n.to_lowercase())), listing, scope, named_here.is_some().then_some(&mut told)).await?;
         let read = theirs.iter().fold(text.clone(), |t, (_, s)| format!("{t} {s}"));
         for (_, sql) in &theirs {
             match (&mut there, crate::mentioned::Mentioned::of_text(sql, normalize)) {
@@ -2146,6 +2146,9 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                 continue;
             }
             let meta = other.cat.parsed(&key, &raw)?;
+            if named_here.as_ref().is_some_and(|d| d.contains(&name.to_lowercase())) && scope.sees_named(&format!("{ns}.{name}")) {
+                told.extend(crate::about::deprecated(name, &meta.about)); // (by its name there: on the branch a session's path is on, as it wrote it)
+            }
             let view = named(&ctx, table_view(&other, &ctx, name, &meta, named_sys, upto, scope).await?, &meta, deleted)?;
             let Some(view) = across(scope, &format!("{ns}.{name}"), view, listing, &locked, &asked) else { continue };
             let (s, t) = split(name);
@@ -2171,6 +2174,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             catalog.schema(s).expect("registered").register_table(t.to_string(), view)?;
         }
     }
+    crate::set::tell_checks(checks, told)?; // (before it runs: ERROR refuses it)
     // (a database as it was at a moment, attached by a name of its own, `ATTACH shop AS shop_nov1 AT (…)`: what the statement
     // names there read as `shop.t AT (…)` reads it, `attach_at.rs`. Looked for only when it names something by a database's
     // or a schema's name, or lists)
@@ -2502,7 +2506,8 @@ pub async fn stored_views(lake: &Lake, sql: &str, listing: bool, scope: &crate::
 /// The stored views of `other`, attached as `ns`, that a statement names (`named`, by their names in `other`; every one, for
 /// a listing), each as the query it reads there: its macros expanded as its own lake's views are (`stored_views`), its tables
 /// named in `ns` and the views of `other` it reads inlined (`redirect.rs`). So `ns.sales.v` reads as `sales.v` does in `other`.
-async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Sync), listing: bool, scope: &crate::rights::Scope) -> Result<Vec<(String, String)>> {
+/// `told`: where each one tagged deprecated is told (`about::deprecated`, semantic S3-7), when the statement's checks are on.
+async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Sync), listing: bool, scope: &crate::rights::Scope, mut told: Option<&mut Vec<String>>) -> Result<Vec<(String, String)>> {
     let host = crate::host::Asking::of(other, scope);
     let mut out = vec![];
     for (key, raw) in other.cat.scan_raw("q/", "q0").await? {
@@ -2511,6 +2516,9 @@ async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Syn
             continue;
         }
         let v: crate::ddl::StoredView = serde_json::from_slice(&raw)?;
+        if let Some(told) = told.as_mut().filter(|_| scope.sees_named(&format!("{ns}.{name}"))) {
+            told.extend(crate::about::deprecated(name, &v.own)); // (one the statement names, tagged deprecated: `session_reading`)
+        }
         let sql = crate::about::without_hidden(&v.about, crate::routines::expand_stored(other, &v.sql, scope).await?); // (its private measures left out: `about::hidden`)
         out.push((name.to_string(), crate::redirect::redirect(&host, sql, ns.to_string(), 0).await?));
     }
