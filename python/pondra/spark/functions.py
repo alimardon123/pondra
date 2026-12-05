@@ -731,7 +731,10 @@ _TRUNC = {"yyyy": "year", "yy": "year", "mm": "month", "mon": "month", "dd": "da
 def date_trunc(fmt, c):
     x = _col(c)
     unit = _TRUNC.get(fmt.lower(), fmt.lower())
-    return Column(_instant(f"date_trunc({_lit(unit).sql}, {_wall(x.sql)})"), f"date_trunc({fmt}, {x._name})")
+    # (to the day or finer, fields in an autumn overlap keep the instant's own offset, as Spark's do; to a week or longer,
+    # its date's midnight, the earlier)
+    near = None if unit in ("year", "quarter", "month", "week") else x.sql
+    return Column(_instant(f"date_trunc({_lit(unit).sql}, {_wall(x.sql)})", near), f"date_trunc({fmt}, {x._name})")
 
 
 _TRUNC_UNIT = {"year": "year", "yyyy": "year", "yy": "year", "month": "month", "mon": "month", "mm": "month",
@@ -814,6 +817,15 @@ def _options_map(options):
     return f", map(make_array({keys}), make_array({values}))"
 
 
+def _zone_options(options):
+    """A CSV or XML function's options with the session's zone as `timeZone`, where the session has one and the options
+    don't set it (any case): Spark's default, which reads and writes timestamps in the session's zone."""
+    z = _session_zone()
+    if z is None or any(str(k).lower() == "timezone" for k in (options or {})):
+        return options
+    return {**(options or {}), "timeZone": z}
+
+
 def schema_of_xml(xml, options=None):
     """PySpark's schema_of_xml: the DDL Spark infers from a literal XML text (`STRUCT<a: BIGINT>`), the node's
     `spark_schema_of_xml`. from_xml reads it as its schema."""
@@ -831,39 +843,24 @@ def from_xml(col, schema, options=None):
     else:
         raise TypeError(f"from_xml(col, schema): the schema is a DDL string, a StructType or schema_of_xml(…), not {type(schema).__name__}")
     x = _col(col)
-    return Column(f"spark_from_xml({x.sql}, {s.sql}{_options_map(options)})", f"from_xml({x._name})")
+    return Column(f"spark_from_xml({x.sql}, {s.sql}{_options_map(_zone_options(options))})", f"from_xml({x._name})")
 
 
 def to_xml(col, options=None):
     """PySpark's to_xml: a struct as XML text, its fields a line each (`rowTag` names its element), the node's
     `spark_to_xml`."""
     x = _col(col)
-    return Column(f"spark_to_xml({x.sql}{_options_map(options)})", f"to_xml({x._name})")
-
-
-# A zone id as the node reads it: a region (America/Los_Angeles, Etc/GMT+5), UTC, GMT, or an offset (+01:00).
-_ZONE = re.compile(r"(?:[A-Za-z][A-Za-z_]*(?:/[A-Za-z0-9_+-]+)+|UTC|GMT|[+-]\d\d:?\d\d)$")
-# The short names Spark reads as Java does (`ZoneId.SHORT_IDS`): each one's zone id.
-_SHORT_ZONES = {"ACT": "Australia/Darwin", "AET": "Australia/Sydney", "AGT": "America/Argentina/Buenos_Aires", "ART": "Africa/Cairo",
-                "AST": "America/Anchorage", "BET": "America/Sao_Paulo", "BST": "Asia/Dhaka", "CAT": "Africa/Harare",
-                "CNT": "America/St_Johns", "CST": "America/Chicago", "CTT": "Asia/Shanghai", "EAT": "Africa/Addis_Ababa",
-                "ECT": "Europe/Paris", "EST": "-05:00", "HST": "-10:00", "IET": "America/Indiana/Indianapolis", "IST": "Asia/Kolkata",
-                "JST": "Asia/Tokyo", "MIT": "Pacific/Apia", "MST": "-07:00", "NET": "Asia/Yerevan", "NST": "Pacific/Auckland",
-                "PLT": "Asia/Karachi", "PNT": "America/Phoenix", "PRT": "America/Puerto_Rico", "PST": "America/Los_Angeles",
-                "SST": "Pacific/Guadalcanal", "VST": "Asia/Ho_Chi_Minh"}
+    return Column(f"spark_to_xml({x.sql}{_options_map(_zone_options(options))})", f"to_xml({x._name})")
 
 
 def _zone(name, tz):
-    """A time zone argument: a Column, a zone id, or a short name Java reads (PST is America/Los_Angeles, as in Spark)."""
+    """A time zone argument: a Column, or a zone's name as Spark takes one (a region, America/Los_Angeles; an offset, +09:00;
+    or a short name Java reads, PST), which the node reads (src/sparksql/zones.rs's `zone`, the one list of short names)."""
     if isinstance(tz, Column):
         return tz
-    zone = _SHORT_ZONES.get(tz, tz) if isinstance(tz, str) else tz
-    if not isinstance(zone, str) or not _ZONE.match(zone):
-        raise NotImplementedError(f"{name}(ts, {tz!r}): the node reads zone ids such as America/Los_Angeles, Java's short names "
-                                  "such as PST, and offsets such as +09:00; write one of those")
-    out = _lit(zone)
-    out._name = _lit(tz)._name  # (named as it was written: from_utc_timestamp(ts, PST))
-    return out
+    if not isinstance(tz, str):
+        raise TypeError(f"{name}(ts, {tz!r}): a time zone is a name, such as America/Los_Angeles, PST or +09:00, or a Column")
+    return _lit(tz)
 
 
 # The names of UTC: a session zone that is one of them is UTC's, in which an instant is its own wall-clock time.
@@ -872,15 +869,14 @@ _UTC = {"UTC", "Etc/UTC", "Etc/UCT", "UCT", "GMT", "Etc/GMT", "GMT0", "Etc/GMT0"
 
 
 def _session_zone():
-    """The session's time zone (`spark.sql.session.timeZone`, a short name such as PST as its region), or None where it is
+    """The session's time zone (`spark.sql.session.timeZone`, as written: the node reads a short name such as PST), or None where it is
     UTC or unset. Pondra's TIMESTAMP is an instant, UTC's microseconds, as Spark's is: the zone matters only where text or
     parts become an instant (`spark_timestamp`, `spark_instant`) or an instant becomes wall-clock time (`spark_wall`, what a
     field, a format, a date and a shown row read), the node's functions in src/sparksql/zones.rs, which Spark SQL's are too."""
     from . import SparkSession
     session = SparkSession._active
     zone = session._conf.get("spark.sql.session.timeZone") if session is not None else None
-    zone = _SHORT_ZONES.get(zone, zone) if zone else None
-    return None if zone is None or zone in _UTC else zone
+    return None if not zone or zone in _UTC else zone
 
 
 def _zoned(text):
@@ -898,10 +894,11 @@ def _wall(sql):
     return sql if z is None else f"spark_wall({sql}, {_lit(z).sql})"
 
 
-def _instant(sql):
-    """Wall-clock time in the session's zone (a TIMESTAMP made of fields, as date_trunc makes one) as its instant."""
+def _instant(sql, near=None):
+    """Wall-clock time in the session's zone (a TIMESTAMP made of fields, as date_trunc makes one) as its instant; in an
+    overlap, with the offset the instant `near` has there, where it is one of the two (src/sparksql/zones.rs)."""
     z = _session_zone()
-    return sql if z is None else f"spark_instant({sql}, {_lit(z).sql})"
+    return sql if z is None else f"spark_instant({sql}, {_lit(z).sql}{'' if near is None else ', ' + near})"
 
 
 def _timestamp(sql, fmt=None):
@@ -1152,7 +1149,7 @@ def from_csv(col, schema, options=None):
     else:
         raise TypeError(f"from_csv(col, schema): the schema is a DDL string, a StructType or schema_of_csv(…), not {type(schema).__name__}")
     x = _col(col)
-    return Column(f"spark_from_csv({x.sql}, {s.sql}{_options_map(options)})", f"from_csv({x._name})")
+    return Column(f"spark_from_csv({x.sql}, {s.sql}{_options_map(_zone_options(options))})", f"from_csv({x._name})")
 
 
 def schema_of_csv(csv, options=None):
@@ -2191,7 +2188,7 @@ def grouping_id(*cols):
     cs = [_col(c) for c in cols]
     if not cs:
         return Column("grouping_id()", "grouping_id()")
-    return Column(f"CAST(grouping({', '.join(c.sql for c in cs)}) AS BIGINT)", f"grouping_id({', '.join(c._name for c in cs)})")
+    return Column(f"grouping_id({', '.join(c.sql for c in cs)})", f"grouping_id({', '.join(c._name for c in cs)})")  # (the node's, DuckDB's)
 
 
 def __getattr__(name):

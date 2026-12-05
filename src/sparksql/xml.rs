@@ -16,8 +16,9 @@
 //! `from_xml(x, schema_of_xml('…'))` takes its schema from a literal, as Spark's does: `fold` writes the schema in its
 //! place before the query is planned, so `spark_from_xml` sees a DDL string.
 use super::xpath::{Doc, Fallible, Kind};
+use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, MapArray, StringArray, StructArray};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::scalar::ScalarStructBuilder;
 use datafusion::common::{exec_datafusion_err, exec_err, internal_err, plan_err, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
@@ -35,11 +36,13 @@ struct Options {
     trim: bool,
     infer: bool,
     row_tag: String,
+    /// The `timeZone` option: wall-clock text and TIMESTAMPs are read and written in it (None: UTC).
+    zone: Option<Tz>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { prefix: "_".into(), value_tag: "_VALUE".into(), exclude_attributes: false, trim: true, infer: true, row_tag: "ROW".into() }
+        Options { prefix: "_".into(), value_tag: "_VALUE".into(), exclude_attributes: false, trim: true, infer: true, row_tag: "ROW".into(), zone: None }
     }
 }
 
@@ -60,7 +63,8 @@ impl Options {
                 "ignoresurroundingspaces" => o.trim = flag()?,
                 "inferschema" => o.infer = flag()?,
                 "rowtag" => o.row_tag = v.clone(),
-                _ => return Err(format!("the option {k} isn't read here (attributePrefix, valueTag, excludeAttribute, ignoreSurroundingSpaces, inferSchema and rowTag are)")),
+                "timezone" => o.zone = Some(super::zones::zone(v).map_err(|_| format!("the option timeZone is a zone, not {v}"))?),
+                _ => return Err(format!("the option {k} isn't read here (attributePrefix, valueTag, excludeAttribute, ignoreSurroundingSpaces, inferSchema, rowTag and timeZone are)")),
             }
         }
         Ok(o)
@@ -508,6 +512,9 @@ pub(super) fn typed_null(t: &DataType) -> ScalarValue {
 /// A text as a value of `t`, NULL where it is empty or isn't one (Spark's PERMISSIVE mode).
 fn value_of(o: &Options, text: &str, t: &DataType) -> ScalarValue {
     let v = o.text(text);
+    if let (DataType::Timestamp(..), Some(tz)) = (t, &o.zone) {
+        return super::zones::field_timestamp(v, tz).unwrap_or_else(|| typed_null(t));
+    }
     match t {
         _ if v.is_empty() => typed_null(t),
         DataType::Utf8 => ScalarValue::Utf8(Some(v.to_string())),
@@ -626,12 +633,30 @@ fn escaped(s: &str, attribute: bool) -> String {
 }
 
 /// A value's text in XML, as Spark writes it.
-fn text_of(a: &ArrayRef, r: usize) -> Result<String> {
+fn text_of(o: &Options, a: &ArrayRef, r: usize) -> Result<String> {
+    if let DataType::Timestamp(TimeUnit::Microsecond, None) = a.data_type() {
+        return timestamp_text(a.as_primitive::<TimestampMicrosecondType>().value(r), o.zone.as_ref());
+    }
     Ok(match a.data_type() {
         DataType::Float64 => super::csv::java(a.as_primitive::<datafusion::arrow::datatypes::Float64Type>().value(r)),
         DataType::Float32 => super::csv::java(a.as_primitive::<datafusion::arrow::datatypes::Float32Type>().value(r)), // (Java's Float.toString: a FLOAT's own shortest digits)
         _ => datafusion::arrow::util::display::array_value_to_string(a, r)?,
     })
+}
+
+/// A TIMESTAMP's text as Spark's XML writes it, `yyyy-MM-dd'T'HH:mm:ss.SSSXXX`: its wall-clock time in the zone (UTC where
+/// there is none) and the zone's offset there, `Z` where it is UTC's.
+fn timestamp_text(micros: i64, zone: Option<&Tz>) -> Result<String> {
+    use chrono::Offset;
+    let utc = chrono::DateTime::from_timestamp_micros(micros).ok_or_else(|| exec_datafusion_err!("to_xml: {micros} microseconds since 1970 is no timestamp"))?;
+    let tz = zone.copied().unwrap_or_else(|| "UTC".parse().expect("UTC is a zone"));
+    let local = utc.with_timezone(&tz);
+    let off = local.offset().fix().local_minus_utc();
+    let xxx = match off {
+        0 => "Z".to_string(),
+        _ => format!("{}{:02}:{:02}", if off < 0 { '-' } else { '+' }, off.abs() / 3600, off.abs() % 3600 / 60),
+    };
+    Ok(format!("{}{xxx}", local.naive_local().format("%Y-%m-%dT%H:%M:%S%.3f")))
 }
 
 /// Spark's `to_xml` of one struct: `tag` and its fields, a line each, indented by four spaces a level.
@@ -646,9 +671,9 @@ fn write_struct(o: &Options, out: &mut String, tag: &str, s: &StructArray, r: us
             continue;
         }
         if *f.name() == o.value_tag {
-            value = Some(text_of(col, r)?);
+            value = Some(text_of(o, col, r)?);
         } else if let Some(name) = f.name().strip_prefix(o.prefix.as_str()).filter(|_| !o.prefix.is_empty()) {
-            out.push_str(&format!(" {name}=\"{}\"", escaped(&text_of(col, r)?, true)));
+            out.push_str(&format!(" {name}=\"{}\"", escaped(&text_of(o, col, r)?, true)));
         } else {
             inner.push((f.name().as_str(), col));
         }
@@ -690,11 +715,11 @@ fn write_field(o: &Options, out: &mut String, name: &str, col: &ArrayRef, r: usi
             let (k, v) = (entries.column(0).clone(), entries.column(1).clone());
             out.push_str(&format!("\n{indent}<{name}>"));
             for i in (0..k.len()).filter(|&i| !v.is_null(i)) {
-                write_field(o, out, &text_of(&k, i)?, &v, i, depth + 1)?;
+                write_field(o, out, &text_of(o, &k, i)?, &v, i, depth + 1)?;
             }
             out.push_str(&format!("\n{indent}</{name}>"));
         }
-        _ => out.push_str(&format!("\n{indent}<{name}>{}</{name}>", escaped(&text_of(col, r)?, false))),
+        _ => out.push_str(&format!("\n{indent}<{name}>{}</{name}>", escaped(&text_of(o, col, r)?, false))),
     }
     Ok(())
 }
@@ -883,7 +908,7 @@ fn arguments(f: &ast::Function) -> Option<&[FunctionArg]> {
 }
 
 /// A literal map's pairs: `map(make_array('k', …), make_array('v', …))`, as F writes it, or `map('k', 'v', …)`.
-fn literal_map(e: &FunctionArg) -> Option<Vec<(String, String)>> {
+pub(super) fn literal_map(e: &FunctionArg) -> Option<Vec<(String, String)>> {
     let FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(f))) = e else { return None };
     let args = arguments(f)?;
     if crate::text::object(&f.name) != "map" {
@@ -993,6 +1018,31 @@ mod tests {
         // (past its share of memory the query stops, as Spark's would run out: never a row of NULLs, 12-02 audit M8)
         let e = from_one(&o, "<p><a>1</a><a>2</a></p>", &fields, 100).unwrap_err().to_string();
         assert!(e.contains("out of memory: an XML document's nodes"), "{e}");
+    }
+
+    #[test]
+    fn from_xml_and_to_xml_read_a_timestamp_in_the_time_zone_option() {
+        let opts = |pairs: &[(&str, &str)]| Options::of(&pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>()).unwrap();
+        let micros = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap().and_utc().timestamp_micros();
+        let fields = Ddl::parse("t TIMESTAMP").unwrap();
+        let read = |o: &Options| match from_one(o, "<a><t>2024-01-01 10:00:00</t></a>", &fields, usize::MAX).unwrap() {
+            ScalarValue::Struct(s) => ScalarValue::try_from_array(s.column(0), 0).unwrap(),
+            _ => unreachable!("a struct"),
+        };
+        let ts = |us: i64| ScalarValue::TimestampMicrosecond(Some(us), None);
+        assert_eq!(read(&opts(&[("timeZone", "America/Los_Angeles")])), ts(micros("2024-01-01 18:00:00"))); // (PST, -08:00)
+        assert_eq!(read(&opts(&[])), ts(micros("2024-01-01 10:00:00")));
+        assert!(Options::of(&[("timeZone".into(), "Mars/Olympus".into())]).unwrap_err().contains("the option timeZone is a zone, not Mars/Olympus"));
+        // (to_xml writes the instant's wall-clock time in the zone, as its text)
+        let s = StructArray::from(vec![(Arc::new(Field::new("t", DataType::Timestamp(TimeUnit::Microsecond, None), true)), Arc::new(datafusion::arrow::array::TimestampMicrosecondArray::from(vec![micros("2024-01-01 18:00:00")])) as ArrayRef)]);
+        let written = |o: &Options| {
+            let mut out = String::new();
+            write_struct(o, &mut out, &o.row_tag, &s, 0, 0).unwrap();
+            out
+        };
+        // (as Spark 4.0.1 writes it under America/Los_Angeles, and under UTC)
+        assert_eq!(written(&opts(&[("timeZone", "America/Los_Angeles")])), "<ROW>\n    <t>2024-01-01T10:00:00.000-08:00</t>\n</ROW>");
+        assert_eq!(written(&opts(&[])), "<ROW>\n    <t>2024-01-01T18:00:00.000Z</t>\n</ROW>");
     }
 
     #[test]

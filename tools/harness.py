@@ -28256,6 +28256,8 @@ def sparksql():
             texts = spark.createDataFrame([("2015-07-22 10:00:00",), ("2021-03-14 02:30:00",), ("2021-11-07 01:30:00",)], ["s"])
             ts = texts.select(F.to_timestamp("s").alias("ts"))
             parts = spark.createDataFrame([(2014, 12, 28, 6, 30, 45.887, "CET")], ["y", "mo", "d", "h", "mi", "s", "tz"])
+            fall = spark.createDataFrame([("2024-11-03T08:30:15Z",), ("2024-11-03T09:30:15Z",)], ["s"])
+            overlap = fall.select(F.to_timestamp("s").alias("ts"))
             return {
                 "epoch": [r[0] for r in ts.select(F.unix_seconds("ts")).collect()],
                 "rows": [str(r[0]) for r in ts.collect()],
@@ -28278,6 +28280,17 @@ def sparksql():
                 "filter": texts.filter("unix_seconds(to_timestamp(s)) = 1437584400").count(),
                 "today": spark.sql("SELECT current_date() AS d").collect()[0][0] == spark.range(1).select(F.current_date()).collect()[0][0],
                 "F's cast": spark.range(1).select(F.lit(5).cast("string")).collect()[0][0],
+                # (from_xml, from_csv and their options' timeZone: the session's zone, as the wall-clock text is read in it)
+                # (each field's instant, its epoch seconds: how a struct's timestamp is shown is M8's)
+                "from_xml": [r[0] for r in spark.createDataFrame([("<a><t>2015-07-22 10:00:00</t></a>",)], ["x"]).select(F.unix_seconds(F.from_xml("x", "t TIMESTAMP").getItem("t"))).collect()],
+                "from_csv": [r[0] for r in texts.select(F.unix_seconds(F.from_csv("s", "t TIMESTAMP").getItem("t"))).collect()],
+                "from_csv sql": [r[0] for r in spark.sql("SELECT unix_seconds(from_csv('2015-07-22 10:00:00', 't TIMESTAMP').t) AS c").collect()],
+                # (date_trunc of an instant in the autumn overlap, 01:30:15 PDT and then PST: to the hour, minute and day, each
+                # keeps its instant's own offset, as Spark's ZonedDateTime.truncatedTo does)
+                "overlap": [list(r) for r in overlap.select(F.unix_seconds(F.date_trunc("hour", "ts")), F.unix_seconds(F.date_trunc("minute", "ts")),
+                                                           F.unix_seconds(F.date_trunc("day", "ts"))).collect()],
+                "overlap sql": [list(r) for r in spark.sql("SELECT unix_seconds(date_trunc('HOUR', to_timestamp(s))) AS h, "
+                                                           "unix_seconds(date_trunc('MINUTE', to_timestamp(s))) AS m FROM {t} ORDER BY s", t=fall).collect()],
             }
         finally:
             spark.conf.unset("spark.sql.session.timeZone")
@@ -28292,6 +28305,9 @@ def sparksql():
         and sz["from_unixtime"] == ["2015-04-08 00:00:00"] and sz["unix_timestamp"] == [1428476400] \
         and sz["make_timestamp"] == ["2014-12-27 21:30:45.887000", "2014-12-28 06:30:45.887000"] \
         and sz["a date cast"] == ["2015-07-22", "2021-03-14", "2021-11-07"]
+    checks["date_trunc of an instant in the autumn overlap (01:30:15 PDT, then PST) to the hour, minute and day keeps the instant's own offset, in F and in Spark SQL, as Spark 4.0.1's does (12-04 audit L7)"] = \
+        isinstance(sz, dict) and sz["overlap"] == [[1730620800, 1730622600, 1730617200], [1730624400, 1730626200, 1730617200]] \
+        and sz["overlap sql"] == [[1730620800, 1730622600], [1730624400, 1730626200]]
     checks["Spark SQL text (spark.sql, F.expr, selectExpr, a filter's text) reads the session's time zone as F does: text, a TIMESTAMP literal and make_timestamp's parts in it, an instant's hour, format, date, date_trunc and row its wall-clock time there, current_date its today; a number cast to text is its digits in F too (12-02 audit H2)"] = \
         isinstance(sz, dict) and sz["spark.sql"] == [[1437584400, 10, "2015-07-22 10:00", "2015-07-22", "2015-07-22 00:00:00", "2015-07-22 10:00:00"],
                                                      [1615717800, 3, "2021-03-14 03:30", "2021-03-14", "2021-03-14 00:00:00", "2021-03-14 03:30:00"],
@@ -28300,6 +28316,9 @@ def sparksql():
                                "2014-12-27 21:30:45.887000", "2024-01-01", "5"] \
         and sz["F.expr"] == [10, 3, 1] and sz["selectExpr"] == [1437584400, 1615717800, 1636273800] and sz["filter"] == 1 \
         and sz["today"] is True and sz["F's cast"] == "5"
+    checks["in the session's time zone, from_xml and from_csv read a TIMESTAMP's wall-clock text in it (F and spark.sql alike), as Spark's timeZone option defaults to the session's zone"] = \
+        isinstance(sz, dict) and sz["from_xml"] == [1437584400] \
+        and sz["from_csv"] == [1437584400, 1615717800, 1636273800] and sz["from_csv sql"] == [1437584400]
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"sparksql": checks, "ok": ok, "info": info}, indent=1, default=str))

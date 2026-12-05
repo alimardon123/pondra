@@ -231,7 +231,7 @@ impl VisitorMut for Turn<'_> {
                     *e = to;
                     return ControlFlow::Continue(());
                 }
-                Ok(None) => instant = zones::after(e).then_some(z),
+                Ok(None) => instant = zones::after(e).map(|near| (z, near)),
                 Err(err) => return ControlFlow::Break(err),
             }
         }
@@ -240,8 +240,8 @@ impl VisitorMut for Turn<'_> {
             Ok(None) => {}
             Err(err) => return ControlFlow::Break(err),
         }
-        if let Some(z) = instant {
-            match zones::called("spark_instant", e, z) {
+        if let Some((z, near)) = instant {
+            match zones::instant_of(e, z, near.as_ref()) {
                 Ok(to) => *e = to,
                 Err(err) => return ControlFlow::Break(err),
             }
@@ -346,7 +346,7 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
                 ("map", []) => Some(expr("map(make_array(), make_array())")?), // (Spark's map(): no entries, which Pondra's map takes as two empty lists)
                 ("explode", [a]) => Some(expr(&format!("unnest({a})"))?), // (a row for each of an array's values; none for an empty or NULL one)
                 ("grouping_id", []) => bail!("grouping_id(): a select grouped by columns (GROUP BY, CUBE, ROLLUP, GROUPING SETS) gives them"),
-                ("grouping_id", columns) => Some(expr(&format!("CAST(grouping({}) AS BIGINT)", columns.join(", ")))?), // (Spark's bits, the first column the highest, as a BIGINT)
+                ("grouping_id", columns) => Some(expr(&crate::dialect_fns::grouping_id(&columns.join(", ")))?), // (Spark's bits, DuckDB's too)
                 // (`decode(x, search, result, …[, default])`: the first result whose search is x, NULL matching NULL; the
                 // two-argument form is `decode(bytes, charset)`, Spark's own, `text::SparkDecode`)
                 ("decode", [x, rest @ ..]) if plain && rest.len() >= 2 => {
@@ -653,13 +653,21 @@ mod tests {
                      (CASE WHEN TRY_CAST(s AS TIMESTAMP) IS NULL THEN NULL ELSE spark_timestamp(s, {z}) END) AS r FROM t"));
         assert_eq!(q("SELECT year(ts) AS y, CAST(ts AS DATE) AS d, string(ts) AS s, date_add(ts, 1) AS a, EXTRACT(DAY FROM ts) AS e, date_trunc('DAY', ts) AS r FROM t"),
             format!("SELECT spark_year({w}) AS y, CAST({w} AS DATE) AS d, CAST({w} AS VARCHAR) AS s, date_add({w}, 1) AS a, spark_date_part('DAY', {w}) AS e, \
-                     spark_instant(spark_date_trunc('DAY', {w}), {z}) AS r FROM t"));
+                     spark_instant(spark_date_trunc('DAY', {w}), {z}, ts) AS r FROM t"));
+        // (to a week or longer, its date's midnight: the earlier offset in an overlap, so no instant's to keep)
+        assert_eq!(q("SELECT date_trunc('MONTH', ts) AS m FROM t"), format!("SELECT spark_instant(spark_date_trunc('MONTH', {w}), {z}) AS m FROM t"));
         assert_eq!(q("SELECT unix_timestamp(s, 'yyyy-MM-dd') AS u, from_unixtime(n) AS f, current_date() AS c, make_timestamp(2014, 12, 28, 6, 30, 45.887) AS m, \
                       from_utc_timestamp(s, 'Asia/Seoul') AS g FROM t"),
             format!("SELECT unix_seconds(spark_timestamp(s, {z}, 'yyyy-MM-dd')) AS u, date_format(spark_wall(to_timestamp_seconds(CAST(n AS BIGINT)), {z}), 'yyyy-MM-dd HH:mm:ss') AS f, \
                      CAST(spark_wall(now(), {z}) AS DATE) AS c, spark_make_timestamp(2014, 12, 28, 6, 30, 45.887, {z}) AS m, spark_wall(spark_timestamp(s, {z}), 'Asia/Seoul') AS g FROM t"));
         // (a column Spark names by its text keeps that name)
         assert_eq!(q("SELECT hour(ts) FROM t"), format!("SELECT hour({w}) AS \"hour(ts)\" FROM t"));
+        // (the XML and CSV functions' timeZone option: added where there is none, to a literal map that has none, else as it is)
+        assert_eq!(q("SELECT from_xml(x, 't TIMESTAMP') AS a, from_csv(c, 't TIMESTAMP', map('sep', ';')) AS b, from_xml(x, 't TIMESTAMP', map(make_array('rowTag'), make_array('p'))) AS d, \
+                      from_xml(x, 't TIMESTAMP', map('timeZone', 'UTC')) AS e, to_xml(s) AS f FROM t"),
+            "SELECT spark_from_xml(x, 't TIMESTAMP', map('timeZone', 'America/Los_Angeles')) AS a, spark_from_csv(c, 't TIMESTAMP', map('sep', ';', 'timeZone', 'America/Los_Angeles')) AS b, \
+             spark_from_xml(x, 't TIMESTAMP', map('rowTag', 'p', 'timeZone', 'America/Los_Angeles')) AS d, spark_from_xml(x, 't TIMESTAMP', map('timeZone', 'UTC')) AS e, \
+             spark_to_xml(s, map('timeZone', 'America/Los_Angeles')) AS f FROM t");
         assert!(super::statements_in("SELECT 1", "Mars/Olympus").unwrap_err().to_string().contains("'Mars/Olympus' isn't a time zone"));
         assert_eq!(super::statements("SELECT year(ts) AS y FROM t").unwrap()[0].to_string(), "SELECT spark_year(ts) AS y FROM t"); // (no zone: as it was)
     }
