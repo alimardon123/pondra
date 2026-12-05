@@ -128,12 +128,19 @@ function typeOfColumn(name, values) {
 /** The columns of some rows: each name any row has, in the order they first come, with its type. */
 const columnsOf = (rows) => [...new Set(rows.flatMap((r) => Object.keys(r)))].map((name) => [name, typeOfColumn(name, rows.map((r) => r[name]))]);
 
-// The clause of one moment: `VERSION => n`, `TIMESTAMP => '…'` or `OFFSET => -seconds`; exactly one of the three.
+// The clause of one moment: `VERSION => n`, `TIMESTAMP => '…'` or `OFFSET => -seconds`; exactly one of the three. An offset
+// is seconds back, as `pondra sql --at -30` reads them, so it is written negative, SQL's way (12-05 audit M10); a version is
+// a whole number, and anything else is refused here, never written as NaN.
 const atClause = ({ version, timestamp, offset } = {}) => {
   const given = [["VERSION", version], ["TIMESTAMP", timestamp], ["OFFSET", offset]].filter(([, v]) => v !== undefined && v !== null);
   if (given.length !== 1) throw new Error("at() takes one of version, timestamp or offset");
   const [kind, value] = given[0];
-  return kind === "TIMESTAMP" ? `TIMESTAMP => '${String(value).replace(/'/g, "''")}'` : `${kind} => ${Math.trunc(Number(value))}`;
+  if (kind === "TIMESTAMP") return `TIMESTAMP => '${String(value).replace(/'/g, "''")}'`;
+  const n = typeof value === "number" || typeof value === "bigint" || (typeof value === "string" && value.trim() !== "") ? Number(value) : NaN;
+  if (!Number.isFinite(n) || n < 0 || (kind === "VERSION" && !Number.isInteger(n))) {
+    throw new Error(`at(): ${kind === "VERSION" ? "version is a whole number" : "offset is seconds back"}, 0 or more, not ${String(value)}`);
+  }
+  return kind === "VERSION" ? `VERSION => ${n}` : `OFFSET => -${Number(n.toFixed(6))}`;
 };
 
 /** A query read as of one moment: `SELECT * FROM (sql) AT (VERSION => n) AS q`. Only a query: a statement, or several, is refused (0A000). */

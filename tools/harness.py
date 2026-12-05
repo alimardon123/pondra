@@ -2951,8 +2951,28 @@ def clients():
     past = admin.at(version=first)
     checks["db.at(version=n).sql: a query reads its table at that commit (the first commit's top 3 ids, descending)"] = \
         past.sql("SELECT id FROM at_t ORDER BY id DESC LIMIT 3").rows() == [{"id": 3}, {"id": 2}, {"id": 1}]
+    checks["db.at(version=n).sql: a bare ORDER BY, with no LIMIT, keeps its order through the client's wrap (3, 2, 1)"] = \
+        past.sql("SELECT id FROM at_t ORDER BY id DESC").rows() == [{"id": 3}, {"id": 2}, {"id": 1}]
     checks["db.at(version=n).table: the table as that commit (3 rows, not the 5 it has now)"] = len(past.table("at_t").rows()) == 3
     checks["db.at(version=n).sql refuses a statement: AT reads a query"] = "AT reads a query" in _raises_text(lambda: past.sql("INSERT INTO at_t VALUES (99)"))
+    # db.at(offset=s): seconds back, as `pondra sql --at -30` reads them, in Python and in JS; a version that is no whole number,
+    # or an offset below 0, refused by the client, never sent as NaN or as a time to come (12-05 audit M10)
+    time.sleep(1.5)
+    writer.sql("INSERT INTO at_t VALUES (6)")
+    back = len(admin.at(offset=1).table("at_t").rows())
+    checks["db.at(offset=1): a second back, before the last insert (5 rows, not 6) (12-05 audit M10)"] = back == 5
+    py_refused = [_raises_text(lambda m=m: admin.at(**m)) for m in ({"version": "x"}, {"version": 2.5}, {"offset": -1})]
+    js_index = "file://" + os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "js", "index.js"))
+    js_code = "import { atQuery } from " + json.dumps(js_index) + "; const out = []; " \
+        "for (const m of [{ offset: 30 }, { version: 5 }, { version: 'x' }, { version: 2.5 }, { offset: -1 }]) { try { out.push(atQuery('SELECT 1', m).split('AT (')[1]); } catch (e) { out.push('refused: ' + e.message); } } " \
+        "console.log(JSON.stringify(out));"
+    ran = subprocess.run(["node", "--input-type=module", "-e", js_code], capture_output=True, text=True, timeout=60) if shutil.which("node") else None
+    js_said = json.loads(ran.stdout.strip().splitlines()[-1]) if ran and ran.returncode == 0 and ran.stdout.strip() else None
+    checks["db.at: an offset is written as seconds back, and a version that is no whole number or an offset below 0 is refused, in Python and in JS (12-05 audit M10)"] = \
+        all("version is a whole number" in t for t in py_refused[:2]) and "offset is seconds back" in py_refused[2] \
+        and bool(js_said) and js_said[:2] == ["OFFSET => -30) AS q", "VERSION => 5) AS q"] and all(t.startswith("refused: at(): ") for t in js_said[2:])
+    if not checks["db.at: an offset is written as seconds back, and a version that is no whole number or an offset below 0 is refused, in Python and in JS (12-05 audit M10)"]:
+        print("db.at:", back, py_refused, js_said, ran and ran.stderr[-300:])
     a.kill(); b.kill()
     ok = all(checks.values())
     print(json.dumps({"clients": checks, "inbox_s": round(inbox_s, 2), "ok": ok}, indent=1))
