@@ -35,4 +35,9 @@ linux-x64 167000000 60100000
 # them alone was 333.6 to 334.3 MB on its own base, 0 to 0.7 MB over main (1.8 MB for the six of its first car,
 # a17460f1, together), yet that car measured 339,985,728: 6.4 MB, the 16 codegen units inlining differently once they
 # are together (as on 11-09). Nothing in them is large; the shipped program is held by linux-x64 above. Again about 2%.
-linux-x64-release 347600000 101500000
+# 12-05, #1203 (step 6d: WRITES TO BRANCH, about 300 lines of code and 160 of tests): with main of 00:47 merged (run
+# 47457091204) 347,098,192 bytes, its download 101,570,864, 71 KB past the line. The same branch on main of 12-04 22:55
+# measured 345,361,736 and 100,934,169 (run 47441299963), and #1216 (80 lines) on main of 00:49 342,749,080 and 99,941,758
+# (run 47457229023): 4.3 MB between two builds of nearly one main, the 16 codegen units inlining differently again (as on
+# 11-09 and 12-01), not 6d's own bytes. The shipped program stays held by linux-x64. Again about 2% for growth.
+linux-x64-release 354000000 103600000
