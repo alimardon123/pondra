@@ -495,7 +495,8 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    grouping every row by key (`register_upsert` in `query.rs`), and `/lookup` stops at the first
    file that has the key. A writer that breaks it (say, appending raw rows to a keyed file)
    makes reads return duplicates.
-14. **A cached result is valid for exactly one catalog version** (`Catalog::version`), which only
+14. **A cached result is valid while what it reads is as it was**: the versions of the tables it reads
+   (`Catalog::seen`, sqlp1205/R1), or else exactly one catalog version (`Catalog::version`), which only
    exists where every read reflects exactly that version: the leader (last committed write) and
    nodes with the in-memory catalog (last streamed commit). Identical queries in flight share one
    computation that covers only requests which arrived before it started. `stale_ms` is the one,
@@ -695,8 +696,9 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    took the budget and the merge above them failed, and smaller reserves can't merge at all
    (`harness.py scale`'s memory check runs as `PONDRA_CORES=4` and fails without it; GitHub's
    4-core runner found it).
-54. **A remembered answer is keyed by every lake it reads** (`Lake::version_for`): this lake's
-   catalog version and those of the attached lakes the query, or a view it reads, names. Keyed
+54. **A remembered answer is kept by every lake it reads** (`Lake::version_for`): this lake's
+   catalog version and those of the attached lakes the query, or a view it reads, names (where the
+   tables it reads aren't known: `KeptBy::At`; an attached lake's read is never known, so it is kept so). Keyed
    by this lake's alone, a query over an attached lake kept its answer after a write there or a
    `DETACH` (`harness.py schemas`' `ATTACH` check failed on one node without it).
 
@@ -2764,13 +2766,14 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
 
 400. **Every door remembers an answer from one cache** (`App::remembers`, `App::remembered`,
    `statement::query`): the Postgres port asks phase 5 with `Takes::KeptRows`, so its answer is kept as
-   HTTP's Arrow answer and either door's is the other's. The same statement as bound, at the same catalog
-   version, gets the same answer, and identical statements asking at once share one run. Never inside a
-   transaction, never for what may answer otherwise (`remembers`' list), never under MAX_ROWS; a user
-   granted some tables has its answers kept under its grants' key (`Scope::key`). An answer over 1 MB is
-   its caller's alone. `harness.py remembered`: one run for five asks from two connections, one run for
-   HTTP's Arrow and the port, a commit, a transaction's own write, now() and temporary tables, a setting,
-   parameters in text and binary, a user's grants.
+   HTTP's Arrow answer and either door's is the other's. The same statement as bound, at the same versions
+   of what it reads (`KeptBy`: its tables' (`Catalog::seen`), or else the catalog's), gets the same answer,
+   and identical statements asking at once share one run. Never inside a transaction, never for what may
+   answer otherwise (`remembers`' list), never under MAX_ROWS; a user granted some tables has its answers
+   kept under its grants' key (`Scope::key`). An answer over 1 MB is its caller's alone. `harness.py
+   remembered`: one run for five asks from two connections, one run for HTTP's Arrow and the port, a commit
+   to another table (no run), a transaction's own write, now() and temporary tables, a setting, parameters
+   in text and binary, a user's grants.
 401. **An INSERT's literal rows are DataFusion's, without its planner** (`literals.rs`, from `write::rows_of`):
    a `VALUES` of literals, casts of them and the statement's time functions is built as the planner would
    build it (its own `sql_to_expr` and `simplify`, one start time a statement, the session's

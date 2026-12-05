@@ -40,10 +40,10 @@ pub struct App {
     pub merging: Arc<tokio::sync::Mutex<()>>, // held by a round's merges, run outside the lake's lock: one round's at a time (`tier_all`)
 }
 
-/// Recent query results. By default a result is reused only at exactly the catalog version it
-/// was computed at (`Catalog::version`), so a dashboard's repeated query costs a hash lookup until
-/// the next commit, however many ask. With `?stale_ms=N` a caller accepts one up to N ms old
-/// instead — for dashboards over tables that change every few milliseconds — and while one
+/// Recent query results. By default a result is reused only while what it was made from is as it was (`KeptBy`: the
+/// versions of the tables it read, `Catalog::seen`, or else the catalog's version, `Catalog::version`), so a dashboard's
+/// repeated query costs a hash lookup until a commit changes what it reads, however many ask. With `?stale_ms=N` a
+/// caller accepts one up to N ms old instead — for dashboards over tables that change every few milliseconds — and while one
 /// request recomputes an expired result, the others keep getting the previous one.
 pub struct Results(std::sync::Mutex<crate::ledger::ByteLru<String, Cached>>, std::sync::Mutex<HashMap<String, Arc<Flight>>>);
 
@@ -52,7 +52,7 @@ pub struct Results(std::sync::Mutex<crate::ledger::ByteLru<String, Cached>>, std
 type Flight = (std::sync::atomic::AtomicU64, Mutex<(u64, Option<bytes::Bytes>)>);
 
 struct Cached {
-    version: u64,
+    kept: crate::store::KeptBy, // what it was made from (`Catalog::seen`, or the catalog's version)
     at: crate::clock::Instant,
     body: bytes::Bytes,
     refreshing: Option<crate::clock::Instant>, // a request is computing a newer one (stale mode)
@@ -75,12 +75,13 @@ impl Results {
         f.entry(key.to_string()).or_default().clone()
     }
 
-    fn get(&self, key: &str, version: u64, stale: Option<Duration>) -> Option<bytes::Bytes> {
+    /// The answer under `key`, if it still holds with the catalog at version `now` (`KeptBy::holds`).
+    fn get(&self, key: &str, now: u64, stale: Option<Duration>, cat: &crate::store::Catalog) -> Option<bytes::Bytes> {
         let mut c = self.0.lock().unwrap();
         let e = c.get_mut(key)?;
         let fresh_enough = stale.is_some_and(|s| e.at.elapsed() <= s);
         let someone_refreshing = stale.is_some() && e.refreshing.is_some_and(|t| t.elapsed() < Duration::from_secs(10));
-        if e.version == version || fresh_enough || someone_refreshing {
+        if e.kept.holds(cat, now) || fresh_enough || someone_refreshing {
             return Some(e.body.clone());
         }
         if stale.is_some() {
@@ -89,12 +90,12 @@ impl Results {
         None
     }
 
-    fn put(&self, key: String, version: u64, body: bytes::Bytes) {
+    fn put(&self, key: String, kept: crate::store::KeptBy, body: bytes::Bytes) {
         if body.len() > Self::BIGGEST {
             return; // (the body as kept, its JSON or CSV too: what the cache holds. Whether an answer may be kept is `query::answer_bytes`)
         }
         let bytes = body.len();
-        let left = self.0.lock().unwrap().put(key, Cached { version, at: crate::clock::Instant::now(), body, refreshing: None }, bytes);
+        let left = self.0.lock().unwrap().put(key, Cached { kept, at: crate::clock::Instant::now(), body, refreshing: None }, bytes);
         drop(left); // (let go of outside the lock)
     }
 }
@@ -682,7 +683,7 @@ pub(crate) enum Kept<T> {
 }
 
 impl App {
-    /// What a remembered answer to `sql` depends on: this lake's catalog, and those of the attached
+    /// What a remembered answer to `sql` depends on, where the tables it reads aren't known (`KeptBy::At`): this lake's catalog, and those of the attached
     /// lakes it may read, itself or through the views it reads for `scope` (and which lakes are attached).
     /// None: nothing to remember it by.
     async fn version_for(&self, sql: &str, scope: &crate::rights::Scope) -> Option<u64> {
@@ -699,9 +700,9 @@ impl App {
         Some(h.finish())
     }
 
-    /// The version an answer to `query` is remembered under (`Results`), as HTTP and the Postgres port
-    /// remember them: same query, same catalog version, same answer. None when it may answer otherwise
-    /// next time. A user granted some tables has its answers kept under what it may read (`Scope::key`).
+    /// The catalog version an answer to `query` is remembered under when what it reads can't be told (`Results`, `KeptBy::At`),
+    /// as HTTP and the Postgres port remember them: same query, same versions of what it reads, same answer. None when it may
+    /// answer otherwise next time. A user granted some tables has its answers kept under what it may read (`Scope::key`).
     pub(crate) async fn remembers(&self, query: &str, scope: &crate::rights::Scope) -> Option<u64> {
         let asks = |text: &str| {
             // (AT (OFFSET => -n) is n seconds before now: a moment that moves. Expanded, a table as it was
@@ -736,7 +737,7 @@ impl App {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<(Option<bytes::Bytes>, T)>>,
     {
-        if let Some(body) = self.results.get(&key, version, stale) {
+        if let Some(body) = self.results.get(&key, version, stale, &self.lake.cat) {
             crate::chosen::note(|| "remembered".into());
             return Ok(Kept::Bytes(body));
         }
@@ -752,26 +753,34 @@ impl App {
             return Ok(Kept::Bytes(body.clone()));
         }
         (slot.0, slot.1) = (flight.0.load(std::sync::atomic::Ordering::Relaxed), None);
+        let at = self.lake.cat.version(); // (read before what the run makes its answer from: `Catalog::seen` checks nothing newer)
         let version = self.version_for(query, scope).await; // (read after `covers`: this run reads at least this)
         crate::query::mark("answer kept?");
         let said = crate::routines::said();
-        let run = run();
+        let run = crate::query::reading(run());
         tokio::pin!(run);
-        let (keep, own) = tokio::select! {
+        let (out, read) = tokio::select! {
             biased;
-            out = &mut run => out?,
+            out = &mut run => out,
             () = crate::query::when_handed() => {
                 // (its answer goes in pieces to its own caller as the query runs: those it covered run on their own
                 // now, not once the client has read it all)
                 drop(slot);
-                return Ok(Kept::Own(run.await?.1));
+                return Ok(Kept::Own(run.await.0?.1));
             }
         };
+        let (keep, own) = out?;
         // (a run told something, a table tagged deprecated (`set::tell_checks`), is told it each time it is asked: its
         // answer isn't kept, and those it covered run on their own)
         if let Some(body) = keep.filter(|_| crate::routines::said() == said) {
-            if let Some(v) = version {
-                self.results.put(key, v, body.clone());
+            // (kept by the versions of the tables it read, where a whole scope's run named them all; else by the catalog's version)
+            let kept = match (scope.whole(), at, read) {
+                (true, Some(at), Some(t)) => self.lake.cat.seen(t, crate::store::Part::Rows, at).map(crate::store::KeptBy::Seen),
+                _ => None,
+            }
+            .or(version.map(crate::store::KeptBy::At));
+            if let Some(kept) = kept {
+                self.results.put(key, kept, body.clone());
             }
             slot.1 = Some(body);
         }
