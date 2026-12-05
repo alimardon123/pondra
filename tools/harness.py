@@ -28781,6 +28781,46 @@ def measures():
     info["timing_ms"] = {"measure": round(measure_ms, 2), "hand": round(hand_ms, 2)}
     checks["a query with measures costs what its GROUP BY written by hand costs"] = measure_ms <= hand_ms * 1.25 + 3
 
+    # 16b. M20: a SELECT with AS MEASURE run alone answers at its own grain, then its own ORDER BY and LIMIT; a WITH part and a
+    # TEMP VIEW holding measures are views with measures to their query and to their session (here a Postgres connection's)
+    BODY = SALES.split(" AS ", 1)[1]  # (the view's SELECT, run on its own)
+    TOP = "ORDER BY revenue DESC, day, region, status LIMIT 5"
+    alone, viewed = q(f"{BODY} {TOP}"), q(f"SELECT * FROM (SELECT * FROM sales) AS v {TOP}")
+    info["m20_alone"] = [alone, viewed]
+    checks["M20: a SELECT with measures run alone is the view read as it is, then its own ORDER BY and LIMIT"] = len(alone) == 5 and ordered(alone, viewed)
+    part = f"WITH s AS ({BODY}) SELECT region, MEASURE(per_customer) AS pc FROM s GROUP BY region"
+    _, part_pg = over_pg(part)
+    part_h, by_hand = q(part), q(H2)
+    info["m20_with"] = [part_h, part_pg, by_hand]
+    checks["M20: a WITH part with measures is a view with measures to its query, over HTTP and the Postgres port"] = same(part_h, by_hand, ["region", "pc"]) and same(part_pg, by_hand, ["region", "pc"])
+    def temp_reads():
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute(f"CREATE TEMP VIEW t_sales AS {BODY}")
+            cur = c.execute("SELECT region, MEASURE(revenue) AS r FROM t_sales GROUP BY region")
+            names = [d.name for d in cur.description]
+            rows = [dict(zip(names, r)) for r in cur.fetchall()]
+            try:
+                c.execute(f"CREATE TEMP VIEW t_bad AS {BODY} ORDER BY day")
+                bad = "made"
+            except Exception as e:
+                bad = str(e)
+            c.execute("CREATE TEMP VIEW sales AS SELECT 1 AS revenue")  # (a session's view of a lake view's name hides it)
+            try:
+                c.execute("SELECT MEASURE(revenue) FROM sales")
+                hidden = "read the lake's view"
+            except Exception as e:
+                hidden = str(e)
+            plain_one = c.execute("SELECT revenue FROM sales").fetchall()
+        try:
+            other = over_pg("SELECT * FROM t_sales")  # (another connection: no view of that name)
+        except Exception as e:
+            other = str(e)
+        return rows, bad, hidden, plain_one, other
+    temp_rows, temp_bad, temp_hidden, temp_plain, temp_other = temp_reads()
+    info["m20_temp"] = [temp_rows, temp_bad, temp_hidden, temp_plain, temp_other]
+    checks["M20: a TEMP VIEW with measures is a view with measures to its session: read at any grain, shaped as a view, no other session's"] = (
+        same(temp_rows, q(H3), ["region", "r"]) and "ORDER BY" in temp_bad and "reads none" in temp_hidden and temp_plain == [(1,)] and "t_sales" in str(temp_other))
+
     # 17. a query naming no measure pays nothing for 100 views with measures
     CNT = "SELECT count(*) AS n FROM orders WHERE amount > 100"
     before_ms = [ms(CNT) for _ in range(15)]
