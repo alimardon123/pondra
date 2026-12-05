@@ -212,6 +212,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod hilbert;
 #[cfg(feature = "lake")] mod partition;
 #[cfg(feature = "lake")] mod history;
+#[cfg(feature = "lake")] mod chosen; // (P1: the path each statement takes, pinned by tests/paths/choices.txt)
 #[cfg(feature = "lake")] mod ddl;
 #[cfg(feature = "lake")] mod apply;
 #[cfg(feature = "lake")] mod defaults;

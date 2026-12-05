@@ -178,6 +178,22 @@ pub async fn door(lake: &Lake, sql: &str, skip: &HashSet<String>) -> Result<Stri
     Ok(door_placed(lake, sql, skip).await?.0)
 }
 
+/// A table's name as a row door is sent it (COPY FROM STDIN's, `/append`'s, a DoPut's, a topic's), placed by the session's
+/// path as SQL's names are (`door`): `t`, in an agent's session, is its branch's `bot_agent.public.t` (step 6 piece 6d-2).
+/// With no path, or a name in full, it comes back as it came.
+pub async fn table(lake: &Lake, name: &str) -> Result<String> {
+    let Some(path) = current(lake) else { return Ok(name.to_string()) };
+    let Some((mut stmts, _)) = parse_text(&format!("INSERT INTO {name} SELECT 1")) else { return Ok(name.to_string()) };
+    let skip = HashSet::new();
+    let wanted = collect(&path, &skip, &mut stmts);
+    let w = world(lake, &path, &wanted).await?;
+    apply(&path, &skip, &w, &mut stmts);
+    Ok(match stmts.first() {
+        Some(Statement::Insert(i)) => i.table.to_string(),
+        _ => name.to_string(),
+    })
+}
+
 /// `door`'s text, and where a place in its parse stands in `sql` (E1, `codes::Places`): `Sent` for `sql` as it came;
 /// `Tree` where each change was made on the tree of `sql`'s own parse and the text printed is kept as that tree's
 /// (`text::text_kept`), so the front and the engine read the tree, with its places, not a parse of the print; `Lost`
