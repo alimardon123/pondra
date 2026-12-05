@@ -1,0 +1,144 @@
+# A materialized view with measures (src/measures.rs `kept`, views `Keeps`; M8a) at every form: it keeps its grain's GROUP BY,
+# each measure worked out as a GROUP BY view keeps it, from each write (sum, count, min, max, avg, a quotient of measures)
+# and by key (count(DISTINCT …), after REFRESH); SHOW CREATE and the listings show its query as written; ALTER, CREATE OR
+# REPLACE, DROP and UNDROP act on it as on a GROUP BY view; a GROUP BY in it is refused.
+#
+# Worked out by hand. sold after the first inserts: (2026-01-05, north) 10, 20 (customer 1); (2026-01-06, north) 30
+# (customer 2); (2026-01-06, south) 40 (customer 3). daily's groups: 01-05 north revenue 30, orders 2, avg 15, min 10,
+# max 20, per_order 15; 01-06 north 30, 1, 30, 30, 30, 30; 01-06 south 40, 1, 40, 40, 40, 40.
+# buyers: north {1, 2} = 2, south {3} = 1.
+statement ok
+CREATE TABLE sold (day DATE, region VARCHAR, amount DOUBLE, customer BIGINT)
+
+statement ok
+INSERT INTO sold VALUES (DATE '2026-01-05', 'north', 10, 1), (DATE '2026-01-05', 'north', 20, 1), (DATE '2026-01-06', 'north', 30, 2), (DATE '2026-01-06', 'south', 40, 3)
+
+statement ok
+CREATE MATERIALIZED VIEW daily AS SELECT day, region, sum(amount) AS MEASURE revenue, count(*) AS MEASURE orders, avg(amount) AS MEASURE avg_order, min(amount) AS MEASURE smallest, max(amount) AS MEASURE largest, revenue / orders AS MEASURE per_order FROM sold
+
+query TTRIRRRR rowsort
+SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM daily
+----
+2026-01-05 north 30 2 15 10 20 15
+2026-01-06 north 30 1 30 30 30 30
+2026-01-06 south 40 1 40 40 40 40
+
+statement ok
+CREATE MATERIALIZED VIEW buyers AS SELECT region, count(DISTINCT customer) AS MEASURE customers FROM sold
+
+query TI rowsort
+SELECT region, customers FROM buyers
+----
+north 2
+south 1
+
+# The same statement again: asked again, the same.
+statement ok
+CREATE MATERIALIZED VIEW daily AS SELECT day, region, sum(amount) AS MEASURE revenue, count(*) AS MEASURE orders, avg(amount) AS MEASURE avg_order, min(amount) AS MEASURE smallest, max(amount) AS MEASURE largest, revenue / orders AS MEASURE per_order FROM sold
+
+# An INSERT into an existing group: 01-05 north gets a 30 from customer 3, so its amounts are 10, 20 and 30.
+statement ok
+INSERT INTO sold VALUES (DATE '2026-01-05', 'north', 30, 3)
+
+query TTRIRRRR rowsort
+SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM daily
+----
+2026-01-05 north 60 3 20 10 30 20
+2026-01-06 north 30 1 30 30 30 30
+2026-01-06 south 40 1 40 40 40 40
+
+# An INSERT that makes a new group (2026-01-07 south, customer 4).
+statement ok
+INSERT INTO sold VALUES (DATE '2026-01-07', 'south', 12, 4)
+
+query TTRIRRRR rowsort
+SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM daily
+----
+2026-01-05 north 60 3 20 10 30 20
+2026-01-06 north 30 1 30 30 30 30
+2026-01-06 south 40 1 40 40 40 40
+2026-01-07 south 12 1 12 12 12 12
+
+# An UPDATE of one amount (customer 2's 30 becomes 25).
+statement ok
+UPDATE sold SET amount = 25 WHERE day = DATE '2026-01-06' AND region = 'north'
+
+query TTRIRRRR rowsort
+SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM daily
+----
+2026-01-05 north 60 3 20 10 30 20
+2026-01-06 north 25 1 25 25 25 25
+2026-01-06 south 40 1 40 40 40 40
+2026-01-07 south 12 1 12 12 12 12
+
+# A DELETE of the 01-05 north row that is the minimum (10): the min and the average change with it.
+statement ok
+DELETE FROM sold WHERE day = DATE '2026-01-05' AND region = 'north' AND amount = 10
+
+query TTRIRRRR rowsort
+SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM daily
+----
+2026-01-05 north 50 2 25 20 30 25
+2026-01-06 north 25 1 25 25 25 25
+2026-01-06 south 40 1 40 40 40 40
+2026-01-07 south 12 1 12 12 12 12
+
+# count(DISTINCT customer) is kept by key after each commit: REFRESH waits for the run, then the new customers count.
+# north's customers are now 1, 2, 3 and south's 3, 4.
+statement ok
+REFRESH MATERIALIZED VIEW buyers
+
+query TI rowsort
+SELECT region, customers FROM buyers
+----
+north 3
+south 2
+
+# SHOW CREATE and the listing give the query as written, with its measures.
+query B
+SELECT strpos(definition, 'AS MEASURE revenue') > 0 FROM pondra.objects WHERE name = 'daily'
+----
+true
+
+query B
+SELECT strpos(definition, 'AS MEASURE revenue') > 0 FROM pondra.flows WHERE name = 'daily'
+----
+true
+
+# A measure view's column order is its grain: moving one is refused (the view's own `movable` arm).
+statement error 0A000 it keeps measures by its grain
+ALTER MATERIALIZED VIEW daily ALTER COLUMN revenue FIRST
+
+# CREATE OR REPLACE with region before day: the same answers.
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW daily AS SELECT region, day, sum(amount) AS MEASURE revenue, count(*) AS MEASURE orders, avg(amount) AS MEASURE avg_order, min(amount) AS MEASURE smallest, max(amount) AS MEASURE largest, revenue / orders AS MEASURE per_order FROM sold
+
+query TTRIRRRR rowsort
+SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM daily
+----
+2026-01-05 north 50 2 25 20 30 25
+2026-01-06 north 25 1 25 25 25 25
+2026-01-06 south 40 1 40 40 40 40
+2026-01-07 south 12 1 12 12 12 12
+
+# DROP, then UNDROP (made again from its SHOW CREATE text): the same answers.
+statement ok
+DROP MATERIALIZED VIEW daily
+
+statement ok
+UNDROP MATERIALIZED VIEW daily
+
+query TTRIRRRR rowsort
+SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM daily
+----
+2026-01-05 north 50 2 25 20 30 25
+2026-01-06 north 25 1 25 25 25 25
+2026-01-06 south 40 1 40 40 40 40
+2026-01-07 south 12 1 12 12 12 12
+
+# A GROUP BY in a view with measures is refused: its grain is its other columns.
+statement error XX000 has no GROUP BY
+CREATE MATERIALIZED VIEW bad AS SELECT region, sum(amount) AS MEASURE r FROM sold GROUP BY region
+
+statement ok
+DROP MATERIALIZED VIEW daily

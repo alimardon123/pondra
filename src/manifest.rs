@@ -358,6 +358,12 @@ pub async fn seal(lake: &Lake, table: &str, meta: &mut TableMeta) -> Result<bool
     Ok(true)
 }
 
+/// Sixteen bytes that name `body` by what it holds, the first half of its SHA-256: a sealed manifest's file name
+/// (`sealed_into`) and an Avro file's sync marker (`iceberg::ocf`), so the same contents make the same bytes.
+pub fn named_by(body: &[u8]) -> [u8; 16] {
+    crate::crypto::sha256(body)[..16].try_into().expect("a SHA-256 has 32 bytes")
+}
+
 /// `files` sealed under `dir` of another lake's `store` (a backup's: ADR-070), as `seal` keeps them:
 /// manifests of up to `BIG` files and their list, each named by its contents, so a run that seals
 /// the same files again writes nothing new. What it names goes in `written`.
@@ -365,7 +371,7 @@ pub async fn sealed_into(store: &crate::store::Store, dir: &str, files: &[DataFi
     async fn put(store: &crate::store::Store, dir: &str, value: &impl Serialize, written: &mut Vec<String>) -> Result<String> {
         use object_store::ObjectStore;
         let body = serde_json::to_vec(value)?;
-        let name = crate::text::hex(&crate::crypto::sha256(&body)[..16]);
+        let name = crate::text::hex(&named_by(&body));
         let path = format!("{dir}/{name}.json.zst");
         let opts = object_store::PutOptions { mode: object_store::PutMode::Create, ..Default::default() };
         match store.put_opts(&object_store::path::Path::from(path.as_str()), zstd::encode_all(&body[..], 3)?.into(), opts).await {

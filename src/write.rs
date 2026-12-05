@@ -1136,10 +1136,15 @@ pub async fn define(app: &crate::app::App, name: &str, spec: &str) -> Result<Val
         }
     };
     crate::query::mark("a table defined");
-    if let Some(n) = out["notice"].as_str() {
-        crate::routines::heard(crate::answer::Notice::notice(n)); // (told through the door the statement came in by)
-    }
+    told(&out);
     Ok(out)
+}
+
+/// A DDL answer's notice, told through the door the statement came in by (`define`, `ddl`, a transaction's kept DDL).
+fn told(out: &Value) {
+    if let Some(n) = out["notice"].as_str() {
+        crate::routines::heard(crate::answer::Notice::notice(n));
+    }
 }
 
 /// sqlparser's `FIRST | AFTER b` (its MySQL's, which Databricks shares) as ours.
@@ -2049,16 +2054,11 @@ async fn in_one_commit(app: &crate::app::App, name: &str, spec: &str, query: &st
     if other.is_some() || crate::ext::outside_target(lake, &table).await?.is_some() || crate::ext_names::spec(&table).is_some() || by.scope.rows(&crate::rights::Privilege::Insert, &table).is_some() {
         return Ok(Filled::No);
     }
-    let heard = |out: &Value| {
-        if let Some(n) = out["notice"].as_str() {
-            crate::routines::heard(crate::answer::Notice::notice(n)); // (as `define` tells it)
-        }
-    };
     let (table, meta, defined) = {
         let _guard = app.lock.lock().await;
         match table_def(lake, &table, spec, true).await? {
             Def::Made(out) => {
-                heard(&out);
+                told(&out);
                 return Ok(Filled::Defined(out));
             }
             Def::Later(table, meta, out) => (table, Arc::new(*meta), out),
@@ -2078,7 +2078,7 @@ async fn in_one_commit(app: &crate::app::App, name: &str, spec: &str, query: &st
         record_as(lake, f, seq, Some(Box::new((*meta).clone()))).await?
     };
     crate::query::mark("INSERT: files recorded, with the table");
-    heard(&defined);
+    told(&defined);
     Ok(Filled::Done(out))
 }
 
@@ -2359,6 +2359,7 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
     // (asked only of DDL: the rest doesn't make its future, ~46 KB copied for each single-row INSERT, 12-01 callgrind)
     if crate::txn::keeps(&stmt) {
         if let Some(out) = Box::pin(crate::txn::kept_ddl(app, &stmt, files, by)).await? {
+            told(&out); // (CREATE INDEX's, kept or IF NOT EXISTS, as at once)
             return Ok(out);
         }
     }
@@ -3056,9 +3057,7 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
             },
         };
         app.settle(&d).await?;
-        if let Some(n) = out["notice"].as_str() {
-            crate::routines::heard(crate::answer::Notice::notice(n));
-        }
+        told(&out);
     }
     Ok(out)
 }
