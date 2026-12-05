@@ -1102,6 +1102,13 @@ mod tests {
             let both = format!("SELECT q.id, q.s, a.v FROM ({joined}) AT (VERSION => {first}) AS q JOIN a AT (VERSION => {first}) AS a ON q.id = a.id ORDER BY q.id");
             let inline = format!("SELECT q.id, q.s, a.v FROM ({}) AS q JOIN a AT (VERSION => {first}) AS a ON q.id = a.id ORDER BY q.id", written(&format!("VERSION => {first}")).replace(" ORDER BY id", ""));
             assert_eq!(rows(both).await, rows(inline).await);
+            // (a query wrapped whole answers in its order, read at a moment or not, by a key it selects or one it doesn't, a
+            // LIMIT in it or not: `wrap_order`, the doors' `SELECT * FROM (<q>) AT (…) AS q`)
+            for tail in ["ORDER BY id DESC", "ORDER BY id DESC LIMIT 2", "ORDER BY a.v DESC, id"] {
+                let then = written(&format!("VERSION => {first}")).replace("ORDER BY id", tail);
+                assert_eq!(rows(format!("SELECT * FROM ({joined} {tail}) AT (VERSION => {first}) AS q")).await, rows(then).await, "{tail}, as of version {first}");
+                assert_eq!(rows(format!("SELECT * FROM ({joined} {tail}) AS q")).await, rows(format!("{joined} {tail}")).await, "{tail}, as it is");
+            }
             // (one its reader holds nothing on: none, as a plain read says)
             let e = query("SELECT * FROM nothing_here AT (VERSION => 1)".into()).await.unwrap_err().to_string();
             assert!(e.contains("no table nothing_here"), "{e}");
