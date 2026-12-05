@@ -50,12 +50,17 @@ pub enum Holds {
     Column,
     /// One of these words: `over_time = 'last'` (22023 for another).
     OneOf(&'static [&'static str]),
+    /// `true` or `false`, and `true` hides its column: `private = true` leaves a view's measure out of the view's reads and
+    /// listings, so only the view's own definition reads it (`hidden`). `false` takes the key off.
+    Hides,
 }
 
 /// What a key may be said of. A materialized view is a table here.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
     Column,
+    /// A view's measure (`… AS MEASURE m`): a column, which the view's stored SQL marks a measure (`store::MEASURE`).
+    Measure,
     Table,
     View,
     Schema,
@@ -67,6 +72,7 @@ impl Part {
     fn word(self) -> &'static str {
         match self {
             Part::Column => "column",
+            Part::Measure => "measure",
             Part::Table => "table",
             Part::View => "view",
             Part::Schema => "schema",
@@ -127,7 +133,7 @@ pub(crate) fn rows(r: &crate::registry::Registry) -> Vec<Value> {
     let mut keys: Vec<&Key> = r.find::<Keys>().map(|k| k.all().to_vec()).unwrap_or_default();
     keys.sort_by_key(|k| k.name);
     let on = |k: &Key| and_listed(&k.on.iter().map(|p| match p { Part::Object => "every other kind".into(), p => format!("{}s", p.word()) }).collect::<Vec<_>>());
-    keys.iter().map(|k| j!({"option": k.name, "holds": match k.holds { Holds::Text => "text".to_string(), Holds::Texts => "a list of text".to_string(), Holds::Levels => "columns, coarsest first: 'a > b; c > d'".to_string(), Holds::Column => "a column".to_string(), Holds::OneOf(words) => one_of(words) }, "about": k.about, "on": on(k), "later": k.later})).collect()
+    keys.iter().map(|k| j!({"option": k.name, "holds": match k.holds { Holds::Text => "text".to_string(), Holds::Texts => "a list of text".to_string(), Holds::Levels => "columns, coarsest first: 'a > b; c > d'".to_string(), Holds::Column => "a column".to_string(), Holds::OneOf(words) => one_of(words), Holds::Hides => "true or false".to_string() }, "about": k.about, "on": on(k), "later": k.later})).collect()
 }
 
 /// Where the statement names its object: the kind as written, which the object must be.
@@ -540,9 +546,11 @@ fn key_named<'k>(keys: &[&'k Key], name: &str, c: &Change) -> Result<&'k Key> {
     if name == TAGS {
         return Err(crate::codes::coded("42601", format!("tags are set with SET TAG: {} SET TAG certified, domain = 'sales'", c.named())));
     }
-    let now: Vec<&str> = keys.iter().filter(|k| k.later.is_none() && k.on.contains(&part)).map(|k| k.name).collect();
+    // (a column's change takes a measure's keys too: `apply` finds whether the column is one)
+    let said_of = |k: &Key| k.on.contains(&part) || (part == Part::Column && k.on.contains(&Part::Measure));
+    let now: Vec<&str> = keys.iter().filter(|k| k.later.is_none() && said_of(k)).map(|k| k.name).collect();
     match keys.iter().find(|k| k.name == name) {
-        Some(k) if k.later.is_none() && !k.on.contains(&part) => Err(crate::codes::coded("42601", format!("{name}: {whose} meaning takes {}", and_listed(&now)))),
+        Some(k) if k.later.is_none() && !said_of(k) => Err(crate::codes::coded("42601", format!("{name}: {whose} meaning takes {}", and_listed(&now)))),
         Some(k) => match k.later {
             Some(when) => Err(crate::codes::coded("0A000", format!("{name}: {when}"))),
             None => Ok(k),
@@ -589,6 +597,7 @@ fn valued(k: &Key, value: ast::Expr) -> Result<Value> {
         Holds::Levels => "columns in a quoted string, coarsest first ('category > product; region > country')".to_string(),
         Holds::Column => "a column's name in a quoted string ('day')".to_string(),
         Holds::OneOf(words) => one_of(words),
+        Holds::Hides => "true or false".to_string(),
     }));
     // (a list as written, `['a', 'b']` or `ARRAY['a', 'b']`, or as the dialect's pass wrote it before sqlparser reads a
     // table's options: `make_array('a', 'b')`)
@@ -620,6 +629,11 @@ fn valued(k: &Key, value: ast::Expr) -> Result<Value> {
             ensure!(said.is_empty() || words.contains(&said.as_str()), refused());
             j!(said)
         }
+        (Holds::Hides, ast::Expr::Value(v)) => match v.value {
+            ast::Value::Boolean(b) => j!(b),
+            _ => return Err(refused()),
+        },
+        (Holds::Hides, _) => return Err(refused()),
     })
 }
 
@@ -671,6 +685,7 @@ fn changed(mut about: About, c: &Change) -> About {
         match v {
             Value::String(s) if s.is_empty() => about.remove(k),
             Value::Array(a) if a.is_empty() => about.remove(k),
+            Value::Bool(false) => about.remove(k), // (`private = false`: as it is without the key)
             v => about.insert(k.clone(), v.clone()),
         };
     }
@@ -725,6 +740,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
                 if !has(col) {
                     return Err(crate::codes::coded("42703", crate::rules::alter::no_column(&name, col)));
                 }
+                measure_keys(&c, &name, col, crate::store::measured(&v.sql, col))?;
                 let about = changed(v.about.remove(col).unwrap_or_default(), &c);
                 if !about.is_empty() {
                     v.about.insert(col.clone(), about.clone());
@@ -751,6 +767,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
         Some(col) => {
             // (a column as SQL reads it: a finished view's answers, a renamed key or a sum answered as `total` its own)
             let Some(was) = m.output_about(col) else { return Err(crate::codes::coded("42703", crate::rules::alter::no_column(&name, col))) };
+            measure_keys(&c, &name, col, false)?; // (a table's columns, and a materialized view's, are none of a view's measures)
             let about = changed(was, &c);
             m.set_output_about(col, about.clone());
             let stored = m.stored(col).unwrap_or(col).to_string();
@@ -765,6 +782,30 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
     kept_on_entry(lake, !m.about.is_empty() || m.finish.as_ref().is_some_and(|f| !f.about.is_empty())).await?; // (its columns' is on their records: format 6 keeps it whole)
     commit(lake, (table_key(&name), crate::store::json(&m)), (noted, &comment), c.tags()).await?;
     Ok(answer(&c, &name, &about, &comment))
+}
+
+/// A measure's keys (`Part::Measure`: `private`, `over_time`) set on a column that is no measure: refused by name (42809).
+fn measure_keys(c: &Change, name: &str, column: &str, measure: bool) -> Result<()> {
+    let only = |k: &str| keys().iter().any(|x| x.name == k && x.on.contains(&Part::Measure) && !x.on.contains(&Part::Column));
+    match c.set.iter().find(|(k, _)| !measure && only(k)) {
+        Some((k, _)) => Err(crate::codes::coded("42809", format!("{k} is said of a view's measure (… AS MEASURE {}), and {name}.{} is none", crate::objects::ident(column), crate::objects::ident(column)))),
+        None => Ok(()),
+    }
+}
+
+/// The columns a view's meaning hides (`Holds::Hides`: `private = true`), which its reads and listings leave out.
+pub fn hidden(about: &std::collections::BTreeMap<String, About>) -> Vec<String> {
+    let hides: Vec<&str> = keys().iter().filter(|k| k.holds == Holds::Hides).map(|k| k.name).collect();
+    about.iter().filter(|(_, a)| hides.iter().any(|h| a.get(*h) == Some(&Value::Bool(true)))).map(|(c, _)| c.clone()).collect()
+}
+
+/// A stored view's text as its reads plan it (`query::stored_views`): its hidden columns (`hidden`) left out.
+pub fn without_hidden(about: &std::collections::BTreeMap<String, About>, sql: String) -> String {
+    let hidden = hidden(about);
+    match hidden.is_empty() {
+        true => sql,
+        false => format!("SELECT * EXCLUDE ({}) FROM ({sql}) AS __pondra_shown", hidden.iter().map(|c| crate::objects::ident(c)).collect::<Vec<_>>().join(", ")),
+    }
 }
 
 /// Before an entry that keeps what a table, a view or a schema means, or a view's columns (`keeps`), is written: the lake at
@@ -1085,13 +1126,22 @@ fn placed_tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [a
 /// Leader, as CREATE VIEW keeps a view: what its outputs say inline (`inline`) put on what its columns mean, `about` (kept
 /// by OR REPLACE, `ddl::create_view`), and the comments they say as the catalog's puts and deletes. `has`: a column of
 /// the view's (42703 for one it hasn't).
-pub(crate) fn said_inline(view: &str, about: &mut std::collections::BTreeMap<String, About>, inline: Vec<Change>, has: &dyn Fn(&str) -> bool) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+pub(crate) fn said_inline(view: &str, sql: &str, about: &mut std::collections::BTreeMap<String, About>, inline: Vec<Change>, has: &dyn Fn(&str) -> bool) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
     let (mut puts, mut gone) = (vec![], vec![]);
+    // (a measure's keys go from a column kept through CREATE OR REPLACE that is no measure now: `private` hides only a measure)
+    let only = |k: &str| keys().iter().any(|x| x.name == k && x.on.contains(&Part::Measure) && !x.on.contains(&Part::Column));
+    for (col, said) in about.iter_mut() {
+        if !crate::store::measured(sql, col) {
+            said.retain(|k, _| !only(k));
+        }
+    }
+    about.retain(|_, said| !said.is_empty());
     for mut c in inline {
         let Some(col) = c.column.clone() else { continue };
         if !has(&col) {
             return Err(crate::codes::coded("42703", crate::rules::alter::no_column(view, &col)));
         }
+        measure_keys(&c, view, &col, crate::store::measured(sql, &col))?;
         levels_there(&c, view, has)?;
         let noted = crate::objects::comment_key("column", &format!("{view}/{col}"));
         match comment_of(&mut c) {
