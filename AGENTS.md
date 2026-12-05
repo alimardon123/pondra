@@ -2550,7 +2550,10 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    `ddl::create_view`): each JOIN or LEFT JOIN's equalities cover a PRIMARY KEY or UNIQUE of the table or
    view it joins (NOT ENFORCED is enough); a query that joins the view to anything else is refused.
    `harness.py measures`: "refused by name, and nothing made" ('not on a key', 'has no key', 'inside the
-   view').
+   view'). A materialized view with measures (M8a) takes the same check in `Ddl::CreateMaterialized` and keeps
+   its grain's GROUP BY, its default form (`measures::kept`, which the engine asks through the `views::Keeps`
+   registry section): the GROUP BY view's own machinery keeps it, and `View::defined` keeps its query as written
+   for SHOW CREATE, the listings and `pg_matviews` (`View::definition`). tests/forms/measures_materialized.slt.
 348. **A view's key facts are its own entry's, name only its columns, and nothing checks them** (`facts.rs`):
    a stored view's in `StoredView::facts`, a materialized view's in its table's constraints, never enforced;
    set by the statement that makes the view; a `CREATE OR REPLACE VIEW` that drops a column one names is

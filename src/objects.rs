@@ -803,7 +803,7 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
         with.extend(jn.within_secs.map(|w| format!("within_secs = {w}")));
     }
     // (a history view: its key in its list and SCD type 2 (M10), its deletes' condition taken back out of its query)
-    let mut query = v.query();
+    let mut query = v.definition();
     if let Some(h) = meta.and_then(|m| m.history.as_ref()) {
         with.push(format!("scd = 2, sequence_by = {}", ident(&h.sequence_by)));
         if let Some((gone, inner)) = history_written(query).filter(|_| h.deletes) {
