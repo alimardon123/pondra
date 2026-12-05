@@ -41,8 +41,11 @@ pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefi
 /// written to Avro once and every later snapshot names that same object. Only the inline files'
 /// manifest is rewritten, and it holds at most `INLINE` of them. So a snapshot of a table with a
 /// million files costs one manifest, not a million entries (ADR-012).
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 pub(crate) struct Published {
+    /// Served from the table's record, not published (`derived`): kept nowhere.
+    #[serde(skip)]
+    derived: bool,
     uuid: String,
     pub(crate) version: u64,
     manifests: BTreeMap<String, Avro>, // our manifest's path -> the Iceberg manifest written for it
@@ -665,6 +668,15 @@ pub async fn elsewhere(lake: &Lake) -> bool {
 /// The manifest, and its entries' names with the sequence number and snapshot of each.
 #[allow(clippy::too_many_arguments)]
 async fn write_manifest(lake: &Lake, dir: &str, schema: &Value, layout: &Layout, spec_id: i32, cols: &[Column], (v, id): (u64, i64), files: &[&DataFile], content: i32, earlier: &BTreeMap<String, (u64, i64)>) -> Result<(Avro, Vec<(String, (u64, i64))>)> {
+    let path = format!("{dir}/{}-m{content}.avro", uuid::Uuid::new_v4());
+    let (a, body, named) = manifest_of(lake, path, schema, layout, spec_id, cols, (v, id), files, content, earlier)?;
+    lake.put(&a.path, body).await?;
+    Ok((a, named))
+}
+
+/// `write_manifest`'s manifest, to be written under `path`: its record, its bytes, and each file's (sequence number, snapshot).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn manifest_of(lake: &Lake, path: String, schema: &Value, layout: &Layout, spec_id: i32, cols: &[Column], (v, id): (u64, i64), files: &[&DataFile], content: i32, earlier: &BTreeMap<String, (u64, i64)>) -> Result<(Avro, Vec<u8>, Vec<(String, (u64, i64))>)> {
     let parts = layout.parts_of(spec_id);
     // path -> (partition, rows, bytes, and a data file's record: its statistics go in its entry)
     let mut listed: BTreeMap<String, (String, u64, u64, Option<&DataFile>)> = BTreeMap::new();
@@ -695,10 +707,8 @@ async fn write_manifest(lake: &Lake, dir: &str, schema: &Value, layout: &Layout,
     let kind = if content == 0 { "data" } else { "deletes" };
     let spec = [("schema", schema.to_string()), ("schema-id", "0".into()), ("partition-spec", spec_of(parts).to_string()), ("partition-spec-id", spec_id.to_string()), ("format-version", "2".into()), ("content", kind.into())];
     let body = ocf(&entry_schema_with(avro_of(parts)).to_string(), &spec, &entries);
-    let path = format!("{dir}/{}-m{content}.avro", uuid::Uuid::new_v4());
-    let a = Avro { bytes: body.len() as u64, files: listed.len() as u64, rows: listed.values().map(|x| x.1).sum(), seq: v, path: path.clone(), spec: spec_id, content, added: Some(added), min_seq, id };
-    lake.put(&path, body).await?;
-    Ok((a, named))
+    let a = Avro { bytes: body.len() as u64, files: listed.len() as u64, rows: listed.values().map(|x| x.1).sum(), seq: v, path, spec: spec_id, content, added: Some(added), min_seq, id };
+    Ok((a, body, named))
 }
 
 /// The files an Iceberg manifest of this lake's lists, with the sequence number and snapshot
@@ -1028,6 +1038,9 @@ fn built(lake: &Lake, table: &str, meta: &TableMeta, st: &Published) -> Option<V
 /// snapshot loads the table again and tries once more, and PyIceberg (its `CommitWindow`) and Iceberg's Java library
 /// look up the snapshot they started from in it: one let go of would fail the try.
 pub(crate) async fn served(lake: &Lake, table: &str, retain_ms: u64) -> Result<Value> {
+    if !is_published(lake, table).await? {
+        return Ok(derived(lake, table).await?.context("no such table")?.1);
+    }
     let (st, mut out) = current(lake, table).await?;
     let listed = reaching_back(&st.snapshots, st.listed_from, crate::log::now_ms(), retain_ms);
     written(lake, &st, listed, &out).await?;
@@ -1089,6 +1102,181 @@ fn reaching_back(snapshots: &[(Value, String)], from: u64, now: u64, retain_ms: 
     &snapshots[first..]
 }
 
+// ---------------------------------------------------------------- every table served (redesign step 14d-4)
+
+/// Has the table an Iceberg version published (`publish = 'iceberg'`)? Else the REST catalog serves it from its record
+/// (`derived`), and takes no commit to it.
+pub(crate) async fn is_published(lake: &Lake, table: &str) -> Result<bool> {
+    Ok(lake.cat.get::<Published>(&state_key(table, "iceberg")).await?.is_some_and(|p| p.version > 0))
+}
+
+/// A table the REST catalog doesn't serve from its record, and why (`unserved`): a load of it is refused with these words.
+#[derive(Debug)]
+pub(crate) struct Unserved(pub(crate) String);
+
+impl std::fmt::Display for Unserved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for Unserved {}
+
+/// Why the REST catalog doesn't serve table `meta` from its record (`derived`), if it doesn't: what `publish = 'iceberg'`
+/// refuses (`delta::refused`); a keyed table, whose files hold rows later ones replace until they're merged (published, its
+/// versions are published merged); struct columns whose files wait to be checked for their fields' ids (`tier::unchecked`).
+pub(crate) fn unserved(meta: &TableMeta) -> Option<String> {
+    if !meta.key.is_empty() {
+        return Some("it is a keyed table, whose files hold rows that later ones replace until they are merged: SET (publish = 'iceberg') publishes its versions merged".into());
+    }
+    if let Some(why) = crate::delta::refused(meta, "iceberg") {
+        return Some(why);
+    }
+    if crate::tier::unchecked(meta) {
+        return Some("its struct columns' files wait to be checked for their fields' ids".into());
+    }
+    fields(meta).is_none().then(|| "Iceberg has no type for one of its columns".into())
+}
+
+/// An object a served table's version names (`derived`), named for what it holds (`of`): `d-` and a hash, so every node
+/// writes the same object under the same name, and a later version names one it holds still again.
+fn derived_name(dir: &str, of: &[&[u8]], ending: &str) -> String {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    of.iter().for_each(|b| hash.update([*b, b"\0"].concat()));
+    format!("{dir}/d-{}{ending}", crate::text::hex(&hash.finalize()[..12]))
+}
+
+/// Put an object every node writes alike (`derived`), once: one there already is the same.
+async fn put_once(lake: &Lake, path: &str, bytes: Vec<u8>) -> Result<()> {
+    match lake.put(path, bytes).await {
+        Err(e) if !matches!(e.downcast_ref::<object_store::Error>(), Some(object_store::Error::AlreadyExists { .. })) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// An unpublished table as the REST catalog serves it (step 14d-4): from its record alone, one snapshot whose files are the
+/// record's (None: no such table). A read never commits, so the catalog keeps nothing for it: the Iceberg manifests (one a
+/// spec for each manifest of ours, and for the inline files), the manifest list and the metadata a client reads are
+/// written when it loads the version, each named for what it holds (`derived_name`) and put if absent, so every node
+/// writes the same objects and a later version names its unchanged manifests again. Every entry is sequence number 1, as
+/// is the snapshot (a delete file applies to a data file of the same number), its id the version's print: what it holds.
+/// A table nobody loads costs nothing. Refused (`Unserved`): a table `unserved` names.
+async fn derived(lake: &Lake, table: &str) -> Result<Option<(Published, Value)>> {
+    let Some(meta) = lake.table_meta_if(table).await? else { return Ok(None) };
+    if let Some(why) = unserved(&meta) {
+        return Err(Unserved(format!("the Iceberg catalog serves {table} once it publishes Iceberg: {why}")).into());
+    }
+    let (Some(fields), Some(parts)) = (fields(&meta), publishable(lake, &meta).await?) else { return Ok(None) }; // (`unserved` refuses either)
+    let (folder, layout) = (meta.folder(table), Layout::of(&meta));
+    let (dir, here, shape) = (metadata_dir(folder), lake.full(&format!("data/{folder}")), shape_of(&fields, &layout, &meta));
+    let uuid = crate::table_formats::outside_id(&lake.url, table, meta.made, "iceberg");
+    let schema = schema_of(fields, &layout);
+    let framed = frame(lake, folder, &uuid, &schema, &layout, &meta);
+    // (what the version holds: where, its shape and frame, and its files)
+    let mut inline = String::new();
+    for f in &parts.inline {
+        inline.push_str(&format!("{}\0{}\0{}", f.path, f.rows, f.deleted));
+        for d in &f.deletes {
+            if let crate::scan::Delete::Positions { path, .. } = d {
+                inline.push_str(&format!("\0{path}"));
+            }
+        }
+        inline.push('\n');
+    }
+    let (shape_s, framed_s) = (shape.to_string(), framed.to_string());
+    let print = {
+        use sha2::Digest;
+        let mut hash = sha2::Sha256::new();
+        for b in [here.as_bytes(), shape_s.as_bytes(), framed_s.as_bytes(), inline.as_bytes()].into_iter().chain(parts.manifests.iter().map(|m| m.path.as_bytes())) {
+            hash.update([b, b"\0"].concat());
+        }
+        (i64::from_be_bytes(hash.finalize()[..8].try_into().expect("8 bytes")) & i64::MAX).max(1)
+    };
+    let kept = lake.state::<Served>()?;
+    let lock = |m: &Mutex<lru::LruCache<String, (i64, Arc<(Published, Value)>)>>| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(table).filter(|(p, _)| *p == print).map(|(_, x)| x.clone());
+    if let Some(hit) = lock(&kept.tables) {
+        return Ok(Some((*hit).clone()));
+    }
+    let (cols, none) = (columns(&meta), BTreeMap::new());
+    // (a manifest of ours, or the inline files, as Iceberg manifests: one a spec, its data then its deletes)
+    let made = async |key: &[u8], files: &[DataFile]| -> Result<Vec<Avro>> {
+        let mut by_spec: BTreeMap<i32, Vec<&DataFile>> = BTreeMap::new();
+        for f in files {
+            crate::file_formats::published(f)?;
+            by_spec.entry(layout.id_of(f.spec)).or_default().push(f);
+        }
+        let mut out = vec![];
+        for (spec, files) in by_spec {
+            for content in [0, 1].into_iter().filter(|c| *c == 0 || files.iter().any(|f| !f.deletes.is_empty())) {
+                let path = derived_name(&dir, &[key, here.as_bytes(), shape_s.as_bytes(), spec.to_string().as_bytes()], &format!("-m{content}.avro"));
+                let (a, body, _) = manifest_of(lake, path, &schema, &layout, spec, &cols, (1, 1), &files, content, &none)?;
+                put_once(lake, &a.path, body).await?;
+                out.push(a);
+            }
+        }
+        Ok(out)
+    };
+    let mut st = Published { uuid, version: 1, shape, location: here.clone(), rows: (meta.rows_at, meta.purged()), derived: true, ..Default::default() };
+    for m in &parts.manifests {
+        let name = format!("{}\0{here}\0{shape}", m.path);
+        let known = kept.manifests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&name).cloned();
+        let avros = match known {
+            Some(a) => a,
+            None => {
+                let a = Arc::new(made(m.path.as_bytes(), &crate::manifest::files(lake, m).await?).await?);
+                kept.manifests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(name, a.clone());
+                a
+            }
+        };
+        let mut avros = avros.iter().cloned();
+        if let Some(first) = avros.next() {
+            st.manifests.insert(m.path.clone(), first);
+        }
+        st.more.insert(m.path.clone(), avros.collect());
+    }
+    if !parts.inline.is_empty() {
+        let mut avros = made(inline.as_bytes(), &parts.inline).await?.into_iter();
+        st.inline = avros.next();
+        st.more.insert(String::new(), avros.collect());
+    }
+    st.more.retain(|_, v| !v.is_empty());
+    (st.inlined, st.deleted) = inline_of(&parts.inline);
+    let data = |a: &&Avro| a.content == 0;
+    let all = named_at(&st, 1);
+    let (files, rows) = (all.iter().filter(data).map(|a| a.files).sum::<u64>(), all.iter().filter(data).map(|a| a.rows).sum::<u64>());
+    let (list, now) = (format!("{dir}/d-snap-{print}.avro"), crate::log::now_ms());
+    let summary = json!({"operation": "append", "added-data-files": files.to_string(), "total-data-files": files.to_string(), "total-records": rows.to_string()});
+    let snapshot = json!({"snapshot-id": print, "sequence-number": 1, "timestamp-ms": now, "manifest-list": lake.full(&list), "schema-id": 0, "summary": summary});
+    st.snapshots = vec![(snapshot.clone(), list.clone())];
+    put_once(lake, &list, list_bytes(lake, &st, &snapshot)).await?;
+    // (its metadata file: the first node's to load the version, its time that node's; a client reads the answer's)
+    let metadata = metadata_of(lake, folder, &framed, 1, now, &st.snapshots);
+    let path = format!("{dir}/d-{print}.metadata.json");
+    put_once(lake, &path, metadata.to_string().into_bytes()).await?;
+    st.frame = Some(framed);
+    let out = json!({"metadata-location": lake.full(&path), "metadata": metadata, "config": {}});
+    let both = Arc::new((st, out));
+    kept.tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(table.to_string(), (print, both.clone()));
+    Ok(Some((*both).clone()))
+}
+
+/// The tables this node served from their records lately (`derived`): each one's version (its print), state and answer, so
+/// a load of a version served already reads nothing; and the Iceberg manifests written for each manifest of ours (as of a
+/// place and shape), so a later version writes only its new ones. Never needed for a right answer: one forgotten is
+/// derived again, and its objects are put if absent.
+pub struct Served {
+    tables: Mutex<lru::LruCache<String, (i64, Arc<(Published, Value)>)>>,
+    manifests: Mutex<lru::LruCache<String, Arc<Vec<Avro>>>>,
+}
+
+impl crate::lake_state::LakeState for Served {
+    const NAME: &'static str = "iceberg_served";
+    const ABOUT: &'static str = "the tables it served through the Iceberg catalog from their records, and the Iceberg manifests it wrote for them";
+    fn make() -> Self {
+        let n = |k: usize| Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(k).expect("not 0")));
+        Served { tables: n(1 << 10), manifests: n(1 << 16) }
+    }
+}
+
 // ---------------------------------------------------------------- scan planning from the catalog (redesign step 14)
 
 /// A scan's plan as the REST catalog's `planTableScan` answers it: the files of the snapshot asked (the current one when
@@ -1142,10 +1330,20 @@ struct Task {
     deletes: Vec<Value>,
 }
 
-/// The table's published state, or no such table.
+/// The table's published state, or the one it is served by from its record (`derived`), or no such table.
 async fn published(lake: &Lake, table: &str) -> Result<Published, Refusal> {
     let st: Option<Published> = lake.cat.get(&state_key(table, "iceberg")).await.map_err(failed)?;
-    st.filter(|p| p.version > 0).ok_or_else(|| refused(404, "NoSuchTableException", format!("no table {table}")))
+    let no_table = || refused(404, "NoSuchTableException", format!("no table {table}"));
+    match st.filter(|p| p.version > 0) {
+        Some(st) => Ok(st),
+        None => match derived(lake, table).await {
+            Ok(st) => st.map(|(st, _)| st).ok_or_else(no_table),
+            Err(e) => Err(match e.downcast_ref::<Unserved>() {
+                Some(u) => bad(u.0.clone()),
+                None => failed(e),
+            }),
+        },
+    }
 }
 
 fn failed(e: anyhow::Error) -> Refusal { refused(500, "ServiceFailureException", crate::ext::said(&e)) }
@@ -1157,11 +1355,16 @@ impl Scan {
     async fn answer(&self, lake: &Lake, table: &str, st: &Published, from: usize, first: bool) -> Result<Value, Refusal> {
         let meta = lake.table_meta_if(table).await.map_err(failed)?.ok_or_else(|| refused(404, "NoSuchTableException", format!("no table {table}")))?;
         let current = self.snapshot == st.snapshots.last().and_then(|(s, _)| s["snapshot-id"].as_i64());
-        let list = st.snapshots.iter().find(|(s, _)| s["snapshot-id"].as_i64() == self.snapshot).map(|(_, l)| l.as_str());
+        let mut list = st.snapshots.iter().find(|(s, _)| s["snapshot-id"].as_i64() == self.snapshot).map(|(_, l)| l.clone());
+        // (an earlier version of a table served from its record, which a client loaded: its list, by its name)
+        if let Some(id) = self.snapshot.filter(|_| list.is_none() && st.derived) {
+            let named = format!("{}/d-snap-{id}.avro", metadata_dir(meta.folder(table)));
+            list = lake.store.head(&Path::from(named.as_str())).await.is_ok().then_some(named);
+        }
         if list.is_none() && !current {
             return Err(bad(format!("{table} has no snapshot {}", self.snapshot.map_or("at all".into(), |i| i.to_string()))));
         }
-        let files = files_of(lake, table, &meta, st, list, current).await.map_err(failed)?;
+        let files = files_of(lake, table, &meta, st, list.as_deref(), current).await.map_err(failed)?;
         page_of(lake, &meta, &files, self, from, PAGE, first).map_err(failed)
     }
 }
@@ -2178,6 +2381,70 @@ mod tests {
         meta.files.push(file("e", "2024-02-02", None));
         assert!(in_step(&lake, "t", &meta, &st).await.unwrap().is_none(), "a file since: the version's manifests answer");
         assert!(Arc::ptr_eq(&kept, &files_of(&lake, "t", &meta, &st, list, true).await.unwrap()), "the version kept still answers: its files never change");
+    }
+
+    /// A table that publishes no Iceberg is served from its record (step 14d-4): a load writes its version's manifests, list
+    /// and metadata, named for what they hold, and keeps nothing in the catalog; another node's load names the same objects;
+    /// a later version names its sealed manifest's Iceberg manifest again; an earlier version a client loaded is planned
+    /// from its list by its id; a keyed table is refused by name.
+    #[tokio::test]
+    async fn a_table_not_published_is_served_from_its_record() {
+        let lake = Lake::open(&format!("memory://served-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let made = || TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into()), ("day".into(), "Date32".into())], ..Default::default() });
+        let mut meta = made();
+        meta.partition = Some("day".into());
+        let file = |n: usize, by: Option<&str>| DataFile {
+            path: format!("data/t/data/f{n}.parquet"), rows: 3, bytes: 100, ord: n as u64, part: format!("2024-01-{:02}", 1 + n % 28), deleted: by.is_some() as u64,
+            deletes: by.map(|d| crate::scan::Delete::Positions { path: format!("data/t/data/{d}.parquet"), file: lake.full(&format!("data/t/data/f{n}.parquet")), rows: 1, bytes: 10 }).into_iter().collect(),
+            ..Default::default()
+        };
+        meta.files = (0..crate::manifest::INLINE + 2).map(|n| file(n, (n == 1).then_some("d1"))).collect();
+        assert!(crate::manifest::seal(&lake, "t", &mut meta).await.unwrap(), "its oldest files sealed");
+        let commit = async |name: &str, meta: &TableMeta| lake.cat.commit(vec![(table_key(name), json(meta))], &[]).await.unwrap();
+        commit("t", &meta).await;
+        let (st, out) = derived(&lake, "t").await.unwrap().expect("the table");
+        assert!(!is_published(&lake, "t").await.unwrap() && lake.cat.get::<Published>(&state_key("t", "iceberg")).await.unwrap().is_none(), "a read keeps nothing");
+        assert_eq!((st.manifests.len(), st.inline.is_some()), (1, true), "its sealed manifest's, and its inline files'");
+        let (snapshot, list) = st.snapshots[0].clone();
+        let id = snapshot["snapshot-id"].as_i64().unwrap();
+        assert_eq!(out["metadata"]["current-snapshot-id"], json!(id));
+        let file_of = format!("data/t/metadata/d-{id}.metadata.json");
+        assert_eq!(out["metadata-location"], json!(lake.full(&file_of)));
+        assert_eq!(lake.object(&list).await.unwrap().to_vec(), list_bytes(&lake, &st, &snapshot), "its list, written on load");
+        assert!(lake.object(&file_of).await.is_ok(), "its metadata, written on load");
+        let names = |v: &[Task]| v.iter().map(|t| t.data["file-path"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>();
+        let all = |n: usize| (0..n).map(|i| lake.full(&format!("data/t/data/f{i}.parquet"))).collect::<std::collections::BTreeSet<_>>();
+        let tasks = from_manifests(&lake, &Layout::of(&meta), &lake.object(&list).await.unwrap()).await.unwrap();
+        assert_eq!(names(&tasks), all(crate::manifest::INLINE + 2), "its manifests list every file");
+        let f1 = tasks.iter().find(|t| t.data["file-path"] == json!(lake.full("data/t/data/f1.parquet"))).unwrap();
+        assert!(f1.deletes.iter().any(|d| d["file-path"] == json!(lake.full("data/t/data/d1.parquet"))), "a delete of sequence number 1 applies to a file of 1");
+        // (another node, or one that forgot: the same objects, put if absent)
+        let kept = lake.state::<Served>().unwrap();
+        (kept.tables.lock().unwrap().clear(), kept.manifests.lock().unwrap().clear());
+        let (again, _) = derived(&lake, "t").await.unwrap().unwrap();
+        assert_eq!(again.snapshots[0].1, list, "the same version, the same list");
+        assert_eq!(again.manifests.values().map(|a| a.path.clone()).collect::<Vec<_>>(), st.manifests.values().map(|a| a.path.clone()).collect::<Vec<_>>());
+        // (a later version: its sealed manifest's named again, its inline files' new)
+        meta.files.push(file(500, None));
+        commit("t", &meta).await;
+        let (later, _) = derived(&lake, "t").await.unwrap().unwrap();
+        let later_id = later.snapshots[0].0["snapshot-id"].as_i64().unwrap();
+        assert_ne!(later_id, id, "another version, another print");
+        assert_eq!(later.manifests.values().map(|a| a.path.clone()).collect::<Vec<_>>(), st.manifests.values().map(|a| a.path.clone()).collect::<Vec<_>>(), "named again");
+        assert_ne!(later.inline.as_ref().unwrap().path, st.inline.as_ref().unwrap().path);
+        let count = |v: Value| v["file-scan-tasks"].as_array().unwrap().len();
+        assert_eq!(count(plan(&lake, "t", &json!({})).await.unwrap()), crate::manifest::INLINE + 3, "the current version, from the record");
+        assert_eq!(count(plan(&lake, "t", &json!({"snapshot-id": id})).await.unwrap()), crate::manifest::INLINE + 2, "the earlier one a client loaded, from its list");
+        assert_eq!(plan(&lake, "t", &json!({"snapshot-id": 12345})).await.err().unwrap().0.as_u16(), 400, "a version no client loaded: no such snapshot");
+        // (refused by name; no such table)
+        let mut keyed = made();
+        keyed.key = vec!["id".into()];
+        commit("k", &keyed).await;
+        let e = derived(&lake, "k").await.err().unwrap();
+        assert!(e.downcast_ref::<Unserved>().is_some_and(|u| u.0.contains("keyed")), "{e}");
+        assert_eq!(plan(&lake, "k", &json!({})).await.err().unwrap().0.as_u16(), 400);
+        assert!(derived(&lake, "nope").await.unwrap().is_none());
+        assert_eq!(plan(&lake, "nope", &json!({})).await.err().unwrap().0.as_u16(), 404);
     }
 
     /// A scan's filter prunes files only by what a file's range decides the same way for Iceberg as for SQL: an AND's
