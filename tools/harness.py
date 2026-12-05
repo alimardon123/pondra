@@ -4029,6 +4029,7 @@ def refreshed():
     # given back by SHOW CREATE and pondra.flows; a task a view follows isn't dropped
     q("CREATE TABLE loaded (n BIGINT)")
     q("CREATE TASK load_more SCHEDULE '1 day' AS INSERT INTO loaded VALUES (1)")
+    q("CREATE TASK moves_hour SCHEDULE '1 hour' AS INSERT INTO loaded VALUES (2)")  # (another schedule: a view can't follow both)
     q("CREATE MATERIALIZED VIEW after_load WITH (refresh = 'full') AFTER load_more AS SELECT count(*) AS n FROM loaded")
     q("CREATE MATERIALIZED VIEW at_minute WITH (refresh = 'full') SCHEDULE 'cron * * * * * UTC' AS SELECT count(*) AS n FROM loaded")
     if 60 - time.time() % 60 < 12:
@@ -4047,8 +4048,9 @@ def refreshed():
         "no task": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r6 WITH (refresh = 'full') AFTER nobody AS SELECT count(*) AS n FROM orders")),
         "both": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r7 WITH (refresh = 'full') SCHEDULE '1 minute' AFTER load_more AS SELECT count(*) AS n FROM orders")),
         "never": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r8 WITH (refresh = 'full') SCHEDULE 'now and then' AS SELECT count(*) AS n FROM orders")),
+        "two schedules": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r9 WITH (refresh = 'full') AFTER load_more, moves_hour AS SELECT count(*) AS n FROM orders")),
     }
-    q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP TASK load_more")
+    q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP TASK load_more"); q("DROP TASK moves_hour")
     # SUSPEND holds a view that runs its query again still, REFRESH still runs it, RESUME lets it move; one kept in each commit refused
     q("CREATE MATERIALIZED VIEW held WITH (refresh = 'full') AS SELECT count(*) AS n FROM loaded")
     q("ALTER MATERIALIZED VIEW held SUSPEND")
@@ -4134,8 +4136,9 @@ def refreshed():
             and "after_load runs after load_more" in kept_task,
         "SUSPEND holds a view still, REFRESH still runs it, RESUME lets it move; pondra.flows says suspended; one kept in each commit refused (501), no such view 404, an unknown word 400":
             held_rows == [[{"n": 3}], [{"suspended": True}], [{"n": 4}], [{"n": 4}], [{"n": 5}], [{"suspended": False}], [501, 404, 400]],
-        "refused by name: a schedule on a view kept in each commit, AFTER no task, SCHEDULE and AFTER both, a schedule that isn't one":
-            "in its commit" in moves_refused["in commit"] and "no task nobody" in moves_refused["no task"] and "SCHEDULE or AFTER" in moves_refused["both"] and "now and then" in moves_refused["never"],
+        "refused by name: a schedule on a view kept in each commit, AFTER no task, SCHEDULE and AFTER both, a schedule that isn't one, AFTER two tasks on two schedules (as CREATE TASK says it)":
+            "in its commit" in moves_refused["in commit"] and "no task nobody" in moves_refused["no task"] and "SCHEDULE or AFTER" in moves_refused["both"] and "now and then" in moves_refused["never"]
+            and "2 different schedules" in moves_refused["two schedules"],
         "REFRESH MATERIALIZED VIEW: a view that runs its query again runs now, past an hour's lag, and answers once it has; one kept in each commit at once; a table, extra words, a missing word refused":
             asked_now == [[{"n": 0}], [{"n": 1}], [200, 200, 400, 400, 400, 404]],
         "what follows it takes its rows back": follows,

@@ -125,7 +125,16 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (`len` is a function of its own, a list's values or a string's characters, as DuckDB has it: `duck::len`)
         ("lcase", 1) => format!("lower({})", a[0]),
         ("ucase", 1) => format!("upper({})", a[0]),
-        ("mid", 2 | 3) => format!("substr({})", list(a)),
+        // (MySQL's: a start below 0 counts from the end, `mid('Sakila', -3)` is 'ila'; one before the first character, or 0,
+        // gives ''; a length below 0 gives '' too. Postgres's substr reads a start below 1 as cutting the length: 12-05 audit M7)
+        ("mid", 2 | 3) => {
+            let (s, p) = (&a[0], &a[1]);
+            let take = |from: String| match a.get(2) {
+                Some(n) => format!("substr({s}, {from}, greatest({n}, 0))"),
+                None => format!("substr({s}, {from})"),
+            };
+            format!("CASE WHEN {p} > 0 THEN {} WHEN -({p}) <= char_length({s}) AND {p} < 0 THEN {} ELSE '' END", take(p.to_string()), take(format!("char_length({s}) + ({p}) + 1")))
+        }
         ("locate", 2) => format!("strpos({}, {})", a[1], a[0]),
         ("replicate", 2) => format!("repeat({}, {})", a[0], a[1]),
         ("square", 1) => format!("power({}, 2)", a[0]),
@@ -136,7 +145,8 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("rlike", 2) => format!("regexp_like({}, {})", a[0], a[1]),
         ("editdistance", 2) => format!("levenshtein({}, {})", a[0], a[1]),
         ("to_varchar", 1) => format!("CAST({} AS VARCHAR)", a[0]),
-        ("div0", 2) => format!("CASE WHEN {1} = 0 THEN 0 ELSE {0} / {1} END", a[0], a[1]),
+        // (Snowflake's `/` divides whole numbers exactly, so `div0(1, 2)` is 0.5: the dividend as a double, 12-05 audit M7)
+        ("div0", 2) => format!("CASE WHEN {1} = 0 THEN 0 ELSE CAST({0} AS DOUBLE) / {1} END", a[0], a[1]),
         ("dayname", 1) => format!("to_char({}, '%A')", a[0]),
         ("n_unique", 1) => format!("count(DISTINCT {})", a[0]),
         ("zeroifnull", 1) => format!("coalesce({}, 0)", a[0]),
@@ -214,8 +224,9 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (DuckDB's: ISO's day of the week, Monday 1 to Sunday 7; a whole match of a pattern; a moment from its parts,
         // the seconds with a fraction, or from microseconds since 1970)
         ("isodow", 1) => format!("CAST((CAST(date_part('dow', {}) AS BIGINT) + 6) % 7 + 1 AS BIGINT)", a[0]),
-        ("regexp_full_match", 2) => format!("regexp_like({}, concat('^(?:', {}, ')$'))", a[0], a[1]),
-        ("regexp_full_match", 3) => format!("regexp_like({}, concat('^(?:', {}, ')$'), {})", a[0], a[1], a[2]),
+        // (the whole text, `\A` to `\z`: `^` and `$` would be a line's in multi-line mode, 12-05 audit L8)
+        ("regexp_full_match", 2) => format!("regexp_like({}, concat('\\A(?:', {}, ')\\z'))", a[0], a[1]),
+        ("regexp_full_match", 3) => format!("regexp_like({}, concat('\\A(?:', {}, ')\\z'), {})", a[0], a[1], a[2]),
         ("make_timestamp", 1) => format!("to_timestamp_micros({})", a[0]),
         ("make_timestamp", 6) => format!(
             "(CAST(make_date({}, {}, {}) AS TIMESTAMP) + CAST({} AS BIGINT) * INTERVAL '1 hour' + CAST({} AS BIGINT) * INTERVAL '1 minute' + CAST(round(CAST({} AS DOUBLE) * 1000000) AS BIGINT) * INTERVAL '1 microsecond')",
