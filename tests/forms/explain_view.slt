@@ -43,4 +43,4 @@ EXPLAIN CREATE MATERIALIZED VIEW ev_meant AS SELECT region AS region WITH (label
 ----
 kept from each change: a write's rows are worked into it in the write's own commit
 key region: one row each, total (sum) combined as they are read
-refuses an UPDATE or DELETE of ev_orders: the view has no count(*) to drop the groups a change empties: make it again with count(*) among its columns, or WITH (refresh = 'by key')
+changes an UPDATE or DELETE of ev_orders: the groups it touches are worked out again in its own commit
