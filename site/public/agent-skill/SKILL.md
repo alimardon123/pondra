@@ -210,7 +210,9 @@ Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW
 | `ALTER MATERIALIZED VIEW … DETACH` | a materialized view's rows stop following, and stay as a table of its name |
 | `ALTER MATERIALIZED VIEW … RENAME` | a view's new name: a materialized view keeps its own (DROP it, and CREATE it under the new one) |
 | `ALTER MATERIALIZED VIEW … RESET (` | takes keys of what a materialized view means off, or its lateness or idle |
+| `ALTER MATERIALIZED VIEW … RESUME` | a suspended view moves again |
 | `ALTER MATERIALIZED VIEW … SET (` | what a materialized view means (its label, synonyms, instructions and hierarchy: semantic layer), or how it is kept (lateness, idle) |
+| `ALTER MATERIALIZED VIEW … SUSPEND` | a view that runs its query again holds still, as a task does (M17) |
 | `ALTER RECIPIENT` | a recipient's token, rotated |
 | `ALTER ROLE` | a role's superuser, sign-in and limits |
 | `ALTER SCHEMA … ADD QUESTION`, `ALTER VIEW … ADD QUESTION` | a verified question of a schema or a view: its words and the query that answers it, naming its numbers with MEASURE(…) (semantic layer) |
