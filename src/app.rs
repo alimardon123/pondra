@@ -250,10 +250,11 @@ impl App {
     /// a Python table function's call; and a user granted some tables has its grants checked where
     /// the query is planned, here. So does a view that says `current_schema()` read under a path of
     /// the session's own: the other nodes read it with no session, as its reader's path says. And
-    /// so do a session's queries while it holds temporary secrets, which only this node has.
-    /// `here_only_for`, for a query planned for `scope`.
+    /// so do a session's queries while it holds temporary secrets, which only this node has, and one
+    /// that reads a list read now (`pondra.metrics`), whose rows this node gathers from every member
+    /// (`each_node`). `here_only_for`, for a query planned for `scope`.
     pub async fn here_only_for(&self, query: &str, scope: &crate::rights::Scope) -> bool {
-        crate::query::sent() || crate::temp::mentioned(query) || crate::temp::called(query).is_some() || crate::temp::holds_secrets() || crate::past_names::mentioned(query) || crate::change_feed::read(query) || crate::txn::open() || crate::set::any() || crate::vars::mentioned(query) || crate::routines::pinned(&self.lake, query, scope).await || !scope.whole()
+        crate::query::sent() || crate::lists::now(query) || crate::temp::mentioned(query) || crate::temp::called(query).is_some() || crate::temp::holds_secrets() || crate::past_names::mentioned(query) || crate::change_feed::read(query) || crate::txn::open() || crate::set::any() || crate::vars::mentioned(query) || crate::routines::pinned(&self.lake, query, scope).await || !scope.whole()
             || (crate::path::current(&self.lake).is_some() && crate::path::reads_current(&self.lake, query).await)
     }
 
@@ -294,15 +295,20 @@ impl App {
             };
             match spread_out {
                 Ok(Some(batches)) => {
+                    crate::chosen::note(|| format!("spread over {} nodes", over.nodes.len()));
                     crate::guard::ran_spread(&self.lake, spread_sql, start.elapsed()); // (an EXPLAIN ANALYZE's time is its query's: it ran its spread plan)
                     crate::history::spread(over.nodes.len());
                     return Ok((batches, true));
                 }
-                Ok(None) => {}
-                Err(e) => eprintln!("distributed query failed, running it here: {e:#}"),
+                Ok(None) => crate::chosen::note(|| "here".into()),
+                Err(e) => {
+                    crate::chosen::note(|| "here, its spread having failed".into());
+                    eprintln!("distributed query failed, running it here: {e:#}");
+                }
             }
             let here = crate::clock::Instant::now();
-            let ctx = crate::query::session_for(&self.lake, query, "", None, scope).await?;
+            let members = (crate::lists::now(query) && self.members.nodes().len() > 1).then(|| (self.members.me().to_string(), self.members.nodes())); // (a list read now answers for every member: `each_node`)
+            let ctx = crate::each_node::within(members, crate::query::session_for(&self.lake, query, "", None, scope)).await?;
             crate::query::mark("session with its tables");
             let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
             crate::explain::prepare(&ctx, query); // (each operator's expected rows: `explain::expected`)
@@ -317,6 +323,7 @@ impl App {
                 crate::query::mark("optimized plan");
                 let plan = state.query_planner().create_physical_plan(&logical, &state).await?;
                 crate::query::mark("physical plan");
+                crate::chosen::planned(&plan);
                 let out = if top && cap.is_none() { crate::query::collect_or_send(plan.clone(), task).await? } else { crate::query::collect(plan.clone(), task).await? };
                 crate::query::mark("run to the end");
                 crate::history::planned(&logical, &plan, peak.peak_reserved()); // (its shape; a slow statement's plan, with what each operator did; what it learned; its cost)
@@ -677,7 +684,7 @@ impl App {
             crate::query::stored_views(&self.lake, sql, false, scope).await.ok()?.iter().for_each(|(_, v)| text.push_str(&format!(" {v}")));
         }
         for (name, other) in self.lake.attached.read().unwrap().iter().filter(|(n, _)| crate::text::mentions(&text, n)) {
-            (name, other.cat.version()?, scope.operator()).hash(&mut h); // (whoever runs the nodes may read what a user may not: `users::across`, which reads the same scope)
+            (name, other.cat.version()?, scope.operator(), scope.superuser()).hash(&mut h); // (whoever runs the nodes may read what a user may not, and a superuser an agent's branch: `users::across`, which reads the same scope)
         }
         Some(h.finish())
     }
@@ -719,6 +726,7 @@ impl App {
         Fut: std::future::Future<Output = anyhow::Result<(Option<bytes::Bytes>, T)>>,
     {
         if let Some(body) = self.results.get(&key, version, stale) {
+            crate::chosen::note(|| "remembered".into());
             return Ok(Kept::Bytes(body));
         }
         let flight = self.results.flight(&key);
@@ -729,6 +737,7 @@ impl App {
                 drop(slot); // (each it covered runs on its own, beside the others)
                 return Ok(Kept::Own(run().await?.1));
             };
+            crate::chosen::note(|| "remembered, from the run beside it".into());
             return Ok(Kept::Bytes(body.clone()));
         }
         (slot.0, slot.1) = (flight.0.load(std::sync::atomic::Ordering::Relaxed), None);

@@ -28,6 +28,7 @@ pub static ICEBERG: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::records::Prefixes>().add(crate::iceberg::PREFIXES);
         r.section_mut::<crate::store::Published>().add("iceberg metadata", crate::iceberg::metadata_file); // (written, never read: `store::published`)
         r.section_mut::<crate::lake_state::Registered>().add::<crate::read_iceberg::Manifests>();
+        r.section_mut::<crate::lake_state::Registered>().add::<crate::iceberg::Versions>(); // (the files of the versions its door planned lately)
         r.section_mut::<crate::lake_state::Registered>().add::<crate::catalogs::Stores>();
     },
 };

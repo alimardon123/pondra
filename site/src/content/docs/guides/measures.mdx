@@ -47,9 +47,10 @@ A view with measures is an ordinary view. You list it, grant it, comment on it a
 
 ## Query a measure at any grain
 
-Name the measure with `MEASURE(name)` and group by whatever you want to see. By region:
+Name the measure with `MEASURE(name)` beside the columns you want to see. The query groups by those
+columns, so it needs no `GROUP BY`. By region:
 
-<Ways sql={`SELECT region, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers, MEASURE(per_customer) AS per_customer FROM sales GROUP BY region ORDER BY region`} />
+<Ways sql={`SELECT region, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers, MEASURE(per_customer) AS per_customer FROM sales ORDER BY region`} />
 
 ```text
 [{"region":"north","revenue":60.0,"customers":2,"per_customer":30.0},{"region":"south","revenue":40.0,"customers":1,"per_customer":40.0}]
@@ -57,13 +58,13 @@ Name the measure with `MEASURE(name)` and group by whatever you want to see. By 
 
 By day:
 
-<Ways sql={`SELECT day, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers FROM sales GROUP BY day ORDER BY day`} />
+<Ways sql={`SELECT day, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers FROM sales ORDER BY day`} />
 
 ```text
 [{"day":"2026-01-05","revenue":30.0,"customers":1},{"day":"2026-01-06","revenue":70.0,"customers":2}]
 ```
 
-Over every row, with no `GROUP BY`:
+Over every row, with no other column:
 
 <Ways sql={`SELECT MEASURE(revenue) AS revenue, MEASURE(customers) AS customers, MEASURE(per_customer) AS per_customer FROM sales`} />
 
@@ -75,8 +76,11 @@ A ratio is computed over its group. The `per_customer` for `north` is the north'
 distinct customers. Pondra never averages the view's own `per_customer` values, which would give a
 different number.
 
-BI tools and agents often send `sum(revenue)`, `max(revenue)` or the bare name `revenue`. Each of them
-gets the measure, at the grain of their own `GROUP BY`. `MEASURE`, `AGG` and `AGGREGATE` are the same
+`GROUP BY` is optional, and the answer is the same with it: `… FROM sales GROUP BY region` gives the rows
+above. Write it for `ROLLUP`, `CUBE` or `GROUPING SETS`, or to group by a column the query doesn't show.
+
+BI tools and agents often send `sum(revenue)`, `max(revenue)` or the bare name `revenue`, usually with a
+`GROUP BY`. Each of them gets the measure, at the grain of the columns beside it. `MEASURE`, `AGG` and `AGGREGATE` are the same
 thing.
 
 ## Read the view as it is
@@ -90,6 +94,87 @@ those tools need no special client.
 ```text
 [{"day":"2026-01-05","region":"north","status":"paid","revenue":30.0,"customers":1,"per_customer":30.0},{"day":"2026-01-06","region":"north","status":"paid","revenue":30.0,"customers":1,"per_customer":30.0},{"day":"2026-01-06","region":"south","status":"open","revenue":40.0,"customers":1,"per_customer":40.0}]
 ```
+
+## A measure at another context
+
+A query's group and its `WHERE` are a measure's context: `MEASURE(revenue)` by region is each region's
+revenue over the rows the `WHERE` keeps. `AT (…)` after a measure changes that context for that one
+use, so a share of the total or a grand total sits in the same row as the number it is compared with.
+
+| You write | The measure is worked out over |
+|---|---|
+| `MEASURE(m) AT (ALL)` | every row of the view, whatever the query groups by or filters |
+| `MEASURE(m) AT (ALL region)` | the query's group and `WHERE`, less what they say about `region`; list more dimensions with commas |
+| `MEASURE(m) AT (ALL VISIBLE)` | every row the query's `WHERE` keeps, whatever it groups by |
+| `MEASURE(m) AT (SET day = CURRENT day - INTERVAL '1 day')` | the query's group and `WHERE`, with `day` set to the day before the group's |
+| `MEASURE(m) AT (WHERE day <= CURRENT day)` | the rows the condition keeps, and only those: here every day up to the group's, a running total |
+
+Each region's share of all revenue:
+
+<Ways sql={`SELECT region, MEASURE(revenue) AS revenue, MEASURE(revenue) / MEASURE(revenue) AT (ALL region) AS share FROM sales GROUP BY region ORDER BY region`} />
+
+```text
+[{"region":"north","revenue":60.0,"share":0.6},{"region":"south","revenue":40.0,"share":0.4}]
+```
+
+`ALL` with a dimension keeps the rest of the group. Each region's day beside its region's total over
+every day:
+
+<Ways sql={`SELECT region, day, MEASURE(revenue) AS revenue, MEASURE(revenue) AT (ALL day) AS region_total FROM sales GROUP BY region, day ORDER BY region, day`} />
+
+```text
+[{"region":"north","day":"2026-01-05","revenue":30.0,"region_total":60.0},{"region":"north","day":"2026-01-06","revenue":30.0,"region_total":60.0},{"region":"south","day":"2026-01-06","revenue":40.0,"region_total":40.0}]
+```
+
+`ALL` also takes away the query's `WHERE`, and `VISIBLE` puts it back. Paid revenue by day, beside all
+revenue and all paid revenue:
+
+<Ways sql={`SELECT day, MEASURE(revenue) AS paid, MEASURE(revenue) AT (ALL) AS total, MEASURE(revenue) AT (ALL VISIBLE) AS paid_total FROM sales WHERE status = 'paid' GROUP BY day ORDER BY day`} />
+
+```text
+[{"day":"2026-01-05","paid":30.0,"total":100.0,"paid_total":60.0},{"day":"2026-01-06","paid":30.0,"total":100.0,"paid_total":60.0}]
+```
+
+A view can keep a measure at another context, as a measure of its own. Then every query, BI tool and
+agent asking for `share` gets the same share:
+
+```sql
+CREATE VIEW sales_share AS
+SELECT o.ordered_at::date AS day, c.region,
+       sum(o.amount)                      AS MEASURE revenue,
+       revenue / revenue AT (ALL region)  AS MEASURE share
+FROM orders o LEFT JOIN customers c ON o.customer_id = c.id
+WHERE o.status <> 'void';
+```
+
+North's share of each day's revenue. The `WHERE` picks the north, and `ALL region` in the measure takes
+that away for the total it divides by:
+
+<Ways sql={`SELECT day, MEASURE(share) AS share FROM sales_share WHERE region = 'north' GROUP BY day ORDER BY day`} />
+
+```text
+[{"day":"2026-01-05","share":1.0},{"day":"2026-01-06","share":0.42857142857142855}]
+```
+
+`SET` moves the context along a dimension, and `WHERE` gives it a condition of its own. `CURRENT day` is the
+group's day. Revenue by day, beside the day before and the running total:
+
+<Ways sql={`SELECT day, MEASURE(revenue) AS revenue, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS day_before, MEASURE(revenue) AT (WHERE day <= CURRENT day) AS running FROM sales GROUP BY day ORDER BY day`} />
+
+```text
+[{"day":"2026-01-05","revenue":30.0,"day_before":null,"running":30.0},{"day":"2026-01-06","revenue":70.0,"day_before":30.0,"running":100.0}]
+```
+
+A context with no rows gives `NULL`, as the first day's `day_before` does. `WHERE` replaces the query's own
+`WHERE` and group; put `VISIBLE` after it to keep the query's `WHERE` too. `CURRENT d` needs a value of `d` for
+the group: `d` in `GROUP BY`, or a `WHERE d = …` that pins it. Without one it is refused by name rather than
+read as `NULL`. A view keeps `SET` and `WHERE` as it keeps `ALL`:
+`revenue AT (SET day = CURRENT day - INTERVAL '7 days') AS MEASURE week_ago`.
+
+`SHOW CREATE VIEW` writes `AT (…)` back as you wrote it. Each changed context is one more read of the
+view's rows, joined to the query's groups on their keys. A `WHERE` that reads `CURRENT` joins each group to the
+rows it keeps, so its cost grows with the groups times their rows. So a measure such as `count(DISTINCT …)` stays
+exact at any context, and a query with no `AT` costs what it did before.
 
 ## Ask for measures by name
 
@@ -189,7 +274,7 @@ A result you already have can be asked the same way in Python. Each measure in i
 ```python
 import pondra
 db = pondra.connect("http://localhost:8080")
-by_region = db.sql("SELECT region, MEASURE(revenue) AS revenue FROM sales GROUP BY region")
+by_region = db.sql("SELECT region, MEASURE(revenue) AS revenue FROM sales")
 north = by_region.rows_behind(region="north")
 ```
 
@@ -216,7 +301,7 @@ them all (`total, orders_n`). A `WITH` query is read before a view of the same n
 A `WITH` query over a view with measures gives that view's measure, under the query's own `WHERE`:
 
 ```sql
-WITH q AS (SELECT region, MEASURE(revenue) AS r FROM sales WHERE status = 'paid' GROUP BY region)
+WITH q AS (SELECT region, MEASURE(revenue) AS r FROM sales WHERE status = 'paid')
 SELECT * FROM pondra.rows_behind(q.r) WHERE region = 'north';
 ```
 
@@ -351,7 +436,7 @@ itself:
 
 ```sql
 ALTER VIEW sales ADD QUESTION top_regions 'Which regions sell most?' AS
-  SELECT region, MEASURE(revenue) AS revenue FROM sales GROUP BY region ORDER BY revenue DESC LIMIT 5;
+  SELECT region, MEASURE(revenue) AS revenue FROM sales ORDER BY revenue DESC LIMIT 5;
 ALTER SCHEMA crm ADD QUESTION IF NOT EXISTS revenue_total 'What is our revenue?' AS
   SELECT MEASURE(revenue) AS revenue FROM sales;
 SELECT object, name, comment AS question, definition FROM pondra.parts WHERE kind = 'question';
@@ -382,6 +467,10 @@ what to write instead:
 | `CREATE VIEW … AS SELECT status, sum(amount) AS MEASURE m FROM orders GROUP BY status` | `a view with measures has no GROUP BY: its dimensions are its grouping` | Drop the `GROUP BY`: the plain columns are the grouping |
 | `CREATE VIEW … FROM orders o LEFT JOIN customers c ON o.status = c.region` | `customers is joined on (region), not on a key ((id)): a join in a view with measures must be many-to-one` | Join on the table's key: `ON o.customer_id = c.id` |
 | `CREATE VIEW … FROM orders o LEFT JOIN orders o2 ON o.id = o2.id` | `orders has no key (a PRIMARY KEY or UNIQUE; NOT ENFORCED is enough): a join to it could count rows twice` | Join only onto a table or view that has a key |
+| `SELECT status, region AT (ALL) FROM sales GROUP BY status, region` | `AT (…) follows a measure of sales, not region` | `AT` after `MEASURE(…)`: a plain column has one value per row already |
+| `SELECT region FROM sales WHERE MEASURE(revenue) AT (ALL) > 50 GROUP BY region` | `AT (…) gives a measure's value: use it in the SELECT list, HAVING or ORDER BY, not WHERE` | `HAVING MEASURE(revenue) AT (ALL) > 50` |
+| `SELECT region, MEASURE(revenue) AT (ALL city) FROM sales GROUP BY region` | `AT (ALL city): no dimension city in sales (its dimensions: day, region, status)` | One of the view's dimensions |
+| `SELECT region, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS r FROM sales GROUP BY region` | `CURRENT day needs day in GROUP BY, or WHERE day = …: it is the group's value of day` | `GROUP BY region, day`, or a `WHERE day = …` that pins the day |
 
 <Aside type="caution">
 A materialized view can't have measures yet (`AS MEASURE` there is refused). Make a view with measures,

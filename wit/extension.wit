@@ -38,3 +38,42 @@ world extension-with-tables {
   /// Lets the call go: asked once its rows are read, or its query stops reading.
   export close: func(handle: u32);
 }
+
+/// An extension that adds statements as well (step 15-5): `describe` names each by its leading words, upper-cased,
+/// `"statements": [{"words": ["CREATE", "WIDGET"], "about": "…"}]`, and the kinds of object they keep, `"kinds":
+/// [{"name": "widget", "about": "…", "schema": {"type": "object", …}}]`, a JSON Schema each object's definition is checked
+/// against. A host calls an extension by this world only when `describe` names a statement.
+world extension-with-statements {
+  include extension;
+
+  /// Carries out one of the statements `describe` names: `words` are its leading words as `describe` gave them, joined by
+  /// a space (`CREATE WIDGET`), and `text` the whole statement as its caller wrote it. The answer is JSON, one of
+  /// `{"sql": ["…", …]}`, statements Pondra runs in order as the caller, with the caller's rights;
+  /// `{"put": {"kind": "widget", "name": "w1", "definition": {…}}}`, an object of one of this extension's kinds, kept in
+  /// the catalog once its definition fits the kind's schema; or `{"drop": {"kind": "widget", "name": "w1"}}`. An error is
+  /// the statement's refusal, in the extension's words.
+  export statement: func(words: string, text: string) -> result<string, string>;
+}
+
+/// An extension that adds aggregate functions as well (step 15-5c): `describe` names each with the columns of a group's
+/// state, `"aggregates": [{"name": "geo_mean", "arguments": ["Float64"], "returns": "Float64", "state": ["Float64",
+/// "Int64"]}]`. A group's state is a row of those columns, all NULL for a group not yet seen, so there is no `init`. The
+/// extension keeps nothing between calls: each is given the states of the groups it touches, numbered from 0 in its order,
+/// and answers their new states, so a partial aggregate on one node and its final one on another need nothing more. All
+/// are Arrow IPC stream bytes, as `call`'s are, and one call is made a batch, never a row. A host calls an extension by
+/// this world only when `describe` names an aggregate.
+world extension-with-aggregates {
+  include extension;
+
+  /// Adds rows to their groups' states: `states` has a row per group, the `state` columns; `rows` a column per argument
+  /// in the types `describe` gave, and last a `UInt32` column naming each row's group (a row of `states`). The answer is
+  /// the new states, as many rows as `states` has.
+  export update: func(name: string, states: list<u8>, rows: list<u8>) -> result<list<u8>, string>;
+
+  /// Adds other partial aggregates' states to their groups' (`partials`: the `state` columns, and last the `UInt32` group
+  /// column, as `update`'s rows): the new states, as many rows as `states` has.
+  export merge: func(name: string, states: list<u8>, partials: list<u8>) -> result<list<u8>, string>;
+
+  /// Each group's answer: one column in the `returns` type, a row for each row of `states`.
+  export finish: func(name: string, states: list<u8>) -> result<list<u8>, string>;
+}

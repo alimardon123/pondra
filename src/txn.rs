@@ -1746,6 +1746,29 @@ pub async fn ddl_at_once(app: &crate::app::App, stmt: &Stmt) -> Result<Option<St
     }))
 }
 
+/// An agent's write to its own branch in this session's open transaction (WRITES TO BRANCH, step 6 piece 6d-2 D) runs at once,
+/// a commit of its own (`on_branch`): an INSERT, UPDATE, DELETE or MERGE of a table the path placed there (`Scope::own`). Any
+/// other database's table is refused in a transaction as before (`statement`). None: not one, or no transaction is open.
+pub fn branch_at_once(stmt: &Stmt, scope: &crate::rights::Scope) -> Result<Option<String>> {
+    match stmt {
+        Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) => on_branch(word_of(stmt), &stmt.table(), scope),
+        _ => Ok(None),
+    }
+}
+
+/// A write (`word`: "INSERT", "COPY") into `table` in this session's open transaction, when `table` is its agent's branch's
+/// (`Scope::own`): it runs at once, since its branch is another database whose rows a transaction here doesn't keep. The branch
+/// is the agent's sandbox already, its writes waiting there for someone to merge them, so the notice that it ran at once (what
+/// this returns) stands in for a ROLLBACK that won't undo it. READ ONLY and a failed transaction refuse it as any write
+/// (`writable`). None: not its branch's table, or no transaction is open, or it runs at once already (`at_once`).
+pub fn on_branch(word: &str, table: &str, scope: &crate::rights::Scope) -> Result<Option<String>> {
+    if scope.own(table).is_none() || once() || snapshot().is_none() {
+        return Ok(None);
+    }
+    writable(word)?;
+    Ok(Some(crate::rules::txn::branch_at_once(word, table)))
+}
+
 /// Runs the DDL this session's transaction kept at once, each statement as it ran before step 10, for a statement that runs at
 /// once and may name or read its tables (DDL: `ddl_at_once`; a COPY FROM STDIN: `pg.rs`): nobody else would see them, it
 /// included. Its drops first (`Dropped`: a table made under a name it dropped comes after the drop), each of the table it read
@@ -2797,6 +2820,12 @@ impl Commit {
     /// lock, not the whole lock (`commit_here`).
     fn rows_alone(&self) -> bool { self.made.is_empty() && self.dropped.is_empty() && self.altered.is_empty() && self.renamed.is_empty() }
 
+    /// Does it carry what a leader before step 10 drops unread (serde skips fields it doesn't know): a table's definition
+    /// (`rows_alone`'s), or a keyed COPY's rows? Such a commit goes by a route and an inbox kind of its own
+    /// (`write::Request::http`), which an older leader refuses, rather than committing the rest and answering that it
+    /// committed all (ADR-039: a rolling upgrade moves the leader last).
+    pub fn kept(&self) -> bool { !self.rows_alone() || !self.loads.is_empty() }
+
     /// The rows of the tables its CREATE TABLEs made under hidden names (`Renamed::made`) that it wrote (T9), taken out of this
     /// commit as one of their own, to those tables by their hidden names: a commit of rows alone (`write_changes`). None: none.
     fn made_rows(&mut self) -> Option<Commit> {
@@ -3625,6 +3654,22 @@ pub async fn point_read(lake: &Lake, sql: &str, scope: &crate::rights::Scope) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A commit that makes, drops, alters or renames tables, or holds a keyed COPY's rows, goes by a route and an inbox kind of
+    /// its own, which a leader before step 10 doesn't know and refuses (12-04 audit H1); one of rows alone goes as before.
+    #[test]
+    fn a_commit_an_older_leader_would_drop_part_of_goes_where_it_is_refused() -> Result<()> {
+        let plain: Commit = serde_json::from_str(r#"{"id": "a", "tables": [["t", "", ""]]}"#)?;
+        let kept: Commit = serde_json::from_str(r#"{"id": "a", "tables": [], "made": [["t", "{}"]]}"#)?;
+        assert!(!plain.kept() && kept.kept());
+        let (plain, kept) = (crate::write::Request::Txn(plain), crate::write::Request::Txn(kept));
+        assert_eq!((plain.http()?.0, plain.inbox()?.0), ("/cluster/txn".to_string(), "txn".to_string()), "as a leader of any release takes it");
+        assert_eq!((kept.http()?.0, kept.inbox()?.0), ("/cluster/txn/kept".to_string(), "txn-kept".to_string()));
+        let (kind, body) = kept.inbox()?;
+        let crate::write::Request::Txn(back) = crate::write::Request::from_inbox(&kind, body.into())? else { panic!("a commit") };
+        assert_eq!(back.made, vec![("t".to_string(), "{}".to_string())], "this release's leader reads it whole");
+        Ok(())
+    }
 
     #[test]
     fn a_drop_is_of_the_table_it_read_whatever_its_rows_or_columns_became() {
