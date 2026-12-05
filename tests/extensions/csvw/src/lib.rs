@@ -216,8 +216,9 @@ impl Guest for Csvw {
             .fields()
             .iter()
             .map(|field| {
+                // (a column with no value in the head is Null, as the built-in reader infers it: a header-only file's)
                 let ty = match (options.all_varchar, field.data_type()) {
-                    (true, _) | (_, DataType::Null) => DataType::Utf8,
+                    (true, _) => DataType::Utf8,
                     (_, ty) => ty.clone(),
                 };
                 serde_json::json!({"name": field.name(), "type": ty.to_string()})

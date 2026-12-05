@@ -23046,8 +23046,11 @@ def formats():
         before = metrics_of(A.port + 1, signed)["pondra_spread_queries_total"]
         grouped = "SELECT g, count(*) AS n, sum(x) AS s FROM read_csvw('spread/') GROUP BY g ORDER BY g"
         one, three = q(grouped, 1, spread=0, headers=reader), q(grouped, 1, spread=1, headers=reader)
+        after = metrics_of(A.port + 1, signed)["pondra_spread_queries_total"]
         checks["a folder of .csvw files spread over three nodes == one node's, in 10 groups, and the spread query counted"] = \
-            one == three and len(one) == 10 and metrics_of(A.port + 1, signed)["pondra_spread_queries_total"] > before
+            one == three and len(one) == 10 and after > before
+        if not checks["a folder of .csvw files spread over three nodes == one node's, in 10 groups, and the spread query counted"]:
+            print(f"formats spread: one {one[:3]} ({len(one)} groups) three {three[:3]} ({len(three)} groups), spread queries {before} -> {after}")
         e = refused(f"SELECT * FROM read_csvw('{d}/sales.csvw', bogus => 'x')")
         checks["an option the format does not have is refused (22023), naming it: has no option bogus"] = "22023" in e and "has no option bogus" in e
         e = refused(f"SELECT * FROM '{d}/sales.csvw.gz'")
