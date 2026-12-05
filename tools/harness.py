@@ -18488,8 +18488,8 @@ def begin():
             try:
                 c.execute("COMMIT")
                 r["clash"] = "committed"
-            except psycopg.Error as err:
-                r["clash"] = err.sqlstate
+            except psycopg.Error as x:  # (not `err`: begin's helper of that name)
+                r["clash"] = x.sqlstate
         r["clash_after"] = (sorted(x["a"] for x in q(f"SELECT a FROM {e['e']}", hp)), len(pgq(f"SELECT indexname FROM pg_indexes WHERE indexname = '{e['ei']}'")))
         # (IF NOT EXISTS: a name the lake has, and one the transaction kept, are notices; nothing else is made)
         notes = []
@@ -18512,10 +18512,10 @@ def begin():
         r["dropped"] = (len(pgq(f"SELECT indexname FROM pg_indexes WHERE indexname = '{d['di']}'")), len(pgq(f"SELECT table_name FROM information_schema.tables WHERE table_name = '{d['d']}'")))
         t11[door] = {"r": r, "n": n, "e": e}
     info["t11"] = t11
-    want_idx = lambda n: sorted([f"{n['m']}_email_idx", f"{n['m']}_named", f"{n['p']}_a_idx"])
+    want_idx = lambda n: sorted([f"{n['m']}_email_idx", f"{n['m']}_named", f"{n['m']}_pkey", f"{n['p']}_a_idx"])
     def t11_ok(d):
         r, n = t11[d]["r"], t11[d]["n"]
-        return r["own_inside"] == [] and r["other_before"] == ([], []) and r["other_after"] == (want_idx(n), sorted([n["m"], n["p"]])) \
+        return r["own_inside"] == [f"{n['m']}_pkey"] and r["other_before"] == ([], []) and r["other_after"] == (want_idx(n), sorted([n["m"], n["p"]])) \
             and r["rows"] == (["x"], [1])
     checks["CREATE INDEX in a transaction takes effect at COMMIT (T11, leader and follower): a migration's tables and indexes (SERIAL, an unnamed and a named index, rows) are one commit: another session sees neither until COMMIT, and after it both are there, with their rows; the transaction's own catalog listing shows its index from COMMIT, as the docs say"] = \
         all(t11_ok(d) for d in ("leader", "follower"))
@@ -18911,7 +18911,7 @@ def begin():
         unset == {"insert": ("23502", 0), "update": ("23502", 0), "keyed": ("23502", 0)}
     a.kill(); b.kill()
     ok = all(checks.values())
-    print(json.dumps({"begin": checks, "ok": ok, "info": {"transfers": done[0], "retried": retried[0], "errors": errors[:3], "codes": codes, "status": status, "refused": refused, "errs": errs, "many": many, "keyed": keyed, "unset": unset}}, indent=1, default=str))
+    print(json.dumps({"begin": checks, "ok": ok, "info": {"transfers": done[0], "retried": retried[0], "errors": errors[:3], "codes": codes, "status": status, "refused": refused, "errs": errs, "many": many, "keyed": keyed, "unset": unset, "t11": info.get("t11")}}, indent=1, default=str))
     if not ok:
         sys.exit(1)
 
