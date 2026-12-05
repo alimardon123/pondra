@@ -2574,11 +2574,80 @@ fn waits(job: &Job, step: usize) -> bool {
 /// on those tables' keys, as a fact table on a dimension's, drops half its rows or more. A build of a whole table
 /// passes every such probe row, and the probe would only have waited: TPC-H q13's all 1.5 M customers against its
 /// orders, 1.90 s at once without the wait and 2.60 s with it (3 nodes, SF10, 12-04).
+///
+/// A build expected bigger still waits when its keys are few (`keys`): 2 M or fewer, and at most half the probe's
+/// own (`distinct`), so the filter drops half the probe or more however many rows carry them. TPC-DS q82 and q37 at
+/// SF10, 12-05: items filtered to 15 (1,020 by the plan's estimate), joined to a month of inventory, expected 2.6 M rows,
+/// and every member shipped its whole share of store_sales (catalog_sales) to probe them: 53.5 MB at once on 3 nodes
+/// against 0.5 MB one step after another, q82 1.26 s at once, 0.68 s one step after another, 0.43 s on one node.
 fn worth_waiting(build: &Arc<dyn ExecutionPlan>, probe: &Arc<dyn ExecutionPlan>) -> bool {
+    let few = |b: usize| b <= 2_000_000 || keys(build).is_some_and(|k| k <= 2_000_000 && distinct(probe).is_some_and(|d| k.saturating_mul(2) <= d));
+    matches!((rows(build), rows(probe)), (Some(b), Some(p)) if p >= b.saturating_mul(4) && b.saturating_mul(2) as u64 <= tables_rows(build) && few(b))
+}
+
+/// What `plan` is expected to put out, as DataFusion estimates it (computed down the plan: DataFusion 55's
+/// `partition_statistics` of a plan's top says nothing of its inputs).
+fn stats(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<datafusion::common::Statistics>> {
     use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
-    // (computed down the plan: DataFusion 55's `partition_statistics` of a plan's top says nothing of its inputs)
-    let rows = |p: &Arc<dyn ExecutionPlan>| StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new()).ok().and_then(|s| s.num_rows.get_value().copied());
-    matches!((rows(build), rows(probe)), (Some(b), Some(p)) if b <= 2_000_000 && p >= b.saturating_mul(4) && b.saturating_mul(2) as u64 <= tables_rows(build))
+    StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new()).ok()
+}
+
+fn rows(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> { stats(plan)?.num_rows.get_value().copied() }
+
+/// The hash columns of an exchange's plan (its output partitioning's), by index: None if it doesn't hash by columns.
+fn hashed_by(plan: &Arc<dyn ExecutionPlan>) -> Option<Vec<usize>> {
+    use datafusion::physical_expr::expressions::Column;
+    let Partitioning::Hash(on, _) = plan.output_partitioning() else { return None };
+    on.iter().map(|e| e.downcast_ref::<Column>().map(Column::index)).collect()
+}
+
+/// How many keys a build exchange's plan hashes at most, as far as its plan tells (`values`, over its key columns).
+fn keys(build: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+    hashed_by(build)?.into_iter().try_fold(1usize, |n, i| Some(n.saturating_mul(values(build, i)?)))
+}
+
+/// How many keys a probe exchange's plan hashes, by its columns' distinct values (the catalog's, as its shares report
+/// them: `ShareExec::new`); None where one isn't known.
+fn distinct(probe: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+    let s = stats(probe)?;
+    let n = hashed_by(probe)?.into_iter().try_fold(1usize, |n, i| Some(n.saturating_mul(*s.column_statistics.get(i)?.distinct_count.get_value()?)))?;
+    Some(s.num_rows.get_value().map_or(n, |&r| n.min(r)))
+}
+
+/// The most values column `i` of `plan` can take: the fewest rows any operator expects on the way down to the column's
+/// table (a column takes no more values than the rows it comes in, and a join or a filter only drops values), and its
+/// distinct values where they are known. Items filtered to 1,020 rows and joined to inventory carry at most 1,020 item
+/// keys, however many rows the join is expected to make. The way stops at a table (`ShareExec`) and where it can't
+/// follow the column (a computed one, an aggregate, a union).
+fn values(plan: &Arc<dyn ExecutionPlan>, i: usize) -> Option<usize> {
+    use datafusion::common::JoinSide;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_plan::{filter::FilterExec, joins::{utils::build_join_schema, HashJoinExec}, projection::ProjectionExec};
+    let s = stats(plan);
+    let here = [s.as_ref().and_then(|s| s.num_rows.get_value().copied()), s.as_ref().and_then(|s| s.column_statistics.get(i)?.distinct_count.get_value().copied())];
+    let below = if plan.downcast_ref::<ShareExec>().is_some() {
+        None // (a table's rows and values as the catalog has them: what this node's own scan below says may differ from another's)
+    } else if let Some(p) = plan.downcast_ref::<ProjectionExec>() {
+        p.expr().get(i).and_then(|e| e.expr.downcast_ref::<Column>()).and_then(|c| values(p.input(), c.index()))
+    } else if let Some(f) = plan.downcast_ref::<FilterExec>() {
+        f.projection().as_ref().map_or(Some(i), |p| p.get(i).copied()).and_then(|i| values(f.input(), i))
+    } else if let Some(j) = plan.downcast_ref::<HashJoinExec>() {
+        let i = j.projection.as_ref().map_or(Some(i), |p| p.get(i).copied());
+        let (_, at) = build_join_schema(&j.left().schema(), &j.right().schema(), j.join_type());
+        match i.and_then(|i| at.get(i)) {
+            Some(c) if c.side == JoinSide::Left => values(j.left(), c.index),
+            Some(c) if c.side == JoinSide::Right => values(j.right(), c.index),
+            _ => None,
+        }
+    } else {
+        // (an operator that passes its one input's columns on as they are: an exchange, a coalesce, a share)
+        let names = |p: &Arc<dyn ExecutionPlan>| p.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
+        match plan.children()[..] {
+            [child] if names(child) == names(plan) => values(child, i),
+            _ => None,
+        }
+    };
+    here.into_iter().chain([below]).flatten().min()
 }
 
 /// The rows of the tables `plan` reads (its shares' and whole tables', before their filters: `ShareExec`).
@@ -3684,6 +3753,44 @@ mod tests {
         assert!(worth_waiting(&filtered, &orders), "filtered customers (a tenth of them, by the filter's estimate): the orders wait");
         assert!(!worth_waiting(&customers, &orders), "every customer: the orders don't wait");
         assert!(!worth_waiting(&filtered, &share("part", 500_000)?), "a probe under four times the build (150 K) doesn't");
+        Ok(())
+    }
+
+    /// A build expected over 2 M rows still has its probe wait when the keys it hashes are few against the probe's
+    /// (`keys`, `distinct`): TPC-DS q82's items filtered to a hundredth (1,020 of 102 K) and joined to inventory, expected
+    /// 10 M rows, carry at most 1,020 item keys, and store_sales' 102 K items drop under them. Against a probe whose items
+    /// are 1,500, or not known, it doesn't wait, as before.
+    #[test]
+    fn a_probe_waits_for_a_build_of_many_rows_but_few_keys() -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{stats::Precision, ColumnStatistics, JoinType, NullEquality, ScalarValue};
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{col, lit, BinaryExpr};
+        use datafusion::physical_plan::{filter::FilterExec, joins::{HashJoinExec, PartitionMode}, projection::ProjectionExec, repartition::RepartitionExec};
+        let distinct = |n| ColumnStatistics { distinct_count: Precision::Inexact(n), ..Default::default() };
+        let price = ColumnStatistics { distinct_count: Precision::Inexact(100), min_value: Precision::Inexact(ScalarValue::Int64(Some(0))), max_value: Precision::Inexact(ScalarValue::Int64(Some(99))), ..Default::default() };
+        let share = |names: [&str; 2], table: &str, rows, columns: Vec<ColumnStatistics>| -> Result<Arc<dyn ExecutionPlan>> {
+            let schema = Arc::new(Schema::new(names.map(|n| Field::new(n, DataType::Int64, false)).to_vec()));
+            Ok(Arc::new(ShareExec::new(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema).with_partitions(2)), table, rows, None, Some(columns))?))
+        };
+        let hashed = |p: Arc<dyn ExecutionPlan>, key: &str| -> Result<Arc<dyn ExecutionPlan>> {
+            let k = col(key, &p.schema())?;
+            Ok(Arc::new(RepartitionExec::try_new(p, Partitioning::Hash(vec![k], 3))?))
+        };
+        let item = share(["i_item_sk", "i_price"], "item", 102_000, vec![distinct(102_000), price])?;
+        let cheap: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(Arc::new(BinaryExpr::new(col("i_price", &item.schema())?, Operator::Lt, lit(1i64))), item)?);
+        let inventory = share(["inv_item_sk", "inv_date_sk"], "inventory", 1_000_000_000, vec![distinct(102_000), distinct(1_000)])?;
+        let on = vec![(col("i_item_sk", &cheap.schema())?, col("inv_item_sk", &inventory.schema())?)];
+        let joined: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(cheap, inventory, on, None, &JoinType::Inner, None, PartitionMode::CollectLeft, NullEquality::NullEqualsNothing, false)?);
+        let picked = [("inv_date_sk", 3), ("i_item_sk", 0)].map(|(n, i)| (Arc::new(datafusion::physical_expr::expressions::Column::new(n, i)) as Arc<dyn datafusion::physical_expr::PhysicalExpr>, n.to_string()));
+        let build = hashed(Arc::new(ProjectionExec::try_new(picked.to_vec(), joined)?), "i_item_sk")?;
+        assert!(rows(&build).is_some_and(|b| b > 2_000_000), "the build is expected over 2 M rows: {:?}", rows(&build));
+        assert!(keys(&build).is_some_and(|k| (1_000..=1_100).contains(&k)), "its item keys: the cheap items' 1,020, through the projection and the join: {:?}", keys(&build));
+        let sales = |items| share(["ss_item_sk", "ss_price"], "store_sales", 400_000_000, vec![distinct(items), ColumnStatistics::new_unknown()]);
+        assert!(worth_waiting(&build, &hashed(sales(102_000)?, "ss_item_sk")?), "store_sales over 102 K items waits for the cheap items' keys");
+        assert!(!worth_waiting(&build, &hashed(sales(1_500)?, "ss_item_sk")?), "over 1,500 items they drop under half: no wait");
+        let unknown = share(["ss_item_sk", "ss_price"], "store_sales", 400_000_000, vec![ColumnStatistics::new_unknown(), ColumnStatistics::new_unknown()])?;
+        assert!(!worth_waiting(&build, &hashed(unknown, "ss_item_sk")?), "its items not known: no wait, as before");
         Ok(())
     }
 
