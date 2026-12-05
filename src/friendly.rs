@@ -37,17 +37,17 @@ pub(crate) fn query(sql: &str) -> Result<Query> { Ok(*Parser::new(&GenericDialec
 pub(crate) fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 fn name(s: &str) -> String { format!("\"{}\"", s.replace('"', "\"\"")) }
 
-/// Whether `sql` may hold any of them: a look before anything is parsed. The front asks its three parts (`passes`), each
-/// only where its trigger is in the text; this module's tests ask the three at once.
+/// Whether `sql` may hold any of them: a look before anything is parsed. The front asks its four parts (`passes`), each
+/// only where its trigger is in the text; this module's tests ask the four at once.
 #[cfg(test)]
 fn wanted(sql: &str) -> bool {
-    wants_forms(sql) || wants_marked(sql) || wants_aliases(sql)
+    wants_forms(sql) || wants_marked(sql) || wants_aliases(sql) || wants_methods(sql)
 }
 
 /// Postgres's bytea-only functions (`pg_bytea`), whose string literal reads as a bytea: a look's and a trigger's.
 const TAKES_BYTEA: &[&str] = crate::pg_bytea::TAKES_BYTEA;
 
-/// The front's passes of this module (`passes.rs`): the text's rewrite, and the three looks `wanted` makes, each with a
+/// The front's passes of this module (`passes.rs`): the text's rewrite, and the four looks `wanted` makes, each with a
 /// trigger that holds every text its look finds.
 pub(crate) fn passes() -> Vec<crate::passes::Pass> {
     use crate::passes::{Hook, Parse, Pass, Run};
@@ -70,8 +70,8 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         Pass {
             name: "friendly.text",
             order: 40,
-            words: vec!["for", "asof", "sample", "tablesample", "tblproperties", "top", "positional", "materialized", "filter", "struct", "like", "ilike", "similar"],
-            marks: vec![&["@@"], &["^"], &[":"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
+            words: vec!["for", "asof", "sample", "tablesample", "tblproperties", "top", "positional", "materialized", "filter", "struct", "like", "ilike", "similar", "percent"],
+            marks: vec![&["@@"], &["^"], &[":"], &["%"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
             run: Run::Text(text),
         },
         // (`json_extract…` is a word's start, so a mark; `).a`, Snowflake's `payload:page`)
@@ -81,13 +81,15 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 20,
             words: vec!["bytea", "character"],
             // (`(a, b) IN (SELECT …)` and its NOT IN, `CHAR VARYING`, `DEFAULT VALUES`, `ESCAPE '…'`, an array literal or
-            // `ARRAY[`, a JSONPath after `->` or `->>`, a national string `N'…'`)
+            // `ARRAY[`, a JSONPath after `->` or `->>`, a national string `N'…'`, DuckDB's `#n`)
             marks: vec![&["+0'"], &["+1'"], &["+2'"], &["+3'"], &["+4'"], &["+5'"], &["+6'"], &["+7'"], &["+8'"], &["+9'"], &["-0'"], &["-1'"], &["-2'"], &["-3'"], &["-4'"], &["-5'"], &["-6'"], &["-7'"], &["-8'"], &["-9'"],
                 &["0e"], &["1e"], &["2e"], &["3e"], &["4e"], &["5e"], &["6e"], &["7e"], &["8e"], &["9e"], &[")", "in"], &[")", "not"], &["char", "varying"], &["default", "values"], &["escape", "'"],
-                &["["], &["->", "'$"], &["->>", "'$"], &["n'"]],
+                &["["], &["->", "'$"], &["->>", "'$"], &["n'"], &["#"]],
             run: Run::Wants(wants_marked),
         },
         Pass { name: "friendly.aliases", order: 30, words: vec!["where", "delete", "update", "as"], marks: vec![], run: Run::Wants(wants_aliases) },
+        // (DuckDB's dot call, `y.upper()`: a dot, then a name and `(`)
+        Pass { name: "friendly.methods", order: 35, words: vec![], marks: vec![&["."]], run: Run::Wants(wants_methods) },
         Pass {
             name: "friendly.comprehension",
             order: 10,
@@ -196,11 +198,19 @@ fn wants_marked(sql: &str) -> bool {
     // literal in either of its forms (matched by the word, since the escape form has no `\x` to match),
     // `(a, b) IN (SELECT …)`, a character type's Postgres name, DEFAULT VALUES, LIKE … ESCAPE, an array literal
     // `[…]` or `ARRAY[…]` (a `[` straight after a word, `)`, `]` or `"` is a subscript, `arr[1]`), and a JSONPath
-    // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), and a national string `N'…'`)
+    // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), a national string `N'…'`, and DuckDB's `#n`)
     static MORE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\)\s*(?:not\s+)?in\s*\(\s*(?:select|with)\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'"#).expect("a regex")
+        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\)\s*(?:not\s+)?in\s*\(\s*(?:select|with)\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[^\w#])#\d"#).expect("a regex")
     });
     MORE.is_match(sql)
+}
+
+/// A function called after a dot, `y.upper()`, `'abc'.length()`, `f(x).g()`, `s.f(x)`: `methods` tells a schema's
+/// function from DuckDB's dot call once the text is parsed.
+fn wants_methods(sql: &str) -> bool {
+    static DOT_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:([A-Za-z_]\w*)|[\w"')\]])\s*\.\s*[A-Za-z_]\w*\s*\("#).expect("a regex"));
+    // (a schema's call, `pondra.diff(…)`, `pg_catalog.upper(…)`, is no dot call: `qualified_call` leaves it as written)
+    DOT_CALL.captures_iter(sql).any(|c| c.get(1).is_none_or(|w| !SCHEMAS.iter().any(|s| s.eq_ignore_ascii_case(w.as_str()))))
 }
 
 /// A select's alias read in its WHERE, or a DELETE's or UPDATE's table with one.
@@ -242,14 +252,14 @@ fn alias_after_table(sql: &str) -> bool {
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\^|\bstruct\s*\(\s*(?:"[^"]*"|\w+)\s+["\w]|\bas\s+(?:not\s+)?materialized\b|\)\s*filter\s*\(|\basof\b|\bpositional\s+join\b|\busing\s+sample\b|\btablesample\b|\d_\d|\bfor\s+(?:no\s+key\s+update|key\s+share)\b|\btblproperties\b|@@\w|\btop\b|\*\s*(?:not\s+)?(?:i?like|similar\s+to)\s*'|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)\s*:[^:=]"#).expect("a regex"));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\^|\bstruct\s*\(\s*(?:"[^"]*"|\w+)\s+["\w]|\bas\s+(?:not\s+)?materialized\b|\)\s*filter\s*\(|\basof\b|\bpositional\s+join\b|\busing\s+sample\b|\btablesample\b|\d_\d|\bfor\s+(?:no\s+key\s+update|key\s+share)\b|\btblproperties\b|@@\w|\btop\b|\*\s*(?:not\s+)?(?:i?like|similar\s+to)\s*'|\blimit\s+[\d.]+\s*(?:%|percent\b)|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)\s*:[^:=]"#).expect("a regex"));
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
     }
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [prefix_aliases, positional_join, carets, digit_groups, struct_types, materialized, filter_where, asof_on, using_sample, sample_percent, lock_words, at_at_words, property_keys, top_alias, star_patterns];
+    let passes = [prefix_aliases, positional_join, limit_percent, carets, digit_groups, struct_types, materialized, filter_where, asof_on, using_sample, sample_percent, lock_words, at_at_words, property_keys, top_alias, star_patterns];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -744,7 +754,7 @@ fn comprehends(p: &mut Parser) -> bool {
 /// `template`, read by GenericDialect, with each `$_n` the nth of `parts` as it stands (`expander::filled`).
 fn templated(template: &str, parts: &[Expr]) -> Expr { crate::expander::filled(template, parts, |e| e).expect("a template that parses") }
 
-/// DuckDB's `a ASOF [LEFT] JOIN b ON a.k = b.k AND a.t >= b.t`, marked for `asof::as_of`, which
+/// DuckDB's `a ASOF [LEFT] JOIN b ON a.k = b.k AND a.t >= b.t`, and its `USING (k, t)`, marked for `asof::as_of`, which
 /// takes the inequality for Snowflake's MATCH_CONDITION (and keeps a row with no match only for
 /// LEFT, as DuckDB does).
 fn asof_on(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
@@ -771,7 +781,7 @@ fn asof_on(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
             }
             false
         });
-        let Some(on) = on.filter(|&k| t.word(k, Keyword::ON)) else { continue };
+        let Some(on) = on.filter(|&k| t.word(k, Keyword::ON) || t.word(k, Keyword::USING)) else { continue };
         if left {
             edits.push((t.end(i), t.start[j], " ".into()));
         }
@@ -789,6 +799,20 @@ fn positional_join(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
         true => Err(crate::codes::coded("0A000", "POSITIONAL JOIN is DuckDB's: a table's rows have no order of their own in Pondra, so number each side's rows by what orders them and join on the number: SELECT * FROM (SELECT *, row_number() OVER (ORDER BY …) AS n FROM a) FULL JOIN (SELECT *, row_number() OVER (ORDER BY …) AS n FROM b) USING (n)")),
         false => Ok(Vec::new()),
     }
+}
+
+/// DuckDB's `LIMIT 25%` (and `LIMIT 25 PERCENT`), a share of the rows: refused (0A000) with the form that says it, since
+/// a LIMIT here is a count the plan knows before it reads, and a share needs the rows counted first.
+fn limit_percent(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    for i in (0..t.toks.len()).filter(|&i| t.word(i, Keyword::LIMIT)) {
+        let n = t.next(i);
+        let Some(Token::Number(share, _)) = t.toks.get(n) else { continue };
+        let after = t.next(n);
+        if t.toks.get(after) == Some(&Token::Mod) || t.word(after, Keyword::PERCENT) {
+            return Err(crate::codes::coded("0A000", format!("LIMIT {share}% is DuckDB's share of the rows: a LIMIT counts rows here, so keep the share with QUALIFY row_number() OVER (ORDER BY …) <= count(*) OVER () * {share} / 100")));
+        }
+    }
+    Ok(Vec::new())
 }
 
 /// DuckDB 1.2's prefix alias, `name: expr` in a SELECT list and `name: table` in a FROM list, as the AS form DuckDB reads
@@ -1284,7 +1308,7 @@ struct Level {
 }
 
 /// The front's tree pass (`front::Trees`): DuckDB's and Snowflake's forms (`rewrite`), last.
-pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "friendly.rewrite", order: 60, looks: &["friendly.forms", "friendly.marked", "friendly.aliases"], run: tree } }
+pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "friendly.rewrite", order: 60, looks: &["friendly.forms", "friendly.marked", "friendly.aliases", "friendly.methods"], run: tree } }
 
 fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> { Box::pin(rewrite(front, stmts)) }
 
@@ -1295,6 +1319,7 @@ pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Stat
     for s in stmts.iter_mut() {
         default_values(host, s).await?;
     }
+    methods(host, stmts).await?;
     // (dbt's `AS (SELECT …)`: a materialized view's query is read as `first_table` reads it, a SELECT
     // of its own; done here, not in the visitor, which doesn't reach a view's query)
     for s in stmts.iter_mut() {
@@ -1306,7 +1331,7 @@ pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Stat
     }
     let mut f = Friendly { asks: Asks::Collect(Vec::new()), with: Vec::new(), orders: Vec::new(), selects: Vec::new(), names: Vec::new(), froms: Vec::new(), outer: Vec::new() };
     // (a stored view keeps its text: it is expanded as it is read, as its functions are)
-    let kept = |s: &Statement| matches!(s, Statement::CreateMacro { .. } | Statement::CreateView(CreateView { materialized: false, .. }));
+    let kept = kept_text;
     for s in stmts.iter_mut().filter(|s| !kept(s)) {
         if let ControlFlow::Break(e) = crate::walk::visit_mut(s, &mut f) {
             return Err(e);
@@ -1544,7 +1569,7 @@ impl VisitorMut for Friendly {
             SelectItem::UnnamedExpr(e) => Some(e.to_string()),
             _ => None,
         }).collect());
-        let wanted = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty();
+        let wanted = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty() || positional(s);
         let from = s.from.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
         // (each table or subquery of the FROM, a join's too, and whether it is LATERAL: what a select inside one can read, `scope_items`)
         let items: Vec<(String, bool)> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).map(|r| (r.to_string(), matches!(r, TableFactor::Derived { lateral: true, .. }))).collect();
@@ -1596,6 +1621,7 @@ impl VisitorMut for Friendly {
                 let scope: Vec<Column> = cols.iter().chain(&outer).cloned().collect(); // (what a later alias may not hide: the FROM's, and the outer's)
                 lateral(s, &scope);
                 with_aliases(s, &cols)?;
+                positions(s, &cols)?;
                 expand_columns(s, &cols)?;
                 star_fields(s, &cols)?;
                 rename(s, &cols)?;
@@ -2072,6 +2098,95 @@ fn backslash_pattern(pattern: &str, esc: Option<char>) -> Result<String> {
 /// `INSERT INTO t DEFAULT VALUES` as `INSERT INTO t VALUES (DEFAULT, …)`, one DEFAULT per column, so
 /// defaults and identity columns fill the row as they do for any INSERT. Only a table the host has; a
 /// temporary table's INSERT is its own path (`temp.rs`), so it is left as it is.
+/// DuckDB's dot call, `y.upper()`, `'abc'.length()`, `l.list_transform(x -> x + 1).list_sum()`: the function called with
+/// what stands before its dot as its first argument, `upper(y)`. A name of more parts is a schema's function where one is
+/// made with it (`CREATE FUNCTION s.f`), and Pondra's own (`pondra.cut(…)`), Postgres's catalogs' and BigQuery's `SAFE.`
+/// (which `expression` refuses by name) are left as they are. A stored view's text is kept, as everywhere here.
+async fn methods<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statement]) -> Result<()> {
+    if !stmts.iter().filter(|s| !kept_text(s)).any(|s| crate::walk::visit_expressions(s, |e| if dot_called(e) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()) {
+        return Ok(());
+    }
+    let (routines, lake) = (host.routines().await?, host.name());
+    dot_calls(stmts, &|f| crate::text::local_in(&lake, &crate::text::object(&f.name)).is_some_and(|n| routines.own.contains_key(&n) || routines.lake.contains_key(&n)));
+    Ok(())
+}
+
+/// A stored view's or function's text, kept as it was written: it is rewritten where it is read.
+fn kept_text(s: &Statement) -> bool { matches!(s, Statement::CreateMacro { .. } | Statement::CreateView(CreateView { materialized: false, .. })) }
+
+/// A name of more parts called (not Pondra's own, Postgres's catalogs' or BigQuery's `SAFE.`), or a call after a dot in
+/// an access (`'abc'.length()`, `x.lower().upper()`): `methods`' to read.
+fn dot_called(e: &Expr) -> bool {
+    match e {
+        Expr::Function(f) => qualified_call(f),
+        Expr::CompoundFieldAccess { access_chain, .. } => access_chain.iter().any(|a| matches!(a, AccessExpr::Dot(Expr::Function(_)))),
+        _ => false,
+    }
+}
+
+/// The schemas whose calls are never a dot call: Pondra's, Postgres's catalogs, BigQuery's `SAFE.`.
+const SCHEMAS: [&str; 4] = ["pondra", "pg_catalog", "information_schema", "safe"];
+
+fn qualified_call(f: &Function) -> bool {
+    f.name.0.len() > 1
+        && matches!(f.args, FunctionArguments::List(_))
+        && f.name.0.iter().all(|p| p.as_ident().is_some())
+        && !f.name.0[0].as_ident().is_some_and(|i| SCHEMAS.iter().any(|s| i.value.eq_ignore_ascii_case(s)))
+}
+
+/// `methods` over a parse, `made` telling a schema's function made with its name.
+fn dot_calls(stmts: &mut [Statement], made: &dyn Fn(&Function) -> bool) {
+    for s in stmts.iter_mut().filter(|s| !kept_text(s)) {
+        let _ = crate::walk::visit_expressions_mut(s, |e| {
+            match e {
+                Expr::Function(f) if qualified_call(f) && !made(f) => {
+                    let mut parts: Vec<Ident> = f.name.0.iter().filter_map(|p| p.as_ident().cloned()).collect();
+                    let name = parts.pop().expect("a name of two parts or more");
+                    f.name = ObjectName::from(vec![name]);
+                    let first = parts.remove(0);
+                    called(f, compound(Expr::Identifier(first), parts.into_iter().map(|i| AccessExpr::Dot(Expr::Identifier(i))).collect()));
+                }
+                Expr::CompoundFieldAccess { .. } if dot_called(e) => {
+                    let Expr::CompoundFieldAccess { root, access_chain } = std::mem::replace(e, Expr::value(Value::Null)) else { unreachable!() };
+                    let (mut on, mut pending) = (*root, Vec::new());
+                    for a in access_chain {
+                        match a {
+                            AccessExpr::Dot(Expr::Function(mut f)) if matches!(f.args, FunctionArguments::List(_)) => {
+                                called(&mut f, compound(on, std::mem::take(&mut pending)));
+                                on = Expr::Function(f);
+                            }
+                            a => pending.push(a),
+                        }
+                    }
+                    *e = compound(on, pending);
+                }
+                _ => {}
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+}
+
+/// `f` with `first` before its other arguments (its arguments are a list: `methods` asks).
+fn called(f: &mut Function, first: Expr) {
+    if let FunctionArguments::List(l) = &mut f.args {
+        l.args.insert(0, FunctionArg::Unnamed(FunctionArgExpr::Expr(first)));
+    }
+}
+
+/// `root` with `chain` after it: a name of parts where every step is a name (`u.y`), else the access.
+fn compound(root: Expr, chain: Vec<AccessExpr>) -> Expr {
+    if chain.is_empty() {
+        return root;
+    }
+    match root {
+        Expr::Identifier(first) if chain.iter().all(|a| matches!(a, AccessExpr::Dot(Expr::Identifier(_)))) => {
+            Expr::CompoundIdentifier(std::iter::once(first).chain(chain.into_iter().filter_map(|a| match a { AccessExpr::Dot(Expr::Identifier(i)) => Some(i), _ => None })).collect())
+        }
+        root => Expr::CompoundFieldAccess { root: Box::new(root), access_chain: chain },
+    }
+}
+
 async fn default_values<H: crate::front::Host + ?Sized>(host: &H, s: &mut Statement) -> Result<bool> {
     let Statement::Insert(ins) = s else { return Ok(false) };
     if ins.source.is_some() || !ins.assignments.is_empty() {
@@ -3147,6 +3262,58 @@ fn has_columns(s: &Select) -> bool {
     }) || s.selection.as_ref().is_some_and(found)
 }
 
+/// DuckDB's `#n`, the n-th column of a select's FROM (`SELECT #1, #3 FROM t`), which the parser reads as a name.
+fn position(e: &Expr) -> Option<usize> {
+    match e {
+        Expr::Identifier(i) if i.quote_style.is_none() => i.value.strip_prefix('#').filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))?.parse().ok(),
+        _ => None,
+    }
+}
+
+/// Whether a select's list or WHERE reads a `#n` (a subquery's too: it only asks for the FROM's columns).
+fn positional(s: &Select) -> bool {
+    let found = |e: &Expr| crate::walk::visit_expressions(e, |e| if position(e).is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
+    s.projection.iter().any(|i| matches!(i, SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if found(e))) || s.selection.as_ref().is_some_and(found)
+}
+
+/// Each `#n` of a select (not of its subqueries, whose FROMs are their own) as its FROM's n-th column, named as it is.
+fn positions(s: &mut Select, cols: &[Column]) -> Result<()> {
+    struct Own<'a>(&'a [Column], usize);
+    impl VisitorMut for Own<'_> {
+        type Break = anyhow::Error;
+        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<anyhow::Error> {
+            self.1 += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<anyhow::Error> {
+            self.1 -= 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<anyhow::Error> {
+            match position(e).filter(|_| self.1 == 0) {
+                Some(n) => match n.checked_sub(1).and_then(|i| self.0.get(i)) {
+                    Some(c) => or_break(expr(&reference(c, self.0)).map(|r| *e = r)),
+                    None => ControlFlow::Break(crate::codes::coded("42703", format!("#{n}: the FROM has {} columns", self.0.len()))),
+                },
+                None => ControlFlow::Continue(()),
+            }
+        }
+    }
+    if !positional(s) {
+        return Ok(());
+    }
+    let mut own = Own(cols, 0);
+    for part in s.projection.iter_mut() {
+        if let ControlFlow::Break(e) = crate::walk::visit_mut(part, &mut own) {
+            return Err(e);
+        }
+    }
+    match crate::walk::visit_mut(&mut s.selection, &mut own) {
+        ControlFlow::Break(e) => Err(e),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
 /// Every `COLUMNS(…)` in `e` replaced by `col`.
 fn substituted(e: &Expr, col: &str) -> Result<Expr> {
     let mut e = e.clone();
@@ -3645,6 +3812,57 @@ mod tests {
         assert!(name_holds(&b, &p, "id").unwrap_err().to_string().contains("reads md5"));
         let (p, b) = body("c -> length(c)");
         assert!(name_holds(&b, &p, "id").unwrap_err().to_string().contains("true or false"));
+    }
+
+    #[test]
+    fn a_dot_call_is_the_function_of_what_stands_before_it() {
+        let read = |sql: &str, made: &dyn Fn(&Function) -> bool| {
+            let mut stmts = Parser::parse_sql(&GenericDialect {}, sql).expect("parses");
+            dot_calls(&mut stmts, made);
+            stmts[0].to_string()
+        };
+        let none = |_: &Function| false;
+        assert_eq!(read("SELECT y.upper() AS a FROM u", &none), "SELECT upper(y) AS a FROM u");
+        assert_eq!(read("SELECT y.repeat(2), y.concat('!', 'x') FROM u", &none), "SELECT repeat(y, 2), concat(y, '!', 'x') FROM u");
+        assert_eq!(read("SELECT u.y.upper() FROM u", &none), "SELECT upper(u.y) FROM u");
+        assert_eq!(read("SELECT 'abc'.length() AS b", &none), "SELECT length('abc') AS b");
+        assert_eq!(read("SELECT y.lower().upper() FROM u", &none), "SELECT upper(lower(y)) FROM u");
+        assert_eq!(read("SELECT upper(y).length() FROM u", &none), "SELECT length(upper(y)) FROM u");
+        assert_eq!(read("SELECT l.list_transform(x -> x + 1).list_sum() FROM t", &none), "SELECT list_sum(list_transform(l, x -> x + 1)) FROM t");
+        // (a schema's own function, Pondra's, Postgres's catalogs' and BigQuery's SAFE.: as written)
+        assert_eq!(read("SELECT s.f(x) FROM t", &|f| f.name.to_string() == "s.f"), "SELECT s.f(x) FROM t");
+        assert_eq!(read("SELECT pg_catalog.upper(y), pondra.cut(1), SAFE.divide(1, 0) FROM u", &none), "SELECT pg_catalog.upper(y), pondra.cut(1), SAFE.divide(1, 0) FROM u");
+        // (a stored view's text is kept: it is read again where it is read)
+        assert_eq!(read("CREATE VIEW v AS SELECT y.upper() FROM u", &none), "CREATE VIEW v AS SELECT y.upper() FROM u");
+        assert!(wants_methods("SELECT y.upper() FROM u") && wants_methods("SELECT 'abc' . length()") && !wants_methods("SELECT u.y, 1.5 FROM u"));
+        assert!(!wants_methods("SELECT * FROM pondra.diff('a', 'b')") && !wants_methods("SELECT PG_CATALOG.upper(y) FROM u") && wants_methods("SELECT pondra.x.upper() FROM u"));
+    }
+
+    #[test]
+    fn a_position_is_the_froms_column() {
+        let col = |t: &str, n: &str| Column { table: Some(t.into()), name: n.into(), numeric: false, sql_type: "VARCHAR".into(), nullable: true, fields: vec![] };
+        let cols = [col("u", "id"), col("u", "y"), col("w", "id")];
+        let read = |sql: &str| -> Result<String> {
+            let Statement::Query(mut q) = Parser::parse_sql(&GenericDialect {}, sql).expect("parses").remove(0) else { panic!() };
+            let SetExpr::Select(s) = q.body.as_mut() else { panic!() };
+            positions(s, &cols)?;
+            Ok(q.to_string())
+        };
+        assert_eq!(read("SELECT #1, #2 || 'x' AS z FROM u JOIN w ON true WHERE #3 > 1").unwrap(), r#"SELECT "u"."id", "y" || 'x' AS z FROM u JOIN w ON true WHERE "w"."id" > 1"#);
+        // (a subquery's #n is its own FROM's, and a quoted "#1" is a name)
+        assert_eq!(read(r##"SELECT #2, (SELECT max(#1) FROM w) AS m, "#1" FROM u"##).unwrap(), r##"SELECT "y", (SELECT max(#1) FROM w) AS m, "#1" FROM u"##);
+        assert_eq!(crate::codes::of(&read("SELECT #4 FROM u").unwrap_err()), "42703");
+    }
+
+    #[test]
+    fn a_limit_of_a_share_is_refused_by_name() {
+        for sql in ["SELECT id FROM t ORDER BY id LIMIT 25%", "SELECT id FROM t LIMIT 10 PERCENT"] {
+            let e = text(sql).unwrap_err();
+            assert_eq!(crate::codes::of(&e), "0A000", "{sql}");
+            assert!(e.to_string().contains("QUALIFY row_number()"), "{sql}: {e}");
+        }
+        assert_eq!(text("SELECT id % 3 FROM t LIMIT 2").unwrap(), "SELECT id % 3 FROM t LIMIT 2");
+        assert_eq!(text("SELECT * FROM t TABLESAMPLE (10 PERCENT) LIMIT 3").unwrap(), "SELECT * FROM t TABLESAMPLE (10 PERCENT) LIMIT 3");
     }
 
     #[test]
