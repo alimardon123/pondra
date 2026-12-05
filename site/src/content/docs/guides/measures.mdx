@@ -697,10 +697,11 @@ a query is told is the `measure_checks` setting and the role option
 [`MEASURE_CHECKS`](/pondra/guides/security/#quotas): `notice` (the default), `error` (the query is refused before it
 runs, SQLSTATE `42000`, in the warning's words) or `off`. The strictest of the role's and the session's holds, so a
 session may make itself stricter and never looser, and a role that `WRITES TO BRANCH`, an agent's, is `ERROR` unless
-it says otherwise:
+it says otherwise. `SHOW measure_checks` gives the session's:
 
 ```sql
 SET measure_checks = 'error';
+SHOW measure_checks;
 ```
 
 ## Draw the schema
