@@ -834,16 +834,14 @@ fn bytes(b: &mut Vec<u8>, v: &[u8]) {
 }
 
 /// An Avro object container file: header (schema, codec, Iceberg's keys), one block of records.
-/// Its sync marker is a hash of what it holds, so the same records make the same bytes (`list_bytes`).
+/// Its sync marker is a hash of what it holds (its keys, its schema, the hash of its records), so the same records make the
+/// same bytes (`list_bytes`).
 fn ocf(schema: &str, meta: &[(&str, String)], records: &[Vec<u8>]) -> Vec<u8> {
-    use sha2::Digest;
-    let mut hash = sha2::Sha256::new();
-    for (k, v) in meta {
-        hash.update([k.as_bytes(), b"\0", v.as_bytes(), b"\0"].concat());
-    }
-    hash.update(schema.as_bytes());
-    records.iter().for_each(|r| hash.update(r));
-    let sync: [u8; 16] = hash.finalize()[..16].try_into().expect("a SHA-256 has 32 bytes");
+    let body = records.concat();
+    let mut held: Vec<u8> = meta.iter().flat_map(|(k, v)| [k.as_bytes(), b"\0", v.as_bytes(), b"\0"].concat()).collect();
+    held.extend(schema.as_bytes());
+    held.extend(crate::crypto::sha256(&body));
+    let sync: [u8; 16] = crate::crypto::sha256(&held)[..16].try_into().expect("a SHA-256 has 32 bytes");
     let mut b = b"Obj\x01".to_vec();
     let header = [("avro.schema", schema.to_string()), ("avro.codec", "null".into())];
     long(&mut b, (header.len() + meta.len()) as i64);
@@ -854,7 +852,6 @@ fn ocf(schema: &str, meta: &[(&str, String)], records: &[Vec<u8>]) -> Vec<u8> {
     long(&mut b, 0);
     b.extend(sync);
     if !records.is_empty() {
-        let body = records.concat();
         long(&mut b, records.len() as i64);
         bytes(&mut b, &body);
         b.extend(sync);
