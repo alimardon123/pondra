@@ -72,6 +72,41 @@ pub fn names() -> String {
     n.join(", ")
 }
 
+/// Why `meta` can't be published as `format`, if it can't. Asked wherever publishing is asked for
+/// (`write::create_table`, `ALTER SHARE … ADD TABLE`) and refused there by name; the node's own
+/// `--publish` leaves such a table out with a notice. A table refused is never published
+/// (`delta::publish_named`): another engine would read rows that aren't the table's.
+pub fn refused(meta: &TableMeta, format: &str) -> Option<String> {
+    if !meta.file_format.is_empty() {
+        return Some(format!("its files are written in {} (file_format), and other engines read a published table's as Parquet", meta.file_format));
+    }
+    if meta.finish.is_some() {
+        return Some("its files hold partial rows, finished as they are read (an average, a variance, a HAVING)".into());
+    }
+    if meta.history.is_some() {
+        return Some("a history view's __start_at and __end_at are worked out as it is read".into());
+    }
+    let Some(view) = named(format) else { return Some(format!("{format} isn't a format Pondra publishes ({})", names())) };
+    let carried = view.carries;
+    // (a part is named by the value as its type shows it, an INET's address, which neither format's partition values hold)
+    let parted = meta.partition.as_deref().and_then(|p| crate::partition::Spec::parse(p).ok()).map_or(vec![], |s| s.columns().into_iter().map(str::to_string).collect());
+    if let Some((_, name, held)) = meta.live().filter(|(s, _, _)| parted.iter().any(|p| p == s)).find_map(|(s, n, _)| Some((s, n, meta.held_of(s).filter(|h| crate::column_types::stored(h).is_some())?))) {
+        return Some(format!("it is partitioned by {name}, an {}, whose parts {format} doesn't name yet", held.to_uppercase()));
+    }
+    let (s, name, t) = meta.live().filter(|(s, _, _)| !meta.marker(s)).find(|(_, _, t)| !carried(t))?;
+    let t = meta.held_of(s).filter(|h| crate::column_types::stored(h).is_some()).map_or_else(|| t.to_string(), str::to_uppercase); // (a FILE, not its struct)
+    Some(format!("{format} has no type for {name} ({t})"))
+}
+
+/// What a new table's maker is told when the node's `--publish` asks for a format `refused` says it
+/// can't be published in (it is left out of that format).
+pub fn left_out(name: &str, meta: &TableMeta) -> Option<String> {
+    let no: Vec<(String, String)> = crate::store::default_publish().into_iter().filter_map(|f| refused(meta, &f).map(|why| (f, why))).collect();
+    let (formats, mut whys): (Vec<String>, Vec<String>) = no.into_iter().unzip();
+    whys.dedup(); // (a view's reason is the same for both)
+    (!formats.is_empty()).then(|| format!("{name} isn't published as {}, though --publish asks for it: {}", formats.join(" or "), whys.join("; ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
