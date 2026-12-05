@@ -104,3 +104,20 @@ query I
 SELECT count(*) FROM tsp TABLESAMPLE 100%
 ----
 3
+
+# DuckDB's xor, skewness, kurtosis, entropy
+query II
+SELECT xor(5, 3), xor(-5, 3)
+----
+6 -8
+
+statement ok
+CREATE TABLE mom (x DOUBLE)
+
+statement ok
+INSERT INTO mom VALUES (1), (2), (4), (9)
+
+query RRR
+SELECT round(skewness(x), 6), round(kurtosis(x), 6), round(entropy(x), 6) FROM mom
+----
+1.330938 1.5 2.0
