@@ -170,6 +170,10 @@ FORMS = {
     "IN a list": "SELECT 2 IN [1, 2] AS a",
     "GLOB operator": "SELECT y GLOB 'p*' AS a FROM u",
     "TABLESAMPLE 100 PERCENT": "SELECT count(*) AS n FROM t TABLESAMPLE 100%",
+    "math: lcm, gcd, lgamma, round_even": "SELECT lcm(42, 57) AS l, gcd(12, 18) AS g, lgamma(2) AS lg, round_even(24.5, 0) AS r, roundbankers(25.5, 0) AS rb, round_even(2.345, 2) AS e",
+    "paths: path_join, parse_path, parse_filename": "SELECT path_join('dir', 'subdir', 'file') AS j, parse_path('path/to/file.csv', 'system') AS p, parse_filename('path/to/file.csv', true) AS f, parse_dirpath('path/to/file.csv') AS d",
+    "sizes, digests and escapes": "SELECT parse_formatted_bytes('16 KiB') AS b, parse_formatted_bytes('16 KB') AS k, md5_number_lower('abc') AS lo, md5_number_upper('abc') AS up, regexp_escape('https://duckdb.org') AS e",
+    "uuid and interval functions": "SELECT uuid_extract_version('019482e4-1441-7aad-8127-eec99573b0a0') AS v, normalized_interval(INTERVAL '40 days') AS i",
     "SHOW TABLES": "SHOW TABLES",  # (the current schema's names, after the forms above make theirs; a session's temp table is listed too on DuckDB)
 }
 
