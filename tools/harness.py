@@ -29565,6 +29565,9 @@ def sparksql():
         "sorted out": [r["name"] for r in rows(spark.sql("SELECT name FROM people ORDER BY d DESC"))] + [r["name"] for r in sql(A.port, "SELECT * FROM spark_sql('SELECT name FROM people ORDER BY d')")],
         "args": [r["id"] for r in rows(spark.sql("SELECT id FROM people WHERE id > :m ORDER BY id", args={"m": 2}))],
         "frame": rows(spark.sql("SELECT count(*) AS n FROM {d} WHERE `name` <> \"bob\"", d=spark.table("people"))),
+        # (a query over a DataFrame or a temporary view keeps its ORDER BY, as over a table: the names it reads come first)
+        "frame sorted": [[r["id"] for r in rows(spark.sql("SELECT id FROM {d} ORDER BY id DESC", d=spark.table("people")))],
+                         tried(lambda: (spark.table("people").createOrReplaceTempView("people_v"), [r["name"] for r in rows(spark.sql("SELECT name FROM people_v ORDER BY d DESC"))])[1])],
         "door": q("SELECT f, arrow_typeof(f) AS t FROM spark_sql('SELECT floor(CAST(2.5 AS DOUBLE)) AS f')"),
         # Casts to an integer: Spark's cut the fraction toward zero, Pondra's SQL rounds it (invariant 293).
         "spark cast": q("SELECT * FROM spark_sql('SELECT CAST(2.7 AS INT) AS a, CAST(-2.7 AS BIGINT) AS b, CAST(9007199254740993 AS BIGINT) AS c, 7 DIV 2 AS d')"),
@@ -29648,9 +29651,10 @@ def sparksql():
     checks["two lateral views cross, not pair"] = got["two"] == [{"id": 1, "a": 1, "b": 1}, {"id": 1, "a": 1, "b": 2}, {"id": 1, "a": 1, "b": 3}, {"id": 1, "a": 2, "b": 1}]
     checks["explode in the select list: named col, as Spark names it"] = got["explode"] == [{"col": 1}, {"col": 2}, {"col": 3}]
     checks["DIV, <=>, RLIKE, !"] = got["operators"] == [{"d": 3, "e": -3, "n": True, "r": True, "t": True}]
-    checks["a frame built on spark.sql composes; its ORDER BY is kept, by a column it leaves out too; args; {df}"] = \
+    checks["a frame built on spark.sql composes; its ORDER BY is kept, by a column it leaves out too, over a {df} and a temporary view too; args; {df}"] = \
         got["composed"] == [{"id": 1, "f": 2}, {"id": 4, "f": 7}] and got["sorted"] == [4, 3, 2, 1] \
-        and got["sorted out"] == ["dee", "ann", "cy", "bob", "bob", "cy", "ann", "dee"] and got["args"] == [3, 4] and got["frame"] == [{"n": 3}]
+        and got["sorted out"] == ["dee", "ann", "cy", "bob", "bob", "cy", "ann", "dee"] and got["args"] == [3, 4] and got["frame"] == [{"n": 3}] \
+        and got["frame sorted"] == [[4, 3, 2, 1], ["dee", "ann", "cy", "bob"]]
     checks["spark_sql('…') from any door, and a view over it"] = got["door"] == [{"f": 2, "t": "Int64"}] and got["view"] == [{"s": 6}]
     checks["refused by name: " + ", ".join(refused)] = "takes a query" in refused["a statement that isn't a query"] and "LATERAL VIEW inline" in refused["inline"] \
         and "over a join" in refused["a lateral view over a join"] \
