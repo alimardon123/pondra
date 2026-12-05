@@ -112,6 +112,8 @@ mod lateral_join;
 mod measure_query;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
 mod measures;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a measure at a changed context, AT (…): the front's pass)
+mod at;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the rows behind a number, written by the front's pass)
 mod behind;
 #[cfg(feature = "lake")] mod publish; // (a schema as a diagram or a model file: SHOW CREATE's publishers)
@@ -147,6 +149,7 @@ mod or_ranges;
 mod in_turn;
 mod few_groups;
 mod zeros_in;
+mod wrap_order;
 mod held;
 mod keys_below;
 mod late_rows;
@@ -207,6 +210,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod hilbert;
 #[cfg(feature = "lake")] mod partition;
 #[cfg(feature = "lake")] mod history;
+#[cfg(feature = "lake")] mod chosen; // (P1: the path each statement takes, pinned by tests/paths/choices.txt)
 #[cfg(feature = "lake")] mod ddl;
 #[cfg(feature = "lake")] mod apply;
 #[cfg(feature = "lake")] mod defaults;

@@ -348,7 +348,8 @@ def isnan(c):
 
 
 def sum(c):  # noqa: A001 (PySpark's names)
-    return _f("sum", c)
+    """The sum, as Spark's: a BIGINT's raises where it overflows (ANSI's ARITHMETIC_OVERFLOW), where the node's own wraps."""
+    return _f("sum", c, sql="spark_sum")
 
 
 def avg(c):

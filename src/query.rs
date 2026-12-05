@@ -1937,7 +1937,9 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     use crate::text::{mentions, split, PUBLIC};
     let reading = lake.state::<crate::readings::Readings>()?.begin(); // (from before its catalog is read: the files it lists stay while it reads, `readings.rs`)
     lake.caught_up().await?; // (a node that just started: not from an older catalog than its leader's)
-    let held = upto.is_none().then(crate::txn::repeatable).flatten(); // (REPEATABLE READ's snapshot: a table whose files moved past it is read as it was then, `table_read`)
+    // (REPEATABLE READ's snapshot: a table whose files moved past it is read as it was then, `table_read`; a write's read
+    // too, which names the snapshot as its read point: INSERT … SELECT, UPDATE, DELETE and MERGE, 12-04 audit H2)
+    let held = crate::txn::repeatable().filter(|s| upto.is_none_or(|u| u == *s));
     let upto = upto.or_else(crate::txn::snapshot); // (in a transaction: as of its snapshot, its writes over it)
     use datafusion::catalog::{CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider};
     // (a principal under `MAX_MEMORY`: its statements' memory through its own pool over the lake's, `users::capped_session`)
@@ -2100,7 +2102,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         if !listing && !there.as_ref().map_or_else(|| mentions(&text, &ns), |n| !n.is_empty()) {
             continue;
         }
-        let locked = crate::users::across(&other, &ns, scope).await.err().map(|e| e.to_string()); // (its own sign-in: `users::across`)
+        let locked = crate::users::across(lake, &other, &ns, scope).await.err().map(|e| e.to_string()); // (its own sign-in: `users::across`)
         let catalog = Arc::new(MemoryCatalogProvider::new());
         for s in crate::ddl::schemas(&other).await? {
             catalog.register_schema(&s, Arc::new(MemorySchemaProvider::new()))?;
@@ -2289,7 +2291,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             ctx.deregister_table(datafusion::common::TableReference::bare(n))?; // (files its views read: theirs, not tables to list)
         }
     }
-    if (listing || shows_columns(sql)) && !scope.whole() {
+    if (listing || shows_columns(sql) || crate::friendly::showing()) && !scope.whole() {
         shown(&ctx).await?; // (a table granted in part, as DESCRIBE or a listing shows it: the columns its user may read)
     }
     Ok(ctx)

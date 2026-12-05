@@ -29,10 +29,8 @@ pub fn router(app: App) -> Router {
         .route("/tier", post(tier_now))
         .route("/cluster/ddl", post(ddl))
         .route("/cluster/change", post(change))
-        .route("/cluster/txn", post(|State(app): State<App>, Json(c): Json<crate::txn::Commit>| async move {
-            let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
-            Ok::<_, E>(Json(crate::txn::commit_here(&app.lake, seq, &app.lock, c).await?))
-        }))
+        .route("/cluster/txn", post(txn))
+        .route("/cluster/txn/kept", post(txn)) // (one that makes, drops, alters or renames tables, or holds a keyed COPY's rows: `txn::Commit::kept`)
         .route("/cluster/checked", post(|State(app): State<App>, body: Bytes| async move {
             let seq = app.seq.clone().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
             let (table, src, batch) = crate::constraints::decode(body)?;
@@ -896,6 +894,7 @@ async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap,
     if !p.producer.is_empty() && p.seq == 0 {
         return Err(E(anyhow::anyhow!(crate::log::SEQ_FROM_1))); // (0 is "nothing yet": its batch would be taken for a retry)
     }
+    let name = &crate::path::table(&app.lake, name).await?; // (an agent's `t` is its branch's: step 6 piece 6d-2)
     let writer = crate::writer::Writer::open(app, None, name, crate::rules::How::Load, crate::writer::Ask::Load { deletes: false }).await?; // (the caller's rights first: `writer::may`)
     let (meta, rules) = (writer.meta(), writer.rules());
     let schema = rules.schema.clone(); // (rows come under SQL's names; the log keeps stored ones: ADR-022)
@@ -1118,6 +1117,12 @@ async fn create_view(State(app): State<App>, Path(name): Path<String>, Query(mut
 }
 
 /// An UPDATE, DELETE or MERGE a follower's SQL asked for (`change.rs`): `[sql, job]`.
+/// Leader: a transaction's writes from a follower, one commit (ADR-036 §5).
+async fn txn(State(app): State<App>, Json(c): Json<crate::txn::Commit>) -> Result<Json<Value>, E> {
+    let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
+    Ok(Json(crate::txn::commit_here(&app.lake, seq, &app.lock, c).await?))
+}
+
 async fn change(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json((sql, job, sent)): Json<(String, String, crate::change::Sent)>) -> Result<Json<Value>, E> {
     let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
     let _guard = app.lock.lock().await;

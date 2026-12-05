@@ -2239,6 +2239,31 @@ fn no_table(table: &str) -> anyhow::Error {
     crate::codes::coded("42P01", format!("no table {table} (CREATE TABLE {table} AS SELECT … makes one from a query)"))
 }
 
+/// The refusal of a write to another database's table that a grant here filters the rows of: its rows are written there,
+/// where the filter isn't checked (SQL's, and a row door's: `writer::Writer::open`).
+pub(crate) fn filtered_there(table: &str) -> anyhow::Error {
+    crate::codes::coded("0A000", format!("{table} is another database's: its rows are written there, so a filter on them in a grant here isn't checked: write them with a grant there"))
+}
+
+/// A row door's batch into another database's table (an agent's branch: step 6 piece 6d-2), through that database's
+/// leader's log, as an INSERT … VALUES into an attached lake goes (`prepare`): its producer and seq make a batch sent again
+/// a duplicate. Its ack once it is in, and in this node's reads of that database (`seen_there`). `meta`: the table's entry
+/// there, for its producer's mark (`log::mark_name`); `placed`: the order its rows were put by, which that leader checks
+/// (`log::placed_for`).
+pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta, batch: RecordBatch, src: Src, placed: Option<u64>) -> Result<crate::log::Ack> {
+    let mark = (!src.producer.is_empty()).then(|| producer_key(&crate::log::mark_name(&src, meta)));
+    let (ack, _) = tokio::sync::oneshot::channel();
+    let append = Append { table: table.into(), src, batch, ack, placed };
+    let out = deliver(&other.url, Some(Request::Flush(encode_flush(&pack(other, &[append]).await?)?.into())), "", false, &other.node).await?;
+    match mark {
+        Some(_) => seen_there(other, mark).await,
+        None => {
+            let _ = other.refresh().await; // (no mark to wait for: what this node reads of it, moved on)
+        }
+    }
+    Ok(crate::log::Ack { duplicate: out["duplicate"] == true, ..Default::default() })
+}
+
 /// A write to an attached lake is in this node's reads of it before it answers, as one here is
 /// (`seen_here`): our view of that lake follows its catalog every 250 ms, so the next statement
 /// could read it from before the write (`smoke.py`'s CREATE TABLE … AS SELECT into another
@@ -2337,7 +2362,12 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
             return Ok(out);
         }
     }
-    if let Some(note) = Box::pin(crate::txn::ddl_at_once(app, &stmt)).await? {
+    // (and an agent's write to its branch, another database's table: `txn::branch_at_once`, step 6 piece 6d-2 D)
+    let note = match Box::pin(crate::txn::ddl_at_once(app, &stmt)).await? {
+        Some(note) => Some(note),
+        None => crate::txn::branch_at_once(&stmt, &by.scope)?,
+    };
+    if let Some(note) = note {
         let out = Box::pin(crate::txn::at_once(run_listed(app, stmt, job, files, by))).await?;
         if out["exists"] != true && out["unchanged"] != true {
             crate::routines::heard(crate::answer::Notice::notice(note)); // (IF NOT EXISTS left the table as it was: nothing ran)
@@ -2460,7 +2490,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
             return crate::change::FILES.scope(files, crate::change::run(lake, seq, &sql, &job, &by.scope)).await;
         }
         if let Some(o) = &other {
-            crate::users::across_write(o, &attached_as(&stmt), &local, &stmt, &by.scope).await?; // (that lake's own sign-in)
+            crate::users::across_write(&app.lake, o, &attached_as(&stmt), &local, &stmt, &by.scope).await?; // (that lake's own sign-in)
         }
         let target = other.clone().unwrap_or_else(|| lake.arc());
         let (sql, sent) = crate::change::for_leader(lake, &target, &stmt.table(), &local, &sql, files, &by.scope).await?;
@@ -2476,9 +2506,9 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
     if let Some(other) = other {
         if crate::rights::asks(&stmt).1.iter().filter_map(|a| a.privilege()).any(|p| by.scope.rows_named(&p, &crate::auth::catalog_name(&stmt.table())).is_some()) {
-            return Err(crate::codes::coded("0A000", format!("{} is another database's: its rows are written there, so a filter on them in a grant here isn't checked: write them with a grant there", stmt.table())));
+            return Err(filtered_there(&stmt.table()));
         }
-        crate::users::across_write(&other, &attached_as(&stmt), &table, &stmt, &by.scope).await?; // (that lake's own sign-in)
+        crate::users::across_write(&app.lake, &other, &attached_as(&stmt), &table, &stmt, &by.scope).await?; // (that lake's own sign-in)
         let req = prepare(lake, &other, &table, &stmt, &job, files, &by.scope).await?;
         let mark = req.as_ref().and_then(|r| request_mark(r, &job));
         let out = deliver(&other.url, req, &job, false, &lake.node).await;
@@ -2870,7 +2900,7 @@ impl Request {
             Request::Ddl(d) => ("/cluster/ddl".into(), serde_json::to_vec(d)?),
             Request::Change(sql, job, sent) => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent))?),
             Request::Iceberg(c) => ("/cluster/iceberg".into(), serde_json::to_vec(c)?),
-            Request::Txn(c) => ("/cluster/txn".into(), serde_json::to_vec(c)?),
+            Request::Txn(c) => (if c.kept() { "/cluster/txn/kept" } else { "/cluster/txn" }.into(), serde_json::to_vec(c)?),
         })
     }
 
@@ -2882,7 +2912,7 @@ impl Request {
             Request::Ddl(_) => ("ddl".into(), self.http()?.1),
             Request::Change(..) => ("change".into(), self.http()?.1),
             Request::Iceberg(_) => ("iceberg".into(), self.http()?.1),
-            Request::Txn(_) => ("txn".into(), self.http()?.1),
+            Request::Txn(c) => (if c.kept() { "txn-kept" } else { "txn" }.into(), self.http()?.1),
         })
     }
 
@@ -2892,7 +2922,7 @@ impl Request {
             "flush" => Request::Flush(body),
             "iceberg" => Request::Iceberg(serde_json::from_slice(&body)?),
             "ddl" => Request::Ddl(serde_json::from_slice(&body)?),
-            "txn" => Request::Txn(serde_json::from_slice(&body)?),
+            "txn" | "txn-kept" => Request::Txn(serde_json::from_slice(&body)?),
             "change" => {
                 let (sql, job, sent): (String, String, crate::change::Sent) = serde_json::from_slice(&body)?;
                 Request::Change(sql, job, sent)
@@ -3274,7 +3304,7 @@ pub async fn post(node: &NodeState, addr: &str, r: &Request) -> Result<Value> { 
 /// (`auth::AS_USER`). Never to another lake's: it has users of its own.
 async fn post_as(node: &NodeState, addr: &str, r: &Request, user: Option<String>) -> Result<Value> {
     let (path, body) = r.http()?;
-    let mut call = crate::dial::Call::post(path, body).as_json();
+    let mut call = crate::dial::Call::post(path.clone(), body).as_json();
     if let Ok(k) = BEARER.try_with(|k| k.clone()) {
         call = call.bearer(k); // (a branch's key, sent as this request's own Authorization)
     }
@@ -3284,6 +3314,11 @@ async fn post_as(node: &NodeState, addr: &str, r: &Request, user: Option<String>
     let res = crate::dial::call(node, addr, call).await?;
     if res.status == 401 {
         bail!("the leader at {addr} asks for a sign-in: set PONDRA_TOKEN to one of the lake's tokens ({})", res.text().await?);
+    }
+    if res.status == 404 && res.sqlstate.is_none() {
+        // (no route: an older release, as in a rolling upgrade, which moves the leader last (ADR-039); it refuses a request it
+        // can't carry out whole rather than dropping what it doesn't know: `txn::Commit::kept`)
+        bail!("the leader at {addr} runs an older release, which doesn't take {path}: nothing was written; try again once it runs this one");
     }
     if !res.ok() {
         // (the leader's refusal keeps its SQLSTATE: a follower's client tells it apart as the leader's would)
@@ -3317,6 +3352,8 @@ fn summary(flush: bool, v: Value) -> Result<Value> {
     ensure!(!acks.iter().any(|a| a.refused), "the table has a UNIQUE constraint: it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader");
     ensure!(!acks.iter().any(|a| a.gone), "the table isn't there any more (renamed or dropped as this was sent)");
     ensure!(!acks.iter().any(|a| a.moved), crate::log::moved("its table")); // (`log::placed_for`)
+    // (a door's batch whose producer's last seq there isn't its `prev`: sent again in order by its client, not taken as in)
+    ensure!(!acks.iter().any(|a| a.conflict && !a.duplicate), "a batch came before the one its producer sent ahead of it: send them again in order");
     Ok(if acks.iter().all(|a| a.duplicate) { j!({"duplicate": true}) } else { j!({"committed": true}) })
 }
 

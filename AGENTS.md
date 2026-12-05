@@ -3364,6 +3364,21 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    a WAL file, so a one-off writer, an older release or a crashed leader's last commits shut it out whoever wrote them.
    Anything else, or any failure, opens SlateDB as before. The newest two are kept. Two round trips where SlateDB's open
    waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
+486. **A query wrapped whole answers in its own order** (`wrap_order.rs`, L2's doors' `AT` wrap). `SELECT * FROM (q) AS s`
+   or `SELECT * FROM (q) AT (…) AS s`, with nothing else around it, says q's ORDER BY again outside (a selected key by its
+   column, a position as it is, another key selected under `__pondra_order_N` and left out by `* EXCLUDE`), because
+   DataFusion drops a derived table's ORDER BY without a LIMIT. q keeps its own, so its LIMIT takes the same rows. Left as
+   it is where that can't be said outside (DISTINCT or a set operation with a key it doesn't select, a key naming one of
+   q's aliases inside an expression, WITH FILL, renamed columns). A front tree pass after the expander (a view named
+   alone), before `past_names`. `cargo test --lib wrap_order`
+487. **Every pinned statement takes the path `tests/paths/choices.txt` says** (`chosen.rs`, P1, step 8). The phase that
+   answered it (a key lookup, remembered, a run), here or spread (and the shuffle), and its plan's choices: each scan
+   (hot, a file format, the log tail; filtered, a dynamic filter (a join's keys, a top n's bound), a first n), join (kind, partition mode, whether it
+   filters its probe side), sort or top n, aggregate (its input's order) and operator of ours, without the numbers that
+   move from run to run, as a warm node takes it (the statements run until two runs agree, the hot columns they started
+   loading loaded and the answers they left remembered let go in between). Noted where each is made, only while `chosen::recorded` runs (one task-local lookup otherwise).
+   A change that flips one fails `every_statement_takes_its_pinned_path`, showing the flipped statements; review them,
+   then `PONDRA_BLESS=1` writes the file and its PR says why. New statements go in `tests/paths/statements.sql`.
 
 ```bash
 cargo build --release

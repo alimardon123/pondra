@@ -240,6 +240,11 @@
   "register.view"
  ],
  "extension_world": [
+  "describe: aggregates",
+  "describe: aggregates[].arguments",
+  "describe: aggregates[].name",
+  "describe: aggregates[].returns",
+  "describe: aggregates[].state",
   "describe: functions",
   "describe: functions[].arguments",
   "describe: functions[].columns",
@@ -260,6 +265,10 @@
   "pondra:clock/clock@1.0.0: now: func() -> s64",
   "pondra:log/log@1.0.0: enum level { debug, info, warn, error }",
   "pondra:log/log@1.0.0: write: func(level: level, message: string)",
+  "world extension-with-aggregates: export finish: func(name: string, states: list<u8>) -> result<list<u8>, string>",
+  "world extension-with-aggregates: export merge: func(name: string, states: list<u8>, partials: list<u8>) -> result<list<u8>, string>",
+  "world extension-with-aggregates: export update: func(name: string, states: list<u8>, rows: list<u8>) -> result<list<u8>, string>",
+  "world extension-with-aggregates: include extension",
   "world extension-with-statements: export statement: func(words: string, text: string) -> result<string, string>",
   "world extension-with-statements: include extension",
   "world extension-with-tables: export close: func(handle: u32)",

@@ -104,6 +104,7 @@ branch engine
 backup engine
 casts engine
 change engine
+chosen engine
 change_feed engine
 follow engine
 constraints engine
@@ -221,6 +222,7 @@ vars engine
 views engine
 view_when engine
 with_writes engine
+wrap_order engine
 write engine
 writer engine
 zeros_in engine
@@ -256,6 +258,7 @@ matches extensions:match_recognize
 pattern extensions:match_recognize
 mcp extensions:mcp
 measures extensions:semantic
+at extensions:semantic
 behind extensions:semantic
 publish extensions:semantic
 ossie extensions:semantic
