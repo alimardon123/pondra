@@ -178,10 +178,11 @@ impl ScalarUDFImpl for Pair {
 
 /// Jaro or Jaro-Winkler similarity over the texts' bytes, as strsim computes them.
 fn similarity(x: &str, y: &str, winkler: bool) -> f64 {
-    let (x, y) = (x.as_bytes().to_vec(), y.as_bytes().to_vec());
+    // (each byte as the one char of its value, so strsim's char measures count bytes)
+    let (x, y): (String, String) = (x.bytes().map(char::from).collect(), y.bytes().map(char::from).collect());
     match winkler {
-        true => strsim::generic_jaro_winkler(&x, &y),
-        false => strsim::generic_jaro(&x, &y),
+        true => strsim::jaro_winkler(&x, &y),
+        false => strsim::jaro(&x, &y),
     }
 }
 
