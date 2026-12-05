@@ -126,7 +126,16 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (`len` is a function of its own, a list's values or a string's characters, as DuckDB has it: `duck::len`)
         ("lcase", 1) => format!("lower({})", a[0]),
         ("ucase", 1) => format!("upper({})", a[0]),
-        ("mid", 2 | 3) => format!("substr({})", list(a)),
+        // (MySQL's: a start below 0 counts from the end, `mid('Sakila', -3)` is 'ila'; one before the first character, or 0,
+        // gives ''; a length below 0 gives '' too. Postgres's substr reads a start below 1 as cutting the length: 12-05 audit M7)
+        ("mid", 2 | 3) => {
+            let (s, p) = (&a[0], &a[1]);
+            let take = |from: String| match a.get(2) {
+                Some(n) => format!("substr({s}, {from}, greatest({n}, 0))"),
+                None => format!("substr({s}, {from})"),
+            };
+            format!("CASE WHEN {p} > 0 THEN {} WHEN -({p}) <= char_length({s}) AND {p} < 0 THEN {} ELSE '' END", take(p.to_string()), take(format!("char_length({s}) + ({p}) + 1")))
+        }
         ("locate", 2) => format!("strpos({}, {})", a[1], a[0]),
         ("replicate", 2) => format!("repeat({}, {})", a[0], a[1]),
         ("square", 1) => format!("power({}, 2)", a[0]),
@@ -137,9 +146,13 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("rlike", 2) => format!("regexp_like({}, {})", a[0], a[1]),
         ("editdistance", 2) => format!("levenshtein({}, {})", a[0], a[1]),
         ("to_varchar", 1) => format!("CAST({} AS VARCHAR)", a[0]),
-        ("div0", 2) => format!("CASE WHEN {1} = 0 THEN 0 ELSE {0} / {1} END", a[0], a[1]),
+        // (Snowflake's `/` divides whole numbers exactly, so `div0(1, 2)` is 0.5: the dividend as a double, 12-05 audit M7)
+        ("div0", 2) => format!("CASE WHEN {1} = 0 THEN 0 ELSE CAST({0} AS DOUBLE) / {1} END", a[0], a[1]),
         ("dayname", 1) => format!("to_char({}, '%A')", a[0]),
         ("n_unique", 1) => format!("count(DISTINCT {})", a[0]),
+        // (DuckDB's bitwise XOR as `(a | b) - (a & b)`: the bits the two share are their AND, and the XOR is what is left,
+        // exact for any two integers; `^` is Pondra's power, so the operator is not written)
+        ("xor", 2) => format!("(({0} | {1}) - ({0} & {1}))", a[0], a[1]),
         ("zeroifnull", 1) => format!("coalesce({}, 0)", a[0]),
         // (NULL matches NULL in DECODE, as Snowflake and Oracle have it)
         ("decode", n) if n >= 3 => {
@@ -215,8 +228,9 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (DuckDB's: ISO's day of the week, Monday 1 to Sunday 7; a whole match of a pattern; a moment from its parts,
         // the seconds with a fraction, or from microseconds since 1970)
         ("isodow", 1) => format!("CAST((CAST(date_part('dow', {}) AS BIGINT) + 6) % 7 + 1 AS BIGINT)", a[0]),
-        ("regexp_full_match", 2) => format!("regexp_like({}, concat('^(?:', {}, ')$'))", a[0], a[1]),
-        ("regexp_full_match", 3) => format!("regexp_like({}, concat('^(?:', {}, ')$'), {})", a[0], a[1], a[2]),
+        // (the whole text, `\A` to `\z`: `^` and `$` would be a line's in multi-line mode, 12-05 audit L8)
+        ("regexp_full_match", 2) => format!("regexp_like({}, concat('\\A(?:', {}, ')\\z'))", a[0], a[1]),
+        ("regexp_full_match", 3) => format!("regexp_like({}, concat('\\A(?:', {}, ')\\z'), {})", a[0], a[1], a[2]),
         ("make_timestamp", 1) => format!("to_timestamp_micros({})", a[0]),
         ("make_timestamp", 6) => format!(
             "(CAST(make_date({}, {}, {}) AS TIMESTAMP) + CAST({} AS BIGINT) * INTERVAL '1 hour' + CAST({} AS BIGINT) * INTERVAL '1 minute' + CAST(round(CAST({} AS DOUBLE) * 1000000) AS BIGINT) * INTERVAL '1 microsecond')",
@@ -518,11 +532,16 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(duck::age());
     ctx.register_udaf(duck::product());
     ctx.register_udaf(duck::histogram());
+    ctx.register_udaf(duck::moments4(duck::Which::Skewness));
+    ctx.register_udaf(duck::moments4(duck::Which::Kurtosis));
+    ctx.register_udaf(duck::moments4(duck::Which::KurtosisPop));
+    ctx.register_udaf(duck::entropy());
     ctx.register_udf(duck::struct_insert());
 }
 
 /// DuckDB's functions that its arguments' types decide (`len`, a list's or a string's; `epoch_ms`, both ways), or that DataFusion hasn't:
-/// `string_split_regex` (Postgres's `regexp_split_to_array`) and the aggregate `product`.
+/// `string_split_regex` (Postgres's `regexp_split_to_array`) and the aggregates `product`, `histogram`, `skewness`, `kurtosis`,
+/// `kurtosis_pop` and `entropy`.
 mod duck {
     use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, ListBuilder, MapArray, StringBuilder, StructArray, UInt64Array};
     use datafusion::arrow::buffer::OffsetBuffer;
@@ -551,6 +570,12 @@ mod duck {
     pub(super) fn age() -> ScalarUDF { ScalarUDF::new_from_impl(Age(Signature::any(2, Volatility::Immutable))) }
 
     pub(super) fn product() -> AggregateUDF { AggregateUDF::from(Product(Signature::numeric(1, Volatility::Immutable))) }
+
+    pub(super) fn moments4(which: Which) -> AggregateUDF {
+        AggregateUDF::from(Moments4 { which, signature: Signature::user_defined(Volatility::Immutable) })
+    }
+
+    pub(super) fn entropy() -> AggregateUDF { AggregateUDF::from(Entropy(Signature::any(1, Volatility::Immutable))) }
 
     /// `epoch_ms(moment)`, its milliseconds since 1970 (a BIGINT), and `epoch_ms(n)`, the moment n milliseconds after
     /// (a TIMESTAMP), as DuckDB has both.
@@ -723,13 +748,17 @@ mod duck {
             let DataType::Struct(pair) = entries.data_type() else { return exec_err!("histogram's entries are pairs") };
             Ok(Box::new(Counted { key: pair[0].data_type().clone(), counts: HashMap::new() }))
         }
-        fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
-            let list = |t: &DataType| DataType::List(Arc::new(Field::new_list_field(t.clone(), true)));
-            Ok(vec![
-                Arc::new(Field::new(format!("{}[keys]", args.name), list(args.input_fields[0].data_type()), true)),
-                Arc::new(Field::new(format!("{}[counts]", args.name), list(&DataType::UInt64), true)),
-            ])
-        }
+        fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> { Ok(counted_fields(args.name, args.input_fields[0].data_type())) }
+    }
+
+    /// A count-by-value's state, its values and their counts as two lists (`Counted` merges them): the one state
+    /// `histogram` and `entropy` keep.
+    fn counted_fields(name: &str, key: &DataType) -> Vec<FieldRef> {
+        let list = |t: &DataType| DataType::List(Arc::new(Field::new_list_field(t.clone(), true)));
+        vec![
+            Arc::new(Field::new(format!("{name}[keys]"), list(key), true)),
+            Arc::new(Field::new(format!("{name}[counts]"), list(&DataType::UInt64), true)),
+        ]
     }
 
     #[derive(Debug)]
@@ -784,6 +813,208 @@ mod duck {
             Ok(ScalarValue::Map(Arc::new(map)))
         }
         fn size(&self) -> usize { size_of::<Self>() + self.counts.keys().map(|k| k.size() + 8).sum::<usize>() }
+    }
+
+    /// Which of the moments DuckDB's `skewness(x)`, `kurtosis(x)` and `kurtosis_pop(x)` answer: the sample's skewness,
+    /// and the sample's and the population's kurtosis.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub(super) enum Which {
+        Skewness,
+        Kurtosis,
+        KurtosisPop,
+    }
+
+    impl Which {
+        fn name(self) -> &'static str {
+            match self {
+                Which::Skewness => "skewness",
+                Which::Kurtosis => "kurtosis",
+                Which::KurtosisPop => "kurtosis_pop",
+            }
+        }
+    }
+
+    /// DuckDB's `skewness(x)`, `kurtosis(x)` and `kurtosis_pop(x)`, as DuckDB 2.0 answers them
+    /// (src/core_functions/aggregate/distributive/{skew,kurtosis}.cpp): a DOUBLE of any number, NULLs left out, and NULL
+    /// where DuckDB's answer is NULL. The sums it keeps merge by adding.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Moments4 {
+        which: Which,
+        signature: Signature,
+    }
+
+    impl AggregateUDFImpl for Moments4 {
+        fn name(&self) -> &str { self.which.name() }
+        fn signature(&self) -> &Signature { &self.signature }
+        fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+            let n = self.which.name();
+            match types {
+                [t] if t.is_numeric() || t.is_null() => Ok(vec![DataType::Float64]),
+                [t] => plan_err!("{n}(x): x is a number, not {t}"),
+                _ => plan_err!("{n} takes one value: {n}(x)"),
+            }
+        }
+        fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Float64) }
+        fn accumulator(&self, _: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+            Ok(Box::new(Moments { which: self.which, sums: Sums::default() }))
+        }
+        fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+            Ok(["n", "sum", "sum_sqr", "sum_cub", "sum_four"]
+                .iter()
+                .map(|s| Arc::new(Field::new(datafusion::logical_expr::utils::format_state_name(args.name, s), DataType::Float64, false)))
+                .collect())
+        }
+    }
+
+    /// DuckDB's sums for a skewness or a kurtosis: the count, and the sums of the values, their squares, cubes and fourth
+    /// powers (`n`, `sum`, `sum_sqr`, `sum_cub` and `sum_four` in DuckDB's source).
+    #[derive(Debug, Default, Clone, Copy, PartialEq)]
+    struct Sums {
+        n: f64,
+        sum: f64,
+        sum_sqr: f64,
+        sum_cub: f64,
+        sum_four: f64,
+    }
+
+    impl Sums {
+        fn add(self, x: f64) -> Sums {
+            Sums {
+                n: self.n + 1.0,
+                sum: self.sum + x,
+                sum_sqr: self.sum_sqr + x * x,
+                sum_cub: self.sum_cub + x * x * x,
+                sum_four: self.sum_four + x * x * x * x,
+            }
+        }
+
+        fn merge(self, o: Sums) -> Sums {
+            Sums { n: self.n + o.n, sum: self.sum + o.sum, sum_sqr: self.sum_sqr + o.sum_sqr, sum_cub: self.sum_cub + o.sum_cub, sum_four: self.sum_four + o.sum_four }
+        }
+
+        /// DuckDB's answer for `which`: None where DuckDB's is NULL (too few values, or no spread). An answer that isn't
+        /// finite is the caller's error.
+        fn answer(self, which: Which) -> Option<f64> {
+            let Sums { n, sum, sum_sqr, sum_cub, sum_four } = self;
+            if n == 0.0 {
+                return None;
+            }
+            let temp = 1.0 / n;
+            // (the second central moment is `m2` times n: zero where every value is the same)
+            let spread = sum_sqr - sum * sum * temp;
+            match which {
+                Which::Skewness => {
+                    if n <= 2.0 {
+                        return None;
+                    }
+                    let p = (temp * spread).powi(3);
+                    if p < 0.0 {
+                        return None;
+                    }
+                    let div = p.sqrt();
+                    if div == 0.0 {
+                        return None;
+                    }
+                    let temp1 = (n * (n - 1.0)).sqrt() / (n - 2.0);
+                    Some(temp1 * temp * (sum_cub - 3.0 * sum_sqr * sum * temp + 2.0 * sum.powi(3) * temp * temp) / div)
+                }
+                Which::Kurtosis | Which::KurtosisPop => {
+                    // (the sample's kurtosis needs four values; the population's answers from two, as DuckDB's does)
+                    if which == Which::Kurtosis && n <= 3.0 {
+                        return None;
+                    }
+                    if spread == 0.0 {
+                        return None;
+                    }
+                    let m4 = temp * (sum_four - 4.0 * sum_cub * sum * temp + 6.0 * sum_sqr * sum * sum * temp * temp - 3.0 * sum.powi(4) * temp.powi(3));
+                    let m2 = temp * spread;
+                    if m2 <= 0.0 {
+                        return None;
+                    }
+                    match which {
+                        Which::Kurtosis => Some((n - 1.0) * ((n + 1.0) * m4 / (m2 * m2) - 3.0 * (n - 1.0)) / ((n - 2.0) * (n - 3.0))),
+                        _ => Some(m4 / (m2 * m2) - 3.0),
+                    }
+                }
+            }
+        }
+    }
+
+    /// One group's sums, and the moment they answer.
+    #[derive(Debug)]
+    struct Moments {
+        which: Which,
+        sums: Sums,
+    }
+
+    impl Accumulator for Moments {
+        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+            for x in values[0].as_primitive::<Float64Type>().iter().flatten() {
+                self.sums = self.sums.add(x);
+            }
+            Ok(())
+        }
+        fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+            let [n, sum, sum_sqr, sum_cub, sum_four] = [0, 1, 2, 3, 4].map(|i| states[i].as_primitive::<Float64Type>());
+            for r in 0..n.len() {
+                let other = Sums { n: n.value(r), sum: sum.value(r), sum_sqr: sum_sqr.value(r), sum_cub: sum_cub.value(r), sum_four: sum_four.value(r) };
+                self.sums = self.sums.merge(other);
+            }
+            Ok(())
+        }
+        fn state(&mut self) -> Result<Vec<ScalarValue>> {
+            let s = self.sums;
+            Ok([s.n, s.sum, s.sum_sqr, s.sum_cub, s.sum_four].map(|v| ScalarValue::Float64(Some(v))).to_vec())
+        }
+        fn evaluate(&mut self) -> Result<ScalarValue> {
+            let Some(answer) = self.sums.answer(self.which) else { return Ok(ScalarValue::Float64(None)) };
+            if !answer.is_finite() {
+                return Err(crate::codes::for_datafusion(crate::codes::coded("22003", format!("{} is out of range", self.which.name()))));
+            }
+            Ok(ScalarValue::Float64(Some(answer)))
+        }
+        fn size(&self) -> usize { size_of::<Self>() }
+    }
+
+    /// DuckDB's `entropy(x)`: the base-2 entropy of x's values, the sum of `(c/n) * log2(n/c)` over the distinct values,
+    /// c each one's count and n the count of all, NULLs left out; 0 over no value. It keeps the counts `histogram` does.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Entropy(Signature);
+
+    impl AggregateUDFImpl for Entropy {
+        fn name(&self) -> &str { "entropy" }
+        fn signature(&self) -> &Signature { &self.0 }
+        fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Float64) }
+        fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+            let key = args.expr_fields.first().map_or(DataType::Null, |f| f.data_type().clone());
+            Ok(Box::new(Bits(Counted { key, counts: HashMap::new() })))
+        }
+        fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> { Ok(counted_fields(args.name, args.input_fields[0].data_type())) }
+    }
+
+    /// Entropy's accumulator: the counts `Counted` keeps, read as the entropy of their values.
+    #[derive(Debug)]
+    struct Bits(Counted);
+
+    impl Accumulator for Bits {
+        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.0.update_batch(values) }
+        fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> { self.0.merge_batch(states) }
+        fn state(&mut self) -> Result<Vec<ScalarValue>> { self.0.state() }
+        fn evaluate(&mut self) -> Result<ScalarValue> {
+            // (the values in order, so the sum is the same whatever order the groups were counted in)
+            let (_, counts) = self.0.sorted();
+            let total: u64 = counts.iter().sum();
+            if total == 0 {
+                return Ok(ScalarValue::Float64(Some(0.0)));
+            }
+            let n = total as f64;
+            let bits = counts.iter().fold(0.0, |bits, &c| {
+                let c = c as f64;
+                bits + (c / n) * (n / c).log2()
+            });
+            Ok(ScalarValue::Float64(Some(bits)))
+        }
+        fn size(&self) -> usize { self.0.size() }
     }
 
     /// DuckDB's `struct_insert(s, b := 2)`, which `friendly` writes `struct_insert(s, 'b', 2)`: `s` with more fields.
@@ -1124,6 +1355,59 @@ mod tests {
         assert_eq!(crate::codes::of(&try_said("DATE_FORMAT(d, '%u')").unwrap_err()), "22023");
         assert_eq!(said("COUNTIF(s = 'paid')").unwrap(), "count(CASE WHEN s = 'paid' THEN 1 END)");
         assert!(call("timestampdiff", &[&Expr::Identifier("hour".into()), &Expr::Identifier("a".into()), &Expr::Identifier("b".into())]).unwrap_err().to_string().contains("date_diff('hour', a, b)"));
+    }
+
+    /// DuckDB's skewness, kurtosis, kurtosis_pop and entropy, as DuckDB 2.0 answers them.
+    #[test]
+    fn duckdbs_moments_and_entropy() {
+        use super::duck::Which;
+        use datafusion::arrow::array::{ArrayRef, Float64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::ScalarValue;
+        use datafusion::logical_expr::function::AccumulatorArgs;
+        use datafusion::logical_expr::Accumulator;
+        use std::sync::Arc;
+        // (one accumulator of `udf`, over a column of `typ`, fed `values` once, and its answer: a DOUBLE or NULL)
+        let answer = |udf: datafusion::logical_expr::AggregateUDF, typ: DataType, values: ArrayRef| -> Option<f64> {
+            let column = Arc::new(Field::new("x", typ, true));
+            let schema = Schema::empty();
+            let args = AccumulatorArgs {
+                return_field: Arc::new(Field::new("x", DataType::Float64, true)),
+                schema: &schema,
+                ignore_nulls: false,
+                order_bys: &[],
+                is_reversed: false,
+                name: "x",
+                is_distinct: false,
+                exprs: &[],
+                expr_fields: std::slice::from_ref(&column),
+            };
+            let mut acc = udf.accumulator(args).unwrap();
+            acc.update_batch(&[values]).unwrap();
+            match acc.evaluate().unwrap() {
+                ScalarValue::Float64(v) => v,
+                other => panic!("a DOUBLE, not {other:?}"),
+            }
+        };
+        let floats = |xs: &[Option<f64>]| -> ArrayRef { Arc::new(Float64Array::from(xs.to_vec())) };
+        let close = |got: Option<f64>, want: f64| got.is_some_and(|g| (g - want).abs() < 1e-9);
+        let four = || floats(&[Some(1.0), Some(2.0), Some(4.0), Some(9.0)]);
+        assert!(close(answer(super::duck::moments4(Which::Skewness), DataType::Float64, four()), 1.3309377322476703), "skewness");
+        assert!(close(answer(super::duck::moments4(Which::Kurtosis), DataType::Float64, four()), 1.5000000000000033), "kurtosis");
+        assert!(close(answer(super::duck::moments4(Which::KurtosisPop), DataType::Float64, four()), -0.9999999999999996), "kurtosis_pop");
+        let with_null = floats(&[Some(1.0), None, Some(2.0), Some(4.0), Some(9.0)]);
+        assert!(close(answer(super::duck::moments4(Which::Skewness), DataType::Float64, with_null), 1.3309377322476703), "NULLs are skipped");
+        assert_eq!(answer(super::duck::moments4(Which::Skewness), DataType::Float64, floats(&[Some(1.0), Some(2.0)])), None, "skewness of two values");
+        assert_eq!(answer(super::duck::moments4(Which::Kurtosis), DataType::Float64, floats(&[Some(1.0); 4])), None, "kurtosis of no spread");
+        assert!(close(answer(super::duck::moments4(Which::KurtosisPop), DataType::Float64, floats(&[Some(1.0), Some(2.0)])), -2.0), "kurtosis_pop of two");
+        assert!(close(answer(super::duck::entropy(), DataType::Float64, four()), 2.0), "entropy of four values");
+        let letters: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), Some("a"), Some("b"), None]));
+        assert!(close(answer(super::duck::entropy(), DataType::Utf8, letters), 0.9182958340544894), "entropy of text, NULL left out");
+        let none: ArrayRef = Arc::new(StringArray::from(Vec::<Option<&str>>::new()));
+        assert_eq!(answer(super::duck::entropy(), DataType::Utf8, none), Some(0.0), "entropy of no value");
+        // (xor as `(a | b) - (a & b)`: the bits the two share are taken out of their OR)
+        assert_eq!(said("xor(5, 3)").unwrap(), "((5 | 3) - (5 & 3))");
+        assert_eq!(said("XOR(-5, 3)").unwrap(), "((-5 | 3) - (-5 & 3))");
     }
 
     #[tokio::test]
