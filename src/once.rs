@@ -62,8 +62,8 @@ pub(crate) fn final_options(o: &Options, each: &str) -> Result<()> {
     if !o.expect.is_empty() {
         return Err(coded("0A000", format!("EMIT FINAL keeps {each}: put checks on a view of the rows before it")));
     }
-    if !(matches!(o.refresh, None | Some(Refresh::Incremental)) && o.lag_secs.is_none()) {
-        return Err(coded("0A000", format!("EMIT FINAL keeps {each}, from the rows as they come: not by key, run whole or with a lag")));
+    if !(matches!(o.refresh, None | Some(Refresh::Incremental)) && o.lag_secs.is_none() && o.moves.is_empty()) {
+        return Err(coded("0A000", format!("EMIT FINAL keeps {each}, from the rows as they come: not by key, run whole or on a schedule")));
     }
     Ok(())
 }
