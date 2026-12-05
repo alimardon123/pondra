@@ -126,6 +126,12 @@ pub fn ran_before_write(table: &str, ran: &str) -> String {
     format!("{ran} ran at once before this write to {table}, which this transaction made or renamed: ROLLBACK won't undo it")
 }
 
+/// The notice for a transaction's ALTER of `table`, a table its CREATE TABLE made under a hidden name and it then wrote
+/// (`txn::named_if_written`): what it ran at once first.
+pub fn ran_before_alter(table: &str, ran: &str) -> String {
+    format!("{ran} ran at once before this ALTER of {table}, which this transaction made and wrote: ROLLBACK won't undo it")
+}
+
 pub fn ran_at_once(word: &str) -> String {
     format!("{word} ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it")
 }

@@ -487,20 +487,12 @@ async fn opened(lake: &str, given: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Is `word` the command `c` with one letter left out, changed, or swapped with the next?
+/// Is `word` the command `c` mistyped, as `text::nearest` takes a name (one letter left out, changed, or swapped with the
+/// next, at the lengths a command has)? A word longer than the command is a name (`test2`), and so is one two letters
+/// short of it (`ser`); `sq`, `fun`: a short command's look-alike is as likely a lake's.
 fn mistyped(word: &str, c: &str) -> bool {
-    let (w, c): (Vec<char>, Vec<char>) = (word.chars().collect(), c.chars().collect());
-    if c.len() < 4 {
-        return false; // (`sq`, `fun`: a short name is as likely a lake's)
-    }
-    match c.len().checked_sub(w.len()) {
-        Some(0) => {
-            let off: Vec<usize> = (0..w.len()).filter(|&i| w[i] != c[i]).collect();
-            off.len() == 1 || (off.len() == 2 && off[1] == off[0] + 1 && w[off[0]] == c[off[1]] && w[off[1]] == c[off[0]])
-        }
-        Some(1) => (0..c.len()).any(|i| c[..i] == w[..i] && c[i + 1..] == w[i..]),
-        _ => false,
-    }
+    let (w, n) = (word.chars().count(), c.chars().count());
+    n >= 4 && w <= n && w + 1 >= n && crate::text::nearest(word, [c]) == Some(c)
 }
 
 async fn run() -> anyhow::Result<()> {
