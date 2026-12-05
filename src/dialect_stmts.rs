@@ -408,7 +408,7 @@ fn headed(s: &[Token]) -> Option<String> {
                 return Some(format!("SHOW {kinds} {how} is {whose}: SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back"));
             }
             let by = w(at + 1).filter(|_| is(at, "TABLES")).filter(|b| ["LIKE", "IN", "FROM"].contains(&b.as_str()))?;
-            Some(format!("SHOW TABLES {by} … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists them all, and SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ord%' picks"))
+            Some(format!("SHOW TABLES {by} … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists the current schema's tables, SHOW ALL TABLES every schema's, and SELECT name FROM pondra.tables WHERE schema = 'public' AND name LIKE 'ord%' picks"))
         }
         "CREATE" => {
             let at = if is(1, "OR") && is(2, "REPLACE") { 3 } else { 1 };
@@ -459,7 +459,7 @@ mod tests {
         assert!(said("EXPLAIN EXTENDED SELECT 1").starts_with("EXPLAIN EXTENDED is Spark's: write EXPLAIN VERBOSE query"));
         assert!(said("EXPLAIN USING TEXT SELECT 1").starts_with("EXPLAIN USING TEXT is Snowflake's"));
         assert!(said("explain format=json select 1").starts_with("EXPLAIN FORMAT=JSON is MySQL's: write EXPLAIN FORMAT pgjson query"));
-        assert!(said("SHOW TABLES LIKE 'ORD%' IN SCHEMA PUBLIC").contains("information_schema.tables"));
+        assert!(said("SHOW TABLES LIKE 'ORD%' IN SCHEMA PUBLIC").contains("pondra.tables WHERE schema = 'public' AND name LIKE 'ord%'"));
         assert!(said("SHOW TABLES IN default LIKE 'orders*'").starts_with("SHOW TABLES IN …"));
         assert_eq!(said("SHOW TABLES DROPPED IN sales"), "SHOW TABLES DROPPED is Databricks': SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back");
         assert!(said("show terse tables history in schema sales").starts_with("SHOW TABLES HISTORY is Snowflake's: SELECT * FROM pondra.dropped"));
