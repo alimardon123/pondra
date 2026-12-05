@@ -85,9 +85,37 @@ print(db.sql(f"SELECT item, price FROM cheap AT (VERSION => {v}) ORDER BY item")
 [{'item': 'cake', 'price': 4.0}, {'item': 'tea', 'price': 3.5}]
 ```
 
-A table the view itself reads `AT (…)` keeps its own moment. A view of files or a topic, which keep no
-past, is refused, naming them, and so is a view over another lake's table read by this lake's version:
-read that one `AT (TIMESTAMP => …)`.
+A subquery and a CTE are read as they were the same way, with `AT (…)` after them:
+
+```python
+print(db.sql(f"SELECT count(*) AS n FROM (SELECT item FROM prices WHERE price < 5) AT (VERSION => {v}) AS q").rows())
+print(db.sql(f"WITH c AS (SELECT item FROM prices WHERE price < 5) SELECT count(*) AS n FROM c AT (VERSION => {v})").rows())
+```
+
+```text
+[{'n': 2}]
+[{'n': 2}]
+```
+
+A table the view, subquery or CTE itself reads `AT (…)` keeps its own moment. One that reads files or
+a topic, which keep no past, is refused, naming them, and so is one over another lake's table read by
+this lake's version: read that one `AT (TIMESTAMP => …)`.
+
+A whole database can be read as it was, under a name of its own. `ATTACH` it `AT (…)`, by its name
+(this one's is `current_database()`): its tables and views are then read at that moment by their names
+under the new one, beside the tables as they are. A table made after that moment isn't there, nothing
+can be written into it, and `DETACH` lets it go:
+
+```python
+here = db.sql("SELECT current_database() AS d").rows()[0]["d"]
+db.sql(f"ATTACH {here} AS before_tea AT (VERSION => {v})")
+print(db.sql("SELECT item, price FROM before_tea.prices ORDER BY item").rows())
+db.sql("DETACH before_tea")
+```
+
+```text
+[{'item': 'cake', 'price': 4.0}, {'item': 'tea', 'price': 3.5}]
+```
 
 A keyed table is read as it was too. Its merges keep each key's newest row in its files, and put the
 versions they replace in history files of its own, which `AT` and `RESTORE` read:
@@ -111,6 +139,26 @@ view, which keeps every version already. `AT` reads only this lake's own tables:
 node of that lake. With [`PONDRA_KEYED_PAST`](/pondra/reference/environment/) set to `0`, no keyed table
 keeps its past.
 </Aside>
+
+A client can read a whole query as of one moment, so every table it reads is read at that commit. In
+Python, `db.at(version=5)` (or `timestamp=…`, or `offset=-30`) gives a handle with `sql()` and `table()`; in
+JavaScript, `db.at({ version: 5 })`; in the CLI, `--at` (`--at -30` for 30 seconds back). A statement (an `INSERT`, a `SHOW`) is refused.
+
+```python
+print(db.at(version=v).sql("SELECT item, price FROM prices ORDER BY item").rows())
+```
+
+```js
+import { connect } from "pondra";
+const db = connect("http://localhost:8080");
+const [{ v }] = await db.sql("SELECT min(_version) AS v FROM prices");  // (the commit that first wrote prices)
+console.log(await db.at({ version: v }).sql("SELECT item, price FROM prices ORDER BY item"));
+```
+
+```sh
+v=$(pondra sql --lake lake --format csv "SELECT min(_version) AS v FROM prices" | tail -1)
+pondra sql --lake lake --at "$v" "SELECT item, price FROM prices ORDER BY item"
+```
 
 ## Put back what a change did
 

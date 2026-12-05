@@ -22,7 +22,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use crate::text::{first_word, head, ident, object};
 use crate::file_formats::{TableFileFormat, TableWriter};
 pub(crate) use crate::rules::fit::{by_position, implicit};
@@ -700,6 +699,22 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     // A view's key facts in its list, and ALTER VIEW … ADD | DROP CONSTRAINT (ADR-065 §2), which the parser doesn't take.
     if let Some(s) = crate::facts::parse(sql) {
         return Some(s);
+    }
+    // CREATE MATERIALIZED VIEW v … SCHEDULE '…' | AFTER task, … AS: when it moves (M17), which the parser doesn't take.
+    const MOVES: &str = "CREATE MATERIALIZED VIEW v SCHEDULE '1 minute' | AFTER task AS SELECT …";
+    match crate::view_when::strip(sql) {
+        Ok(Some((rest, when))) => {
+            return Some(match parse(&rest) {
+                Some(Stmt::Ddl(mut d)) if d.len() == 1 => match when.iter().all(|(k, v)| expect_in(&mut d[0], k, v)) { // (`view_when::strip`'s options)
+                    true => Stmt::Ddl(d),
+                    false => Stmt::Invalid(MOVES.into()),
+                },
+                Some(Stmt::Ddl(_)) | None => Stmt::Invalid(MOVES.into()),
+                Some(other) => other,
+            });
+        }
+        Ok(None) => {}
+        Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
     }
     // CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…) ON VIOLATION DROP ROW, …): its
     // expectations (ADR-036 §2), which the parser doesn't take.
@@ -2923,7 +2938,7 @@ impl Request {
 
 /// Leader: record one request (from the inbox, or a `pondra sql` leading for a moment). What it plans is the node's own
 /// (`Principal::node()`): a guest's request through the inbox, which its own node planned for its asker, or the program's.
-pub async fn handle(lake: &Lake, seq: &Sequencer, lock: &Mutex<()>, req: Request) -> Result<Value> {
+pub async fn handle(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLock, req: Request) -> Result<Value> {
     let by = &crate::auth::Principal::node();
     if crate::backup::frozen(lake) && !crate::backup::allowed(&req) {
         return Err(crate::backup::refused(Some(&lake.url))); // (a backup takes its runs and its clones' pins: ADR-070)
@@ -3020,6 +3035,7 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
     let (lake, lock) = (&app.lake, app.seq.is_some().then_some(&*app.lock));
     let mut out = j!({});
     for mut d in ddls {
+        crate::attach_at::into(lake, &d).await?; // (`DROP TABLE nov1.t`, a database at a moment's: 25006, not "no table")
         crate::branch::door(lake, &mut d, by).await?;
         out = match &d {
             crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => crate::backup::statement(lake, lock, d.clone(), &by.scope).await?,
@@ -3231,7 +3247,7 @@ pub async fn reserve(lake: &Lake) -> Option<crate::log::Reserved> {
 /// Send a request to the leader over HTTP.
 /// A DDL statement on the leader, under the lake's lock; REFRESH takes it itself, once it has read
 /// its base (`branch::refresh`), and REFRESH MATERIALIZED VIEW waits without it for the view's run.
-pub async fn ddl_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &Mutex<()>, d: crate::ddl::Ddl, by: &crate::auth::Principal) -> Result<Value> {
+pub async fn ddl_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, d: crate::ddl::Ddl, by: &crate::auth::Principal) -> Result<Value> {
     match d {
         crate::ddl::Ddl::Refresh { database, tables } => crate::branch::refresh(lake, seq, lock, database, tables, by).await,
         crate::ddl::Ddl::SetLocation { database, to } => crate::memory::set_location(lake, &database, &to, &by.scope).await, // (copies outside the lake's lock: `memory.rs`)
@@ -3375,7 +3391,7 @@ async fn led(dir: &str, term: u64, req: &mut Option<Request>, node: &Arc<NodeSta
         let _ = lake.cat.close().await; // (refused, it leads nothing: no writer of ours stays for the next leader to fence)
         return Err(e);
     }
-    let (seq, lock) = (Sequencer::start(lake.clone(), None).await?, Mutex::new(()));
+    let (seq, lock) = (Sequencer::start(lake.clone(), None).await?, crate::lake_lock::LakeLock::default());
     let out = match req.take() {
         Some(r) => {
             let flush = matches!(r, Request::Flush(_));

@@ -68,6 +68,7 @@ keep_parquet catalog
 kv catalog
 lake_files catalog
 lake_scan catalog
+lake_lock catalog
 log catalog
 manifest catalog
 members catalog
@@ -157,6 +158,7 @@ late_rows engine
 layout engine
 learned engine
 lifted engine
+type_names engine
 literals engine
 locks engine
 median engine
@@ -171,6 +173,7 @@ page_records engine
 pages engine
 panics engine
 past engine
+attach_at engine
 past_names engine
 view_check engine
 path engine
@@ -197,6 +200,7 @@ join_filters engine
 skew engine
 spill engine
 node_metrics engine
+each_node engine
 spmd engine
 statement engine
 statements engine
@@ -208,12 +212,14 @@ signin engine
 tasks engine
 temp engine
 tier engine
+top engine
 txn engine
 types engine
 undrop engine
 users engine
 vars engine
 views engine
+view_when engine
 with_writes engine
 write engine
 writer engine

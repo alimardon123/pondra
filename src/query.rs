@@ -2086,12 +2086,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         ctx.register_table(datafusion::common::TableReference::bare(name.clone()), named(&ctx, view, &meta, false)?)?; // (another engine's names for its columns)
     }
     for name in crate::past_names::names(&text) {
-        let (table, t, attached) = match crate::past::view(lake, &name, scope).await? {
-            Some(v) => (v.name.clone(), view_at(lake, &ctx, &v, upto, named_sys, scope, &asked).await?, false), // (`v AT (…)`: V4)
-            None => crate::past::table(lake, &ctx, &name, upto, named_sys, scope, false).await?, // (`t AT (…)`: ADR-043)
-        };
-        let t = if attached { across(scope, &table, t, false, &None, &asked) } else { guarded(scope, &table, t, false, &asked) }; // (an attached lake's: the grants naming it)
-        if let Some(t) = t {
+        if let Some(t) = at_read(lake, &ctx, &name, upto, named_sys, scope, &asked, false).await? {
             ctx.register_table(datafusion::common::TableReference::bare(name), t)?;
         }
     }
@@ -2157,12 +2152,61 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             catalog.schema(s).expect("registered").register_table(t.to_string(), view)?;
         }
     }
+    // (a database as it was at a moment, attached by a name of its own, `ATTACH shop AS shop_nov1 AT (…)`: what the statement
+    // names there read as `shop.t AT (…)` reads it, `attach_at.rs`. Looked for only when it names something by a database's
+    // or a schema's name, or lists)
+    if listing || mentioned.as_ref().is_none_or(|m| m.tables.iter().any(|t| t.schema().is_some())) {
+        for (ns, m) in crate::attach_at::all(lake).await? {
+            let there = mentioned.as_ref().map(|m| names_in(&ns, &m.tables));
+            if !listing && !there.as_ref().map_or_else(|| mentions(&text, &ns), |n| !n.is_empty()) {
+                continue;
+            }
+            let of = match crate::ddl::database(lake, &m.of).await {
+                Ok(Some(of)) => of,
+                _ if listing => continue,
+                Ok(None) => return Err(crate::codes::coded("3D000", format!("{ns} is {} as it was at {}, and no database {} is attached now", m.of, m.said(), m.of))),
+                Err(e) => return Err(e),
+            };
+            let named = |n: &str| listing || there.as_ref().map_or_else(|| mentions(&text, n), |t| t.contains(&n.to_lowercase()));
+            let mut names = vec![];
+            for (key, raw) in of.cat.scan_raw("t/", "t0").await? {
+                // (a table made after the moment isn't there)
+                if !crate::sys::hidden(&key[2..]) && named(&key[2..]) && crate::past::there(&*of.cat.parsed(&key, &raw)?, m.when) {
+                    names.push(key[2..].to_string());
+                }
+            }
+            names.extend(of.cat.scan_raw("q/", "q0").await?.into_iter().map(|(k, _)| k[2..].to_string()).filter(|n| named(n)));
+            let catalog = Arc::new(MemoryCatalogProvider::new());
+            for s in crate::ddl::schemas(&of).await? {
+                catalog.register_schema(&s, Arc::new(MemorySchemaProvider::new()))?;
+            }
+            let old = default.schema(&ns).is_none();
+            if old {
+                default.register_schema(&ns, Arc::new(MemorySchemaProvider::new()))?;
+            }
+            let home = crate::ddl::lake_name(lake);
+            for name in names {
+                let read = match at_read(lake, &ctx, &m.read(&home, &name)?, upto, named_sys, scope, &asked, false).await {
+                    Ok(read) => read,
+                    Err(_) if listing => continue,
+                    Err(e) => return Err(e.context(format!("{ns}.{name}: {}.{name} as it was at {}", m.of, m.said()))),
+                };
+                let Some(view) = read else { continue }; // (one its reader may not see: not there, as a plain read's)
+                let (s, t) = split(&name);
+                if old && s == PUBLIC {
+                    default.schema(&ns).expect("registered").register_table(t.to_string(), view.clone())?;
+                }
+                catalog.schema(s).expect("registered").register_table(t.to_string(), view)?;
+            }
+            ctx.register_catalog(ns.clone(), catalog);
+        }
+    }
     if (crate::runs::mentioned(&text) || !crate::lists::mentioned(&text).is_empty()) && default.schema("pondra").is_none() {
         // (`pondra.runs`, `pondra.routines`, `pondra.tasks`, the lists; a lake's own schema called pondra is one made before 0.80, which wins as it did: 0.80 refuses a new one, 42939)
         use datafusion::catalog::SchemaProvider;
         let system = Arc::new(MemorySchemaProvider::new());
         let process = crate::node_metrics::sees_process(lake, scope).await; // (the process's samples in `pondra.metrics`: whoever runs the nodes')
-        for (name, table) in crate::runs::tables(lake, scope, &text).await?.into_iter().chain(crate::users::tables(lake, scope).await?).chain(crate::objects::tables(lake, &text, scope).await?).chain(crate::copy::tables(lake, &text, scope).await?).chain(crate::lists::tables(&text, lake, process)?) {
+        for (name, table) in crate::runs::tables(lake, scope, &text).await?.into_iter().chain(crate::users::tables(lake, scope).await?).chain(crate::objects::tables(lake, &text, scope).await?).chain(crate::copy::tables(lake, &text, scope).await?).chain(crate::each_node::tables(&text, lake, process)?) {
             system.register_table(name.into(), table)?;
         }
         let runs = match lake.cat.meta(&crate::store::table_key(crate::runs::TABLE)).await? {
@@ -2190,7 +2234,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             }
             system.register_table("history".into(), history)?;
         }
-        if text.to_lowercase().contains("pondra.expectations") {
+        if crate::find::names(&text, "pondra", "expectations") {
             // (its name until 12-02: the checks of tables too, later, so `pondra.checks`, M19)
             return Err(crate::codes::coded("42P01", "pondra.expectations is pondra.checks now: a row per check, with its object, rule, condition, on_violation and failed_rows"));
         }
@@ -2376,15 +2420,37 @@ fn merging_a_sort(e: &anyhow::Error) -> bool {
     words.contains("SortPreservingMergeExec") || words.contains("ExternalSorterMerge")
 }
 
-/// A view read at a moment (`past::view`): its query planned over the tables in it as they were, each registered for
-/// that as a view's tables are, by the grants naming it or, where its reader holds none, for the view alone
-/// (`session_reading`'s `unlisted`), and taken out after.
+/// A table (`t AT (…)`: ADR-043), a view or a query (`v AT (…)`, `(SELECT …) AT (…)`: V4) as it was, by its name
+/// `"at:…"`, guarded as a plain read of it is: an attached lake's by the grants naming it; None when its reader may not
+/// see it at all. `inside`: one a view or a query read at a moment reads, which is there for it however its reader is
+/// granted, and refused when read (`session_reading`'s `unlisted`). A query's is guarded table by table (`view_at`).
+#[allow(clippy::too_many_arguments)]
+fn at_read<'a>(lake: &'a Lake, ctx: &'a SessionContext, name: &'a str, upto: Option<u64>, sys: bool, scope: &'a crate::rights::Scope, asked: &'a Arc<str>, inside: bool) -> futures::future::BoxFuture<'a, Result<Option<Arc<dyn TableProvider>>>> {
+    Box::pin(async move {
+        let (table, t, attached) = match crate::past::view(lake, name, scope, inside).await? {
+            Some(v) if v.query => return Ok(Some(view_at(lake, ctx, &v, upto, sys, scope, asked).await?)),
+            Some(v) => (v.name.clone(), view_at(lake, ctx, &v, upto, sys, scope, asked).await?, false),
+            None => crate::past::table(lake, ctx, name, upto, sys, scope, inside).await?,
+        };
+        let seen = if attached { across(scope, &table, t.clone(), false, &None, asked) } else { guarded(scope, &table, t.clone(), false, asked) };
+        Ok(match (seen, inside) {
+            (Some(t), _) => Some(t),
+            (None, true) => Some(Arc::new(Guarded { inner: t, name: table, columns: None, why: None, shown: false, asked: asked.clone(), rows: None })),
+            (None, false) => None,
+        })
+    })
+}
+
+/// A view or a query read at a moment (`past::view`): its query planned over the tables in it as they were, each
+/// registered for that as `at_read` reads it, and taken out after. Each is read before any is registered, so one read
+/// at a moment of its own in it, which registers its own for itself, takes out none of these.
 async fn view_at(lake: &Lake, ctx: &SessionContext, v: &crate::past::ViewAt, upto: Option<u64>, sys: bool, scope: &crate::rights::Scope, asked: &Arc<str>) -> Result<Arc<dyn TableProvider>> {
     use datafusion::common::TableReference;
+    let mut read = vec![];
     for name in &v.inside {
-        let (table, t, attached) = crate::past::table(lake, ctx, name, upto, sys, scope, true).await?;
-        let seen = if attached { across(scope, &table, t.clone(), false, &None, asked) } else { guarded(scope, &table, t.clone(), false, asked) };
-        let t = seen.unwrap_or_else(|| Arc::new(Guarded { inner: t, name: table, columns: None, why: None, shown: false, asked: asked.clone(), rows: None }));
+        read.push(at_read(lake, ctx, name, upto, sys, scope, asked, true).await?.expect("one read inside is there"));
+    }
+    for (name, t) in v.inside.iter().zip(read) {
         ctx.register_table(TableReference::bare(name.clone()), t)?;
     }
     let planned = self::sql(ctx, &crate::sys::planned(&v.sql)?).await;

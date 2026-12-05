@@ -31,13 +31,15 @@ pub fn rest() -> axum::Router<crate::app::App> {
     let endpoints = ["GET /v1/{prefix}/namespaces", "POST /v1/{prefix}/namespaces", "GET /v1/{prefix}/namespaces/{namespace}", "HEAD /v1/{prefix}/namespaces/{namespace}", "DELETE /v1/{prefix}/namespaces/{namespace}",
         "GET /v1/{prefix}/namespaces/{namespace}/tables", "POST /v1/{prefix}/namespaces/{namespace}/tables", "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
         "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-        "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/tables/rename", "POST /v1/{prefix}/transactions/commit"];
+        "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/tables/rename", "POST /v1/{prefix}/transactions/commit", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/plan", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/tasks"];
     axum::Router::new()
-        .route("/v1/config", get(move || async move { axum::Json(json!({"defaults": {}, "overrides": {}, "endpoints": endpoints})) }))
+        .route("/v1/config", get(move || async move { axum::Json(json!({"defaults": {"scan-planning-mode": "server"}, "overrides": {}, "endpoints": endpoints})) }))
         .route("/v1/namespaces", get(namespaces).post(create_namespace))
         .route("/v1/namespaces/{ns}", get(namespace).head(namespace).delete(drop_namespace))
         .route("/v1/namespaces/{ns}/tables", get(tables).post(create))
         .route("/v1/namespaces/{ns}/tables/{table}", get(load).head(load).post(update).delete(drop_table))
+        .route("/v1/namespaces/{ns}/tables/{table}/plan", post(plan))
+        .route("/v1/namespaces/{ns}/tables/{table}/tasks", post(tasks))
         .route("/v1/tables/rename", post(rename))
         .route("/v1/transactions/commit", post(transaction))
 }
@@ -626,8 +628,42 @@ async fn load(axum::extract::State(app): axum::extract::State<crate::app::App>, 
     // metadata table `files` of `t`, as Spark does)
     let no_table = || missing(&format!("table {}.{table}", ns.replace('\u{1f}', ".")), "NoSuchTableException");
     let (_, lake, schema) = space(&app, &ns, &who.scope).await.map_err(|_| no_table())?;
-    crate::rights::may_here(crate::rights::Action::SelectAll, crate::rights::Object::Table(&crate::text::join(&schema, &table))).map_err(|e| exception(crate::codes::of(&e), crate::ext::said(&e), Doing::Other))?; // (a user's: an engine reads the whole files; one it doesn't know of is no such table, `Scope::knows`)
+    may_read(&crate::text::join(&schema, &table))?;
     Ok(axum::Json(crate::iceberg::served(&lake, &crate::text::join(&schema, &table), app.retain_ms).await.map_err(|_| no_table())?))
+}
+
+/// May the caller read table `name` through this door? A user's right to all of it: an engine reads the whole files (one
+/// it doesn't know of is no such table, `Scope::knows`).
+fn may_read(name: &str) -> Result<(), Refusal> {
+    crate::rights::may_here(crate::rights::Action::SelectAll, crate::rights::Object::Table(name)).map_err(|e| exception(crate::codes::of(&e), crate::ext::said(&e), Doing::Other))
+}
+
+/// `POST …/tables/{table}/plan`: a scan's files, from the catalog (`iceberg::plan`). /v1/config asks clients to plan on the
+/// server (`scan-planning-mode`), so one that can reads no manifest; a client's own setting turns it off.
+async fn plan(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, body: bytes::Bytes) -> Reply {
+    let (lake, name) = scanned(&app, &who, &ns, &table).await?;
+    let asked: Value = match body.is_empty() {
+        true => json!({}),
+        false => serde_json::from_slice(&body).map_err(|e| bad(format!("the scan: {e}")))?,
+    };
+    Ok(axum::Json(crate::iceberg::plan(&lake, &name, &asked).await.map_err(door)?))
+}
+
+/// `POST …/tables/{table}/tasks`: a page of a big plan, by the token its answer gave (`iceberg::fetched`).
+async fn tasks(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, body: bytes::Bytes) -> Reply {
+    let (lake, name) = scanned(&app, &who, &ns, &table).await?;
+    let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the fetch: {e}")))?;
+    let token = asked["plan-task"].as_str().ok_or_else(|| bad("a fetch of scan tasks names its plan-task".into()))?;
+    Ok(axum::Json(crate::iceberg::fetched(&lake, &name, token).await.map_err(door)?))
+}
+
+/// A table a scan is planned of: its lake and its name there, once the caller may read it whole (`may_read`).
+async fn scanned(app: &crate::app::App, who: &crate::auth::Principal, ns: &str, table: &str) -> Result<(std::sync::Arc<Lake>, String), Refusal> {
+    let no_table = || missing(&format!("table {}.{table}", ns.replace('\u{1f}', ".")), "NoSuchTableException");
+    let (_, lake, schema) = space(app, ns, &who.scope).await.map_err(|_| no_table())?;
+    let name = crate::text::join(&schema, table);
+    may_read(&name)?;
+    Ok((lake, name))
 }
 
 /// `POST /v1/namespaces/{ns}/tables/{table}`: another engine's commit. Its files become the
