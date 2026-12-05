@@ -1440,15 +1440,18 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
     let (mut sizes, mut last): (HashMap<usize, Vec<Vec<Vec<u64>>>>, Last) = (HashMap::new(), vec![]);
     let (mut hosts, mut adapts): (Vec<String>, HashMap<usize, crate::skew::Adapt>) = (nodes.to_vec(), HashMap::new());
     let mut keyed: HashMap<usize, crate::join_filters::Sent> = HashMap::new(); // (a join's build keys, for its probe step in a later run of steps)
-    for steps in segments(&job.joins, n) {
-        for step in steps.clone() {
+    let mut ran: Vec<usize> = vec![]; // (the steps of this run and the runs before it, in order)
+    for steps in &job.runs {
+        ran.extend(steps);
+        ran.sort_unstable();
+        for &step in steps {
             adapts.insert(step, adapted(lake, job, step, &sizes, in_store, &keyed));
         }
         // (in step, then member, order: what each member sent to each member's partitions, by step, as the stepped run keeps it)
-        let cells: Vec<(usize, usize)> = steps.clone().flat_map(|step| (0..nodes.len()).map(move |i| (step, i))).collect();
+        let cells: Vec<(usize, usize)> = steps.iter().flat_map(|&step| (0..nodes.len()).map(move |i| (step, i))).collect();
         let shuffles: Vec<Slice> = cells.iter().map(|&(step, i)| part(nodes, slices, i, step, &hosts, &adapts[&step], false)).collect();
         let runs = cells.iter().zip(&shuffles).map(|(&(_, i), s)| once(lake, nodes, mine, i, &hosts, s, scope));
-        let mut outs = built(lake, job, &nodes[mine], &hosts, &cells, &steps, runs).await;
+        let mut outs = built(lake, job, &nodes[mine], &hosts, &cells, steps, runs).await;
         if outs.iter().any(Result::is_err) {
             // A member gone (step 11.5b): a live one stands in for it, as in the stepped run, and what failed runs again,
             // here one step after another (each step's takes then find the step below them put, not its first try's
@@ -1472,10 +1475,10 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
             let answered = |c: (usize, usize)| cells.iter().zip(&outs).any(|(&at, o)| at == c && o.is_ok());
             let mut again = failed.clone();
             for &d in gone.iter().filter(|_| !in_store) {
-                again.extend((0..steps.end).filter(|&step| step < n || !answered((n, d))).map(|step| (step, d)));
+                again.extend(ran.iter().filter(|&&step| step < n || !answered((n, d))).map(|&step| (step, d)));
             }
             (again.sort_unstable(), again.dedup());
-            for step in 0..steps.end {
+            for &step in &ran {
                 let wave: Vec<usize> = again.iter().filter(|&&(at, _)| at == step).map(|&(_, i)| i).collect();
                 let why = |i: usize| if gone.contains(&i) { "gone" } else { "read from one gone" };
                 let runs = wave.iter().map(|&i| rerun(lake, nodes, mine, slices, i, step, &hosts, &adapts[&step], !gone.contains(&i), why(i), scope));
@@ -1488,7 +1491,7 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
             }
         }
         // (a join's build keys for its probe step in a later run of steps: given with that step, as the stepped run gives them)
-        for f in job.filters.iter().filter(|f| steps.contains(&f.build) && f.probe >= steps.end) {
+        for f in job.filters.iter().filter(|f| steps.contains(&f.build) && !ran.contains(&f.probe)) {
             let keys: Option<Vec<&str>> = cells.iter().zip(&outs).filter(|((step, _), _)| *step == f.build).map(|(_, o)| o.as_ref().ok().map(|(reply, _)| answered(reply).2)).collect();
             if let Some(merged) = keys.map(|keys| merged_keys(job, f, keys.into_iter())).transpose()?.flatten() {
                 keyed.insert(f.probe, merged);
@@ -1516,7 +1519,7 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
 /// probe step in the same run (`tell`, step 11.8b): its scans prune what they have not read yet by them, and its rows not
 /// yet sent are dropped. A probe step that waits for them (`waits`) is told too where there are none (a member said
 /// nothing, or a build part failed), and then reads unfiltered.
-async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(lake: &Lake, job: &Job, here: &str, hosts: &[String], cells: &[(usize, usize)], steps: &std::ops::Range<usize>, runs: impl Iterator<Item = F>) -> Vec<Result<(String, Vec<Spill>)>> {
+async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(lake: &Lake, job: &Job, here: &str, hosts: &[String], cells: &[(usize, usize)], steps: &[usize], runs: impl Iterator<Item = F>) -> Vec<Result<(String, Vec<Spill>)>> {
     use futures::StreamExt;
     let mut outs: Vec<Option<Result<(String, Vec<Spill>)>>> = (0..cells.len()).map(|_| None).collect();
     let mut running: futures::stream::FuturesUnordered<_> = runs.enumerate().map(|(at, run)| async move { (at, run.await) }).collect();
@@ -1550,14 +1553,68 @@ async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(la
     outs.into_iter().map(|o| o.expect("every cell answered")).collect()
 }
 
-/// A streamed job's steps `0..=n`, cut at its adapt points (`at_once`): each join's step (past step 0, which has no
-/// step below it) begins a run of steps, which runs at once once the runs before it have answered.
-fn segments(joins: &[crate::skew::Join], n: usize) -> Vec<std::ops::Range<usize>> {
-    let mut points: Vec<usize> = joins.iter().map(|j| j.step).filter(|&s| s > 0 && s <= n).collect();
-    points.sort_unstable();
-    points.dedup();
-    let ends = points.iter().copied().chain([n + 1]);
-    std::iter::once(0).chain(points.iter().copied()).zip(ends).map(|(from, until)| from..until).collect()
+/// A streamed job's steps `0..=n` in runs (`at_once`), each run at once once the runs before it have answered. A join's
+/// step (`skew::adapt`) runs after the run that answered its sides' steps; a join's probe side runs no earlier than its
+/// build side, which tells it its keys (`waits`, `built`); any other step runs with the latest of the steps it reads
+/// (`step_reads`: step `k` reads `reads[k]`). Steps that read nothing of each other run side by side: TPC-DS q64's two
+/// `cross_sales`, each a chain of joins over a few hundred rows, ran one after the other, a join's step cutting both
+/// (12-05, SF10 on 3 nodes: 3.0 s spread, 2.3 s on one node).
+fn segments(reads: &[Vec<usize>], joins: &[crate::skew::Join], filters: &[crate::join_filters::Join]) -> Vec<Vec<usize>> {
+    let mut run = vec![0usize; reads.len()];
+    loop {
+        // (each step no earlier than its constraints say, till none moves: they only ever push a step later, and a
+        // step's constraints name steps it reads, or its join's other side, never one that reads it)
+        let mut moved = false;
+        for k in 0..reads.len() {
+            let mut at = reads[k].iter().map(|&d| run[d]).max().unwrap_or(0);
+            for j in joins.iter().filter(|j| j.step == k && k > 0) {
+                at = at.max(j.sides.iter().filter(|&&d| d < reads.len()).map(|&d| run[d] + 1).max().unwrap_or(0));
+            }
+            for f in filters.iter().filter(|f| f.probe == k && f.build < reads.len()) {
+                at = at.max(run[f.build]);
+            }
+            if at > run[k] {
+                (run[k], moved) = (at, true);
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    let mut runs: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+    for (k, r) in run.into_iter().enumerate() {
+        runs.entry(r).or_default().push(k);
+    }
+    runs.into_values().collect()
+}
+
+/// What each of a job's steps `0..=n` reads (`segments`): the exchanges in its plan, not looked into; the last step
+/// every one (it gathers what they made); and a step after the subqueries' steps those too (it may read their answers).
+fn step_reads(exchanges: &[Exchange], subqueries: &[Subquery]) -> Vec<Vec<usize>> {
+    fn within(p: &Arc<dyn ExecutionPlan>, exchanges: &[Exchange], out: &mut Vec<usize>) {
+        for c in p.children() {
+            match exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, c)) {
+                Some(k) => out.push(k),
+                None => within(c, exchanges, out),
+            }
+        }
+    }
+    let (n, answered) = (exchanges.len(), subqueries.last().map_or(0, |q| q.from));
+    (0..=n)
+        .map(|k| {
+            let mut read = vec![];
+            match exchanges.get(k) {
+                Some(x) => within(&x.plan, exchanges, &mut read),
+                None => read.extend(0..n),
+            }
+            if k >= answered {
+                read.extend(0..answered);
+            }
+            (read.sort_unstable(), read.dedup());
+            read.retain(|&d| d != k);
+            read
+        })
+        .collect()
 }
 
 /// A step that ran out of disk or memory (SQLSTATE class 53): the query is not shuffled again.
@@ -1606,6 +1663,7 @@ struct Job {
     subqueries: Vec<Subquery>, // answered as soon as the exchanges they need are done
     joins: Vec<crate::skew::Join>, // shuffled joins that may share out a hot partition
     filters: Vec<crate::join_filters::Join>, // shuffled joins whose build keys may filter their probe side's scans…
+    runs: Vec<Vec<usize>>, // its steps in the runs a streamed job runs them in (`segments`)
     probes: HashMap<usize, Arc<datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr>>, // …each one's filter here, by its probe's exchange
     at: crate::clock::Instant,
     done: std::sync::atomic::AtomicBool, // its last step ran here (others may still fetch)
@@ -1828,6 +1886,7 @@ impl Job {
         let which = |p: &Arc<dyn ExecutionPlan>| exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, p)).map(|k| (k, hashed(p) && !exchanges[k].own));
         let joins = crate::skew::joins(&region, &which, exchanges.len());
         let filters = crate::join_filters::joins(&region, &which);
+        let runs = segments(&step_reads(&exchanges, &subqueries), &joins, &filters);
         // (each probe side's scans get its join's filter as `true`, made the merged one once the build side is in)
         let probes = filters.iter().filter_map(|f| match exchanges[f.probe].plan.output_partitioning() {
             Partitioning::Hash(keys, _) => Some((f.probe, Arc::new(datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr::new(keys.clone(), datafusion::physical_expr::expressions::lit(true))))),
@@ -1848,7 +1907,7 @@ impl Job {
                 line.charge_first("shuffle", Arc::downgrade(&buckets) as std::sync::Weak<dyn crate::ledger::Charged>); // (it goes with the job)
             }
             let volatile = exchanges.iter().any(|x| crate::reuse::answers_otherwise(&x.plan).unwrap_or(true));
-            let job = Arc::new(Job { id: key.clone(), ctx, plan, exchanges, cut, shape, volatile, buckets, steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, filters, probes, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone() });
+            let job = Arc::new(Job { id: key.clone(), ctx, plan, exchanges, cut, shape, volatile, buckets, steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, filters, runs, probes, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone() });
             held.jobs.insert(key, job.clone());
             Ok(Some(job))
         })
@@ -2406,7 +2465,7 @@ const KEYS_WAITED: std::time::Duration = std::time::Duration::from_secs(10);
 /// its plans say the wait pays (`worth_waiting`).
 fn waits(job: &Job, step: usize) -> bool {
     let Some(f) = job.filters.iter().find(|f| f.probe == step) else { return false };
-    let together = segments(&job.joins, job.exchanges.len()).iter().any(|r| r.contains(&f.build) && r.contains(&f.probe));
+    let together = job.runs.iter().any(|r| r.contains(&f.build) && r.contains(&f.probe));
     together && worth_waiting(&job.exchanges[f.build].plan, &job.exchanges[f.probe].plan)
 }
 
@@ -3061,11 +3120,23 @@ mod tests {
     /// share the user set stays theirs (11-03 audit M4).
     #[test]
     fn a_streamed_job_runs_its_steps_at_once_but_from_each_join_that_may_share_out() {
-        let join = |step| crate::skew::Join { sides: [0, 1], split: vec![0, 1], step };
-        assert_eq!(segments(&[], 2), vec![0..3], "no join: every step at once");
-        assert_eq!(segments(&[join(2)], 3), vec![0..2, 2..4], "a join in step 2 waits for steps 0 and 1, which run at once");
-        assert_eq!(segments(&[join(3), join(1), join(3)], 4), vec![0..1, 1..3, 3..5], "two joins in step 3 cut once; in order");
-        assert_eq!(segments(&[join(0)], 1), vec![0..2], "a join in step 0 has nothing below it to wait for");
+        let join = |sides: [usize; 2], step| crate::skew::Join { sides, split: vec![0, 1], step };
+        let filter = |build, probe| crate::join_filters::Join { build, probe };
+        // (step k reads `reads[k]`; the last reads every step)
+        let chain = |n: usize| -> Vec<Vec<usize>> { (0..=n).map(|k| if k == n { (0..n).collect() } else { k.checked_sub(1).into_iter().collect() }).collect() };
+        assert_eq!(segments(&chain(2), &[], &[]), vec![vec![0, 1, 2]], "no join: every step at once");
+        let two = vec![vec![], vec![], vec![0, 1], vec![0, 1, 2]];
+        assert_eq!(segments(&two, &[join([0, 1], 2)], &[]), vec![vec![0, 1], vec![2, 3]], "a join in step 2 waits for its sides, steps 0 and 1, which run at once");
+        assert_eq!(segments(&chain(1), &[join([0, 0], 0)], &[]), vec![vec![0, 1]], "a join in step 0 has nothing below it to wait for");
+        // TPC-DS q64's shape: two chains, each a scan (0, 3) and two joins on it (1 and 2, 4 and 5), then the last step
+        // joins them. Each chain's joins wait for its own steps alone: the chains run side by side.
+        let reads = vec![vec![], vec![0], vec![1], vec![], vec![3], vec![4], vec![0, 1, 2, 3, 4, 5]];
+        let joins = [join([0, 0], 1), join([1, 1], 2), join([3, 3], 4), join([4, 4], 5), join([2, 5], 6)];
+        assert_eq!(segments(&reads, &joins, &[]), vec![vec![0, 3], vec![1, 4], vec![2, 5], vec![6]]);
+        // A probe side runs no earlier than its build side, which tells it its keys: here the build is a join's step.
+        let reads = vec![vec![], vec![], vec![1], vec![0], vec![2, 3], vec![0, 1, 2, 3, 4]];
+        assert_eq!(segments(&reads, &[join([1, 1], 2), join([2, 3], 4)], &[filter(2, 3)]), vec![vec![0, 1], vec![2, 3], vec![4, 5]]);
+        assert_eq!(segments(&reads, &[join([1, 1], 2), join([2, 3], 4)], &[]), vec![vec![0, 1, 3], vec![2], vec![4, 5]], "without the filter it runs at once with the scans");
     }
 
     /// A join's side sent to every node (`collected`) no longer holds only its own range's rows: a column from it is not a
