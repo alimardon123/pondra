@@ -208,7 +208,7 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
         if let Some((c, _)) = columns.iter().find(|(c, _)| !merge.is_empty() && !key.contains(c) && !merge.contains_key(c)) {
             bail!("a merge table combines every column but its key: {c} needs a merge function too ({c} … MERGE sum|count|min|max)");
         }
-        ensure!(publish.iter().flatten().all(|f| ["delta", "iceberg"].contains(&f.as_str())), "publish formats: delta, iceberg");
+        ensure!(publish.iter().flatten().all(|f| crate::outside::named(f).is_some()), "publish formats: {}", crate::outside::names());
         // (A keyed table takes them too: each tiering round's newest rows go into a file per
         // partition, sorted by cluster_by, then the key; reads let a newer round's key shadow an older
         // round's wherever its partition, `query::upsert_view`.)
@@ -387,11 +387,11 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
     };
     // (a format the table can't be published in: refused when asked for, or when a column added
     // to a published table has no type there; left out of the node's --publish with a notice)
-    let notice = if defaulted { crate::delta::left_out(name, &meta) } else { None };
+    let notice = if defaulted { crate::outside::left_out(name, &meta) } else { None };
     if !defaulted {
         publishable(name, &meta)?;
     }
-    meta.publish = meta.publish.iter().filter(|f| crate::delta::refused(&meta, f).is_none()).cloned().collect();
+    meta.publish = meta.publish.iter().filter(|f| crate::outside::refused(&meta, f).is_none()).cloned().collect();
     let mut out = j!({"table": name, "publish": meta.publish});
     if let Some(n) = notice {
         out["notice"] = n.into();
@@ -412,7 +412,7 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
 /// A table's entry `meta` can be published in each format it asks for: refused (0A000) when one can't hold a column of it, as
 /// a column added to a published table with no type there (not yet: a feature, not a fault).
 fn publishable(name: &str, meta: &TableMeta) -> Result<()> {
-    match meta.publish.iter().find_map(|f| crate::delta::refused(meta, f).map(|why| (f, why))) {
+    match meta.publish.iter().find_map(|f| crate::outside::refused(meta, f).map(|why| (f, why))) {
         Some((f, why)) => Err(crate::codes::coded("0A000", format!("{name} can't be published as {f}: {why}"))),
         None => Ok(()),
     }

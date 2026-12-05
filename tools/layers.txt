@@ -127,6 +127,7 @@ explain_view engine
 ext engine
 ext_names engine
 table_formats engine
+outside engine
 facts engine
 about engine
 questions engine

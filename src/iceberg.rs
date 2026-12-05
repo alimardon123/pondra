@@ -345,6 +345,19 @@ fn record_of(parts: &[Part], part: &str) -> Result<Vec<u8>> {
     Ok(b)
 }
 
+/// Iceberg's metadata as an outside format (`outside::View`).
+pub static VIEW: crate::outside::View = crate::outside::View {
+    name: "iceberg",
+    folder: "metadata",
+    carries,
+    waits: crate::tier::unchecked, // (its struct columns' files wait to be checked for their fields' ids)
+    publish: publish_view,
+};
+
+fn publish_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, named: Option<&'a Named<'a>>, at: u64) -> futures::future::BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> {
+    Box::pin(publish(lake, table, meta, named, at))
+}
+
 /// The table's next Iceberg version, if its files changed (or `named`: another engine's commit
 /// is in them, and its version carries that engine's snapshot id); returns the new state to record.
 pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&Named<'_>>, at: u64) -> Result<Option<(String, Vec<u8>)>> {
@@ -1322,13 +1335,7 @@ fn raw(v: &Value) -> Pv {
 
 // ---------------------------------------------------------------- other engines' appends (ADR-028)
 
-/// Another engine's commit whose version is being published: its snapshot id, and its summary's
-/// own keys (`pondra.job`, say), so the engine finds its snapshot.
-pub struct Named<'a> {
-    pub table: &'a str,
-    pub id: i64,
-    pub summary: &'a serde_json::Map<String, Value>,
-}
+pub use crate::outside::Named; // (another engine's commit whose version is being published: the section's word for it)
 
 /// Another engine's commit, as the leader records it (`record`).
 #[derive(Serialize, Deserialize)]
