@@ -345,7 +345,9 @@ fn indexed(a: &ast::AccessExpr) -> bool {
 fn number(x: &Expr) -> bool {
     match x {
         Expr::Value(v) => matches!(v.value, ast::Value::Number(..)),
-        Expr::Cast { expr, .. } => matches!(&**expr, Expr::Value(v) if matches!(v.value, ast::Value::Number(..))),
+        // (a number, or the text a number with an exponent is cast from: `1e300` is a DOUBLE read from its text, `literal`)
+        Expr::Cast { expr, data_type, .. } => matches!(&**expr, Expr::Value(v) if matches!(&v.value, ast::Value::Number(..))
+            || matches!(&v.value, ast::Value::SingleQuotedString(s) if s.contains(['e', 'E']) && s.parse::<f64>().is_ok() && data_type.to_string() == "DOUBLE")),
         Expr::Nested(x) => number(x),
         _ => false,
     }
@@ -366,7 +368,8 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
         Expr::Value(v) => {
             match &v.value {
                 ast::Value::DoubleQuotedString(s) => v.value = ast::Value::SingleQuotedString(s.clone()), // ("text" is a string in Spark)
-                ast::Value::Number(n, _) if n.contains(['e', 'E']) => return Ok(Some(expr(&format!("CAST('{n}' AS DOUBLE)"))?)), // (`1e3`: a DOUBLE in Spark, not a decimal)
+                // (`1e3`: a DOUBLE in Spark, not a decimal; read from its text, as Pondra's decimal can't hold `1e300` or `1e-400`)
+                ast::Value::Number(n, _) if n.contains(['e', 'E']) => return Ok(Some(expr(&format!("CAST('{n}' AS DOUBLE)"))?)),
                 // (Spark's strings take a \' that its X'…' reads too, and a quote in one would print past its end)
                 ast::Value::HexStringLiteral(s) if !s.chars().all(|c| c.is_ascii_hexdigit()) => {
                     bail!(crate::codes::coded("42601", format!("Spark SQL: X'{s}' is not hex: X'…' takes the digits 0-9 and a-f, as Spark's does")))
@@ -789,7 +792,7 @@ mod tests {
         // (a select's generator: the marker its columns are written out from, by the source's type, `generate::MARKER`)
         assert_eq!(q("SELECT explode(xs) FROM t"), "SELECT spark_generator('explode', make_array(), xs) FROM t");
         assert_eq!(q("SELECT explode(m) AS (k, v), inline_outer(s) AS x FROM t"), "SELECT spark_generator('explode', make_array('k', 'v'), m), spark_generator('inline_outer', make_array('x'), s) FROM t");
-        assert_eq!(q("SELECT 1e10 AS d, -2.5E-3 AS e, 2.5 AS m FROM t"), "SELECT CAST(1e10 AS DOUBLE) AS d, -CAST(2.5E-3 AS DOUBLE) AS e, 2.5 AS m FROM t"); // (a number's own `-` stays its own, a DOUBLE's written as a cast too)
+        assert_eq!(q("SELECT 1e10 AS d, -2.5E-3 AS e, 2.5 AS m, 1e300 AS h FROM t"), "SELECT CAST('1e10' AS DOUBLE) AS d, -CAST('2.5E-3' AS DOUBLE) AS e, 2.5 AS m, CAST('1e300' AS DOUBLE) AS h FROM t"); // (a number's own `-` stays its own, a DOUBLE's written as a cast too)
         assert_eq!(q("SELECT MAP() AS m, map(1, 2) AS n FROM VALUES (map()) AS t(x)"), "SELECT map(make_array(), make_array()) AS m, map(1, 2) AS n FROM (VALUES (map(make_array(), make_array()))) AS t (x)"); // (an empty map)
         assert_eq!(q("SELECT id FROM RANGE(10)"), "SELECT id FROM (SELECT value AS id FROM range(10)) AS range"); // (Spark's range: `id`)
         // (an array's [i] from 0, ANSI's error past its end: spark_subscript; a name in quotes, a struct's field, as it is)
