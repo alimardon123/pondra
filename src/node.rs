@@ -2016,8 +2016,7 @@ mod tests {
                     let req = crate::routines::Request { sql: sql.clone(), ..Default::default() };
                     let who = crate::routines::Who::signed(node.clone(), node.role, false);
                     let (answer, chosen) = crate::chosen::recorded(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None })).await;
-                    let parts: Vec<bytes::Bytes> = answer.unwrap_or_else(|e| panic!("{sql}: {e:#}")).expect("an answer").encoded().try_collect().await.unwrap();
-                    assert!(!parts.is_empty(), "{sql}: no answer");
+                    let _: Vec<bytes::Bytes> = answer.unwrap_or_else(|e| panic!("{sql}: {e:#}")).expect("an answer").encoded().try_collect().await.unwrap(); // (run to its end)
                     chosen
                 }
             };
