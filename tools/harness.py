@@ -13890,6 +13890,10 @@ def agent_branch():
             info["bot_db"] = d
             checks["over HTTP as bot, current_database() is bot_agent: its sessions start on its branch"] = d == [{"d": "bot_agent"}]
             checks["pondra.databases, as boss, lists bot_agent once bot has signed in"] = "bot_agent" in branches()
+            objs = as_(boss, "SELECT name FROM pondra.objects WHERE kind = 'database'")
+            info["objects"] = objs
+            # (an agent's branch is the node's: replayed, its CREATE DATABASE … CLONE would be refused, 42710, step 6 piece 6d-2)
+            checks["pondra.objects, as boss, leaves bot_agent out: the node makes it at bot's sign-in"] = isinstance(objs, list) and "bot_agent" not in [r["name"] for r in objs]
         except Exception as e:
             info["exceptions"].append(f"option and branch: {e}"[:300])
 
@@ -13902,11 +13906,16 @@ def agent_branch():
             info["branch_writes"] = writes
             checks["over HTTP as bot, the inserts, updates, deletes and MERGE into t and kt all answer 200 on its branch"] = not any(isinstance(w, str) for w in writes)
             checks["as bot, its branch reads t as {1, 3, 20} and kt as (2, 'B')"] = xs(bot) == [1, 3, 20] and as_(bot, "SELECT k, v FROM kt ORDER BY k") == [{"k": 2, "v": "B"}]
-            # (bot_agent signs in on its own, as every branch of a lake with users: from here it opens to bot and to the nodes'
-            # tokens, `users::across`; a superuser's review of it from main is step 6 piece 6d-2's)
-            seen = [xs(boss), as_(boss, "SELECT k, v FROM kt ORDER BY k")]
+            # (bot_agent signs in on its own, as every branch of a lake with users: from here it opens to bot, to the nodes'
+            # tokens, and to this database's superusers, who review its work from main, `users::across`, step 6 piece 6d-2 E)
+            seen = [xs(boss), as_(boss, "SELECT k, v FROM kt ORDER BY k"), as_(boss, "SELECT x FROM bot_agent.public.t ORDER BY x")]
             info["main_and_branch"] = seen
-            checks["as boss, main still reads t as {1} and kt as (1, 'a')"] = seen == [[1], [{"k": 1, "v": "a"}]]
+            checks["as boss, main still reads t as {1} and kt as (1, 'a')"] = seen[:2] == [[1], [{"k": 1, "v": "a"}]]
+            checks["as boss, a superuser here, SELECT x FROM bot_agent.public.t reads the branch's t, {1, 3, 20}, to review it"] = \
+                seen[2] == [{"x": 1}, {"x": 3}, {"x": 20}]
+            eve_reads = as_(basic("eve"), "SELECT x FROM bot_agent.public.t")
+            info["eve_reads_branch"] = str(eve_reads)[:300]
+            checks["as eve, no superuser, SELECT FROM bot_agent.public.t is refused"] = isinstance(eve_reads, str) and "permission denied" in eve_reads
         except Exception as e:
             info["exceptions"].append(f"HTTP writes: {e}"[:300])
 
@@ -13940,8 +13949,10 @@ def agent_branch():
         except Exception as e:
             info["exceptions"].append(f"to main by name: {e}"[:300])
 
-        # 8: the row doors (HTTP /append, Kafka, Flight DoPut, COPY) write main, so they are refused and main is unchanged
+        # 8: the row doors write its branch too (step 6 piece 6d-2): HTTP /append, Flight DoPut and COPY FROM STDIN place `t` by
+        # its path, as SQL does, and the rows go to its branch's leader; Kafka's topics are this database's, so a produce is refused
         try:
+            before = xs(bot)
             s8, b8 = raw(bot, '{"x": 30}\n', path="/append/t?producer=bot&seq=1")
             k8 = produce({"x": 40})
             d8 = put_t(bot)
@@ -13956,12 +13967,30 @@ def agent_branch():
             finally:
                 if pc is not None:
                     pc.close()
-            info["row_doors"] = {"append": [s8, b8[:300]], "kafka": k8, "doput": d8[:300], "copy": copy8[:300]}
-            checks["POST /append/t as bot is refused 403, its text saying writes go to its branch bot_agent"] = s8 == 403 and BRANCH in b8
-            checks["a Kafka produce to topic t as bot (SASL PLAIN) is refused, not acked"] = k8 != "ok"
-            checks["a Flight DoPut into t as bot is refused, its error naming writes go to its branch bot_agent"] = d8.startswith("ERROR") and BRANCH in d8
-            checks["COPY t FROM STDIN as bot over Postgres is refused"] = copy8 != "accepted"
-            checks["after the row doors' refusals, main's t still reads {1}"] = xs(boss) == [1]
+            # (in a transaction, psycopg's default, a write to its branch runs at once with a notice: the branch is another
+            # database, whose rows a transaction here doesn't keep yet, step 6 piece 6d-2 D)
+            tx8, notes8 = "accepted", []
+            try:
+                with pg("bot") as pt:
+                    pt.autocommit = False
+                    pt.add_notice_handler(lambda d: notes8.append(d.message_primary or ""))
+                    with pt.cursor().copy("COPY t FROM STDIN") as cp:
+                        cp.write(b"60\n")
+                    pt.execute("INSERT INTO t VALUES (70)")
+                    pt.rollback()
+            except psycopg.Error as e:
+                tx8 = f"{e.sqlstate} {e}"
+            after = xs(bot)
+            info["row_doors"] = {"append": [s8, b8[:300]], "kafka": k8, "doput": d8[:300], "copy": copy8[:300], "in_txn": [tx8[:300], notes8], "branch": [before, after]}
+            checks["as bot in a transaction, COPY t FROM STDIN and INSERT INTO t VALUES (70) each run at once, with a notice that ROLLBACK won't undo it"] = \
+                tx8 == "accepted" and sum("ran at once" in n and "ROLLBACK won't undo it" in n for n in notes8) == 2
+            checks["POST /append/t as bot answers 200: its row goes to its branch"] = s8 == 200
+            checks["a Kafka produce to topic t as bot (SASL PLAIN) is refused, not acked: a topic is this database's table"] = k8 != "ok"
+            checks["a Flight DoPut into t as bot answers ok: its row goes to its branch"] = d8 == "ok"
+            checks["COPY t FROM STDIN as bot over Postgres (autocommit) is taken: its row goes to its branch"] = copy8 == "accepted"
+            checks["its branch's t gains 30 (/append), 40 (DoPut), 50 (COPY), 60 and 70 (in the transaction ROLLBACK ended), once each, and nothing from Kafka"] = \
+                isinstance(before, list) and isinstance(after, list) and sorted(after) == sorted(before + [30, 40, 50, 60, 70])
+            checks["after the row doors, main's t still reads {1}"] = xs(boss) == [1]
         except Exception as e:
             info["exceptions"].append(f"row doors: {e}"[:300])
 
@@ -23167,6 +23196,30 @@ def extensions():
         q("UNINSTALL widgets")
         gone = lambda: [r["statement"] for r in q("SELECT statement FROM pondra.statements WHERE extension = 'widgets'", 1)]
         checks["DROP WIDGET drops it, and UNINSTALL then takes its statements away on every node"] = until(gone, [], 15) == [] and refused("LOG WIDGET w1", 1) != ""
+        # Step 15-5c, its gate: an extension's aggregate (tests/extensions/folds: geo_mean, its state the sum of the logs and
+        # how many) answers as exp(avg(ln(x))) does: by group, alone, over a window's frame, and spread over three nodes, each
+        # node's partial states merged on another. One call of the extension a batch, never one a row or a group.
+        q(f"INSTALL folds FROM '{fixtures}/folds-0.1.wasm'")
+        q("CREATE TABLE xs (k BIGINT, g BIGINT, x DOUBLE)")
+        for c in range(4):
+            q(f"INSERT INTO xs SELECT k, k % 100 AS g, 1 + (k * 7919 % 1000) / 10.0 AS x FROM generate_series({c * 2_500}, {c * 2_500 + 2_499}) AS t(k)")
+            call(A.port, "POST", "/tier", headers=signed, timeout=600)
+        checks["every node has an installed extension's aggregate at once"] = all(until(lambda i=i: refused("SELECT geo_mean(2.0) AS m", i), "", 15) == "" for i in range(3))
+        off = lambda a, b: f"count(*) FILTER (WHERE coalesce(abs({a} - {b}) > 1e-9 * {b}, {a} IS NOT NULL OR {b} IS NOT NULL)) AS off, count(*) AS n"
+        by_group = f"SELECT {off('a', 'b')} FROM (SELECT g, geo_mean(x) AS a, exp(avg(ln(x))) AS b FROM xs GROUP BY g)"
+        checks["geo_mean by group == exp(avg(ln(x))): 10,000 rows in 100 groups"] = q(by_group) == [{"off": 0, "n": 100}]
+        checks["geo_mean of all the rows, no GROUP BY, == exp(avg(ln(x)))"] = q(f"SELECT {off('a', 'b')} FROM (SELECT geo_mean(x) AS a, exp(avg(ln(x))) AS b FROM xs)") == [{"off": 0, "n": 1}]
+        framed = lambda frame: f"SELECT {off('a', 'b')} FROM (SELECT geo_mean(x) OVER w AS a, exp(avg(ln(x)) OVER w) AS b FROM xs WHERE g < 3 WINDOW w AS (PARTITION BY g ORDER BY k {frame}))"
+        checks["geo_mean over a window's running frame, and a sliding one, == exp(avg(ln(x)))"] = \
+            q(framed("ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW")) == [{"off": 0, "n": 300}] and q(framed("ROWS BETWEEN 3 PRECEDING AND CURRENT ROW")) == [{"off": 0, "n": 300}]
+        before = metrics_of(A.port + 1, signed)["pondra_spread_queries_total"]
+        grouped = "SELECT g, round(geo_mean(x), 9) AS m FROM xs GROUP BY g ORDER BY g"
+        one, three = q(grouped, 1, spread=0, headers=reader), q(grouped, 1, spread=1, headers=reader)
+        checks["geo_mean spread over three nodes, each one's partial states merged, == one node's"] = \
+            len(one) == 100 and one == three and metrics_of(A.port + 1, signed)["pondra_spread_queries_total"] > before
+        checks["an aggregate's own error fails the query with its words (38000)"] = "38000" in (e := refused("SELECT g, geo_mean(x - 50) FROM xs GROUP BY g")) and "geo_mean takes positive numbers" in e
+        q("UNINSTALL folds")
+        checks["UNINSTALL takes the aggregate away from the next query, on every node"] = all(until(lambda i=i: "geo_mean" in refused("SELECT geo_mean(2.0) AS m", i), True, 15) for i in range(3))
         q(f"INSTALL clocked FROM '{fixtures}/clocked-0.1.wasm'")
         until(lambda: refused("SELECT now_us(1) AS t", 1), "", 15)  # (node 1 has it once the record reaches it)
         stamped = q("SELECT now_us(1) AS t", 1)[0].get("t")
@@ -28937,6 +28990,24 @@ def sparksql():
         and an["spark.sql"] == [[1, 3, 3, None, None, None, None, "b"]] and an["F"] == [[1, 3, 3]] \
         and all(w in e for w, e in zip(["INVALID_ARRAY_INDEX_IN_ELEMENT_AT", "INVALID_ARRAY_INDEX", "INVALID_INDEX_OF_ZERO", "INVALID_ARRAY_INDEX", "ARITHMETIC_OVERFLOW",
                                          "[INVALID_ARRAY_INDEX] The index 4 is out of bounds", "out of memory: sequence's 2000000000 elements"], an["errors"])) and an["errors"][5].startswith("400") and len(an["errors"]) == 7
+    # (ANSI arithmetic, as Spark 4 runs it: + - * and unary - of whole numbers raise where they overflow, where DataFusion's wrapped round, and a sum of BIGINTs raises grouped or not (12-04 audit M5))
+    ov = spark.createDataFrame([(9223372036854775807, 1), (1, 1), (5, 2)], ["x", "k"])
+    fit = spark.createDataFrame([(41,)], ["x"])
+    least = spark.createDataFrame([(-9223372036854775808,)], ["x"])
+    got["ansi arithmetic"] = {
+        "spark.sql": _raises_text(lambda: spark.sql("SELECT 9223372036854775807L + 1L AS x").collect()),
+        "plus": _raises_text(lambda: ov.select(F.col("x") + 1).collect()),
+        "sum": _raises_text(lambda: ov.select(F.sum("x")).collect()),
+        "groupBy": _raises_text(lambda: ov.groupBy("k").sum("x").collect()),
+        "negative": _raises_text(lambda: least.select(-F.col("x")).collect()),
+        "fits": [list(r) for r in fit.select(F.col("x") + 1).collect()],
+        "fits sum": [list(r) for r in fit.select(F.sum("x")).collect()],
+        "fits name": fit.select(F.col("x") + 1).columns,
+    }
+    ar = got["ansi arithmetic"]
+    checks["ANSI arithmetic, as Spark 4's: + - * and a unary minus of whole numbers raise ARITHMETIC_OVERFLOW where they overflow (spark.sql's, F's and a grouped sum's alike, and a sum of BIGINTs over a group raises), where a value that fits is right under its column name (x + 1) (12-04 audit M5)"] = \
+        all("ARITHMETIC_OVERFLOW" in ar[k] for k in ("spark.sql", "plus", "sum", "groupBy", "negative")) \
+        and ar["fits"] == [[42]] and ar["fits sum"] == [[41]] and ar["fits name"] == ["(x + 1)"]
     # (Spark's sentences: each sentence an array of its words, as Java's breaks find them)
     st = spark.createDataFrame([("Hi there! How are you? I'm fine.",), ("It cost 1,000.50 dollars. e.g. this runs on",), (None,)], ["s"])
     got["sentences"] = tried(lambda: {
@@ -29102,6 +29173,7 @@ def sparksql():
     # (the session's time zone, as Spark's: text and parts read in it, an instant's fields, format, date and row in it, its
     # epoch counts its own; in the spring gap a time moves past it and in the autumn overlap it is the earlier, as Java's)
     def zoned():
+        import datetime
         was, SparkSession._active = SparkSession._active, spark  # (F's functions read the active session's zone, as PySpark's)
         spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
         try:
@@ -29141,6 +29213,9 @@ def sparksql():
                              ts2.filter(F.col("ts").between("2024-03-01", "2024-03-02")).count(), ts2.filter("ts >= DATE '2024-03-01'").count(),
                              ts2.filter(F.col("ts").isin("2024-03-01 00:30:00")).count()],
                 "F's cast": spark.range(1).select(F.lit(5).cast("string")).collect()[0][0],
+                # (a timestamp inside a struct or an array is walled in the session's zone too, as a shown row reads it)
+                "nested": [spark.sql("SELECT named_struct('t', TIMESTAMP '2024-01-01 10:00:00') AS s").collect()[0].s.t,
+                           spark.sql("SELECT array(TIMESTAMP '2024-01-01 10:00:00') AS a").collect()[0].a[0]],
             }
         finally:
             spark.sql("DROP TABLE IF EXISTS zone_writes")
@@ -29156,6 +29231,8 @@ def sparksql():
         and sz["from_unixtime"] == ["2015-04-08 00:00:00"] and sz["unix_timestamp"] == [1428476400] \
         and sz["make_timestamp"] == ["2014-12-27 21:30:45.887000", "2014-12-28 06:30:45.887000"] \
         and sz["a date cast"] == ["2015-07-22", "2021-03-14", "2021-11-07"]
+    checks["in the session's time zone (America/Los_Angeles) a timestamp inside a struct or an array is its wall-clock time too: TIMESTAMP '2024-01-01 10:00:00' in a struct and in an array reads 10:00 (its instant is 18:00 UTC)"] = \
+        isinstance(sz, dict) and [str(t) for t in sz["nested"]] == ["2024-01-01 10:00:00", "2024-01-01 10:00:00"]
     checks["Spark SQL text (spark.sql, F.expr, selectExpr, a filter's text) reads the session's time zone as F does: text, a TIMESTAMP literal and make_timestamp's parts in it, an instant's hour, format, date, date_trunc and row its wall-clock time there, current_date its today; a number cast to text is its digits in F too (12-02 audit H2)"] = \
         isinstance(sz, dict) and sz["spark.sql"] == [[1437584400, 10, "2015-07-22 10:00", "2015-07-22", "2015-07-22 00:00:00", "2015-07-22 10:00:00"],
                                                      [1615717800, 3, "2021-03-14 03:30", "2021-03-14", "2021-03-14 00:00:00", "2021-03-14 03:30:00"],
@@ -34737,6 +34814,15 @@ def publishing():
         checks["…the others never: no Iceberg or Delta of them"] = not any(iceberg(t) for t in ("spans", "avgs", "hist")) and (A.s3 or not any(
             os.path.exists(os.path.join(lake, "data", t, d)) for t in ("spans", "avgs", "hist") for d in ("_delta_log", "metadata")))
         checks["…and read as before"] = q("SELECT g, a FROM avgs ORDER BY g") == [{"g": "a", "a": 3.0}, {"g": "b", "a": 6.0}] and q("SELECT count(*) AS n FROM spans") == [{"n": 1}]
+        # A transaction's CREATE TABLE reaches a leader that publishes the tables it makes (where its node didn't) as a table to
+        # make at COMMIT, which this leader makes at once. A COMMIT that then fails (here: rows for a table there is none of)
+        # leaves no table behind, and the next makes it (12-04 audit M3: an empty table was left, and the retry got 42P07).
+        made = lambda id: [["m3_made", json.dumps({"columns": [["a", "Int64"]], "made_by": f"txn:{id}"})]]  # (as a node's kept CREATE sends it)
+        failed = _raises_text(lambda: call(A.port, "POST", "/cluster/txn", json.dumps({"id": "m3-one", "tables": [["m3_none", "", ""]], "made": made("m3-one")}).encode(), headers={"content-type": "application/json"}))
+        left = q("SELECT name FROM pondra.objects WHERE name = 'm3_made'")
+        again = _try(lambda: call(A.port, "POST", "/cluster/txn", json.dumps({"id": "m3-two", "tables": [], "made": made("m3-two")}).encode(), headers={"content-type": "application/json"}))
+        checks["a transaction's table this leader made at once is dropped when its COMMIT fails, and the next COMMIT makes it"] = \
+            "m3_none" in failed and left == [] and again is not None and q("SELECT count(*) AS n FROM m3_made") == [{"n": 0}]
         # A list column (an embedding) reads with its values in every reader: its elements carry a field id in the files, the
         # Iceberg schema's element-id (`tier::field_ids`), which DuckDB's iceberg_scan matches them by (NULLs before).
         import open_check

@@ -1618,8 +1618,8 @@ pub(crate) fn fresh(lake: &Lake, now: Stamp, then: Stamp, at: crate::clock::Inst
 /// tokens) and the request isn't from whoever runs the nodes (`scope.operator()`): a user signed in
 /// here is nobody there, and a database nothing locks opens nothing of another (the lake server's
 /// databases attach each other). A user granted some tables needs a grant naming the other lake's
-/// table besides (`Access::named`).
-pub async fn across(other: &Lake, ns: &str, scope: &crate::rights::Scope) -> Result<()> {
+/// table besides (`Access::named`). `here`: the lake the request is served on.
+pub async fn across(here: &Lake, other: &Lake, ns: &str, scope: &crate::rights::Scope) -> Result<()> {
     if let Some(r) = other.node.reaches.of(&other.url).filter(|r| r.read_only) {
         return read_only(&r, ns, scope);
     }
@@ -1631,6 +1631,11 @@ pub async fn across(other: &Lake, ns: &str, scope: &crate::rights::Scope) -> Res
         if crate::agent::mine(other, scope.asker().unwrap_or_default(), &home.base).await? {
             return Ok(());
         }
+    }
+    // (an agent's branch of this database, made by the node with this database's users: its superusers are superusers there,
+    // and review the agent's work from here, step 6 piece 6d-2 E)
+    if scope.superuser() && crate::agent::whose(other, &here.url).await?.is_some() {
+        return Ok(());
     }
     bail!("permission denied: {ns} signs in on its own: its tables are read and written through it (the database {ns}), or with one of the nodes' tokens")
 }
@@ -1651,8 +1656,8 @@ fn read_only(r: &crate::reaches::Reach, ns: &str, scope: &crate::rights::Scope) 
 
 /// The same for a write to `table` of that lake (its name there), and, for a `scope` granted some
 /// tables (the writer's), a grant naming it for each privilege the write needs.
-pub async fn across_write(other: &Lake, ns: &str, table: &str, stmt: &crate::write::Stmt, scope: &crate::rights::Scope) -> Result<()> {
-    across(other, ns, scope).await?;
+pub async fn across_write(here: &Lake, other: &Lake, ns: &str, table: &str, stmt: &crate::write::Stmt, scope: &crate::rights::Scope) -> Result<()> {
+    across(here, other, ns, scope).await?;
     let (table, privileges) = (format!("{ns}.{table}"), crate::rights::asks(stmt).1.into_iter().filter_map(crate::rights::Action::privilege).collect::<Vec<_>>());
     match privileges.iter().find(|p| scope.named(p, &table).is_none()) {
         Some(p) => bail!("permission denied: {} on {table}, another database's table: GRANT {} ON {table} TO … (ON ALL TABLES and ON SCHEMA are this database's)", p, p),
@@ -1845,14 +1850,15 @@ mod tests {
     async fn the_nodes_own_work_opens_no_database_that_signs_in_on_its_own() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-across-{}", uuid::Uuid::new_v4()));
         let other = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let here = Lake::open(&format!("memory://here-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
         let node = crate::auth::Principal::node().scope;
         let token = crate::auth::Principal::token(Role::Admin).scope;
-        assert!(across(&other, "b", &node).await.is_ok(), "a database nothing locks opens to the node's own work");
+        assert!(across(&here, &other, "b", &node).await.is_ok(), "a database nothing locks opens to the node's own work");
         let verifier = Some(Verifier::with("ann-password-1", b"0123456789abcdef", 4096)); // (a user who signs in: `any`)
         apply(&other, Change::Create { name: "ann".into(), login: true, if_not_exists: false, verifier, superuser: false, limits: Limits::default() }).await?;
-        let e = across(&other, "b", &node).await.expect_err("b has a user: the node's own work is nobody there");
+        let e = across(&here, &other, "b", &node).await.expect_err("b has a user: the node's own work is nobody there");
         assert!(e.to_string().contains("b signs in on its own"), "{e}");
-        assert!(across(&other, "b", &token).await.is_ok(), "a token of the nodes' opens it");
+        assert!(across(&here, &other, "b", &token).await.is_ok(), "a token of the nodes' opens it");
         assert!(!node.operator() && node.whole() && node.superuser(), "whole and an admin's, but not the operator's");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

@@ -28,6 +28,10 @@ pub fn branch_name(user: &str) -> String {
 /// names both: a branch of another database, or another user's, is not.
 pub async fn mine(branch: &Lake, user: &str, base: &str) -> Result<bool> { Ok(agent(branch, base).await?.is_some_and(|a| a.user == user)) }
 
+/// Whose branch `branch` is (a database attached here), made from the lake at `base` (its URL) under WRITES TO BRANCH:
+/// its `Bases` mark's user. None: not an agent's branch, or one of another database.
+pub async fn whose(branch: &Lake, base: &str) -> Result<Option<String>> { Ok(agent(branch, base).await?.map(|a| a.user)) }
+
 /// The refusal for a database named as `user`'s agent branch that isn't that branch.
 fn refused(name: &str, user: &str, here: &str) -> anyhow::Error {
     crate::codes::coded("42501", format!("permission denied: {name} is a database that isn't {user}'s branch of {here}, so {user}'s writes (WRITES TO BRANCH) have nowhere to go: rename or drop {name}"))
