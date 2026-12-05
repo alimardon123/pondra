@@ -155,6 +155,7 @@ FORMS = {
     "string_split_regex": "SELECT string_split_regex('a1b2c', '[0-9]') AS a, string_split_regex('abc', '') AS b, string_split_regex('', ',') AS c",
     "prefix alias x: expr": "SELECT d: id * 2 FROM u",
     "prefix alias in FROM": "SELECT v.id FROM v: u",
+    "SHOW TABLES": "SHOW TABLES",  # (the current schema's names, after the forms above make theirs; a session's temp table is listed too on DuckDB)
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
@@ -167,7 +168,6 @@ GAPS = {
     "IN a list": ("SELECT 2 IN [1, 2] AS a", "2027-01-15", "refused", "x IN [list]"),
     "TRY(expr)": ("SELECT TRY(CAST('x' AS INTEGER)) AS a", "2027-01-15", "refused", "TRY(expression): NULL where it fails"),
     "MAP(VARCHAR, INTEGER) column type": (["CREATE TABLE mt (m MAP(VARCHAR, INTEGER))", "INSERT INTO mt VALUES (MAP {'a': 1})", "SELECT m['a'] AS a FROM mt"], "2027-01-15", "refused", "DuckDB's MAP(k, v) as a column's type: DataFusion's SQL reads no MAP type, so it waits for Pondra's own type names (STRUCT(…) is read as STRUCT<…>)"),
-    "SHOW TABLES": ("SHOW TABLES", "2026-12-15", "differs", "SHOW TABLES lists every schema's tables, information_schema's too, in four columns; DuckDB's lists the current schema's names"),
     "unnest a struct": ("SELECT unnest({'a': 1, 'b': 2})", "2027-01-15", "named", "the columns are named by the struct's expression, not its fields"),
     "unnest recursive": ("SELECT unnest([[1, 2], [3]], recursive := true) AS v", "2027-01-15", "refused", "unnest(…, recursive := true)"),
     "kurtosis, skewness, entropy": ("SELECT kurtosis(x) AS a, skewness(x) AS b, entropy(k) AS c FROM t", "2027-01-15", "refused", "kurtosis, skewness, entropy"),

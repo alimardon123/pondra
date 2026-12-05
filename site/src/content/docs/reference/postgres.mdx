@@ -93,7 +93,7 @@ makes every statement its own commit.
 | `DISCARD ALL` | the connection starts again, as a pooler expects before it hands it on (PgBouncer's reset): its settings (its [language](/pondra/sql/statements/#settings-and-prepared-statements) too), prepared statements, variables, temporary tables, views and functions, sequences' `currval` and cursors go. Refused in a transaction (`25001`). Statements the protocol prepared (a Parse's) and their portals go too |
 | `DISCARD TEMP`, `DISCARD SEQUENCES`, `DISCARD PLANS` | as Postgres's: the temporary tables, views and functions go; each sequence's `currval` goes; nothing to drop, as each statement is planned as it runs |
 | `SHOW server_version`, `standard_conforming_strings`, `client_encoding` | a fixed answer, unless the connection set it. `SHOW transaction_isolation` says the level a transaction runs at |
-| `SHOW TABLES` | the lake's tables and views, and the `information_schema` views |
+| `SHOW TABLES` | the current schema's tables and views, by name; `SHOW ALL TABLES`: every schema's, with their columns |
 | `DESCRIBE t` | its columns and types, with Arrow's type names |
 
 A connection is a session: `CREATE TEMP TABLE`, temporary views, settings, prepared statements and

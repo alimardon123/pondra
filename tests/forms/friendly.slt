@@ -51,3 +51,19 @@ SELECT d: n * 2 FROM (VALUES (1), (2)) AS t(n) ORDER BY d
 ----
 2
 4
+
+# SHOW TABLES, as DuckDB answers it
+statement ok
+CREATE SCHEMA st_other
+
+statement ok
+CREATE TABLE st_other.st_hidden (a INT)
+
+statement ok
+CREATE TABLE st_shown (a INT)
+
+query T rowsort
+SHOW TABLES
+----
+f
+st_shown
