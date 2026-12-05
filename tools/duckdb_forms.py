@@ -42,6 +42,7 @@ FORMS = {
     "USING SAMPLE 100%": "SELECT count(*) AS n FROM t USING SAMPLE 100%",
     "struct literal": "SELECT {'a': 1, 'b': 'x'} AS v",
     "MAP literal": "SELECT MAP {'a': 1, 'b': 2} AS m",
+    "list_sum of integers, url_encode, url_decode": "SELECT list_sum([1, 2]) AS a, list_sum([1.5, 2]) AS b, url_encode('a b/c?é~') AS c, url_decode('a%20b+c%2F') AS d",
     "map element": "SELECT (MAP {'a': 1, 'b': 2})['b'] AS v",
     "list literal": "SELECT [1, 2, 3] AS l",
     "list slice with step": "SELECT [1,2,3,4,5][1:5:2] AS a",
