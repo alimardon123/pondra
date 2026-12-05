@@ -598,6 +598,7 @@ pub(crate) mod tests {
                 (Phase::Wants, "friendly.aliases"),
                 (Phase::Wants, "diff.diffs"), // (a tree pass since Trellis T1a: the parse reads a side that is a query)
                 (Phase::Wants, "measures.asked"), // (`pondra.measures(…)`: its query in its place, S1-7c)
+                (Phase::Wants, "agent_checks.joins"), // (an aggregate across a join, told of its fan-out: semantic S3-7)
                 (Phase::Wants, "pattern.wanted"),
                 (Phase::Wants, "text.names_a_type"),
                 (Phase::Wants, "grouping.regroups"),
@@ -610,6 +611,8 @@ pub(crate) mod tests {
                 (Phase::Parse, "measures.as_measure"),
                 (Phase::Parse, "at.at"),
                 (Phase::Parse, "at.current"),
+                (Phase::Parse, "friendly.in_list"),
+                (Phase::Parse, "friendly.glob"),
             ]
         );
     }

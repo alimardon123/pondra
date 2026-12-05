@@ -40,6 +40,12 @@ pub trait Host: Send + Sync {
     /// The views with measures a statement may read, by every name it may give one (`sales`, `crm.sales`, an
     /// attached lake's `other.sales` and `other.public.sales`): a node's from its lake's views.
     fn measure_views(&self, sql: &str) -> impl Future<Output = Result<Arc<HashMap<String, Arc<Definition>>>>> + Send;
+    /// The checks a statement's measures and joins are under (`MEASURE_CHECKS`: the session's and the asker's role's
+    /// strictest, `set::measure_checks`); `agent_checks` reads it before it tells anything.
+    fn measure_checks(&self) -> crate::users::Checks;
+    /// The key facts of these tables and views, by the name each is given (as `columns` names them): a table's
+    /// constraints, or a stored view's facts. A name with neither is left out.
+    fn key_facts(&self, tables: BTreeSet<String>) -> impl Future<Output = Result<HashMap<String, Vec<crate::table_record::Constraint>>>> + Send;
     /// What a name is to the host, for the front's traces (`pg_trace`): a relation's columns, or a stored view's query.
     /// None: not a relation here (a CTE, a file, a table function, an unknown name).
     fn relation(&self, name: &str) -> impl Future<Output = Option<Relation<Self>>> + Send;
@@ -91,6 +97,8 @@ pub trait Front: Send + Sync {
     fn formats(&self) -> BoxFuture<'_, Result<Vec<crate::ext_names::FormatAdded>>>;
     fn columns(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<String>>>>;
     fn measure_views<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<Arc<HashMap<String, Arc<Definition>>>>>;
+    fn measure_checks(&self) -> crate::users::Checks;
+    fn key_facts(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<crate::table_record::Constraint>>>>;
     fn relation<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Relation<dyn Front>>>;
     fn enum_labels<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>>;
     fn ask<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<DataFrame>>;
@@ -105,6 +113,8 @@ impl<H: Host + 'static> Front for H {
     fn formats(&self) -> BoxFuture<'_, Result<Vec<crate::ext_names::FormatAdded>>> { Box::pin(Host::formats(self)) }
     fn columns(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<String>>>> { Box::pin(Host::columns(self, tables)) }
     fn measure_views<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<Arc<HashMap<String, Arc<Definition>>>>> { Box::pin(Host::measure_views(self, sql)) }
+    fn measure_checks(&self) -> crate::users::Checks { Host::measure_checks(self) }
+    fn key_facts(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<crate::table_record::Constraint>>>> { Box::pin(Host::key_facts(self, tables)) }
     fn relation<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Relation<dyn Front>>> {
         Box::pin(async move {
             Host::relation(self, name).await.map(|r| match r {
@@ -127,6 +137,8 @@ impl<'x> Host for dyn Front + 'x {
     fn formats(&self) -> impl Future<Output = Result<Vec<crate::ext_names::FormatAdded>>> + Send { Front::formats(self) }
     fn columns(&self, tables: BTreeSet<String>) -> impl Future<Output = Result<HashMap<String, Vec<String>>>> + Send { Front::columns(self, tables) }
     fn measure_views(&self, sql: &str) -> impl Future<Output = Result<Arc<HashMap<String, Arc<Definition>>>>> + Send { async move { Front::measure_views(self, sql).await } }
+    fn measure_checks(&self) -> crate::users::Checks { Front::measure_checks(self) }
+    fn key_facts(&self, tables: BTreeSet<String>) -> impl Future<Output = Result<HashMap<String, Vec<crate::table_record::Constraint>>>> + Send { Front::key_facts(self, tables) }
     fn relation(&self, name: &str) -> impl Future<Output = Option<Relation<Self>>> + Send {
         async move {
             Front::relation(self, name).await.map(|r| match r {
@@ -381,7 +393,7 @@ mod tests {
     #[test]
     fn the_builds_tree_passes_in_order() {
         let names: Vec<&str> = trees().all().iter().map(|p| p.name).collect();
-        assert_eq!(names, ["sparksql.inline", "sparksql.schemas", "diff.calls", "about.placed", "measures.calls", "measures.rewrite", "expander.expand", "sparksql.rules", "sparksql.generators", "pattern.rewrite", "pg_casts.rewrite", "friendly.rewrite", "wrap_order.outside", "past_names.queries"]);
+        assert_eq!(names, ["sparksql.inline", "sparksql.schemas", "diff.calls", "about.placed", "agent_checks.check", "measures.calls", "measures.rewrite", "expander.expand", "sparksql.rules", "sparksql.generators", "pattern.rewrite", "pg_casts.rewrite", "friendly.rewrite", "wrap_order.outside", "past_names.queries"]);
         let mut t = Trees::default();
         t.add(TreePass { name: "b", order: 2, looks: &[], run: none });
         t.add(TreePass { name: "a", order: 1, looks: &[], run: none });

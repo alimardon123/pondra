@@ -21,7 +21,7 @@ use std::{borrow::Cow, collections::{HashMap, HashSet}, ops::ControlFlow, sync::
 use crate::text;
 
 /// The alias a measure is stored under: `sum(x) AS MEASURE m` is kept as `sum(x) AS "pondra_measure:m"`.
-pub const MARK: &str = "pondra_measure:";
+pub const MARK: &str = crate::store::MEASURE;
 /// `MEASURE`, `AGG` and `AGGREGATE` take one measure by name, unless the lake has a function of that name (see `measure_call`).
 const CALLS: &str = "measure agg aggregate";
 /// Aggregates BI tools put around a measure (`sum(m)`): what they mean is the measure itself.
@@ -55,9 +55,10 @@ pub static SEMANTIC: crate::registry::BuiltIn = crate::registry::BuiltIn {
     name: "semantic",
     requires: &["engine"],
     register: |r| {
-        passes().into_iter().chain(crate::at::passes()).chain([asked_look()]).for_each(|p| r.section_mut::<crate::passes::Passes>().add(p));
+        passes().into_iter().chain(crate::at::passes()).chain([asked_look(), crate::agent_checks::look()]).for_each(|p| r.section_mut::<crate::passes::Passes>().add(p));
         r.section_mut::<crate::front::Trees>().add(tree_pass());
         r.section_mut::<crate::front::Trees>().add(calls_pass());
+        r.section_mut::<crate::front::Trees>().add(crate::agent_checks::tree_pass());
         ABOUT.iter().for_each(|k| r.section_mut::<crate::about::Keys>().add(k));
         #[cfg(feature = "lake")] // (SHOW CREATE is a node's: `objects.rs`)
         r.section_mut::<crate::objects::Publishers>().add(&crate::publish::MERMAID);
@@ -68,10 +69,9 @@ pub static SEMANTIC: crate::registry::BuiltIn = crate::registry::BuiltIn {
 };
 
 /// What a column, a table, a view or a schema may say it means (`ALTER … [ALTER COLUMN c] SET (…)`, `about.rs`):
-/// semantic-layer-plan §5's keys. A measure's keys for S3 are refused by name until then, never ignored.
+/// semantic-layer-plan §5's keys. A measure's own (`over_time`, `private`) are said of a measure only (`Part::Measure`).
 static ABOUT: &[&crate::about::Key] = {
     use crate::about::{Holds, Key, Part, EVERY};
-    const S3: Option<&str> = Some("comes in a later step of the semantic layer (S3): today a measure adds over every row it reads");
     &[
         &Key { name: "label", holds: Holds::Text, about: "the name people see (Net revenue)", on: EVERY, later: None },
         &Key { name: "synonyms", holds: Holds::Texts, about: "other words people use for it, which find matches", on: EVERY, later: None },
@@ -79,8 +79,8 @@ static ABOUT: &[&crate::about::Key] = {
         &Key { name: "unit", holds: Holds::Text, about: "what a number counts (USD, ms, orders)", on: &[Part::Column], later: None },
         &Key { name: "instructions", holds: Holds::Text, about: "guidance for agents (only paid orders count; the fiscal year starts in April)", on: EVERY, later: None },
         &Key { name: "hierarchy", holds: Holds::Levels, about: "its drill levels, coarsest first, which dashboards and agents break a number down along", on: &[Part::Table, Part::View], later: None },
-        &Key { name: "over_time", holds: Holds::OneOf(&["last", "first", "avg"]), about: "how a measure of a balance or a level adds up over the view's time column: its value at the group's last or first time, or the average over its times, not the sum over every row", on: &[Part::Column], later: None },
-        &Key { name: "private", holds: Holds::Text, about: "a measure only other measures read", on: &[Part::Column], later: S3 },
+        &Key { name: "over_time", holds: Holds::OneOf(&["last", "first", "avg"]), about: "how a measure of a balance or a level adds up over the view's time column: its value at the group's last or first time, or the average over its times, not the sum over every row", on: &[Part::Measure], later: None },
+        &Key { name: "private", holds: Holds::Hides, about: "a measure only the view's other measures read: queries, SELECT * and the listings (find, describe, MCP, the published metrics) don't show it", on: &[Part::Measure], later: None },
         &Key { name: "time", holds: Holds::Column, about: "its time column, a dimension of the view: running and rolling totals (AT (WHERE day <= CURRENT day)) take their periods from its calendar, so a period with no rows is still one", on: &[Part::View], later: None },
     ]
 };
@@ -186,9 +186,16 @@ pub struct Definition {
     /// one-column PRIMARY KEY or UNIQUE (it is the key, `Definition::linked`). Two views join on dimensions that link to
     /// one key (drill-across, `across.rs`). Empty for a query's.
     pub links: Vec<(String, String)>,
+    /// Its private measures (`WITH (private = true)`): the view's other measures read them, and nothing else does, so a
+    /// query naming one finds no measure of that name, and its plain read leaves them out (`about::hidden`, read from the
+    /// view's entry: `host::own_measure_views`). Empty for a query's.
+    pub private: std::collections::BTreeSet<String>,
 }
 
 impl Definition {
+    /// Its measures a query may name: all but the private ones.
+    pub fn shown(&self) -> impl Iterator<Item = &String> { self.measures.iter().map(|(n, _)| n).filter(|n| !self.private.contains(*n)) }
+
     /// Might a view's stored entry, as its bytes are, hold a measure? Not without the mark: its entry is never parsed.
     pub fn marked(entry: &[u8]) -> bool { entry.windows(MARK.len()).any(|w| w == MARK.as_bytes()) }
 
@@ -235,6 +242,7 @@ impl Definition {
 
     /// The definition of a parsed query, or None when its SELECT has no measure. A set operation can't hold one.
     pub fn of(query: &ast::Query) -> Result<Option<Definition>> {
+        let query = &*inlined(query)?; // (its WITH written into its FROM: V6)
         let SetExpr::Select(select) = &*query.body else {
             ensure!(!has_marks(query), "a view with measures is one SELECT (no UNION, INTERSECT or EXCEPT)");
             return Ok(None);
@@ -253,7 +261,7 @@ impl Definition {
                 _ => {} // a wildcard: `shape` refuses it
             }
         }
-        Ok(Some(Definition { select: (**select).clone(), dimensions, measures, time: None, over_time: Default::default(), links: vec![] }))
+        Ok(Some(Definition { select: (**select).clone(), dimensions, measures, time: None, over_time: Default::default(), links: vec![], private: Default::default() }))
     }
 }
 
@@ -289,7 +297,7 @@ fn has_marks(query: &ast::Query) -> bool {
 /// Refuses the shapes a view with measures can't take; each refusal says what to write instead.
 pub fn shape(d: &Definition, query: &ast::Query) -> Result<()> {
     let s = &d.select;
-    ensure!(query.with.is_none(), "a view with measures has no WITH: make its parts views of their own");
+    let query = &*inlined(query)?; // (a WITH is its parts, each read where it is named: V6)
     ensure!(query.order_by.is_none() && query.limit_clause.is_none() && query.fetch.is_none(), "a view with measures has no ORDER BY, LIMIT or FETCH: put them in the query that reads it");
     ensure!(s.distinct.is_none(), "a view with measures has no DISTINCT: a distinct count is a measure, count(DISTINCT x) AS MEASURE n");
     ensure!(!is_grouped(s), "a view with measures has no GROUP BY: its dimensions are its grouping");
@@ -298,7 +306,10 @@ pub fn shape(d: &Definition, query: &ast::Query) -> Result<()> {
     ensure!(!s.projection.iter().any(is_wildcard), "name the dimensions of a view with measures (no *)");
     ensure!(s.from.len() == 1, "a view with measures reads one FROM item: write its tables as JOIN ... ON");
     for join in &s.from[0].joins {
-        let Some(c) = constraint_of(&join.join_operator) else { bail!("a view with measures joins with JOIN, INNER JOIN or LEFT JOIN, not RIGHT, FULL, CROSS, SEMI, ANTI or ASOF") };
+        if matches!(join.join_operator, ast::JoinOperator::AsOf { .. }) {
+            continue; // (each row finds at most one: `joins_checked`)
+        }
+        let Some(c) = constraint_of(&join.join_operator) else { bail!("a view with measures joins with JOIN, INNER JOIN, LEFT JOIN or ASOF JOIN, not RIGHT, FULL, CROSS, SEMI or ANTI") };
         ensure!(matches!(c, ast::JoinConstraint::On(_) | ast::JoinConstraint::Using(_)), "a join in a view with measures names its keys: ON or USING");
     }
     let mut seen = HashSet::new();
@@ -313,6 +324,49 @@ pub fn shape(d: &Definition, query: &ast::Query) -> Result<()> {
     }
     inline(d)?; // refuses measures that name each other in a loop
     crate::at::checked(d)
+}
+
+/// A query's WITH written into its FROM (V6, approved 12-02 02:49): each part a subquery where it is read, under its
+/// name (and its columns, `WITH p(a, b) AS …`), a later part reading an earlier one, so a view with measures may name
+/// its parts in a WITH as it may in a derived table. The view keeps its text as written; its definition is read from
+/// this. WITH RECURSIVE is refused, naming what to write.
+pub(crate) fn inlined(query: &ast::Query) -> Result<Cow<'_, ast::Query>> {
+    let Some(with) = &query.with else { return Ok(Cow::Borrowed(query)) };
+    if !has_marks(query) {
+        return Ok(Cow::Borrowed(query)); // (a plain query keeps its WITH: only a view with measures reads it so)
+    }
+    if with.recursive {
+        return Err(crate::codes::coded("0A000", "a view with measures has no WITH RECURSIVE: make the recursive part a view of its own"));
+    }
+    struct Put<'a> {
+        parts: &'a [(String, ast::TableAlias, ast::Query)],
+    }
+    impl VisitorMut for Put<'_> {
+        type Break = ();
+        fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<()> {
+            let TableFactor::Table { name, alias, args: None, .. } = t else { return ControlFlow::Continue(()) };
+            let [part] = name.0.as_slice() else { return ControlFlow::Continue(()) };
+            let Some(named) = part.as_ident().map(text::ident) else { return ControlFlow::Continue(()) };
+            let Some((_, as_named, q)) = self.parts.iter().find(|(n, ..)| *n == named) else { return ControlFlow::Continue(()) };
+            let alias = match alias.take() {
+                Some(a) if a.columns.is_empty() => ast::TableAlias { columns: as_named.columns.clone(), ..a },
+                Some(a) => a,
+                None => as_named.clone(),
+            };
+            *t = TableFactor::Derived { lateral: false, subquery: Box::new(q.clone()), alias: Some(alias), sample: None };
+            ControlFlow::Continue(())
+        }
+    }
+    let mut parts: Vec<(String, ast::TableAlias, ast::Query)> = vec![];
+    for cte in &with.cte_tables {
+        let mut q = (*cte.query).clone();
+        let _ = crate::walk::visit_mut(&mut q, &mut Put { parts: &parts });
+        parts.push((text::ident(&cte.alias.name), cte.alias.clone(), q));
+    }
+    let mut out = query.clone();
+    out.with = None;
+    let _ = crate::walk::visit_mut(&mut out, &mut Put { parts: &parts });
+    Ok(Cow::Owned(out))
 }
 
 /// Whether a SELECT groups its rows (GROUP BY ALL, or with expressions).
@@ -389,7 +443,7 @@ pub fn default_form(d: &Definition) -> Result<ast::Query> {
         return crate::at::default_form(d, "__pondra_v"); // (a measure at a changed context: its own side query)
     }
     let mut select = d.select.clone();
-    let measures = inline(d)?;
+    let measures: Vec<(String, Expr)> = inline(d)?.into_iter().filter(|(n, _)| !d.private.contains(n)).collect(); // (a private one: other measures' only)
     select.projection = d.dimensions.iter().chain(&measures).map(|(name, expr)| named(expr, name)).collect();
     // GROUP BY 1, ..., k over the dimensions; with none, there is no GROUP BY and one row in all.
     select.group_by = ast::GroupByExpr::Expressions((1..=d.dimensions.len()).map(position).collect(), vec![]);
@@ -611,7 +665,7 @@ impl<'a> Uses<'a> {
             },
             _ => return None,
         };
-        self.d.measures.iter().any(|(n, _)| *n == name).then_some(name)
+        self.d.shown().any(|n| *n == name).then_some(name) // (a private measure is no measure a query may name)
     }
 
     /// The first measure named anywhere inside `e`.
@@ -646,7 +700,7 @@ impl<'a> Uses<'a> {
 
     /// The view's measure names, for a message.
     fn names(&self) -> String {
-        self.d.measures.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+        self.d.shown().map(String::as_str).collect::<Vec<_>>().join(", ")
     }
 
     /// One expression, before the parts inside it: a use is noted (and replaced, with `over`); an aggregate holding a measure
@@ -1128,9 +1182,10 @@ pub fn rewrite_with(stmts: &mut [Statement], view: &dyn Fn(&ObjectName) -> Optio
 }
 
 /// Whether `sql` may need the measure rewrite: it names a measure (`MARK`, a `MEASURE(…)` call), or names one of
-/// `views` (every name a view with measures can be read by).
+/// `views` (every name a view with measures can be read by); or the checks on it may find a measure computed by hand
+/// (`agent_checks::hand_wanted`: the rewrite finds nothing there, and leaves it as it is).
 pub(crate) fn wanted(sql: &str, views: &HashMap<String, Arc<Definition>>) -> bool {
-    sql.contains(MARK) || text::calls_measure(sql) || asked(sql) || crate::at::wanted(sql) || views.keys().any(|n| text::mentions(sql, n))
+    sql.contains(MARK) || text::calls_measure(sql) || asked(sql) || crate::at::wanted(sql) || views.keys().any(|n| text::mentions(sql, n)) || crate::agent_checks::hand_wanted(sql, views)
 }
 
 // `pondra.measures('sales', ['revenue'], by => ['region'])` (S1-7c): the query `measure_query::sql` writes, in the
@@ -1402,6 +1457,12 @@ pub fn joins_checked(d: &Definition, keys: &dyn Fn(&ObjectName) -> Option<Vec<Ve
         None => &[],
     };
     for join in joins {
+        // (an ASOF JOIN finds each row at most one row, the latest at or before its time: no row is counted twice, keyed
+        // or not, so a customer as of the order's time joins a measure view (S3-6); its LEFT JOIN form, `asof.rs`, too)
+        let marked = matches!(constraint_of(&join.join_operator), Some(ast::JoinConstraint::On(on)) if on.to_string().contains("pondra_asof"));
+        if matches!(join.join_operator, ast::JoinOperator::AsOf { .. }) || marked {
+            continue;
+        }
         let TableFactor::Table { name, alias, .. } = &join.relation else { bail!("a view with measures joins tables by their keys: {} is not a table", join.relation) };
         let full = text::object(name);
         let Some(found) = keys(name).filter(|k| !k.is_empty()) else { bail!("{full} has no key (a PRIMARY KEY or UNIQUE; NOT ENFORCED is enough): a join to it could count rows twice") };
@@ -1699,5 +1760,10 @@ mod tests {
         let no_keys = |_: &ObjectName| -> Option<Vec<Vec<String>>> { None };
         let err = joins_checked(&sales(), &no_keys).expect_err("no key").to_string();
         assert!(err.contains("has no key"), "{err}");
+        // (an ASOF JOIN finds each row at most one row, so it needs no key: S3-6)
+        let asof = "SELECT t.tier, sum(b.amount) AS MEASURE revenue FROM bought b ASOF JOIN tiers t MATCH_CONDITION (b.at >= t.since) ON b.customer = t.customer";
+        let d = Definition::parse(&stored(asof)).expect("parses").expect("has measures");
+        joins_checked(&d, &no_keys).expect("ASOF needs no key");
+        shaped(asof).expect("ASOF is a join a view with measures takes");
     }
 }

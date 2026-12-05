@@ -1910,7 +1910,7 @@ class GroupedData:
             exprs = [getattr(F, {"mean": "avg"}.get(fn, fn))(c) for c, fn in exprs[0].items()]
         cols = [*self.keys, *self.df._bound(_cols(exprs))]
         if any("grouping_id()" in c.sql for c in cols):  # (F.grouping_id(): the bits of every column grouped by)
-            bits = f"CAST(grouping({', '.join(self.df._group_sql(k) for k in self.keys)}) AS BIGINT)"
+            bits = f"grouping_id({', '.join(self.df._group_sql(k) for k in self.keys)})"
             cols = [_resql(c, c.sql.replace("grouping_id()", bits)) for c in cols]
         _distinct(cols, self.df._names())
         order = None if self.df._join else self.df._f._kept()  # (after a sort, first and last are in its order)
