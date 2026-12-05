@@ -1459,7 +1459,11 @@ async fn a_spread_join_gives_its_kept_buckets_back_first_and_answers_alike() {
                         covered.fetch_add(1, Relaxed);
                     }
                 }
-                tokio::task::yield_now().await; // (a member's steps and its takes run between two looks: the sim's net waits on no clock)
+                // (a millisecond of the paused clock between two looks: a member's steps and its takes run meanwhile, and a
+                // bucket's trip, `far`, ends. A yield instead never lets the clock move: tokio advances a paused clock only
+                // when nothing is ready, and the yield is always ready, so a step waiting on a timer waited for ever: 20
+                // minutes at full CPU in one container on 12-05, while CI ran it in seconds)
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         };
         let ((status, spread), ()) = futures::join!(async { ask.await.unwrap() }, squeeze);
@@ -1942,6 +1946,97 @@ async fn a_cte_named_twice_runs_once_on_each_member_as_on_one_node() {
         assert!(held_spread, "seed {seed}: each member holds its share of r");
         assert!(kept_spread == once, "seed {seed}: the sales read once over the members ({kept_spread} rows kept by {spread} filters, {once} once)");
         println!("seed {seed}: a CTE named twice in a spread union kept {kept_spread} sales rows in {spread} filters over 3 members, one node {kept_here}");
+    }
+}
+
+/// A rank over all rows of a table grouped by a shuffle (TPC-DS q49's `rank() OVER (ORDER BY …)` of each channel's items)
+/// spreads: every member is sent the grouped rows, ranks them alike, and the coordinator answers once, as one node does.
+/// So do aggregates over all rows side by side (q28, q88, q90): every member ends with the same answer, the coordinator's
+/// is the one. Both ran on one node (12-04: q49 0.56x on 3 nodes).
+#[tokio::test(start_paused = true)]
+async fn a_rank_over_all_rows_of_a_grouped_table_spreads_and_answers_once() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 97 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let ranked = "SELECT 'a' AS channel, v, r FROM (SELECT v, rank() OVER (ORDER BY s DESC) AS r FROM (SELECT v, sum(k) AS s FROM t GROUP BY v) g) x WHERE r <= 5 \
+                      UNION SELECT 'b', v, r FROM (SELECT v, rank() OVER (ORDER BY n DESC, v) AS r FROM (SELECT v, count(*) AS n FROM t WHERE k % 3 = 0 GROUP BY v) h) y WHERE r <= 5 \
+                      ORDER BY channel, r, v";
+        let side_by_side = "SELECT a.n, b.s FROM (SELECT count(*) AS n FROM t WHERE v < 30) a CROSS JOIN (SELECT sum(k) AS s FROM t WHERE v >= 30) b";
+        for q in [ranked, side_by_side] {
+            let one = c.ask(0, "POST", "/sql?spread=0", q.as_bytes().to_vec()).await.unwrap();
+            let spread = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
+            assert_eq!((one.0, spread.0), (200, 200), "seed {seed}: {}", String::from_utf8_lossy(&spread.1));
+            let (one, spread): (serde_json::Value, serde_json::Value) = (serde_json::from_slice(&one.1).unwrap(), serde_json::from_slice(&spread.1).unwrap());
+            assert_eq!(spread, one, "seed {seed}: {q}");
+            assert!(!rows(&one).is_empty(), "seed {seed}: {q} answers rows");
+            let (status, explained) = c.ask(0, "POST", "/sql?spread=1", format!("EXPLAIN ANALYZE {q}").into_bytes()).await.unwrap();
+            assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&explained));
+            let explained: serde_json::Value = serde_json::from_slice(&explained).unwrap();
+            let exchanged = rows(&explained).iter().filter(|r| r["plan"].as_str().is_some_and(|p| p.contains("ExchangeExec"))).count();
+            assert!(exchanged > 0, "seed {seed}: {q} spread over the members\n{explained:#}");
+        }
+        println!("seed {seed}: a rank over all rows of a grouped table, and aggregates side by side, spread and answered once");
+    }
+}
+
+/// A CTE named more than once and grouped by a shuffle is shuffled and grouped once on each member, and held there for
+/// every use, as one node holds it (`spmd::holds`): TPC-DS q57's `v1` and q65's `sa` were held below their first shuffle,
+/// so each use shuffled, grouped (and ranked) them again, and both ran no faster on 3 nodes than on one (12-05: 0.99x).
+#[tokio::test(start_paused = true)]
+async fn a_cte_named_twice_and_grouped_by_a_shuffle_is_shuffled_once() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 97 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        // (q65: grouped, then grouped again and joined to itself; q57: grouped and ranked, then joined to itself by rank)
+        let regrouped = "WITH g AS (SELECT k % 500 AS a, v, sum(k) AS s FROM t GROUP BY k % 500, v) \
+                         SELECT x.a, x.v, x.s FROM g x JOIN (SELECT v, avg(s) AS m FROM g GROUP BY v) y ON x.v = y.v WHERE x.s > 1.5 * y.m \
+                         ORDER BY x.s DESC, x.a, x.v LIMIT 20";
+        let ranked = "WITH v1 AS (SELECT v, k % 7 AS d, sum(k) AS s, rank() OVER (PARTITION BY v ORDER BY k % 7) AS rn FROM t GROUP BY v, k % 7) \
+                      SELECT a.v, a.d, a.s, b.s AS before FROM v1 a JOIN v1 b ON a.v = b.v AND a.rn = b.rn + 1 \
+                      ORDER BY a.s - b.s, a.v, a.d LIMIT 20";
+        for q in [regrouped, ranked] {
+            let one = c.ask(0, "POST", "/sql?spread=0", q.as_bytes().to_vec()).await.unwrap();
+            let spread = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
+            assert_eq!((one.0, spread.0), (200, 200), "seed {seed}: {}", String::from_utf8_lossy(&spread.1));
+            let (one, spread): (serde_json::Value, serde_json::Value) = (serde_json::from_slice(&one.1).unwrap(), serde_json::from_slice(&spread.1).unwrap());
+            assert_eq!(spread, one, "seed {seed}: {q}");
+            assert!(!rows(&one).is_empty(), "seed {seed}: {q} answers rows");
+            let (status, explained) = c.ask(0, "POST", "/sql?spread=1", format!("EXPLAIN ANALYZE {q}").into_bytes()).await.unwrap();
+            assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&explained));
+            let explained: serde_json::Value = serde_json::from_slice(&explained).unwrap();
+            // (a copy held above an exchange: the lines below a ReuseExec, more indented, up to the next as indented)
+            let held_across = rows(&explained).iter().filter_map(|r| r["plan"].as_str()).any(|plan| {
+                let lines: Vec<&str> = plan.lines().collect();
+                lines.iter().enumerate().filter(|(_, l)| l.trim_start().starts_with("ReuseExec")).any(|(i, l)| {
+                    let indent = |l: &str| l.len() - l.trim_start().len();
+                    lines[i + 1..].iter().take_while(|m| indent(m) > indent(l)).any(|m| m.contains("ExchangeExec"))
+                })
+            });
+            assert!(held_across, "seed {seed}: {q} holds its CTE across its shuffle\n{explained:#}");
+        }
+        println!("seed {seed}: a CTE named twice, grouped by a shuffle, shuffled once and held for both uses");
     }
 }
 

@@ -21,7 +21,7 @@
 //! every partition, so no use runs its own beside it (a scan's partitions share its files out as they run, and a
 //! partition of a second copy, run alone, would read them all). A plan reset to run again (`fresh`'s kept plans, a
 //! recursive query's rounds) runs each use's own copy, as without this. A spread query's slices (`optimize::spread`)
-//! aren't touched: every node plans a slice the same way.
+//! hold copies too, each node its own share, every node alike (`Reuse`).
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
@@ -49,7 +49,7 @@ use datafusion::physical_plan::spill::SpillManager;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{displayable, ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties, StatisticsArgs};
 use futures::{StreamExt, TryStreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -65,14 +65,18 @@ impl PhysicalOptimizerRule for Reuse {
         if plan.exists(|p| Ok(p.is::<ReuseExec>()))? {
             return Ok(plan);
         }
-        // A spread query's slice holds only a copy that runs within one step on each node (no exchange in it:
-        // `spmd::stays`), and each node holds its own share of it from the step that runs it to the steps that read it, as
-        // one node holds all of it: TPC-DS q27's and q36's `results`, named once by each side of a union, each side
-        // grouped and shuffled in a step of its own, read `store_sales` three times. Every node decides alike: the copies
-        // are alike on each node or on none, and their statistics are the whole table's. A use a join filters keeps its
-        // own copy there too (`keyed`): the joins of a step filter its scans as it runs (`spmd::filtered`).
+        // A spread query's slice holds a copy that splits over the nodes, and each node holds its own share of it from the
+        // step that runs it to the steps that read it, as one node holds all of it: TPC-DS q27's and q36's `results`, named
+        // once by each side of a union, each side grouped and shuffled in a step of its own, read `store_sales` three
+        // times. A copy runs within one step (`spmd::stays`), or across the exchanges in it where its uses meet only each
+        // other in joins (`spmd::holds`, `apart`): q57's `v1`, grouped by a shuffle and ranked by another, was shuffled,
+        // grouped and ranked once a use. Its exchanges run once for every use (`alike`). Every node decides alike: the
+        // copies are alike on each node or on none, and their statistics are the whole table's. A use a join filters
+        // keeps its own copy there too (`keyed`): the joins of a step filter its scans as it runs (`spmd::filtered`).
         let spread = crate::optimize::spread(&plan)?;
-        hold(plan, spread || config.optimizer.enable_join_dynamic_filter_pushdown, &|p| !spread || crate::spmd::stays(p))
+        let (whole, apart) = (plan.clone(), std::cell::OnceCell::new()); // (worked out only for a copy that may hold across)
+        let apart = |p: &Arc<dyn ExecutionPlan>, ids: &Ids| ids.of(p).is_none_or(|k| apart.get_or_init(|| self::apart(&whole, ids)).contains(&k));
+        hold(plan, spread || config.optimizer.enable_join_dynamic_filter_pushdown, &|p, ids| !spread || crate::spmd::stays(p) || (crate::spmd::holds(p) && !apart(p, ids)))
     }
 
     fn name(&self) -> &str {
@@ -86,7 +90,7 @@ impl PhysicalOptimizerRule for Reuse {
 
 /// `plan` with each subplan that appears more than once alike, and `may` be, held for all its uses (`ReuseExec`), once
 /// it does real work (`worth`); with `keyed`, a use a join filters as the query runs keeps its own copy.
-fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn ExecutionPlan>) -> bool) -> Result<Arc<dyn ExecutionPlan>> {
+fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn ExecutionPlan>, &Ids) -> bool) -> Result<Arc<dyn ExecutionPlan>> {
     // (most plans read no table twice alike: they pay for a look at their scans alone)
     let mut scans: HashMap<String, usize> = HashMap::new();
     for leaf in leaves(&plan) {
@@ -95,21 +99,23 @@ fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn Exec
     if scans.values().all(|&n| n < 2) {
         return Ok(plan);
     }
-    // How many times each subplan appears, by its text (`key`).
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    // How many times each subplan appears, alike (`Ids`).
+    let ids = Ids::new(&plan);
+    let mut seen: HashMap<usize, usize> = HashMap::new();
     plan.apply(|p| {
-        *seen.entry(key(p)).or_default() += 1;
+        *seen.entry(ids.of(p).unwrap_or(usize::MAX)).or_default() += 1;
         Ok(TreeNodeRecursion::Continue)
     })?;
     if seen.values().all(|&n| n < 2) {
         return Ok(plan);
     }
-    // From the top down, the widest alike subplans worth holding, one `Held` for the uses of each.
-    let mut held: HashMap<String, Arc<Held>> = HashMap::new();
+    // From the top down, the widest alike subplans worth holding, one `Held` for the uses of each. (Each node it looks at
+    // is `plan`'s own: one it holds isn't looked into, and one it doesn't keeps its children.)
+    let mut held: HashMap<usize, Arc<Held>> = HashMap::new();
     let plan = plan
         .transform_down(|p| {
-            let k = key(&p);
-            if seen.get(&k).is_none_or(|&n| n < 2) || !worth(&p)? || !may(&p) {
+            let Some(k) = ids.of(&p) else { return Ok(Transformed::no(p)) };
+            if seen.get(&k).is_none_or(|&n| n < 2) || !worth(&p)? || !may(&p, &ids) {
                 return Ok(Transformed::no(p));
             }
             let held = held.entry(k).or_default().clone();
@@ -138,6 +144,100 @@ fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn Exec
         None => Ok(Transformed::no(p)),
     })
     .data()
+}
+
+/// The subplans (by `key`) a join meets with something other than a use of them: one of its sides reaches one through
+/// no other join, and its other side holds no use of it. A spread copy held across its exchanges serves its every use
+/// alike, so such a join can't filter one use's rows by its other side's keys before they are shuffled (`join_filters`,
+/// `skew`): TPC-DS q23's `frequent_ss_items`, its uses joined to catalog and web sales, sent 999 MB held, 505 MB each use
+/// its own (12-05, SF10 on 3 nodes). Uses joined only to each other, as q57's `v1` to its lag and lead, lose nothing.
+fn apart(plan: &Arc<dyn ExecutionPlan>, ids: &Ids) -> HashSet<usize> {
+    // (the subplans of a side, all of them or those it reaches through no other join)
+    fn walk(p: &Arc<dyn ExecutionPlan>, near: bool, ids: &Ids, out: &mut HashSet<usize>) {
+        out.extend(ids.of(p));
+        if !near || !p.name().contains("Join") {
+            p.children().into_iter().for_each(|c| walk(c, near, ids, out));
+        }
+    }
+    let mut apart = HashSet::new();
+    let _ = plan.apply(|j| {
+        if j.name().contains("Join") {
+            let (mut all, mut near) = (vec![], vec![]);
+            for side in j.children() {
+                let (mut a, mut n) = (HashSet::new(), HashSet::new());
+                walk(side, false, ids, &mut a);
+                walk(side, true, ids, &mut n);
+                all.push(a);
+                near.push(n);
+            }
+            for (i, n) in near.iter().enumerate() {
+                apart.extend(n.iter().filter(|k| !all.iter().enumerate().any(|(o, a)| o != i && a.contains(*k))));
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    apart
+}
+
+/// Each subplan of a plan as a number, by its node's address: alike subplans (`key`: the same lines, the same sources)
+/// one number. Worked out from the leaves up, each node's own line once, where `key` writes out each subplan whole, so
+/// a plan's text again for every node above it (TPC-DS q64 spread: 800 nodes).
+struct Ids(HashMap<usize, usize>);
+
+impl Ids {
+    fn new(plan: &Arc<dyn ExecutionPlan>) -> Ids {
+        fn number(p: &Arc<dyn ExecutionPlan>, known: &mut HashMap<(String, Vec<usize>), usize>, of: &mut HashMap<usize, usize>) -> usize {
+            let kids: Vec<usize> = p.children().into_iter().map(|c| number(c, known, of)).collect();
+            struct Line<'a>(&'a dyn ExecutionPlan); // (its line in `key`: `displayable(..).indent(true)`'s)
+            impl std::fmt::Display for Line<'_> {
+                fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    self.0.fmt_as(DisplayFormatType::Verbose, f)
+                }
+            }
+            let mut line = Line(p.as_ref()).to_string();
+            if kids.is_empty() {
+                line.push_str(&source(p));
+            }
+            let next = known.len();
+            let id = *known.entry((line, kids)).or_insert(next);
+            of.insert(Arc::as_ptr(p) as *const () as usize, id);
+            id
+        }
+        let mut of = HashMap::new();
+        number(plan, &mut HashMap::new(), &mut of);
+        Ids(of)
+    }
+
+    /// `p`'s number, `p` a node of the plan these are of.
+    fn of(&self, p: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+        self.0.get(&(Arc::as_ptr(p) as *const () as usize)).copied()
+    }
+}
+
+/// `plans` (a spread query's, then its subqueries') with every use of each copy held across exchanges one plan, the
+/// first use's. A node runs only the copy that runs first, whichever use asks (`Held::input`), so this changes nothing it
+/// runs; but the exchanges in the copy (`spmd::holds`) are then one plan wherever it is used, and `spmd::spread` adds
+/// each once: they run once for every use. (A copy with none in it keeps each use's own plan: an EXPLAIN ANALYZE shows
+/// what ran under its first use alone.)
+pub(crate) fn alike(plans: Vec<Arc<dyn ExecutionPlan>>) -> Result<Vec<Arc<dyn ExecutionPlan>>> {
+    let mut first: HashMap<*const Held, Arc<dyn ExecutionPlan>> = HashMap::new();
+    plans
+        .into_iter()
+        .map(|plan| {
+            plan.transform_up(|p| {
+                let Some(r) = p.downcast_ref::<ReuseExec>().filter(|r| !crate::spmd::stays(&r.input)) else { return Ok(Transformed::no(p)) };
+                match first.get(&Arc::as_ptr(&r.held)) {
+                    Some(input) if !Arc::ptr_eq(input, &r.input) => Ok(Transformed::yes(Arc::new(ReuseExec { input: input.clone(), held: r.held.clone() }) as Arc<dyn ExecutionPlan>)),
+                    Some(_) => Ok(Transformed::no(p)),
+                    None => {
+                        first.insert(Arc::as_ptr(&r.held), r.input.clone());
+                        Ok(Transformed::no(p))
+                    }
+                }
+            })
+            .data()
+        })
+        .collect()
 }
 
 /// A subplan as text, every detail of each of its nodes, with what each of its scans reads where the text doesn't say

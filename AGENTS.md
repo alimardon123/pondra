@@ -89,7 +89,7 @@ src/      82,000 lines of Rust in 131 files, one per concern (see the table in R
           table with another company)), xlsx.rs (a download as an Excel workbook); round 32 fresh.rs (a view's plan kept from one write to
           the next); round 33 format.rs (the lake's format, ADR-039), drain.rs (stopping without
           dropping work), service.rs (`pondra service`: systemd, launchd, a Windows service;
-          ADR-041), past.rs (a table's past: `AT (…)`, `RESTORE`, ADR-043; a view's, a subquery's and a CTE's, their tables' at one moment: invariant 482), past_names.rs (its syntax, in every build) and history.rs (every
+          ADR-041), past.rs (a table's past: `AT (…)`, `RESTORE`, ADR-043; a view's, a subquery's and a CTE's, their tables' at one moment: invariant 482), attach_at.rs (a database as it was at a moment, `ATTACH shop AS nov1 AT (…)`: invariant 483), past_names.rs (its syntax, in every build) and history.rs (every
           statement a row of `pondra.history`, slow ones with plans and traces, ADR-048; requests.rs its bucket requests,
           invariant 484); round 34
           friendly.rs (DuckDB's spellings, rewritten where SQL comes in: invariant 225), objects.rs
@@ -1405,7 +1405,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    snapshot of its first statement. `tools/harness.py begin`; `tools/bench/pgbench.py`.
 187. **A key lookup isn't planned, on any door** (ADR-036 §6): `serve::point` recognises one (a
    literal or a parameter); Postgres answers it before anything else in `pg::run`, its `Describe`
-   and parameter types from it too; in a transaction `txn::point_read`; a one-key UPDATE of a keyed
+   and parameter types from it too; in a transaction `statement::lookup` (phase 0, every door); a one-key UPDATE of a keyed
    table is `txn::point_change`, in a transaction or not.
 188. **A session's settings are checked as they are set, and travel with its queries only**
    (`set.rs`, round 31): `SET datafusion.*` is validated against DataFusion's options and
@@ -3331,6 +3331,16 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    table in it is guarded as a plain read of it is; a table's, view's or subquery's own AT in it keeps its moment
    (`query::at_read`, which reads each name inside before registering any). `cargo test --lib past_names::
    a_view_is_read_at_a_moment`; tests/forms/past.slt; `harness.py schemas`, `users` (W50)
+483. **A database attached at a moment is its database's tables read AT that moment, and nothing more** (`attach_at.rs`;
+   V4 of the views design, his yes 12-02). `ATTACH shop AS nov1 AT (VERSION | TIMESTAMP | OFFSET => …)` names this
+   database or an attached Pondra one; its moment is worked out once, on the leader (VERSION is shop's commit, up to its
+   newest; a time still to come is refused), and kept in the attachment (`ddl::Attachment::at`, `dir` empty). No lake is
+   opened for it (`ddl::sync` skips it): `query::session_reading` registers each table and view a statement names under
+   nov1 as the `"at:…"` read of `shop.t AT (…)` (`Moment::read`, `query::at_read`), by the grants that read shop's, and
+   a table made after the moment isn't there (`past::there`). Anything that takes it for a lake of its own (a write, DDL
+   into it, `nov1.t AT (…)`) is refused at `ddl::attached` (25006). The text pass leaves an ATTACH alone. Another
+   database's view through it is refused as `shop.v AT (…)` is, for now. `cargo test --lib attach_at::`,
+   `node::tests::a_database_is_attached_as_it_was_at_a_moment`
 
 484. **A statement says the bucket requests it made** (`requests.rs`, the catalog's measure, his 12-02 pick). The lake's
    store (`store::Counted`) counts each read (a HEAD too), list, write and delete into its node's metrics and into the
@@ -3354,6 +3364,78 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    a WAL file, so a one-off writer, an older release or a crashed leader's last commits shut it out whoever wrote them.
    Anything else, or any failure, opens SlateDB as before. The newest two are kept. Two round trips where SlateDB's open
    waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
+486. **A query wrapped whole answers in its own order** (`wrap_order.rs`, L2's doors' `AT` wrap). `SELECT * FROM (q) AS s`
+   or `SELECT * FROM (q) AT (…) AS s`, with nothing else around it, says q's ORDER BY again outside (a selected key by its
+   column, a position as it is, another key selected under `__pondra_order_N` and left out by `* EXCLUDE`), because
+   DataFusion drops a derived table's ORDER BY without a LIMIT. q keeps its own, so its LIMIT takes the same rows. Left as
+   it is where that can't be said outside (DISTINCT or a set operation with a key it doesn't select, a key naming one of
+   q's aliases inside an expression, WITH FILL, renamed columns). A front tree pass after the expander (a view named
+   alone), before `past_names`. `cargo test --lib wrap_order`
+487. **Every pinned statement takes the path `tests/paths/choices.txt` says** (`chosen.rs`, P1, step 8). The phase that
+   answered it (a key lookup, remembered, a run), here or spread (and the shuffle), and its plan's choices: each scan
+   (hot, a file format, the log tail; filtered, a dynamic filter (a join's keys, a top n's bound), a first n), join (kind, partition mode, whether it
+   filters its probe side), sort or top n, aggregate (its input's order) and operator of ours, without the numbers that
+   move from run to run, as a warm node takes it (the statements run until two runs agree, the hot columns they started
+   loading loaded and the answers they left remembered let go in between). Noted where each is made, only while `chosen::recorded` runs (one task-local lookup otherwise).
+   A change that flips one fails `every_statement_takes_its_pinned_path`, showing the flipped statements; review them,
+   then `PONDRA_BLESS=1` writes the file and its PR says why. New statements go in `tests/paths/statements.sql`.
+488. **Background work takes a share of a busy node, all of an idle one** (`pace.rs`, R1a, step 11). Each merge,
+   compaction, squash, history merge and purge is timed as a slice (`pace::slice`); when the node's foreground moved
+   meanwhile (statements begun or ended, rows taken in), merges and compactions wait d·(1−s)/s before the next
+   (`PONDRA_BACKGROUND_SHARE`, s = 0.25). The wait is never a sleep:
+   `tier::maintain` leaves them to a later round (`Pacer::due`). Folds, purges, CHECKPOINT, struct-id rewrites and a table
+   fallen behind (16+ small files or generations, `tier::behind`) never wait. A slice that starts beside the foreground
+   (it moved during the last slice or since) also plans on that share of the node's partitions (`pace::partitions`,
+   round(n·s), at least 1), so a compaction leaves the foreground about 3/4 of the cores; an idle node's slice plans on
+   all of them. Gate: `python3 tools/harness.py compacting` (a commit's median beside a big compaction within 10% of
+   its median alone, or 5 ms, and none waits a tenth of it, or 1 s: not the p99, which a shared disk's syncs move;
+   key lookups' and a dashboard's p99 within 2x). `cargo test --lib pace merges_wait`
+489. **A merge or compaction never holds the lake's lock while it runs** (`tier::maintain`, R1b, step 11). A tiering
+   round lets the lock go after its folds, purges and first publish; each table's merge reads its files as its entry
+   named them and takes the lock only to swap them (`Swap::onto`): every file it read still there with the same record,
+   and the table's key, columns, combining and publishing the same, or it is let go and its files deleted. So no commit
+   waits for a big compaction. One round's merges at a time (`App::merging`); CHECKPOINT, and a table with struct ids to
+   check or history to tidy, do it all under the lock. `cargo test --lib a_merge_runs_outside`
+490. **A view's rows read the tables it joins as of the commit they were packed as of** (`Flush::packed`, M18b2). A GROUP
+   BY view that joins other tables (`View::looks_up`) derives an append's rows from them as its node has them; a flush
+   packed before one of them was written since goes back to be packed again (`log::commit`, `Owes::joins`), and so does
+   a write to one that works the view's groups out again when the view's source was written since it was packed. While
+   such a write is packed and sequenced, the source's appends wait (`views::holding`: a `Sequencer::hold` that its own
+   flush passes), so it is never sent back for long. Rows for a joined table through a door (`Log::queued`) take the
+   leader's checked path (`constraints::queue`) and its lock, as an enforced UNIQUE's do, and rework the view there.
+   `cargo test --lib a_write_packed_before`
+491. **A row view of the tables it joins keeps each row's source row id** (`views::by_source`, M18c). A view without GROUP BY
+   over inner joins of this lake's plain tables gets `View::looks_up`, as a GROUP BY one does (M18b), and its `$deleted`
+   when made: its rows carry their source row's `_row_id` and `_created_at`, one source row's as many as it matched. A
+   change of its source, or a write to a table it joins, works the source rows it touches out again in its commit
+   (`rework_rows`: `rerun::after_writes` keyed by `_row_id`, the ids carried through the query): the rows it holds of
+   them go to `{view}$deleted` by the versions read from its table, never a version guessed from the source's, and
+   their rows now take their place. A row view of it carries those ids on. An outer join or a subquery keeps the lookup
+   as each write arrives (ADR-059 §2), except a LEFT JOIN of other tables to its source (M18d): each row still holds one
+   source row, and a write to the other table works out the source rows its written rows join, before or after
+   (`rerun::matched_through`: that join made inner, the filters above it left out). Whether a view's joins are plain is
+   read off its shape over empty tables (`rerun::shape`): a table's own plan, inlined, is never its view's. `SELECT DISTINCT …` with no GROUP BY is a GROUP BY of what it selects with a
+   hidden `__count` (`finish::split`, M18c2), so a change subtracts as any count view's. Files committed into a table
+   views join (`adopt::file`: `/cluster/files`, Iceberg REST) rework them in that commit too, under `views::LOCKED`, the
+   joining views' sources held. `cargo test --lib a_row_view_of_a_join a_distinct_is`
+492. **A view with a key keeps each key's newest row of its query** (`rerun::Newest`, M10a, SCD type 1, the default once a
+   materialized view has a `PRIMARY KEY`). `(PRIMARY KEY (u)) [WITH (sequence_by = ts, delete_when = gone)] AS <any
+   query>` is that query ranked within each key, newest first, the first kept (`Newest::query`), and is kept as such a
+   query is: by key, and while rows are only added its newest rows kept from the change (`top.rs`); over tables joined
+   on the key, by key too (`rerun::under` sees past the ranking's projection: each table's writes work out their keys),
+   over any other join, whole.
+   Newest by `sequence_by`, else by the commit that changed the row: `rerun::with_changed` adds `__changed`, the greatest
+   `_version` of the tables in its FROM, which `top.rs` reads as commit order (a row the change added is newer than any
+   kept) and the view never keeps. `delete_when` (a column, not kept, or a condition) ends a key whose newest row it holds
+   for. SHOW CREATE gives back the key and options. `cargo test --lib a_keyed_view_keeps a_rows_commit_is`
+493. **A view with a key and scd = 2 (no sequence_by) or scd = 0 keeps versions of that newest row** (`versions.rs`,
+   M10b). Its `sql` is type 1's answer; `Rerun::versions` makes its runs fold the answer into stored versions instead of
+   replacing rows: a run steps through the commits since its last that moved its tables, one by one (at most 64, its
+   progress as far as it got), each one's answer for the keys it touched (every key's when run whole) against their
+   open versions (`Fold`). Type 2: a new key opens a version (`__start_at` = the commit's time), a gone key closes it
+   (`__end_at`), a tracked change (`track`, else any column) closes and opens, an untracked one updates in place, no
+   change does nothing. Type 0: a new key's first row in, a gone key's out. Never placed on a member; REFRESH or a tick
+   with no commit does nothing. `cargo test --lib versions:: a_keyed_view_keeps_a_version`
 
 ```bash
 cargo build --release

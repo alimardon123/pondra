@@ -83,9 +83,10 @@ async fn tail_segments(lake: &Lake, table: &str, after: u64, upto: Option<u64>, 
         anyhow::Ok(rows)
     }).collect();
     let fetched: Vec<Vec<(RecordBatch, bool)>> = futures::stream::iter(fetches).buffered(32).try_collect().await?;
+    // (a merge table's markers too: `TableMeta::reading`)
     let target = match meta {
-        Some(m) if sys => Some(crate::sys::with_sys(&m).schema()?),
-        Some(m) => Some(m.schema()?),
+        Some(m) if sys => Some(crate::sys::with_sys(&m).reading().schema()?),
+        Some(m) => Some(m.reading().schema()?),
         None => None,
     };
     let mut out = vec![];
@@ -326,9 +327,10 @@ pub async fn sources(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Table
         let files = meta.files.iter().collect::<Vec<_>>(); // (files outside the lake: no log, no hot columns)
         return Ok((None, if files.is_empty() { vec![] } else { vec![crate::ext::read(lake, ctx, &files, &meta.read_schema()?, spec, meta.outside.as_ref(), scope).await?] }));
     }
+    let meta = &*meta.reading(); // (a merge table's markers, `_reset`: its reads leave out what they mark, by `_ord`)
     let (schema, keyed, upsert) = (meta.read_schema()?, !meta.key.is_empty(), !meta.key.is_empty() && meta.merge.is_empty());
     let mut files = vec![];
-    if upsert {
+    if upsert || (keyed && meta.resets) {
         let mut by_ord: std::collections::BTreeMap<u64, Vec<&DataFile>> = Default::default();
         for f in &meta.files {
             by_ord.entry(f.ord).or_default().push(f);
@@ -434,7 +436,7 @@ fn union_all(parts: Vec<DataFrame>) -> Result<DataFrame> {
 }
 
 fn empty(ctx: &SessionContext, meta: &TableMeta) -> Result<DataFrame> {
-    let df = ctx.read_table(Arc::new(MemTable::try_new(meta.read_schema()?, vec![vec![]])?))?;
+    let df = ctx.read_table(Arc::new(MemTable::try_new(meta.reading().read_schema()?, vec![vec![]])?))?;
     Ok(if meta.key.is_empty() { df } else { df.with_column("_ord", lit(0u64))? })
 }
 
@@ -1128,7 +1130,7 @@ pub fn latest_sql(meta: &TableMeta, raw_table: &str, sorted: bool, keep_deleted:
         _ => String::new(), // (two or more cluster_by columns: a Hilbert curve's order, `tier::latest`)
     };
     if !meta.merge.is_empty() {
-        let cols = meta.columns().map(|(c, t)| match meta.merge.get(c).map(String::as_str) {
+        let cols = meta.columns().filter(|(c, _)| *c != RESET).map(|(c, t)| match meta.merge.get(c).map(String::as_str) {
             Some("count") => format!("sum({}) AS {}", q(c), q(c)), // (partial counts add up)
             // (a DECIMAL's partial sums add up in the type the table keeps: DataFusion's sum of them is ten digits wider,
             // so a view's sum would take its type, and its average its places, from how many files it has)
@@ -1137,7 +1139,25 @@ pub fn latest_sql(meta: &TableMeta, raw_table: &str, sorted: bool, keep_deleted:
             None => q(c),
         });
         let live = if keep_deleted { String::new() } else { live(meta) }; // (windows past their TTL drop out; emptied groups too)
-        return format!("SELECT * FROM (SELECT {} FROM \"{raw_table}\" GROUP BY {key}){live}{order}", cols.collect::<Vec<_>>().join(", "));
+        if !meta.resets {
+            return format!("SELECT * FROM (SELECT {} FROM \"{raw_table}\" GROUP BY {key}){live}{order}", cols.collect::<Vec<_>>().join(", "));
+        }
+        // Markers (`_reset`, `views::rework`): a key's newest leaves out its rows up to that commit, and itself; a fold or a
+        // merge that keeps markers (`keep_deleted`) keeps it beside the row of what is past it, to leave out what older
+        // files hold.
+        // (each in brackets: the parser reads all that follows `IS NOT DISTINCT FROM` as its right side, ANDs too)
+        let on = meta.key.iter().map(|k| format!("(r.{} IS NOT DISTINCT FROM z.{})", q(k), q(k))).collect::<Vec<_>>().join(" AND ");
+        let newest = format!("SELECT {key}, max({r}) AS \"__reset\" FROM \"{raw_table}\" WHERE {r} IS NOT NULL GROUP BY {key}", r = q(RESET));
+        let past = format!("r.{r} IS NULL AND (z.\"__reset\" IS NULL OR CAST(r.\"_ord\" / {} AS BIGINT) > z.\"__reset\")", 1u64 << crate::log::ORD_BITS, r = q(RESET));
+        let rows = format!("SELECT r.* FROM \"{raw_table}\" r LEFT JOIN ({newest}) z ON {on} WHERE {}", match keep_deleted {
+            true => format!("({past}) OR r.{r} = z.\"__reset\"", r = q(RESET)),
+            false => past,
+        });
+        let (marker, by) = match keep_deleted {
+            true => (format!(", max({r}) AS {r}", r = q(RESET)), format!(", {} IS NULL", q(RESET))),
+            false => (String::new(), String::new()),
+        };
+        return format!("SELECT * FROM (SELECT {}{marker} FROM ({rows}) GROUP BY {key}{by}){live}{order}", cols.collect::<Vec<_>>().join(", "));
     }
     let out = meta.columns().map(|(c, _)| q(c)).collect::<Vec<_>>().join(", ");
     let deleted = if keep_deleted { String::new() } else { live(meta) }; // (a partial merge keeps markers and expired rows)
@@ -1162,7 +1182,7 @@ pub fn latest_sql(meta: &TableMeta, raw_table: &str, sorted: bool, keep_deleted:
 /// per key — a single file, with nothing in the log after it — the "newest wins" window (or the
 /// merge GROUP BY) is skipped, so reads of a compacted table cost a plain scan.
 pub fn current_sql(meta: &TableMeta, raw_table: &str, logged: bool) -> String {
-    if meta.files.len() > 1 || logged {
+    if meta.files.len() > 1 || logged || meta.resets {
         return latest_sql(meta, raw_table, false, false);
     }
     let cols = meta.columns().map(|(c, _)| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
@@ -1852,6 +1872,10 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], sc
                 break;
             }
             let round: Vec<String> = names.iter().flat_map(|n| [crate::store::table_key(n), format!("q/{n}")]).collect();
+            let own_round = first.is_none(); // (the names the statement's own texts name, not its views')
+            if own_round {
+                named.direct = names.iter().cloned().collect();
+            }
             let (got, at) = lake.cat.get_many(&round).await?;
             let since = *first.get_or_insert(at);
             if at != since && lake.cat.moved_since("", "\u{10ffff}", since, at, |k| keys.iter().any(|m: &String| m == k)) {
@@ -1873,7 +1897,10 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], sc
                     }
                     Some((_, name)) => {
                         let v: crate::ddl::StoredView = serde_json::from_slice(&raw)?;
-                        let sql = crate::routines::expand_stored(lake, &v.sql, scope).await?; // (macros as they are now, as `stored_views`)
+                        if own_round {
+                            named.told.extend(crate::about::deprecated(name, &v.own)); // (a view it names tagged deprecated: `session_reading`)
+                        }
+                        let sql = crate::about::without_hidden(&v.about, crate::routines::expand_stored(lake, &v.sql, scope).await?); // (macros as they are now, as `stored_views`)
                         pending.push(sql.clone());
                         named.views.push((name.to_string(), sql));
                     }
@@ -1894,6 +1921,11 @@ pub struct Named {
     pub tables: std::collections::BTreeMap<String, bytes::Bytes>,
     pub views: Vec<(String, String)>,
     pub(crate) mentioned: crate::mentioned::Mentioned,
+    /// The tables and views the statement's own texts name (not the ones only its views read): what it is told of when
+    /// tagged deprecated (`about::deprecated`, semantic S3-7).
+    pub(crate) direct: std::collections::BTreeSet<String>,
+    /// What it is told of the views it names: each one tagged deprecated.
+    pub(crate) told: Vec<String>,
 }
 
 /// The names in a lake attached as `ns` of what `tables` names there (`ns.t`, a public table, and `ns.s.t`), as that lake
@@ -1937,7 +1969,9 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     use crate::text::{mentions, split, PUBLIC};
     let reading = lake.state::<crate::readings::Readings>()?.begin(); // (from before its catalog is read: the files it lists stay while it reads, `readings.rs`)
     lake.caught_up().await?; // (a node that just started: not from an older catalog than its leader's)
-    let held = upto.is_none().then(crate::txn::repeatable).flatten(); // (REPEATABLE READ's snapshot: a table whose files moved past it is read as it was then, `table_read`)
+    // (REPEATABLE READ's snapshot: a table whose files moved past it is read as it was then, `table_read`; a write's read
+    // too, which names the snapshot as its read point: INSERT … SELECT, UPDATE, DELETE and MERGE, 12-04 audit H2)
+    let held = crate::txn::repeatable().filter(|s| upto.is_none_or(|u| u == *s));
     let upto = upto.or_else(crate::txn::snapshot); // (in a transaction: as of its snapshot, its writes over it)
     use datafusion::catalog::{CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider};
     // (a principal under `MAX_MEMORY`: its statements' memory through its own pool over the lake's, `users::capped_session`)
@@ -1964,10 +1998,11 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         Some(n) => n.mentioned.every,
         None => ["information_schema", "show tables", "show columns"].iter().any(|w| sql.to_lowercase().contains(w)),
     };
-    let (found, mentioned) = match records {
-        Some(n) if !listing => (Some((n.tables, n.views)), Some(n.mentioned)),
-        _ => (None, None),
+    let (found, mentioned, (own_names, mut told)) = match records {
+        Some(n) if !listing => (Some((n.tables, n.views)), Some(n.mentioned), (n.direct, n.told)),
+        _ => (None, None, Default::default()),
     };
+    let checks = crate::set::measure_checks(scope.limits().as_ref()); // (how it is told of an object tagged deprecated: semantic S3-7)
     let mut views = match &found {
         Some((_, views)) => views.clone(),
         None => stored_views(lake, &seen, listing, scope).await?, // (their tables are wanted too)
@@ -2040,6 +2075,9 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                 Some(m) => (crate::txn::read_in(lake, name, m).await?, crate::txn::stored_as(lake, name)),
                 None => (lake.cat.parsed(&key, &raw)?, None), // (only the tables it names: decoding every one was half of a small query's time)
             };
+            if checks != crate::users::Checks::Off && own_names.contains(name) && scope.sees(crate::rights::Object::Table(name)) {
+                told.extend(crate::about::deprecated(name, &meta.about)); // (of one it may read: a tag's words are its about's)
+            }
             let stored = stored.as_deref().unwrap_or(name);
             let touched = crate::txn::touched(name);
             if let Some((_, _, reads_itself)) = target {
@@ -2100,7 +2138,8 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         if !listing && !there.as_ref().map_or_else(|| mentions(&text, &ns), |n| !n.is_empty()) {
             continue;
         }
-        let locked = crate::users::across(&other, &ns, scope).await.err().map(|e| e.to_string()); // (its own sign-in: `users::across`)
+        let locked = crate::users::across(lake, &other, &ns, scope).await.err().map(|e| e.to_string()); // (its own sign-in: `users::across`)
+        let named_here = there.clone().filter(|_| checks != crate::users::Checks::Off && !listing && locked.is_none()); // (what it names there itself: told if tagged deprecated, as this lake's above)
         let catalog = Arc::new(MemoryCatalogProvider::new());
         for s in crate::ddl::schemas(&other).await? {
             catalog.register_schema(&s, Arc::new(MemorySchemaProvider::new()))?;
@@ -2113,7 +2152,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         other.cat.settle().await?; // (as this lake's own, above)
         let upto = Some(other.visible()); // (one end for its tables too, as this lake's above)
         // (its views the statement names: the tables they read are named then, below)
-        let theirs = their_views(&other, &ns, &|n| there.as_ref().map_or_else(|| mentions(&text, n), |t| t.contains(&n.to_lowercase())), listing, scope).await?;
+        let theirs = their_views(&other, &ns, &|n| there.as_ref().map_or_else(|| mentions(&text, n), |t| t.contains(&n.to_lowercase())), listing, scope, named_here.is_some().then_some(&mut told)).await?;
         let read = theirs.iter().fold(text.clone(), |t, (_, s)| format!("{t} {s}"));
         for (_, sql) in &theirs {
             match (&mut there, crate::mentioned::Mentioned::of_text(sql, normalize)) {
@@ -2127,6 +2166,9 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                 continue;
             }
             let meta = other.cat.parsed(&key, &raw)?;
+            if named_here.as_ref().is_some_and(|d| d.contains(&name.to_lowercase())) && scope.sees_named(&format!("{ns}.{name}")) {
+                told.extend(crate::about::deprecated(name, &meta.about)); // (by its name there: on the branch a session's path is on, as it wrote it)
+            }
             let view = named(&ctx, table_view(&other, &ctx, name, &meta, named_sys, upto, scope).await?, &meta, deleted)?;
             let Some(view) = across(scope, &format!("{ns}.{name}"), view, listing, &locked, &asked) else { continue };
             let (s, t) = split(name);
@@ -2152,12 +2194,62 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             catalog.schema(s).expect("registered").register_table(t.to_string(), view)?;
         }
     }
+    crate::set::tell_checks(checks, told)?; // (before it runs: ERROR refuses it)
+    // (a database as it was at a moment, attached by a name of its own, `ATTACH shop AS shop_nov1 AT (…)`: what the statement
+    // names there read as `shop.t AT (…)` reads it, `attach_at.rs`. Looked for only when it names something by a database's
+    // or a schema's name, or lists)
+    if listing || mentioned.as_ref().is_none_or(|m| m.tables.iter().any(|t| t.schema().is_some())) {
+        for (ns, m) in crate::attach_at::all(lake).await? {
+            let there = mentioned.as_ref().map(|m| names_in(&ns, &m.tables));
+            if !listing && !there.as_ref().map_or_else(|| mentions(&text, &ns), |n| !n.is_empty()) {
+                continue;
+            }
+            let of = match crate::ddl::database(lake, &m.of).await {
+                Ok(Some(of)) => of,
+                _ if listing => continue,
+                Ok(None) => return Err(crate::codes::coded("3D000", format!("{ns} is {} as it was at {}, and no database {} is attached now", m.of, m.said(), m.of))),
+                Err(e) => return Err(e),
+            };
+            let named = |n: &str| listing || there.as_ref().map_or_else(|| mentions(&text, n), |t| t.contains(&n.to_lowercase()));
+            let mut names = vec![];
+            for (key, raw) in of.cat.scan_raw("t/", "t0").await? {
+                // (a table made after the moment isn't there)
+                if !crate::sys::hidden(&key[2..]) && named(&key[2..]) && crate::past::there(&*of.cat.parsed(&key, &raw)?, m.when) {
+                    names.push(key[2..].to_string());
+                }
+            }
+            names.extend(of.cat.scan_raw("q/", "q0").await?.into_iter().map(|(k, _)| k[2..].to_string()).filter(|n| named(n)));
+            let catalog = Arc::new(MemoryCatalogProvider::new());
+            for s in crate::ddl::schemas(&of).await? {
+                catalog.register_schema(&s, Arc::new(MemorySchemaProvider::new()))?;
+            }
+            let old = default.schema(&ns).is_none();
+            if old {
+                default.register_schema(&ns, Arc::new(MemorySchemaProvider::new()))?;
+            }
+            let home = crate::ddl::lake_name(lake);
+            for name in names {
+                let read = match at_read(lake, &ctx, &m.read(&home, &name)?, upto, named_sys, scope, &asked, false).await {
+                    Ok(read) => read,
+                    Err(_) if listing => continue,
+                    Err(e) => return Err(e.context(format!("{ns}.{name}: {}.{name} as it was at {}", m.of, m.said()))),
+                };
+                let Some(view) = read else { continue }; // (one its reader may not see: not there, as a plain read's)
+                let (s, t) = split(&name);
+                if old && s == PUBLIC {
+                    default.schema(&ns).expect("registered").register_table(t.to_string(), view.clone())?;
+                }
+                catalog.schema(s).expect("registered").register_table(t.to_string(), view)?;
+            }
+            ctx.register_catalog(ns.clone(), catalog);
+        }
+    }
     if (crate::runs::mentioned(&text) || !crate::lists::mentioned(&text).is_empty()) && default.schema("pondra").is_none() {
         // (`pondra.runs`, `pondra.routines`, `pondra.tasks`, the lists; a lake's own schema called pondra is one made before 0.80, which wins as it did: 0.80 refuses a new one, 42939)
         use datafusion::catalog::SchemaProvider;
         let system = Arc::new(MemorySchemaProvider::new());
         let process = crate::node_metrics::sees_process(lake, scope).await; // (the process's samples in `pondra.metrics`: whoever runs the nodes')
-        for (name, table) in crate::runs::tables(lake, scope, &text).await?.into_iter().chain(crate::users::tables(lake, scope).await?).chain(crate::objects::tables(lake, &text, scope).await?).chain(crate::copy::tables(lake, &text, scope).await?).chain(crate::lists::tables(&text, lake, process)?) {
+        for (name, table) in crate::runs::tables(lake, scope, &text).await?.into_iter().chain(crate::users::tables(lake, scope).await?).chain(crate::objects::tables(lake, &text, scope).await?).chain(crate::copy::tables(lake, &text, scope).await?).chain(crate::each_node::tables(&text, lake, process)?) {
             system.register_table(name.into(), table)?;
         }
         let runs = match lake.cat.meta(&crate::store::table_key(crate::runs::TABLE)).await? {
@@ -2185,7 +2277,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             }
             system.register_table("history".into(), history)?;
         }
-        if text.to_lowercase().contains("pondra.expectations") {
+        if crate::find::names(&text, "pondra", "expectations") {
             // (its name until 12-02: the checks of tables too, later, so `pondra.checks`, M19)
             return Err(crate::codes::coded("42P01", "pondra.expectations is pondra.checks now: a row per check, with its object, rule, condition, on_violation and failed_rows"));
         }
@@ -2240,7 +2332,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             ctx.deregister_table(datafusion::common::TableReference::bare(n))?; // (files its views read: theirs, not tables to list)
         }
     }
-    if (listing || shows_columns(sql)) && !scope.whole() {
+    if (listing || shows_columns(sql) || crate::friendly::showing()) && !scope.whole() {
         shown(&ctx).await?; // (a table granted in part, as DESCRIBE or a listing shows it: the columns its user may read)
     }
     Ok(ctx)
@@ -2424,7 +2516,7 @@ pub async fn stored_views(lake: &Lake, sql: &str, listing: bool, scope: &crate::
         }
         for (k, raw) in more {
             let v: crate::ddl::StoredView = serde_json::from_slice(raw)?;
-            let sql = crate::routines::expand_stored(lake, &v.sql, scope).await?; // (macros as they are now; the path it was made under is in its text)
+            let sql = crate::about::without_hidden(&v.about, crate::routines::expand_stored(lake, &v.sql, scope).await?); // (macros as they are now; the path it was made under is in its text)
             text.push_str(&format!(" {sql}"));
             views.push((k[2..].to_string(), sql));
         }
@@ -2434,7 +2526,8 @@ pub async fn stored_views(lake: &Lake, sql: &str, listing: bool, scope: &crate::
 /// The stored views of `other`, attached as `ns`, that a statement names (`named`, by their names in `other`; every one, for
 /// a listing), each as the query it reads there: its macros expanded as its own lake's views are (`stored_views`), its tables
 /// named in `ns` and the views of `other` it reads inlined (`redirect.rs`). So `ns.sales.v` reads as `sales.v` does in `other`.
-async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Sync), listing: bool, scope: &crate::rights::Scope) -> Result<Vec<(String, String)>> {
+/// `told`: where each one tagged deprecated is told (`about::deprecated`, semantic S3-7), when the statement's checks are on.
+async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Sync), listing: bool, scope: &crate::rights::Scope, mut told: Option<&mut Vec<String>>) -> Result<Vec<(String, String)>> {
     let host = crate::host::Asking::of(other, scope);
     let mut out = vec![];
     for (key, raw) in other.cat.scan_raw("q/", "q0").await? {
@@ -2443,7 +2536,10 @@ async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Syn
             continue;
         }
         let v: crate::ddl::StoredView = serde_json::from_slice(&raw)?;
-        let sql = crate::routines::expand_stored(other, &v.sql, scope).await?;
+        if let Some(told) = told.as_mut().filter(|_| scope.sees_named(&format!("{ns}.{name}"))) {
+            told.extend(crate::about::deprecated(name, &v.own)); // (one the statement names, tagged deprecated: `session_reading`)
+        }
+        let sql = crate::about::without_hidden(&v.about, crate::routines::expand_stored(other, &v.sql, scope).await?); // (its private measures left out: `about::hidden`)
         out.push((name.to_string(), crate::redirect::redirect(&host, sql, ns.to_string(), 0).await?));
     }
     Ok(out)

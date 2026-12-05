@@ -46,12 +46,21 @@ pub enum Holds {
     /// Drill levels, columns from the coarsest down, `>` between them and `;` between hierarchies: `'category >
     /// product; region > country'`. Every column must be the table's or the view's (42703).
     Levels,
+    /// One of the object's own columns: `time = 'day'`. It must be the table's or the view's (42703), and goes with it.
+    Column,
+    /// One of these words: `over_time = 'last'` (22023 for another).
+    OneOf(&'static [&'static str]),
+    /// `true` or `false`, and `true` hides its column: `private = true` leaves a view's measure out of the view's reads and
+    /// listings, so only the view's own definition reads it (`hidden`). `false` takes the key off.
+    Hides,
 }
 
 /// What a key may be said of. A materialized view is a table here.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
     Column,
+    /// A view's measure (`… AS MEASURE m`): a column, which the view's stored SQL marks a measure (`store::MEASURE`).
+    Measure,
     Table,
     View,
     Schema,
@@ -63,6 +72,7 @@ impl Part {
     fn word(self) -> &'static str {
         match self {
             Part::Column => "column",
+            Part::Measure => "measure",
             Part::Table => "table",
             Part::View => "view",
             Part::Schema => "schema",
@@ -123,7 +133,7 @@ pub(crate) fn rows(r: &crate::registry::Registry) -> Vec<Value> {
     let mut keys: Vec<&Key> = r.find::<Keys>().map(|k| k.all().to_vec()).unwrap_or_default();
     keys.sort_by_key(|k| k.name);
     let on = |k: &Key| and_listed(&k.on.iter().map(|p| match p { Part::Object => "every other kind".into(), p => format!("{}s", p.word()) }).collect::<Vec<_>>());
-    keys.iter().map(|k| j!({"option": k.name, "holds": match k.holds { Holds::Text => "text", Holds::Texts => "a list of text", Holds::Levels => "columns, coarsest first: 'a > b; c > d'" }, "about": k.about, "on": on(k), "later": k.later})).collect()
+    keys.iter().map(|k| j!({"option": k.name, "holds": match k.holds { Holds::Text => "text".to_string(), Holds::Texts => "a list of text".to_string(), Holds::Levels => "columns, coarsest first: 'a > b; c > d'".to_string(), Holds::Column => "a column".to_string(), Holds::OneOf(words) => one_of(words), Holds::Hides => "true or false".to_string() }, "about": k.about, "on": on(k), "later": k.later})).collect()
 }
 
 /// Where the statement names its object: the kind as written, which the object must be.
@@ -536,9 +546,11 @@ fn key_named<'k>(keys: &[&'k Key], name: &str, c: &Change) -> Result<&'k Key> {
     if name == TAGS {
         return Err(crate::codes::coded("42601", format!("tags are set with SET TAG: {} SET TAG certified, domain = 'sales'", c.named())));
     }
-    let now: Vec<&str> = keys.iter().filter(|k| k.later.is_none() && k.on.contains(&part)).map(|k| k.name).collect();
+    // (a column's change takes a measure's keys too: `apply` finds whether the column is one)
+    let said_of = |k: &Key| k.on.contains(&part) || (part == Part::Column && k.on.contains(&Part::Measure));
+    let now: Vec<&str> = keys.iter().filter(|k| k.later.is_none() && said_of(k)).map(|k| k.name).collect();
     match keys.iter().find(|k| k.name == name) {
-        Some(k) if k.later.is_none() && !k.on.contains(&part) => Err(crate::codes::coded("42601", format!("{name}: {whose} meaning takes {}", and_listed(&now)))),
+        Some(k) if k.later.is_none() && !said_of(k) => Err(crate::codes::coded("42601", format!("{name}: {whose} meaning takes {}", and_listed(&now)))),
         Some(k) => match k.later {
             Some(when) => Err(crate::codes::coded("0A000", format!("{name}: {when}"))),
             None => Ok(k),
@@ -580,9 +592,12 @@ fn valued(k: &Key, value: ast::Expr) -> Result<Value> {
         _ => None,
     };
     let refused = || crate::codes::coded("22023", format!("{} takes {}, not {value}", k.name, match k.holds {
-        Holds::Text => "a quoted string",
-        Holds::Texts => "a list of quoted strings (['a', 'b'])",
-        Holds::Levels => "columns in a quoted string, coarsest first ('category > product; region > country')",
+        Holds::Text => "a quoted string".to_string(),
+        Holds::Texts => "a list of quoted strings (['a', 'b'])".to_string(),
+        Holds::Levels => "columns in a quoted string, coarsest first ('category > product; region > country')".to_string(),
+        Holds::Column => "a column's name in a quoted string ('day')".to_string(),
+        Holds::OneOf(words) => one_of(words),
+        Holds::Hides => "true or false".to_string(),
     }));
     // (a list as written, `['a', 'b']` or `ARRAY['a', 'b']`, or as the dialect's pass wrote it before sqlparser reads a
     // table's options: `make_array('a', 'b')`)
@@ -608,8 +623,22 @@ fn valued(k: &Key, value: ast::Expr) -> Result<Value> {
             ensure!(said.trim().is_empty() || levels.iter().flatten().all(|l| !l.is_empty()), crate::codes::coded("42601", format!("{}: a level is a column's name, with > between levels and ; between hierarchies ('category > product; region > country'), not '{said}'", k.name)));
             j!(levels.iter().map(|h| h.join(" > ")).collect::<Vec<_>>().join("; "))
         }
+        (Holds::Column, e) => j!(text(e).ok_or_else(refused)?.trim()),
+        (Holds::OneOf(words), e) => {
+            let said = text(e).ok_or_else(refused)?.trim().to_ascii_lowercase();
+            ensure!(said.is_empty() || words.contains(&said.as_str()), refused());
+            j!(said)
+        }
+        (Holds::Hides, ast::Expr::Value(v)) => match v.value {
+            ast::Value::Boolean(b) => j!(b),
+            _ => return Err(refused()),
+        },
+        (Holds::Hides, _) => return Err(refused()),
     })
 }
+
+/// `one of 'a', 'b' or 'c'`: what a key that holds one of some words takes.
+fn one_of(words: &[&str]) -> String { format!("one of {}", and_listed(&words.iter().map(|w| format!("'{w}'")).collect::<Vec<_>>()).replacen(" and ", " or ", 1)) }
 
 /// A hierarchy's levels (`Holds::Levels`): each hierarchy's columns, coarsest first. Empty for an empty one.
 pub fn levels(said: &str) -> Vec<Vec<&str>> {
@@ -619,22 +648,40 @@ pub fn levels(said: &str) -> Vec<Vec<&str>> {
     }
 }
 
-/// The columns `c`'s levels name that `has` doesn't: each one named (42703).
+/// The columns a key's value names (`Holds::Levels`, `Holds::Column`); none for any other key.
+fn columns_named<'a>(key: &str, said: &'a Value) -> Vec<&'a str> {
+    let text = said.as_str().unwrap_or_default();
+    match keys().iter().find(|k| k.name == key).map(|k| k.holds) {
+        Some(Holds::Levels) => levels(text).into_iter().flatten().collect(),
+        Some(Holds::Column) => Some(text.trim()).filter(|t| !t.is_empty()).into_iter().collect(),
+        _ => vec![],
+    }
+}
+
+/// The columns `c`'s levels and columns name that `has` doesn't: each one named (42703).
 fn levels_there(c: &Change, name: &str, has: &dyn Fn(&str) -> bool) -> Result<()> {
-    let levelled = |k: &str| keys().iter().any(|key| key.name == k && key.holds == Holds::Levels);
-    for (_, said) in c.set.iter().filter(|(k, _)| levelled(k)) {
-        if let Some(gone) = levels(said.as_str().unwrap_or_default()).into_iter().flatten().find(|l| !has(l)) {
+    for (k, said) in &c.set {
+        if let Some(gone) = columns_named(k, said).into_iter().find(|l| !has(l)) {
             return Err(crate::codes::coded("42703", crate::rules::alter::no_column(name, gone)));
         }
     }
     Ok(())
 }
 
-/// What an object means, kept through a replace of it (`CREATE OR REPLACE`): a hierarchy that names a column it no
-/// longer has goes.
+/// What a query that reads `name` is told when its own tags hold `deprecated` (`ALTER TABLE t SET TAG deprecated = 'use
+/// orders_v2'`, semantic S3-7's third check): `orders_old is tagged deprecated: use orders_v2`, the tag's value after the
+/// colon where it has one. None for an object not so tagged.
+pub fn deprecated(name: &str, about: &About) -> Option<String> {
+    crate::store::tags(about).find(|(t, _)| t.eq_ignore_ascii_case("deprecated")).map(|(_, said)| match said.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(said) => format!("{name} is tagged deprecated: {said}"),
+        None => format!("{name} is tagged deprecated"),
+    })
+}
+
+/// What an object means, kept through a replace of it (`CREATE OR REPLACE`): a hierarchy or a time column that names a
+/// column it no longer has goes.
 pub fn kept(mut own: About, has: &dyn Fn(&str) -> bool) -> About {
-    let levelled = |k: &str| keys().iter().any(|key| key.name == k && key.holds == Holds::Levels);
-    own.retain(|k, v| !levelled(k) || levels(v.as_str().unwrap_or_default()).into_iter().flatten().all(|l| has(l)));
+    own.retain(|k, v| columns_named(k, v).into_iter().all(|l| has(l)));
     own
 }
 
@@ -648,6 +695,7 @@ fn changed(mut about: About, c: &Change) -> About {
         match v {
             Value::String(s) if s.is_empty() => about.remove(k),
             Value::Array(a) if a.is_empty() => about.remove(k),
+            Value::Bool(false) => about.remove(k), // (`private = false`: as it is without the key)
             v => about.insert(k.clone(), v.clone()),
         };
     }
@@ -702,6 +750,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
                 if !has(col) {
                     return Err(crate::codes::coded("42703", crate::rules::alter::no_column(&name, col)));
                 }
+                measure_keys(&c, &name, col, crate::store::measured(&v.sql, col))?;
                 let about = changed(v.about.remove(col).unwrap_or_default(), &c);
                 if !about.is_empty() {
                     v.about.insert(col.clone(), about.clone());
@@ -728,6 +777,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
         Some(col) => {
             // (a column as SQL reads it: a finished view's answers, a renamed key or a sum answered as `total` its own)
             let Some(was) = m.output_about(col) else { return Err(crate::codes::coded("42703", crate::rules::alter::no_column(&name, col))) };
+            measure_keys(&c, &name, col, false)?; // (a table's columns, and a materialized view's, are none of a view's measures)
             let about = changed(was, &c);
             m.set_output_about(col, about.clone());
             let stored = m.stored(col).unwrap_or(col).to_string();
@@ -742,6 +792,30 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
     kept_on_entry(lake, !m.about.is_empty() || m.finish.as_ref().is_some_and(|f| !f.about.is_empty())).await?; // (its columns' is on their records: format 6 keeps it whole)
     commit(lake, (table_key(&name), crate::store::json(&m)), (noted, &comment), c.tags()).await?;
     Ok(answer(&c, &name, &about, &comment))
+}
+
+/// A measure's keys (`Part::Measure`: `private`, `over_time`) set on a column that is no measure: refused by name (42809).
+fn measure_keys(c: &Change, name: &str, column: &str, measure: bool) -> Result<()> {
+    let only = |k: &str| keys().iter().any(|x| x.name == k && x.on.contains(&Part::Measure) && !x.on.contains(&Part::Column));
+    match c.set.iter().find(|(k, _)| !measure && only(k)) {
+        Some((k, _)) => Err(crate::codes::coded("42809", format!("{k} is said of a view's measure (… AS MEASURE {}), and {name}.{} is none", crate::objects::ident(column), crate::objects::ident(column)))),
+        None => Ok(()),
+    }
+}
+
+/// The columns a view's meaning hides (`Holds::Hides`: `private = true`), which its reads and listings leave out.
+pub fn hidden(about: &std::collections::BTreeMap<String, About>) -> Vec<String> {
+    let hides: Vec<&str> = keys().iter().filter(|k| k.holds == Holds::Hides).map(|k| k.name).collect();
+    about.iter().filter(|(_, a)| hides.iter().any(|h| a.get(*h) == Some(&Value::Bool(true)))).map(|(c, _)| c.clone()).collect()
+}
+
+/// A stored view's text as its reads plan it (`query::stored_views`): its hidden columns (`hidden`) left out.
+pub fn without_hidden(about: &std::collections::BTreeMap<String, About>, sql: String) -> String {
+    let hidden = hidden(about);
+    match hidden.is_empty() {
+        true => sql,
+        false => format!("SELECT * EXCLUDE ({}) FROM ({sql}) AS __pondra_shown", hidden.iter().map(|c| crate::objects::ident(c)).collect::<Vec<_>>().join(", ")),
+    }
 }
 
 /// Before an entry that keeps what a table, a view or a schema means, or a view's columns (`keeps`), is written: the lake at
@@ -1005,6 +1079,13 @@ pub(crate) fn taken(options: &mut std::collections::BTreeMap<String, String>) ->
     serde_json::from_str(&text).context("what a view's outputs say")
 }
 
+/// What a materialized view's statement says beside how it is kept, taken out of its options: its facts (`facts::taken`)
+/// and what its outputs say inline (`taken`). The one taking for each place that reads such a statement, so none is left
+/// for `views::options` to refuse (CREATE, EXPLAIN, a reorder in place: 12-04 audit L5).
+pub(crate) fn said_apart(options: &mut std::collections::BTreeMap<String, String>) -> Result<(Vec<crate::constraints::Constraint>, Vec<Change>)> {
+    Ok((crate::facts::taken(options)?, taken(options)?))
+}
+
 /// Leader, once materialized view `name` is made (and what it meant carried over, for OR REPLACE): what its outputs
 /// said inline, put on its columns as `ALTER MATERIALIZED VIEW … ALTER COLUMN c SET (…)` puts it.
 pub(crate) async fn said_on(lake: &Lake, name: &str, said: Vec<Change>) -> Result<()> {
@@ -1055,13 +1136,23 @@ fn placed_tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [a
 /// Leader, as CREATE VIEW keeps a view: what its outputs say inline (`inline`) put on what its columns mean, `about` (kept
 /// by OR REPLACE, `ddl::create_view`), and the comments they say as the catalog's puts and deletes. `has`: a column of
 /// the view's (42703 for one it hasn't).
-pub(crate) fn said_inline(view: &str, about: &mut std::collections::BTreeMap<String, About>, inline: Vec<Change>, has: &dyn Fn(&str) -> bool) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+pub(crate) fn said_inline(view: &str, sql: &str, about: &mut std::collections::BTreeMap<String, About>, inline: Vec<Change>, has: &dyn Fn(&str) -> bool) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
     let (mut puts, mut gone) = (vec![], vec![]);
+    // (a measure's keys go from a column kept through CREATE OR REPLACE that is no measure now: `private` hides only a measure)
+    let only = |k: &str| keys().iter().any(|x| x.name == k && x.on.contains(&Part::Measure) && !x.on.contains(&Part::Column));
+    for (col, said) in about.iter_mut() {
+        if !crate::store::measured(sql, col) {
+            said.retain(|k, _| !only(k));
+        }
+    }
+    about.retain(|_, said| !said.is_empty());
     for mut c in inline {
         let Some(col) = c.column.clone() else { continue };
         if !has(&col) {
             return Err(crate::codes::coded("42703", crate::rules::alter::no_column(view, &col)));
         }
+        measure_keys(&c, view, &col, crate::store::measured(sql, &col))?;
+        levels_there(&c, view, has)?;
         let noted = crate::objects::comment_key("column", &format!("{view}/{col}"));
         match comment_of(&mut c) {
             Some(Some(text)) => puts.push((noted, crate::store::json(&text))),
@@ -1087,6 +1178,16 @@ mod tests {
         &Key { name: "hierarchy", holds: Holds::Levels, about: "", on: &[Part::Table, Part::View], later: None },
         &Key { name: "over_time", holds: Holds::Text, about: "", on: &[Part::Column], later: Some("later") },
     ];
+
+    /// A table or view tagged `deprecated` is told of by name, with the tag's value where it has one (semantic S3-7).
+    #[test]
+    fn a_deprecated_tag_is_told_with_its_value() {
+        let tagged = |t: serde_json::Value| About::from([(TAGS.to_string(), t)]);
+        assert_eq!(deprecated("orders_old", &tagged(j!({"deprecated": "use orders_v2"}))).as_deref(), Some("orders_old is tagged deprecated: use orders_v2"));
+        assert_eq!(deprecated("t", &tagged(j!({"deprecated": null, "domain": "sales"}))).as_deref(), Some("t is tagged deprecated"));
+        assert_eq!(deprecated("t", &tagged(j!({"certified": null}))), None);
+        assert_eq!(deprecated("t", &About::new()), None);
+    }
 
     /// `x AS name WITH (…)` and `AS MEASURE m WITH (…)` in a view's definition: the hook reads the list into the alias,
     /// CREATE VIEW takes it back out (`inline`) and reads it against the keys; anywhere else it is refused (`placed`).

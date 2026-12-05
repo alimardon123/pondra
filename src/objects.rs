@@ -11,6 +11,7 @@
 //! editing for it to be listed, described and shown. Comments are kept apart (`cm/{family}/{name}`,
 //! `cm/column/{table}/{stored column}`, a view's column by its name), and follow a rename or go with a drop (`follow`, from
 //! `ddl::apply`).
+use crate::branch::{Bases, BASES};
 use crate::ddl::Ddl;
 use crate::rights::Scope;
 use crate::text::{join, split, PUBLIC};
@@ -307,6 +308,15 @@ pub async fn list(lake: &Lake, scope: &Scope) -> Result<Vec<Object>> {
     } else {
         all.retain(|o| o.kind != "secret");
     }
+    // (nor what an agent's branch holds: a superuser reads it from here to review it, `users::across`, but it is the node's,
+    // made again at the agent's next sign-in, as `databases` leaves the branch itself out)
+    let (attached, mut agents): (Vec<(String, Arc<Lake>)>, Vec<String>) = (lake.attached.read().unwrap().clone(), vec![]);
+    for (name, _) in attached {
+        if agent_branch(bases_of(lake, &name).await.as_ref()) {
+            agents.push(name);
+        }
+    }
+    all.retain(|o| !agents.contains(&o.lake));
     let mut notes = HashMap::new();
     for (name, l) in lakes(lake, scope).await {
         let cm: BTreeMap<String, String> = l.cat.scan::<String>("cm/", "cm0").await?.into_iter().map(|(k, v)| (k[3..].to_string(), v)).collect();
@@ -332,7 +342,7 @@ pub(crate) async fn lakes(lake: &Lake, scope: &Scope) -> Vec<(String, Arc<Lake>)
     let mut all = vec![(crate::naming::lake_name(lake), lake.arc())];
     let attached: Vec<(String, Arc<Lake>)> = lake.attached.read().unwrap().clone();
     for (name, l) in attached {
-        if crate::users::across(&l, &name, scope).await.is_ok() {
+        if crate::users::across(lake, &l, &name, scope).await.is_ok() {
             all.push((name, l));
         }
     }
@@ -552,7 +562,14 @@ fn databases<'a>(lake: &'a Lake, _scope: &'a Scope) -> BoxFuture<'a, Result<Vec<
         let here = crate::naming::lake_name(lake);
         let mut all = vec![];
         for (k, a) in lake.cat.scan::<crate::ddl::Attachment>("a/", "a0").await? {
-            let made = branched(lake, &k[2..], &a.dir).await.unwrap_or_else(|| format!("ATTACH {} AS {}", literal(&a.dir), ident(&k[2..])));
+            let bases = bases_of(lake, &k[2..]).await;
+            if agent_branch(bases.as_ref()) {
+                continue; // (an agent's branch is the node's, made at its sign-in, `agent::ready`: replayed, its CLONE is refused, 42710)
+            }
+            let made = match &a.at {
+                Some(m) => format!("ATTACH {} AS {} AT ({})", ident(&m.of), ident(&k[2..]), m.said()), // (`attach_at.rs`)
+                None => bases.and_then(|b| branched(lake, &k[2..], &a.dir, b)).unwrap_or_else(|| format!("ATTACH {} AS {}", literal(&a.dir), ident(&k[2..]))),
+            };
             let made = match attached_protected(lake, &k[2..]).await {
                 true => format!("{made};\nALTER DATABASE {} SET (protected = true)", ident(&k[2..])), // (its protection is its own: `protect.rs`)
                 false => made,
@@ -574,18 +591,27 @@ fn databases<'a>(lake: &'a Lake, _scope: &'a Scope) -> BoxFuture<'a, Result<Vec<
 
 /// Whether an attached database is protected, read from its own catalog (`protect.rs`).
 async fn attached_protected(lake: &Lake, name: &str) -> bool {
-    let db = lake.attached.read().unwrap().iter().find(|(n, _)| n == name).map(|(_, l)| l.clone());
-    match db {
+    match attached_db(lake, name) {
         Some(db) => crate::protect::protected(&db).await.unwrap_or(false),
         None => false,
     }
 }
 
+/// The database attached here as `name`.
+fn attached_db(lake: &Lake, name: &str) -> Option<std::sync::Arc<Lake>> { lake.attached.read().unwrap().iter().find(|(n, _)| n == name).map(|(_, l)| l.clone()) }
+
+/// The record of the branch attached as `name` (None: not a branch, or not attached).
+async fn bases_of(lake: &Lake, name: &str) -> Option<Bases> {
+    attached_db(lake, name)?.cat.get::<Bases>(BASES).await.ok()?
+}
+
+/// Is the branch whose record this is an agent's (`agent::ready` made it at a sign-in, under WRITES TO BRANCH)?
+fn agent_branch(bases: Option<&Bases>) -> bool { bases.is_some_and(|b| b.agent.is_some()) }
+
 /// A branch is made by the clone that made it (ADR-047), never by its `ATTACH`: `DROP DATABASE`
 /// deletes a branch, so there would be nothing left to attach.
-async fn branched(lake: &Lake, name: &str, dir: &str) -> Option<String> {
+fn branched(lake: &Lake, name: &str, dir: &str, branch: Bases) -> Option<String> {
     let lakes = lake.attached.read().unwrap().clone();
-    let branch = lakes.iter().find(|(n, _)| n == name)?.1.cat.get::<crate::branch::Bases>(crate::branch::BASES).await.ok()??;
     let base = match branch.base == lake.url {
         true => crate::naming::lake_name(lake),
         false => lakes.iter().find(|(_, l)| l.url == branch.base)?.0.clone(), // (a base not attached here can't be named)
@@ -754,7 +780,9 @@ pub(crate) fn history_written(sql: &str) -> Option<(&str, &str)> {
 /// `CREATE MATERIALIZED VIEW`: its expectations, its options and its query.
 pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<&TableMeta>) -> String {
     // (its expectations, then its key facts (ADR-065 §2): one list, which `facts::parse` reads back)
-    let mut expect: Vec<String> = meta.and_then(|m| m.history.as_ref()).map(|h| format!("PRIMARY KEY ({})", h.key.iter().map(|k| ident(k)).collect::<Vec<_>>().join(", "))).into_iter().collect();
+    let newest = v.rerun.as_ref().and_then(|r| r.newest.as_ref()); // (each key's newest row, M10a)
+    let key = meta.and_then(|m| m.history.as_ref()).map(|h| &h.key).or(newest.map(|n| &n.key));
+    let mut expect: Vec<String> = key.map(|k| format!("PRIMARY KEY ({})", k.iter().map(|k| ident(k)).collect::<Vec<_>>().join(", "))).into_iter().collect();
     expect.extend(v.expect.iter().map(|e| format!("CONSTRAINT {} {}", ident(&e.name), expect_sql(e))));
     expect.extend(meta.map(|m| m.described().constraints).unwrap_or_default().iter().filter(|c| !c.enforced).map(|c| c.sql(&ident)));
     let list = if expect.is_empty() { String::new() } else { format!(" (\n  {}\n)", expect.join(",\n  ")) };
@@ -785,6 +813,8 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
             query = inner;
         }
     }
+    with.extend(v.rerun.as_ref().and_then(|r| r.versions.as_ref()).map(|vs| vs.with()).unwrap_or_default()); // (scd = 2 or 0 from commits, M10b)
+    with.extend(newest.map(|n| n.with()).unwrap_or_default());
     if let Some(b) = v.rerun.as_ref().filter(|b| b.asked) {
         // (chosen, it is chosen again from the query; asked for, it is asked for again)
         with.push(format!("refresh = '{}'", if b.full.is_some() { "full" } else { "by key" }));
@@ -1062,6 +1092,16 @@ pub fn moves(d: &Ddl) -> bool {
         | Ddl::Shares(crate::shares::Change::DropShare { .. } | crate::shares::Change::DropRecipient { .. }) | Ddl::Entry { .. })
 }
 
+/// The key a comment at `{prefix}{rest}` moves to when `family`'s `from` is renamed `to`: `{family}/{from}` as it is, and for a
+/// relation its columns (`column/{from}/{c}`). None where the comment is not about `from`.
+fn moved_key(prefix: &str, rest: &str, family: &str, from: &str, to: &str) -> Option<String> {
+    if rest == format!("{family}/{from}") {
+        Some(format!("{prefix}{family}/{to}"))
+    } else {
+        rest.strip_prefix(&format!("column/{from}/")).filter(|_| family == "relation").map(|c| format!("{prefix}column/{to}/{c}"))
+    }
+}
+
 /// After a drop or a rename (`out`: what it answered): comments follow a renamed table or view, and
 /// go with what is gone. (One commit after the statement's own; until then a comment on what
 /// went is only left over, never shown: `list` reads comments by what is there.)
@@ -1077,14 +1117,7 @@ pub async fn follow(lake: &Lake, out: &Value) -> Result<()> {
     for prefix in ["cm/", "ab/"] {
         let end = format!("{}0", prefix.trim_end_matches('/'));
         for (k, v) in lake.cat.scan::<Value>(prefix, &end).await? {
-            let moved = renamed.as_ref().and_then(|(family, from, to)| {
-                let rest = k.strip_prefix(prefix)?;
-                if rest == format!("{family}/{from}") {
-                    Some(format!("{prefix}{family}/{to}"))
-                } else {
-                    rest.strip_prefix(&format!("column/{from}/")).filter(|_| *family == "relation").map(|c| format!("{prefix}column/{to}/{c}"))
-                }
-            });
+            let moved = renamed.as_ref().and_then(|(family, from, to)| moved_key(prefix, k.strip_prefix(prefix)?, family, from, to));
             match moved {
                 Some(to) => {
                     put.push((to, json(&v)));
@@ -1099,6 +1132,35 @@ pub async fn follow(lake: &Lake, out: &Value) -> Result<()> {
         lake.cat.commit(put, &gone).await?;
     }
     Ok(())
+}
+
+/// Comments (and `ab/`'s meanings) as a commit that drops and renames relations, and writes tables' new entries, leaves them
+/// (a transaction's COMMIT, from `ddl::followers`): on a relation `moves` renames, under its new name, its columns' too; on
+/// one it drops (`None`), gone, its columns' too; on a column the table's new entry in `entries` doesn't have (by stored
+/// name, as `there` reads it), gone. Read before the commit, whose puts and deletes these are.
+pub(crate) async fn followed(lake: &Lake, moves: &[(&str, Option<&str>)], entries: &[(String, Arc<TableMeta>)]) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+    let (mut put, mut gone) = (vec![], vec![]);
+    for prefix in ["cm/", "ab/"] {
+        let end = format!("{}0", prefix.trim_end_matches('/'));
+        for (k, v) in lake.cat.scan::<Value>(prefix, &end).await? {
+            let rest = &k[prefix.len()..];
+            let moved = moves.iter().find_map(|&(from, to)| moved_key(prefix, rest, "relation", from, to.unwrap_or(from)).map(|new| (new, to)));
+            match moved {
+                Some((_, None)) => gone.push(k),
+                Some((new, Some(_))) => {
+                    put.push((new, json(&v)));
+                    gone.push(k);
+                }
+                None => {
+                    let dropped = rest.strip_prefix("column/").and_then(|tc| tc.rsplit_once('/')).is_some_and(|(t, c)| entries.iter().find(|(n, _)| n == t).is_some_and(|(_, m)| !m.live().any(|(s, _, _)| s == c)));
+                    if dropped {
+                        gone.push(k);
+                    }
+                }
+            }
+        }
+    }
+    Ok((put, gone))
 }
 
 /// `CREATE OR ALTER TABLE`: the table made, or the one there brought to this definition — columns

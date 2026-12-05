@@ -26,6 +26,7 @@ reaches base
 buckets base
 memo base
 metrics base
+pace base
 requests base
 parsed base
 context base
@@ -91,6 +92,7 @@ files catalog
 
 # engine: request, statements, rights, planning and running, writes, follow, the runner and its jobs
 adopt engine
+agent engine
 app engine
 asof engine
 audit engine
@@ -104,6 +106,7 @@ branch engine
 backup engine
 casts engine
 change engine
+chosen engine
 change_feed engine
 follow engine
 constraints engine
@@ -125,6 +128,7 @@ explain_view engine
 ext engine
 ext_names engine
 table_formats engine
+outside engine
 facts engine
 about engine
 questions engine
@@ -173,6 +177,7 @@ page_records engine
 pages engine
 panics engine
 past engine
+attach_at engine
 past_names engine
 view_check engine
 path engine
@@ -199,6 +204,7 @@ join_filters engine
 skew engine
 spill engine
 node_metrics engine
+each_node engine
 spmd engine
 statement engine
 statements engine
@@ -216,9 +222,11 @@ types engine
 undrop engine
 users engine
 vars engine
+versions engine
 views engine
 view_when engine
 with_writes engine
+wrap_order engine
 write engine
 writer engine
 zeros_in engine
@@ -254,7 +262,10 @@ matches extensions:match_recognize
 pattern extensions:match_recognize
 mcp extensions:mcp door
 measures extensions:semantic
+at extensions:semantic
+agent_checks extensions:semantic
 behind extensions:semantic
+across extensions:semantic
 publish extensions:semantic
 ossie extensions:semantic
 pg extensions:postgres
