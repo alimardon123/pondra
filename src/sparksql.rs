@@ -343,6 +343,9 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
         // (Spark's `/` is always fractional, and two DECIMALs have Spark's places: `spark_divide`, `divide.rs`)
         Expr::BinaryOp { left, op: BinaryOperator::Divide, right } => Some(expr(&format!("{}({left}, {right})", crate::divide::SPARK_NAME))?),
         Expr::BinaryOp { left, op: BinaryOperator::Spaceship, right } => Some(expr(&format!("({left}) IS NOT DISTINCT FROM ({right})"))?),
+        // (Spark's `^` is a bitwise XOR, Pondra's a power as in Postgres and DuckDB: the XOR as | and &, exactly, the two
+        // never overflowing apart)
+        Expr::BinaryOp { left, op: BinaryOperator::BitwiseXor, right } => Some(expr(&format!("((({left}) | ({right})) - (({left}) & ({right})))"))?),
         Expr::RLike { negated, expr: x, pattern, .. } => Some(expr(&format!("{}regexp_like({x}, {pattern})", if *negated { "NOT " } else { "" }))?),
         // (Spark's `a[i]`: an array's element from 0, an error past its end, or a map's value at the key: `spark_subscript`;
         // a struct's field by its name in quotes, `s['f']`, stays as it is)
@@ -632,6 +635,7 @@ mod tests {
     fn spark_becomes_pondra() {
         let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
         assert_eq!(q(r#"SELECT "a", `b c` FROM t WHERE !x AND y <=> 1"#), r#"SELECT 'a' AS "a", `b c` FROM t WHERE NOT x AND (y) IS NOT DISTINCT FROM (1)"#);
+        assert_eq!(q("SELECT 5 ^ 3 AS x"), "SELECT (((5) | (3)) - ((5) & (3))) AS x"); // (Spark's XOR, not Pondra's power, D1)
         // (a select's generator: the marker its columns are written out from, by the source's type, `generate::MARKER`)
         assert_eq!(q("SELECT explode(xs) FROM t"), "SELECT spark_generator('explode', make_array(), xs) FROM t");
         assert_eq!(q("SELECT explode(m) AS (k, v), inline_outer(s) AS x FROM t"), "SELECT spark_generator('explode', make_array('k', 'v'), m), spark_generator('inline_outer', make_array('x'), s) FROM t");

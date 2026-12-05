@@ -50,9 +50,10 @@ FROM paid`): each is read where it is named. A measure reads the same in a subqu
 
 ## Query a measure at any grain
 
-Name the measure with `MEASURE(name)` and group by whatever you want to see. By region:
+Name the measure with `MEASURE(name)` beside the columns you want to see. The query groups by those
+columns, so it needs no `GROUP BY`. By region:
 
-<Ways sql={`SELECT region, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers, MEASURE(per_customer) AS per_customer FROM sales GROUP BY region ORDER BY region`} />
+<Ways sql={`SELECT region, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers, MEASURE(per_customer) AS per_customer FROM sales ORDER BY region`} />
 
 ```text
 [{"region":"north","revenue":60.0,"customers":2,"per_customer":30.0},{"region":"south","revenue":40.0,"customers":1,"per_customer":40.0}]
@@ -60,13 +61,13 @@ Name the measure with `MEASURE(name)` and group by whatever you want to see. By 
 
 By day:
 
-<Ways sql={`SELECT day, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers FROM sales GROUP BY day ORDER BY day`} />
+<Ways sql={`SELECT day, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers FROM sales ORDER BY day`} />
 
 ```text
 [{"day":"2026-01-05","revenue":30.0,"customers":1},{"day":"2026-01-06","revenue":70.0,"customers":2}]
 ```
 
-Over every row, with no `GROUP BY`:
+Over every row, with no other column:
 
 <Ways sql={`SELECT MEASURE(revenue) AS revenue, MEASURE(customers) AS customers, MEASURE(per_customer) AS per_customer FROM sales`} />
 
@@ -78,8 +79,11 @@ A ratio is computed over its group. The `per_customer` for `north` is the north'
 distinct customers. Pondra never averages the view's own `per_customer` values, which would give a
 different number.
 
-BI tools and agents often send `sum(revenue)`, `max(revenue)` or the bare name `revenue`. Each of them
-gets the measure, at the grain of their own `GROUP BY`. `MEASURE`, `AGG` and `AGGREGATE` are the same
+`GROUP BY` is optional, and the answer is the same with it: `… FROM sales GROUP BY region` gives the rows
+above. Write it for `ROLLUP`, `CUBE` or `GROUPING SETS`, or to group by a column the query doesn't show.
+
+BI tools and agents often send `sum(revenue)`, `max(revenue)` or the bare name `revenue`, usually with a
+`GROUP BY`. Each of them gets the measure, at the grain of the columns beside it. `MEASURE`, `AGG` and `AGGREGATE` are the same
 thing.
 
 ## Read the view as it is
@@ -418,7 +422,7 @@ A result you already have can be asked the same way in Python. Each measure in i
 ```python
 import pondra
 db = pondra.connect("http://localhost:8080")
-by_region = db.sql("SELECT region, MEASURE(revenue) AS revenue FROM sales GROUP BY region")
+by_region = db.sql("SELECT region, MEASURE(revenue) AS revenue FROM sales")
 north = by_region.rows_behind(region="north")
 ```
 
@@ -445,7 +449,7 @@ them all (`total, orders_n`). A `WITH` query is read before a view of the same n
 A `WITH` query over a view with measures gives that view's measure, under the query's own `WHERE`:
 
 ```sql
-WITH q AS (SELECT region, MEASURE(revenue) AS r FROM sales WHERE status = 'paid' GROUP BY region)
+WITH q AS (SELECT region, MEASURE(revenue) AS r FROM sales WHERE status = 'paid')
 SELECT * FROM pondra.rows_behind(q.r) WHERE region = 'north';
 ```
 
@@ -596,7 +600,7 @@ itself:
 
 ```sql
 ALTER VIEW sales ADD QUESTION top_regions 'Which regions sell most?' AS
-  SELECT region, MEASURE(revenue) AS revenue FROM sales GROUP BY region ORDER BY revenue DESC LIMIT 5;
+  SELECT region, MEASURE(revenue) AS revenue FROM sales ORDER BY revenue DESC LIMIT 5;
 ALTER SCHEMA crm ADD QUESTION IF NOT EXISTS revenue_total 'What is our revenue?' AS
   SELECT MEASURE(revenue) AS revenue FROM sales;
 SELECT object, name, comment AS question, definition FROM pondra.parts WHERE kind = 'question';

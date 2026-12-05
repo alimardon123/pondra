@@ -71,7 +71,7 @@ Options:
           Lakes on object storage: where this node keeps its local SSD copy of recent objects (default: <temp dir>/pondra-cache-<uid>, the user's own)
 
       --cache-gb <CACHE_GB>
-          Size of that SSD tier in GB (0 turns it off; default: 20, or a quarter of the free disk if that is less)
+          Cap on that SSD tier in GB (0 turns it off; default: the disk's room, up to 80% of the disk, given back to spills as they grow)
 
       --ack <ACK>
           When a write is acknowledged. `durable`: once it is in the bucket (one object-store write: a millisecond on local disk, 100s of ms on S3 or R2). `replicated`: once `--replicas` nodes hold it — the leader in memory, followers on local disk — which takes milliseconds on any storage; it reaches the bucket a moment later, and is lost only if every node holding it dies before then. `auto`: replicated once the lake has 3 or more nodes, durable until then. `SHOW ack` says which holds now. Give every node the same setting (any of them may lead)

@@ -23,7 +23,7 @@ use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 const RECORD: &str = ".pondra-git.json";
 
@@ -333,18 +333,20 @@ fn batch(rows: &[[String; 4]]) -> Result<RecordBatch> {
 /// `pondra.git_status('sales')` in a query: the folder's rows, put in its place where SQL comes in
 /// (as `vars::parameters_in` puts a file's parameters).
 pub async fn status_in(lake: &Lake, sql: &str) -> Result<String> {
-    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\.git_status\s*\(\s*'((?:[^']|'')*)'\s*\)").expect("a regex"));
-    if !sql.as_bytes().windows(10).any(|w| w.eq_ignore_ascii_case(b"git_status")) || !CALL.is_match(sql) {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    if !sql.as_bytes().windows(10).any(|w| w.eq_ignore_ascii_case(b"git_status")) {
         return Ok(sql.to_string());
     }
     let mut out = String::new();
     let mut last = 0;
-    for c in CALL.captures_iter(sql) {
-        let m = c.get(0).expect("a match");
-        let rows = status(lake, &folder_of(&c[1].replace("''", "'"))?).await?;
-        out.push_str(&sql[last..m.start()]);
+    for (at, args) in crate::find::calls_of(sql, "git_status") {
+        let [Token::SingleQuotedString(folder)] = &args[..] else {
+            return Err(crate::codes::coded("42601", "pondra.git_status('folder'): the folder, in quotes"));
+        };
+        let rows = status(lake, &folder_of(folder)?).await?;
+        out.push_str(&sql[last..at.start]);
         out.push_str(&values(&rows));
-        last = m.end();
+        last = at.end;
     }
     out.push_str(&sql[last..]);
     Ok(out)
