@@ -5,5 +5,6 @@
 pub(super) const NAME: &str = "spark_sum";
 
 pub(super) fn udaf() -> datafusion::logical_expr::AggregateUDF {
-    crate::checked::sum(NAME, "[ARITHMETIC_OVERFLOW] long overflow. Use 'try_add' to tolerate overflow and return NULL instead.")
+    let words = "[ARITHMETIC_OVERFLOW] long overflow. Use 'try_add' to tolerate overflow and return NULL instead.";
+    crate::checked::sum(NAME, words, datafusion::functions_aggregate::sum::sum_udaf().as_ref().clone())
 }

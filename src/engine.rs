@@ -60,7 +60,6 @@ pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::intervals::planner()); // (n * INTERVAL '37 seconds')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(NullConcat)); // (NULL || NULL)
     let mut ctx = SessionContext::new_with_state(state.build());
-    ctx.register_udaf(crate::checked::sum("sum", "bigint out of range: a sum past a BIGINT (cast its values to DECIMAL(38, 0) to sum past it)")); // (DataFusion's wraps round)
     for set in &crate::registry::get().section::<Functions>().0 {
         if let Tier::Process(add) = set.tier {
             ctx = add(ctx);

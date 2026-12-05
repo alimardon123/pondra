@@ -10,7 +10,6 @@ use datafusion::arrow::datatypes::{DataType, FieldRef, Int64Type};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{DFSchema, Result, ScalarValue};
-use datafusion::functions_aggregate::sum::Sum;
 use datafusion::logical_expr::expr::{AggregateFunction, ScalarFunction};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
@@ -279,17 +278,18 @@ impl ScalarUDFImpl for Overflowed {
     }
 }
 
-/// DataFusion's `sum`, named `name`, with a BIGINT's sum checked: past its range it refuses (22003) in `words`, where
-/// DataFusion's wraps round. A DOUBLE's, a DECIMAL's, an interval's and `sum(DISTINCT …)` are DataFusion's own.
-pub fn sum(name: &'static str, words: &'static str) -> AggregateUDF {
-    AggregateUDF::new_from_impl(CheckedSum { name, words, sum: Sum::new() })
+/// `sum`, a sum (DataFusion's, or `fsum`'s, which adds DOUBLEs as DataFusion's adds the rest), named `name`, with a
+/// BIGINT's sum checked: past its range it refuses (22003) in `words`, where DataFusion's wraps round. A DOUBLE's, a
+/// DECIMAL's, an interval's and `sum(DISTINCT …)` are `sum`'s own.
+pub fn sum(name: &'static str, words: &'static str, sum: AggregateUDF) -> AggregateUDF {
+    AggregateUDF::new_from_impl(CheckedSum { name, words, sum })
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct CheckedSum {
     name: &'static str,
     words: &'static str,
-    sum: Sum,
+    sum: AggregateUDF,
 }
 
 impl CheckedSum {
@@ -304,56 +304,56 @@ impl AggregateUDFImpl for CheckedSum {
         self.name
     }
     fn signature(&self) -> &Signature {
-        self.sum.signature()
+        self.sum.inner().signature()
     }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        self.sum.coerce_types(types)
+        self.sum.inner().coerce_types(types)
     }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
-        self.sum.return_type(types)
+        self.sum.inner().return_type(types)
     }
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
-        self.sum.state_fields(args) // (a BIGINT's is its sum so far, NULL where there is none: `Sums` keeps that one too)
+        self.sum.inner().state_fields(args) // (a BIGINT's is its sum so far, NULL where there is none: `Sums` keeps that one too)
     }
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         match Self::checked(&args) {
             true => Ok(Box::new(Total { words: self.words, ..Default::default() })),
-            false => self.sum.accumulator(args),
+            false => self.sum.inner().accumulator(args),
         }
     }
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
-        self.sum.groups_accumulator_supported(args)
+        self.sum.inner().groups_accumulator_supported(args)
     }
     fn create_groups_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> {
         match Self::checked(&args) {
             true => Ok(Box::new(Sums { words: self.words, ..Default::default() })),
-            false => self.sum.create_groups_accumulator(args),
+            false => self.sum.inner().create_groups_accumulator(args),
         }
     }
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         match Self::checked(&args) {
             true => Ok(Box::new(Total { words: self.words, ..Default::default() })),
-            false => self.sum.create_sliding_accumulator(args),
+            false => self.sum.inner().create_sliding_accumulator(args),
         }
     }
     fn reverse_expr(&self) -> ReversedUDAF {
         ReversedUDAF::Identical
     }
     fn order_sensitivity(&self) -> AggregateOrderSensitivity {
-        self.sum.order_sensitivity()
+        self.sum.inner().order_sensitivity()
     }
     fn set_monotonicity(&self, data_type: &DataType) -> SetMonotonicity {
-        self.sum.set_monotonicity(data_type)
+        self.sum.inner().set_monotonicity(data_type)
     }
     // (`sum(x + 1)` as `sum(x) + count(x)`, and a sum read from a file's statistics, as DataFusion's: ClickBench's 90 sums)
     fn simplify_expr_op_literal(&self, agg: &AggregateFunction, arg: &Expr, op: Operator, lit: &Expr, arg_is_left: bool) -> Result<Option<Expr>> {
-        self.sum.simplify_expr_op_literal(agg, arg, op, lit, arg_is_left)
+        self.sum.inner().simplify_expr_op_literal(agg, arg, op, lit, arg_is_left)
     }
     fn value_from_stats(&self, args: &StatisticsArgs) -> Option<ScalarValue> {
-        self.sum.value_from_stats(args)
+        self.sum.inner().value_from_stats(args)
     }
     fn documentation(&self) -> Option<&Documentation> {
-        self.sum.documentation()
+        self.sum.inner().documentation()
     }
 }
 
