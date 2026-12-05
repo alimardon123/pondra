@@ -1774,9 +1774,9 @@ mod tests {
         /// One statement as `pondra sql` runs it (`cli.rs`), for a caller that is the program that started the node or not.
         async fn run(lake: &Lake, owner: bool, sql: &str) -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
             let node = &crate::auth::Principal::node().scope;
-            let expanded = crate::routines::expand(lake, sql, node).await?;
-            let planned = crate::sys::planned(&expanded)?;
-            crate::ext::scope(owner, async {
+            crate::ext::scope(owner, async { // (the whole statement, its front's rewrites too, as a door scopes it: `statement::sql`)
+                let expanded = crate::routines::expand(lake, sql, node).await?;
+                let planned = crate::sys::planned(&expanded)?;
                 anyhow::Ok(crate::engine::with_files(crate::query::session_for(lake, &expanded, "", None, node).await?).sql(&planned).await?.collect().await?)
             })
             .await
