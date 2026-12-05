@@ -3,8 +3,9 @@
 //! work starts again only once the work has had its share of the time since (`PONDRA_BACKGROUND_SHARE`, a quarter): a
 //! slice of d owes a rest of d·(1−s)/s. An idle node runs it flat out. Work that writes wait on (a fold of the log's rows
 //! into files) is never paced, nor work fallen behind (`tier::behind`: small files past twice a merge's width), so
-//! compaction never falls behind the writes. A rest is no sleep: a tiering round holds the lake's lock (`App::tier_all`),
-//! so a round leaves its merges to a later one while the rest runs (`due`) rather than hold the lock longer.
+//! compaction never falls behind the writes. A rest is no sleep: a tiering round leaves its merges to a later one while the
+//! rest runs (`due`). And a slice that starts while the foreground runs takes the same share of the node's partitions
+//! (`partitions`): its statements spread over a quarter of the cores, so the foreground keeps the rest while it runs.
 
 use crate::node_state::NodeState;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -23,7 +24,17 @@ pub struct Pacer {
     until: Mutex<Option<crate::clock::Instant>>, // (no paced work starts before it)
     ran: [AtomicU64; KINDS.len()],               // µs each kind ran
     rested: [AtomicU64; KINDS.len()],            // µs of rest each kind's slices owed
+    seen: AtomicU64,                             // the foreground's count as the last slice ended (`foreground`)
+    beside: std::sync::atomic::AtomicBool,       // whether the foreground ran during the last slice
 }
+
+tokio::task_local! {
+    /// The share of the node's partitions a slice beside the foreground takes (`slice`).
+    static BESIDE: f64;
+}
+
+/// The partitions a statement takes out of the node's `full`: in a slice beside the foreground, its share (`slice`).
+pub fn partitions(full: usize) -> usize { BESIDE.try_with(|s| shared(full, *s)).unwrap_or(full) }
 
 impl Pacer {
     /// May paced work start now? Not while a slice's rest runs.
@@ -48,6 +59,12 @@ pub fn rest(took: Duration, share: f64) -> Duration {
     took.mul_f64((1.0 - share) / share)
 }
 
+/// A share of `full` partitions, one at least (a share is read as `rest` reads it).
+fn shared(full: usize, share: f64) -> usize {
+    let share = if share.is_finite() { share.clamp(0.01, 1.0) } else { 1.0 };
+    ((full as f64 * share).round() as usize).clamp(1, full.max(1))
+}
+
 /// What the node's foreground did so far, as one count: the statements begun and ended (queries and key lookups) and the
 /// rows it took in.
 fn foreground(node: &NodeState) -> u64 {
@@ -57,15 +74,22 @@ fn foreground(node: &NodeState) -> u64 {
 
 /// Runs `work`, a slice of background work of kind `kind` (`KINDS`) on `node`, and times it. When the node's foreground ran
 /// meanwhile (a statement began or ended, rows came in), paced work waits the rest the slice owes before it starts again
-/// (`due`).
+/// (`due`). A slice that starts beside the foreground (it ran during the last slice, or since) takes the share of the
+/// node's partitions (`partitions`); one on an idle node takes them all.
 pub async fn slice<T>(node: &NodeState, kind: &str, work: impl std::future::Future<Output = T>) -> T {
+    let (p, share) = (&node.pacer, node.settings.parse::<f64>("PONDRA_BACKGROUND_SHARE").unwrap_or(SHARE));
     let (seen, began) = (foreground(node), crate::clock::now());
-    let out = work.await;
+    let beside = p.beside.load(Relaxed) || seen != p.seen.load(Relaxed);
+    let out = match beside {
+        true => BESIDE.scope(share, work).await,
+        false => work.await,
+    };
     let took = began.elapsed();
-    let (p, i) = (&node.pacer, KINDS.iter().position(|k| *k == kind).unwrap_or(0));
+    let (now, i) = (foreground(node), KINDS.iter().position(|k| *k == kind).unwrap_or(0));
+    (p.seen.store(now, Relaxed), p.beside.store(now != seen, Relaxed));
     p.ran[i].fetch_add(took.as_micros() as u64, Relaxed);
-    if foreground(node) != seen {
-        let rest = rest(took, node.settings.parse::<f64>("PONDRA_BACKGROUND_SHARE").unwrap_or(SHARE));
+    if now != seen {
+        let rest = rest(took, share);
         p.rested[i].fetch_add(rest.as_micros() as u64, Relaxed);
         let end = crate::clock::now() + rest;
         let mut until = lock(&p.until);
@@ -87,6 +111,7 @@ mod tests {
         assert!(near(ms(1.0), 0.0) && near(ms(4.0), 0.0), "the whole node, or past it: none");
         assert!(near(ms(0.0), 9900.0), "none at all is read as a hundredth");
         assert!(near(ms(f64::NAN), 0.0), "a share that isn't a number: none");
+        assert_eq!([shared(16, 0.25), shared(4, 0.25), shared(3, 0.25), shared(1, 0.25), shared(8, 1.0), shared(8, f64::NAN)], [4, 1, 1, 1, 8, 8]);
     }
 
     /// An idle node runs its background work flat out; once its foreground ran during a slice, paced work waits the rest the
@@ -103,6 +128,9 @@ mod tests {
         })
         .await;
         assert!(!p.due(), "the foreground ran: paced work waits");
+        let parts = slice(&node, "merge", async { partitions(16) }).await;
+        assert_eq!((parts, partitions(16)), (4, 16), "beside the foreground, a quarter of the partitions; outside a slice, all");
+        assert_eq!(slice(&node, "merge", async { partitions(16) }).await, 16, "the foreground idle since: all of them");
         tokio::time::sleep(Duration::from_millis(299)).await;
         assert!(!p.due(), "three times the slice's time, at a quarter");
         tokio::time::sleep(Duration::from_millis(2)).await;

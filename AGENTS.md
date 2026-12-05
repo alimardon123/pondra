@@ -3359,7 +3359,11 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    meanwhile (statements begun or ended, rows taken in), merges and compactions wait d·(1−s)/s before the next
    (`PONDRA_BACKGROUND_SHARE`, s = 0.25). The wait is never a sleep:
    `tier::maintain` leaves them to a later round (`Pacer::due`). Folds, purges, CHECKPOINT, struct-id rewrites and a table
-   fallen behind (16+ small files or generations, `tier::behind`) never wait. `cargo test --lib pace merges_wait`
+   fallen behind (16+ small files or generations, `tier::behind`) never wait. A slice that starts beside the foreground
+   (it moved during the last slice or since) also plans on that share of the node's partitions (`pace::partitions`,
+   round(n·s), at least 1), so a compaction leaves the foreground about 3/4 of the cores; an idle node's slice plans on
+   all of them. Gate: `python3 tools/harness.py compacting` (a commit's p99 beside a big compaction within 10% of its
+   p99 alone, or 50 ms; key lookups' and a dashboard's within 2x). `cargo test --lib pace merges_wait`
 489. **A merge or compaction never holds the lake's lock while it runs** (`tier::maintain`, R1b, step 11). A tiering
    round lets the lock go after its folds, purges and first publish; each table's merge reads its files as its entry
    named them and takes the lock only to swap them (`Swap::onto`): every file it read still there with the same record,
