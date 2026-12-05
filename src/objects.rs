@@ -780,7 +780,9 @@ pub(crate) fn history_written(sql: &str) -> Option<(&str, &str)> {
 /// `CREATE MATERIALIZED VIEW`: its expectations, its options and its query.
 pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<&TableMeta>) -> String {
     // (its expectations, then its key facts (ADR-065 §2): one list, which `facts::parse` reads back)
-    let mut expect: Vec<String> = meta.and_then(|m| m.history.as_ref()).map(|h| format!("PRIMARY KEY ({})", h.key.iter().map(|k| ident(k)).collect::<Vec<_>>().join(", "))).into_iter().collect();
+    let newest = v.rerun.as_ref().and_then(|r| r.newest.as_ref()); // (each key's newest row, M10a)
+    let key = meta.and_then(|m| m.history.as_ref()).map(|h| &h.key).or(newest.map(|n| &n.key));
+    let mut expect: Vec<String> = key.map(|k| format!("PRIMARY KEY ({})", k.iter().map(|k| ident(k)).collect::<Vec<_>>().join(", "))).into_iter().collect();
     expect.extend(v.expect.iter().map(|e| format!("CONSTRAINT {} {}", ident(&e.name), expect_sql(e))));
     expect.extend(meta.map(|m| m.described().constraints).unwrap_or_default().iter().filter(|c| !c.enforced).map(|c| c.sql(&ident)));
     let list = if expect.is_empty() { String::new() } else { format!(" (\n  {}\n)", expect.join(",\n  ")) };
@@ -811,6 +813,8 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
             query = inner;
         }
     }
+    with.extend(v.rerun.as_ref().and_then(|r| r.versions.as_ref()).map(|vs| vs.with()).unwrap_or_default()); // (scd = 2 or 0 from commits, M10b)
+    with.extend(newest.map(|n| n.with()).unwrap_or_default());
     if let Some(b) = v.rerun.as_ref().filter(|b| b.asked) {
         // (chosen, it is chosen again from the query; asked for, it is asked for again)
         with.push(format!("refresh = '{}'", if b.full.is_some() { "full" } else { "by key" }));

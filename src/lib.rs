@@ -191,6 +191,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod rerun;
 #[cfg(feature = "lake")] mod view_when;
 #[cfg(feature = "lake")] mod top;
+#[cfg(feature = "lake")] mod versions; // (each key's versions from commits, or its first row: SCD types 2 and 0, M10b)
 #[cfg(feature = "lake")] mod replica;
 #[cfg(feature = "lake")] mod records; // (the catalog's record scheme: every prefix, and whose it is)
 #[cfg(feature = "lake")] mod auth;
