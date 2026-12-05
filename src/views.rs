@@ -2190,6 +2190,14 @@ pub fn forget(lake: &Lake) {
     }
 }
 
+/// Whether an inline view follows one of `tables`: a transaction's commit that writes one takes the lake's whole lock, not a
+/// turn of it (`txn::commit_here`), since a change a GROUP BY view can't take back works its groups out again from what the
+/// lake holds (`rework`), and a turn doesn't see the commits in flight (group commit, `lake_lock`).
+pub(crate) async fn followed(lake: &Lake, tables: &[String]) -> Result<bool> {
+    let inline = inline(lake).await?;
+    Ok(tables.iter().any(|t| inline.by_source.contains_key(t)))
+}
+
 /// The inline views, as the sequencer holds flushes to them.
 pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
     let kept = lake.state::<Kept>()?;
