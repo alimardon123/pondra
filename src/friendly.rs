@@ -2244,6 +2244,22 @@ fn array_agg_limit(f: &mut Function) -> Option<String> {
 }
 
 /// A string literal's text.
+/// A list of text literals, `['a', 'b']` or the `make_array('a', 'b')` it is written as: the texts, or None.
+fn literal_texts(e: &Expr) -> Option<Vec<String>> {
+    let items: Vec<&Expr> = match e {
+        Expr::Array(a) => a.elem.iter().collect(),
+        Expr::Function(f) if function_name(f) == "make_array" => match &f.args {
+            FunctionArguments::List(l) => l.args.iter().map(|x| match x {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+                _ => None,
+            }).collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    items.into_iter().map(|i| string_of(i).map(str::to_string)).collect()
+}
+
 pub(crate) fn string_of(e: &Expr) -> Option<&str> {
     match e {
         Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => Some(s),
@@ -2345,20 +2361,35 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         },
         ("epoch", 1) => format!("date_part('epoch', {})", a[0]),
         ("regexp_extract", 2..=4) => {
-            let group = match a.get(2) {
-                None => 1,
-                Some(Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. })) => match n.parse::<u64>() {
-                    Ok(g) => g + 1,
+            // (the third argument a group's number, DuckDB's list of names for a struct of groups, or the options when it
+            // is text: `regexp_extract(s, p, 'i')` is the whole match, case aside)
+            let (group, names, flags) = match (a.get(2), a.get(3)) {
+                (None, _) => (1, None, None),
+                (Some(Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. })), f) => match n.parse::<u64>() {
+                    Ok(g) => (g + 1, None, f),
                     Err(_) => return Ok(None),
                 },
-                Some(_) => return Ok(None), // (DuckDB's list of names for a struct: not taken)
+                (Some(o), None) if string_of(o).is_some() => (1, None, Some(o)),
+                (Some(l), f) => match literal_texts(l) {
+                    Some(names) => (1, Some(names), f),
+                    None => return Ok(None),
+                },
             };
             let pattern = match string_of(a[1]) {
                 Some(p) => quote(&format!("({p})")), // (the whole match is the first group: the pattern's own come after)
                 None => format!("concat('(', {}, ')')", a[1]),
             };
-            let flags = a.get(3).map(|f| format!(", {f}")).unwrap_or_default();
-            format!("coalesce(regexp_match({s}, {pattern}{flags})[{group}], CASE WHEN ({s}) IS NOT NULL THEN '' END)", s = a[0])
+            let flags = flags.map(|f| format!(", {f}")).unwrap_or_default();
+            let at = |g: usize| format!("coalesce(regexp_match({s}, {pattern}{flags})[{g}], CASE WHEN ({s}) IS NOT NULL THEN '' END)", s = a[0]);
+            let Some(names) = names else { return Ok(Some(at(group as usize))) };
+            // (a struct of the groups by those names, each `''` where nothing matches, NULL for a NULL text)
+            if let Some(groups) = string_of(a[1]).and_then(|p| regex::Regex::new(p).ok()).map(|r| r.captures_len() - 1) {
+                if names.len() > groups {
+                    return Err(crate::codes::coded("22023", format!("regexp_extract: the pattern has {groups} groups for {} names", names.len())));
+                }
+            }
+            let fields: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("{}, {}", quote(n), at(i + 2))).collect();
+            format!("CASE WHEN ({s}) IS NOT NULL THEN named_struct({}) END", fields.join(", "), s = a[0])
         }
         ("date_diff" | "datediff", 3) => {
             let Some(part) = part_word(a[0], name)? else { return Ok(None) };
@@ -3810,6 +3841,12 @@ mod tests {
         assert_eq!(call("split(tags, ',')").unwrap(), "string_to_array(tags, ',')");
         assert_eq!(call("regexp_extract(email, '@(.+)$', 1)").unwrap(), "coalesce(regexp_match(email, '(@(.+)$)')[2], CASE WHEN (email) IS NOT NULL THEN '' END)");
         assert_eq!(call("regexp_extract(email, p)").unwrap(), "coalesce(regexp_match(email, concat('(', p, ')'))[1], CASE WHEN (email) IS NOT NULL THEN '' END)");
+        // (DuckDB's options in the third place, and its names of groups for a struct)
+        assert_eq!(call("regexp_extract(s, '[a-z]', 'i')").unwrap(), "coalesce(regexp_match(s, '([a-z])', 'i')[1], CASE WHEN (s) IS NOT NULL THEN '' END)");
+        let named = call("regexp_extract(s, '(\\d+)-(\\d+)', ['y', 'm'], 'i')").unwrap();
+        assert_eq!(named, "CASE WHEN (s) IS NOT NULL THEN named_struct('y', coalesce(regexp_match(s, '((\\d+)-(\\d+))', 'i')[2], CASE WHEN (s) IS NOT NULL THEN '' END), 'm', coalesce(regexp_match(s, '((\\d+)-(\\d+))', 'i')[3], CASE WHEN (s) IS NOT NULL THEN '' END)) END");
+        let short = call("regexp_extract(s, '(a)', ['x', 'y'])").unwrap_err().to_string();
+        assert!(short.contains("the pattern has 1 groups for 2 names"), "{short}");
         assert!(call("date_diff('week', a, b)").unwrap().starts_with("CAST(trunc(round((date_part('epoch', date_trunc('day', b))"));
         assert_eq!(call("date_diff('day', a, b)").unwrap(), "CAST(round((date_part('epoch', date_trunc('day', b)) - date_part('epoch', date_trunc('day', a))) / 86400) AS BIGINT)");
         assert_eq!(call("DATEDIFF(month, a, b)").unwrap(), "CAST((date_part('year', b) * 12 + date_part('month', b)) - (date_part('year', a) * 12 + date_part('month', a)) AS BIGINT)");

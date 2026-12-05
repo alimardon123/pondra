@@ -174,6 +174,7 @@ FORMS = {
     "starts with ^@": "SELECT 'abc' ^@ 'ab' AS a",
     "IN a list": "SELECT 2 IN [1, 2] AS a",
     "~ bitwise NOT": "SELECT ~15 AS a, ~(-1) AS b",
+    "regexp_extract's names and options": "SELECT regexp_extract('2023-04-15', '(\\d+)-(\\d+)-(\\d+)', ['y', 'm', 'd']) AS a, regexp_extract('aaaBBBCC', '[A-Z][A-Z]', 'i') AS b",
     "GLOB operator": "SELECT y GLOB 'p*' AS a FROM u",
     "TABLESAMPLE 100 PERCENT": "SELECT count(*) AS n FROM t TABLESAMPLE 100%",
     "SHOW TABLES": "SHOW TABLES",  # (the current schema's names, after the forms above make theirs; a session's temp table is listed too on DuckDB)
