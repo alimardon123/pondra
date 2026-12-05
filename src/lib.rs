@@ -112,6 +112,8 @@ mod lateral_join;
 mod measure_query;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
 mod measures;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a measure at a changed context, AT (…): the front's pass)
+mod at;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the rows behind a number, written by the front's pass)
 mod behind;
 #[cfg(feature = "lake")] mod publish; // (a schema as a diagram or a model file: SHOW CREATE's publishers)

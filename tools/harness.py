@@ -28048,6 +28048,101 @@ def measures():
         all(st_code >= 400 and st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(question_refused, question_refusals)) \
         and q_after_refusals == [{"n": 2}]
 
+    # 20. a measure at a changed context (S3-1): AT (ALL), AT (ALL d), AT (… VISIBLE), inline and kept in a view, each equal to
+    # the query written by hand, on one node and spread over three; SHOW CREATE writes AT back; refused by name where it means nothing
+    q("CREATE VIEW sales_at AS SELECT o.ordered_at::date AS day, c.region, o.status, sum(o.amount) AS MEASURE revenue, "
+      "count(DISTINCT o.customer_id) AS MEASURE customers, revenue AT (ALL region) AS MEASURE day_total, "
+      "revenue / revenue AT (ALL region) AS MEASURE share, revenue AT (SET day = CURRENT day - INTERVAL '7 days') AS MEASURE week_ago "
+      "FROM orders o LEFT JOIN customers c ON o.customer_id = c.id WHERE o.status <> 'void'")
+    ALL_PAID = "(SELECT sum(amount) FROM orders WHERE status <> 'void')"
+    SINCE = "DATE '2026-01-20'"
+    at_pairs = {
+        "share of the total, inline": (
+            "SELECT region, MEASURE(revenue) / MEASURE(revenue) AT (ALL region) AS s FROM sales_at GROUP BY region",
+            f"SELECT c.region, sum(o.amount) / {ALL_PAID} AS s {B} GROUP BY 1"),
+        "share of the total, a measure the view keeps": (
+            "SELECT region, MEASURE(share) AS s FROM sales_at GROUP BY region",
+            f"SELECT c.region, sum(o.amount) / {ALL_PAID} AS s {B} GROUP BY 1"),
+        "AT (ALL) drops the WHERE, AT (ALL VISIBLE) keeps it": (
+            f"SELECT region, MEASURE(revenue) AT (ALL) AS t, MEASURE(revenue) AT (ALL VISIBLE) AS tv FROM sales_at WHERE day >= {SINCE} GROUP BY region",
+            f"SELECT c.region, {ALL_PAID} AS t, (SELECT sum(amount) FROM orders WHERE status <> 'void' AND ordered_at::date >= {SINCE}) AS tv "
+            f"{B} AND o.ordered_at::date >= {SINCE} GROUP BY 1"),
+        "AT (ALL day) keeps the region, a NULL region too, and counts distinct customers over rows": (
+            "SELECT region, day, MEASURE(customers) AT (ALL day) AS n FROM sales_at GROUP BY region, day",
+            f"SELECT a.region, a.day, b.n FROM (SELECT DISTINCT c.region, o.ordered_at::date AS day {B}) a "
+            f"JOIN (SELECT c.region, count(DISTINCT o.customer_id) AS n {B} GROUP BY 1) b ON a.region IS NOT DISTINCT FROM b.region"),
+        "a kept AT (ALL region) drops the WHERE's term on region": (
+            "SELECT day, MEASURE(revenue) AS r, MEASURE(day_total) AS t FROM sales_at WHERE region = 'north' GROUP BY day",
+            f"SELECT n.day, n.r, a.t FROM (SELECT o.ordered_at::date AS day, sum(o.amount) AS r {B} AND c.region = 'north' GROUP BY 1) n "
+            f"JOIN (SELECT o.ordered_at::date AS day, sum(o.amount) AS t {B} GROUP BY 1) a ON n.day = a.day"),
+        # S3-2: SET and WHERE with CURRENT
+        "the day before, by SET with the group's day": (
+            "SELECT day, MEASURE(revenue) AS r, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS prev FROM sales_at GROUP BY day",
+            f"SELECT a.day, a.r, b.r AS prev FROM (SELECT o.ordered_at::date AS day, sum(o.amount) AS r {B} GROUP BY 1) a "
+            f"LEFT JOIN (SELECT o.ordered_at::date AS day, sum(o.amount) AS r {B} GROUP BY 1) b ON b.day = a.day - INTERVAL '1 day'"),
+        "a view's week ago by region, the day the WHERE pins": (
+            "SELECT region, MEASURE(revenue) AS r, MEASURE(week_ago) AS w FROM sales_at WHERE day = DATE '2026-01-20' GROUP BY region",
+            f"SELECT a.region, a.r, b.w FROM (SELECT c.region, sum(o.amount) AS r {B} AND o.ordered_at::date = DATE '2026-01-20' GROUP BY 1) a "
+            f"LEFT JOIN (SELECT c.region, sum(o.amount) AS w {B} AND o.ordered_at::date = DATE '2026-01-13' GROUP BY 1) b ON a.region IS NOT DISTINCT FROM b.region"),
+        "a running total, every day up to the group's": (
+            "SELECT day, MEASURE(revenue) AT (WHERE day <= CURRENT day) AS running FROM sales_at GROUP BY day",
+            f"SELECT a.day, sum(x.amount) AS running FROM (SELECT DISTINCT o.ordered_at::date AS day {B}) a "
+            f"JOIN (SELECT o.ordered_at::date AS day, o.amount {B}) x ON x.day <= a.day GROUP BY a.day"),
+        "seven days of distinct customers by region, a NULL region matching none": (
+            "SELECT region, day, MEASURE(customers) AT (WHERE region = CURRENT region AND day BETWEEN CURRENT day - INTERVAL '6 days' AND CURRENT day) AS n7 "
+            "FROM sales_at GROUP BY region, day",
+            f"SELECT a.region, a.day, nullif(count(DISTINCT x.customer_id), 0) AS n7 FROM (SELECT DISTINCT c.region, o.ordered_at::date AS day {B}) a "
+            f"LEFT JOIN (SELECT c.region, o.ordered_at::date AS day, o.customer_id {B}) x ON x.region = a.region AND x.day BETWEEN a.day - INTERVAL '6 days' AND a.day "
+            "GROUP BY a.region, a.day"),
+    }
+    at_got = {k: (answer_or_error(m), q(h)) for k, (m, h) in at_pairs.items()}
+    at_spread = {k: (_try(lambda m=m: q(m, "/sql?spread=0")), _try(lambda m=m: q(m, "/sql?spread=1"))) for k, (m, _) in at_pairs.items()}
+    _, at_pg = over_pg(at_pairs["share of the total, inline"][0])
+    at_plain = answer_or_error("SELECT * FROM sales_at")
+    at_plain_h = q(f"SELECT o.ordered_at::date AS day, c.region, o.status, sum(o.amount) AS revenue, count(DISTINCT o.customer_id) AS customers {B} GROUP BY 1, 2, 3")
+    info["at_plain"] = at_plain[:3] if isinstance(at_plain, list) else at_plain
+    checks["AT: the view read as stored is its default form, a kept AT measure worked out beside each group"] = \
+        isinstance(at_plain, list) and same([{k: r.get(k) for k in ("day", "region", "status", "revenue", "customers")} for r in at_plain], at_plain_h, ["day", "region", "status", "revenue", "customers"]) \
+        and all(r.get("day_total") is not None and r.get("share") is not None for r in at_plain)
+    info["at"] = {k: [m if isinstance(m, str) else m[:3], h[:3]] for k, (m, h) in at_got.items()}
+    for k, (m, h) in at_got.items():
+        checks[f"AT: {k}, as written by hand"] = isinstance(m, list) and len(m) == len(h) > 0 and same(m, h)
+    checks["AT: spread over three nodes == one node, and over Postgres as over HTTP"] = \
+        all(isinstance(a, list) and isinstance(b, list) and same(a, b) for a, b in at_spread.values()) and same(at_pg, at_got["share of the total, inline"][0], ["region", "s"])
+    at_shown = definition("SHOW CREATE VIEW sales_at")
+    q("DROP VIEW sales_at")
+    at_made = _raises_text(lambda: q(at_shown)) if isinstance(at_shown, str) else "no definition"
+    at_again = answer_or_error(at_pairs["a kept AT (ALL region) drops the WHERE's term on region"][0])
+    info["at_show_create"] = [at_shown, at_made]
+    checks["AT: SHOW CREATE VIEW writes AT (…) back as it was written, and the statement makes the view again"] = \
+        isinstance(at_shown, str) and "revenue AT (ALL region) AS MEASURE day_total" in at_shown and "pondra_" not in at_shown \
+        and at_made == "" and isinstance(at_again, list) and same(at_again, at_got["a kept AT (ALL region) drops the WHERE's term on region"][1])
+    at_refusals = [
+        ("SELECT status, region AT (ALL) AS x FROM sales_at GROUP BY status, region", "follows a measure"),
+        ("SELECT region FROM sales_at WHERE MEASURE(revenue) AT (ALL) > 5 GROUP BY region", "not WHERE"),
+        ("SELECT region, MEASURE(revenue) AT (ALL city) AS x FROM sales_at GROUP BY region", "no dimension city"),
+        ("SELECT status, total AT (ALL) AS x FROM plain_view", "reads none"),
+        ("SELECT status, MEASURE(revenue) AT (SET day = CURRENT day - 1) AS x FROM sales_at GROUP BY status", "CURRENT day needs day in GROUP BY"),
+        ("SELECT status, MEASURE(week_ago) AS x FROM sales_at GROUP BY status", "CURRENT day needs day in GROUP BY"),
+        ("CREATE VIEW bad_at AS SELECT status, sum(amount) AS MEASURE m, MEASURE(m) AT (ALL) AS whole FROM orders", "one value per row"),
+    ]
+    at_refused = [http(s) for s, _ in at_refusals]
+    info["at_refused"] = [[st_code, text[:200]] for st_code, text in at_refused]
+    checks["AT: refused by name where it means nothing (a non-measure, WHERE, a name that isn't a dimension, a view without measures, CURRENT of what isn't grouped, a view's dimension), never a server error, nothing made"] = \
+        all(400 <= st_code != 500 and phrase in text for (st_code, text), (_, phrase) in zip(at_refused, at_refusals)) \
+        and q("SELECT name FROM pondra.objects WHERE name = 'bad_at'") == []
+    # what AT costs: share of the total against the scalar subquery a person writes (each run its own text, as in 16)
+    at_q, at_h = at_pairs["share of the total, inline"]
+    at_named = lambda s: s.replace(" AS s ", f" AS s_{next(fresh)} ")
+    for _ in range(3):
+        ms(at_named(at_q)), ms(at_named(at_h))
+    a_ms, b_ms = [], []
+    for _ in range(15):
+        a_ms.append(ms(at_named(at_q)))
+        b_ms.append(ms(at_named(at_h)))
+    info["at_timing_ms"] = {"at": round(median(a_ms), 2), "hand": round(median(b_ms), 2)}
+    checks["AT: share of the total costs what the query written by hand costs"] = median(a_ms) <= median(b_ms) * 1.5 + 5
+
     # 16. a query with measures costs what its GROUP BY written by hand costs (each run its own text: none from the result cache,
     # which keys on the text as expanded; a measure's query is written anew there, without its comment, so each run names its column apart)
     named = lambda s: s.replace(" AS pc ", f" AS pc_{next(fresh)} ")
