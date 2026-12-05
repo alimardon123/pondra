@@ -738,6 +738,8 @@ relationships:
   `WHERE`, as a query) is its `source`, each field is its expression and each measure a metric of its aggregate,
   the table's columns written `source.c` and a measure it names written out. A view with measures over a join is its
   own `source`, each measure `AGG(source.m)`.
+- A measure at another context (`AT (…)`), or one naming one, is worked out over other rows than its group's, which no
+  Ossie metric can say: it is left out of the metrics, the head says so, and the `PONDRA` statements make it again.
 - Links between the schema's tables are its `relationships`. One to a table of another schema can't be, and the
   document's head says so in a comment, as it says anything else it leaves out.
 - Each dataset carries the statements that make it again (labels, formats, tags and questions too) under

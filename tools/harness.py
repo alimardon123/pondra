@@ -28261,6 +28261,24 @@ def measures():
     checks["AT: SHOW CREATE VIEW writes AT (…) back as it was written, and the statement makes the view again"] = \
         isinstance(at_shown, str) and "revenue AT (ALL region) AS MEASURE day_total" in at_shown and "pondra_" not in at_shown \
         and at_made == "" and isinstance(at_again, list) and same(at_again, at_got["a kept AT (ALL region) drops the WHERE's term on region"][1])
+    # an Ossie model of a schema with AT measures (S3 proof): they are no metrics (the head says so), and the model read back
+    # makes them again from the PONDRA extension, with the same answers (into another schema a dataset is made from its Ossie
+    # parts, which can't hold them)
+    q("CREATE SCHEMA at_o")
+    q(str(at_shown).replace("CREATE VIEW sales_at", "CREATE VIEW at_o.sales_at", 1).replace("FROM orders o LEFT JOIN customers c", "FROM public.orders o LEFT JOIN public.customers c", 1))
+    at_ossie = definition("SHOW CREATE SCHEMA at_o WITH (format = 'ossie')")
+    at_model = _try(lambda: yaml.safe_load(at_ossie))
+    q("DROP VIEW at_o.sales_at")
+    at_back = answer_or_error("SELECT outcome, statement FROM pondra.from_ossie($$" + str(at_ossie) + "$$)")
+    at_ran = [_raises_text(lambda r=r: q(r["statement"])) for r in (at_back if isinstance(at_back, list) else []) if r.get("statement")]
+    at_kept = ["share of the total, a measure the view keeps", "a kept AT (ALL region) drops the WHERE's term on region", "a view's week ago by region, the day the WHERE pins"]
+    at_round = {k: (answer_or_error(at_pairs[k][0].replace("FROM sales_at", "FROM at_o.sales_at")), at_got[k][1]) for k in at_kept}
+    info["at_ossie"] = [at_ossie, at_back, at_ran, {k: [str(m)[:300], h[:3]] for k, (m, h) in at_round.items()}]
+    at_metrics = [m.get("name") for d in (at_model.get("datasets", []) if isinstance(at_model, dict) else []) for m in d.get("metrics", [])]
+    checks["AT: an Ossie model says its AT measures are left out, and read back makes them again from its PONDRA statements, with the same answers"] = \
+        isinstance(at_ossie, str) and all(f"# left out: measure {m} of sales_at: it is worked out over other rows" in at_ossie for m in ("day_total", "share", "week_ago")) \
+        and at_metrics == ["revenue", "customers"] and isinstance(at_back, list) and len(at_back) > 0 and all(r.get("outcome") == "kept" for r in at_back) \
+        and at_ran and all(r == "" for r in at_ran) and all(isinstance(m, list) and len(m) == len(h) > 0 and same(m, h) for m, h in at_round.values())
     at_refusals = [
         ("SELECT status, region AT (ALL) AS x FROM sales_at GROUP BY status, region", "follows a measure"),
         ("SELECT region FROM sales_at WHERE MEASURE(revenue) AT (ALL) > 5 GROUP BY region", "not WHERE"),
