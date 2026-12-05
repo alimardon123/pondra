@@ -13890,6 +13890,10 @@ def agent_branch():
             info["bot_db"] = d
             checks["over HTTP as bot, current_database() is bot_agent: its sessions start on its branch"] = d == [{"d": "bot_agent"}]
             checks["pondra.databases, as boss, lists bot_agent once bot has signed in"] = "bot_agent" in branches()
+            objs = as_(boss, "SELECT name FROM pondra.objects WHERE kind = 'database'")
+            info["objects"] = objs
+            # (an agent's branch is the node's: replayed, its CREATE DATABASE … CLONE would be refused, 42710, step 6 piece 6d-2)
+            checks["pondra.objects, as boss, leaves bot_agent out: the node makes it at bot's sign-in"] = isinstance(objs, list) and "bot_agent" not in [r["name"] for r in objs]
         except Exception as e:
             info["exceptions"].append(f"option and branch: {e}"[:300])
 
@@ -13902,11 +13906,16 @@ def agent_branch():
             info["branch_writes"] = writes
             checks["over HTTP as bot, the inserts, updates, deletes and MERGE into t and kt all answer 200 on its branch"] = not any(isinstance(w, str) for w in writes)
             checks["as bot, its branch reads t as {1, 3, 20} and kt as (2, 'B')"] = xs(bot) == [1, 3, 20] and as_(bot, "SELECT k, v FROM kt ORDER BY k") == [{"k": 2, "v": "B"}]
-            # (bot_agent signs in on its own, as every branch of a lake with users: from here it opens to bot and to the nodes'
-            # tokens, `users::across`; a superuser's review of it from main is step 6 piece 6d-2's)
-            seen = [xs(boss), as_(boss, "SELECT k, v FROM kt ORDER BY k")]
+            # (bot_agent signs in on its own, as every branch of a lake with users: from here it opens to bot, to the nodes'
+            # tokens, and to this database's superusers, who review its work from main, `users::across`, step 6 piece 6d-2 E)
+            seen = [xs(boss), as_(boss, "SELECT k, v FROM kt ORDER BY k"), as_(boss, "SELECT x FROM bot_agent.public.t ORDER BY x")]
             info["main_and_branch"] = seen
-            checks["as boss, main still reads t as {1} and kt as (1, 'a')"] = seen == [[1], [{"k": 1, "v": "a"}]]
+            checks["as boss, main still reads t as {1} and kt as (1, 'a')"] = seen[:2] == [[1], [{"k": 1, "v": "a"}]]
+            checks["as boss, a superuser here, SELECT x FROM bot_agent.public.t reads the branch's t, {1, 3, 20}, to review it"] = \
+                seen[2] == [{"x": 1}, {"x": 3}, {"x": 20}]
+            eve_reads = as_(basic("eve"), "SELECT x FROM bot_agent.public.t")
+            info["eve_reads_branch"] = str(eve_reads)[:300]
+            checks["as eve, no superuser, SELECT FROM bot_agent.public.t is refused"] = isinstance(eve_reads, str) and "permission denied" in eve_reads
         except Exception as e:
             info["exceptions"].append(f"HTTP writes: {e}"[:300])
 
@@ -13940,8 +13949,10 @@ def agent_branch():
         except Exception as e:
             info["exceptions"].append(f"to main by name: {e}"[:300])
 
-        # 8: the row doors (HTTP /append, Kafka, Flight DoPut, COPY) write main, so they are refused and main is unchanged
+        # 8: the row doors write its branch too (step 6 piece 6d-2): HTTP /append, Flight DoPut and COPY FROM STDIN place `t` by
+        # its path, as SQL does, and the rows go to its branch's leader; Kafka's topics are this database's, so a produce is refused
         try:
+            before = xs(bot)
             s8, b8 = raw(bot, '{"x": 30}\n', path="/append/t?producer=bot&seq=1")
             k8 = produce({"x": 40})
             d8 = put_t(bot)
@@ -13956,12 +13967,30 @@ def agent_branch():
             finally:
                 if pc is not None:
                     pc.close()
-            info["row_doors"] = {"append": [s8, b8[:300]], "kafka": k8, "doput": d8[:300], "copy": copy8[:300]}
-            checks["POST /append/t as bot is refused 403, its text saying writes go to its branch bot_agent"] = s8 == 403 and BRANCH in b8
-            checks["a Kafka produce to topic t as bot (SASL PLAIN) is refused, not acked"] = k8 != "ok"
-            checks["a Flight DoPut into t as bot is refused, its error naming writes go to its branch bot_agent"] = d8.startswith("ERROR") and BRANCH in d8
-            checks["COPY t FROM STDIN as bot over Postgres is refused"] = copy8 != "accepted"
-            checks["after the row doors' refusals, main's t still reads {1}"] = xs(boss) == [1]
+            # (in a transaction, psycopg's default, a write to its branch runs at once with a notice: the branch is another
+            # database, whose rows a transaction here doesn't keep yet, step 6 piece 6d-2 D)
+            tx8, notes8 = "accepted", []
+            try:
+                with pg("bot") as pt:
+                    pt.autocommit = False
+                    pt.add_notice_handler(lambda d: notes8.append(d.message_primary or ""))
+                    with pt.cursor().copy("COPY t FROM STDIN") as cp:
+                        cp.write(b"60\n")
+                    pt.execute("INSERT INTO t VALUES (70)")
+                    pt.rollback()
+            except psycopg.Error as e:
+                tx8 = f"{e.sqlstate} {e}"
+            after = xs(bot)
+            info["row_doors"] = {"append": [s8, b8[:300]], "kafka": k8, "doput": d8[:300], "copy": copy8[:300], "in_txn": [tx8[:300], notes8], "branch": [before, after]}
+            checks["as bot in a transaction, COPY t FROM STDIN and INSERT INTO t VALUES (70) each run at once, with a notice that ROLLBACK won't undo it"] = \
+                tx8 == "accepted" and sum("ran at once" in n and "ROLLBACK won't undo it" in n for n in notes8) == 2
+            checks["POST /append/t as bot answers 200: its row goes to its branch"] = s8 == 200
+            checks["a Kafka produce to topic t as bot (SASL PLAIN) is refused, not acked: a topic is this database's table"] = k8 != "ok"
+            checks["a Flight DoPut into t as bot answers ok: its row goes to its branch"] = d8 == "ok"
+            checks["COPY t FROM STDIN as bot over Postgres (autocommit) is taken: its row goes to its branch"] = copy8 == "accepted"
+            checks["its branch's t gains 30 (/append), 40 (DoPut), 50 (COPY), 60 and 70 (in the transaction ROLLBACK ended), once each, and nothing from Kafka"] = \
+                isinstance(before, list) and isinstance(after, list) and sorted(after) == sorted(before + [30, 40, 50, 60, 70])
+            checks["after the row doors, main's t still reads {1}"] = xs(boss) == [1]
         except Exception as e:
             info["exceptions"].append(f"row doors: {e}"[:300])
 
