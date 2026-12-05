@@ -655,7 +655,10 @@ An agent over [MCP](/pondra/reference/mcp/) gets them with the `questions` tool,
 ## What is refused
 
 A measure is refused where it would count a row twice or has no single value per row. Each refusal says
-what to write instead:
+what to write instead, and carries a code a client can read at every door: 42P17 for a view with measures that
+can't be as written (its shape, a join not onto a key, measures that name each other), 42803 for a measure where it
+has no value (in a `WHERE` or a `GROUP BY`, inside an aggregate, beside a `*`), 42703 for a measure the view doesn't
+have, and 0A000 for what isn't taken yet (a join beside a measure, a materialized view with measures):
 
 | You write | Refused with | Write instead |
 |---|---|---|
