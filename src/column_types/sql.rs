@@ -12,15 +12,17 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{DFSchema, DFSchemaRef, Result, ScalarValue};
+use datafusion::common::{plan_err, DFSchema, DFSchemaRef, Result, ScalarValue, TableReference};
 use datafusion::logical_expr::expr::{Cast, ScalarFunction, TryCast};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, TypePlanner};
+use datafusion::logical_expr::planner::{ContextProvider, ExprPlanner, PlannerResult, RawBinaryExpr, TypePlanner};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    AggregateUDF, ColumnarValue, Expr, ExprSchemable, HigherOrderUDF, LogicalPlan, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    TableSource, TypeSignature, Volatility, WindowUDF,
 };
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::prelude::SessionContext;
+use datafusion::sql::planner::{PlannerContext, SqlToRel};
 use datafusion::sql::sqlparser::ast;
 use std::sync::Arc;
 
@@ -140,11 +142,15 @@ fn as_typed(t: &'static ColumnType, e: &mut Expr) -> Result<bool> {
 }
 
 /// A type's name as a cast writes it, `INET`, `FILE`: its storage, marked as the type, which `Casts` makes a read of the text.
+/// And DuckDB's `MAP(K, V)` (`map`), whose K and V are read with the session's options it holds.
 #[derive(Debug)]
-pub struct Named;
+pub struct Named(pub Arc<ConfigOptions>);
 
 impl TypePlanner for Named {
     fn plan_type_field(&self, t: &ast::DataType) -> Result<Option<FieldRef>> {
+        if let ast::DataType::Map(k, v) = t {
+            return map(k, v, &self.0).map(Some);
+        }
         let ast::DataType::Custom(name, args) = t else { return Ok(None) };
         if !args.is_empty() || name.0.len() != 1 {
             return Ok(None);
@@ -152,6 +158,42 @@ impl TypePlanner for Named {
         let Some(t) = named(&name.to_string().to_lowercase()).filter(|t| t.parse.is_some()) else { return Ok(None) };
         Ok(Some(Arc::new(mark(Field::new("", (t.storage)(&[]), true), t))))
     }
+}
+
+/// DuckDB's `MAP(K, V)`, a column's or a cast's type: a map from K (a key is never NULL) to V, typed as `MAP {…}` and
+/// `map(keys, values)` make one, so either is written to a column of it as it is.
+fn map(k: &ast::DataType, v: &ast::DataType, options: &Arc<ConfigOptions>) -> Result<FieldRef> {
+    let key = sql_type(k, options)?.as_ref().clone().with_name("key").with_nullable(false);
+    let value = sql_type(v, options)?.as_ref().clone().with_name("value").with_nullable(true);
+    let entries = Field::new("entries", DataType::Struct(vec![key, value].into()), false);
+    Ok(Arc::new(Field::new("", DataType::Map(Arc::new(entries), false), true)))
+}
+
+/// A type as DataFusion's SQL reads it, this planner's types too (a map's value can be a map): `CAST(NULL AS t)`'s, planned
+/// where there are no tables.
+fn sql_type(t: &ast::DataType, options: &Arc<ConfigOptions>) -> Result<FieldRef> {
+    let cast = ast::Expr::Cast { kind: ast::CastKind::Cast, expr: Box::new(ast::Expr::value(ast::Value::Null)), data_type: t.clone(), array: false, format: None };
+    let none = DFSchema::empty();
+    let e = SqlToRel::new(&Types(options.clone())).sql_to_expr(cast, &none, &mut PlannerContext::new())?;
+    Ok(e.to_field(&none)?.1)
+}
+
+/// What planning a type asks of a session: its options and this planner; no table or function.
+struct Types(Arc<ConfigOptions>);
+
+impl ContextProvider for Types {
+    fn get_table_source(&self, name: TableReference) -> Result<Arc<dyn TableSource>> { plan_err!("a type names no table, not {name}") }
+    fn get_function_meta(&self, _: &str) -> Option<Arc<ScalarUDF>> { None }
+    fn get_higher_order_meta(&self, _: &str) -> Option<Arc<HigherOrderUDF>> { None }
+    fn get_aggregate_meta(&self, _: &str) -> Option<Arc<AggregateUDF>> { None }
+    fn get_window_meta(&self, _: &str) -> Option<Arc<WindowUDF>> { None }
+    fn get_variable_type(&self, _: &[String]) -> Option<DataType> { None }
+    fn options(&self) -> &ConfigOptions { &self.0 }
+    fn get_type_planner(&self) -> Option<Arc<dyn TypePlanner>> { Some(Arc::new(Named(self.0.clone()))) }
+    fn udf_names(&self) -> Vec<String> { vec![] }
+    fn higher_order_function_names(&self) -> Vec<String> { vec![] }
+    fn udaf_names(&self) -> Vec<String> { vec![] }
+    fn udwf_names(&self) -> Vec<String> { vec![] }
 }
 
 /// A string compared with a value of a type whose storage isn't text, read as one as the statement is planned: a projection's
@@ -295,4 +337,29 @@ fn cast(expr: Expr, field: FieldRef, trying: bool, schema: &DFSchema) -> Result<
         }
         _ => Transformed::no(undone(expr)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::Array;
+    use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::prelude::SessionConfig;
+    use std::sync::Arc;
+
+    /// DuckDB's `MAP(K, V)` as a cast's type, typed as `MAP {…}` types one, and a map's value a map too.
+    #[tokio::test]
+    async fn a_map_type_is_the_type_a_map_literal_has() {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (sql, answer) in [
+            ("SELECT arrow_typeof(CAST(MAP {'a': 1} AS MAP(VARCHAR, BIGINT))) = arrow_typeof(MAP {'a': 1})", "true"),
+            ("SELECT CAST(MAP {'a': 1} AS MAP(VARCHAR, INT))['a'] + 1", "2"),
+            ("SELECT arrow_typeof(CAST(NULL AS MAP(INT, MAP(VARCHAR, DOUBLE[]))))", "Map(\"entries\": non-null Struct(\"key\": non-null Int32, \"value\": Map(\"entries\": non-null Struct(\"key\": non-null Utf8View, \"value\": List(Float64)), unsorted)), unsorted)"),
+        ] {
+            let batches = crate::engine::sql(&ctx, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let c = batches[0].column(0);
+            let got = if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() };
+            assert_eq!(got, answer, "{sql}");
+        }
+    }
 }

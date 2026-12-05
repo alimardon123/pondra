@@ -33,6 +33,7 @@ Columns take these types. A list is written `type[]`, such as `FLOAT[]` for an e
 | `BYTEA` | `BINARY`, `VARBINARY`, `BLOB` | bytes |
 | `JSON` | `VARIANT` | JSON text, read with `json_get` and `->` (see [functions](/pondra/sql/functions/)) |
 | `type[]` | | a list of one type |
+| `MAP(K, V)` | | a map from keys of type `K` (never NULL) to values of type `V`, as `MAP {'a': 1}` and `map(keys, values)` make one: `m['a']` is its value for `'a'`, NULL where it has none |
 | an enum type, or `ENUM('a', 'b')` | | text, one of its labels ([enum types](#enum-types)) |
 
 A type Pondra doesn't have is refused by name (`0A000`), with what to write instead: DuckDB's `HUGEINT` and
@@ -116,6 +117,7 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `FETCH FIRST n ROWS ONLY`, `OFFSET n ROWS FETCH NEXT m ROWS ONLY` | the standard's `LIMIT` |
 | `[x * 2 FOR x IN l IF x > 0]`, `list_transform(l, x -> x + 1)`, `LAMBDA x: x + 1` | list comprehensions and lambdas (`list_filter`, `array_any_match` and the others take them too) |
 | `max_by(x, y)`, `arg_max`, `min_by`, `arg_min`, `list(x)`, `string_split(s, ',')`, `split(s, ',')` | DuckDB's names (`max_by` leaves out rows whose `y` is NULL) |
+| `unnest(l, max_depth := 2)`, `unnest(l, recursive := true)` | a list of lists' items `n` levels down, or at its last level, a row each. `recursive` over a list of structs, whose fields DuckDB gives as columns, is refused by name (`0A000`): `max_depth := n` gives the structs, and `unnest(s)` a struct's fields |
 | `strftime(ts, '%Y-%m')`, `strptime(s, '%d/%m/%Y')`, `epoch(ts)`, `regexp_extract(s, '@(.+)$', 1)` | DuckDB's dates and patterns: `regexp_extract` gives the group's text (the whole match without a group number), and `''` when nothing matches. A format takes DuckDB's codes (`%f` microseconds, `%g` milliseconds, `%n` nanoseconds; SQLite's `strftime('%f', ts)` is seconds with milliseconds), and a code DuckDB hasn't, such as `%F`, is refused (`22023`) |
 | `date_diff('day', a, b)`, `DATEDIFF(day, a, b)`, `DATEADD(day, 7, ts)`, `date_add(ts, INTERVAL 7 DAY)` | the part boundaries from `a` to `b`, as DuckDB counts them (a week is 7 of the days between, whole ones), and a date moved by `n` parts. A part is `year`, `quarter`, `month`, `week`, `day`, `hour`, `minute`, `second`, `millisecond` or `microsecond`, or a short name (`dd`, `hh`, `mi`); `m`, `y` and `w` alone are refused (`22023`), since DuckDB and SQL Server read them apart (`m` is DuckDB's minute and SQL Server's month). So is `DATEDIFF(week, a, b)`, the part a bare word: SQL Server counts Sundays crossed and Snowflake Mondays. `date_diff('week', a, b)` counts whole weeks |
 | `d + INTERVAL '1 hour'`, `d - n * INTERVAL '30 minutes'` | a `DATE` plus hours, minutes or seconds is a `TIMESTAMP` (the date's midnight plus them), as Postgres and DuckDB answer it; a `DATE` plus days or months is still a `DATE`. An interval times or over a number is scaled as Postgres scales one |
