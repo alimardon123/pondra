@@ -1192,12 +1192,21 @@ class At:
 
 
 def _at_clause(version=None, timestamp=None, offset=None):
-    """`VERSION => n`, `TIMESTAMP => '…'` or `OFFSET => -seconds`: exactly one moment."""
+    """`VERSION => n`, `TIMESTAMP => '…'` or `OFFSET => -seconds`: exactly one moment. An offset is seconds back, as
+    `pondra sql --at -30` reads them, so it is written negative, SQL's way (12-05 audit M10); a version is a whole number."""
     given = [(k, v) for k, v in (("VERSION", version), ("TIMESTAMP", timestamp), ("OFFSET", offset)) if v is not None]
     if len(given) != 1:
         raise ValueError("at() takes one of version, timestamp or offset")
     kind, value = given[0]
-    return f"TIMESTAMP => '{str(value).replace(chr(39), chr(39) * 2)}'" if kind == "TIMESTAMP" else f"{kind} => {int(value)}"
+    if kind == "TIMESTAMP":
+        return f"TIMESTAMP => '{str(value).replace(chr(39), chr(39) * 2)}'"
+    try:
+        n = float(value) if not isinstance(value, bool) else math.nan
+    except (TypeError, ValueError):
+        n = math.nan
+    if not math.isfinite(n) or n < 0 or (kind == "VERSION" and not n.is_integer()):
+        raise ValueError(f"at(): {'version is a whole number' if kind == 'VERSION' else 'offset is seconds back'}, 0 or more, not {value!r}")
+    return f"VERSION => {int(n)}" if kind == "VERSION" else f"OFFSET => -{f'{n:.6f}'.rstrip('0').rstrip('.')}"
 
 
 def _at_query(sql, version=None, timestamp=None, offset=None):
