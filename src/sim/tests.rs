@@ -1949,6 +1949,47 @@ async fn a_cte_named_twice_runs_once_on_each_member_as_on_one_node() {
     }
 }
 
+/// A rank over all rows of a table grouped by a shuffle (TPC-DS q49's `rank() OVER (ORDER BY …)` of each channel's items)
+/// spreads: every member is sent the grouped rows, ranks them alike, and the coordinator answers once, as one node does.
+/// So do aggregates over all rows side by side (q28, q88, q90): every member ends with the same answer, the coordinator's
+/// is the one. Both ran on one node (12-04: q49 0.56x on 3 nodes).
+#[tokio::test(start_paused = true)]
+async fn a_rank_over_all_rows_of_a_grouped_table_spreads_and_answers_once() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 97 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let ranked = "SELECT 'a' AS channel, v, r FROM (SELECT v, rank() OVER (ORDER BY s DESC) AS r FROM (SELECT v, sum(k) AS s FROM t GROUP BY v) g) x WHERE r <= 5 \
+                      UNION SELECT 'b', v, r FROM (SELECT v, rank() OVER (ORDER BY n DESC, v) AS r FROM (SELECT v, count(*) AS n FROM t WHERE k % 3 = 0 GROUP BY v) h) y WHERE r <= 5 \
+                      ORDER BY channel, r, v";
+        let side_by_side = "SELECT a.n, b.s FROM (SELECT count(*) AS n FROM t WHERE v < 30) a CROSS JOIN (SELECT sum(k) AS s FROM t WHERE v >= 30) b";
+        for q in [ranked, side_by_side] {
+            let one = c.ask(0, "POST", "/sql?spread=0", q.as_bytes().to_vec()).await.unwrap();
+            let spread = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
+            assert_eq!((one.0, spread.0), (200, 200), "seed {seed}: {}", String::from_utf8_lossy(&spread.1));
+            let (one, spread): (serde_json::Value, serde_json::Value) = (serde_json::from_slice(&one.1).unwrap(), serde_json::from_slice(&spread.1).unwrap());
+            assert_eq!(spread, one, "seed {seed}: {q}");
+            assert!(!rows(&one).is_empty(), "seed {seed}: {q} answers rows");
+            let (status, explained) = c.ask(0, "POST", "/sql?spread=1", format!("EXPLAIN ANALYZE {q}").into_bytes()).await.unwrap();
+            assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&explained));
+            let explained: serde_json::Value = serde_json::from_slice(&explained).unwrap();
+            let exchanged = rows(&explained).iter().filter(|r| r["plan"].as_str().is_some_and(|p| p.contains("ExchangeExec"))).count();
+            assert!(exchanged > 0, "seed {seed}: {q} spread over the members\n{explained:#}");
+        }
+        println!("seed {seed}: a rank over all rows of a grouped table, and aggregates side by side, spread and answered once");
+    }
+}
+
 /// A follower's reader asks the bucket for no manifest newer than the one the leader's stream says is the newest, and
 /// reads SlateDB's GC boundary only once a newer one was published (`Kv::heard`). Idle, each follower read both every
 /// second for nothing: 12-02, 4.5 of an idle 3-node lake's 8.7 requests a second. A manifest the leader writes still
