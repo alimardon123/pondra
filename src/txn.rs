@@ -2815,16 +2815,20 @@ pub struct Commit {
     pub load_rows: BTreeMap<String, (Vec<RecordBatch>, Vec<RecordBatch>)>,
 }
 
+/// The fields of a `Commit` a leader before step 10 reads (`Commit::kept`).
+const READ_BEFORE: [&str; 6] = ["id", "job", "reads", "tables", "placed", "named"];
+
 impl Commit {
     /// It writes rows alone, no table's definition (none made, dropped, altered or renamed): committed in a turn of the lake's
     /// lock, not the whole lock (`commit_here`).
     fn rows_alone(&self) -> bool { self.made.is_empty() && self.dropped.is_empty() && self.altered.is_empty() && self.renamed.is_empty() }
 
-    /// Does it carry what a leader before step 10 drops unread (serde skips fields it doesn't know): a table's definition
-    /// (`rows_alone`'s), or a keyed COPY's rows? Such a commit goes by a route and an inbox kind of its own
-    /// (`write::Request::http`), which an older leader refuses, rather than committing the rest and answering that it
-    /// committed all (ADR-039: a rolling upgrade moves the leader last).
-    pub fn kept(&self) -> bool { !self.rows_alone() || !self.loads.is_empty() }
+    /// Does `sent`, a commit as it is sent (`write::Request::http`), carry what a leader before step 10 drops unread (serde
+    /// skips fields it doesn't know)? Any field it serialized that such a leader doesn't read (`READ_BEFORE`): a table's
+    /// definition, a keyed COPY's rows, and whatever field comes next, with no list of them to keep (12-05 audit L1). Such
+    /// a commit goes by a route and an inbox kind of its own, which an older leader refuses, rather than committing the
+    /// rest and answering that it committed all (ADR-039: a rolling upgrade moves the leader last).
+    pub fn kept(sent: &Value) -> bool { sent.as_object().is_none_or(|m| m.keys().any(|k| !READ_BEFORE.contains(&k.as_str()))) }
 
     /// The rows of the tables its CREATE TABLEs made under hidden names (`Renamed::made`) that it wrote (T9), taken out of this
     /// commit as one of their own, to those tables by their hidden names: a commit of rows alone (`write_changes`). None: none.
@@ -3620,28 +3624,36 @@ fn joined(alias: &str, row: &RecordBatch, proposed: &RecordBatch) -> Result<(Rec
     Ok((RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?, schema))
 }
 
-/// In a transaction, a key lookup (`serve::Point`) answered from the transaction's own version of the row or the snapshot's,
-/// without planning, with the lookup (its columns' types: the Postgres port's answer, as outside a transaction). None: not
-/// one, or the row changed since the snapshot (SQL reads it as of then).
-pub async fn point_read(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<(Vec<RecordBatch>, Arc<crate::serve::Point>)>> {
-    let Some(snapshot) = snapshot() else { return Ok(None) };
-    // (a locking read takes its locks first, and is planned over the rows it locked: `lock_reads`)
-    if crate::temp::mentioned(sql) || LOCKING.is_match(sql) {
+/// A key lookup in this session's transaction (phase 0, `statement::lookup`, which trims `sql` and leaves temporary tables
+/// to SQL): its point and its key as text (`key_text`). None: SQL reads it: no transaction (no snapshot), a locking read
+/// (`LOCKING`), a table the transaction made, dropped or altered (`own_in`), a parameter in the key, or a key the text
+/// can't say.
+pub(crate) async fn lookup_key(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<(Arc<crate::serve::Point>, Vec<String>)>> {
+    if snapshot().is_none() {
         return Ok(None);
     }
-    let Some(p) = crate::serve::point(lake, sql.trim().trim_end_matches(';'), scope).await? else { return Ok(None) };
+    // (a locking read takes its locks first, and is planned over the rows it locked: `lock_reads`)
+    if LOCKING.is_match(sql) {
+        return Ok(None);
+    }
+    let Some(p) = crate::serve::point(lake, sql, scope).await? else { return Ok(None) };
     if own_in(lake, &p.table).is_some() {
         return Ok(None); // (a table it made, dropped or altered: SQL reads it as the transaction has it, not the lake's row)
     }
     let Some(key) = p.key.iter().cloned().collect::<Option<Vec<String>>>() else { return Ok(None) };
     let Ok(key) = key_text(&p.meta, &key) else { return Ok(None) }; // (a key the text can't say: SQL answers it)
-    let schema = p.schema()?;
-    let rows = match current(lake, &p.table, &p.meta, &key, Some(snapshot)).await? {
-        Current::Row(r) => vec![crate::query::conform(&r, &schema)?],
-        Current::Gone => vec![RecordBatch::new_empty(schema)],
-        Current::Changed => return Ok(None),
-    };
-    Ok(Some((rows, p)))
+    Ok(Some((p, key)))
+}
+
+/// The row of `key` (`lookup_key`'s text) as this session's transaction has it, as `p`'s columns: its own version or its
+/// snapshot's, and no rows when it is gone. None: SQL reads it (the row changed since the snapshot).
+pub(crate) async fn lookup_row(lake: &Lake, p: &crate::serve::Point, key: &[String]) -> Result<Option<RecordBatch>> {
+    let Some(snapshot) = snapshot() else { return Ok(None) };
+    Ok(match current(lake, &p.table, &p.meta, key, Some(snapshot)).await? {
+        Current::Row(r) => Some(p.shaped(&r)?),
+        Current::Gone => Some(RecordBatch::new_empty(p.schema()?)),
+        Current::Changed => None,
+    })
 }
 
 #[cfg(test)]
@@ -3654,7 +3666,9 @@ mod tests {
     fn a_commit_an_older_leader_would_drop_part_of_goes_where_it_is_refused() -> Result<()> {
         let plain: Commit = serde_json::from_str(r#"{"id": "a", "tables": [["t", "", ""]]}"#)?;
         let kept: Commit = serde_json::from_str(r#"{"id": "a", "tables": [], "made": [["t", "{}"]]}"#)?;
-        assert!(!plain.kept() && kept.kept());
+        assert!(!Commit::kept(&serde_json::to_value(&plain)?) && Commit::kept(&serde_json::to_value(&kept)?));
+        let loads: Commit = serde_json::from_str(r#"{"id": "a", "tables": [], "loads": {"t": ["", ""]}}"#)?;
+        assert!(Commit::kept(&serde_json::to_value(&loads)?), "a keyed COPY's rows, and any field a leader before step 10 skips");
         let (plain, kept) = (crate::write::Request::Txn(plain), crate::write::Request::Txn(kept));
         assert_eq!((plain.http()?.0, plain.inbox()?.0), ("/cluster/txn".to_string(), "txn".to_string()), "as a leader of any release takes it");
         assert_eq!((kept.http()?.0, kept.inbox()?.0), ("/cluster/txn/kept".to_string(), "txn-kept".to_string()));

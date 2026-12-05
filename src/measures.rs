@@ -4,8 +4,8 @@
 //! plain columns. A plain read gives the dimensions and measures worked out, grouped by the dimensions (`default_form`). A
 //! query naming a measure (`MEASURE(name)`, `AGG(name)`, `sum(name)` or the bare name) aggregates the view's base rows, so a
 //! measure means the same wherever it is used. `facts::measures_checked` checks the view's own joins where it is made
-//! (each onto a key of the joined table); a query joining a view to anything else is refused by name in the rewrite, with
-//! no key check.
+//! (each onto a key of the joined table). A query joining views with measures to each other on dimensions that link to one
+//! key is a drill-across (`across.rs`); joining one to anything else is refused by name in the rewrite.
 
 use anyhow::{anyhow, bail, ensure, Result};
 use datafusion::sql::sqlparser::{
@@ -157,6 +157,13 @@ pub fn written(sql: &str) -> Cow<'_, str> {
 }
 
 /// A name as SQL reads it: bare when plain, quoted otherwise.
+/// A key as links name it: `table.column`, lower case, a table of the `public` schema by its bare name.
+pub(crate) fn key_of(table: &str, column: &str) -> String {
+    let table = table.replace('"', "").to_lowercase();
+    let table = table.strip_prefix("public.").unwrap_or(&table);
+    format!("{table}.{}", column.replace('"', "").to_lowercase())
+}
+
 fn bare_or_quoted(name: &str) -> String {
     if BARE.is_match(name) { name.to_string() } else { format!("\"{}\"", name.replace('"', "\"\"")) }
 }
@@ -175,6 +182,10 @@ pub struct Definition {
     /// How each semi-additive measure adds up over the time column (`WITH (over_time = 'last' | 'first' | 'avg')`), by
     /// name: what the view's entry says of its columns (`host::own_measure_views`). Empty for a query's.
     pub over_time: std::collections::BTreeMap<String, String>,
+    /// Each dimension that links to a key, and the key (`regions.code`): what its entry's FOREIGN KEY facts say, or its own
+    /// one-column PRIMARY KEY or UNIQUE (it is the key, `Definition::linked`). Two views join on dimensions that link to
+    /// one key (drill-across, `across.rs`). Empty for a query's.
+    pub links: Vec<(String, String)>,
 }
 
 impl Definition {
@@ -191,6 +202,36 @@ impl Definition {
             _ => bail!("a view with measures is one SELECT"),
         }
     }
+
+    /// Its links (`links`), from the view's key facts: a one-column FOREIGN KEY on a dimension links it to the key it
+    /// references; a one-column PRIMARY KEY or UNIQUE on a dimension makes it a key of its own (`view.column`), which
+    /// another view's FOREIGN KEY can reference.
+    pub fn linked(&mut self, view: &str, facts: &[crate::table_record::Constraint]) {
+        use crate::table_record::Kind;
+        let dim = |c: &str| self.dimensions.iter().find(|(n, _)| n.eq_ignore_ascii_case(c)).map(|(n, _)| n.clone());
+        let one = |f: &crate::table_record::Constraint| match f.columns.as_slice() {
+            [c] => dim(c),
+            _ => None,
+        };
+        let mut links: Vec<(String, String)> = facts
+            .iter()
+            .filter(|f| f.kind == Kind::ForeignKey)
+            .filter_map(|f| match &f.references {
+                Some((table, cols)) if cols.len() == 1 => Some((one(f)?, key_of(table, &cols[0]))),
+                _ => None,
+            })
+            .collect();
+        for f in facts.iter().filter(|f| matches!(f.kind, Kind::PrimaryKey | Kind::Unique)) {
+            if let Some(d) = one(f).filter(|d| !links.iter().any(|(n, _)| n == d)) {
+                let key = key_of(view, &d);
+                links.push((d, key));
+            }
+        }
+        self.links = links;
+    }
+
+    /// The key a dimension links to, when it links to one.
+    pub fn link_of(&self, dim: &str) -> Option<&str> { self.links.iter().find(|(n, _)| n == dim).map(|(_, k)| k.as_str()) }
 
     /// The definition of a parsed query, or None when its SELECT has no measure. A set operation can't hold one.
     pub fn of(query: &ast::Query) -> Result<Option<Definition>> {
@@ -212,7 +253,7 @@ impl Definition {
                 _ => {} // a wildcard: `shape` refuses it
             }
         }
-        Ok(Some(Definition { select: (**select).clone(), dimensions, measures, time: None, over_time: Default::default() }))
+        Ok(Some(Definition { select: (**select).clone(), dimensions, measures, time: None, over_time: Default::default(), links: vec![] }))
     }
 }
 
@@ -401,6 +442,15 @@ pub(crate) fn called(e: &Expr) -> Option<String> {
     }
 }
 
+/// The argument of `MEASURE(x)`, `AGG(x)` or `AGGREGATE(x)` when `e` is one, whatever `x` is (`sales.revenue` too).
+pub(crate) fn measure_arg(e: &Expr) -> Option<&Expr> {
+    let Expr::Function(f) = e else { return None };
+    if !listed_in(CALLS, &text::object(&f.name)) {
+        return None;
+    }
+    single_arg(f)
+}
+
 /// Whether `e` is an aggregate call, not a window: what a query works out per group beside its measures.
 pub(crate) fn is_aggregate_call(e: &Expr) -> bool {
     matches!(e, Expr::Function(f) if f.over.is_none() && listed_in(AGGREGATES, &text::object(&f.name)))
@@ -521,7 +571,7 @@ fn relation_name(f: &TableFactor) -> Option<String> {
 }
 
 /// The last part of a name, as SQL resolves it (`customers` of `public.customers`).
-fn last_part(name: &ObjectName) -> String {
+pub(crate) fn last_part(name: &ObjectName) -> String {
     name.0.last().and_then(|p| p.as_ident()).map(text::ident).unwrap_or_default()
 }
 
@@ -907,6 +957,14 @@ impl VisitorMut for Rewrite<'_> {
             scope.insert(text::ident(&cte.alias.name), found);
         }
         self.passes.push(scope);
+        // (views with measures joined to each other: each at the query's grain, then joined, `across.rs`; the sides are
+        // queries of one view, which this walk then goes into)
+        let found = |n: &ObjectName| self.found(&HashMap::new(), n).map(|(d, _)| d);
+        match crate::across::rewrite(query, &found, self.routine) {
+            Ok(true) => self.changed = true,
+            Ok(false) => {}
+            Err(e) => return ControlFlow::Break(e),
+        }
         ControlFlow::Continue(())
     }
 
@@ -1080,12 +1138,12 @@ pub(crate) fn wanted(sql: &str, views: &HashMap<String, Arc<Definition>>) -> boo
 
 /// The look of `calls_pass`: a text that calls `pondra.measures(`, `pondra.rows_behind(` or `pondra.from_ossie(`.
 fn asked_look() -> crate::passes::Pass {
-    crate::passes::Pass { name: "measures.asked", order: 45, words: vec![], marks: vec![&["pondra", ".", "measures"], &["pondra", ".", "rows_behind"], &["pondra", ".", "from_ossie"], &["pondra", ".", "calendar"]], run: crate::passes::Run::Wants(asked) }
+    crate::passes::Pass { name: "measures.asked", order: 45, words: vec![], marks: vec![&["pondra", ".", "measures"], &["pondra", ".", "rows_behind"], &["pondra", ".", "from_ossie"], &["pondra", ".", "calendar"], &["pondra", ".", "bus_matrix"]], run: crate::passes::Run::Wants(asked) }
 }
 
 /// Does `sql` call `pondra.measures(…)`, `pondra.rows_behind(…)` or `pondra.from_ossie(…)`?
 fn asked(sql: &str) -> bool {
-    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\s*\.\s*(measures|rows_behind|from_ossie|calendar)\s*\(").expect("a regex"));
+    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\s*\.\s*(measures|rows_behind|from_ossie|calendar|bus_matrix)\s*\(").expect("a regex"));
     CALL.is_match(sql)
 }
 
@@ -1111,12 +1169,37 @@ fn calls_tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut
             }
         }
         let columns = if tables.is_empty() { HashMap::new() } else { front.columns(tables).await? };
-        let done = calls_in(stmts, &view, &columns)?;
+        let mut done = calls_in(stmts, &view, &columns)?;
+        if crate::across::matrix_asked(stmts) {
+            // (`pondra.bus_matrix()`: the views the asker may read, as the catalog's listing shows them)
+            let seen = seen_views(front, &facts.name).await?;
+            done |= crate::across::matrix_in(stmts, &facts.measure_views, &|n| seen.contains(n))?;
+        }
         if done {
             facts.expand();
         }
         Ok(done)
     })
+}
+
+/// The views with measures of this lake (`lake`) that the statement's asker may read, by local name: what the catalog's
+/// listing of parts shows them (`pondra.parts`, which keeps to the asker's rights).
+async fn seen_views(front: &dyn crate::front::Front, lake: &str) -> Result<HashSet<String>> {
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::datatypes::DataType;
+    let sql = format!("SELECT DISTINCT \"schema\", object FROM pondra.parts WHERE kind = 'measure' AND lake = '{}'", lake.replace('\'', "''"));
+    let mut out = HashSet::new();
+    for b in front.collect(front.ask(&sql).await?).await? {
+        let (schema, object) = (datafusion::arrow::compute::cast(b.column(0), &DataType::Utf8)?, datafusion::arrow::compute::cast(b.column(1), &DataType::Utf8)?);
+        let (schema, object) = (schema.as_string::<i32>(), object.as_string::<i32>());
+        for i in 0..b.num_rows() {
+            out.insert(match schema.value(i) {
+                "public" => object.value(i).to_string(),
+                s => format!("{s}.{}", object.value(i)),
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// The name each `pondra.rows_behind(…)` call of the statements gives (a call that can't be read is refused when it is
@@ -1162,15 +1245,20 @@ pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Ar
         columns: &'a HashMap<String, Vec<String>>,
         /// The WITH queries in scope, innermost last.
         ctes: Vec<HashMap<String, ast::Query>>,
+        /// Each query's WHERE over a `pondra.rows_behind(…)` call it reads alone, innermost last: the cell, which the call
+        /// takes in (a measure at a changed context reads another cell's rows, S3-8).
+        cells: Vec<Option<Expr>>,
     }
     impl VisitorMut for Calls<'_> {
         type Break = anyhow::Error;
         fn pre_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<anyhow::Error> {
             self.ctes.push(q.with.iter().flat_map(|w| w.cte_tables.iter()).map(|c| (text::ident(&c.alias.name), (*c.query).clone())).collect());
+            self.cells.push(behind_cell(q));
             ControlFlow::Continue(())
         }
         fn post_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<anyhow::Error> {
             self.ctes.pop();
+            self.cells.pop();
             let SetExpr::Select(s) = &*q.body else { return ControlFlow::Continue(()) };
             let [only] = &s.from[..] else { return ControlFlow::Continue(()) };
             let TableFactor::Derived { subquery, .. } = &only.relation else { return ControlFlow::Continue(()) };
@@ -1188,7 +1276,13 @@ pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Ar
                 "pondra.rows_behind" => crate::measure_query::Behind::named(&args.args).and_then(|parts| {
                     let ctes = &self.ctes;
                     let cte = |n: &str| ctes.iter().rev().find_map(|scope| scope.get(n).cloned());
-                    let (d, a) = crate::behind::asked(&parts, &cte, self.view)?;
+                    let (d, mut a) = crate::behind::asked(&parts, &cte, self.view)?;
+                    if let Some(w) = self.cells.last_mut().and_then(Option::take) {
+                        a.filter = Some(match a.filter.take() {
+                            Some(f) => format!("({f}) AND ({w})"),
+                            None => w.to_string(),
+                        });
+                    }
                     crate::behind::sql(&d, &a, self.columns)
                 }),
                 "pondra.calendar" => calendar_call(&args.args, self.view),
@@ -1210,7 +1304,7 @@ pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Ar
             }
         }
     }
-    let mut calls = Calls { changed: false, made: vec![], view, columns, ctes: vec![] };
+    let mut calls = Calls { changed: false, made: vec![], view, columns, ctes: vec![], cells: vec![] };
     for stmt in stmts.iter_mut() {
         if matches!(stmt, Statement::CreateMacro { .. } | Statement::CreateFunction(_)) || matches!(stmt, Statement::CreateView(v) if !v.materialized) {
             continue;
@@ -1220,6 +1314,30 @@ pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Ar
         }
     }
     Ok(calls.changed)
+}
+
+/// A SELECT that reads a `pondra.rows_behind(…)` call alone, with a WHERE: the WHERE, taken out, its columns named bare (it
+/// reads the call's columns, which the call's own query names so). The call takes it in as its cell.
+fn behind_cell(q: &mut ast::Query) -> Option<Expr> {
+    let SetExpr::Select(s) = &mut *q.body else { return None };
+    let [only] = &s.from[..] else { return None };
+    let TableFactor::Table { name, args: Some(_), alias, .. } = &only.relation else { return None };
+    if !only.joins.is_empty() || !text::object(name).eq_ignore_ascii_case("pondra.rows_behind") || s.selection.is_none() {
+        return None;
+    }
+    let qualifier = alias.as_ref().map_or_else(|| "rows_behind".to_string(), |a| text::ident(&a.name));
+    let mut w = s.selection.take()?;
+    let _ = crate::walk::visit_expressions_mut(&mut w, |x: &mut Expr| {
+        if let Expr::CompoundIdentifier(p) = x {
+            if let [q, c] = p.as_slice() {
+                if text::ident(q) == qualifier {
+                    *x = Expr::Identifier(c.clone());
+                }
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    Some(w)
 }
 
 /// `pondra.calendar(view [, grain])` (S3-3): the periods of a view's time column, from its first row's to its last's, a

@@ -825,8 +825,10 @@ fn materialized(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
 }
 
 /// DuckDB's `STRUCT(a INTEGER, b VARCHAR)` as a type: `STRUCT<a INTEGER, b VARCHAR>`, the spelling GenericDialect reads. A
-/// STRUCT whose parenthesis opens on a name and then a word (a type's) is a type; the function `struct(a, b)` has a comma,
-/// an operator or AS after its first value.
+/// STRUCT whose parenthesis opens on a name and then a word is a type. The function `struct(a, b)` has a comma, an
+/// operator or AS after its first value, or a word that goes on with an expression (`struct(x IS NULL)`,
+/// `struct(ts AT TIME ZONE 'UTC')`) or begins one (`struct(CASE WHEN …)`, `struct(NOT x)`): those are values, not names
+/// (12-05 audit L5).
 fn struct_types(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
     let mut edits = Vec::new();
     for i in 0..t.toks.len() {
@@ -836,7 +838,14 @@ fn struct_types(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
             continue;
         }
         let name = t.next(open);
-        let typed = matches!(t.toks.get(name), Some(Token::Word(_))) && matches!(t.toks.get(t.next(name)), Some(Token::Word(x)) if x.quote_style.is_none() && x.keyword != Keyword::AS);
+        use Keyword as K;
+        let begins = |k: Keyword| matches!(k, K::CASE | K::NOT | K::EXISTS | K::INTERVAL | K::CAST | K::TRY_CAST | K::ARRAY | K::DISTINCT);
+        let goes_on = |k: Keyword| {
+            matches!(k, K::AS | K::IS | K::AT | K::AND | K::OR | K::NOT | K::IN | K::LIKE | K::ILIKE | K::SIMILAR | K::BETWEEN | K::COLLATE | K::DIV
+                | K::REGEXP | K::RLIKE | K::XOR | K::ESCAPE | K::NOTNULL | K::OVERLAPS | K::OPERATOR)
+        };
+        let typed = matches!(t.toks.get(name), Some(Token::Word(n)) if n.quote_style.is_some() || !begins(n.keyword))
+            && matches!(t.toks.get(t.next(name)), Some(Token::Word(x)) if x.quote_style.is_none() && !goes_on(x.keyword) && !["glob", "isnull"].iter().any(|w| x.value.eq_ignore_ascii_case(w)));
         let mut depth = 0usize;
         let close = (open..t.toks.len()).find(|&j| {
             match t.toks[j] {
@@ -1042,6 +1051,10 @@ struct Friendly {
     orders: Vec<Option<usize>>,
     selects: Vec<Option<Vec<Column>>>,
     names: Vec<Vec<Option<String>>>,
+    /// Each enclosing select's FROM tables and subqueries (a join's too), as text, and whether each is LATERAL (parallel to `selects`).
+    froms: Vec<Vec<(String, bool)>>,
+    /// The enclosing FROM items' columns that a select's later alias must lose to (parallel to `selects`).
+    outer: Vec<Vec<Column>>,
 }
 
 /// A query being visited: its WITH, which of its parent's CTEs it defines (if it is one), and how
@@ -1073,7 +1086,7 @@ pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Stat
         unalias(s)?; // (`DELETE FROM t AS d`: `d.col` is `t.col` in the rows' query, which names the table)
         series_names(s);
     }
-    let mut f = Friendly { asks: Asks::Collect(Vec::new()), with: Vec::new(), orders: Vec::new(), selects: Vec::new(), names: Vec::new() };
+    let mut f = Friendly { asks: Asks::Collect(Vec::new()), with: Vec::new(), orders: Vec::new(), selects: Vec::new(), names: Vec::new(), froms: Vec::new(), outer: Vec::new() };
     // (a stored view keeps its text: it is expanded as it is read, as its functions are)
     let kept = |s: &Statement| matches!(s, Statement::CreateMacro { .. } | Statement::CreateView(CreateView { materialized: false, .. }));
     for s in stmts.iter_mut().filter(|s| !kept(s)) {
@@ -1315,6 +1328,8 @@ impl VisitorMut for Friendly {
         }).collect());
         let wanted = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty();
         let from = s.from.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
+        // (each table or subquery of the FROM, a join's too, and whether it is LATERAL: what a select inside one can read, `scope_items`)
+        let items: Vec<(String, bool)> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).map(|r| (r.to_string(), matches!(r, TableFactor::Derived { lateral: true, .. }))).collect();
         let cols = match wanted && !from.is_empty() {
             true => {
                 let probe = self.over(format!("SELECT * FROM {from} LIMIT 0"));
@@ -1322,12 +1337,31 @@ impl VisitorMut for Friendly {
             }
             false => wanted.then(Vec::new),
         };
+        // (a later alias here may name a column an enclosing select's FROM has, which then wins: the FROM items that select's
+        // columns come from are probed here, whether or not it probed them itself, since its FROM may hold this select: `scope_items`)
+        let outer = match later_aliases(s) {
+            true => {
+                let inner = s.to_string();
+                let probes: Vec<String> = self.froms.iter().map(|f| scope_items(f, &inner)).filter(|i| !i.is_empty()).map(|i| format!("SELECT * FROM {} LIMIT 0", i.join(", "))).collect();
+                let mut outer = Vec::new();
+                for probe in probes {
+                    let probe = self.over(probe);
+                    outer.extend(self.ask(|| Ask::Columns(probe)).unwrap_or_default());
+                }
+                outer
+            }
+            false => Vec::new(),
+        };
         self.selects.push(cols);
+        self.froms.push(items);
+        self.outer.push(outer);
         ControlFlow::Continue(())
     }
 
     fn post_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
         let (cols, names) = (self.selects.pop().flatten(), self.names.pop().unwrap_or_default());
+        let outer = self.outer.pop().unwrap_or_default();
+        self.froms.pop();
         if self.collecting() {
             return ControlFlow::Continue(());
         }
@@ -1341,7 +1375,8 @@ impl VisitorMut for Friendly {
         }
         or_break((|| {
             if let Some(cols) = cols {
-                lateral(s, &cols);
+                let scope: Vec<Column> = cols.iter().chain(&outer).cloned().collect(); // (what a later alias may not hide: the FROM's, and the outer's)
+                lateral(s, &scope);
                 with_aliases(s, &cols)?;
                 expand_columns(s, &cols)?;
                 star_fields(s, &cols)?;
@@ -2903,9 +2938,21 @@ fn shallow_names(e: &Expr) -> Vec<String> {
     n.0
 }
 
+/// The FROM items (as text: each table or subquery, a join's too) of an enclosing select that a select written as `inner` can
+/// read: all of them when `inner` is not in one (it is in the select's list or WHERE), those before its item when that is a
+/// LATERAL subquery (`t, LATERAL (…)` and `t CROSS JOIN LATERAL (…)` alike), none when a plain subquery holds it (it reads no
+/// FROM item of its enclosing select, as in DuckDB).
+fn scope_items<'a>(froms: &'a [(String, bool)], inner: &str) -> Vec<&'a str> {
+    match froms.iter().position(|(t, _)| t.contains(inner)) {
+        None => froms.iter().map(|(t, _)| t.as_str()).collect(),
+        Some(k) if froms[k].1 => froms[..k].iter().map(|(t, _)| t.as_str()).collect(),
+        Some(_) => Vec::new(),
+    }
+}
+
 /// DuckDB's alias read by a later item of the same SELECT list: the earlier item's expression in its place (`SELECT x + 1
-/// AS a, a * 2 AS b` is `SELECT x + 1 AS a, (x + 1) * 2 AS b`), unless a column of the FROM has that name: it wins, as in
-/// DuckDB, as in a WHERE (`with_aliases`).
+/// AS a, a * 2 AS b` is `SELECT x + 1 AS a, (x + 1) * 2 AS b`), unless a column of `cols` has that name: `cols` are the
+/// select's FROM's and the enclosing FROMs' that it can read, and a column wins, as in DuckDB, as in a WHERE (`with_aliases`).
 fn lateral(s: &mut Select, cols: &[Column]) {
     let mut named: HashMap<String, Expr> = HashMap::new();
     for item in s.projection.iter_mut() {
@@ -2978,21 +3025,12 @@ fn with_aliases(s: &mut Select, cols: &[Column]) -> Result<()> {
 
 // ---------------------------------------------------------------- DESCRIBE
 
-/// DuckDB's `DESCRIBE t` and `DESCRIBE SELECT …` (`DESC` too): a row per column, in order, with its name, its type as SQL
+/// DuckDB's `DESCRIBE t`, `DESCRIBE 'f.csv'` and `DESCRIBE SELECT …` (`DESC` too): a row per column, in order, with its name, its type as SQL
 /// names it and whether it takes a NULL, in DuckDB's six columns (`key`, `default` and `extra` NULL here). DataFusion's
 /// answer named Arrow's types (`Int32`, `Utf8View`) in three (scales1201/D1). Another form (`DESCRIBE SHARE s`, Spark's
 /// `DESCRIBE EXTENDED t`) is left to whoever reads it.
 pub async fn describe<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
-    static DESCRIBE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*desc(?:ribe)?\s+(.+?)\s*;?\s*$").expect("a regex"));
-    static QUERY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:select|from|with|values)\b").expect("a regex"));
-    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")(?:\s*\.\s*(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")){0,3}$"#).expect("a regex"));
-    let Some(m) = DESCRIBE.captures(sql) else { return Ok(None) };
-    let what = m[1].trim();
-    let from = match (QUERY.is_match(what), NAME.is_match(what)) {
-        (true, _) => format!("({what}) AS __described"),
-        (false, true) if !["share", "table", "extended", "formatted", "history", "detail"].contains(&what.to_lowercase().as_str()) => what.to_string(),
-        _ => return Ok(None),
-    };
+    let Some(from) = described(sql) else { return Ok(None) };
     let cols = SHOWING.scope((), Box::pin(answer(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0"))))).await?; // (the columns its asker may read: `showing`)
     if cols.is_empty() {
         return Ok(None);
@@ -3003,6 +3041,23 @@ pub async fn describe<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Re
         "SELECT column_name, column_type, \"null\", \"key\", \"default\", extra FROM (VALUES {}) AS __describe(n, column_name, column_type, \"null\", \"key\", \"default\", extra) ORDER BY n",
         rows.collect::<Vec<_>>().join(", ")
     )))
+}
+
+/// What a DESCRIBE reads, as the FROM its columns are asked of: a table's name, a quoted file name (as a FROM reads it), or a query
+/// in parentheses. None for another statement, or another form. It reads past the comments before the statement (`text::first_word`).
+fn described(sql: &str) -> Option<String> {
+    static DESCRIBE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*desc(?:ribe)?\s+(.+?)\s*;?\s*$").expect("a regex"));
+    static QUERY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:select|from|with|values)\b").expect("a regex"));
+    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")(?:\s*\.\s*(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")){0,3}$"#).expect("a regex"));
+    static FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^'(?:[^']|'')+'$").expect("a regex"));
+    let m = DESCRIBE.captures(crate::text::first_word(sql))?;
+    let what = m[1].trim();
+    match (QUERY.is_match(what), NAME.is_match(what)) {
+        (true, _) => Some(format!("({what}) AS __described")),
+        (false, true) if !["share", "table", "extended", "formatted", "history", "detail"].contains(&what.to_lowercase().as_str()) => Some(what.to_string()),
+        (false, false) if FILE.is_match(what) => Some(what.to_string()),
+        _ => None,
+    }
 }
 
 /// DuckDB's `INSERT INTO t BY NAME SELECT …` (or `FROM …`): each of the query's columns into the table's column of its
@@ -3334,7 +3389,7 @@ mod tests {
         assert_eq!(crate::codes::of(&call("struct_pack(1, b := 'x')").unwrap_err()), "42601");
         assert_eq!(call("count_if(k = 1)").unwrap(), "count(CASE WHEN k = 1 THEN 1 END)");
         assert_eq!(call("isodow(d)").unwrap(), "CAST((CAST(date_part('dow', d) AS BIGINT) + 6) % 7 + 1 AS BIGINT)");
-        assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, concat('^(?:', '[pq]', ')$'))");
+        assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, concat('\\A(?:', '[pq]', ')\\z'))");
         assert_eq!(call("make_timestamp(1000000)").unwrap(), "to_timestamp_micros(1000000)");
         assert!(wanted("SELECT max(x, 2) FROM t") && wanted("SELECT first(x) FROM t") && !wanted("SELECT max(x), min(y) FROM t") && !wanted("SELECT x FROM t ORDER BY x NULLS FIRST"));
     }
@@ -3346,6 +3401,11 @@ mod tests {
         assert_eq!(t("CREATE TABLE st (s STRUCT(a INTEGER, b VARCHAR(3)), n STRUCT(\"in\" STRUCT(c INT)))"), "CREATE TABLE st (s STRUCT<a INTEGER, b VARCHAR(3)>, n STRUCT<\"in\" STRUCT<c INT>>)");
         assert_eq!(t("SELECT struct(a, b), CAST(x AS STRUCT(a INT)) FROM t"), "SELECT struct(a, b), CAST(x AS STRUCT<a INT>) FROM t");
         assert_eq!(t("SELECT struct(a AS x) FROM t"), "SELECT struct(a AS x) FROM t");
+        // (a value that goes on, or begins, with a keyword is the function's, not a field's name: 12-05 audit L5)
+        for kept in ["SELECT struct(x IS NULL) FROM t", "SELECT struct(CASE WHEN x > 1 THEN 1 END) FROM t", "SELECT struct(ts AT TIME ZONE 'UTC') FROM t", "SELECT struct(NOT b) FROM t", "SELECT struct(y LIKE 'p%') FROM t"] {
+            assert_eq!(t(kept), kept);
+        }
+        assert_eq!(t("SELECT CAST(x AS STRUCT(key INTEGER, m mood, u UUID))"), "SELECT CAST(x AS STRUCT<key INTEGER, m mood, u UUID>)");
         let call = |sql: &str| {
             let mut e = expr(sql).unwrap();
             expression(&mut e).map(|_| e.to_string())
@@ -3412,6 +3472,36 @@ mod tests {
         assert_eq!(s.to_string(), "SELECT id + 1 AS y, y * 2 AS z FROM u"); // (u's y wins, as in DuckDB)
         assert!(!later_aliases(&select("SELECT id AS a, y FROM u ORDER BY a")));
         assert!(wants_aliases("SELECT id + 1 AS a, a * 10 AS b FROM u") && !wants_aliases("SELECT id AS a FROM u ORDER BY a"));
+    }
+
+    #[test]
+    fn a_later_alias_in_a_lateral_loses_to_a_column_of_the_outer_from() {
+        // (12-05 audit L7: `FROM t, LATERAL (SELECT 1 AS total, total + 1 AS n)` reads `total` as t.total, as Postgres does)
+        let col = |name: &str| Column { table: None, name: name.into(), numeric: true, sql_type: "INTEGER".into(), nullable: true, fields: Vec::new() };
+        let select = |sql: &str| match *query(sql).unwrap().body {
+            SetExpr::Select(s) => *s,
+            _ => unreachable!(),
+        };
+        let mut s = select("SELECT 1 AS total, total + 1 AS n");
+        lateral(&mut s, &[col("total")]);
+        assert_eq!(s.to_string(), "SELECT 1 AS total, total + 1 AS n");
+        let inner = "SELECT 1 AS total, total + 1 AS n";
+        let lateral_from = [("t".to_string(), false), (format!("LATERAL ({inner}) x"), true)];
+        assert_eq!(scope_items(&lateral_from, inner), vec!["t"], "the items before a LATERAL are its scope");
+        let plain_from = [("t".to_string(), false), (format!("({inner}) x"), false)];
+        assert!(scope_items(&plain_from, inner).is_empty(), "a plain subquery reads no FROM item of its own select");
+        assert_eq!(scope_items(&lateral_from, "SELECT 2"), vec!["t", "LATERAL (SELECT 1 AS total, total + 1 AS n) x"], "a select not in a FROM item reads them all");
+    }
+
+    #[test]
+    fn describe_reads_past_comments_and_a_file_as_a_table_does() {
+        // (12-05 audit L10: a DESCRIBE after a comment, or of a file, answered DataFusion's three columns)
+        assert_eq!(described("-- a comment\nDESCRIBE t").as_deref(), Some("t"));
+        assert_eq!(described("/* a */ desc t;").as_deref(), Some("t"));
+        assert_eq!(described("DESCRIBE 'foods.csv'").as_deref(), Some("'foods.csv'"));
+        assert_eq!(described("DESCRIBE SELECT * FROM 'foods.csv'").as_deref(), Some("(SELECT * FROM 'foods.csv') AS __described"));
+        assert_eq!(described("DESCRIBE SHARE s"), None);
+        assert_eq!(described("SELECT 1"), None);
     }
 
     #[test]

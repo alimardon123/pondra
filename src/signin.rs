@@ -45,13 +45,15 @@ pub async fn again(app: &App, credential: &Credential) -> Result<Principal, Stri
 }
 
 /// Signed in: a principal under WRITES TO BRANCH has its branch here before its first statement (`agent::ready`, step 6
-/// piece 6d), at every door. One that can't be made is said on the node's log, and the principal signs in still: it reads
-/// as it is granted, and its writes are refused naming its branch (`rights::may`), so none lands outside it.
-async fn placed(app: &App, p: Principal) -> Principal {
+/// piece 6d), at every door, and its session signs in again (`Principal::until`, `stale`) when its branch is due to be kept
+/// for its EXPIRING again, so a session in use keeps it (12-05 audit M2). One that can't be made is said on the node's log,
+/// and the principal signs in still: what its statements name is refused naming its branch (`path::home`), never read here.
+pub async fn placed(app: &App, mut p: Principal) -> Principal {
     if p.scope.branch().is_some() {
         let expiring = p.scope.limits().and_then(|l| l.branch_expiring);
-        if let Err(e) = crate::agent::ready(app, &p.name, expiring).await {
-            eprintln!("{}'s branch (WRITES TO BRANCH) isn't ready: {e:#}", p.name);
+        match crate::agent::ready(app, &p.name, expiring).await {
+            Ok(again) => p.until = p.until.into_iter().chain(again).min(),
+            Err(e) => eprintln!("{}'s branch (WRITES TO BRANCH) isn't ready: {e:#}", p.name),
         }
     }
     p

@@ -980,6 +980,47 @@ mod tests {
         (app, marks)
     }
 
+    /// Phase 0 answers a key lookup with no planning (ADR-036 §6), and leaves what isn't one to SQL: a key's literal or
+    /// parameter, a key with no row, a count, a write, a parameter with no value, and an alias read as its value
+    /// (`statement::lookup`; here, for the rows a node's `App` writes).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phase_0_answers_a_key_lookup_with_no_planning_and_leaves_the_rest_to_sql() {
+        use datafusion::arrow::record_batch::RecordBatch;
+        use std::collections::HashMap;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let by = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &by);
+            run("CREATE TABLE t (id BIGINT PRIMARY KEY, name VARCHAR, v BIGINT)").await.unwrap();
+            run("INSERT INTO t VALUES (1, 'one', 10), (2, 'two', 20)").await.unwrap();
+            let scope = crate::auth::Principal::node().scope;
+            let json = |b: &RecordBatch| -> serde_json::Value { serde_json::from_slice(&crate::answer::json([b]).unwrap()).unwrap() };
+            let params = |v: serde_json::Value| -> HashMap<String, serde_json::Value> { serde_json::from_value(v).unwrap() };
+            let looked = |sql: &'static str, p: HashMap<String, serde_json::Value>| {
+                let (lake, scope) = (app.lake.clone(), scope.clone());
+                async move {
+                    Ok::<_, anyhow::Error>(match crate::statement::lookup(&lake, sql, &p, &scope).await? {
+                        Some(l) => Some(l.row(&lake).await?.expect("outside a transaction, a row or none")),
+                        None => None,
+                    })
+                }
+            };
+            let one = looked("SELECT * FROM t WHERE id = 1", HashMap::new()).await.unwrap().expect("a lookup");
+            assert_eq!(json(&one), serde_json::json!([{"id": 1, "name": "one", "v": 10}]));
+            let two = looked("SELECT * FROM t WHERE id = $1", params(serde_json::json!({"1": 2}))).await.unwrap().expect("a parameter's lookup");
+            assert_eq!(json(&two), serde_json::json!([{"id": 2, "name": "two", "v": 20}]));
+            let none = looked("SELECT * FROM t WHERE id = 3", HashMap::new()).await.unwrap().expect("a lookup with no row");
+            assert_eq!(none.num_rows(), 0, "a key with no row: no rows");
+            assert!(looked("SELECT * FROM t WHERE id = $1", HashMap::new()).await.unwrap().is_none(), "a parameter with no value: SQL's");
+            assert!(looked("SELECT count(*) FROM t", HashMap::new()).await.unwrap().is_none(), "not a key lookup: SQL's");
+            assert!(looked("INSERT INTO t VALUES (4, 'four', 40)", HashMap::new()).await.unwrap().is_none(), "a write: SQL's");
+            let renamed = looked("SELECT name AS n FROM t WHERE id = 1", HashMap::new()).await.unwrap().expect("a lookup with an alias");
+            assert_eq!(json(&renamed), serde_json::json!([{"n": "one"}]), "the alias's column holds the value, not NULL");
+            marks.abort();
+        })
+        .await
+    }
+
     /// One name for each type (pcli1202 C2, `type_names.rs`): `DESCRIBE`, `SHOW COLUMNS` and `information_schema.columns`
     /// name a table's column types by their SQL names, as an answer's header does, and each is a name `CAST` takes: cast
     /// to the names `DESCRIBE` said, the columns are described by the same names again.
@@ -2673,6 +2714,46 @@ mod tests {
                 assert_eq!(rows(&format!("{t}b")).await, ["1:4:-", "2:6:true", "7:0:false", "107:0:false", "108:0:false"], "{t}b: *");
                 let (got, why) = run(format!("MERGE INTO {t} USING (VALUES (2, 1), (2, 1)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND s.x = 1 THEN UPDATE SET v = 6")).await.expect_err("twice");
                 assert!(got == "21000" && why.contains("MERGE command cannot affect row a second time"), "{t}: {got} {why}");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A MERGE's INSERT in a Spark session's zone reads its text and dates there (`spark_stored`, as the Spark front marks its
+    /// values), through the one join a MERGE's clauses take (`change::one_pass`, whose CASE drops a value's marks) and a MERGE
+    /// of an INSERT alone, into a keyed and an append table; its UPDATE's SET is read as a comparison with the column reads it
+    /// (`spark_compared`) (12-05 audit H3). Los Angeles is UTC-8 in January: its 10:00 is 18:00 UTC, its midnight 08:00.
+    #[tokio::test]
+    async fn a_merges_insert_in_a_spark_zone_reads_its_text_there() {
+        use datafusion::arrow::array::{Array, AsArray};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.map(|_| ()).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+                }
+            };
+            let rows = |t: &str| {
+                let (app, node, sql) = (app.clone(), node.clone(), format!("SELECT CAST(id AS TEXT) || ':' || CAST(CAST(date_part('epoch', ts) AS BIGINT) AS TEXT) AS r FROM {t} ORDER BY id"));
+                async move {
+                    let b = app.query(&sql, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    b.iter().flat_map(|b| { let c = datafusion::arrow::compute::cast(b.column(0), &datafusion::arrow::datatypes::DataType::Utf8).unwrap(); (0..c.len()).map(move |i| c.as_string::<i32>().value(i).to_string()).collect::<Vec<_>>() }).collect::<Vec<_>>()
+                }
+            };
+            let z = "'America/Los_Angeles'";
+            for (t, key) in [("zk", " PRIMARY KEY"), ("za", "")] {
+                run(format!("CREATE TABLE {t} (id BIGINT{key}, ts TIMESTAMP)")).await;
+                run(format!("INSERT INTO {t} VALUES (2, TIMESTAMP '2024-01-01 00:00:00')")).await;
+                run(format!("MERGE INTO {t} AS x USING (VALUES (8, '2024-01-08 10:00:00'), (2, '2024-01-09 10:00:00')) AS s(id, v) ON x.id = s.id \
+                    WHEN MATCHED THEN UPDATE SET ts = spark_compared(s.v, x.ts, {z}) WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (spark_stored(s.id, {z}), spark_stored(s.v, {z}))")).await;
+                run(format!("MERGE INTO {t} AS x USING (VALUES (9, DATE '2024-01-10')) AS s(id, d) ON x.id = s.id \
+                    WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (spark_stored(s.id, {z}), spark_stored(s.d, {z}))")).await;
+                assert_eq!(rows(t).await, ["2:1704823200", "8:1704736800", "9:1704873600"], "{t}");
             }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);

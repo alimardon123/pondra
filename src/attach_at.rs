@@ -88,7 +88,7 @@ pub async fn attach(lake: &Lake, name: &str, of: &str, at: &str, expr: &str, sco
         ensure!(a.at.as_ref() == Some(&m), "{name} is attached already{}", a.at.map(|m| format!(", as {} at {}", m.of, m.said())).unwrap_or_else(|| format!(", to {}", a.dir)));
         return Ok(j!({"attached": name, "of": of, "at": m.said(), "unchanged": true}));
     }
-    lake.cat.commit(vec![(attachment_key(name), json(&Attachment { dir: String::new(), read_only: true, endpoint: None, at: Some(m.clone()) }))], &[]).await?;
+    lake.cat.commit(vec![(attachment_key(name), json(&Attachment { dir: String::new(), read_only: true, endpoint: None, at: Some(m.clone()), agent: None }))], &[]).await?;
     Ok(j!({"attached": name, "of": of, "at": m.said(), "read_only": true}))
 }
 
