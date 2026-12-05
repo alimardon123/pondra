@@ -69,9 +69,14 @@ async fn run_in(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Take
     let read = in_its_language(crate::set::language(), &mut req)?; // (phase 1: the session's language read once, as the request arrives; what follows reads Pondra's SQL)
     Ok(match ran(app, req, how, who, takes, !read).await? {
         Ran::Plain(answer) => answer,
-        Ran::Script(whole) => Some(match whole.status.said {
-            Some(v) => crate::answer::Answer::done(v),
-            None => written(whole.rows, takes, &app.lake)?.1, // (a script's last rows, as its door takes a query's)
+        // (a script's last answer as it said it, its status whole (kind, transaction), for a taker of rows; a door that
+        // takes a format as before)
+        Ran::Script(whole) => Some(match takes {
+            Takes::Rows | Takes::KeptRows => whole.answer(),
+            _ => match whole.status.said {
+                Some(v) => crate::answer::Answer::done(v),
+                None => written(whole.rows, takes, &app.lake)?.1, // (a script's last rows, as its door takes a query's)
+            },
         }),
     })
 }
@@ -346,13 +351,13 @@ pub(crate) fn reads_only(sql: &str) -> bool {
 
 /// A key lookup sent as SQL (`serve::Point`), answered ahead of the front, a plan and a script: its parameters bound from
 /// the request (a prepared point plan, worked out once for its text whatever values it is sent with), audited as sent.
-/// Only where nothing the front writes in could change what it reads, and its door takes JSON: no search path of the
+/// Only where nothing the front writes in could change what it reads, and its door takes JSON or the Postgres door's rows (`takes_point`): no search path of the
 /// session's (`path.rs`), no temporary table, no client's tables or frames, no transaction (in one, `routines::one` asks
 /// `lookup`). A text the front makes a lookup still is one, after it (`query`). L2's numbers, 12-02: a lookup sent with
 /// its key as a parameter took the script's path (2.9 ms to 5.6 at p50, 16 while writes landed), one sent as a literal
 /// the front's (3.4 ms where `/lookup` took 2.9).
 async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
-    if !takes.takes_point_json() || !req.tables.is_empty() || !req.views.is_empty() || crate::txn::open() || crate::path::current(&app.lake).is_some() {
+    if !takes.takes_point() || !req.tables.is_empty() || !req.views.is_empty() || crate::txn::open() || crate::path::current(&app.lake).is_some() {
         return Ok(None);
     }
     let sent = req.sql.trim().trim_end_matches(';');
@@ -361,7 +366,16 @@ async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>) -> R
     let Some(row) = audit::statement(app, who.by.as_ref(), sent, l.row(&app.lake)).await? else { return Ok(None) };
     crate::chosen::note(|| "a key lookup".into());
     crate::metrics::add(&app.lake.node.metrics.begun, 1); // (the foreground the pacer watches: `pace::slice`)
-    Ok(Some(crate::answer::Answer::written(Some("json"), empty(), crate::answer::json([&row])?.into())))
+    Ok(Some(point_answer(takes, row)?))
+}
+
+/// A key lookup's row as `takes` takes an answer (phase 0): written as JSON, or for the Postgres door (`KeptRows`) the
+/// row, which the door types as it types any query's (`pg_types::typed`, by the statement's columns).
+fn point_answer(takes: Takes<'_>, row: RecordBatch) -> Result<crate::answer::Answer> {
+    Ok(match takes {
+        Takes::KeptRows => crate::answer::Answer::rows(vec![row]),
+        _ => crate::answer::Answer::written(Some("json"), empty(), crate::answer::json([&row])?.into()),
+    })
 }
 
 /// Phase 0 (ADR-036 §6): `sql` as a key lookup, answered with no planning, the same at every door and for every caller
@@ -484,16 +498,17 @@ pub(crate) fn refused(sql: &str) -> Option<anyhow::Error> {
     })
 }
 
-/// Step 2's inside, on a statement already expanded (`run` makes it, inside `audit::statement`): the key lookup, the
-/// remembered answer or the run, on the front's `Expanded` (its text is the key and what is audited).
+/// Step 2's inside, on a statement already expanded (`run` makes it, inside `audit::statement`; the Postgres door's query,
+/// inside its own: `pg::caught`): the key lookup, the remembered answer or the run, on the front's `Expanded` (its text is
+/// the key and what is audited).
 pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'_>, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let one = front.text.as_str();
-    if takes.takes_point_json() && !crate::temp::mentioned(one) {
+    if takes.takes_point() && !crate::temp::mentioned(one) {
         if let Some(l) = lookup(&app.lake, one, &HashMap::new(), scope).await? {
             if let Some(row) = l.row(&app.lake).await? {
                 crate::chosen::note(|| "a key lookup, as the front wrote it".into());
                 crate::metrics::add(&app.lake.node.metrics.begun, 1); // (the foreground the pacer watches: `pace::slice`)
-                return Ok(Some(crate::answer::Answer::written(Some("json"), empty(), crate::answer::json([&row])?.into()))); // a key lookup: no planning (phase 0)
+                return Ok(Some(point_answer(takes, row)?)); // a key lookup: no planning (phase 0)
             }
         }
     }
@@ -501,19 +516,20 @@ pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'
     // rights: a file here it reads is named in the statement as expanded, or in a view it reads, and
     // so never remembered.
     let remembered = match takes.kept_as() {
-        Some(_) if scope.max_rows().is_some() => None, // (a cut answer says so each time it is asked: `answer::cut`)
+        Some(_) if scope.max_rows().is_some() || crate::txn::open() => None, // (a cut answer says so each time it is asked: `answer::cut`; a transaction reads its own writes and snapshot)
         Some(kept) => app.remembers(one, scope).await.map(|version| (kept, version)),
         None => None,
     };
     let Some((kept, version)) = remembered else {
         crate::query::mark("answer kept?");
+        let takes = match takes { Takes::KeptRows => Takes::Rows, takes => takes }; // (rows no cache keeps: never encoded)
         return Ok(run_once(app, how, front, files, scope, takes).await?.1);
     };
     // (a user granted some tables: kept under what it may read, `Scope::key`, so an answer made under other grants is never its)
     let key = format!("{kept}|{}|{}|{}|{one}", how.spread.unwrap_or(""), if files { "owner" } else { "" }, scope.key());
     let stale = how.stale.filter(|_| how.after.is_none()); // (read-your-writes wins)
     Ok(match app.remembered(key, one, version, stale, scope, || run_once(app, how, front, files, scope, takes)).await? {
-        Kept::Bytes(body) => Some(crate::answer::Answer::written(takes.format(), empty(), body)),
+        Kept::Bytes(body) => Some(takes.kept(body)?),
         Kept::Own(answer) => answer,
     })
 }
@@ -540,7 +556,11 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, file
     if crate::query::handed().is_some() {
         return Ok((None, None)); // (its answer went to the door in pieces as its plan made them)
     }
-    let (keep, answer) = written(batches, takes, &app.lake)?;
+    let (keep, answer) = match takes {
+        // (rows, kept as HTTP's Arrow answer's bytes, which the two share; none past what the cache keeps: `big`)
+        Takes::KeptRows => ((!big(&batches)).then(|| crate::answer::render(&batches, Some("arrow"), &|_| None)).transpose()?, crate::answer::Answer::rows(batches)),
+        takes => written(batches, takes, &app.lake)?,
+    };
     crate::query::mark("answer rendered");
     Ok((keep, Some(answer)))
 }
@@ -749,7 +769,7 @@ mod tests {
     #[tokio::test]
     async fn a_caller_inside_the_node_keeps_no_answer() {
         let rows = crate::answer::Takes::Rows;
-        assert!(rows.kept_as().is_none() && rows.pieces().is_none() && !rows.takes_point_json());
+        assert!(rows.kept_as().is_none() && rows.pieces().is_none() && !rows.takes_point());
         let said = serde_json::json!({"command": "INSERT 0 1"});
         let done = super::whole(Some(crate::answer::Answer::done(said.clone()))).await.unwrap();
         assert_eq!(done.status.said, Some(said));

@@ -347,6 +347,9 @@ jobs:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.binary == 'true' }}
     name: ${{ matrix.platform }}
+    permissions:
+      contents: read
+      actions: read # (main's program as CI last measured it: tools/size_line.py reads the cars' size-linux-x64-release)
     strategy:
       matrix: ${{ fromJSON(needs.plan.outputs.linux) }}
     runs-on: ${{ matrix.os }}
@@ -416,11 +419,22 @@ jobs:
             dist cargo build --profile dist --target ${{ matrix.target }} --workspace
           fi
       - run: python tools/smoke.py "$BIN" # (on this OS: the shell, SQL, and memory read without /proc)
-      - name: The program within its size budget # (tools/size_check.py: its bytes as shipped and its download, against tools/size-budget.txt; a change that needs more raises the budget there, saying why)
+      - name: main's program, as CI last measured it (the release line follows it, tools/size_line.py)
+        if: matrix.platform == 'linux-x64' && needs.plan.outputs.profile == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/size_line.py --platform linux-x64-release | tee main-size.json
+      - name: The program within its size budget # (tools/size_check.py: its bytes as shipped and its download, against tools/size-budget.txt; the release profile's line follows main, main's plus 2% where that is more; a change that needs more raises the budget there, saying why)
         # (a pull request builds the release profile, unless it touches what makes the dist one: it is held to that
         # profile's own budget, so a pull request that adds bytes fails itself, not main after it)
         if: matrix.platform == 'linux-x64'
-        run: python tools/size_check.py --bin "$BIN" --platform linux-x64${{ needs.plan.outputs.profile == 'release' && '-release' || '' }}
+        run: python tools/size_check.py --bin "$BIN" --platform linux-x64${{ needs.plan.outputs.profile == 'release' && '-release --main main-size.json --out size.txt' || '' }}
+      - uses: actions/upload-artifact@v6 # (this build's size, for the runs after it once main is here: a car's, never a pull request's)
+        if: ${{ !cancelled() && matrix.platform == 'linux-x64' && needs.plan.outputs.profile == 'release' && github.event_name != 'pull_request' }}
+        with:
+          name: size-linux-x64-release
+          path: size.txt
+          retention-days: 30
       - name: A node in this process, from Python and JavaScript # (tools/inprocess_check.py: connect() with nothing on disk, 50 opens and closes, a fork, the library's ABI)
         if: matrix.platform == 'linux-x64'
         run: python tools/inprocess_check.py --bin "$BIN" --lib "$(dirname "$BIN")/libpondra_lib.so"

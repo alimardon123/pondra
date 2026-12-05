@@ -108,7 +108,8 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `FROM a ASOF [LEFT] JOIN b ON a.k = b.k AND a.ts >= b.ts` | DuckDB's spelling: only rows with a match, or all of `a`'s with `LEFT` |
 | `PIVOT t ON col [IN (…)] USING agg(x) [GROUP BY …]`, `… FROM t PIVOT (agg(x) FOR col IN (…))` | a column per value of `col`; without `IN`, the values are found when it runs |
 | `UNPIVOT t ON a, b INTO NAME n VALUE v`, `… FROM t UNPIVOT [INCLUDE NULLS] (v FOR n IN (a, b))` | a row per column, NULLs left out unless included |
-| `COLUMNS('regex')`, `COLUMNS(*)`, `COLUMNS(['a', 'b'])` | the columns it picks, each named after its column (`min(COLUMNS(*))`); in a `WHERE`, each one's condition, ANDed |
+| `COLUMNS('regex')`, `COLUMNS(*)`, `COLUMNS(['a', 'b'])`, `COLUMNS(c -> c LIKE 'i%')` | the columns it picks, each named after its column (`min(COLUMNS(*))`); in a `WHERE`, each one's condition, ANDed. A lambda's body reads the name `c` with `LIKE`, `ILIKE`, `SIMILAR TO`, comparisons, `IN`, `starts_with`, `ends_with`, `contains`, `regexp_matches`, `lower`, `upper`, `length`, `NOT`, `AND` and `OR`; anything else is refused by name (`0A000`) |
+| `TRY(CAST(x AS t))`, `TRY(x::t)` | `TRY_CAST(x AS t)`: NULL where the cast fails. `TRY` around anything else is refused by name (`0A000`) |
 | `* LIKE 'id%'`, `* ILIKE 'ID%'`, `* NOT LIKE 'i%'`, `* SIMILAR TO '^i'` | the select's columns whose names match (DuckDB's, and Snowflake's `* ILIKE`): LIKE's over the whole name, SIMILAR TO's regular expression anywhere in it; none matching is an error |
 | `SELECT * RENAME (a AS b)`, `* EXCLUDE (…)`, `* REPLACE (… AS …)` | the columns `*` gives, renamed, left out or replaced |
 | `ORDER BY ALL [DESC]`, `GROUP BY ALL` | by every column of the answer, left to right; by every column not aggregated |
