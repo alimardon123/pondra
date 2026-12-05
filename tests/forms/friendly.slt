@@ -34,3 +34,22 @@ query I
 SELECT x * 10 AS big FROM f WHERE big > 20 ORDER BY big
 ----
 50
+
+# 12-05 audit L7, L10: a later alias in a LATERAL loses to the outer FROM's column (Postgres reads the inner `total` as lt.total, so n is 6),
+# and a DESCRIBE after a comment answers DuckDB's six columns
+statement ok
+CREATE TABLE lt (total INT)
+
+statement ok
+INSERT INTO lt VALUES (5)
+
+query I
+SELECT x.n FROM lt, LATERAL (SELECT 1 AS total, total + 1 AS n) x
+----
+6
+
+query TTTTTT
+-- note
+DESCRIBE lt
+----
+total INTEGER YES NULL NULL NULL
