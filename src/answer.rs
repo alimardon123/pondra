@@ -441,7 +441,7 @@ impl Takes<'_> {
         })
     }
 
-    /// Does a key lookup's JSON answer it as it is (`serve::point_sql`)? JSON's.
+    /// Does a key lookup's JSON answer it as it is (`statement::lookup`)? JSON's.
     pub fn takes_point_json(&self) -> bool { matches!(self, Takes::Format { format: None | Some("json"), .. }) }
 
     /// The format a query's answer may go to its door in, in pieces as its plan makes them (`query::arm`): one that
