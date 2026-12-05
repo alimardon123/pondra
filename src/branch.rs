@@ -247,7 +247,11 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
     let gone = crate::ddl::let_go(&dir, name, Some(&lake.node.reaches)).await?; // (a dropped one there, kept to be undropped: this one takes its place)
     if crate::ddl::has_catalog(&dir, Some(&lake.node.reaches)).await? {
         ensure!(if_not_exists, "a lake is at {dir} already: ATTACH '{dir}' AS {name} (or CREATE DATABASE IF NOT EXISTS {name} CLONE {})", of.from);
-        return Box::pin(crate::ddl::apply(lake, Ddl::Attach { name: name.into(), dir, read_only: false, endpoint: None }, &crate::auth::Principal::node())).await; // (an ATTACH plans nothing)
+        let attached = Box::pin(crate::ddl::apply(lake, Ddl::Attach { name: name.into(), dir, read_only: false, endpoint: None }, &crate::auth::Principal::node())).await?; // (an ATTACH plans nothing)
+        if let Some(a) = &of.agent {
+            crate::agent::keep(lake, name, a).await?; // (the node's own, at a sign-in: an agent's branch kept for its EXPIRING again, `agent::ready`)
+        }
+        return Ok(attached);
     }
     // The maker's record, as this lake has it, which the branch makes a superuser (`make`): a user
     // of this database's, or, for someone an identity provider vouches for with no user here
@@ -456,7 +460,7 @@ pub async fn may(lake: &Lake, d: &Ddl, scope: &crate::rights::Scope) -> Result<(
     };
     let other = lake.attached.read().unwrap().iter().find(|(n, _)| *n == name).map(|(_, l)| l.clone());
     match other {
-        Some(o) if name != crate::ddl::lake_name(lake) => crate::users::across(&o, &name, scope).await,
+        Some(o) if name != crate::ddl::lake_name(lake) => crate::users::across(lake, &o, &name, scope).await,
         _ => Ok(()),
     }
 }
@@ -466,7 +470,7 @@ pub async fn may(lake: &Lake, d: &Ddl, scope: &crate::rights::Scope) -> Result<(
 /// one; a branch is dropped by its owner and by nobody else. Admins and superusers are checked as
 /// before (`may`). `asker`: who sends it, as its door signed it in.
 pub async fn door(lake: &Lake, d: &mut Ddl, asker: &crate::auth::Principal) -> Result<()> {
-    if let Ddl::CreateDatabase { name, .. } | Ddl::Attach { name, .. } | Ddl::AttachOutside { name, .. } | Ddl::RestoreDatabase { name, .. } | Ddl::CreateSchema { name, .. } = &*d {
+    if let Ddl::CreateDatabase { name, .. } | Ddl::Attach { name, .. } | Ddl::AttachAt { name, .. } | Ddl::AttachOutside { name, .. } | Ddl::RestoreDatabase { name, .. } | Ddl::CreateSchema { name, .. } = &*d {
         crate::agent::reserved(lake, name).await?; // (an agent branch's name is the node's to make)
     }
     places(d)?;

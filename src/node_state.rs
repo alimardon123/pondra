@@ -168,6 +168,8 @@ pub struct NodeState {
     pub(crate) line: std::sync::OnceLock<Arc<crate::ledger::Ledger>>,
     /// Its tiering jobs' slots, in MB of the data behind them: a quarter of its memory for queries (`tier::run_job`).
     pub(crate) jobs: std::sync::OnceLock<tokio::sync::Semaphore>,
+    /// When its background work may run, while its foreground runs (`pace::Pacer`: R1).
+    pub(crate) pacer: crate::pace::Pacer,
     /// A short id of its own, random, made with it: what tells its files in its process's space from another node's
     /// here, which would name them alike (a shuffle's folders: `spill::dir`).
     pub id: String,
@@ -207,7 +209,7 @@ impl NodeState {
 
     fn made(life: Life, machine: crate::machine::Mach, settings: crate::settings::Values, claims: Arc<Claims>, given: &Given) -> Arc<NodeState> {
         let reaches = crate::reaches::Reaches::inherited(settings.get(crate::reaches::REACH_VAR));
-        Arc::new(NodeState { reaches, #[cfg(feature = "lake")] tasks: crate::spawns::Tasks::new(life.clone()).kept_on_one_runtime(given.one_runtime), life, machine, #[cfg(feature = "lake")] net: crate::net::installed(), #[cfg(feature = "lake")] calls: Default::default(), #[cfg(feature = "lake")] dial: given.dial.clone().unwrap_or_else(crate::calls::native), stops: given.stops.clone(), one_runtime: given.one_runtime, clock_off_ms: given.clock_off_ms, release: given.release.clone().unwrap_or_else(|| BUILD.into()), pieces_in_store: given.pieces_in_store, shuffles_stepped: given.shuffles_stepped || crate::env::is_set("PONDRA_DEBUG_STEPPED"), clocks: Default::default(), #[cfg(feature = "lake")] scratch: crate::scratch::installed(), settings, metrics: Default::default(), move_failed: Default::default(), drain: Drain::default(), idle: Idle::default(), line: Default::default(), jobs: Default::default(), id: uuid::Uuid::new_v4().as_simple().to_string()[..8].to_string(), claims, tokens: Default::default(), serving: tokio::sync::watch::Sender::new(false), began: crate::clock::Instant::now() })
+        Arc::new(NodeState { reaches, #[cfg(feature = "lake")] tasks: crate::spawns::Tasks::new(life.clone()).kept_on_one_runtime(given.one_runtime), life, machine, #[cfg(feature = "lake")] net: crate::net::installed(), #[cfg(feature = "lake")] calls: Default::default(), #[cfg(feature = "lake")] dial: given.dial.clone().unwrap_or_else(crate::calls::native), stops: given.stops.clone(), one_runtime: given.one_runtime, clock_off_ms: given.clock_off_ms, release: given.release.clone().unwrap_or_else(|| BUILD.into()), pieces_in_store: given.pieces_in_store, shuffles_stepped: given.shuffles_stepped || crate::env::is_set("PONDRA_DEBUG_STEPPED"), clocks: Default::default(), #[cfg(feature = "lake")] scratch: crate::scratch::installed(), settings, metrics: Default::default(), move_failed: Default::default(), drain: Drain::default(), idle: Idle::default(), line: Default::default(), jobs: Default::default(), pacer: Default::default(), id: uuid::Uuid::new_v4().as_simple().to_string()[..8].to_string(), claims, tokens: Default::default(), serving: tokio::sync::watch::Sender::new(false), began: crate::clock::Instant::now() })
     }
 
     /// The state of a lake a test opens, with no node around it (`lifecycle::Unhosted`).

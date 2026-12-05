@@ -146,7 +146,13 @@ async fn own_measure_views(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Defini
         }
         let view: ddl::StoredView = serde_json::from_slice(&raw)?;
         // A stored view that won't parse can't be read either way: it is skipped, not a failure of every query.
-        if let Ok(Some(d)) = Definition::parse(&view.sql) {
+        if let Ok(Some(mut d)) = Definition::parse(&view.sql) {
+            // (its time column is what its entry says: `ALTER VIEW v SET (time = 'day')`)
+            d.time = view.own.get("time").and_then(|t| t.as_str()).map(str::to_string);
+            // (and how each semi-additive measure adds up over it: `WITH (over_time = 'last')`)
+            d.over_time = d.measures.iter().filter_map(|(m, _)| Some((m.clone(), view.about.get(m)?.get("over_time")?.as_str()?.to_string()))).collect();
+            // (and the keys its dimensions link to, by its key facts: what a drill-across joins on, `across.rs`)
+            d.linked(local, &view.facts);
             out.insert(local.to_string(), Arc::new(d));
         }
     }

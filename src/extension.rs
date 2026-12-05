@@ -106,6 +106,9 @@ pub struct Described {
     /// A table function's columns, by name and type (a scalar has none, and its `returns`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub columns: Vec<(String, String)>,
+    /// An aggregate's state columns' types, a row of them a group (step 15-5c; a scalar or a table function has none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub state: Vec<String>,
 }
 
 /// What a statement does with a name.
@@ -374,6 +377,7 @@ fn described(part: &crate::wasm::Loaded) -> Vec<Described> {
         returns: f.returns.to_string(),
         volatile: f.volatile,
         columns: f.columns.iter().map(|(n, t)| (n.clone(), t.to_string())).collect(),
+        state: f.state.iter().map(ToString::to_string).collect(),
     }).collect()
 }
 
@@ -554,6 +558,8 @@ pub async fn functions(lake: &Lake, ctx: &datafusion::prelude::SessionContext, c
         for f in &part.functions {
             if f.is_table() {
                 ctx.register_udtf(&f.name, Arc::new(TableCall { part: part.clone(), function: f.clone() }));
+            } else if f.is_aggregate() {
+                ctx.register_udaf(datafusion::logical_expr::AggregateUDF::new_from_impl(call::fold::Folded::new(part.clone(), f)));
             } else {
                 ctx.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(call::Call::new(part.clone(), f)));
             }
@@ -704,10 +710,324 @@ fn calling<T>(f: impl FnOnce() -> T) -> T {
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
 static CALLS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| crate::env::cores().max(1));
 
-/// An extension's scalar functions in a session (`Call`), each batch to its part.
+/// An extension's scalar functions (`Call`) and aggregates (`fold::Folded`) in a session, each batch to its part.
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
 mod call {
     use super::*;
+
+    /// An extension's aggregates in a session (`Folded`, step 15-5c): the host keeps each group's state, a row of the
+    /// aggregate's `state` columns (NULL for a group not yet seen), and each batch's rows go to the part with the states of the
+    /// groups they touch, a fresh instance a call (`wasm::Loaded::fold`). The part keeps nothing between calls, so a partial
+    /// aggregate's state is those columns, and its final aggregate on another node merges them (`merge`).
+    pub(super) mod fold {
+        use super::*;
+        use crate::wasm::Fold;
+        use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, UInt32Array};
+        use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+        use datafusion::common::ScalarValue;
+        use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
+        use datafusion::logical_expr::utils::format_state_name;
+        use datafusion::logical_expr::{Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature, Volatility};
+
+        /// One of an extension's aggregates in a session.
+        #[derive(Debug)]
+        pub(in crate::extension) struct Folded {
+            function: crate::wasm::Function,
+            signature: Signature,
+            part: Arc<crate::wasm::Loaded>,
+        }
+
+        impl Folded {
+            pub(in crate::extension) fn new(part: Arc<crate::wasm::Loaded>, f: &crate::wasm::Function) -> Self {
+                let signature = if f.arguments.is_empty() { Signature::nullary(Volatility::Immutable) } else { Signature::exact(f.arguments.clone(), Volatility::Immutable) };
+                Folded { function: f.clone(), signature, part }
+            }
+        }
+
+        // (one aggregate of one file: the same name and hash is the same aggregate)
+        impl PartialEq for Folded {
+            fn eq(&self, other: &Self) -> bool { self.function.name == other.function.name && Arc::ptr_eq(&self.part, &other.part) }
+        }
+        impl Eq for Folded {}
+        impl std::hash::Hash for Folded {
+            fn hash<H: std::hash::Hasher>(&self, h: &mut H) { (&self.function.name, Arc::as_ptr(&self.part)).hash(h) }
+        }
+
+        impl AggregateUDFImpl for Folded {
+            fn name(&self) -> &str { &self.function.name }
+            fn signature(&self) -> &Signature { &self.signature }
+            fn return_type(&self, _: &[DataType]) -> datafusion::error::Result<DataType> { Ok(self.function.returns.clone()) }
+            fn state_fields(&self, args: StateFieldsArgs) -> datafusion::error::Result<Vec<FieldRef>> {
+                Ok(self.function.state.iter().enumerate().map(|(i, t)| Arc::new(Field::new(format_state_name(args.name, &format!("s{i}")), t.clone(), true))).collect())
+            }
+            fn accumulator(&self, _: AccumulatorArgs) -> datafusion::error::Result<Box<dyn Accumulator>> { Ok(Box::new(One(States::new(self)))) }
+            fn groups_accumulator_supported(&self, _: AccumulatorArgs) -> bool { true }
+            fn create_groups_accumulator(&self, _: AccumulatorArgs) -> datafusion::error::Result<Box<dyn GroupsAccumulator>> { Ok(Box::new(States::new(self))) }
+            fn create_sliding_accumulator(&self, _: AccumulatorArgs) -> datafusion::error::Result<Box<dyn Accumulator>> {
+                Ok(Box::new(Frame { one: One(States::new(self)), held: Default::default(), gone: 0, stale: false }))
+            }
+        }
+
+        /// The groups' states. A group's latest is a row of one of `chunks`, at `at[g]` (chunk, row): a call's answers become a
+        /// new chunk and the groups it touched point into it, so a batch costs what it touches, not what the groups hold. Chunk
+        /// 0 is a row of NULLs, a new group's state. When the chunks hold more than twice the groups they are made one again.
+        #[derive(Debug)]
+        struct States {
+            part: Arc<crate::wasm::Loaded>,
+            function: crate::wasm::Function,
+            chunks: Vec<Vec<ArrayRef>>,
+            at: Vec<(usize, usize)>,
+            rows: usize,
+            /// A group's place among the batch's touched groups while a batch is read, `u32::MAX` otherwise.
+            place: Vec<u32>,
+            /// The part's instance, kept between this accumulator's batches (`wasm::Folding`).
+            kept: std::sync::Mutex<Option<crate::wasm::Folding>>,
+        }
+
+        impl States {
+            fn new(f: &Folded) -> Self {
+                let none = f.function.state.iter().map(|t| datafusion::arrow::array::new_null_array(t, 1)).collect();
+                States { part: f.part.clone(), function: f.function.clone(), chunks: vec![none], at: vec![], rows: 1, place: vec![], kept: Default::default() }
+            }
+
+            /// No groups yet, for the same aggregate.
+            fn fresh(&self) -> Self {
+                States { part: self.part.clone(), function: self.function.clone(), chunks: vec![self.chunks[0].clone()], at: vec![], rows: 1, place: vec![], kept: Default::default() }
+            }
+
+            /// A call of the part, on the node's runtime as a scalar's call is (`call::Call`'s `invoke_with_args`), on the
+            /// instance this accumulator keeps.
+            fn call(&self, step: Fold, states: &[ArrayRef], rows: &[ArrayRef], groups: &UInt32Array) -> datafusion::error::Result<Vec<ArrayRef>> {
+                let call = || calling(|| {
+                    let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+                    self.part.fold(&mut kept, step, &self.function.name, states, rows, groups, crate::wasm::Limits::now())
+                });
+                let answer = match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+                    Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(call),
+                    _ => call(),
+                };
+                answer.map_err(crate::codes::for_datafusion)
+            }
+
+            /// The states at `which` (a chunk and a row each), as columns.
+            fn columns(&self, which: &[(usize, usize)]) -> datafusion::error::Result<Vec<ArrayRef>> {
+                (0..self.function.state.len())
+                    .map(|c| {
+                        let arrays: Vec<&dyn Array> = self.chunks.iter().map(|ch| ch[c].as_ref()).collect();
+                        Ok(datafusion::arrow::compute::interleave(&arrays, which)?)
+                    })
+                    .collect()
+            }
+
+            /// Room for `total` groups, a new one's state NULL.
+            fn grow(&mut self, total: usize) {
+                if self.at.len() < total {
+                    self.at.resize(total, (0, 0));
+                    self.place.resize(total, u32::MAX);
+                }
+            }
+
+            /// `values`' rows (a column an argument, or other partials' state columns for `Merge`) folded into their groups'
+            /// states, `total` groups so far: one call for the groups the batch touches, numbered in the order first seen.
+            fn fold(&mut self, step: Fold, values: &[ArrayRef], groups: &[usize], filter: Option<&BooleanArray>, total: usize) -> datafusion::error::Result<()> {
+                self.grow(total);
+                let (mut kept, mut local, mut touched) = (Vec::with_capacity(groups.len()), Vec::with_capacity(groups.len()), vec![]);
+                for (r, &g) in groups.iter().enumerate() {
+                    if filter.is_some_and(|f| !f.is_valid(r) || !f.value(r)) {
+                        continue;
+                    }
+                    if self.place[g] == u32::MAX {
+                        self.place[g] = touched.len() as u32;
+                        touched.push(g);
+                    }
+                    kept.push(r as u32);
+                    local.push(self.place[g]);
+                }
+                touched.iter().for_each(|&g| self.place[g] = u32::MAX);
+                if kept.is_empty() {
+                    return Ok(());
+                }
+                let rows: Vec<ArrayRef> = match kept.len() == groups.len() {
+                    true => values.to_vec(),
+                    false => {
+                        let kept = UInt32Array::from(kept);
+                        values.iter().map(|v| datafusion::arrow::compute::take(v, &kept, None)).collect::<Result<_, _>>()?
+                    }
+                };
+                let which: Vec<(usize, usize)> = touched.iter().map(|&g| self.at[g]).collect();
+                let answered = self.call(step, &self.columns(&which)?, &rows, &UInt32Array::from(local))?;
+                let chunk = self.chunks.len();
+                self.chunks.push(answered);
+                self.rows += touched.len();
+                touched.iter().enumerate().for_each(|(i, &g)| self.at[g] = (chunk, i));
+                self.compact()
+            }
+
+            /// The chunks made one, when they hold more than twice the groups (or are many): each group's state, in order.
+            fn compact(&mut self) -> datafusion::error::Result<()> {
+                if self.rows <= 2 * self.at.len() + 1024 && self.chunks.len() <= 256 {
+                    return Ok(());
+                }
+                let one = self.columns(&self.at)?;
+                self.chunks.truncate(1);
+                self.chunks.push(one);
+                self.at.iter_mut().enumerate().for_each(|(g, a)| *a = (1, g));
+                self.rows = 1 + self.at.len();
+                Ok(())
+            }
+
+            /// The answers (`finish`) of the groups 0..n.
+            fn answers(&self, n: usize) -> datafusion::error::Result<ArrayRef> {
+                if n == 0 {
+                    return Ok(datafusion::arrow::array::new_empty_array(&self.function.returns));
+                }
+                Ok(self.call(Fold::Finish, &self.columns(&self.at[..n])?, &[], &UInt32Array::from(Vec::<u32>::new()))?.remove(0))
+            }
+
+            /// How many groups `emit_to` lets go of.
+            fn emitted(&self, emit_to: EmitTo) -> usize {
+                match emit_to {
+                    EmitTo::All => self.at.len(),
+                    EmitTo::First(k) => k.min(self.at.len()),
+                }
+            }
+
+            /// Lets the first `n` groups go, the rest numbered from 0.
+            fn let_go(&mut self, n: usize) {
+                self.at.drain(..n);
+                self.place.truncate(self.at.len());
+            }
+        }
+
+        impl GroupsAccumulator for States {
+            fn update_batch(&mut self, values: &[ArrayRef], groups: &[usize], filter: Option<&BooleanArray>, total: usize) -> datafusion::error::Result<()> {
+                self.fold(Fold::Update, values, groups, filter, total)
+            }
+            fn merge_batch(&mut self, values: &[ArrayRef], groups: &[usize], total: usize) -> datafusion::error::Result<()> {
+                self.fold(Fold::Merge, values, groups, None, total)
+            }
+            /// Each row its own group's state (a partial aggregate that stops grouping): one call, a group a row.
+            fn convert_to_state(&self, values: &[ArrayRef], filter: Option<&BooleanArray>) -> datafusion::error::Result<Vec<ArrayRef>> {
+                let n = values.first().map_or(0, |v| v.len());
+                let mut each = self.fresh();
+                each.fold(Fold::Update, values, &(0..n).collect::<Vec<_>>(), filter, n)?;
+                each.grow(n);
+                each.columns(&each.at)
+            }
+            fn evaluate(&mut self, emit_to: EmitTo) -> datafusion::error::Result<ArrayRef> {
+                let n = self.emitted(emit_to);
+                let out = self.answers(n)?;
+                self.let_go(n);
+                Ok(out)
+            }
+            fn state(&mut self, emit_to: EmitTo) -> datafusion::error::Result<Vec<ArrayRef>> {
+                let n = self.emitted(emit_to);
+                let out = self.columns(&self.at[..n])?;
+                self.let_go(n);
+                Ok(out)
+            }
+            fn size(&self) -> usize {
+                let held: usize = self.chunks.iter().flatten().map(|c| c.get_array_memory_size()).sum();
+                held + self.at.capacity() * size_of::<(usize, usize)>() + self.place.capacity() * size_of::<u32>()
+            }
+        }
+
+        /// One group (no GROUP BY, or a window's frame): `States` with group 0.
+        #[derive(Debug)]
+        struct One(States);
+
+        impl One {
+            fn ones(values: &[ArrayRef]) -> Vec<usize> { vec![0; values.first().map_or(0, |v| v.len())] }
+        }
+
+        impl Accumulator for One {
+            fn update_batch(&mut self, values: &[ArrayRef]) -> datafusion::error::Result<()> {
+                self.0.fold(Fold::Update, values, &Self::ones(values), None, 1)
+            }
+            fn merge_batch(&mut self, states: &[ArrayRef]) -> datafusion::error::Result<()> {
+                self.0.fold(Fold::Merge, states, &Self::ones(states), None, 1)
+            }
+            fn state(&mut self) -> datafusion::error::Result<Vec<ScalarValue>> {
+                self.0.grow(1);
+                self.0.columns(&self.0.at[..1])?.iter().map(|c| ScalarValue::try_from_array(c, 0)).collect()
+            }
+            fn evaluate(&mut self) -> datafusion::error::Result<ScalarValue> {
+                self.0.grow(1);
+                ScalarValue::try_from_array(&self.0.answers(1)?, 0)
+            }
+            fn size(&self) -> usize { size_of::<Self>() + self.0.size() }
+        }
+
+        /// A window's sliding frame: the rows in it, folded again from the first still in it once rows have left, since an
+        /// extension's state is folded and never taken apart.
+        #[derive(Debug)]
+        struct Frame {
+            one: One,
+            held: std::collections::VecDeque<Vec<ArrayRef>>,
+            /// Rows that have left the frame, not yet let go of.
+            gone: usize,
+            stale: bool,
+        }
+
+        impl Frame {
+            /// The state folded again from the rows still in the frame, if any have left it.
+            fn refold(&mut self) -> datafusion::error::Result<()> {
+                if !self.stale {
+                    return Ok(());
+                }
+                while let Some(first) = self.held.front() {
+                    let n = first.first().map_or(0, |c| c.len());
+                    if self.gone < n {
+                        if self.gone > 0 {
+                            let rest = first.iter().map(|c| c.slice(self.gone, n - self.gone)).collect();
+                            self.held[0] = rest;
+                        }
+                        break;
+                    }
+                    self.gone -= n;
+                    self.held.pop_front();
+                }
+                self.gone = 0;
+                self.one = One(self.one.0.fresh());
+                if !self.held.is_empty() {
+                    let columns = (0..self.held[0].len())
+                        .map(|c| datafusion::arrow::compute::concat(&self.held.iter().map(|b| b[c].as_ref()).collect::<Vec<_>>()))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    self.one.update_batch(&columns)?;
+                }
+                self.stale = false;
+                Ok(())
+            }
+        }
+
+        impl Accumulator for Frame {
+            fn update_batch(&mut self, values: &[ArrayRef]) -> datafusion::error::Result<()> {
+                self.held.push_back(values.to_vec());
+                if self.stale { Ok(()) } else { self.one.update_batch(values) }
+            }
+            fn retract_batch(&mut self, values: &[ArrayRef]) -> datafusion::error::Result<()> {
+                self.gone += values.first().map_or(0, |v| v.len());
+                self.stale = true;
+                Ok(())
+            }
+            fn supports_retract_batch(&self) -> bool { true }
+            fn merge_batch(&mut self, states: &[ArrayRef]) -> datafusion::error::Result<()> {
+                self.refold()?;
+                self.one.merge_batch(states)
+            }
+            fn state(&mut self) -> datafusion::error::Result<Vec<ScalarValue>> {
+                self.refold()?;
+                self.one.state()
+            }
+            fn evaluate(&mut self) -> datafusion::error::Result<ScalarValue> {
+                self.refold()?;
+                self.one.evaluate()
+            }
+            fn size(&self) -> usize {
+                size_of::<Self>() + self.one.size() + self.held.iter().flatten().map(|c| c.get_array_memory_size()).sum::<usize>()
+            }
+        }
+    }
 
     /// One of an extension's functions in a session: its batches go to the part, a fresh instance for each (`wasm::Loaded::call`).
     #[derive(Debug)]
@@ -931,7 +1251,8 @@ mod asked {
 }
 
 /// What an extension's statement answered, carried out as its caller: `{"sql": […]}` run in order through
-/// `routines::one`, one deeper, the last one's answer given; `{"put": …}` or `{"drop": …}` of an object of one of its kinds,
+/// `routines::one`, one deeper, the last one's answer given, each under a job of its own (`{job}:{i}`, as a script's
+/// statements are: one job for all of them answered every write after the first a duplicate, 12-05 audit H4); `{"put": …}` or `{"drop": …}` of an object of one of its kinds,
 /// sent to the leader (`keep_object`). Anything else is refused in the extension's name (38000).
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]
@@ -940,9 +1261,9 @@ async fn answered(app: &crate::app::App, name: &str, r: &Installed, words: &str,
     if let Some(all) = answer.get("sql") {
         let all = all.as_array().ok_or_else(|| wrong("\"sql\" that isn't a list of statements"))?;
         let mut last = crate::answer::Answer::done(serde_json::json!({"command": words}));
-        for s in all {
+        for (i, s) in all.iter().enumerate() {
             let s = s.as_str().ok_or_else(|| wrong("a statement that isn't text"))?;
-            last = Box::pin(crate::routines::deeper(app, s, who, job.clone())).await?;
+            last = Box::pin(crate::routines::deeper(app, s, who, job.as_ref().map(|j| format!("{j}:{i}")))).await?;
         }
         return Ok(last);
     }
@@ -1305,7 +1626,7 @@ mod tests {
 
         let first = keep(&lake, "words", "/data/words-0.1.wasm", None, WORDS.to_vec(), "").await?;
         assert_eq!((first.version.as_str(), first.bytes as usize), ("0.1", WORDS.len()), "the version is the file's own");
-        assert_eq!(first.functions[0], Described { name: "word_count".into(), arguments: vec!["Utf8".into()], returns: "Int64".into(), volatile: false, columns: vec![] });
+        assert_eq!(first.functions[0], Described { name: "word_count".into(), arguments: vec!["Utf8".into()], returns: "Int64".into(), volatile: false, columns: vec![], state: vec![] });
         let e = keep(&lake, "words", "/data/words.wasm", Some("0.2".into()), WORDS.to_vec(), "").await.err().unwrap();
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("22023", "words.wasm is words 0.1, not 0.2".to_string()));
         let again = keep(&lake, "words", "https://x.org/words.wasm", Some("0.1".into()), WORDS.to_vec(), "").await?;
@@ -1318,7 +1639,7 @@ mod tests {
         assert!(keep(&lake, "words", "/data/words-0.1.wasm", None, WORDS.to_vec(), "").await.is_ok(), "installed again over itself: its own names");
         let e = keep(&lake, "words2", "/data/words-0.1.wasm", None, WORDS.to_vec(), "").await.err().unwrap();
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("42723", "words2's function word_count: the extension words has a function word_count already".to_string()));
-        let upper = Described { name: "upper".into(), arguments: vec!["Utf8".into()], returns: "Utf8".into(), volatile: false, columns: vec![] };
+        let upper = Described { name: "upper".into(), arguments: vec!["Utf8".into()], returns: "Utf8".into(), volatile: false, columns: vec![], state: vec![] };
         let e = clash(&lake, "mine", &[upper], &[], &[]).await.err().unwrap();
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("42723", "mine's function upper: Pondra has a function upper already".to_string()));
         // (a branch copies the file each record names: there it is)

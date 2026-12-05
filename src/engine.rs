@@ -9,7 +9,7 @@ use crate::clock::Instant;
 use datafusion::common::{internal_err, DFSchema, Result};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::SessionStateBuilder;
-use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawFieldAccessExpr};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::physical_plan::analyze::AnalyzeExec;
@@ -464,6 +464,30 @@ impl ExprPlanner for Substrings {
     fn plan_position(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
         Ok(PlannerResult::Planned(crate::pg_bytea::strpos().call(args)))
     }
+
+    /// DuckDB's `'hello'[1]` and `'hello'[2:3]`: a string's characters by place, as a list's are, from 1 (from the end
+    /// where negative), both ends in; a JSON column's subscripts are `pg_json`'s, a list's DataFusion's.
+    fn plan_field_access(&self, e: RawFieldAccessExpr, schema: &DFSchema) -> Result<PlannerResult<RawFieldAccessExpr>> {
+        use datafusion::functions::unicode::expr_fn::character_length;
+        use datafusion::logical_expr::{lit, when, GetFieldAccess};
+        let text = e.expr.to_field(schema).is_ok_and(|(_, f)| {
+            matches!(f.data_type(), DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8)
+                && !f.metadata().get(crate::column_types::MARK).is_some_and(|m| matches!(m.as_str(), "json" | "jsonb"))
+        });
+        let (s, access) = (e.expr, e.field_access);
+        if !text || matches!(access, GetFieldAccess::NamedStructField { .. }) {
+            return Ok(PlannerResult::Original(RawFieldAccessExpr { expr: s, field_access: access }));
+        }
+        let place = |k: Expr| when(k.clone().lt(lit(0)), character_length(s.clone()) + k.clone() + lit(1)).otherwise(k);
+        let (from, to) = match access {
+            GetFieldAccess::ListIndex { key } => (place(*key.clone()), place(*key)),
+            GetFieldAccess::ListRange { start, stop, .. } => (place(*start), place(*stop)),
+            GetFieldAccess::NamedStructField { .. } => unreachable!(),
+        };
+        let from = datafusion::functions::core::expr_fn::greatest(vec![from?, lit(1)]);
+        let count = datafusion::functions::core::expr_fn::greatest(vec![to? - from.clone() + lit(1), lit(0)]);
+        Ok(PlannerResult::Planned(substr().call(vec![s, from, count])))
+    }
 }
 
 fn substr() -> Arc<ScalarUDF> {
@@ -779,9 +803,10 @@ type Pool = Arc<dyn datafusion::execution::memory_pool::MemoryPool>;
 
 #[cfg(feature = "lake")]
 impl crate::store::Lake {
-    /// A fresh SQL session on the shared runtime, in its node's partitions (`Lake::partitions`).
+    /// A fresh SQL session on the shared runtime, in its node's partitions (`Lake::partitions`), or a share of them in a
+    /// slice of background work beside the foreground (`pace::partitions`).
     pub fn session(&self) -> SessionContext {
-        self.session_with(self.partitions())
+        self.session_with(crate::pace::partitions(self.partitions()))
     }
 
     /// A session with a fixed number of partitions: 1 for point lookups, where splitting the work
