@@ -79,9 +79,9 @@ static ABOUT: &[&crate::about::Key] = {
         &Key { name: "unit", holds: Holds::Text, about: "what a number counts (USD, ms, orders)", on: &[Part::Column], later: None },
         &Key { name: "instructions", holds: Holds::Text, about: "guidance for agents (only paid orders count; the fiscal year starts in April)", on: EVERY, later: None },
         &Key { name: "hierarchy", holds: Holds::Levels, about: "its drill levels, coarsest first, which dashboards and agents break a number down along", on: &[Part::Table, Part::View], later: None },
-        &Key { name: "over_time", holds: Holds::Text, about: "how a measure adds up over time", on: &[Part::Column], later: S3 },
+        &Key { name: "over_time", holds: Holds::OneOf(&["last", "first", "avg"]), about: "how a measure of a balance or a level adds up over the view's time column: its value at the group's last or first time, or the average over its times, not the sum over every row", on: &[Part::Column], later: None },
         &Key { name: "private", holds: Holds::Text, about: "a measure only other measures read", on: &[Part::Column], later: S3 },
-        &Key { name: "time", holds: Holds::Text, about: "the time column a measure is semi-additive over", on: &[Part::Column, Part::View], later: S3 },
+        &Key { name: "time", holds: Holds::Column, about: "its time column, a dimension of the view: running and rolling totals (AT (WHERE day <= CURRENT day)) take their periods from its calendar, so a period with no rows is still one", on: &[Part::View], later: None },
     ]
 };
 
@@ -169,6 +169,12 @@ pub struct Definition {
     pub select: ast::Select,
     pub dimensions: Vec<(String, Expr)>,
     pub measures: Vec<(String, Expr)>,
+    /// Its time column (`ALTER VIEW v SET (time = 'day')`): what the view's entry says, not its SQL
+    /// (`host::own_measure_views`). None for a query's.
+    pub time: Option<String>,
+    /// How each semi-additive measure adds up over the time column (`WITH (over_time = 'last' | 'first' | 'avg')`), by
+    /// name: what the view's entry says of its columns (`host::own_measure_views`). Empty for a query's.
+    pub over_time: std::collections::BTreeMap<String, String>,
 }
 
 impl Definition {
@@ -206,7 +212,7 @@ impl Definition {
                 _ => {} // a wildcard: `shape` refuses it
             }
         }
-        Ok(Some(Definition { select: (**select).clone(), dimensions, measures }))
+        Ok(Some(Definition { select: (**select).clone(), dimensions, measures, time: None, over_time: Default::default() }))
     }
 }
 
@@ -1074,12 +1080,12 @@ pub(crate) fn wanted(sql: &str, views: &HashMap<String, Arc<Definition>>) -> boo
 
 /// The look of `calls_pass`: a text that calls `pondra.measures(`, `pondra.rows_behind(` or `pondra.from_ossie(`.
 fn asked_look() -> crate::passes::Pass {
-    crate::passes::Pass { name: "measures.asked", order: 45, words: vec![], marks: vec![&["pondra", ".", "measures"], &["pondra", ".", "rows_behind"], &["pondra", ".", "from_ossie"]], run: crate::passes::Run::Wants(asked) }
+    crate::passes::Pass { name: "measures.asked", order: 45, words: vec![], marks: vec![&["pondra", ".", "measures"], &["pondra", ".", "rows_behind"], &["pondra", ".", "from_ossie"], &["pondra", ".", "calendar"]], run: crate::passes::Run::Wants(asked) }
 }
 
 /// Does `sql` call `pondra.measures(…)`, `pondra.rows_behind(…)` or `pondra.from_ossie(…)`?
 fn asked(sql: &str) -> bool {
-    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\s*\.\s*(measures|rows_behind|from_ossie)\s*\(").expect("a regex"));
+    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\s*\.\s*(measures|rows_behind|from_ossie|calendar)\s*\(").expect("a regex"));
     CALL.is_match(sql)
 }
 
@@ -1185,6 +1191,7 @@ pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Ar
                     let (d, a) = crate::behind::asked(&parts, &cte, self.view)?;
                     crate::behind::sql(&d, &a, self.columns)
                 }),
+                "pondra.calendar" => calendar_call(&args.args, self.view),
                 #[cfg(feature = "lake")] // (an Ossie document's statements, as rows: `ossie.rs`)
                 "pondra.from_ossie" => crate::ossie::of_call(&args.args).and_then(|(doc, into)| Ok(crate::ossie::sql(&crate::ossie::read(&doc, into.as_deref())?))),
                 _ => return ControlFlow::Continue(()),
@@ -1213,6 +1220,48 @@ pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Ar
         }
     }
     Ok(calls.changed)
+}
+
+/// `pondra.calendar(view [, grain])` (S3-3): the periods of a view's time column, from its first row's to its last's, a
+/// grain apart: the dimension's own (`day::date` is a day, `date_trunc('month', …)` a month), or the one named, each
+/// period then truncated to it. One column, named after the time column. Running and rolling totals take their groups
+/// from the same periods (`at::calendar`), so a tile and a query share one calendar.
+fn calendar_call(args: &[ast::FunctionArg], view: &dyn Fn(&str) -> Option<Arc<Definition>>) -> Result<String> {
+    use crate::codes::coded;
+    const FORM: &str = "pondra.calendar(view [, 'day' | 'week' | 'month' | 'quarter' | 'year'])";
+    let (first, grain) = match args {
+        [v] => (v, None),
+        [v, ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(Expr::Value(g)))] => match &g.value {
+            ast::Value::SingleQuotedString(g) => (v, Some(g.clone())),
+            _ => return Err(coded("22023", format!("pondra.calendar: the grain is a quoted unit, not {g}: {FORM}"))),
+        },
+        _ => return Err(coded("42601", format!("pondra.calendar takes a view's name and, if you like, a grain: {FORM}"))),
+    };
+    let parts = crate::measure_query::Behind::named(std::slice::from_ref(first))
+        .ok()
+        .filter(|p| !p.iter().any(|x| x == "*"))
+        .ok_or_else(|| coded("42601", format!("pondra.calendar: the first argument is the view's name, not {first}: {FORM}")))?;
+    let name = parts.iter().map(|p| crate::measure_query::ident(p)).collect::<Vec<_>>().join(".");
+    let d = view(&name).ok_or_else(|| coded("42P01", format!("pondra.calendar: no view with measures named {name} that you may see")))?;
+    let Some(t) = d.time.as_deref() else {
+        return Err(coded("42P17", format!("pondra.calendar: {name} has no time column: ALTER VIEW {name} SET (time = 'day') names one")));
+    };
+    let Some((_, e)) = d.dimensions.iter().find(|(n, _)| n == t) else {
+        let names = d.dimensions.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+        return Err(coded("42703", format!("pondra.calendar: {name}'s time column {t} is none of its dimensions ({names})")));
+    };
+    let own = crate::at::grain(&d, t);
+    let (step, value) = match grain {
+        Some(g) => {
+            let step = crate::at::step_of(&g).ok_or_else(|| coded("22023", format!("pondra.calendar: no grain '{g}': {FORM}")))?;
+            let value = if own == Some(step) { e.to_string() } else { format!("date_trunc('{}', {e})", g.trim().to_lowercase()) };
+            (step, value)
+        }
+        None => (own.ok_or_else(|| coded("22023", format!("pondra.calendar: {name}'s time column {t} ({e}) says no grain: name one, pondra.calendar({name}, 'day')")))?, e.to_string()),
+    };
+    let from = d.select.from.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(", ");
+    let kept = d.select.selection.as_ref().map(|w| format!(" WHERE {w}")).unwrap_or_default();
+    Ok(crate::at::periods(&format!("min({value})"), &format!("max({value})"), step, &crate::measure_query::ident(t), &format!("FROM {from}{kept}")))
 }
 
 /// The names a view may be found under for a name a statement gives: with `public.` and this lake's own name optional.

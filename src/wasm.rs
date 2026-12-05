@@ -33,6 +33,15 @@ mod with_statements {
     } });
 }
 
+/// The world of an extension with aggregates too (`update`, `merge`, `finish`): asked for only when `describe()` names one
+/// (step 15-5c).
+mod with_aggregates {
+    wasmtime::component::bindgen!({ path: "wit", world: "extension-with-aggregates", with: {
+        "pondra:log/log": super::pondra::log::log,
+        "pondra:clock/clock": super::pondra::clock::clock,
+    } });
+}
+
 /// The capabilities this Pondra offers an extension's part, each a package versioned on its own (`wit/deps`). A part that
 /// imports any other is refused by its name (`load`); an import's `@2`, if one comes, is offered beside its `@1`.
 pub const OFFERED: [&str; 2] = ["pondra:log/log@1.0.0", "pondra:clock/clock@1.0.0"];
@@ -45,7 +54,7 @@ const CLOCK: &str = "pondra:clock/clock@1.0.0";
 const LINES: u32 = 100;
 
 /// One function an extension has, as its `describe()` says: a scalar's answer is `returns`; a table function's rows have
-/// `columns` (and its `returns` is Null).
+/// `columns` (and its `returns` is Null); an aggregate's groups each keep a row of its `state` columns (step 15-5c).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
     pub name: String,
@@ -53,10 +62,13 @@ pub struct Function {
     pub returns: DataType,
     pub volatile: bool,
     pub columns: Vec<(String, DataType)>,
+    pub state: Vec<DataType>,
 }
 
 impl Function {
     pub fn is_table(&self) -> bool { !self.columns.is_empty() }
+
+    pub fn is_aggregate(&self) -> bool { !self.state.is_empty() }
 
     /// A table function's rows' schema.
     pub fn schema(&self) -> Arc<Schema> { Arc::new(Schema::new(self.columns.iter().map(|(n, t)| Field::new(n, t.clone(), true)).collect::<Vec<_>>())) }
@@ -73,6 +85,7 @@ pub struct Loaded {
     pre: ExtensionPre<Held>,
     tables: Option<tables::ExtensionWithTablesPre<Held>>,
     said: Option<with_statements::ExtensionWithStatementsPre<Held>>,
+    folds: Option<with_aggregates::ExtensionWithAggregatesPre<Held>>,
 }
 
 impl std::fmt::Debug for Loaded {
@@ -297,11 +310,17 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
     };
     let said = match statements.first() {
         None => None,
-        Some(s) => Some(with_statements::ExtensionWithStatementsPre::new(instance_pre).map_err(|e| {
+        Some(s) => Some(with_statements::ExtensionWithStatementsPre::new(instance_pre.clone()).map_err(|e| {
             coded("22023", format!("{name}'s describe() names statements ({} …), but it doesn't export statement: {e:#}", s.words.join(" ")))
         })?),
     };
-    Ok(Loaded { name, version, functions, kinds, statements, pre, tables, said })
+    let folds = match functions.iter().filter(|f| f.is_aggregate()).map(|f| f.name.as_str()).collect::<Vec<_>>() {
+        none if none.is_empty() => None,
+        named => Some(with_aggregates::ExtensionWithAggregatesPre::new(instance_pre).map_err(|e| {
+            coded("22023", format!("{name}'s describe() names aggregates ({}), but it doesn't export update, merge and finish: {e:#}", named.join(", ")))
+        })?),
+    };
+    Ok(Loaded { name, version, functions, kinds, statements, pre, tables, said, folds })
 }
 
 /// What `describe()` says.
@@ -331,7 +350,17 @@ fn described(json: &str) -> Result<Said> {
             columns.push((text(c, "name")?, ty(&c["type"])?));
         }
         let returns = if columns.is_empty() { ty(&f["returns"])? } else { DataType::Null };
-        functions.push(Function { name: text(f, "name")?, arguments, returns, volatile: f["volatile"].as_bool().unwrap_or(false), columns });
+        functions.push(Function { name: text(f, "name")?, arguments, returns, volatile: f["volatile"].as_bool().unwrap_or(false), columns, state: vec![] });
+    }
+    // (an aggregate: its groups' state, a row of these columns each, kept by the host between calls: step 15-5c)
+    for a in v["aggregates"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let name = text(a, "name")?;
+        let arguments = a["arguments"].as_array().map(Vec::as_slice).unwrap_or_default().iter().map(ty).collect::<Result<_>>()?;
+        let state: Vec<DataType> = a["state"].as_array().map(Vec::as_slice).unwrap_or_default().iter().map(ty).collect::<Result<_>>()?;
+        if state.is_empty() {
+            return Err(coded("22023", format!("describe()'s aggregate {name} has no \"state\": the columns a group's state is kept in")));
+        }
+        functions.push(Function { name, arguments, returns: ty(&a["returns"])?, volatile: false, columns: vec![], state });
     }
     let mut kinds = vec![];
     for k in v["kinds"].as_array().map(Vec::as_slice).unwrap_or_default() {
@@ -363,7 +392,7 @@ impl Loaded {
 
     /// `call`, within `limits`.
     pub fn call_with(&self, function: &str, columns: &[ArrayRef], rows: usize, limits: Limits) -> Result<ArrayRef> {
-        let f = self.functions.iter().find(|f| f.name == function).with_context(|| format!("{} has no function {function}", self.name))?;
+        let f = self.functions.iter().find(|f| f.name == function && !f.is_aggregate()).with_context(|| format!("{} has no function {function}", self.name))?;
         let batch = arguments(f, columns, rows)?;
         let mut store = store(limits, &self.name);
         let out = match self.pre.instantiate(&mut store).and_then(|i| i.call_call(&mut store, function, &batch)) {
@@ -376,6 +405,90 @@ impl Loaded {
             bail!("{}'s {function} answered {} rows of {}, not {rows} of {}", self.name, column.len(), column.data_type(), f.returns);
         }
         Ok(column)
+    }
+}
+
+/// A call of an aggregate's (step 15-5c): rows added to their groups' states, other partial aggregates' states merged into
+/// them, or each group's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fold {
+    Update,
+    Merge,
+    Finish,
+}
+
+/// An aggregate's instance, kept by its accumulator between batches (step 15-5c): a batch then costs its rows, not a fresh
+/// instance's memory faulted in again. Its memory, time and log lines are the accumulator's, as a table function's are its
+/// call's (`Rows`). The extension keeps nothing between calls (the host passes each group's state), and an instance whose
+/// call failed or trapped is dropped, never called again.
+pub struct Folding {
+    store: Store<Held>,
+    instance: with_aggregates::ExtensionWithAggregates,
+    limits: Limits,
+}
+
+impl std::fmt::Debug for Folding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Folding") }
+}
+
+impl Loaded {
+    /// One call of the aggregate `function`: given `states`, a row per group in its `state` columns, and for `Update` the
+    /// rows' columns (one per argument) or for `Merge` other partials' state columns, each row's group in `groups` (a row
+    /// of `states`), it answers the groups' new states, or for `Finish` their answers (one column). On the instance in
+    /// `kept` (one is made when there is none, or the limits have changed), which stays there if the call answers. Within
+    /// `limits`; the extension's own error is 38000 in its words, and an answer of the wrong shape fails the call.
+    pub fn fold(&self, kept: &mut Option<Folding>, step: Fold, function: &str, states: &[ArrayRef], rows: &[ArrayRef], groups: &datafusion::arrow::array::UInt32Array, limits: Limits) -> Result<Vec<ArrayRef>> {
+        let f = self.functions.iter().find(|f| f.name == function && f.is_aggregate()).with_context(|| format!("{} has no aggregate {function}", self.name))?;
+        let pre = self.folds.as_ref().with_context(|| format!("{} has no aggregate {function}", self.name))?;
+        let n = states.first().map_or(0, |c| c.len());
+        let batch = |columns: &[ArrayRef], types: &[DataType], more: Option<ArrayRef>, rows: usize| -> Result<Vec<u8>> {
+            if columns.len() != types.len() {
+                bail!("{function} takes {} columns, not {}", types.len(), columns.len());
+            }
+            let mut cast = columns.iter().zip(types).map(|(c, t)| datafusion::arrow::compute::cast(c, t)).collect::<Result<Vec<_>, _>>()?;
+            let mut fields: Vec<Field> = types.iter().enumerate().map(|(i, t)| Field::new(format!("c{i}"), t.clone(), true)).collect();
+            if let Some(m) = more {
+                fields.push(Field::new("group", DataType::UInt32, false));
+                cast.push(m);
+            }
+            ipc(&RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), cast, &RecordBatchOptions::new().with_row_count(Some(rows)))?)
+        };
+        let held = batch(states, &f.state, None, n)?;
+        let more = match step {
+            Fold::Update => batch(rows, &f.arguments, Some(Arc::new(groups.clone())), groups.len())?,
+            Fold::Merge => batch(rows, &f.state, Some(Arc::new(groups.clone())), groups.len())?,
+            Fold::Finish => vec![],
+        };
+        let mut on = match kept.take() {
+            Some(on) if on.limits.mb == limits.mb && on.limits.secs == limits.secs => on,
+            _ => {
+                let mut store = store(limits, &self.name);
+                match pre.instantiate(&mut store) {
+                    Ok(instance) => Folding { store, instance, limits },
+                    Err(e) => return Err(stopped(&store, limits, &self.name, function, e)),
+                }
+            }
+        };
+        on.store.set_epoch_deadline(ticks(limits.secs)); // (its time is each batch's)
+        let Folding { store, instance, .. } = &mut on;
+        let answered = match step {
+            Fold::Update => instance.call_update(&mut *store, function, &held, &more),
+            Fold::Merge => instance.call_merge(&mut *store, function, &held, &more),
+            Fold::Finish => instance.call_finish(&mut *store, function, &held),
+        };
+        let out = match answered {
+            Ok(out) => out,
+            Err(e) => return Err(stopped(&on.store, limits, &self.name, function, e)), // (the instance as it stopped: dropped)
+        };
+        let out = out.map_err(|said| coded("38000", format!("{}'s {function}: {said}", self.name)))?;
+        let columns = StreamReader::try_new(out.as_slice(), None)?.next().context("an answer with no batch")??.columns().to_vec();
+        let want = if step == Fold::Finish { std::slice::from_ref(&f.returns) } else { f.state.as_slice() };
+        if columns.len() != want.len() || columns.iter().zip(want).any(|(c, t)| c.len() != n || c.data_type() != t) {
+            let got: Vec<String> = columns.iter().map(|c| format!("{} rows of {}", c.len(), c.data_type())).collect();
+            bail!("{}'s {function} answered {}, not {n} rows of {}", self.name, got.join(", "), want.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "));
+        }
+        *kept = Some(on);
+        Ok(columns)
     }
 }
 
@@ -496,7 +609,7 @@ mod tests {
     fn a_part_says_what_it_has() {
         let w = words();
         assert_eq!((w.name.as_str(), w.version.as_str()), ("words", "0.1"));
-        assert_eq!(w.functions[0], Function { name: "word_count".into(), arguments: vec![DataType::Utf8], returns: DataType::Int64, volatile: false, columns: vec![] });
+        assert_eq!(w.functions[0], Function { name: "word_count".into(), arguments: vec![DataType::Utf8], returns: DataType::Int64, volatile: false, columns: vec![], state: vec![] });
         assert_eq!(w.functions[5].columns, [("word".to_string(), DataType::Utf8), ("place".to_string(), DataType::Int64)], "a table function's columns");
         assert_eq!(w.functions.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["word_count", "shout", "boom", "spin", "hog", "words_of", "series"]);
     }
@@ -700,5 +813,39 @@ mod tests {
     fn what_isnt_a_component_is_refused() {
         let e = load(b"\0asm\x01\0\0\0", "not-a-component").unwrap_err();
         assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+    }
+
+    /// `tests/extensions/folds`: geo_mean(Float64), its state the sum of the logs and how many.
+    const FOLDS: &[u8] = include_bytes!("../tests/fixtures/extensions/folds-0.1.wasm");
+
+    #[test]
+    fn an_aggregate_folds_the_states_of_the_groups_a_batch_touches() {
+        use datafusion::arrow::array::{Float64Array, UInt32Array};
+        let f = load(FOLDS, "folds-test").unwrap();
+        assert_eq!((f.functions[0].name.as_str(), f.functions[0].state.as_slice()), ("geo_mean", [DataType::Float64, DataType::Int64].as_slice()));
+        let new = |n: usize| -> Vec<ArrayRef> { vec![Arc::new(Float64Array::from(vec![None; n])), Arc::new(Int64Array::from(vec![None; n]))] };
+        let floats = |xs: Vec<Option<f64>>| -> ArrayRef { Arc::new(Float64Array::from(xs)) };
+        // three new groups: 2 and 8 to the first, 3 to the second (a NULL row is skipped), none to the third
+        let x = floats(vec![Some(2.0), Some(3.0), None, Some(8.0)]);
+        let (mut kept, mut other) = (None, None);
+        let ours = f.fold(&mut kept, Fold::Update, "geo_mean", &new(3), &[x], &UInt32Array::from(vec![0, 1, 1, 0]), Limits::now()).unwrap();
+        assert_eq!(ours[1].as_any().downcast_ref::<Int64Array>().unwrap(), &Int64Array::from(vec![Some(2), Some(1), None]), "a group no row reached stays NULL");
+        // another node's partial: 9 and 1 in its one group, merged into our second
+        let theirs = f.fold(&mut other, Fold::Update, "geo_mean", &new(1), &[floats(vec![Some(9.0), Some(1.0)])], &UInt32Array::from(vec![0, 0]), Limits::now()).unwrap();
+        assert!(kept.is_some() && other.is_some(), "each keeps its instance for its next batch");
+        let merged = f.fold(&mut kept, Fold::Merge, "geo_mean", &ours, &theirs, &UInt32Array::from(vec![1]), Limits::now()).unwrap();
+        let done = f.fold(&mut kept, Fold::Finish, "geo_mean", &merged, &[], &UInt32Array::from(Vec::<u32>::new()), Limits::now()).unwrap();
+        let done = done[0].as_any().downcast_ref::<Float64Array>().unwrap();
+        assert!((done.value(0) - 4.0).abs() < 1e-9 && (done.value(1) - 3.0).abs() < 1e-9 && done.is_null(2), "geo_mean(2, 8) = 4, geo_mean(3, 9, 1) = 3, none: {done:?}");
+        // the extension's own error is its words; an aggregate isn't a scalar's call; an unknown one is named
+        let e = f.fold(&mut kept, Fold::Update, "geo_mean", &new(1), &[floats(vec![Some(-1.0)])], &UInt32Array::from(vec![0]), Limits::now()).unwrap_err();
+        assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("38000", "folds's geo_mean: geo_mean takes positive numbers, not -1".to_string()));
+        assert!(kept.is_none(), "an instance whose call failed isn't called again");
+        let again = f.fold(&mut kept, Fold::Update, "geo_mean", &new(1), &[floats(vec![Some(5.0)])], &UInt32Array::from(vec![0]), Limits::now()).unwrap();
+        assert_eq!(again[1].as_any().downcast_ref::<Int64Array>().unwrap(), &Int64Array::from(vec![Some(1)]), "a new instance after it, from no state");
+        assert!(f.call("geo_mean", &[floats(vec![Some(1.0)])], 1).unwrap_err().to_string().contains("folds has no function geo_mean"));
+        assert!(f.fold(&mut None, Fold::Finish, "nope", &new(1), &[], &UInt32Array::from(Vec::<u32>::new()), Limits::now()).unwrap_err().to_string().contains("folds has no aggregate nope"));
+        // a part of scalars alone has no aggregates to call
+        assert!(words().fold(&mut None, Fold::Finish, "word_count", &new(1), &[], &UInt32Array::from(Vec::<u32>::new()), Limits::now()).is_err());
     }
 }
