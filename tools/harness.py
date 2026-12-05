@@ -9338,7 +9338,7 @@ def hot_under_line():
     stops falling (the decoding's memory goes back to the OS over about ten seconds).
     The second check (a stop while the cache gives memory back, `oom.rs`): a fresh node on the same lake, warmed on `hw`
     (twelve bulk INSERTs of a million rows, four BIGINT columns, about 384 MB decoded), whose cache must hold HOT_HELD_BYTES (100 MB) before the query. Then a
-    query over eight times the rows, which needs more than the line by itself (alone on a node with no cache, the build
+    query over sixteen times the rows, which needs more than the line by itself (alone on a node with no cache, the build
     before the purge peaks at 1,724 MB for 3 × HOT_LINE_ROWS values, 582 MB for HOT_LINE_ROWS). The cache is trimmed and its
     memory purged, and the query is still stopped near the line: 53200, one stop, fewer cache bytes after, and the node
     answers `SELECT 1`. Near the line, as the node holds itself to it: the watch's own reading at each stop (its stderr) at
@@ -9365,6 +9365,14 @@ def hot_under_line():
     1,041 MB. Over eight times the rows both tries pass the line while their groups still grow, a batch at a time, and
     stop there: peaks of 1,029-1,033 MB here, 1,031-1,041 MB with the watch looking every 20 ms at least
     (`logs/round36/memory-line-check.json`). That was 11-01's `array_agg`; 12-01's builds in the longer steps above.
+    Sixteen times, not eight (12-05): over eight, the second try (frugal, on half the pool, whose partial steps then hand
+    their groups on early) at times held its values under the line to its input's end, and was stopped in the steps that
+    build its answer, which copy every value again in polls no stop cuts short: the node grew on after the 503 to 2,429
+    and 2,430 MB on CI's runners (#1269's run, and main at 0a3f7da1), the watch's readings 1,030-1,043 MB, the curve's last
+    rise from 734 MB at 1.88 s, and the node over its line for 0.6 s after the answer (0.02-0.05 s as a rule). On a node
+    with room, the query over eight times grows to 1.2 GB reading its input and to 4.2 GB building its answer. Over
+    sixteen times its values alone are 977 MB, which with the node's own 170 MB pass the line: both tries do so while
+    their groups still grow. Here, 4 runs: the second try stopped 1.3-2.3 s in, peaks 1,080-1,169 MB.
     Calibrated on pondra-grower (the build before the purge, which keeps the credit): 128 MB held, the query stopped at
     1,038 MB, and a peak of 1,198 MB (174 MB past the line, against 26 MB past it with 32 MB held: the overshoot grows with
     what the cache gave back), so the 1.1 × bound failed there. The 1.25 × bound would pass it; a build without the purge fails on its free pages (above)."""
@@ -9433,7 +9441,7 @@ def hot_under_line():
             held_before > 0 and status == 200 and got == want and stopped == 0 and held_after < held_before)
         # The second check, on a fresh node of its own: the first node is killed and a new one starts on the same lake with
         # the same env, so its cache starts empty under the trim line. It is warmed on `hw`, whose decoded columns must fill
-        # the cache past HOT_HELD_BYTES. Then a query over eight times the rows, which needs more than the line by itself:
+        # the cache past HOT_HELD_BYTES. Then a query over sixteen times the rows, which needs more than the line by itself:
         # the cache is trimmed and purged, and the query is still stopped near the line (`oom.rs`).
         node.kill()
         node = Node(lake, A.port, env=env).start()
@@ -9441,11 +9449,12 @@ def hot_under_line():
         held_before2, rss_before2 = warm("hw", HOT_HELD_BYTES)
         peak_reset = reset_peak()  # the peak from here is the query's own (VmHWM); where clear_refs isn't allowed it counts from the node's start
         stopped_before2 = metrics_of(A.port).get("pondra_queries_stopped_for_memory_total", 0)
-        big = 8 * HOT_LINE_ROWS
-        # (the node's resident memory every 2 ms while the query runs: when the peak is past the check's bound, how long it
-        # was over the line and how fast it grew there say whether the watch saw it late or the stopped work grew on)
-        curve, querying = [], threading.Event()
-        def sample(pid=node.p.pid, start=time.monotonic()):
+        big = 16 * HOT_LINE_ROWS
+        # (the node's resident memory every 2 ms while the query runs and after, until its peak is read: when the peak is
+        # past the check's bound, how long it was over the line and how fast it grew there, and whether before or after
+        # the answer, say whether the watch saw it late or the stopped work grew on)
+        curve, querying, start = [], threading.Event(), time.monotonic()
+        def sample(pid=node.p.pid):
             while querying.is_set():
                 try:
                     curve.append((round((time.monotonic() - start) * 1000, 1), resident_of(pid) >> 20))
@@ -9458,9 +9467,9 @@ def hot_under_line():
         logged = os.path.getsize(node.log)  # (the watch's stop lines from here are this query's)
         try:
             status2, sqlstate2, body2 = answer(f"SELECT value % 3 AS g, cardinality(array_agg(value)) AS n FROM generate_series(1, {big}) GROUP BY 1")
-        finally:
+        except BaseException:
             querying.clear()
-            sampler.join(timeout=5)
+            raise
         answered, back = time.monotonic(), None
         while back is None and time.monotonic() - answered < 2:  # (how long after the answer the node is under its line: the purge's, seen)
             if resident_of(node.p.pid) < 1 << 30:
@@ -9475,17 +9484,20 @@ def hot_under_line():
             readings = [int(m.group(1)) for m in re.finditer(r"stopped a query.*?: the node held (\d+) MB", log.read())]
         held_after2 = hot_bytes()
         peak2 = vm_hwm(node.p.pid)
+        querying.clear()
+        sampler.join(timeout=5)
         over = [(ms, mb) for ms, mb in curve if mb >= 1024]
         stopped2 = metrics_of(A.port).get("pondra_queries_stopped_for_memory_total", 0)
         after_status, _, after_body = answer("SELECT 1 AS one")
         after_ok = after_status == 200 and json.loads(after_body) == [{"one": 1}]
-        seen["a memory line of 1 GB, then a query past it (eight times the rows, a fresh node): the columns held, the peak resident memory (MB)"] = {
+        seen["a memory line of 1 GB, then a query past it (sixteen times the rows, a fresh node): the columns held, the peak resident memory (MB)"] = {
             "rows": big, "held before": held_before2, "resident before": rss_before2 >> 20, "status": [status2, sqlstate2],
             "stopped": stopped2 - stopped_before2, "held after": held_after2, "peak resident": peak2 >> 20,
             "peak reset": peak_reset, "select 1": after_ok, "the watch's readings at its stops (MB)": readings,
             "under the line after the answer (s)": back and round(back, 3),
             f"{HOT_FREE_AFTER} s after the answer: jemalloc's free pages, resident (MB)": [None if free is None else int(free) >> 20, rss_after2 >> 20],
             "over the line (ms from the query's start, MB): first, peak, last": over and [over[0], max(over, key=lambda o: o[1]), over[-1]],
+            "answered (ms from the query's start)": round((answered - start) * 1000, 1),
             "samples": len(curve)}
         near = bool(readings) and max(readings) <= 1024 + HOT_STOP_SLACK and peak2 <= 1.25 * (1 << 30)
         if not near:  # (the curve near the line, for the next look: every sample from 300 MB under it on)
