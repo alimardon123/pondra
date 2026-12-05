@@ -268,3 +268,55 @@ SELECT id, m['b'], m['a']::text FROM fm ORDER BY id
 ----
 1 2 1
 2 3 NULL
+
+# DuckDB's lambda that takes each element's position too, from 1: a transform and a filter.
+query T
+SELECT list_transform([7, 8], (x, i) -> x + i)::text AS a
+----
+[8, 10]
+
+query T
+SELECT list_filter(['a', 'b', 'c'], (x, i) -> i % 2 = 1 AND x <> 'c')::text AS a
+----
+[a]
+
+query T
+SELECT list_transform([], (x, i) -> x + i)::text AS a
+----
+[]
+
+query T
+SELECT list_transform([2, 3], LAMBDA x, i: x * i)::text AS a
+----
+[2, 6]
+
+# DuckDB's list_reduce: a list folded by a lambda of two, from its first item or from a value given.
+query III
+SELECT list_reduce([1, 2, 3], (a, b) -> a + b) AS a, list_reduce([1, 2, 3], (a, b, i) -> a + b * i, 10) AS b, list_reduce([7], (a, b) -> a * b) AS c
+----
+6 24 7
+
+query T
+SELECT reduce(['x', 'y', 'z'], LAMBDA a, b: a || b) AS a
+----
+xyz
+
+# A lambda's name in parentheses, or a field of its name, with a comparison in the body (not JSON's arrow); a lambda's
+# name that an earlier item's alias has too is the lambda's, in the select list and in WHERE.
+query TII
+SELECT list_filter([1, 2, 3], (x) -> x = 2)::text AS a, len(list_filter([{'a': 1}, {'a': 2}], x -> x.a = 2)) AS b, len(list_filter([1, NULL], x -> x IS NULL)) AS c
+----
+[2] 1 1
+
+query ITI
+SELECT 10 AS x, list_transform([1, 2], x -> x * 2)::text AS y, x + 1 AS z
+----
+10 [2, 4] 11
+
+query I
+SELECT k AS a FROM (VALUES (1), (2)) v(k) WHERE len(list_filter([1, 2, 3], a -> a > 1)) = 2 AND a > 1
+----
+2
+
+statement error 22023 an empty list has no answer
+SELECT list_reduce(CAST([] AS BIGINT[]), (a, b) -> a + b) AS a

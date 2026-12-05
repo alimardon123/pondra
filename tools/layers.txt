@@ -159,6 +159,8 @@ refusals engine
 lateral engine
 lateral_join engine
 tried engine
+
+list_reduce engine
 late_rows engine
 layout engine
 learned engine

@@ -3395,27 +3395,7 @@ fn lateral(s: &mut Select, cols: &[Column]) {
             _ => continue,
         };
         if !named.is_empty() {
-            struct Put<'a>(&'a HashMap<String, Expr>, usize);
-            impl VisitorMut for Put<'_> {
-                type Break = ();
-                fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-                    self.1 += 1;
-                    ControlFlow::Continue(())
-                }
-                fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-                    self.1 -= 1;
-                    ControlFlow::Continue(())
-                }
-                fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-                    if let (0, Expr::Identifier(i)) = (self.1, &*e) {
-                        if let Some(x) = self.0.get(&i.value.to_lowercase()).filter(|_| i.quote_style.is_none()) {
-                            *e = Expr::Nested(Box::new(x.clone()));
-                        }
-                    }
-                    ControlFlow::Continue(())
-                }
-            }
-            let _ = crate::walk::visit_mut(e, &mut Put(&named, 0));
+            Put::put(&named, e, 0);
         }
         if let SelectItem::ExprWithAlias { expr, alias } = item {
             if !cols.iter().any(|c| c.name.eq_ignore_ascii_case(&alias.value)) {
@@ -3431,30 +3411,70 @@ fn with_aliases(s: &mut Select, cols: &[Column]) -> Result<()> {
     if used.is_empty() {
         return Ok(());
     }
-    struct Put<'a>(&'a HashMap<String, Expr>, usize);
-    impl VisitorMut for Put<'_> {
-        type Break = ();
-        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-            self.1 += 1;
-            ControlFlow::Continue(())
-        }
-        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-            self.1 -= 1;
-            ControlFlow::Continue(())
-        }
-        fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-            if let (0, Expr::Identifier(i)) = (self.1, &*e) {
-                if let Some(x) = self.0.get(&i.value.to_lowercase()).filter(|_| i.quote_style.is_none()) {
-                    *e = Expr::Nested(Box::new(x.clone()));
-                }
-            }
-            ControlFlow::Continue(())
-        }
-    }
     if let Some(w) = &mut s.selection {
-        let _ = crate::walk::visit_mut(w, &mut Put(&used, 0));
+        Put::put(&used, w, 0);
     }
     Ok(())
+}
+
+/// Each alias of `named` read in an expression of the select's own (`lateral`, `with_aliases`): the alias's expression in
+/// place of each unquoted name of it, not in a subquery (`depth`), nor where a higher-order function's lambda names it
+/// (`list_reduce(l, (a, b) -> a + b) AS a, … AS b`: its `a` and `b` are the lambda's). `held` counts the higher-order
+/// calls the walk is in, whose arguments were done as it reached them.
+struct Put<'a> {
+    named: &'a HashMap<String, Expr>,
+    depth: usize,
+    held: usize,
+}
+
+impl Put<'_> {
+    fn put(named: &HashMap<String, Expr>, e: &mut Expr, depth: usize) { let _ = crate::walk::visit_mut(e, &mut Put { named, depth, held: 0 }); }
+}
+
+/// Whether `e` is a higher-order function's call (`HIGHER`).
+fn higher(e: &Expr) -> bool { matches!(e, Expr::Function(f) if HIGHER.contains(&function_name(f).as_str())) }
+
+impl VisitorMut for Put<'_> {
+    type Break = ();
+    fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        if !higher(e) {
+            return ControlFlow::Continue(());
+        }
+        if let (0, Expr::Function(f)) = (self.held, &mut *e) {
+            if let FunctionArguments::List(l) = &mut f.args {
+                for (k, a) in l.args.iter_mut().enumerate() {
+                    let (FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(x), .. }) = a else { continue };
+                    let bound: Vec<String> = match (k > 0).then(|| lambda(x)).flatten() {
+                        Some(Expr::Lambda(LambdaFunction { params: OneOrManyWithParens::One(p), .. })) => vec![p.name.value.to_lowercase()],
+                        Some(Expr::Lambda(LambdaFunction { params: OneOrManyWithParens::Many(ps), .. })) => ps.iter().map(|p| p.name.value.to_lowercase()).collect(),
+                        _ => vec![],
+                    };
+                    let free: HashMap<String, Expr> = self.named.iter().filter(|(n, _)| !bound.contains(n)).map(|(n, x)| (n.clone(), x.clone())).collect();
+                    Put::put(&free, x, self.depth);
+                }
+            }
+        }
+        self.held += 1;
+        ControlFlow::Continue(())
+    }
+    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        if higher(e) {
+            self.held -= 1;
+        } else if let (0, 0, Expr::Identifier(i)) = (self.depth, self.held, &*e) {
+            if let Some(x) = self.named.get(&i.value.to_lowercase()).filter(|_| i.quote_style.is_none()) {
+                *e = Expr::Nested(Box::new(x.clone()));
+            }
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 // ---------------------------------------------------------------- DESCRIBE
@@ -3552,6 +3572,7 @@ pub async fn summarize<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> R
 
 /// The higher-order functions, by every name they go by: their second argument is a lambda.
 const HIGHER: &[&str] = &["array_transform", "list_transform", "array_filter", "list_filter", "array_any_match", "any_match", "list_any_match", "array_first", "list_first", "pondra_try"];
+const HIGHER: &[&str] = &["array_transform", "list_transform", "array_filter", "list_filter", "array_any_match", "any_match", "list_any_match", "array_first", "list_first", "list_reduce", "array_reduce", "reduce"];
 
 /// A query whose text holds a higher-order function's `x -> …`, as a statement whose lambdas are
 /// lambdas. SQL's text keeps them as `->` everywhere (the generic dialect reads that as JSON's
@@ -3565,6 +3586,7 @@ pub fn lambdas(sql: &str) -> Option<datafusion::sql::parser::Statement> {
     let [stmt @ Statement::Query(_)] = stmts.as_mut_slice() else { return None };
     let mut found = false;
     let _ = crate::walk::visit_expressions_mut(stmt, |e| {
+        let mut with_index = None;
         if let Expr::Function(f) = e {
             if HIGHER.contains(&function_name(f).as_str()) {
                 if let FunctionArguments::List(l) = &mut f.args {
@@ -3577,11 +3599,82 @@ pub fn lambdas(sql: &str) -> Option<datafusion::sql::parser::Statement> {
                         }
                     }
                 }
+                with_index = indexed(f);
             }
+        }
+        if let Some(x) = with_index {
+            *e = x;
         }
         ControlFlow::<()>::Continue(())
     });
     found.then(|| datafusion::sql::parser::Statement::Statement(Box::new(stmts.remove(0))))
+}
+
+/// DuckDB's lambda that takes each element's position too (`list_transform(l, (x, i) -> x + i)`, `list_filter(l, (x, i)
+/// -> i > 1)`, from 1), as a lambda of one parameter, which is what DataFusion's take: over the list zipped with its
+/// positions, `x` each pair's first field and `i` its second; a filter's pairs are then read back to their elements.
+/// None for any other call, and for a body with a lambda of its own that names `x` or `i` again.
+fn indexed(f: &Function) -> Option<Expr> {
+    let filter = match function_name(f).as_str() {
+        "array_transform" | "list_transform" => false,
+        "array_filter" | "list_filter" => true,
+        _ => return None,
+    };
+    let FunctionArguments::List(l) = &f.args else { return None };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(list)), FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Lambda(lambda)))] = l.args.as_slice() else { return None };
+    let OneOrManyWithParens::Many(params) = &lambda.params else { return None };
+    let [x, i] = params.as_slice() else { return None };
+    let (x, i) = (crate::text::ident(&x.name), crate::text::ident(&i.name));
+    let mut body = (*lambda.body).clone();
+    let named_again = crate::walk::visit_expressions(&body, |e| match e {
+        Expr::Lambda(inner) => match &inner.params {
+            OneOrManyWithParens::One(p) => [p].into_iter().any(|p| [&x, &i].contains(&&crate::text::ident(&p.name))),
+            OneOrManyWithParens::Many(ps) => ps.iter().any(|p| [&x, &i].contains(&&crate::text::ident(&p.name))),
+        }
+        .then_some(ControlFlow::Break(()))
+        .unwrap_or(ControlFlow::Continue(())),
+        _ => ControlFlow::Continue(()),
+    });
+    if named_again.is_break() {
+        return None;
+    }
+    const PAIR: &str = "__pair";
+    let field = |n: &str| Expr::CompoundFieldAccess {
+        root: Box::new(Expr::Identifier(Ident::new(PAIR))),
+        access_chain: vec![AccessExpr::Subscript(Subscript::Index { index: Expr::value(Value::SingleQuotedString(n.into())) })],
+    };
+    let _ = crate::walk::visit_expressions_mut(&mut body, |e| {
+        let read = match e {
+            Expr::Identifier(id) if crate::text::ident(id) == x => Some(field("1")),
+            Expr::Identifier(id) if crate::text::ident(id) == i => Some(field("2")),
+            Expr::CompoundIdentifier(ids) if ids.len() > 1 && crate::text::ident(&ids[0]) == x => Some(Expr::CompoundFieldAccess {
+                root: Box::new(field("1")),
+                access_chain: ids[1..].iter().map(|id| AccessExpr::Dot(Expr::Identifier(id.clone()))).collect(),
+            }),
+            _ => None,
+        };
+        if let Some(read) = read {
+            *e = read;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let one = |body: Expr| Expr::Lambda(LambdaFunction { params: OneOrManyWithParens::One(LambdaFunctionParameter { name: Ident::new(PAIR), data_type: None }), body: Box::new(body), syntax: LambdaSyntax::Arrow });
+    let pairs = templated("arrays_zip($_1, range(1, CAST(array_length($_1) AS BIGINT) + 1))", &[list.clone()]);
+    let call = |name: &str, args: Vec<Expr>| {
+        let mut g = f.clone();
+        if let Some(last) = g.name.0.last_mut() {
+            *last = ObjectNamePart::Identifier(Ident::new(name));
+        }
+        if let FunctionArguments::List(l) = &mut g.args {
+            l.args = args.into_iter().map(|a| FunctionArg::Unnamed(FunctionArgExpr::Expr(a))).collect();
+        }
+        Expr::Function(g)
+    };
+    Some(if filter {
+        call("array_transform", vec![call("array_filter", vec![pairs, one(body)]), one(field("1"))])
+    } else {
+        call("array_transform", vec![pairs, one(body)])
+    })
 }
 
 /// `x -> body` (or `(x, y) -> body`) read as JSON's arrow, as a lambda. The arrow binds tighter
@@ -4207,6 +4300,24 @@ mod tests {
         let s = lambdas("SELECT array_filter(l, x -> x > 1 AND x < 5), j -> 'a' FROM t").unwrap().to_string();
         assert!(s.contains("x -> x > 1 AND x < 5"), "{s}");
         assert!(lambdas("SELECT j -> 'a' FROM t").is_none());
+    }
+
+    /// A lambda that takes each element's position too reads the list zipped with its positions, from 1: a transform
+    /// maps the pairs, a filter keeps pairs and reads their elements back. A lambda inside that names `x` again keeps it.
+    #[test]
+    fn a_lambdas_second_parameter_is_the_position() {
+        let pairs = "arrays_zip(l, range(1, CAST(array_length(l) AS BIGINT) + 1))";
+        for (sql, wrote) in [
+            ("SELECT list_transform(l, (x, i) -> x + i) FROM t", format!("array_transform({pairs}, __pair -> __pair['1'] + __pair['2'])")),
+            ("SELECT list_filter(l, (x, I) -> i % 2 = 0 AND x > 1) FROM t", format!("array_transform(array_filter({pairs}, __pair -> __pair['2'] % 2 = 0 AND __pair['1'] > 1), __pair -> __pair['1'])")),
+            ("SELECT list_transform(s, (x, i) -> x.a * i) FROM t", "array_transform(arrays_zip(s, range(1, CAST(array_length(s) AS BIGINT) + 1)), __pair -> __pair['1'].a * __pair['2'])".into()),
+        ] {
+            let s = lambdas(sql).unwrap().to_string();
+            assert!(s.contains(&wrote), "{sql}: {s}");
+        }
+        let kept = lambdas("SELECT list_transform(l, (x, i) -> list_transform(m, x -> x + i)) FROM t").unwrap().to_string();
+        assert!(kept.contains("list_transform(l, (x, i) -> list_transform(m, x -> x + i))"), "{kept}");
+        assert!(lambdas("SELECT list_transform(l, x -> x + 1) FROM t").unwrap().to_string().contains("list_transform(l, x -> x + 1)"));
     }
 }
 

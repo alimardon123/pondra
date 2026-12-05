@@ -539,6 +539,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(duck::struct_insert());
     crate::tried::register(ctx); // pondra_try(NULL, __tried -> (x)): DuckDB's TRY(x), NULL where x fails
     crate::unnest_deep::register(ctx);
+    crate::list_reduce::register(ctx); // list_reduce(l, (acc, x) -> …): a list folded by a lambda of two
 }
 
 /// DuckDB's functions that its arguments' types decide (`len`, a list's or a string's; `epoch_ms`, both ways), or that DataFusion hasn't:
