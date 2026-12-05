@@ -170,7 +170,7 @@ mod tests {
     fn this_builds_prefixes_are_one_owners_each() {
         let r = crate::registry::get();
         assert!(Prefixes::check(r.section::<Prefixes>(), r).is_ok());
-        for (key, owner) in [("t/orders", "kind table"), ("q/eu", "kind view, external table"), ("s/00000000000000000001", "store"), ("c", "store"), ("pn/7", "branch"), ("ex/geo/cells", "records")] {
+        for (key, owner) in [("t/orders", "kind table"), ("q/eu", "kind view, external table"), ("s/00000000000000000001", "store"), ("c", "store"), ("pn/7", "branch"), ("ex/geo/cells", "records"), ("dep/t/q/v", "ddl")] {
             assert_eq!(super::owner(key).as_deref(), Some(owner), "{key}");
         }
         assert_eq!(super::owner("cx"), None, "a single key covers only itself");
