@@ -298,6 +298,13 @@ pub struct Status {
     /// before go with the answer's start (Postgres's notices before its rows, HTTP's and Flight's headers); a door writes
     /// these after the rows where it can (Postgres's door, as NoticeResponses before its tag).
     pub notices: Vec<Notice>,
+    /// What the statement was, as Postgres's command tag names it (`Kind`): set by the statement's dispatcher
+    /// (`routines::one_of`, `one_in`). None: a query (SELECT).
+    pub kind: Option<Kind>,
+    /// The tag's count where it isn't rows sent: MOVE's rows moved. (A write's count is `said`'s `rows`.)
+    pub rows: Option<u64>,
+    /// How the statement changed its session's transaction (BEGIN, COMMIT…), which Postgres's status byte shows.
+    pub txn: Option<Txn>,
 }
 
 /// An answer taken whole.
@@ -314,6 +321,22 @@ impl Answer {
 
     /// What a statement that isn't a query answered: no rows, and `said`.
     pub fn done(said: Value) -> Answer { Whole::done(said).answer() }
+
+    /// The same answer, its `End` saying it was a statement of `kind` (`Status::kind`), and its count `rows` where given
+    /// (else the End's own). Only the End changes; rows pass as they come. A caller's kind wins over one its inner
+    /// statements said: a CALL whose body ends with an INSERT is a CALL to its caller.
+    pub fn kinded(self, kind: Kind, rows: Option<u64>) -> Answer {
+        use futures::StreamExt;
+        let parts = self.parts.map(move |part| match part {
+            Ok(Part::End(mut status)) => {
+                status.kind = Some(kind.clone());
+                status.rows = rows.or(status.rows);
+                Ok(Part::End(status))
+            }
+            other => other,
+        });
+        Answer { schema: self.schema, parts: Box::pin(parts) }
+    }
 
     /// The whole answer: its rows, and its status. One that stops before its `End` is an error, never a whole answer cut
     /// short; one already written in a format has no rows to give.
@@ -458,8 +481,8 @@ impl Takes<'_> {
         })
     }
 
-    /// Does a key lookup's JSON answer it as it is (`statement::lookup`)? JSON's.
-    pub fn takes_point_json(&self) -> bool { matches!(self, Takes::Format { format: None | Some("json"), .. }) }
+    /// Does it take a key lookup's answer (`statement::point_answer`)? JSON's, and the Postgres door's rows (`KeptRows`).
+    pub fn takes_point(&self) -> bool { matches!(self, Takes::Format { format: None | Some("json"), .. } | Takes::KeptRows) }
 
     /// The format a query's answer may go to its door in, in pieces as its plan makes them (`query::arm`): one that
     /// streams. None: collected. (An EXPLAIN is collected whatever its door takes: `statement::run_once` asks.)
@@ -1404,6 +1427,21 @@ mod tests {
         assert_eq!(bytes(vec![piece(), piece(), Ok(Part::End(Status::default()))])?.concat(), b"[1][1]");
         assert!(bytes(vec![piece()]).is_err(), "the door's bytes stop with an error, never as a whole answer");
         assert!(parts(vec![piece(), Ok(Part::End(Status::default()))]).whole().await.is_err(), "encoded bytes are no rows");
+        Ok(())
+    }
+
+    /// An answer says what its statement was, and its count, from its `End` (`kinded`): the outer kind wins, and rows pass
+    /// as they come.
+    #[tokio::test]
+    async fn an_answer_says_what_its_statement_was() -> Result<()> {
+        let said = Answer::done(j!({"rows": 3})).kinded(Kind::new("INSERT"), None).whole().await?;
+        assert_eq!((said.status.kind, said.status.rows, said.status.said), (Some(Kind::new("INSERT")), None, Some(j!({"rows": 3}))));
+        let moved = Answer::done(j!({"rows": 2})).kinded(Kind::new("MOVE"), Some(2)).whole().await?;
+        assert_eq!(moved.status.rows, Some(2));
+        let outer = Answer::done(j!({"rows": 1})).kinded(Kind::new("INSERT"), None).kinded(Kind::new("CALL"), None).whole().await?;
+        assert_eq!(outer.status.kind, Some(Kind::new("CALL")), "a CALL to its caller, whatever its body said");
+        let fetched = Answer::rows(vec![sample(2)]).kinded(Kind::new("FETCH"), None).whole().await?;
+        assert_eq!((fetched.rows.len(), fetched.rows[0].num_rows(), fetched.status.kind), (1, 2, Some(Kind::new("FETCH"))));
         Ok(())
     }
 
