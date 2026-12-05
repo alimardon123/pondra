@@ -334,7 +334,7 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
                         Some(W::Word(c, false)) | Some(W::Str(c)) => Checks::of(&c),
                         _ => None,
                     };
-                    limits.measure_checks = Some(level.ok_or_else(|| anyhow!("MEASURE_CHECKS is ERROR, NOTICE or OFF"))?);
+                    limits.measure_checks = Some(level.ok_or_else(|| crate::codes::coded("22023", "MEASURE_CHECKS is ERROR, NOTICE or OFF"))?);
                 } else if w.is("read") {
                     limits.read_only = Some(if w.is("only") {
                         true
@@ -2124,7 +2124,7 @@ mod tests {
         assert_eq!(said("ALTER USER bot LOGIN NOLOGIN"), "42601: NOLOGIN is given twice: each option once");
         assert_eq!(said("ALTER USER bot MAX_MODEL_CALLS 10"), "0A000: MAX_MODEL_CALLS comes with ai_agent, in 1.1: a role's model calls aren't counted yet");
         assert_eq!(said("ALTER ROLE agent MAX_ROWS 'many'"), "22023: MAX_ROWS is a whole number: 1000 (0: no limit)");
-        assert_eq!(said("ALTER ROLE agent MEASURE_CHECKS maybe"), "MEASURE_CHECKS is ERROR, NOTICE or OFF");
+        assert_eq!(said("ALTER ROLE agent MEASURE_CHECKS maybe"), "22023: MEASURE_CHECKS is ERROR, NOTICE or OFF");
         assert_eq!(said("ALTER ROLE agent MEASURE_CHECKS = 'Error'"), "ok");
         for bad in ["ALTER ROLE agent MAX_MEMORY 1000", "ALTER ROLE agent MAX_MEMORY 'lots'", "ALTER ROLE agent MAX_MEMORY '1000'"] {
             assert_eq!(said(bad), "22023: MAX_MEMORY is a size: '2 GB' (or KB, MB, TB; 0: no limit)", "{bad}");

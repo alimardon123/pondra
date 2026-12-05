@@ -587,9 +587,9 @@ one script's (statements sent together over HTTP).
   `datafusion.sql_parser.dialect`, …), checked as it is set. The session's queries are planned with
   it; they run on its node, and aren't answered from the results other queries left.
 - `agent_answer_bytes` is how many bytes an `?format=agent` answer may take in this session (32768 by default; the first row is always sent).
-- `measure_checks` is how a query that likely counts wrong is told in this session: `notice` (the default), `error` (it is refused
-  before it runs, `42000`) or `off`. The role's `MEASURE_CHECKS` may make it stricter, and the stricter of the two holds, so a
-  session tightens what its role says and never loosens it.
+- `measure_checks` is how a query that likely counts wrong is told in this session: `notice`, `error` (it is refused
+  before it runs, `42000`) or `off`. The stricter of it and the role's `MEASURE_CHECKS` holds, so a session tightens what its
+  role says and never loosens it; where neither says, `notice`.
 - The settings Pondra reads are checked as they are set: `search_path`, `lock_timeout` and `statement_timeout`
   (a time as Postgres writes one: `500ms`, `2s`, `1min`), `default_transaction_read_only` (`on` or `off`),
   `default_transaction_isolation`, `client_encoding`, `standard_conforming_strings`, `autocommit`, `role`,

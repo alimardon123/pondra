@@ -631,12 +631,12 @@ pub fn durable() -> bool { shown("ack").is_some_and(|v| v.trim().eq_ignore_ascii
 pub fn agent_budget() -> Option<usize> { shown("agent_answer_bytes")?.trim().parse().ok() }
 
 /// The level a query that likely counts wrong is told at, in the current session (`measure_checks`, semantic S3-7): the
-/// strictest of the session's setting (NOTICE, unset) and its role's (`limits`: MEASURE_CHECKS, or ERROR for an agent's).
-/// So a session tightens what its role says and never loosens it.
+/// strictest of the session's own SET and its role's (`limits`: MEASURE_CHECKS, or ERROR for an agent's), so a session
+/// tightens what its role says and never loosens it; NOTICE where neither says.
 #[allow(dead_code)] // (until the checks pass reads it, semantic S3-7's next piece)
 pub(crate) fn measure_checks(limits: Option<&crate::users::Limits>) -> crate::users::Checks {
-    let session = shown("measure_checks").and_then(|v| crate::users::Checks::of(&v)).unwrap_or(crate::users::Checks::Notice);
-    session.max(limits.and_then(|l| l.measure_checks()).unwrap_or(crate::users::Checks::Off))
+    let session = shown("measure_checks").and_then(|v| crate::users::Checks::of(&v));
+    session.max(limits.and_then(|l| l.measure_checks())).unwrap_or(crate::users::Checks::Notice)
 }
 
 /// A setting the current session set (`SHOW name`): one set `TO DEFAULT` is unset, as Postgres's is.
@@ -677,18 +677,18 @@ impl VisitorMut for Arguments {
 mod tests {
     use super::*;
 
-    /// `measure_checks` (semantic S3-7): with no session it is NOTICE, and the session's is the max of it and its role's, so
-    /// a role's OFF can't loosen NOTICE and an agent's ERROR can't be set off by a session.
+    /// `measure_checks` (semantic S3-7): NOTICE where neither the session nor the role says, else the strictest of the two,
+    /// so an agent's ERROR can't be set off by a session.
     #[test]
     fn measure_checks_is_the_strictest_of_the_session_and_the_role() {
         use crate::users::{Checks, Limits};
         let role = |c: Option<Checks>| Limits { measure_checks: c, ..Default::default() };
         assert_eq!(measure_checks(None), Checks::Notice, "no session, no role: the default");
-        assert_eq!(measure_checks(Some(&role(Some(Checks::Off)))), Checks::Notice);
+        assert_eq!(measure_checks(Some(&role(Some(Checks::Off)))), Checks::Off, "a role that says OFF, and no SET");
         assert_eq!(measure_checks(Some(&role(Some(Checks::Error)))), Checks::Error);
         let agent = Limits { to_branch: Some(true), ..Default::default() };
         assert_eq!(measure_checks(Some(&agent)), Checks::Error, "an agent's errors by default");
-        assert_eq!(measure_checks(Some(&Limits { to_branch: Some(true), measure_checks: Some(Checks::Off), ..Default::default() })), Checks::Notice);
+        assert_eq!(measure_checks(Some(&Limits { to_branch: Some(true), measure_checks: Some(Checks::Off), ..Default::default() })), Checks::Off, "an agent's role that says no to the default");
     }
 
     /// A session takes no other role or user by the setting's name either, as SET ROLE and SET SESSION AUTHORIZATION refuse
