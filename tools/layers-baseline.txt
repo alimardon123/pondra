@@ -74,6 +74,7 @@ flight -> log
 flight -> oom
 flight -> pages
 flight -> panics
+flight -> path
 flight -> query
 flight -> returning
 flight -> rights
@@ -279,6 +280,7 @@ server -> origins  2
 server -> page_records
 server -> pages
 server -> panics
+server -> path
 server -> protect
 server -> python  10
 server -> query
