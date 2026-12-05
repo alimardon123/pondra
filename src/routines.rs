@@ -996,12 +996,20 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
             crate::set::Done::Said(kind) => Ok(Answer::done(j!({"command": kind.words()})).kinded(kind, None)),
             crate::set::Done::Run(sql) => {
                 let sql = expand(&app.lake, &sql, &who.scope).await?; // (as if sent: a `pondra.diff_steps` call its PREPARE left is answered in this statement, `diff::rewrite`)
-                Box::pin(one_of(app, &sql, who, job)).await
+                // (the statement it runs meets the transaction's gate as one sent does, which saw only the EXECUTE: READ
+                // COMMITTED's newest commit, and a write word refused under READ ONLY or `default_transaction_read_only`, 25006,
+                // as the Postgres door's chain gated it; and a prepared locking read locks, `one_or_locked`: DataFusion's plan
+                // ignores FOR UPDATE)
+                crate::txn::gate(&app.lake, &sql)?;
+                Box::pin(one_or_locked(app, &sql, who, job)).await
             }
         };
     }
-    if let Some(steps) = Box::pin(steps(app, sql, who.clone())).await? {
-        return Box::pin(run_steps(app, steps, who, job)).await; // (several statements: an ALTER's actions, a DROP's views)
+    if takes_apart(sql) {
+        // (its first word first: any other statement builds no `steps` future and clones no `Who` here, S3)
+        if let Some(steps) = Box::pin(steps(app, sql, who.clone())).await? {
+            return Box::pin(run_steps(app, steps, who, job)).await; // (several statements: an ALTER's actions, a DROP's views)
+        }
     }
     if let Some(w) = crate::with_writes::of(sql) {
         let w = w?;
@@ -1014,7 +1022,7 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
     }
     if let Some(stmt) = crate::write::parse(sql) {
         crate::rights::may_run(who.role, &stmt)?;
-        crate::history::parsed(&stmt); // (as pg.rs's `run` does: the history writer then doesn't parse the text again)
+        crate::history::parsed(&stmt); // (the history writer then doesn't parse the text again: `history::touched`)
         let kind = stmt.kind(sql);
         return Ok(Answer::done(crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?).kinded(kind, None));
     }
@@ -1071,12 +1079,18 @@ fn verb(sql: &str) -> &str {
     crate::text::first_word(sql).split_whitespace().next().unwrap_or_default()
 }
 
+/// Might `steps` take `sql` apart: an ALTER or a DROP, by its first word (`several`, `one_of`)? Nothing allocated, so
+/// any other statement pays nothing more.
+fn takes_apart(sql: &str) -> bool {
+    let v = verb(sql);
+    v.eq_ignore_ascii_case("alter") || v.eq_ignore_ascii_case("drop")
+}
+
 /// Whether `steps` takes `sql` apart: an ALTER TABLE with several actions, a DROP with CASCADE. The
 /// fast path of `statement::run` (a statement `write::parse` doesn't know, sent to the query path)
 /// leaves these to `one_of`; the first word is looked at first, so other statements pay nothing.
 pub fn several(sql: &str) -> bool {
-    let word = verb(sql);
-    if !(word.eq_ignore_ascii_case("alter") || word.eq_ignore_ascii_case("drop")) {
+    if !takes_apart(sql) {
         return false;
     }
     match Parser::parse_sql(&GenericDialect {}, sql).as_deref() {
