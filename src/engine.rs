@@ -9,7 +9,7 @@ use crate::clock::Instant;
 use datafusion::common::{internal_err, DFSchema, Result};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::SessionStateBuilder;
-use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawFieldAccessExpr};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::physical_plan::analyze::AnalyzeExec;
@@ -218,13 +218,13 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         #[cfg(feature = "vortex")]
         r.section_mut::<crate::file_formats::FileFormats>().add(&crate::file_formats::vortex::VORTEX); // (and Vortex's, in a build with its feature)
         r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of); // (a JSON or CSV answer shows it as text)
-        r.section_mut::<crate::answer::Agent>().set(crate::objects::sql_type, crate::set::agent_budget); // (`?format=agent`: a column's SQL type, the session's byte budget)
+        r.section_mut::<crate::answer::Agent>().set(crate::set::agent_budget); // (`?format=agent`: the session's byte budget)
         let passes = r.section_mut::<crate::passes::Passes>();
         for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::diff::pass(), crate::past_names::pass(), crate::text::types_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass()].into_iter().chain(crate::friendly::passes()) {
             passes.add(p);
         }
-        let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: `pondra.diff`, inline meaning's place, the expander, DuckDB's forms)
-        for p in [crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::friendly::tree_pass()] {
+        let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: `pondra.diff`, inline meaning's place, the expander, DuckDB's forms, a query wrapped whole keeping its order, a subquery AT (…))
+        for p in [crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::friendly::tree_pass(), crate::wrap_order::tree_pass(), crate::past_names::tree_pass()] {
             trees.add(p);
         }
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "functions", columns: FUNCTION_COLUMNS, rows: crate::lists::Rows::Built(functions) });
@@ -276,6 +276,8 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::users::Turns>();
             states.add::<crate::users::Memory>();
             states.add::<crate::temp::Sessions>();
+            states.add::<crate::follow::Reads>();
+            states.add::<crate::follow::Watched>();
             states.add::<crate::tier::Rounds>();
             states.add::<crate::guard::Seen>();
             states.add::<crate::auth::Guesses>();
@@ -304,6 +306,8 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         }
         #[cfg(feature = "lake")] // (what the catalog keeps with its entries: the folders each table uses)
         r.section_mut::<crate::store::CatalogHooks>().add(crate::ddl::folder_hook());
+        #[cfg(feature = "lake")] // (who reads each object: the views and tasks that name it, `ddl::readers`)
+        r.section_mut::<crate::store::CatalogHooks>().add(crate::ddl::depends_hook());
         #[cfg(feature = "lake")] // (what the log's commits call: a view's rows, derived as its sources' are packed)
         r.section_mut::<crate::log::CommitHooks>().add(crate::views::hook());
     },
@@ -437,6 +441,10 @@ struct NullConcat;
 
 impl ExprPlanner for NullConcat {
     fn plan_binary_op(&self, mut e: RawBinaryExpr, schema: &DFSchema) -> Result<PlannerResult<RawBinaryExpr>> {
+        // (Postgres's and DuckDB's `^@`, starts with: DataFusion's `starts_with`, which its SQL has no operator for)
+        if matches!(e.op, BinaryOperator::PGStartsWith) {
+            return Ok(PlannerResult::Planned(datafusion::functions::string::expr_fn::starts_with(e.left, e.right)));
+        }
         let null = |x: &Expr| x.get_type(schema).is_ok_and(|t| t == DataType::Null);
         if matches!(e.op, BinaryOperator::StringConcat) && null(&e.left) && null(&e.right) {
             e.left = datafusion::logical_expr::cast(e.left, DataType::Utf8);
@@ -461,6 +469,30 @@ impl ExprPlanner for Substrings {
     // (DataFusion passes `(string, substring)`, which is strpos's order)
     fn plan_position(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
         Ok(PlannerResult::Planned(crate::pg_bytea::strpos().call(args)))
+    }
+
+    /// DuckDB's `'hello'[1]` and `'hello'[2:3]`: a string's characters by place, as a list's are, from 1 (from the end
+    /// where negative), both ends in; a JSON column's subscripts are `pg_json`'s, a list's DataFusion's.
+    fn plan_field_access(&self, e: RawFieldAccessExpr, schema: &DFSchema) -> Result<PlannerResult<RawFieldAccessExpr>> {
+        use datafusion::functions::unicode::expr_fn::character_length;
+        use datafusion::logical_expr::{lit, when, GetFieldAccess};
+        let text = e.expr.to_field(schema).is_ok_and(|(_, f)| {
+            matches!(f.data_type(), DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8)
+                && !f.metadata().get(crate::column_types::MARK).is_some_and(|m| matches!(m.as_str(), "json" | "jsonb"))
+        });
+        let (s, access) = (e.expr, e.field_access);
+        if !text || matches!(access, GetFieldAccess::NamedStructField { .. }) {
+            return Ok(PlannerResult::Original(RawFieldAccessExpr { expr: s, field_access: access }));
+        }
+        let place = |k: Expr| when(k.clone().lt(lit(0)), character_length(s.clone()) + k.clone() + lit(1)).otherwise(k);
+        let (from, to) = match access {
+            GetFieldAccess::ListIndex { key } => (place(*key.clone()), place(*key)),
+            GetFieldAccess::ListRange { start, stop, .. } => (place(*start), place(*stop)),
+            GetFieldAccess::NamedStructField { .. } => unreachable!(),
+        };
+        let from = datafusion::functions::core::expr_fn::greatest(vec![from?, lit(1)]);
+        let count = datafusion::functions::core::expr_fn::greatest(vec![to? - from.clone() + lit(1), lit(0)]);
+        Ok(PlannerResult::Planned(substr().call(vec![s, from, count])))
     }
 }
 
@@ -611,7 +643,11 @@ pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&
         Some(stmt) => state.statement_to_plan(stmt).await,
         None => state.create_logical_plan(sql).await,
     }
-    .map_err(|e| crate::pattern::reworded(crate::rights::said(e), sql))
+    .map_err(|e| {
+        // (an unknown function's hint, Pondra's: `dialect_fns::hinted`)
+        let names = state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys());
+        crate::pattern::reworded(crate::rights::said(crate::dialect_fns::hinted(e, names.map(String::as_str))), sql)
+    })
 }
 
 /// Where DataFusion's planner says `e` stood in the text it planned: the line and column (both from 1, the column in
@@ -773,9 +809,10 @@ type Pool = Arc<dyn datafusion::execution::memory_pool::MemoryPool>;
 
 #[cfg(feature = "lake")]
 impl crate::store::Lake {
-    /// A fresh SQL session on the shared runtime, in its node's partitions (`Lake::partitions`).
+    /// A fresh SQL session on the shared runtime, in its node's partitions (`Lake::partitions`), or a share of them in a
+    /// slice of background work beside the foreground (`pace::partitions`).
     pub fn session(&self) -> SessionContext {
-        self.session_with(self.partitions())
+        self.session_with(crate::pace::partitions(self.partitions()))
     }
 
     /// A session with a fixed number of partitions: 1 for point lookups, where splitting the work

@@ -714,6 +714,20 @@ pub async fn execute_task(lake: &Lake, name: &str, params: HashMap<String, serde
     Ok(serde_json::json!({"task": name, "run": format!("task-{name}-{at}")}))
 }
 
+/// A materialized view's `AFTER` (M17, `rerun::run_all`): the latest run of `tasks`' graph (its tick, ms) that each of them
+/// ended well in. None while one hasn't, or they are in different runs yet.
+pub async fn ended_well(lake: &Lake, tasks: &[String]) -> Result<Option<u64>> {
+    let mut at = None;
+    for a in tasks {
+        let Some(t) = lake.cat.get::<Tick>(&tick_key(a)).await?.filter(Tick::passed) else { return Ok(None) };
+        match at {
+            Some(b) if b != t.at => return Ok(None),
+            _ => at = Some(t.at),
+        }
+    }
+    Ok(at)
+}
+
 /// Leader: `ALTER TASK name SUSPEND | RESUME`.
 pub async fn alter_task(lake: &Lake, name: &str, suspended: bool) -> Result<serde_json::Value> {
     let name = crate::ddl::local(lake, name).with_context(|| format!("{name}: not this lake's"))?;
@@ -740,6 +754,23 @@ fn roots(all: &HashMap<String, Task>, name: &str, task: &Task, seen: &mut Vec<St
     Ok(out)
 }
 
+/// The one schedule that the tasks `after` start from, through what they follow (`roots`): refused (42P17) unless there is
+/// exactly one, as they would never run in one graph's run. Nothing to check when `after` is empty.
+pub(crate) fn one_start(all: &HashMap<String, Task>, after: &[String]) -> Result<()> {
+    if after.is_empty() {
+        return Ok(());
+    }
+    let mut graphs = HashSet::new();
+    for a in after {
+        let t = all.get(a).with_context(|| format!("AFTER {a}: no task {a}"))?;
+        graphs.extend(roots(all, a, t, &mut vec![])?);
+    }
+    if graphs.len() != 1 {
+        return Err(crate::codes::coded("42P17", format!("AFTER: those tasks start from {} different schedules, so they never run in one graph's run", graphs.len())));
+    }
+    Ok(())
+}
+
 /// Leader: keep a task (`ddl::apply`); its first tick is the first after now.
 pub async fn create_task(lake: &Lake, name: &str, mut task: Task, replace: bool) -> Result<serde_json::Value> {
     let name = crate::ddl::new_name(lake, name).await?;
@@ -756,8 +787,7 @@ pub async fn create_task(lake: &Lake, name: &str, mut task: Task, replace: bool)
         *a = crate::ddl::local(lake, a).with_context(|| format!("AFTER {a}: not this lake's"))?;
     }
     all.insert(name.clone(), task.clone());
-    let graphs = roots(&all, &name, &task, &mut vec![])?;
-    ensure!(graphs.len() == 1, "AFTER: those tasks start from {} different schedules, so they never run in one graph's run", graphs.len());
+    one_start(&all, &task.after)?;
     for (other, t) in all.iter().filter(|(n, t)| **n != name && t.after.contains(&name)) {
         roots(&all, other, t, &mut vec![])?; // (replaced: what follows it still has one start, no loop)
     }
@@ -783,6 +813,10 @@ pub async fn drop_task(lake: &Lake, name: &str, if_exists: bool) -> Result<serde
     if scheduled {
         if let Some((f, _)) = tasks(lake).await?.iter().find(|(_, t)| t.after.contains(&name)) {
             bail!("task {f} runs after {name}: drop {f} first, or make it again without it");
+        }
+        let views = lake.cat.scan::<crate::views::View>("v/", "v0").await?;
+        if let Some((v, _)) = views.iter().find(|(_, v)| v.rerun.as_ref().is_some_and(|r| r.moves.after.contains(&name))) {
+            bail!("materialized view {} runs after {name}: drop it first, or make it again without AFTER {name}", &v[2..]);
         }
         // (kept to be undropped with its last tick: back, it runs as a resumed task does, from where it was)
         let keys = [task_key(&name), tick_key(&name)];
@@ -953,18 +987,18 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick) {
 /// `pondra.result('t')` in a task's SQL: what task `t` gave in the same run of the graph (NULL if
 /// it gave nothing, or hasn't run in it), put in as its value.
 async fn results(lake: &Lake, sql: &str, at: u64) -> String {
-    static RESULT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\.result\s*\(\s*'((?:[^']|'')*)'\s*\)").expect("a regex"));
+    use datafusion::sql::sqlparser::tokenizer::Token;
     let (mut out, mut from) = (String::new(), 0);
-    for c in RESULT.captures_iter(sql) {
-        let m = c.get(0).expect("a match");
-        let name = c[1].replace("''", "'");
+    for (span, args) in crate::find::calls_of(sql, "result") {
+        let [Token::SingleQuotedString(name)] = &args[..] else { continue }; // (another shape: left as written)
+        let name = name.clone();
         let name = crate::ddl::local(lake, &name).unwrap_or(name);
         let tick = lake.cat.get::<Tick>(&tick_key(&name)).await.ok().flatten();
         let trusted = |t: &Tick| !crate::ext::owner() || owners(lake, t.owner.as_deref(), &t.what(&name)); // (an owner's run reads only the owner's results)
         let value = tick.filter(|t| t.at == at && t.done && trusted(t)).and_then(|t| t.result).unwrap_or_else(|| "NULL".into());
-        out.push_str(&sql[from..m.start()]);
+        out.push_str(&sql[from..span.start]);
         out.push_str(&format!("({value})"));
-        from = m.end();
+        from = span.end;
     }
     out.push_str(&sql[from..]);
     out
@@ -1142,7 +1176,7 @@ pub fn next_after(e: &Every, t: u64) -> u64 {
 }
 
 /// The latest tick in (after, now], if any.
-fn latest(e: &Every, after: u64, now: u64) -> Option<u64> {
+pub(crate) fn latest(e: &Every, after: u64, now: u64) -> Option<u64> {
     if let Every::Seconds(s) = e {
         let t = now / (s * 1000) * s * 1000;
         return (t > after).then_some(t);
@@ -1361,6 +1395,27 @@ mod tests {
         // (the schedule text refuses what it doesn't know: room for event triggers, kept free)
         assert!(every("on files drop/").is_err());
         assert!(every("on change raw.orders").is_err());
+    }
+
+    #[test]
+    fn one_start_takes_one_schedule_and_refuses_two() {
+        let task = |schedule: &str, after: &[&str]| Task { schedule: schedule.into(), sql: "SELECT 1".into(), after: after.iter().map(|a| a.to_string()).collect(), ..Default::default() };
+        // (a and b are scheduled, c follows a, d follows a and b, f and g follow each other)
+        let all: HashMap<String, Task> = [("a", task("1 hour", &[])), ("b", task("1 day", &[])), ("c", task("", &["a"])), ("d", task("", &["a", "b"])), ("f", task("", &["g"])), ("g", task("", &["f"]))]
+            .into_iter()
+            .map(|(n, t)| (n.to_string(), t))
+            .collect();
+        let names = |ns: &[&str]| ns.iter().map(|n| n.to_string()).collect::<Vec<String>>();
+        assert!(one_start(&all, &names(&["c"])).is_ok(), "one root");
+        assert!(one_start(&all, &names(&["a", "c"])).is_ok(), "the same root twice is one");
+        assert!(one_start(&all, &[]).is_ok(), "nothing to follow");
+        for after in [vec!["a", "b"], vec!["d"], vec!["c", "b"]] {
+            let e = one_start(&all, &names(&after)).unwrap_err();
+            assert!(e.to_string().contains("2 different schedules"), "{after:?}: {e}");
+            assert_eq!(crate::codes::of(&e).to_string(), "42P17", "{after:?}");
+        }
+        assert!(one_start(&all, &names(&["f"])).unwrap_err().to_string().contains("follow itself"), "a loop");
+        assert!(one_start(&all, &names(&["nobody"])).unwrap_err().to_string().contains("no task nobody"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

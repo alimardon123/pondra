@@ -704,6 +704,34 @@ fn whole(arrays: Vec<ArrayRef>) -> Vec<ArrayRef> {
     datas.iter().map(|d| make_array(rebuild(d, &piece))).collect()
 }
 
+/// Whether `files` hold `column` in about its order: each batch's range is on average at most an eighth of the
+/// column's own (a table written in date order, a key loaded sorted), so a narrow range of it rules most batches out.
+fn in_order(files: &[Held], column: &str) -> bool {
+    let (mut lo, mut hi, mut widths, mut n) = (f64::INFINITY, f64::NEG_INFINITY, 0.0, 0usize);
+    for file in files {
+        let Some(r) = file.ranges.get(column) else { return false };
+        let (Some(mins), Some(maxes)) = (numbers(&r[0]), numbers(&r[1])) else { return false };
+        for (a, b) in mins.iter().zip(maxes.iter()) {
+            if let (Some(a), Some(b)) = (a, b) {
+                (lo, hi, widths, n) = (lo.min(a), hi.max(b), widths + (b - a), n + 1);
+            }
+        }
+    }
+    n > 1 && hi > lo && widths / n as f64 <= (hi - lo) / 8.0
+}
+
+/// A column's ranges as numbers (`ranges` keeps integers, dates and times).
+fn numbers(a: &ArrayRef) -> Option<datafusion::arrow::array::Float64Array> {
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::compute::cast;
+    let wide = match a.data_type() {
+        DataType::Date32 => cast(a, &DataType::Int32).ok()?,
+        t if t.is_temporal() => cast(a, &DataType::Int64).ok()?,
+        _ => a.clone(),
+    };
+    Some(cast(&wide, &DataType::Float64).ok()?.as_primitive::<datafusion::arrow::datatypes::Float64Type>().clone())
+}
+
 /// Each batch's least and greatest value, for a column whose order can rule a batch out: not
 /// floats (a NaN sorts apart, invariant 65) or strings (rarely in order, and costly to keep).
 fn ranges(arrays: &[ArrayRef]) -> Option<Ranges> {
@@ -830,7 +858,7 @@ impl TableProvider for HotFiles {
         // last copy of those files goes, with the query's plan. Here the scan lets go of its own copy.
         let (go, gate) = tokio::sync::oneshot::channel::<()>();
         let gate: LoadGate = futures::FutureExt::shared(gate);
-        let holder = Arc::new(Gate(go));
+        let holder = Arc::new(Gate::new(go));
         if !planned.is_empty() {
             // (planned from their entries: no footer is read to plan, and the opener reads each one it decodes)
             let table = crate::scan::own(|p| self.lake.full(p), &planned, &self.schema).map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
@@ -882,8 +910,29 @@ type LoadGate = futures::future::Shared<tokio::sync::oneshot::Receiver<()>>;
 
 /// The sender a scan's loads wait for. Each file of the scan's plan holds an `Arc` of it (`gated`), so it goes when the
 /// last of those files goes: with the query's plan, after its streams have ended, or when an EXPLAIN or a failed query
-/// drops the plan.
-struct Gate(#[allow(dead_code)] tokio::sync::oneshot::Sender<()>); // (held, never read: its drop is the signal)
+/// drops the plan. A plan kept past its query lets it go sooner (`open_gates`).
+struct Gate(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>); // (held, never sent on: its going is the signal)
+
+impl Gate {
+    fn new(go: tokio::sync::oneshot::Sender<()>) -> Gate { Gate(std::sync::Mutex::new(Some(go))) }
+
+    /// Let the loads go now, whoever still holds the plan.
+    fn open(&self) { drop(self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()); }
+}
+
+/// Let the loads of every scan in `plan` go (`Gate::open`), the plan kept. A spread query's member keeps its job's plan
+/// for a while after its last step ran there, for a step run again or a stand-in (`spmd::Job`), and the share of its
+/// files its scans had started to load waited until the job was forgotten, 30 s to a minute later: a query run again
+/// within that read its share from its files on every member but the coordinator (GCP 12-02, TPC-H q19 on 3 nodes: two
+/// members read 22 row groups of lineitem from files on the fourth run, the coordinator none).
+pub(crate) fn open_gates(plan: &Arc<dyn ExecutionPlan>) {
+    let _ = plan.apply(|node| {
+        if let Some(config) = node.downcast_ref::<DataSourceExec>().and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>()) {
+            config.file_groups.iter().flat_map(|g| g.iter()).filter_map(|f| f.extension::<Arc<Gate>>()).for_each(|g| g.open());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+}
 
 /// A file a scan reads as Parquet: no lineage, and no deleted rows to drop (`deletes`: the table's rows are read
 /// without them, as a keyed table's are not).
@@ -1003,6 +1052,11 @@ struct HotSource {
     pruning: Arc<std::sync::OnceLock<Option<Arc<PruningPredicate>>>>,
     /// Its node's counters: the batches its scans skip are counted there (`Metrics::hot_skipped`).
     metrics: Arc<crate::metrics::Metrics>,
+    /// The dynamic filters pushed in that a column of theirs could skip batches by (`shows`): the plan is shown them
+    /// (`apply_expressions`), so the join making one fills it.
+    shown: Arc<Vec<Arc<dyn PhysicalExpr>>>,
+    /// Whether the batches hold a column in about its order (`in_order`), by name, once worked out: the copies share it.
+    ordered: Arc<Mutex<HashMap<String, bool>>>,
 }
 
 impl HotSource {
@@ -1022,7 +1076,19 @@ impl HotSource {
             known,
             pruning: Default::default(),
             metrics,
+            shown: Default::default(),
+            ordered: Default::default(),
         }
+    }
+
+    /// Whether a join filling `filter`, a dynamic filter pushed in, may rule batches out by their ranges: a column of
+    /// its keys is held in about its order (`in_order`), so a narrow range of the keys is a few of the batches.
+    fn shows(&self, filter: &Arc<dyn PhysicalExpr>) -> bool {
+        DynamicFilterTracking::classify(filter).contains_dynamic_filter()
+            && datafusion::physical_expr::utils::collect_columns(filter).iter().any(|c| {
+                let mut ordered = self.ordered.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                *ordered.entry(c.name().to_string()).or_insert_with(|| in_order(&self.files, c.name()))
+            })
     }
 
     /// The scan's columns the source reads: its projection, or all of them.
@@ -1040,6 +1106,9 @@ pub(crate) fn identity(source: &dyn DataSource) -> Option<String> {
     let predicate = s.predicate.as_ref().map(|p| p.to_string());
     Some(format!("hot {held:?} {:?} {:?} {predicate:?}", s.parts, s.fetch))
 }
+
+/// The filter pushed into a hot scan, as text (`Some(None)`: none); None for a source that isn't one (`chosen::scan`).
+pub(crate) fn filter(source: &dyn DataSource) -> Option<Option<String>> { source.downcast_ref::<HotSource>().map(|s| s.predicate.as_ref().map(|p| p.to_string())) }
 
 impl std::fmt::Debug for HotSource {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "HotSource({} partitions)", self.parts.len()) }
@@ -1221,13 +1290,22 @@ impl DataSource for HotSource {
         if useful.is_empty() {
             return Ok(FilterPushdownPropagation::with_parent_pushdown_result(below));
         }
+        let shown: Vec<_> = self.shown.iter().cloned().chain(useful.iter().filter(|f| self.shows(f)).cloned()).collect();
         let predicate = datafusion::physical_expr::conjunction(self.predicate.iter().cloned().chain(useful));
-        Ok(FilterPushdownPropagation::with_parent_pushdown_result(below).with_updated_node(Arc::new(HotSource { predicate: Some(predicate), pruning: Default::default(), ..self.clone() }) as Arc<dyn DataSource>))
+        Ok(FilterPushdownPropagation::with_parent_pushdown_result(below).with_updated_node(Arc::new(HotSource { predicate: Some(predicate), pruning: Default::default(), shown: Arc::new(shown), ..self.clone() }) as Arc<dyn DataSource>))
     }
-    fn apply_expressions(&self, _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>) -> datafusion::error::Result<TreeNodeRecursion> {
-        // (the predicate isn't shown: a join or an aggregate builds its dynamic filter only for a
-        // plan below it that shows it, and building a join's cost TPC-H from memory a tenth, for
-        // batches a key range never rules out; a top-N keeps its bound up whoever reads it)
+    fn apply_expressions(&self, f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>) -> datafusion::error::Result<TreeNodeRecursion> {
+        // Only the dynamic filters whose keys' ranges may skip batches are shown: a join or an aggregate builds its
+        // dynamic filter only for a plan below it that shows it, and building every join's cost TPC-H from memory a
+        // tenth, for batches a key range never rules out (a top-N keeps its bound up whoever reads it). Hidden, the
+        // join's filter on a column held in order never filled: TPC-DS q72's inventory, held in date order, was read
+        // whole past a join that keeps one year of its five (44.4 M rows of a member's 44.4 M, where Parquet's row
+        // groups skipped to 8.4 M: GCP 12-05, SF10 on 3 nodes, the query 1.9 s cold and 2.5-3.2 s once its columns were held).
+        for e in self.shown.iter() {
+            if f(e)? == TreeNodeRecursion::Stop {
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
         Ok(TreeNodeRecursion::Continue)
     }
 }
@@ -1791,6 +1869,50 @@ mod tests {
         assert_eq!(metrics.hot_skipped.load(std::sync::atomic::Ordering::Relaxed), 3, "the three batches skipped, counted on the source's node");
     }
 
+    /// A join's keys skip the batches of a hot column held in their order, as Parquet's row groups do: the source shows
+    /// the join's dynamic filter on such a column (`HotSource::shows`), so the join fills it, and the batches its range
+    /// rules out are skipped. Hidden, the filter stayed empty and every batch was read (TPC-DS q72's inventory, held in
+    /// date order: 44.4 M rows a member, where Parquet read 8.4 M). A column whose every batch spans its whole range is
+    /// not shown: its batches can't be ruled out, and the join builds no filter for it.
+    #[tokio::test]
+    async fn a_joins_keys_skip_the_batches_of_a_column_held_in_order() -> Result<()> {
+        use datafusion::catalog::{Session, TableProvider};
+        use datafusion::datasource::{MemTable, TableType};
+        #[derive(Debug)]
+        struct Table(HotSource);
+        #[async_trait::async_trait]
+        impl TableProvider for Table {
+            fn schema(&self) -> SchemaRef { self.0.schema.clone() }
+            fn table_type(&self) -> TableType { TableType::Base }
+            async fn scan(&self, _: &dyn Session, _: Option<&Vec<usize>>, _: &[datafusion::prelude::Expr], _: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+                Ok(DataSourceExec::from_data_source(self.0.clone()))
+            }
+        }
+        // Sixty-four batches of a thousand keys: in order (0..1000, 1000..2000, ...), or each batch's keys spread over all
+        // 64,000 (the same keys, dealt by a stride).
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let held = |key: &dyn Fn(i64) -> i64| {
+            let arrays: Vec<ArrayRef> = (0..64i64).map(|b| Arc::new(Int64Array::from_iter_values((b * 1000..b * 1000 + 1000).map(key))) as ArrayRef).collect();
+            let ranges_of = HashMap::from([("k".to_string(), ranges(&arrays).expect("a range for k"))]);
+            vec![Held { columns: vec![Arc::new(arrays)], rows: Arc::new(vec![1000; 64]), ranges: Arc::new(ranges_of) }]
+        };
+        let small = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(5000..5010))])?;
+        for (name, files, skipped) in [("in order", held(&|k| k), true), ("spread", held(&|k| k * 7919 % 64_000), false)] {
+            let metrics: Arc<crate::metrics::Metrics> = Default::default();
+            let ctx = datafusion::prelude::SessionContext::new();
+            ctx.register_table("big", Arc::new(Table(HotSource::new(schema.clone(), files, 2, Default::default(), metrics.clone()))))?;
+            ctx.register_table("small", Arc::new(MemTable::try_new(schema.clone(), vec![vec![small.clone()]])?))?;
+            let n = ctx.sql("SELECT count(*) AS n FROM big JOIN small USING (k)").await?.collect().await?;
+            assert_eq!(n[0].column(0).as_primitive::<Int64Type>().value(0), 10, "{name}: the join's ten keys");
+            let skips = metrics.hot_skipped.load(std::sync::atomic::Ordering::Relaxed);
+            match skipped {
+                true => assert_eq!(skips, 63, "{name}: every batch but the one holding 5000..5010 skipped"),
+                false => assert_eq!(skips, 0, "{name}: no batch to skip"),
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn gated_holds_a_scans_loads_until_the_last_copy_of_its_plan_goes() {
         use datafusion::datasource::physical_plan::ParquetSource;
@@ -1805,7 +1927,7 @@ mod tests {
         let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(ParquetSource::new(schema))).with_file_groups(groups).build();
         let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
         let (go, mut wait) = tokio::sync::oneshot::channel::<()>();
-        let gate = Arc::new(Gate(go));
+        let gate = Arc::new(Gate::new(go));
         let tagged = gated(plan.clone(), &gate).unwrap();
         drop(gate);
 
@@ -1822,5 +1944,17 @@ mod tests {
         assert!(matches!(wait.try_recv(), Err(TryRecvError::Empty)));
         drop(tagged);
         assert!(matches!(wait.try_recv(), Err(TryRecvError::Closed)));
+
+        // A plan kept past its query (a spread member's job) lets its loads go when told, though still held.
+        let groups = vec![FileGroup::new(vec![datafusion::datasource::listing::PartitionedFile::new("a.parquet", 10)])];
+        let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(ParquetSource::new(Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, false)]))))).with_file_groups(groups).build();
+        let (go, mut wait) = tokio::sync::oneshot::channel::<()>();
+        let gate = Arc::new(Gate::new(go));
+        let kept = gated(DataSourceExec::from_data_source(config), &gate).unwrap();
+        drop(gate);
+        assert!(matches!(wait.try_recv(), Err(TryRecvError::Empty)));
+        open_gates(&kept);
+        assert!(matches!(wait.try_recv(), Err(TryRecvError::Closed)), "let go with the plan still held");
+        drop(kept);
     }
 }

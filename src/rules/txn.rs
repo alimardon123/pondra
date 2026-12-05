@@ -120,8 +120,26 @@ pub fn ddl_pending(name: &str) -> anyhow::Error {
 }
 
 /// The notice DDL in a transaction sends once it has run (ADR-067 §8): it ran as a commit of its own.
+/// The notice for a transaction's write to `table`, a table it renamed (`txn::renamed_first`): what it ran at once first (`ran`,
+/// "the RENAME of a to b, …").
+pub fn ran_before_write(table: &str, ran: &str) -> String {
+    format!("{ran} ran at once before this write to {table}, which this transaction made or renamed: ROLLBACK won't undo it")
+}
+
+/// The notice for a transaction's ALTER of `table`, a table its CREATE TABLE made under a hidden name and it then wrote
+/// (`txn::named_if_written`): what it ran at once first.
+pub fn ran_before_alter(table: &str, ran: &str) -> String {
+    format!("{ran} ran at once before this ALTER of {table}, which this transaction made and wrote: ROLLBACK won't undo it")
+}
+
 pub fn ran_at_once(word: &str) -> String {
     format!("{word} ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it")
+}
+
+/// The notice for an agent's write to its branch in a transaction (`txn::on_branch`, step 6 piece 6d-2 D): it ran as a commit
+/// of its own.
+pub fn branch_at_once(word: &str, table: &str) -> String {
+    format!("{word} into {table} ran at once: a transaction here doesn't keep its branch's rows yet, and ROLLBACK won't undo it")
 }
 
 /// The words Postgres names a write by in 25006: None for a statement that reads. (Its text, before the parse.)

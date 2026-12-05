@@ -165,18 +165,41 @@ n
 
 The order sent after `DETACH` (id 7) isn't in `eu_orders`: only the three eu orders it held.
 
+## The newest row per key (SCD type 1)
+
+A materialized view with a key and no SCD type keeps each key's newest row of its query: the
+latest click of each user, each customer as the change log last said. Newest by `sequence_by` when
+you give it (a row that arrives late stays behind a newer one), else by the commit that changed the
+row. A key that leaves the query's answer (a `DELETE`, a row filtered out) leaves the view, and the
+row before it comes back if there is one. `delete_when` names a column (or a condition) that ends a
+key when its newest row holds it, as a change log's delete does; that column isn't kept.
+
+```sql
+CREATE TABLE clicks (u VARCHAR, page VARCHAR, ts BIGINT);
+CREATE MATERIALIZED VIEW last_click (PRIMARY KEY (u)) WITH (sequence_by = ts) AS
+  SELECT u, page, ts FROM clicks;
+INSERT INTO clicks VALUES ('ann', 'home', 10), ('ann', 'cart', 20), ('bo', 'home', 5);
+INSERT INTO clicks VALUES ('ann', 'late', 15);      -- older than 'cart': ann stays at 'cart'
+SELECT * FROM last_click ORDER BY u;                -- ann cart 20, bo home 5
+```
+
+Any query works, joins included. Over one table, rows only added keep the newest rows from the
+change, never reading the table again; a `DELETE` or an `UPDATE` works out the keys it touched;
+a join is run whole as it changes.
+
 ## History per key (SCD type 2)
 
 A history view keeps every version of each key as it arrives, and gives each its `__start_at` and
 `__end_at` when you read it: Databricks' `APPLY CHANGES … STORED AS SCD TYPE 2`, or a slowly
-changing dimension of type 2. Versions are put in order by `sequence_by` as they are read, so one
-that arrives late still lands in its place, and a version `delete_when` holds for ends its key's
-history without being shown.
+changing dimension of type 2. The key goes before `AS` as `(PRIMARY KEY (id))`, with
+`scd = 2`; versions are put in order by `sequence_by` as they are read, so one that arrives late
+still lands in its place, and a version `delete_when` holds for ends its key's history without
+being shown.
 
 ```sql
 CREATE TABLE customer_changes (id BIGINT, name VARCHAR, city VARCHAR, op VARCHAR, at BIGINT);
 INSERT INTO customer_changes VALUES (1, 'ann', 'paris', 'U', 1), (1, 'ann', 'rome', 'U', 3), (2, 'bob', 'nyc', 'U', 1);
-CREATE MATERIALIZED VIEW customers WITH (history = 'id', sequence_by = 'at', delete_when = 'op = ''D''')
+CREATE MATERIALIZED VIEW customers (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''')
   AS SELECT id, name, city, op, at FROM customer_changes;
 INSERT INTO customer_changes VALUES (1, 'ann', 'oslo', 'U', 2), (2, 'bob', NULL, 'D', 5);
 ```
@@ -195,6 +218,27 @@ The current version of each key is the one whose `__end_at` is NULL
 (`WHERE __end_at IS NULL`). The view's rows are worked out as it is read, so a materialized view
 can't follow it; a stored view can.
 
+### Versions from commits
+
+Without `sequence_by`, the view keeps a version of each key's row of any query from each commit
+that changed it, and its `__start_at` and `__end_at` are those commits' times. A commit that
+changes nothing the view shows opens no version. A key that leaves the answer ends its version, and
+one that comes back opens another. `track` names the columns whose change opens a version; a change
+to another column updates the current version in place. Its versions are stored, so a materialized
+view can follow it. `scd = 0` keeps each key's first row instead, until the key leaves.
+
+```sql
+CREATE TABLE members (id BIGINT, name VARCHAR, city VARCHAR);
+INSERT INTO members VALUES (1, 'ann', 'paris'), (2, 'bob', 'nyc');
+CREATE MATERIALIZED VIEW member_moves (PRIMARY KEY (id)) WITH (scd = 2, track = (city))
+  AS SELECT id, name, city FROM members;
+UPDATE members SET city = 'oslo' WHERE id = 1;      -- ann's paris ends, oslo begins
+UPDATE members SET name = 'bobby' WHERE id = 2;     -- not tracked: bob's version changes in place
+DELETE FROM members WHERE id = 1;                   -- ann's oslo ends
+SELECT id, name, city, __end_at IS NULL AS current FROM member_moves ORDER BY id, __start_at;
+-- 1 ann paris false, 1 ann oslo false, 2 bobby nyc true
+```
+
 ### A change log from elsewhere
 
 A change log copied out of another system is not a table of its rows: each of its rows is one
@@ -207,7 +251,7 @@ order the versions by the log's own sequence, and end a key at its delete:
 CREATE TABLE lb_accounts_history (id BIGINT, plan VARCHAR, _pg_change_type VARCHAR, _sort_by BIGINT);
 INSERT INTO lb_accounts_history VALUES (1, 'basic', 'insert', 1), (2, 'basic', 'insert', 1),
   (1, 'basic', 'update_preimage', 2), (1, 'pro', 'update_postimage', 2), (2, 'basic', 'delete', 3);
-CREATE MATERIALIZED VIEW accounts WITH (history = 'id', sequence_by = '_sort_by', delete_when = '_pg_change_type = ''delete''')
+CREATE MATERIALIZED VIEW accounts (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = _sort_by, delete_when = '_pg_change_type = ''delete''')
   AS SELECT id, plan, _pg_change_type, _sort_by FROM lb_accounts_history WHERE _pg_change_type <> 'update_preimage';
 ```
 
@@ -237,11 +281,11 @@ CREATE TABLE loyalty (customer_id BIGINT, tier VARCHAR, joined_at BIGINT);
 INSERT INTO crm VALUES (1, 'ann', 1), (2, 'bob', 1), (1, 'ann lee', 4);
 INSERT INTO address_loads VALUES (1, 'paris', 1), (2, 'nyc', 1), (1, 'paris', 2), (2, 'nyc', 2), (1, 'rome', 3), (2, 'nyc', 3);
 INSERT INTO loyalty VALUES (2, 'gold', 2);
-CREATE MATERIALIZED VIEW crm_history WITH (history = 'customer_id', sequence_by = 'updated_at')
+CREATE MATERIALIZED VIEW crm_history (PRIMARY KEY (customer_id)) WITH (scd = 2, sequence_by = updated_at)
   AS SELECT customer_id, name, updated_at FROM crm;
-CREATE MATERIALIZED VIEW address_history WITH (history = 'customer_id', sequence_by = 'loaded_at')
+CREATE MATERIALIZED VIEW address_history (PRIMARY KEY (customer_id)) WITH (scd = 2, sequence_by = loaded_at)
   AS SELECT customer_id, city, loaded_at FROM address_loads;
-CREATE MATERIALIZED VIEW loyalty_history WITH (history = 'customer_id', sequence_by = 'joined_at')
+CREATE MATERIALIZED VIEW loyalty_history (PRIMARY KEY (customer_id)) WITH (scd = 2, sequence_by = joined_at)
   AS SELECT customer_id, tier, joined_at FROM loyalty;
 ```
 

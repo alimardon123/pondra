@@ -194,15 +194,29 @@ impl VisitorMut for Found {
     type Break = anyhow::Error;
 
     /// `SELECT * FROM spark_sql('…')` alone is that query itself, so its ORDER BY holds (a subquery's sort is dropped, as
-    /// SQL does, and Spark may sort by a column it leaves out).
+    /// SQL does, and Spark may sort by a column it leaves out). A WITH before it, the names its text reads (pondra.spark's
+    /// `spark.sql('… {df} …', df=df)` and temporary views), stays the query's: its CTEs first, then the query's own.
     fn pre_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<Self::Break> {
         let SetExpr::Select(s) = q.body.as_ref() else { return ControlFlow::Continue(()) };
         let [from] = &s.from[..] else { return ControlFlow::Continue(()) };
-        if !from.joins.is_empty() || q.to_string() != format!("SELECT * FROM {}", from.relation) {
+        let bare = ast::Query { with: None, ..q.clone() };
+        if !from.joins.is_empty() || bare.to_string() != format!("SELECT * FROM {}", from.relation) {
             return ControlFlow::Continue(());
         }
         match self.query(&from.relation) {
-            Some(Ok(to)) => {
+            Some(Ok(mut to)) => {
+                if let Some(mut with) = q.with.take() {
+                    if let Some(own) = to.with.take() {
+                        let named = |w: &ast::With| w.cte_tables.iter().map(|c| c.alias.name.value.to_lowercase()).collect::<Vec<_>>();
+                        if named(&own).iter().any(|n| named(&with).contains(n)) {
+                            q.with = Some(with); // (a name both define: the query stays in its FROM, as before)
+                            return ControlFlow::Continue(());
+                        }
+                        with.recursive |= own.recursive;
+                        with.cte_tables.extend(own.cte_tables);
+                    }
+                    to.with = Some(with);
+                }
                 *q = to;
                 self.any = true;
                 ControlFlow::Continue(())
@@ -285,6 +299,13 @@ mod tests {
     #[test]
     fn a_languages_query_in_a_from_is_pondras() {
         assert_eq!(inline("SELECT * FROM spark_sql('SELECT a FROM t ORDER BY b')").unwrap(), "SELECT a FROM t ORDER BY b"); // (its sort holds)
+        // (and with a WITH before it, the frames and views its text reads: theirs first, then its own; a name both define keeps
+        // the query in its FROM)
+        assert_eq!(inline("WITH d AS (SELECT 1 AS a) SELECT * FROM spark_sql('SELECT a FROM d ORDER BY a DESC')").unwrap(), "WITH d AS (SELECT 1 AS a) SELECT a FROM d ORDER BY a DESC");
+        assert_eq!(inline("WITH d AS (SELECT 1 AS a) SELECT * FROM spark_sql('WITH e AS (SELECT a FROM d) SELECT a FROM e ORDER BY a')").unwrap(),
+            "WITH d AS (SELECT 1 AS a), e AS (SELECT a FROM d) SELECT a FROM e ORDER BY a");
+        assert_eq!(inline("WITH d AS (SELECT 1 AS a) SELECT * FROM spark_sql('WITH d AS (SELECT 2 AS a) SELECT a FROM d')").unwrap(),
+            "WITH d AS (SELECT 1 AS a) SELECT * FROM (WITH d AS (SELECT 2 AS a) SELECT a FROM d) AS spark_sql");
         assert_eq!(inline("SELECT a FROM spark_sql('SELECT a FROM t') s WHERE a > 1").unwrap(), "SELECT a FROM (SELECT a FROM t) s WHERE a > 1");
         assert_eq!(inline("SELECT a FROM SPARK_SQL('SELECT \"x\" AS a')").unwrap(), "SELECT a FROM (SELECT 'x' AS a) AS spark_sql");
         assert_eq!(inline("SELECT 'spark_sql' AS a").unwrap(), "SELECT 'spark_sql' AS a");
@@ -292,7 +313,8 @@ mod tests {
         assert_eq!(inline(r#"SELECT spark_expr('a / 2 AS h') AS h FROM t WHERE spark_expr('b = "x"')"#).unwrap(), "SELECT (spark_divide(a, 2)) AS h FROM t WHERE (b = 'x')");
         // (and in the session's time zone, its second string: `sparksql::statements_in`)
         assert_eq!(inline("SELECT spark_expr('year(ts)', 'PST') AS y FROM spark_sql('SELECT ts FROM t WHERE ts > TIMESTAMP ''2024-01-01''', 'PST') s").unwrap(),
-                   "SELECT (spark_year(spark_wall(ts, 'PST'))) AS y FROM (SELECT ts FROM t WHERE ts > spark_timestamp('2024-01-01', 'PST')) s");
+                   "SELECT (spark_year(spark_wall(ts, 'PST'))) AS y FROM (SELECT ts FROM t WHERE spark_compared(ts, spark_timestamp('2024-01-01', 'PST'), 'PST') > spark_timestamp('2024-01-01', 'PST')) s");
+        // (a column compared with a timestamp is read in the zone if it is text or a date: `spark_compared`, gone once planned)
         for (sql, said) in [
             ("SELECT * FROM spark_sql('INSERT INTO t SELECT 1')", "spark_sql takes a query (SELECT, WITH, VALUES)"),
             ("SELECT * FROM spark_sql('SELECT 1; SELECT 2')", "spark_sql takes one query, not 2"),

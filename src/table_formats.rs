@@ -218,6 +218,22 @@ pub fn refused(table: &str, f: &TableFormat, a: Ability) -> anyhow::Error {
     crate::codes::coded("0A000", format!("{table}: another engine's table ({}), of which Pondra takes {}; {}: not yet", f.name, takes.join(", "), a.said()))
 }
 
+/// The id a table's copy in `format` is known by (Iceberg's `table-uuid`, Delta's table id), made at its first version there
+/// and kept in its record from then on (`x/`, `i/`): a rename moves the record (`ddl::move_entry`), and a CREATE OR REPLACE
+/// keeps Iceberg's (`iceberg::reset`). It is worked out, not drawn, from where the lake is, the table's name and when it was
+/// made (`TableMeta::made`), so a first version written again (an attempt that crashed before it was recorded, the next
+/// leader's) is the same bytes (redesign step 14a). A table from before `made` was kept gets one worked out from its lake
+/// and name alone: a table served from its record keeps no id anywhere, so every node, and every load, must name the same.
+#[cfg(feature = "lake")] // (its hash is the lake's: `users::sha256`)
+pub(crate) fn outside_id(lake: &str, table: &str, made: Option<(u64, u64)>, format: &str) -> String {
+    let said = match made {
+        Some((n, ms)) => crate::users::sha256(&format!("{lake}\u{1f}{table}\u{1f}{n}\u{1f}{ms}\u{1f}{format}")), // (64 hex digits)
+        None => crate::users::sha256(&format!("{lake}\u{1f}{table}\u{1f}{format}")),
+    };
+    let bytes = uuid::Uuid::parse_str(&said[..32]).map_or([0; 16], |u| *u.as_bytes());
+    uuid::Builder::from_custom_bytes(bytes).into_uuid().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +360,24 @@ mod tests {
         assert_eq!(all, (0..10_000).collect::<Vec<_>>(), "every row once across the splits");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// A table's id in another format is worked out from its lake, name and making, so writing its first version again
+    /// gives the same one; each format's is its own, a table made again gets another, and one from before `made` one of its
+    /// lake and name alone, the same each time (a table served from its record keeps none).
+    #[cfg(feature = "lake")]
+    #[test]
+    fn an_outside_id_is_the_same_for_the_same_table() {
+        let id = |lake: &str, table: &str, made: Option<(u64, u64)>, format: &str| outside_id(lake, table, made, format);
+        let one = id("s3://b/lake", "sales", Some((7, 1_700_000_000_000)), "iceberg");
+        assert_eq!(one, id("s3://b/lake", "sales", Some((7, 1_700_000_000_000)), "iceberg"));
+        assert!(uuid::Uuid::parse_str(&one).is_ok(), "{one}");
+        for other in [id("s3://b/lake", "sales", Some((7, 1_700_000_000_000)), "delta"), id("s3://b/lake", "sales", Some((9, 1_700_000_000_001)), "iceberg"),
+                      id("s3://b/other", "sales", Some((7, 1_700_000_000_000)), "iceberg"), id("s3://b/lake", "orders", Some((7, 1_700_000_000_000)), "iceberg")] {
+            assert_ne!(one, other);
+        }
+        let old = id("s3://b/lake", "sales", None, "iceberg");
+        assert_eq!(old, id("s3://b/lake", "sales", None, "iceberg"), "made before `made` was kept: its lake's and name's");
+        assert!(uuid::Uuid::parse_str(&old).is_ok() && old != one && old != id("s3://b/lake", "sales", None, "delta"));
     }
 }

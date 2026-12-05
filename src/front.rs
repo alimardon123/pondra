@@ -31,12 +31,21 @@ pub trait Host: Send + Sync {
     fn routines(&self) -> impl Future<Output = Result<Routines>> + Send;
     /// Other engines' catalogs attached (`ext::attached`).
     fn attached(&self) -> impl Future<Output = Result<Vec<(String, Attached)>>> + Send;
+    /// The file formats the lake's installed extensions add (step 15-6), which `read_<format>(…)` and a path's ending name.
+    /// None where no extension runs (a page, before 1.1).
+    fn formats(&self) -> impl Future<Output = Result<Vec<crate::ext_names::FormatAdded>>> + Send { async { Ok(vec![]) } }
     /// The columns of these tables of the lake (names inside it, as `text::local_in` gives them), system columns last;
     /// a name with no table is left out.
     fn columns(&self, tables: BTreeSet<String>) -> impl Future<Output = Result<HashMap<String, Vec<String>>>> + Send;
     /// The views with measures a statement may read, by every name it may give one (`sales`, `crm.sales`, an
     /// attached lake's `other.sales` and `other.public.sales`): a node's from its lake's views.
     fn measure_views(&self, sql: &str) -> impl Future<Output = Result<Arc<HashMap<String, Arc<Definition>>>>> + Send;
+    /// The checks a statement's measures and joins are under (`MEASURE_CHECKS`: the session's and the asker's role's
+    /// strictest, `set::measure_checks`); `agent_checks` reads it before it tells anything.
+    fn measure_checks(&self) -> crate::users::Checks;
+    /// The key facts of these tables and views, by the name each is given (as `columns` names them): a table's
+    /// constraints, or a stored view's facts. A name with neither is left out.
+    fn key_facts(&self, tables: BTreeSet<String>) -> impl Future<Output = Result<HashMap<String, Vec<crate::table_record::Constraint>>>> + Send;
     /// What a name is to the host, for the front's traces (`pg_trace`): a relation's columns, or a stored view's query.
     /// None: not a relation here (a CTE, a file, a table function, an unknown name).
     fn relation(&self, name: &str) -> impl Future<Output = Option<Relation<Self>>> + Send;
@@ -85,8 +94,11 @@ pub trait Front: Send + Sync {
     fn own<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<Own>>;
     fn routines(&self) -> BoxFuture<'_, Result<Routines>>;
     fn attached(&self) -> BoxFuture<'_, Result<Vec<(String, Attached)>>>;
+    fn formats(&self) -> BoxFuture<'_, Result<Vec<crate::ext_names::FormatAdded>>>;
     fn columns(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<String>>>>;
     fn measure_views<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<Arc<HashMap<String, Arc<Definition>>>>>;
+    fn measure_checks(&self) -> crate::users::Checks;
+    fn key_facts(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<crate::table_record::Constraint>>>>;
     fn relation<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Relation<dyn Front>>>;
     fn enum_labels<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>>;
     fn ask<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<DataFrame>>;
@@ -98,8 +110,11 @@ impl<H: Host + 'static> Front for H {
     fn own<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<Own>> { Box::pin(Host::own(self, sql)) }
     fn routines(&self) -> BoxFuture<'_, Result<Routines>> { Box::pin(Host::routines(self)) }
     fn attached(&self) -> BoxFuture<'_, Result<Vec<(String, Attached)>>> { Box::pin(Host::attached(self)) }
+    fn formats(&self) -> BoxFuture<'_, Result<Vec<crate::ext_names::FormatAdded>>> { Box::pin(Host::formats(self)) }
     fn columns(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<String>>>> { Box::pin(Host::columns(self, tables)) }
     fn measure_views<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<Arc<HashMap<String, Arc<Definition>>>>> { Box::pin(Host::measure_views(self, sql)) }
+    fn measure_checks(&self) -> crate::users::Checks { Host::measure_checks(self) }
+    fn key_facts(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<crate::table_record::Constraint>>>> { Box::pin(Host::key_facts(self, tables)) }
     fn relation<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Relation<dyn Front>>> {
         Box::pin(async move {
             Host::relation(self, name).await.map(|r| match r {
@@ -119,8 +134,11 @@ impl<'x> Host for dyn Front + 'x {
     fn own(&self, sql: &str) -> impl Future<Output = Result<Own>> + Send { async move { Front::own(self, sql).await } }
     fn routines(&self) -> impl Future<Output = Result<Routines>> + Send { Front::routines(self) }
     fn attached(&self) -> impl Future<Output = Result<Vec<(String, Attached)>>> + Send { Front::attached(self) }
+    fn formats(&self) -> impl Future<Output = Result<Vec<crate::ext_names::FormatAdded>>> + Send { Front::formats(self) }
     fn columns(&self, tables: BTreeSet<String>) -> impl Future<Output = Result<HashMap<String, Vec<String>>>> + Send { Front::columns(self, tables) }
     fn measure_views(&self, sql: &str) -> impl Future<Output = Result<Arc<HashMap<String, Arc<Definition>>>>> + Send { async move { Front::measure_views(self, sql).await } }
+    fn measure_checks(&self) -> crate::users::Checks { Front::measure_checks(self) }
+    fn key_facts(&self, tables: BTreeSet<String>) -> impl Future<Output = Result<HashMap<String, Vec<crate::table_record::Constraint>>>> + Send { Front::key_facts(self, tables) }
     fn relation(&self, name: &str) -> impl Future<Output = Option<Relation<Self>>> + Send {
         async move {
             Front::relation(self, name).await.map(|r| match r {
@@ -144,6 +162,8 @@ pub struct Facts<'f> {
     pub views: &'f HashMap<String, String>,
     pub routines: Routines,
     pub outside: Vec<(String, Attached)>,
+    /// The file formats the lake's installed extensions add (`Host::formats`).
+    pub formats: Vec<crate::ext_names::FormatAdded>,
     pub measure_views: Arc<HashMap<String, Arc<Definition>>>,
     /// The text names a measure, or a view with measures (`measures::wanted`), or the fallback dialect read `AS MEASURE`.
     pub measured: bool,
@@ -262,18 +282,24 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
         Own::Answer(q) => return Ok(Expanded::of_text(q)),
         Own::Go(sql) => sql,
     };
-    // (`SUMMARIZE t` is the front's for every host, so a page and a node answer it alike)
+    // (`SUMMARIZE t` and `DESCRIBE t` are the front's for every host, so a page and a node answer them alike)
     if let Some(q) = crate::friendly::summarize(host, sql).await? {
         return Ok(Expanded::of_text(q));
     }
+    if let Some(q) = crate::friendly::describe(host, sql).await? {
+        return Ok(Expanded::of_text(q)); // (DuckDB's DESCRIBE, its columns and SQL's type names, the same way)
+    }
+    let by_name = crate::friendly::by_name(host, sql).await?; // (DuckDB's INSERT … BY NAME, the query's columns named)
+    let sql: &str = by_name.as_deref().unwrap_or(sql);
     // (then the text's passes, in order: `t AT (VERSION => n)`, ADR-043; `PIVOT t ON g`, `[x FOR x IN l]`, DuckDB's ASOF … ON; FINAL and RUNNING before a
     // measure, a subquery before MATCH_RECOGNIZE: each as SQL that parses)
     let sql: &str = &passes.text(sql)?.into_owned();
     let routines = Host::routines(host).await?;
     let outside = Host::attached(host).await?;
+    let formats = Host::formats(host).await?;
     let named = |n: &String| crate::text::mentions(sql, n);
     let expands = routines.own.iter().any(|(n, r)| r.kind != Kind::Procedure && named(n)) || views.keys().any(named) || crate::expander::FROM_FIRST.is_match(sql) || crate::ext_names::mentions(sql)
-        || outside.iter().any(|(n, _)| named(n)) || sql.contains("pondra_at(") || crate::change_feed::mentioned(sql);
+        || outside.iter().any(|(n, _)| named(n)) || sql.contains("pondra_at(") || crate::change_feed::mentioned(sql) || formats.iter().any(|f| named(&format!("read_{}", f.name)));
     let as_written = || {
         Ok(match crate::expander::named_apart(sql) {
             Some(apart) => Expanded::of_text(apart),
@@ -301,7 +327,7 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     // (Postgres's grouping where generic groups otherwise, `grouping.rs`: here, on the tree whichever dialect read, so a
     // page, FROM first and every door group alike, 11-10 audit H3; a node's door grouped text generic reads already)
     let grouped = crate::grouping::wanted(sql) && crate::grouping::regroup(&mut stmts);
-    let facts = Facts { name: Host::name(host), sql, views, routines, outside, measure_views, measured, read_apart, expands: AtomicBool::new(expands) };
+    let facts = Facts { name: Host::name(host), sql, views, routines, outside, formats, measure_views, measured, read_apart, expands: AtomicBool::new(expands) };
     // (the registry's tree passes, in order (`Trees`): `spark_sql('…')` as Pondra's SQL, `pondra.diff`, the measures at the query's own grain (ADR-065 §3),
     // the expander, MATCH_RECOGNIZE as SQL around one window, Postgres's casts and JSON set functions, DuckDB's and
     // Snowflake's forms; each asks the host as a `Front`)
@@ -367,7 +393,7 @@ mod tests {
     #[test]
     fn the_builds_tree_passes_in_order() {
         let names: Vec<&str> = trees().all().iter().map(|p| p.name).collect();
-        assert_eq!(names, ["sparksql.inline", "sparksql.schemas", "diff.calls", "about.placed", "measures.calls", "measures.rewrite", "expander.expand", "sparksql.rules", "pattern.rewrite", "pg_casts.rewrite", "friendly.rewrite"]);
+        assert_eq!(names, ["sparksql.inline", "sparksql.schemas", "diff.calls", "about.placed", "agent_checks.check", "measures.calls", "measures.rewrite", "expander.expand", "sparksql.rules", "sparksql.generators", "pattern.rewrite", "pg_casts.rewrite", "friendly.rewrite", "wrap_order.outside", "past_names.queries"]);
         let mut t = Trees::default();
         t.add(TreePass { name: "b", order: 2, looks: &[], run: none });
         t.add(TreePass { name: "a", order: 1, looks: &[], run: none });
@@ -390,7 +416,7 @@ mod tests {
     fn a_tree_pass_runs_where_its_looks_find_something() {
         let passes = crate::passes::get();
         let mask = |names: &[&str]| passes.wants_mask(names).expect("Wants passes");
-        let (friendly, types, diff) = (mask(&["friendly.forms", "friendly.marked", "friendly.aliases"]), mask(&["text.names_a_type"]), mask(&["diff.diffs"]));
+        let (friendly, types, diff) = (mask(&["friendly.forms", "friendly.marked", "friendly.aliases", "friendly.methods"]), mask(&["text.names_a_type"]), mask(&["diff.diffs"]));
         // (DuckDB's max_by and ORDER BY ALL: friendly's, and no type, string or diff for the others)
         let mut w = passes.wants("SELECT g, max_by(s, id) AS last FROM t WHERE id > 3 GROUP BY g ORDER BY ALL");
         assert!(w.any().unwrap());
@@ -401,6 +427,11 @@ mod tests {
         assert!(w.any().unwrap() && w.any_of(types).unwrap() && !w.any_of(friendly).unwrap());
         let mut w = passes.wants("SELECT * FROM pondra.diff('a', 'b')");
         assert!(w.any().unwrap() && w.any_of(diff).unwrap() && !w.any_of(friendly).unwrap());
+        // (DuckDB's dot call: friendly's; a qualified column alone is no call)
+        let mut w = passes.wants("SELECT y.upper() FROM u");
+        assert!(w.any().unwrap() && w.any_of(friendly).unwrap());
+        let mut w = passes.wants("SELECT u.y FROM u JOIN w ON u.id = w.id");
+        assert!(!w.any().unwrap());
         // (a plain query: none)
         let mut w = passes.wants("SELECT g, count(*) FROM t GROUP BY g");
         assert!(!w.any().unwrap() && !w.any_of(friendly | types | diff).unwrap());

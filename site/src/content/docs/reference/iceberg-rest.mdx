@@ -6,8 +6,8 @@ description: Let PyIceberg, DuckDB, Spark and other engines find a node's tables
 import { Aside } from '@astrojs/starlight/components';
 
 Every node serves the Iceberg REST catalog API under `/v1`, on the same port as HTTP. Point an
-engine at the node's URL and it finds the tables that publish Iceberg, reads them, and appends to
-them. Nothing has to be started: it needs no flag.
+engine at the node's URL and it finds the lake's tables, reads them, and appends to the tables that
+publish Iceberg. Nothing has to be started: it needs no flag.
 
 Pondra stays the catalog that counts. Other engines read tables and append rows to append tables.
 Everything else (creating tables, deleting, updating, changing a schema) is done in Pondra's SQL,
@@ -15,7 +15,8 @@ and the catalog refuses it by name.
 
 ## Which tables
 
-A table is in the catalog when it publishes Iceberg:
+Every table is in the catalog. A table that publishes Iceberg keeps its Iceberg versions (another
+engine can also read them by path, and append to it):
 
 ```sql
 CREATE TABLE events (id BIGINT, kind VARCHAR, amount DOUBLE) WITH (publish = 'iceberg');
@@ -27,6 +28,16 @@ CREATE TABLE sales.orders (id BIGINT, item VARCHAR) WITH (publish = 'iceberg');
 Its first, empty version is published when the table is made, so an engine that appends to a new
 table finds it. Views are not in the catalog. Set `publish` on a table that exists with
 `ALTER TABLE … SET (publish = 'iceberg')`: see [table options](/pondra/sql/table-options/).
+
+Any other table is served from its record. A load answers its version as it is now, one snapshot,
+and writes the manifests, manifest list and metadata file that version names when a client first
+loads it (named `d-…` under the table's `metadata/` folder, the same objects whichever node writes
+them). A commit writes nothing for it, so a table nobody reads through the catalog costs nothing. A
+client that loaded a version can still read it by its snapshot id after the table changes. Such a
+table takes no commit through the catalog: publish it first, or write to it with Pondra's SQL. These
+are not served until they publish Iceberg, and a load says why: a keyed table (its files hold rows
+that later ones replace until they are merged), and a table whose files or types `publish =
+'iceberg'` refuses.
 
 Namespaces are schemas:
 
@@ -55,9 +66,11 @@ version for up to `--tier-secs`. `POST /tier` (with the admin token) writes the 
 | `POST /v1/namespaces` | make one, as `CREATE SCHEMA` does, in this database (an attached one's are made by its own nodes). A property other than `owner` is refused, since a schema keeps none. `409 AlreadyExistsException` if it is there |
 | `GET`, `HEAD /v1/namespaces/{ns}` | one namespace. `404 NoSuchNamespaceException` if there is none |
 | `DELETE /v1/namespaces/{ns}` | `DROP SCHEMA`. `204`; `409 NamespaceNotEmptyException` while it holds anything |
-| `GET /v1/namespaces/{ns}/tables` | the tables of a namespace that publish Iceberg |
+| `GET /v1/namespaces/{ns}/tables` | the tables of a namespace (not a keyed one that publishes no Iceberg) |
 | `GET`, `HEAD /v1/namespaces/{ns}/tables/{table}` | load a table: `metadata-location`, the current metadata, and `config`. `404 NoSuchTableException` if there is none |
 | `POST /v1/namespaces/{ns}/tables/{table}` | commit an append or a change of rows. See [appending](#appending) |
+| `POST /v1/namespaces/{ns}/tables/{table}/plan` | plan a scan: the files to read and their delete files. See [planning on the server](#planning-on-the-server) |
+| `POST /v1/namespaces/{ns}/tables/{table}/tasks` | a later page of a big plan, by the token the plan gave for it |
 | `POST /v1/transactions/commit` | commit changes to several tables of a database at once: all or none. `204` |
 | `POST /v1/namespaces/{ns}/tables` | make a table, as `CREATE TABLE … WITH (publish = 'iceberg')` does. See [making tables](#making-tables) |
 | `DELETE /v1/namespaces/{ns}/tables/{table}` | `DROP TABLE`, its files with it. `204` |
@@ -107,6 +120,44 @@ print(table.scan().to_arrow().sort_by("id").to_pydict())
 ```text
 [('default',), ('sales',)]
 [('default', 'events')]
+{'id': [1, 2], 'kind': ['view', 'buy'], 'amount': [0.0, 9.5]}
+```
+
+## Planning on the server
+
+`GET /v1/config` asks clients to plan their scans on the server (`scan-planning-mode` is `server` in its
+`defaults`). A client that can, such as PyIceberg 0.12 and later, sends `POST …/tables/{table}/plan` with
+the snapshot and filter, and the node answers with the files to read. The client reads no manifest.
+
+- **The current snapshot comes from the catalog.** The node lists the table's files from its own record, as
+  its queries do, and leaves out the files whose ranges or partition can't match the filter. Pruning uses
+  `=`, `<`, `<=`, `>`, `>=` and `IN`, each side of an `AND`, and an `OR` of these. Anything else keeps every
+  file, because Iceberg's `NOT` and `!=` match NULLs. Each file comes back with the scan's filter, which the
+  client applies to the rows it reads.
+- **An older snapshot, read by its id, comes from that snapshot's manifests.** The node reads them, not the
+  client.
+- **A big plan comes in pages.** Past 10,000 files, the answer holds the first ones and a token for each later
+  page. The client fetches each page with `POST …/tables/{table}/tasks`, so no answer holds every file at once.
+- **Each node keeps the files of the snapshots it planned lately.** A snapshot's files never change, so a plan
+  and its pages read them once, and each plan prunes them by its own filter in memory. They count against the
+  node's memory, which takes them back when queries need it.
+- **An incremental scan (`start-snapshot-id`) is refused.** Plan each snapshot's scan instead.
+- **With `PONDRA_ICEBERG_FILES=asked`, a commit writes no manifest list or metadata file.** The node writes a
+  version's list and metadata when a client first loads that version, so clients that plan on the server never
+  cause them. Every node writes the same bytes, so two loads at once write one object. Leave it at `round` when
+  an engine reads the table's folder itself (Snowflake, Athena, DuckDB's `iceberg_scan`).
+
+To plan on the client, as before, set the client's own `scan-planning-mode` to `client`. It reads the
+same rows:
+
+```python
+own = load_catalog("own", uri="http://localhost:8080", type="rest", **{"scan-planning-mode": "client"})
+print(catalog.supports_server_side_planning(), own.supports_server_side_planning())
+print(own.load_table("default.events").scan().to_arrow().sort_by("id").to_pydict())
+```
+
+```text
+True False
 {'id': [1, 2], 'kind': ['view', 'buy'], 'amount': [0.0, 9.5]}
 ```
 

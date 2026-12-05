@@ -31,7 +31,7 @@ node node/run.rs 4
 node once.rs 2
 node page.rs 1
 node replica.rs 1
-node rerun.rs 5
+node rerun.rs 4
 node rights.rs 2
 node runs.rs 7
 node server.rs 1
@@ -51,6 +51,7 @@ reads path.rs 1
 reads pg.rs 1
 reads python.rs 1  # (python::ask: a Python function's error, its lines cut, raised in DataFusion's batches, where only the task carries its caller)
 reads returning.rs 2
+reads rerun.rs 1  # (REFRESH MATERIALIZED VIEW: its run is asked with its caller's role, Define on the view, as EXECUTE TASK's tick is in runs.rs)
 reads routines.rs 4
 reads runs.rs 1
 reads seq.rs 1

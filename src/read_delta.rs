@@ -28,6 +28,7 @@ pub static DELTA: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::connections::ConnectionTypes>().add(&TABLES);
         r.section_mut::<crate::table_formats::TableFormats>().add(&FORMAT);
         r.section_mut::<crate::records::Prefixes>().add(crate::delta::PREFIXES);
+        r.section_mut::<crate::outside::Views>().add(&crate::delta::VIEW);
         r.section_mut::<crate::store::Published>().add("delta logs", crate::delta::delta_log); // (written, never read: `store::published`)
         r.section_mut::<crate::lake_state::Registered>().add::<Logs>();
         r.section_mut::<crate::lake_state::Registered>().add::<crate::delta::Publishing>(); // (its publishing's turn, and what it last published)
@@ -63,6 +64,13 @@ impl Log {
     /// The table's files, as their add actions.
     pub fn live(&self) -> impl Iterator<Item = &Value> { self.files.values() }
 
+    /// A version made from these actions, not replayed from a folder: a table served from its record (`served`).
+    pub fn of(version: i64, actions: &[Value]) -> Log {
+        let mut log = Log { version, ..Default::default() };
+        actions.iter().for_each(|a| log.apply(a, version as u64, false));
+        log
+    }
+
     /// One action, of the commit (or checkpoint) at version `at`. A checkpoint's removes are tombstones for cleanup: its adds are the table.
     fn apply(&mut self, a: &Value, at: u64, checkpoint: bool) {
         if let Some(p) = a.get("protocol") {
@@ -97,7 +105,7 @@ pub struct Logs(Mutex<ByteLru<String, Arc<Log>>>);
 
 impl crate::lake_state::LakeState for Logs {
     const NAME: &'static str = "delta_logs";
-    const ABOUT: &'static str = "the logs of the Delta tables it read, replayed to their newest version, by table";
+    const ABOUT: &'static str = "the logs of the Delta tables it read, replayed to their newest version, and of the tables it served as Delta from their record, by table";
 
     fn make() -> Self { Logs(Mutex::new(ByteLru::new(usize::MAX).with_count(16))) }
 
@@ -113,7 +121,7 @@ impl crate::ledger::Charged for Logs {
 }
 
 impl Logs {
-    /// The newest log of `root` kept.
+    /// The newest log of `root` kept (a table served from its record: `served:` and its name).
     fn known(&self, root: &str) -> Option<Arc<Log>> { self.0.lock().unwrap_or_else(|e| e.into_inner()).get(root).cloned() }
 
     /// Keeps a replayed log as the newest `root` knows, charged what it holds; what leaves goes after the lock.
@@ -124,6 +132,52 @@ impl Logs {
 
     /// Forgets what is kept of `root`.
     fn forget(&self, root: &str) { self.0.lock().unwrap_or_else(|e| e.into_inner()).pop(root); }
+}
+
+/// A table's newest version as Delta, made from its record when a reader asks, with no log written: what the share door
+/// serves of a table shared without its history (`sharing::log_of`). Its version is a print of what it holds, as an
+/// Iceberg table served from its record numbers its snapshot. It is kept beside the logs replayed (`Logs`)
+/// until the record changes, and a file's deletion vector is made again only once more of its rows are deleted.
+/// None: a table Delta can't carry (a keyed table's files before they are merged, a type Delta has none of).
+pub async fn served(lake: &crate::store::Lake, table: &str, meta: &crate::store::TableMeta) -> anyhow::Result<Option<Arc<Log>>> {
+    use crate::delta::{add, columns, load, metadata, name, protocol, publishable, table_schema, vector};
+    let Some(parts) = publishable(lake, meta).await? else { return Ok(None) };
+    let Some(schema) = table_schema(meta, meta.mapped()) else { return Ok(None) };
+    let mut held: Vec<String> = vec![schema.clone(), format!("{:?}", meta.made)];
+    held.extend(parts.manifests.iter().map(|m| m.path.clone()));
+    held.extend(parts.inline.iter().map(|f| format!("{}\0{}\0{}", f.path, f.bytes, f.deleted)));
+    let print = i64::from_str_radix(&crate::users::sha256(&held.join("\0"))[..15], 16).expect("hex digits").max(1);
+    let (logs, key) = (lake.state::<Logs>()?, format!("served:{table}"));
+    let before = logs.known(&key);
+    if let Some(hit) = before.as_ref().filter(|l| l.version == print) {
+        return Ok(Some(hit.clone()));
+    }
+    let dir = format!("data/{}/", meta.folder(table));
+    let mut files = load(lake, parts.manifests).await?;
+    files.extend(parts.inline);
+    files.iter().try_for_each(crate::file_formats::published)?; // (other engines read Parquet)
+    // (a file's vector as last served, kept while no more of its rows were deleted)
+    let was: HashMap<&str, &Value> = before.iter().flat_map(|l| l.live()).filter_map(|a| Some((a["path"].as_str()?, &a["deletionVector"]))).filter(|(_, d)| !d.is_null()).collect();
+    let mut dvs = std::collections::BTreeMap::new();
+    for f in files.iter().filter(|f| f.deleted > 0) {
+        let p = name(&dir, f);
+        let dv = match was.get(p.as_str()).filter(|d| d["cardinality"].as_u64() == Some(f.deleted)) {
+            Some(d) => (*d).clone(),
+            None => vector(&crate::lake_scan::deleted_rows(lake, f).await?),
+        };
+        dvs.insert(p, dv);
+    }
+    let (cols, vectors) = (columns(meta), !dvs.is_empty());
+    // (its id and times are the table's own: the same answer on every node, for as long as the table is the one made then)
+    let (id, ms) = (crate::table_formats::outside_id(&lake.url, table, meta.made.or(Some((0, 0))), "delta"), meta.made.map_or(0, |m| m.1));
+    let mut actions = vec![protocol(&schema, vectors), metadata(&id, table, &schema, ms, vectors)];
+    actions.extend(files.iter().map(|f| {
+        let p = name(&dir, f);
+        add(&p, f, &cols, ms, dvs.get(&p), true)
+    }));
+    let log = Arc::new(Log::of(print, &actions));
+    logs.seen(&key, &log);
+    Ok(Some(log))
 }
 
 /// A table as its log says it at a version: its columns (name and type), the names of its renamed columns, and its
@@ -177,6 +231,15 @@ pub fn table<'a>(root: &str, protocol: &Value, metadata: &Value, adds: impl Iter
         logical_types: columns.iter().filter(|(p, _, t)| physical.contains_key(p) && files_type(p, t) != crate::answer::type_name(t)).map(|(p, _, t)| (p.clone(), crate::answer::type_name(t))).collect(),
         files,
     })
+}
+
+/// A table's version as a share hands it out: its log at `version` replayed from `root`, or, for a table served from its
+/// record (`record`: one shared without its history that publishes no Delta log), its newest made from that (`served`).
+pub async fn shared(reach: &impl Reach, root: &str, version: Option<i64>, record: Option<(&crate::store::Lake, &str, &crate::store::TableMeta)>) -> Result<Arc<Log>> {
+    match record {
+        Some((lake, table, meta)) => served(lake, table, meta).await?.context("Delta has no type for one of its columns"),
+        None => replay(reach, root, version).await,
+    }
 }
 
 /// The log replayed to `version` (the newest there is if none): from the newest version already
@@ -592,6 +655,31 @@ fn uuid_text(bytes: &[u8]) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A table served from its record (the share door's, for a table shared without its history): every file, sealed
+    /// or not, as an add; one version, kept, until the record changes; nothing written to its folder.
+    #[tokio::test]
+    async fn a_table_is_served_as_delta_from_its_record() {
+        use futures::TryStreamExt;
+        let lake = crate::store::Lake::open(&format!("memory://served-delta-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let mut meta = crate::store::TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+        let file = |n: usize| crate::store::DataFile { path: format!("data/t/data/f{n}.parquet"), rows: 3, bytes: 100, ord: n as u64, ..Default::default() };
+        meta.files = (0..crate::manifest::INLINE + 2).map(file).collect();
+        assert!(crate::manifest::seal(&lake, "t", &mut meta).await.unwrap(), "its oldest files sealed");
+        let paths = |l: &Log| l.live().map(|a| a["path"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>();
+        let all = |n: usize| (0..n).map(|i| format!("data/f{i}.parquet")).collect::<std::collections::BTreeSet<_>>();
+        let one = served(&lake, "t", &meta).await.unwrap().expect("a table Delta carries");
+        assert_eq!(paths(&one), all(crate::manifest::INLINE + 2), "its sealed files and its newest, by their paths in its folder");
+        assert!(one.version > 0 && one.protocol["minReaderVersion"] == serde_json::json!(1) && one.metadata["schemaString"].as_str().unwrap().contains("\"id\""));
+        let again = served(&lake, "t", &meta).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&one, &again), "asked again, the version kept");
+        meta.files.push(file(crate::manifest::INLINE + 2));
+        let next = served(&lake, "t", &meta).await.unwrap().unwrap();
+        assert!(next.version != one.version && paths(&next) == all(crate::manifest::INLINE + 3), "a new file: a new version, with it");
+        assert_eq!(next.metadata["id"], one.metadata["id"], "the same table");
+        let written: Vec<String> = lake.store.list(Some(&object_store::path::Path::from("data/t/_delta_log"))).map_ok(|o| o.location.to_string()).try_collect().await.unwrap();
+        assert!(written.is_empty(), "and no log written");
+    }
+
     use super::*;
     use datafusion::arrow::error::ArrowError;
     use datafusion::arrow::json::{reader::infer_json_schema_from_iterator, ReaderBuilder};

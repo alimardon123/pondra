@@ -25,8 +25,29 @@ pub enum Rows {
     Built(fn(&Registry) -> Vec<Value>),
     /// The node's now: read from the lake a query runs on, each time a query names the list (`pondra.metrics`). The lake
     /// comes as `Any`, since this floor names no lake: the function knows its type. The flag: whether the reader is given
-    /// rows that are the whole process's (`node_metrics::sees_process`).
+    /// rows that are the whole process's (`node_metrics::sees_process`). Its table is every member's rows, each member's
+    /// name in a `node` column first (`each_node`, rst1204/N1).
     Now(fn(&dyn std::any::Any, bool) -> Vec<Value>),
+}
+
+/// Rows a lake adds to a list of the build's (`Rows::Built`), as a query on that lake reads it: an installed extension's
+/// kinds in `pondra.kinds` and its statements in `pondra.statements` (step 15-5). The lake comes as `Any`, as for
+/// `Rows::Now`. A docs page, which has no lake, lists the build's alone.
+pub struct More {
+    pub list: &'static str,
+    pub rows: fn(&dyn std::any::Any) -> Vec<Value>,
+}
+
+/// The registry's section of `More`.
+#[derive(Default)]
+pub struct Mores(Vec<More>);
+
+impl Section for Mores {
+    const NAME: &'static str = "lists' lake rows";
+}
+
+impl Mores {
+    pub fn add(&mut self, more: More) { self.0.push(more); }
 }
 
 /// One list: `pondra.<name>`, its columns in order, and its rows, each a JSON object of those columns.
@@ -79,19 +100,33 @@ pub fn rows(list: &List) -> Vec<Value> {
     }
 }
 
-/// A list's rows as a query on `lake` reads them, for a reader given the whole process's rows or not (`process`).
+/// A list's rows as a query on `lake` reads them, for a reader given the whole process's rows or not (`process`): a list of
+/// the build's with the rows the lake adds to it (`More`).
 pub fn rows_on(list: &List, lake: &dyn std::any::Any, process: bool) -> Vec<Value> {
     match list.rows {
-        Rows::Built(rows) => rows(crate::registry::get()),
+        Rows::Built(rows) => {
+            let r = crate::registry::get();
+            let mut all = rows(r);
+            for more in r.find::<Mores>().map_or(&[][..], |m| &m.0).iter().filter(|m| m.list == list.name) {
+                all.extend((more.rows)(lake));
+            }
+            all
+        }
         Rows::Now(rows) => rows(lake, process),
     }
 }
 
-/// These rows as a batch of the list's columns, typed as it says: a list with no rows keeps its columns.
+/// A list's table's columns: a list read now's start with the member each row is of (`node`), then the list's own.
+pub fn columns(list: &List) -> Vec<(&'static str, Cell)> {
+    let node = matches!(list.rows, Rows::Now(_)).then_some(("node", Cell::Text));
+    node.into_iter().chain(list.columns.iter().copied()).collect()
+}
+
+/// These rows as a batch of the list's columns (`columns`), typed as it says: a list with no rows keeps its columns.
 pub fn batch(list: &List, rows: &[Value]) -> datafusion::error::Result<RecordBatch> {
-    let fields: Vec<Field> = list.columns.iter().map(|&(name, cell)| Field::new(name, match cell { Cell::Text => DataType::Utf8, Cell::Flag => DataType::Boolean, Cell::Number => DataType::Float64 }, true)).collect();
-    let columns: Vec<ArrayRef> = list
-        .columns
+    let cols = self::columns(list);
+    let fields: Vec<Field> = cols.iter().map(|&(name, cell)| Field::new(name, match cell { Cell::Text => DataType::Utf8, Cell::Flag => DataType::Boolean, Cell::Number => DataType::Float64 }, true)).collect();
+    let columns: Vec<ArrayRef> = cols
         .iter()
         .map(|&(name, cell)| match cell {
             Cell::Text => Arc::new(rows.iter().map(|r| text(&r[name])).collect::<StringArray>()) as ArrayRef,
@@ -100,18 +135,6 @@ pub fn batch(list: &List, rows: &[Value]) -> datafusion::error::Result<RecordBat
         })
         .collect();
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
-}
-
-/// The lists `sql` names, as tables of the `pondra` schema, as a query on `lake` reads them for a reader given the whole
-/// process's rows or not (`process`).
-pub fn tables(sql: &str, lake: &dyn std::any::Any, process: bool) -> datafusion::error::Result<Vec<(&'static str, Arc<dyn datafusion::catalog::TableProvider>)>> {
-    mentioned(sql)
-        .into_iter()
-        .map(|l| {
-            let b = batch(l, &rows_on(l, lake, process))?;
-            Ok((l.name, Arc::new(datafusion::datasource::MemTable::try_new(b.schema(), vec![vec![b]])?) as Arc<dyn datafusion::catalog::TableProvider>))
-        })
-        .collect()
 }
 
 /// A cell as text.

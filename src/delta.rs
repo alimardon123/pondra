@@ -55,6 +55,10 @@ struct Published {
     /// knows the versions before for another table's (`sharing::log_of`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     made: Option<(u64, u64)>,
+    /// Each kept Delta version (as many as `HISTORY`) and the version of ours its publish read (`publish_named`'s `at`): the
+    /// table as Pondra held it then, which the version showed up to a tier round behind (redesign step 14a).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ours: BTreeMap<u64, u64>,
 }
 
 /// What a lake keeps of its publishing (invariant 301): its rounds take turns (`one`), and each table's metadata as it was
@@ -81,7 +85,7 @@ impl crate::lake_state::LakeState for Publishing {
 pub async fn publish_all(lake: &Lake) -> Result<()> { publish_named(lake, &[]).await }
 
 /// `publish_all`, and the version of `named`'s table carries that engine's snapshot id (ADR-028).
-pub async fn publish_named(lake: &Lake, named: &[crate::iceberg::Named<'_>]) -> Result<()> {
+pub async fn publish_named(lake: &Lake, named: &[crate::outside::Named<'_>]) -> Result<()> {
     let kept = lake.state::<Publishing>()?;
     let _one = kept.one.lock().await;
     lake.cat.wait_durable(lake.cat.committed()).await; // (replicated acks: publish only what's in the bucket)
@@ -116,6 +120,10 @@ pub async fn publish_named(lake: &Lake, named: &[crate::iceberg::Named<'_>]) -> 
     };
     // (a staged table of a CREATE OR REPLACE TABLE is published once it has taken the old table's place: `replace::replace`)
     let tables: Vec<_> = tables.into_iter().filter(|(key, _)| crate::sys::staged_for(&key[2..]).is_none()).collect();
+    // (the version of ours each table's new version stands for, the newest commit this node's reads include: read after
+    // their entries, so every file they name was committed at or before it, and a version restored to it never loses a row
+    // the copy showed, L1 12-02)
+    let at = lake.visible();
     let changed: Vec<_> = tables.iter().filter(|(key, meta)| named.iter().any(|n| key[2..] == *n.table) || kept.seen.lock().unwrap().get(key) != Some(&print(meta))).collect();
     // Each table's formats publish at once (Delta's PUTs must not add to Iceberg's freshness every
     // round: `freshness.py --s3`), and the table's puts extend together only if all its formats
@@ -125,13 +133,9 @@ pub async fn publish_named(lake: &Lake, named: &[crate::iceberg::Named<'_>]) -> 
     // publish (a DDL or a writer's commit) still sees them.
     let done = futures::future::join_all(changed.iter().map(|(key, meta)| async move {
         let table = &key[2..];
-        // (not as Iceberg while its struct columns' files wait to be checked for their fields' ids: `tier::unchecked`)
-        let formats = futures::future::join_all(meta.publish.iter().filter(|f| refused(meta, f).is_none() && !(*f == "iceberg" && crate::tier::unchecked(meta))).map(|format| async move {
-            match format.as_str() {
-                "delta" => publish(lake, table, meta).await,
-                _ => crate::iceberg::publish(lake, table, meta, named.iter().find(|n| n.table == table)).await,
-            }
-        }))
+        // (each outside format's entry: one that waits for something, Iceberg for its struct files' field ids, publishes later)
+        let views = meta.publish.iter().filter(|f| crate::outside::refused(meta, f).is_none()).filter_map(|f| crate::outside::named(f)).filter(|v| !(v.waits)(meta));
+        let formats = futures::future::join_all(views.map(|v| (v.publish)(lake, table, meta, named.iter().find(|n| n.table == table), at)))
         .await;
         let mut puts = vec![];
         for r in formats {
@@ -189,43 +193,6 @@ pub async fn publishable(lake: &Lake, meta: &TableMeta) -> Result<Option<Parts>>
     })
 }
 
-/// Why `meta` can't be published as `format`, if it can't. Asked wherever publishing is asked for
-/// (`write::create_table`, `ALTER SHARE … ADD TABLE`) and refused there by name; the node's own
-/// `--publish` leaves such a table out with a notice. A table refused is never published
-/// (`publish_named`): another engine would read rows that aren't the table's.
-pub fn refused(meta: &TableMeta, format: &str) -> Option<String> {
-    if !meta.file_format.is_empty() {
-        return Some(format!("its files are written in {} (file_format), and other engines read a published table's as Parquet", meta.file_format));
-    }
-    if meta.finish.is_some() {
-        return Some("its files hold partial rows, finished as they are read (an average, a variance, a HAVING)".into());
-    }
-    if meta.history.is_some() {
-        return Some("a history view's __start_at and __end_at are worked out as it is read".into());
-    }
-    let carried = |t: &str| match format {
-        "delta" => schema_string(&[(String::new(), t.to_string())]).is_some(),
-        _ => crate::iceberg::carries(t),
-    };
-    // (a part is named by the value as its type shows it, an INET's address, which neither format's partition values hold)
-    let parted = meta.partition.as_deref().and_then(|p| crate::partition::Spec::parse(p).ok()).map_or(vec![], |s| s.columns().into_iter().map(str::to_string).collect());
-    if let Some((_, name, held)) = meta.live().filter(|(s, _, _)| parted.iter().any(|p| p == s)).find_map(|(s, n, _)| Some((s, n, meta.held_of(s).filter(|h| crate::column_types::stored(h).is_some())?))) {
-        return Some(format!("it is partitioned by {name}, an {}, whose parts {format} doesn't name yet", held.to_uppercase()));
-    }
-    let (s, name, t) = meta.live().filter(|(s, _, _)| !meta.marker(s)).find(|(_, _, t)| !carried(t))?;
-    let t = meta.held_of(s).filter(|h| crate::column_types::stored(h).is_some()).map_or_else(|| t.to_string(), str::to_uppercase); // (a FILE, not its struct)
-    Some(format!("{format} has no type for {name} ({t})"))
-}
-
-/// What a new table's maker is told when the node's `--publish` asks for a format `refused` says it
-/// can't be published in (it is left out of that format).
-pub fn left_out(name: &str, meta: &TableMeta) -> Option<String> {
-    let no: Vec<(String, String)> = crate::store::default_publish().into_iter().filter_map(|f| refused(meta, &f).map(|why| (f, why))).collect();
-    let (formats, mut whys): (Vec<String>, Vec<String>) = no.into_iter().unzip();
-    whys.dedup(); // (a view's reason is the same for both)
-    (!formats.is_empty()).then(|| format!("{name} isn't published as {}, though --publish asks for it: {}", formats.join(" or "), whys.join("; ")))
-}
-
 /// The Delta log's records in the catalog (`records`); Iceberg's `i/` is iceberg's.
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "x/", owner: "delta", holds: "a table's published Delta log: its version and files (state_key)" }];
 
@@ -266,10 +233,8 @@ impl Copies {
     /// state names them any more, so they are garbage.
     pub async fn delete(&self, lake: &Lake) {
         for format in &self.formats {
-            let dir = match format.as_str() {
-                "delta" => format!("data/{}/_delta_log", self.folder),
-                _ => format!("data/{}/metadata", self.folder),
-            };
+            let Some(view) = crate::outside::named(format) else { continue };
+            let dir = format!("data/{}/{}", self.folder, view.folder);
             let listed: Result<Vec<_>, _> = futures::TryStreamExt::try_collect(lake.store.list(Some(&Path::from(dir)))).await;
             match listed {
                 Ok(objects) => drop(futures::future::join_all(objects.iter().map(|o| lake.delete(o.location.as_ref()))).await),
@@ -299,8 +264,23 @@ pub fn decimal(t: &str) -> Option<(u8, i8)> {
     Some((p.trim().parse().ok()?, s.trim().parse().ok()?))
 }
 
-/// The table's next Delta commit, if its files changed; returns the new publish state to record.
-async fn publish(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Option<(String, Vec<u8>)>> {
+/// Delta's log as an outside format (`outside::View`).
+pub static VIEW: crate::outside::View = crate::outside::View {
+    name: "delta",
+    folder: "_delta_log",
+    carries: |t| schema_string(&[(String::new(), t.to_string())]).is_some(),
+    waits: |_| false,
+    publish: publish_view,
+    in_use: crate::outside::none_in_use,
+};
+
+fn publish_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, _: Option<&'a crate::outside::Named<'a>>, at: u64) -> futures::future::BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> {
+    Box::pin(publish(lake, table, meta, at))
+}
+
+/// The table's next Delta commit, if its files changed; returns the new publish state to record. `at`: the version of ours it
+/// stands for (`Published::ours`).
+async fn publish(lake: &Lake, table: &str, meta: &TableMeta, at: u64) -> Result<Option<(String, Vec<u8>)>> {
     let Some(parts) = publishable(lake, meta).await? else { return Ok(None) };
     let (dir, key) = (format!("data/{}/", meta.folder(table)), state_key(table, "delta"));
     let mut state: Published = lake.cat.get(&key).await?.unwrap_or_default();
@@ -340,7 +320,7 @@ async fn publish(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Option<(S
     }
     let (mut version, ms) = (state.version.map_or(0, |v| v + 1), crate::log::now_ms());
     if state.id.is_empty() || anew {
-        state.id = uuid::Uuid::new_v4().to_string();
+        state.id = crate::table_formats::outside_id(&lake.url, table, meta.made, "delta");
     }
     state.made = meta.made;
     let vectors = state.vectors || !dvs.is_empty();
@@ -381,6 +361,10 @@ async fn publish(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Option<(S
     state.vectors = vectors;
     state.rows = rows_now;
     state.version = Some(version);
+    state.ours.insert(version, at);
+    while state.ours.len() as u64 > HISTORY {
+        state.ours.pop_first();
+    }
     state.schema = schema;
     state.manifests = now;
     state.inline = parts.inline.iter().map(|f| (name(&dir, f), (f.bytes, ms))).collect();
@@ -391,10 +375,10 @@ async fn publish(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Option<(S
 }
 
 /// A file's path inside the table's folder, as Delta lists it.
-fn name(dir: &str, f: &DataFile) -> String { f.path.strip_prefix(dir).unwrap_or(&f.path).to_string() }
+pub(crate) fn name(dir: &str, f: &DataFile) -> String { f.path.strip_prefix(dir).unwrap_or(&f.path).to_string() }
 
 /// The files of these manifests (a manifest is immutable, so this is read once per manifest).
-async fn load(lake: &Lake, manifests: Vec<crate::manifest::Manifest>) -> Result<Vec<DataFile>> {
+pub(crate) async fn load(lake: &Lake, manifests: Vec<crate::manifest::Manifest>) -> Result<Vec<DataFile>> {
     let mut out = vec![];
     for m in &manifests {
         out.extend(crate::manifest::files(lake, m).await?);
@@ -498,7 +482,7 @@ const MAPPING_ID: &str = "delta.columnMapping.id";
 /// A table's Delta schema: its columns as they are stored, or (`mapped`: ADR-022) the columns SQL
 /// sees, under SQL's names, each with its id (its place among the stored columns) and the name
 /// the files hold it under — Delta's column mapping, by name.
-fn table_schema(meta: &TableMeta, mapped: bool) -> Option<String> {
+pub(crate) fn table_schema(meta: &TableMeta, mapped: bool) -> Option<String> {
     // (listed in SQL's order, the column list's: a reader finds a column by its name, or by its physical name when mapped)
     let list = meta.column_list();
     let live: Vec<&crate::column::Column> = list.sql().filter(|c| !meta.marker(&c.stored)).collect();
@@ -518,7 +502,7 @@ fn table_schema(meta: &TableMeta, mapped: bool) -> Option<String> {
 
 /// A file into the log, with its rows and statistics (`stats`) and its deletion vector, if rows of
 /// it were deleted by position; `change`: false when the commit only rewrote files.
-fn add(path: &str, f: &DataFile, cols: &[Column], at: u64, dv: Option<&Value>, change: bool) -> Value {
+pub(crate) fn add(path: &str, f: &DataFile, cols: &[Column], at: u64, dv: Option<&Value>, change: bool) -> Value {
     let mut a = json!({"add": {"path": path, "partitionValues": {}, "size": f.bytes, "modificationTime": at, "dataChange": change, "stats": stats(f, cols, dv.is_none()).to_string()}});
     if let Some(dv) = dv {
         a["add"]["deletionVector"] = dv.clone();
@@ -585,7 +569,7 @@ fn remove(path: &str, at: u64, dv: Option<&Value>, change: bool) -> Value {
 }
 
 /// A deletion vector for these rows (positions, sorted), inline in the log: the bitmap in Z85.
-fn vector(rows: &[u64]) -> Value {
+pub(crate) fn vector(rows: &[u64]) -> Value {
     let bitmap = crate::scan::roaring_bytes(rows);
     json!({"storageType": "i", "pathOrInlineDv": crate::scan::z85_of(&bitmap), "sizeInBytes": bitmap.len(), "cardinality": rows.len()})
 }

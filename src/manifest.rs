@@ -256,28 +256,39 @@ pub async fn pruned(lake: &Lake, meta: &TableMeta, manifests: Option<&[Manifest]
             &owned
         }
     };
-    let kept = keep(&listed.iter().map(|m| m as &dyn Ranged).collect::<Vec<_>>(), filters, schema);
-    let wanted: Vec<&Manifest> = listed.iter().zip(kept).filter(|(_, k)| *k).map(|(m, _)| m).collect();
+    let wanted: Vec<&Manifest> = listed.iter().zip(lists_kept(listed, filters, schema)).filter(|(_, k)| *k).map(|(m, _)| m).collect();
     let loads: Vec<_> = wanted.into_iter().map(|m| files(lake, m)).collect();
     let loaded: Vec<DataFile> = futures::StreamExt::buffered(futures::stream::iter(loads), 32).try_collect::<Vec<Vec<DataFile>>>().await?.into_iter().flatten().collect();
     // (the entry's own files are judged where they are: only those kept are copied)
-    let kept = keep(&loaded.iter().chain(&meta.files).map(|f| f as &dyn Ranged).collect::<Vec<_>>(), filters, schema);
+    let kept = may_match(meta, &loaded.iter().chain(&meta.files).collect::<Vec<_>>(), filters, schema);
     let (from_lists, from_entry) = kept.split_at(loaded.len());
     let mut files: Vec<DataFile> = loaded.into_iter().zip(from_lists).filter(|(_, k)| **k).map(|(f, _)| f).collect();
     files.extend(meta.files.iter().zip(from_entry).filter(|(_, k)| **k).map(|(f, _)| f.clone()));
-    // (a bucket's files by their parts: no range says which bucket a file holds; each file under the spec it was split by)
-    if meta.partition.is_some() || !meta.specs.is_empty() {
-        let list = meta.column_list();
-        let mut keeps: BTreeMap<u32, Option<Box<dyn Fn(&str) -> bool + Send + Sync>>> = BTreeMap::new();
-        files.retain(|f| {
-            let keep = keeps.entry(f.spec).or_insert_with(|| meta.spec_of(f).and_then(|spec| crate::partition::wanted(spec, filters, |c| list.of_stored(c).map(|c| c.name.clone()), schema)));
-            keep.as_ref().is_none_or(|keep| keep(&f.part))
-        });
-    }
     let total = listed.iter().map(|m| m.files).sum::<u64>() + meta.files.len() as u64;
     crate::metrics::add(&lake.node.metrics.files_scanned, files.len() as u64);
     crate::metrics::add(&lake.node.metrics.files_skipped, total - files.len() as u64);
     Ok(files)
+}
+
+/// Which of a table's manifests (`listed`) can hold rows matching `filters`, by their ranges: `pruned`'s first step.
+pub fn lists_kept(listed: &[Manifest], filters: &[Expr], schema: &SchemaRef) -> Vec<bool> {
+    keep(&listed.iter().map(|m| m as &dyn Ranged).collect::<Vec<_>>(), filters, schema)
+}
+
+/// Which of a table's `files` can hold rows matching `filters`: by their ranges, then by their parts (a bucket's files by
+/// their parts: no range says which bucket a file holds; each file under the spec it was split by). `pruned`'s second step,
+/// and a plan's of the files a node keeps (`iceberg::Versions`).
+pub fn may_match(meta: &TableMeta, files: &[&DataFile], filters: &[Expr], schema: &SchemaRef) -> Vec<bool> {
+    let mut kept = keep(&files.iter().map(|f| *f as &dyn Ranged).collect::<Vec<_>>(), filters, schema);
+    if meta.partition.is_some() || !meta.specs.is_empty() {
+        let list = meta.column_list();
+        let mut keeps: BTreeMap<u32, Option<Box<dyn Fn(&str) -> bool + Send + Sync>>> = BTreeMap::new();
+        for (f, k) in files.iter().zip(kept.iter_mut()).filter(|(_, k)| **k) {
+            let wanted = keeps.entry(f.spec).or_insert_with(|| meta.spec_of(f).and_then(|spec| crate::partition::wanted(spec, filters, |c| list.of_stored(c).map(|c| c.name.clone()), schema)));
+            *k = wanted.as_ref().is_none_or(|wanted| wanted(&f.part));
+        }
+    }
+    kept
 }
 
 // ---------------------------------------------------------------- sealing (the leader)
@@ -347,6 +358,12 @@ pub async fn seal(lake: &Lake, table: &str, meta: &mut TableMeta) -> Result<bool
     Ok(true)
 }
 
+/// Sixteen bytes that name `body` by what it holds, the first half of its SHA-256: a sealed manifest's file name
+/// (`sealed_into`) and an Avro file's sync marker (`iceberg::ocf`), so the same contents make the same bytes.
+pub fn named_by(body: &[u8]) -> [u8; 16] {
+    crate::crypto::sha256(body)[..16].try_into().expect("a SHA-256 has 32 bytes")
+}
+
 /// `files` sealed under `dir` of another lake's `store` (a backup's: ADR-070), as `seal` keeps them:
 /// manifests of up to `BIG` files and their list, each named by its contents, so a run that seals
 /// the same files again writes nothing new. What it names goes in `written`.
@@ -354,7 +371,7 @@ pub async fn sealed_into(store: &crate::store::Store, dir: &str, files: &[DataFi
     async fn put(store: &crate::store::Store, dir: &str, value: &impl Serialize, written: &mut Vec<String>) -> Result<String> {
         use object_store::ObjectStore;
         let body = serde_json::to_vec(value)?;
-        let name = crate::text::hex(&crate::crypto::sha256(&body)[..16]);
+        let name = crate::text::hex(&named_by(&body));
         let path = format!("{dir}/{name}.json.zst");
         let opts = object_store::PutOptions { mode: object_store::PutMode::Create, ..Default::default() };
         match store.put_opts(&object_store::path::Path::from(path.as_str()), zstd::encode_all(&body[..], 3)?.into(), opts).await {

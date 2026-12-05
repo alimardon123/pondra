@@ -347,10 +347,10 @@ fn held_types(l: &TableMeta) -> impl Iterator<Item = (String, (u32, i32))> + '_ 
 /// grants naming them as `name.t` give.
 async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &crate::rights::Scope, attached: Option<&str>) -> Result<Lakes> {
     let schemas = crate::ddl::schemas(lake).await?;
-    // (a materialized view's query as it was written: `pg_matviews.definition` and `pg_get_viewdef`, as `View::query` gives it)
+    // (a materialized view's query as it was written: `pg_matviews.definition` and `pg_get_viewdef`, as `View::definition` gives it)
     let mvs: BTreeMap<String, String> = lake.cat.scan::<serde_json::Value>("v/", "v0").await?.into_iter().map(|(k, v)| {
-        let sql = ["written", "sql"].iter().find_map(|f| v.get(f)?.as_str()).unwrap_or_default();
-        (k[2..].to_string(), sql.to_string())
+        let sql = ["defined", "written", "sql"].iter().find_map(|f| v.get(f)?.as_str()).unwrap_or_default();
+        (k[2..].to_string(), crate::views::shown(sql))
     }).collect();
     let types = enum_types(lake).await?;
     let members = members_of(&lake.cat.scan::<crate::users::User>("u/", "u0").await?, user, scope.whole());

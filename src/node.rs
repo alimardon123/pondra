@@ -373,7 +373,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
         None => {}
     }
     lake.node.trace("followers' changes recovered");
-    let lock: Arc<tokio::sync::Mutex<()>> = Default::default(); // (the lake's: everything that rewrites table metadata)
+    let lock: Arc<crate::lake_lock::LakeLock> = Default::default(); // (the lake's: everything that rewrites table metadata)
     let pace = (s.tier_secs > 0.0).then(|| log::Pace { rows: s.backlog, lock: lock.clone() }); // rows waiting to be tiered
     if leader && lives {
         lake.cat.keep_records().await?; // (its catalog hooks' records made whole, then kept by every write: a guest's statement reads past them)
@@ -391,7 +391,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
     if s.auth.on() {
         lake.node.tokens.store(true, std::sync::atomic::Ordering::Relaxed); // (this node's doors take tokens: `auth::tokens_on`)
     }
-    let app = app::App { lake: lake.clone(), members: members.clone(), log, seq, lock, retain_ms: s.retain_secs * 1000, results: Default::default(), replica: replica.clone(), auth: s.auth.clone(), tables: Default::default(), log_pass: Default::default() };
+    let app = app::App { lake: lake.clone(), members: members.clone(), log, seq, lock, retain_ms: s.retain_secs * 1000, results: Default::default(), replica: replica.clone(), auth: s.auth.clone(), tables: Default::default(), log_pass: Default::default(), merging: Default::default() };
     if let Some(ledger) = lake.ledger() {
         ledger.charge("answers", Arc::downgrade(&app.results) as std::sync::Weak<dyn crate::ledger::Charged>); // (the remembered answers: `/metrics`' `cache_bytes`)
         // (the lake's state its doors use, made as it starts, so `/metrics` names it before its first use: what lookups
@@ -478,11 +478,14 @@ pub fn keep(app: &crate::app::App, s: &Start) {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });
-        let (l, c) = (app.lake.clone(), app.members.clone());
+        let (a, c) = (app.clone(), app.members.clone());
         app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
-            // (a branch's pins in bases on other servers, renewed while it is used here: `branch::lapse`)
+            // (a branch's pins in bases on other servers, renewed while it is used here: `branch::lapse`; the agent branches that expired go: `agent::expire`)
             while c.is_leader() {
-                branch::renew(&l).await;
+                branch::renew(&a.lake).await;
+                if let Err(e) = crate::agent::expire(&a).await {
+                    eprintln!("agent branches not expired: {e:#}");
+                }
                 tokio::time::sleep(branch::renew_every()).await;
             }
         });
@@ -610,9 +613,16 @@ pub fn keep(app: &crate::app::App, s: &Start) {
         });
         // Persist the catalog's memtable when it is due (`Catalog::checkpoint_due`: every five seconds when something
         // changed, every second under a load), so a restart (or a new leader, reader or `pondra sql`) replays only a few
-        // of the catalog's WAL files. Looked at each second.
-        let l = lake.clone();
-        every(&app.lake.node, Duration::from_secs(1), move || { let l = l.clone(); async move { l.cat.checkpoint_due().await } });
+        // of the catalog's WAL files; and write its snapshot, for a `pondra sql` read to open from, a minute after the
+        // last at most (`Catalog::snapshot_due`). Looked at each second.
+        let (l, term) = (lake.clone(), app.members.leader().n);
+        every(&app.lake.node, Duration::from_secs(1), move || {
+            let l = l.clone();
+            async move {
+                l.cat.checkpoint_due().await?;
+                l.cat.snapshot_due(term).await
+            }
+        });
         if lake.cat.replicas > 1 {
             replica::members(lake.clone(), app.members.clone());
         }
@@ -914,6 +924,29 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// A node started again at its own address after it stepped down leads the next term, and reads two objects to decide
+    /// it (the newest term's record and its alive mark, side by side): whether that term stepped down (`cluster/left`) is
+    /// asked only by a node that may be coming back from its own restart (`cluster::coming_back`: its lock still held
+    /// here), a round trip and a request less a plain restart. One that is coming back asks, and takes its term back.
+    #[tokio::test]
+    async fn a_restart_at_its_own_address_asks_whether_its_term_left_only_when_coming_back() {
+        use std::sync::{atomic::Ordering::Relaxed, Arc};
+        let (before, after) = (crate::node_state::NodeState::unhosted(), crate::node_state::NodeState::unhosted());
+        let store = crate::store::counted(Arc::new(object_store::memory::InMemory::new()), &after.metrics);
+        let (addr, reads) = ("127.0.0.1:9", || after.metrics.object_reads.load(Relaxed));
+        let first = crate::terms::claim(&store, 1, addr, before.at("memory://r")).await.unwrap().expect("term 1");
+        crate::terms::step_down(&store, first.n, &before.claims).await;
+        drop(before); // (the process that led it ended)
+        let start = reads();
+        let again = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, after.clone()).await.unwrap();
+        assert_eq!(again.leader.n, 2, "the next term, claimed");
+        assert_eq!(reads() - start, 2, "the term's record and its mark: not `left`");
+        let start = reads();
+        let back = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, after.clone()).await.unwrap(); // (its lock held here: an exec's restart)
+        assert_eq!(back.leader.n, 2, "its own term, taken back");
+        assert!(reads() - start > 2, "and `left` asked: {}", reads() - start);
+    }
+
     /// A node's host is its own value, handed to it (`Options::host`), not the process's: the node tells it of a failure
     /// and hands it a move while it is there, and can't move once it is gone. A node with none can't move.
     #[test]
@@ -945,6 +978,862 @@ mod tests {
         let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
         let app = super::start_app(lake, alone, None, &super::Start::default()).await.unwrap();
         (app, marks)
+    }
+
+    /// Phase 0 answers a key lookup with no planning (ADR-036 §6), and leaves what isn't one to SQL: a key's literal or
+    /// parameter, a key with no row, a count, a write, a parameter with no value, and an alias read as its value
+    /// (`statement::lookup`; here, for the rows a node's `App` writes).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phase_0_answers_a_key_lookup_with_no_planning_and_leaves_the_rest_to_sql() {
+        use datafusion::arrow::record_batch::RecordBatch;
+        use std::collections::HashMap;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let by = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &by);
+            run("CREATE TABLE t (id BIGINT PRIMARY KEY, name VARCHAR, v BIGINT)").await.unwrap();
+            run("INSERT INTO t VALUES (1, 'one', 10), (2, 'two', 20)").await.unwrap();
+            let scope = crate::auth::Principal::node().scope;
+            let json = |b: &RecordBatch| -> serde_json::Value { serde_json::from_slice(&crate::answer::json([b]).unwrap()).unwrap() };
+            let params = |v: serde_json::Value| -> HashMap<String, serde_json::Value> { serde_json::from_value(v).unwrap() };
+            let looked = |sql: &'static str, p: HashMap<String, serde_json::Value>| {
+                let (lake, scope) = (app.lake.clone(), scope.clone());
+                async move {
+                    Ok::<_, anyhow::Error>(match crate::statement::lookup(&lake, sql, &p, &scope).await? {
+                        Some(l) => Some(l.row(&lake).await?.expect("outside a transaction, a row or none")),
+                        None => None,
+                    })
+                }
+            };
+            let one = looked("SELECT * FROM t WHERE id = 1", HashMap::new()).await.unwrap().expect("a lookup");
+            assert_eq!(json(&one), serde_json::json!([{"id": 1, "name": "one", "v": 10}]));
+            let two = looked("SELECT * FROM t WHERE id = $1", params(serde_json::json!({"1": 2}))).await.unwrap().expect("a parameter's lookup");
+            assert_eq!(json(&two), serde_json::json!([{"id": 2, "name": "two", "v": 20}]));
+            let none = looked("SELECT * FROM t WHERE id = 3", HashMap::new()).await.unwrap().expect("a lookup with no row");
+            assert_eq!(none.num_rows(), 0, "a key with no row: no rows");
+            assert!(looked("SELECT * FROM t WHERE id = $1", HashMap::new()).await.unwrap().is_none(), "a parameter with no value: SQL's");
+            assert!(looked("SELECT count(*) FROM t", HashMap::new()).await.unwrap().is_none(), "not a key lookup: SQL's");
+            assert!(looked("INSERT INTO t VALUES (4, 'four', 40)", HashMap::new()).await.unwrap().is_none(), "a write: SQL's");
+            let renamed = looked("SELECT name AS n FROM t WHERE id = 1", HashMap::new()).await.unwrap().expect("a lookup with an alias");
+            assert_eq!(json(&renamed), serde_json::json!([{"n": "one"}]), "the alias's column holds the value, not NULL");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// One name for each type (pcli1202 C2, `type_names.rs`): `DESCRIBE`, `SHOW COLUMNS` and `information_schema.columns`
+    /// name a table's column types by their SQL names, as an answer's header does, and each is a name `CAST` takes: cast
+    /// to the names `DESCRIBE` said, the columns are described by the same names again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_type_is_described_by_a_name_cast_takes() {
+        use datafusion::arrow::array::AsArray;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| crate::write::on_node(&app, crate::write::parse(&sql).unwrap(), None, &node);
+            // (`VECTOR(3)` is the SQL door's word for `REAL[3]`, `friendly::spell`, which a statement here doesn't pass through)
+            let types = ["INT", "BIGINT", "SMALLINT", "TINYINT", "VARCHAR", "DOUBLE", "REAL", "DECIMAL(10, 2)", "DATE", "TIME", "TIMESTAMP",
+                "TIMESTAMP WITH TIME ZONE", "BOOLEAN", "BYTEA", "INTERVAL", "INT[]", "VARCHAR[]", "REAL[3]", "STRUCT<a INT, \"B\" VARCHAR>"];
+            let shown = |t: &str| if t == "REAL[3]" { "VECTOR(3)".to_string() } else { t.to_string() };
+            let named = |i: usize| format!("c{i}");
+            let columns = types.iter().enumerate().map(|(i, t)| format!("{} {t}", named(i))).collect::<Vec<_>>().join(", ");
+            run(format!("CREATE TABLE every ({columns})")).await.unwrap_or_else(|e| panic!("{columns}: {e:#}"));
+            let expected: Vec<(String, String)> = types.iter().enumerate().map(|(i, t)| (named(i), shown(t))).collect();
+            let pairs = |b: Vec<datafusion::arrow::array::RecordBatch>, n: usize, t: usize| -> Vec<(String, String)> {
+                b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| (b.column(n).as_string::<i32>().value(i).to_string(), b.column(t).as_string::<i32>().value(i).to_string()))).collect()
+            };
+            let ask = |sql: &'static str| app.query(sql, Some("0"), &node.scope);
+            assert_eq!(pairs(ask("DESCRIBE every").await.unwrap(), 0, 1), expected, "DESCRIBE");
+            assert_eq!(pairs(ask("SHOW COLUMNS FROM every").await.unwrap(), 3, 4), expected, "SHOW COLUMNS");
+            let listed = ask("SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'every' ORDER BY ordinal_position").await.unwrap();
+            assert_eq!(pairs(listed, 0, 1), expected, "information_schema.columns");
+            let casts = types.iter().enumerate().map(|(i, t)| format!("CAST({} AS {t}) AS {}", named(i), named(i))).collect::<Vec<_>>().join(", ");
+            run(format!("CREATE VIEW cast_back AS SELECT {casts} FROM every")).await.unwrap_or_else(|e| panic!("{casts}: {e:#}"));
+            // (a query's bare TIMESTAMP is microseconds, as a table's column: `friendly::spell`, so each name casts back to itself)
+            assert_eq!(pairs(ask("DESCRIBE cast_back").await.unwrap(), 0, 1), expected, "each name cast back");
+        })
+        .await;
+    }
+
+    /// V4 of the views design (his yes 12-02): a view read AT (…) is its query as it is now, each table and view in it read
+    /// at the one moment, worked out once: as of each commit and as of its time, the rows its query gives written with
+    /// each table AT (…), through a view over a view, a join, an update, a delete and a tiering. A table's own AT in a
+    /// view wins; a view of files is refused by name.
+    #[tokio::test]
+    async fn a_view_is_read_at_a_moment_as_its_tables_were() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let text = crate::routines::expand_front(&app.lake, &sql, &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")).text; // (`t AT (…)` in a view's query)
+                    let stmt = crate::write::parse(&text).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    tokio::time::sleep(std::time::Duration::from_millis(3)).await; // (each commit its own millisecond: AT TIMESTAMP below)
+                }
+            };
+            let query = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move { app.query_front(&crate::routines::expand_front(&app.lake, &sql, &scope).await?, &[], Some("0"), &scope).await }
+            };
+            let rows = |sql: String| {
+                let query = &query;
+                async move {
+                    let b = query(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE a (id BIGINT, v BIGINT)".into()).await;
+            run("CREATE TABLE b (id BIGINT, w BIGINT)".into()).await;
+            run("CREATE VIEW ab AS SELECT a.id, a.v, b.w FROM a JOIN b ON a.id = b.id".into()).await;
+            run("CREATE VIEW top AS SELECT id, v + w AS s FROM ab WHERE v > 0".into()).await;
+            let mut seen = vec![]; // (each commit, and a time after it and before the next)
+            for sql in ["INSERT INTO a VALUES (1, 10), (2, 20)", "INSERT INTO b VALUES (1, 100), (2, 200)", "UPDATE a SET v = 11 WHERE id = 1", "tier",
+                "INSERT INTO a VALUES (3, 30)", "INSERT INTO b VALUES (3, 300)", "DELETE FROM b WHERE id = 2", "UPDATE b SET w = 101 WHERE id = 1"] {
+                match sql {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    _ => run(sql.into()).await,
+                }
+                seen.push((lake.visible(), crate::log::now_ms()));
+                tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            }
+            let written = |at: &str| format!("SELECT a.id, a.v + b.w AS s FROM a AT ({at}) AS a JOIN b AT ({at}) AS b ON a.id = b.id WHERE a.v > 0 ORDER BY id");
+            for (v, ms) in &seen {
+                let want = rows(written(&format!("VERSION => {v}"))).await;
+                assert_eq!(rows(format!("SELECT id, s FROM top AT (VERSION => {v}) ORDER BY id")).await, want, "as of version {v}");
+                assert_eq!(rows(format!("SELECT id, s FROM top AT (TIMESTAMP => to_timestamp_millis({ms})) ORDER BY id")).await, want, "as of the time after version {v}");
+            }
+            let (first, last) = (seen[1].0, seen.last().unwrap().0);
+            assert_ne!(rows(written(&format!("VERSION => {first}"))).await, rows(written(&format!("VERSION => {last}"))).await, "the rows moved");
+            // (a table's own AT wins: b as of its second commit, a as of the view's)
+            run(format!("CREATE VIEW held AS SELECT a.id, a.v, b.w FROM a JOIN b AT (VERSION => {first}) AS b ON a.id = b.id")).await;
+            let held = |at: &str| format!("SELECT a.id, a.v, b.w FROM a AT ({at}) AS a JOIN b AT (VERSION => {first}) AS b ON a.id = b.id ORDER BY id");
+            assert_eq!(rows(format!("SELECT * FROM held AT (VERSION => {}) ORDER BY id", seen[2].0)).await, rows(held(&format!("VERSION => {}", seen[2].0))).await);
+            assert_eq!(rows(format!("SELECT * FROM held AT (VERSION => {last}) ORDER BY id")).await, rows(held(&format!("VERSION => {last}"))).await);
+            // (both the view and its table's own AT, in one query: each by a name of its own)
+            let both = |h: &str| format!("SELECT h.id, h.w, b.w AS now_w FROM {h} AS h JOIN b AT (VERSION => {last}) AS b ON h.id = b.id ORDER BY h.id");
+            let inline = format!("({})", held(&format!("VERSION => {last}")).replace(" ORDER BY id", ""));
+            assert_eq!(rows(both(&format!("held AT (VERSION => {last})"))).await, rows(both(&inline)).await, "the view's table and the query's own, each read");
+            // (a view over a view the reader names too, in one query: each read once, at its own moment)
+            let twice = format!("SELECT t.id, t.s, x.s AS then FROM top AS t JOIN top AT (VERSION => {first}) AS x ON t.id = x.id ORDER BY t.id");
+            let then = format!("({})", written(&format!("VERSION => {first}")).replace(" ORDER BY id", ""));
+            assert_eq!(rows(twice).await, rows(format!("SELECT t.id, t.s, x.s AS then FROM top AS t JOIN {then} AS x ON t.id = x.id ORDER BY t.id")).await);
+            // (V4 piece 2: a subquery and a CTE read AT (…) as their tables were then, a view in one too)
+            let joined = "SELECT a.id, a.v + b.w AS s FROM a JOIN b ON a.id = b.id WHERE a.v > 0";
+            for (v, ms) in &seen {
+                let want = rows(written(&format!("VERSION => {v}"))).await;
+                assert_eq!(rows(format!("SELECT id, s FROM ({joined}) AT (VERSION => {v}) AS q ORDER BY id")).await, want, "a subquery as of version {v}");
+                let then = format!("({})", written(&format!("VERSION => {v}")).replace(" ORDER BY id", ""));
+                let now = |q: &str| format!("SELECT q.id, q.s, b.w FROM b JOIN {q} AS q ON b.id = q.id ORDER BY q.id");
+                assert_eq!(rows(now(&format!("({joined}) AT (TIMESTAMP => to_timestamp_millis({ms}))"))).await, rows(now(&then)).await, "joined to a table as it is, by the time after version {v}");
+                let cte = format!("WITH j AS (SELECT a.id, a.v, b.w FROM a JOIN b ON a.id = b.id), q AS (SELECT id, v + w AS s FROM j WHERE v > 0) SELECT id, s FROM q AT (VERSION => {v}) ORDER BY id");
+                assert_eq!(rows(cte).await, want, "a CTE, and the CTE it reads, as of version {v}");
+                let around = format!("WITH j AS (SELECT a.id, a.v, b.w FROM a JOIN b ON a.id = b.id) SELECT id, s FROM (SELECT id, v + w AS s FROM j WHERE v > 0) AT (VERSION => {v}) AS q ORDER BY id");
+                assert_eq!(rows(around).await, want, "a subquery reading the query's CTE, as of version {v}");
+                assert_eq!(rows(format!("SELECT id, s FROM (SELECT * FROM top) AT (VERSION => {v}) AS q ORDER BY id")).await, want, "a view in a subquery as of version {v}");
+                // (a door's wrap of a statement for its version, `SELECT * FROM (<q>) AT (…) AS q`: an ORDER BY with a LIMIT holds, its
+                // rows and their order; a bare ORDER BY in a derived table isn't kept, AT or not: DataFusion's
+                // `sql_parser.enable_subquery_sort_elimination`)
+                let then = written(&format!("VERSION => {v}")).replace("ORDER BY id", "ORDER BY id DESC LIMIT 2");
+                assert_eq!(rows(format!("SELECT * FROM ({joined} ORDER BY id DESC LIMIT 2) AT (VERSION => {v}) AS q")).await, rows(then).await, "a LIMIT in a subquery as of version {v}");
+            }
+            // (a table's own AT in one wins, and a view's own AT; a CTE named as a table reads the table in its own query)
+            let own = format!("SELECT * FROM (SELECT a.id, a.v, b.w FROM a JOIN b AT (VERSION => {first}) AS b ON a.id = b.id) AT (VERSION => {last}) AS q ORDER BY id");
+            assert_eq!(rows(own).await, rows(held(&format!("VERSION => {last}"))).await);
+            let views = format!("SELECT * FROM (SELECT * FROM held AT (VERSION => {})) AT (VERSION => {last}) AS q ORDER BY id", seen[2].0);
+            assert_eq!(rows(views).await, rows(held(&format!("VERSION => {}", seen[2].0))).await, "the view's own moment");
+            let shadow = format!("WITH a AS (SELECT * FROM a AT (VERSION => {first})) SELECT id, v FROM a AT (VERSION => {last}) ORDER BY id");
+            assert_eq!(rows(shadow).await, rows(format!("SELECT id, v FROM a AT (VERSION => {first}) ORDER BY id")).await);
+            // (the subquery and one of its tables read by the query too, in one query: each by a name of its own)
+            let both = format!("SELECT q.id, q.s, a.v FROM ({joined}) AT (VERSION => {first}) AS q JOIN a AT (VERSION => {first}) AS a ON q.id = a.id ORDER BY q.id");
+            let inline = format!("SELECT q.id, q.s, a.v FROM ({}) AS q JOIN a AT (VERSION => {first}) AS a ON q.id = a.id ORDER BY q.id", written(&format!("VERSION => {first}")).replace(" ORDER BY id", ""));
+            assert_eq!(rows(both).await, rows(inline).await);
+            // (a query wrapped whole answers in its order, read at a moment or not, by a key it selects or one it doesn't, a
+            // LIMIT in it or not: `wrap_order`, the doors' `SELECT * FROM (<q>) AT (…) AS q`)
+            for tail in ["ORDER BY id DESC", "ORDER BY id DESC LIMIT 2", "ORDER BY a.v DESC, id"] {
+                let then = written(&format!("VERSION => {first}")).replace("ORDER BY id", tail);
+                assert_eq!(rows(format!("SELECT * FROM ({joined} {tail}) AT (VERSION => {first}) AS q")).await, rows(then).await, "{tail}, as of version {first}");
+                assert_eq!(rows(format!("SELECT * FROM ({joined} {tail}) AS q")).await, rows(format!("{joined} {tail}")).await, "{tail}, as it is");
+            }
+            // (one its reader holds nothing on: none, as a plain read says)
+            let e = query("SELECT * FROM nothing_here AT (VERSION => 1)".into()).await.unwrap_err().to_string();
+            assert!(e.contains("no table nothing_here"), "{e}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// M18a: a change under a GROUP BY view that can't subtract (a max, a min, a sum with no count) goes through, and works
+    /// the groups it touches out again in its own commit, behind markers in the view's table. After each INSERT, UPDATE,
+    /// DELETE, MERGE and tiering round (which folds the view's table, keeping its newest markers, or compacts it), the view
+    /// == its query, and so does a rollup of it keeping a max too.
+    #[tokio::test]
+    async fn a_view_keeping_a_max_works_the_groups_a_change_touches_out_again() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE o (id BIGINT, k VARCHAR, g BIGINT, v BIGINT)".into()).await;
+            run("CREATE MATERIALIZED VIEW hi AS SELECT k, g, max(v) AS m, min(v) AS l, sum(v) AS s FROM o GROUP BY k, g".into()).await;
+            run("CREATE MATERIALIZED VIEW hi_k AS SELECT k, max(m) AS m, min(l) AS l, sum(s) AS s FROM hi GROUP BY k".into()).await;
+            // (sums and counts, which subtract a change, but of a column that may be NULL: a group whose values all go has the
+            // sum NULL, not 0, so it works its groups out again too: `TableMeta::null_sums`)
+            let nulls = "SELECT k, count(*) AS n, count(v) AS nv, sum(v) AS s FROM o GROUP BY k";
+            run(format!("CREATE MATERIALIZED VIEW nulls AS {nulls}")).await;
+            // (a transaction's commit to a table a view follows takes the lake's whole lock, which sees the commits in flight
+            // that a turn of it doesn't: the groups are worked out again from what the lake holds)
+            assert!(crate::views::any_followed(&lake, &["o".to_string()]).await.unwrap() && crate::views::any_followed(&lake, &["hi".to_string()]).await.unwrap());
+            assert!(!crate::views::any_followed(&lake, &["hi_k".to_string()]).await.unwrap(), "no view follows it");
+            let query = |by: &str| format!("SELECT {by}, max(v) AS m, min(v) AS l, sum(v) AS s FROM o GROUP BY {by} ORDER BY {by}");
+            for sql in ["INSERT INTO o VALUES (1, 'a', 1, 5), (2, 'a', 2, 9), (3, 'b', 1, 4), (4, 'c', 1, 7), (7, NULL, 1, 3)", "UPDATE o SET v = 1 WHERE id = 2", "tier",
+                "DELETE FROM o WHERE id = 1", "INSERT INTO o VALUES (5, 'b', 1, 8), (8, 'a', 1, 0)", "UPDATE o SET v = v + 10 WHERE k IS NULL",
+                "MERGE INTO o t USING (VALUES (3, 'b', 1, 0), (6, 'd', 2, 2)) AS s(id, k, g, v) ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.k, s.g, s.v)",
+                "tier", "UPDATE o SET k = 'c' WHERE k = 'b'", "INSERT INTO o VALUES (9, 'c', 2, 100)", "DELETE FROM o WHERE k = 'd'", "tier", "tier", "DELETE FROM o WHERE v = 100", "UPDATE o SET v = NULL WHERE k = 'a'", "DELETE FROM o WHERE k = 'c' AND v > 7", "tier"] {
+                match sql {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    _ => run(sql.into()).await,
+                }
+                assert_eq!(rows("SELECT k, g, m, l, s FROM hi ORDER BY k, g".into()).await, rows(query("k, g")).await, "after {sql}");
+                assert_eq!(rows("SELECT k, m, l, s FROM hi_k ORDER BY k".into()).await, rows(query("k")).await, "the rollup, after {sql}");
+                assert_eq!(rows("SELECT k, n, nv, s FROM nulls ORDER BY k".into()).await, rows(format!("{nulls} ORDER BY k")).await, "the sums of NULLs, after {sql}");
+            }
+            assert!(lake.cat.meta(&crate::store::table_key("nulls")).await.unwrap().unwrap().null_sums);
+            let meta = lake.cat.meta(&crate::store::table_key("hi")).await.unwrap().unwrap();
+            assert!(meta.resets && !meta.columns().any(|(c, _)| c == crate::store::RESET), "resets: {}", meta.resets);
+            // (a change under the view goes through: nothing is refused for it; one that only adds marks nothing)
+            assert!(crate::views::cannot_follow(&lake, "o", true).await.unwrap().is_empty());
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// A GROUP BY view of tables it joins (M18b): an INSERT, UPDATE or DELETE of a table it joins (an append one, a keyed
+    /// one), as a change of its source, works the groups it touches out again in its commit. Views of sums and counts, of a
+    /// max and min, of two joined tables, and of a LEFT JOIN (worked out whole) each hold their query after every write and
+    /// tiering round; a rollup of the max view too. Dropped, they leave the joined tables' INSERTs plain appends again.
+    #[tokio::test]
+    async fn a_view_of_a_join_follows_writes_to_the_tables_it_joins() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE o (id BIGINT, g VARCHAR, c VARCHAR, v BIGINT)".into()).await;
+            run("CREATE TABLE m (g VARCHAR, who VARCHAR)".into()).await;
+            run("CREATE TABLE r (who VARCHAR PRIMARY KEY, w BIGINT)".into()).await;
+            run("INSERT INTO m VALUES ('east', 'p'), ('west', 'q')".into()).await;
+            let views = [
+                ("n", "c, n, s", "SELECT o.c, count(*) AS n, sum(o.v) AS s FROM o JOIN m ON o.g = m.g GROUP BY o.c", "c"),
+                ("hi", "who, hi, lo", "SELECT m.who, max(o.v) AS hi, min(o.v) AS lo FROM o JOIN m ON o.g = m.g GROUP BY m.who", "who"),
+                ("three", "w, n, s", "SELECT r.w, count(*) AS n, sum(o.v) AS s FROM o JOIN m ON o.g = m.g JOIN r ON m.who = r.who GROUP BY r.w", "w"),
+                ("lj", "c, n", "SELECT o.c, count(m.who) AS n FROM o LEFT JOIN m ON o.g = m.g GROUP BY o.c", "c"),
+            ];
+            for (name, _, sql, _) in views {
+                run(format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+            }
+            for (name, ..) in views {
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert!(v.inline() && !v.looks_up.is_empty(), "{name}: kept from each write, following the tables it joins");
+            }
+            run("CREATE MATERIALIZED VIEW top AS SELECT who, max(hi) AS hi, min(lo) AS lo FROM hi GROUP BY who".into()).await;
+            let mut filed = 0;
+            for sql in ["INSERT INTO o VALUES (1, 'east', 'a', 5), (2, 'west', 'b', 9), (3, 'north', 'a', 4), (4, 'east', 'b', 7)",
+                "INSERT INTO m VALUES ('north', 'r')", "INSERT INTO r VALUES ('p', 1), ('q', 2), ('r', 1)", "UPDATE m SET who = 'q' WHERE g = 'east'", "tier",
+                "DELETE FROM m WHERE g = 'west'", "INSERT INTO o VALUES (5, 'west', 'c', 3)", "INSERT INTO m VALUES ('west', 'p'), ('west', 'r')",
+                "UPDATE r SET w = 3 WHERE who = 'p'", "DELETE FROM o WHERE id = 1", "UPDATE o SET v = 100 WHERE id = 4", "tier", "DELETE FROM r WHERE who = 'r'",
+                "files", "DELETE FROM m", "INSERT INTO m VALUES ('east', 'p')", "files", "tier"] {
+                match sql {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    "files" => {
+                        // (files written apart and committed into m, as `/cluster/files` and Iceberg REST commits are: `adopt::file`)
+                        filed += 1;
+                        let f = crate::write::write_files(&lake, &lake.session(), "m", "SELECT 'north' AS g, 'q' AS who UNION ALL SELECT 'west', 'p'", &format!("files-{filed}"), None).await.unwrap().expect("files to record");
+                        app.record_files(f).await.unwrap();
+                    }
+                    _ => run(sql.into()).await,
+                }
+                for (name, columns, query, by) in views {
+                    assert_eq!(rows(format!("SELECT {columns} FROM {name} ORDER BY {by}")).await, rows(format!("SELECT * FROM ({query}) ORDER BY {by}")).await, "{name}, after {sql}");
+                }
+                assert_eq!(rows("SELECT who, hi, lo FROM top ORDER BY who".into()).await, rows(format!("SELECT * FROM ({}) ORDER BY who", views[1].2)).await, "the rollup, after {sql}");
+            }
+            // (inner joins: the groups each write touches, M18d; an outer join's GROUP BY is worked out whole)
+            let whole = crate::rerun::WHOLE.lock().unwrap().clone();
+            for name in ["n", "hi", "three"] {
+                assert!(!whole.contains(&format!("{}/{name}", lake.url)), "{name} was worked out whole: {whole:?}");
+            }
+            assert!(whole.contains(&format!("{}/lj", lake.url)), "lj: a LEFT JOIN's groups, whole");
+            let looked_up = |t: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.meta(&crate::store::table_key(t)).await.unwrap().unwrap().looked_up }
+            };
+            assert!(looked_up("m").await && looked_up("r").await && !looked_up("o").await);
+            let v: crate::views::View = lake.cat.get(&crate::views::view_key("three")).await.unwrap().unwrap();
+            assert_eq!(v.looks_up, ["m", "r"]);
+            run("DROP MATERIALIZED VIEW three".into()).await;
+            assert!(looked_up("m").await && !looked_up("r").await, "r: no view joins it now");
+            for name in ["top", "hi", "n", "lj"] {
+                run(format!("DROP MATERIALIZED VIEW {name}")).await;
+            }
+            assert!(!looked_up("m").await);
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// M18c: a row view of tables it joins (no GROUP BY, inner joins) keeps each row's source row id, so an UPDATE, DELETE or
+    /// MERGE of its source goes through and a write to a table it joins (an append one with two rows for a key, a keyed
+    /// one) works the source rows it touches out again in its commit. Each view, a row view of one of them and two GROUP BYs
+    /// of one (sums and counts; a max), holds its query after every write and tiering round.
+    #[tokio::test]
+    async fn a_row_view_of_a_join_follows_writes_to_the_tables_it_joins() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE o (id BIGINT, g VARCHAR, v BIGINT)".into()).await;
+            run("CREATE TABLE m (g VARCHAR, who VARCHAR)".into()).await;
+            run("CREATE TABLE r (who VARCHAR PRIMARY KEY, w BIGINT)".into()).await;
+            run("INSERT INTO m VALUES ('east', 'p'), ('west', 'q')".into()).await;
+            run("INSERT INTO o VALUES (1, 'east', 5), (2, 'west', 9)".into()).await; // (rows it fills from)
+            let views = [
+                ("j", "id, v, who", "SELECT o.id, o.v, m.who FROM o JOIN m ON o.g = m.g"),
+                ("j3", "id, who, w", "SELECT o.id, m.who, r.w FROM o JOIN m ON o.g = m.g JOIN r ON m.who = r.who WHERE o.v > 3"),
+                ("jf", "id, who", "SELECT id, who FROM (SELECT o.id, o.v, m.who FROM o JOIN m ON o.g = m.g) WHERE v > 4"),
+                ("jn", "who, n, s", "SELECT who, count(*) AS n, sum(v) AS s FROM (SELECT o.id, o.v, m.who FROM o JOIN m ON o.g = m.g) GROUP BY who"),
+                ("jx", "who, hi", "SELECT who, max(v) AS hi FROM (SELECT o.id, o.v, m.who FROM o JOIN m ON o.g = m.g) GROUP BY who"),
+                ("jd", "who, g", "SELECT DISTINCT m.who, o.g FROM o JOIN m ON o.g = m.g"),
+                ("od", "g", "SELECT DISTINCT g FROM o WHERE v > 3"),
+                ("jl", "id, v, who", "SELECT o.id, o.v, m.who FROM o LEFT JOIN m ON o.g = m.g"),
+                ("ju", "id, g", "SELECT o.id, o.g FROM o LEFT JOIN m ON o.g = m.g WHERE m.who IS NULL"),
+            ];
+            run(format!("CREATE MATERIALIZED VIEW j AS {}", views[0].2)).await;
+            run(format!("CREATE MATERIALIZED VIEW j3 AS {}", views[1].2)).await;
+            run("CREATE MATERIALIZED VIEW jf AS SELECT id, who FROM j WHERE v > 4".into()).await;
+            run("CREATE MATERIALIZED VIEW jn AS SELECT who, count(*) AS n, sum(v) AS s FROM j GROUP BY who".into()).await;
+            run("CREATE MATERIALIZED VIEW jx AS SELECT who, max(v) AS hi FROM j GROUP BY who".into()).await;
+            for (name, _, sql) in &views[5..] {
+                run(format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert!(v.inline(), "{name}: a DISTINCT is a GROUP BY of what it selects, kept from each write (M18c2)");
+            }
+            for name in ["jl", "ju"] {
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert_eq!(v.looks_up, ["m"], "{name}: a row view that LEFT JOINs m to its source follows m's writes (M18d)");
+            }
+            for name in ["j", "j3"] {
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert!(v.inline() && !v.looks_up.is_empty() && !v.ids, "{name}: kept from each write, following the tables it joins");
+                assert!(lake.cat.meta(&crate::store::table_key(&format!("{name}$deleted"))).await.unwrap().is_some(), "{name}: its $deleted from the start");
+            }
+            let jf: crate::views::View = lake.cat.get(&crate::views::view_key("jf")).await.unwrap().unwrap();
+            assert!(jf.ids, "a row view of a row view of a join carries its ids");
+            assert!(crate::views::cannot_follow(&lake, "o", true).await.unwrap().is_empty(), "nothing is refused for a change of o");
+            let mut filed = 0;
+            for sql in ["tier", "INSERT INTO o VALUES (3, 'north', 4), (4, 'east', 7)", "INSERT INTO m VALUES ('north', 'r'), ('west', 'p')",
+                "INSERT INTO r VALUES ('p', 1), ('q', 2), ('r', 1)", "UPDATE m SET who = 'q' WHERE g = 'east'", "tier",
+                "UPDATE o SET v = 100 WHERE id = 4", "DELETE FROM m WHERE who = 'p'", "INSERT INTO o VALUES (5, 'west', 3), (6, 'south', 8)", "files",
+                "MERGE INTO o t USING (VALUES (2, 'south', 1), (7, 'west', 6)) AS s(id, g, v) ON t.id = s.id WHEN MATCHED THEN UPDATE SET g = s.g, v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.g, s.v)",
+                "UPDATE r SET w = 3 WHERE who = 'q'", "DELETE FROM o WHERE id = 1", "tier", "INSERT INTO m VALUES ('south', 'q')", "DELETE FROM r WHERE who = 'r'",
+                "DELETE FROM m", "files", "INSERT INTO m VALUES ('east', 'p'), ('west', 'q')", "tier", "tier"] {
+                match sql {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    "files" => {
+                        // (files written apart and committed into m, as `/cluster/files` and Iceberg REST commits are: `adopt::file`)
+                        filed += 1;
+                        let f = crate::write::write_files(&lake, &lake.session(), "m", "SELECT 'south' AS g, 'r' AS who UNION ALL SELECT 'west', 'p'", &format!("files-{filed}"), None).await.unwrap().expect("files to record");
+                        app.record_files(f).await.unwrap();
+                    }
+                    _ => run(sql.into()).await,
+                }
+                for (name, columns, query) in views {
+                    assert_eq!(rows(format!("SELECT {columns} FROM {name} ORDER BY {columns}")).await, rows(format!("SELECT {columns} FROM ({query}) ORDER BY {columns}")).await, "{name}, after {sql}");
+                }
+            }
+            // (each write's touched rows or groups worked out, never the whole view: `rerun::shape`, M18d)
+            let whole = crate::rerun::WHOLE.lock().unwrap().clone();
+            for name in ["j", "j3", "jd", "jx", "jl", "ju"] {
+                assert!(!whole.contains(&format!("{}/{name}", lake.url)), "{name} was worked out whole: {whole:?}");
+            }
+            for name in ["ju", "jl", "od", "jd", "jx", "jn", "jf", "j3", "j"] {
+                run(format!("DROP MATERIALIZED VIEW {name}")).await;
+            }
+            assert!(!lake.cat.meta(&crate::store::table_key("m")).await.unwrap().unwrap().looked_up, "no view joins m now");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// M10a: a materialized view with a key and no SCD type (type 1, the default) keeps each key's newest row of its query:
+    /// by `sequence_by` (a late row stays behind), else by the commit that changed it; a key whose newest row `delete_when`
+    /// holds for is gone; over a join too. After every write each equals its query ranked so; while rows are only added the
+    /// one-table views keep their newest rows from the change (`top.rs`, commit order too). SHOW CREATE says it as written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_keyed_view_keeps_each_keys_newest_row() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE clicks (u VARCHAR, page VARCHAR, ts BIGINT)".into()).await;
+            run("CREATE TABLE changes (id BIGINT, name VARCHAR, at BIGINT, op VARCHAR)".into()).await;
+            run("CREATE TABLE customers (id BIGINT, name VARCHAR)".into()).await;
+            run("CREATE TABLE addresses (customer_id BIGINT, city VARCHAR)".into()).await;
+            run("INSERT INTO clicks VALUES ('a', 'home', 10), ('b', 'home', 11)".into()).await; // (rows its first run reads)
+            run("INSERT INTO customers VALUES (1, 'ann'), (2, 'bo')".into()).await;
+            run("INSERT INTO addresses VALUES (1, 'oslo')".into()).await;
+            // (each view, its columns, and its query ranked as it keeps it)
+            let views = [
+                ("last", "(PRIMARY KEY (u)) WITH (sequence_by = ts)", "SELECT u, page, ts FROM clicks", "u, page, ts",
+                    "SELECT u, page, ts FROM (SELECT *, row_number() OVER (PARTITION BY u ORDER BY ts DESC) AS r FROM clicks) WHERE r = 1"),
+                ("cur", "(PRIMARY KEY (u))", "SELECT u, page FROM clicks WHERE page <> 'gone'", "u, page",
+                    "SELECT u, page FROM (SELECT *, row_number() OVER (PARTITION BY u ORDER BY _version DESC) AS r FROM clicks WHERE page <> 'gone') WHERE r = 1"),
+                ("dim", "(PRIMARY KEY (id)) WITH (sequence_by = at, delete_when = gone)", "SELECT id, name, at, op = 'D' AS gone FROM changes", "id, name, at",
+                    "SELECT id, name, at FROM (SELECT *, row_number() OVER (PARTITION BY id ORDER BY at DESC) AS r FROM (SELECT id, name, at, op = 'D' AS gone FROM changes)) WHERE r = 1 AND NOT gone"),
+                ("cust", "(PRIMARY KEY (id))", "SELECT c.id, c.name, a.city FROM customers c JOIN addresses a ON a.customer_id = c.id", "id, name, city",
+                    "SELECT id, name, city FROM (SELECT c.id, c.name, a.city, row_number() OVER (PARTITION BY c.id ORDER BY greatest(c._version, a._version) DESC) AS r FROM customers c JOIN addresses a ON a.customer_id = c.id) WHERE r = 1"),
+            ];
+            for (name, list, query, _, _) in &views {
+                run(format!("CREATE MATERIALIZED VIEW {name} {list} AS {query}")).await;
+            }
+            let same = |name: &'static str, columns: &'static str, reference: &'static str, after: &'static str| {
+                let (app, rows) = (app.clone(), &rows);
+                async move {
+                    let want = rows(format!("SELECT {columns} FROM ({reference}) ORDER BY {columns}")).await;
+                    for _ in 0..400 {
+                        app.run_tasks().await.unwrap(); // (the leader's turn at its views: a guest runs no loop)
+                        if rows(format!("SELECT {columns} FROM {name} ORDER BY {columns}")).await == want {
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    panic!("{name} after {after}: {} != {want}", rows(format!("SELECT {columns} FROM {name} ORDER BY {columns}")).await);
+                }
+            };
+            for sql in ["made", "INSERT INTO clicks VALUES ('a', 'cart', 20)", "INSERT INTO clicks VALUES ('a', 'late', 5), ('c', 'home', 1)",
+                "INSERT INTO clicks VALUES ('b', 'pay', 9)", "tier", "UPDATE clicks SET page = 'basket' WHERE page = 'cart'", "DELETE FROM clicks WHERE page = 'pay'",
+                "INSERT INTO clicks VALUES ('c', 'gone', 30)", "DELETE FROM clicks WHERE u = 'b'",
+                "INSERT INTO changes VALUES (1, 'ann', 1, 'I'), (2, 'bo', 1, 'I')", "INSERT INTO changes VALUES (1, 'anne', 2, 'U')", "INSERT INTO changes VALUES (2, 'bo', 3, 'D')",
+                "INSERT INTO changes VALUES (2, 'old', 2, 'U')", "INSERT INTO changes VALUES (2, 'bob', 4, 'I')", "DELETE FROM changes WHERE at = 4",
+                "INSERT INTO addresses VALUES (2, 'rome')", "UPDATE customers SET name = 'anna' WHERE id = 1", "INSERT INTO addresses VALUES (1, 'bergen')",
+                "DELETE FROM addresses WHERE city = 'bergen'", "tier"] {
+                match sql {
+                    "made" => {}
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    _ => run(sql.into()).await,
+                }
+                for (name, _, _, columns, reference) in views {
+                    same(name, columns, reference, sql).await;
+                }
+            }
+            let ran = crate::rerun::FROM_CHANGE.lock().unwrap().clone();
+            for name in ["last", "cur"] {
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                let r = v.rerun.as_ref().expect("kept by key");
+                assert!(r.full.is_none() && r.keys == ["u"], "{name}: by key, {r:?}");
+                assert!(ran.contains(&r.id), "{name}: its newest rows were kept from the change while rows were only added ({})", r.reason);
+                assert!(r.reason.contains(if name == "cur" { "newest row" } else { "first row" }), "{name}: {}", r.reason);
+            }
+            // (a key's newest row over tables joined on the key: that key's rows of each, so kept by key too, each table's
+            // writes working out the keys they touched)
+            let v: crate::views::View = lake.cat.get(&crate::views::view_key("cust")).await.unwrap().unwrap();
+            let r = v.rerun.as_ref().expect("kept by key");
+            assert!(r.full.is_none() && r.keys == ["id"] && r.joins.len() == 2, "cust: by key over its join, {r:?}");
+            for (name, list, query, columns, _) in &views {
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                let meta = lake.cat.meta(&crate::store::table_key(name)).await.unwrap().unwrap();
+                let said = crate::objects::materialized_sql(name, &v, Some(&meta));
+                let key = list.split(" WITH").next().unwrap();
+                assert!(said.contains(&format!("\n  {}\n)", &key[1..key.len() - 1])) && said.contains(&format!("AS\n{query}")), "{name}: {said}");
+                assert_eq!(said.contains(" WITH ("), list.contains("WITH"), "{name}: {said}");
+                let shown: Vec<String> = meta.columns().map(|(c, _)| c.to_string()).filter(|c| !c.starts_with('_')).collect();
+                assert_eq!(shown.join(", "), *columns, "{name}: its columns are its query's, without delete_when's");
+                // (made again the same, asked again: nothing; with another key, refused)
+                run(format!("CREATE MATERIALIZED VIEW IF NOT EXISTS {name} {list} AS {query}")).await;
+            }
+            for name in ["cust", "dim", "cur", "last"] {
+                run(format!("DROP MATERIALIZED VIEW {name}")).await;
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// M10b: a view with a key and `scd = 2` (no sequence_by) keeps a version of each key's row from each commit that changed
+    /// it, one only when a value changed: two commits in one run each give theirs; a gone key's version ends, and one back
+    /// opens another; `track` opens one only when its columns change, updating the open one in place for another column;
+    /// `scd = 0` keeps each key's first row until it leaves. A view over a join (run whole) steps through its commits too.
+    /// Each version's times are the commits' times; SHOW CREATE says it as written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_keyed_view_keeps_a_version_from_each_commit() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            // (each row as `id name city start end`, the times in µs, NULL as -)
+            let lines = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let bs = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    let mut out = vec![];
+                    for b in &bs {
+                        for i in 0..b.num_rows() {
+                            out.push(b.columns().iter().map(|c| match c.is_valid(i) {
+                                true => datafusion::arrow::util::display::array_value_to_string(c, i).unwrap(),
+                                false => "-".to_string(),
+                            }).collect::<Vec<_>>().join(" "));
+                        }
+                    }
+                    out
+                }
+            };
+            let progress = |name: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.get::<u64>(&crate::store::producer_key(&crate::rerun::producer(name))).await.unwrap().unwrap_or(0) }
+            };
+            let views = ["hist", "moves", "first", "lived"];
+            // (each view's runs up to the last commit that moved its tables: customers', or for lived either's)
+            let settle = |customers: u64, either: u64| {
+                let (app, progress) = (app.clone(), &progress);
+                async move {
+                    for name in views {
+                        let upto = if name == "lived" { either } else { customers };
+                        for i in 0.. {
+                            app.run_tasks().await.unwrap(); // (the leader's turn at its views: a guest runs no loop)
+                            if progress(name).await >= upto {
+                                break;
+                            }
+                            assert!(i < 400, "{name}: its runs never reached commit {upto}");
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        }
+                    }
+                }
+            };
+            // (a commit's time, in µs)
+            let at = |n: u64| {
+                let lake = lake.clone();
+                async move { lake.cat.segments(&crate::store::seg_key(n), &crate::store::seg_key(n + 1)).await.unwrap()[0].1.ts_ms as i64 * 1000 }
+            };
+            run("CREATE TABLE customers (id BIGINT, name VARCHAR, city VARCHAR)".into()).await;
+            run("CREATE TABLE addresses (customer_id BIGINT, street VARCHAR)".into()).await;
+            run("INSERT INTO customers VALUES (1, 'ann', 'oslo'), (2, 'bo', 'rome')".into()).await;
+            run("INSERT INTO addresses VALUES (1, 'main st')".into()).await;
+            let made = [
+                ("hist", "(PRIMARY KEY (id)) WITH (scd = 2)", "SELECT id, name, city FROM customers"),
+                ("moves", "(PRIMARY KEY (id)) WITH (scd = 2, track = (city))", "SELECT id, name, city FROM customers"),
+                ("first", "(PRIMARY KEY (id)) WITH (scd = 0)", "SELECT id, name, city FROM customers"),
+                ("lived", "(PRIMARY KEY (id)) WITH (scd = 2)", "SELECT c.id, a.street FROM customers c JOIN addresses a ON a.customer_id = c.id"),
+            ];
+            let v0 = lake.visible();
+            for (name, list, query) in &made {
+                run(format!("CREATE MATERIALIZED VIEW {name} {list} AS {query}")).await;
+            }
+            settle(v0, v0).await;
+            // (each view's first versions open as of its first run)
+            let mut s0 = std::collections::BTreeMap::new();
+            for name in ["hist", "moves", "lived"] {
+                s0.insert(name, lines(format!("SELECT CAST(min(__start_at) AS BIGINT) FROM {name}")).await[0].clone());
+            }
+            let mut c = vec![];
+            for sql in ["UPDATE customers SET city = 'bergen' WHERE id = 1", "UPDATE customers SET city = 'paris' WHERE id = 1"] {
+                run(sql.into()).await;
+                c.push(lake.visible());
+            }
+            settle(c[1], c[1]).await; // (both commits in one run: a version each)
+            for sql in ["UPDATE customers SET name = 'bob' WHERE id = 2", "DELETE FROM customers WHERE id = 1", "INSERT INTO customers VALUES (1, 'ann', 'oslo')",
+                "UPDATE customers SET city = city", "INSERT INTO addresses VALUES (2, 'side st')"] {
+                run(sql.into()).await;
+                c.push(lake.visible());
+                settle(c[c.len().min(6) - 1], c[c.len() - 1]).await;
+            }
+            _ = app.tier_all(0).await.unwrap();
+            for _ in 0..3 {
+                app.run_tasks().await.unwrap(); // (a run after the tables are tiered: nothing new)
+            }
+            let mut t = vec![];
+            for n in &c {
+                t.push(at(*n).await.to_string());
+            }
+            let (a, b, cc, d, e, g) = (&t[0], &t[1], &t[2], &t[3], &t[4], &t[6]);
+            let q = |name: &str, cols: &str| format!("SELECT {cols}, CAST(__start_at AS BIGINT), CAST(__end_at AS BIGINT) FROM {name} ORDER BY id, __start_at, __end_at NULLS LAST");
+            let h = &s0["hist"];
+            assert_eq!(lines(q("hist", "id, name, city")).await, [
+                format!("1 ann oslo {h} {a}"), format!("1 ann bergen {a} {b}"), format!("1 ann paris {b} {d}"), format!("1 ann oslo {e} -"),
+                format!("2 bo rome {h} {cc}"), format!("2 bob rome {cc} -"),
+            ], "hist: a version from each commit that changed a value, none from one that changed none");
+            let m = &s0["moves"];
+            assert_eq!(lines(q("moves", "id, name, city")).await, [
+                format!("1 ann oslo {m} {a}"), format!("1 ann bergen {a} {b}"), format!("1 ann paris {b} {d}"), format!("1 ann oslo {e} -"),
+                format!("2 bob rome {m} -"),
+            ], "moves: a name changed in place, only a city opens a version");
+            assert_eq!(lines("SELECT id, name, city FROM first ORDER BY id".into()).await, ["1 ann oslo", "2 bo rome"], "first: each key's first row, 1's again after it left");
+            let l = &s0["lived"];
+            assert_eq!(lines(q("lived", "id, street")).await, [format!("1 main st {l} {d}"), format!("1 main st {e} -"), format!("2 side st {g} -")], "lived: over a join, run whole");
+            for (name, list, query) in &made {
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                let meta = lake.cat.meta(&crate::store::table_key(name)).await.unwrap().unwrap();
+                let said = crate::objects::materialized_sql(name, &v, Some(&meta));
+                let with = list.split(" WITH ").nth(1).unwrap();
+                assert!(said.contains("(\n  PRIMARY KEY (id)\n)") && said.contains(&format!(" WITH {with} AS\n{query}")), "{name}: {said}");
+                let shown: Vec<String> = meta.columns().map(|(c, _)| c.to_string()).filter(|c| !c.starts_with("_") || c.starts_with("__")).collect();
+                assert_eq!(shown.iter().any(|c| c == "__end_at"), *name != "first", "{name}: {shown:?}");
+                run(format!("CREATE MATERIALIZED VIEW IF NOT EXISTS {name} {list} AS {query}")).await; // (asked again, the same: nothing)
+            }
+            for name in views {
+                run(format!("DROP MATERIALIZED VIEW {name}")).await;
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// M18b2: a flush whose GROUP BY view's rows read a joined table goes back to be packed again when that table was written
+    /// after it was packed (an append to the view's source, packed before an UPDATE of the joined table commits); a write to the
+    /// joined table that works the view's groups out again goes back when the source was written after it was packed; and while
+    /// such a write is packed and sequenced, appends to the source wait (`views::holding`). Packed again, each is right.
+    #[tokio::test]
+    async fn a_write_packed_before_a_joined_table_changed_is_packed_again() {
+        use crate::log::{Append, Outcome, Src};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (lake, seq) = (app.lake.clone(), app.seq.clone().expect("the leader's sequencer"));
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            let rows = |sql: &'static str| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            let right = || {
+                let rows = &rows;
+                async move { assert_eq!(rows("SELECT who, n, s FROM w ORDER BY who").await, rows("SELECT m.who, count(*) AS n, sum(o.v) AS s FROM o JOIN m ON o.g = m.g GROUP BY m.who ORDER BY who").await) }
+            };
+            run("CREATE TABLE o (g VARCHAR, v BIGINT)").await;
+            run("CREATE TABLE m (g VARCHAR, who VARCHAR)").await;
+            run("INSERT INTO m VALUES ('east', 'p'), ('west', 'q')").await;
+            run("CREATE MATERIALIZED VIEW w AS SELECT m.who, count(*) AS n, sum(o.v) AS s FROM o JOIN m ON o.g = m.g GROUP BY m.who").await;
+            run("INSERT INTO o VALUES ('east', 1), ('west', 2)").await;
+            let mut n = 0;
+            let mut append = |table: &str, sql_rows: Vec<(&str, &str)>| {
+                n += 1;
+                let schema = std::sync::Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+                    datafusion::arrow::datatypes::Field::new("g", datafusion::arrow::datatypes::DataType::Utf8, true),
+                    match table {
+                        "o" => datafusion::arrow::datatypes::Field::new("v", datafusion::arrow::datatypes::DataType::Int64, true),
+                        _ => datafusion::arrow::datatypes::Field::new("who", datafusion::arrow::datatypes::DataType::Utf8, true),
+                    },
+                ]));
+                let g = datafusion::arrow::array::StringArray::from(sql_rows.iter().map(|r| r.0).collect::<Vec<_>>());
+                let second: datafusion::arrow::array::ArrayRef = match table {
+                    "o" => std::sync::Arc::new(datafusion::arrow::array::Int64Array::from(sql_rows.iter().map(|r| r.1.parse::<i64>().unwrap()).collect::<Vec<_>>())),
+                    _ => std::sync::Arc::new(datafusion::arrow::array::StringArray::from(sql_rows.iter().map(|r| r.1).collect::<Vec<_>>())),
+                };
+                let batch = datafusion::arrow::record_batch::RecordBatch::try_new(schema, vec![std::sync::Arc::new(g), second]).unwrap();
+                Append { table: table.into(), src: Src { producer: format!("m18b2-{n}"), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None }
+            };
+            let outcome = |f: crate::log::Flush| {
+                let seq = seq.clone();
+                async move { seq.enqueue(f).await.unwrap().await.unwrap() }
+            };
+            let retried = |o: &Outcome| matches!(o, Outcome::Retry(r) if r.is_empty());
+
+            // An append to o packed as m was, then m changes: it goes back, and packed again it reads m as it is.
+            let early = append("o", vec![("east", "10")]);
+            let packed = crate::log::pack(&lake, std::slice::from_ref(&early)).await.unwrap();
+            assert!(packed.packed > 0, "packed as of a commit");
+            run("UPDATE m SET who = 'q' WHERE g = 'east'").await;
+            assert!(retried(&outcome(packed).await), "packed before m changed: packed again");
+            assert!(matches!(outcome(crate::log::pack(&lake, &[early]).await.unwrap()).await, Outcome::Acks(_)));
+            right().await;
+
+            // A write to m that works w's groups out again, packed before an append to o commits: it goes back too.
+            let write = append("m", vec![("east", "r")]);
+            let reworked = crate::views::LOCKED.scope(true, crate::log::pack(&lake, std::slice::from_ref(&write))).await.unwrap();
+            assert!(reworked.parts.iter().any(|p| p.table == "w" && p.rows > 0), "w's groups worked out again");
+            run("INSERT INTO o VALUES ('east', 100)").await;
+            assert!(retried(&outcome(reworked).await), "o written since: packed again");
+
+            // While such a write holds o's appends (packed and sequenced), an append to o goes back; once it's in, it's taken.
+            let hold = crate::views::LOCKED.scope(true, crate::views::holding(&lake, &seq, std::slice::from_ref(&write))).await.unwrap();
+            assert!(hold.is_some(), "o, the source of a view that joins m, held");
+            let waits = crate::log::pack(&lake, &[append("o", vec![("west", "1000")])]).await.unwrap();
+            assert!(retried(&outcome(waits).await), "held");
+            let reworked = crate::views::LOCKED.scope(true, crate::log::pack(&lake, std::slice::from_ref(&write))).await.unwrap();
+            assert!(matches!(outcome(crate::log::Flush { hold, ..reworked }).await, Outcome::Acks(_)), "its own hold lets it through");
+            assert!(matches!(outcome(crate::log::pack(&lake, &[append("o", vec![("west", "1000")])]).await.unwrap()).await, Outcome::Acks(_)), "let go");
+            right().await;
+
+            // Rows for m through a door (`Log::append`: HTTP, Kafka, Flight) go to the leader's lock, and w's groups are
+            // worked out again there, as an INSERT's are.
+            let door = append("m", vec![("west", "p"), ("north", "q")]);
+            app.log().unwrap().append(door.table, door.src, door.batch).await.unwrap();
+            right().await;
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// `ATTACH memory AS nov1 AT (…)` (V4 piece 3): this database as it was at a moment, by a name of its own. Its tables
+    /// (a schema's too) and its views read as `t AT (…)` reads them, by a version and by a time, beside the tables as
+    /// they are; one made after isn't there; nothing is written into it; SHOW CREATE says it; DETACH lets it go.
+    #[tokio::test]
+    async fn a_database_is_attached_as_it_was_at_a_moment() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let said = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let text = crate::routines::expand_front(&app.lake, &sql, &node.scope).await?.text;
+                    let stmt = crate::write::parse(&text).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    let out = crate::write::on_node(&app, stmt, None, &node).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(3)).await; // (each commit its own millisecond)
+                    out
+                }
+            };
+            let run = |sql: &str| {
+                let (said, sql) = (&said, sql.to_string());
+                async move { said(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let query = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move { app.query_front(&crate::routines::expand_front(&app.lake, &sql, &scope).await?, &[], Some("0"), &scope).await }
+            };
+            let rows = |sql: String| {
+                let query = &query;
+                async move {
+                    let b = query(sql.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE a (id BIGINT, v BIGINT)").await;
+            run("CREATE SCHEMA s").await;
+            run("CREATE TABLE s.b (id BIGINT, w BIGINT)").await;
+            run("CREATE VIEW ab AS SELECT a.id, a.v, b.w FROM a JOIN s.b AS b ON a.id = b.id").await;
+            run("INSERT INTO a VALUES (1, 10), (2, 20)").await;
+            run("INSERT INTO s.b VALUES (1, 100), (2, 200)").await;
+            let (v, ms) = (lake.visible(), crate::log::now_ms());
+            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            run("UPDATE a SET v = 11 WHERE id = 1").await;
+            run("DELETE FROM s.b WHERE id = 2").await;
+            run("CREATE TABLE later (x BIGINT)").await;
+            run(&format!("ATTACH memory AS nov1 AT (VERSION => {v})")).await;
+            run(&format!("ATTACH memory AS back AT (TIMESTAMP => to_timestamp_millis({ms}))")).await;
+            for db in ["nov1", "back"] {
+                for (then, at) in [("a", "a"), ("s.b", "s.b"), ("ab", "ab")] {
+                    let want = rows(format!("SELECT * FROM {at} AT (VERSION => {v}) ORDER BY id")).await;
+                    assert_eq!(rows(format!("SELECT * FROM {db}.{then} ORDER BY id")).await, want, "{db}.{then}");
+                }
+                let beside = format!("SELECT n.id, n.v AS now, t.v AS then FROM a AS n JOIN {db}.a AS t ON n.id = t.id ORDER BY n.id");
+                assert!(rows(beside).await.contains("| 1  | 11  | 10   |"), "{db}: beside the table as it is");
+                let e = query(format!("SELECT * FROM {db}.later")).await.unwrap_err();
+                assert!(format!("{e:#}").contains("later"), "{db}: a table made after isn't there: {e:#}");
+            }
+            assert_ne!(rows("SELECT * FROM a ORDER BY id".into()).await, rows("SELECT * FROM nov1.a ORDER BY id".into()).await, "the rows moved");
+            for sql in ["INSERT INTO nov1.a VALUES (9, 9)", "UPDATE nov1.a SET v = 0", "DELETE FROM nov1.s.b", "CREATE TABLE nov1.c (x INT)", "DROP TABLE nov1.a", "ALTER TABLE nov1.a ADD COLUMN x INT"] {
+                let e = said(sql.into()).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "25006", "{sql}: {e:#}");
+            }
+            let shown = rows("SHOW CREATE DATABASE nov1".into()).await;
+            assert!(shown.contains(&format!("ATTACH memory AS nov1 AT (VERSION => {v})")), "{shown}");
+            let e = said(format!("ATTACH memory AS soon AT (VERSION => {})", v + 100)).await.expect_err("a version to come");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            let e = said("ATTACH nowhere AS x AT (VERSION => 1)".into()).await.expect_err("no database");
+            assert_eq!(crate::codes::of(&e), "3D000", "{e:#}");
+            let e = said("ATTACH nov1 AS x AT (VERSION => 1)".into()).await.expect_err("a moment's moment");
+            assert_eq!(crate::codes::of(&e), "42809", "{e:#}");
+            run("DETACH nov1").await;
+            assert!(query("SELECT * FROM nov1.a".into()).await.is_err(), "detached");
+            assert_eq!(rows("SELECT * FROM back.a ORDER BY id".into()).await, rows(format!("SELECT * FROM a AT (VERSION => {v}) ORDER BY id")).await, "the other stays");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
     }
 
     /// `ALTER TABLE … ADD PRIMARY KEY` (step 10, T5): a key two rows give is refused (23505) and so is a NULL one (23502), the
@@ -1189,6 +2078,66 @@ mod tests {
         .unwrap();
     }
 
+    /// The records of who reads what (`ddl::depends_hook`) say what a scan of every view, stored view and task says
+    /// (`ddl::readers_scanned`), after each statement that makes, moves, replaces or drops a reader. (Here, with the node: a
+    /// task made as its server makes one, `tasks::create`.)
+    #[tokio::test]
+    async fn the_dependency_records_say_what_a_scan_says() {
+        use crate::ddl::{lake_name, readers, readers_scanned};
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let me = lake_name(&lake);
+            let node = crate::auth::Principal::node();
+            let says = |step: &'static str| {
+                let lake = lake.clone();
+                async move {
+                    for name in ["t", "u", "mv", "v", "w", "one", "feed", "feed_out", "nothing"] {
+                        let got = readers(&lake, name).await.unwrap();
+                        assert_eq!(got, readers_scanned(&lake, name).await.unwrap(), "{step}: what reads {name}");
+                    }
+                }
+            };
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            run("CREATE TABLE t (x BIGINT)".into()).await;
+            run("CREATE TABLE u (x BIGINT)".into()).await;
+            lake.cat.keep_records().await.unwrap();
+            assert!(lake.cat.records_kept());
+            says("two tables").await;
+            for (step, sql) in [
+                ("a view", "CREATE VIEW v AS SELECT * FROM t".to_string()),
+                ("a materialized view", "CREATE MATERIALIZED VIEW mv AS SELECT x, count(*) AS n FROM t GROUP BY x".to_string()),
+                ("a view naming a table in three parts", format!("CREATE VIEW w AS SELECT * FROM {me}.public.u")),
+                ("a view that reads no table", "CREATE VIEW one AS SELECT 1 AS one".to_string()),
+            ] {
+                run(sql).await;
+                says(step).await;
+            }
+            crate::tasks::create(&lake, "feed", &serde_json::from_value(j!({"source": "t", "target": "feed_out", "sql": "SELECT * FROM t"})).unwrap(), &node.scope).await.unwrap();
+            says("a task").await;
+            assert_eq!(readers(&lake, "t").await.unwrap(), ["materialized view mv", "view v", "task feed"]);
+            for (step, sql) in [
+                ("a view replaced to read another table", "CREATE OR REPLACE VIEW v AS SELECT * FROM u"),
+                ("a view dropped", "DROP VIEW v"),
+            ] {
+                run(sql.to_string()).await;
+                says(step).await;
+            }
+            assert_eq!(readers(&lake, "t").await.unwrap(), ["materialized view mv", "task feed"]);
+            assert_eq!(readers(&lake, "u").await.unwrap(), ["view w"]);
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// The folder records the catalog keeps (`ddl::folder_hook`, step 5 piece 10c) say what every table says
     /// (`ddl::folder_users`) after each statement that moves a folder's use: a rename (the folder stays), a new table under
     /// the old name (`a__2`), a drop (kept), an undrop, a clone (a share), a clone's source dropped, a purge. A leader's start
@@ -1340,6 +2289,77 @@ mod tests {
         .await
     }
 
+    /// A view that moves at a cron schedule's ticks or after tasks (M17) waits for every node to know format 13
+    /// (`format::MOVES`): a node from before runs it as its tables change, and drops its schedule when it writes the view's
+    /// entry again. A pace (`SCHEDULE '1 hour'`) is a lag, which a node from before keeps.
+    #[tokio::test]
+    async fn a_scheduled_view_waits_for_every_node_to_know_its_format() {
+        crate::auth::as_node(async {
+            let url = format!("memory://moves-format-{}", uuid::Uuid::new_v4().simple());
+            let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = crate::node::start_app(lake.clone(), alone, None, &crate::node::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.map_err(|e| (crate::codes::of(&e), format!("{e:#}"))) }
+            };
+            run("CREATE TABLE t (id BIGINT)").await.unwrap();
+            const SCHEDULED: &str = "CREATE MATERIALIZED VIEW hourly WITH (refresh = 'full') SCHEDULE 'cron 0 * * * * UTC' AS SELECT count(*) AS n FROM t";
+            crate::format::as_if_a_node_knew(&lake, crate::format::MOVES - 1);
+            let (code, msg) = run(SCHEDULED).await.unwrap_err();
+            assert_eq!(code, "0A000", "{msg}");
+            assert!(msg.contains("format 13"), "{msg}");
+            // (one at a pace, a lag a node from before reads, and one that moves as its tables change don't wait)
+            run("CREATE MATERIALIZED VIEW paced WITH (refresh = 'full') SCHEDULE '1 hour' AS SELECT count(*) AS n FROM t").await.unwrap_or_else(|e| panic!("a pace: {e:?}"));
+            run("CREATE MATERIALIZED VIEW whole WITH (refresh = 'full') AS SELECT count(*) AS n FROM t").await.unwrap_or_else(|e| panic!("one that moves as its tables change: {e:?}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::MOVES, "and the lake stays where that node reads it");
+            crate::format::as_if_a_node_knew(&lake, crate::format::MOVES);
+            run(SCHEDULED).await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::MOVES, "every node knows the format: the schedule is kept");
+            // (and one held still, format 15: a node from before would run it on)
+            crate::format::as_if_a_node_knew(&lake, crate::format::SUSPENDED - 1);
+            let (code, msg) = run("ALTER MATERIALIZED VIEW hourly SUSPEND").await.unwrap_err();
+            assert!(code == "0A000" && msg.contains("format 15"), "{code} {msg}");
+            crate::format::as_if_a_node_knew(&lake, crate::format::SUSPENDED);
+            run("ALTER MATERIALIZED VIEW hourly SUSPEND").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+            run("ALTER MATERIALIZED VIEW hourly RESUME").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+        })
+        .await
+    }
+
+    /// 12-04 audit M1: an EMIT FINAL view that slides (HOP) waits for every node to know format 14 (`format::WINDOWS`): a
+    /// node from before reads it as a tumbling window and writes wrong rows. A tumbling one doesn't wait.
+    #[tokio::test]
+    async fn a_sliding_window_waits_for_every_node_to_know_its_format() {
+        crate::auth::as_node(async {
+            let url = format!("memory://windows-format-{}", uuid::Uuid::new_v4().simple());
+            let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = crate::node::start_app(lake.clone(), alone, None, &crate::node::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.map_err(|e| (crate::codes::of(&e), format!("{e:#}"))) }
+            };
+            run("CREATE TABLE clicks (u VARCHAR, ts TIMESTAMP)").await.unwrap();
+            const HOP: &str = "CREATE MATERIALIZED VIEW per5 AS SELECT window_start AS w, u, count(*) AS n FROM clicks GROUP BY u, HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL";
+            crate::format::as_if_a_node_knew(&lake, crate::format::WINDOWS - 1);
+            let (code, msg) = run(HOP).await.unwrap_err();
+            assert_eq!(code, "0A000", "{msg}");
+            assert!(msg.contains("format 14"), "{msg}");
+            run("CREATE MATERIALIZED VIEW per1 AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, u, count(*) AS n FROM clicks GROUP BY 1, 2 EMIT FINAL").await
+                .unwrap_or_else(|e| panic!("a tumbling window: {e:?}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::WINDOWS, "and the lake stays where that node reads it");
+            crate::format::as_if_a_node_knew(&lake, crate::format::WINDOWS);
+            run(HOP).await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::WINDOWS, "every node knows the format: the window slides");
+        })
+        .await
+    }
+
     /// 12-01 audit M8: a table's, a view's or a schema's own meaning is kept on its catalog entry, which a node from before
     /// drops when it writes the entry again, so it waits for every node to know format 12; a column's meaning does not.
     #[tokio::test]
@@ -1423,7 +2443,7 @@ mod tests {
             lake.cat.commit(vec![(crate::store::table_key("k"), crate::store::json(&m))], &[]).await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             let me = app.members.me().to_string();
-            assert!(crate::tier::maintain(&lake, "k", std::slice::from_ref(&me), &me, false).await.unwrap(), "maintain changed it");
+            assert!(crate::tier::maintain(&lake, "k", std::slice::from_ref(&me), &me, false, None).await.unwrap(), "maintain changed it");
             let after = meta().await;
             assert!(after.versions.is_empty(), "its history went");
             assert!(m.versions.iter().all(|f| after.garbage.iter().any(|(p, _)| *p == f.path)), "to garbage, deleted after the grace");
@@ -1568,6 +2588,91 @@ mod tests {
             crate::statement::run_rows(&app, req, crate::statement::How::NONE, who).await.unwrap_or_else(|e| panic!("RESTORE: {e:#}"));
             assert_eq!(rows("SELECT id, v FROM k ORDER BY id".into()).await, want, "restored to version {at}");
             assert_eq!(rows(format!("SELECT id, v FROM k AT (VERSION => {last}) ORDER BY id")).await, model, "and its past before the restore stays");
+        })
+        .await
+    }
+
+    /// L2's numbers, 12-02: a key lookup sent as SQL with its key as a parameter is answered as a lookup, ahead of the
+    /// front and a script (`statement::point_first`), and answers what SQL answers it, as one with its key written in
+    /// does: a key holding a comma is that key's, not the one before the comma. What SQL reads otherwise than the text
+    /// written in its place (a number for a text key, NULL, an expression) is SQL's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_lookup_sent_with_its_key_as_a_parameter_answers_as_sql_does() {
+        use futures::TryStreamExt;
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE kv (k VARCHAR PRIMARY KEY, v BIGINT, note VARCHAR)", "INSERT INTO kv VALUES ('a', 1, 'x'), ('a,b', 2, 'y'), ('O''Brien', 3, NULL)",
+                        "CREATE TABLE ids (id BIGINT PRIMARY KEY, name VARCHAR)", "INSERT INTO ids VALUES (1, 'one'), (-2, 'minus two')"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            // (as the HTTP door asks: `{"sql": …, "params": {…}}`, its answer in JSON)
+            let json = |sql: String, params: serde_json::Value| {
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let params = params.as_object().cloned().unwrap_or_default().into_iter().collect();
+                    let req = crate::routines::Request { sql, params, ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let answer = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None }).await?.expect("an answer");
+                    let parts: Vec<bytes::Bytes> = answer.encoded().try_collect().await?;
+                    anyhow::Ok(serde_json::from_slice::<serde_json::Value>(&parts.concat())?)
+                }
+            };
+            let plans = app.lake.state::<crate::serve::PointPlans>().unwrap();
+            for (sql, params, written) in [
+                ("SELECT v, note FROM kv WHERE k = $1", j!({"1": "a,b"}), "SELECT v, note FROM kv WHERE k = 'a,b'"),
+                ("SELECT * FROM kv WHERE k = $1", j!({"1": "O'Brien"}), "SELECT * FROM kv WHERE k = 'O''Brien'"),
+                ("SELECT name FROM ids WHERE id = $1", j!({"1": -2}), "SELECT name FROM ids WHERE id = -2"),
+                ("SELECT name AS n, ids.id FROM ids WHERE id = $id", j!({"id": 1}), "SELECT name AS n, ids.id FROM ids WHERE id = 1"),
+                ("SELECT name FROM ids WHERE id = $1", j!({"1": 7}), "SELECT name FROM ids WHERE id = 7"),
+            ] {
+                let want = json(format!("{written} AND true"), j!({})).await.unwrap_or_else(|e| panic!("{written}: {e:#}")); // (planned: SQL's answer)
+                assert_eq!(json(sql.into(), params.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")), want, "{sql} {params}");
+                assert!(plans.holds(sql), "{sql}: answered as a lookup, its text as sent");
+                assert_eq!(json(written.into(), j!({})).await.unwrap(), want, "{written}");
+            }
+            assert_eq!(json("SELECT v FROM kv WHERE k = 'a'".into(), j!({})).await.unwrap(), j!([{"v": 1}]), "the key before the comma, its own");
+            for params in [j!({"1": 1}), j!({"1": null}), j!({"1": {"sql": "'a' || ''"}}), j!({"2": "a"})] {
+                let sql = "SELECT v FROM kv WHERE k = $1";
+                match (json(sql.into(), params.clone()).await, json(format!("{sql} AND true"), params.clone()).await) {
+                    (Ok(got), Ok(want)) => assert_eq!(got, want, "{params}: as SQL answers it"),
+                    (Err(_), Err(_)) => {} // (refused, as SQL refuses it)
+                    (got, want) => panic!("{params}: {got:?}, where SQL answers {want:?}"),
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// 12-04 audit L4: an attached lake's view with measures is one its asker sees by grants naming it, as a read of it asks
+    /// (`Scope::sees_named`): this lake's ON ALL TABLES shows none of it, even with the table under it granted by name.
+    #[tokio::test]
+    async fn an_attached_lakes_view_with_measures_takes_grants_naming_it() {
+        use crate::front::Host;
+        use crate::users::{Access, Grant, On};
+        crate::auth::as_node(async {
+            let ((app, _marks), (other, _its)) = (lake_app().await, lake_app().await);
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE orders (region VARCHAR, amount BIGINT)", "CREATE VIEW sales AS SELECT region, sum(amount) AS MEASURE revenue FROM orders"] {
+                crate::write::on_node(&other, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            app.lake.attach("shop", other.lake.clone()).unwrap();
+            let seen = |on: Vec<On>| {
+                let grants = on.into_iter().map(|on| Grant { privilege: "select".into(), on, columns: vec![], rows: None }).collect();
+                let host = crate::host::Asking::of(&app.lake, &crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(grants))));
+                async move {
+                    let mut names: Vec<String> = host.measure_views("SELECT region, MEASURE(revenue) FROM shop.sales GROUP BY region").await.unwrap().keys().cloned().collect();
+                    names.sort();
+                    names
+                }
+            };
+            let whole = crate::host::Asking::of(&app.lake, &node.scope).measure_views("SELECT * FROM shop.sales").await.unwrap();
+            assert!(whole.contains_key("shop.sales") && whole.contains_key("shop.public.sales"), "{:?}", whole.keys());
+            assert!(seen(vec![On::Lake, On::Table("shop.orders".into())]).await.is_empty(), "this lake's ON ALL TABLES shows none of another's");
+            assert_eq!(seen(vec![On::Table("shop.sales".into())]).await, ["shop.public.sales", "shop.sales"], "granted by name, under both its names");
         })
         .await
     }
@@ -1745,6 +2850,75 @@ mod tests {
         .await
     }
 
+    /// P1 (step 8, rst1204): every statement of `tests/paths/statements.sql` takes the path `tests/paths/choices.txt`
+    /// pins for it (`chosen.rs`): the phase that answered it, here or spread, and its plan's choices. A change that flips
+    /// one fails here showing the flipped statements, old and new, for review; `PONDRA_BLESS=1` writes the file again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_statement_takes_its_pinned_path() {
+        use futures::TryStreamExt;
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/paths");
+        let statements = std::fs::read_to_string(format!("{dir}/statements.sql")).unwrap();
+        let (setup, pinned) = statements.split_once("\n-- pinned\n").expect("a `-- pinned` line");
+        let lines = |text: &str| text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("--")).map(str::to_string).collect::<Vec<_>>();
+        let said = crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: sql.clone(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let (answer, chosen) = crate::chosen::recorded(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None })).await;
+                    let _: Vec<bytes::Bytes> = answer.unwrap_or_else(|e| panic!("{sql}: {e:#}")).expect("an answer").encoded().try_collect().await.unwrap(); // (run to its end)
+                    chosen
+                }
+            };
+            for sql in lines(setup) {
+                match sql.as_str() {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    _ => _ = run(sql).await,
+                }
+            }
+            // (the paths a warm node takes: a scan reads a file's hot columns once a read before loaded them, in the
+            // background, so the statements run again, each time once the loads they started are done and the answers they
+            // left remembered are let go, until two runs agree)
+            let mut said = String::new();
+            for _ in 0..6 {
+                crate::ledger::Charged::give_back(app.results.as_ref(), usize::MAX);
+                let mut now = String::new();
+                for sql in lines(pinned) {
+                    let chosen = run(sql.clone()).await;
+                    now.push_str(&format!("{sql}\n{}\n", chosen.iter().map(|c| format!("  {c}\n")).collect::<String>()));
+                }
+                while app.lake.hot().usage().2 > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let same = now == said;
+                said = now;
+                if same {
+                    break;
+                }
+            }
+            said
+        })
+        .await;
+        let path = format!("{dir}/choices.txt");
+        let head = "# The path each statement of statements.sql takes (P1, `src/chosen.rs`), written by\n# `PONDRA_BLESS=1 … every_statement_takes_its_pinned_path`. A change here is a change of plan: say why in its PR.\n\n";
+        if crate::env::is_set("PONDRA_BLESS") {
+            return std::fs::write(&path, format!("{head}{said}")).unwrap();
+        }
+        let pinned = std::fs::read_to_string(&path).unwrap_or_default();
+        let blocks = |text: &str| text.split("\n\n").filter(|b| !b.starts_with('#') && !b.trim().is_empty()).map(|b| b.trim_end().to_string()).collect::<Vec<_>>();
+        let (was, now) = (blocks(&pinned), blocks(&said));
+        let flipped: Vec<String> = now.iter().filter(|b| !was.contains(b)).map(|b| {
+            let sql = b.lines().next().unwrap_or_default();
+            let before = was.iter().find(|w| w.lines().next() == Some(sql)).map_or("(not pinned)".to_string(), |w| w.lines().skip(1).collect::<Vec<_>>().join("\n"));
+            format!("{sql}\n was:\n{before}\n now:\n{}", b.lines().skip(1).collect::<Vec<_>>().join("\n"))
+        }).collect();
+        let gone: Vec<&String> = was.iter().filter(|w| !now.iter().any(|b| b.lines().next() == w.lines().next())).collect();
+        assert!(flipped.is_empty() && gone.is_empty(), "paths changed (PONDRA_BLESS=1 writes them, once reviewed):\n\n{}\n{}", flipped.join("\n\n"), gone.iter().map(|g| format!("no longer pinned: {}", g.lines().next().unwrap_or_default())).collect::<Vec<_>>().join("\n"));
+    }
+
     /// SmithDB review K1: a top-N of a table's newest rows reads its files newest first through the filter and projection
     /// between (`hot::TopFirst`), so the first file sets its bound and the rest are pruned as they open, by the ranges and
     /// the no-NULLs their entries keep: `DESC` puts NULLs first, so its bound is `at IS NULL OR at > b`. Before, going down
@@ -1797,6 +2971,51 @@ mod tests {
                 let opened = read.captures(&told).map(|c| (c[1].parse::<usize>().unwrap(), c[2].parse::<usize>().unwrap()));
                 assert!(opened.is_some_and(|(all, read)| all == 6 && read <= 2), "{order}: the first file sets the bound, the others are pruned as they open: {told}");
             }
+        })
+        .await
+    }
+
+    /// A query's bucket requests (the catalog's measure, his 12-02 pick): EXPLAIN ANALYZE says them in a row of its own,
+    /// those it made as it ran, each one the node counted too; a read writes and deletes nothing. A plain EXPLAIN runs
+    /// nothing and says none. (A lake in memory here, whose reads it may say none of: a bucket's, where a cold `sum(v)` says
+    /// its 2 reads, are `tools/catalog_bench.py`'s.)
+    #[tokio::test]
+    async fn explain_analyze_says_a_querys_bucket_requests() {
+        use datafusion::arrow::array::AsArray;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE f (id BIGINT)", "INSERT INTO f SELECT value FROM range(0, 1000)"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            app.tier_all(0).await.unwrap();
+            let said = |b: &[datafusion::arrow::array::RecordBatch]| {
+                b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| (b.column(0).as_string::<i32>().value(i).to_string(), b.column(1).as_string::<i32>().value(i).to_string())))
+                    .find(|(what, _)| what == "Bucket requests").map(|(_, n)| n)
+            };
+            let explained = app.query("EXPLAIN SELECT sum(id) FROM f", Some("0"), &node.scope).await.unwrap();
+            assert_eq!(said(&explained), None, "a plain EXPLAIN ran nothing");
+            // (no column held, none on its way: the query reads the table's file from the store, `hot`)
+            let hot = app.lake.hot();
+            for _ in 0..2000 {
+                if hot.usage().2 == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            hot.trim(usize::MAX);
+            assert_eq!((hot.usage().0, hot.usage().2), (0, 0), "no column held or on its way");
+            let reads = || app.lake.node.metrics.object_reads.load(std::sync::atomic::Ordering::Relaxed);
+            let before = reads();
+            let analyzed = app.query("EXPLAIN ANALYZE SELECT sum(id) FROM f", Some("0"), &node.scope).await.unwrap();
+            let node_reads = reads() - before;
+            let told = said(&analyzed).expect("a row of its own");
+            let n = |name: &str| regex::Regex::new(&format!(r"{name}=(\d+)")).unwrap().captures(&told).map(|c| c[1].parse::<u64>().unwrap()).unwrap_or_else(|| panic!("{name}: {told}"));
+            eprintln!("EXPLAIN ANALYZE: {told}; the node's reads meanwhile {node_reads}"); // (the numbers, with --nocapture)
+            assert!(n("reads") + n("lists") <= node_reads + app.lake.node.metrics.object_lists.load(std::sync::atomic::Ordering::Relaxed), "each counted by the node too: {told}, the node's {node_reads}");
+            assert_eq!(n("writes") + n("deletes"), 0, "a read writes nothing: {told}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
         })
         .await
     }
@@ -2092,6 +3311,46 @@ mod tests {
                 assert_eq!(rows(&format!("{t}b")).await, ["1:4:-", "2:6:true", "7:0:false", "107:0:false", "108:0:false"], "{t}b: *");
                 let (got, why) = run(format!("MERGE INTO {t} USING (VALUES (2, 1), (2, 1)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND s.x = 1 THEN UPDATE SET v = 6")).await.expect_err("twice");
                 assert!(got == "21000" && why.contains("MERGE command cannot affect row a second time"), "{t}: {got} {why}");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A MERGE's INSERT in a Spark session's zone reads its text and dates there (`spark_stored`, as the Spark front marks its
+    /// values), through the one join a MERGE's clauses take (`change::one_pass`, whose CASE drops a value's marks) and a MERGE
+    /// of an INSERT alone, into a keyed and an append table; its UPDATE's SET is read as a comparison with the column reads it
+    /// (`spark_compared`) (12-05 audit H3). Los Angeles is UTC-8 in January: its 10:00 is 18:00 UTC, its midnight 08:00.
+    #[tokio::test]
+    async fn a_merges_insert_in_a_spark_zone_reads_its_text_there() {
+        use datafusion::arrow::array::{Array, AsArray};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.map(|_| ()).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+                }
+            };
+            let rows = |t: &str| {
+                let (app, node, sql) = (app.clone(), node.clone(), format!("SELECT CAST(id AS TEXT) || ':' || CAST(CAST(date_part('epoch', ts) AS BIGINT) AS TEXT) AS r FROM {t} ORDER BY id"));
+                async move {
+                    let b = app.query(&sql, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    b.iter().flat_map(|b| { let c = datafusion::arrow::compute::cast(b.column(0), &datafusion::arrow::datatypes::DataType::Utf8).unwrap(); (0..c.len()).map(move |i| c.as_string::<i32>().value(i).to_string()).collect::<Vec<_>>() }).collect::<Vec<_>>()
+                }
+            };
+            let z = "'America/Los_Angeles'";
+            for (t, key) in [("zk", " PRIMARY KEY"), ("za", "")] {
+                run(format!("CREATE TABLE {t} (id BIGINT{key}, ts TIMESTAMP)")).await;
+                run(format!("INSERT INTO {t} VALUES (2, TIMESTAMP '2024-01-01 00:00:00')")).await;
+                run(format!("MERGE INTO {t} AS x USING (VALUES (8, '2024-01-08 10:00:00'), (2, '2024-01-09 10:00:00')) AS s(id, v) ON x.id = s.id \
+                    WHEN MATCHED THEN UPDATE SET ts = spark_compared(s.v, x.ts, {z}) WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (spark_stored(s.id, {z}), spark_stored(s.v, {z}))")).await;
+                run(format!("MERGE INTO {t} AS x USING (VALUES (9, DATE '2024-01-10')) AS s(id, d) ON x.id = s.id \
+                    WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (spark_stored(s.id, {z}), spark_stored(s.d, {z}))")).await;
+                assert_eq!(rows(t).await, ["2:1704823200", "8:1704736800", "9:1704873600"], "{t}");
             }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);

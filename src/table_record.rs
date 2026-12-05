@@ -102,7 +102,7 @@ pub struct Spec {
     pub options: BTreeMap<String, String>,
 }
 
-/// History kept per key (SCD type 2, ADR-036 §8): `WITH (history = 'id', sequence_by = 'ts'
+/// History kept per key (SCD type 2, ADR-036 §8): `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = ts
 /// [, delete_when = 'op = ''D'''])`. The view keeps every version of each key as it arrives (an
 /// append view: writers on any node need no coordination); a read gives each version its
 /// `__start_at` (its `sequence_by`) and `__end_at` (the next version's, NULL for the current one),
@@ -119,11 +119,15 @@ pub struct History {
 /// How a view's answers come from its table's merged rows: `sql` reads them as `__partial`, and
 /// answers `columns` (what listings, `pg_catalog` and MCP show of the view: `TableMeta::described`). What it means is
 /// `finish`'s.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Finish {
     pub sql: String,
     #[serde(default)]
     pub columns: Vec<(String, String)>,
+    /// What each of `columns` that isn't a stored column of the table means (a key it renames, a sum it answers as
+    /// `total`), by its name: `TableMeta::described` puts it on that answer (lake format 12, `format::MEANING`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub about: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
 }
 
 /// An identity column, as its table keeps it (its column's `identity`, `store::Col`). How it is said and numbered is

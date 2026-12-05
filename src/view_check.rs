@@ -9,30 +9,41 @@ use crate::codes::coded;
 use crate::store::{table_key, Lake};
 use crate::views::{view_key, View};
 use anyhow::Result;
-use std::sync::LazyLock;
 
 const SHAPE: &str = "view_check('v'): a materialized view's name, in quotes (view_check('dim.customers'))";
 
 /// `sql` with each `view_check('v')` (or `pondra.view_check('v')`) written as the diff that answers it.
 pub async fn calls_in(lake: &Lake, sql: &str) -> Result<String> {
-    static OPEN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:pondra\s*\.\s*)?view_check\s*\(").expect("a regex"));
-    static WHOLE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^(?:pondra\s*\.\s*)?view_check\s*\(\s*(?:'((?:[^']|'')*)'|([A-Za-z_][\w.]*))\s*\)").expect("a regex"));
-    if !OPEN.is_match(sql) {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    if !sql.as_bytes().windows(10).any(|w| w.eq_ignore_ascii_case(b"view_check")) {
         return Ok(sql.to_string());
     }
     let (mut out, mut last) = (String::new(), 0);
-    for open in OPEN.find_iter(sql) {
-        if open.start() < last {
-            continue;
-        }
-        let Some(c) = WHOLE.captures(&sql[open.start()..]) else { return Err(coded("42601", SHAPE)) };
-        let name = c.get(1).map_or_else(|| c[2].to_string(), |m| m.as_str().replace("''", "'"));
-        out.push_str(&sql[last..open.start()]);
+    for (at, args) in crate::find::calls_of_either(sql, "view_check") {
+        let name = match &args[..] {
+            [Token::SingleQuotedString(name)] => name.clone(),
+            words => dotted(words).ok_or_else(|| coded("42601", SHAPE))?,
+        };
+        out.push_str(&sql[last..at.start]);
         out.push_str(&diff(lake, &name).await?);
-        last = open.start() + c[0].len();
+        last = at.end;
     }
     out.push_str(&sql[last..]);
     Ok(out)
+}
+
+/// The name unquoted words joined by periods make (`dim.customers`), or None for any other tokens.
+fn dotted(args: &[datafusion::sql::sqlparser::tokenizer::Token]) -> Option<String> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    let mut parts = vec![];
+    for (i, t) in args.iter().enumerate() {
+        match (i % 2, t) {
+            (0, Token::Word(w)) if w.quote_style.is_none() => parts.push(w.value.clone()),
+            (1, Token::Period) => {}
+            _ => return None,
+        }
+    }
+    (args.len() % 2 == 1).then(|| parts.join("."))
 }
 
 /// The diff that answers `view_check('name')`: the view as kept, against its query run now. A view that keeps what is

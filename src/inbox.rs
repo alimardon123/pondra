@@ -14,7 +14,6 @@ use object_store::{path::Path, ObjectStoreExt};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
 
 pub const BELL: &str = "inbox/bell";
 
@@ -79,7 +78,7 @@ pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_s
 /// Leader: answer the inbox whenever the bell rings (the leader hears it as it marks its term:
 /// `rings`, `terms::listen`), every 30 s anyway, and once at start: requests may have waited
 /// for a leader.
-pub fn serve(lake: Arc<Lake>, seq: Arc<Sequencer>, lock: Arc<Mutex<()>>, mut rings: tokio::sync::watch::Receiver<u64>) {
+pub fn serve(lake: Arc<Lake>, seq: Arc<Sequencer>, lock: Arc<crate::lake_lock::LakeLock>, mut rings: tokio::sync::watch::Receiver<u64>) {
     let node = lake.node.clone();
     node.tasks.spawn_node(crate::spawns::Vital::Stop, async move { // (the node's own work, as a one-off writer's own statement was)
         loop {
@@ -98,7 +97,7 @@ pub fn serve(lake: Arc<Lake>, seq: Arc<Sequencer>, lock: Arc<Mutex<()>>, mut rin
 
 /// Leader: record every request waiting in the inbox, and leave each its answer. `first_runs`: true only for the `pondra lead`
 /// a statement started for a new place (`write::led`): a backup's first run or a restore is taken only there (`backup::sent`).
-pub async fn drain(lake: &Lake, seq: &Sequencer, lock: &Mutex<()>, first_runs: bool) -> Result<()> {
+pub async fn drain(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLock, first_runs: bool) -> Result<()> {
     let store = &lake.store;
     let items: Vec<_> = store.list(Some(&Path::from("inbox"))).try_collect().await?;
     let bucket_now = (lake.node.at(&lake.url).bucket_us() / 1000) as i64; // (the items' times are the bucket's, not this machine's clock's)
