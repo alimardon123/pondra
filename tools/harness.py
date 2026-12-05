@@ -29675,6 +29675,15 @@ def sparksql():
     checks["a cast to an integer cuts the fraction toward zero in Spark's dialect (spark_sql, a session's SET, the frames' cast; 2.7 is 2, -2.7 is -2), and rounds in Pondra's SQL (3, -3)"] = \
         [(str(r["c"]), r["d"]) for r in got["spark cast"]] == [("9007199254740993", 3)] and [(r["a"], r["b"]) for r in got["spark cast"]] == [(2, -2)] \
         and got["plain cast"] == [{"a": 3, "b": -3}] and got["dialect cast"] == [{"a": 2, "b": -2}] and got["frame cast"] == [(-2, -2), (2, 2)]
+    # (Spark's types of numbers: `0.5` a DECIMAL, `1e3` a DOUBLE, and a DECIMAL beside a FLOAT or DOUBLE in one VALUES column,
+    # array, map or if a DOUBLE, as Spark widens the two; DataFusion's widening to the decimal would fail on NaN)
+    got["widened"] = tried(lambda: ([r["v"] for r in rows(spark.sql("SELECT * FROM VALUES (0.0), (FLOAT('NAN')), (NULL) AS t(v)"))],
+        q("SELECT arrow_typeof(v) AS v, arrow_typeof(a) AS a, arrow_typeof(i) AS i, arrow_typeof(e) AS e FROM spark_sql('SELECT * FROM VALUES (0.5, array(0.5, double(1)), if(true, 0.5, 1 / 2), 1e3), (PI(), NULL, NULL, NULL) AS t(v, a, i, e)') LIMIT 1")))
+    widened = got["widened"] if isinstance(got["widened"], tuple) else ([], [{}])
+    checks["a DECIMAL beside a FLOAT or DOUBLE is a DOUBLE in spark.sql, as Spark widens them (a VALUES column with NaN, an array, if), and 1e3 is a DOUBLE"] = \
+        len(widened[0]) == 3 and 0.0 in widened[0] and None in widened[0] and any(isinstance(v, float) and math.isnan(v) for v in widened[0]) \
+        and widened[1][0].get("v") == "Float64" and "Float64" in widened[1][0].get("a", "") and "Decimal" not in widened[1][0].get("a", "Decimal") \
+        and widened[1][0].get("i") == "Float64" and widened[1][0].get("e") == "Float64"
     # (11-30 audit H2: an expression's text is Spark SQL wherever PySpark takes one, selectExpr, expr and filter, so its `/`
     # is Spark's and "ann" a string; a column's `/` is Spark's too)
     people = spark.table("people")
