@@ -17,6 +17,9 @@ use wasmtime::{Config, Engine, Store};
 
 wasmtime::component::bindgen!({ path: "wit", world: "extension" });
 
+/// An extension's file format as DataFusion reads and writes files (step 15-6).
+pub(crate) mod format;
+
 /// The world of an extension with table functions too (`open`, `next`, `close`): asked for only when `describe()` names one.
 mod tables {
     wasmtime::component::bindgen!({ path: "wit", world: "extension-with-tables", with: {
@@ -407,7 +410,7 @@ fn described(json: &str) -> Result<Said> {
         let name = text(d, "name")?;
         let words = |w: &serde_json::Value| -> Vec<String> { w.as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(|w| w.as_str().map(str::to_string)).collect() };
         let (suffixes, options) = (words(&d["suffixes"]), words(&d["options"]));
-        if let Some(bad) = std::iter::once(&name).chain(&suffixes).chain(&options).find(|w| !crate::extension::word_ok(w)) {
+        if let Some(bad) = std::iter::once(&name).chain(&suffixes).chain(&options).find(|w| !crate::ext_names::word_ok(w)) {
             return Err(coded("22023", format!("describe()'s file format {name} names {bad:?}: a format's name, suffixes and options are lower-case words of letters, digits and _")));
         }
         formats.push(crate::extension::FormatAdded { name, suffixes, options, about: d["about"].as_str().unwrap_or_default().to_string() });

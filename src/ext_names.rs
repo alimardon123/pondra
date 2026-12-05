@@ -442,12 +442,72 @@ pub(crate) fn file_format(spec: &Spec, state: &dyn datafusion::catalog::Session)
     })
 }
 
-pub use crate::extension::FormatAdded;
+/// A file format an installed extension adds (step 15-6): its name (`read_<name>(…)` and `STORED AS <name>` read it), the
+/// endings of its files' names (`'x.csvw'` is read as it), the options it takes, and one line on it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct FormatAdded {
+    pub name: String,
+    #[serde(default)]
+    pub suffixes: Vec<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub about: String,
+}
+
+/// A word an installed extension's file format, its files' endings and its options are: lower-case letters, digits and `_`,
+/// starting with a letter.
+pub fn word_ok(word: &str) -> bool { word.starts_with(|c: char| c.is_ascii_lowercase()) && word.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') }
+
+/// The file formats installed extensions add, as the extension host gives them (`extension::EXT_HOST` registers it): what
+/// lists them, and, where a part can run (a node; a page has none before 1.1, X3 in the plan), what loads one into a session.
+#[derive(Default)]
+pub struct FormatHost {
+    lists: Option<for<'a> fn(&'a crate::store::Lake) -> futures::future::BoxFuture<'a, Result<Vec<FormatAdded>>>>,
+    loads: Option<for<'a> fn(&'a crate::store::Lake, &'a SessionContext, &'a str) -> futures::future::BoxFuture<'a, Result<()>>>,
+}
+
+impl crate::registry::Section for FormatHost {
+    const NAME: &'static str = "installed file formats";
+}
+
+impl FormatHost {
+    pub fn lists(&mut self, f: for<'a> fn(&'a crate::store::Lake) -> futures::future::BoxFuture<'a, Result<Vec<FormatAdded>>>) { self.lists = Some(f) }
+    pub fn loads(&mut self, f: for<'a> fn(&'a crate::store::Lake, &'a SessionContext, &'a str) -> futures::future::BoxFuture<'a, Result<()>>) { self.loads = Some(f) }
+}
+
+/// The file formats the lake's installed extensions add (step 15-6): what `read_<format>(…)` and a path's ending name.
+pub async fn installed_formats(lake: &crate::store::Lake) -> Result<Vec<FormatAdded>> {
+    match crate::registry::get().find::<FormatHost>().and_then(|h| h.lists) {
+        Some(lists) => lists(lake).await,
+        None => Ok(vec![]),
+    }
+}
+
+/// `ctx`, ready to read or write files of `format` when an installed extension adds it (step 15-6): its part loaded, and the
+/// format in the session's `Formats`, which `file_format` reads. A built-in format, or one no extension adds, leaves `ctx`
+/// as it is (`file_format` names what it reads). Where no part can run, a format an extension adds is refused by name.
+pub async fn formats_into(lake: &crate::store::Lake, ctx: &SessionContext, format: &str) -> Result<()> {
+    if reader(&format!("read_{format}")).is_some() || crate::table_formats::is(format) || ["kafka", "share"].contains(&format) {
+        return Ok(());
+    }
+    if ctx.state().config().get_extension::<Formats>().is_some_and(|f| f.0.contains_key(format)) {
+        return Ok(());
+    }
+    let host = crate::registry::get().find::<FormatHost>();
+    match host.and_then(|h| h.loads) {
+        Some(loads) => loads(lake, ctx, format).await,
+        None if installed_formats(lake).await?.iter().any(|f| f.name == format) => {
+            Err(crate::codes::coded("0A000", format!("{format} is a file format an installed extension adds, and extensions in the page come after 1.0 (X3 in the plan): read it on a node")))
+        }
+        None => Ok(()),
+    }
+}
 
 /// What makes DataFusion's format of an extension's file format for a read's options (the format's own, as given).
 pub type MakeFormat = Arc<dyn Fn(&BTreeMap<String, String>) -> Result<Arc<dyn FileFormat>> + Send + Sync>;
 
-/// The file formats installed extensions add, as a session has them (step 15-6, set by `extension::formats_into` before a
+/// The file formats installed extensions add, as a session has them (step 15-6, set by `formats_into` before a
 /// read of one): each by its name, with the ending its files' names have (a folder's files of the format), the options that
 /// are the format's own, and what makes DataFusion's format of it.
 #[derive(Default, Clone)]

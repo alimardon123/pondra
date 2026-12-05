@@ -117,7 +117,7 @@ pub fn external(c: &datafusion::sql::parser::CreateExternalTable) -> Result<crat
         "json" | "ndjson" => ("json", "read_json".to_string()),
         "arrow" => ("arrow", "read_arrow".to_string()),
         // (a format an installed extension adds, read by its `read_<format>(…)`, which names it when none does: step 15-6)
-        f if crate::extension::word_ok(f) && !["delta", "iceberg", "kafka", "share"].contains(&f) => (f, format!("read_{f}")),
+        f if crate::ext_names::word_ok(f) && !["delta", "iceberg", "kafka", "share"].contains(&f) => (f, format!("read_{f}")),
         f => bail!("files stored as {f}: Pondra reads Parquet, CSV, JSON (a value a line), Arrow, and the formats installed extensions add"),
     };
     let added = !["parquet", "csv", "json", "arrow"].contains(&format);
@@ -141,7 +141,7 @@ pub fn external(c: &datafusion::sql::parser::CreateExternalTable) -> Result<crat
             ("csv", "double_quote") => {} // (how quotes inside quotes are written: read either way)
             ("json", "newline_delimited") if yes => {} // (as Pondra reads them)
             ("csv" | "json", "compression" | "file_compression_type") => args.push(format!("compression => {}", text(&v))), // (read as its reader reads: `ext_names::compression`)
-            (_, k) if added && crate::extension::word_ok(k) => args.push(format!("{k} => {}", text(&v))), // (the extension's format's own: checked as `read_<format>(…)` is read)
+            (_, k) if added && crate::ext_names::word_ok(k) => args.push(format!("{k} => {}", text(&v))), // (the extension's format's own: checked as `read_<format>(…)` is read)
             (_, k) if WRITING.contains(&k) || (format == "parquet" && (PARQUET_WRITING.contains(&k) || k.starts_with("content_defined_chunking") || PARQUET_TUNING.contains(&k))) => {} // (how files are written, or read faster: not what is read)
             _ => bail!("CREATE EXTERNAL TABLE … OPTIONS ('{k}' …): Pondra doesn't read files with it{}", if format == "csv" { " (CSV takes format.has_header, format.delimiter, format.quote, format.escape, format.comment and format.terminator)" } else { "" }),
         }
@@ -505,7 +505,7 @@ async fn resolve(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Resu
         return Ok(entry);
     }
     let ctx = lake.session();
-    crate::extension::formats_into(lake, &ctx, &spec.format).await?; // (a format an installed extension adds: its part, step 15-6)
+    crate::ext_names::formats_into(lake, &ctx, &spec.format).await?; // (a format an installed extension adds: its part, step 15-6)
     let state = ctx.state();
     file_format(spec, &state)?; // (a format or an option no file is read by is refused before anything is registered)
     // Columns declared (`columns => {'id': 'BIGINT', …}`, CREATE EXTERNAL TABLE's): the table's.
@@ -555,7 +555,7 @@ pub async fn read(lake: &Lake, ctx: &datafusion::prelude::SessionContext, files:
     if spec.format == "kafka" {
         return crate::kafka_client::read(lake, ctx, files, schema, scope).await; // (a topic)
     }
-    crate::extension::formats_into(lake, ctx, &spec.format).await?; // (a format an installed extension adds: its part, step 15-6)
+    crate::ext_names::formats_into(lake, ctx, &spec.format).await?; // (a format an installed extension adds: its part, step 15-6)
     crate::ext_names::read(ctx, files, schema, spec).await
 }
 
@@ -2240,78 +2240,5 @@ mod tests {
             assert!(retyped_meta(&typed).await.unwrap().is_none(), "no files: resolve reads it");
         })
         .await;
-    }
-
-    /// A file format an installed extension adds (step 15-6, `tests/extensions/csvw`) is read as the built-in formats are: by
-    /// a path's ending, by `read_csvw(…)` with its own options, a folder's files of it, a file of many pieces; its rows are the
-    /// built-in CSV reader's. A compressed name, an option it doesn't take, and once uninstalled its ending, are refused.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_extensions_file_format_reads_as_the_built_in_ones() -> Result<()> {
-        const CSVW: &[u8] = include_bytes!("../tests/fixtures/extensions/csvw-0.1.wasm");
-        let dir = std::env::temp_dir().join(format!("pondra-formats-{}", uuid::Uuid::new_v4()));
-        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        std::env::set_var("PONDRA_ALLOW_UNSIGNED_EXTENSIONS", "true");
-        let record = crate::extension::keep(&lake, "csvw", "/data/csvw-0.1.wasm", None, CSVW.to_vec(), "").await?;
-        assert_eq!(record.file_formats[0].name, "csvw");
-        crate::extension::install(&lake, "csvw", record).await?;
-        let sales = b"id,name,amount\n1,ann,2.5\n2,\"bo, jr\",3\n3,cy,\n".to_vec();
-        for name in ["sales.csvw", "sales.csv", "parts/a.csvw", "parts/b.csvw"] {
-            lake.put(&format!("files/{name}"), sales.clone()).await?;
-        }
-        lake.put("files/semi.csvw", b"1;x\n2;y\n".to_vec()).await?;
-        // (a file of more than one piece: 8 MiB each)
-        let big: String = (0..600_000).map(|i| format!("{i},row {i}\n")).collect();
-        assert!(big.len() > 8 << 20);
-        lake.put("files/big.csvw", format!("n,label\n{big}").into_bytes()).await?;
-        let int = |b: &[datafusion::arrow::record_batch::RecordBatch], c: usize| datafusion::arrow::compute::cast(b[0].column(c), &datafusion::arrow::datatypes::DataType::Int64).unwrap().as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap().value(0);
-        let got = run(&lake, false, "SELECT sum(id) AS s, count(*) AS n, count(amount) AS a FROM 'sales.csvw'").await?;
-        assert_eq!((int(&got, 0), int(&got, 1), int(&got, 2)), (6, 3, 2), "by its ending");
-        let got = run(&lake, false, "SELECT count(*) AS n FROM (SELECT * FROM 'sales.csvw' EXCEPT SELECT * FROM 'sales.csv') AS d").await?;
-        assert_eq!(int(&got, 0), 0, "the built-in reader's rows");
-        let typed = run(&lake, false, "SELECT * FROM read_csvw('sales.csvw')").await?;
-        assert_eq!(typed[0].schema(), run(&lake, false, "SELECT * FROM 'sales.csv'").await?[0].schema(), "and its types");
-        let got = run(&lake, false, "SELECT column_1 AS n FROM read_csvw('semi.csvw', delim => ';', header => 'false') WHERE column_2 = 'y'").await?;
-        assert_eq!(int(&got, 0), 2, "its own options");
-        let got = run(&lake, false, "SELECT count(*) AS n FROM read_csvw('parts/')").await?;
-        assert_eq!(int(&got, 0), 6, "a folder's files of the format");
-        let got = run(&lake, false, "SELECT count(*) AS n, sum(n) AS s FROM 'big.csvw'").await?;
-        assert_eq!((int(&got, 0), int(&got, 1)), (600_000, 599_999 * 600_000 / 2), "a file of many pieces");
-        let e = run(&lake, false, "SELECT * FROM read_csvw('sales.csvw', bogus => 'x')").await.unwrap_err();
-        assert!(format!("{e:#}").contains("read_csvw has no option bogus"), "{e:#}");
-        let e = run(&lake, false, "SELECT * FROM 'sales.csvw.gz'").await.unwrap_err();
-        assert!(format!("{e:#}").contains("csvw files are read as they are, not compressed"), "{e:#}");
-        // COPY … TO writes the format through the part (15-6b): a file by its ending, a folder, PARTITION_BY folders, and its
-        // own options; each read back as written.
-        let out = std::env::temp_dir().join(format!("pondra-formats-out-{}", uuid::Uuid::new_v4())); // (beside the lake: its own files aren't COPY's)
-        let copy = |sql: String, to: String, options: &[(&str, &str)]| {
-            let options: BTreeMap<String, String> = options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-            let (lake, node) = (&lake, crate::auth::Principal::node().scope);
-            async move { scope(true, async { crate::copy::copy_to(lake, &sql, &to, &options, &crate::spmd::Over { nodes: vec![], live: 1 }, "", &node).await }).await }
-        };
-        let o = |p: &str| format!("{}/{p}", out.display());
-        let lf = |p: &str| format!("{}/files/{p}", dir.display()); // (the lake's files by their paths: an owner's relative name is its own disk's)
-        let said = copy(format!("SELECT * FROM '{}'", lf("sales.csv")), o("one.csvw"), &[]).await?;
-        assert_eq!(said["copied"], 3, "{said}");
-        assert_eq!(std::fs::read_to_string(out.join("one.csvw"))?.lines().next(), Some("id,name,amount"), "a header, as the built-in writer's");
-        let got = run(&lake, true, &format!("SELECT count(*) AS n FROM (SELECT * FROM '{}' EXCEPT SELECT * FROM '{}') AS d", o("one.csvw"), lf("sales.csv"))).await?;
-        assert_eq!(int(&got, 0), 0, "read back as written");
-        copy(format!("SELECT * FROM '{}'", lf("big.csvw")), o("many/"), &[("format", "csvw")]).await?;
-        let got = run(&lake, true, &format!("SELECT count(*) AS n, sum(n) AS s FROM read_csvw('{}')", o("many/"))).await?;
-        assert_eq!((int(&got, 0), int(&got, 1)), (600_000, 599_999 * 600_000 / 2), "a folder of the format's files");
-        copy(format!("SELECT id, name, amount, id % 2 AS odd FROM '{}'", lf("sales.csv")), o("parted/"), &[("partition_by", "odd"), ("delim", ";")]).await?;
-        assert!(std::fs::read_dir(out.join("parted"))?.count() == 2, "a folder a value");
-        let got = run(&lake, true, &format!("SELECT sum(id) AS s FROM read_csvw('{}', delim => ';') WHERE odd = 1", o("parted/"))).await?;
-        assert_eq!(int(&got, 0), 4, "its own options, by value");
-        let e = copy("SELECT 1 AS a".into(), o("x.csvw"), &[("delimiter", ";")]).await.unwrap_err();
-        assert!(format!("{e:#}").contains("delimiter isn't csvw's option (delim, header"), "{e:#}");
-        let e = copy("SELECT 1 AS a".into(), o("x.csvw.gz"), &[]).await.unwrap_err();
-        assert!(format!("{e:#}").contains("not compressed"), "{e:#}");
-        crate::extension::uninstall(&lake, "csvw", false).await?;
-        let e = run(&lake, false, "SELECT * FROM 'sales.csvw'").await.unwrap_err();
-        assert!(format!("{e:#}").contains("which format?"), "uninstalled: {e:#}");
-        lake.cat.close().await?;
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&out);
-        Ok(())
     }
 }

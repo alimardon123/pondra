@@ -3,7 +3,7 @@
 //! a path, a glob, a folder, `read_<format>(…)`, `CREATE EXTERNAL TABLE … STORED AS <format>`, at every door. Its columns
 //! come from the first file's head (`infer`), and each file is read whole, in pieces of `PIECE` bytes pushed through one
 //! instance of the part (`wasm::Reading`): a read holds a piece and a row, whatever the file's size. `COPY … TO` writes
-//! the format's files through DataFusion's own COPY (`write`), so a file, a folder and `PARTITION_BY` folders are as for
+//! the format's files through DataFusion's own COPY (`copy::write_as`), so a file, a folder and `PARTITION_BY` folders are as for
 //! CSV: each file by one instance of the part (`wasm::Writing`), a batch's bytes at a time, put as one object.
 use crate::wasm::{Limits, Loaded};
 use anyhow::Result;
@@ -15,7 +15,7 @@ use datafusion::common::{DataFusionError, GetExt, Statistics};
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::datasource::file_format::write::demux::DemuxedStreamReceiver;
-use datafusion::datasource::file_format::{format_as_file_type, FileFormat, FileFormatFactory};
+use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::physical_plan::{FileSink, FileSinkConfig};
 use datafusion::datasource::sink::{DataSink, DataSinkExec};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -149,30 +149,6 @@ impl FileSource for Source {
     fn apply_expressions(&self, f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>) -> datafusion::error::Result<TreeNodeRecursion> {
         datafusion::physical_plan::apply_expression_roots(self.projection.source.iter(), f)
     }
-}
-
-/// A query's rows written to `to` in an extension's format (`format`, as `ext_names::file_format` made it for the write's
-/// options), by DataFusion's COPY: one file, or a folder of them (`single`: false), in `partition` folders by value. Its
-/// answer: how many rows, as the built-in formats' COPY gives it.
-pub async fn write(df: datafusion::prelude::DataFrame, format: Arc<dyn FileFormat>, to: &str, single: bool, partition: Vec<String>) -> anyhow::Result<Vec<RecordBatch>> {
-    let (state, plan) = df.into_parts();
-    let single = std::collections::HashMap::from([("single_file_output".to_string(), single.to_string())]);
-    let plan = datafusion::logical_expr::LogicalPlanBuilder::copy_to(plan, to.to_string(), format_as_file_type(Arc::new(Factory(format))), single, partition)?.build()?;
-    Ok(datafusion::prelude::DataFrame::new(state, plan).collect().await?)
-}
-
-/// The write's format for DataFusion's COPY, made already (its options are the write's).
-#[derive(Debug)]
-struct Factory(Arc<dyn FileFormat>);
-
-impl GetExt for Factory {
-    fn get_ext(&self) -> String { self.0.get_ext() }
-}
-
-impl FileFormatFactory for Factory {
-    fn create(&self, _: &dyn Session, _: &std::collections::HashMap<String, String>) -> datafusion::error::Result<Arc<dyn FileFormat>> { Ok(self.0.clone()) }
-
-    fn default(&self) -> Arc<dyn FileFormat> { self.0.clone() }
 }
 
 /// A COPY's files of the format: each written by one instance of the part, its batches' bytes in order, put as one object

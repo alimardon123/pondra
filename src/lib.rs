@@ -280,7 +280,6 @@ mod table_record;
 #[cfg(feature = "lake")] mod txn;
 #[cfg(feature = "lake")] mod returning;
 #[cfg(feature = "lake")] mod with_writes;
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))] mod ext_format; // (an installed extension's file format, as DataFusion reads files: step 15-6)
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))] mod wasm; // (extensions' WebAssembly parts: a page has no host before 1.1)
 #[cfg(feature = "doors")] mod mcp;
 #[cfg(feature = "doors")] mod pg;
