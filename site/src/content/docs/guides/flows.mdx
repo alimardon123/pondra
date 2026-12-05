@@ -228,14 +228,14 @@ to another column updates the current version in place. Its versions are stored,
 view can follow it. `scd = 0` keeps each key's first row instead, until the key leaves.
 
 ```sql
-CREATE TABLE customers (id BIGINT, name VARCHAR, city VARCHAR);
-INSERT INTO customers VALUES (1, 'ann', 'paris'), (2, 'bob', 'nyc');
-CREATE MATERIALIZED VIEW customer_moves (PRIMARY KEY (id)) WITH (scd = 2, track = (city))
-  AS SELECT id, name, city FROM customers;
-UPDATE customers SET city = 'oslo' WHERE id = 1;    -- ann's paris ends, oslo begins
-UPDATE customers SET name = 'bobby' WHERE id = 2;   -- not tracked: bob's version changes in place
-DELETE FROM customers WHERE id = 1;                 -- ann's oslo ends
-SELECT id, name, city, __end_at IS NULL AS current FROM customer_moves ORDER BY id, __start_at;
+CREATE TABLE members (id BIGINT, name VARCHAR, city VARCHAR);
+INSERT INTO members VALUES (1, 'ann', 'paris'), (2, 'bob', 'nyc');
+CREATE MATERIALIZED VIEW member_moves (PRIMARY KEY (id)) WITH (scd = 2, track = (city))
+  AS SELECT id, name, city FROM members;
+UPDATE members SET city = 'oslo' WHERE id = 1;      -- ann's paris ends, oslo begins
+UPDATE members SET name = 'bobby' WHERE id = 2;     -- not tracked: bob's version changes in place
+DELETE FROM members WHERE id = 1;                   -- ann's oslo ends
+SELECT id, name, city, __end_at IS NULL AS current FROM member_moves ORDER BY id, __start_at;
 -- 1 ann paris false, 1 ann oslo false, 2 bobby nyc true
 ```
 
