@@ -126,8 +126,8 @@ Their ports sit in 7100-7399, which `gcp.sh`'s firewall opens between the VMs.
 node's view-run counters and log kept: how 12-01's view runs on members were measured (catch-up is `done_s - sent_s`).
 
 `steps_gate.sh` is step 11's speed gate: TPC-H's 22 and TPC-DS's 99 at SF10, every query spread from node 0 (its
-shuffles' steps at once) and from node 1 (started with `PONDRA_DEBUG_STEPPED=1`: one after another), best of 2 in
-turns, and once on one node for the answer (`steps_gate.py`, which also runs on any nodes you give it). It passes
+shuffles' steps at once), from node 1 (started with `PONDRA_DEBUG_STEPPED=1`: one after another) and on one node
+alone, the answer, best of 2 each in turns (`steps_gate.py`, which also runs on any nodes you give it). It passes
 when no query is slower at once than one after another (past 10% and 0.2 s) and every answer is one node's.
 
 ## Failures on real machines (chaos.py)

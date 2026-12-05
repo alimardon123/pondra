@@ -246,6 +246,54 @@ day. A view with no time column can't say which day is last, so a query of such 
 until `ALTER VIEW … SET (time = …)` names one. An Ossie model leaves it out of its metrics and says so at
 its head: only Pondra's own statements, which it carries, make it again.
 
+## Measures of several views
+
+Revenue lives in `sales` and support tickets in another view. To see them side by side, join the two views on
+the dimension they share. Pondra works out each view's measures at the query's grain first, then joins the
+answers, so no row is counted twice. This is called drilling across.
+
+Two dimensions are the same one when both link to one key. Say so with a `FOREIGN KEY` fact on each view:
+
+```sql
+CREATE TABLE regions (code VARCHAR PRIMARY KEY, name VARCHAR);
+INSERT INTO regions VALUES ('north', 'North'), ('south', 'South'), ('east', 'East');
+CREATE TABLE tickets (id BIGINT, region VARCHAR);
+INSERT INTO tickets VALUES (1, 'north'), (2, 'north'), (3, 'east');
+CREATE VIEW support AS SELECT region, count(*) AS MEASURE tickets FROM tickets;
+ALTER VIEW sales ADD FOREIGN KEY (region) REFERENCES regions (code) NOT ENFORCED;
+ALTER VIEW support ADD FOREIGN KEY (region) REFERENCES regions (code) NOT ENFORCED;
+```
+
+<Ways sql={`SELECT region, revenue, tickets FROM sales FULL JOIN support USING (region) GROUP BY region ORDER BY region`} />
+
+```text
+[{"region":"east","tickets":1},{"region":"north","revenue":60.0,"tickets":2},{"region":"south","revenue":40.0}]
+```
+
+- **The join you write is kept.** `FULL JOIN` keeps a region either view has, as above. `JOIN` keeps only the
+  regions both have, and `LEFT` or `RIGHT JOIN` keeps one view's. `ON s.region = t.area` works the same as
+  `USING` when the names differ. A third view joins the same way.
+- **GROUP BY names the dimensions the views share.** Without one, the query groups by the shared dimensions
+  its items name.
+- **A WHERE on a shared dimension filters every view.** To filter one view by a column of its own, filter it
+  alone first: `WITH paid AS (SELECT * FROM sales WHERE status = 'paid') SELECT … FROM paid FULL JOIN support …`.
+- **Any measure works**, including `MEASURE(revenue) AT (ALL region)` and an expression over two views'
+  measures, such as `revenue / tickets`. HAVING and ORDER BY work as in a query of one view.
+- **A view's own key counts too.** A view with `PRIMARY KEY (code) NOT ENFORCED` is that key, so another
+  view's `FOREIGN KEY (region) REFERENCES that_view (code)` links to it.
+
+A join of two dimensions that no fact links to one key is refused. The message names the fact to add (42P17).
+
+`pondra.bus_matrix()` shows which views can be joined on what. Each view with measures is a row, and each key
+its dimensions link to is a column. A cell names the dimension that links to the key. Both the matrix and the
+join check read the same facts, so they always agree. The matrix lists only the views you may read.
+
+<Ways sql={`SELECT * FROM pondra.bus_matrix() WHERE regions IS NOT NULL`} />
+
+```text
+[{"view":"sales","measures":"revenue, customers, per_customer","regions":"region"},{"view":"support","measures":"tickets","regions":"region"}]
+```
+
 ## Ask for measures by name
 
 `pondra.measures` writes the query above for you. Give it the view, the measures by name, and, if you
@@ -379,6 +427,22 @@ Such a query is refused by name, with a message that says what it holds: a `WITH
 `EXCEPT` (no `SELECT` of its own), a `DISTINCT`, a window function, a subquery, a `FROM` list, a join other than
 `JOIN` or `LEFT JOIN` (a `RIGHT`, `FULL` or `CROSS` join), `ROLLUP`, `CUBE` or `GROUPING SETS`, no aggregate, a `*`,
 or a `GROUP BY` naming a column it doesn't show. The refusal's code is 0A000 (feature not supported).
+
+A measure at another context gives the rows of the cell its context makes, since those are the rows it adds up.
+The query's `WHERE` is the cell, and `_measure` says which context each row is for. A share gives the cell's own
+rows and, beside them, the rows of the total it divides by:
+
+<Ways sql={`SELECT _measure, count(*) AS n, sum(amount) AS amount FROM pondra.rows_behind(sales_share.share) WHERE region = 'north' GROUP BY _measure ORDER BY _measure`} />
+
+```text
+[{"_measure":"revenue","n":3,"amount":60.0},{"_measure":"revenue AT (ALL region)","n":4,"amount":100.0}]
+```
+
+For `revenue AT (SET day = CURRENT day - INTERVAL '7 days') AS MEASURE week_ago`, the rows behind north's cell of
+the 20th are north's rows of the 13th. `CURRENT day` is the cell's day, so the `WHERE` names it (`day = …`);
+without it the call is refused (42803).
+A balance ([`over_time = 'last'`](#a-balance-at-its-last-day)) gives the rows at the cell's last day, `'first'`
+those at its first, and `'avg'` every row of the cell.
 
 ## Say what it means
 
@@ -542,6 +606,8 @@ what to write instead:
 | `SELECT region, MEASURE(revenue) AT (ALL city) FROM sales GROUP BY region` | `AT (ALL city): no dimension city in sales (its dimensions: day, region, status)` | One of the view's dimensions |
 | `SELECT region, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS r FROM sales GROUP BY region` | `CURRENT day needs day in GROUP BY, or WHERE day = …: it is the group's value of day` | `GROUP BY region, day`, or a `WHERE day = …` that pins the day |
 | `SELECT region, balance FROM accounts GROUP BY region` (no time column) | `measure balance adds up over time as over_time = 'last' says, and accounts has no time column to say which time is last: ALTER VIEW accounts SET (time = 'day')` | Name the view's time column |
+| `SELECT region, revenue, tickets FROM sales JOIN support USING (region) GROUP BY region` (no fact on `support`) | `views with measures join on dimensions that link to one key: support.region has no link to regions.code, as sales.region has: ALTER VIEW support ADD FOREIGN KEY (region) REFERENCES regions (code) NOT ENFORCED` | Add the fact the message names |
+| `SELECT region, revenue, tickets FROM sales JOIN support USING (region) WHERE status = 'paid' GROUP BY region` | `WHERE sales.status: status is a dimension of sales alone, …` | Filter `sales` alone first, in a `WITH` query |
 
 <Aside type="caution">
 A materialized view can't have measures yet (`AS MEASURE` there is refused). Make a view with measures,
