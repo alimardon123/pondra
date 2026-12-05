@@ -22,7 +22,15 @@ pub struct View {
     /// The table's next version in the format, as of our version `at` (`Lake::visible`): its objects are put, and the
     /// catalog entry to commit returned (None: nothing changed since the last). `named`: an engine's own commit that names
     /// the version's id (ADR-028).
-    pub publish: for<'a> fn(&'a Lake, &'a str, &'a TableMeta, Option<&'a crate::iceberg::Named<'a>>, u64) -> BoxFuture<'a, Result<Option<(String, Vec<u8>)>>>,
+    pub publish: for<'a> fn(&'a Lake, &'a str, &'a TableMeta, Option<&'a Named<'a>>, u64) -> BoxFuture<'a, Result<Option<(String, Vec<u8>)>>>,
+}
+
+/// Another engine's commit whose version is being published (ADR-028): its id in the format (Iceberg's snapshot id), and
+/// its summary's own keys (`pondra.job`, say), so the engine finds it.
+pub struct Named<'a> {
+    pub table: &'a str,
+    pub id: i64,
+    pub summary: &'a serde_json::Map<String, serde_json::Value>,
 }
 
 /// The registry's outside formats.
@@ -69,7 +77,7 @@ mod tests {
     use super::*;
     use crate::registry::Section;
 
-    fn none<'a>(_: &'a Lake, _: &'a str, _: &'a TableMeta, _: Option<&'a crate::iceberg::Named<'a>>, _: u64) -> BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> { Box::pin(async { Ok(None) }) }
+    fn none<'a>(_: &'a Lake, _: &'a str, _: &'a TableMeta, _: Option<&'a Named<'a>>, _: u64) -> BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> { Box::pin(async { Ok(None) }) }
 
     /// Delta and Iceberg are the built-in outside formats; two entries of one name, a name not lower case, or two formats in
     /// one folder are refused as the registry is built.

@@ -1296,13 +1296,7 @@ fn raw(v: &Value) -> Pv {
 
 // ---------------------------------------------------------------- other engines' appends (ADR-028)
 
-/// Another engine's commit whose version is being published: its snapshot id, and its summary's
-/// own keys (`pondra.job`, say), so the engine finds its snapshot.
-pub struct Named<'a> {
-    pub table: &'a str,
-    pub id: i64,
-    pub summary: &'a serde_json::Map<String, Value>,
-}
+pub use crate::outside::Named; // (another engine's commit whose version is being published: the section's word for it)
 
 /// Another engine's commit, as the leader records it (`record`).
 #[derive(Serialize, Deserialize)]

@@ -85,7 +85,7 @@ impl crate::lake_state::LakeState for Publishing {
 pub async fn publish_all(lake: &Lake) -> Result<()> { publish_named(lake, &[]).await }
 
 /// `publish_all`, and the version of `named`'s table carries that engine's snapshot id (ADR-028).
-pub async fn publish_named(lake: &Lake, named: &[crate::iceberg::Named<'_>]) -> Result<()> {
+pub async fn publish_named(lake: &Lake, named: &[crate::outside::Named<'_>]) -> Result<()> {
     let kept = lake.state::<Publishing>()?;
     let _one = kept.one.lock().await;
     lake.cat.wait_durable(lake.cat.committed()).await; // (replicated acks: publish only what's in the bucket)
@@ -308,7 +308,7 @@ pub static VIEW: crate::outside::View = crate::outside::View {
     publish: publish_view,
 };
 
-fn publish_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, _: Option<&'a crate::iceberg::Named<'a>>, at: u64) -> futures::future::BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> {
+fn publish_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, _: Option<&'a crate::outside::Named<'a>>, at: u64) -> futures::future::BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> {
     Box::pin(publish(lake, table, meta, at))
 }
 
