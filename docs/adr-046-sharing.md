@@ -33,8 +33,9 @@ Snowflake shares without copies between its own accounts.
 2. **One door: the Delta Sharing protocol** (`sharing.rs`, `/delta-sharing/…` on every node): list
    shares, schemas and tables, a table's version (`startingTimestamp` too), metadata and files
    (`query`: `version`, `timestamp`, `limitHint`, partition `predicateHints`), in both the Parquet
-   and the Delta response formats. What it serves is the table's published Delta log
-   (`read_delta::replay`), so its versions are durable (invariant 16) and deletes, renamed columns
+   and the Delta response formats. What it serves is the table as Delta: made from its record as a recipient
+   asks, with nothing written (`read_delta::served`, 12-05, step 14), or, for a table shared WITH HISTORY or a keyed
+   one, its published Delta log (`read_delta::replay`). Either way its versions are durable (invariant 16) and deletes, renamed columns
    (column mapping), purges and shadowed keys come as Pondra already publishes them: deletion
    vectors, the `columnMapping` feature. A client that asks for Parquet only gets a table that
    needs neither; one that needs them is refused by name (400), never handed deleted rows. The
@@ -62,7 +63,8 @@ Snowflake shares without copies between its own accounts.
    recipient is an entry of its own, not a user: it signs in only at the sharing door, and holds
    its token's hash and its end. The profile is Delta Sharing's JSON (`endpoint`, `bearerToken`,
    `expirationTime`), shown once; the endpoint is the node's advertised address or
-   `PONDRA_SHARING_URL`. Adding a table to a share publishes it as Delta from then on. A share
+   `PONDRA_SHARING_URL`. Adding a table WITH HISTORY (or a keyed table) to a share publishes it as Delta from then on;
+   any other is served from its record. A share
    holds what whole files carry exactly: a table, a materialized view, or partitions of an append
    table by a `partition_by` column (invariant 26). Some columns or some rows are a materialized
    view of it, computed once as rows land. Refused by name: a table of another lake, an external

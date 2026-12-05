@@ -180,11 +180,15 @@ async fn log_of(app: &App, t: &Shared, version: Option<i64>) -> Result<(String, 
     let meta = lake.cat.meta(&crate::store::table_key(&t.table)).await.map_err(internal)?.ok_or_else(|| missing(format!("{}.{} is gone from the lake", t.schema, t.name)))?;
     let folder = format!("data/{}", meta.folder(&t.table));
     let root = format!("{}/{folder}", lake.url.trim_end_matches('/'));
+    // (a table shared without its history, which publishes no Delta log, is served from its record as a recipient asks:
+    // nothing written, and only its newest version, the only one such a share hands out)
+    let record = (!t.history && !meta.publish.iter().any(|f| f == "delta")).then_some((lake, t.table.as_str(), &*meta));
     let at = |version: Option<i64>| {
         let (reach, root) = (&reach, &root);
         async move {
-            crate::read_delta::replay(reach, root, version).await.map_err(|e| match version {
+            crate::read_delta::shared(reach, root, version, record).await.map_err(|e| match version {
                 Some(v) => invalid(format!("{}.{} has no version {v} to read: {}", t.schema, t.name, crate::ext::said(&e))),
+                None if record.is_some() => Fail(StatusCode::SERVICE_UNAVAILABLE, "TEMPORARILY_UNAVAILABLE", format!("{}.{} can't be handed out as Delta now: {}", t.schema, t.name, crate::ext::said(&e))),
                 None => Fail(StatusCode::SERVICE_UNAVAILABLE, "TEMPORARILY_UNAVAILABLE", format!("{}.{} isn't available to share yet; its newest rows are still being written to the open format, so try again shortly: {}", t.schema, t.name, crate::ext::said(&e))),
             })
         }
