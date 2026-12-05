@@ -465,11 +465,11 @@ mod tests {
         let freed: BTreeSet<String> = ["m_email_idx".to_string()].into();
         assert_eq!(made(&lake, &meta, create(None, false), &none, &freed).await?.expect("freed").0, "m_email_idx");
         assert_eq!(made(&lake, &meta, create(Some("m_named"), false), &none, &none).await?.expect("written").0, "m_named");
-        assert!(made(&lake, &meta, create(Some("m_email_idx"), false), &none, &none).await?.is_err(), "taken, without IF NOT EXISTS");
+        assert!(made(&lake, &meta, create(Some("m_email_idx"), false), &none, &none).await.is_err(), "taken, without IF NOT EXISTS");
         assert_eq!(made(&lake, &meta, create(Some("m_email_idx"), true), &none, &none).await?.expect_err("exists"), "m_email_idx");
         let held: BTreeSet<String> = ["m_named".to_string()].into();
         assert_eq!(made(&lake, &meta, create(Some("m_named"), true), &held, &none).await?.expect_err("held"), "m_named");
-        assert!(made(&lake, &meta, create(Some("m_named"), false), &held, &none).await?.is_err(), "held, without IF NOT EXISTS");
+        assert!(made(&lake, &meta, create(Some("m_named"), false), &held, &none).await.is_err(), "held, without IF NOT EXISTS");
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())
