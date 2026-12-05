@@ -3484,22 +3484,26 @@ mod tests {
     #[test]
     fn a_probe_waits_for_a_filtered_builds_keys_but_not_for_a_whole_tables() -> Result<()> {
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{stats::Precision, ColumnStatistics, ScalarValue};
         use datafusion::logical_expr::Operator;
         use datafusion::physical_expr::expressions::{col, lit, BinaryExpr};
         use datafusion::physical_optimizer::{filter_pushdown::FilterPushdown, PhysicalOptimizerRule};
         use datafusion::physical_plan::filter::FilterExec;
         let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false), Field::new("balance", DataType::Int64, false)]));
+        // (each column's range from the catalog, as a spread plan has it: a filter's estimate then follows the range it keeps)
+        let balance = ColumnStatistics { distinct_count: Precision::Inexact(100), min_value: Precision::Inexact(ScalarValue::Int64(Some(0))), max_value: Precision::Inexact(ScalarValue::Int64(Some(99))), ..Default::default() };
         let share = |table: &str, rows| -> Result<Arc<dyn ExecutionPlan>> {
-            Ok(Arc::new(ShareExec::new(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema.clone()).with_partitions(2)), table, rows, None, None)?))
+            let columns = Some(vec![ColumnStatistics::new_unknown(), balance.clone()]);
+            Ok(Arc::new(ShareExec::new(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema.clone()).with_partitions(2)), table, rows, None, columns)?))
         };
         let orders = share("orders", 15_000_000)?;
         let customers = share("customer", 1_500_000)?;
-        let query: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(Arc::new(BinaryExpr::new(col("balance", &schema)?, Operator::Gt, lit(0i64))), customers.clone())?);
+        let query: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(Arc::new(BinaryExpr::new(col("balance", &schema)?, Operator::Lt, lit(10i64))), customers.clone())?);
         let filtered = FilterPushdown::new().optimize(query, &Default::default())?;
         assert_eq!(filtered.name(), "ShareExec", "the query's filter went into the share, as in a spread step");
-        assert!(worth_waiting(&filtered, &orders), "filtered customers (the filter's estimate, a fifth of them): the orders wait");
+        assert!(worth_waiting(&filtered, &orders), "filtered customers (a tenth of them, by the filter's estimate): the orders wait");
         assert!(!worth_waiting(&customers, &orders), "every customer: the orders don't wait");
-        assert!(!worth_waiting(&filtered, &share("lineitem", 1_000_000)?), "a probe under four times the build doesn't");
+        assert!(!worth_waiting(&filtered, &share("part", 500_000)?), "a probe under four times the build (150 K) doesn't");
         Ok(())
     }
 

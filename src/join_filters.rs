@@ -284,7 +284,7 @@ impl Keys {
             (None, None) => None,
         };
         if let Some(b) = bloom.filter(|b| b.useful()) {
-            parts.push(Arc::new(BloomExpr { keys: probe.to_vec(), bloom: Arc::new(b) }));
+            parts.push(Arc::new(BloomExpr { keys: probe.to_vec(), bloom: Arc::new(b), tally: Arc::default() }));
         }
         Ok(parts.into_iter().reduce(|a, b| Arc::new(BinaryExpr::new(a, Operator::And, b)) as Arc<dyn PhysicalExpr>).unwrap_or_else(|| lit(true)))
     }
@@ -477,11 +477,48 @@ impl Bloom {
 }
 
 /// A probe row's keys (`keys`, in the build side's key order) in a build side's Bloom filter: false where they aren't,
-/// or where one is null.
+/// or where one is null. One that has checked `Tally::LOOKED` rows and let nearly all through (`Tally::useless`) stops
+/// checking: every row passes, as with no filter, and the probe no longer pays its hashes for nothing. TPC-DS at SF10 on
+/// 3 nodes (12-04): no shuffled query sent fewer bytes with the filter, and q64, whose sides each send 74 MB, took 8%
+/// longer.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct BloomExpr {
     keys: Vec<Arc<dyn PhysicalExpr>>,
     bloom: Arc<Bloom>,
+    tally: Arc<Tally>, // (the probe step's partitions', on this node: they share the expression)
+}
+
+/// The rows a Bloom filter has checked and let through (`BloomExpr`). Every tally is equal to any other: what a filter is
+/// doesn't depend on what it has seen.
+#[derive(Debug, Default)]
+pub(crate) struct Tally {
+    checked: std::sync::atomic::AtomicU64,
+    passed: std::sync::atomic::AtomicU64,
+}
+
+impl Tally {
+    /// The rows a filter checks before it may stop.
+    const LOOKED: u64 = 1 << 16;
+
+    /// Whether it has checked enough rows and let 90% or more of them through: what it drops then saves less than its
+    /// hashes cost.
+    fn useless(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let checked = self.checked.load(Relaxed);
+        checked >= Tally::LOOKED && self.passed.load(Relaxed).saturating_mul(10) >= checked.saturating_mul(9)
+    }
+}
+
+impl PartialEq for Tally {
+    fn eq(&self, _: &Tally) -> bool {
+        true
+    }
+}
+
+impl Eq for Tally {}
+
+impl std::hash::Hash for Tally {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
 }
 
 impl std::fmt::Display for BloomExpr {
@@ -502,9 +539,14 @@ impl PhysicalExpr for BloomExpr {
 
     fn evaluate(&self, batch: &datafusion::arrow::array::RecordBatch) -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
         let rows = batch.num_rows();
+        if self.tally.useless() {
+            return Ok(datafusion::logical_expr::ColumnarValue::Array(Arc::new(datafusion::arrow::array::BooleanArray::new(datafusion::arrow::buffer::BooleanBuffer::new_set(rows), None))));
+        }
         let columns = self.keys.iter().map(|k| k.evaluate(batch)?.into_array(rows)).collect::<datafusion::error::Result<Vec<_>>>()?;
         let (hashes, nulls) = Bloom::hashes(&columns).map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
         let kept = datafusion::arrow::buffer::BooleanBuffer::collect_bool(rows, |i| nulls.as_ref().is_none_or(|n| n.is_valid(i)) && self.bloom.holds(hashes[i]));
+        self.tally.checked.fetch_add(rows as u64, std::sync::atomic::Ordering::Relaxed);
+        self.tally.passed.fetch_add(kept.count_set_bits() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(datafusion::logical_expr::ColumnarValue::Array(Arc::new(datafusion::arrow::array::BooleanArray::new(kept, None))))
     }
 
@@ -513,7 +555,7 @@ impl PhysicalExpr for BloomExpr {
     }
 
     fn with_new_children(self: Arc<Self>, keys: Vec<Arc<dyn PhysicalExpr>>) -> datafusion::error::Result<Arc<dyn PhysicalExpr>> {
-        Ok(Arc::new(BloomExpr { keys, bloom: self.bloom.clone() }))
+        Ok(Arc::new(BloomExpr { keys, bloom: self.bloom.clone(), tally: self.tally.clone() }))
     }
 
     fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -539,6 +581,29 @@ mod tests {
         let out = filter.evaluate(&batch).unwrap().into_array(batch.num_rows()).unwrap();
         let out = out.as_any().downcast_ref::<BooleanArray>().unwrap();
         (0..out.len()).map(|i| out.is_valid(i) && out.value(i)).collect()
+    }
+
+    /// A Bloom filter that lets nearly every probe row through stops checking once it has seen `Tally::LOOKED` rows:
+    /// every row passes after, as with no filter. One that drops most rows keeps dropping them.
+    #[test]
+    fn a_bloom_filter_that_drops_almost_nothing_stops_checking() {
+        let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
+        let filter = |keys: std::ops::Range<i64>| -> Arc<dyn PhysicalExpr> {
+            let mut bloom = Bloom::new(Bloom::sized(keys.clone().count()));
+            bloom.insert(&[Arc::new(Int64Array::from_iter_values(keys)) as ArrayRef]).unwrap();
+            Arc::new(BloomExpr { keys: vec![col("k", &schema).unwrap()], bloom: Arc::new(bloom), tally: Arc::default() })
+        };
+        let rows = (Tally::LOOKED + 1000) as i64;
+        let every: Vec<i64> = (0..rows).collect();
+        // Every probe key among the build's: once it has seen enough of them, a key the build hasn't passes too.
+        let matches_all = filter(0..rows);
+        assert!(passes(&matches_all, &[rows + 7]) == [false], "before: a key not built is dropped");
+        assert!(passes(&matches_all, &every).iter().all(|&p| p));
+        assert_eq!(passes(&matches_all, &[rows + 7]), [true], "after: it no longer checks");
+        // A tenth of them: it keeps dropping the rest.
+        let matches_few = filter(0..rows / 10);
+        assert!(passes(&matches_few, &every).iter().filter(|&&p| p).count() < every.len() / 5);
+        assert_eq!(passes(&matches_few, &[rows + 7]), [false], "a filter that drops most rows goes on dropping them");
     }
 
     #[test]
