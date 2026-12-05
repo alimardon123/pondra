@@ -1136,10 +1136,8 @@ pub(crate) fn unserved(meta: &TableMeta) -> Option<String> {
 /// An object a served table's version names (`derived`), named for what it holds (`of`): `d-` and a hash, so every node
 /// writes the same object under the same name, and a later version names one it holds still again.
 fn derived_name(dir: &str, of: &[&[u8]], ending: &str) -> String {
-    use sha2::Digest;
-    let mut hash = sha2::Sha256::new();
-    of.iter().for_each(|b| hash.update([*b, b"\0"].concat()));
-    format!("{dir}/d-{}{ending}", crate::text::hex(&hash.finalize()[..12]))
+    let held: Vec<u8> = of.iter().flat_map(|b| [*b, b"\0"].concat()).collect();
+    format!("{dir}/d-{}{ending}", crate::text::hex(&crate::crypto::sha256(&held)[..12]))
 }
 
 /// Put an object every node writes alike (`derived`), once: one there already is the same.
@@ -1199,12 +1197,8 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool) -> Resu
     }
     let (shape_s, framed_s) = (shape.to_string(), framed.to_string());
     let print = {
-        use sha2::Digest;
-        let mut hash = sha2::Sha256::new();
-        for b in [here.as_bytes(), shape_s.as_bytes(), framed_s.as_bytes(), inline.as_bytes()].into_iter().chain(parts.manifests.iter().map(|m| m.path.as_bytes())) {
-            hash.update([b, b"\0"].concat());
-        }
-        (i64::from_be_bytes(hash.finalize()[..8].try_into().expect("8 bytes")) & i64::MAX).max(1)
+        let held: Vec<u8> = [here.as_bytes(), shape_s.as_bytes(), framed_s.as_bytes(), inline.as_bytes()].into_iter().chain(parts.manifests.iter().map(|m| m.path.as_bytes())).flat_map(|b| [b, b"\0"].concat()).collect();
+        (i64::from_be_bytes(crate::crypto::sha256(&held)[..8].try_into().expect("8 bytes")) & i64::MAX).max(1)
     };
     let kept = lake.state::<Served>()?;
     let lock = |m: &Mutex<lru::LruCache<String, (i64, Arc<(Published, Value)>)>>| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(table).filter(|(p, _)| *p == print).map(|(_, x)| x.clone());
