@@ -159,7 +159,7 @@ tools/    harness.py, cluster.py (tests), open_check.py (Delta + Iceberg readers
           serve_bench.py + loadgen.go (serving), bench/tpch.py (TPC-H vs DuckDB and Spark),
           sizes.py, sim_r2.py (local S3 with R2 latency), udf_server.py (a function of your own,
           in Python, over Arrow Flight), bench/singlenode.py (TPC-H and ClickBench vs DuckDB, Polars, Daft, Bodo; bench/clickbench_ties.py: its answers that differ are ties),
-          metadata_bench.py (a table with a million files), flight_bench.py (Arrow Flight),
+          metadata_bench.py (a table with a million files), plan_bench.py (Iceberg scan plans of 100,000 files), flight_bench.py (Arrow Flight),
           shuffle_spill.py (a shuffle bigger than memory, and one that loses a node),
           join_order.py (the same queries written badly: same answers, no slower),
           spread_tpch.py (all 22 TPC-H queries across N nodes == one node, and why not),
@@ -3512,6 +3512,7 @@ python3 tools/spread_tpch.py --expect 22 [--broadcast-mb 0]  # TPC-H SF1 on 3 no
 python3 tools/skew_check.py                     # a hot join key: same answers, the busiest node's work shared out
 python3 tools/harness.py flight                # Arrow Flight (pyarrow) and Flight SQL (ADBC): exactly-once DoPut, SQL, the log stream
 python3 tools/metadata_bench.py [--files 1000000]   # a million files: commits, pruning, a restart, 3 nodes
+python3 tools/plan_bench.py [--files 100000] [--versions 1000]   # Iceberg scans planned on the server vs PyIceberg's own planning
 python3 tools/flight_bench.py                  # Flight in, out, and the log as a stream
 python3 tools/kafka_bench.py [--flag ack=replicated] [--kafka ~/kafka_2.13-4.3.1]   # Kafka ingest throughput and latency, 3 nodes; --kafka: the same producers into an Apache Kafka broker
 python3 tools/kafka_bench.py --s3 --steady 30 [--nodes 3]   # a steady 30 MiB/s through the Kafka port: the bucket's requests a second by class and dollars a month on S3 and R2

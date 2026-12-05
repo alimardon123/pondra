@@ -1,0 +1,23 @@
+# A Pondra extension for the host's tests (`src/wasm.rs`, `src/extension.rs`) and step 15's gate: one that adds a kind of
+# object (`widget`) and statements (CREATE WIDGET, DROP WIDGET, LOG WIDGET), as an outside author writes one. Built to
+# tests/fixtures/extensions/widgets-0.1.wasm by tools/extension_fixture.sh; a guest of its own, outside the node's workspace.
+[package]
+name = "widgets"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { version = "0.57", default-features = false, features = ["macros", "realloc"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[workspace]

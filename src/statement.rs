@@ -371,6 +371,9 @@ async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>) -> R
 /// change or a write, which `run` runs whole. Flight plans a query from the second half without running it.
 pub(crate) async fn plain_of(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<Option<(String, crate::front::Expanded)>> {
     let Some(sent) = single_statement(sql) else { return Ok(None) };
+    if crate::statements::claimed(&app.lake, &sent).await? {
+        return Ok(None); // (an installed extension's statement, which `routines::one` carries out: never a query to plan)
+    }
     crate::query::mark("one statement");
     let bound = crate::vars::bound(&sent)?;
     let mut one = routines::expand_front(&app.lake, &bound, scope).await?; // (`$name`: the session's variables)

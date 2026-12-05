@@ -788,11 +788,11 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
     if let Some(b) = v.rerun.as_ref().filter(|b| b.asked) {
         // (chosen, it is chosen again from the query; asked for, it is asked for again)
         with.push(format!("refresh = '{}'", if b.full.is_some() { "full" } else { "by key" }));
-        with.extend(b.lag_secs.map(|s| format!("lag = '{s} seconds'")));
     }
     let with = if with.is_empty() { String::new() } else { format!(" WITH ({})", with.join(", ")) };
+    let moves = v.rerun.as_ref().and_then(|b| b.moves.words(b.lag_secs)).map(|w| format!(" {w}")).unwrap_or_default(); // (SCHEDULE or AFTER: M17; an older lag as its schedule)
     let query = crate::authored::Authored::of(&v.authored, query).map_or_else(|| crate::views::shown(query), str::to_string); // (as written: `authored.rs`)
-    format!("CREATE MATERIALIZED VIEW {name}{list}{with} AS\n{query}{after}")
+    format!("CREATE MATERIALIZED VIEW {name}{list}{with}{moves} AS\n{query}{after}")
 }
 
 /// `CREATE FUNCTION`, `CREATE MACRO` or `CREATE PROCEDURE`, in the form it was made in.

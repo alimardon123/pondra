@@ -1504,6 +1504,39 @@ mod tests {
         .await
     }
 
+    /// A view that moves at a cron schedule's ticks or after tasks (M17) waits for every node to know format 13
+    /// (`format::MOVES`): a node from before runs it as its tables change, and drops its schedule when it writes the view's
+    /// entry again. A pace (`SCHEDULE '1 hour'`) is a lag, which a node from before keeps.
+    #[tokio::test]
+    async fn a_scheduled_view_waits_for_every_node_to_know_its_format() {
+        crate::auth::as_node(async {
+            let url = format!("memory://moves-format-{}", uuid::Uuid::new_v4().simple());
+            let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = crate::node::start_app(lake.clone(), alone, None, &crate::node::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.map_err(|e| (crate::codes::of(&e), format!("{e:#}"))) }
+            };
+            run("CREATE TABLE t (id BIGINT)").await.unwrap();
+            const SCHEDULED: &str = "CREATE MATERIALIZED VIEW hourly WITH (refresh = 'full') SCHEDULE 'cron 0 * * * * UTC' AS SELECT count(*) AS n FROM t";
+            crate::format::as_if_a_node_knew(&lake, crate::format::MOVES - 1);
+            let (code, msg) = run(SCHEDULED).await.unwrap_err();
+            assert_eq!(code, "0A000", "{msg}");
+            assert!(msg.contains("format 13"), "{msg}");
+            // (one at a pace, a lag a node from before reads, and one that moves as its tables change don't wait)
+            run("CREATE MATERIALIZED VIEW paced WITH (refresh = 'full') SCHEDULE '1 hour' AS SELECT count(*) AS n FROM t").await.unwrap_or_else(|e| panic!("a pace: {e:?}"));
+            run("CREATE MATERIALIZED VIEW whole WITH (refresh = 'full') AS SELECT count(*) AS n FROM t").await.unwrap_or_else(|e| panic!("one that moves as its tables change: {e:?}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::MOVES, "and the lake stays where that node reads it");
+            crate::format::as_if_a_node_knew(&lake, crate::format::MOVES);
+            run(SCHEDULED).await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::MOVES, "every node knows the format: the schedule is kept");
+        })
+        .await
+    }
+
     /// 12-01 audit M8: a table's, a view's or a schema's own meaning is kept on its catalog entry, which a node from before
     /// drops when it writes the entry again, so it waits for every node to know format 12; a column's meaning does not.
     #[tokio::test]
