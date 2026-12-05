@@ -492,9 +492,13 @@ Python in one notebook** (the owner's list after the first part):
    `sum` of sums and counts, `min` of mins, `max` of maxes), else it is refused saying why; changes
    (`UPDATE`, `DELETE`) flow down the chain in one commit; a flow is dropped from its end.
    `pondra.flows`, and the console's details panel draws each table's flow. **History per
-   key** (SCD type 2): `WITH (history = 'id', sequence_by = 'at', delete_when = '…')` keeps every
+   key** (SCD type 2): `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = '…')` keeps every
    version, each with its `__start_at` and `__end_at` worked out when read, late versions in their
-   place, a delete ending its key.
+   place, a delete ending its key. **The newest row per key** (SCD type 1, the default with a key):
+   `(PRIMARY KEY (u)) [WITH (sequence_by = ts)] AS <any query>`, newest by `sequence_by` or by the commit
+   that changed the row, kept from the change while rows are only added. **Versions from commits**:
+   without `sequence_by`, `scd = 2` keeps a version of each key's row from each commit that changed it (`track`
+   narrows which columns open one), stored with the commits' times; `scd = 0` each key's first row.
 2. **Expectations**: `CONSTRAINT c CHECK (…) [ON VIOLATION DROP ROW | FAIL]` and `EXPECT (…)` on a
    materialized view, counted exactly in `pondra$expectations` with the rows (`pondra.expectations`).
    A row a `FAIL` one refuses fails its own INSERT only: the flush it was packed in is checked

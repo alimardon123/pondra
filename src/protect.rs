@@ -124,9 +124,9 @@ fn ddl_touches(d: &Ddl) -> Vec<Touch> {
         Ddl::UndropKept { kind, name } if kind == "schema" => vec![Touch::Schema(name.clone())],
         Ddl::UndropKept { kind, .. } if kind == "database" => vec![], // (as a CREATE DATABASE: it changes nothing here)
         Ddl::DropTable { name, .. } | Ddl::Undrop { name } | Ddl::UndropKept { name, .. } | Ddl::Clone { name, .. } | Ddl::CreateView { name, .. } | Ddl::CreateExternal { name, .. }
-        | Ddl::CreateMaterialized { name, .. } | Ddl::DropView { name, .. } | Ddl::Attach { name, .. } | Ddl::Detach { name, .. } | Ddl::CreateRoutine { name, .. }
+        | Ddl::CreateMaterialized { name, .. } | Ddl::DropView { name, .. } | Ddl::Attach { name, .. } | Ddl::AttachAt { name, .. } | Ddl::Detach { name, .. } | Ddl::CreateRoutine { name, .. }
         | Ddl::DropRoutine { name, .. } | Ddl::CreateSecret { name, .. } | Ddl::AttachOutside { name, .. } | Ddl::DropSecret { name, .. } | Ddl::CreateTask { name, .. }
-        | Ddl::DropTask { name, .. } | Ddl::AlterTask { name, .. } | Ddl::DetachView { name } | Ddl::KeepView { name, .. } | Ddl::ViewFacts { view: name, .. } | Ddl::PlaceViewColumn { view: name, .. }
+        | Ddl::DropTask { name, .. } | Ddl::AlterTask { name, .. } | Ddl::DetachView { name } | Ddl::SuspendView { name, .. } | Ddl::KeepView { name, .. } | Ddl::ViewFacts { view: name, .. } | Ddl::PlaceViewColumn { view: name, .. }
         | Ddl::FetchExtension { name, .. } | Ddl::InstallExtension { name, .. } | Ddl::UninstallExtension { name, .. } | Ddl::Entry { object: name, .. } => object(name),
         Ddl::AlterColumn { table, .. } | Ddl::Constraint { table, .. } => object(table),
         Ddl::RenameTable { name, to } => vec![Touch::Object(name.clone()), Touch::Object(to.clone())],
@@ -142,10 +142,18 @@ fn ddl_touches(d: &Ddl) -> Vec<Touch> {
         Ddl::DropDatabase { name, .. } => vec![Touch::Database(Some(name.clone()), "dropped")],
         Ddl::Users(c) => users(c),
         // (none of these is a project's: `apply::head` refuses the kinds a project can't declare)
-        Ddl::CreateSchema { .. } | Ddl::CreateDatabase { .. } | Ddl::Branch(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Apply { .. } | Ddl::ExecuteTask { .. }
+        Ddl::CreateSchema { .. } | Ddl::CreateDatabase { .. } | Ddl::Branch(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Apply { .. } | Ddl::ExecuteTask { .. } | Ddl::RefreshView { .. }
         | Ddl::RunLog | Ddl::AuditLog | Ddl::HistoryLog | Ddl::Shares(_) | Ddl::Sequence(_) | Ddl::Index(_) | Ddl::Type(_) | Ddl::Protect { .. }
         | Ddl::BackupDatabase { .. } | Ddl::RestoreDatabase { .. } | Ddl::Backup(_) => vec![], // (a backup reads the database; a restore makes a new one)
     }
+}
+
+/// The objects a statement the leader carries out changes, by their names as it writes them (`attach_at::into`).
+pub(crate) fn objects_named(d: &Ddl) -> Vec<String> {
+    ddl_touches(d).into_iter().filter_map(|t| match t {
+        Touch::Object(n) | Touch::Schema(n) => Some(n),
+        Touch::Roles(_) | Touch::Database(..) => None,
+    }).collect()
 }
 
 /// A role's change: the roles it names (people's membership and tokens are the environment admin's).

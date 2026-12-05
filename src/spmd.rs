@@ -329,7 +329,7 @@ fn sliceable(m: &TableMeta) -> bool { m.key.is_empty() && m.history.is_none() }
 
 async fn sliced(lake: &Lake, nodes: usize, sql: &str, force: bool, scope: &crate::rights::Scope) -> Result<Option<Main>> {
     let Some(tables) = read(lake, sql).await? else { return Ok(refused("not a single query")) };
-    if tables.iter().any(|t| crate::ext::local(t)) {
+    if tables.iter().any(|t| crate::ext::local(lake, t)) {
         return Ok(refused("it reads files on this machine"));
     }
     let ext = crate::ext::of(lake, &tables, scope).await?; // (tables of files outside the lake, listed once: every node reads these)
@@ -411,7 +411,9 @@ pub async fn copy_share(lake: &Lake, s: &Slice, target: &crate::copy::Target, sc
     crate::ext::register(lake, &target.to, scope).await?;
     crate::learned::given(lake, &s.learned, crate::ext::scope(true, async {
         crate::ext::prime(lake, &s.ext, scope).await?;
-        crate::copy::write(shared(lake, s, scope).await?.1, target).await
+        let (ctx, df) = shared(lake, s, scope).await?;
+        crate::ext_names::formats_into(lake, &ctx, &target.format).await?; // (an extension's file format: its part, step 15-6)
+        crate::copy::write(datafusion::prelude::DataFrame::new(ctx.state(), df.into_parts().1), target).await
     }))
     .await
 }
@@ -512,7 +514,7 @@ async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &
 /// gathers them (no cut: its members run all of it; or a merge of their partitions at its top), so the rows they write
 /// are its rows. A final ORDER BY, LIMIT or aggregate on the coordinator: no.
 fn writable(job: &Job) -> bool {
-    job.cut.as_ref().is_none_or(|c| Arc::ptr_eq(c, &job.plan) && c.name() == "CoalescePartitionsExec")
+    !job.whole && job.cut.as_ref().is_none_or(|c| Arc::ptr_eq(c, &job.plan) && c.name() == "CoalescePartitionsExec") // (whole: each would write them all)
 }
 
 /// A table's columns as written: stored names and types.
@@ -674,22 +676,46 @@ fn deal_out(parts: &mut [Part], load: &mut [u64], splits: impl Iterator<Item = c
     }
 }
 
-/// A file of the lake's own as `deal` deals it over `n` members: whole, or cut into equal byte ranges, each at least
-/// `least` bytes (the size DataFusion cuts a file at on one node) and at most `4 n` of them, when it is at least twice
-/// `least`, `n` is more than one and its table is read plain (`cuts`). Dealt whole, a big file sorted by a column a
-/// filter keeps a window of was one member's work: TPC-DS q72's inventory, 6 files of 120 MB by date, a year of which
-/// kept rows in 2, which went to 2 of 3 members (18.1 M rows, 9.0 M and none). A file with deleted rows or a lineage
-/// isn't cut (its rows go by their place in the whole file), nor one of a format that reads no file by ranges.
+/// A file of the lake's own as `deal` deals it over `n` members: whole, or cut into byte ranges at its row groups, each
+/// about `least` bytes or more (the size DataFusion cuts a file at on one node) and at most `4 n` of them, when it is at
+/// least twice `least`, `n` is more than one and its table is read plain (`cuts`). Dealt whole, a big file sorted by a
+/// column a filter keeps a window of was one member's work: TPC-DS q72's inventory, 6 files of 120 MB by date, a year of
+/// which kept rows in 2, which went to 2 of 3 members (18.1 M rows, 9.0 M and none). A file with deleted rows or a
+/// lineage isn't cut (its rows go by their place in the whole file), nor one of a format that reads no file by ranges.
+///
+/// A range reads the row groups whose first page starts in it (`parquet::groups_within`), so a range holds whole groups
+/// (`starts`) and none is cut finer than they are: in equal ranges of `least`, TPC-H's lineitem (123 MB files of four
+/// groups of a million rows) had its groups start in ranges 0, 3, 6 and 9 of twelve, every one dealt to the first member
+/// (GCP 12-02, 3 nodes: q19 2.5 s spread, 1.5 s with the files dealt whole).
 fn cut(f: DataFile, n: usize, least: u64, cuts: bool) -> Vec<crate::table_formats::Split> {
     let ranges = crate::file_formats::of(&f).is_ok_and(|ff| ff.ranges());
-    let k = match cuts && ranges && n > 1 && least > 0 && f.lineage.is_none() && f.deletes.is_empty() {
-        true => (f.bytes / least).min(4 * n as u64),
-        false => 1,
-    };
-    match k {
-        0 | 1 => vec![crate::table_formats::Split { file: f, range: None }],
-        k => (0..k).map(|i| crate::table_formats::Split { range: Some((i * f.bytes / k, (i + 1) * f.bytes / k)), file: f.clone() }).collect(),
+    if !(cuts && ranges && n > 1 && least > 0 && f.lineage.is_none() && f.deletes.is_empty()) {
+        return vec![crate::table_formats::Split { file: f, range: None }];
     }
+    let (starts, exact) = starts(&f);
+    let (g, k) = (starts.len(), (starts.len() as u64).min(f.bytes / least).min(4 * n as u64) as usize);
+    if k < 2 {
+        return vec![crate::table_formats::Split { file: f, range: None }];
+    }
+    // (range j holds groups j g / k to (j + 1) g / k: cut at the first one's start, or between it and the one before
+    // when the starts are guessed, so a guess off by under half a group still finds each group in its range)
+    let at = |a: usize| if exact { starts[a] } else { (starts[a - 1] + starts[a]) / 2 };
+    let cuts: Vec<u64> = std::iter::once(0).chain((1..k).map(|j| at(j * g / k))).chain(std::iter::once(f.bytes)).collect();
+    cuts.windows(2).map(|w| crate::table_formats::Split { range: Some((w[0], w[1])), file: f.clone() }).collect()
+}
+
+/// Where `f`'s row groups start, and whether that is known (its `split_offsets`) or guessed: groups of as many rows as
+/// the writer puts in one at most (`parquet::writer`: Parquet's default, unless a group reaches `ROW_GROUP_BYTES`
+/// first), spread over its bytes as its rows are. A file of wide rows has more groups than that, so its ranges hold
+/// several each; none is ever guessed bigger than it is.
+fn starts(f: &DataFile) -> (Vec<u64>, bool) {
+    let known = &f.split_offsets;
+    if known.len() > 1 && known.windows(2).all(|w| w[0] < w[1]) && known.iter().all(|&o| o < f.bytes) {
+        return (known.clone(), true);
+    }
+    let per = datafusion::parquet::file::properties::DEFAULT_MAX_ROW_GROUP_ROW_COUNT as u128;
+    let g = (f.rows as u128).div_ceil(per).max(1);
+    ((0..g).map(|i| (i * per * f.bytes as u128 / (f.rows as u128).max(1)) as u64).collect(), false)
 }
 
 /// An outside table's files as its format cuts them (`table_formats::splits`) for `n` members: about four splits a
@@ -847,7 +873,7 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
                 inner = crate::views::history_view(&ctx, inner, h, sys_cols).await?; // (as `session_for` reads it)
             }
             ctx.deregister_table(table_ref(t))?;
-            ctx.register_table(table_ref(t), Arc::new(WholeTable { inner, name: t.clone(), size: totals(&meta) }))?;
+            ctx.register_table(table_ref(t), Arc::new(WholeTable { inner, name: t.clone(), rows: totals(&meta).0 }))?;
         }
     }
     {
@@ -868,9 +894,11 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
             // (a join's filter would reach a scan of an earlier step; `set`: the join's own switch too. Each step offers its own
             // joins' filters to its own scans when it runs: `StepFilters`)
             o.set("datafusion.optimizer.enable_dynamic_filter_pushdown", "false")?;
-            if !matches!(sh.how, How::Ranged | How::Broadcast) {
+            match sh.how {
+                // (a join may build one table, and a side of it spread over the nodes is sent whole to each: `hashed_big`)
+                How::Ranged | How::Broadcast => _ = o.extensions.insert(Spreading { nodes: sh.nodes.len() }),
                 // Every join shuffles both sides (a broadcast side, if sliced, would be partial).
-                (o.optimizer.hash_join_single_partition_threshold, o.optimizer.hash_join_single_partition_threshold_rows) = (0, 0);
+                _ => (o.optimizer.hash_join_single_partition_threshold, o.optimizer.hash_join_single_partition_threshold_rows) = (0, 0),
             }
         }
     }
@@ -1070,6 +1098,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
                 forget(lake, &job.id);
                 return Ok(refused("it wouldn't pay"));
             }
+            crate::chosen::note(|| format!("shuffled {how:?}{}", scheme.as_ref().map(|s| format!(", by ranges of {:?}", s.columns)).unwrap_or_default()));
             if crate::env::is_set("PONDRA_DEBUG_SPREAD") {
                 let over = job.exchanges.iter().map(|x| displayable(x.plan.as_ref()).one_line().to_string().trim().to_string()).collect::<Vec<_>>();
                 eprintln!("spread: shuffled {how:?}{}: {over:?}", scheme.map(|s| format!(", by ranges of {:?}", s.columns)).unwrap_or_default());
@@ -1117,7 +1146,10 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
     let end = async |last: Last| match &write {
         Some(table) => written(lake, last, table).map(|(columns, files)| (Out::Written(columns, files), None)),
         None => {
-            let parts = last.into_iter().flat_map(|(_, parts)| parts).collect();
+            let parts = match job.whole {
+                true => last.into_iter().nth(mine).map(|(_, parts)| parts).unwrap_or_default(), // (every member's are the same)
+                false => last.into_iter().flat_map(|(_, parts)| parts).collect(),
+            };
             let (rows, finish) = timed("the finish", &nodes[mine], finished(&job.ctx, &job.plan, job.cut.as_ref(), parts)).await?;
             Ok((Out::Rows(rows), Some(finish)))
         }
@@ -1413,15 +1445,18 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
     let (mut sizes, mut last): (HashMap<usize, Vec<Vec<Vec<u64>>>>, Last) = (HashMap::new(), vec![]);
     let (mut hosts, mut adapts): (Vec<String>, HashMap<usize, crate::skew::Adapt>) = (nodes.to_vec(), HashMap::new());
     let mut keyed: HashMap<usize, crate::join_filters::Sent> = HashMap::new(); // (a join's build keys, for its probe step in a later run of steps)
-    for steps in segments(&job.joins, n) {
-        for step in steps.clone() {
+    let mut ran: Vec<usize> = vec![]; // (the steps of this run and the runs before it, in order)
+    for steps in &job.runs {
+        ran.extend(steps);
+        ran.sort_unstable();
+        for &step in steps {
             adapts.insert(step, adapted(lake, job, step, &sizes, in_store, &keyed));
         }
         // (in step, then member, order: what each member sent to each member's partitions, by step, as the stepped run keeps it)
-        let cells: Vec<(usize, usize)> = steps.clone().flat_map(|step| (0..nodes.len()).map(move |i| (step, i))).collect();
+        let cells: Vec<(usize, usize)> = steps.iter().flat_map(|&step| (0..nodes.len()).map(move |i| (step, i))).collect();
         let shuffles: Vec<Slice> = cells.iter().map(|&(step, i)| part(nodes, slices, i, step, &hosts, &adapts[&step], false)).collect();
         let runs = cells.iter().zip(&shuffles).map(|(&(_, i), s)| once(lake, nodes, mine, i, &hosts, s, scope));
-        let mut outs = built(lake, job, &nodes[mine], &hosts, &cells, &steps, runs).await;
+        let mut outs = built(lake, job, &nodes[mine], &hosts, &cells, steps, runs).await;
         if outs.iter().any(Result::is_err) {
             // A member gone (step 11.5b): a live one stands in for it, as in the stepped run, and what failed runs again,
             // here one step after another (each step's takes then find the step below them put, not its first try's
@@ -1445,10 +1480,10 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
             let answered = |c: (usize, usize)| cells.iter().zip(&outs).any(|(&at, o)| at == c && o.is_ok());
             let mut again = failed.clone();
             for &d in gone.iter().filter(|_| !in_store) {
-                again.extend((0..steps.end).filter(|&step| step < n || !answered((n, d))).map(|step| (step, d)));
+                again.extend(ran.iter().filter(|&&step| step < n || !answered((n, d))).map(|&step| (step, d)));
             }
             (again.sort_unstable(), again.dedup());
-            for step in 0..steps.end {
+            for &step in &ran {
                 let wave: Vec<usize> = again.iter().filter(|&&(at, _)| at == step).map(|&(_, i)| i).collect();
                 let why = |i: usize| if gone.contains(&i) { "gone" } else { "read from one gone" };
                 let runs = wave.iter().map(|&i| rerun(lake, nodes, mine, slices, i, step, &hosts, &adapts[&step], !gone.contains(&i), why(i), scope));
@@ -1461,7 +1496,7 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
             }
         }
         // (a join's build keys for its probe step in a later run of steps: given with that step, as the stepped run gives them)
-        for f in job.filters.iter().filter(|f| steps.contains(&f.build) && f.probe >= steps.end) {
+        for f in job.filters.iter().filter(|f| steps.contains(&f.build) && !ran.contains(&f.probe)) {
             let keys: Option<Vec<&str>> = cells.iter().zip(&outs).filter(|((step, _), _)| *step == f.build).map(|(_, o)| o.as_ref().ok().map(|(reply, _)| answered(reply).2)).collect();
             if let Some(merged) = keys.map(|keys| merged_keys(job, f, keys.into_iter())).transpose()?.flatten() {
                 keyed.insert(f.probe, merged);
@@ -1487,8 +1522,9 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
 /// A run of steps' cells (`cells`, each a step and a member), all at once (`runs`), answered in cell order. As the last
 /// member's part of a join's build step answers, the members' keys merged are told to every member running the join's
 /// probe step in the same run (`tell`, step 11.8b): its scans prune what they have not read yet by them, and its rows not
-/// yet sent are dropped. No step waits for them; a build step that failed tells nothing.
-async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(lake: &Lake, job: &Job, here: &str, hosts: &[String], cells: &[(usize, usize)], steps: &std::ops::Range<usize>, runs: impl Iterator<Item = F>) -> Vec<Result<(String, Vec<Spill>)>> {
+/// yet sent are dropped. A probe step that waits for them (`waits`) is told too where there are none (a member said
+/// nothing, or a build part failed), and then reads unfiltered.
+async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(lake: &Lake, job: &Job, here: &str, hosts: &[String], cells: &[(usize, usize)], steps: &[usize], runs: impl Iterator<Item = F>) -> Vec<Result<(String, Vec<Spill>)>> {
     use futures::StreamExt;
     let mut outs: Vec<Option<Result<(String, Vec<Spill>)>>> = (0..cells.len()).map(|_| None).collect();
     let mut running: futures::stream::FuturesUnordered<_> = runs.enumerate().map(|(at, run)| async move { (at, run.await) }).collect();
@@ -1505,12 +1541,13 @@ async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(la
                     if built.clone().any(|o| o.is_none()) {
                         return true; // (a member's part still running)
                     }
-                    let Some(keys) = built.by_ref().map(Option::flatten).collect::<Option<Vec<&str>>>() else { return false }; // (one failed)
-                    if let Ok(Some(merged)) = merged_keys(job, f, keys.into_iter()) {
+                    let keys = built.by_ref().map(Option::flatten).collect::<Option<Vec<&str>>>(); // (None: one failed)
+                    let merged = keys.and_then(|keys| merged_keys(job, f, keys.into_iter()).ok().flatten());
+                    if merged.is_some() {
                         crate::metrics::add(&lake.node.metrics.join_filters, 1);
-                        let probe = f.probe;
-                        telling.push(async move { tell(lake, job, here, hosts, probe, &merged).await });
                     }
+                    let probe = f.probe;
+                    telling.push(async move { tell(lake, job, here, hosts, probe, merged.as_ref()).await });
                     false
                 });
             }
@@ -1521,14 +1558,68 @@ async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(la
     outs.into_iter().map(|o| o.expect("every cell answered")).collect()
 }
 
-/// A streamed job's steps `0..=n`, cut at its adapt points (`at_once`): each join's step (past step 0, which has no
-/// step below it) begins a run of steps, which runs at once once the runs before it have answered.
-fn segments(joins: &[crate::skew::Join], n: usize) -> Vec<std::ops::Range<usize>> {
-    let mut points: Vec<usize> = joins.iter().map(|j| j.step).filter(|&s| s > 0 && s <= n).collect();
-    points.sort_unstable();
-    points.dedup();
-    let ends = points.iter().copied().chain([n + 1]);
-    std::iter::once(0).chain(points.iter().copied()).zip(ends).map(|(from, until)| from..until).collect()
+/// A streamed job's steps `0..=n` in runs (`at_once`), each run at once once the runs before it have answered. A join's
+/// step (`skew::adapt`) runs after the run that answered its sides' steps; a join's probe side runs no earlier than its
+/// build side, which tells it its keys (`waits`, `built`); any other step runs with the latest of the steps it reads
+/// (`step_reads`: step `k` reads `reads[k]`). Steps that read nothing of each other run side by side: TPC-DS q64's two
+/// `cross_sales`, each a chain of joins over a few hundred rows, ran one after the other, a join's step cutting both
+/// (12-05, SF10 on 3 nodes: 3.0 s spread, 2.3 s on one node).
+fn segments(reads: &[Vec<usize>], joins: &[crate::skew::Join], filters: &[crate::join_filters::Join]) -> Vec<Vec<usize>> {
+    let mut run = vec![0usize; reads.len()];
+    loop {
+        // (each step no earlier than its constraints say, till none moves: they only ever push a step later, and a
+        // step's constraints name steps it reads, or its join's other side, never one that reads it)
+        let mut moved = false;
+        for k in 0..reads.len() {
+            let mut at = reads[k].iter().map(|&d| run[d]).max().unwrap_or(0);
+            for j in joins.iter().filter(|j| j.step == k && k > 0) {
+                at = at.max(j.sides.iter().filter(|&&d| d < reads.len()).map(|&d| run[d] + 1).max().unwrap_or(0));
+            }
+            for f in filters.iter().filter(|f| f.probe == k && f.build < reads.len()) {
+                at = at.max(run[f.build]);
+            }
+            if at > run[k] {
+                (run[k], moved) = (at, true);
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    let mut runs: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+    for (k, r) in run.into_iter().enumerate() {
+        runs.entry(r).or_default().push(k);
+    }
+    runs.into_values().collect()
+}
+
+/// What each of a job's steps `0..=n` reads (`segments`): the exchanges in its plan, not looked into; the last step
+/// every one (it gathers what they made); and a step after the subqueries' steps those too (it may read their answers).
+fn step_reads(exchanges: &[Exchange], subqueries: &[Subquery]) -> Vec<Vec<usize>> {
+    fn within(p: &Arc<dyn ExecutionPlan>, exchanges: &[Exchange], out: &mut Vec<usize>) {
+        for c in p.children() {
+            match exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, c)) {
+                Some(k) => out.push(k),
+                None => within(c, exchanges, out),
+            }
+        }
+    }
+    let (n, answered) = (exchanges.len(), subqueries.last().map_or(0, |q| q.from));
+    (0..=n)
+        .map(|k| {
+            let mut read = vec![];
+            match exchanges.get(k) {
+                Some(x) => within(&x.plan, exchanges, &mut read),
+                None => read.extend(0..n),
+            }
+            if k >= answered {
+                read.extend(0..answered);
+            }
+            (read.sort_unstable(), read.dedup());
+            read.retain(|&d| d != k);
+            read
+        })
+        .collect()
 }
 
 /// A step that ran out of disk or memory (SQLSTATE class 53): the query is not shuffled again.
@@ -1566,6 +1657,9 @@ struct Job {
     plan: Arc<dyn ExecutionPlan>,
     exchanges: Vec<Exchange>, // the exchanges below the cut, bottom-up
     cut: Option<Arc<dyn ExecutionPlan>>,     // the first gather on the plan's path down (None: nodes run it all)
+    // Below the cut every node ends with the same rows, sent all of them by an exchange (`everywhere`, `sorted_everywhere`):
+    // the coordinator finishes its own alone.
+    whole: bool,
     shape: String,
     id: String,
     // What may answer otherwise below an exchange (`random()`, `uuid()`, a sequence's `nextval`, a volatile user function:
@@ -1577,10 +1671,15 @@ struct Job {
     subqueries: Vec<Subquery>, // answered as soon as the exchanges they need are done
     joins: Vec<crate::skew::Join>, // shuffled joins that may share out a hot partition
     filters: Vec<crate::join_filters::Join>, // shuffled joins whose build keys may filter their probe side's scans…
+    runs: Vec<Vec<usize>>, // its steps in the runs a streamed job runs them in (`segments`)
     probes: HashMap<usize, Arc<datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr>>, // …each one's filter here, by its probe's exchange
     at: crate::clock::Instant,
     done: std::sync::atomic::AtomicBool, // its last step ran here (others may still fetch)
     node: Arc<NodeState>, // its lake's node: its folder (`spill::dir`), and the counters of what its steps spill, take in and wait for
+    // The exchanges a copy held for its uses reads (`holds`), which every step that uses the copy reads, and what each
+    // brought this node, by try: one take serves them all (a second would fetch the same pieces into the same files).
+    shared: std::collections::HashSet<usize>,
+    taken: Mutex<HashMap<(usize, String), Arc<dyn ExecutionPlan>>>,
 }
 
 /// A job's kept buckets (`Job::buckets`): each step's output here, by exchange and member, a `Spill` per partition, kept
@@ -1767,7 +1866,11 @@ impl Job {
     async fn open(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<Option<Arc<Job>>> {
         let (ctx, plan) = plan(lake, s, scope).await?;
         let (plan, hoisted) = hoist(plan)?;
-        let plan = by_key(plan, ctx.state().config().target_partitions())?;
+        let plan = sorted_everywhere(by_key(plan, ctx.state().config().target_partitions())?)?;
+        // (each copy held for its uses one plan wherever it is used, so the exchanges in it run once: `holds`)
+        let mut plans = crate::reuse::alike(std::iter::once(plan).chain(hoisted.iter().map(|h| h.0.clone())).collect())?.into_iter();
+        let plan = plans.next().context("a plan")?;
+        let hoisted: Vec<Hoisted> = hoisted.into_iter().zip(plans).map(|((_, index, results), plan)| (plan, index, results)).collect();
         // The subqueries first: their exchanges are the job's first steps, and every step after
         // them can use their answers.
         let (mut exchanges, mut subqueries) = (vec![], vec![]);
@@ -1790,21 +1893,35 @@ impl Job {
             p = child.clone();
         }
         let region = cut.as_ref().map_or(plan.clone(), |c| c.children()[0].clone());
-        // What reaches the coordinator must be split between the nodes (a whole copy from each
-        // would count everything once per node).
-        if !matches!(spread(&region, &mut exchanges), Some(Spread::Split | Spread::Keyed | Spread::Ranged)) {
-            return Ok(None); // (no exchanges is fine: every node runs its share, the coordinator merges)
-        }
+        // What reaches the coordinator is split between the nodes, or the same on every node once an exchange sent them
+        // all of it (a whole copy from each would count everything once per node: the coordinator finishes its own).
+        let before = exchanges.len();
+        let whole = match spread(&region, &mut exchanges) {
+            Some(Spread::Split | Spread::Keyed | Spread::Ranged) => false, // (no exchanges is fine: every node runs its share, the coordinator merges)
+            Some(Spread::Whole) if exchanges.len() > before => true,
+            _ => return Ok(None),
+        };
         let (id, key, in_store) = s.shuffle.as_ref().map(|sh| (sh.id.clone(), sh.key(), sh.in_store)).expect("a shuffle");
         let which = |p: &Arc<dyn ExecutionPlan>| exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, p)).map(|k| (k, hashed(p) && !exchanges[k].own));
         let joins = crate::skew::joins(&region, &which, exchanges.len());
         let filters = crate::join_filters::joins(&region, &which);
+        let runs = segments(&step_reads(&exchanges, &subqueries), &joins, &filters);
         // (each probe side's scans get its join's filter as `true`, made the merged one once the build side is in)
         let probes = filters.iter().filter_map(|f| match exchanges[f.probe].plan.output_partitioning() {
             Partitioning::Hash(keys, _) => Some((f.probe, Arc::new(datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr::new(keys.clone(), datafusion::physical_expr::expressions::lit(true))))),
             _ => None,
         }).collect();
         let shape = shape(&region);
+        let mut reads: HashMap<usize, usize> = HashMap::new(); // (how many places in the plan read each exchange)
+        for p in std::iter::once(&plan).chain(subqueries.iter().map(|q| &q.plan)) {
+            p.apply(|n| {
+                if let Some(k) = exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, n)) {
+                    *reads.entry(k).or_default() += 1;
+                }
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+            })?;
+        }
+        let shared = reads.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k).collect();
         held(lake, |held| {
             // (a shuffle given up on while this one was being planned must not be left behind)
             ensure!(!held.dropped.contains_key(&id), "shuffle abandoned");
@@ -1819,7 +1936,7 @@ impl Job {
                 line.charge_first("shuffle", Arc::downgrade(&buckets) as std::sync::Weak<dyn crate::ledger::Charged>); // (it goes with the job)
             }
             let volatile = exchanges.iter().any(|x| crate::reuse::answers_otherwise(&x.plan).unwrap_or(true));
-            let job = Arc::new(Job { id: key.clone(), ctx, plan, exchanges, cut, shape, volatile, buckets, steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, filters, probes, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone() });
+            let job = Arc::new(Job { id: key.clone(), ctx, plan, exchanges, cut, whole, shape, volatile, buckets, steps: tokio::sync::watch::Sender::new(Steps::default()), pieces: pieces::of(lake, in_store), subqueries, joins, filters, runs, probes, at: crate::clock::Instant::now(), done: Default::default(), node: lake.node.clone(), shared, taken: Default::default() });
             held.jobs.insert(key, job.clone());
             Ok(Some(job))
         })
@@ -1917,6 +2034,42 @@ fn by_key(plan: Arc<dyn ExecutionPlan>, parts: usize) -> Result<Arc<dyn Executio
     })?.data)
 }
 
+/// A window over all rows (`rank() OVER (ORDER BY …)`, no PARTITION BY) over rows spread across the nodes: TPC-DS q49
+/// ranks each channel's items by their return ratio, its items grouped by a shuffle. DataFusion sorts each partition and
+/// merges them in order (`SortPreservingMergeExec`), which is all the rows on one node only, so the query ran on one node:
+/// 0.56x on 3 nodes (12-04). The merge becomes a sort of all the rows over their gather, which `spread` sends to every
+/// node, and each node ranks them alike: what a window over all rows ranks has been grouped, so it is small, and the
+/// guard weighs what it sends (`Job::pays`). Only a window that fails as it is, and splits so, changes.
+fn sorted_everywhere(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    use datafusion::physical_plan::{coalesce_partitions::CoalescePartitionsExec, sorts::sort::SortExec, sorts::sort_preserving_merge::SortPreservingMergeExec};
+    Ok(plan.transform_up(|p| {
+        if !matches!(p.name(), "BoundedWindowAggExec" | "WindowAggExec") || spread(&p, &mut vec![]).is_some() {
+            return Ok(Transformed::no(p));
+        }
+        let mut path = vec![p.clone()]; // (through what only counts a window's memory: `held.rs`)
+        while matches!(path[path.len() - 1].children()[..], [c] if matches!(c.name(), "HeldInExec" | "HeldOutExec" | "LeanExec")) {
+            path.push(path[path.len() - 1].children()[0].clone());
+        }
+        // (its input in order in one partition: each partition sorted, then merged in order, or one partition sorted)
+        let below = path[path.len() - 1].children()[0].clone();
+        let Some(order) = below.output_ordering().filter(|_| below.output_partitioning().partition_count() == 1 && below.fetch().is_none()).cloned() else {
+            return Ok(Transformed::no(p));
+        };
+        let gathered = match below.downcast_ref::<SortPreservingMergeExec>() {
+            Some(m) => m.input().clone(),
+            None => below,
+        };
+        let mut new: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(order, Arc::new(CoalescePartitionsExec::new(gathered))));
+        for up in path.iter().rev() {
+            new = replace_children_if_necessary(up.clone(), vec![new])?;
+        }
+        Ok(match spread(&new, &mut vec![]) {
+            Some(_) => Transformed::yes(new),
+            None => Transformed::no(p),
+        })
+    })?.data)
+}
+
 /// One scalar subquery's answer, worked out from its plan: NULL for no row, an error for two.
 async fn scalar(plan: Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::TaskContext>) -> Result<datafusion::common::ScalarValue> {
     let schema = plan.schema();
@@ -1967,7 +2120,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
         if has("preserve_order=true") {
             return refused(format!("{} (a shuffle keeps no order)", line.trim()));
         }
-        exchanges.push(Exchange { plan: p.clone(), own: false, whole: false }); // (over a whole copy it stays within the node: shuffled, each row would arrive N times)
+        add(exchanges, Exchange { plan: p.clone(), own: false, whole: false }); // (over a whole copy it stays within the node: shuffled, each row would arrive N times)
         return Some(Keyed);
     }
     if p.name() == "ScalarSubqueryExec" {
@@ -2004,7 +2157,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
                 (Keyed, Whole) => p.children()[1],
                 _ => return None,
             };
-            hashed(whole).then(|| exchanges.push(Exchange { plan: whole.clone(), own: true, whole: false }))?;
+            hashed(whole).then(|| add(exchanges, Exchange { plan: whole.clone(), own: true, whole: false }))?;
             join(&line, Keyed, Keyed, true)
         }),
         "HashJoinExec" | "CrossJoinExec" | "NestedLoopJoinExec" => join(&line, kids[0], kids[1], false).or_else(|| collected(p, &line, &kids, exchanges)),
@@ -2019,6 +2172,13 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
         "UnionExec" => (!kids.contains(&Whole)).then_some(Split),
         "InterleaveExec" => kids.iter().all(|k| *k == Keyed).then_some(Keyed),
         "SortExec" | "SortExec(TopK)" if has("preserve_partitioning=[true]") => one,
+        // (a sort of all the rows over their gather, below a window over them all, `sorted_everywhere`: every node is sent
+        // all of them, an all-gather, and sorts them alike)
+        "SortExec" if !has("fetch=") && p.children()[0].name() == "CoalescePartitionsExec" => {
+            let g = p.children()[0];
+            (!displayable(g.as_ref()).one_line().to_string().contains("fetch=")).then(|| add(exchanges, Exchange { plan: g.clone(), own: false, whole: true }))?;
+            Some(Whole)
+        }
         "SortExec" | "SortExec(TopK)" | "GlobalLimitExec" => (one? == Whole).then_some(Whole),
         "BoundedWindowAggExec" | "WindowAggExec" => match single {
             true => (one? == Whole).then_some(Whole), // (a window over all rows)
@@ -2034,6 +2194,33 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
 pub(crate) fn stays(p: &Arc<dyn ExecutionPlan>) -> bool {
     let mut exchanges = vec![];
     spread(p, &mut exchanges).is_some() && exchanges.is_empty()
+}
+
+/// May a subplan named more than once be held by every node, each its own share, across the exchanges in it, from the
+/// step that makes it to the steps that read it (`reuse`)? Those exchanges run once for every use (`reuse::alike`,
+/// `add`), as one node groups a CTE named three times once. TPC-DS q57's `v1`, grouped by a shuffle and ranked by another,
+/// was held below its first shuffle (`stays`), so it was shuffled, grouped and ranked again for each of its three uses:
+/// 0.99x on 3 nodes (12-05). But not where a join reads an exchange in the step that reads the copy: which use's step
+/// runs it first isn't known, and a shuffled join is adapted for its own step (`skew.rs`, `join_filters.rs`).
+pub(crate) fn holds(p: &Arc<dyn ExecutionPlan>) -> bool {
+    // (a join in the copy's last step with an exchange below it, which an earlier step runs)
+    fn joined(p: &Arc<dyn ExecutionPlan>, exchanges: &[Exchange]) -> bool {
+        let exchanged = |n: &Arc<dyn ExecutionPlan>| exchanges.iter().any(|x| Arc::ptr_eq(&x.plan, n));
+        match exchanged(p) {
+            true => false,
+            false => (p.name().contains("Join") && p.exists(|n| Ok(exchanged(n))).unwrap_or(true)) || p.children().into_iter().any(|c| joined(c, exchanges)),
+        }
+    }
+    let mut exchanges = vec![];
+    spread(p, &mut exchanges).is_some() && !joined(p, &exchanges)
+}
+
+/// Exchange `x` added, unless it is there already: the exchanges in a copy held for its uses (`holds`) are one plan
+/// wherever it is used (`reuse::alike`), and run once.
+fn add(exchanges: &mut Vec<Exchange>, x: Exchange) {
+    if !exchanges.iter().any(|e| Arc::ptr_eq(&e.plan, &x.plan) && (e.own, e.whole) == (x.own, x.whole)) {
+        exchanges.push(x);
+    }
 }
 
 /// A join over rows spread across the nodes (the left side builds, the right probes). Whatever a
@@ -2145,15 +2332,68 @@ fn collected(p: &Arc<dyn ExecutionPlan>, line: &str, kids: &[Spread], exchanges:
         // NOT IN: a NULL anywhere in the subquery empties the answer, so every node needs all of
         // it — it is usually small — while each keeps its own share of the other side.
         let out = join(line, kids[0], Spread::Whole, false)?;
-        exchanges.push(Exchange { plan: p.children()[1].clone(), own: false, whole: true });
+        add(exchanges, Exchange { plan: p.children()[1].clone(), own: false, whole: true });
         return Some(out);
     }
     if c.name() != "CoalescePartitionsExec" || kids[0] == Spread::Whole || displayable(c.as_ref()).one_line().to_string().contains("fetch=") {
         return None;
     }
     let out = join(line, Spread::Whole, kids[1], false)?;
-    exchanges.push(Exchange { plan: c.clone(), own: false, whole: false });
+    add(exchanges, Exchange { plan: c.clone(), own: false, whole: false });
     Some(out)
+}
+
+datafusion::common::extensions_options! {
+    /// The nodes a step of a spread query runs on, where its joins may build one table each (`How::Ranged`,
+    /// `How::Broadcast`; `hashed_big`).
+    pub struct Spreading {
+        /// How many (0: not spread that way).
+        pub nodes: usize, default = 0
+    }
+}
+
+impl datafusion::common::config::ConfigExtension for Spreading {
+    const PREFIX: &'static str = "pondra_spreading";
+}
+
+/// A join that builds one table, from a side spread over the nodes, has that side sent whole to every node (`collected`):
+/// each node receives the others' shares of it and builds all of it, and probes its own share of the other side, which
+/// never moves. Hashing both sides by the key instead, each node receives the others' rows of its own keys of both, and
+/// builds a node's share. Counting a row received or built alike, for `n` nodes, the first costs a node
+/// `build * (2n - 1) / n` and the second `((build + probe) * (n - 1) + build * n) / n²`: the first is cheaper only while
+/// `build * (2n - 1) < probe`, and past that the join hashes both sides (TPC-H q9's partsupp, q13's orders, each built
+/// whole on every member at SF10). Decided from the whole tables' estimates (`ShareExec`), as every node has them, so
+/// every node decides alike; run where `SharedBuilds` runs on one node, before the exchanges go in.
+pub(crate) fn hashed_big(plan: Arc<dyn ExecutionPlan>, config: &datafusion::common::config::ConfigOptions) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    let n = config.extensions.get::<Spreading>().map_or(0, |s| s.nodes) as u64;
+    if n < 2 {
+        return Ok(plan);
+    }
+    plan.transform_down(|p| {
+        let Some(j) = p.downcast_ref::<HashJoinExec>().filter(|j| *j.partition_mode() == PartitionMode::CollectLeft && !j.null_aware) else { return Ok(Transformed::no(p)) };
+        let (Some(build), Some(probe)) = (crate::guard::bytes_out(j.left()), crate::guard::bytes_out(j.right())) else { return Ok(Transformed::no(p)) };
+        if build.saturating_mul(2 * n - 1) < probe || !sends_whole(&p) {
+            return Ok(Transformed::no(p));
+        }
+        Ok(Transformed::yes(j.builder().with_partition_mode(PartitionMode::Partitioned).build_exec()?))
+    })
+    .map(|t| t.data)
+}
+
+/// Whether a join that builds one table has its build side sent whole to every node (`collected`): a side spread over
+/// them that its other side doesn't meet where it is (`join`; the same ranges of the key, `meets`). A side that can't be
+/// told yet — an aggregate's, before the exchanges go in — counts as not: what it puts out is usually few rows.
+fn sends_whole(p: &Arc<dyn ExecutionPlan>) -> bool {
+    use Spread::*;
+    let kids = p.children();
+    let line = displayable(p.as_ref()).one_line().to_string();
+    let mut sent = vec![];
+    match (spread(kids[0], &mut sent), spread(kids[1], &mut sent).unwrap_or(Split)) {
+        (None | Some(Whole), _) => false,
+        (Some(Ranged), Ranged) if meets(p, &sent) => false,
+        (Some(l), r) => join(&line, l, r, false).is_none(),
+    }
 }
 
 /// A point-in-time join (`asof.rs`): each row of its left side looks up the rows of its key on
@@ -2166,7 +2406,7 @@ fn asof(p: &Arc<dyn ExecutionPlan>, line: &str, kids: &[Spread], exchanges: &mut
         (k, Whole) => k, // (hashed alike: a whole copy's partition i holds the keys a node's partition i does)
         (Keyed, Keyed) if partitioned => Keyed,
         (k, _) if !partitioned => {
-            exchanges.push(Exchange { plan: p.children()[1].clone(), own: false, whole: true });
+            add(exchanges, Exchange { plan: p.children()[1].clone(), own: false, whole: true });
             k
         }
         _ => return None,
@@ -2183,7 +2423,7 @@ fn everywhere(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Opti
     if g.name() != "CoalescePartitionsExec" || !partial(g.children()[0]) {
         return None;
     }
-    exchanges.push(Exchange { plan: g.clone(), own: false, whole: false });
+    add(exchanges, Exchange { plan: g.clone(), own: false, whole: false });
     Some(Spread::Whole)
 }
 
@@ -2291,20 +2531,59 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
 ///
 /// And each of the step's own joins offers its filter to the scans of its probe side within the step, as on one node
 /// (`StepFilters`): a step's plan stops at its exchanges, leaves here (`received`), so no filter reaches an earlier step's.
+/// Around that pushdown, as one node runs them around its own, a join's keys cut the rows an aggregate or a costly filter
+/// on its probe side works on (`KeysBelow::in_step` just before, `KeysUnused` just after; step 11.8c): they cut only rows
+/// the step itself reads.
 fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
     let state = job.ctx.state();
     let mut config = datafusion::common::config::ConfigOptions::clone(state.config_options());
     config.optimizer.enable_join_dynamic_filter_pushdown = state.config().get_extension::<StepFilters>().is_some_and(|f| f.0);
-    let Some(filter) = job.probes.get(&sh.step) else {
-        return Ok(datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new_post_optimization().optimize(top, &config)?);
+    let top = crate::keys_below::KeysBelow::in_step().optimize(top, &config)?;
+    let top = match job.probes.get(&sh.step) {
+        None => datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new_post_optimization().optimize(top, &config)?,
+        Some(filter) => {
+            let mut wait = None;
+            match sh.filters.iter().find(|(k, _)| *k == sh.step) {
+                Some((_, sent)) => give(job, sh.step, Some(sent))?,
+                None if !sh.streamed => filter.mark_complete(),
+                None => wait = (!sh.again && !sh.stands_in && waits(job, sh.step)).then_some(KEYS_WAITED),
+            }
+            crate::join_filters::offered(top, filter.clone(), wait, &config)?
+        }
     };
-    match sh.filters.iter().find(|(k, _)| *k == sh.step) {
-        Some((_, sent)) => give(job, sh.step, Some(sent))?,
-        None if !sh.streamed => filter.mark_complete(),
-        None => {}
-    }
-    crate::join_filters::offered(top, filter.clone(), &config)
+    Ok(crate::keys_below::KeysUnused.optimize(top, &config)?)
+}
+
+/// How long a probe step that waits for its join's build keys (`waits`) waits at most: past it, it runs as it would
+/// have, reading them as they come.
+const KEYS_WAITED: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether streamed probe step `step` waits for its join's merged build keys before it reads (`join_filters::OfferExec`):
+/// when its build step runs at once with it (`segments`: the coordinator tells it once that step is in, `built`), and
+/// its plans say the wait pays (`worth_waiting`).
+fn waits(job: &Job, step: usize) -> bool {
+    let Some(f) = job.filters.iter().find(|f| f.probe == step) else { return false };
+    let together = job.runs.iter().any(|r| r.contains(&f.build) && r.contains(&f.probe));
+    together && worth_waiting(&job.exchanges[f.build].plan, &job.exchanges[f.probe].plan)
+}
+
+/// Whether a probe step `probe` gains by waiting for the keys of build step `build`: the plans expect the build to fit
+/// a Bloom filter that drops much (2 M rows or fewer), the probe to be four times its size or more, and the build to
+/// keep at most half the rows of the tables it reads (`tables_rows`). The build then answers before long, and a probe joined
+/// on those tables' keys, as a fact table on a dimension's, drops half its rows or more. A build of a whole table
+/// passes every such probe row, and the probe would only have waited: TPC-H q13's all 1.5 M customers against its
+/// orders, 1.90 s at once without the wait and 2.60 s with it (3 nodes, SF10, 12-04).
+fn worth_waiting(build: &Arc<dyn ExecutionPlan>, probe: &Arc<dyn ExecutionPlan>) -> bool {
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+    // (computed down the plan: DataFusion 55's `partition_statistics` of a plan's top says nothing of its inputs)
+    let rows = |p: &Arc<dyn ExecutionPlan>| StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new()).ok().and_then(|s| s.num_rows.get_value().copied());
+    matches!((rows(build), rows(probe)), (Some(b), Some(p)) if b <= 2_000_000 && p >= b.saturating_mul(4) && b.saturating_mul(2) as u64 <= tables_rows(build))
+}
+
+/// The rows of the tables `plan` reads (its shares' and whole tables', before their filters: `ShareExec`).
+fn tables_rows(plan: &Arc<dyn ExecutionPlan>) -> u64 {
+    plan.downcast_ref::<ShareExec>().map_or_else(|| plan.children().into_iter().map(tables_rows).sum(), |s| s.rows)
 }
 
 /// A shuffled job's session's switch for joins' filters (`enable_join_dynamic_filter_pushdown`), which its planning turns
@@ -2336,9 +2615,10 @@ pub fn told(lake: &Lake, id: &str, step: usize, keys: Option<&crate::join_filter
     jobs.iter().try_for_each(|job| give(job, step, keys))
 }
 
-/// Tell every member that runs probe step `step` of `job` its join's merged build keys (`told`), each host once: the
-/// coordinator's own job here directly. A member that can't be told runs its step unfiltered, which is still right.
-async fn tell(lake: &Lake, job: &Job, here: &str, hosts: &[String], step: usize, keys: &crate::join_filters::Sent) {
+/// Tell every member that runs probe step `step` of `job` its join's merged build keys (`told`; None: there are none, and
+/// its probe reads unfiltered), each host once: the coordinator's own job here directly. A member that can't be told
+/// runs its step unfiltered, which is still right (one that waits, once `KEYS_WAITED` has passed).
+async fn tell(lake: &Lake, job: &Job, here: &str, hosts: &[String], step: usize, keys: Option<&crate::join_filters::Sent>) {
     let id = shuffle_of(&job.id).to_string();
     let mut to: Vec<&String> = hosts.iter().collect();
     (to.sort(), to.dedup());
@@ -2346,8 +2626,8 @@ async fn tell(lake: &Lake, job: &Job, here: &str, hosts: &[String], step: usize,
         let id = id.clone();
         async move {
             let out = match host == here {
-                true => told(lake, &id, step, Some(keys)),
-                false => ask::<_, ()>(&lake.node, host, &format!("shuffle/filter?id={id}&step={step}"), keys).await,
+                true => told(lake, &id, step, keys),
+                false => ask::<_, ()>(&lake.node, host, &format!("shuffle/filter?id={id}&step={step}"), &keys).await,
             };
             if let Err(e) = out {
                 eprintln!("shuffle: {host} was not told step {step}'s join filter: {e:#}");
@@ -2389,12 +2669,14 @@ async fn exchange_step(lake: &Lake, job: &Arc<Job>, sh: &Shuffle, analyze: bool)
         maybe_crash("after_shuffle_write", &job.node); // (a member gone with its files written, not recorded: the sim's)
         fails_once(sh, "PONDRA_DEBUG_FAIL_STEP")?;
         job.done.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::hot::open_gates(&job.plan); // (its scans' loads go now, not when the kept job is forgotten)
         return Ok((with_shown(format!("{}\n{}", job.shape, serde_json::to_string(&wrote)?), analyze, &top)?, vec![]));
     }
     if last {
         let out = drain(&top, stage_ctx(&job.ctx), &job.id, &format!("out-{tag}"), &job.node).await?;
         fails_once(sh, "PONDRA_DEBUG_FAIL_STEP")?;
         job.done.store(true, std::sync::atomic::Ordering::Relaxed); // (the sweep frees its scratch shortly)
+        crate::hot::open_gates(&job.plan); // (its scans' loads go now, not when the kept job is forgotten)
         return Ok((with_shown(job.shape.clone(), analyze, &top)?, out));
     }
     // Split by the exchange's hash (the same on every node): a bucket per node and partition. A
@@ -2482,6 +2764,11 @@ async fn received(job: &Arc<Job>, sh: &Shuffle, top: &Arc<dyn ExecutionPlan>) ->
     let (mut replaced, waits) = (vec![], crate::spill::Waits::new(&job.node.metrics));
     for x in inputs {
         let k = job.exchanges.iter().position(|e| Arc::ptr_eq(&e.plan, &x)).context("an unknown exchange")?;
+        let tried = (k, sh.tried());
+        if let Some(input) = job.shared.contains(&k).then(|| job.taken.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&tried).cloned()).flatten() {
+            replaced.push((x.clone(), input)); // (taken already, for another use of a held copy: `Job::taken`)
+            continue;
+        }
         let (own, n, members) = (job.exchanges[k].own, x.output_partitioning().partition_count(), sh.nodes.len());
         // Each sender's bucket for this node. But a join gone broadcast after all (`skew::adapt`, step 11.7): on the side
         // that stays, this node's own buckets for every node, so it joins every row it hashed itself and none moves; on
@@ -2515,7 +2802,11 @@ async fn received(job: &Arc<Job>, sh: &Shuffle, top: &Arc<dyn ExecutionPlan>) ->
             parts[q].extend(more);
         }
         let kind = if sh.splits.iter().any(|sp| sp.exchange == k || sp.with == k) { "hash, a hot partition shared out" } else { kind };
-        replaced.push((x.clone(), ExchangeExec::new(&x, k, kind, parts, &waits)));
+        let input = ExchangeExec::new(&x, k, kind, parts, &waits);
+        if job.shared.contains(&k) {
+            job.taken.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(tried, input.clone());
+        }
+        replaced.push((x.clone(), input));
     }
     let top = top.clone().transform_down(|p| match replaced.iter().find(|(x, _)| Arc::ptr_eq(x, &p)) {
         Some((_, input)) => Ok(Transformed::yes(input.clone())),
@@ -2550,7 +2841,7 @@ async fn scatter(plan: &Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::
         let (plan, ctx, dir, exprs, tag, summed) = (plan.clone(), ctx.clone(), dir.clone(), exprs.clone(), tag.to_string(), summed.clone());
         async move {
             let mut into = crate::spill::Buckets::new((0..n).map(|i| Spill::new(dir.clone(), format!("{tag}-{i}-p{p}"), metrics)).collect(), format!("shuffle buckets {tag}-p{p}"), ctx.memory_pool());
-            let (mut keys, by) = (summed.map(|(types, cap)| crate::join_filters::Keys::new(&types, cap)).transpose()?, exprs.clone());
+            let (mut keys, by) = (summed.map(|(types, cap)| crate::join_filters::Keys::new(&types, cap).map(|k| k.with_members(nodes))).transpose()?, exprs.clone());
             let (mut split, mut rows) = (BatchPartitioner::try_new(Partitioning::Hash(exprs, n), Default::default(), p, 1)?, plan.execute(p, ctx)?);
             while let Some(b) = futures::StreamExt::next(&mut rows).await {
                 let (mut wrote, b) = (Ok(()), b?);
@@ -2754,18 +3045,19 @@ pub struct ShareExec {
     input: Arc<dyn ExecutionPlan>,
     table: String,
     stats: Arc<datafusion::common::Statistics>,
+    rows: u64, // (the table's, before any filter: what a step's build keeps of what it reads, `worth_waiting`)
     whole: bool,
     range: Option<String>, // sliced by this column's ranges (`ranges.rs`)
     props: Arc<datafusion::physical_plan::PlanProperties>,
 }
 
 impl ShareExec {
-    pub fn new(input: Arc<dyn ExecutionPlan>, table: &str, rows: u64, bytes: u64, range: Option<String>, columns: Option<Vec<datafusion::common::ColumnStatistics>>) -> datafusion::error::Result<ShareExec> {
+    pub fn new(input: Arc<dyn ExecutionPlan>, table: &str, rows: u64, range: Option<String>, columns: Option<Vec<datafusion::common::ColumnStatistics>>) -> datafusion::error::Result<ShareExec> {
         let input = match input.output_partitioning().partition_count() < 2 {
             true => datafusion::physical_plan::union::UnionExec::try_new(vec![input.clone(), Arc::new(datafusion::physical_plan::empty::EmptyExec::new(input.schema()))])?,
             false => input,
         };
-        Ok(ShareExec { range, ..ShareExec::of(input, table, rows, bytes, false) }.with_columns(columns))
+        Ok(ShareExec { range, ..ShareExec::of(input, table, rows, false) }.with_columns(columns))
     }
 
     /// Each column's distinct values and range as given (the catalog's), when they are one a column.
@@ -2778,11 +3070,13 @@ impl ShareExec {
         self
     }
 
-    fn of(input: Arc<dyn ExecutionPlan>, table: &str, rows: u64, bytes: u64, whole: bool) -> ShareExec {
-        use datafusion::common::stats::Precision;
+    /// Its rows, and no size in bytes, as one node's scan of the files reports none (`scan::own`): the table's bytes are
+    /// its files', every column of them compressed, and DataFusion picks a join's sides by bytes before rows. Members
+    /// that weighed a whole table's bytes against a filtered projection's built TPC-H q13's orders, not its customers.
+    fn of(input: Arc<dyn ExecutionPlan>, table: &str, rows: u64, whole: bool) -> ShareExec {
         let mut stats = datafusion::common::Statistics::new_unknown(&input.schema());
-        (stats.num_rows, stats.total_byte_size) = (Precision::Inexact(rows as usize), Precision::Inexact(bytes as usize));
-        ShareExec { props: ShareExec::props(&input), input, table: table.into(), stats: Arc::new(stats), whole, range: None }
+        stats.num_rows = datafusion::common::stats::Precision::Inexact(rows as usize);
+        ShareExec { props: ShareExec::props(&input), input, table: table.into(), stats: Arc::new(stats), rows, whole, range: None }
     }
 
     /// The input's properties, but no orders or constant columns: what a node's files happen to
@@ -2793,7 +3087,7 @@ impl ShareExec {
 }
 
 /// A table every node of a distributed query reads in full (a small one, a keyed one), as the
-/// coordinator saw it. Its size comes from the catalog, not from how this node happens to read it:
+/// coordinator saw it. Its rows come from the catalog, not from how this node happens to read it:
 /// decoded in memory (`hot.rs`) or from Parquet, more of it in the log or less, the sizes differ,
 /// DataFusion picks joins by size, and every node must plan alike. What is inside a whole read —
 /// the joins of a keyed table's versions — is the node's own business (`shape`).
@@ -2801,7 +3095,7 @@ impl ShareExec {
 struct WholeTable {
     inner: Arc<dyn datafusion::catalog::TableProvider>,
     name: String,
-    size: (u64, u64),
+    rows: u64,
 }
 
 #[async_trait::async_trait]
@@ -2821,7 +3115,7 @@ impl datafusion::catalog::TableProvider for WholeTable {
             Some(p) => p.iter().filter_map(|&i| s.column_statistics.get(i).cloned()).collect(),
             None => s.column_statistics,
         });
-        Ok(Arc::new(ShareExec::of(input, &self.name, self.size.0, self.size.1, true).with_columns(columns)))
+        Ok(Arc::new(ShareExec::of(input, &self.name, self.rows, true).with_columns(columns)))
     }
 }
 
@@ -2841,7 +3135,7 @@ impl ExecutionPlan for ShareExec {
         Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
     }
     fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(ShareExec { props: ShareExec::props(&children[0]), input: children[0].clone(), table: self.table.clone(), stats: self.stats.clone(), whole: self.whole, range: self.range.clone() }))
+        Ok(Arc::new(ShareExec { props: ShareExec::props(&children[0]), input: children[0].clone(), table: self.table.clone(), stats: self.stats.clone(), rows: self.rows, whole: self.whole, range: self.range.clone() }))
     }
     fn execute(&self, partition: usize, ctx: Arc<datafusion::execution::TaskContext>) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> { self.input.execute(partition, ctx) }
     fn statistics_from_inputs(&self, _: &[Arc<datafusion::common::Statistics>], args: &datafusion::physical_plan::statistics::StatisticsArgs) -> datafusion::error::Result<Arc<datafusion::common::Statistics>> {
@@ -2866,7 +3160,7 @@ impl ExecutionPlan for ShareExec {
             false => Arc::new(datafusion::physical_plan::filter::FilterExec::try_new(datafusion::physical_expr::utils::conjunction(left), self.input.clone())?) as Arc<dyn ExecutionPlan>,
         };
         let stats = self.filtered(datafusion::physical_expr::utils::conjunction(filters.clone()))?;
-        let share = ShareExec { stats, props: ShareExec::props(&input), input, table: self.table.clone(), whole: self.whole, range: self.range.clone() };
+        let share = ShareExec { stats, props: ShareExec::props(&input), input, table: self.table.clone(), rows: self.rows, whole: self.whole, range: self.range.clone() };
         Ok(FilterPushdownPropagation { filters: vec![PushedDown::Yes; filters.len()], updated_node: Some(Arc::new(share) as Arc<dyn ExecutionPlan>) })
     }
 }
@@ -2934,11 +3228,23 @@ mod tests {
     /// share the user set stays theirs (11-03 audit M4).
     #[test]
     fn a_streamed_job_runs_its_steps_at_once_but_from_each_join_that_may_share_out() {
-        let join = |step| crate::skew::Join { sides: [0, 1], split: vec![0, 1], step };
-        assert_eq!(segments(&[], 2), vec![0..3], "no join: every step at once");
-        assert_eq!(segments(&[join(2)], 3), vec![0..2, 2..4], "a join in step 2 waits for steps 0 and 1, which run at once");
-        assert_eq!(segments(&[join(3), join(1), join(3)], 4), vec![0..1, 1..3, 3..5], "two joins in step 3 cut once; in order");
-        assert_eq!(segments(&[join(0)], 1), vec![0..2], "a join in step 0 has nothing below it to wait for");
+        let join = |sides: [usize; 2], step| crate::skew::Join { sides, split: vec![0, 1], step };
+        let filter = |build, probe| crate::join_filters::Join { build, probe };
+        // (step k reads `reads[k]`; the last reads every step)
+        let chain = |n: usize| -> Vec<Vec<usize>> { (0..=n).map(|k| if k == n { (0..n).collect() } else { k.checked_sub(1).into_iter().collect() }).collect() };
+        assert_eq!(segments(&chain(2), &[], &[]), vec![vec![0, 1, 2]], "no join: every step at once");
+        let two = vec![vec![], vec![], vec![0, 1], vec![0, 1, 2]];
+        assert_eq!(segments(&two, &[join([0, 1], 2)], &[]), vec![vec![0, 1], vec![2, 3]], "a join in step 2 waits for its sides, steps 0 and 1, which run at once");
+        assert_eq!(segments(&chain(1), &[join([0, 0], 0)], &[]), vec![vec![0, 1]], "a join in step 0 has nothing below it to wait for");
+        // TPC-DS q64's shape: two chains, each a scan (0, 3) and two joins on it (1 and 2, 4 and 5), then the last step
+        // joins them. Each chain's joins wait for its own steps alone: the chains run side by side.
+        let reads = vec![vec![], vec![0], vec![1], vec![], vec![3], vec![4], vec![0, 1, 2, 3, 4, 5]];
+        let joins = [join([0, 0], 1), join([1, 1], 2), join([3, 3], 4), join([4, 4], 5), join([2, 5], 6)];
+        assert_eq!(segments(&reads, &joins, &[]), vec![vec![0, 3], vec![1, 4], vec![2, 5], vec![6]]);
+        // A probe side runs no earlier than its build side, which tells it its keys: here the build is a join's step.
+        let reads = vec![vec![], vec![], vec![1], vec![0], vec![2, 3], vec![0, 1, 2, 3, 4]];
+        assert_eq!(segments(&reads, &[join([1, 1], 2), join([2, 3], 4)], &[filter(2, 3)]), vec![vec![0, 1], vec![2, 3], vec![4, 5]]);
+        assert_eq!(segments(&reads, &[join([1, 1], 2), join([2, 3], 4)], &[]), vec![vec![0, 1, 3], vec![2], vec![4, 5]], "without the filter it runs at once with the scans");
     }
 
     /// A join's side sent to every node (`collected`) no longer holds only its own range's rows: a column from it is not a
@@ -2951,7 +3257,7 @@ mod tests {
         use datafusion::physical_plan::{coalesce_partitions::CoalescePartitionsExec, empty::EmptyExec, expressions::Column, joins::{HashJoinExec, PartitionMode}};
         let share = |table: &str, columns: &[&str], range: &str| -> Arc<dyn ExecutionPlan> {
             let schema = Arc::new(Schema::new(columns.iter().map(|c| Field::new(*c, DataType::Int64, true)).collect::<Vec<_>>()));
-            Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema).with_partitions(2)), table, 1000, 8000, Some(range.into()), None).unwrap())
+            Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema).with_partitions(2)), table, 1000, Some(range.into()), None).unwrap())
         };
         // (DataFusion's join of a small left side: collected whole, the right side probing)
         let join = |left: Arc<dyn ExecutionPlan>, right: Arc<dyn ExecutionPlan>, l: &str, r: &str| -> Arc<dyn ExecutionPlan> {
@@ -3126,10 +3432,10 @@ mod tests {
         Ok(())
     }
 
-    /// A big file of the lake's own is dealt by byte ranges taken in turn (step 11.12a): each member reads a range of every
+    /// A big file of the lake's own is dealt by byte ranges taken in turn (step 11.12a): each member reads ranges of every
     /// stretch of it, so a filter that keeps a window of a file sorted by its column spreads over them. Twelve ranges of
-    /// 120 MB over three members (four each, interleaved, the file listed once in each part); none under the least; a
-    /// small file, one with deleted rows or a lineage, or a keyed or changed table's, whole.
+    /// 120 MB over three members (about four each, interleaved, the file listed once in each part); none under the least;
+    /// a small file, one with deleted rows or a lineage, or a keyed or changed table's, whole.
     #[test]
     fn a_big_lake_file_is_dealt_by_ranges_in_turn() {
         let mb = 1u64 << 20;
@@ -3141,9 +3447,18 @@ mod tests {
         };
         let parts = dealt(vec![file("data/inv/a.parquet", 120 * mb), file("data/inv/b.parquet", 5 * mb)], true);
         let ranges: Vec<Vec<(u64, u64)>> = parts.iter().map(|p| p.splits.iter().map(|s| s.range.expect("a range")).collect()).collect();
-        let tenth = |i: u64| (i * 120 * mb / 12, (i + 1) * 120 * mb / 12);
-        assert_eq!(ranges, [[tenth(0), tenth(3), tenth(6), tenth(9)], [tenth(1), tenth(4), tenth(7), tenth(10)], [tenth(2), tenth(5), tenth(8), tenth(11)]], "in turn");
-        assert_eq!(parts.iter().map(|p| p.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>()).collect::<Vec<_>>(), [vec!["data/inv/a.parquet", "data/inv/b.parquet"], vec!["data/inv/a.parquet"], vec!["data/inv/a.parquet"]], "listed once a part; the small file whole");
+        let mut all: Vec<(u64, u64)> = ranges.concat();
+        all.sort_unstable();
+        assert_eq!(all.len(), 12, "twelve ranges: {all:?}");
+        assert!(all[0].0 == 0 && all[11].1 == 120 * mb && all.windows(2).all(|w| w[0].1 == w[1].0), "the whole file, each byte once: {all:?}");
+        assert!(ranges.iter().all(|r| (3..=5).contains(&r.len())), "about four a member: {ranges:?}");
+        for (from, to) in [(0, 60 * mb), (60 * mb, 120 * mb)] {
+            assert!(ranges.iter().all(|r| r.iter().any(|&(a, b)| a < to && from < b)), "each half of the file reaches every member: {ranges:?}");
+        }
+        let listed = |path: &str| parts.iter().map(|p| p.files.iter().filter(|f| f.path == path).count()).collect::<Vec<_>>();
+        assert_eq!(listed("data/inv/a.parquet"), [1, 1, 1], "listed once a part");
+        assert_eq!(listed("data/inv/b.parquet").iter().sum::<usize>(), 1, "the small file whole, to one part");
+        assert!(parts.iter().flat_map(|p| &p.splits).all(|s| s.file.path == "data/inv/a.parquet"), "the small file uncut");
         assert_eq!(cut(file("x", 25 * mb), 3, 10 * mb, true).len(), 2, "none under the least");
         assert_eq!(cut(file("x", 19 * mb), 3, 10 * mb, true).len(), 1, "under twice the least: whole");
         assert_eq!(cut(file("x", 120 * mb), 1, 10 * mb, true).len(), 1, "one member: whole");
@@ -3153,6 +3468,25 @@ mod tests {
             assert_eq!(cut(f, 3, 10 * mb, true).len(), 1, "{why}: whole");
         }
         assert!(dealt(vec![file("data/k/a.parquet", 120 * mb)], false).iter().all(|p| p.splits.is_empty()), "a keyed or changed table's: whole");
+    }
+
+    /// A file's ranges hold whole row groups: a read of a range reads the groups whose first page starts in it, so ranges
+    /// finer than the groups dealt them unevenly. Six of TPC-H's lineitem files (123 MB, 3.3 M rows, groups of a million
+    /// rows starting every 34 MB): in ranges of the least (10 MB) every group started in a range of the first member's;
+    /// cut at the groups, each member gets about a third. Starts a file lists (`split_offsets`) are cut at exactly.
+    #[test]
+    fn a_big_lake_file_is_cut_at_its_row_groups_not_finer() {
+        let mb = 1u64 << 20;
+        let lineitem = |i: usize| DataFile { path: format!("data/lineitem/{i}.parquet"), bytes: 123 * mb, rows: 3_300_000, ..Default::default() };
+        let (mut parts, mut load) = (vec![Part::default(); 3], vec![0u64; 3]);
+        deal_out(&mut parts, &mut load, (0..6).flat_map(|i| cut(lineitem(i), 3, 10 * mb, true)));
+        let groups = [0, 34 * mb, 68 * mb, 102 * mb]; // (where the writer's groups start: the bytes aren't spread as the rows are)
+        let held: Vec<usize> = parts.iter().map(|p| p.splits.iter().map(|s| groups.iter().filter(|&&g| s.range.is_some_and(|(from, to)| (from..to).contains(&g))).count()).sum()).collect();
+        assert_eq!(held.iter().sum::<usize>(), 24, "every group once: {held:?}");
+        assert!(held.iter().all(|&h| (6..=10).contains(&h)), "about a third of the 24 groups each: {held:?}");
+        let known = DataFile { split_offsets: vec![4, 34 * mb, 68 * mb, 102 * mb], ..lineitem(0) };
+        let ranges: Vec<(u64, u64)> = cut(known, 3, 10 * mb, true).iter().map(|s| s.range.expect("a range")).collect();
+        assert_eq!(ranges, [(0, 34 * mb), (34 * mb, 68 * mb), (68 * mb, 102 * mb), (102 * mb, 123 * mb)], "at the starts it lists");
     }
 
     #[test]
@@ -3206,7 +3540,7 @@ mod tests {
         let ranged: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(below("item", 1000)?, scan(2)?)?); // (a member's slice: 1000 rows a part)
         let mut planned = vec![];
         for (input, kept) in [(ranged, 2 * 100), (scan(1)? as Arc<dyn ExecutionPlan>, 200)] {
-            let share = ShareExec::new(input, "sales", 10_000, 1 << 20, Some("item".into()), Some(vec![ColumnStatistics::new_unknown(), qty.clone()]))?;
+            let share = ShareExec::new(input, "sales", 10_000, Some("item".into()), Some(vec![ColumnStatistics::new_unknown(), qty.clone()]))?;
             let query: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(below("qty", 10)?, Arc::new(share))?);
             let one_node = estimate(&query)?;
             assert!(matches!(one_node, Precision::Inexact(n) if n < 2000), "the filter's estimate above the whole table: {one_node:?}");
@@ -3232,7 +3566,7 @@ mod tests {
         use datafusion::physical_plan::{coalesce_partitions::CoalescePartitionsExec, empty::EmptyExec, expressions::Column, joins::{HashJoinExec, PartitionMode}, repartition::RepartitionExec};
         let keyed = |table: &str| -> Arc<dyn ExecutionPlan> {
             let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
-            let share = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), table, 1000, 8000, None, None).unwrap());
+            let share = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), table, 1000, None, None).unwrap());
             let k = Arc::new(Column::new_with_schema("k", &schema).unwrap()) as Arc<dyn datafusion::physical_plan::PhysicalExpr>;
             Arc::new(RepartitionExec::try_new(share, Partitioning::Hash(vec![k], 4)).unwrap())
         };
@@ -3280,7 +3614,7 @@ mod tests {
             ..Default::default()
         };
         let rows = Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), vec![vec![]])?);
-        let whole = WholeTable { inner: Arc::new(Counted(rows, stats.clone())), name: "customer".into(), size: (500_000, 1 << 20) };
+        let whole = WholeTable { inner: Arc::new(Counted(rows, stats.clone())), name: "customer".into(), rows: 500_000 };
         let ctx = SessionContext::new();
         let scan = whole.scan(&ctx.state(), Some(&vec![1]), &[], None).await?;
         assert_eq!(scan.name(), "WholeExec");
@@ -3315,12 +3649,72 @@ mod tests {
             let (l, r) = c.keys();
             // (each side sliced over the nodes, then hashed by its keys: keyed, as a shuffle makes it)
             let keyed = |side: &Arc<dyn ExecutionPlan>, keys: &[Arc<dyn PhysicalExpr>]| -> Result<Arc<dyn ExecutionPlan>> {
-                let shared: Arc<dyn ExecutionPlan> = Arc::new(ShareExec::new(side.clone(), "t", 2, 0, None, None)?);
+                let shared: Arc<dyn ExecutionPlan> = Arc::new(ShareExec::new(side.clone(), "t", 2, None, None)?);
                 Ok(Arc::new(RepartitionExec::try_new(shared, Partitioning::Hash(keys.to_vec(), 2))?))
             };
             let over_keyed = datafusion::physical_plan::execution_plan::replace_children_if_necessary(counts.clone(), vec![keyed(counts.children()[0], l)?, keyed(counts.children()[1], r)?])?;
             assert_eq!(spread(&over_keyed, &mut vec![]), (partitions > 1).then_some(Spread::Keyed), "over {partitions} partitions");
         }
+        Ok(())
+    }
+
+    /// A probe step waits for its join's build keys only when the build keeps at most half the rows of the tables it reads
+    /// (`worth_waiting`): filtered customers against every order do (TPC-H q22), the whole customer table doesn't (q13: its
+    /// keys pass every order, and the orders' step only waited, 1.90 s at once without the wait and 2.60 s with it).
+    #[test]
+    fn a_probe_waits_for_a_filtered_builds_keys_but_not_for_a_whole_tables() -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{stats::Precision, ColumnStatistics, ScalarValue};
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{col, lit, BinaryExpr};
+        use datafusion::physical_optimizer::{filter_pushdown::FilterPushdown, PhysicalOptimizerRule};
+        use datafusion::physical_plan::filter::FilterExec;
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false), Field::new("balance", DataType::Int64, false)]));
+        // (each column's range from the catalog, as a spread plan has it: a filter's estimate then follows the range it keeps)
+        let balance = ColumnStatistics { distinct_count: Precision::Inexact(100), min_value: Precision::Inexact(ScalarValue::Int64(Some(0))), max_value: Precision::Inexact(ScalarValue::Int64(Some(99))), ..Default::default() };
+        let share = |table: &str, rows| -> Result<Arc<dyn ExecutionPlan>> {
+            let columns = Some(vec![ColumnStatistics::new_unknown(), balance.clone()]);
+            Ok(Arc::new(ShareExec::new(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema.clone()).with_partitions(2)), table, rows, None, columns)?))
+        };
+        let orders = share("orders", 15_000_000)?;
+        let customers = share("customer", 1_500_000)?;
+        let query: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(Arc::new(BinaryExpr::new(col("balance", &schema)?, Operator::Lt, lit(10i64))), customers.clone())?);
+        let filtered = FilterPushdown::new().optimize(query, &Default::default())?;
+        assert_eq!(filtered.name(), "ShareExec", "the query's filter went into the share, as in a spread step");
+        assert!(worth_waiting(&filtered, &orders), "filtered customers (a tenth of them, by the filter's estimate): the orders wait");
+        assert!(!worth_waiting(&customers, &orders), "every customer: the orders don't wait");
+        assert!(!worth_waiting(&filtered, &share("part", 500_000)?), "a probe under four times the build (150 K) doesn't");
+        Ok(())
+    }
+
+    /// A join that would send its build side whole to every node hashes both sides by the key instead once the build is a
+    /// fifth of its probe or more on 3 nodes (`hashed_big`); a smaller build is still sent, a whole one doesn't move, and a
+    /// query not spread over nodes is left alone. A share weighs rows, not bytes: one node's scan of the files reports no
+    /// bytes, and DataFusion weighs bytes before rows when it picks a join's build side.
+    #[test]
+    fn a_build_side_too_big_to_send_to_every_node_is_hashed_with_its_probe() -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{JoinType, NullEquality};
+        use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let side = |rows, whole| -> Arc<dyn ExecutionPlan> { Arc::new(ShareExec::of(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema.clone()).with_partitions(2)), "t", rows, whole)) };
+        let mode = |build, probe, nodes| -> Result<PartitionMode> {
+            let on = vec![(datafusion::physical_expr::expressions::col("k", &schema)?, datafusion::physical_expr::expressions::col("k", &schema)?)];
+            let j: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(build, probe, on, None, &JoinType::Inner, None, PartitionMode::CollectLeft, NullEquality::NullEqualsNothing, false)?);
+            let mut config = datafusion::common::config::ConfigOptions::new();
+            config.extensions.insert(Spreading { nodes });
+            let out = hashed_big(j, &config)?;
+            Ok(*out.downcast_ref::<HashJoinExec>().expect("still a hash join").partition_mode())
+        };
+        let stats = datafusion::physical_plan::statistics::StatisticsContext::new().compute(side(10, false).as_ref(), &datafusion::physical_plan::statistics::StatisticsArgs::new())?;
+        assert_eq!(stats.total_byte_size, datafusion::common::stats::Precision::Absent, "a share reports no bytes");
+        assert_eq!(mode(side(10_000, false), side(30_000, false), 3)?, PartitionMode::Partitioned, "a third of the probe: hashed with it");
+        assert_eq!(mode(side(6_000, false), side(30_000, false), 3)?, PartitionMode::Partitioned, "a fifth: as cheap either way, hashed");
+        assert_eq!(mode(side(5_000, false), side(30_000, false), 3)?, PartitionMode::CollectLeft, "less: sent to every node");
+        assert_eq!(mode(side(10_000, false), side(30_000, false), 2)?, PartitionMode::Partitioned, "on 2 nodes a third is the line");
+        assert_eq!(mode(side(9_000, false), side(30_000, false), 2)?, PartitionMode::CollectLeft, "under it, sent");
+        assert_eq!(mode(side(10_000, true), side(30_000, false), 3)?, PartitionMode::CollectLeft, "read whole on every node: nothing sent");
+        assert_eq!(mode(side(10_000, false), side(30_000, false), 0)?, PartitionMode::CollectLeft, "not spread that way: left alone");
         Ok(())
     }
 }

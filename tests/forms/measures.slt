@@ -1,0 +1,84 @@
+# Views with measures (src/measures.rs) at every form. A query that reads a measure groups by the other columns it
+# selects, so it needs no GROUP BY; with one, the answer is the same. ROLLUP, CUBE and GROUPING SETS still write it.
+statement ok
+CREATE TABLE sold (day DATE, region VARCHAR, amount DOUBLE, customer BIGINT)
+
+statement ok
+INSERT INTO sold VALUES (DATE '2026-01-05', 'north', 10, 1), (DATE '2026-01-05', 'north', 20, 1), (DATE '2026-01-06', 'north', 30, 2), (DATE '2026-01-06', 'south', 40, 3)
+
+statement ok
+CREATE VIEW sales AS SELECT day, region, sum(amount) AS MEASURE revenue, count(DISTINCT customer) AS MEASURE customers, revenue / customers AS MEASURE per_customer FROM sold
+
+query TRIR rowsort
+SELECT region, MEASURE(revenue), MEASURE(customers), MEASURE(per_customer) FROM sales
+----
+north 60 2 30
+south 40 1 40
+
+query TRIR rowsort
+SELECT region, MEASURE(revenue), MEASURE(customers), MEASURE(per_customer) FROM sales GROUP BY region
+----
+north 60 2 30
+south 40 1 40
+
+query TRI rowsort
+SELECT region, revenue, customers FROM sales
+----
+north 60 2
+south 40 1
+
+query TTR rowsort
+SELECT region, CAST(day AS VARCHAR), MEASURE(revenue) FROM sales WHERE day >= DATE '2026-01-05'
+----
+north 2026-01-05 30
+north 2026-01-06 30
+south 2026-01-06 40
+
+query RI
+SELECT MEASURE(revenue), MEASURE(customers) FROM sales
+----
+100 3
+
+query TR rowsort
+SELECT region, MEASURE(revenue) FROM sales GROUP BY ROLLUP (region)
+----
+NULL 100
+north 60
+south 40
+
+# A SELECT with AS MEASURE runs alone at its own grain, then its own ORDER BY and LIMIT (M20). A WITH part or a TEMP VIEW
+# holding measures is a view with measures to its query or its session: read at any grain, joined by keys, no ORDER BY
+# (a TEMP VIEW is a session's: tools/harness.py measures reads one over the Postgres port).
+query TR
+SELECT region, sum(amount) AS MEASURE revenue FROM sold ORDER BY revenue DESC LIMIT 1
+----
+north 60
+
+query TR rowsort
+WITH s AS (SELECT day, region, sum(amount) AS MEASURE revenue FROM sold) SELECT region, MEASURE(revenue) FROM s
+----
+north 60
+south 40
+
+query I
+WITH s AS (SELECT day, region, count(DISTINCT customer) AS MEASURE customers FROM sold) SELECT MEASURE(customers) FROM s WHERE region = 'north'
+----
+2
+
+statement error no ORDER BY
+WITH s AS (SELECT region, sum(amount) AS MEASURE revenue FROM sold ORDER BY region) SELECT MEASURE(revenue) FROM s
+
+statement ok
+CREATE TABLE regions_m20 (code VARCHAR PRIMARY KEY, name VARCHAR)
+
+statement ok
+INSERT INTO regions_m20 VALUES ('north', 'North'), ('south', 'South')
+
+query TR rowsort
+WITH s AS (SELECT r.name, sum(o.amount) AS MEASURE revenue FROM sold o JOIN regions_m20 r ON o.region = r.code) SELECT name, MEASURE(revenue) FROM s
+----
+North 60
+South 40
+
+statement error not on a key
+WITH s AS (SELECT r.code, sum(o.amount) AS MEASURE revenue FROM sold o JOIN regions_m20 r ON o.region = r.name) SELECT MEASURE(revenue) FROM s

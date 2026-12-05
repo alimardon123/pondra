@@ -1,0 +1,114 @@
+# The path each statement of statements.sql takes (P1, `src/chosen.rs`), written by
+# `PONDRA_BLESS=1 … every_statement_takes_its_pinned_path`. A change here is a change of plan: say why in its PR.
+
+SELECT c_name FROM customers WHERE c_id = 7
+  a key lookup
+
+SELECT count(*) FROM orders
+  here
+  scan PlaceholderRow (count(Int64(1)))
+
+SELECT count(*) FROM orders
+  remembered
+
+SELECT * FROM notes
+  here
+  scan memory (n_id, n_text)
+
+SELECT o_id, o_total FROM orders WHERE o_total > 7000 ORDER BY o_total DESC LIMIT 5
+  here
+  top 5
+    scan memory (o_id, o_total)
+    scan hot (o_id, o_total), with a dynamic filter
+
+SELECT o_customer, sum(o_total) AS s FROM orders GROUP BY o_customer ORDER BY s DESC LIMIT 3
+  here
+  top 3
+    group by, Linear
+      scan memory (o_customer, o_total)
+      scan hot (o_customer, o_total)
+
+SELECT o_day, count(*) FROM orders WHERE o_day < 3 GROUP BY o_day ORDER BY o_day
+  here
+  sort
+    group by, Linear
+      scan memory (o_day)
+      scan hot (o_day), filtered
+
+SELECT c_region, count(*) FROM orders JOIN customers ON o_customer = c_id GROUP BY c_region ORDER BY c_region
+  here
+  Lean
+    sort
+      group by, Linear
+        hash join Inner, CollectLeft, filters its probe side
+          scan hot (c_id, c_region, _deleted)
+          scan memory (o_customer)
+          scan hot (o_customer), with a dynamic filter
+
+SELECT count(*) FROM orders LEFT JOIN customers ON o_customer = c_id WHERE c_name IS NULL
+  here
+  aggregate
+    hash join Right, CollectLeft
+      scan hot (c_id, c_name, _deleted)
+      scan memory (o_customer)
+      scan hot (o_customer)
+
+SELECT c_name FROM customers WHERE c_id IN (SELECT o_customer FROM orders WHERE o_total > 7450) ORDER BY c_name
+  here
+  Lean
+    sort
+      hash join LeftSemi, CollectLeft, filters its probe side
+        scan hot (c_id, c_name, _deleted)
+        scan memory (o_customer, o_total)
+        scan hot (o_customer, o_total), with a dynamic filter
+
+SELECT c_name, (SELECT count(*) FROM orders WHERE o_customer = c_id) AS n FROM customers WHERE c_id < 3 ORDER BY c_name
+  here
+  Lean
+    sort
+      hash join Left, CollectLeft, filters its probe side
+        scan hot (c_id, c_name, _deleted), filtered
+        Buffer
+          group by, Linear
+            Keys
+              scan memory (o_customer)
+              scan hot (o_customer), with a dynamic filter
+
+SELECT o_id, sum(o_total) OVER (PARTITION BY o_customer ORDER BY o_id) AS running FROM orders WHERE o_customer = 3 ORDER BY o_id LIMIT 3
+  here
+  HeldOut
+    BoundedWindowAgg
+      HeldIn
+        sort
+          scan memory (o_id, o_customer, o_total)
+          scan hot (o_id, o_customer, o_total), filtered
+
+SELECT * FROM big_orders ORDER BY o_id LIMIT 2
+  here
+  top 2
+    scan memory (o_id, o_total)
+    scan hot (o_id, o_total), with a dynamic filter
+
+SELECT * FROM per_region ORDER BY c_region
+  here
+  Lean
+    sort
+      group by, Linear
+        hash join Right, Partitioned
+          group by, Linear
+            scan hot (c_region, _reset), filtered
+          scan hot (c_region, n, total, _reset), filtered
+
+SELECT DISTINCT c_region FROM customers ORDER BY c_region
+  here
+  Lean
+    sort
+      group by, Linear
+        scan hot (c_region, _deleted)
+
+SELECT o_id FROM orders ORDER BY o_id DESC LIMIT 1
+  here
+  top 1
+    scan memory (o_id)
+    scan hot (o_id), with a dynamic filter
+

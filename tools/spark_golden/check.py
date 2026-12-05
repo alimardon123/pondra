@@ -364,7 +364,7 @@ def main():
         for unit in units:
             if only and unit["api"] not in only:
                 continue
-            base = {"spark": session, "Row": Row, **TYPING}
+            base = {"spark": session, "Row": Row, "sys": sys, **TYPING}  # (the module imports sys too: try_add's sys.maxsize)
             if unit["api"].startswith("DataFrame."):  # (DataFrame's module imports StructType: its doctests see it)
                 base["StructType"] = types.StructType
             for ex, outcome, detail in check_unit(unit, base):

@@ -2,6 +2,7 @@
 # A module may use its own floor and the floors below: base < catalog < engine < extensions < hosts.
 # platform: implementations of base's traits (store, network, crypto, members); only hosts reach them.
 # An extension module names its extension after a colon; extensions never use each other's modules.
+# `door` marks a door: it calls only the statement path, the writer, follow, the listing and sign-in (§7, step 13-10).
 # `tools/layers.py` checks src/ against this map and tools/layers-baseline.txt (the edges main had).
 
 # base: the shared words
@@ -25,6 +26,8 @@ reaches base
 buckets base
 memo base
 metrics base
+pace base
+requests base
 parsed base
 context base
 mentioned base
@@ -67,6 +70,7 @@ keep_parquet catalog
 kv catalog
 lake_files catalog
 lake_scan catalog
+lake_lock catalog
 log catalog
 manifest catalog
 members catalog
@@ -88,6 +92,7 @@ files catalog
 
 # engine: request, statements, rights, planning and running, writes, follow, the runner and its jobs
 adopt engine
+agent engine
 app engine
 asof engine
 audit engine
@@ -101,6 +106,7 @@ branch engine
 backup engine
 casts engine
 change engine
+chosen engine
 change_feed engine
 follow engine
 constraints engine
@@ -118,9 +124,11 @@ eager engine
 engine engine
 expander engine
 explain engine
+explain_view engine
 ext engine
 ext_names engine
 table_formats engine
+outside engine
 facts engine
 about engine
 questions engine
@@ -154,6 +162,7 @@ late_rows engine
 layout engine
 learned engine
 lifted engine
+type_names engine
 literals engine
 locks engine
 median engine
@@ -168,6 +177,7 @@ page_records engine
 pages engine
 panics engine
 past engine
+attach_at engine
 past_names engine
 view_check engine
 path engine
@@ -194,6 +204,7 @@ join_filters engine
 skew engine
 spill engine
 node_metrics engine
+each_node engine
 spmd engine
 statement engine
 statements engine
@@ -205,13 +216,17 @@ signin engine
 tasks engine
 temp engine
 tier engine
+top engine
 txn engine
 types engine
 undrop engine
 users engine
 vars engine
+versions engine
 views engine
+view_when engine
 with_writes engine
+wrap_order engine
 write engine
 writer engine
 zeros_in engine
@@ -223,11 +238,11 @@ apply extensions:project
 git extensions:project
 status extensions:project
 workspace extensions:project
-console extensions:console
+console extensions:console door
 delta extensions:delta
 read_delta extensions:delta
 iceberg extensions:iceberg
-iceberg_rest extensions:iceberg
+iceberg_rest extensions:iceberg door
 read_iceberg extensions:iceberg
 avro extensions:iceberg
 catalogs extensions:iceberg
@@ -238,16 +253,19 @@ feeds extensions:kafka
 kafka extensions:kafka
 kafka_client extensions:kafka
 kafka_wire extensions:kafka
-flight extensions:flight
-live extensions:http
-server extensions:http
+flight extensions:flight door
+live extensions:http door
+server extensions:http door
 prometheus extensions:http
 matcher extensions:match_recognize
 matches extensions:match_recognize
 pattern extensions:match_recognize
-mcp extensions:mcp
+mcp extensions:mcp door
 measures extensions:semantic
+at extensions:semantic
+agent_checks extensions:semantic
 behind extensions:semantic
+across extensions:semantic
 publish extensions:semantic
 ossie extensions:semantic
 pg extensions:postgres
@@ -270,7 +288,7 @@ pg_types extensions:postgres
 pg_values extensions:postgres
 pyfn extensions:python
 python extensions:python
-sharing extensions:sharing
+sharing extensions:sharing door
 sharing_client extensions:sharing
 shares extensions:sharing
 vend extensions:sharing

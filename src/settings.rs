@@ -296,13 +296,14 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_ALLOW_UNSIGNED_EXTENSIONS", Bool, No),
     node("PONDRA_AUDIT", List, Is("role,ddl,function")),
     node("PONDRA_AUDIT_DAYS", Days, Is("90")),
+    node("PONDRA_BACKGROUND_SHARE", Float, Is("0.25")), // (`pace`: R1)
     node("PONDRA_BLOCKING_THREADS", Int, Of(blocking_threads)).process(), // (the runtime's: `spawns::runtime`)
     node("PONDRA_BROADCAST_MB", Mb, Is("64")),
     node("PONDRA_BUCKET_REQUESTS", Int, Is("256")),
     node("PONDRA_CACHE_DIR", Path, No).flag("backlog", "Lakes on object storage: where this node keeps its local SSD copy of recent \
         objects (default: <temp dir>/pondra-cache-<uid>, the user's own)."),
-    node("PONDRA_CACHE_GB", Gb, No).flag("cache-dir", "Size of that SSD tier in GB (0 turns it off; default: 20, or a quarter of \
-        the free disk if that is less)."),
+    node("PONDRA_CACHE_GB", Gb, No).flag("cache-dir", "Cap on that SSD tier in GB (0 turns it off; default: the disk's room, up to 80% of \
+        the disk, given back to spills as they grow)."),
     node("PONDRA_CHANGELOG_SECS", Secs, Is("0")).flag("retain-secs", "Keep the log this many seconds as a change feed: \
         `/watch/{t}?after=N` replays every change since N (upserts and deletes of keyed tables included). 0: only `--retain-secs`.").shows("0"),
     node("PONDRA_CODEC", Text, No),

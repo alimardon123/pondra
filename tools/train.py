@@ -7,7 +7,9 @@ moves main to the train's tip (a fast-forward). So main becomes exactly the tree
 marks each PR merged by itself. A check that can't flake (the build, the unit tests and static checks, the
 forms check: anything outside FLAKY) fails the train the minute it fails: the run is stopped and judged then,
 with no rerun. A red run whose failures can flake (the suites that run nodes) is retried once. Then the train
-is halved (its first half is tested alone), so one PR can't hold the others for long. A PR labelled in the
+is halved (its first half is tested alone), so one PR can't hold the others for long. A train red only where
+main's own latest run is red waits for main's fix, and a PR labelled train that changes a file main's failure names
+is cut alone ahead of it, so main's fix never waits behind a train that waits for it. A PR labelled in the
 first minutes of a train's run (JOIN) joins it: the train is cut again with it. One labelled later rides a car
 stacked on the train: its merges go on the train's tip and get a run of their own, so it lands one run after the
 train instead of two. Each car is the train up to a merge with a run of its own; the train lands at its furthest
@@ -17,7 +19,8 @@ of its own (a PR that changes a workflow) means the train can't land: it is cut 
 changes a workflow can't ride (the workflow's token may not push one), but one that branched before main changed a
 workflow does: its merge's first parent is main, with main's workflows. Should GitHub refuse that push, the train is
 made again without the PRs whose workflows aren't main's, and they are told to merge main. `riding` marks the PRs
-in the train now; only this script adds or removes it.
+in the train now; only this script adds or removes it. A lane that takes `train` off a riding PR takes it out: the train
+is cut again at once without it (its `riding` goes too), not after a run it may fail, rerun and halve.
 
 A release branch's PR (`release/0.80`) labelled train rides no train: it lands on its own, as a merge, once its own
 `ci` (or `full-ci`) run is green on the branch's head, and the branch's run is dispatched then. One without that label
@@ -142,8 +145,9 @@ def final(job):
 
 def pointed(log):
     """The files a job's log blames: where a compile error or a lint that failed points (`--> src/x.rs:3:5`, not a
-    warning's), where a failed unit test panicked (`panicked at src/x.rs:3:5`), and the files that hold that test's
-    module (`x::y::tests::name`: src/x/y.rs, src/x/y/mod.rs, src/x.rs)."""
+    warning's), where a failed unit test panicked (`panicked at src/x.rs:3:5`), the files that hold that test's
+    module (`x::y::tests::name`: src/x/y.rs, src/x/y/mod.rs, src/x.rs), and a file a check's error names in
+    brackets (size_check.py's `over its budget of 167,000,000 (tools/size-budget.txt)`)."""
     files, block, test = set(), None, None
     for line in re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines():
         line = re.sub(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ", "", line)   # (GitHub's timestamp on each line)
@@ -158,6 +162,8 @@ def pointed(log):
                 files |= {f"src/{'/'.join(parts[:i])}.rs", f"src/{'/'.join(parts[:i])}/mod.rs"}
         elif line == "failures:":
             test = None
+        if line.startswith("##[error]"):
+            files |= set(re.findall(r"\(((?:src|tools|tests|web|docs)/[\w./-]+)\)", line))
         where = re.search(r"(-->|panicked at) ((?:src|tools|tests|web)/[\w./-]+\.rs):\d", line)
         if where and (block == "error" if where[1] == "-->" else test is not None):
             files.add(where[2])
@@ -278,20 +284,47 @@ class Train:
         return False
 
     def as_main(self, failed, tip):
-        """Whether main's latest run that ran failed every one of these jobs too: then they aren't the train's, and it
-        waits for main's next run. A job that fails in the train alone is the train's, judged now. Main's next run comes
-        with a landing, and none comes while the train waits, so a red run of main's older than the cut is started
-        again, once: green, the train is judged; red again, main needs a fix of its own (which rides the train)."""
+        """Main's latest run that ran, when it failed every one of these jobs too (else None): then they aren't the
+        train's, and it waits for main's next run. A job that fails in the train alone is the train's, judged now.
+        Main's next run comes with a landing, and none comes while the train waits, so a red run of main's older than
+        the cut is started again, once: green, the train is judged; red again, main needs a fix of its own (`mend`)."""
         runs = self.runs()
         ran = next((r for r in runs if self.ours(r) and r["head_branch"] == "main" and r["status"] == "completed"
                     and r["conclusion"] not in ("cancelled", "skipped")), None)
         if ran is None or not set(failed) <= set(self.failed_jobs(ran["id"])):
-            return False
+            return None
         newest = next(r for r in runs if self.ours(r) and r["head_branch"] == "main")
         if newest["status"] == "completed" and stamp(newest["created_at"]) < int(git("log", "-1", "--format=%ct", tip)):
             self.dispatch("main", "main")
             say(f"started main's run again: its last ({ran['html_url']}) is older than the train and fails the same way")
-        return True
+        return ran
+
+    def mend(self, red, failed, riding):
+        """Main's run `red` failed these jobs as the train did, so nothing lands before main is fixed, and main's fix
+        lands by the train like any PR: the PRs labelled train that change a file main's failure names (`pointed`) are
+        cut alone, unless the train is them already (then they fix nothing, and it waits). On 12-05 six riders waited on
+        main's red size line while the PR that raised it waited behind them, and nothing landed for hours."""
+        named = set()
+        for j in self.jobs(red["id"]):
+            if j["name"] in failed and j["conclusion"] in RED:
+                try:
+                    named |= pointed(self.gh.log(j["id"]))
+                except GitHubError as e:
+                    say(f"no log of main's {j['name']}: {e}")
+        fixes, changes = [], set()
+        for p in sorted((p for p in self.open_prs() if "train" in p.labels), key=lambda p: p.number) if named else ():
+            files = self.gh.api("GET", f"repos/{self.repo}/pulls/{p.number}/files?per_page=100")
+            files = {f["filename"] for f in files}
+            if files & named and len(fixes) < 6:
+                fixes.append(p)
+                changes |= files & named
+        if not fixes or {p.number for p in fixes} == riding:
+            return say(f"waiting: main fails the same way: {', '.join(failed)}")
+        one = len(fixes) == 1
+        say(f"{' '.join(f'#{p.number}' for p in fixes)} change{'s' if one else ''} {', '.join(sorted(changes))}, which "
+            f"main's {', '.join(failed)} names: cutting the train with {'it' if one else 'them'} alone")
+        self.waiting = False
+        return self.cut(fixes)
 
     def fetch_train(self):
         """origin/train's tip after a fetch, or None when GitHub has no train branch (it may not exist yet)."""
@@ -442,6 +475,15 @@ class Train:
         main = git("rev-parse", "origin/main")
         if main in shas:   # a car landed: the rest rides on, from main
             merges, base = merges[shas.index(main) + 1:], main
+        left = [p for p in riding if "train" not in p.labels]
+        if left:
+            # Its lane took it off the train (it breaks something, or more is coming): the others are cut again without
+            # it now, rather than riding a run it may fail, rerun and halve, an hour for every PR behind it.
+            for p in left:
+                self.unlabel(p, "riding")
+            say(f"{' '.join(f'#{p.number}' for p in left)} left the train: cutting it again without "
+                f"{'it' if len(left) == 1 else 'them'}")
+            return self.cut(sorted((p for p in riding if p not in left), key=lambda p: p.number)[:6] or self.queue())
         by_number = {p.number: p for p in riding}
         if base is None or not merges or {n for n, _, _ in merges} != set(by_number):
             return self.cut(self.queue())   # a broken state: start over
@@ -474,8 +516,8 @@ class Train:
         if run["status"] != "completed":
             if not final:
                 return self.going(merges, runs, ends, by_number, first, tip)
-            if self.as_main(final, tip):
-                return say(f"waiting: main fails the same way: {', '.join(final)}")
+            if red := self.as_main(final, tip):
+                return self.mend(red, final, set(by_number))
             # A check that can't flake failed: the rest of the run changes nothing, so it stops and is judged now.
             self.cancel(run)
             say(f"stopped the train's run: {', '.join(final)} failed")
@@ -487,9 +529,9 @@ class Train:
             self.write("POST", f"repos/{self.repo}/actions/runs/{run['id']}/rerun-failed-jobs")
             self.waiting = True
             return say(f"rerun the train's failed jobs: {', '.join(failed)}")
-        if self.as_main(failed, tip):
+        if red := self.as_main(failed, tip):
             # Not a wait on the train's own run: main's next run, a landing's or as_main's, steps again when it ends.
-            return say(f"waiting: main fails the same way: {', '.join(failed)}")
+            return self.mend(red, failed, set(by_number))
         return self.halve(prs, run, failed, heads)
 
     def going(self, merges, runs, ends, by_number, first, tip):

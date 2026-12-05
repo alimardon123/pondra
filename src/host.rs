@@ -27,6 +27,21 @@ impl Asking {
     pub fn of(lake: &Lake, scope: &Scope) -> Asking { Asking { lake: lake.arc(), scope: scope.clone() } }
 }
 
+impl Asking {
+    /// Whether the asker may read a table or view by the name a statement gives it: an attached lake's (`l.v`, `l.s.v`) by
+    /// grants naming it as its reads ask (`Scope::sees_named`, 12-04 audit L4), the lake's own by its grants.
+    fn sees(&self) -> impl Fn(&str) -> bool + '_ {
+        let attached: Vec<String> = self.lake.attached.read().unwrap().iter().map(|(n, _)| format!("{n}.")).collect();
+        move |name: &str| {
+            self.scope.whole()
+                || match attached.iter().find_map(|a| name.strip_prefix(a.as_str()).map(|v| (a, v))) {
+                    Some((a, v)) => self.scope.sees_named(&format!("{a}{}", v.strip_prefix("public.").unwrap_or(v))), // (`l.public.v` is `l.v`)
+                    None => self.scope.sees(crate::rights::Object::Table(name)),
+                }
+        }
+    }
+}
+
 impl Host for Asking {
     fn name(&self) -> String { crate::ddl::lake_name(&self.lake) }
 
@@ -42,6 +57,8 @@ impl Host for Asking {
 
     async fn attached(&self) -> Result<Vec<(String, Attached)>> { crate::ext::attached(&self.lake).await }
 
+    async fn formats(&self) -> Result<Vec<crate::ext_names::FormatAdded>> { crate::ext_names::installed_formats(&self.lake).await }
+
     async fn columns(&self, tables: BTreeSet<String>) -> Result<HashMap<String, Vec<String>>> {
         let mut out = HashMap::new();
         for n in tables {
@@ -53,14 +70,33 @@ impl Host for Asking {
     }
 
     async fn measure_views(&self, sql: &str) -> Result<Arc<HashMap<String, Arc<Definition>>>> {
-        let all = measure_views(&self.lake, sql).await?;
+        let all = with_temporary(measure_views(&self.lake, sql).await?, sql);
         if self.scope.whole() {
             return Ok(all);
         }
         // (only the views the asker may read: one it may not is no view with measures to it, so a read of it, a
         // `pondra.measures` or a `pondra.rows_behind` of it is answered as any read of it is, 42P01 or 42501, and never
         // rewritten over its tables, which would show its measures and rows its own rights hide: 12-02 audit M1)
-        Ok(Arc::new(all.iter().filter(|(name, _)| self.scope.sees(crate::rights::Object::Table(name))).map(|(k, d)| (k.clone(), d.clone())).collect()))
+        // (an attached lake's, `l.v` or `l.s.v`, by grants naming it as its reads ask, `Scope::sees_named`: 12-04 audit L4)
+        let sees = self.sees();
+        Ok(Arc::new(all.iter().filter(|(name, _)| sees(name)).map(|(k, d)| (k.clone(), d.clone())).collect()))
+    }
+
+    // (the checks the asker's role and this session set on measures: the strictest, `set::measure_checks`)
+    fn measure_checks(&self) -> crate::users::Checks { crate::set::measure_checks(self.scope.limits().as_ref()) }
+
+    async fn key_facts(&self, tables: BTreeSet<String>) -> Result<HashMap<String, Vec<crate::table_record::Constraint>>> {
+        let (mut out, sees) = (HashMap::new(), self.sees());
+        // (a name the asker may not read has none here: a refusal naming its keys would show them, M20)
+        for n in tables.into_iter().filter(|n| sees(n)) {
+            // (a name in an attached lake, as a session's path writes one of the branch it is on (`bot_agent.public.t`), in
+            // that lake's, as `relation` reads it)
+            let Ok((other, local)) = crate::ddl::resolve(&self.lake, &n).await else { continue };
+            if let Some(facts) = crate::facts::key_facts_in(other.as_deref().unwrap_or(&self.lake), &local).await? {
+                out.insert(n, facts);
+            }
+        }
+        Ok(out)
     }
 
     async fn relation(&self, name: &str) -> Option<Relation<Self>> {
@@ -97,6 +133,9 @@ async fn own(lake: &Lake, sql: &str, scope: &Scope) -> Result<Own> {
     let sql = &crate::view_check::calls_in(lake, sql).await?; // (`view_check('v')`: where a materialized view and its query differ, M3)
     if let Some(q) = crate::routines::show(sql) {
         return Ok(Own::Answer(q));
+    }
+    if let Some(q) = crate::explain_view::answer(lake, sql, scope).await? {
+        return Ok(Own::Answer(q)); // (`EXPLAIN CREATE MATERIALIZED VIEW …`: how it would be kept, making nothing, M11)
     }
     if let Some(q) = crate::objects::show_create(lake, sql, scope).await? {
         return Ok(Own::Answer(q)); // (`SHOW CREATE TABLE t`: the statements that make it again)
@@ -137,7 +176,15 @@ async fn own_measure_views(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Defini
         }
         let view: ddl::StoredView = serde_json::from_slice(&raw)?;
         // A stored view that won't parse can't be read either way: it is skipped, not a failure of every query.
-        if let Ok(Some(d)) = Definition::parse(&view.sql) {
+        if let Ok(Some(mut d)) = Definition::parse(&view.sql) {
+            // (its time column is what its entry says: `ALTER VIEW v SET (time = 'day')`)
+            d.time = view.own.get("time").and_then(|t| t.as_str()).map(str::to_string);
+            // (and how each semi-additive measure adds up over it: `WITH (over_time = 'last')`)
+            d.over_time = d.measures.iter().filter_map(|(m, _)| Some((m.clone(), view.about.get(m)?.get("over_time")?.as_str()?.to_string()))).collect();
+            // (and its private measures, which only its other measures read: `WITH (private = true)`)
+            d.private = crate::about::hidden(&view.about).into_iter().filter(|c| d.measures.iter().any(|(m, _)| m == c)).collect();
+            // (and the keys its dimensions link to, by its key facts: what a drill-across joins on, `across.rs`)
+            d.linked(local, &view.facts);
             out.insert(local.to_string(), Arc::new(d));
         }
     }
@@ -146,6 +193,24 @@ async fn own_measure_views(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Defini
         *seen.0.lock().unwrap() = Some((v, all.clone()));
     }
     Ok(all)
+}
+
+/// The session's temporary views a statement names over the lake's views of their names (M20): one holding measures is a
+/// view with measures to the session, and one without hides a lake view with measures of its name, as it hides it from a
+/// read. The session's own, so every asker may read them; a statement naming none gets the lake's map as it is.
+fn with_temporary(all: Arc<HashMap<String, Arc<Definition>>>, sql: &str) -> Arc<HashMap<String, Arc<Definition>>> {
+    let temporary = crate::temp::views(sql);
+    if temporary.is_empty() {
+        return all;
+    }
+    let mut out: HashMap<String, Arc<Definition>> = (*all).clone();
+    for (name, view) in temporary {
+        match Definition::parse(&view) {
+            Ok(Some(d)) => out.insert(name, Arc::new(d)),
+            _ => out.remove(&name),
+        };
+    }
+    Arc::new(out)
 }
 
 /// The views with measures a lake can read: its own by local name, and those of the lakes attached to it (`lake.sales`).

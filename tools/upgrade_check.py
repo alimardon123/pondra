@@ -29,7 +29,7 @@ Prints the checks as JSON and exits 1 if one fails (a failing release's lakes an
 kept in --work). Needs the Python packages in tools/requirements.txt for other engines' reads
 (deltalake, pyiceberg); without them those checks are skipped, and say so.
 """
-import argparse, atexit, base64, collections, hashlib, hmac, http.client, io, json, os, platform, random, shutil, signal, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, urllib.error, urllib.request
+import argparse, atexit, base64, collections, hashlib, hmac, http.client, io, json, os, platform, random, re, shutil, signal, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = "alimardon123/pondra"
@@ -220,6 +220,10 @@ class Node:
     def q(self, sql):
         return self.call("POST", "/sql", sql)
 
+    def read_after(self, sql, seg):
+        """`sql` once this node has seen segment `seg` (an ack's): read-your-writes, on any node."""
+        return self.call("POST", f"/sql?after={seg}", sql)
+
     def append(self, table, producer, seq, rows):
         return self.post(f"/append/{table}?producer={producer}&seq={seq}", "".join(json.dumps(r) + "\n" for r in rows))
 
@@ -346,7 +350,10 @@ def build(n, v, work):
         q("CREATE MATERIALIZED VIEW silver (CONSTRAINT positive CHECK (amount > 60) ON VIOLATION DROP ROW) AS SELECT id, who, amount FROM big")
         q("CREATE MATERIALIZED VIEW gold AS SELECT who, count(*) AS n FROM silver GROUP BY who")
         q("CREATE TABLE changes_in (id BIGINT, name VARCHAR, op VARCHAR, at BIGINT)")
-        q("CREATE MATERIALIZED VIEW people WITH (history = 'id', sequence_by = 'at', delete_when = 'op = ''D''') AS SELECT id, name, op, at FROM changes_in")
+        if since(release_of(n.bin), "0.34.0"):  # (history = … is retired, M10: the key and scd = 2 in its place, the same rows)
+            q("CREATE MATERIALIZED VIEW people (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT id, name, op, at FROM changes_in")
+        else:
+            q("CREATE MATERIALIZED VIEW people WITH (history = 'id', sequence_by = 'at', delete_when = 'op = ''D''') AS SELECT id, name, op, at FROM changes_in")
         q("INSERT INTO changes_in VALUES (1, 'Ann', 'U', 1), (1, 'Anna', 'U', 2), (2, 'Bob', 'U', 1), (2, 'Bob', 'D', 3)")
         n.call("PUT", "/files/notes/readme.md", b"# notes, saved again\n", headers={"if-match": etag(n, "/files/notes/readme.md")})
 
@@ -443,6 +450,40 @@ def questions(v):
     return qs
 
 
+ARROW_SQL = {"Int8": "TINYINT", "Int16": "SMALLINT", "Int32": "INT", "Int64": "BIGINT", "UInt8": "TINYINT UNSIGNED", "UInt16": "SMALLINT UNSIGNED",
+             "UInt32": "INT UNSIGNED", "UInt64": "BIGINT UNSIGNED", "Float16": "REAL", "Float32": "REAL", "Float64": "DOUBLE", "Utf8": "VARCHAR",
+             "LargeUtf8": "VARCHAR", "Utf8View": "VARCHAR", "Boolean": "BOOLEAN", "Date32": "DATE", "Date64": "DATE", "Binary": "BYTEA",
+             "LargeBinary": "BYTEA", "BinaryView": "BYTEA", "Time32": "TIME", "Time64": "TIME", "Interval": "INTERVAL", "Duration": "INTERVAL"}
+
+
+def sql_named(t):
+    """A column's type by its SQL name, as `answer::sql_name` names it: a release before #1161 (12-02) said Arrow's in
+    information_schema (`Int64`, `Timestamp(Microsecond, None)`), this build `BIGINT`, `TIMESTAMP`. Both are read so here,
+    so a type that changed tells, and its new name doesn't. A name it doesn't know stays as it is."""
+    t = t.strip()
+    if t in ARROW_SQL.values() or not t:
+        return t
+    head = re.match(r"\w+", t)
+    head = head.group(0) if head else t
+    if head == "Timestamp":
+        unit = re.match(r"Timestamp\(([^,)]+)", t)
+        unit = {"Second": "(0)", "s": "(0)", "Millisecond": "(3)", "ms": "(3)", "Nanosecond": "(9)", "ns": "(9)"}.get(unit.group(1).strip() if unit else "", "")
+        return f"TIMESTAMP{unit}" + (" WITH TIME ZONE" if "," in t and "None)" not in t else "")
+    if head.startswith("Decimal"):
+        ps = re.search(r"\((\d+),\s*(-?\d+)\)", t)
+        return f"DECIMAL({ps.group(1)}, {ps.group(2)})" if ps else t
+    fixed = re.match(r"FixedSizeList\((\d+) x (?:nullable |non-null )?(.+)\)$", t)
+    if fixed:
+        return f"VECTOR({fixed.group(1)})" if fixed.group(2) == "Float32" else f"{sql_named(fixed.group(2))}[{fixed.group(1)}]"
+    if head in ("List", "LargeList", "ListView", "LargeListView"):
+        inner = re.search(r"data_type: (\w+(?:\([^)]*\))?)", t) or re.match(r"\w+\((?:nullable |non-null )?(.+)\)$", t)
+        return f"{sql_named(inner.group(1))}[]" if inner else t
+    if head == "Dictionary":
+        value = re.match(r"Dictionary\([^,]+,\s*(.+)\)$", t)
+        return sql_named(value.group(1)) if value else t
+    return ARROW_SQL.get(head, t)
+
+
 def canonical(rows):
     # (a system column named in a select beside `*` comes back as `_row_id_1`: invariant 175)
     plain = lambda c: c.rsplit("_", 1)[0] if c.rsplit("_", 1)[0] in SYSTEM and c.rsplit("_", 1)[-1].isdigit() else c
@@ -473,7 +514,10 @@ def ask(n, v, ids=None):
                 continue
             except Failed:
                 pass
-        out[name] = canonical(n.q(sql))
+        got = n.q(sql)
+        if name == "columns":  # (each type by its SQL name, whichever its node said: `sql_named`)
+            got = [dict(r, data_type=sql_named(r["data_type"])) if isinstance(r, dict) and "data_type" in r else r for r in got]
+        out[name] = canonical(got)
     mcp = n.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "ev", "after": 0}}})
     feed = json.loads(mcp["result"]["content"][0]["text"])
     names = [c["name"] for c in feed.get("columns", [])]  # (a row as an object, as older nodes answer it; arrays by the columns)
@@ -667,12 +711,12 @@ def until(what, secs, step=0.5):
 
 LISTS = 6  # every table's columns kept as one list (`format::LISTS`): an older lake moves there by itself
 BOUNDS = 8  # files' ranges kept typed (`format::BOUNDS`): a new lake starts there, an older one moves there by itself
-FORMAT = 12  # this build's format (`format::FORMAT`; 7: a view of averages keeps its query's own state, `fvar::PARTS_FORMAT`; 9: a file's partition spec, which a lake moves to only when a table's spec changes; 10: a table's files in another format than Parquet, only when a table names one; 11: a keyed table's history files, only when one keeps its past; 12: what a table, a view or a schema means, only when one is said, `format::MEANING`)
+FORMAT = 16  # this build's format (`format::FORMAT`; 7: a view of averages keeps its query's own state, `fvar::PARTS_FORMAT`; 9: a file's partition spec, which a lake moves to only when a table's spec changes; 10: a table's files in another format than Parquet, only when a table names one; 11: a keyed table's history files, only when one keeps its past; 12: what a table, a view or a schema means, only when one is said, `format::MEANING`; 13: a view that moves on a schedule or after tasks, only when one is made, `format::MOVES`; 14: an EMIT FINAL view's sliding window, only when one is made, `format::WINDOWS`; 15: a suspended view, only when one is, `format::SUSPENDED`; 16: a GROUP BY view's markers, only when a change reworks a view, `format::RESETS`)
 
 
 def format_check(new_bin, work, port, old=None):
-    """The lake's format (ADR-039), this build posing as a later one for a node (PONDRA_TEST_FORMAT=13:
-    this build's format, 12, plus one); and the writes that need formats 2 to 5 (ADR-055, ADR-058, ADR-074)
+    """The lake's format (ADR-039), this build posing as a later one for a node (PONDRA_TEST_FORMAT=17:
+    this build's format, 16, plus one); and the writes that need formats 2 to 5 (ADR-055, ADR-058, ADR-074)
     against `old`, the release before (version, binary), this build posing as one that knows only format 5
     (so the lake doesn't move on to its column lists by itself)."""
     checks, info = {}, {}
@@ -689,11 +733,11 @@ def format_check(new_bin, work, port, old=None):
     checks["…and a view of averages keeps its query's own state there (format 7's)"] = \
         until(lambda: fmt(first) == BOUNDS, 3, step=0.1) and until(lambda: first.q("SELECT m FROM means") == [{"m": 1.5}], 10)
     first.stop()
-    a = Node(new_bin, lake, port, work, env=later, token=False).start()  # leads, and knows format 13 (this build's, plus one)
-    b = Node(new_bin, lake, port + 1, work, env=unsealed, token=False).start()  # follows, and knows format 12 (this build's)
+    a = Node(new_bin, lake, port, work, env=later, token=False).start()  # leads, and knows format 17 (this build's, plus one)
+    b = Node(new_bin, lake, port + 1, work, env=unsealed, token=False).start()  # follows, and knows format 16 (this build's)
     time.sleep(22)  # (the leader's first two looks: it must not go past what the follower knows)
     info["with a node of each"] = {"leader's": fmt(a), "follower's": fmt(b), "releases": a.get("/stats")["releases"]}
-    # (by itself as far as `BOUNDS`; 9, 10, 11 and 12 wait for a table's spec or file format to change, a keyed table to keep its past, or a meaning to be said, and the leader's 13 for the follower to go)
+    # (by itself as far as `BOUNDS`; 9 to 16 wait for a table's spec or file format to change, a keyed table to keep its past, a meaning to be said, a view to move on a schedule, a sliding window, a view to be suspended, or a change to rework a view, and the leader's 17 for the follower to go)
     checks["a lake moves on only to the newest format every node knows"] = fmt(a) == BOUNDS and fmt(b) == BOUNDS
     checks["…and reads as it did"] = all(z.q("SELECT count(*) AS n FROM t") == [{"n": 2}] and z.q("SELECT m FROM means") == [{"m": 1.5}] for z in (a, b))
     b.stop()
@@ -846,6 +890,7 @@ class Load:
         self.nodes, self.table, self.size, self.rate = nodes, table, size, rate  # (rate: a producer's batches a second; None: flat out)
         # (acked: each producer's last acknowledged batch so far, to go on from: a soak's next leg)
         self.stop_, self.acked, self.torn, self.reads = threading.Event(), collections.defaultdict(int, acked or {}), [], [0]
+        self.seg = 0  # (the newest acknowledged batch's segment: `finish` reads after it)
         self.waits = collections.deque(maxlen=500_000)  # (wait, sent at): the recent ones
         self.sending = {}  # producer -> when its batch still waiting was first sent
         self.threads = [threading.Thread(target=self.write, args=(f"p{i}",), daemon=True) for i in range(producers)]
@@ -863,7 +908,8 @@ class Load:
             t0 = self.sending[producer] = time.time()
             while True:
                 try:
-                    random.choice(self.nodes).call("POST", f"/append/{self.table}?producer={producer}&seq={seq}", body, timeout=20)
+                    ack = random.choice(self.nodes).call("POST", f"/append/{self.table}?producer={producer}&seq={seq}", body, timeout=20)
+                    self.seg = max(self.seg, ack.get("seg", 0) if isinstance(ack, dict) else 0)
                     break
                 except Exception:
                     time.sleep(0.1)
@@ -886,10 +932,12 @@ class Load:
             time.sleep(0.05)
 
     def finish(self, node):
-        """Stop; then what `node` holds against what was acknowledged."""
+        """Stop; then what `node` holds against what was acknowledged, read once it has seen the newest acknowledged batch
+        (`?after=`, read-your-writes: ADR-004). A plain read on a follower may not have the last few batches yet: on
+        12-05 one read 5 of 21,058 short, each producer's whole run there, no gap, and failed as "lost"."""
         self.stop_.set()
         [t.join(30) for t in self.threads]
-        held = {r["producer"]: r for r in node.q(f"SELECT producer, count(*) AS n, count(DISTINCT seq) AS d, max(seq) AS mx FROM {self.table} GROUP BY producer")}
+        held = {r["producer"]: r for r in node.read_after(f"SELECT producer, count(*) AS n, count(DISTINCT seq) AS d, max(seq) AS mx FROM {self.table} GROUP BY producer", self.seg)}
         wrong = {p: held.get(p) for p, seq in self.acked.items() if not held.get(p) or held[p]["d"] != held[p]["mx"] or held[p]["n"] != held[p]["mx"] * self.size or held[p]["mx"] < seq}
         return {"batches acknowledged": sum(self.acked.values()), "lost or twice": wrong, "torn reads": self.torn[:5], "reads": self.reads[0]}
 
@@ -1033,7 +1081,7 @@ def drain_check(new_bin, work, port):
     result = load.finish(live[0])
     info["a leader stopped under load"] = {"longest wait for an ack, s": stalls, "stopped, it exited after, s": exited, **result}
     checks["a leader stopped under load: every acknowledged batch once, no torn read, on every node"] = not result["lost or twice"] and not result["torn reads"] and all(
-        x.q("SELECT count(*) AS n FROM ev2") == live[0].q("SELECT count(*) AS n FROM ev2") for x in live)
+        x.read_after("SELECT count(*) AS n FROM ev2", load.seg) == live[0].read_after("SELECT count(*) AS n FROM ev2", load.seg) for x in live)
     checks["…its followers take over sooner than when it is killed"] = stalls["stopped (SIGTERM)"] < stalls["killed (kill -9)"]
     # (its followers keep sending it flushes until it steps down; on a bucket one is always in
     # flight, and a leader that waited for none waited out PONDRA_DRAIN_SECS: run with --s3)
@@ -1366,6 +1414,22 @@ def rolling_check(old_v, old_bin, new_bin, work, port, leader_first=False):
             info["a table made with a node of each: format, then"] = y.get("/stats", timeout=5)["format"]
             checks[f"a table this build made (a column renamed) while Pondra {old_v} still runs: that release's nodes read it"] = all(
                 until(lambda: z.q("SELECT a, c FROM mid") == [{"a": 1, "c": "x"}], 20) for z in olds) and y.get("/stats", timeout=5)["format"] < LISTS
+            # (a transaction's CREATE TABLE waits for its COMMIT, which goes to the leader by a route a leader of the release
+            # before doesn't know (`txn::Commit::kept`, 12-04 audit H1): with that release leading, the COMMIT is refused whole,
+            # never answered with the table left unmade; with this build leading, the table is made)
+            h = {"x-pondra-session": "upgrade_txn_ddl"}
+            y.call("POST", "/sql", "BEGIN", headers=h)
+            y.call("POST", "/sql", "CREATE TABLE txn_made (a INT)", headers=h)
+            try:
+                y.call("POST", "/sql", "COMMIT", headers=h)
+                said = "COMMIT"
+            except Failed as e:
+                said = str(e)[:300]
+            boss = until(lambda: next((z for z in live if role(z) == "leader"), None), 30)
+            made = bool(tried(lambda: y.q("SELECT count(*) AS n FROM txn_made")))
+            info["a transaction's CREATE TABLE through this build, the leader on"] = {"leader": "this build" if boss.bin == new_bin else old_v, "said": said, "made": made}
+            checks[f"a transaction's CREATE TABLE through this build: COMMIT answered only if the table is made, refused (an older release) while Pondra {old_v} leads"] = \
+                (said == "COMMIT") == made and (boss.bin == new_bin or "older release" in said)
             if since(old_v, "0.30.0"):  # (a dropped table's record, `dt/`, holds its entry: `pondra.dropped` reads it)
                 y.q("CREATE TABLE gone (a INT, b VARCHAR)")
                 y.q("ALTER TABLE gone RENAME COLUMN b TO c")
