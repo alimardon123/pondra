@@ -602,6 +602,20 @@ impl Loaded {
         };
         Ok(Reading { store, instance, handle, name: self.name.clone(), format: format.to_string(), schema, limits, open: true })
     }
+
+    /// Starts a write of one file of `format` whose rows have `schema`'s columns, with `options` (JSON, the caller's): the
+    /// file's bytes a batch at a time (`Writing::batch`), then its last (`Writing::finish`). One instance for the file,
+    /// within `limits` as a read is.
+    pub fn write(&self, format: &str, schema: Arc<Schema>, options: &str, limits: Limits) -> Result<Writing> {
+        let pre = self.format(format)?;
+        let mut store = store(limits, &self.name);
+        let opened = pre.instantiate(&mut store).and_then(|i| Ok((i.call_write_open(&mut store, format, &columns_json(&schema), options)?, i)));
+        let (handle, instance) = match opened {
+            Ok((handle, instance)) => (handle.map_err(|said| coded("38000", format!("{}'s {format}: {said}", self.name)))?, instance),
+            Err(e) => return Err(stopped(&store, limits, &self.name, format, e)),
+        };
+        Ok(Writing { store, instance, handle, name: self.name.clone(), format: format.to_string(), schema, limits, open: true })
+    }
 }
 
 /// A read of one file of an extension's format in progress: its instance, held until the file is read or it is dropped.
@@ -665,6 +679,63 @@ impl Reading {
 
 impl Drop for Reading {
     fn drop(&mut self) { self.close() } // (a query that stops reading lets the read go)
+}
+
+/// A write of one file of an extension's format in progress: its instance, held until the file's last bytes (a write
+/// dropped before them lets its instance go, and its file isn't put).
+pub struct Writing {
+    store: Store<Held>,
+    instance: with_formats::ExtensionWithFileFormats,
+    handle: u32,
+    name: String,
+    format: String,
+    schema: Arc<Schema>,
+    limits: Limits,
+    open: bool,
+}
+
+impl Writing {
+    /// The bytes that follow the file's so far for `batch`'s rows, which have the write's columns' types.
+    pub fn batch(&mut self, batch: &RecordBatch) -> Result<Vec<u8>> {
+        let types = |s: &Schema| s.fields().iter().map(|f| f.data_type().clone()).collect::<Vec<_>>();
+        if types(&batch.schema()) != types(&self.schema) {
+            bail!("{}'s {}: rows of {:?}, not the write's {:?}", self.name, self.format, types(&batch.schema()), types(&self.schema));
+        }
+        let given = ipc(&RecordBatch::try_new_with_options(self.schema.clone(), batch.columns().to_vec(), &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())))?)?;
+        self.store.set_epoch_deadline(ticks(self.limits.secs)); // (its time is each batch's)
+        let out = match self.open {
+            true => self.instance.call_write_batch(&mut self.store, self.handle, &given),
+            false => bail!("{}'s {}: the write has ended", self.name, self.format),
+        };
+        self.said(out)
+    }
+
+    /// The file's last bytes (a footer, rows the format holds back): the write ends.
+    pub fn finish(mut self) -> Result<Vec<u8>> {
+        if !self.open {
+            bail!("{}'s {}: the write has ended", self.name, self.format);
+        }
+        self.store.set_epoch_deadline(ticks(self.limits.secs));
+        let out = self.instance.call_write_finish(&mut self.store, self.handle);
+        let out = self.said(out);
+        self.open = false;
+        out
+    }
+
+    /// A call's answer: its bytes, or the extension's words (38000), or how it stopped. A write that failed is called no more.
+    fn said(&mut self, out: wasmtime::Result<std::result::Result<Vec<u8>, String>>) -> Result<Vec<u8>> {
+        match out {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(said)) => {
+                self.open = false;
+                Err(coded("38000", format!("{}'s {}: {said}", self.name, self.format)))
+            }
+            Err(e) => {
+                self.open = false;
+                Err(stopped(&self.store, self.limits, &self.name, &self.format, e))
+            }
+        }
+    }
 }
 
 /// A call's arguments as the part reads them: `rows` rows of one column each, cast to the types `describe()` gave, in Arrow IPC.
@@ -1040,5 +1111,35 @@ mod tests {
         assert!(words().infer("csvw", file, "{}", Limits::now()).unwrap_err().to_string().contains("words has no file format csvw"));
         let semi = c.infer("csvw", b"1;x\n2;y\n", r#"{"delim": ";", "header": "false"}"#, Limits::now()).unwrap();
         assert_eq!(semi.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["column_1", "column_2"]);
+    }
+
+    #[test]
+    fn a_file_format_writes_a_file_a_batch_at_a_time() {
+        use datafusion::arrow::array::{AsArray, Float64Array};
+        use datafusion::arrow::datatypes::Int64Type;
+        let c = load(CSVW, "csvw-test").unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true), Field::new("name", DataType::Utf8, true), Field::new("amount", DataType::Float64, true)]));
+        let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![7, 8])), Arc::new(StringArray::from(vec![Some("a,\"b\""), None])), Arc::new(Float64Array::from(vec![1.5, 2.0]))];
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        // (each batch's bytes, then the last: one file, its header once, that a read gives back as written)
+        let mut w = c.write("csvw", schema.clone(), "{}", Limits::now()).unwrap();
+        let mut file = w.batch(&batch).unwrap();
+        file.extend(w.batch(&batch.slice(0, 1)).unwrap());
+        file.extend(w.finish().unwrap());
+        assert_eq!(String::from_utf8_lossy(&file).matches("id,name,amount").count(), 1);
+        let back = c.read("csvw", schema.clone(), "{}", Limits::now()).unwrap().chunk(&file, true).unwrap();
+        let rows: Vec<(i64, Option<String>)> = back.iter().flat_map(|b| {
+            let (ids, names) = (b.column(0).as_primitive::<Int64Type>(), b.column(1).as_string::<i32>());
+            (0..b.num_rows()).map(|r| (ids.value(r), names.is_valid(r).then(|| names.value(r).to_string()))).collect::<Vec<_>>()
+        }).collect();
+        assert_eq!(rows, [(7, Some("a,\"b\"".into())), (8, None), (7, Some("a,\"b\"".into()))]);
+        // (no rows: the header alone; a batch of other columns, or after the end, refused)
+        assert_eq!(c.write("csvw", schema.clone(), "{}", Limits::now()).unwrap().finish().unwrap(), b"id,name,amount\n");
+        let mut w = c.write("csvw", schema.clone(), r#"{"delim": ";"}"#, Limits::now()).unwrap();
+        let other = RecordBatch::try_new(Arc::new(Schema::new(vec![Field::new("x", DataType::Utf8, true)])), vec![Arc::new(StringArray::from(vec!["x"]))]).unwrap();
+        assert!(w.batch(&other).unwrap_err().to_string().contains("not the write's"));
+        assert!(String::from_utf8(w.batch(&batch.slice(1, 1)).unwrap()).unwrap().starts_with("id;name;amount\n8;;2"), "the write goes on after a batch refused");
+        let e = c.write("csvw", schema.clone(), r#"{"delim": ";;"}"#, Limits::now()).err().unwrap();
+        assert_eq!(crate::codes::of(&e), "38000");
     }
 }

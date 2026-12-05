@@ -2,7 +2,9 @@
 //! the extension's part, so its files are read as Parquet's and CSV's are, by the one listing and reader (`ext_names`):
 //! a path, a glob, a folder, `read_<format>(…)`, `CREATE EXTERNAL TABLE … STORED AS <format>`, at every door. Its columns
 //! come from the first file's head (`infer`), and each file is read whole, in pieces of `PIECE` bytes pushed through one
-//! instance of the part (`wasm::Reading`): a read holds a piece and a row, whatever the file's size.
+//! instance of the part (`wasm::Reading`): a read holds a piece and a row, whatever the file's size. `COPY … TO` writes
+//! the format's files through DataFusion's own COPY (`write`), so a file, a folder and `PARTITION_BY` folders are as for
+//! CSV: each file by one instance of the part (`wasm::Writing`), a batch's bytes at a time, put as one object.
 use crate::wasm::{Limits, Loaded};
 use anyhow::Result;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
@@ -11,7 +13,15 @@ use datafusion::catalog::Session;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, GetExt, Statistics};
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
-use datafusion::datasource::file_format::FileFormat;
+use datafusion::common::runtime::SpawnedTask;
+use datafusion::datasource::file_format::write::demux::DemuxedStreamReceiver;
+use datafusion::datasource::file_format::{format_as_file_type, FileFormat, FileFormatFactory};
+use datafusion::datasource::physical_plan::{FileSink, FileSinkConfig};
+use datafusion::datasource::sink::{DataSink, DataSinkExec};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::object_store::buffered::BufWriter;
+use datafusion::physical_expr::LexRequirement;
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileOpenFuture, FileOpener, FileScanConfig, FileSource};
 use datafusion::datasource::projection::{ProjectionOpener, SplitProjection};
@@ -89,6 +99,13 @@ impl FileFormat for ExtensionFormat {
 
     async fn create_physical_plan(&self, _: &dyn Session, conf: FileScanConfig) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> { Ok(DataSourceExec::from_data_source(conf)) }
 
+    async fn create_writer_physical_plan(&self, input: Arc<dyn ExecutionPlan>, _: &dyn Session, config: FileSinkConfig, order: Option<LexRequirement>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        if config.insert_op != datafusion::logical_expr::dml::InsertOp::Append {
+            return Err(df(crate::codes::coded("0A000", format!("{} files are written new (COPY … TO), not replaced in place", self.read.format))));
+        }
+        Ok(Arc::new(DataSinkExec::new(input, Arc::new(Sink { read: self.read.clone(), config }), order)))
+    }
+
     fn file_source(&self, table_schema: TableSchema) -> Arc<dyn FileSource> {
         Arc::new(Source { read: self.read.clone(), projection: SplitProjection::unprojected(&table_schema), table_schema, metrics: ExecutionPlanMetricsSet::new() })
     }
@@ -131,6 +148,104 @@ impl FileSource for Source {
 
     fn apply_expressions(&self, f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>) -> datafusion::error::Result<TreeNodeRecursion> {
         datafusion::physical_plan::apply_expression_roots(self.projection.source.iter(), f)
+    }
+}
+
+/// A query's rows written to `to` in an extension's format (`format`, as `ext_names::file_format` made it for the write's
+/// options), by DataFusion's COPY: one file, or a folder of them (`single`: false), in `partition` folders by value. Its
+/// answer: how many rows, as the built-in formats' COPY gives it.
+pub async fn write(df: datafusion::prelude::DataFrame, format: Arc<dyn FileFormat>, to: &str, single: bool, partition: Vec<String>) -> anyhow::Result<Vec<RecordBatch>> {
+    let (state, plan) = df.into_parts();
+    let single = std::collections::HashMap::from([("single_file_output".to_string(), single.to_string())]);
+    let plan = datafusion::logical_expr::LogicalPlanBuilder::copy_to(plan, to.to_string(), format_as_file_type(Arc::new(Factory(format))), single, partition)?.build()?;
+    Ok(datafusion::prelude::DataFrame::new(state, plan).collect().await?)
+}
+
+/// The write's format for DataFusion's COPY, made already (its options are the write's).
+#[derive(Debug)]
+struct Factory(Arc<dyn FileFormat>);
+
+impl GetExt for Factory {
+    fn get_ext(&self) -> String { self.0.get_ext() }
+}
+
+impl FileFormatFactory for Factory {
+    fn create(&self, _: &dyn Session, _: &std::collections::HashMap<String, String>) -> datafusion::error::Result<Arc<dyn FileFormat>> { Ok(self.0.clone()) }
+
+    fn default(&self) -> Arc<dyn FileFormat> { self.0.clone() }
+}
+
+/// A COPY's files of the format: each written by one instance of the part, its batches' bytes in order, put as one object
+/// (in parts, as it grows) once the part gives its last bytes. A file whose write fails isn't put.
+#[derive(Debug)]
+struct Sink {
+    read: Read,
+    config: FileSinkConfig,
+}
+
+impl DisplayAs for Sink {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{:?} to {}", self.read, self.config.original_url) }
+}
+
+#[async_trait::async_trait]
+impl DataSink for Sink {
+    fn schema(&self) -> &SchemaRef { self.config.output_schema() }
+
+    async fn write_all(&self, data: SendableRecordBatchStream, context: &Arc<TaskContext>) -> datafusion::error::Result<u64> { FileSink::write_all(self, data, context).await }
+}
+
+#[async_trait::async_trait]
+impl FileSink for Sink {
+    fn config(&self) -> &FileSinkConfig { &self.config }
+
+    async fn spawn_writer_tasks_and_join(&self, _: &Arc<TaskContext>, demux: SpawnedTask<datafusion::error::Result<()>>, mut files: DemuxedStreamReceiver, store: Arc<dyn ObjectStore>) -> datafusion::error::Result<u64> {
+        // (every file at once: the demux fills each file's channel as its rows come, and waits on one that is full)
+        let mut writes = tokio::task::JoinSet::new();
+        while let Some((path, batches)) = files.recv().await {
+            writes.spawn(file(self.read.clone(), BufWriter::new(store.clone(), path), batches));
+        }
+        let mut rows = 0;
+        while let Some(written) = writes.join_next().await {
+            rows += written.map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??;
+        }
+        demux.join_unwind().await.map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??;
+        Ok(rows)
+    }
+}
+
+/// One file of a COPY: its batches through one instance of the part (opened with the first's columns: the demux sends
+/// every file one, empty when the query has no rows), the bytes to `out`. How many rows.
+async fn file(read: Read, mut out: BufWriter, mut batches: tokio::sync::mpsc::Receiver<RecordBatch>) -> datafusion::error::Result<u64> {
+    use tokio::io::AsyncWriteExt;
+    let Some(first) = batches.recv().await else { return Ok(0) };
+    let written = async {
+        let columns = first.schema();
+        let mut w = blocking(move || read.part.write(&read.format, columns, &read.options, Limits::now())).await?;
+        let (mut rows, mut next) = (0, Some(first));
+        while let Some(batch) = next {
+            rows += batch.num_rows() as u64;
+            let (bytes, back) = blocking(move || {
+                let mut w = w;
+                Ok((w.batch(&batch)?, w))
+            })
+            .await?;
+            w = back;
+            out.write_all(&bytes).await?;
+            next = batches.recv().await;
+        }
+        out.write_all(&blocking(move || w.finish()).await?).await?;
+        Ok::<_, DataFusionError>(rows)
+    }
+    .await;
+    match written {
+        Ok(rows) => {
+            out.shutdown().await?;
+            Ok(rows)
+        }
+        Err(e) => {
+            let _ = out.abort().await; // (a part put so far goes)
+            Err(e)
+        }
     }
 }
 

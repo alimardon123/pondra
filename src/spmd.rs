@@ -411,7 +411,9 @@ pub async fn copy_share(lake: &Lake, s: &Slice, target: &crate::copy::Target, sc
     crate::ext::register(lake, &target.to, scope).await?;
     crate::learned::given(lake, &s.learned, crate::ext::scope(true, async {
         crate::ext::prime(lake, &s.ext, scope).await?;
-        crate::copy::write(shared(lake, s, scope).await?.1, target).await
+        let (ctx, df) = shared(lake, s, scope).await?;
+        crate::extension::formats_into(lake, &ctx, &target.format).await?; // (an extension's file format: its part, step 15-6)
+        crate::copy::write(datafusion::prelude::DataFrame::new(ctx.state(), df.into_parts().1), target).await
     }))
     .await
 }

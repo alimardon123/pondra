@@ -2280,11 +2280,37 @@ mod tests {
         assert!(format!("{e:#}").contains("read_csvw has no option bogus"), "{e:#}");
         let e = run(&lake, false, "SELECT * FROM 'sales.csvw.gz'").await.unwrap_err();
         assert!(format!("{e:#}").contains("csvw files are read as they are, not compressed"), "{e:#}");
+        // COPY … TO writes the format through the part (15-6b): a file by its ending, a folder, PARTITION_BY folders, and its
+        // own options; each read back as written.
+        let out = std::env::temp_dir().join(format!("pondra-formats-out-{}", uuid::Uuid::new_v4())); // (beside the lake: its own files aren't COPY's)
+        let copy = |sql: String, to: String, options: &[(&str, &str)]| {
+            let options: BTreeMap<String, String> = options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let (lake, node) = (&lake, crate::auth::Principal::node().scope);
+            async move { scope(true, async { crate::copy::copy_to(lake, &sql, &to, &options, &crate::spmd::Over { nodes: vec![], live: 1 }, "", &node).await }).await }
+        };
+        let o = |p: &str| format!("{}/{p}", out.display());
+        let said = copy("SELECT * FROM 'sales.csv'".into(), o("one.csvw"), &[]).await?;
+        assert_eq!(said["copied"], 3, "{said}");
+        assert_eq!(std::fs::read_to_string(out.join("one.csvw"))?.lines().next(), Some("id,name,amount"), "a header, as the built-in writer's");
+        let got = run(&lake, true, &format!("SELECT count(*) AS n FROM (SELECT * FROM '{}' EXCEPT SELECT * FROM 'sales.csv') AS d", o("one.csvw"))).await?;
+        assert_eq!(int(&got, 0), 0, "read back as written");
+        copy("SELECT * FROM 'big.csvw'".into(), o("many/"), &[("format", "csvw")]).await?;
+        let got = run(&lake, true, &format!("SELECT count(*) AS n, sum(n) AS s FROM read_csvw('{}')", o("many/"))).await?;
+        assert_eq!((int(&got, 0), int(&got, 1)), (600_000, 599_999 * 600_000 / 2), "a folder of the format's files");
+        copy("SELECT id, name, amount, id % 2 AS odd FROM 'sales.csv'".into(), o("parted/"), &[("partition_by", "odd"), ("delim", ";")]).await?;
+        assert!(std::fs::read_dir(out.join("parted"))?.count() == 2, "a folder a value");
+        let got = run(&lake, true, &format!("SELECT sum(id) AS s FROM read_csvw('{}', delim => ';') WHERE odd = 1", o("parted/"))).await?;
+        assert_eq!(int(&got, 0), 4, "its own options, by value");
+        let e = copy("SELECT 1 AS a".into(), o("x.csvw"), &[("delimiter", ";")]).await.unwrap_err();
+        assert!(format!("{e:#}").contains("delimiter isn't csvw's option (delim, header"), "{e:#}");
+        let e = copy("SELECT 1 AS a".into(), o("x.csvw.gz"), &[]).await.unwrap_err();
+        assert!(format!("{e:#}").contains("not compressed"), "{e:#}");
         crate::extension::uninstall(&lake, "csvw", false).await?;
         let e = run(&lake, false, "SELECT * FROM 'sales.csvw'").await.unwrap_err();
         assert!(format!("{e:#}").contains("which format?"), "uninstalled: {e:#}");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&out);
         Ok(())
     }
 }

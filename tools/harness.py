@@ -22903,7 +22903,8 @@ def formats():
     reads a `.csvw` file at once, its rows and column types are the built-in reader's, read_csvw answers as the path form
     does, a folder and a file of many pieces count as they should, an external table stored as csvw reads a folder on every
     node, a query spread over three nodes answers as one node does, a bad option or value is refused with its SQLSTATE and
-    words, and UNINSTALL takes the format away on every node, so its files are no longer read."""
+    words, COPY … TO writes the format (a file by its ending, PARTITION_BY folders with its own options) and reads back as
+    written, and UNINSTALL takes the format away on every node, so its files are no longer read."""
     fixtures = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tests/fixtures/extensions")
     fixture = f"{fixtures}/csvw-0.1.wasm"
     lake, owner_key = new_lake(), uuid.uuid4().hex
@@ -22993,6 +22994,17 @@ def formats():
         checks["a compressed .csvw file is refused: not compressed"] = "not compressed" in e
         e = refused(f"SELECT * FROM read_csvw('{d}/sales.csvw', delim => ';;')")
         checks["a delim of two characters is refused (38000), in the extension's words: delim is one character"] = "38000" in e and "delim is one character" in e
+        # (COPY … TO writes the format through the extension, step 15-6b: a file by its ending, folders by value)
+        out = os.path.join(d, "out")
+        q(f"COPY (SELECT * FROM '{d}/sales.csv') TO '{out}/one.csvw'")
+        checks["COPY … TO 'one.csvw' writes the format: its first line the header, and read back its rows are sales.csv's"] = \
+            open(f"{out}/one.csvw").readline() == "id,name,amount,day,ok\n" and q(by_id.format(f"{out}/one.csvw")) == got
+        q(f"COPY (SELECT id, name, ok FROM '{d}/sales.csv') TO '{out}/by_ok/' (FORMAT csvw, PARTITION_BY (ok), delim ';')")
+        checks["COPY … TO a folder (FORMAT csvw, PARTITION_BY (ok), delim ';'): a folder a value, read back with delim ';' as written"] = \
+            sorted(os.listdir(f"{out}/by_ok")) == ["ok=false", "ok=true"] and \
+            q(f"SELECT count(*) AS n, sum(id) AS s FROM read_csvw('{out}/by_ok/', delim => ';') WHERE ok = 'true'") == [{"n": N // 2, "s": sum(range(1, N + 1, 2))}]
+        e = refused(f"COPY (SELECT 1 AS a) TO '{out}/x.csvw' (DELIMITER ';')")
+        checks["COPY … TO as csvw with an option it doesn't take (DELIMITER) is refused, naming the ones it takes"] = "delimiter isn't csvw's option (delim" in e
         q("UNINSTALL csvw")
         checks["UNINSTALL: on every node (0, 1, 2) a .csvw file is refused, which format?"] = \
             all(until(lambda i=i: "which format?" in refused(f"SELECT * FROM '{d}/sales.csvw'", i), True, 15) for i in range(3))
