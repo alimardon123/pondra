@@ -151,6 +151,7 @@ mod or_ranges;
 mod in_turn;
 mod few_groups;
 mod zeros_in;
+mod wrap_order;
 mod held;
 mod keys_below;
 mod late_rows;
@@ -178,6 +179,7 @@ mod table_record;
 #[cfg(feature = "doors")] pub mod cli;
 #[cfg(feature = "doors")] mod os; // (the native machine: the program's and a library's process install it)
 #[cfg(feature = "lake")] mod adopt;
+#[cfg(feature = "lake")] mod agent;
 #[cfg(feature = "lake")] mod app;
 #[cfg(feature = "lake")] mod audit;
 #[cfg(feature = "lake")] mod authored;
@@ -187,6 +189,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod branch;
 #[cfg(feature = "lake")] mod bridge;
 #[cfg(feature = "lake")] mod rerun;
+#[cfg(feature = "lake")] mod view_when;
 #[cfg(feature = "lake")] mod top;
 #[cfg(feature = "lake")] mod replica;
 #[cfg(feature = "lake")] mod records; // (the catalog's record scheme: every prefix, and whose it is)
@@ -274,6 +277,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod metrics;
 #[cfg(feature = "lake")] mod requests; // (the bucket requests a statement makes: `store::Counted` counts them)
 #[cfg(feature = "lake")] mod node_metrics;
+#[cfg(feature = "lake")] mod each_node; // (a list read now, `pondra.metrics`: every member's rows, rst1204/N1)
 #[cfg(feature = "doors")] pub mod library;
 #[cfg(feature = "lake")] mod pages;
 #[cfg(feature = "lake")] mod panics;
@@ -287,6 +291,7 @@ mod table_record;
 #[cfg(feature = "doors")] mod mcp;
 #[cfg(feature = "doors")] mod pg;
 #[cfg(feature = "lake")] mod past;
+#[cfg(feature = "lake")] mod attach_at;
 #[cfg(feature = "lake")] mod view_check;
 #[cfg(feature = "lake")] mod path;
 #[cfg(feature = "lake")] mod pg_catalog;

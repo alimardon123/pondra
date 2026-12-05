@@ -4,8 +4,9 @@
   GH_TOKEN=… GITHUB_REPOSITORY=owner/repo python3 tools/web_wasm_line.py > main-wasm.json
 
 The web job of every run that isn't a pull request's (the train's cars, main's own runs) keeps its module's size as an
-artifact, `wasm-bytes`, of the commit it built. This walks main's history from its tip, first parents only (a landed
-car's merges), to the newest commit with one, and prints that size with what `tools/web-wasm/` summed to there:
+artifact, `wasm-bytes`, of the commit it built. This walks the history of the commit being checked, first parents only
+(a pull request's merge with main, main's landed cars), to the newest commit with one, and prints that size with what
+`tools/web-wasm/` summed to there:
 
   {"sha": "…", "wasm_bytes": 62820867, "ledger": 62820883, "run": "https://…"}
 
@@ -13,6 +14,11 @@ The gate is then that size, plus the room a change has (`web_check.mjs`, ROOM), 
 were added since: each change measured by what it adds over main, so the room never runs out as main grows. `{}` when
 none is found (a token that can't read the runs, or none in main's last 200 commits kept one): the gate is then the
 folder's sum, as before.
+
+The checked commit's own history, not main's tip: a run's checkout is main as its merge was made, and main may have
+moved on by the time its web job runs. Main's newer files of `tools/web-wasm/` are then not in the checkout, and taken
+off its line: #1199's run merged before #1192's 337 KB file and measured against main after it got a line 61 KB under
+main's own module (12-04).
 """
 import io, json, os, subprocess, sys, zipfile
 
@@ -39,8 +45,9 @@ def ledger(sha):
 
 
 def main():
-    git("fetch", "--quiet", "--no-tags", f"--depth={DEPTH}", "origin", "main")
-    history = git("rev-list", "--first-parent", f"--max-count={DEPTH}", "FETCH_HEAD").split()
+    head = git("rev-parse", "HEAD").strip()
+    git("fetch", "--quiet", "--no-tags", f"--depth={DEPTH}", "origin", head)  # (the checkout's own history: one commit)
+    history = git("rev-list", "--first-parent", f"--max-count={DEPTH}", head).split()
     kept = {}
     for page in (1, 2, 3):
         listed = api(f"actions/artifacts?name=wasm-bytes&per_page=100&page={page}")["artifacts"]

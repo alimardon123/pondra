@@ -130,8 +130,26 @@ answer.
 Each capability carries its own version (`pondra:log/log@1.0.0`, `pondra:clock/clock@1.0.0`). From 1.0,
 later releases add new capabilities beside these and never take one away, so a file built for 1.0 keeps
 loading; before 1.0 a release may change one, and its notes say so. A file built for a later Pondra
-that needs a capability this one lacks is refused at `INSTALL`, naming it:
-`hello (hello-0.2.wasm) needs pondra:http/http@1.0.0, which this Pondra doesn't offer …`.
+that needs a capability this one lacks is refused at `INSTALL`, naming it and this Pondra's version:
+`hello (hello-0.2.wasm) needs pondra:http/http@1.0.0, which Pondra 1.0.0 doesn't offer …`. What every 1.x
+keeps, and how long a part it deprecates lasts, is the [extension contract](https://github.com/alimardon123/pondra/blob/main/docs/extension-contract.md).
+
+## Kinds of object and statements
+
+An extension can add a kind of object and the statements that keep it. Its `describe()` names them:
+
+```json
+"kinds": [{"name": "widget", "about": "a widget", "schema": {"type": "object", "required": ["size"],
+           "properties": {"size": {"type": "integer"}, "color": {"type": "string"}}}}],
+"statements": [{"words": ["CREATE", "WIDGET"], "about": "keeps a widget"}, {"words": ["DROP", "WIDGET"]}]
+```
+
+and it exports `statement(words, text)` (the `extension-with-statements` world in `wit/extension.wit`), which answers
+what the statement means as JSON: `{"put": {"kind": "widget", "name": "w1", "definition": {…}}}` keeps an object once
+its definition fits the kind's schema, `{"drop": {…}}` drops one, and `{"sql": ["…"]}` runs statements as the caller.
+Pondra's own statements are read first, so a word Pondra already uses is refused at `INSTALL`. The kinds and statements
+are listed in `pondra.kinds` and `pondra.statements`. Until grants come, an admin runs an extension's statements, each on
+its own (not inside `BEGIN` … `COMMIT`), and `UNINSTALL` is refused while objects of its kinds remain.
 
 ## Limits
 

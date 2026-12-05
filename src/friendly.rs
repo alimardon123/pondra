@@ -58,7 +58,8 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "object_construct", "isnull", "charindex", "convert", "try_convert", "getdate", "sysdatetime", "eomonth", "datepart", "curdate", "unix_timestamp", "unix_seconds", "timestamp_seconds",
         "str_to_date", "date_format", "timestampdiff", "countif", "date", "date_trunc", "timestamp_trunc", "datetime_trunc", "timestamp_diff", "datetime_diff", "format_date", "format_timestamp",
         "format_datetime", "parse_date", "parse_timestamp", "parse_datetime", "transform", "format", "top", "int64", "float64", "number", "byteint", "within", "safe", "materialized",
-        "timestamp_ntz", "time", "vector",
+        "timestamp_ntz", "timestamp", "timestamptz", "time", "vector",
+        "len", "lcase", "ucase", "mid", "locate", "replicate", "square", "truncate", "newid", "generate_uuid", "uuid_string", "startswith", "endswith", "rlike", "editdistance", "to_varchar", "div0", "dayname", "n_unique",
     ];
     forms.extend(tables);
     vec![
@@ -125,14 +126,14 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format)\s*\(|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|to_varchar|div0|dayname|n_unique)\s*\(|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
     // DECLARE: `year`, `long` or `money` as a column's name sends a query through no parse)
     static TYPES: LazyLock<Regex> = LazyLock::new(|| {
         let names: Vec<&str> = DUCKDB_TYPES.iter().map(|(n, _)| *n).chain(OTHER_TYPES.iter().map(|t| t.name)).collect();
-        let t = format!(r"(?:{}|timestamp_ntz|time\s+with\s+time\s+zone|vector)", names.join("|")); // (and pgvector's VECTOR(n): `vector`)
+        let t = format!(r"(?:{}|timestamp(?:tz|_ntz)?|time\s+with\s+time\s+zone|vector)", names.join("|")); // (and pgvector's VECTOR(n): `vector`)
         Regex::new(&format!(r"(?i)(?:\bas\s+|::\s*){t}\b|\b{t}\s*'|(?:^|;)\s*(?:--[^\n]*\n\s*)*(?:create|alter|declare)\b[^;]*\b{t}\b")).expect("a regex")
     });
     // (another database's function Pondra refuses by name: the names `dialect_fns::OURS` lists, as calls)
@@ -1154,7 +1155,7 @@ fn row_in(e: &Expr) -> Result<Option<String>> {
 
 /// DuckDB's names for types Pondra has under another name (each DuckDB's own alias: DATETIME is TIMESTAMP, …), by their
 /// lower-cased name as sqlparser leaves it (a type it doesn't know is `Custom`).
-const DUCKDB_TYPES: &[(&str, &str)] = &[("datetime", "TIMESTAMP"), ("bpchar", "VARCHAR"), ("logical", "BOOLEAN"), ("int1", "TINYINT"), ("short", "SMALLINT"),
+const DUCKDB_TYPES: &[(&str, &str)] = &[("datetime", "TIMESTAMP(6)"), ("bpchar", "VARCHAR"), ("logical", "BOOLEAN"), ("int1", "TINYINT"), ("short", "SMALLINT"),
     ("long", "BIGINT"), ("utinyint", "TINYINT UNSIGNED"), ("usmallint", "SMALLINT UNSIGNED"), ("uinteger", "INT UNSIGNED"), ("ubigint", "BIGINT UNSIGNED"),
     ("timestamp_s", "TIMESTAMP(0)"), ("timestamp_ms", "TIMESTAMP(3)"), ("timestamp_ns", "TIMESTAMP(9)"), ("blob", "BYTEA"),
     ("varbinary", "BYTEA"), ("binary", "BYTEA")];
@@ -1215,7 +1216,11 @@ fn spell(t: &mut DataType) -> Result<()> {
         DataType::Custom(name, args) if args.is_empty() && name.to_string().eq_ignore_ascii_case("byteint") => Some(DataType::TinyInt(None)),
         // (DuckDB's names sqlparser reads as its own types, and the ones it leaves as written; Spark's and Snowflake's
         // TIMESTAMP_NTZ is TIMESTAMP too, nearly free and common in their DDL)
-        DataType::Datetime(p) | DataType::TimestampNtz(p) => Some(DataType::Timestamp(*p, TimezoneInfo::None)),
+        DataType::Datetime(p) | DataType::TimestampNtz(p) => Some(DataType::Timestamp(p.or(Some(6)), TimezoneInfo::None)),
+        // (a TIMESTAMP of no precision is microseconds, as Postgres's, DuckDB's and Spark's are and as a table keeps it:
+        // DataFusion reads it as nanoseconds, whose years end at 1677 and 2262, so '9999-12-31', an open version's end,
+        // was an overflow)
+        DataType::Timestamp(None, tz) => Some(DataType::Timestamp(Some(6), tz.clone())),
         DataType::Blob(_) | DataType::Binary(_) | DataType::Varbinary(_) => Some(DataType::Bytea),
         DataType::UTinyInt => Some(DataType::TinyIntUnsigned(None)),
         DataType::USmallInt => Some(DataType::SmallIntUnsigned(None)),
@@ -1259,7 +1264,8 @@ pub(crate) fn spelled(t: &str) -> Result<String> {
     let Ok(mut ty) = datatype(t) else { return Ok(t.to_string()) };
     let was = ty.clone();
     spell(&mut ty)?;
-    Ok(if ty == was { t.to_string() } else { ty.to_string() })
+    // (a TIMESTAMP of no precision is microseconds wherever the routine's text is read: kept as written)
+    Ok(if ty == was || matches!(was, DataType::Timestamp(None, _)) { t.to_string() } else { ty.to_string() })
 }
 
 /// The type `sql` names (`TIMESTAMP(3)`, `INT UNSIGNED`), as sqlparser reads it.
@@ -2631,7 +2637,14 @@ mod tests {
             let mut e = expr(sql).unwrap();
             expression(&mut e).map(|_| e.to_string())
         };
-        assert_eq!(call("CAST(x AS DATETIME)").unwrap(), "CAST(x AS TIMESTAMP)");
+        assert_eq!(call("CAST(x AS DATETIME)").unwrap(), "CAST(x AS TIMESTAMP(6))");
+        // (a TIMESTAMP of no precision is microseconds, as a table keeps it; one written keeps its own)
+        assert_eq!(call("CAST(x AS TIMESTAMP)").unwrap(), "CAST(x AS TIMESTAMP(6))");
+        assert_eq!(call("x::timestamptz").unwrap(), "x::TIMESTAMPTZ(6)");
+        assert_eq!(call("TIMESTAMP '9999-12-31'").unwrap(), "TIMESTAMP(6) '9999-12-31'");
+        assert_eq!(call("CAST(x AS TIMESTAMP(9))").unwrap(), "CAST(x AS TIMESTAMP(9))");
+        assert!(wanted("SELECT CAST(x AS TIMESTAMP) FROM t") && wanted("SELECT x::timestamptz FROM t") && wanted("SELECT TIMESTAMP '2026-01-01'"));
+        assert!(!wanted("SELECT timestamp FROM t"), "a column named so is no reason to parse");
         // (looked for only where a type stands: `year` or `money` as a column's name is no reason to parse)
         assert!(!wanted("SELECT year, long, short, money FROM t WHERE bit = 1"));
         assert!(wanted("SELECT CAST(x AS ubigint) FROM t") && wanted("SELECT x::Datetime FROM t") && wanted("SELECT DATETIME '2026-01-01 10:00'"));

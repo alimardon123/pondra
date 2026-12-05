@@ -17,7 +17,9 @@ without (a threshold nothing reaches). What this proves:
 
 A join whose build side is a few keys the planner can't see reports the bytes it shuffled: its probe side's rows are
 filtered by every member's build keys before they move (step 11.8). One after another, its probe step starts with them;
-at once (11.8b), they reach it while it runs, so only what it hasn't read or sent by then stays home.
+at once (11.8b), they reach it while it runs, and a probe step the plan expects four times its build side or more waits
+for them first (up to 10 s), so the rows that match none stay home either way. Past an in-list (20,000 keys), the keys
+go as a Bloom filter, which keeps those rows home too.
 
 Then once more with `PONDRA_BROADCAST_MB=1` (redesign step 11, piece 11.7): a join the plan shuffles
 both sides of (the options never collect a side), but whose filtered side comes out a few
@@ -34,6 +36,7 @@ from shuffle_spill import metrics
 RUNS = itertools.count()
 PLANTED = "a small side planned big"
 FILTERED = "a few build keys"
+MANY = "20,000 build keys"
 QUERIES = {
     "inner join": "SELECT count(*) AS n, sum(f.v * d.w) AS s FROM f JOIN d ON f.k = d.k",
     "LEFT JOIN": "SELECT count(*) AS n, count(d.w) AS m FROM f LEFT JOIN d ON f.k = d.k AND d.w < 50",
@@ -41,11 +44,14 @@ QUERIES = {
     "grouped by the key": "SELECT f.k, count(*) AS n FROM f JOIN d ON f.k = d.k GROUP BY f.k ORDER BY n DESC, f.k LIMIT 5",
     # (one side planned big, a slice of f, that comes out small: what step 11.7 sends whole after all; the last one)
     # (by k, which no slicing by ranges serves, and not the hot key 0, so the shuffled run isn't slow for that; 1,500 keys
-    # over all of k's range, too many for a join filter's list, so f's rows aren't filtered small first, step 11.8)
+    # over all of k's range, too many for a join filter's in-list; since 12-03 they filter f's rows as a Bloom filter)
     PLANTED: "SELECT count(*) AS n, sum(f.v) AS s FROM f JOIN (SELECT k FROM f WHERE (id * 7919) % 1000 < 30) g ON f.k = g.k WHERE f.k <> 0",
     # (a build side of 40 keys the planner can't see, spread over all of them and not the hot key 0: its merged keys
     # filter f's rows before they are shuffled, step 11.8)
     FILTERED: "SELECT count(*) AS n, sum(f.v) AS s FROM f JOIN (SELECT k FROM d WHERE (k * 7919) % 100000 BETWEEN 1 AND 40) g ON f.k = g.k",
+    # (20,000 of them: past an in-list's 128 KB, so they go as a Bloom filter, and a fifth of f's rows away from the hot
+    # key match one, a tenth of all; TPC-H q22's 63 K customers against 15 M orders, 12-03)
+    MANY: "SELECT count(*) AS n, sum(f.v) AS s FROM f JOIN (SELECT k FROM d WHERE (k * 7919) % 100000 BETWEEN 1 AND 20000) g ON f.k = g.k",
 }
 
 
@@ -120,11 +126,13 @@ def main():
     # (steps all at once unless PONDRA_DEBUG_STEPPED=1 steps them: run both ways, the answers and shares are the same)
     stepped = os.environ.get("PONDRA_DEBUG_STEPPED") == "1"
     checks["a join's probe side took every member's build keys as one filter"] = without["filters"] > 0
-    if stepped:  # (its probe step starts with them: at once they come while it runs, and how much they save is a race, 11.8b)
-        checks["a few build keys: the probe rows that match none stayed home"] = without["moved_mb"][FILTERED] < without["moved_mb"]["inner join"] / 10
+    # (its probe step starts with them; at once, it waits for them: `spmd::waits`)
+    checks["a few build keys: the probe rows that match none stayed home"] = without["moved_mb"][FILTERED] < without["moved_mb"]["inner join"] / 10
+    checks["20,000 build keys, as a Bloom filter: the probe rows that match none stayed home"] = without["moved_mb"][MANY] < without["moved_mb"]["inner join"] / 4
     result = {"rows": A.rows, "steps": "one after another" if stepped else "at once", "without": without, "shared_out": shared, "broadcast_after_all": late,
               "planted_secs": {"shuffled": without["spread_secs"][PLANTED], "broadcast after all": late["spread_secs"][PLANTED]},
-              "few_build_keys": {"moved_mb": without["moved_mb"][FILTERED], "secs": without["spread_secs"][FILTERED], "filters": without["filters"]}, "checks": checks, "ok": all(checks.values())}
+              "few_build_keys": {"moved_mb": without["moved_mb"][FILTERED], "secs": without["spread_secs"][FILTERED], "filters": without["filters"]},
+              "many_build_keys": {"moved_mb": without["moved_mb"][MANY], "secs": without["spread_secs"][MANY]}, "checks": checks, "ok": all(checks.values())}
     print(json.dumps(result, indent=1))
     sys.exit(0 if result["ok"] else 1)
 

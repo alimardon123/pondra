@@ -246,7 +246,7 @@ pub fn producers(name: &str) -> Vec<String> {
 }
 
 /// `CREATE MATERIALIZED VIEW … WITH (lateness = '10 seconds', idle = '1 minute') AS … EMIT FINAL`,
-/// `WITH (refresh = 'full', lag = '5 minutes')`, `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at)` or
+/// `WITH (refresh = 'full') SCHEDULE '5 minutes'`, `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at)` or
 /// `WITH (join = 'streams', time = 'ts', within_secs = 600)`, as `POST /views/{v}?…` takes them too;
 /// a view made before keeps the retired ones it was made with (`retired`). A materialized view's
 /// options (`options`).
@@ -269,6 +269,8 @@ pub struct Options {
     pub refresh: Option<Refresh>,
     /// `lag = '1 minute'`: a view that runs its query again runs at most once a lag.
     pub lag_secs: Option<u64>,
+    /// `SCHEDULE 'cron …'` or `AFTER task, …` (M17, `view_when.rs`): when it moves (`SCHEDULE '1 minute'` is a lag).
+    pub moves: crate::rerun::Moves,
     /// The plain views (`CREATE VIEW`) its query reads, written in (`create` finds them): what the view keeps as `View::from`.
     pub from: Vec<String>,
     /// Its query as written, when that differs from the one it runs (`create` sets it): what a plain view keeps as `View::written`.
@@ -339,7 +341,7 @@ pub async fn keep(lake: &Lake, name: &str, set: &[(String, String)], reset: &[St
 /// The options a user writes in a materialized view's `WITH (…)`, as the docs list them: the others `options` reads are
 /// its own (`emit`, from EMIT FINAL; `expect`, from its CONSTRAINTs) or retired (`retired`), kept for
 /// the views made with them.
-pub const WRITTEN: [&str; 11] = ["scd", "sequence_by", "delete_when", "track", "lateness", "idle", "refresh", "lag", "join", "time", "within_secs"];
+pub const WRITTEN: [&str; 10] = ["scd", "sequence_by", "delete_when", "track", "lateness", "idle", "refresh", "join", "time", "within_secs"];
 
 /// The option its list's `PRIMARY KEY (…)` gives (M10): not one a user writes in WITH.
 pub const KEY: &str = "__key";
@@ -365,6 +367,10 @@ pub fn retired(kv: &std::collections::BTreeMap<String, String>) -> Result<()> {
         let w = kv.get("window").map_or("w", |w| w.trim());
         return refused(format!("window and size_secs are retired: end the query EMIT FINAL, its window the GROUP BY's (SELECT date_bin(INTERVAL '{}', ts) AS {w}, count(*) AS n FROM t GROUP BY 1 EMIT FINAL), each window then written once, when it's over (lateness = '10 seconds' waits for late rows); without EMIT FINAL the view keeps each window's rows as they come", secs("size_secs", 60)));
     }
+    if let Some(l) = kv.get("lag") {
+        let l = crate::text::literal(l);
+        return refused(format!("lag is retired: when a view moves goes before AS, CREATE MATERIALIZED VIEW v SCHEDULE {l} AS … (M17)"));
+    }
     if kv.contains_key("expect") {
         return refused("expect is retired: name each check before AS: CREATE MATERIALIZED VIEW v (CONSTRAINT positive CHECK (amount > 0) ON VIOLATION DROP ROW) AS …".into());
     }
@@ -380,7 +386,7 @@ pub fn retired(kv: &std::collections::BTreeMap<String, String>) -> Result<()> {
 }
 
 pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Options> {
-    const KNOWN: [&str; 21] = ["lateness", "idle", "emit", "window", "size_secs", "slide_secs", "lateness_secs", "session", "gap_secs", "join", "time", "within_secs", "expect", "history", "sequence_by", "delete_when", "refresh", "lag", "scd", "track", KEY];
+    const KNOWN: [&str; 23] = ["lateness", "idle", "emit", "window", "size_secs", "slide_secs", "lateness_secs", "session", "gap_secs", "join", "time", "within_secs", "expect", "history", "sequence_by", "delete_when", "refresh", "lag", "scd", "track", KEY, "schedule", "after"];
     if let Some(k) = kv.keys().find(|k| !KNOWN.contains(&k.as_str())) {
         bail!("{k}: a materialized view's options are {}", WRITTEN.join(", "));
     }
@@ -420,7 +426,7 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
     let key = scd_key(kv)?.or_else(|| kv.get("history").cloned()); // (`history = 'id'`: a view made before M10)
     let history = key.map(|k| Ok::<_, anyhow::Error>(History {
         key: list(&k),
-        sequence_by: kv.get("sequence_by").map(|s| if s.starts_with('"') { crate::text::object_of(s) } else { s.clone() }).context("scd = 2 keeps each key's versions in an order: sequence_by = a column (a time, or a number that grows)")?,
+        sequence_by: kv.get("sequence_by").map(|s| crate::text::object_of(s.trim())).context("scd = 2 keeps each key's versions in an order: sequence_by = a column (a time, or a number that grows)")?,
         deletes: kv.contains_key("delete_when"),
     })).transpose()?;
     ensure!(history.is_some() || (!kv.contains_key("sequence_by") && !kv.contains_key("delete_when")), "sequence_by and delete_when go with a key: CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at) AS …");
@@ -431,9 +437,23 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
         Some(r) => bail!("refresh = '{r}': a view is kept current 'incremental' (from each write's rows), 'by key' (the groups they touch, worked out again) or 'full' (its query run whole again)"),
         None => None,
     };
-    let lag_secs = time("lag")?.filter(|&s| s > 0);
-    ensure!(lag_secs.is_none() || refresh != Some(Refresh::Incremental), "lag spaces out the runs of a view that runs its query again: an incremental view is current in each write's commit");
-    Ok(Options { emit, sessions, join, expect, history, delete_when: kv.get("delete_when").cloned(), once, lateness_secs, idle_secs, keep: None, refresh, lag_secs, from: vec![], written: None })
+    let mut lag_secs = time("lag")?.filter(|&s| s > 0); // (retired, `retired`: a view's DDL from another node may still say it)
+    // (`SCHEDULE '…'` and `AFTER …`, read before AS: `view_when.rs`)
+    let mut moves = crate::rerun::Moves { cron: None, after: kv.get("after").map(|a| a.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()).unwrap_or_default() };
+    if let Some(text) = kv.get("schedule") {
+        ensure!(lag_secs.is_none(), "SCHEDULE and lag say the same: give SCHEDULE '…' alone");
+        match crate::runs::every(text).map_err(|e| coded("22023", format!("SCHEDULE {}: {e:#}", crate::text::literal(text))))? {
+            crate::runs::Every::Seconds(s) => lag_secs = Some(s),
+            crate::runs::Every::Cron(..) => moves.cron = Some(text.trim().to_string()),
+        }
+    }
+    ensure!(moves.cron.is_none() && lag_secs.is_none() || moves.after.is_empty(), "SCHEDULE or AFTER: a view moves at a schedule's ticks or after tasks, not both");
+    if refresh == Some(Refresh::Incremental) {
+        if let Some(words) = moves.words(lag_secs) {
+            return Err(coded("0A000", format!("{words} moves a view that runs its query again: refresh = 'incremental' keeps it in each write's commit")));
+        }
+    }
+    Ok(Options { emit, sessions, join, expect, history, delete_when: kv.get("delete_when").cloned(), once, lateness_secs, idle_secs, keep: None, refresh, lag_secs, moves, from: vec![], written: None })
 }
 
 /// A view's key and SCD type (M10, approved 12-02 02:11): `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when
@@ -807,7 +827,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     if o.once {
         return crate::once::create(lake, name, sql, o, scope).await; // (`EMIT FINAL`)
     }
-    let Options { mut emit, sessions, join, expect, history, delete_when, keep, refresh, lag_secs, from, written: query_written, .. } = o;
+    let Options { mut emit, sessions, join, expect, history, delete_when, keep, refresh, lag_secs, moves, from, written: query_written, .. } = o;
     // (a history view's deletes: a column of its rows saying which versions end their key)
     let wrapped;
     let sql = match &delete_when {
@@ -824,7 +844,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         let onces = |o: &Option<Once>| o.as_ref().map(|o| (o.bucket.clone(), o.lateness_secs, o.idle_secs, o.hop.clone()));
         let kept = v.rerun.as_ref().map(|r| if r.full.is_some() { Refresh::Full } else { Refresh::ByKey }).unwrap_or(Refresh::Incremental);
         let same = (v.query() == sql || v.query() == as_written) && windows(&v.emit) == windows(&emit) && gaps(&v.sessions) == gaps(&sessions) && joins(&v.join) == joins(&join) && v.expect == expect && onces(&v.once) == onces(&keep)
-            && refresh.is_none_or(|r| r == kept) && v.rerun.as_ref().and_then(|r| r.lag_secs) == lag_secs;
+            && refresh.is_none_or(|r| r == kept) && v.rerun.as_ref().and_then(|r| r.lag_secs) == lag_secs && v.rerun.as_ref().map(|r| &r.moves).unwrap_or(&Default::default()) == &moves;
         ensure!(same, "view {name} already exists, with other SQL or options");
         return Ok(()); // (asked again, the same: a notebook cell run twice)
     }
@@ -858,7 +878,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     if let Some(j) = join {
         ensure!(emit.is_none(), "a view emits windows or joins streams, not both");
         ensure!(!partial, "{source} is a GROUP BY view, whose table keeps partial rows: streams are joined row by row, so make {name} from {source}'s own source");
-        ensure!(refresh.is_none() && lag_secs.is_none(), "a stream join pairs rows as they arrive: not by key or with a lag");
+        ensure!(refresh.is_none() && lag_secs.is_none() && moves.is_empty(), "a stream join pairs rows as they arrive: not by key, with a lag or on a schedule");
         return create_join(lake, name, sql, source, j, from, query_written, scope).await;
     }
     let planned = crate::sys::planned(sql)?;
@@ -871,7 +891,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     // Its query run again (ADR-056, ADR-059) when asked, or when the rows alone can't keep it: by
     // key when it can be (`median`, …), else whole (`ORDER BY … LIMIT`, a window, `now()`, …).
     let plain = emit.is_none() && keep.is_none() && history.is_none() && expect.is_empty();
-    let rerun = |how: crate::rerun::How, why: Option<String>| crate::rerun::create(lake, name, written, &source, &src, upstream.as_ref(), &plan, how, why, lag_secs, from.clone(), query_written.clone(), scope);
+    let rerun = |how: crate::rerun::How, why: Option<String>| crate::rerun::create(lake, name, written, &source, &src, upstream.as_ref(), &plan, how, why, lag_secs, moves.clone(), from.clone(), query_written.clone(), scope);
     let whole = |why: String| rerun(crate::rerun::How::Full, Some(format!("{why}: the whole query is run again")));
     if let Some(how) = refresh.filter(|r| *r != Refresh::Incremental) {
         ensure!(plain, "a view that runs its query again writes its rows as it works them out: not with windows, EMIT FINAL, history or checks");
@@ -935,7 +955,10 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
             },
         };
     }
-    ensure!(lag_secs.is_none(), "lag spaces out the runs of a view that runs its query again: {name} is kept from each write's rows, in its commit (refresh = 'full' runs it again instead)");
+    if let Some(words) = moves.words(lag_secs) {
+        // (M17: one kept from the change holds still on a schedule once the lake's versions are its kept state, step 11)
+        return Err(coded("0A000", format!("{words}: {name} is kept from each write's rows, in its commit, so it moves with them (a schedule for such a view comes in a later release); refresh = 'full' runs its query again on that schedule instead")));
+    }
     let sql = sql.as_str();
     let columns = typed(&plan)?;
     if let Some((c, _)) = columns.iter().find(|(c, _)| crate::text::NAMES.contains(&c.as_str())) {
@@ -2810,6 +2833,7 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, scope: &crate::rights
         ("kind", s(&|i, _| Some(kinds[i].to_string()))),
         ("refresh", s(&|_, (_, v)| Some(v.rerun.as_ref().map_or("incremental", |r| if r.full.is_some() { "full" } else { "by key" }).to_string()))),
         ("reason", s(&|_, (_, v)| v.rerun.as_ref().map(|b| b.reason.clone()))),
+        ("moves", s(&|_, (_, v)| v.rerun.as_ref().and_then(|b| b.moves.words(b.lag_secs)))), // (SCHEDULE '…' or AFTER …: M17)
         ("reads", s(&|_, (_, v)| code_for_caller(scope, || reads(v)).flatten())),
         ("checks", std::sync::Arc::new(views.iter().map(|(_, v)| v.expect.len() as i64).collect::<Int64Array>())),
         ("late_rows", std::sync::Arc::new(views.iter().map(|(_, v)| (v.once.is_some() || v.matches.is_some()).then(|| late(v))).collect::<Int64Array>())),
@@ -2859,16 +2883,22 @@ mod tests {
         assert!(said(&[("gap_secs", "30")]).contains("SESSION(ts, INTERVAL '30 seconds')"));
         assert!(said(&[("lateness_secs", "10")]).contains("lateness = '10 seconds'"));
         assert!(said(&[("expect", "[]")]).contains("CONSTRAINT positive CHECK (amount > 0) ON VIOLATION DROP ROW"));
+        assert!(said(&[("refresh", "full"), ("lag", "5 minutes")]).contains("SCHEDULE '5 minutes' AS"), "lag is a schedule (M17)");
         let e = retired(&kv(&[("window", "w")])).unwrap_err();
         assert_eq!(e.chain().find_map(|c| c.downcast_ref::<crate::codes::Coded>()).map(|c| c.0), Some("0A000"));
         let sliding = said(&[("window", "w"), ("size_secs", "300"), ("slide_secs", "60")]);
         assert!(sliding.contains("HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL") && sliding.contains("window_start AS w"), "{sliding}");
-        for fine in [&[("lateness", "10 seconds"), ("idle", "1 minute")][..], &[("refresh", "full"), ("lag", "5 minutes")]] {
+        for fine in [&[("lateness", "10 seconds"), ("idle", "1 minute")][..], &[("refresh", "full")]] {
             assert_eq!(said(fine), "", "{fine:?}");
         }
         let old = options(&kv(&[("window", "w"), ("size_secs", "60"), ("lateness_secs", "10")])).unwrap();
         assert!(old.emit.is_some_and(|e| (e.size_secs, e.lateness_secs) == (60, 10)) && options(&kv(&[("session", "ts")])).unwrap().sessions.is_some());
-        assert!(format!("{:#}", options(&kv(&[("windw", "w")])).err().unwrap()).contains("options are scd, sequence_by, delete_when, track, lateness, idle, refresh, lag"));
+        assert!(format!("{:#}", options(&kv(&[("windw", "w")])).err().unwrap()).contains("options are scd, sequence_by, delete_when, track, lateness, idle, refresh, join"));
+        assert_eq!(options(&kv(&[("refresh", "full"), ("lag", "5 minutes")])).unwrap().lag_secs, Some(300), "a view made with lag still reads it");
+        let cron = options(&kv(&[("refresh", "full"), ("schedule", "cron 0 2 * * * UTC")])).unwrap();
+        assert_eq!((cron.lag_secs, cron.moves.cron.as_deref()), (None, Some("cron 0 2 * * * UTC")));
+        assert_eq!(options(&kv(&[("schedule", "90 seconds")])).unwrap().lag_secs, Some(90));
+        assert_eq!(options(&kv(&[("after", "load, nightly.prep")])).unwrap().moves.after, ["load", "nightly.prep"]);
     }
 
     /// M10: a view's PRIMARY KEY comes out of its list beside its checks, and with scd = 2 and sequence_by keeps every version
@@ -2884,6 +2914,7 @@ mod tests {
         let h = options(&kv(&[(KEY, "id, region"), ("scd", "2"), ("sequence_by", "at"), ("delete_when", "op = 'D'")])).unwrap().history.unwrap();
         assert_eq!((h.key, h.sequence_by.as_str(), h.deletes), (vec!["id".to_string(), "region".to_string()], "at", true));
         assert_eq!(options(&kv(&[(KEY, "id"), ("scd", "2"), ("sequence_by", "\"At\"")])).unwrap().history.unwrap().sequence_by, "At", "a name in quotes");
+        assert_eq!(options(&kv(&[(KEY, "id"), ("scd", "2"), ("sequence_by", "At")])).unwrap().history.unwrap().sequence_by, "at", "one without, as SQL reads it (12-04 audit L6)");
         let old = options(&kv(&[("history", "id"), ("sequence_by", "at")])).unwrap().history.unwrap();
         assert_eq!(old.key, ["id"], "a view made with history = 'id' is read as before");
         let code = |pairs: &[(&str, &str)]| {

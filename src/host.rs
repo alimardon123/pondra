@@ -60,7 +60,13 @@ impl Host for Asking {
         // (only the views the asker may read: one it may not is no view with measures to it, so a read of it, a
         // `pondra.measures` or a `pondra.rows_behind` of it is answered as any read of it is, 42P01 or 42501, and never
         // rewritten over its tables, which would show its measures and rows its own rights hide: 12-02 audit M1)
-        Ok(Arc::new(all.iter().filter(|(name, _)| self.scope.sees(crate::rights::Object::Table(name))).map(|(k, d)| (k.clone(), d.clone())).collect()))
+        // (an attached lake's, `l.v` or `l.s.v`, by grants naming it as its reads ask, `Scope::sees_named`: 12-04 audit L4)
+        let attached: Vec<String> = self.lake.attached.read().unwrap().iter().map(|(n, _)| format!("{n}.")).collect();
+        let sees = |name: &str| match attached.iter().find_map(|a| name.strip_prefix(a.as_str()).map(|v| (a, v))) {
+            Some((a, v)) => self.scope.sees_named(&format!("{a}{}", v.strip_prefix("public.").unwrap_or(v))), // (`l.public.v` is `l.v`)
+            None => self.scope.sees(crate::rights::Object::Table(name)),
+        };
+        Ok(Arc::new(all.iter().filter(|(name, _)| sees(name)).map(|(k, d)| (k.clone(), d.clone())).collect()))
     }
 
     async fn relation(&self, name: &str) -> Option<Relation<Self>> {
