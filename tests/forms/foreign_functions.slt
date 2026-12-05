@@ -1,0 +1,112 @@
+# Other databases' function names, the same on every form (pcli1202 C3): each one Pondra has under another name is
+# written as it (dialect_fns.rs), each it has no word for is refused naming what to write, and an unknown name's hint
+# comes from text::nearest, never from a guess across meaning (`len` was `ln`).
+
+# SQL Server, MySQL, Snowflake, Spark, Polars and DuckDB names written as Pondra's
+query I
+SELECT len('abc')
+----
+3
+
+query TT
+SELECT lcase('AbC'), ucase('abc')
+----
+abc ABC
+
+query T
+SELECT mid('abcdef', 2, 3)
+----
+bcd
+
+query I
+SELECT locate('c', 'abcd')
+----
+3
+
+query T
+SELECT replicate('ab', 3)
+----
+ababab
+
+query I
+SELECT CAST(square(4) AS BIGINT)
+----
+16
+
+query R
+SELECT truncate(CAST(1.555 AS DOUBLE), 2)
+----
+1.55
+
+query III
+SELECT length(newid()), length(generate_uuid()), length(uuid_string())
+----
+36 36 36
+
+query BBB
+SELECT startswith('abc', 'ab'), endswith('abc', 'bc'), rlike('abc', 'b.')
+----
+true true true
+
+query I
+SELECT editdistance('kitten', 'sitting')
+----
+3
+
+query T
+SELECT to_varchar(12)
+----
+12
+
+query II
+SELECT div0(1, 0), div0(6, 3)
+----
+0 2
+
+query T
+SELECT dayname(DATE '2024-01-01')
+----
+Monday
+
+query I
+SELECT n_unique(x) FROM (VALUES (1), (1), (2)) AS t(x)
+----
+2
+
+query IIIII
+SELECT charindex('b', 'abc'), isnull(NULL, 1), iff(true, 1, 2), nvl(NULL, 1), instr('abc', 'b')
+----
+2 1 1 1 2
+
+# Names Pondra has no word for: refused, naming what to write
+statement error 42883 write octet_length
+SELECT datalength('abc')
+
+statement error 42883 write overlay
+SELECT stuff('abc', 1, 1, 'x')
+
+statement error 42883 write regexp_instr
+SELECT patindex('%b%', 'abc')
+
+statement error 42883 write to_char
+SELECT datename(month, DATE '2024-01-01')
+
+statement error 42883 write regexp_extract
+SELECT regexp_substr('abc', 'b')
+
+statement error 42883 write regexp_like
+SELECT regexp_contains('abc', 'b')
+
+# A name mistyped: the one it was meant to be
+statement error 42883 Did you mean 'length'
+SELECT lenght('abc')
+
+statement error 42883 Did you mean 'count'
+SELECT cuont(1)
+
+statement error 42883 Did you mean 'substring'
+SELECT substirng('abc', 1, 1)
+
+# A column mistyped: named as a query writes it
+statement error 42703 Did you mean 'category'
+SELECT categry FROM (SELECT 1 AS category) AS s

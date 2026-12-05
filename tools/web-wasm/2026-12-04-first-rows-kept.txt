@@ -1,0 +1,6 @@
++40_356
+
+Each key's first rows, and a top N, kept from the change while rows are only added (#1179): the view's
+plan read as first rows per key, kept as a merge of its own, and the code that reworks a key when a row
+can't simply be added. Measured on CI: the module is 62,847,703 wasm bytes on this branch, against
+main's 62,807,347.

@@ -4,7 +4,7 @@
 //! added there is found as soon as its lister yields it.
 
 use crate::text::{join, PUBLIC};
-use crate::objects::{expect_sql, ident, kind, lakes, list, list_sql, name_sql, sql_type, Object, PARTS, PATTERNS, all_kinds, publishers};
+use crate::objects::{expect_sql, ident, kind, lakes, list, list_sql, name_sql, Object, PARTS, PATTERNS, all_kinds, publishers};
 use crate::store::{table_key, Lake};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::prelude::SessionContext;
@@ -270,7 +270,7 @@ fn session_for<'a>(lake: &'a Lake, views: &'a [String], scope: &'a crate::rights
 fn columns_in<'a>(ctx: &'a SessionContext, named: &'a str) -> BoxFuture<'a, Result<Vec<(String, String)>>> {
     Box::pin(async move {
         let df = crate::engine::sql(ctx, &format!("SELECT * FROM {named} LIMIT 0")).await?;
-        Ok(crate::query::run_schema(ctx, df.logical_plan())?.fields().iter().map(|f| (f.name().clone(), sql_type(&f.data_type().to_string()))).collect())
+        Ok(crate::query::run_schema(ctx, df.logical_plan())?.fields().iter().map(|f| (f.name().clone(), crate::answer::sql_name(f.data_type()))).collect())
     })
 }
 
