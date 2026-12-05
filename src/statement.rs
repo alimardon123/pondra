@@ -69,9 +69,14 @@ async fn run_in(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Take
     let read = in_its_language(crate::set::language(), &mut req)?; // (phase 1: the session's language read once, as the request arrives; what follows reads Pondra's SQL)
     Ok(match ran(app, req, how, who, takes, !read).await? {
         Ran::Plain(answer) => answer,
-        Ran::Script(whole) => Some(match whole.status.said {
-            Some(v) => crate::answer::Answer::done(v),
-            None => written(whole.rows, takes, &app.lake)?.1, // (a script's last rows, as its door takes a query's)
+        // (a script's last answer as it said it, its status whole (kind, transaction), for a taker of rows; a door that
+        // takes a format as before)
+        Ran::Script(whole) => Some(match takes {
+            Takes::Rows | Takes::KeptRows => whole.answer(),
+            _ => match whole.status.said {
+                Some(v) => crate::answer::Answer::done(v),
+                None => written(whole.rows, takes, &app.lake)?.1, // (a script's last rows, as its door takes a query's)
+            },
         }),
     })
 }

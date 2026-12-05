@@ -1245,7 +1245,7 @@ mod asked {
             let part = part(&app.lake, name, r).await?;
             let (text, w) = (sql.to_string(), words.clone());
             let answer = tokio::task::spawn_blocking(move || part.statement(&w, &text, crate::wasm::Limits::now())).await??;
-            answered(app, name, r, &words, sql, answer, who, job).await.map(Some)
+            answered(app, name, r, &words, sql, answer, who, job).await.map(|a| Some(a.kinded(crate::answer::Kind::new(words.clone()), None)))
         })
     }
 }

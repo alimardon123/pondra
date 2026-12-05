@@ -896,9 +896,13 @@ async fn one_in(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<A
     let by = who.by.clone(); // (its log lines' and history's: `audit::statement`)
     if let Some(word) = crate::text::control(sql) {
         // BEGIN, COMMIT, ROLLBACK: the session's transaction (ADR-036 §5)
-        let (tag, warning) = crate::audit::statement(app, by.as_ref(), sql, Box::pin(crate::txn::command(app, word, sql))).await?; // (on the heap: procedures call procedures deep)
+        let answer = crate::audit::statement(app, by.as_ref(), sql, Box::pin(crate::txn::command(app, word, sql))).await; // (on the heap: procedures call procedures deep)
+        crate::cursors::sweep(); // (a COMMIT or ROLLBACK ends the cursors without HOLD: their answers go now, refused or not)
+        let (tag, warning) = answer?;
         warning.iter().for_each(|w| heard(crate::answer::Notice::warning(w.clone())));
-        return Ok(Answer::done(j!({"transaction": tag.to_lowercase()})));
+        let mut done = crate::answer::Whole::done(j!({"transaction": tag.to_lowercase()}));
+        (done.status.kind, done.status.txn) = (Some(crate::answer::Kind::new(tag)), crate::txn::word_change(word));
+        return Ok(done.answer());
     }
     let shows = who.scope.shows_code(); // (a failed transaction's words, as its caller is told them)
     // (the gate runs inside the audited statement, so a refusal there is audited and fails the transaction too: a write
@@ -922,39 +926,44 @@ async fn one_or_locked(app: &App, sql: &str, who: Who, job: Option<String>) -> R
     }
 }
 
+/// A statement that runs code (a CALL, a script's block, START CALL, EXECUTE TASK) is a CALL to its caller, whatever its
+/// body's last statement was.
+fn called(answer: Answer) -> Answer { answer.kinded(crate::answer::Kind::new("CALL"), None) }
+
 pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
     if let Some(cmd) = crate::cursors::of(sql) {
         // DECLARE, FETCH, MOVE, CLOSE: the session's cursors (cursors.rs). Before the script's check: DECLARE reads as one.
         return Ok(match crate::cursors::run(app, cmd?, who.role, &who.scope).await? {
-            crate::cursors::Answer::Rows(batches) => Answer::rows(batches),
-            crate::cursors::Answer::Done(kind, rows) => Answer::done(j!({"command": kind.tag(rows)})),
+            crate::cursors::Answer::Rows(batches) => Answer::rows(batches).kinded(crate::answer::Kind::new("FETCH"), None),
+            crate::cursors::Answer::Done(kind, rows) => Answer::done(j!({"command": kind.tag(rows)})).kinded(kind, rows),
         });
     }
     if crate::script::is(sql) {
-        return Box::pin(crate::script::run(app, sql, &HashMap::new(), who, job)).await; // (a block, a branch, a loop, PRINT…: ADR-045)
+        return Ok(called(Box::pin(crate::script::run(app, sql, &HashMap::new(), who, job)).await?)); // (a block, a branch, a loop, PRINT…: ADR-045)
     }
     if let Some(c) = crate::vars::change(sql) {
-        return Box::pin(crate::vars::apply(app, c, &who.scope)).await; // (DECLARE $day …, $day = …: the scope's variable)
+        let kind = c.kind();
+        return Box::pin(crate::vars::apply(app, c, &who.scope)).await.map(|a| a.kinded(kind, None)); // (DECLARE $day …, $day = …: the scope's variable)
     }
     if crate::write::checkpoint(sql) {
         crate::rights::may_as(who.role, crate::rights::Action::Write, crate::rights::Object::Lake)?;
-        return Ok(Answer::done(app.checkpoint().await?));
+        return Ok(Answer::done(app.checkpoint().await?).kinded(crate::answer::Kind::new("CHECKPOINT"), None));
     }
     if let Some((name, args)) = call_of(sql) {
-        if crate::workspace::is_run(&name) {
-            return Box::pin(crate::workspace::run(app, &args, who, job, None)).await; // (a file of the lake's: ADR-033)
-        }
-        if crate::apply::is_own(&name) {
-            return Box::pin(crate::apply::call(app, &name, &args, who)).await; // (a project in the workspace, planned or applied: ADR-047 §4)
-        }
-        if crate::git::is_own(&name) {
-            return Box::pin(crate::git::call(app, &name, &args, who)).await; // (a Git folder of the workspace: ADR-060 §8)
-        }
-        let (local, r, row) = Box::pin(prepared(app, &name, &args, who.clone())).await?;
-        return Box::pin(run(app, local, r, row, who, job, None)).await;
+        let answer = if crate::workspace::is_run(&name) {
+            Box::pin(crate::workspace::run(app, &args, who, job, None)).await // (a file of the lake's: ADR-033)
+        } else if crate::apply::is_own(&name) {
+            Box::pin(crate::apply::call(app, &name, &args, who)).await // (a project in the workspace, planned or applied: ADR-047 §4)
+        } else if crate::git::is_own(&name) {
+            Box::pin(crate::git::call(app, &name, &args, who)).await // (a Git folder of the workspace: ADR-060 §8)
+        } else {
+            let (local, r, row) = Box::pin(prepared(app, &name, &args, who.clone())).await?;
+            Box::pin(run(app, local, r, row, who, job, None)).await
+        };
+        return Ok(called(answer?));
     }
     if let Some((name, args, column)) = start_of(sql) {
-        return start(app, &name, &args, &column, who, job).await;
+        return Ok(called(start(app, &name, &args, &column, who, job).await?));
     }
     if let Some((language, body)) = do_of(sql) {
         // A procedure made, called once and forgotten, as its caller: an admin's, as making one is.
@@ -965,18 +974,18 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
             l => bail!("DO LANGUAGE {l}: Pondra's code blocks are LANGUAGE python (a console's Python cell) or LANGUAGE sql"),
         };
         let none = RecordBatch::try_new_with_options(Arc::new(datafusion::arrow::datatypes::Schema::empty()), vec![], &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)))?;
-        return Box::pin(run(app, "do".into(), r, none, who, job, None)).await;
+        return Ok(Box::pin(run(app, "do".into(), r, none, who, job, None)).await?.kinded(crate::answer::Kind::new("DO"), None));
     }
     if let Some((name, args)) = crate::runs::execute_of(sql) {
-        return Box::pin(crate::runs::execute(app, name, args, who)).await; // (EXECUTE TASK: a tick now, ADR-045)
+        return Ok(called(Box::pin(crate::runs::execute(app, name, args, who)).await?)); // (EXECUTE TASK: a tick now, ADR-045)
     }
     if let Some(name) = crate::rerun::refresh_of(sql) {
-        return Box::pin(crate::rerun::refresh(app, &name?, who)).await; // (REFRESH MATERIALIZED VIEW: a run now, M17)
+        return Ok(Box::pin(crate::rerun::refresh(app, &name?, who)).await?.kinded(crate::answer::Kind::new("REFRESH MATERIALIZED VIEW"), None)); // (REFRESH MATERIALIZED VIEW: a run now, M17)
     }
     if crate::set::is(sql) {
         // SET, RESET, PREPARE, EXECUTE, DEALLOCATE: the session's (round 31)
         return match Box::pin(crate::set::statement(&app.lake, sql, &who.scope)).await? {
-            crate::set::Done::Said(kind) => Ok(Answer::done(j!({"command": kind.words()}))),
+            crate::set::Done::Said(kind) => Ok(Answer::done(j!({"command": kind.words()})).kinded(kind, None)),
             crate::set::Done::Run(sql) => {
                 let sql = expand(&app.lake, &sql, &who.scope).await?; // (as if sent: a `pondra.diff_steps` call its PREPARE left is answered in this statement, `diff::rewrite`)
                 Box::pin(one_of(app, &sql, who, job)).await
@@ -987,14 +996,19 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
         return Box::pin(run_steps(app, steps, who, job)).await; // (several statements: an ALTER's actions, a DROP's views)
     }
     if let Some(w) = crate::with_writes::of(sql) {
-        return Box::pin(crate::with_writes::run(app, &w?, who, job)).await; // (a WITH that writes: its writes in one transaction, then its answer)
+        let w = w?;
+        let kind = w.kind();
+        return Box::pin(crate::with_writes::run(app, &w, who, job)).await.map(|a| a.kinded(kind, None)); // (a WITH that writes: its writes in one transaction, then its answer)
     }
     if let Some(r) = crate::returning::of(sql) {
-        return Ok(Answer::rows(vec![Box::pin(crate::returning::run(app, &r, who.role, who.files, &who.asker(), job)).await?])); // (INSERT … RETURNING: the rows it wrote)
+        let kind = r.kind();
+        return Ok(Answer::rows(vec![Box::pin(crate::returning::run(app, &r, who.role, who.files, &who.asker(), job)).await?]).kinded(kind, None)); // (INSERT … RETURNING: the rows it wrote)
     }
     if let Some(stmt) = crate::write::parse(sql) {
         crate::rights::may_run(who.role, &stmt)?;
-        return Ok(Answer::done(crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?));
+        crate::history::parsed(&stmt); // (as pg.rs's `run` does: the history writer then doesn't parse the text again)
+        let kind = stmt.kind(sql);
+        return Ok(Answer::done(crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?).kinded(kind, None));
     }
     if let Some(answer) = Box::pin(crate::statements::installed(app, sql, &who, job.clone())).await? {
         return Ok(answer); // (a statement a lake's installed extension adds, none of the core's: step 15-5)
