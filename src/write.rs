@@ -700,6 +700,22 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     if let Some(s) = crate::facts::parse(sql) {
         return Some(s);
     }
+    // CREATE MATERIALIZED VIEW v … SCHEDULE '…' | AFTER task, … AS: when it moves (M17), which the parser doesn't take.
+    const MOVES: &str = "CREATE MATERIALIZED VIEW v SCHEDULE '1 minute' | AFTER task AS SELECT …";
+    match crate::view_when::strip(sql) {
+        Ok(Some((rest, when))) => {
+            return Some(match parse(&rest) {
+                Some(Stmt::Ddl(mut d)) if d.len() == 1 => match when.iter().all(|(k, v)| expect_in(&mut d[0], k, v)) { // (`view_when::strip`'s options)
+                    true => Stmt::Ddl(d),
+                    false => Stmt::Invalid(MOVES.into()),
+                },
+                Some(Stmt::Ddl(_)) | None => Stmt::Invalid(MOVES.into()),
+                Some(other) => other,
+            });
+        }
+        Ok(None) => {}
+        Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
+    }
     // CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…) ON VIOLATION DROP ROW, …): its
     // expectations (ADR-036 §2), which the parser doesn't take.
     match crate::views::constraints(sql) {
@@ -941,7 +957,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             Stmt::Ddl(vec![unless(v.if_not_exists, &name, "relation", Ddl::CreateView { name: name.clone(), sql, replace: v.or_replace, facts: None, text, about })])
         }
         Statement::CreateDatabase { db_name, if_not_exists, location, clone, .. } => {
-            let clone = clone.map(|c| crate::branch::CloneOf { from: object(&c).to_lowercase(), schemas: vec![], data: true, owner: None });
+            let clone = clone.map(|c| crate::branch::CloneOf { from: object(&c).to_lowercase(), schemas: vec![], data: true, owner: None, agent: None });
             Stmt::Ddl(vec![Ddl::CreateDatabase { name: object(&db_name).to_lowercase(), if_not_exists, dir: location, clone }])
         }
         Statement::DetachDuckDBDatabase { if_exists, database_alias, .. } => Stmt::Ddl(vec![Ddl::Detach { name: ident(&database_alias), if_exists }]),
@@ -2989,6 +3005,7 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
     let (lake, lock) = (&app.lake, app.seq.is_some().then_some(&*app.lock));
     let mut out = j!({});
     for mut d in ddls {
+        crate::attach_at::into(lake, &d).await?; // (`DROP TABLE nov1.t`, a database at a moment's: 25006, not "no table")
         crate::branch::door(lake, &mut d, by).await?;
         out = match &d {
             crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => crate::backup::statement(lake, lock, d.clone(), &by.scope).await?,

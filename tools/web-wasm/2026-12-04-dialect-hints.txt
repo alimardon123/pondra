@@ -1,0 +1,3 @@
++14000
+Dialect functions under their Pondra names and hints that name the fix (dialect_fns::hinted, text::nearest): 13,140 wasm
+bytes measured by the train's web job for #1163 against main (62,834,007 with main at 62,820,867).

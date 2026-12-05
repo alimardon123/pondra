@@ -90,6 +90,7 @@ files catalog
 
 # engine: request, statements, rights, planning and running, writes, follow, the runner and its jobs
 adopt engine
+agent engine
 app engine
 asof engine
 audit engine
@@ -172,6 +173,7 @@ page_records engine
 pages engine
 panics engine
 past engine
+attach_at engine
 past_names engine
 view_check engine
 path engine
@@ -198,6 +200,7 @@ join_filters engine
 skew engine
 spill engine
 node_metrics engine
+each_node engine
 spmd engine
 statement engine
 statements engine
@@ -216,6 +219,7 @@ undrop engine
 users engine
 vars engine
 views engine
+view_when engine
 with_writes engine
 write engine
 writer engine
