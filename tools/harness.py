@@ -28918,6 +28918,24 @@ def sparksql():
         and an["spark.sql"] == [[1, 3, 3, None, None, None, None, "b"]] and an["F"] == [[1, 3, 3]] \
         and all(w in e for w, e in zip(["INVALID_ARRAY_INDEX_IN_ELEMENT_AT", "INVALID_ARRAY_INDEX", "INVALID_INDEX_OF_ZERO", "INVALID_ARRAY_INDEX", "ARITHMETIC_OVERFLOW",
                                          "[INVALID_ARRAY_INDEX] The index 4 is out of bounds", "out of memory: sequence's 2000000000 elements"], an["errors"])) and an["errors"][5].startswith("400") and len(an["errors"]) == 7
+    # (ANSI arithmetic, as Spark 4 runs it: + - * and unary - of whole numbers raise where they overflow, where DataFusion's wrapped round, and a sum of BIGINTs raises grouped or not (12-04 audit M5))
+    ov = spark.createDataFrame([(9223372036854775807, 1), (1, 1), (5, 2)], ["x", "k"])
+    fit = spark.createDataFrame([(41,)], ["x"])
+    least = spark.createDataFrame([(-9223372036854775808,)], ["x"])
+    got["ansi arithmetic"] = {
+        "spark.sql": _raises_text(lambda: spark.sql("SELECT 9223372036854775807L + 1L AS x").collect()),
+        "plus": _raises_text(lambda: ov.select(F.col("x") + 1).collect()),
+        "sum": _raises_text(lambda: ov.select(F.sum("x")).collect()),
+        "groupBy": _raises_text(lambda: ov.groupBy("k").sum("x").collect()),
+        "negative": _raises_text(lambda: least.select(-F.col("x")).collect()),
+        "fits": [list(r) for r in fit.select(F.col("x") + 1).collect()],
+        "fits sum": [list(r) for r in fit.select(F.sum("x")).collect()],
+        "fits name": fit.select(F.col("x") + 1).columns,
+    }
+    ar = got["ansi arithmetic"]
+    checks["ANSI arithmetic, as Spark 4's: + - * and a unary minus of whole numbers raise ARITHMETIC_OVERFLOW where they overflow (spark.sql's, F's and a grouped sum's alike, and a sum of BIGINTs over a group raises), where a value that fits is right under its column name (x + 1) (12-04 audit M5)"] = \
+        all("ARITHMETIC_OVERFLOW" in ar[k] for k in ("spark.sql", "plus", "sum", "groupBy", "negative")) \
+        and ar["fits"] == [[42]] and ar["fits sum"] == [[41]] and ar["fits name"] == ["(x + 1)"]
     # (Spark's sentences: each sentence an array of its words, as Java's breaks find them)
     st = spark.createDataFrame([("Hi there! How are you? I'm fine.",), ("It cost 1,000.50 dollars. e.g. this runs on",), (None,)], ["s"])
     got["sentences"] = tried(lambda: {
@@ -29083,6 +29101,7 @@ def sparksql():
     # (the session's time zone, as Spark's: text and parts read in it, an instant's fields, format, date and row in it, its
     # epoch counts its own; in the spring gap a time moves past it and in the autumn overlap it is the earlier, as Java's)
     def zoned():
+        import datetime
         was, SparkSession._active = SparkSession._active, spark  # (F's functions read the active session's zone, as PySpark's)
         spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
         try:
@@ -29122,6 +29141,9 @@ def sparksql():
                              ts2.filter(F.col("ts").between("2024-03-01", "2024-03-02")).count(), ts2.filter("ts >= DATE '2024-03-01'").count(),
                              ts2.filter(F.col("ts").isin("2024-03-01 00:30:00")).count()],
                 "F's cast": spark.range(1).select(F.lit(5).cast("string")).collect()[0][0],
+                # (a timestamp inside a struct or an array is walled in the session's zone too, as a shown row reads it)
+                "nested": [spark.sql("SELECT named_struct('t', TIMESTAMP '2024-01-01 10:00:00') AS s").collect()[0].s.t,
+                           spark.sql("SELECT array(TIMESTAMP '2024-01-01 10:00:00') AS a").collect()[0].a[0]],
             }
         finally:
             spark.sql("DROP TABLE IF EXISTS zone_writes")
@@ -29137,6 +29159,8 @@ def sparksql():
         and sz["from_unixtime"] == ["2015-04-08 00:00:00"] and sz["unix_timestamp"] == [1428476400] \
         and sz["make_timestamp"] == ["2014-12-27 21:30:45.887000", "2014-12-28 06:30:45.887000"] \
         and sz["a date cast"] == ["2015-07-22", "2021-03-14", "2021-11-07"]
+    checks["in the session's time zone (America/Los_Angeles) a timestamp inside a struct or an array is its wall-clock time too: TIMESTAMP '2024-01-01 10:00:00' in a struct and in an array reads 10:00 (its instant is 18:00 UTC)"] = \
+        isinstance(sz, dict) and [str(t) for t in sz["nested"]] == ["2024-01-01 10:00:00", "2024-01-01 10:00:00"]
     checks["Spark SQL text (spark.sql, F.expr, selectExpr, a filter's text) reads the session's time zone as F does: text, a TIMESTAMP literal and make_timestamp's parts in it, an instant's hour, format, date, date_trunc and row its wall-clock time there, current_date its today; a number cast to text is its digits in F too (12-02 audit H2)"] = \
         isinstance(sz, dict) and sz["spark.sql"] == [[1437584400, 10, "2015-07-22 10:00", "2015-07-22", "2015-07-22 00:00:00", "2015-07-22 10:00:00"],
                                                      [1615717800, 3, "2021-03-14 03:30", "2021-03-14", "2021-03-14 00:00:00", "2021-03-14 03:30:00"],
