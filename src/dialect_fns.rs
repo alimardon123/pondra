@@ -128,13 +128,19 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("ucase", 1) => format!("upper({})", a[0]),
         // (MySQL's: a start below 0 counts from the end, `mid('Sakila', -3)` is 'ila'; one before the first character, or 0,
         // gives ''; a length below 0 gives '' too. Postgres's substr reads a start below 1 as cutting the length: 12-05 audit M7)
+        // (MySQL answers NULL when any argument is NULL: `mid(s, NULL)`, `mid(NULL, -3)`, `mid('abc', 1, NULL)`; greatest
+        // skips a NULL length, so the lead WHEN is what makes it NULL, 12-06 audit M1)
         ("mid", 2 | 3) => {
             let (s, p) = (&a[0], &a[1]);
             let take = |from: String| match a.get(2) {
                 Some(n) => format!("substr({s}, {from}, greatest({n}, 0))"),
                 None => format!("substr({s}, {from})"),
             };
-            format!("CASE WHEN {p} > 0 THEN {} WHEN -({p}) <= char_length({s}) AND {p} < 0 THEN {} ELSE '' END", take(p.to_string()), take(format!("char_length({s}) + ({p}) + 1")))
+            let null = match a.get(2) {
+                Some(n) => format!("{s} IS NULL OR {p} IS NULL OR {n} IS NULL"),
+                None => format!("{s} IS NULL OR {p} IS NULL"),
+            };
+            format!("CASE WHEN {null} THEN NULL WHEN {p} > 0 THEN {} WHEN -({p}) <= char_length({s}) AND {p} < 0 THEN {} ELSE '' END", take(p.to_string()), take(format!("char_length({s}) + ({p}) + 1")))
         }
         ("locate", 2) => format!("strpos({}, {})", a[1], a[0]),
         ("replicate", 2) => format!("repeat({}, {})", a[0], a[1]),
@@ -1568,6 +1574,16 @@ mod tests {
         let refusal = try_said("MONTHS_BETWEEN(a, b)").unwrap_err();
         assert!(crate::codes::of(&refusal) == "42883" && refusal.to_string().contains("date_diff('month', a, b)"), "{refusal:#}");
         assert_eq!(said("approx_percentile_cont(x, 0.5)"), None); // (Pondra's own name is not refused)
+    }
+
+    /// MySQL's mid is NULL when any argument is (12-06 audit M1): the lead WHEN tests each argument, not greatest's skip.
+    #[test]
+    fn mid_is_null_when_an_argument_is() {
+        for sql in ["mid(s, NULL)", "mid(NULL, -3)", "mid('abc', 1, NULL)"] {
+            assert!(said(sql).unwrap().starts_with("CASE WHEN ") && said(sql).unwrap().contains(" THEN NULL WHEN "), "{sql}");
+        }
+        assert_eq!(said("mid(s, 2)").unwrap().matches(" IS NULL").count(), 2);
+        assert_eq!(said("mid(s, 2, 3)").unwrap().matches(" IS NULL").count(), 3);
     }
 
     #[test]
