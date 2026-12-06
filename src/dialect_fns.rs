@@ -354,6 +354,28 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (DuckDB's list_last, which takes the last item as it is, NULL or not, and list_string_agg, which takes no separator)
         ("list_last", 1) => format!("array_element({}, -1)", a[0]),
         ("list_string_agg", 1) => joined(a[0], "','"),
+        // (DuckDB's list_select(list, indices): the list's items at the indices, a NULL where an index is outside the list
+        // (0, or a negative one, which `[i]` would count from the end) and NULL where the list is NULL; a NULL index is NULL)
+        ("list_select" | "array_select", 2) => format!("CASE WHEN ({0}) IS NULL THEN NULL ELSE array_transform({1}, __i -> CASE WHEN __i BETWEEN 1 AND cardinality({0}) THEN array_element({0}, __i) END) END", a[0], a[1]),
+        // (DuckDB's list_where(list, mask): the items whose mask item is true, in order. A NULL in the mask is read as false,
+        // where DuckDB refuses it; a mask longer than the list gives NULL items past its end, as DuckDB does)
+        ("list_where" | "array_where", 2) => format!("CASE WHEN ({0}) IS NULL OR ({1}) IS NULL THEN NULL ELSE array_transform(array_filter(arrays_zip({0}, {1}), __p -> __p['2']), __p -> __p['1']) END", a[0], a[1]),
+        // (DuckDB's list_grade_up(list[, 'ASC'|'DESC'[, 'NULLS FIRST'|'NULLS LAST']]): the positions that sort it, NULLs last)
+        ("list_grade_up" | "array_grade_up" | "grade_up", 1..=3) => {
+            let desc = match (a.len() > 1).then(|| a.get(1).copied().and_then(string).map(|d| d.to_uppercase())) {
+                None => false,
+                Some(Some(d)) if d == "ASC" => false,
+                Some(Some(d)) if d == "DESC" => true,
+                Some(_) => return Err(crate::codes::coded("0A000", format!("{name}(list, direction): the direction is 'ASC' or 'DESC', as a literal"))),
+            };
+            let nulls_first = match (a.len() > 2).then(|| a.get(2).copied().and_then(string).map(|n| n.to_uppercase())) {
+                None => false,
+                Some(Some(n)) if n == "NULLS FIRST" => true,
+                Some(Some(n)) if n == "NULLS LAST" => false,
+                Some(_) => return Err(crate::codes::coded("0A000", format!("{name}(list, direction, nulls): the nulls are 'NULLS FIRST' or 'NULLS LAST', as a literal"))),
+            };
+            grade_up(a[0], desc, nulls_first)
+        }
         ("age", 1) => format!("age(CAST(current_date AS TIMESTAMP), {})", a[0]), // (Postgres's: from today's midnight)
         ("date", 1) => format!("CAST({} AS DATE)", a[0]),
         ("date", 3) => format!("make_date({}, {}, {})", a[0], a[1], a[2]),
@@ -418,6 +440,19 @@ fn whole_months(lo: &str, hi: &str) -> String {
 }
 /// DuckDB's string_agg of a list's items: joined by `sep`, NULLs passed over, and NULL when no item is there to join.
 fn joined(l: &Expr, sep: &str) -> String { format!("CASE WHEN {} > 0 THEN array_to_string({l}, {sep}) END", count_of(l)) }
+/// DuckDB's list_grade_up(list, direction, nulls): the 1-based positions that sort `l`, a tie in order, a NULL where
+/// `nulls_first` says (last by default). It sorts (key, item, position) structs, which `array_sort` compares field by
+/// field, and reads the position back: the key is 1 where a NULL sorts last, so a NULL item lands where the nulls go; DESC
+/// negates the position, so that a tie keeps its order.
+fn grade_up(l: &Expr, desc: bool, nulls_first: bool) -> String {
+    let key = if desc == nulls_first { "__v IS NULL" } else { "__v IS NOT NULL" };
+    let (dir, position, out) = if desc {
+        ("DESC", format!("array_transform(range(1, CAST(cardinality({l}) AS BIGINT) + 1), __i -> -__i)"), "-__s['3']")
+    } else {
+        ("ASC", format!("range(1, CAST(cardinality({l}) AS BIGINT) + 1)"), "__s['3']")
+    };
+    format!("array_transform(array_sort(arrays_zip(array_transform({l}, __v -> {key}), {l}, {position}), '{dir}'), __s -> {out})")
+}
 
 /// Is `e` written as a DATE: a DATE literal, or a cast to DATE?
 fn dated(e: &Expr) -> bool {
@@ -628,6 +663,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udaf(duck::moments4(duck::Which::KurtosisPop));
     ctx.register_udaf(duck::entropy());
     ctx.register_udf(duck::struct_insert());
+    crate::duck_types::register(ctx);
     crate::duck_text::register(ctx);
     crate::duck_dates::register(ctx);
     crate::duck_structs::register(ctx);
@@ -1463,6 +1499,18 @@ mod tests {
         let refusal = try_said("MONTHS_BETWEEN(a, b)").unwrap_err();
         assert!(crate::codes::of(&refusal) == "42883" && refusal.to_string().contains("date_diff('month', a, b)"), "{refusal:#}");
         assert_eq!(said("approx_percentile_cont(x, 0.5)"), None); // (Pondra's own name is not refused)
+    }
+
+    #[test]
+    fn duckdbs_list_functions_written_as_pondras() {
+        assert_eq!(said("list_select(l, i)").unwrap(), "CASE WHEN (l) IS NULL THEN NULL ELSE array_transform(i, __i -> CASE WHEN __i BETWEEN 1 AND cardinality(l) THEN array_element(l, __i) END) END");
+        assert_eq!(said("list_where(l, m)").unwrap(), "CASE WHEN (l) IS NULL OR (m) IS NULL THEN NULL ELSE array_transform(array_filter(arrays_zip(l, m), __p -> __p['2']), __p -> __p['1']) END");
+        assert_eq!(said("list_grade_up(l)").unwrap(), "array_transform(array_sort(arrays_zip(array_transform(l, __v -> __v IS NULL), l, range(1, CAST(cardinality(l) AS BIGINT) + 1)), 'ASC'), __s -> __s['3'])");
+        assert_eq!(said("grade_up(l, 'desc', 'nulls first')").unwrap(), "array_transform(array_sort(arrays_zip(array_transform(l, __v -> __v IS NULL), l, array_transform(range(1, CAST(cardinality(l) AS BIGINT) + 1), __i -> -__i)), 'DESC'), __s -> -__s['3'])");
+        assert_eq!(said("array_grade_up(l, 'ASC', 'NULLS FIRST')").unwrap(), "array_transform(array_sort(arrays_zip(array_transform(l, __v -> __v IS NOT NULL), l, range(1, CAST(cardinality(l) AS BIGINT) + 1)), 'ASC'), __s -> __s['3'])");
+        assert!(try_said("list_grade_up(l, d)").is_err(), "a direction is a literal");
+        assert!(try_said("list_grade_up(l, 'SIDEWAYS')").is_err(), "a direction DuckDB doesn't take");
+        assert_eq!(said("list_select_all(l, i)"), None); // (not a DuckDB name: left as it is)
     }
 
     #[test]

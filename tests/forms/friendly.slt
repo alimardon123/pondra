@@ -276,6 +276,180 @@ SELECT weighted_avg(x, g) FROM qd
 
 statement error 22003 percentile_disc's percentile is a number from 0 to 1
 SELECT percentile_disc(1.5) WITHIN GROUP (ORDER BY x) FROM qd
+# DuckDB's list_select, list_where, list_grade_up, typeof, strip_accents and nfc_normalize (D1). A NULL item shows as
+# nothing in a list's text, so it is tested as an item (`array_element(…, n) IS NULL`).
+query T
+SELECT list_select([10, 20, 30], [3, 1])::text
+----
+[30, 10]
+
+query B
+SELECT array_element(list_select([10, 20, 30], [3, 1, 5]), 3) IS NULL
+----
+true
+
+query I
+SELECT array_element(list_select([1, 2], [0, -1, 2]), 3)
+----
+2
+
+query B
+SELECT array_element(list_select([1, 2], [0, -1, 2]), 1) IS NULL
+----
+true
+
+query B
+SELECT list_select(CAST(NULL AS INT[]), [1]) IS NULL
+----
+true
+
+query T
+SELECT list_where([10, 20, 30], [true, false, true])::text
+----
+[10, 30]
+
+query T
+SELECT list_where([10, 20], [true])::text
+----
+[10]
+
+query B
+SELECT array_element(list_where([1], [true, true]), 2) IS NULL
+----
+true
+
+query B
+SELECT list_where(CAST(NULL AS INT[]), [true]) IS NULL
+----
+true
+
+# DuckDB's array_ names for both
+query TT
+SELECT array_select([10, 20, 30], [3, 1])::text, array_where([1, 2, 3], [true, false, true])::text
+----
+[30, 10] [1, 3]
+
+# a NULL in the mask reads as false here (DuckDB refuses it)
+query T
+SELECT list_where([1, 2], [true, NULL])::text
+----
+[1]
+
+query T
+SELECT list_grade_up([30, 10, 20])::text
+----
+[2, 3, 1]
+
+query T
+SELECT list_grade_up([30, NULL, 20])::text
+----
+[3, 1, 2]
+
+query T
+SELECT list_grade_up([30, 10, 20], 'DESC')::text
+----
+[1, 3, 2]
+
+query T
+SELECT list_grade_up([30, NULL, 20], 'DESC')::text
+----
+[1, 3, 2]
+
+query T
+SELECT list_grade_up([30, NULL, 20], 'ASC', 'NULLS FIRST')::text
+----
+[2, 3, 1]
+
+query T
+SELECT list_grade_up([30, NULL, 20], 'DESC', 'NULLS FIRST')::text
+----
+[2, 1, 3]
+
+query T
+SELECT list_grade_up([1, 1, 0])::text
+----
+[3, 1, 2]
+
+query T
+SELECT list_grade_up([1, 1, 0], 'DESC')::text
+----
+[1, 2, 3]
+
+query T
+SELECT grade_up(['b', 'a', NULL])::text
+----
+[2, 1, 3]
+
+query T
+SELECT array_grade_up([3, 1, 2])::text
+----
+[2, 3, 1]
+
+query T
+SELECT list_grade_up(CAST([] AS INT[]))::text
+----
+[]
+
+query B
+SELECT list_grade_up(CAST(NULL AS INT[])) IS NULL
+----
+true
+
+query T
+SELECT typeof(CAST(1 AS SMALLINT))
+----
+SMALLINT
+
+query T
+SELECT typeof(CAST(1 AS DECIMAL(10,2)))
+----
+DECIMAL(10,2)
+
+query T
+SELECT typeof(CAST('a' AS BLOB))
+----
+BLOB
+
+query T
+SELECT typeof(map(['a'], [CAST(1 AS INTEGER)]))
+----
+MAP(VARCHAR, INTEGER)
+
+query T
+SELECT typeof(named_struct('a', CAST(1 AS INTEGER), 'b', CAST('x' AS VARCHAR)))
+----
+STRUCT(a INTEGER, b VARCHAR)
+
+query T
+SELECT typeof(NULL)
+----
+"NULL"
+
+query T
+SELECT typeof(x) FROM (VALUES (CAST(1 AS SMALLINT)), (CAST(2 AS SMALLINT))) AS v(x)
+----
+SMALLINT
+SMALLINT
+
+query T
+SELECT strip_accents('Ångström façade')
+----
+Angstrom facade
+
+query T
+SELECT strip_accents('éàü')
+----
+eau
+
+query B
+SELECT strip_accents(NULL) IS NULL
+----
+true
+
+query B
+SELECT nfc_normalize('e' || chr(769)) = chr(233)
+----
+true
 
 # DuckDB's text functions DataFusion hasn't (D1): a list's text is its items in brackets, a match of nothing is []
 query T

@@ -4387,6 +4387,7 @@ dependencies = [
  "toml",
  "tonic",
  "tower",
+ "unicode-normalization",
  "unicode-segmentation",
  "url",
  "uuid",

@@ -1,0 +1,291 @@
+//! A table's versions told file by file (redesign step 14b-3): each file its record holds carries the commit that put it
+//! there (`DataFile::since`), each file it let go the commit that took it out (`DataFile::gone`, on its record kept in
+//! `TableMeta::replaced`), and the entry its last write's commit (`TableMeta::at`). So the table as of commit `c` is the
+//! files with `since <= c < gone` (`held_at`), read from the record alone: what another engine reads as the table's
+//! snapshot or version `c` (Iceberg's REST catalog, a share's history), with nothing else written for it.
+//!
+//! One place stamps: the catalog's write, in its order, where the commit's number is known (`Catalog::write`). None of the
+//! places that write a table's entry says anything of it. A file new to the entry gets this commit; a file the entry held
+//! keeps its own; a data file newly in the entry's garbage has its record kept with this commit as its last (`replaced`,
+//! without what listing a version doesn't need). A stamp is the catalog's commit number `c`, not the log's `n`: one write,
+//! one stamp, so a version's files never change after it (a tier round and a compaction may both come at one `n`).
+//!
+//! Only once the lake is format 17 (`format::STAMPS`): a node from before writes an entry again without its stamps. A file
+//! put in a record before then reads as there from the first stamped commit (`TableMeta::stamped`, since 1), and versions
+//! before that commit aren't told.
+
+use crate::store::{DataFile, TableMeta};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
+/// The commits that changed a table's files whose times its record keeps, at most (`TableMeta::moments`): the versions
+/// another engine is told of.
+pub const MOMENTS: usize = 100;
+
+/// Stamp `new`, the entry commit `c` writes at `now` (ms) over `old` (None: no entry there), and whether its files changed.
+pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, now: u64) -> bool {
+    let old = old.filter(|o| o.made == new.made); // (a table made again under the name: none of the old one's past)
+    new.at = c;
+    let mut from = old.map_or(0, |o| o.stamped); // (the first version told: `TableMeta::stamped`)
+    let mut changed = from == 0;
+    if from == 0 {
+        from = c; // (its versions are told from here on: its files till now since 1)
+    }
+    let held: HashMap<&str, &DataFile> = old.map(|o| o.files.iter().map(|f| (f.path.as_str(), f)).collect()).unwrap_or_default();
+    let since = |f: &DataFile| f.since.max(1);
+    for f in new.files.iter_mut() {
+        // (the deletes it had before this write: its old entry's, or what `manifest::unseal` marked as it came back)
+        let before = match held.get(f.path.as_str()) {
+            Some(h) => {
+                (f.since, f.deletes_added) = (since(*h), h.deletes_added.clone());
+                Some((h.deletes.len(), h.deleted))
+            }
+            None if f.since == 0 => {
+                (f.since, changed) = (c, true);
+                f.deletes_added.clear(); // (its deletes came with it)
+                None
+            }
+            None => f.deletes_added.pop_if(|(at, ..)| *at == 0).map(|(_, n, d)| (n as usize, d)), // (back from a manifest, or carried: a clone's)
+        };
+        match before {
+            Some((n, d)) if f.deletes.len() > n => {
+                f.deletes_added.push((c, n as u32, d));
+                changed = true;
+            }
+            Some((n, _)) if f.deletes.len() < n => from = c, // (deletes taken off a file it keeps: told from here)
+            _ => {}
+        }
+    }
+    let was: HashSet<&str> = old.map(|o| o.garbage.iter().map(|(p, _)| p.as_str()).collect()).unwrap_or_default();
+    let newly: HashSet<String> = new.garbage.iter().filter(|(p, _)| !was.contains(p.as_str())).map(|(p, _)| p.clone()).collect();
+    for r in new.replaced.iter_mut().filter(|r| r.gone == 0 && newly.contains(&r.path)) {
+        r.since = held.get(r.path.as_str()).map_or(match r.since { 0 => c, s => s }, |h| since(*h)); // (0: put in and taken out in this one)
+        (r.gone, changed) = (c, true);
+    }
+    let recorded: HashSet<&str> = new.replaced.iter().map(|r| r.path.as_str()).collect();
+    let mut kept = vec![];
+    for p in newly.iter().filter(|p| !recorded.contains(p.as_str())) {
+        match held.get(p.as_str()) {
+            Some(f) => kept.push(DataFile { since: since(*f), gone: c, ..listed(*f) }),
+            None if !kept_elsewhere(old, p) => from = c, // (a data file let go whose record isn't here, a sealed one's: told from here)
+            None => {}
+        }
+    }
+    changed |= !kept.is_empty();
+    new.replaced.extend(kept);
+    // (records let go with their files, `tier::expire`: a version before the last of them can't be told whole)
+    if let Some(o) = old {
+        let recorded: HashSet<&str> = new.replaced.iter().map(|r| r.path.as_str()).collect();
+        from = o.replaced.iter().filter(|r| r.gone > 0 && !recorded.contains(r.path.as_str())).map(|r| r.gone).fold(from, u64::max);
+    }
+    new.stamped = from;
+    new.moments.retain(|(m, _)| *m >= from);
+    note(new, changed || from == c, c, now)
+}
+
+/// Keep commit `c`'s time when it changed the files, as one of the newest `MOMENTS`; whether it did.
+fn note(new: &mut TableMeta, changed: bool, c: u64, now: u64) -> bool {
+    if changed {
+        new.moments.retain(|(m, _)| *m < c);
+        new.moments.push((c, now));
+        let over = new.moments.len().saturating_sub(MOMENTS);
+        new.moments.drain(..over);
+    }
+    changed
+}
+
+/// A let-go file's record as `replaced` keeps it: what a version's listing and reads need, not its ranges or sketches.
+fn listed(f: &DataFile) -> DataFile {
+    DataFile { stats: Default::default(), sizes: Default::default(), bounds: Default::default(), sketch: Default::default(), nulls: None, ..f.clone() }
+}
+
+/// Is garbage path `p` none of the table's data files: a manifest or its list (`manifest.rs`), one of its history files
+/// (`TableMeta::versions`), or a published copy's metadata?
+fn kept_elsewhere(old: Option<&TableMeta>, p: &str) -> bool {
+    p.contains("/_manifests/") || p.contains("/metadata/") || p.contains("/_delta_log/") || old.is_some_and(|o| o.versions.iter().any(|f| f.path == p))
+}
+
+/// Was file `f`, one its table holds now (inline or sealed), in it at commit `c`?
+pub fn held_at(f: &DataFile, c: u64) -> bool { f.since <= c && (f.gone == 0 || c < f.gone) }
+
+/// File `f` as it was at commit `c`: without the deletes added to it after (`DataFile::deletes_added`).
+pub fn as_of(f: &DataFile, c: u64) -> Cow<'_, DataFile> {
+    match f.deletes_added.iter().find(|(at, ..)| *at > c) {
+        None => Cow::Borrowed(f),
+        Some(&(_, n, deleted)) => {
+            let mut then = f.clone();
+            then.deletes.truncate(n as usize);
+            then.deleted = deleted;
+            then.deletes_added.retain(|(at, ..)| *at <= c);
+            Cow::Owned(then)
+        }
+    }
+}
+
+/// The files of table `m`'s record that were in it at commit `c`, each as it was then (`as_of`): inline ones and let-go
+/// ones (`replaced`; one let go before the lake stamped isn't, it went before `stamped`). Its sealed files are its
+/// manifests' (`manifest::files`), each taken by `held_at` and `as_of`. None: a version before the record's versions are
+/// told from (`TableMeta::stamped`).
+pub fn files_at(m: &TableMeta, c: u64) -> Option<impl Iterator<Item = Cow<'_, DataFile>>> {
+    let told = m.stamped > 0 && m.stamped <= c;
+    let live = m.files.iter().filter(move |f| held_at(f, c));
+    told.then(|| live.chain(m.replaced.iter().filter(move |f| f.gone > 0 && held_at(f, c))).map(move |f| as_of(f, c)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str) -> DataFile { DataFile { path: path.into(), rows: 1, bytes: 10, ..Default::default() } }
+
+    fn paths_at(m: &TableMeta, c: u64) -> Vec<String> {
+        let mut v: Vec<String> = files_at(m, c).expect("told").map(|f| f.path.clone()).collect();
+        v.sort();
+        v
+    }
+
+    /// Each commit's files are told later from the newest record alone: put in, compacted, put in and taken out in one
+    /// write, and a file put there before the lake stamped (since 1).
+    #[test]
+    fn a_version_is_the_files_its_commit_left() {
+        let mut m = TableMeta::default();
+        m.files = vec![file("old")]; // (written before the lake stamped)
+        let mut seen: Vec<(u64, Vec<String>)> = vec![];
+        let mut write = |m: &mut TableMeta, c: u64, edit: &dyn Fn(&mut TableMeta)| {
+            let old = m.clone();
+            edit(m);
+            stamp(Some(&old), m, c, c * 1000);
+            let mut now: Vec<String> = m.files.iter().map(|f| f.path.clone()).collect();
+            now.sort();
+            seen.push((c, now));
+        };
+        write(&mut m, 5, &|m: &mut TableMeta| m.files.push(file("a")));
+        write(&mut m, 6, &|m: &mut TableMeta| m.files.push(file("b")));
+        write(&mut m, 8, &|m: &mut TableMeta| {
+            let gone: Vec<DataFile> = m.files.drain(1..).collect();
+            m.discard(&gone); // (a and b compacted into c)
+            m.files.push(file("c"));
+        });
+        write(&mut m, 9, &|m: &mut TableMeta| {
+            m.files.push(file("d"));
+            let (p, now) = ("old".to_string(), 1);
+            m.files.retain(|f| f.path != p); // (let go without `discard`: its record kept by the stamp)
+            m.garbage.push((p, now));
+        });
+        write(&mut m, 10, &|m: &mut TableMeta| { m.properties.insert("k".into(), "v".into()); }); // (no file changed)
+        assert_eq!((m.stamped, m.at), (5, 10));
+        for (c, files) in &seen {
+            assert_eq!(&paths_at(&m, *c), files, "as of {c}");
+        }
+        assert_eq!(paths_at(&m, 7), paths_at(&m, 6), "between commits: the one before");
+        assert!(files_at(&m, 4).is_none(), "before it was told");
+        assert_eq!(paths_at(&m, 12), paths_at(&m, 10), "after its last write: as that left it");
+        assert_eq!(m.moments.iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![5, 6, 8, 9], "the commits that changed its files");
+        let old = m.replaced.iter().find(|f| f.path == "old").unwrap();
+        assert_eq!((old.since, old.gone, old.stats.is_empty()), (1, 9, true));
+        // (rows of c deleted by position: c keeps its path, and a version before reads it without them)
+        let before = m.clone();
+        let c = m.files.iter_mut().find(|f| f.path == "c").unwrap();
+        c.deletes.push(crate::scan::Delete::Positions { path: "c-deletes".into(), file: "c".into(), rows: 5, bytes: 10 });
+        c.deleted = 5;
+        stamp(Some(&before), &mut m, 11, 11_000);
+        let c_at = |v: u64| files_at(&m, v).unwrap().find(|f| f.path == "c").map(|f| (f.deletes.len(), f.deleted));
+        assert_eq!((c_at(10), c_at(11)), (Some((0, 0)), Some((1, 5))), "as it was then");
+        // (the files compacted at 8 deleted, their records with them: `tier::expire`)
+        let before = m.clone();
+        m.garbage.retain(|(p, _)| p == "old");
+        m.replaced.retain(|f| f.path == "old");
+        stamp(Some(&before), &mut m, 12, 12_000);
+        assert_eq!(m.stamped, 8, "told from the last let-go record's commit on");
+        assert!(files_at(&m, 7).is_none());
+        assert_eq!(paths_at(&m, 8), ["c", "old"]);
+        assert_eq!(m.moments.iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![8, 9, 11]);
+    }
+
+    /// A file back from a manifest (`manifest::unseal`) whose write adds deletes to it: they are told from that write, as a
+    /// kept file's are; one that adds none keeps no mark.
+    #[test]
+    fn a_file_back_from_a_manifest_tells_the_deletes_its_write_adds() {
+        let mut m = TableMeta::default();
+        m.files = vec![file("a")];
+        let old = m.clone();
+        stamp(Some(&old), &mut m, 3, 0);
+        let old = m.clone();
+        let back = |deletes: usize| DataFile {
+            since: 2,
+            deletes: (0..deletes).map(|i| crate::scan::Delete::Positions { path: format!("d{i}"), file: "s".into(), rows: 1, bytes: 1 }).collect(),
+            deleted: deletes as u64,
+            deletes_added: vec![(0, 1, 1)], // (it had one as it came back)
+            ..file("s")
+        };
+        m.files.extend([back(2), DataFile { path: "t".into(), ..back(1) }]);
+        stamp(Some(&old), &mut m, 4, 0);
+        assert_eq!((m.files[1].deletes_added.clone(), m.files[2].deletes_added.clone()), (vec![(4, 1, 1)], vec![]));
+        assert_eq!(as_of(&m.files[1], 3).deletes.len(), 1, "before 4: the one it had");
+    }
+
+    /// A table made again under its name starts its versions over; a sealed file let go without its record cuts them.
+    #[test]
+    fn versions_start_over_where_they_cant_be_told() {
+        let mut m = TableMeta::default();
+        (m.files, m.made) = (vec![file("a")], Some((1, 1)));
+        let old = m.clone();
+        stamp(Some(&old), &mut m, 4, 0);
+        let old = m.clone();
+        m.files.push(file("b"));
+        stamp(Some(&old), &mut m, 6, 0);
+        assert_eq!((m.stamped, m.files[1].since), (4, 6));
+        let old = m.clone();
+        m.garbage.push(("data/t/sealed-1.parquet".into(), 0)); // (a sealed file let go, its record not here)
+        m.garbage.push(("data/t/_manifests/x.json.zst".into(), 0)); // (a manifest: not a file of the table's)
+        stamp(Some(&old), &mut m, 7, 0);
+        assert_eq!((m.stamped, m.moments.len()), (7, 1), "told from 7 on");
+        let old = m.clone();
+        let mut again = TableMeta::default();
+        (again.files, again.made) = (vec![file("x")], Some((9, 9)));
+        stamp(Some(&old), &mut again, 9, 0);
+        assert_eq!((again.stamped, again.files[0].since), (9, 9));
+    }
+
+    /// What the stamps cost a table's entry (L1's ask): a 128-file entry's bytes and parse without them and with them (each
+    /// file's commit, the entry's, its 100 moments, and none or 64 let-go records), and the stamping step at a write (the
+    /// new entry parsed, stamped and written again). A measure, not a check:
+    /// `cargo test --release --lib stamps_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn stamps_cost() {
+        let stats: crate::data_file::Stats = (0..8).map(|i| (format!("column_{i}"), ("1000".to_string(), "99999".to_string()))).collect();
+        let f = |i: usize| DataFile { path: format!("data/orders/data/{i:032x}.parquet"), rows: 100_000, bytes: 8 << 20, ord: i as u64, stats: stats.clone(), sys: true, ..Default::default() };
+        let best = |rounds: u32, f: &mut dyn FnMut()| {
+            (0..5)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    (0..rounds).for_each(|_| f());
+                    t.elapsed().as_nanos() as f64 / rounds as f64 / 1000.0
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        let mut plain = TableMeta::default();
+        plain.files = (0..128).map(f).collect();
+        let mut stamped = plain.clone();
+        stamp(None, &mut stamped, 100_000, 0);
+        stamped.moments = (0..MOMENTS as u64).map(|i| (99_901 + i, 1_765_000_000_000 + i)).collect();
+        let mut gone = stamped.clone();
+        gone.replaced = (128..192).map(|i| DataFile { since: 99_000, gone: 100_000, ..listed(&f(i)) }).collect();
+        for (what, m) in [("without stamps", &plain), ("with stamps", &stamped), ("with stamps and 64 let-go records", &gone)] {
+            let raw = serde_json::to_vec(m).unwrap();
+            let parse = best(2000, &mut || _ = std::hint::black_box(serde_json::from_slice::<TableMeta>(&raw).unwrap().files.len()));
+            println!("{what}: {} bytes, {parse:.1} µs a parse, best of 5", raw.len());
+        }
+        let old = stamped.clone();
+        let mut next = stamped.clone();
+        next.files.push(f(500));
+        let next = serde_json::to_vec(&next).unwrap();
+        let step = best(2000, &mut || {
+            let mut n: TableMeta = serde_json::from_slice(&next).unwrap();
+            stamp(Some(&old), &mut n, 100_001, 0);
+            std::hint::black_box(serde_json::to_vec(&n).unwrap().len());
+        });
+        println!("the stamping step at a write of it: {step:.1} µs (parse, stamp, write again), best of 5");
+    }
+}
