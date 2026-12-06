@@ -3294,6 +3294,8 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, scope: &crate::rights
     let s = |f: &dyn Fn(usize, &(String, View)) -> Option<String>| std::sync::Arc::new(views.iter().enumerate().map(|(i, x)| f(i, x)).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef;
     let reads = |v: &View| crate::spmd::tables(&v.sql).map(|t| t.into_iter().filter(|t| *t != v.source).collect::<Vec<_>>().join(", ")).filter(|r| !r.is_empty());
     // (a view's late rows are counted under its fill's id; a matches view's, under its own)
+    // (a count of rows is shown to a caller who reads the whole view: one under a row filter would learn of rows it can't see)
+    let counted = |n: &str, v: &View| scope.whole() || scope.reads_all(v.shown(n));
     let late = |v: &View| {
         let id = v.matches.as_ref().map(|m| m.id.clone()).or_else(|| v.fill.as_ref().map(|f| f.id.clone())).unwrap_or_default();
         failed.get(&(id, crate::once::LATE.to_string())).copied().unwrap_or(0)
@@ -3308,7 +3310,7 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, scope: &crate::rights
         ("suspended", std::sync::Arc::new(views.iter().map(|(_, v)| Some(v.rerun.as_ref().is_some_and(|b| b.suspended))).collect::<datafusion::arrow::array::BooleanArray>())),
         ("reads", s(&|_, (_, v)| code_for_caller(scope, || reads(v)).flatten())),
         ("checks", std::sync::Arc::new(views.iter().map(|(_, v)| v.expect.len() as i64).collect::<Int64Array>())),
-        ("late_rows", std::sync::Arc::new(views.iter().map(|(_, v)| (v.once.is_some() || v.matches.is_some()).then(|| late(v))).collect::<Int64Array>())),
+        ("late_rows", std::sync::Arc::new(views.iter().map(|(n, v)| (counted(n, v) && (v.once.is_some() || v.matches.is_some())).then(|| late(v))).collect::<Int64Array>())),
         ("error", s(&|_, (n, v)| code_for_caller(scope, || if v.rerun.is_some() { crate::rerun::failing(lake, n, identity(v)) } else { failing(lake, n, identity(v)) }).flatten())), // (an error names tables and keys: S27)
         ("definition", s(&|_, (_, v)| code_for_caller(scope, || shown(v.definition())))),
     ])?;
@@ -3319,7 +3321,7 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, scope: &crate::rights
         ("rule", e(&|(_, _, x)| x.name.clone())),
         ("condition", std::sync::Arc::new(all.iter().map(|(_, _, x)| code_for_caller(scope, || x.check.clone())).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef),
         ("on_violation", e(&|(_, _, x)| x.on.word().to_string())),
-        ("failed_rows", std::sync::Arc::new(all.iter().map(|(_, v, x)| failed.get(&(v.fill.as_ref().map_or(String::new(), |f| f.id.clone()), x.name.clone())).copied().unwrap_or(0)).collect::<Int64Array>())),
+        ("failed_rows", std::sync::Arc::new(all.iter().map(|(n, v, x)| counted(n, v).then(|| failed.get(&(v.fill.as_ref().map_or(String::new(), |f| f.id.clone()), x.name.clone())).copied().unwrap_or(0))).collect::<Int64Array>())),
     ])?;
     let mem = |b: RecordBatch| -> Result<std::sync::Arc<dyn datafusion::catalog::TableProvider>> { Ok(std::sync::Arc::new(MemTable::try_new(b.schema(), vec![vec![b]])?)) };
     Ok(vec![("flows", mem(flows)?), ("checks", mem(checks)?)])
