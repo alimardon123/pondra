@@ -30202,6 +30202,48 @@ def sparksql():
                                                 [None] * 6, [None] * 6] \
         and xp["names"] == ["xpath(x, a/b/text())", "xpath_number(x, sum(a/b))"] and xp["spark.sql"] == [[["1", "2"], 3, 4464, 0.25, "a"]] \
         and "Invalid XML document" in xp["not XML"] and xp["Pondra's SQL"] == [{"i": 8}]
+    # (PySpark's frame methods: global temporary views every session on the connection reads as global_temp.name, df.stat,
+    # to(schema), transpose and sameSemantics; PySpark 4.0.1's answers)
+    def frames():
+        from pondra.spark.types import StructType
+        gv = spark.createDataFrame([("B", 3, 4.5), ("A", 1, 2.0), (None, 7, 8.0), ("A", 9, 9.0)], ["id", "v1", "v2"])
+        gv.createGlobalTempView("gpeople")
+        two = lambda f: [list(r) for r in f.collect()]
+        out = {
+            "global": two(spark.sql("SELECT * FROM global_temp.gpeople WHERE v1 > 2 ORDER BY v1")),
+            "another session": SparkSession(db).sql("SELECT count(*) AS n FROM GLOBAL_TEMP.GPeople").collect()[0][0],
+            "table": spark.table("global_temp.gpeople").count(),
+            "not a temp view": _raises_text(lambda: spark.table("gpeople").collect()),
+            "twice": _raises_text(lambda: gv.createGlobalTempView("gpeople")),
+            "dropped": [spark.catalog.dropGlobalTempView("gpeople"), spark.catalog.dropGlobalTempView("gpeople")],
+            "gone": _raises_text(lambda: spark.sql("SELECT * FROM global_temp.gpeople").collect()),
+        }
+        ij = spark.createDataFrame([("a", 1)], ["i", "j"])
+        from pondra.spark.types import StructField, StringType, IntegerType, LongType
+        to = ij.to(StructType([StructField("j", StringType()), StructField("k", IntegerType())]))
+        out["to"] = [to.columns, two(to)]
+        out["to J"] = two(ij.to(StructType([StructField("J", LongType())])))
+        out["to refused"] = _raises_text(lambda: ij.to(StructType([StructField("i", IntegerType())])))
+        out["transpose"] = [(t.columns, two(t)) for t in [spark.createDataFrame([(2, 1, 2), (1, 3, 4)], ["k", "a", "b"]).transpose(),
+                                                         gv.where("id IS NULL OR id = 'B'").transpose(F.col("id")),
+                                                         spark.createDataFrame([("b", 1), ("B", 2), ("a", 3), ("10", 4), ("9", 5)], ["id", "v"]).transpose("id")]]
+        out["transpose refused"] = _raises_text(lambda: spark.createDataFrame([("x", 1, "s")], ["k", "a", "b"]).transpose())
+        r = spark.range(3)
+        out["stat"] = r.withColumn("c", F.expr("id + 1")).stat.corr("id", "c")
+        out["same"] = [r.withColumn("c1", r.id * 2).sameSemantics(spark.range(3).withColumn("c0", F.col("id") * 2)),
+                       r.filter("id > 1").sameSemantics(spark.range(3).filter("id > 2")),
+                       spark.createDataFrame([(1,)], ["a"]).sameSemantics(spark.createDataFrame([(1,)], ["a"]))]
+        return out
+    got["frame methods"] = tried(frames)
+    fm = got["frame methods"]
+    checks["PySpark's global temporary views (global_temp.name, every session on the connection, dropGlobalTempView), df.stat, to(schema), transpose and sameSemantics answer as PySpark's"] = \
+        isinstance(fm, dict) and fm["global"] == [["B", 3, 4.5], [None, 7, 8.0], ["A", 9, 9.0]] and fm["another session"] == 4 and fm["table"] == 4 \
+        and "not found" in fm["not a temp view"] and "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS" in fm["twice"] and fm["dropped"] == [True, False] \
+        and "TABLE_OR_VIEW_NOT_FOUND" in fm["gone"] and fm["to"] == [["j", "k"], [["1", None]]] and fm["to J"] == [[1]] \
+        and "INVALID_COLUMN_OR_FIELD_DATA_TYPE" in fm["to refused"] \
+        and fm["transpose"] == [(["key", "1", "2"], [["a", 3, 1], ["b", 4, 2]]), (["key", "B"], [["v1", 3.0], ["v2", 4.5]]),
+                                (["key", "10", "9", "B", "a", "b"], [["v", 4, 5, 2, 3, 1]])] \
+        and "TRANSPOSE_NO_LEAST_COMMON_TYPE" in fm["transpose refused"] and fm["stat"] == 1.0 and fm["same"] == [True, False, False]
     # (Spark's number formats: to_number, try_to_number, to_char and to_varchar, F's and spark.sql's one rule each, the node's
     # spark_to_number, spark_try_to_number and spark_to_char; PySpark 4.0.1's answers)
     ns = spark.createDataFrame([("$78.12",), ("$5",), ("78.12",), (None,)], ["s"])
