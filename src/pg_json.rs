@@ -232,6 +232,7 @@ pub fn register(ctx: &SessionContext) {
     crate::pg_json_make::register(ctx);
     crate::pg_json_edit::register(ctx);
     crate::pg_json_sets::register(ctx);
+    crate::duck_json::register(ctx); // (DuckDB's JSON names, read and written as these read and write a document)
 }
 
 /// A path or a list of keys, one per row: a text-array literal (`'{b,0}'`) or a list (`ARRAY['b', '0']`). None where

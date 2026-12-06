@@ -64,9 +64,9 @@ pub fn register(ctx: &SessionContext) {
 }
 
 /// One argument of a function: its values, and whether they are JSON text (their field carries the mark).
-struct Arg {
-    values: ArrayRef,
-    json: bool,
+pub(crate) struct Arg {
+    pub(crate) values: ArrayRef,
+    pub(crate) json: bool,
 }
 
 type Body = dyn Fn(&[Arg], usize) -> Result<ArrayRef> + Send + Sync;
@@ -79,7 +79,7 @@ struct Make {
     body: Arc<Body>,
 }
 
-fn make(name: &'static str, signature: Signature, mark: &'static str, body: impl Fn(&[Arg], usize) -> Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
+pub(crate) fn make(name: &'static str, signature: Signature, mark: &'static str, body: impl Fn(&[Arg], usize) -> Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
     ScalarUDF::new_from_impl(Make { name, signature, mark, body: Arc::new(body) })
 }
 
@@ -253,7 +253,7 @@ fn field_marked(name: &str, t: DataType, mark: &str) -> Field {
 }
 
 /// Whether a field is JSON text, by its mark.
-fn is_json_field(f: &Field) -> bool { matches!(f.metadata().get(MARK).map(String::as_str), Some("json" | "jsonb")) }
+pub(crate) fn is_json_field(f: &Field) -> bool { matches!(f.metadata().get(MARK).map(String::as_str), Some("json" | "jsonb")) }
 
 /// An error a function raises, carrying its SQLSTATE to the door (`codes::of`). anyhow's own box hides the `Coded` type
 /// `codes::of` looks for, so a `Coded` is boxed as itself; any other error goes as anyhow boxes it.

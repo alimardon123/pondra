@@ -1,0 +1,110 @@
+# DuckDB's JSON functions (duck_json.rs) at every form, each answered as DuckDB 2.0 answers it: one record per function.
+query T
+SELECT json('{ "a" :  1 }')
+----
+{"a":1}
+
+query B
+SELECT json_valid('{}')
+----
+true
+
+query B
+SELECT json_valid('x')
+----
+false
+
+query T
+SELECT json_type('{"a":[1]}', '$.a')
+----
+ARRAY
+
+query T
+SELECT json_type('-1')
+----
+BIGINT
+
+query T
+SELECT json_type('1.5')
+----
+DOUBLE
+
+query B
+SELECT json_exists('{"a":null}', '$.a')
+----
+true
+
+query T
+SELECT json_object('a', 1, 'b', 'x')
+----
+{"a":1,"b":"x"}
+
+query T
+SELECT json_array(1, 'x', NULL, true)
+----
+[1,"x",null,true]
+
+query T
+SELECT json_quote(1.5)
+----
+1.5
+
+query T
+SELECT array_to_json([1, 2])
+----
+[1,2]
+
+query T
+SELECT json_group_array(x) FROM (VALUES (1), (NULL), (3)) t(x)
+----
+[1,null,3]
+
+query T
+SELECT json_group_object(k, v) FROM (VALUES ('a', 1), ('b', 2)) t(k, v)
+----
+{"a":1,"b":2}
+
+query T
+SELECT json_merge_patch('{"a":1,"b":2}', '{"b":null,"c":3}')
+----
+{"a":1,"c":3}
+
+query T
+SELECT json_deep_merge('{"a":{"x":1}}', '{"a":{"y":2}}')
+----
+{"a":{"x":1,"y":2}}
+
+query T
+SELECT json_normalize('{"b":1,"a":2}')
+----
+{"a":2,"b":1}
+
+query T
+SELECT json_set('{"a":1}', '$.b', '2')
+----
+{"a":1,"b":2}
+
+query T
+SELECT json_insert('{"a":[1,2]}', '$.a[#]', '9')
+----
+{"a":[1,2,9]}
+
+query T
+SELECT json_replace('{"a":1}', '$.b', '2')
+----
+{"a":1}
+
+query T
+SELECT json_remove('{"a":1}', '$.a')
+----
+{}
+
+query T
+SELECT json_structure('{"a":[1,2.5],"b":"x"}')
+----
+{"a":["DOUBLE"],"b":"VARCHAR"}
+
+query T
+SELECT json_set(NULL, '$.a', '1')
+----
+NULL
