@@ -200,6 +200,10 @@ fn printed(s: &Statement) -> (String, bool) {
 
 pub const PUBLIC: &str = "public";
 
+/// A plain lower-case word (`a_1`, `_x`): a name SQL reads bare, as it is written, and the only name a function made outside
+/// SQL may have (an extension's, a Flight server's), so that a call reads it as itself.
+pub fn plain(n: &str) -> bool { n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') }
+
 /// A table's schema, and its name within it.
 pub fn split(name: &str) -> (&str, &str) { name.split_once('.').unwrap_or((PUBLIC, name)) }
 
@@ -901,6 +905,13 @@ pub(crate) fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plain name is a lower-case word SQL reads bare: no dot, no capital, no leading digit.
+    #[test]
+    fn a_plain_name_is_one_lower_case_word() {
+        assert!(["a_1", "_x", "caption"].iter().all(|n| plain(n)));
+        assert!(!["", "s.f", "Caption", "1a", "a-b", "é"].iter().any(|n| plain(n)));
+    }
 
     /// A name's nearest: without its `_`s, then by its start, then by letters for a long enough word, never a short one's.
     #[test]

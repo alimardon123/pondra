@@ -210,6 +210,73 @@ NULL 3
 statement error 0A000 TRY_CAST
 SELECT TRY(1 + 1) AS a
 
+# Postgres's percentile_disc, DuckDB's quantile_disc, mad and weighted_avg (D1), over the grouped rows (1,1),(1,5),(1,9),(2,4)
+statement ok
+CREATE TABLE qd (g INT, x INT)
+
+statement ok
+INSERT INTO qd VALUES (1, 1), (1, 5), (1, 9), (2, 4)
+
+query I
+SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x) FROM qd
+----
+4
+
+query II
+SELECT g, percentile_disc(0.5) WITHIN GROUP (ORDER BY x) FROM qd GROUP BY g ORDER BY g
+----
+1 5
+2 4
+
+query I
+SELECT percentile_disc(0.25) WITHIN GROUP (ORDER BY x DESC) FROM qd
+----
+9
+
+query I
+SELECT quantile_disc(x, 0.6) FROM qd
+----
+5
+
+query I
+SELECT quantile(x, 0.1) FROM qd
+----
+1
+
+query T
+SELECT quantile_disc(x, [0.25, 0.75])::text AS a FROM qd
+----
+[1, 5]
+
+query I
+SELECT reservoir_quantile(x, 1.0) FROM qd
+----
+9
+
+query IR
+SELECT g, mad(x) FROM qd GROUP BY g ORDER BY g
+----
+1 4
+2 0
+
+query R
+SELECT mad(x) FROM qd
+----
+2
+
+query R
+SELECT wavg(x, g) FROM qd
+----
+4.6
+
+query R
+SELECT weighted_avg(x, g) FROM qd
+----
+4.6
+
+statement error 22003 percentile_disc's percentile is a number from 0 to 1
+SELECT percentile_disc(1.5) WITHIN GROUP (ORDER BY x) FROM qd
+
 # DuckDB's list_select, list_where, list_grade_up, typeof, strip_accents and nfc_normalize (D1). A NULL item shows as
 # nothing in a list's text, so it is tested as an item (`array_element(…, n) IS NULL`).
 query T
@@ -528,6 +595,19 @@ SELECT sym, ts, n, p, au_pr.ts AS pts FROM au_tr ASOF LEFT JOIN au_pr USING (sym
 a 5 1 10 1
 a 9 2 11 6
 b 4 3 NULL NULL
+
+# ORDER BY and QUALIFY read a USING column as the left side's too (12-06 audit L11: it was ambiguous)
+query II
+SELECT n, p FROM au_tr ASOF JOIN au_pr USING (sym, ts) ORDER BY ts DESC
+----
+2 11
+1 10
+
+query TI
+SELECT sym, n FROM au_tr ASOF LEFT JOIN au_pr USING (sym, ts) QUALIFY row_number() OVER (PARTITION BY sym ORDER BY ts DESC) = 1 ORDER BY sym
+----
+a 2
+b 3
 
 # DuckDB's LIMIT 25%: refused by name, with the form that keeps a share
 statement error 0A000 QUALIFY

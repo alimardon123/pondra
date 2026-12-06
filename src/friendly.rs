@@ -61,8 +61,13 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "format_datetime", "parse_date", "parse_timestamp", "parse_datetime", "transform", "format", "top", "int64", "float64", "number", "byteint", "within", "safe", "materialized",
         "timestamp_ntz", "timestamp", "timestamptz", "time", "vector", "max", "min", "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "count_if", "isodow",
         "regexp_full_match", "make_timestamp", "semi", "anti", "generate_series", "range", "mode", "time_bucket", "list_aggregate", "list_aggr", "array_aggregate",
-        "array_aggr", "list_count", "list_min", "list_avg", "list_product", "fsum", "sumkahan", "kahan_sum", "favg", "age", "struct_insert", "grouping_id",
-        "len", "lcase", "ucase", "mid", "locate", "replicate", "square", "truncate", "newid", "generate_uuid", "uuid_string", "startswith", "endswith", "rlike", "editdistance", "to_varchar", "div0", "dayname", "n_unique", "list_select", "array_select", "list_where", "array_where", "list_grade_up", "array_grade_up", "grade_up", "xor", "try",
+        "array_aggr", "list_count", "list_min", "list_avg", "list_product", "list_last", "list_string_agg", "fsum", "sumkahan", "kahan_sum", "favg", "age", "struct_insert", "struct_update", "grouping_id",
+        "len", "lcase", "ucase", "mid", "locate", "replicate", "square", "truncate", "newid", "generate_uuid", "uuid_string", "startswith", "endswith", "rlike", "editdistance", "editdist3", "to_varchar", "div0", "dayname", "n_unique", "xor", "try", "weighted_avg", "wavg",
+        "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last", "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow",
+        "alias", "list_unique", "array_unique", "list_reverse_sort",
+        "array_reverse_sort", "like_escape", "not_like_escape", "ilike_escape", "not_ilike_escape", "constant_or_null", "datesub", "try_strptime",
+        "dayofweek", "dayofyear", "days_in_month", "make_timestamptz", "current_localtime", "current_localtimestamp", "get_current_time", "get_current_timestamp", "transaction_timestamp", "ago", "add", "subtract", "multiply", "fdiv", "fmod", "from_hex", "generate_subscripts", "regexp_split_to_table", "map_contains_value", "map_contains_entry",
+        "list_select", "array_select", "list_where", "array_where", "list_grade_up", "array_grade_up", "grade_up",
     ];
     forms.extend(tables);
     vec![
@@ -84,7 +89,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             // `ARRAY[`, a JSONPath after `->` or `->>`, a national string `N'…'`, DuckDB's `#n`)
             marks: vec![&["+0'"], &["+1'"], &["+2'"], &["+3'"], &["+4'"], &["+5'"], &["+6'"], &["+7'"], &["+8'"], &["+9'"], &["-0'"], &["-1'"], &["-2'"], &["-3'"], &["-4'"], &["-5'"], &["-6'"], &["-7'"], &["-8'"], &["-9'"],
                 &["0e"], &["1e"], &["2e"], &["3e"], &["4e"], &["5e"], &["6e"], &["7e"], &["8e"], &["9e"], &[")", "in"], &[")", "not"], &["char", "varying"], &["default", "values"], &["escape", "'"],
-                &["["], &["->", "'$"], &["->>", "'$"], &["n'"], &["#"]],
+                &["["], &["->", "'$"], &["->>", "'$"], &["n'"], &["~"], &["#"]],
             run: Run::Wants(wants_marked),
         },
         Pass { name: "friendly.aliases", order: 30, words: vec!["where", "delete", "update", "as"], marks: vec![], run: Run::Wants(wants_aliases) },
@@ -153,6 +158,18 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 hook: Hook::Infix { next: glob_next, read: glob_read, settle: |_| {} },
             }),
         },
+        // (Postgres's `a # b`, bitwise XOR: sqlparser reads `#` so in Postgres's dialect only)
+        Pass {
+            name: "friendly.xor",
+            order: 55,
+            words: vec![],
+            marks: vec![&["#"]],
+            run: Run::Parse(Parse {
+                claims: "#",
+                reads: &["SELECT 5 # 3", "SELECT x # 1 FROM t", "SELECT 1 + 2 # 4 << 1"],
+                hook: Hook::Infix { next: xor_next, read: xor_read, settle: |_| {} },
+            }),
+        },
         Pass {
             name: "friendly.lambda",
             order: 20,
@@ -172,7 +189,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|fsum|sumkahan|kahan_sum|favg|age|struct_insert|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|to_varchar|div0|dayname|n_unique|list_select|array_select|list_where|array_where|list_grade_up|array_grade_up|grade_up|grouping_id|xor|try)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|try_strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|datesub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|list_last|list_string_agg|dayofweek|dayofyear|days_in_month|make_timestamptz|current_localtime(?:stamp)?|get_current_time(?:stamp)?|transaction_timestamp|ago|add|subtract|multiply|fdiv|fmod|from_hex|generate_subscripts|regexp_split_to_table|map_contains_(?:value|entry)|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|editdist3|alias|list_unique|array_unique|list_reverse_sort|array_reverse_sort|like_escape|not_like_escape|ilike_escape|not_ilike_escape|constant_or_null|to_varchar|div0|dayname|n_unique|list_select|array_select|list_where|array_where|list_grade_up|array_grade_up|grade_up|grouping_id|xor|try|weighted_avg|wavg|argmax|argmin|arg_max_null|arg_min_null|arg_max_nulls_last|arg_min_nulls_last|listagg|count_star|arbitrary|sum_no_overflow)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -198,9 +215,10 @@ fn wants_marked(sql: &str) -> bool {
     // literal in either of its forms (matched by the word, since the escape form has no `\x` to match),
     // `(a, b) IN (SELECT …)`, a character type's Postgres name, DEFAULT VALUES, LIKE … ESCAPE, an array literal
     // `[…]` or `ARRAY[…]` (a `[` straight after a word, `)`, `]` or `"` is a subscript, `arr[1]`), and a JSONPath
-    // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), a national string `N'…'`, and DuckDB's `#n`)
+    // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), a national string `N'…'`, and a bitwise NOT `~x`
+    // (a `~` where an expression starts, not Postgres's `a ~ 'regex'`), and DuckDB's `#n`)
     static MORE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\)\s*(?:not\s+)?in\s*\(\s*(?:select|with)\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[^\w#])#\d"#).expect("a regex")
+        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\)\s*(?:not\s+)?in\s*\(\s*(?:select|with)\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d"#).expect("a regex")
     });
     MORE.is_match(sql)
 }
@@ -468,6 +486,20 @@ fn glob_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>> {
             false => found,
         })
     }))
+}
+
+/// Whether the token ahead is Postgres's `#`, bitwise XOR, which binds as sqlparser binds `^`, `<<` and `>>`
+/// (`Precedence::Caret`, as it gives `#` in Postgres's dialect).
+fn xor_next(p: &Parser) -> Option<u8> {
+    use datafusion::sql::sqlparser::dialect::Precedence;
+    matches!(p.peek_token_ref().token, Token::Sharp).then(|| GenericDialect {}.prec_value(Precedence::Caret))
+}
+
+/// `a # b` as the XOR DataFusion plans (`PGBitwiseXor`, its `BitwiseXor`).
+fn xor_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>> {
+    let at = xor_next(p)?;
+    p.next_token(); // (the `#`)
+    Some(p.parse_subexpr(at).map(|right| Expr::BinaryOp { left: Box::new(left.clone()), op: BinaryOperator::PGBitwiseXor, right: Box::new(right) }))
 }
 
 /// The regex a GLOB pattern means, against the whole text (`^(?s:` … `)$`, case counts): `*` any run, `?` one character,
@@ -1463,7 +1495,7 @@ fn sql_type(t: &datafusion::arrow::datatypes::DataType) -> String {
         D::List(f) | D::LargeList(f) | D::ListView(f) => format!("{}[]", sql_type(f.data_type())),
         D::FixedSizeList(f, n) => format!("{}[{n}]", sql_type(f.data_type())),
         D::Struct(fs) => {
-            let field = |n: &str| match n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+            let field = |n: &str| match crate::text::plain(n) {
                 true => n.to_string(),
                 false => name(n),
             };
@@ -2003,6 +2035,26 @@ fn typed_literal(e: &mut Expr) -> Result<Option<String>> {
     }
 }
 
+/// What a number written with an exponent reads as where DataFusion's decimal can't hold it or add to it: past 76 digits
+/// (its scale, `1e-77`, or its whole number, `1e308`), the double its text is, as DuckDB reads it; a whole number past 38
+/// digits (`1e40`), its digits, the DECIMAL(41, 0) they read as, as Postgres's numeric (DataFusion's DECIMAL(1, -40) can't
+/// take `1e40 + 1`). None for one a decimal holds as written (`1e15`, `2.5e3`, `1e-76`).
+fn past_decimal(n: &str) -> Result<Option<String>> {
+    let Some((mant, exp)) = n.split_once(['e', 'E']) else { return Ok(None) };
+    let Ok(exp) = exp.parse::<i64>() else { return Ok(None) };
+    let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
+    let digits = format!("{int}{frac}").trim_start_matches('0').len().max(1) as i64;
+    let scale = frac.len() as i64 - exp;
+    let whole = digits - scale.min(0);
+    Ok(if digits.max(scale).max(whole) > 76 {
+        Some(format!("CAST('{n}' AS DOUBLE)"))
+    } else if scale < 0 && whole > 38 {
+        plain_decimal(n)?
+    } else {
+        None
+    })
+}
+
 /// A number written with an exponent, as plain digits (`1E-7` is `0.0000001`, `-2.5e3` is `-2500`):
 /// the digits move, no float, so it is exact. None when `s` isn't such a number. Past 10,000 digits
 /// of shift it is refused (22003), as Postgres's own limit is far beyond what this would write out.
@@ -2107,8 +2159,23 @@ async fn methods<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statemen
         return Ok(());
     }
     let (routines, lake) = (host.routines().await?, host.name());
-    dot_calls(stmts, &|f| crate::text::local_in(&lake, &crate::text::object(&f.name)).is_some_and(|n| routines.own.contains_key(&n) || routines.lake.contains_key(&n)));
+    let here = made_here(stmts, &lake);
+    dot_calls(stmts, &|f| crate::text::local_in(&lake, &crate::text::object(&f.name)).is_some_and(|n| here.contains(&n) || routines.own.contains_key(&n) || routines.lake.contains_key(&n)));
     Ok(())
+}
+
+/// The functions and macros a request makes, by their names in `lake` (`s.f`): a call of one after them is its own, not a
+/// dot call (`CREATE FUNCTION s.f …; SELECT s.f(1)`, 12-06 audit L13).
+fn made_here(stmts: &[Statement], lake: &str) -> BTreeSet<String> {
+    stmts
+        .iter()
+        .filter_map(|s| match s {
+            Statement::CreateFunction(f) => Some(&f.name),
+            Statement::CreateMacro { name, .. } => Some(name),
+            _ => None,
+        })
+        .filter_map(|n| crate::text::local_in(lake, &crate::text::object(n)))
+        .collect()
 }
 
 /// A stored view's or function's text, kept as it was written: it is rewritten where it is read.
@@ -2301,13 +2368,16 @@ fn within_group(f: &mut Function) -> Result<()> {
     Ok(())
 }
 
-/// MySQL's and DuckDB's `group_concat(x [ORDER BY …] [SEPARATOR ', '])`: `string_agg(x, ', ' [ORDER BY …])`, its
-/// separator `,` when none is given.
+/// MySQL's and DuckDB's `group_concat(x [ORDER BY …] [SEPARATOR ', '])`, and DuckDB's `group_concat(x, sep)` and
+/// `listagg(x[, sep])`: `string_agg(x, ', ' [ORDER BY …])`, its separator `,` when none is given.
 fn group_concat(f: &mut Function) {
-    if function_name(f) != "group_concat" {
+    if !matches!(function_name(f).as_str(), "group_concat" | "listagg") {
         return;
     }
     let FunctionArguments::List(l) = &mut f.args else { return };
+    if l.args.len() == 2 {
+        f.name = ObjectName::from(vec![Ident::new("string_agg")]);
+    }
     if l.args.len() != 1 {
         return;
     }
@@ -2332,6 +2402,22 @@ fn array_agg_limit(f: &mut Function) -> Option<String> {
 }
 
 /// A string literal's text.
+/// A list of text literals, `['a', 'b']` or the `make_array('a', 'b')` it is written as: the texts, or None.
+fn literal_texts(e: &Expr) -> Option<Vec<String>> {
+    let items: Vec<&Expr> = match e {
+        Expr::Array(a) => a.elem.iter().collect(),
+        Expr::Function(f) if function_name(f) == "make_array" => match &f.args {
+            FunctionArguments::List(l) => l.args.iter().map(|x| match x {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+                _ => None,
+            }).collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    items.into_iter().map(|i| string_of(i).map(str::to_string)).collect()
+}
+
 pub(crate) fn string_of(e: &Expr) -> Option<&str> {
     match e {
         Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => Some(s),
@@ -2427,26 +2513,44 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             (_, Some(f)) => format!("to_char({}, {})", a[0], quote(&strftime_codes(f, DuckDb, name)?)),
             _ => format!("to_char({}, {})", a[0], a[1]),
         },
-        ("strptime", 2) => match string_of(a[1]) {
-            Some(f) => format!("to_timestamp({}, {})", a[0], quote(&strftime_codes(f, DuckDb, name)?)),
-            None => format!("to_timestamp({}, {})", a[0], a[1]),
+        // (a literal format is read by `duck_strptime` (`try_strptime`: NULL where the text doesn't match), which fills the parts
+        // a format leaves out; a format that is a column is Postgres's to_timestamp, and try_strptime's must be a literal)
+        ("strptime" | "try_strptime", 2) => match string_of(a[1]) {
+            Some(f) => format!("{}({}, {})", if name == "strptime" { "duck_strptime" } else { name }, a[0], quote(&strftime_codes(f, DuckDb, name)?)),
+            None if name == "strptime" => format!("to_timestamp({}, {})", a[0], a[1]),
+            None => return Err(crate::codes::coded("0A000", "try_strptime(s, format): the format is a literal, as DuckDB's codes are read")),
         },
         ("epoch", 1) => format!("date_part('epoch', {})", a[0]),
         ("regexp_extract", 2..=4) => {
-            let group = match a.get(2) {
-                None => 1,
-                Some(Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. })) => match n.parse::<u64>() {
-                    Ok(g) => g + 1,
+            // (the third argument a group's number, DuckDB's list of names for a struct of groups, or the options when it
+            // is text: `regexp_extract(s, p, 'i')` is the whole match, case aside)
+            let (group, names, flags) = match (a.get(2), a.get(3)) {
+                (None, _) => (1, None, None),
+                (Some(Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. })), f) => match n.parse::<u64>() {
+                    Ok(g) => (g + 1, None, f),
                     Err(_) => return Ok(None),
                 },
-                Some(_) => return Ok(None), // (DuckDB's list of names for a struct: not taken)
+                (Some(o), None) if string_of(o).is_some() => (1, None, Some(o)),
+                (Some(l), f) => match literal_texts(l) {
+                    Some(names) => (1, Some(names), f),
+                    None => return Ok(None),
+                },
             };
             let pattern = match string_of(a[1]) {
                 Some(p) => quote(&format!("({p})")), // (the whole match is the first group: the pattern's own come after)
                 None => format!("concat('(', {}, ')')", a[1]),
             };
-            let flags = a.get(3).map(|f| format!(", {f}")).unwrap_or_default();
-            format!("coalesce(regexp_match({s}, {pattern}{flags})[{group}], CASE WHEN ({s}) IS NOT NULL THEN '' END)", s = a[0])
+            let flags = flags.map(|f| format!(", {f}")).unwrap_or_default();
+            let at = |g: usize| format!("coalesce(regexp_match({s}, {pattern}{flags})[{g}], CASE WHEN ({s}) IS NOT NULL THEN '' END)", s = a[0]);
+            let Some(names) = names else { return Ok(Some(at(group as usize))) };
+            // (a struct of the groups by those names, each `''` where nothing matches, NULL for a NULL text)
+            if let Some(groups) = string_of(a[1]).and_then(|p| regex::Regex::new(p).ok()).map(|r| r.captures_len() - 1) {
+                if names.len() > groups {
+                    return Err(crate::codes::coded("22023", format!("regexp_extract: the pattern has {groups} groups for {} names", names.len())));
+                }
+            }
+            let fields: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("{}, {}", quote(n), at(i + 2))).collect();
+            format!("CASE WHEN ({s}) IS NOT NULL THEN named_struct({}) END", fields.join(", "), s = a[0])
         }
         ("date_diff" | "datediff", 3) => {
             let Some(part) = part_word(a[0], name)? else { return Ok(None) };
@@ -2500,11 +2604,24 @@ fn expression(e: &mut Expr) -> Result<()> {
     if let Expr::Like { pattern, escape_char, .. } | Expr::ILike { pattern, escape_char, .. } = e {
         return like_escape(pattern, escape_char);
     }
+    // (Postgres's and DuckDB's `~x`, bitwise NOT, which DataFusion's SQL has no operator for: `pondra_bit_not`, in x's type)
+    if let Expr::UnaryOp { op: UnaryOperator::BitwiseNot, expr } = e {
+        *e = templated("pondra_bit_not($_1)", &[(**expr).clone()]);
+        return Ok(());
+    }
     // (DuckDB's `a // b`: a whole number of two whole numbers, toward zero, and a plain division of any other two, which is
     // Postgres's `/`: -7 // 2 is -3, 7.5 // 2 is 3.75, as DuckDB answers)
     if let Expr::BinaryOp { op: op @ BinaryOperator::DuckIntegerDivide, .. } = e {
         *op = BinaryOperator::Divide;
         return Ok(());
+    }
+    // (a number no decimal holds, `1e308` or `1e-200`, is the float its text is, as DuckDB reads it: DataFusion refuses it;
+    // `1e40` its digits)
+    if let Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) = e {
+        if let Some(text) = past_decimal(n)? {
+            *e = expr(&text)?;
+            return Ok(());
+        }
     }
     if let Some(text) = typed_literal(e)? {
         *e = grouped(expr(&text)?); // (a literal in Postgres's spelling, as the expression DataFusion reads)
@@ -2609,32 +2726,50 @@ fn expression(e: &mut Expr) -> Result<()> {
                     }
                     _ => return Err(crate::codes::coded("0A000", "TRY(…) takes a cast here: TRY(CAST(x AS t)) is TRY_CAST(x AS t), NULL where the cast fails; Pondra has no NULL-on-error for other expressions")),
                 },
-                ("max_by" | "arg_max" | "min_by" | "arg_min", 2) => {
-                    ensure!(f.over.is_none(), "{n}(…) OVER (…): first_value(a) OVER (… ORDER BY b DESC) is the window's form");
-                    let (desc, (x, by)) = (n.starts_with("max") || n == "arg_max", (a[0].to_string(), a[1].to_string()));
-                    let only = match &f.filter {
-                        Some(w) => format!("({w}) AND ({by}) IS NOT NULL"),
-                        None => format!("({by}) IS NOT NULL"),
-                    };
-                    *e = grouped(expr(&format!("first_value({x} ORDER BY {by} {} NULLS LAST) FILTER (WHERE {only})", if desc { "DESC" } else { "ASC" }))?);
-                }
-                // (DuckDB's n greatest or least: `max(x, n)`, `arg_max(arg, val, n)`, a list of them, the first first)
-                ("max" | "min", 2) | ("max_by" | "arg_max" | "min_by" | "arg_min", 3) => {
-                    ensure!(f.over.is_none(), "{n}(…, n) OVER (…): the n greatest or least are an aggregate's, not a window's");
-                    let desc = n.starts_with("max") || n == "arg_max";
-                    let (x, by, many) = match a.len() {
-                        2 => (a[0].to_string(), a[0].to_string(), a[1].to_string()),
-                        _ => (a[0].to_string(), a[1].to_string(), a[2].to_string()),
-                    };
-                    let only = match &f.filter {
-                        Some(w) => format!("({w}) AND ({by}) IS NOT NULL"),
-                        None => format!("({by}) IS NOT NULL"),
-                    };
-                    *e = grouped(expr(&format!("array_slice(array_agg({x} ORDER BY {by} {}) FILTER (WHERE {only}), 1, {many})", if desc { "DESC" } else { "ASC" }))?);
+                // (DuckDB's `arg_max(arg, val)` (max_by, argmax; and the min's): the arg at the greatest val, the rows with a NULL
+                // arg or val left out; `arg_max_null` keeps a NULL arg, `arg_max_nulls_last` a NULL val too, sorted last. With an
+                // n, `arg_max(arg, val, n)` and `max(x, n)`, the n greatest, a list, the first first)
+                ("max" | "min", 2)
+                | ("max_by" | "arg_max" | "argmax" | "min_by" | "arg_min" | "argmin" | "arg_max_nulls_last" | "arg_min_nulls_last", 2 | 3)
+                | ("arg_max_null" | "arg_min_null", 2) => {
+                    let many = a.len() == 3 || matches!(n.as_str(), "max" | "min");
+                    let window = if many { "the n greatest or least are an aggregate's, not a window's" } else { "first_value(a) OVER (… ORDER BY b DESC) is the window's form" };
+                    ensure!(f.over.is_none(), "{n}(…) OVER (…): {window}");
+                    let desc = n.starts_with("max") || n.starts_with("arg_max") || n == "argmax";
+                    let (x, by) = (a[0].to_string(), if matches!(n.as_str(), "max" | "min") { a[0].to_string() } else { a[1].to_string() });
+                    let mut only: Vec<String> = f.filter.iter().map(|w| format!("({w})")).collect();
+                    if !n.ends_with("_nulls_last") {
+                        only.push(format!("({by}) IS NOT NULL"));
+                    }
+                    if x != by && !n.ends_with("_null") && !n.ends_with("_nulls_last") {
+                        only.push(format!("({x}) IS NOT NULL"));
+                    }
+                    let only = if only.is_empty() { String::new() } else { format!(" FILTER (WHERE {})", only.join(" AND ")) };
+                    let order = format!("{by} {} NULLS LAST", if desc { "DESC" } else { "ASC" });
+                    *e = grouped(expr(&match many {
+                        true => format!("array_slice(array_agg({x} ORDER BY {order}){only}, 1, {})", a[a.len() - 1]),
+                        false => format!("first_value({x} ORDER BY {order}){only}"),
+                    })?);
                 }
                 ("string_split" | "str_split" | "split", 2) => f.name = ObjectName::from(vec![Ident::new("string_to_array")]),
                 // (DuckDB's names for what Pondra's functions do, the call as written otherwise: its ORDER BY, FILTER, OVER)
-                ("first", 1) => f.name = ObjectName::from(vec![Ident::new("first_value")]),
+                ("first" | "arbitrary", 1) => f.name = ObjectName::from(vec![Ident::new("first_value")]),
+                ("sum_no_overflow", 1) => f.name = ObjectName::from(vec![Ident::new("sum")]),
+                ("count_star", 0) => {
+                    f.name = ObjectName::from(vec![Ident::new("count")]);
+                    if let FunctionArguments::List(l) = &mut f.args {
+                        l.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Wildcard)];
+                    }
+                }
+                // (DuckDB's alias(x): the name DuckDB gives the column x would have, as text: `x` for a column, `(x + 1)` for a binary operation)
+                ("alias", 1) => {
+                    let text = match a[0] {
+                        Expr::BinaryOp { .. } => format!("({})", a[0]),
+                        Expr::CompoundIdentifier(parts) => parts.last().map(|p| p.value.clone()).unwrap_or_default(),
+                        x => x.to_string(),
+                    };
+                    *e = grouped(expr(&quote(&text))?);
+                }
                 ("last", 1) => f.name = ObjectName::from(vec![Ident::new("last_value")]),
                 ("approx_count_distinct", 1) => f.name = ObjectName::from(vec![Ident::new("approx_distinct")]),
                 ("mode", 1) => f.name = ObjectName::from(vec![Ident::new("spark_mode")]), // (the most frequent value, the least of a tie)
@@ -2660,18 +2795,18 @@ fn expression(e: &mut Expr) -> Result<()> {
                     ensure!(!fields.is_empty(), "struct_pack(name := value, …): a struct has at least one field");
                     *e = grouped(expr(&format!("named_struct({})", fields.join(", ")))?);
                 }
-                // (DuckDB's `struct_insert(s, b := 2)`: each name a literal, `struct_insert(s, 'b', 2)`, as the function takes it)
-                ("struct_insert", _) if matches!(&f.args, FunctionArguments::List(l) if l.args.iter().any(|x| matches!(x, FunctionArg::Named { .. }))) => {
+                // (DuckDB's `struct_insert(s, b := 2)` and `struct_update(s, b := 2)`: each name a literal, `struct_insert(s, 'b', 2)`, as the function takes it)
+                ("struct_insert" | "struct_update", _) if matches!(&f.args, FunctionArguments::List(l) if l.args.iter().any(|x| matches!(x, FunctionArg::Named { .. }))) => {
                     let FunctionArguments::List(l) = &f.args else { unreachable!() };
                     let parts = l.args.iter().enumerate().map(|(i, x)| match (i, x) {
                         (0, FunctionArg::Unnamed(FunctionArgExpr::Expr(s))) => Ok(s.to_string()),
                         (_, FunctionArg::Named { name, arg: FunctionArgExpr::Expr(v), .. }) if i > 0 => Ok(format!("{}, {v}", quote(&name.value))),
-                        _ => Err(crate::codes::coded("42601", "struct_insert(s, name := value, …): the struct first, then each field a named argument")),
+                        _ => Err(crate::codes::coded("42601", format!("{n}(s, name := value, …): the struct first, then each field a named argument"))),
                     }).collect::<Result<Vec<_>>>()?;
-                    *e = grouped(expr(&format!("struct_insert({})", parts.join(", ")))?);
+                    *e = grouped(expr(&format!("{n}({})", parts.join(", ")))?);
                 }
                 // (DuckDB's dates and patterns, and the part-first DATEDIFF and DATEADD of Snowflake and SQL Server: `dates`)
-                ("strftime" | "strptime" | "epoch" | "regexp_extract" | "date_diff" | "datediff" | "dateadd" | "date_add" | "date_sub" | "timestampadd" | "timeadd", _) => {
+                ("strftime" | "strptime" | "try_strptime" | "epoch" | "regexp_extract" | "date_diff" | "datediff" | "dateadd" | "date_add" | "date_sub" | "timestampadd" | "timeadd", _) => {
                     if let Some(text) = dates(&n, &a)? {
                         *e = grouped(expr(&text)?);
                     }
@@ -3834,6 +3969,11 @@ mod tests {
         assert_eq!(read("SELECT pg_catalog.upper(y), pondra.cut(1), SAFE.divide(1, 0) FROM u", &none), "SELECT pg_catalog.upper(y), pondra.cut(1), SAFE.divide(1, 0) FROM u");
         // (a stored view's text is kept: it is read again where it is read)
         assert_eq!(read("CREATE VIEW v AS SELECT y.upper() FROM u", &none), "CREATE VIEW v AS SELECT y.upper() FROM u");
+        // (a function or macro the same request makes first is its own: 12-06 audit L13)
+        let macros = Parser::parse_sql(&datafusion::sql::sqlparser::dialect::DuckDbDialect {}, "CREATE MACRO s.f(x) AS x + 1; SELECT s.f(1)").expect("parses");
+        assert_eq!(made_here(&macros, "lake"), BTreeSet::from([crate::text::local_in("lake", "s.f").unwrap()]));
+        let functions = Parser::parse_sql(&GenericDialect {}, "CREATE FUNCTION s.g(x INT) RETURNS INT AS 'SELECT x'; SELECT s.f(1)").expect("parses");
+        assert_eq!(made_here(&functions, "lake"), BTreeSet::from([crate::text::local_in("lake", "s.g").unwrap()]));
         assert!(wants_methods("SELECT y.upper() FROM u") && wants_methods("SELECT 'abc' . length()") && !wants_methods("SELECT u.y, 1.5 FROM u"));
         assert!(!wants_methods("SELECT * FROM pondra.diff('a', 'b')") && !wants_methods("SELECT PG_CATALOG.upper(y) FROM u") && wants_methods("SELECT pondra.x.upper() FROM u"));
     }
@@ -3991,11 +4131,17 @@ mod tests {
         };
         assert_eq!(call("strftime(created_at, '%Y-%m-%d')").unwrap(), "to_char(created_at, '%Y-%m-%d')");
         assert_eq!(call("strftime('%Y', created_at)").unwrap(), "to_char(created_at, '%Y')");
-        assert_eq!(call("strptime('01/03/2026', '%d/%m/%Y')").unwrap(), "to_timestamp('01/03/2026', '%d/%m/%Y')");
+        assert_eq!(call("strptime('01/03/2026', '%d/%m/%Y')").unwrap(), "duck_strptime('01/03/2026', '%d/%m/%Y')");
         assert_eq!(call("epoch(ts)").unwrap(), "date_part('epoch', ts)");
         assert_eq!(call("split(tags, ',')").unwrap(), "string_to_array(tags, ',')");
         assert_eq!(call("regexp_extract(email, '@(.+)$', 1)").unwrap(), "coalesce(regexp_match(email, '(@(.+)$)')[2], CASE WHEN (email) IS NOT NULL THEN '' END)");
         assert_eq!(call("regexp_extract(email, p)").unwrap(), "coalesce(regexp_match(email, concat('(', p, ')'))[1], CASE WHEN (email) IS NOT NULL THEN '' END)");
+        // (DuckDB's options in the third place, and its names of groups for a struct)
+        assert_eq!(call("regexp_extract(s, '[a-z]', 'i')").unwrap(), "coalesce(regexp_match(s, '([a-z])', 'i')[1], CASE WHEN (s) IS NOT NULL THEN '' END)");
+        let named = call("regexp_extract(s, '(\\d+)-(\\d+)', ['y', 'm'], 'i')").unwrap();
+        assert_eq!(named, "CASE WHEN (s) IS NOT NULL THEN named_struct('y', coalesce(regexp_match(s, '((\\d+)-(\\d+))', 'i')[2], CASE WHEN (s) IS NOT NULL THEN '' END), 'm', coalesce(regexp_match(s, '((\\d+)-(\\d+))', 'i')[3], CASE WHEN (s) IS NOT NULL THEN '' END)) END");
+        let short = call("regexp_extract(s, '(a)', ['x', 'y'])").unwrap_err().to_string();
+        assert!(short.contains("the pattern has 1 groups for 2 names"), "{short}");
         assert!(call("date_diff('week', a, b)").unwrap().starts_with("CAST(trunc(round((date_part('epoch', date_trunc('day', b))"));
         assert_eq!(call("date_diff('day', a, b)").unwrap(), "CAST(round((date_part('epoch', date_trunc('day', b)) - date_part('epoch', date_trunc('day', a))) / 86400) AS BIGINT)");
         assert_eq!(call("DATEDIFF(month, a, b)").unwrap(), "CAST((date_part('year', b) * 12 + date_part('month', b)) - (date_part('year', a) * 12 + date_part('month', a)) AS BIGINT)");
@@ -4015,7 +4161,7 @@ mod tests {
         // (11-01 audit M6, M7: DuckDB's and SQLite's codes as chrono's; a part-first week refused by name)
         assert_eq!(call("strftime(ts, '%S.%f %g %n %c|%x %-d %%')").unwrap(), "to_char(ts, '%S.%6f %3f %9f %Y-%m-%d %H:%M:%S|%Y-%m-%d %-d %%')");
         assert_eq!(call("strftime('%H:%M:%f %s', ts)").unwrap(), "to_char(ts, '%H:%M:%S%.3f %s')");
-        assert_eq!(call("strptime(s, '%d.%m.%Y %H:%M:%S.%f')").unwrap(), "to_timestamp(s, '%d.%m.%Y %H:%M:%S.%6f')");
+        assert_eq!(call("strptime(s, '%d.%m.%Y %H:%M:%S.%f')").unwrap(), "duck_strptime(s, '%d.%m.%Y %H:%M:%S.%6f')");
         let f = call("strftime(ts, '%F')").unwrap_err();
         assert!(crate::codes::of(&f) == "22023" && f.to_string().contains("%F isn't one of DuckDB's format codes"), "{f:#}");
         let w = call("DATEDIFF(week, a, b)").unwrap_err();
@@ -4054,8 +4200,17 @@ mod tests {
             let mut e = expr(sql).unwrap();
             expression(&mut e).map(|_| e.to_string())
         };
-        assert_eq!(call("max(x, 2)").unwrap(), "array_slice(array_agg(x ORDER BY x DESC) FILTER (WHERE (x) IS NOT NULL), 1, 2)");
-        assert_eq!(call("arg_min(y, x, 3) FILTER (WHERE k > 1)").unwrap(), "array_slice(array_agg(y ORDER BY x ASC) FILTER (WHERE (k > 1) AND (x) IS NOT NULL), 1, 3)");
+        assert_eq!(call("max(x, 2)").unwrap(), "array_slice(array_agg(x ORDER BY x DESC NULLS LAST) FILTER (WHERE (x) IS NOT NULL), 1, 2)");
+        assert_eq!(call("arg_min(y, x, 3) FILTER (WHERE k > 1)").unwrap(), "array_slice(array_agg(y ORDER BY x ASC NULLS LAST) FILTER (WHERE (k > 1) AND (x) IS NOT NULL AND (y) IS NOT NULL), 1, 3)");
+        // (DuckDB's arg_max leaves a NULL arg out too; arg_max_null keeps it, arg_max_nulls_last a NULL val too, last)
+        assert_eq!(call("argmax(y, x)").unwrap(), "first_value(y ORDER BY x DESC NULLS LAST) FILTER (WHERE (x) IS NOT NULL AND (y) IS NOT NULL)");
+        assert_eq!(call("arg_min_null(y, x)").unwrap(), "first_value(y ORDER BY x ASC NULLS LAST) FILTER (WHERE (x) IS NOT NULL)");
+        assert_eq!(call("arg_max_nulls_last(y, x, 2)").unwrap(), "array_slice(array_agg(y ORDER BY x DESC NULLS LAST), 1, 2)");
+        assert_eq!(call("count_star() FILTER (WHERE k > 1)").unwrap(), "count(*) FILTER (WHERE k > 1)");
+        assert_eq!(call("arbitrary(k)").unwrap(), "first_value(k)");
+        assert_eq!(call("sum_no_overflow(k)").unwrap(), "sum(k)");
+        assert_eq!(call("group_concat(DISTINCT s, ';')").unwrap(), "string_agg(DISTINCT s, ';')");
+        assert_eq!(call("listagg(s)").unwrap(), "string_agg(s, ',')");
         assert!(call("max(x, 2) OVER ()").unwrap_err().to_string().contains("not a window's"));
         assert_eq!(call("max(x)").unwrap(), "max(x)");
         assert_eq!(call("first(id ORDER BY id)").unwrap(), "first_value(id ORDER BY id)");
@@ -4069,6 +4224,23 @@ mod tests {
         assert_eq!(call("isodow(d)").unwrap(), "CAST((CAST(date_part('dow', d) AS BIGINT) + 6) % 7 + 1 AS BIGINT)");
         assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, concat('\\A(?:', '[pq]', ')\\z'))");
         assert_eq!(call("make_timestamp(1000000)").unwrap(), "to_timestamp_micros(1000000)");
+        // (DuckDB's names: their answers are in `tests/forms/duck_names.slt`)
+        assert_eq!(call("editdist3(a, b)").unwrap(), "levenshtein(a, b)");
+        assert_eq!(call("list_unique(l)").unwrap(), "CAST(cardinality(array_filter(array_distinct(l), __v -> __v IS NOT NULL)) AS BIGINT)");
+        assert_eq!(call("list_reverse_sort(l)").unwrap(), "array_sort(l, 'DESC', 'NULLS LAST')");
+        assert_eq!(call("not_like_escape(s, 'a$%c', '$')").unwrap(), "(s NOT LIKE 'a\\%c')");
+        assert_eq!(call("like_escape(s, 'a$$\\b', '$')").unwrap(), "(s LIKE 'a\\$\\\\b')"); // (the escape escaped, a backslash doubled)
+        assert_eq!(call("ilike_escape(s, p, '$')").unwrap(), "(s ILIKE p ESCAPE '$')");
+        assert_eq!(call("constant_or_null(a, b, c)").unwrap(), "CASE WHEN b IS NULL OR c IS NULL THEN NULL ELSE a END");
+        assert_eq!(call("try_strptime(s, '%Y')").unwrap(), "try_strptime(s, '%Y')");
+        assert!(call("alias(x + 1)").unwrap().contains("'(x + 1)'"), "{:?}", call("alias(x + 1)"));
+        assert!(call("alias(x)").unwrap().contains("'x'"));
+        // (DuckDB's dates, quotients and maps as the SQL they mean: `duck_misc` has the functions that can't be written so)
+        assert_eq!(call("dayofweek(d)").unwrap(), "CAST(date_part('dow', d) AS BIGINT)");
+        assert_eq!(call("fdiv(7, 2)").unwrap(), "(FLOOR(CAST(7 AS DOUBLE) / CAST(2 AS DOUBLE)))");
+        assert_eq!(call("add(a, b)").unwrap(), "(a + b)");
+        assert_eq!(call("map_contains_value(m, 1)").unwrap(), "array_has(map_values(m), 1)");
+        assert!(wanted("SELECT dayofyear(d), from_hex(h) FROM t") && wanted("SELECT regexp_split_to_table(s, ',') FROM t"));
         assert!(wanted("SELECT max(x, 2) FROM t") && wanted("SELECT first(x) FROM t") && !wanted("SELECT max(x), min(y) FROM t") && !wanted("SELECT x FROM t ORDER BY x NULLS FIRST"));
     }
 
@@ -4097,7 +4269,10 @@ mod tests {
         assert_eq!(call("time_bucket(INTERVAL '1 week', ts)").unwrap(), "date_bin(INTERVAL '1 week', ts, TIMESTAMP '2000-01-03 00:00:00')");
         assert_eq!(call("time_bucket(INTERVAL '1 month', DATE '2026-03-17')").unwrap(), "CAST(date_bin(INTERVAL '1 month', CAST(DATE '2026-03-17' AS TIMESTAMP), TIMESTAMP '2000-01-01 00:00:00') AS DATE)");
         assert_eq!(call("list_aggregate(l, 'max')").unwrap(), "array_max(l)");
-        assert_eq!(crate::codes::of(&call("list_aggregate(l, 'median')").unwrap_err()), "42883");
+        assert_eq!(call("list_aggregate(l, 'median')").unwrap(), "list_median(l)");
+        assert_eq!(call("list_last(l)").unwrap(), "array_element(l, -1)");
+        assert_eq!(call("list_string_agg(l)").unwrap(), "CASE WHEN cardinality(array_filter(l, __v -> __v IS NOT NULL)) > 0 THEN array_to_string(l, ',') END");
+        assert_eq!(crate::codes::of(&call("list_aggregate(l, 'nosuch')").unwrap_err()), "42883");
         assert!(wanted("SELECT l[:2] FROM t") && wanted("SELECT l[2:] FROM t") && wanted("SELECT time_bucket(i, ts) FROM t") && wanted("SELECT fsum(x) FROM t"));
         // (`s.*` of a STRUCT column: a qualifier that names no table of the FROM)
         let select = |sql: &str| match *crate::expander::parse_query(sql).unwrap().body {
@@ -4108,6 +4283,7 @@ mod tests {
         assert!(struct_stars(&select("SELECT d.* FROM (SELECT 1 AS a) AS d")).is_empty());
         assert!(wanted("SELECT s.* FROM t"));
         assert_eq!(call("struct_insert(s, b := 2, \"C\" := 'x')").unwrap(), "struct_insert(s, 'b', 2, 'C', 'x')");
+        assert_eq!(call("struct_update(s, b := 2)").unwrap(), "struct_update(s, 'b', 2)");
         assert_eq!(call("struct_insert(s, 'b', 2)").unwrap(), "struct_insert(s, 'b', 2)");
     }
 
@@ -4131,6 +4307,25 @@ mod tests {
         assert_eq!(call("7 // 2").unwrap(), "7 / 2");
         assert_eq!(text("WITH m AS MATERIALIZED (SELECT 1), n AS NOT MATERIALIZED (SELECT 2) SELECT 1").unwrap(), "WITH m AS (SELECT 1), n AS (SELECT 2) SELECT 1");
         assert_eq!(text("SELECT count(*) FILTER (k = 1), sum(x) FILTER (WHERE k = 2), filter(l, y -> y > 0) FROM t").unwrap(), "SELECT count(*) FILTER (WHERE k = 1), sum(x) FILTER (WHERE k = 2), filter(l, y -> y > 0) FROM t");
+    }
+
+    #[test]
+    fn a_hash_is_a_bitwise_xor_and_a_tilde_a_bitwise_not() {
+        // (Postgres's `a # b`, which GenericDialect doesn't read, binding as `<<` does; and Postgres's and DuckDB's `~x`,
+        // which DataFusion doesn't plan, as `pondra_bit_not(x)`)
+        let read = |sql| crate::parsed::read(sql).unwrap();
+        let stmts = read("SELECT 1 + 2 # 4 << 1");
+        let Statement::Query(q) = &stmts[0] else { panic!("a query") };
+        let SetExpr::Select(s) = &*q.body else { panic!("a select") };
+        let SelectItem::UnnamedExpr(Expr::BinaryOp { left, op: BinaryOperator::PGBitwiseShiftLeft, .. }) = &s.projection[0] else { panic!("a shift: {s}") };
+        assert!(matches!(&**left, Expr::BinaryOp { op: BinaryOperator::PGBitwiseXor, left, .. } if matches!(&**left, Expr::BinaryOp { op: BinaryOperator::Plus, .. })), "{left}");
+        let mut e = Parser::new(&GenericDialect {}).try_with_sql("~x + ~(y - 1)").unwrap().parse_expr().unwrap();
+        let _ = crate::walk::visit_expressions_mut(&mut e, |e| {
+            expression(e).unwrap();
+            ControlFlow::<()>::Continue(())
+        });
+        assert_eq!(e.to_string(), "pondra_bit_not(x) + pondra_bit_not((y - 1))");
+        assert!(wanted("SELECT ~x FROM t") && wanted("SELECT 1, ~(x + 1) FROM t") && wanted("SELECT x FROM t WHERE ~x = 0"));
     }
 
     #[test]
@@ -4272,6 +4467,17 @@ mod tests {
         assert_eq!(plain_decimal("-2.5e3").unwrap().as_deref(), Some("-2500"));
         assert_eq!(plain_decimal("0001e2").unwrap().as_deref(), Some("100"));
         assert_eq!(plain_decimal("12.5").unwrap(), None);
+        // (past 76 digits: a float; a whole number past 38 digits: its digits; `1e-76`, `1e38` a decimal still, as `1e15` is)
+        let past = |n: &str| past_decimal(n).unwrap();
+        for n in ["1e308", "1.5E-200", "1e129", "1e-77", "1e76"] {
+            assert_eq!(past(n), Some(format!("CAST('{n}' AS DOUBLE)")), "{n}");
+        }
+        assert_eq!(past("1e40").as_deref(), Some(format!("1{}", "0".repeat(40)).as_str()));
+        assert_eq!(past("2.5e74").map(|t| t.len()), Some(75));
+        assert_eq!(past("0e50").as_deref(), Some("0"));
+        for n in ["1e37", "1e-76", "1e15", "12.5", "0.5e2", "2.5e3"] {
+            assert_eq!(past(n), None, "{n}");
+        }
         // (a bytea literal in either of Postgres's forms is its X'…': `\xff00`, and the escape form's `a\\b`, whose
         // `\\` is one backslash; a refusal is Postgres's own code and message, and the gate looks at the word)
         let bytea = |sql: &str| typed_literal(&mut expr(sql).unwrap()).unwrap();

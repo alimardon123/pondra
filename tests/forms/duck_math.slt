@@ -1,0 +1,179 @@
+# DuckDB's math, path and uuid functions (src/duck_math.rs), one record per function with DuckDB 2.0's answers: the other
+# names of ceil, lcm and gcd; gamma and lgamma; nextafter; signbit; round_even (roundbankers); unbin; md5_number_lower and
+# md5_number_upper; regexp_escape; parse_formatted_bytes; path_join and parse_path, parse_dirname, parse_dirpath, parse_filename;
+# uuid_extract_version and uuid_extract_timestamp; normalized_interval.
+
+query T
+SELECT lcm(42, 57)
+----
+798
+
+query T
+SELECT gcd(12, 18)
+----
+6
+
+query T
+SELECT ceiling(1.2) = ceil(1.2)
+----
+true
+
+# (ceil, ceiling and floor make a DECIMAL whole, DECIMAL(p, 0), as DuckDB 2.0 does: 2, not 2.0, and ceil(0.5) is 1)
+query TTTT
+SELECT CAST(ceiling(1.2) AS VARCHAR), CAST(ceil(0.5) AS VARCHAR), CAST(floor(-0.5) AS VARCHAR), typeof(ceil(9.9))
+----
+2 1 -1 DECIMAL(2,0)
+
+# (a NULL or a DECIMAL beside a number: a DOUBLE's nextafter, as DuckDB 2.0 takes them)
+query TT
+SELECT nextafter(NULL, 1.0) IS NULL, typeof(nextafter(1.5, 2))
+----
+true DOUBLE
+
+# (a DOUBLE as the forms runner writes it: 0 for DuckDB's 0.0, Infinity for its inf, 12 digits)
+query T
+SELECT lgamma(2)
+----
+0
+
+query T
+SELECT round(gamma(5.5), 6)
+----
+52.342778
+
+query T
+SELECT gamma(0)
+----
+Infinity
+
+query T
+SELECT nextafter(1.0::DOUBLE, 2.0::DOUBLE) - 1.0 = 2.220446049250313e-16
+----
+true
+
+query T
+SELECT signbit(-1.5)
+----
+true
+
+query T
+SELECT signbit(1.5::DOUBLE)
+----
+false
+
+query T
+SELECT round_even(24.5, 0)
+----
+24
+
+query T
+SELECT roundbankers(25.5, 0)
+----
+26
+
+query T
+SELECT round_even(2.345, 2)
+----
+2.34
+
+query T
+SELECT round_even(2.345::DOUBLE, 2)
+----
+2.35
+
+query T
+SELECT round_even(NULL::DOUBLE, 2)
+----
+NULL
+
+query T
+SELECT encode(unbin('0110'), 'hex')
+----
+06
+
+statement error is not a binary digit
+SELECT unbin('012')
+
+query T
+SELECT md5_number_lower('abc')
+----
+8250560606382298838
+
+query T
+SELECT md5_number_upper('abc')
+----
+12704604231530709392
+
+query T
+SELECT regexp_escape('https://duckdb.org')
+----
+https\:\/\/duckdb\.org
+
+query T
+SELECT parse_formatted_bytes('16 KiB')
+----
+16384
+
+query T
+SELECT parse_formatted_bytes('16 KB')
+----
+16000
+
+query T
+SELECT parse_formatted_bytes('1.5 KB')
+----
+1500
+
+statement error Unknown unit for memory
+SELECT parse_formatted_bytes('100')
+
+query T
+SELECT path_join('dir', 'subdir', 'file')
+----
+dir/subdir/file
+
+statement error cannot join incompatible paths
+SELECT path_join('dir', '/file')
+
+query T
+SELECT parse_path('path/to/file.csv', 'system')
+----
+[path, to, file.csv]
+
+query T
+SELECT parse_dirname('path/to/file.csv')
+----
+path
+
+query T
+SELECT parse_dirpath('path/to/file.csv')
+----
+path/to
+
+query T
+SELECT parse_filename('path/to/file.csv', true)
+----
+file
+
+query T
+SELECT parse_filename('a\b/c.txt', true, 'backslash')
+----
+b/c
+
+query T
+SELECT uuid_extract_version('019482e4-1441-7aad-8127-eec99573b0a0')
+----
+7
+
+query T
+SELECT epoch_ms(uuid_extract_timestamp('019482e4-1441-7aad-8127-eec99573b0a0'))
+----
+1737362773057
+
+statement error Given UUID is with version 4, not version 7
+SELECT uuid_extract_timestamp('4a9b9e2c-3f1e-4b8a-9c2d-1e2f3a4b5c6d')
+
+query T
+SELECT normalized_interval(INTERVAL '40 days') = INTERVAL '1 month 10 days'
+----
+true

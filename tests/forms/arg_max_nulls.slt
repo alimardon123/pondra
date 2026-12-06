@@ -1,0 +1,27 @@
+# DuckDB's arg_max (max_by, argmax) and arg_min, the same on every form: a row whose arg or val is NULL is left out;
+# arg_max_null keeps a NULL arg, arg_max_nulls_last a NULL val too, sorted last. And DuckDB's other names for Pondra's
+# aggregates: count_star, arbitrary, sum_no_overflow, group_concat(x, sep), listagg(x[, sep]). (Answers: DuckDB 2.0's.)
+query IIIIII
+SELECT arg_max(a, b) AS x, max_by(a, b) AS y, arg_min(a, b) AS z, argmax(a, b) AS w, argmin(a, b) AS v, min_by(a, b) AS u FROM (VALUES (NULL, 5), (1, 3), (2, NULL), (4, 1)) t(a, b)
+----
+1 1 4 1 4 4
+
+query TTTT
+SELECT arg_max(a, b, 3)::text AS x, max(a, 2)::text AS y, arg_max_nulls_last(a, b, 3)::text AS z, arg_min_nulls_last(a, b, 3)::text AS w FROM (VALUES (5, NULL), (1, 3), (4, 1)) t(a, b)
+----
+[1, 4] [5, 4] [1, 4, 5] [4, 1, 5]
+
+query IIII
+SELECT arg_max_null(a, b) AS x, arg_min_null(a, b) AS y, arg_max_nulls_last(a, b) AS z, arg_min_nulls_last(a, b) AS w FROM (VALUES (NULL, 5), (1, 3), (2, NULL), (4, 1)) t(a, b)
+----
+NULL 4 NULL 4
+
+query IIII
+SELECT count_star() AS a, count_star() FILTER (WHERE x > 1) AS b, sum_no_overflow(x) AS c, arbitrary(x ORDER BY x DESC) AS d FROM (VALUES (1), (2), (3)) t(x)
+----
+3 2 6 3
+
+query TTTT
+SELECT group_concat(x, '-' ORDER BY x) AS a, listagg(x ORDER BY x) AS b, listagg(x, '|' ORDER BY x DESC) AS c, group_concat(x ORDER BY x) AS d FROM (VALUES ('a'), ('b'), ('a')) t(x)
+----
+a-a-b a,a,b b|a|a a,a,b

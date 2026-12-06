@@ -130,7 +130,6 @@ class Column:
 
     __hash__ = None
     _named = False  # (a column or an alias: PySpark names a struct's field after it; any other value is `colN`)
-    _column = False  # (a column's own name, as col("x"), df.x and df["x"] give it, or an alias of one: `_compared`)
     _subs = ()  # (the subqueries' rows its SQL names, `_subquery`: held while it is)
 
     def __init__(self, sql, name, sort=None):
@@ -366,8 +365,7 @@ def _bind_col(c, names):
 
 
 def _same_sql(c, out):
-    """`out`, whose SQL is `c`'s, compared as `c` is (`_compared`): a column's own name, or a literal of the same value."""
-    out._column = c._column
+    """`out`, whose SQL is `c`'s, compared as `c` is (`_compared`): a literal of the same value."""
     if hasattr(c, "_literal_of"):
         out._literal_of = c._literal_of
 
@@ -387,10 +385,10 @@ def _col(name):
         return Column("*", "*")
     if _SIMPLE.match(name):  # (its case is the frame's: see _bind_text)
         c = Column(_mark(name), _mark(name))
-        c._named = c._column = True
+        c._named = True
         return c
     c = Column(_name_sql(name), _label(name))
-    c._named = c._column = True
+    c._named = True
     return c
 
 
@@ -416,15 +414,15 @@ def _compared(x, other):
     """`x`'s SQL as Spark compares it with `other` in the session's time zone: the node's spark_compared, which reads text
     or a date compared with a TIMESTAMP as its instant in the zone, as Spark SQL's comparisons and `spark.sql` read it
     (src/sparksql/zones.rs). As it is where no zone is set, where `x` can't be text or a date (a number, a boolean, None,
-    a datetime), where `other` is a literal (no TIMESTAMP column to compare with), or where both are columns' own names (a
-    join's keys): the rule the node's Spark front applies to SQL text (zones.rs `compared`), on the SQL each side is, so an
-    alias changes nothing (12-05 audit L11: an alias of any value counted as a column here)."""
+    a datetime), or where `other` is a literal (no TIMESTAMP column to compare with); two columns each read against the
+    other, a join's keys too (simplified to the columns, or a date's instant, before the join's keys are taken: 12-06
+    audit H2): the rule the node's Spark front applies to SQL text (zones.rs `compared`), on the SQL each side is."""
     from . import functions as F
     import datetime
     z = F._session_zone()
     value = getattr(x, "_literal_of", _NO_VALUE)
     maybe = value is _NO_VALUE or isinstance(value, (str, datetime.date)) and not isinstance(value, datetime.datetime)
-    if z is None or not maybe or hasattr(other, "_literal_of") or getattr(x, "_column", False) and getattr(other, "_column", False):
+    if z is None or not maybe or hasattr(other, "_literal_of"):
         return x.sql
     return f"spark_compared({x.sql}, {other.sql}, {_literal(z)})"
 
@@ -608,6 +606,7 @@ class SparkSession:
         order = None
         from . import functions as F
         if _client._is_query(query):
+            query = _global_temp(self.con, query, names)
             order = trailing_order(re.sub(r"`([^`]*)`", r'"\1"', query))
             query = f"SELECT * FROM spark_sql({F._zoned(query)})"  # (the node runs it as the query itself, its sort included; in the session's zone)
         else:
@@ -630,6 +629,8 @@ class SparkSession:
         return DataFrame(self, out if isinstance(out, Frame) else self.con.sql("SELECT 1 AS done WHERE FALSE"))  # (DDL and writes: done, as PySpark's)
 
     def table(self, name):
+        if m := _GLOBAL_NAME.fullmatch(name.strip()):
+            return DataFrame(self, _global_view(self.con, m.group(1)))
         frame = self.con.table(name)
         frame.schema  # (planned now: a missing table is an AnalysisException here, as PySpark raises it)
         return DataFrame(self, frame)
@@ -760,6 +761,38 @@ class UserDefinedFunction:
 def _sql_from(con, query, caller, names, params):
     """`con.sql` as if called where `spark.sql` was (its Python names are the caller's)."""
     return eval("__con.sql(__q, **__kw)", caller.f_globals, {**caller.f_locals, "__con": con, "__q": query, "__kw": {**names, **params}})
+
+
+# A global temporary view's name, `global_temp.people` (the schema in any case, either part in backticks)
+_GLOBAL_NAME = re.compile(r"(?i:global_temp|`global_temp`)\s*\.\s*(\w+|`[^`]+`)")
+# One in a query, past its quoted text ('…' and "…" are Spark's strings)
+_GLOBAL_REF = re.compile(r"""('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")|(?<![\w.`])""" + _GLOBAL_NAME.pattern)
+
+
+def _global_views(con):
+    """The connection's global temporary views (name → frame): every session on it reads them, as an application's."""
+    return con.__dict__.setdefault("_global_temp", {})
+
+
+def _global_view(con, name):
+    """The global view `name` (in backticks or not), or Spark's error for one that isn't there."""
+    name = name[1:-1] if _ticked(name) else name
+    frame = _global_views(con).get(name.lower())
+    if frame is None:
+        raise errors.AnalysisException(f"[TABLE_OR_VIEW_NOT_FOUND] The table or view `global_temp`.`{name}` cannot be found. "
+                                       "Verify the spelling and correctness of the schema and catalog.", "42P01")
+    return frame
+
+
+def _global_temp(con, query, names):
+    """A query with each `global_temp.name` it reads a `{global_temp_name}` the global view is given as (into `names`)."""
+    def put(m):
+        if m.group(1):
+            return m.group(1)
+        key = "global_temp_" + re.sub(r"\W", "_", m.group(2).strip("`").lower())
+        names[key] = _global_view(con, m.group(2))
+        return "{" + key + "}"
+    return _GLOBAL_REF.sub(put, query)
 
 
 def _map_columns(rows):
@@ -899,7 +932,7 @@ class _Catalog:
         return self.spark.con._temp.pop(name.lower(), None) is not None
 
     def dropGlobalTempView(self, name):
-        raise NotImplementedError("dropGlobalTempView: pondra.spark has no global views (global_temp); use dropTempView")
+        return _global_views(self.spark.con).pop(name.lower(), None) is not None
 
 
 class _Reader:
@@ -1140,7 +1173,7 @@ class DataFrame:
             c = Column(f"{self._alias}.{_ident(found)}", found)
         else:
             c = Column(f"{self._alias}.{_name_sql(name)}", inner)
-        c._named = c._column = True
+        c._named = True
         return c
 
     def __dir__(self):
@@ -1590,6 +1623,90 @@ class DataFrame:
         key = Column(f"CAST({_col(c1).sql} AS VARCHAR)", f"{c1}_{c2}")
         return GroupedData(self, self._bound([key])).agg(*counts)
 
+    @property
+    def stat(self):
+        """PySpark's `df.stat`: the frame's statistics (`corr`, `cov`, `crosstab`, `approxQuantile`, …)."""
+        return DataFrameStatFunctions(self)
+
+    def to(self, schema):
+        """The columns `schema` names, in its order and as its types, as PySpark's `to`: each found by its name in any case
+        (and named as the schema writes it), one the frame hasn't NULL. A column is stored as Spark's ANSI assignment stores
+        it (a number as any number, any value as text, a date as a timestamp), and another type is refused, as a column
+        that may hold NULL is where the schema says it may not."""
+        have = {f.name: f for f in self._f.schema}
+        cols = []
+        for field in schema.fields:
+            want = field.dataType.simpleString() if hasattr(field.dataType, "simpleString") else str(field.dataType).lower()
+            found = _match(field.name, list(have))
+            if found is None:
+                if not field.nullable:
+                    raise errors.AnalysisException(f"[UNRESOLVED_COLUMN] A column with name `{field.name}` cannot be resolved, and the schema's "
+                                                   "is not nullable.", "42703")
+                cols.append(f"{_typed('NULL', field.dataType)} AS {_quote(field.name)}")
+                continue
+            f, x = have[found], _quote(found)
+            t = _spark_type(f.type)
+            if not _stores(t, want):
+                raise errors.AnalysisException(f'[INVALID_COLUMN_OR_FIELD_DATA_TYPE] Column or field `{found}` is of type "{t.upper()}" '
+                                               f'while it\'s required to be "{want.upper()}".', "42000")
+            if f.nullable and not field.nullable:
+                raise errors.AnalysisException(f"[NULLABLE_COLUMN_OR_FIELD] Column or field `{found}` is nullable while it's required to be non-nullable.", "42000")
+            cols.append(f"{x if t == want else _typed(x, field.dataType)} AS {_quote(field.name)}")
+        frame = self._settled()
+        return self._new(frame._step(lambda r: f"SELECT {', '.join(cols)} FROM {r}", frame._kept([f.name for f in schema.fields])))
+
+    def transpose(self, indexColumn=None):
+        """PySpark's `transpose`: a row for each other column (`key` its name) and a column for each value of the index column
+        (the first, without one), named by its text and sorted by it; a NULL one's row is left out. The other columns share
+        their least common type, as Spark's, and the index has at most 500 values."""
+        names = self.columns
+        if indexColumn is None:
+            index = names[0] if names else None
+        elif isinstance(indexColumn, Column):
+            m = re.fullmatch(_MO + r'(\w+)' + _MC + r'|(?:\w+\.)?"?(\w+)"?', indexColumn.sql)  # (a column's name alone: an attribute)
+            index = m and _match(m.group(1) or m.group(2), names)
+            if index is None:
+                raise errors.AnalysisException("[TRANSPOSE_INVALID_INDEX_COLUMN] Invalid index column for TRANSPOSE because: Index column must be an atomic attribute", "42804")
+        else:
+            index = _match(indexColumn, names) or indexColumn
+        kinds = {f.name: f.type for f in self._f.schema}
+        if index not in kinds:
+            raise errors.AnalysisException(f"[UNRESOLVED_COLUMN] A column with name `{indexColumn}` cannot be resolved.", "42703")
+        if not _atomic(kinds[index]):
+            raise errors.AnalysisException(f"[TRANSPOSE_INVALID_INDEX_COLUMN] Invalid index column for TRANSPOSE because: Index column must be of "
+                                           f"atomic type, but got: {_spark_type(kinds[index]).upper()}", "42804")
+        others = [n for n in names if n != index]
+        common = _common_type([_spark_type(kinds[n]) for n in others])
+        from . import functions as F
+        rows = self.where(F.col(index).isNotNull()).orderBy(index).limit(501)
+        rows = rows.select(F.col(index).cast("string").alias("key"), *[F.col(n).cast(common).alias(n) for n in others]).toArrow()
+        if rows.num_rows > 500:
+            raise errors.AnalysisException("[TRANSPOSE_EXCEED_ROW_LIMIT] Number of rows exceeds the allowed limit of 500 for TRANSPOSE. "
+                                           "If this was intended, set spark.sql.transposeMaxValues to at least the current row count.", "54006")
+        heads = rows.column("key").to_pylist()
+        if len(set(heads)) != len(heads):
+            twice = next(h for h in heads if heads.count(h) > 1)
+            raise NotImplementedError(f"transpose: the index has {twice} twice, so two columns would be named {twice}; the node keeps one "
+                                      "column of each name, and PySpark keeps both: make the index's values distinct first")
+        import pyarrow as pa
+        kind = rows.schema.field(others[0]).type if others else pa.string()
+        table = pa.table({"key": pa.array(others, pa.string()),
+                          **{h: pa.array([rows.column(n)[i].as_py() for n in others], kind) for i, h in enumerate(heads)}})
+        return self.spark.createDataFrame(table)
+
+    def sameSemantics(self, other):
+        """Whether the two frames compute the same rows from the same sources: the same query, the names given to its columns
+        aside, as PySpark compares its plans (two frames of data each made on its own are not the same)."""
+        if not isinstance(other, DataFrame):
+            raise TypeError(f"[NOT_DATAFRAME] Argument `other` should be a DataFrame, got {type(other).__name__}.")
+        return _canonical(self._f.sql) == _canonical(other._f.sql)
+
+    def semanticHash(self):
+        """A number for the frame's query, the same for two that `sameSemantics` calls the same."""
+        import zlib
+        h = zlib.crc32(_canonical(self._f.sql).encode())
+        return h - (1 << 32) if h >= 1 << 31 else h
+
     def _stats(self, cols, stats):
         """describe and summary: one row per statistic (`summary` names it), one string column per column. A statistic a
         column can't have (a mean or percentile of text) is NULL."""
@@ -1802,10 +1919,13 @@ class DataFrame:
     registerTempTable = createOrReplaceTempView
 
     def createOrReplaceGlobalTempView(self, name):
-        raise NotImplementedError("createOrReplaceGlobalTempView: pondra.spark has no global views (global_temp); use createOrReplaceTempView, or a table")
+        """A view every session on this connection reads as `global_temp.name`, as PySpark's global views are its application's."""
+        _global_views(self.spark.con)[name.lower()] = self._f
 
     def createGlobalTempView(self, name):
-        raise NotImplementedError("createGlobalTempView: pondra.spark has no global views (global_temp); use createTempView, or a table")
+        if name.lower() in _global_views(self.spark.con):
+            raise errors.AnalysisException(f"[TEMP_TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create the temporary view `{name}` because it already exists.", "42P07")
+        self.createOrReplaceGlobalTempView(name)
 
     def cache(self):
         return self  # (the lake and its nodes' SSD tier already keep what is read)
@@ -1919,6 +2039,81 @@ def _key_sql(name, names):
 
 def _flat(xs):
     return [y for x in xs for y in (x if isinstance(x, (list, tuple)) else [x])]
+
+
+class DataFrameStatFunctions:
+    """`df.stat`: the frame's statistics, PySpark's names for its methods."""
+
+    def __init__(self, df):
+        self.df = df
+
+    def approxQuantile(self, col, probabilities, relativeError):
+        return self.df.approxQuantile(col, probabilities, relativeError)
+
+    def corr(self, col1, col2, method=None):
+        return self.df.corr(col1, col2, method)
+
+    def cov(self, col1, col2):
+        return self.df.cov(col1, col2)
+
+    def crosstab(self, col1, col2):
+        return self.df.crosstab(col1, col2)
+
+    def freqItems(self, cols, support=None):
+        return self.df.freqItems(cols, support)
+
+    def sampleBy(self, col, fractions, seed=None):
+        return self.df.sampleBy(col, fractions, seed)
+
+
+_NUMBER = re.compile(r"tinyint|smallint|int|bigint|float|double|decimal\(\d+,\d+\)")
+
+
+def _stores(have, want):
+    """Whether a column of Spark's type `have` is stored as `want` as Spark's ANSI assignment stores it (what `to` follows):
+    the same type, a number as any number, a value that isn't an array, a struct or a map as text, a date or a timestamp
+    as either."""
+    if have in (want, "null") or _NUMBER.fullmatch(have) and _NUMBER.fullmatch(want):
+        return True
+    if want == "string":
+        return not re.match(r"array|struct|map", have)
+    return {have, want} <= {"date", "timestamp", "timestamp_ntz"}
+
+
+def _atomic(ty):
+    """Whether an Arrow type is one value (not a list, a struct or a map)."""
+    import pyarrow.types as t
+    return not (t.is_list(ty) or t.is_large_list(ty) or t.is_struct(ty) or t.is_map(ty))
+
+
+def _common_type(kinds):
+    """The least common type of Spark's types, as transpose needs one: the type they share, the widest number (any
+    float a double, a decimal with an integer the decimal's), a timestamp of dates and timestamps; else Spark's error."""
+    kinds = [k for k in kinds if k != "null"] or ["string"]
+    if len(set(kinds)) == 1:
+        return kinds[0]
+    if all(_NUMBER.fullmatch(k) for k in kinds):
+        if any(k in ("float", "double") for k in kinds):
+            return "double"
+        if all(not k.startswith("decimal") for k in kinds):
+            return max(kinds, key=["tinyint", "smallint", "int", "bigint"].index)
+        whole = {"tinyint": (3, 0), "smallint": (5, 0), "int": (10, 0), "bigint": (20, 0)}
+        ps = [whole[k] if k in whole else tuple(map(int, re.findall(r"\d+", k))) for k in kinds]
+        scale = max(s for _, s in ps)
+        return f"decimal({min(38, max(p - s for p, s in ps) + scale)},{scale})"
+    if set(kinds) <= {"date", "timestamp"}:
+        return "timestamp"
+    a, b = kinds[0], next(k for k in kinds if k != kinds[0])
+    raise errors.AnalysisException(f'[TRANSPOSE_NO_LEAST_COMMON_TYPE] Transpose requires non-index columns to share a least common type, '
+                                   f'but "{a.upper()}" and "{b.upper()}" do not.', "42K09")
+
+
+def _canonical(sql):
+    """A frame's query with the names it gives its columns left out and its steps' names numbered as they come, so two
+    frames that compute the same rows the same way read the same (the names of data sent along are kept: each is its own)."""
+    sql = re.sub(r'\s+AS\s+"(?:[^"]|"")*"', "", sql)
+    steps = {}
+    return re.sub(r"\b_\d+\b", lambda m: steps.setdefault(m.group(0), f"_s{len(steps)}"), sql)
 
 
 def _numeric(ty):

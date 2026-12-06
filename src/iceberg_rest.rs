@@ -660,14 +660,16 @@ async fn rename(axum::extract::State(app): axum::extract::State<crate::app::App>
 }
 
 /// A table: its current metadata file, and what it says, its snapshots reaching back to those a writer that lost a race
-/// may have started from (`iceberg::served`).
-async fn load(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>) -> Reply {
+/// may have started from (`iceberg::served`); a table served from its record, its versions before the current one too
+/// unless the client asks for its current one alone (`snapshots=refs`: a client's `snapshot-loading-mode`).
+async fn load(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Reply {
     // (no such table, when its namespace isn't one either: an engine then reads `t.files` as the
     // metadata table `files` of `t`, as Spark does)
     let no_table = || missing(&format!("table {}.{table}", ns.replace('\u{1f}', ".")), "NoSuchTableException");
     let (_, lake, schema) = space(&app, &ns, &who.scope).await.map_err(|_| no_table())?;
     may_read(&crate::text::join(&schema, &table))?;
-    let served = crate::iceberg::served(&lake, &crate::text::join(&schema, &table), app.retain_ms).await;
+    let history = q.get("snapshots").is_none_or(|s| s != "refs");
+    let served = crate::iceberg::served(&lake, &crate::text::join(&schema, &table), app.retain_ms, history).await;
     // (a table it doesn't serve from its record, refused saying why: `iceberg::unserved`)
     Ok(axum::Json(served.map_err(|e| e.downcast_ref::<crate::iceberg::Unserved>().map_or_else(no_table, |u| bad(u.0.clone())))?))
 }

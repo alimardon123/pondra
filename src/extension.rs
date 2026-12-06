@@ -470,7 +470,7 @@ async fn clash(lake: &Lake, name: &str, functions: &[Described], kinds: &[KindAd
     let others = listed(lake).await?;
     for f in functions {
         let n = f.name.as_str();
-        if n.is_empty() || !n.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_') || !n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+        if !crate::text::plain(n) {
             return Err(coded("42602", format!("{name}'s function {n}: a function's name is lower-case letters, digits and _")));
         }
         if state.scalar_functions().contains_key(n) || state.aggregate_functions().contains_key(n) || state.window_functions().contains_key(n) || state.table_functions().contains_key(n) {

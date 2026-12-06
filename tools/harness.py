@@ -4054,8 +4054,9 @@ def refreshed():
     # When it moves (M17): AFTER a task, once it has ended well, never on a commit alone; at a cron schedule's tick; the words
     # given back by SHOW CREATE and pondra.flows; a task a view follows isn't dropped
     q("CREATE TABLE loaded (n BIGINT)")
-    q("CREATE TASK load_more SCHEDULE '1 day' AS INSERT INTO loaded VALUES (1)")
-    q("CREATE TASK moves_hour SCHEDULE '1 hour' AS INSERT INTO loaded VALUES (2)")  # (another schedule: a view can't follow both)
+    # (schedules that never tick in a run: a '1 hour' task inserted a row of its own when a run crossed the hour)
+    q("CREATE TASK load_more SCHEDULE 'cron 0 0 1 1 * UTC' AS INSERT INTO loaded VALUES (1)")
+    q("CREATE TASK moves_yearly SCHEDULE 'cron 0 0 2 1 * UTC' AS INSERT INTO loaded VALUES (2)")  # (another schedule: a view can't follow both)
     q("CREATE MATERIALIZED VIEW after_load WITH (refresh = 'full') AFTER load_more AS SELECT count(*) AS n FROM loaded")
     q("CREATE MATERIALIZED VIEW at_minute WITH (refresh = 'full') SCHEDULE 'cron * * * * * UTC' AS SELECT count(*) AS n FROM loaded")
     if 60 - time.time() % 60 < 12:
@@ -4074,9 +4075,9 @@ def refreshed():
         "no task": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r6 WITH (refresh = 'full') AFTER nobody AS SELECT count(*) AS n FROM orders")),
         "both": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r7 WITH (refresh = 'full') SCHEDULE '1 minute' AFTER load_more AS SELECT count(*) AS n FROM orders")),
         "never": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r8 WITH (refresh = 'full') SCHEDULE 'now and then' AS SELECT count(*) AS n FROM orders")),
-        "two schedules": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r9 WITH (refresh = 'full') AFTER load_more, moves_hour AS SELECT count(*) AS n FROM orders")),
+        "two schedules": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r9 WITH (refresh = 'full') AFTER load_more, moves_yearly AS SELECT count(*) AS n FROM orders")),
     }
-    q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP TASK load_more"); q("DROP TASK moves_hour")
+    q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP TASK load_more"); q("DROP TASK moves_yearly")
     # SUSPEND holds a view that runs its query again still, REFRESH still runs it, RESUME lets it move; one kept in each commit refused
     q("CREATE MATERIALIZED VIEW held WITH (refresh = 'full') AS SELECT count(*) AS n FROM loaded")
     q("ALTER MATERIALIZED VIEW held SUSPEND")
@@ -8332,8 +8333,9 @@ def every_table():
     is listed and loaded from its record, the load writing its version's manifests, list and metadata (named d-…, put if
     absent) and no version hint; PyIceberg planning on the server and on its own, and DuckDB through the catalog, read
     Pondra's rows, its deletes applied; a version since is another snapshot, and the earlier one a client loaded is still
-    read by its id; a keyed table is refused by name, and not listed; a commit through the catalog is refused naming
-    publish = 'iceberg'; a table nobody loads has no Iceberg object."""
+    read by its id; a load lists the table's history from the record's stamps, each version a snapshot numbered by its
+    commit, read again by its id or a time; a keyed table is refused by name, and not listed; a commit through the catalog
+    is refused naming publish = 'iceberg'; a table nobody loads has no Iceberg object."""
     import glob as g
     import pyarrow as pa
     from pyiceberg.catalog import load_catalog
@@ -8384,8 +8386,9 @@ def every_table():
     checks["DuckDB through the catalog (the leader's load, of the same objects) reads Pondra's rows"] = duck_n == want
     if not A.s3:
         names = meta("s")
+        listed_at = os.path.basename(ts.metadata.snapshot_by_id(first).manifest_list)
         checks["after the loads: the version's list and metadata, named for it, its manifests, no hint; nothing for a table nobody loaded"] = \
-            names.count(f"d-snap-{first}.avro") == 1 and f"d-{first}.metadata.json" in names and any(n.endswith("-m0.avro") for n in names) \
+            listed_at in names and listed_at.startswith("d-snap-") and os.path.basename(ts.metadata_location) in names and any(n.endswith("-m0.avro") for n in names) \
             and "version-hint.text" not in names and all(n.startswith("d-") for n in names) and meta("quiet") == []
     q("INSERT INTO s VALUES (1000, DATE '2024-02-09', 'later')")
     q("CHECKPOINT")
@@ -8396,6 +8399,16 @@ def every_table():
     checks["a version since: another snapshot; the earlier one still read by its id by the clients that loaded it, planning on the server and on their own"] = \
         later.metadata.current_snapshot_id != first and later.scan().to_arrow().num_rows == want + 1 \
         and ts.scan(snapshot_id=first).to_arrow().num_rows == want and tc.scan(snapshot_id=tc.metadata.current_snapshot_id).to_arrow().num_rows == want
+    # (its history, from the record's stamps: each version the snapshot its commit numbers, oldest first; the first read
+    # again by its id after a later load, planning on the server and on its own, and by a time)
+    again = own.load_table("default.s")
+    ids = [x.snapshot_id for x in later.metadata.snapshots]
+    at_first = later.metadata.snapshot_by_id(first)
+    checks["a load lists the table's history from its record: its versions, each a snapshot numbered by its commit, oldest first; the first read again by its id (planning on the server and on its own) and by its time"] = \
+        len(ids) >= 2 and ids == sorted(ids) and ids[-1] == later.metadata.current_snapshot_id and first in ids \
+        and later.scan(snapshot_id=first).to_arrow().num_rows == want and again.scan(snapshot_id=first).to_arrow().num_rows == want \
+        and at_first is not None and later.snapshot_as_of_timestamp(at_first.timestamp_ms) is not None \
+        and later.scan(snapshot_id=later.snapshot_as_of_timestamp(at_first.timestamp_ms).snapshot_id).to_arrow().num_rows == want
     keyed = _raises_text(lambda: server.load_table("default.kv"))
     checks["a keyed table refused by name"] = "keyed" in keyed
     write = _raises_text(lambda: later.append(pa.table({"id": pa.array([5000], pa.int64()), "day": pa.array([None], pa.date32()), "name": ["x"]})))
@@ -10543,6 +10556,9 @@ def found():
     finally:
         server.kill()
     checks["a Flight function is callable as soon as it is made, and gone once dropped"] = made == [{"s": "HI"}] and "shout" in gone
+    # (a dotted name would never be called: `s.shout(x)` is a dot call, `shout(s, x)`; 12-06 audit L13)
+    dotted = _raises_text(lambda: call(port, "POST", "/functions/s.shout", json.dumps({"flight": f"http://127.0.0.1:{fport + 5}", "args": ["Utf8"], "returns": "Utf8"}).encode()))
+    checks["a Flight function's name is one plain word, as an extension's"] = dotted.startswith("400") and "lower-case letters, digits and _" in dotted
     # ADBC: a handshake without base64 padding ("reader:r" is 8 bytes), ingest modes, table types.
     shaken = adbc.connect(f"grpc://127.0.0.1:{fport + 1}", db_kwargs={"username": "reader", "password": "r"})
     cur = shaken.cursor(); cur.execute("SELECT count(*) AS n FROM kept"); seen["handshake"] = cur.fetchone(); cur.close(); shaken.close()
@@ -12231,6 +12247,22 @@ def server():
         "open_iceberg": _raises_text(lambda: call(port, "GET", "/db/lake/v1/namespaces/hr/tables")),
         "open_lists": at("lake", "SELECT name FROM pondra.tables ORDER BY name"),
     }
+    # (12-06 audit M5: a row door into another database's table asks a grant naming it, as SQL does; it asked only that the
+    # database opens to the caller, so bob's ON ALL TABLES of hr appended to lake.notes)
+    seen["bob_append"] = _raises_text(lambda: call(port, "POST", "/db/hr/append/lake.notes", b'{"text": "bob appended"}\n', headers={"Authorization": "Basic " + base64.b64encode(bob.encode()).decode()}))
+    seen["bob_appended"] = at("lake", "SELECT count(*) AS n FROM notes WHERE text = 'bob appended'")
+    checks["a row door into another database's table asks a grant naming it, as SQL does: bob's /append into lake.notes is refused, nothing lands (12-06 audit M5)"] = \
+        "GRANT INSERT ON lake.notes" in str(seen["bob_append"]) and seen["bob_appended"] == [{"n": 0}]
+    # (12-06 audit H3: a row door's batch into another database's table that a GROUP BY view joins went around that
+    # database's leader's check, so the view missed its rows; refused by name now, and nothing lands)
+    for q in ["CREATE TABLE dim (k INT, name TEXT)", "CREATE TABLE facts (k INT, v INT)", "INSERT INTO dim VALUES (1, 'one')",
+              "CREATE MATERIALIZED VIEW by_name AS SELECT d.name, sum(f.v) AS v FROM facts f JOIN dim d ON f.k = d.k GROUP BY d.name"]:
+        at("lake", q)
+    until(lambda: at("hr", "SELECT count(*) AS n FROM lake.dim", boss), [{"n": 1}], 15)  # (hr's view of lake follows its catalog)
+    seen["dim_append"] = _raises_text(lambda: call(port, "POST", "/db/hr/append/lake.dim", b'{"k": 2, "name": "two"}\n', headers={"Authorization": "Basic " + base64.b64encode(boss.encode()).decode()}))
+    seen["dim_rows"] = at("lake", "SELECT count(*) AS n FROM dim")
+    checks["a row door's rows into another database's table a GROUP BY view joins are refused by name (0A000), not committed around its view (12-06 audit H3)"] = \
+        "GROUP BY views that join it" in seen["dim_append"] and seen["dim_rows"] == [{"n": 1}]
     at("sales", "CREATE USER sam PASSWORD 'sam-password-1' SUPERUSER")
     until(lambda: str(at("sales", "SELECT 1 AS x")).startswith("ERROR 401"), True, 15)
     seen["boss_locked"] = until(lambda: str(at("hr", "SELECT amount FROM sales.orders", boss)).startswith("ERROR"), True, 15) and at("hr", "SELECT amount FROM sales.orders", boss)
@@ -29709,20 +29741,22 @@ def sparksql():
         "aggregate": people.orderBy("d").select(F.max("id").alias("m")).collect()[0]["m"],
     })
     # (Spark's date fields: F's and spark.sql's are the node's spark_<name>, one definition, of a date's text or a timestamp's;
-    # Pondra's own SQL keeps the names free)
+    # Pondra's own SQL has DuckDB's, a BIGINT of a date: `duck_dates`; its dayofweek counts Sunday as 0)
     fields = ["year", "quarter", "month", "day", "dayofmonth", "dayofyear", "weekofyear", "dayofweek", "dayname"]
     dated = spark.createDataFrame([("2015-04-08", "2015-04-08 13:08:15")], ["dt", "ts"])
     got["date fields"] = tried(lambda: {
         "F": [list(r) for r in dated.select(*[getattr(F, f)(c) for c in ("dt", "ts") for f in fields]).collect()],
         "names": dated.select(F.quarter("dt"), F.dayname("ts")).columns,
         "spark.sql": [list(r) for r in spark.sql("SELECT " + ", ".join(f"{f}('2015-04-08') AS a{i}" for i, f in enumerate(fields))).collect()],
-        "Pondra's SQL": _raises_text(lambda: q("SELECT quarter(DATE '2015-04-08') AS q")),
+        "Pondra's SQL": tried(lambda: q("SELECT quarter(DATE '2015-04-08') AS q, arrow_typeof(quarter(DATE '2015-04-08')) AS t")),
+        "Pondra's dayofweek": tried(lambda: q("SELECT dayofweek(DATE '2015-04-08') AS a, dayofyear(DATE '2015-04-08') AS b")),
     })
     info["expressions"] = {k: got[k] for k in ("selectExpr", "expr", "column /", "keywords", "case only", "order kept", "date fields")}
     each = [2015, 2, 4, 8, 8, 98, 15, 4, "Wed"]
-    checks["Spark's date fields (year, quarter, month, day, dayofmonth, dayofyear, weekofyear, dayofweek, dayname): F's and spark.sql's, of a date's text and a timestamp's, are Spark's; Pondra's SQL has none of the names"] = \
+    checks["Spark's date fields (year, quarter, month, day, dayofmonth, dayofyear, weekofyear, dayofweek, dayname): F's and spark.sql's, of a date's text and a timestamp's, are Spark's; Pondra's SQL has DuckDB's (dayofweek: Sunday 0, so 2015-04-08 is 3)"] = \
         isinstance(got["date fields"], dict) and got["date fields"]["F"] == [each + each] and got["date fields"]["spark.sql"] == [each] \
-        and got["date fields"]["names"] == ["quarter(dt)", "dayname(ts)"] and "quarter" in got["date fields"]["Pondra's SQL"]
+        and got["date fields"]["names"] == ["quarter(dt)", "dayname(ts)"] and got["date fields"]["Pondra's SQL"] == [{"q": 2, "t": "Int64"}] \
+        and got["date fields"]["Pondra's dayofweek"] == [{"a": 3, "b": 98}]
     # (Spark's mask, to_binary, try_to_binary, try_element_at and string_agg_distinct: F's and spark.sql's are the node's
     # spark_<name>, Spark's answers (PySpark's docstring examples); Pondra's own SQL has no plain mask)
     def hexes(row):
@@ -30199,6 +30233,48 @@ def sparksql():
                                                 [None] * 6, [None] * 6] \
         and xp["names"] == ["xpath(x, a/b/text())", "xpath_number(x, sum(a/b))"] and xp["spark.sql"] == [[["1", "2"], 3, 4464, 0.25, "a"]] \
         and "Invalid XML document" in xp["not XML"] and xp["Pondra's SQL"] == [{"i": 8}]
+    # (PySpark's frame methods: global temporary views every session on the connection reads as global_temp.name, df.stat,
+    # to(schema), transpose and sameSemantics; PySpark 4.0.1's answers)
+    def frames():
+        from pondra.spark.types import StructType
+        gv = spark.createDataFrame([("B", 3, 4.5), ("A", 1, 2.0), (None, 7, 8.0), ("A", 9, 9.0)], ["id", "v1", "v2"])
+        gv.createGlobalTempView("gpeople")
+        two = lambda f: [list(r) for r in f.collect()]
+        out = {
+            "global": two(spark.sql("SELECT * FROM global_temp.gpeople WHERE v1 > 2 ORDER BY v1")),
+            "another session": SparkSession(db).sql("SELECT count(*) AS n FROM GLOBAL_TEMP.GPeople").collect()[0][0],
+            "table": spark.table("global_temp.gpeople").count(),
+            "not a temp view": _raises_text(lambda: spark.table("gpeople").collect()),
+            "twice": _raises_text(lambda: gv.createGlobalTempView("gpeople")),
+            "dropped": [spark.catalog.dropGlobalTempView("gpeople"), spark.catalog.dropGlobalTempView("gpeople")],
+            "gone": _raises_text(lambda: spark.sql("SELECT * FROM global_temp.gpeople").collect()),
+        }
+        ij = spark.createDataFrame([("a", 1)], ["i", "j"])
+        from pondra.spark.types import StructField, StringType, IntegerType, LongType
+        to = ij.to(StructType([StructField("j", StringType()), StructField("k", IntegerType())]))
+        out["to"] = [to.columns, two(to)]
+        out["to J"] = two(ij.to(StructType([StructField("J", LongType())])))
+        out["to refused"] = _raises_text(lambda: ij.to(StructType([StructField("i", IntegerType())])))
+        out["transpose"] = [(t.columns, two(t)) for t in [spark.createDataFrame([(2, 1, 2), (1, 3, 4)], ["k", "a", "b"]).transpose(),
+                                                         gv.where("id IS NULL OR id = 'B'").transpose(F.col("id")),
+                                                         spark.createDataFrame([("b", 1), ("B", 2), ("a", 3), ("10", 4), ("9", 5)], ["id", "v"]).transpose("id")]]
+        out["transpose refused"] = _raises_text(lambda: spark.createDataFrame([("x", 1, "s")], ["k", "a", "b"]).transpose())
+        r = spark.range(3)
+        out["stat"] = r.withColumn("c", F.expr("id + 1")).stat.corr("id", "c")
+        out["same"] = [r.withColumn("c1", r.id * 2).sameSemantics(spark.range(3).withColumn("c0", F.col("id") * 2)),
+                       r.filter("id > 1").sameSemantics(spark.range(3).filter("id > 2")),
+                       spark.createDataFrame([(1,)], ["a"]).sameSemantics(spark.createDataFrame([(1,)], ["a"]))]
+        return out
+    got["frame methods"] = tried(frames)
+    fm = got["frame methods"]
+    checks["PySpark's global temporary views (global_temp.name, every session on the connection, dropGlobalTempView), df.stat, to(schema), transpose and sameSemantics answer as PySpark's"] = \
+        isinstance(fm, dict) and fm["global"] == [["B", 3, 4.5], [None, 7, 8.0], ["A", 9, 9.0]] and fm["another session"] == 4 and fm["table"] == 4 \
+        and "not found" in fm["not a temp view"] and "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS" in fm["twice"] and fm["dropped"] == [True, False] \
+        and "TABLE_OR_VIEW_NOT_FOUND" in fm["gone"] and fm["to"] == [["j", "k"], [["1", None]]] and fm["to J"] == [[1]] \
+        and "INVALID_COLUMN_OR_FIELD_DATA_TYPE" in fm["to refused"] \
+        and fm["transpose"] == [(["key", "1", "2"], [["a", 3, 1], ["b", 4, 2]]), (["key", "B"], [["v1", 3.0], ["v2", 4.5]]),
+                                (["key", "10", "9", "B", "a", "b"], [["v", 4, 5, 2, 3, 1]])] \
+        and "TRANSPOSE_NO_LEAST_COMMON_TYPE" in fm["transpose refused"] and fm["stat"] == 1.0 and fm["same"] == [True, False, False]
     # (Spark's number formats: to_number, try_to_number, to_char and to_varchar, F's and spark.sql's one rule each, the node's
     # spark_to_number, spark_try_to_number and spark_to_char; PySpark 4.0.1's answers)
     ns = spark.createDataFrame([("$78.12",), ("$5",), ("78.12",), (None,)], ["s"])
@@ -30340,6 +30416,10 @@ def sparksql():
             spark.sql("INSERT INTO zone_src VALUES (3, '2024-01-03 10:00:00', DATE '2024-01-03')")
             spark.sql("INSERT INTO zone_texts VALUES (1, '2024-01-01 10:00:00')")
             spark.sql("INSERT INTO zone_texts VALUES (2, DATE '2024-01-02')")
+            # (a DEFAULT beside text in a column: the text still in the zone, the DEFAULT the column's, NULL; SET's DEFAULT
+            # the column's too: 12-06 audit M3)
+            spark.sql("INSERT INTO zone_texts VALUES (9, '2024-01-10 10:00:00'), (10, DEFAULT)")
+            spark.sql("UPDATE zone_texts SET ts = DEFAULT WHERE id = 10")
             spark.sql("INSERT INTO zone_texts SELECT id, s FROM zone_src")
             spark.sql("INSERT INTO zone_texts SELECT id + 1, d FROM zone_src")
             spark.sql("INSERT INTO zone_texts SELECT * FROM (SELECT id + 2 AS id, d FROM zone_src)")
@@ -30350,6 +30430,13 @@ def sparksql():
             return {
                 "writes": [[r[0], r[1]] for r in spark.sql("SELECT id, unix_seconds(ts) FROM zone_texts ORDER BY id").collect()],
                 "found by its text": [r[0] for r in spark.sql("SELECT id FROM zone_texts WHERE ts = '2024-01-06 10:00:00' OR ts = '2024-01-03 00:00:00' ORDER BY id").collect()],
+                # (and by a join with the date or text it was written from, IN their rows and a query's value: 12-06 audit H2)
+                "joined": [[r[0] for r in spark.sql(q).collect()] for q in (
+                    "SELECT t.id FROM zone_texts t JOIN zone_src s ON t.ts = s.d ORDER BY t.id",
+                    "SELECT t.id FROM zone_src s JOIN zone_texts t ON s.s = t.ts ORDER BY t.id",
+                    "SELECT id FROM zone_texts WHERE ts IN (SELECT d FROM zone_src) ORDER BY id",
+                    "SELECT id FROM zone_texts WHERE ts = (SELECT max(s) FROM zone_src) ORDER BY id")]
+                + [sorted(r[0] for r in spark.table("zone_texts").join(spark.table("zone_src").select("d"), F.col("ts") == F.col("d")).select("id").collect())],
                 "epoch": [r[0] for r in ts.select(F.unix_seconds("ts")).collect()],
                 "rows": [str(r[0]) for r in ts.collect()],
                 "fields": [[r[0], r[1], r[2], str(r[3])] for r in ts.select(F.hour("ts"), F.dayofmonth("ts"), F.date_format("ts", "yyyy-MM-dd HH:mm"), F.to_date("ts")).collect()],
@@ -30477,9 +30564,11 @@ def sparksql():
         isinstance(sz, dict) and sz["write then read"] == [1, "2024-01-01 10:00:00"] and sz["compared"] == [1, 1, 1, 1, 1, 1, 1]
     # (Los Angeles is UTC-8 in January: its 10:00 is 18:00 UTC, its midnight 08:00 UTC; Spark 4 writes a DATE so, and text so
     # where its store assignment is LEGACY)
-    checks["text and a date written into a TIMESTAMP column are wall-clock time in the session's zone, by INSERT VALUES, INSERT SELECT (items and *), a DataFrame's insertInto, UPDATE and MERGE's SET and INSERT, so a row is found by the text it was written with (12-05 audit H3)"] = \
-        isinstance(sz, dict) and sz["writes"] == [[1, 1704650400], [2, 1704823200], [3, 1704304800], [4, 1704268800], [5, 1704268800], [6, 1704564000], [8, 1704736800]] \
+    checks["text and a date written into a TIMESTAMP column are wall-clock time in the session's zone, by INSERT VALUES (a DEFAULT beside them too), INSERT SELECT (items and *), a DataFrame's insertInto, UPDATE and MERGE's SET and INSERT, so a row is found by the text it was written with (12-05 audit H3, 12-06 M3)"] = \
+        isinstance(sz, dict) and sz["writes"] == [[1, 1704650400], [2, 1704823200], [3, 1704304800], [4, 1704268800], [5, 1704268800], [6, 1704564000], [8, 1704736800], [9, 1704909600], [10, None]] \
         and sz["found by its text"] == [4, 5, 6]
+    checks["a TIMESTAMP column joined with the DATE or text column it was written from in the session's zone, IN that column's rows, compared with a query's value of it, or joined by F's operator, finds its rows: both sides read in the zone, as Spark's (12-06 audit H2)"] = \
+        isinstance(sz, dict) and sz["joined"] == [[4, 5], [3], [4, 5], [3], [4, 5]]
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"sparksql": checks, "ok": ok, "info": info}, indent=1, default=str))
