@@ -81,3 +81,10 @@ INSERT INTO money SELECT v FROM raw
 
 statement error 22003
 INSERT INTO money VALUES ('1000')
+
+# A timestamp inside a list or a struct: a space between its date and time, and a fraction of the digits it has, as DuckDB 2.0
+# writes them (12-06 audit L17)
+query TT
+SELECT [TIMESTAMP '2024-01-02 03:04:05']::text, named_struct('a', TIMESTAMP '2024-01-02 03:04:05.5')::text
+----
+['2024-01-02 03:04:05'] {'a': '2024-01-02 03:04:05.5'}

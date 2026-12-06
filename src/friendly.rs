@@ -521,7 +521,9 @@ fn glob_regex(p: &str) -> String {
                 out.push_str(&regex::escape(&chars[i].to_string()));
             }
             '[' => {
-                // (a `]` first in the class, after the `!` too, is one of its characters)
+                // (a `]` first in the class, after the `!` too, is one of its characters; inside the class `&`, `~` and `[` are
+                // escaped, as Rust's regex reads `&&`, `~~` and a nested `[` as set operations, where DuckDB 2.0 reads them as
+                // characters: `'&' GLOB '[a&&b]'` is true, `'x' GLOB '[a&&b]'` false, 12-06 audit L16. `-` is left as it is)
                 let negated = chars.get(i + 1) == Some(&'!');
                 let body = i + 1 + usize::from(negated);
                 let first = body + usize::from(chars.get(body) == Some(&']'));
@@ -529,7 +531,7 @@ fn glob_regex(p: &str) -> String {
                     Some(k) => {
                         out.push_str(if negated { "[^" } else { "[" });
                         for &c in &chars[body..first + k] {
-                            if matches!(c, '\\' | '[' | ']' | '^') {
+                            if matches!(c, '\\' | '[' | ']' | '^' | '&' | '~') {
                                 out.push('\\');
                             }
                             out.push(c);
@@ -1253,6 +1255,7 @@ fn star_patterns(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
             continue;
         }
         let re = match how {
+            // (DuckDB 2.0.0 answers `* SIMILAR TO 'num'` over num, number1 and acct_num_x with all three, unanchored: checked 12-06)
             "similar" => format!("(?:{p})"),
             _ => like_regex(p, how == "ilike"),
         };
@@ -1599,7 +1602,7 @@ impl VisitorMut for Friendly {
         if self.collecting() {
             return ControlFlow::Continue(());
         }
-        or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)).and_then(|_| limit_percent_of(q)))
+        or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)).and_then(|_| order_positions(q)).and_then(|_| limit_percent_of(q)))
     }
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
@@ -3395,9 +3398,10 @@ fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
                 Some(p) => matched(x, like_regex(&p, true), *negated)?,
                 None => Held::Null,
             },
-            // (SIMILAR TO matching anywhere in the name, as DuckDB 2.0's does: `* SIMILAR TO` reads it so too)
+            // (SIMILAR TO must match the whole name in a lambda, as DuckDB 2.0 answers it: `c SIMILAR TO 'num'` takes `num` alone
+            // of num, number1, acct_num_x, 12-06 audit M2; `* SIMILAR TO` is the star's own, unanchored)
             Expr::SimilarTo { negated, expr: x, pattern: p, escape_char: None } => match pattern(p)? {
-                Some(p) => matched(x, format!("(?:{p})"), *negated)?,
+                Some(p) => matched(x, full_match(&p), *negated)?,
                 None => Held::Null,
             },
             Expr::InList { expr: x, list, negated } => match ev(x)? {
@@ -3424,7 +3428,7 @@ fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
                     ("ends_with" | "suffix" | "endswith", 2) => Held::Bool(t(0)?.ends_with(&t(1)?)),
                     ("contains", 2) => Held::Bool(t(0)?.contains(&t(1)?)),
                     ("regexp_matches", 2) => matched(a[0], t(1)?, false)?,
-                    ("regexp_full_match", 2) => matched(a[0], format!("^(?:{})$", t(1)?), false)?,
+                    ("regexp_full_match", 2) => matched(a[0], full_match(&t(1)?), false)?,
                     _ => bail!(refused_body(e)),
                 }
             }
@@ -3436,6 +3440,12 @@ fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
         Held::Null => Ok(false),
         _ => Err(crate::codes::coded("42804", format!("COLUMNS(… -> {body}): the body says whether to take a column, true or false"))),
     }
+}
+
+/// A pattern that must match a whole name: the lambda's SIMILAR TO and its regexp_full_match both go through here, so they
+/// cannot drift apart (12-06 audit M2; DuckDB 2.0 anchors both).
+fn full_match(p: &str) -> String {
+    format!(r"\A(?:{p})\z")
 }
 
 /// What a `COLUMNS(c -> …)` body may be written with, for a part it can't read.
@@ -3540,13 +3550,16 @@ fn position(e: &Expr) -> Option<usize> {
     }
 }
 
-/// Whether a select's list or WHERE reads a `#n` (a subquery's too: it only asks for the FROM's columns).
+/// Whether a select's list, WHERE or GROUP BY reads a `#n` (a subquery's too: it only asks for the FROM's columns). An ORDER BY's
+/// `#n` is the select list's item, a number, and needs no FROM's columns, so it is not asked here (`order_positions`).
 fn positional(s: &Select) -> bool {
     let found = |e: &Expr| crate::walk::visit_expressions(e, |e| if position(e).is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
     s.projection.iter().any(|i| matches!(i, SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if found(e))) || s.selection.as_ref().is_some_and(found)
+        || crate::walk::visit_expressions(&s.group_by, |e| if position(e).is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
 
-/// Each `#n` of a select (not of its subqueries, whose FROMs are their own) as its FROM's n-th column, named as it is.
+/// Each `#n` of a select's list, WHERE and GROUP BY (not of its subqueries, whose FROMs are their own) as its FROM's n-th
+/// column, named as it is (DuckDB 2.0: `SELECT #2, count(*) FROM t GROUP BY #2` groups by the second column, 12-06 audit L12).
 fn positions(s: &mut Select, cols: &[Column]) -> Result<()> {
     struct Own<'a>(&'a [Column], usize);
     impl VisitorMut for Own<'_> {
@@ -3578,10 +3591,38 @@ fn positions(s: &mut Select, cols: &[Column]) -> Result<()> {
             return Err(e);
         }
     }
-    match crate::walk::visit_mut(&mut s.selection, &mut own) {
+    if let ControlFlow::Break(e) = crate::walk::visit_mut(&mut s.selection, &mut own) {
+        return Err(e);
+    }
+    match crate::walk::visit_mut(&mut s.group_by, &mut own) {
         ControlFlow::Break(e) => Err(e),
         ControlFlow::Continue(()) => Ok(()),
     }
+}
+
+/// An ORDER BY's `#n` is the select list's n-th item, as `ORDER BY n` (DuckDB 2.0: `SELECT k, s FROM t ORDER BY #2 DESC, #1`
+/// sorts by s descending, then k; 12-06 audit L12). Each position is read against this query's own list (its subqueries'
+/// are rewritten by theirs), and a number past the list is refused as 42703.
+fn order_positions(q: &mut Query) -> Result<()> {
+    let width = match &*q.body {
+        SetExpr::Select(s) => Some(s.projection.len()),
+        _ => None,
+    };
+    let Some(OrderBy { kind: OrderByKind::Expressions(es), .. }) = &mut q.order_by else { return Ok(()) };
+    for e in es.iter_mut() {
+        let r = crate::walk::visit_expressions_mut(&mut e.expr, |x| {
+            let Some(n) = position(x) else { return ControlFlow::Continue(()) };
+            match width {
+                _ if n == 0 => ControlFlow::Break(crate::codes::coded("42703", "ORDER BY #0: the positions start at #1".to_string())),
+                Some(w) if n > w => ControlFlow::Break(crate::codes::coded("42703", format!("ORDER BY #{n}: the select list has {w} items"))),
+                _ => or_break(expr(&n.to_string()).map(|v| *x = v)),
+            }
+        });
+        if let ControlFlow::Break(err) = r {
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 /// Every `COLUMNS(…)` in `e` replaced by `col`.
@@ -4187,7 +4228,10 @@ mod tests {
         assert_eq!(held("c -> NOT c IN ('id', 'y')"), ["idx", "Name"]);
         assert_eq!(held("c -> length(c) > 2 AND lower(c) <> 'name'"), ["idx"]);
         assert_eq!(held("c -> regexp_matches(c, 'd')"), ["id", "idx"]);
-        assert_eq!(held("c -> c SIMILAR TO 'x'"), ["idx"]);
+        // (a lambda's SIMILAR TO matches the whole name, as DuckDB 2.0 answers it: `'i'` takes none of these, 12-06 audit M2)
+        assert_eq!(held("c -> c SIMILAR TO 'id|y'"), ["id", "y"]);
+        assert_eq!(held("c -> c SIMILAR TO 'i'"), Vec::<&str>::new());
+        assert_eq!(held("c -> regexp_full_match(c, 'i.*')"), ["id", "idx"]);
         assert_eq!(held("c -> starts_with(c, 'i') AND NOT ends_with(c, 'x')"), ["id"]);
         let (p, b) = body("c -> md5(c) = 'x'");
         assert!(name_holds(&b, &p, "id").unwrap_err().to_string().contains("reads md5"));
@@ -4238,6 +4282,15 @@ mod tests {
         // (a subquery's #n is its own FROM's, and a quoted "#1" is a name)
         assert_eq!(read(r##"SELECT #2, (SELECT max(#1) FROM w) AS m, "#1" FROM u"##).unwrap(), r##"SELECT "y", (SELECT max(#1) FROM w) AS m, "#1" FROM u"##);
         assert_eq!(crate::codes::of(&read("SELECT #4 FROM u").unwrap_err()), "42703");
+        // (GROUP BY reads #n as the select list does; ORDER BY's #n is the list's item, as a number: DuckDB 2.0's answers, 12-06 audit L12)
+        assert_eq!(read("SELECT #2, count(*) FROM u GROUP BY #2").unwrap(), r#"SELECT "y", count(*) FROM u GROUP BY "y""#);
+        let order = |sql: &str| -> Result<String> {
+            let Statement::Query(mut q) = Parser::parse_sql(&GenericDialect {}, sql).expect("parses").remove(0) else { panic!() };
+            order_positions(&mut q)?;
+            Ok(q.to_string())
+        };
+        assert_eq!(order("SELECT k, s FROM t ORDER BY #2 DESC, #1").unwrap(), "SELECT k, s FROM t ORDER BY 2 DESC, 1");
+        assert_eq!(crate::codes::of(&order("SELECT k, s FROM t ORDER BY #3").unwrap_err()), "42703");
     }
 
     #[test]
@@ -4348,6 +4401,10 @@ mod tests {
         assert_eq!(glob_regex(r"a\*"), r"^(?s:a\*)$");
         assert_eq!(glob_regex("a.b"), r"^(?s:a\.b)$");
         assert_eq!(glob_regex("[abc"), r"^(?s:\[abc)$");
+        // (set operators and a nested `[` are characters in a class, as DuckDB 2.0 reads them, 12-06 audit L16)
+        assert_eq!(glob_regex("[a&&b]"), r"^(?s:[a\&\&b])$");
+        assert_eq!(glob_regex("[a~~b]"), r"^(?s:[a\~\~b])$");
+        assert_eq!(glob_regex("[a[]"), r"^(?s:[a\[])$");
     }
 
     #[test]
