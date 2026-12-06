@@ -18,6 +18,7 @@ import itertools
 import math
 import re
 import sys
+import weakref
 
 from .. import client as _client
 from ..frame import Frame, _literal, _quote, _cast_sql, _table_name, sql_expr, trailing_order
@@ -130,9 +131,12 @@ class Column:
     __hash__ = None
     _named = False  # (a column or an alias: PySpark names a struct's field after it; any other value is `colN`)
     _column = False  # (a column's own name, as col("x"), df.x and df["x"] give it, or an alias of one: `_compared`)
+    _subs = ()  # (the subqueries' rows its SQL names, `_subquery`: held while it is)
 
     def __init__(self, sql, name, sort=None):
         self.sql, self._name, self._sort = sql, name, sort
+        if "/*pondra_sub_" in sql:  # (made of a column that holds a subquery's rows: hold them too, while that one still does)
+            self._subs = tuple(r for r in (_SUBS.get(int(n)) for n in dict.fromkeys(_SUB.findall(sql))) if r is not None)
 
     def __repr__(self):
         return f"Column<'{_bind_text(self._name, None, label=True)}'>"
@@ -1466,10 +1470,16 @@ class DataFrame:
         return [_col(c) for c in self.columns if re.fullmatch(pattern, c)]
 
     def scalar(self):  # (this frame as a value: a subquery)
-        return Column(f"({_subquery(self._f)})", "scalarsubquery()")
+        sql, rows = _subquery(self._f)
+        c = Column(f"({sql})", "scalarsubquery()")
+        c._subs = (rows,)
+        return c
 
     def exists(self):  # (PySpark 4: true where this frame has a row, a condition; with `outer()`, a correlated one)
-        return Column(f"(EXISTS ({_subquery(self._f)}))", "exists()")
+        sql, rows = _subquery(self._f)
+        c = Column(f"(EXISTS ({sql}))", "exists()")
+        c._subs = (rows,)
+        return c
 
     def distinct(self):
         return self._step("DISTINCT *")
@@ -1826,32 +1836,41 @@ class DataFrame:
         return self._f.to_view(name, **kw)
 
 
+class _Rows:
+    """A subquery frame's rows and parameters (`_subquery`): held by each Column whose SQL names it, so they go with the last one."""
+
+    __slots__ = ("sent", "params", "__weakref__")
+
+    def __init__(self, sent, params):
+        self.sent, self.params = sent, params
+
+
 # A correlated subquery (`Column.outer`, `DataFrame.scalar`, `DataFrame.exists`): an outer reference is a token in the
 # subquery's own steps (`__pondra_outer_<n>__`, what `_strip` leaves alone), which `_subquery` marks as ready to bind once the
 # frame is a subquery (`__pondra_bind_<n>__`), and the frame around it binds to its own rows (`DataFrame._correlated`).
 # `_OUTER[n]` is the reference's alias (None: the query just around it) and its column. A subquery's SQL names its frame in
-# a comment, `/*pondra_sub_<n>*/`, so the frame around it sends that frame's rows and parameters (`_SUBS[n]`) with its own
-# (`_carrying`).
+# a comment, `/*pondra_sub_<n>*/`, so the frame around it sends that frame's rows and parameters with its own (`_carrying`).
+# The rows are held by the Columns whose SQL names the subquery (`Column._subs`), and `_SUBS[n]` finds them by number while one does.
 _OUTER = {}
-_SUBS = {}
+_SUBS = weakref.WeakValueDictionary()
 _BIND = re.compile(r"__pondra_bind_(\d+)__")
 _SUB = re.compile(r"/\*pondra_sub_(\d+)\*/")
 
 
 def _subquery(frame):
-    """`frame` as a subquery's SQL: its outer references ready for the frame around it to bind, its rows named (`_SUBS`)."""
+    """`frame` as a subquery's SQL, and its `_Rows`: its outer references ready for the frame around it to bind, its rows named (`_SUBS`)."""
     n = next(_ids)
-    _SUBS[n] = (frame._sent, frame._params)
-    return f"/*pondra_sub_{n}*/ " + re.sub(r"__pondra_outer_(\d+)__", r"__pondra_bind_\1__", frame.sql)
+    rows = _SUBS[n] = _Rows(frame._sent, frame._params)
+    return f"/*pondra_sub_{n}*/ " + re.sub(r"__pondra_outer_(\d+)__", r"__pondra_bind_\1__", frame.sql), rows
 
 
 def _carrying(frame, sql):
     """`frame`, sending the rows and parameters of the subqueries `sql` holds (`_subquery`) with its own."""
-    subs = [_SUBS[int(n)] for n in dict.fromkeys(_SUB.findall(sql)) if int(n) in _SUBS]
+    subs = [r for r in (_SUBS.get(int(n)) for n in dict.fromkeys(_SUB.findall(sql))) if r is not None]
     if not subs:
         return frame
-    sent = {k: v for f, _ in subs for k, v in f.items()}
-    params = {k: v for _, f in subs for k, v in f.items()}
+    sent = {k: v for r in subs for k, v in r.sent.items()}
+    params = {k: v for r in subs for k, v in r.params.items()}
     return frame._with(frame._query, frame._ctes, rel=frame._rel, table=frame._table, order=frame._order,
                        sent={**sent, **frame._sent}, params={**params, **frame._params})
 
