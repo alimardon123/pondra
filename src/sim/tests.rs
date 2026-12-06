@@ -2016,13 +2016,29 @@ async fn a_cte_named_twice_and_grouped_by_a_shuffle_is_shuffled_once() {
         let ranked = "WITH v1 AS (SELECT v, k % 7 AS d, sum(k) AS s, rank() OVER (PARTITION BY v ORDER BY k % 7) AS rn FROM t GROUP BY v, k % 7) \
                       SELECT a.v, a.d, a.s, b.s AS before FROM v1 a JOIN v1 b ON a.v = b.v AND a.rn = b.rn + 1 \
                       ORDER BY a.s - b.s, a.v, a.d LIMIT 20";
-        for q in [regrouped, ranked] {
+        // (q65 as it is: the regrouped use joined to a whole table, `store`, first. `d` holds half the keys: its keys,
+        // let into the copy, would drop rows from the use it isn't joined to)
+        c.sql(0, "CREATE TABLE d AS SELECT v, 'd' || v AS name FROM generate_series(0, 48) AS s(v)").await.unwrap();
+        let joined = "WITH g AS (SELECT k % 500 AS a, v, sum(k) AS s FROM t GROUP BY k % 500, v) \
+                      SELECT d.name, x.a, x.s FROM d JOIN (SELECT v, avg(s) AS m FROM g GROUP BY v) y ON d.v = y.v JOIN g x ON x.v = y.v \
+                      WHERE x.s > 1.5 * y.m ORDER BY x.s DESC, x.a, d.name LIMIT 20";
+        let besides = "WITH g AS (SELECT k % 500 AS a, v, sum(k) AS s FROM t GROUP BY k % 500, v) \
+                       SELECT 'joined' AS u, count(*) AS n, sum(g.s) AS s FROM d JOIN g ON d.v = g.v UNION ALL SELECT 'all', count(*), sum(s) FROM g ORDER BY u";
+        // (the controls, q23's and q59's shapes: a filtered side may drop most of a use's rows before its shuffle, joined
+        // to it or to a join above it, so it keeps its own)
+        let filtered = besides.replace("ON d.v = g.v", "ON d.v = g.v WHERE d.name LIKE 'd1%'");
+        let above = besides.replace("ON d.v = g.v", "ON d.v = g.v JOIN d f ON f.v = g.v WHERE f.name LIKE 'd1%'");
+        for (q, across) in [(regrouped, true), (ranked, true), (joined, true), (besides, true), (filtered.as_str(), false), (above.as_str(), false)] {
             let one = c.ask(0, "POST", "/sql?spread=0", q.as_bytes().to_vec()).await.unwrap();
             let spread = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
             assert_eq!((one.0, spread.0), (200, 200), "seed {seed}: {}", String::from_utf8_lossy(&spread.1));
             let (one, spread): (serde_json::Value, serde_json::Value) = (serde_json::from_slice(&one.1).unwrap(), serde_json::from_slice(&spread.1).unwrap());
             assert_eq!(spread, one, "seed {seed}: {q}");
             assert!(!rows(&one).is_empty(), "seed {seed}: {q} answers rows");
+            if q == besides {
+                // (every row of `t` in its own group: k % 500 and k % 97 tell each k below 48,500 apart)
+                assert_eq!((rows(&one)[0]["n"].as_i64(), rows(&one)[0]["s"].as_i64()), (Some(4000), Some(7_998_000)), "seed {seed}: {one}");
+            }
             let (status, explained) = c.ask(0, "POST", "/sql?spread=1", format!("EXPLAIN ANALYZE {q}").into_bytes()).await.unwrap();
             assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&explained));
             let explained: serde_json::Value = serde_json::from_slice(&explained).unwrap();
@@ -2034,7 +2050,7 @@ async fn a_cte_named_twice_and_grouped_by_a_shuffle_is_shuffled_once() {
                     lines[i + 1..].iter().take_while(|m| indent(m) > indent(l)).any(|m| m.contains("ExchangeExec"))
                 })
             });
-            assert!(held_across, "seed {seed}: {q} holds its CTE across its shuffle\n{explained:#}");
+            assert_eq!(held_across, across, "seed {seed}: {q} holds its CTE across its shuffle\n{explained:#}");
         }
         println!("seed {seed}: a CTE named twice, grouped by a shuffle, shuffled once and held for both uses");
     }

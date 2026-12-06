@@ -176,7 +176,7 @@ async fn one_statement(app: &App, sql: &str, how: &How<'_>, who: &Who, takes: Ta
     let job = || how.job.map(str::to_string);
     if crate::text::control(&sent).is_some() {
         crate::dialect_stmts::refused(sql)?; // (as `routines::script` refuses another database's statement)
-        let answer = Box::pin(routines::one(app, crate::text::first_word(&sent), who.clone(), job())).await?;
+        let answer = routines::one_boxed(app, crate::text::first_word(&sent), who.clone(), job()).await?;
         return Ok(Some(Ran::Script(answer.whole().await?)));
     }
     // (S1: a key lookup in a transaction, ahead of the front; its words tested first, so no other statement makes its future)
@@ -203,18 +203,20 @@ async fn one_statement(app: &App, sql: &str, how: &How<'_>, who: &Who, takes: Ta
     }
     crate::dialect_stmts::refused(sql)?; // (as `routines::script` refuses another database's statement)
     if plain {
-        let read = routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), &sent, Box::pin(async {
+        // (a `dyn` future, as `routines::one_boxed` is: its locking read's and plan's drop glue made once, here)
+        let read: futures::future::BoxFuture<'_, Result<Option<crate::answer::Answer>>> = Box::pin(async {
             match crate::txn::locked_read(app, &one.text, &who.scope).await? {
                 Some(rows) => Ok(Some(written(rows, takes, &app.lake)?.1)),
                 None => query(app, &one, how, who.files, &who.scope, takes).await,
             }
-        }));
+        });
+        let read = routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), &sent, read);
         return crate::authored::sent(&sent, read).await.map(|a| Some(Ran::Plain(a))).map_err(place);
     }
     // (from its first word, as a script's statement is: its leading comment is no part of what is audited and kept in
     // history; a read keeps it, as the plain path's does)
     let (stated, run) = (crate::text::first_word(&sent), crate::text::first_word(&one.text));
-    let answer = crate::authored::sent(stated, Box::pin(routines::one(app, run, who.clone(), job()))).await.map_err(|e| match as_sent {
+    let answer = crate::authored::sent(stated, routines::one_boxed(app, run, who.clone(), job())).await.map_err(|e| match as_sent {
         true => spanned(sql, stated, places, e),
         false => e,
     })?;
