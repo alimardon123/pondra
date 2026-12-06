@@ -394,14 +394,15 @@ fn lock_of(lake: &Arc<Lake>) -> Option<Arc<crate::lake_lock::LakeLock>> {
 /// this in place of its own path, which such a table's rows never take, once it has checked the rows). The future answers once the leader has
 /// committed the rows (`leader`), or refused them. The guard of `TURN` is taken when the future is first polled: a
 /// producer that awaits its batches in order (Flight, Kafka) sends them in order, one answered before the next goes.
-pub fn queue(lake: Arc<Lake>, table: String, src: Src, batch: RecordBatch) -> Result<impl Future<Output = Result<Ack>> + use<>> {
+/// `also`: the rows its checks derived (`log::Append::also`), committed with it.
+pub fn queue(lake: Arc<Lake>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>) -> Result<impl Future<Output = Result<Ack>> + use<>> {
     crate::metrics::add(&lake.node.metrics.rows_in, batch.num_rows() as u64);
     let to = lake.to.get().cloned().ok_or_else(|| anyhow::anyhow!("no leader for {table} yet"))?;
     Ok(async move {
         let _turn = TURN.lock().await; // (held until the answer)
         match to {
-            To::Local(seq) => leader(lake, seq, table, src, batch).await,
-            To::Leader(addr, _, _) => send(&lake.node, &addr, &table, &src, &batch).await,
+            To::Local(seq) => leader(lake, seq, table, src, batch, also).await,
+            To::Leader(addr, _, _) => send(&lake.node, &addr, &table, &src, &batch, &also).await,
         }
     })
 }
@@ -409,14 +410,14 @@ pub fn queue(lake: Arc<Lake>, table: String, src: Src, batch: RecordBatch) -> Re
 /// Leader: a checked append, under the lake's lock. The work runs in a task of its own, so a request
 /// that goes away mid-way still holds the lock until its commit is in: the next check then sees the
 /// rows (a dropped future would release the lock with the commit still on its way).
-pub async fn leader(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Src, batch: RecordBatch) -> Result<Ack> {
+pub async fn leader(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>) -> Result<Ack> {
     // (no lock yet: this process's router isn't made, so the node is still starting; a retry reaches it)
     let lock = lock_of(&lake).ok_or_else(|| anyhow::anyhow!("{table}: the node is still starting, catching up with its leader: try again"))?;
     let node = lake.node.clone();
     // (the check is the node's own work, whoever's rows: a UNIQUE or a key reads every row, granted or not: `auth::as_node`)
     let task = node.tasks.spawn_node(crate::spawns::Vital::Own, crate::panics::door(&node, async move {
         let _one = lock.lock().await;
-        crate::views::LOCKED.scope(true, append(&lake, &seq, &table, src, batch)).await // (its views' reworks: `views::derive`)
+        crate::views::LOCKED.scope(true, append(&lake, &seq, &table, src, batch, also)).await // (its views' reworks: `views::derive`)
     }));
     match task.await {
         Ok(Ok(ack)) => ack,
@@ -430,7 +431,7 @@ pub async fn leader(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Sr
 /// doesn't match is a conflict, as the sequencer answers it. Otherwise the rows are checked against
 /// the table (`change::appends` runs `rules::checked` and `constraints::check`) and committed as one flush whose
 /// table append carries the producer's seq, so the sequencer's progress moves with the rows.
-async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: RecordBatch) -> Result<Ack> {
+async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>) -> Result<Ack> {
     let meta = lake.cat.meta(&crate::store::table_key(table)).await?.ok_or_else(|| anyhow::anyhow!("no table {table}"))?;
     if !src.producer.is_empty() {
         let last = lake.cat.get::<u64>(&crate::store::producer_key(&crate::log::mark_name(&src, &meta))).await?.unwrap_or(0);
@@ -450,11 +451,12 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
     }
     // (an empty batch still moves its producer's seq: `change::appends` has nothing to append for it)
     let mut pending = match batch.num_rows() {
-        0 => vec![Append { table: table.into(), src: src.clone(), batch: RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?), ack: tokio::sync::oneshot::channel().0, placed: None }],
+        0 => vec![Append { table: table.into(), src: src.clone(), batch: RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?), ack: tokio::sync::oneshot::channel().0, placed: None, also: vec![] }],
         _ => crate::change::appends(lake, seq, table, &meta, vec![], vec![batch], "", false, false, None).await?.0, // (a loader's rows: upserts)
     };
     let table_append = pending.first_mut().ok_or_else(|| anyhow::anyhow!("no rows for {table}"))?;
     table_append.src = src;
+    table_append.also = also; // (its checks' counts and rows left out: with its rows, out with them if a duplicate)
     let answer = match crate::change::submit(lake, seq, &pending).await? {
         Outcome::Acks(acks) => acks.first().copied(),
         Outcome::Retry(retried) => retried.iter().find(|(i, _)| *i == 0).map(|(_, a)| *a),
@@ -473,8 +475,8 @@ const ANSWERS: [&str; 6] = ["23505", "23514", "23502", "22P02", "42P01", "40001"
 /// A checked append to the leader over HTTP (`/cluster/checked`). A refusal is the leader's own words
 /// with the SQLSTATE its `x-pondra-sqlstate` header carries (`server::E` writes it), so a client on
 /// this node sees exactly what a client on the leader sees.
-async fn send(node: &crate::node_state::NodeState, addr: &str, table: &str, src: &Src, batch: &RecordBatch) -> Result<Ack> {
-    let res = crate::dial::call(node, addr, crate::dial::Call::post("/cluster/checked", encode(table, src, batch)?)).await?;
+async fn send(node: &crate::node_state::NodeState, addr: &str, table: &str, src: &Src, batch: &RecordBatch, also: &[(String, RecordBatch)]) -> Result<Ack> {
+    let res = crate::dial::call(node, addr, crate::dial::Call::post("/cluster/checked", encode(table, src, batch, also)?)).await?;
     if res.ok() {
         return Ok(res.json().await?);
     }
@@ -486,30 +488,55 @@ async fn send(node: &crate::node_state::NodeState, addr: &str, table: &str, src:
     })
 }
 
-/// A checked append as the leader is sent it: u32 header length | JSON (table, src) | Arrow IPC.
-fn encode(table: &str, src: &Src, batch: &RecordBatch) -> Result<Vec<u8>> {
-    framed(table, src, &crate::log::encode_ipc(std::slice::from_ref(batch))?)
+/// A checked append as the leader is sent it: u32 header length | JSON (table, src) | Arrow IPC. With rows its checks derived
+/// (`also`), the header is (table, src, [(their table, their IPC's length)]) and their IPC comes before the rows'.
+fn encode(table: &str, src: &Src, batch: &RecordBatch, also: &[(String, RecordBatch)]) -> Result<Vec<u8>> {
+    let derived = also.iter().map(|(t, b)| Ok((t.clone(), crate::log::encode_ipc(std::slice::from_ref(b))?))).collect::<Result<Vec<_>>>()?;
+    framed(table, src, &derived, &crate::log::encode_ipc(std::slice::from_ref(batch))?)
 }
 
-/// `encode`'s body around the rows' IPC bytes.
-fn framed(table: &str, src: &Src, rows: &[u8]) -> Result<Vec<u8>> {
-    let head = serde_json::to_vec(&(table, src))?;
-    Ok([&(head.len() as u32).to_le_bytes()[..], &head, rows].concat())
+/// `encode`'s body around the IPC bytes.
+fn framed(table: &str, src: &Src, also: &[(String, Vec<u8>)], rows: &[u8]) -> Result<Vec<u8>> {
+    let head = match also.is_empty() {
+        true => serde_json::to_vec(&(table, src))?, // (as a node from before sends it)
+        false => serde_json::to_vec(&(table, src, also.iter().map(|(t, b)| (t, b.len())).collect::<Vec<_>>()))?,
+    };
+    let mut body = [&(head.len() as u32).to_le_bytes()[..], &head].concat();
+    also.iter().for_each(|(_, b)| body.extend_from_slice(b));
+    body.extend_from_slice(rows);
+    Ok(body)
+}
+
+/// The header of a checked append (`framed`): without derived rows or with them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Head {
+    Plain(String, Src),
+    Derived(String, Src, Vec<(String, usize)>),
 }
 
 /// `encode`'s body, read back: a body cut short is an error (`tools/fuzz_doors.py` sends such).
-pub fn decode(body: bytes::Bytes) -> Result<(String, Src, RecordBatch)> {
+pub fn decode(body: bytes::Bytes) -> Result<(String, Src, RecordBatch, Vec<(String, RecordBatch)>)> {
+    let cut = || anyhow::anyhow!("an append cut short");
     let n = u32::from_le_bytes(body.get(..4).ok_or_else(|| anyhow::anyhow!("an empty append"))?.try_into()?) as usize;
-    body.get(4..4usize.saturating_add(n)).ok_or_else(|| anyhow::anyhow!("an append cut short"))?;
-    let (table, src): (String, Src) = serde_json::from_slice(&body[4..4 + n])?;
-    let mut rows = crate::log::decode(body.get(4 + n..).ok_or_else(|| anyhow::anyhow!("an append cut short"))?)?;
+    let (table, src, lens) = match serde_json::from_slice(body.get(4..4usize.saturating_add(n)).ok_or_else(cut)?)? {
+        Head::Plain(t, s) => (t, s, vec![]),
+        Head::Derived(t, s, l) => (t, s, l),
+    };
+    let (mut at, mut also) = (4 + n, vec![]);
+    for (t, len) in lens {
+        let ipc = body.get(at..at.checked_add(len).ok_or_else(cut)?).ok_or_else(cut)?;
+        also.extend(crate::log::decode(ipc)?.into_iter().map(|b| (t.clone(), b)));
+        at += len;
+    }
+    let mut rows = crate::log::decode(body.get(at..).ok_or_else(cut)?)?;
     // (a big batch comes in row slices, `log::encode_ipc`: all of them are the append)
     let batch = match rows.len() {
         0 => bail!("an append with no rows"),
         1 => rows.remove(0),
         _ => datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows)?,
     };
-    Ok((table, src, batch))
+    Ok((table, src, batch, also))
 }
 
 #[cfg(test)]
@@ -554,10 +581,28 @@ mod tests {
         let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..1000)) as ArrayRef)])?;
         let src = Src { producer: "p".into(), seq: 1, prev: None, door: false };
         for k in [1, 3] {
-            let body = framed("s.t", &src, &crate::log::encode_sliced(std::slice::from_ref(&batch), |_| k)?)?;
-            let (table, back, rows) = decode(body.into())?;
-            assert_eq!((table.as_str(), back.seq, &rows), ("s.t", 1, &batch), "{k} slices");
+            let body = framed("s.t", &src, &[], &crate::log::encode_sliced(std::slice::from_ref(&batch), |_| k)?)?;
+            let (table, back, rows, also) = decode(body.into())?;
+            assert_eq!((table.as_str(), back.seq, &rows, also.len()), ("s.t", 1, &batch, 0), "{k} slices");
         }
+        Ok(())
+    }
+
+    /// Step 9 Q1: the rows a checked append's checks derived reach the leader with it, each under its table, and the rows
+    /// whole; a body cut inside them is refused.
+    #[test]
+    fn a_checked_appends_derived_rows_reach_the_leader_with_it() -> Result<()> {
+        let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..10)) as ArrayRef)])?;
+        let counts = RecordBatch::try_from_iter([("failed", Arc::new(Int64Array::from(vec![3])) as ArrayRef)])?;
+        let rejects = RecordBatch::try_from_iter([("row", Arc::new(StringArray::from(vec!["{}", "{}"])) as ArrayRef)])?;
+        let src = Src { producer: "p".into(), seq: 2, prev: None, door: false };
+        let also = vec![("pondra$expectations".to_string(), counts.clone()), ("pondra$rejects".to_string(), rejects.clone())];
+        let body = encode("s.t", &src, &batch, &also)?;
+        let (table, back, rows, got) = decode(body.clone().into())?;
+        assert_eq!((table.as_str(), back.seq, &rows), ("s.t", 2, &batch));
+        assert_eq!(got, also);
+        let head = 4 + u32::from_le_bytes(body[..4].try_into()?) as usize;
+        assert!(decode(body[..head + 8].to_vec().into()).is_err(), "cut inside the derived rows");
         Ok(())
     }
 }

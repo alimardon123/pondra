@@ -33,8 +33,8 @@ pub fn router(app: App) -> Router {
         .route("/cluster/txn/kept", post(txn)) // (one that makes, drops, alters or renames tables, or holds a keyed COPY's rows: `txn::Commit::kept`)
         .route("/cluster/checked", post(|State(app): State<App>, body: Bytes| async move {
             let seq = app.seq.clone().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
-            let (table, src, batch) = crate::constraints::decode(body)?;
-            Ok::<_, E>(Json(crate::constraints::leader(app.lake.clone(), seq, table, src, batch).await?))
+            let (table, src, batch, also) = crate::constraints::decode(body)?;
+            Ok::<_, E>(Json(crate::constraints::leader(app.lake.clone(), seq, table, src, batch, also).await?))
         }))
         .route("/cluster/durable", post(|State(app): State<App>| async move { Ok::<_, E>(Json(app.durable().await?)) })) // (a follower's session that asked for durable acks: `App::durable`)
         .route("/cluster/lock", post(|State(app): State<App>, Json(r): Json<crate::locks::Req>| async move {

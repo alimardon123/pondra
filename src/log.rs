@@ -280,6 +280,10 @@ pub struct Append {
     pub batch: RecordBatch, // may be empty: then only the producer's seq advances
     pub ack: oneshot::Sender<Result<Ack, Refusal>>,
     pub placed: Option<u64>, // (`Part::placed`: an INSERT without a column list's, `placed_for`)
+    /// Rows its own rows' checks derived (their counts and the rows they left out: `views::table_checked`), committed in its
+    /// flush as parts no producer names, packed after every append's part (`pack_seeded`): a duplicate takes them out of the
+    /// flush with it (`commit`'s `Retry`), so they commit once, with its rows.
+    pub also: Vec<(String, RecordBatch)>,
 }
 
 /// Why an append failed, as its producer hears it. `lost`: the flush went out and no answer came back (the request failed
@@ -424,7 +428,7 @@ impl Log {
         self.queue(table, src, batch).await?.await
     }
 
-    /// `append`, for rows `shape` made (`queue_shaped`).
+    /// `append`, for rows `shape` made (`queue_shaped`), with the rows their checks derived.
     pub async fn append_shaped(&self, table: String, src: Src, rows: Shaped) -> Result<Ack> {
         self.queue_shaped(table, src, rows).await?.await
     }
@@ -447,34 +451,39 @@ impl Log {
     /// Queue rows now and get their ack later: rows queued one after another commit in that
     /// order, so a client can have several batches in flight (the Kafka protocol does).
     pub async fn queue(&self, table: String, src: Src, batch: RecordBatch) -> Result<impl std::future::Future<Output = Result<Ack>> + use<>> {
-        self.queued(table, src, batch, None).await
+        self.queued(table, src, batch, None, vec![]).await
     }
 
     /// `queue`, for rows `shape` made for the table as it is now: they are not checked again while the table's rules are
     /// the same (a commit since makes a new entry, whose `Table` is equal when nothing a write checks has changed). They are
     /// when the table changed between the door and this queue (R9).
+    /// The rows their checks derived (`Shaped::derived`) go with them.
     pub async fn queue_shaped(&self, table: String, src: Src, rows: Shaped) -> Result<impl std::future::Future<Output = Result<Ack>> + use<>> {
-        let made_for = rows.table().clone();
-        self.queued(table, src, rows.into_rows(), Some(made_for)).await
+        let (made_for, also) = (rows.table().clone(), rows.derived().to_vec());
+        let (batch, found) = rows.into_parts();
+        debug_assert!(found.is_empty() == also.is_empty(), "a write's checks' findings made into rows (`Writer::queue`)");
+        self.queued(table, src, batch, Some(made_for), also).await
     }
 
     /// The queue both doors use. `made_for` is the table the rows were shaped for, if they were: the rows are checked again
     /// (held forms, then the rules) only when the table is not that one.
-    async fn queued(&self, table: String, src: Src, batch: RecordBatch, made_for: Option<Arc<crate::rules::Table>>) -> Result<impl std::future::Future<Output = Result<Ack>> + use<>> {
+    async fn queued(&self, table: String, src: Src, batch: RecordBatch, made_for: Option<Arc<crate::rules::Table>>, also: Vec<(String, RecordBatch)>) -> Result<impl std::future::Future<Output = Result<Ack>> + use<>> {
         if crate::frozen::frozen(&self.lake) {
             return Err(crate::frozen::refused(Some(&self.lake.url))); // (every door's rows: HTTP, Kafka, Flight, COPY)
         }
         let batch = match self.lake.cat.meta(&table_key(&table)).await? {
             Some(m) => {
                 let rules = m.rules()?;
-                let batch = match made_for.is_some_and(|t| crate::rules::Table::same(&t, &rules)) {
-                    true => batch,
-                    false => crate::rules::checked(&rules, &table, batch, true, crate::defaults::base())?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
+                let batch = match &made_for {
+                    Some(t) if crate::rules::Table::same(t, &rules) => batch,
+                    // (checks that keep or leave out a row changed: what they found is the old ones'. Sent again, they are shaped anew)
+                    Some(t) if t.expect != rules.expect => return Err(crate::codes::coded("40001", format!("could not serialize the write into {table}: its checks changed while its rows were on their way. Send them again"))),
+                    _ => crate::rules::checked(&rules, &table, batch, true, crate::defaults::base())?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
                 };
                 if routed(&m) {
                     // (an enforced UNIQUE: checked on the leader, `constraints.rs`; a table GROUP BY views join: their groups
                     // worked out again there, under the lake's lock, as an INSERT's are: M18b2)
-                    return Ok(Either::Right(crate::constraints::queue(self.lake.clone(), table, src, batch)?));
+                    return Ok(Either::Right(crate::constraints::queue(self.lake.clone(), table, src, batch, also)?));
                 }
                 batch
             }
@@ -483,7 +492,7 @@ impl Log {
         let (ack, rx) = oneshot::channel();
         crate::metrics::add(&self.lake.node.metrics.rows_in, batch.num_rows() as u64);
         let placed = placed_for(&table);
-        self.tx.send(Append { table, src, batch, ack, placed }).await.map_err(|_| anyhow!("log closed"))?;
+        self.tx.send(Append { table, src, batch, ack, placed, also }).await.map_err(|_| anyhow!("log closed"))?;
         Ok(Either::Left(async move {
             match rx.await {
                 Ok(answer) => Ok(answer?),
@@ -663,6 +672,10 @@ async fn pack_seeded(lake: &Lake, pending: &[Append], followed: BTreeMap<String,
         add(&a.table, &stored, Some(a.src.clone()), a.placed)?;
         by_table.entry(a.table.clone()).or_default().push(a.batch.clone());
         by.entry(a.table.clone()).or_default().push(a.src.producer.clone());
+    }
+    // (after every append's part, so part i is append i: `send` takes a retried one out by its part's index)
+    for (table, batch) in pending.iter().flat_map(|a| &a.also) {
+        add(table, batch, None, None)?;
     }
     for (table, batch) in derived(lake, &by_table, &by).await? {
         add(&table, &batch, None, None)?;
@@ -1816,6 +1829,14 @@ mod tests {
             answer.await.expect("its answer")
         }
 
+        /// One commit of `f`, at the clock as it is.
+        async fn commit(&mut self, f: Flush) -> Outcome {
+            let (reply, answer) = oneshot::channel();
+            let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
+            commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(f, reply)], &self.ms, slot).await.expect("a commit");
+            answer.await.expect("its answer")
+        }
+
         /// The marks' upkeep at `now`, as the sequencer runs it between commits (`tend`), and the records it wrote.
         async fn tend(&mut self, now: u64) -> u64 {
             at(now);
@@ -1854,6 +1875,29 @@ mod tests {
         assert_eq!(mark(&lake, "bench").await, Some(1), "the lake's, by its name");
         lake.cat.commit(vec![made(Some("three"))], &[]).await?;
         assert!(duplicate(&s.send(7, &[("bench", 1)]).await), "the node's own producer: its name, whatever the table");
+        done(lake, dir).await
+    }
+
+    /// Step 9 Q1: an append's derived rows (`Append::also`) are packed after every append's part, so part i is still append
+    /// i (`send` takes a retried append out by its part's index); a flush whose first append is a duplicate goes back naming
+    /// that index alone, and its derived rows leave the flush with it.
+    #[tokio::test]
+    async fn an_appends_derived_rows_follow_every_append_and_go_with_a_duplicate() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
+        let counts = "pondra$expectations"; // (`views::EXPECTED`)
+        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false }, batch: rows(1), ack: oneshot::channel().0, placed: None, also: vec![(counts.to_string(), rows(n))] };
+        let f = pack(&lake, &[append("a", 1), append("b", 2)]).await?;
+        let parts: Vec<(&str, bool, u64)> = f.parts.iter().map(|p| (p.table.as_str(), p.src.is_some(), p.rows)).collect();
+        assert_eq!(parts, [("t", true, 1), ("t", true, 1), (counts, false, 1), (counts, false, 2)]);
+        let mut s = Seq::start(&lake, 0).await?;
+        assert!(matches!(s.commit(pack(&lake, &[append("a", 1)]).await?).await, Outcome::Acks(_)));
+        match s.commit(pack(&lake, &[append("a", 1), append("b", 2)]).await?).await {
+            Outcome::Retry(r) => assert_eq!(r.iter().map(|(i, a)| (*i, a.duplicate)).collect::<Vec<_>>(), [(0, true)]),
+            _ => panic!("a flush with derived rows and a duplicate goes back to be packed again"),
+        }
+        assert!(matches!(s.commit(pack(&lake, &[append("b", 2)]).await?).await, Outcome::Acks(_)), "the rest, packed again");
         done(lake, dir).await
     }
 

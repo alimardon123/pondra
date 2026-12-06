@@ -117,6 +117,7 @@ pub struct Shaped {
     rows: RecordBatch,
     table: Arc<Table>,
     expected: Expected,
+    derived: Vec<(String, RecordBatch)>,
 }
 
 impl Shaped {
@@ -126,8 +127,19 @@ impl Shaped {
     /// What the table's checks that keep or leave out a row found in them (`expected`), to commit with them.
     pub fn expected(&self) -> &Expected { &self.expected }
 
-    /// The rows, taken out of the `Shaped`.
-    pub fn into_rows(self) -> RecordBatch { self.rows }
+    /// The rows and what their checks found, taken out of the `Shaped`: whoever commits the rows commits the findings with
+    /// them, or refuses the write (`Expected::unreached`).
+    pub fn into_parts(self) -> (RecordBatch, Expected) { (self.rows, self.expected) }
+
+    /// The rows their checks' findings make, as their write's commit takes them (`log::Append::also`): set by the caller that
+    /// knows the write (`Writer::queue`, `views::table_checked`), and sent again with the rows.
+    pub fn derived(&self) -> &[(String, RecordBatch)] { &self.derived }
+
+    /// These rows, with the rows their findings make (`derived`).
+    pub fn with_derived(mut self, derived: Vec<(String, RecordBatch)>) -> Shaped {
+        self.derived = derived;
+        self
+    }
 
     /// The table the rows were shaped for.
     pub fn table(&self) -> &Arc<Table> { &self.table }
@@ -259,6 +271,15 @@ pub struct Expected {
 impl Expected {
     /// Did no row break a check?
     pub fn is_empty(&self) -> bool { self.counts.is_empty() }
+
+    /// At a write whose commit doesn't take the findings yet (step 9 Q1a-2's paths): refused when there are any, so no count
+    /// or row left out is lost. No table has such checks before Q1a-3 brings their words.
+    pub fn unreached(&self, table: &str) -> Result<()> {
+        match self.is_empty() {
+            true => Ok(()),
+            false => Err(crate::codes::coded("0A000", format!("{table}'s EXPECT and ON VIOLATION DROP ROW checks don't reach this way of writing yet"))),
+        }
+    }
 }
 
 /// `rows` through `rules`, in their order (a table's `expect`, a view's): a row a `Drop` check breaks leaves the batch, and
@@ -354,7 +375,7 @@ pub async fn shape<H: Host>(t: &Arc<Table>, name: &str, rows: Rows, how: How, ho
     if matches!(how, How::Insert) && t.key_checked {
         keys::once(name, &t.key, &rows)?;
     }
-    Ok(Shaped { rows, table: t.clone(), expected })
+    Ok(Shaped { rows, table: t.clone(), expected, derived: vec![] })
 }
 
 /// A keyed table's change as `Shaped` rows: `rows`, which `shape` made for `t` (a change's new rows, `How::Change`), and `gone`,
@@ -371,7 +392,7 @@ pub(crate) fn with_markers(t: &Arc<Table>, rows: Vec<RecordBatch>, gone: Vec<Rec
     }
     let Some(s) = all.first().map(|b| b.schema()) else { bail!("a change with no rows") };
     let conformed = all.iter().map(|b| fit::conform(b, &s)).collect::<Result<Vec<_>>>()?;
-    Ok(Shaped { rows: datafusion::arrow::compute::concat_batches(&s, &conformed)?, table: t.clone(), expected: Expected::default() })
+    Ok(Shaped { rows: datafusion::arrow::compute::concat_batches(&s, &conformed)?, table: t.clone(), expected: Expected::default(), derived: vec![] })
 }
 
 #[cfg(test)]

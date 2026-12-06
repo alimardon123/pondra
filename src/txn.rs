@@ -709,7 +709,9 @@ pub async fn copied(lake: &Lake, table: &str, rows: crate::rules::Shaped, made_f
     let key = stored_table(lake, table).await?.logical_ref().key.clone();
     if key.is_empty() {
         let at = snapshot().context(NO_SESSION)?;
-        return keep(table, &[], vec![], vec![rows.into_rows()], made_for, at, None, id);
+        let (rows, found) = rows.into_parts();
+        found.unreached(table)?; // (a transaction's: carried to its COMMIT next)
+        return keep(table, &[], vec![], vec![rows], made_for, at, None, id);
     }
     let (rows, texts) = last_of_each(rows.rows(), key_texts(rows.rows(), &key)?)?;
     keep_load(table, &key, rows, texts, made_for, id)
@@ -2141,7 +2143,9 @@ async fn change(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<Tabl
 /// A change's new rows as the table holds them: each batch with rows through its writer (`Writer::shape`, `Change`), once.
 async fn shape_new(writer: &crate::writer::Writer, new: &mut [RecordBatch]) -> Result<()> {
     for b in new.iter_mut().filter(|b| b.num_rows() > 0) {
-        *b = writer.shape(crate::rules::Rows::Whole(b.clone())).await?.into_rows();
+        let (rows, found) = writer.shape(crate::rules::Rows::Whole(b.clone())).await?.into_parts();
+        found.unreached(writer.table())?; // (a transaction's: carried to its COMMIT next)
+        *b = rows;
     }
     Ok(())
 }
@@ -2291,7 +2295,9 @@ pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cra
                 let kept = with_txn(|t| t.by_key.get(&name).map(|by| by.kept(&texts))).flatten().unwrap_or_else(|| vec![None; texts.len()]);
                 crate::constraints::key_check_over(lake, &name, &stored, rows.rows(), &kept, false).await?;
             }
-            (vec![], vec![rows.into_rows()], at, keys)
+            let (rows, found) = rows.into_parts();
+            found.unreached(&name)?; // (a transaction's: carried to its COMMIT next)
+            (vec![], vec![rows], at, keys)
         }
         None => {
             let changed = change(&l, &writer, &stored, stmt, snapshot, scope).await?;

@@ -1330,6 +1330,14 @@ pub(crate) fn checked_rows(object: &str, id_of: &dyn Fn(&Expect) -> String, show
     Ok((Some(counts), rejected))
 }
 
+/// A table's checks' findings (`rules::Expected`) as the rows that commit with its write (`log::Append::also`): the counts
+/// under its name and each check's own id, the rows left out under its name and its id (`TableMeta::marks`), from
+/// `producer`'s write.
+pub(crate) fn table_checked(meta: &TableMeta, table: &str, producer: &str, found: &crate::rules::Expected) -> Result<Vec<(String, RecordBatch)>> {
+    let (counts, rejected) = checked_rows(table, &|e| e.id.clone(), table, meta.marks.as_deref().unwrap_or_default(), crate::rejects::run(producer), found)?;
+    Ok(counts.map(|c| (EXPECTED.to_string(), c)).into_iter().chain(rejected.map(|r| (crate::rejects::TABLE.to_string(), r))).collect())
+}
+
 /// A session view: the SQL runs over each closed session's rows, grouped by session too, so its
 /// table gets the SQL's columns and `session_start`, `session_end`.
 async fn create_sessions(lake: &Lake, name: &str, sql: &str, source: String, src: &TableMeta, mut s: Sessions, from: Vec<String>, scope: &crate::rights::Scope) -> Result<()> {
@@ -2472,6 +2480,8 @@ pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
         return Ok(i);
     }
     let mut i = Inline::default();
+    // (a table's checks' counts and the rows they leave out come with its appends, as parts no producer names: `Append::also`)
+    i.tables.extend([EXPECTED.to_string(), crate::rejects::TABLE.to_string()]);
     for (key, v) in lake.cat.scan::<View>("v/", "v0").await? {
         if !v.inline() {
             continue;
@@ -2483,12 +2493,6 @@ pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
         i.tables.extend([crate::sys::deleted(&t), t.clone()]);
         if !v.looks_up.is_empty() {
             i.joins.insert(t.clone(), (v.source.clone(), v.looks_up.iter().flat_map(|j| [j.clone(), crate::sys::deleted(j)]).collect()));
-        }
-        if !v.expect.is_empty() || v.once.is_some() {
-            i.tables.insert(EXPECTED.into()); // (their counts, and late rows')
-        }
-        if v.expect.iter().any(|e| e.on != OnViolation::Keep) {
-            i.tables.insert(crate::rejects::TABLE.into()); // (the rows they drop: `derive`)
         }
         if v.fill.as_ref().is_some_and(|f| f.upto.is_none() && !kept.bounded.lock().unwrap().contains(&f.id)) {
             i.unbounded.push((t, v));
