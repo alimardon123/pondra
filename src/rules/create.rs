@@ -1312,7 +1312,7 @@ mod tests {
         m.expect = vec![keep.clone()];
         let spec = |checks: serde_json::Value, expect: serde_json::Value| serde_json::json!({"checks": checks, "expect": expect});
         let named = serde_json::json!([["t_a_check", "a > 0"]]);
-        assert!(m.same_checks(&spec(named.clone(), serde_json::json!([{"name": "other", "check": "a < 10", "on": keep.on, "id": ""}])));
+        assert!(m.same_checks(&spec(named.clone(), serde_json::json!([{"name": "other", "check": "a < 10", "on": keep.on, "id": ""}]))));
         assert!(!m.same_checks(&spec(named.clone(), serde_json::json!([]))), "a check that keeps a row taken out");
         assert!(!m.same_checks(&spec(serde_json::json!([]), serde_json::to_value(&m.expect).unwrap())), "a CHECK taken out");
         assert!(!m.same_checks(&spec(named, serde_json::json!([{"name": "big", "check": "a < 10", "on": OnViolation::Drop, "id": ""}]))), "what it does changed");
