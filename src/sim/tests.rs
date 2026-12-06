@@ -1681,6 +1681,14 @@ async fn a_spread_query_answers_alike_with_its_steps_at_once_or_one_after_anothe
                 let (Some(slices), Some(plan)) = (slices.last(), plan.last()) else { panic!("seed {seed}, {way}: query {i}'s slices and plan are in its trace: {trace}") };
                 let first_began = first.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
                 assert!(slices.1 <= plan.0 + 0.001 && plan.1 <= first_began + 0.001, "seed {seed}, {way}: query {i}'s slices, then its plan, then its first step: {trace}");
+                // Asked again, it shuffles without the plan that looked for a gather first (`guard::shuffles`).
+                let (status, again) = c.ask(0, "POST", "/sql?spread=1", format!("{q} -- q{i}again").into_bytes()).await.unwrap();
+                assert_eq!(status, 200, "seed {seed}, {way}: {}", String::from_utf8_lossy(&again));
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&again).unwrap(), here, "seed {seed}, {way}: query {i}'s spread answer, again");
+                c.until("the query's history, again", Duration::from_secs(30), || async { history(format!("q{i}again"), "trace").await.is_some_and(|t| t.is_string()) }).await.unwrap_or_else(|e| panic!("seed {seed}, {way}: {e}"));
+                let again = history(format!("q{i}again"), "trace").await.unwrap();
+                let again = again.as_str().unwrap();
+                assert!(again.contains("\"the plan\"") && !again.contains("a gather's plan"), "seed {seed}, {way}: query {i} again: {again}");
                 println!("seed {seed}, {way}: query {i} answered as on one node; step 1 began at {began:.1} ms, step 0 ended at {ended:.1} ms");
             }
             assert_eq!(reruns().await, (Some(0.0), Some(0.0)), "seed {seed}, {way}: no shuffle was run again");
