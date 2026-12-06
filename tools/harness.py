@@ -29565,6 +29565,9 @@ def sparksql():
         "sorted out": [r["name"] for r in rows(spark.sql("SELECT name FROM people ORDER BY d DESC"))] + [r["name"] for r in sql(A.port, "SELECT * FROM spark_sql('SELECT name FROM people ORDER BY d')")],
         "args": [r["id"] for r in rows(spark.sql("SELECT id FROM people WHERE id > :m ORDER BY id", args={"m": 2}))],
         "frame": rows(spark.sql("SELECT count(*) AS n FROM {d} WHERE `name` <> \"bob\"", d=spark.table("people"))),
+        # (a query over a DataFrame or a temporary view keeps its ORDER BY, as over a table: the names it reads come first)
+        "frame sorted": [[r["id"] for r in rows(spark.sql("SELECT id FROM {d} ORDER BY id DESC", d=spark.table("people")))],
+                         tried(lambda: (spark.table("people").createOrReplaceTempView("people_v"), [r["name"] for r in rows(spark.sql("SELECT name FROM people_v ORDER BY d DESC"))])[1])],
         "door": q("SELECT f, arrow_typeof(f) AS t FROM spark_sql('SELECT floor(CAST(2.5 AS DOUBLE)) AS f')"),
         # Casts to an integer: Spark's cut the fraction toward zero, Pondra's SQL rounds it (invariant 293).
         "spark cast": q("SELECT * FROM spark_sql('SELECT CAST(2.7 AS INT) AS a, CAST(-2.7 AS BIGINT) AS b, CAST(9007199254740993 AS BIGINT) AS c, 7 DIV 2 AS d')"),
@@ -29648,9 +29651,10 @@ def sparksql():
     checks["two lateral views cross, not pair"] = got["two"] == [{"id": 1, "a": 1, "b": 1}, {"id": 1, "a": 1, "b": 2}, {"id": 1, "a": 1, "b": 3}, {"id": 1, "a": 2, "b": 1}]
     checks["explode in the select list: named col, as Spark names it"] = got["explode"] == [{"col": 1}, {"col": 2}, {"col": 3}]
     checks["DIV, <=>, RLIKE, !"] = got["operators"] == [{"d": 3, "e": -3, "n": True, "r": True, "t": True}]
-    checks["a frame built on spark.sql composes; its ORDER BY is kept, by a column it leaves out too; args; {df}"] = \
+    checks["a frame built on spark.sql composes; its ORDER BY is kept, by a column it leaves out too, over a {df} and a temporary view too; args; {df}"] = \
         got["composed"] == [{"id": 1, "f": 2}, {"id": 4, "f": 7}] and got["sorted"] == [4, 3, 2, 1] \
-        and got["sorted out"] == ["dee", "ann", "cy", "bob", "bob", "cy", "ann", "dee"] and got["args"] == [3, 4] and got["frame"] == [{"n": 3}]
+        and got["sorted out"] == ["dee", "ann", "cy", "bob", "bob", "cy", "ann", "dee"] and got["args"] == [3, 4] and got["frame"] == [{"n": 3}] \
+        and got["frame sorted"] == [[4, 3, 2, 1], ["dee", "ann", "cy", "bob"]]
     checks["spark_sql('…') from any door, and a view over it"] = got["door"] == [{"f": 2, "t": "Int64"}] and got["view"] == [{"s": 6}]
     checks["refused by name: " + ", ".join(refused)] = "takes a query" in refused["a statement that isn't a query"] and "LATERAL VIEW inline" in refused["inline"] \
         and "over a join" in refused["a lateral view over a join"] \
@@ -29671,6 +29675,15 @@ def sparksql():
     checks["a cast to an integer cuts the fraction toward zero in Spark's dialect (spark_sql, a session's SET, the frames' cast; 2.7 is 2, -2.7 is -2), and rounds in Pondra's SQL (3, -3)"] = \
         [(str(r["c"]), r["d"]) for r in got["spark cast"]] == [("9007199254740993", 3)] and [(r["a"], r["b"]) for r in got["spark cast"]] == [(2, -2)] \
         and got["plain cast"] == [{"a": 3, "b": -3}] and got["dialect cast"] == [{"a": 2, "b": -2}] and got["frame cast"] == [(-2, -2), (2, 2)]
+    # (Spark's types of numbers: `0.5` a DECIMAL, `1e3` a DOUBLE, and a DECIMAL beside a FLOAT or DOUBLE in one VALUES column,
+    # array, map or if a DOUBLE, as Spark widens the two; DataFusion's widening to the decimal would fail on NaN)
+    got["widened"] = tried(lambda: ([r["v"] for r in rows(spark.sql("SELECT * FROM VALUES (0.0), (FLOAT('NAN')), (NULL) AS t(v)"))],
+        q("SELECT arrow_typeof(v) AS v, arrow_typeof(a) AS a, arrow_typeof(i) AS i, arrow_typeof(e) AS e FROM spark_sql('SELECT * FROM VALUES (0.5, array(0.5, double(1)), if(true, 0.5, 1 / 2), 1e3), (PI(), NULL, NULL, NULL) AS t(v, a, i, e)') LIMIT 1")))
+    widened = got["widened"] if isinstance(got["widened"], tuple) else ([], [{}])
+    checks["a DECIMAL beside a FLOAT or DOUBLE is a DOUBLE in spark.sql, as Spark widens them (a VALUES column with NaN, an array, if), and 1e3 is a DOUBLE"] = \
+        len(widened[0]) == 3 and 0.0 in widened[0] and None in widened[0] and any(isinstance(v, float) and math.isnan(v) for v in widened[0]) \
+        and widened[1][0].get("v") == "Float64" and "Float64" in widened[1][0].get("a", "") and "Decimal" not in widened[1][0].get("a", "Decimal") \
+        and widened[1][0].get("i") == "Float64" and widened[1][0].get("e") == "Float64"
     # (11-30 audit H2: an expression's text is Spark SQL wherever PySpark takes one, selectExpr, expr and filter, so its `/`
     # is Spark's and "ann" a string; a column's `/` is Spark's too)
     people = spark.table("people")
@@ -30186,6 +30199,31 @@ def sparksql():
                                                 [None] * 6, [None] * 6] \
         and xp["names"] == ["xpath(x, a/b/text())", "xpath_number(x, sum(a/b))"] and xp["spark.sql"] == [[["1", "2"], 3, 4464, 0.25, "a"]] \
         and "Invalid XML document" in xp["not XML"] and xp["Pondra's SQL"] == [{"i": 8}]
+    # (Spark's number formats: to_number, try_to_number, to_char and to_varchar, F's and spark.sql's one rule each, the node's
+    # spark_to_number, spark_try_to_number and spark_to_char; PySpark 4.0.1's answers)
+    ns = spark.createDataFrame([("$78.12",), ("$5",), ("78.12",), (None,)], ["s"])
+    nums = spark.createDataFrame([(78.12, 12454, -3), (0.5, 7, 100)], ["d", "n", "m"])
+    got["number formats"] = tried(lambda: {
+        "try": [None if r[0] is None else str(r[0]) for r in ns.select(F.try_to_number(ns.s, F.lit("$99.99"))).collect()],
+        "names": ns.select(F.try_to_number(ns.s, F.lit("$99.99")), F.to_number("s", F.lit("$99.99"))).columns,
+        "to": _raises_text(lambda: ns.select(F.to_number(ns.s, F.lit("$99.99"))).collect()),
+        "char": [list(r) for r in nums.select(F.to_char(nums.d, F.lit("$99.99")), F.to_varchar("n", F.lit("99,999")), F.to_char(nums.m, F.lit("S999")),
+                                              F.to_char(nums.m, F.lit("999PR")), F.to_char(nums.n, F.lit("999"))).collect()],
+        "char names": nums.select(F.to_char(nums.d, F.lit("$99.99")), F.to_varchar("n", F.lit("99,999"))).columns,
+        "spark.sql": [[str(v) for v in r] for r in spark.sql("SELECT to_char(CAST(-12454.8 AS DECIMAL(10,1)), '99,999.9MI') AS a, to_char(454, '00000') AS b, "
+                                                 "try_to_number('12,454.8-', '99,999.9S') AS c, to_number('<454>', '999PR') AS d, "
+                                                 "to_char(X'537061726b2053514c', 'base64') AS e, to_char(DATE'2016-04-08', 'yyyy-MM-dd') AS f, to_char('12', '999') AS g").collect()],
+        "bad format": _raises_text(lambda: spark.sql("SELECT to_number('1', '9S9') AS a").collect()),
+        "Pondra's SQL": q("SELECT spark_to_char(78.12, '$99.99') AS c, spark_try_to_number('x', '99') IS NULL AS n"),
+    })
+    nf = got["number formats"]
+    checks["Spark's to_number, try_to_number, to_char and to_varchar read and write its number formats ($, S, MI, PR, 0 and 9 digits, separators; # where too many digits), bytes as base64, and a date as date_format: F's and spark.sql's are Spark's; Pondra's SQL has spark_to_char…"] = \
+        isinstance(nf, dict) and nf["try"] == ["78.12", "5.00", None, None] \
+        and nf["names"] == ["try_to_number(s, $99.99)", "to_number(s, $99.99)"] and "INVALID_FORMAT.MISMATCH_INPUT" in nf["to"] \
+        and nf["char"] == [["$78.12", "12,454", "  -3", "  <3>", "###"], ["$ 0.50", "     7", "+100", "100  ", "  7"]] \
+        and nf["char names"] == ["to_char(d, $99.99)", "to_char(n, 99,999)"] \
+        and nf["spark.sql"] == [["12,454.8-", "00454", "-12454.8", "-454", "U3BhcmsgU1FM", "2016-04-08", " 12"]] \
+        and "INVALID_FORMAT.UNEXPECTED_TOKEN" in nf["bad format"] and nf["Pondra's SQL"] == [{"c": "$78.12", "n": True}]
     # (Spark's functions that are Pondra's SQL around their arguments, one rule each for F and spark.sql, the node's
     # `sparksql/rules.rs`; Spark's string literals read as Spark reads them, and its encode; PySpark 4.0.1's answers)
     one = spark.createDataFrame([(1,)], ["x"])
