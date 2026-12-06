@@ -1709,8 +1709,15 @@ fn read_only(r: &crate::reaches::Reach, ns: &str, scope: &crate::rights::Scope) 
 /// tables (the writer's), a grant naming it for each privilege the write needs.
 pub async fn across_write(here: &Lake, other: &Lake, ns: &str, table: &str, stmt: &crate::write::Stmt, scope: &crate::rights::Scope) -> Result<()> {
     across(here, other, ns, scope).await?;
-    let (table, privileges) = (format!("{ns}.{table}"), crate::rights::asks(stmt).1.into_iter().filter_map(crate::rights::Action::privilege).collect::<Vec<_>>());
-    match privileges.iter().find(|p| scope.named(p, &table).is_none()) {
+    named_there(ns, table, &crate::rights::asks(stmt).1, scope)
+}
+
+/// A write's `actions` on `table` of the lake attached as `ns` (its name there), for a `scope` granted some tables: a grant
+/// naming it for each privilege they need (ON ALL TABLES and ON SCHEMA are this database's). SQL's (`across_write`) and a
+/// row door's (`writer::Writer`): one rule for every door.
+pub fn named_there(ns: &str, table: &str, actions: &[crate::rights::Action], scope: &crate::rights::Scope) -> Result<()> {
+    let table = format!("{ns}.{table}");
+    match actions.iter().filter_map(|a| a.privilege()).find(|p| scope.named(p, &table).is_none()) {
         Some(p) => bail!("permission denied: {} on {table}, another database's table: GRANT {} ON {table} TO … (ON ALL TABLES and ON SCHEMA are this database's)", p, p),
         None => Ok(()),
     }

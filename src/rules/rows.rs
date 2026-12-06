@@ -119,8 +119,27 @@ pub(crate) fn defaulted(query: &str, i: usize) -> bool {
 /// Is this `VALUES` item the word DEFAULT (the column's default, or NULL)?
 fn is_default(e: &ast::Expr) -> bool { matches!(e, ast::Expr::Identifier(i) if i.quote_style.is_none() && is_word(&i.value)) }
 
-/// `INSERT INTO t VALUES (…, DEFAULT, …)`: the query says DEFAULT somewhere.
-pub(crate) fn says_default(q: &ast::Query) -> bool { matches!(q.body.as_ref(), ast::SetExpr::Values(v) if v.rows.iter().any(|r| r.iter().any(is_default))) }
+/// Does this `VALUES` item say DEFAULT within it, as a mark around it does (`spark_stored(DEFAULT, zone)`: a Spark session's
+/// write marks each of a column's values, its DEFAULTs too, 12-06 audit M3)? The word stands for the column's default
+/// wherever it is in the item (`rows_for`).
+fn holds_default(e: &ast::Expr) -> bool { crate::walk::visit_expressions(e, |x| if is_default(x) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }).is_break() }
+
+/// `item` with each DEFAULT within it the column's default, `default` (its SQL).
+fn with_default(item: &ast::Expr, default: &str) -> Result<String> {
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    let default = Parser::new(&GenericDialect {}).try_with_sql(default)?.parse_expr()?;
+    let mut item = item.clone();
+    let _ = crate::walk::visit_expressions_mut(&mut item, |x| {
+        if is_default(x) {
+            *x = default.clone();
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    Ok(item.to_string())
+}
+
+/// `INSERT INTO t VALUES (…, DEFAULT, …)`: the query says DEFAULT somewhere, an item or within one.
+pub(crate) fn says_default(q: &ast::Query) -> bool { matches!(q.body.as_ref(), ast::SetExpr::Values(v) if v.rows.iter().any(|r| r.iter().any(holds_default))) }
 
 /// `INSERT INTO table (names) query` as a query of all its `columns`, in order (`whole_rows`; a
 /// temporary table's too, `temp.rs`).
@@ -144,10 +163,12 @@ pub fn rows_for(table: &str, columns: &[String], names: &[String], query: &str, 
                 return Err(width_refused(table, names.len(), r.len()));
             }
             let value = |c: &String| match at(c) {
-                Some(i) if !is_default(&r[i]) => r[i].to_string(),
-                _ => default(c).unwrap_or_else(|| "NULL".into()),
+                Some(i) if is_default(&r[i]) => Ok(default(c).unwrap_or_else(|| "NULL".into())),
+                Some(i) if holds_default(&r[i]) => with_default(&r[i], &default(c).unwrap_or_else(|| "NULL".into())),
+                Some(i) => Ok(r[i].to_string()),
+                None => Ok(default(c).unwrap_or_else(|| "NULL".into())),
             };
-            rows.push(format!("({})", columns.iter().map(value).collect::<Vec<_>>().join(", ")));
+            rows.push(format!("({})", columns.iter().map(value).collect::<Result<Vec<_>>>()?.join(", ")));
         }
         let values = format!("VALUES {}", rows.join(", "));
         // (a list that names the delete marker names every column: `fit_with` takes the marker by name, where a plain
@@ -269,5 +290,17 @@ mod tests {
         assert_eq!((crate::codes::of(&unknown), unknown.to_string().starts_with("column \"nope\" of relation \"t\" does not exist")), ("42703", true));
         let twice = rows_for("t", &columns, &["a".to_string(), "a".to_string()], "VALUES (1, 2)", &none, &crate::rights::Scope::everything()).unwrap_err();
         assert_eq!(crate::codes::of(&twice), "42701");
+    }
+
+    /// DEFAULT within a VALUES item, as a Spark session's mark holds it (`spark_stored(DEFAULT, zone)`, 12-06 audit M3), is
+    /// the column's default there too, or NULL; the query says DEFAULT, so a write builds its rows (`says_default`).
+    #[test]
+    fn a_default_within_an_item_is_the_column_s_default() {
+        let columns: Vec<String> = ["a", "b"].iter().map(|n| n.to_string()).collect();
+        let default = |c: &str| (c == "a").then(|| "(7)".to_string());
+        let rows = |q: &str| rows_for("t", &columns, &columns, q, &default, &crate::rights::Scope::everything()).unwrap();
+        assert_eq!(rows("VALUES (f(1, 'z'), f('x', 'z')), (f(DEFAULT, 'z'), f(DEFAULT, 'z'))"), "VALUES (f(1, 'z'), f('x', 'z')), (f((7), 'z'), f(NULL, 'z'))");
+        assert_eq!(rows("VALUES (DEFAULT, \"default\")"), "VALUES ((7), \"default\")", "(the word alone as before; a quoted name isn't the word)");
+        assert!(says_default(&parsed("VALUES (f(DEFAULT, 'z'))")) && !says_default(&parsed("VALUES (f(\"default\", 'z'))")));
     }
 }

@@ -589,7 +589,9 @@ pub fn show(sql: &str) -> Option<String> {
     }
     match now(&n) {
         Some(v) => Some(format!("SELECT '{}' AS {n}", v.replace('\'', "''"))),
-        None => crate::settings::named(&n).map(|s| format!("SELECT coalesce(nullif(value, ''), default_value) AS {n} FROM pondra.settings WHERE name = '{}'", s.name())),
+        // (a node's or the process's, its row's value; a session's own never set, as `application_name` after RESET ALL, is
+        // DataFusion's SHOW, '' as Postgres's)
+        None => crate::settings::named(&n).filter(|s| s.scope != crate::settings::Scope::Session).map(|s| format!("SELECT coalesce(nullif(value, ''), default_value) AS {n} FROM pondra.settings WHERE name = '{}'", s.name())),
     }
 }
 

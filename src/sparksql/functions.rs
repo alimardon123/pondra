@@ -30,6 +30,7 @@ pub static SPARK: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::passes::Passes>().add(crate::sparksql::schemas_pass());
         r.section_mut::<crate::front::Trees>().add(crate::sparksql::schemas_tree_pass());
         r.section_mut::<crate::languages::Languages>().add(&crate::sparksql::LANGUAGE);
+        r.section_mut::<crate::optimize::Analyzers>().0.push(Arc::new(super::zones::Zoned)); // (a session zone's marked values, read where coercion casts them: `zones::Zoned`)
     },
 };
 
@@ -50,7 +51,7 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     AFFIXES.iter().for_each(|&name| ctx.register_udf(ScalarUDF::new_from_impl(Affix::new(name))));
     [TryOp::Add, TryOp::Subtract, TryOp::Multiply, TryOp::Divide].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::new(op))); });
     [TryOp::Add, TryOp::Subtract, TryOp::Multiply].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::strict(op))); }); // (Spark's `+`, `-`, `*`)
-    ctx.register_udaf(super::sums::SparkSum::udaf()); // (Spark's `sum`, `sums.rs`)
+    ctx.register_udaf(super::sums::udaf()); // (Spark's `sum`, `sums.rs`)
     ctx.register_udaf(TryAvg::udaf());
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkArrayInsert::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkSequence::new(cap)));
@@ -66,6 +67,7 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udwf(datafusion::logical_expr::WindowUDF::new_from_impl(super::timewindows::SparkSessions::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkCompared::new())); // (spark_compared: text or a date compared with a TIMESTAMP, in the zone)
     ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkStored::new())); // (spark_stored: a written value, its text or date read in the zone)
+    ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkStored::zoned())); // (spark_zoned: a value a query's types may read as a TIMESTAMP, in the zone)
     ctx.register_udf(ScalarUDF::new_from_impl(super::SparkSqlText::new())); // (spark_sql_text: a write's text, in the zone)
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::SparkHash::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::RegexpExtractAll::new()));
@@ -130,7 +132,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(super::moments::MOMENTS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `moments::SparkMoment`)
     names.insert("product".into(), "spark_product".into()); // (and this: `moments::SparkProduct`)
     names.insert("percentile_disc".into(), "spark_percentile_disc".into()); // (and this: a DOUBLE of a number, `quantiles`)
-    names.insert("sum".into(), super::sums::NAME.into()); // (and this: `sums::SparkSum`)
+    names.insert("sum".into(), super::sums::NAME.into()); // (and this: `sums`, `checked::sum` in Spark's words)
     names.extend(super::xpath::XPATHS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `xpath::SparkXPath`)
     names.extend(super::rules::names()); // (and Spark's functions that are Pondra's SQL around their arguments: `rules.rs`)
     names.extend(["from_xml", "schema_of_xml", "to_xml"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `xml`)
@@ -1295,6 +1297,56 @@ mod tests {
         Ok(())
     }
 
+    /// What a Spark session's write in its zone put into a TIMESTAMP column, a date as the zone's midnight, is found by its
+    /// joins, `IN` a query's rows and comparisons with a query's value too (12-06 audit H2): the front marks two columns
+    /// (`spark_compared`) and a query's item with the side it is compared with (`spark_zoned`), and a cast type coercion
+    /// makes of a marked date or text to a TIMESTAMP reads it in the zone (`Zoned`). Los Angeles's 2024-01-02 midnight is
+    /// 08:00 UTC; text '2024-01-01 10:00:00' there is 18:00 UTC. Without a zone, as before (UTC); no mark is left to run.
+    #[tokio::test]
+    async fn a_join_or_a_query_s_rows_compare_in_the_zone_as_the_write_stored() -> anyhow::Result<()> {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        ctx.add_analyzer_rule(std::sync::Arc::new(super::super::zones::Zoned));
+        ctx.sql("CREATE TABLE t AS SELECT * FROM (VALUES (1, TIMESTAMP '2024-01-02 08:00:00'), (2, TIMESTAMP '2024-01-01 18:00:00'), (3, TIMESTAMP '2024-01-02 00:00:00')) AS v(id, ts)").await?.collect().await?;
+        ctx.sql("CREATE TABLE dates AS SELECT * FROM (VALUES (DATE '2024-01-02', '2024-01-01 10:00:00')) AS v(d, s)").await?.collect().await?;
+        let spark = |sql: &str, zone: Option<&str>| {
+            let stmts = match zone {
+                Some(z) => crate::sparksql::statements_in(sql, z),
+                None => crate::sparksql::statements(sql),
+            };
+            stmts.unwrap().iter().map(|s| s.to_string()).collect::<String>()
+        };
+        let la = Some("America/Los_Angeles");
+        for (sql, zone, want) in [
+            ("SELECT min(id) FROM t JOIN dates ON t.ts = dates.d", la, "1"),
+            ("SELECT min(id) FROM t JOIN dates ON dates.d = t.ts", la, "1"),
+            ("SELECT min(id) FROM t, dates WHERE t.ts <= dates.d AND t.ts > dates.s", la, "1"),
+            ("SELECT min(id) FROM t WHERE ts IN (SELECT d FROM dates)", la, "1"),
+            ("SELECT min(id) FROM t WHERE ts NOT IN (SELECT d FROM dates)", la, "2"),
+            ("SELECT min(id) FROM t WHERE ts = (SELECT max(d) AS m FROM dates)", la, "1"),
+            ("SELECT min(id) FROM t WHERE (SELECT max(d) FROM dates) = ts", la, "1"),
+            ("SELECT min(id) FROM t WHERE ts IN (SELECT s FROM dates)", la, "2"),
+            ("SELECT count(*) FROM dates WHERE d IN (SELECT ts FROM t)", la, "1"),
+            ("SELECT count(*) FROM dates WHERE d IN (SELECT d FROM dates)", la, "1"),
+            ("SELECT count(*) FROM dates WHERE s IN (SELECT s FROM dates)", la, "1"),
+            ("SELECT min(id) FROM t JOIN dates ON t.ts = dates.d", None, "3"),
+            ("SELECT min(id) FROM t WHERE ts IN (SELECT d FROM dates)", None, "3"),
+        ] {
+            let read = spark(sql, zone);
+            assert_eq!(text_of(&ctx, &read).await?, want, "{sql} in {zone:?}: {read}");
+        }
+        let plan = ctx.sql(&format!("EXPLAIN {}", spark("SELECT min(id) FROM t JOIN dates ON t.ts = dates.d", la))).await?.collect().await?;
+        let mut physical = String::new();
+        for b in &plan {
+            use datafusion::arrow::array::AsArray;
+            let (kinds, plans) = (b.column(0).as_string::<i32>(), b.column(1).as_string::<i32>());
+            for r in (0..b.num_rows()).filter(|&r| kinds.value(r).starts_with("physical_plan")) {
+                physical.push_str(plans.value(r));
+            }
+        }
+        assert!(physical.contains("HashJoinExec") && !physical.contains("NestedLoopJoinExec") && !physical.contains("spark_compared"), "a join on its keys, no mark left: {physical}");
+        Ok(())
+    }
+
     /// `spark_sql_text` reads a Spark statement as Pondra's SQL text in the zone where one is given, so a write's TIMESTAMP
     /// text reads there as its queries do; Pondra's own statements are as written; a zone that isn't one is 22023.
     #[tokio::test]
@@ -1337,6 +1389,11 @@ mod tests {
         let z = "'America/Los_Angeles'";
         let (ts, s) = written(format!("VALUES (spark_stored('2024-01-01 10:00:00', {z}), spark_stored('2024-01-01 10:00:00', {z})), (spark_stored(NULL, {z}), spark_stored(NULL, {z}))")).await?;
         assert_eq!((ts, s), (vec![Some(utc("2024-01-01 18:00:00")), None], vec![Some("2024-01-01 10:00:00".to_string()), None]), "(text in the zone; a text column keeps it)");
+        let cols = ["ts".to_string(), "s".to_string()];
+        let mixed = format!("VALUES (spark_stored('2024-01-01 10:00:00', {z}), spark_stored('a', {z})), (spark_stored(DEFAULT, {z}), spark_stored(DEFAULT, {z}))");
+        let built = crate::rules::rows::rows_for("t", &cols, &cols, &mixed, &|c| (c == "s").then(|| "('b')".to_string()), &crate::rights::Scope::everything())?;
+        let (ts, s) = written(built).await?;
+        assert_eq!((ts, s), (vec![Some(utc("2024-01-01 18:00:00")), None], vec![Some("a".to_string()), Some("b".to_string())]), "(a DEFAULT among a column's values: its default, or NULL, in their mark: 12-06 audit M3)");
         let (ts, _) = written(format!("SELECT __pondra_q.c0 AS ts, __pondra_q.c1 AS s FROM (SELECT spark_stored(d, {z}), spark_stored(s, {z}) FROM (VALUES (DATE '2024-01-02', 'x')) AS v(d, s)) AS __pondra_q(c0, c1)")).await?;
         assert_eq!(ts, vec![Some(utc("2024-01-02 08:00:00"))], "(a date: the zone's midnight, through rows_for's query)");
         let (ts, _) = written(format!("VALUES (spark_stored('2024-01-01 10:00:00+02:00', {z}), 'x')")).await?;
