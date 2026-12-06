@@ -1086,6 +1086,50 @@ mod tests {
         .await;
     }
 
+    /// Each version a table's writes leave is told later from its newest record alone (step 14b-3, `stamps::files_at`): an
+    /// append table's rounds and a keyed table's, whose folds replace files, each version's files as its write left them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_version_a_tables_writes_leave_is_told_from_its_record() {
+        use std::collections::BTreeSet;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped from here)
+            run("CREATE TABLE a (id BIGINT, v BIGINT)".into()).await;
+            run("CREATE TABLE k (id BIGINT, v BIGINT, PRIMARY KEY (id))".into()).await;
+            let entry = async |t: &str| lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap().unwrap();
+            let mut seen: Vec<(&str, u64, BTreeSet<String>)> = vec![];
+            for round in 0..12u64 {
+                let lo = round * 100;
+                run(format!("INSERT INTO a SELECT value, value FROM range({lo}, {})", lo + 100)).await;
+                run(format!("INSERT INTO k SELECT value, value FROM range({lo}, {})", lo + 100)).await;
+                run(format!("UPDATE k SET v = v + 1 WHERE id % 7 = {}", round % 7)).await; // (newer versions of old keys: folds)
+                app.tier_all(0).await.unwrap();
+                for t in ["a", "k"] {
+                    let m = entry(t).await;
+                    seen.push((t, m.at, m.files.iter().map(|f| f.path.clone()).collect()));
+                }
+            }
+            let (a, k) = (entry("a").await, entry("k").await);
+            assert!(a.stamped > 0 && k.stamped > 0 && !k.replaced.is_empty(), "both stamped, and k's folds replaced files");
+            for (t, c, files) in &seen {
+                let last = if *t == "a" { &a } else { &k };
+                let told: BTreeSet<String> = crate::stamps::files_at(last, *c).expect("told").map(|f| f.path.clone()).collect();
+                assert_eq!(&told, files, "{t} as of {c}");
+            }
+            marks.abort();
+        })
+        .await
+    }
+
     /// Phase 0 answers a key lookup with no planning (ADR-036 §6), and leaves what isn't one to SQL: a key's literal or
     /// parameter, a key with no row, a count, a write, a parameter with no value, and an alias read as its value
     /// (`statement::lookup`; here, for the rows a node's `App` writes).
@@ -2182,6 +2226,66 @@ mod tests {
             crate::memory_lake::forget_memory(&lake.url);
         })))
         .unwrap();
+    }
+
+    /// The records of who reads what (`ddl::depends_hook`) say what a scan of every view, stored view and task says
+    /// (`ddl::readers_scanned`), after each statement that makes, moves, replaces or drops a reader. (Here, with the node: a
+    /// task made as its server makes one, `tasks::create`.)
+    #[tokio::test]
+    async fn the_dependency_records_say_what_a_scan_says() {
+        use crate::ddl::{lake_name, readers, readers_scanned};
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let me = lake_name(&lake);
+            let node = crate::auth::Principal::node();
+            let says = |step: &'static str| {
+                let lake = lake.clone();
+                async move {
+                    for name in ["t", "u", "mv", "v", "w", "one", "feed", "feed_out", "nothing"] {
+                        let got = readers(&lake, name).await.unwrap();
+                        assert_eq!(got, readers_scanned(&lake, name).await.unwrap(), "{step}: what reads {name}");
+                    }
+                }
+            };
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            run("CREATE TABLE t (x BIGINT)".into()).await;
+            run("CREATE TABLE u (x BIGINT)".into()).await;
+            lake.cat.keep_records().await.unwrap();
+            assert!(lake.cat.records_kept());
+            says("two tables").await;
+            for (step, sql) in [
+                ("a view", "CREATE VIEW v AS SELECT * FROM t".to_string()),
+                ("a materialized view", "CREATE MATERIALIZED VIEW mv AS SELECT x, count(*) AS n FROM t GROUP BY x".to_string()),
+                ("a view naming a table in three parts", format!("CREATE VIEW w AS SELECT * FROM {me}.public.u")),
+                ("a view that reads no table", "CREATE VIEW one AS SELECT 1 AS one".to_string()),
+            ] {
+                run(sql).await;
+                says(step).await;
+            }
+            crate::tasks::create(&lake, "feed", &serde_json::from_value(j!({"source": "t", "target": "feed_out", "sql": "SELECT * FROM t"})).unwrap(), &node.scope).await.unwrap();
+            says("a task").await;
+            assert_eq!(readers(&lake, "t").await.unwrap(), ["materialized view mv", "view v", "task feed"]);
+            for (step, sql) in [
+                ("a view replaced to read another table", "CREATE OR REPLACE VIEW v AS SELECT * FROM u"),
+                ("a view dropped", "DROP VIEW v"),
+            ] {
+                run(sql.to_string()).await;
+                says(step).await;
+            }
+            assert_eq!(readers(&lake, "t").await.unwrap(), ["materialized view mv", "task feed"]);
+            assert_eq!(readers(&lake, "u").await.unwrap(), ["view w"]);
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
     }
 
     /// The folder records the catalog keeps (`ddl::folder_hook`, step 5 piece 10c) say what every table says

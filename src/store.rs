@@ -1000,6 +1000,18 @@ pub struct TableMeta {
     /// What the table itself means (`ALTER TABLE t SET (label = …)`, `about.rs`); its columns' are on their records.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub about: About,
+    /// The commit (the catalog's `c`) that wrote this entry last (`stamps::stamp`): the table's version. 0: last written
+    /// before the lake was format 17 (`format::STAMPS`).
+    #[serde(default, skip_serializing_if = "is_zero_c")]
+    pub at: u64,
+    /// The first commit its entry was stamped in: its versions from there on are told by its files' stamps
+    /// (`stamps::files_at`). 0: never stamped.
+    #[serde(default, skip_serializing_if = "is_zero_c")]
+    pub stamped: u64,
+    /// The commits since `stamped` that changed its files, oldest first, each with its time (ms): the newest
+    /// `stamps::MOMENTS`, the versions other engines are told of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moments: Vec<(u64, u64)>,
     /// The rules made from this parse, once (`rules`): never in the catalog, and a clone starts without them.
     #[serde(skip)]
     pub rules: crate::memo::Memo<crate::table_record::Table>,
@@ -1588,6 +1600,8 @@ impl Segment {
 }
 
 fn is_zero_spec(n: &u32) -> bool { *n == 0 }
+
+fn is_zero_c(n: &u64) -> bool { *n == 0 }
 
 pub fn table_key(t: &str) -> String { format!("t/{t}") }
 
@@ -4664,11 +4678,19 @@ impl Catalog {
             return Err(crate::frozen::refused(None)); // (whatever door a write came through: ADR-070)
         }
         let t0 = Instant::now();
-        let puts = listed(self, puts).await?;
+        let format = match puts.iter().any(|(k, _)| k.starts_with("t/")) {
+            true => crate::format::of(self).await?.format,
+            false => 0, // (no table's entry: neither its shape nor its stamps)
+        };
+        let puts = listed(puts, format);
         let mut puts: Vec<(String, Bytes)> = puts.into_iter().map(|(k, v)| (k, v.into())).collect();
         let mut deletes = deletes.to_vec();
         let mut id = self.order.lock().await;
-        let t1 = self.stage("order", t0);
+        let mut t1 = self.stage("order", t0);
+        if format >= crate::format::STAMPS {
+            self.stamped(&mut puts, *id).await?;
+            t1 = self.stage("stamps", t1);
+        }
         if self.kept.load(Relaxed) {
             self.hooked(&mut puts, &mut deletes).await?; // (in the write order: each entry's old value is the one this replaces)
         }
@@ -4690,6 +4712,25 @@ impl Catalog {
         Ok(rx)
     }
 
+    /// This write's table entries stamped with its commit `c` (`stamps::stamp`), in the write order: each entry's old value
+    /// is the memtable's, a write still in flight included, so it is the one this write replaces. An entry written as it was
+    /// stays as it was. The new entry, parsed here, is kept as the next read's parse (`parsed`).
+    async fn stamped(&self, puts: &mut [(String, Bytes)], c: u64) -> Result<()> {
+        let now = crate::log::now_ms();
+        for (key, value) in puts.iter_mut().filter(|(k, _)| k.starts_with("t/")) {
+            let old = self.kv.get(key, false).await.map_err(|e| self.fenced(e))?;
+            if old.as_ref() == Some(&*value) {
+                continue;
+            }
+            let Ok(mut new) = serde_json::from_slice::<TableMeta>(value) else { continue }; // (not an entry this build reads: as it came)
+            let old = old.and_then(|raw| self.parsed(key, &raw).ok());
+            crate::stamps::stamp(old.as_deref(), &mut new, c, now);
+            *value = Bytes::from(json(&new));
+            self.metas.lock().unwrap().put(key, value, &Arc::new(new));
+        }
+        Ok(())
+    }
+
     /// This write's catalog hooks' records (`CatalogHook`): for each entry it puts or deletes that a hook reads, the records
     /// its old value had and its new one hasn't are deleted, and the new one's put. The old value is the memtable's, a write
     /// still in flight included: this runs in the write order, so it is the one this write replaces.
@@ -4703,6 +4744,7 @@ impl Catalog {
         for (key, new) in changed {
             let old = self.kv.get(&key, false).await.map_err(|e| self.fenced(e))?;
             crate::metrics::add(&self.metrics.catalog_reads, 1);
+            if old == new { continue; } // (an entry written as it was: its records are as they were)
             for h in hooks.iter().filter(|h| h.reads.iter().any(|p| key.starts_with(p))) {
                 let before = old.as_ref().map(|o| (h.derive)(&key, o)).unwrap_or_default();
                 let after = new.as_ref().map(|n| (h.derive)(&key, n)).unwrap_or_default();
@@ -4830,16 +4872,14 @@ fn range_of(prefix: &str) -> std::ops::Range<Vec<u8>> {
 /// format 6 (`format::LISTS`), an entry still in format 5's (read before the raise, or new: `Record`) is written as its
 /// list; below it, every entry is written in format 5's, so a 0.80 node reads it (one read as a list there came from
 /// another lake). An entry begins with its column record (`TableMeta`'s first field): `{"list":` or `{"columns":`.
-async fn listed(cat: &Catalog, mut puts: Vec<(String, Vec<u8>)>) -> Result<Vec<(String, Vec<u8>)>> {
+/// `format`: the lake's (read for a write with a table's entry).
+fn listed(mut puts: Vec<(String, Vec<u8>)>, format: u32) -> Vec<(String, Vec<u8>)> {
     let shape = |k: &str, v: &[u8]| match k.starts_with("t/") {
         true if v.starts_with(br#"{"list":"#) => Some(true),
         true if v.starts_with(br#"{"columns":"#) => Some(false),
         _ => None,
     };
-    if !puts.iter().any(|(k, v)| shape(k, v).is_some()) {
-        return Ok(puts);
-    }
-    let lists = crate::format::of(cat).await?.format >= crate::format::LISTS;
+    let lists = format >= crate::format::LISTS;
     for (k, v) in puts.iter_mut() {
         if shape(k, v) == Some(!lists) {
             if let Ok(mut t) = serde_json::from_slice::<TableMeta>(v) {
@@ -4848,7 +4888,7 @@ async fn listed(cat: &Catalog, mut puts: Vec<(String, Vec<u8>)>) -> Result<Vec<(
             }
         }
     }
-    Ok(puts)
+    puts
 }
 
 /// `PONDRA_TRACE_COMMIT=1`: where a leader's commits spend their time, its catalog's own (`Catalog::stage`). Each stage
@@ -5946,6 +5986,11 @@ pub(crate) mod tests {
             // (each round a flushed file of its own: the later ones move a third of the tables and drop an eleventh)
             let mut puts: Vec<_> = (0..2000).filter(|i| round == 0 || i % 3 == round).map(|i| (format!("t/k{i:05}"), entry(i + round))).collect();
             let deletes: Vec<String> = (0..2000).filter(|i| round > 0 && i % 11 == round).map(|i| format!("t/k{i:05}")).collect();
+            if round == 0 { // (views and tasks: the records of who reads what, `ddl::depends_hook`)
+                puts.extend((0..2000).map(|i| (format!("q/s{i:05}"), serde_json::json!({"sql": format!("SELECT * FROM t{i:05}")}).to_string().into_bytes())));
+                puts.push(("v/mv".to_string(), br#"{"source": "t00001", "sql": "SELECT * FROM t00001 JOIN public.t00002 ON 1 = 1"}"#.to_vec()));
+                puts.push(("k/feed".to_string(), br#"{"source": "t00003", "target": "feed", "sql": "SELECT * FROM t00003"}"#.to_vec()));
+            }
             if round == 1 {
                 puts.push(("dt/gone/7".to_string(), br#"{"meta": {"folder": "kept"}, "deleted": {}}"#.to_vec())); // (a dropped table, kept)
                 puts.extend(hooks.iter().map(|h| (format!("{}stale/t/old", h.records), b"\"own\"".to_vec()))); // (no entry makes it now)
@@ -5974,6 +6019,28 @@ pub(crate) mod tests {
             assert!(want.len() > 1500, "{}: {} records", h.name, want.len());
             assert_eq!(kept, want, "{}: the records the store's entries make", h.name);
         }
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// The time a leader's `keep_records` takes over 100,000 views (and the commits that wrote them, which derive their records
+    /// too): a timing, run with `--ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn keep_records_over_100k_views_timed() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-keep-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let t0 = std::time::Instant::now();
+        for chunk in 0..100 {
+            let puts: Vec<_> = (chunk * 1000..(chunk + 1) * 1000).map(|i| (format!("q/v{i:06}"), serde_json::json!({"sql": format!("SELECT * FROM t{i} JOIN u ON t{i}.id = u.id")}).to_string().into_bytes())).collect();
+            lake.cat.commit(puts, &[]).await?;
+        }
+        lake.cat.checkpoint().await?;
+        eprintln!("100,000 views written: {:?}", t0.elapsed());
+        let t1 = std::time::Instant::now();
+        lake.cat.keep_records().await?;
+        eprintln!("keep_records over 100,000 views: {:?}", t1.elapsed());
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())

@@ -596,11 +596,13 @@ pub(crate) mod tests {
                 (Phase::Wants, "friendly.forms"),
                 (Phase::Wants, "friendly.marked"),
                 (Phase::Wants, "friendly.aliases"),
+                (Phase::Wants, "friendly.methods"), // (DuckDB's dot call, `y.upper()`)
                 (Phase::Wants, "diff.diffs"), // (a tree pass since Trellis T1a: the parse reads a side that is a query)
                 (Phase::Wants, "measures.asked"), // (`pondra.measures(…)`: its query in its place, S1-7c)
                 (Phase::Wants, "agent_checks.joins"), // (an aggregate across a join, told of its fan-out: semantic S3-7)
                 (Phase::Wants, "pattern.wanted"),
                 (Phase::Wants, "text.names_a_type"),
+                (Phase::Wants, "lateral.implicit"), // (DuckDB's LATERAL without the word: a FROM's subquery reading an earlier item)
                 (Phase::Wants, "grouping.regroups"),
                 (Phase::Parse, "friendly.comprehension"),
                 (Phase::Parse, "friendly.lambda"),

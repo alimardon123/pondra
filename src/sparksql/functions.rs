@@ -66,6 +66,7 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::SparkHash::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::RegexpExtractAll::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::round::SparkBround::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::round::SparkFormatNumber::new()));
     ctx.register_udaf(super::round::SparkMode::udaf());
     super::aes::SparkAes::all().into_iter().for_each(|f| ctx.register_udf(ScalarUDF::new_from_impl(f)));
     ctx.register_udf(ScalarUDF::new_from_impl(super::generate::SparkGenerate::new())); // (spark_generate: explode's and inline's rows, `generate.rs`)
@@ -83,6 +84,8 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkFromXml::new(cap)));
     ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkSchemaOfXml::new(cap)));
     ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkToXml::new()));
+    [false, true].into_iter().for_each(|lenient| { ctx.register_udf(ScalarUDF::new_from_impl(super::numformat::SparkToNumber::new(lenient))); });
+    ctx.register_udf(ScalarUDF::new_from_impl(super::numformat::SparkToChar::new()));
     ctx
 }
 
@@ -113,7 +116,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["try_add", "try_subtract", "try_multiply", "try_divide", "try_avg"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `TryArith`, `TryAvg`)
     names.extend(["array_insert", "sequence", "months_between", "to_csv", "from_csv", "schema_of_csv"].into_iter().chain(super::dates::MAKE_TIMESTAMPS.map(|(n, ..)| n)).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `arrays::SparkArrayInsert`, `SparkSequence`, `dates::SparkMonthsBetween`, `SparkMakeTimestamp`, `csv::SparkToCsv`, `SparkFromCsv`, `SparkSchemaOfCsv`)
     names.extend(["hash", "regexp_extract_all"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `hash::SparkHash`, `hash::RegexpExtractAll`)
-    names.extend(["bround", "mode"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `round::SparkBround`, `round::SparkMode`)
+    names.extend(["bround", "mode", "format_number"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `round::SparkBround`, `round::SparkMode`, `round::SparkFormatNumber`)
     names.extend(["aes_encrypt", "aes_decrypt", "try_aes_decrypt"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `aes::SparkAes`)
     names.extend(["raise_error", "assert_true"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `raise::SparkRaise`)
     names.insert("sentences".into(), "spark_sentences".into()); // (and this: `sentences::SparkSentences`)
@@ -124,6 +127,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(super::xpath::XPATHS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `xpath::SparkXPath`)
     names.extend(super::rules::names()); // (and Spark's functions that are Pondra's SQL around their arguments: `rules.rs`)
     names.extend(["from_xml", "schema_of_xml", "to_xml"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `xml`)
+    names.extend([("to_number", "spark_to_number"), ("try_to_number", "spark_try_to_number"), ("to_char", "spark_to_char"), ("to_varchar", "spark_to_char")].map(|(n, s)| (n.to_string(), s.to_string()))); // (and these: `numformat`)
     Spark {
         scalar: scalar.iter().map(|f| ScalarUDF::new_from_impl(Renamed { name: f.name().to_string(), inner: f.clone() })).collect(), // (as Spark 4 runs them: `Renamed`)
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),

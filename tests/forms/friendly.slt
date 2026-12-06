@@ -129,16 +129,19 @@ SELECT arrow_typeof(2 ^ 10), round(2 ^ 10 / 3, 4), 2 ^ -1, 3 ** 2 / 2
 Float64 341.3333 0.5 4.5
 
 # 12-05 audit L7, L10: a later alias in a LATERAL loses to the outer FROM's column, as Postgres reads it (the inner `total`
-# is lt.total, so n is 6, never the alias's 2). DataFusion can't yet plan an outer column in a LATERAL's select list, so
-# that is refused (0A000) rather than answered 2. And a DESCRIBE after a comment answers DuckDB's six columns
+# is lt.total, so n is 6, never the alias's 2). A LATERAL of one row runs as a projection of each row (`lateral.rs`); one
+# over a FROM of its own can't be planned with an outer column in its select list yet, so that is refused (0A000) rather
+# than answered 2. And a DESCRIBE after a comment answers DuckDB's six columns
 statement ok
 CREATE TABLE lt (total INT)
 
 statement ok
 INSERT INTO lt VALUES (5)
 
-statement error 0A000
+query I
 SELECT x.n FROM lt, LATERAL (SELECT 1 AS total, total + 1 AS n) x
+----
+6
 
 statement error 0A000
 SELECT x.n FROM lt CROSS JOIN LATERAL (SELECT 1 AS total, total + 1 AS n FROM (VALUES (0)) v(z)) x
@@ -206,3 +209,335 @@ NULL 3
 
 statement error 0A000 TRY_CAST
 SELECT TRY(1 + 1) AS a
+
+# DuckDB's list_select, list_where, list_grade_up, typeof, strip_accents and nfc_normalize (D1). A NULL item shows as
+# nothing in a list's text, so it is tested as an item (`array_element(…, n) IS NULL`).
+query T
+SELECT list_select([10, 20, 30], [3, 1])::text
+----
+[30, 10]
+
+query B
+SELECT array_element(list_select([10, 20, 30], [3, 1, 5]), 3) IS NULL
+----
+true
+
+query I
+SELECT array_element(list_select([1, 2], [0, -1, 2]), 3)
+----
+2
+
+query B
+SELECT array_element(list_select([1, 2], [0, -1, 2]), 1) IS NULL
+----
+true
+
+query B
+SELECT list_select(CAST(NULL AS INT[]), [1]) IS NULL
+----
+true
+
+query T
+SELECT list_where([10, 20, 30], [true, false, true])::text
+----
+[10, 30]
+
+query T
+SELECT list_where([10, 20], [true])::text
+----
+[10]
+
+query B
+SELECT array_element(list_where([1], [true, true]), 2) IS NULL
+----
+true
+
+query B
+SELECT list_where(CAST(NULL AS INT[]), [true]) IS NULL
+----
+true
+
+# DuckDB's array_ names for both
+query TT
+SELECT array_select([10, 20, 30], [3, 1])::text, array_where([1, 2, 3], [true, false, true])::text
+----
+[30, 10] [1, 3]
+
+# a NULL in the mask reads as false here (DuckDB refuses it)
+query T
+SELECT list_where([1, 2], [true, NULL])::text
+----
+[1]
+
+query T
+SELECT list_grade_up([30, 10, 20])::text
+----
+[2, 3, 1]
+
+query T
+SELECT list_grade_up([30, NULL, 20])::text
+----
+[3, 1, 2]
+
+query T
+SELECT list_grade_up([30, 10, 20], 'DESC')::text
+----
+[1, 3, 2]
+
+query T
+SELECT list_grade_up([30, NULL, 20], 'DESC')::text
+----
+[1, 3, 2]
+
+query T
+SELECT list_grade_up([30, NULL, 20], 'ASC', 'NULLS FIRST')::text
+----
+[2, 3, 1]
+
+query T
+SELECT list_grade_up([30, NULL, 20], 'DESC', 'NULLS FIRST')::text
+----
+[2, 1, 3]
+
+query T
+SELECT list_grade_up([1, 1, 0])::text
+----
+[3, 1, 2]
+
+query T
+SELECT list_grade_up([1, 1, 0], 'DESC')::text
+----
+[1, 2, 3]
+
+query T
+SELECT grade_up(['b', 'a', NULL])::text
+----
+[2, 1, 3]
+
+query T
+SELECT array_grade_up([3, 1, 2])::text
+----
+[2, 3, 1]
+
+query T
+SELECT list_grade_up(CAST([] AS INT[]))::text
+----
+[]
+
+query B
+SELECT list_grade_up(CAST(NULL AS INT[])) IS NULL
+----
+true
+
+query T
+SELECT typeof(CAST(1 AS SMALLINT))
+----
+SMALLINT
+
+query T
+SELECT typeof(CAST(1 AS DECIMAL(10,2)))
+----
+DECIMAL(10,2)
+
+query T
+SELECT typeof(CAST('a' AS BLOB))
+----
+BLOB
+
+query T
+SELECT typeof(map(['a'], [CAST(1 AS INTEGER)]))
+----
+MAP(VARCHAR, INTEGER)
+
+query T
+SELECT typeof(named_struct('a', CAST(1 AS INTEGER), 'b', CAST('x' AS VARCHAR)))
+----
+STRUCT(a INTEGER, b VARCHAR)
+
+query T
+SELECT typeof(NULL)
+----
+"NULL"
+
+query T
+SELECT typeof(x) FROM (VALUES (CAST(1 AS SMALLINT)), (CAST(2 AS SMALLINT))) AS v(x)
+----
+SMALLINT
+SMALLINT
+
+query T
+SELECT strip_accents('Ångström façade')
+----
+Angstrom facade
+
+query T
+SELECT strip_accents('éàü')
+----
+eau
+
+query B
+SELECT strip_accents(NULL) IS NULL
+----
+true
+
+query B
+SELECT nfc_normalize('e' || chr(769)) = chr(233)
+----
+true
+
+# DuckDB's text functions DataFusion hasn't (D1): a list's text is its items in brackets, a match of nothing is []
+query T
+SELECT regexp_extract_all('a1b22', '\d+')::text
+----
+[1, 22]
+
+query T
+SELECT regexp_extract_all('a1b22c', '([a-z])(\d+)', 2)::text
+----
+[1, 22]
+
+query T
+SELECT regexp_extract_all('AbA', 'a', 0, 'i')::text
+----
+[A, A]
+
+query T
+SELECT regexp_extract_all('xyz', '\d')::text
+----
+[]
+
+query T
+SELECT regexp_extract_all('héllo', '.')::text
+----
+[h, é, l, l, o]
+
+query TT
+SELECT array_element(regexp_extract_all('ab', '(a)|(b)', 2), 1) IS NULL, array_element(regexp_extract_all('ab', '(a)|(b)', 2), 2)
+----
+true b
+
+query II
+SELECT len(regexp_extract_all('aaa', 'a*')), len(regexp_extract_all('abc', ''))
+----
+2 4
+
+statement error 22023 Pattern has 0 groups. Cannot access group 1
+SELECT regexp_extract_all('abc', 'a', 1)
+
+statement error 22023 Unrecognized Regex option e
+SELECT regexp_extract_all('abc', 'a', 0, 'e')
+
+query RR
+SELECT round(jaro_similarity('martha', 'marhta'), 6), round(jaro_winkler_similarity('martha', 'marhta'), 6)
+----
+0.944444 0.961111
+
+query RRR
+SELECT jaro_winkler_similarity('martha', 'marhta', 0.97), jaro_winkler_similarity('abc', 'abc', 1.0), round(jaro_similarity('hello', 'héllo'), 6)
+----
+0 1 0.822222
+
+query II
+SELECT damerau_levenshtein('CA', 'ABC'), hamming('karolin', 'kathrin')
+----
+2 3
+
+query IR
+SELECT mismatches('abc', 'abd'), jaccard('abc', 'abd')
+----
+1 0.5
+
+query RR
+SELECT jaccard('aab', 'ab'), round(jaccard('é', 'è'), 6)
+----
+1 0.333333
+
+statement error 22023 Mismatch Function: Strings must be of equal length!
+SELECT hamming('héllo', 'hello')
+
+statement error 22023 Mismatch Function: Strings must be of length > 0!
+SELECT hamming('', '')
+
+statement error 22023 Jaccard Function: An argument too short!
+SELECT jaccard('', 'abc')
+
+query TTTT
+SELECT format_bytes(1), format_bytes(1000), format_bytes(1023), format_bytes(0)
+----
+1 byte 1000 bytes 1023 bytes 0 bytes
+
+query TTTT
+SELECT format_bytes(1024), format_bytes(1536), format_bytes(1048575), format_bytes(-1024)
+----
+1.0 KiB 1.5 KiB 1023.9 KiB -1.0 KiB
+
+query TTTT
+SELECT format_bytes(1073741824), format_bytes(9223372036854775807), formatreadablesize(1024), format_bytes(-1)
+----
+1.0 GiB 8191.9 PiB 1.0 KiB -1 byte
+
+query TTTT
+SELECT formatreadabledecimalsize(999), formatreadabledecimalsize(1000), formatreadabledecimalsize(999999), formatreadabledecimalsize(1234567)
+----
+999 bytes 1.0 kB 999.9 kB 1.2 MB
+
+query TTTT
+SELECT formatreadabledecimalsize(-1500), formatreadabledecimalsize(1000000000000), formatreadabledecimalsize(9223372036854775807), format_bytes(NULL)
+----
+-1.5 kB 1.0 TB 9223.3 PB NULL
+
+query TTTTT
+SELECT to_base(10, 2), to_base(255, 16), to_base(5, 2, 8), to_base(0, 36), to_base(35, 36)
+----
+1010 FF 00000101 0 Z
+
+statement error 22023 'to_base' number must be greater than or equal to 0
+SELECT to_base(-1, 2)
+
+statement error 22023 'to_base' radix must be between 2 and 36
+SELECT to_base(10, 37)
+
+# DuckDB's dot call: the function with what stands before its dot as its first argument
+query TIT
+SELECT name.upper() AS a, 'abc'.length() AS b, name.concat('!').upper().lower() AS c FROM sp
+----
+A 3 a!
+
+# DuckDB's ASOF JOIN … USING (k, t): the keys' equalities and t's >=, each USING column once, the left side's
+statement ok
+CREATE TABLE au_tr (sym TEXT, ts INT, n INT)
+
+statement ok
+INSERT INTO au_tr VALUES ('a', 5, 1), ('a', 9, 2), ('b', 4, 3)
+
+statement ok
+CREATE TABLE au_pr (sym TEXT, ts INT, p INT)
+
+statement ok
+INSERT INTO au_pr VALUES ('a', 1, 10), ('a', 6, 11), ('b', 5, 20)
+
+query TIII rowsort
+SELECT * FROM au_tr ASOF JOIN au_pr USING (sym, ts)
+----
+a 5 1 10
+a 9 2 11
+
+query TIIII rowsort
+SELECT sym, ts, n, p, au_pr.ts AS pts FROM au_tr ASOF LEFT JOIN au_pr USING (sym, ts)
+----
+a 5 1 10 1
+a 9 2 11 6
+b 4 3 NULL NULL
+
+# DuckDB's LIMIT 25%: refused by name, with the form that keeps a share
+statement error 0A000 QUALIFY
+SELECT * FROM sp LIMIT 25%
+
+# DuckDB's #n: the FROM's n-th column, named as it is
+query ITI
+SELECT #1, #3, #2 + 1 AS n FROM sp WHERE #1 = 1
+----
+1 a 11
+
+statement error 42703 #9
+SELECT #9 FROM sp

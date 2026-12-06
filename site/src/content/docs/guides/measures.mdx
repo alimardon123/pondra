@@ -683,8 +683,11 @@ have, and 0A000 for what isn't taken yet (a join beside a measure, a measure wit
 A materialized view can hold measures too, written as a view's, with no GROUP BY: its other columns are its grain.
 It keeps each measure worked out at its grain from each change, as a GROUP BY view keeps its groups (an average its
 sum and count), so `SELECT * FROM daily` reads them without reading the rows under it, and `SHOW CREATE` gives its
-query as written. Reading one of its measures by name at a coarser grain (`MEASURE(revenue)` by region) comes next;
-until then, make a view with measures of the same SELECT and read it there.
+query as written. A query naming one of its measures reads it as it reads a view's: at its own grain, and from the view's
+stored rows: every measure whose parts it keeps (sums, counts, minimums, maximums, averages, variances and expressions over
+them), at its grain or coarser, kept in each commit. A distinct count, a median, a private measure, a read inside a
+transaction or by a user with limited grants, or a view kept by key or on a schedule, is worked out from the rows under it,
+so a measure gives the same answer either way.
 
 ## Key facts on views
 
