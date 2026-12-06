@@ -574,6 +574,9 @@ print(spark.range(1).select(
 | `F.add_months(col, n)`, `F.last_day(col)` | the date `n` months later, and the last day of the month |
 | `F.timestamp_add(unit, n, ts)` | `ts` moved by `n` of the `unit`, from `"year"` to `"minute"` (`n` a column or a number) |
 | `F.current_date()`, `F.current_timestamp()` | the date and the time now |
+| `F.window(col, windowDuration[, slideDuration[, startTime]])` | the windows a time falls in, a row each, each a struct of `start` and `end`: tumbling ones of the length, or with a slide one starting every slide (a time is in several), on a grid moved by `startTime`. Lengths are Spark's text (`"10 minutes"`, `"1 hour 30 minutes"`, `"1 week"`); a month is refused, as Spark refuses it. A NULL time has none, so its row goes. `groupBy(F.window(…))` groups by each; Spark SQL's `window(…)`, in a select's list or its `GROUP BY`, is the same rule |
+| `F.session_window(col, gapDuration)` | grouped by it (`groupBy(F.session_window(…))`), the sessions of each group: a row's session runs from its time to its time and the gap, and sessions that overlap or touch merge into one. The gap is text or a column of it, a gap per row. Spark SQL's `session_window(…)` in a `GROUP BY` is the same |
+| `F.window_time(col)` | a window's last moment, its end less a microsecond |
 
 ```python
 d = spark.createDataFrame([("2026-09-27 10:20:30",)], ["ts"]).select(
@@ -586,6 +589,28 @@ print(spark.sql("SELECT quarter('2026-09-27') AS q, dayname('2026-09-27') AS nam
 print(d.select(F.date_add("day", 3).alias("plus_3"), F.date_sub("day", 3).alias("minus_3"),
       F.datediff(F.lit("2026-10-01"), "day").alias("days_to_oct")).collect())
 print(spark.range(1).select(F.current_date().alias("today"), F.current_timestamp().alias("now")).count())
+```
+
+Time windows group events by when they happened. A sliding window holds an event in each window it falls in, and a
+session ends when no event comes within the gap:
+
+```python
+ev = spark.createDataFrame([("2026-09-27 10:00:07", 1), ("2026-09-27 10:00:12", 2), ("2026-09-27 10:00:31", 3)],
+                           ["at", "n"]).select(F.to_timestamp("at").alias("at"), "n")
+for r in ev.groupBy(F.window("at", "10 seconds")).agg(F.sum("n").alias("n")).orderBy("window").collect():
+    print(r.window.start, r.window.end, r.n)
+for r in ev.groupBy(F.session_window("at", "10 seconds")).agg(F.count("*").alias("events")).orderBy("session_window").collect():
+    print(r.session_window.start, r.session_window.end, r.events)
+print(spark.sql("SELECT window.start, count(*) AS events FROM {ev} GROUP BY window(at, '20 seconds', '10 seconds')", ev=ev).orderBy("start").collect())
+```
+
+```text
+2026-09-27 10:00:00 2026-09-27 10:00:10 1
+2026-09-27 10:00:10 2026-09-27 10:00:20 2
+2026-09-27 10:00:30 2026-09-27 10:00:40 3
+2026-09-27 10:00:07 2026-09-27 10:00:22 2
+2026-09-27 10:00:31 2026-09-27 10:00:41 1
+[Row(start=datetime.datetime(2026, 9, 27, 9, 59, 50), events=1), Row(start=datetime.datetime(2026, 9, 27, 10, 0), events=2), Row(start=datetime.datetime(2026, 9, 27, 10, 0, 10), events=1), Row(start=datetime.datetime(2026, 9, 27, 10, 0, 20), events=1), Row(start=datetime.datetime(2026, 9, 27, 10, 0, 30), events=1)]
 ```
 
 ```text

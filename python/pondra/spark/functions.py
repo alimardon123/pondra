@@ -931,6 +931,35 @@ def _timestamp(sql, fmt=None):
     return f"spark_timestamp({sql}, {_lit(_session_zone() or 'UTC').sql}{pattern})"
 
 
+def window(timeColumn, windowDuration, slideDuration=None, startTime=None):
+    """Spark's: the windows a time falls in, a row each (none for a NULL time), each a struct of its `start` and `end`:
+    tumbling ones of `windowDuration`, or with `slideDuration` one starting every slide; `startTime` moves their grid.
+    Lengths are Spark's text (`'10 minutes'`, `'1 hour 30 minutes'`; a month is refused). groupBy(window(…)) groups by
+    each (`DataFrame._windowed`). One Rust rule for both doors: `spark_windows`, as Spark SQL's `window(…)` is turned."""
+    for arg, v in (("windowDuration", windowDuration), ("slideDuration", slideDuration), ("startTime", startTime)):
+        if v is not None and not isinstance(v, str):
+            raise TypeError(f"[NOT_STR] Argument `{arg}` should be a str, got {type(v).__name__}.")
+    x = _col(timeColumn)
+    lengths = [windowDuration] + ([slideDuration or windowDuration, startTime] if startTime else [slideDuration] if slideDuration else [])
+    return Column(f"unnest(spark_windows({_timestamp(x.sql)}, {', '.join(_lit(v).sql for v in lengths)}))", "window")
+
+
+def session_window(timeColumn, gapDuration):
+    """Spark's: a time's session, from it to it and `gapDuration` (Spark's text, `'5 minutes'`, or a Column of it, a gap
+    per row). groupBy(session_window(…)) merges the sessions of each group that overlap, a row a session (`spark_sessions`);
+    alone, it is the row's own (`spark_session_window`). A NULL time or a gap of nothing is no session: its row goes."""
+    if not isinstance(gapDuration, (str, Column)):
+        raise TypeError(f"[NOT_COLUMN_OR_STR] Argument `gapDuration` should be a Column or str, got {type(gapDuration).__name__}.")
+    x, gap = _col(timeColumn), gapDuration if isinstance(gapDuration, Column) else _lit(gapDuration)
+    return Column(f"unnest(spark_session_window({_timestamp(x.sql)}, {gap.sql}))", "session_window")
+
+
+def window_time(windowColumn):
+    """Spark's: a window's last moment, its end less a microsecond (`spark_window_time`)."""
+    x = _col(windowColumn)
+    return Column(f"spark_window_time({x.sql})", f"window_time({x._name})")
+
+
 def _walled(c):
     """A column read as its wall-clock time (`_wall`), under its own name."""
     x = _col(c)

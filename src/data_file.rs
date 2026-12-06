@@ -93,6 +93,19 @@ pub struct DataFile {
     /// kept per file reads as it did (`file_formats::of`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub format: String,
+    /// The commit (the catalog's `c`) that put it in its table's record (`store::stamp`), so a version of the table is the
+    /// files it then held (`TableMeta::files_at`). 0: put there before the lake was format 17 (`format::STAMPS`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub since: u64,
+    /// A file the table let go (`TableMeta::replaced`): the commit that took it out. 0: one taken out before format 17.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub gone: u64,
+    /// Each commit since the lake stamped that added to its `deletes` (they only grow while it keeps its path), oldest
+    /// first: (the commit, how many `deletes` it had before, and its `deleted` before), so a version before that commit
+    /// reads it without them (`stamps::as_of`). A commit of 0: `manifest::unseal`'s mark of what it had as it came back,
+    /// which the write's stamp settles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deletes_added: Vec<(u64, u32, u64)>,
 }
 
 fn is_zero(n: &u64) -> bool { *n == 0 }
