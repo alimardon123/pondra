@@ -2433,15 +2433,15 @@ pub(crate) async fn edges(lake: &Lake) -> Result<Vec<Edge>> {
     Ok(keys.into_iter().filter_map(|(key, how)| split_depends_key(&key).map(|(name, space, entry)| Edge { name, space, entry, how })).collect())
 }
 
-/// What `name` (a stored name, as `edges` has it) is in this lake, for `pondra.depends`' `kind`: the first of a table, view,
-/// materialized view and function (a relation), a user function (a function a SQL text calls), or a task with a record under its
+/// What `name` (a stored name, as `edges` has it) is in this lake, for `pondra.depends`' `kind`: the first of a materialized
+/// view, table, view and function (a relation), a user function (a function a SQL text calls), or a task with a record under its
 /// local name, else none. A function a SQL text calls is one only where its `r/` record is.
 async fn kind_of(lake: &Lake, name: Option<&str>, space: Space) -> Result<Option<&'static str>> {
     let Some(local) = name.and_then(|n| local_in(&lake_name(lake), n)) else { return Ok(None) };
     let kinds: &[(&str, &'static str)] = match space {
         Space::Function => &[("r/", "function")],
         Space::Task => &[("j/", "task")],
-        Space::Relation => &[("t/", "table"), ("q/", "view"), ("v/", "materialized view"), ("r/", "function")],
+        Space::Relation => &[("v/", "materialized view"), ("t/", "table"), ("q/", "view"), ("r/", "function")], // (an MV has a `t/` entry too)
     };
     for &(prefix, kind) in kinds {
         if lake.cat.get_raw(&format!("{prefix}{local}")).await?.is_some() {
