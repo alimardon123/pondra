@@ -1,0 +1,29 @@
+# A list given to length, char_length, character_length or concat answers as DuckDB's does: its number of items, and the
+# lists joined (they read the list as its text: `length([1, 2, 3])` was 9). list_distinct leaves NULL out, as DuckDB's.
+query IIIIT
+SELECT length([1, 2, 3]), char_length([[1, 2], [3]]), character_length([]::INT[]), length('héllo'), length(NULL::INT[]) IS NULL
+----
+3 2 0 5 true
+
+query T
+SELECT concat([1, 2, 3], NULL, [4, 5, 6])::text
+----
+[1, 2, 3, 4, 5, 6]
+
+query TT
+SELECT concat(NULL::INT[], NULL::INT[])::text, concat('a', NULL, 'b')
+----
+[] ab
+
+statement error concat joins lists of one type
+SELECT concat([1], 'a')
+
+query T
+SELECT list_sort(list_distinct([1, 1, NULL, -3, 1, 5]))::text
+----
+[-3, 1, 5]
+
+query T
+SELECT list_distinct([NULL, NULL])::text
+----
+[]
