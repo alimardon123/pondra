@@ -111,6 +111,7 @@ mod duck_lists;
 mod duck_list_aggs;
 mod duck_misc;
 mod dialect_stmts;
+mod duck_text;
 mod friendly;
 mod matcher;
 mod pattern;

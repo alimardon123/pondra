@@ -628,6 +628,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udaf(duck::moments4(duck::Which::KurtosisPop));
     ctx.register_udaf(duck::entropy());
     ctx.register_udf(duck::struct_insert());
+    crate::duck_text::register(ctx);
     crate::duck_dates::register(ctx);
     crate::duck_structs::register(ctx);
     ctx.register_udf(duck::bit_not()); // pondra_bit_not(x): Postgres's and DuckDB's `~x` (`friendly`)
