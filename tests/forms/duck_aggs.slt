@@ -1,0 +1,80 @@
+# DuckDB's aggregates (duck_aggs.rs): approx_quantile, approx_top_k, histogram_exact, sem and lttb, each answered as DuckDB 2.0
+# answers it (the values from VALUES, the lists and maps as text, NULL as NULL).
+
+query I
+SELECT approx_quantile(x, 0.5) FROM (VALUES (1), (2), (3), (4)) t(x)
+----
+2
+
+query T
+SELECT approx_quantile(x, [0.25, 0.75])::text FROM (VALUES (1), (2), (3), (4)) t(x)
+----
+[2, 4]
+
+query R
+SELECT approx_quantile(x, 0.5) FROM (VALUES (1.0), (2.0), (3.0), (4.0)) t(x)
+----
+2.5
+
+query I
+SELECT approx_quantile(x, 0.5) FROM (SELECT CAST(x AS INTEGER) AS x FROM generate_series(1, 1000) AS g(x)) t
+----
+500
+
+# (DuckDB's 500.5: DataFusion's t-digest estimates 500.25, an approximation within one)
+query T
+SELECT abs(approx_quantile(x, 0.5) - 500.5) < 1 FROM (SELECT CAST(x AS DOUBLE) AS x FROM generate_series(1, 1000) AS g(x)) t
+----
+true
+
+query T
+SELECT approx_quantile(x, 0.5) FROM (VALUES (DATE '2020-01-01'), (DATE '2020-01-02'), (DATE '2020-01-03')) t(x)
+----
+2020-01-02
+
+query I
+SELECT approx_quantile(x, 0.5) FROM (VALUES (CAST(NULL AS INTEGER))) t(x)
+----
+NULL
+
+query T
+SELECT approx_top_k(x, 3)::text FROM (VALUES ('b'), ('a'), ('c'), ('a'), ('b')) t(x)
+----
+[a, b, c]
+
+query T
+SELECT approx_top_k(x, 2)::text FROM (VALUES (1), (2), (2), (NULL)) t(x)
+----
+[2, 1]
+
+query T
+SELECT approx_top_k(x, 2)::text FROM (VALUES (1), (2)) t(x)
+----
+[1, 2]
+
+query T
+SELECT map_keys(histogram_exact(x, [0, 1, 2]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (1), (2), (2), (5), (NULL)) v(x)) t
+----
+[0, 1, 2, 2147483647]
+
+query T
+SELECT map_values(histogram_exact(x, [0, 1, 2]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (1), (2), (2), (5), (NULL)) v(x)) t
+----
+[0, 1, 2, 1]
+
+query R
+SELECT sem(x) FROM (VALUES (1.0), (2.0), (4.0)) t(x)
+----
+0.720082299823
+
+query R
+SELECT sem(x) FROM (VALUES (1.0)) t(x)
+----
+0
+
+query RR rowsort
+SELECT p.x, p.y FROM (SELECT unnest(lttb(x, y, 3 ORDER BY x)) AS p FROM (VALUES (1, 1), (2, 5), (3, 2), (4, 8), (5, 3)) t(x, y)) u
+----
+1 1
+4 8
+5 3
