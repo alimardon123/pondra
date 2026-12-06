@@ -158,6 +158,9 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `lenght(s)`, `cuont(x)`, a column mistyped | refused (`42883`, `42703`), naming the one it may have meant: one that is it without its `_`s, else the shortest that begins with it, else one a letter or two off for a name of five letters or more, never a short name's look-alike (`len` is `length`, not `ln`). A column is named as a query writes it (`category`, not `'foods.csv'.category`) |
 | `SELECT @@VERSION` | SQL Server's `version()`; another `@@name` is refused (`0A000`) with `SHOW name` |
 | `N'gift'` | Postgres's (and the standard's) national character string: the string `'gift'` |
+| `CAST(i AS VARCHAR)` of an `INTERVAL`, `CAST('3 days 04:05:06' AS INTERVAL)`, `INTERVAL '5'` | Postgres's interval text, written (`1 day 02:00:00`, `-1 days +01:00:00`, `1 year 2 mons`) and read: a clock, a bare number as seconds, `1-2` (years and months), ISO 8601's `P1Y2M3DT4H`, `ago`, and a fraction carried down (`'1.5 days'` is a day and 12 hours, a month 30 days). The same unit twice adds up |
+| `CAST('2024-01-02 03:04:05+02' AS TIMESTAMP)` | the wall-clock time the text writes, its zone (`+02`, `Z`, `UTC`, `America/New_York`) dropped, as Postgres and DuckDB read it; a `TIMESTAMPTZ` keeps the instant |
+| `CAST(CAST(1e20 AS DOUBLE) AS VARCHAR)` | `1e+20`: a float's exponent with its sign and two digits (`1e-07`), as both bases write it |
 | `SELECT x * 2 AS y FROM t WHERE y > 1` | a select's alias in its `WHERE` (a column of that name wins) |
 | `SUMMARIZE t`, `SUMMARIZE SELECT …` | a row per column: its type, min and max, distinct values about, mean, spread, quartiles, count and NULLs |
 | `FROM t USING SAMPLE 10%` (or `n ROWS`), `FROM t TABLESAMPLE 10%`, `FROM t TABLESAMPLE (10)` (or `(n ROWS)`) | a sample: each row kept on its own, or `n` of them |

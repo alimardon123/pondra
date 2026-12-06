@@ -81,6 +81,7 @@ mod explain;
 #[cfg(feature = "lake")] mod explain_view;
 mod multiply;
 mod divide;
+mod interval_text;
 mod sparksql;
 mod parsed;
 mod context;

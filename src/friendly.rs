@@ -59,7 +59,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "object_construct", "isnull", "charindex", "convert", "try_convert", "getdate", "sysdatetime", "eomonth", "datepart", "curdate", "unix_timestamp", "unix_seconds", "timestamp_seconds",
         "str_to_date", "date_format", "timestampdiff", "countif", "date", "date_trunc", "datetrunc", "timestamp_trunc", "datetime_trunc", "timestamp_diff", "datetime_diff", "format_date", "format_timestamp",
         "format_datetime", "parse_date", "parse_timestamp", "parse_datetime", "transform", "format", "top", "int64", "float64", "number", "byteint", "within", "safe", "materialized",
-        "timestamp_ntz", "timestamp", "timestamptz", "time", "vector", "max", "min", "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "count_if", "isodow",
+        "timestamp_ntz", "timestamp", "timestamptz", "time", "vector", "interval", "max", "min", "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "count_if", "isodow",
         "regexp_full_match", "make_timestamp", "semi", "anti", "generate_series", "range", "mode", "time_bucket", "list_aggregate", "list_aggr", "aggregate", "array_aggregate",
         "array_aggr", "list_count", "list_min", "list_avg", "list_product", "list_last", "list_string_agg", "fsum", "sumkahan", "kahan_sum", "favg", "age", "struct_insert", "struct_update", "grouping_id",
         "len", "lcase", "ucase", "mid", "locate", "replicate", "square", "truncate", "newid", "generate_uuid", "uuid_string", "startswith", "endswith", "rlike", "editdistance", "editdist3", "to_varchar", "div0", "dayname", "n_unique", "xor", "try", "weighted_avg", "wavg",
@@ -199,7 +199,7 @@ fn wants_forms(sql: &str) -> bool {
     // DECLARE: `year`, `long` or `money` as a column's name sends a query through no parse)
     static TYPES: LazyLock<Regex> = LazyLock::new(|| {
         let names: Vec<&str> = DUCKDB_TYPES.iter().map(|(n, _)| *n).chain(OTHER_TYPES.iter().map(|t| t.name)).collect();
-        let t = format!(r"(?:{}|timestamp(?:tz|_ntz)?|time\s+with\s+time\s+zone|vector)", names.join("|")); // (and pgvector's VECTOR(n): `vector`)
+        let t = format!(r"(?:{}|timestamp(?:tz|_ntz)?|time\s+with\s+time\s+zone|vector|interval)", names.join("|")); // (and pgvector's VECTOR(n): `vector`; an INTERVAL's text: `interval_text`)
         Regex::new(&format!(r"(?i)(?:\bas\s+|::\s*){t}\b|\b{t}\s*'|(?:^|;)\s*(?:--[^\n]*\n\s*)*(?:create|alter|declare)\b[^;]*\b{t}\b")).expect("a regex")
     });
     // (another database's function Pondra refuses by name: the names `dialect_fns::OURS` lists, as calls)
@@ -2009,7 +2009,8 @@ fn datatype(sql: &str) -> Result<DataType> { Ok(Parser::new(&GenericDialect {}).
 /// spelling: a timestamp's zone of one hour digit (`-0`, `+5`) gets two (`-00:00`, `+05:00`), since
 /// Arrow reads `±HH`, `±HHMM` and `±HH:MM` only; a NUMERIC's exponent is written out (`1E-7` is
 /// `0.0000001`); a bytea literal in either of Postgres's forms (`\xff00`, or `a\\b` with its escapes) is
-/// its `X'…'` (`pg_bytea`). Some(text): the whole literal is `text` instead.
+/// its `X'…'` (`pg_bytea`); an INTERVAL's text is the one Arrow reads as the interval Postgres reads
+/// (`interval_text::canonical`). Some(text): the whole literal is `text` instead.
 fn literal(t: &DataType, s: &mut String) -> Result<Option<String>> {
     match t {
         DataType::Timestamp(..) => {
@@ -2019,6 +2020,7 @@ fn literal(t: &DataType, s: &mut String) -> Result<Option<String>> {
                 *s = f;
             }
         }
+        DataType::Interval { fields: None, .. } => *s = crate::interval_text::canonical(s).map_err(|e| crate::codes::coded(crate::interval_text::code(&e), e))?,
         DataType::Bytea => {
             return crate::pg_bytea::parse(s).map(|b| Some(crate::pg_bytea::sql(&b))).map_err(|e| crate::codes::coded(e.code, e.message));
         }
@@ -2058,6 +2060,11 @@ fn typed_literal(e: &mut Expr) -> Result<Option<String>> {
             let Value::SingleQuotedString(s) = &mut value.value else { return Ok(None) };
             literal(data_type, s)
         }
+        // (`INTERVAL '…'` with no field after it: its text as Postgres reads it, `interval_text`)
+        Expr::Interval(Interval { value, leading_field: None, leading_precision: None, last_field: None, fractional_seconds_precision: None }) => match value.as_mut() {
+            Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => literal(&DataType::Interval { fields: None, precision: None }, s),
+            _ => Ok(None),
+        },
         _ => Ok(None),
     }
 }
