@@ -54,6 +54,12 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
 /// `inner` under `name` alone, answering as it does.
 pub fn alone(inner: Arc<ScalarUDF>, name: &str) -> ScalarUDF { named(inner, Kind::Same, name, vec![]) }
 
+/// `inner` under `name` and `aliases`, answering as it does (strpos under `position`, without `instr`).
+pub fn with_aliases(inner: Arc<ScalarUDF>, name: &str, aliases: Vec<String>) -> ScalarUDF { named(inner, Kind::Same, name, aliases) }
+
+/// `inner`'s answer as a BIGINT, under `name` alone (DuckDB's `instr`, over strpos).
+pub fn bigint(inner: Arc<ScalarUDF>, name: &str) -> ScalarUDF { named(inner, Kind::Big, name, vec![]) }
+
 /// `inner`, under its own names, counting a list's items where it is given one.
 pub fn or_items(inner: ScalarUDF) -> ScalarUDF { wrapped(inner, Kind::Items) }
 
