@@ -181,6 +181,12 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("multiply", 2) => format!("({} * {})", a[0], a[1]),
         ("fdiv", 2) => format!("floor(CAST({0} AS DOUBLE) / CAST({1} AS DOUBLE))", a[0], a[1]),
         ("fmod", 2) => format!("(CAST({0} AS DOUBLE) - CAST({1} AS DOUBLE) * floor(CAST({0} AS DOUBLE) / CAST({1} AS DOUBLE)))", a[0], a[1]),
+        // (DuckDB's: a hive partition's folder, `name=value`, each escaped as url_encode escapes it; a NULL value is Hive's
+        // default partition, and a NULL name is written NULL, as DuckDB 2.0 writes both)
+        ("hive_partition_component", 2) => format!(
+            "(url_encode(coalesce(CAST({0} AS VARCHAR), 'NULL')) || '=' || coalesce(url_encode(CAST({1} AS VARCHAR)), '__HIVE_DEFAULT_PARTITION__'))",
+            a[0], a[1]
+        ),
         ("from_hex", 1) => format!("decode(CASE WHEN length({0}) % 2 = 1 THEN '0' || {0} ELSE {0} END, 'hex')", a[0]),
         // (a set of rows, as unnest: the positions of a list from 1, dimension 1; the pieces of a split, an empty text one row)
         ("generate_subscripts", 2) if a[1].to_string() == "1" => format!("unnest(generate_series(1, cardinality({})))", a[0]),

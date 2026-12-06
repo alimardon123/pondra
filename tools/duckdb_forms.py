@@ -69,6 +69,7 @@ FORMS = {
     "MAP(VARCHAR, INTEGER) column type": ["CREATE TABLE mt (m MAP(VARCHAR, INTEGER))", "INSERT INTO mt VALUES (MAP {'a': 1}), (MAP {'b': 2, 'c': 3})", "SELECT m['a'] AS a, m['c'] AS c FROM mt ORDER BY c NULLS FIRST"],
     "a cast to MAP(K, V), a map's value a list": "SELECT CAST(MAP {'a': [1, 2]} AS MAP(VARCHAR, BIGINT[]))['a'][2] AS a",
 
+    "hive_partition_component": "SELECT hive_partition_component('a=b', 'x y/z%') AS a, hive_partition_component('k', NULL) AS b, hive_partition_component('year', 2024) AS c, hive_partition_component('d', DATE '2024-01-02') AS d, hive_partition_component('t', TIMESTAMP '2024-01-02 03:04:05') AS e, hive_partition_component('k', 'é~') AS f",
     "list_sum of integers, url_encode, url_decode": "SELECT list_sum([1, 2]) AS a, list_sum([1.5, 2]) AS b, url_encode('a b/c?é~') AS c, url_decode('a%20b+c%2F') AS d",
     "LIMIT percent": "SELECT id FROM t ORDER BY id LIMIT 25%",
     "LIMIT percent after an OFFSET": "SELECT x FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)) AS v(x) ORDER BY x DESC LIMIT 20% OFFSET 2",

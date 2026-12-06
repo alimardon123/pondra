@@ -449,6 +449,13 @@ a%20b%2Fc%3F%C3%A9~ a b+c/
 statement error 22021 aren't UTF-8
 SELECT url_decode('%C3')
 
+# DuckDB's hive_partition_component: the name and the value escaped as url_encode does, a NULL value Hive's default
+# partition, a timestamp in its text (a space, not Arrow's T): each answer is DuckDB 2.0's
+query TTTT
+SELECT hive_partition_component('a=b', 'x y/z%') AS a, hive_partition_component('k', NULL) AS b, hive_partition_component('year', 2024) AS c, hive_partition_component('t', TIMESTAMP '2024-01-02 03:04:05') AS d
+----
+a%3Db=x%20y%2Fz%25 k=__HIVE_DEFAULT_PARTITION__ year=2024 t=2024-01-02%2003%3A04%3A05
+
 # Postgres's percentile_disc, DuckDB's quantile_disc, mad and weighted_avg (D1), over the grouped rows (1,1),(1,5),(1,9),(2,4)
 statement ok
 CREATE TABLE qd (g INT, x INT)
