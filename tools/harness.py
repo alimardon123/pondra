@@ -12114,10 +12114,11 @@ def renames():
     """ALTER TABLE | VIEW … RENAME TO (ADR-030), on two nodes: rows still in the log stay the
     table's; its files stay in the folder it keeps, and its Delta and Iceberg copies stay there
     for other engines (PyIceberg through the catalog by its new name); the follower reads it by
-    its new name; a stored view reads by name, so it reads whatever takes the name next (dbt's
-    rename-and-replace); a new table under the old name gets a folder of its own. Refused by
-    name: a name that is taken, a table a materialized view or a task follows, a materialized
-    view."""
+    its new name; a stored view reads the table by name, and a rename carries it, so a view that
+    reads the old name reads the table under its new one, unless a transaction's rename-and-replace
+    takes the name (dbt's: the view reads the new table under the old name); a new table under the
+    old name gets a folder of its own. Refused by name: a name that is taken, a table a
+    materialized view or a task follows, a materialized view."""
     import deltalake
     from pyiceberg.catalog import load_catalog
     lake = new_lake()
@@ -12129,12 +12130,11 @@ def renames():
     q("CHECKPOINT")
     q("INSERT INTO events VALUES (3, 'c')")  # (in the log only)
     q("CREATE VIEW recent AS SELECT * FROM events WHERE id > 1")
-    renamed = q("ALTER TABLE events RENAME TO events_old")
+    # (dbt's rename-and-replace in one transaction: the view of the name reads the new table under it)
+    renamed = q("BEGIN; ALTER TABLE events RENAME TO events_old; CREATE TABLE events (id BIGINT, v VARCHAR) WITH (publish = 'delta'); INSERT INTO events VALUES (10, 'z'); COMMIT")
     checks = {"rows in the log before the rename are the renamed table's": q("SELECT count(*) AS n FROM events_old") == [{"n": 3}],
-              "the follower reads it by its new name, and the old one is gone": until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM events_old")), [{"n": 3}], 15) == [{"n": 3}]
-                  and bool(_raises_text(lambda: sql(A.port + 1, "SELECT * FROM events")))}
-    q("CREATE TABLE events (id BIGINT, v VARCHAR) WITH (publish = 'delta')")
-    q("INSERT INTO events VALUES (10, 'z')")
+              "the follower reads it by its new name, and the old name is the new table": until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM events_old")), [{"n": 3}], 15) == [{"n": 3}]
+                  and until(lambda: _try(lambda: sql(A.port + 1, "SELECT id FROM events")), [{"id": 10}], 15) == [{"id": 10}]}
     checks["a view reads by name: the new table under the old name (dbt's rename-and-replace)"] = q("SELECT id FROM recent") == [{"id": 10}]
     q("CHECKPOINT")
     if not A.s3:
