@@ -2688,7 +2688,7 @@ pub async fn locked_read(app: &crate::app::App, sql: &str, scope: &crate::rights
     let expanded = crate::routines::expand(&app.lake, sql, scope).await?;
     let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, &expanded) else { return Ok(None) }; // (the door reports the error)
     for stmt in &stmts {
-        // (refused by name outside a transaction too: SKIP LOCKED isn't a plain read's, whatever the session)
+        // (SKIP LOCKED: refused here, and outside a transaction at the front, `dialect_stmts::skip_locked`)
         if let Some((q, lock)) = lock_clause(stmt)? {
             let Some(open) = with_txn(|t| (t.level, t.read_only, t.snapshot)) else { return Ok(None) }; // (outside one, a locking read is a plain read)
             return Ok(Some(lock_select(app, open, q, lock, scope).await?));
@@ -2711,7 +2711,7 @@ fn lock_clause(stmt: &Statement) -> Result<Option<(&Query, &LockClause)>> {
     }
     let lock = &q.locks[0];
     if lock.nonblock == Some(NonBlock::SkipLocked) {
-        return Err(crate::codes::coded("0A000", "SKIP LOCKED isn't built here: a locked row is waited for, or refused at once with NOWAIT (55P03)"));
+        return Err(crate::codes::coded("0A000", crate::dialect_stmts::SKIP_LOCKED));
     }
     Ok(Some((&**q, lock)))
 }
