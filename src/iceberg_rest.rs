@@ -163,12 +163,29 @@ async fn tables(axum::extract::State(app): axum::extract::State<crate::app::App>
     let catalog = if std::sync::Arc::ptr_eq(&lake, &app.lake) { crate::naming::lake_name(&app.lake) } else { parts[0].clone() };
     let listed = crate::ddl::listed_for(&app.lake, &who.scope).await.map_err(|e| refused(500, "ServiceFailureException", crate::ext::said(&e)))?;
     let shown: std::collections::HashSet<&str> = listed.iter().filter(|o| o.lake == catalog && o.schema == schema).map(|o| o.name.as_str()).collect();
-    let tables = lake.cat.scan::<crate::store::TableMeta>("t/", "t0").await.map_err(|e| refused(500, "ServiceFailureException", crate::ext::said(&e)))?;
-    let served = tables.iter().filter(|(k, m)| crate::iceberg::served_from_record(&k[2..], m)).map(|(k, _)| crate::text::split(&k[2..]));
-    let names: std::collections::BTreeSet<String> = published.iter().filter(|(_, p)| p.version > 0).map(|(k, _)| crate::text::split(&k[2..])).chain(served)
-        .filter(|(s, t)| *s == schema && shown.contains(t)).map(|(_, t)| t.to_string()).collect();
+    let served = served_in(&lake, &schema, &shown).await;
+    let names: std::collections::BTreeSet<String> = published.iter().filter(|(_, p)| p.version > 0).map(|(k, _)| crate::text::split(&k[2..]))
+        .filter(|(s, t)| *s == schema && shown.contains(t)).map(|(_, t)| t.to_string()).chain(served).collect();
     let ids: Vec<Value> = names.iter().map(|t| json!({"namespace": parts, "name": t})).collect();
     Ok(axum::Json(json!({"identifiers": ids})))
+}
+
+/// The shown tables of `schema` that the catalog serves from their records (daily audit 12-06 M10). Each is read by its own
+/// key from the catalog's parsed entries (`Catalog::meta`, 16 at a time), so a listing reads the tables it shows, not the
+/// whole lake's. An entry that is missing, or doesn't read or parse, is left out: one bad entry doesn't fail the listing.
+async fn served_in(lake: &Lake, schema: &str, shown: &std::collections::HashSet<&str>) -> std::collections::BTreeSet<String> {
+    use futures::StreamExt;
+    let names: Vec<String> = shown.iter().map(|t| t.to_string()).collect(); // (owned, so the handler's future is Send: no borrowed name across an await)
+    futures::stream::iter(names)
+        .map(|t| async move {
+            let name = crate::text::join(schema, &t); // (the in-lake name: its record's key is `t/{name}`)
+            let meta = lake.cat.meta(&crate::store::table_key(&name)).await.ok().flatten()?;
+            crate::iceberg::served_from_record(&name, &meta).then_some(t)
+        })
+        .buffer_unordered(16)
+        .filter_map(std::future::ready)
+        .collect()
+        .await
 }
 
 /// A table's name as SQL says it, from its namespace (`spaces`).
@@ -643,14 +660,16 @@ async fn rename(axum::extract::State(app): axum::extract::State<crate::app::App>
 }
 
 /// A table: its current metadata file, and what it says, its snapshots reaching back to those a writer that lost a race
-/// may have started from (`iceberg::served`).
-async fn load(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>) -> Reply {
+/// may have started from (`iceberg::served`); a table served from its record, its versions before the current one too
+/// unless the client asks for its current one alone (`snapshots=refs`: a client's `snapshot-loading-mode`).
+async fn load(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Reply {
     // (no such table, when its namespace isn't one either: an engine then reads `t.files` as the
     // metadata table `files` of `t`, as Spark does)
     let no_table = || missing(&format!("table {}.{table}", ns.replace('\u{1f}', ".")), "NoSuchTableException");
     let (_, lake, schema) = space(&app, &ns, &who.scope).await.map_err(|_| no_table())?;
     may_read(&crate::text::join(&schema, &table))?;
-    let served = crate::iceberg::served(&lake, &crate::text::join(&schema, &table), app.retain_ms).await;
+    let history = q.get("snapshots").is_none_or(|s| s != "refs");
+    let served = crate::iceberg::served(&lake, &crate::text::join(&schema, &table), app.retain_ms, history).await;
     // (a table it doesn't serve from its record, refused saying why: `iceberg::unserved`)
     Ok(axum::Json(served.map_err(|e| e.downcast_ref::<crate::iceberg::Unserved>().map_or_else(no_table, |u| bad(u.0.clone())))?))
 }
@@ -855,5 +874,20 @@ mod tests {
         assert_eq!(said("XX000", Doing::Other), (500, "ServiceFailureException".into()));
         assert_eq!(said("42P07", Doing::Other), (409, "AlreadyExistsException".into()));
         assert_eq!(said("2BP01", Doing::DropNamespace), (409, "NamespaceNotEmptyException".into()));
+    }
+
+    /// A listing reads the shown tables of its schema by their own keys: `s.b` (not shown), `c` (another schema) and the
+    /// unparsable `s.bad` are left out, and the rest of the lake is not read.
+    #[tokio::test]
+    async fn a_listing_reads_only_its_schema_s_shown_tables() {
+        let lake = crate::store::Lake::open(&format!("memory://listing-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let made = || crate::store::TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+        for name in ["s.a", "s.b", "c"] {
+            lake.cat.commit(vec![(crate::store::table_key(name), crate::store::json(&made()))], &[]).await.unwrap();
+        }
+        lake.cat.commit(vec![(crate::store::table_key("s.bad"), b"not a table entry".to_vec())], &[]).await.unwrap();
+        let shown: std::collections::HashSet<&str> = ["a", "bad"].into();
+        let served = super::served_in(&lake, "s", &shown).await;
+        assert_eq!(served, std::collections::BTreeSet::from(["a".to_string()]));
     }
 }

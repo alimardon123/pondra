@@ -78,6 +78,10 @@ pub struct Rerun {
     /// answer (`newest`'s) into them (`versions::run`) instead of putting it in place of the view's rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub versions: Option<crate::versions::Versions>,
+    /// Whether CREATE found a first-rows `Top` that fits this view's run (`fitting_top`): `Some(false)` runs skip planning
+    /// the query for one (`added`). None: a view from before, which plans as it always did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<bool>,
 }
 
 /// A view of each key's newest row (SCD type 1, the default once a view has a key: M10a, approved 12-02 02:11): `(PRIMARY
@@ -806,6 +810,9 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     if !moves.is_empty() {
         crate::format::require(lake, crate::format::MOVES, "a view that moves at a schedule's ticks or after tasks (SCHEDULE, AFTER)").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
     }
+    if newest.is_some() || versions.is_some() {
+        crate::format::require(lake, crate::format::KEYED, "a materialized view kept by key (PRIMARY KEY …), or its versions (scd = 0 or 2)").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
+    }
     let (keys, joins, full, reason) = match how {
         How::ByKey => {
             let keys = keys(plan).map_err(|e| anyhow::anyhow!("{name} can't be kept by key: {e:#}. refresh = 'full' runs its query whole again"))?;
@@ -833,7 +840,8 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     let (mut columns, sql_types) = table_columns(lake, sql, &ctx, plan, scope).await?;
     columns.extend(versions.iter().flat_map(|v| v.columns())); // (a version's times, M10b)
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.tiered = lake.visible(); entry };
-    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins, newest, versions };
+    let top = Some(fitting_top(plan, full.is_some(), &keys, &joins).is_some());
+    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins, newest, versions, top };
     let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None, looks_up: vec![], defined };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (crate::views::view_key(name), json(&view))], &[]).await
 }
@@ -1385,19 +1393,25 @@ async fn run_session(lake: &Lake, v: &View, now: u64) -> Result<SessionContext> 
     session_for(lake, &v.sql, "", Some(now), &crate::auth::Principal::node().scope).await
 }
 
+/// The first-rows `Top` of a view's query (`Top::of`), when it fits the run: whole (`whole`) it keeps no key's rows apart, by
+/// its keys (`keys`) otherwise, and not through joins (`joins`). The same answer at CREATE and at every run, so CREATE keeps
+/// it (`Rerun::top`).
+fn fitting_top(plan: &LogicalPlan, whole: bool, keys: &[String], joins: &[String]) -> Option<Top> {
+    Top::of(plan).filter(|top| if whole { top.by.is_empty() } else { top.by == keys && joins.is_empty() })
+}
+
 /// A run's first rows kept from the change (`Work::Top`): the view's query over the rows commits (done, now] added to its
 /// source, when the view keeps first rows (`Top::of`: each key's, as it is kept by key, or of all of them, as it is run
 /// whole) and those commits only added rows. None when they deleted or replaced one, or the view is another.
 async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<Option<Work>> {
+    if r.top == Some(false) {
+        return Ok(None); // (CREATE found no Top that fits: nothing to plan)
+    }
     let ctx = run_session(lake, v, now).await?;
     let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
-    let Some(top) = Top::of(&plan) else { return Ok(None) };
+    let Some(top) = fitting_top(&plan, r.full.is_some(), &r.keys, &r.joins) else { return Ok(None) };
     let src: TableMeta = lake.cat.get(&table_key(&v.source)).await?.with_context(|| format!("no table {}", v.source))?;
-    let fits = match &r.full {
-        Some(_) => top.by.is_empty(),
-        None => top.by == r.keys && r.joins.is_empty(),
-    };
-    if !fits || unfollow(&src).is_some() {
+    if unfollow(&src).is_some() {
         return Ok(None);
     }
     let (rows, gone) = change(lake, &v.source, done, now).await?;
@@ -2434,7 +2448,7 @@ mod tests {
     async fn a_view_made_again_under_its_name_starts_afresh() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-rerun-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), suspended: false, joins: vec![], newest: None, versions: None };
+        let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), suspended: false, joins: vec![], newest: None, versions: None, top: None };
         let (a, b) = (made("a"), made("b"));
         let t = turn(&lake, "v", &a, None, None, false).expect("a's first turn");
         assert!(turn(&lake, "v", &b, None, None, false).is_none(), "while a's run is going, b's waits for it to end");

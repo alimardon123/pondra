@@ -2987,6 +2987,9 @@ pub(crate) async fn keep_readers(lake: &Lake, name: &str, column: &str, was: Vec
                     v.written = Some(v.sql.clone()); // (what SHOW CREATE gives stays its query as written)
                 }
                 v.sql = f;
+                if let Some(r) = v.rerun.as_mut() {
+                    r.top = None; // (what CREATE found of its old query)
+                }
             }
             let follows = v.sessions.is_none() && v.once.is_none() && m.history.is_none() && m.finish.is_none() && crate::views::shown(v.query()) == v.query();
             let gives = match follows {

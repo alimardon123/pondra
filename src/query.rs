@@ -1996,6 +1996,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     let session = crate::users::capped_session(lake, scope).unwrap_or_else(|| lake.session());
     let ctx = crate::set::apply(session).await?; // (the session's `SET datafusion.…`)
     ctx.state_ref().write().config_mut().set_extension(Arc::new(reading)); // (held by the session, and by every task planned from it)
+    crate::hot::Seen::onto(&ctx); // (its scans of a file read it alike, from memory or not)
     scope.onto(&ctx); // (whose it is, for everything planned in it: `Scope::of_session`)
     let asked: Arc<str> = Arc::from(if scope.whole() { "" } else { sql }); // (what a refusal of a column may name: `Guarded`)
     let mut temps = crate::temp::views(sql); // (the session's own: over the lake's of the same name)
@@ -2231,6 +2232,10 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                 Ok(None) => return Err(crate::codes::coded("3D000", format!("{ns} is {} as it was at {}, and no database {} is attached now", m.of, m.said(), m.of))),
                 Err(e) => return Err(e),
             };
+            // (a database detached and another attached under its name: not the one the moment stood at, which is refused, not read)
+            if !listing && !m.url.is_empty() && m.url != of.url {
+                return Err(crate::codes::coded("22023", format!("{ns} stood at {} as it was at {}; {} is another database now: DETACH {ns}", m.of, m.said(), m.of)));
+            }
             let named = |n: &str| listing || there.as_ref().map_or_else(|| mentions(&text, n), |t| t.contains(&n.to_lowercase()));
             let mut names = vec![];
             for (key, raw) in of.cat.scan_raw("t/", "t0").await? {
@@ -2249,6 +2254,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                 default.register_schema(&ns, Arc::new(MemorySchemaProvider::new()))?;
             }
             let home = crate::ddl::lake_name(lake);
+            let mut read_names = std::collections::BTreeSet::new();
             for name in names {
                 let read = match at_read(lake, &ctx, &m.read(&home, &name)?, upto, named_sys, scope, &asked, false).await {
                     Ok(read) => read,
@@ -2256,11 +2262,17 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                     Err(e) => return Err(e.context(format!("{ns}.{name}: {}.{name} as it was at {}", m.of, m.said()))),
                 };
                 let Some(view) = read else { continue }; // (one its reader may not see: not there, as a plain read's)
+                read_names.insert(name.to_lowercase());
                 let (s, t) = split(&name);
                 if old && s == PUBLIC {
                     default.schema(&ns).expect("registered").register_table(t.to_string(), view.clone())?;
                 }
                 catalog.schema(s).expect("registered").register_table(t.to_string(), view)?;
+            }
+            // (a name the statement uses there that wasn't read: dropped, renamed or made again since the moment, or hidden from
+            // its reader. The same words for each, so they don't tell which tables there are: `past.rs`. Not while listing)
+            if let Some(gone) = there.iter().flatten().find(|n| !listing && !read_names.contains(*n)) {
+                return Err(crate::codes::coded("22023", format!("{ns}.{gone}: {} has no table {gone} that was there at {}: one dropped, renamed or made again since isn't read at a moment", m.of, m.said())));
             }
             ctx.register_catalog(ns.clone(), catalog);
         }
