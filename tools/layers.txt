@@ -121,6 +121,7 @@ diff engine
 redirect engine
 diff_steps engine
 divide engine
+duck_text engine
 eager engine
 engine engine
 expander engine

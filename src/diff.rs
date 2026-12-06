@@ -82,10 +82,10 @@ pub(crate) enum Side {
 }
 
 impl Side {
-    /// What a FROM reads it as.
+    /// What a FROM reads it as. A name is read through SELECT * (a view with measures would be read as its measures, M8b).
     fn from(&self) -> String {
         match self {
-            Side::Name(n) => n.clone(),
+            Side::Name(n) => format!("(SELECT * FROM {n})"),
             Side::Query(q) => format!("({q})"),
         }
     }
@@ -314,7 +314,12 @@ async fn answer_of<H: Host + ?Sized>(host: &H, call: &Call) -> Result<String> {
             }
         }
     };
-    Ok(answer(&a.from(), &b.from(), &cols, &how))
+    // (two tables matched by their rows read their system columns: by name, not through `SELECT *`)
+    let read = |s: &Side| match (s, &how) {
+        (Side::Name(n), Match::Rows) => n.clone(),
+        _ => s.from(),
+    };
+    Ok(answer(&read(a), &read(b), &cols, &how))
 }
 
 /// The two sides as they read over `db`'s tables (`data => 'db'`). Two tables are refused: neither has a definition to run.
