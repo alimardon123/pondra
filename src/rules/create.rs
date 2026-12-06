@@ -837,7 +837,7 @@ pub fn listed(sql: &str) -> Result<Option<Listed>> {
         return Ok(None);
     }
     let Some(w) = Words::of(sql) else { return Ok(None) };
-    let mut i = 0;
+    let mut i;
     let skip = |words: &[&str], i: &mut usize| {
         while words.contains(&w.word(*i).as_str()) {
             *i += 1;
@@ -1323,7 +1323,7 @@ mod tests {
     /// `declared`. ON VIOLATION FAIL is a plain CHECK; EXPECT takes no ON VIOLATION (42601).
     #[test]
     fn a_tables_checks_are_read_from_their_words() {
-        use crate::rules::{Expect, OnViolation::{Drop, Fail, Keep}};
+        use crate::rules::{Expect, OnViolation::{Drop, Keep}};
         let rule = |name: &str, check: &str, on| Expect { name: name.into(), check: check.into(), on, id: String::new() };
         let sql = "CREATE TABLE sales.orders (id BIGINT, amount NUMERIC(12,2) CHECK (amount > 0), customer BIGINT,\n  CONSTRAINT has_customer CHECK (customer IS NOT NULL) ON VIOLATION DROP ROW, EXPECT (amount < 10000))";
         let Some(Listed::Text(rest, expect)) = listed(sql).unwrap() else { panic!("read") };
