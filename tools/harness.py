@@ -9953,6 +9953,25 @@ def history():
         checks["HTTP: door, user, node, session, outcome, time and rows"] = (h.get("door"), h.get("outcome"), h.get("rows"), h.get("node"), h.get("class")) == ("http", "ok", 1, f"127.0.0.1:{A.port}", "read") \
             and str(h.get("session", "")).endswith("tab-0001") and h.get("ms") is not None and h.get("plan") is None and len(http) == 1
         checks["Postgres: its door, its rows"] = [(r["door"], r["outcome"], r["rows"]) for r in pgr] == [("postgres", "ok", 3)]
+        # A COPY FROM STDIN is a statement (step 10 piece 6, `audit::Held`): its row as it ends; past its statement_timeout,
+        # stopped as its rows come (57014), as Postgres stops one, and written failed
+        with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as pg:
+            with pg.cursor().copy("COPY t FROM STDIN") as cp:
+                cp.write_row((-1, "copied"))
+            pg.execute("SET statement_timeout = '1s'")
+            try:
+                with pg.cursor().copy("COPY t (k) FROM STDIN") as cp:
+                    cp.write_row((-2,))
+                    time.sleep(1.5)
+                    cp.write_row((-3,))
+                timed = None
+            except psycopg.Error as e:
+                timed = e.sqlstate
+        copied, timed_out = until("COPY t FROM STDIN"), until("COPY t (k) FROM STDIN")
+        seen.update(copied=copied, timed_out=timed_out, timed=timed)
+        checks["a COPY FROM STDIN is a statement: its row (postgres, write, ok); past its statement_timeout stopped (57014), written failed"] = \
+            [(r["door"], r["class"], r["outcome"]) for r in copied] == [("postgres", "write", "ok")] and timed == "57014" \
+            and [(r["outcome"], "statement timeout" in (r["error"] or "")) for r in timed_out] == [("failed", True)] and q("SELECT count(*) AS n FROM t WHERE k < 0")[0]["n"] == 1
         checks["a failed statement: failed, with its error"] = [(r["outcome"], "nope" in (r["error"] or "")) for r in failed] == [("failed", True)]
         try:  # (a client that stops waiting: its statement is dropped on the node, and kept as stopped)
             urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{A.port}/sql", b"SELECT sum(value) AS s FROM range(0, 4000000000) -- h-stopped", method="POST"), timeout=0.5)
@@ -15736,10 +15755,12 @@ def guarded():
             return f"ERROR {e}"
     said["COPY, granted"], said["COPY, not granted"] = copy_rows("orders"), copy_rows("hr")
     # (a Kafka client sends no rows for a topic that isn't there for it, so Kafka's line for hr is carol's refused orders)
-    loads = {(f"INSERT INTO {t} (rows through {door})", outcome) for door in ("Flight DoPut", "Kafka produce", "COPY FROM STDIN")
-             for t, outcome in (("orders", "ok"), ("hr", "refused")) if (door, t) != ("Kafka produce", "hr")}
+    # (a COPY is a statement: its line is its own text)
+    loads = {(f"INSERT INTO {t} (rows through {door})", outcome) for door in ("Flight DoPut", "Kafka produce")
+             for t, outcome in (("orders", "ok"), ("hr", "refused")) if (door, t) != ("Kafka produce", "hr")} \
+        | {("COPY orders FROM STDIN", "ok"), ("COPY hr FROM STDIN", "refused")}
     def loads_audited():
-        got = ask(P, "SELECT \"user\", statement, outcome FROM pondra.audit WHERE statement LIKE '%rows through%' ORDER BY at", auth=boss)
+        got = ask(P, "SELECT \"user\", statement, outcome FROM pondra.audit WHERE statement LIKE '%rows through%' OR statement LIKE 'COPY %' ORDER BY at", auth=boss)
         return {(r["statement"], r["outcome"]) for r in got if r["user"] == "bob"} if isinstance(got, list) else set()
     checks["a load through Flight's DoPut, Kafka's produce or COPY FROM STDIN is in the audit log as its user's, and a refused one always"] = \
         until(lambda: loads <= loads_audited(), True, 15) and said["COPY, granted"] == "ok" and "no table hr" in said["COPY, not granted"]
