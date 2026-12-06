@@ -1,0 +1,191 @@
+# DuckDB's scalar names that Pondra has under others or not at all (duck_names.rs, and dialect_fns.rs's rewrites), each
+# record DuckDB 2.0's answer for the call, on every form. Timestamps are CAST to VARCHAR, as timestamps.slt's are.
+
+# list_unique and array_unique count the distinct values that aren't NULL (a BIGINT); a NULL list is NULL
+query II
+SELECT list_unique([1, 1, NULL, -3, 1, 5]), array_unique([1, 1, 2])
+----
+3 2
+
+query II
+SELECT list_unique([NULL]), list_unique(NULL::INT[])
+----
+0 NULL
+
+# descending, NULLs last
+query TT
+SELECT list_reverse_sort([3, NULL, 1]), array_reverse_sort([3, NULL, 1])
+----
+[3, 1, NULL] [3, 1, NULL]
+
+query I
+SELECT editdist3('duck', 'db')
+----
+3
+
+query II
+SELECT binom(10, 3), binom(10, 0)
+----
+120 1
+
+query II
+SELECT binom(3, 5), binom(10, NULL)
+----
+0 NULL
+
+statement error 22003
+SELECT binom(-1, 0)
+
+statement error 22003
+SELECT binom(120, 60)
+
+# like_escape and its negations: the escape character makes the next character a plain one
+query BBBB
+SELECT like_escape('a%c', 'a$%c', '$'), not_like_escape('a%c', 'a$%c', '$'), ilike_escape('A%c', 'a$%C', '$'), not_ilike_escape('abc', 'a$%C', '$')
+----
+true false true true
+
+query B
+SELECT like_escape(NULL, 'a', '$')
+----
+NULL
+
+query II
+SELECT constant_or_null(42, NULL), constant_or_null(42, 1)
+----
+NULL 42
+
+query I
+SELECT datesub('hour', TIMESTAMP '1992-09-30 23:59:59', TIMESTAMP '1992-10-01 01:58:00')
+----
+1
+
+query I
+SELECT datesub('day', TIMESTAMP '2020-01-01 10:00', TIMESTAMP '2020-01-02 09:00')
+----
+0
+
+query I
+SELECT datesub('month', TIMESTAMP '2020-01-31', TIMESTAMP '2020-03-01')
+----
+1
+
+query I
+SELECT datesub('year', DATE '2020-03-01', DATE '2021-02-28')
+----
+0
+
+query I
+SELECT datesub('month', TIMESTAMP '2020-03-31', TIMESTAMP '2020-01-31')
+----
+-2
+
+query II
+SELECT datesub('week', DATE '2020-01-01', DATE '2020-01-14'), datesub('week', DATE '2020-01-14', DATE '2020-01-01')
+----
+1 -1
+
+query II
+SELECT datesub('quarter', DATE '2020-01-31', DATE '2020-04-30'), datesub('minute', TIMESTAMP '2020-01-01 10:00:59', TIMESTAMP '2020-01-01 10:02:00')
+----
+1 1
+
+query I
+SELECT datesub('second', TIMESTAMP '2020-01-01 10:00:00.5', TIMESTAMP '2020-01-01 10:00:01')
+----
+0
+
+# the three-argument date_sub is datesub
+query I
+SELECT date_sub('day', DATE '2020-01-01', DATE '2020-01-03')
+----
+2
+
+query T
+SELECT alias(42 + 1)
+----
+(42 + 1)
+
+query T
+SELECT alias(upper('a'))
+----
+upper('a')
+
+query T
+SELECT CAST(try_strptime('Wed, 1 January 1992 - 08:38:40 PM', '%a, %-d %B %Y - %I:%M:%S %p') AS VARCHAR)
+----
+1992-01-01T20:38:40
+
+query T
+SELECT CAST(try_strptime('nope', '%Y') AS VARCHAR)
+----
+NULL
+
+# a format that leaves parts out is filled: the year 1900, the month and the day 1, the time 00:00:00
+query TTT
+SELECT CAST(strptime('2020', '%Y') AS VARCHAR), CAST(strptime('2020-05', '%Y-%m') AS VARCHAR), CAST(strptime('10:30', '%H:%M') AS VARCHAR)
+----
+2020-01-01T00:00:00 2020-05-01T00:00:00 1900-01-01T10:30:00
+
+# a two-digit year and a day of the year name their own year and date: nothing filled
+query TT
+SELECT CAST(strptime('20-05-01', '%y-%m-%d') AS VARCHAR), CAST(strptime('2020-100', '%Y-%j') AS VARCHAR)
+----
+2020-05-01T00:00:00 2020-04-09T00:00:00
+
+query I
+SELECT length_grapheme('🤦🏼‍♂️🤦🏽‍♀️')
+----
+2
+
+query TTT
+SELECT left_grapheme('abc', 2), left_grapheme('abc', -1), right_grapheme('abc', -1)
+----
+ab ab bc
+
+query TTT
+SELECT right_grapheme('abc', 2), substring_grapheme('abcdef', 3), substring_grapheme('abc', 0, 2)
+----
+bc cdef a
+
+query TT
+SELECT substring_grapheme('abc', -2, 1), right_grapheme('abc', -2)
+----
+b c
+
+query T
+SELECT substring_grapheme('🦆🤦🏼‍♂️🤦🏽‍♀️🦆', 3, 2)
+----
+🤦🏽‍♀️🦆
+
+query T
+SELECT equi_width_bins(0, 10, 2, true)
+----
+[5, 10]
+
+query T
+SELECT equi_width_bins(0, 10, 3, false)
+----
+[3, 6, 10]
+
+query T
+SELECT equi_width_bins(1.5, 9.25, 4, true)
+----
+[2.0, 4.0, 6.0, 8.0, 10.0]
+
+query T
+SELECT equi_width_bins(0, 1000, 7, true)
+----
+[100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]
+
+# a BIGINT list past an INTEGER's; one bin where the max is the min; DuckDB's limits
+query TT
+SELECT equi_width_bins(0, 10000000000, 2, false), equi_width_bins(5, 5, 3, true)
+----
+[5000000000, 10000000000] [5]
+
+statement error 22023
+SELECT equi_width_bins(10, 0, 3, true)
+
+statement error 22023
+SELECT equi_width_bins(0, 10, 2000000, false)

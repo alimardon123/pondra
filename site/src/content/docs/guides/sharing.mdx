@@ -126,7 +126,11 @@ Snowflake's way of saying it works too: `GRANT SELECT ON TABLE orders TO SHARE a
 ## Older versions
 
 `WITH HISTORY` lets the recipient read the table as it was at a version or a time
-(`load_as_pandas(…, version=3)`, `timestamp='…'`). Without it, only the current version is served.
+(`load_as_pandas(…, version=…)`, `timestamp='…'`). Without it, only the current version is served.
+Each version is told from the table's own record in the catalog, with nothing extra written: its
+number is the catalog commit that made it, so versions rise but skip numbers, and a past version is
+read with the table's columns as they are now. Versions go back as far as the files they read are
+kept (the node's `--retain-secs`) and to when the table was made.
 
 <Ways sql={`ALTER SHARE acme ADD TABLE orders AS public.orders_history WITH HISTORY;`} />
 
