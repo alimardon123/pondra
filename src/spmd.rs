@@ -2081,7 +2081,8 @@ pub fn refused<T>(why: impl std::fmt::Display) -> Option<T> {
 /// `own`: every node already has all the rows (a table read whole) and keeps just its own keys' —
 /// nothing moves, and a small table can meet a sliced one in an outer join by key. `whole`: an
 /// all-gather of `plan`'s own output, partition by partition (the other kinds exchange what is
-/// below them, standing in for an operator that moves rows).
+/// below them, standing in for an operator that moves rows). Both: `plan`'s own output, which every
+/// node has whole, kept by the first member alone (a union's branch beside spread ones).
 #[derive(Clone)]
 struct Exchange {
     plan: Arc<dyn ExecutionPlan>,
@@ -2277,8 +2278,15 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
         // (…and keyed only when it counts each partition alone, as a hash join is only when partitioned: 11-29 audit L5)
         "CountsExec" => (kids[..] == [Keyed, Keyed] && p.downcast_ref::<crate::set_all::CountsExec>().is_some_and(|c| c.partitioned())).then_some(Keyed),
         "SortMergeJoinExec" | "SortMergeJoin" => join(&line, kids[0], kids[1], true),
-        // (every node's own rows of each input: a copy read whole on every node would repeat)
-        "UnionExec" => (!kids.contains(&Whole)).then_some(Split),
+        // (every node's own rows of each input. A branch every node has whole, beside branches spread over them, would
+        // repeat once a node: the first member alone keeps its rows (`Exchange::own`), and nothing moves. TPC-DS q27's
+        // and q36's rollups, their totals worked out whole beside their groups shuffled by key, ran on one node: 12-06)
+        "UnionExec" => {
+            for (c, _) in p.children().into_iter().zip(&kids).filter(|(_, k)| **k == Whole) {
+                add(exchanges, Exchange { plan: c.clone(), own: true, whole: true });
+            }
+            Some(Split)
+        }
         "InterleaveExec" => kids.iter().all(|k| *k == Keyed).then_some(Keyed),
         "SortExec" | "SortExec(TopK)" if has("preserve_partitioning=[true]") => one,
         // (a sort of all the rows over their gather, below a window over them all, `sorted_everywhere`: every node is sent
@@ -2960,6 +2968,15 @@ async fn exchange_step(lake: &Lake, job: &Arc<Job>, sh: &Shuffle, analyze: bool)
     let x = &job.exchanges[sh.step];
     let mut keys: Option<crate::join_filters::Sent> = None;
     let made = match x.plan.output_partitioning().clone() {
+        // (a copy every node has whole, a union's branch beside spread ones: the first member alone keeps its rows)
+        _ if x.own && x.whole => {
+            let mine = drain(&top, stage_ctx(&job.ctx), &job.id, &format!("{tag}-own"), &job.node).await?;
+            let mut made = vec![vec![]; sh.nodes.len()];
+            if sh.me == 0 {
+                made[0] = mine;
+            }
+            made
+        }
         _ if x.whole => vec![drain(&top, stage_ctx(&job.ctx), &job.id, &format!("{tag}-all"), &job.node).await?; sh.nodes.len()], // (every node, every partition)
         Partitioning::Hash(exprs, parts) => {
             // (a join's build side: what it hashes is summed up for its probe side's filter, step 11.8)
@@ -4026,6 +4043,29 @@ mod tests {
         let got = datafusion::physical_plan::statistics::StatisticsContext::new().compute(scan.as_ref(), &datafusion::physical_plan::statistics::StatisticsArgs::new())?;
         assert_eq!(got.num_rows, Precision::Inexact(500_000), "the catalog's rows");
         assert_eq!(got.column_statistics, vec![stats.column_statistics[1].clone()], "its id column's, as projected");
+        Ok(())
+    }
+
+    /// A union of branches spread over the nodes and a branch every node has whole (a rollup's total beside its groups,
+    /// TPC-DS q27's and q36's) is spread: the first member alone keeps the whole branch's rows, and nothing moves
+    /// (`Exchange::own`). Every branch whole is whole, as before.
+    #[test]
+    fn a_union_spreads_with_a_branch_every_node_has_whole() -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::physical_plan::{empty::EmptyExec, repartition::RepartitionExec, union::UnionExec};
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let rows = || Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)) as Arc<dyn ExecutionPlan>;
+        let k = datafusion::physical_expr::expressions::col("k", &schema)?;
+        let keyed: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(Arc::new(ShareExec::new(rows(), "sales", 1000, None, None)?), Partitioning::Hash(vec![k], 4))?);
+        let whole = || Arc::new(ShareExec::of(rows(), "store", 10, true)) as Arc<dyn ExecutionPlan>;
+        let total = whole();
+        let union = UnionExec::try_new(vec![keyed.clone(), total.clone()])?;
+        let mut exchanges = vec![];
+        assert_eq!(spread(&union, &mut exchanges), Some(Spread::Split), "spread, each node its own rows");
+        let own: Vec<_> = exchanges.iter().filter(|x| x.own).collect();
+        assert!(own.len() == 1 && own[0].whole && Arc::ptr_eq(&own[0].plan, &total), "the whole branch's own output kept by one member: {}", exchanges.len());
+        assert_eq!(exchanges.iter().filter(|x| !x.own && Arc::ptr_eq(&x.plan, &keyed)).count(), 1, "the keyed branch shuffled");
+        assert_eq!(spread(&UnionExec::try_new(vec![whole(), whole()])?, &mut vec![]), Some(Spread::Whole), "every branch whole: whole");
         Ok(())
     }
 
