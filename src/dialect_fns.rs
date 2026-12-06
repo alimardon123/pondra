@@ -585,6 +585,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     crate::quantiles::register(ctx);
     crate::duck_aggs::register(ctx);
     crate::duck_names::register(ctx);
+    crate::duck_lists::register(ctx);
 }
 
 /// DuckDB's functions that its arguments' types decide (`len`, a list's or a string's; `epoch_ms`, both ways), or that DataFusion hasn't:
