@@ -1495,7 +1495,7 @@ fn sql_type(t: &datafusion::arrow::datatypes::DataType) -> String {
         D::List(f) | D::LargeList(f) | D::ListView(f) => format!("{}[]", sql_type(f.data_type())),
         D::FixedSizeList(f, n) => format!("{}[{n}]", sql_type(f.data_type())),
         D::Struct(fs) => {
-            let field = |n: &str| match n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+            let field = |n: &str| match crate::text::plain(n) {
                 true => n.to_string(),
                 false => name(n),
             };
@@ -2139,8 +2139,23 @@ async fn methods<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statemen
         return Ok(());
     }
     let (routines, lake) = (host.routines().await?, host.name());
-    dot_calls(stmts, &|f| crate::text::local_in(&lake, &crate::text::object(&f.name)).is_some_and(|n| routines.own.contains_key(&n) || routines.lake.contains_key(&n)));
+    let here = made_here(stmts, &lake);
+    dot_calls(stmts, &|f| crate::text::local_in(&lake, &crate::text::object(&f.name)).is_some_and(|n| here.contains(&n) || routines.own.contains_key(&n) || routines.lake.contains_key(&n)));
     Ok(())
+}
+
+/// The functions and macros a request makes, by their names in `lake` (`s.f`): a call of one after them is its own, not a
+/// dot call (`CREATE FUNCTION s.f …; SELECT s.f(1)`, 12-06 audit L13).
+fn made_here(stmts: &[Statement], lake: &str) -> BTreeSet<String> {
+    stmts
+        .iter()
+        .filter_map(|s| match s {
+            Statement::CreateFunction(f) => Some(&f.name),
+            Statement::CreateMacro { name, .. } => Some(name),
+            _ => None,
+        })
+        .filter_map(|n| crate::text::local_in(lake, &crate::text::object(n)))
+        .collect()
 }
 
 /// A stored view's or function's text, kept as it was written: it is rewritten where it is read.
@@ -3926,6 +3941,11 @@ mod tests {
         assert_eq!(read("SELECT pg_catalog.upper(y), pondra.cut(1), SAFE.divide(1, 0) FROM u", &none), "SELECT pg_catalog.upper(y), pondra.cut(1), SAFE.divide(1, 0) FROM u");
         // (a stored view's text is kept: it is read again where it is read)
         assert_eq!(read("CREATE VIEW v AS SELECT y.upper() FROM u", &none), "CREATE VIEW v AS SELECT y.upper() FROM u");
+        // (a function or macro the same request makes first is its own: 12-06 audit L13)
+        let macros = Parser::parse_sql(&datafusion::sql::sqlparser::dialect::DuckDbDialect {}, "CREATE MACRO s.f(x) AS x + 1; SELECT s.f(1)").expect("parses");
+        assert_eq!(made_here(&macros, "lake"), BTreeSet::from([crate::text::local_in("lake", "s.f").unwrap()]));
+        let functions = Parser::parse_sql(&GenericDialect {}, "CREATE FUNCTION s.g(x INT) RETURNS INT AS 'SELECT x'; SELECT s.f(1)").expect("parses");
+        assert_eq!(made_here(&functions, "lake"), BTreeSet::from([crate::text::local_in("lake", "s.g").unwrap()]));
         assert!(wants_methods("SELECT y.upper() FROM u") && wants_methods("SELECT 'abc' . length()") && !wants_methods("SELECT u.y, 1.5 FROM u"));
         assert!(!wants_methods("SELECT * FROM pondra.diff('a', 'b')") && !wants_methods("SELECT PG_CATALOG.upper(y) FROM u") && wants_methods("SELECT pondra.x.upper() FROM u"));
     }

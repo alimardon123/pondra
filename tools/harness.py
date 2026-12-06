@@ -10556,6 +10556,9 @@ def found():
     finally:
         server.kill()
     checks["a Flight function is callable as soon as it is made, and gone once dropped"] = made == [{"s": "HI"}] and "shout" in gone
+    # (a dotted name would never be called: `s.shout(x)` is a dot call, `shout(s, x)`; 12-06 audit L13)
+    dotted = _raises_text(lambda: call(port, "POST", "/functions/s.shout", json.dumps({"flight": f"http://127.0.0.1:{fport + 5}", "args": ["Utf8"], "returns": "Utf8"}).encode()))
+    checks["a Flight function's name is one plain word, as an extension's"] = dotted.startswith("400") and "lower-case letters, digits and _" in dotted
     # ADBC: a handshake without base64 padding ("reader:r" is 8 bytes), ingest modes, table types.
     shaken = adbc.connect(f"grpc://127.0.0.1:{fport + 1}", db_kwargs={"username": "reader", "password": "r"})
     cur = shaken.cursor(); cur.execute("SELECT count(*) AS n FROM kept"); seen["handshake"] = cur.fetchone(); cur.close(); shaken.close()
