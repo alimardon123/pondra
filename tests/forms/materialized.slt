@@ -1,0 +1,85 @@
+# Materialized views, kept as a node keeps them in every form (one core, ADR-072; the views design's M7, 12-02): the
+# design's chain of clean rows with checks (silver), totals (gold) and a rollup of the totals, each kept on the change,
+# so an acknowledged INSERT, DELETE or UPDATE of the source is already in all three; the checks' counts and the rows they
+# left out; and how each is kept.
+statement ok
+CREATE SCHEMA raw
+
+statement ok
+CREATE SCHEMA silver
+
+statement ok
+CREATE SCHEMA gold
+
+statement ok
+CREATE TABLE raw.orders (id BIGINT, region TEXT, buyer TEXT, amount BIGINT, status TEXT)
+
+statement ok
+CREATE MATERIALIZED VIEW silver.orders (
+  CONSTRAINT positive CHECK (amount > 0) ON VIOLATION DROP ROW,
+  CONSTRAINT has_buyer EXPECT (buyer IS NOT NULL)
+) AS SELECT id, region, buyer, amount FROM raw.orders WHERE status <> 'test'
+
+statement ok
+CREATE MATERIALIZED VIEW gold.by_buyer AS
+  SELECT region, buyer, count(*) AS orders, sum(amount) AS total FROM silver.orders GROUP BY region, buyer
+
+statement ok
+CREATE MATERIALIZED VIEW gold.by_region AS
+  SELECT region, sum(orders) AS orders, sum(total) AS total FROM gold.by_buyer GROUP BY region
+
+statement count 5
+INSERT INTO raw.orders VALUES (1, 'eu', 'ann', 10, 'ok'), (2, 'eu', 'bob', 5, 'ok'), (3, 'us', NULL, 7, 'ok'), (4, 'us', 'cy', -1, 'ok'), (5, 'eu', 'ann', 100, 'test')
+
+query ITTI rowsort
+SELECT id, region, buyer, amount FROM silver.orders
+----
+1 eu ann 10
+2 eu bob 5
+3 us NULL 7
+
+query TTII rowsort
+SELECT region, buyer, orders, total FROM gold.by_buyer
+----
+eu ann 1 10
+eu bob 1 5
+us NULL 1 7
+
+query TII rowsort
+SELECT region, orders, total FROM gold.by_region
+----
+eu 2 15
+us 1 7
+
+statement ok
+INSERT INTO raw.orders VALUES (6, 'us', 'cy', 3, 'ok')
+
+statement ok
+DELETE FROM raw.orders WHERE id = 2
+
+statement ok
+UPDATE raw.orders SET amount = 20 WHERE id = 1
+
+query TII rowsort
+SELECT region, orders, total FROM gold.by_region
+----
+eu 1 20
+us 2 10
+
+query TTI rowsort
+SELECT object, rule, failed_rows FROM pondra.checks WHERE object = 'silver.orders'
+----
+silver.orders has_buyer 1
+silver.orders positive 1
+
+query TT
+SELECT rule, row->>'id' FROM pondra.rejects WHERE object = 'silver.orders'
+----
+positive 4
+
+query TT rowsort
+SELECT name, refresh FROM pondra.flows
+----
+gold.by_buyer incremental
+gold.by_region incremental
+silver.orders incremental

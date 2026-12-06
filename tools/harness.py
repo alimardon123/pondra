@@ -30241,6 +30241,31 @@ def sparksql():
         and fm["transpose"] == [(["key", "1", "2"], [["a", 3, 1], ["b", 4, 2]]), (["key", "B"], [["v1", 3.0], ["v2", 4.5]]),
                                 (["key", "10", "9", "B", "a", "b"], [["v", 4, 5, 2, 3, 1]])] \
         and "TRANSPOSE_NO_LEAST_COMMON_TYPE" in fm["transpose refused"] and fm["stat"] == 1.0 and fm["same"] == [True, False, False]
+    # (Spark's number formats: to_number, try_to_number, to_char and to_varchar, F's and spark.sql's one rule each, the node's
+    # spark_to_number, spark_try_to_number and spark_to_char; PySpark 4.0.1's answers)
+    ns = spark.createDataFrame([("$78.12",), ("$5",), ("78.12",), (None,)], ["s"])
+    nums = spark.createDataFrame([(78.12, 12454, -3), (0.5, 7, 100)], ["d", "n", "m"])
+    got["number formats"] = tried(lambda: {
+        "try": [None if r[0] is None else str(r[0]) for r in ns.select(F.try_to_number(ns.s, F.lit("$99.99"))).collect()],
+        "names": ns.select(F.try_to_number(ns.s, F.lit("$99.99")), F.to_number("s", F.lit("$99.99"))).columns,
+        "to": _raises_text(lambda: ns.select(F.to_number(ns.s, F.lit("$99.99"))).collect()),
+        "char": [list(r) for r in nums.select(F.to_char(nums.d, F.lit("$99.99")), F.to_varchar("n", F.lit("99,999")), F.to_char(nums.m, F.lit("S999")),
+                                              F.to_char(nums.m, F.lit("999PR")), F.to_char(nums.n, F.lit("999"))).collect()],
+        "char names": nums.select(F.to_char(nums.d, F.lit("$99.99")), F.to_varchar("n", F.lit("99,999"))).columns,
+        "spark.sql": [[str(v) for v in r] for r in spark.sql("SELECT to_char(CAST(-12454.8 AS DECIMAL(10,1)), '99,999.9MI') AS a, to_char(454, '00000') AS b, "
+                                                 "try_to_number('12,454.8-', '99,999.9S') AS c, to_number('<454>', '999PR') AS d, "
+                                                 "to_char(X'537061726b2053514c', 'base64') AS e, to_char(DATE'2016-04-08', 'yyyy-MM-dd') AS f, to_char('12', '999') AS g").collect()],
+        "bad format": _raises_text(lambda: spark.sql("SELECT to_number('1', '9S9') AS a").collect()),
+        "Pondra's SQL": q("SELECT spark_to_char(78.12, '$99.99') AS c, spark_try_to_number('x', '99') IS NULL AS n"),
+    })
+    nf = got["number formats"]
+    checks["Spark's to_number, try_to_number, to_char and to_varchar read and write its number formats ($, S, MI, PR, 0 and 9 digits, separators; # where too many digits), bytes as base64, and a date as date_format: F's and spark.sql's are Spark's; Pondra's SQL has spark_to_char…"] = \
+        isinstance(nf, dict) and nf["try"] == ["78.12", "5.00", None, None] \
+        and nf["names"] == ["try_to_number(s, $99.99)", "to_number(s, $99.99)"] and "INVALID_FORMAT.MISMATCH_INPUT" in nf["to"] \
+        and nf["char"] == [["$78.12", "12,454", "  -3", "  <3>", "###"], ["$ 0.50", "     7", "+100", "100  ", "  7"]] \
+        and nf["char names"] == ["to_char(d, $99.99)", "to_char(n, 99,999)"] \
+        and nf["spark.sql"] == [["12,454.8-", "00454", "-12454.8", "-454", "U3BhcmsgU1FM", "2016-04-08", " 12"]] \
+        and "INVALID_FORMAT.UNEXPECTED_TOKEN" in nf["bad format"] and nf["Pondra's SQL"] == [{"c": "$78.12", "n": True}]
     # (Spark's functions that are Pondra's SQL around their arguments, one rule each for F and spark.sql, the node's
     # `sparksql/rules.rs`; Spark's string literals read as Spark reads them, and its encode; PySpark 4.0.1's answers)
     one = spark.createDataFrame([(1,)], ["x"])
