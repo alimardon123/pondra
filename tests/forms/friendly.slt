@@ -254,6 +254,12 @@ SELECT list_where(CAST(NULL AS INT[]), [true]) IS NULL
 ----
 true
 
+# DuckDB's array_ names for both
+query TT
+SELECT array_select([10, 20, 30], [3, 1])::text, array_where([1, 2, 3], [true, false, true])::text
+----
+[30, 10] [1, 3]
+
 # a NULL in the mask reads as false here (DuckDB refuses it)
 query T
 SELECT list_where([1, 2], [true, NULL])::text

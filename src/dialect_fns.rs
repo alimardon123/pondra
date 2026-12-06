@@ -277,10 +277,10 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("list_count", 1) => count_of(a[0]),
         // (DuckDB's list_select(list, indices): the list's items at the indices, a NULL where an index is outside the list
         // (0, or a negative one, which `[i]` would count from the end) and NULL where the list is NULL; a NULL index is NULL)
-        ("list_select", 2) => format!("CASE WHEN ({0}) IS NULL THEN NULL ELSE array_transform({1}, __i -> CASE WHEN __i BETWEEN 1 AND cardinality({0}) THEN array_element({0}, __i) END) END", a[0], a[1]),
+        ("list_select" | "array_select", 2) => format!("CASE WHEN ({0}) IS NULL THEN NULL ELSE array_transform({1}, __i -> CASE WHEN __i BETWEEN 1 AND cardinality({0}) THEN array_element({0}, __i) END) END", a[0], a[1]),
         // (DuckDB's list_where(list, mask): the items whose mask item is true, in order. A NULL in the mask is read as false,
         // where DuckDB refuses it; a mask longer than the list gives NULL items past its end, as DuckDB does)
-        ("list_where", 2) => format!("CASE WHEN ({0}) IS NULL OR ({1}) IS NULL THEN NULL ELSE array_transform(array_filter(arrays_zip({0}, {1}), __p -> __p['2']), __p -> __p['1']) END", a[0], a[1]),
+        ("list_where" | "array_where", 2) => format!("CASE WHEN ({0}) IS NULL OR ({1}) IS NULL THEN NULL ELSE array_transform(array_filter(arrays_zip({0}, {1}), __p -> __p['2']), __p -> __p['1']) END", a[0], a[1]),
         // (DuckDB's list_grade_up(list[, 'ASC'|'DESC'[, 'NULLS FIRST'|'NULLS LAST']]): the positions that sort it, NULLs last)
         ("list_grade_up" | "array_grade_up" | "grade_up", 1..=3) => {
             let desc = match (a.len() > 1).then(|| a.get(1).copied().and_then(string).map(|d| d.to_uppercase())) {
