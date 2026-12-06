@@ -30201,6 +30201,31 @@ def sparksql():
                                                 [None] * 6, [None] * 6] \
         and xp["names"] == ["xpath(x, a/b/text())", "xpath_number(x, sum(a/b))"] and xp["spark.sql"] == [[["1", "2"], 3, 4464, 0.25, "a"]] \
         and "Invalid XML document" in xp["not XML"] and xp["Pondra's SQL"] == [{"i": 8}]
+    # (Spark's number formats: to_number, try_to_number, to_char and to_varchar, F's and spark.sql's one rule each, the node's
+    # spark_to_number, spark_try_to_number and spark_to_char; PySpark 4.0.1's answers)
+    ns = spark.createDataFrame([("$78.12",), ("$5",), ("78.12",), (None,)], ["s"])
+    nums = spark.createDataFrame([(78.12, 12454, -3), (0.5, 7, 100)], ["d", "n", "m"])
+    got["number formats"] = tried(lambda: {
+        "try": [None if r[0] is None else str(r[0]) for r in ns.select(F.try_to_number(ns.s, F.lit("$99.99"))).collect()],
+        "names": ns.select(F.try_to_number(ns.s, F.lit("$99.99")), F.to_number("s", F.lit("$99.99"))).columns,
+        "to": _raises_text(lambda: ns.select(F.to_number(ns.s, F.lit("$99.99"))).collect()),
+        "char": [list(r) for r in nums.select(F.to_char(nums.d, F.lit("$99.99")), F.to_varchar("n", F.lit("99,999")), F.to_char(nums.m, F.lit("S999")),
+                                              F.to_char(nums.m, F.lit("999PR")), F.to_char(nums.n, F.lit("999"))).collect()],
+        "char names": nums.select(F.to_char(nums.d, F.lit("$99.99")), F.to_varchar("n", F.lit("99,999"))).columns,
+        "spark.sql": [[str(v) for v in r] for r in spark.sql("SELECT to_char(CAST(-12454.8 AS DECIMAL(10,1)), '99,999.9MI') AS a, to_char(454, '00000') AS b, "
+                                                 "try_to_number('12,454.8-', '99,999.9S') AS c, to_number('<454>', '999PR') AS d, "
+                                                 "to_char(X'537061726b2053514c', 'base64') AS e, to_char(DATE'2016-04-08', 'yyyy-MM-dd') AS f, to_char('12', '999') AS g").collect()],
+        "bad format": _raises_text(lambda: spark.sql("SELECT to_number('1', '9S9') AS a").collect()),
+        "Pondra's SQL": q("SELECT spark_to_char(78.12, '$99.99') AS c, spark_try_to_number('x', '99') IS NULL AS n"),
+    })
+    nf = got["number formats"]
+    checks["Spark's to_number, try_to_number, to_char and to_varchar read and write its number formats ($, S, MI, PR, 0 and 9 digits, separators; # where too many digits), bytes as base64, and a date as date_format: F's and spark.sql's are Spark's; Pondra's SQL has spark_to_char…"] = \
+        isinstance(nf, dict) and nf["try"] == ["78.12", "5.00", None, None] \
+        and nf["names"] == ["try_to_number(s, $99.99)", "to_number(s, $99.99)"] and "INVALID_FORMAT.MISMATCH_INPUT" in nf["to"] \
+        and nf["char"] == [["$78.12", "12,454", "  -3", "  <3>", "###"], ["$ 0.50", "     7", "+100", "100  ", "  7"]] \
+        and nf["char names"] == ["to_char(d, $99.99)", "to_char(n, 99,999)"] \
+        and nf["spark.sql"] == [["12,454.8-", "00454", "-12454.8", "-454", "U3BhcmsgU1FM", "2016-04-08", " 12"]] \
+        and "INVALID_FORMAT.UNEXPECTED_TOKEN" in nf["bad format"] and nf["Pondra's SQL"] == [{"c": "$78.12", "n": True}]
     # (Spark's functions that are Pondra's SQL around their arguments, one rule each for F and spark.sql, the node's
     # `sparksql/rules.rs`; Spark's string literals read as Spark reads them, and its encode; PySpark 4.0.1's answers)
     one = spark.createDataFrame([(1,)], ["x"])
@@ -30386,6 +30411,54 @@ def sparksql():
         and sz["from_unixtime"] == ["2015-04-08 00:00:00"] and sz["unix_timestamp"] == [1428476400] \
         and sz["make_timestamp"] == ["2014-12-27 21:30:45.887000", "2014-12-28 06:30:45.887000"] \
         and sz["a date cast"] == ["2015-07-22", "2021-03-14", "2021-11-07"]
+    # (Spark's time windows, one Rust rule each door calls: F.window and Spark SQL's window(…) are spark_windows, a row per
+    # window a time falls in; groupBy(F.session_window) and GROUP BY session_window(…) merge each group's sessions,
+    # spark_sessions; window_time is the end less a microsecond. Every answer is PySpark 4.0.1's)
+    def time_windows():
+        import datetime
+        T = datetime.datetime
+        span = lambda w: (str(w[0]), str(w[1]))
+        ev = spark.createDataFrame([(T(2016, 3, 11, 9, 0, 7), 1, "a"), (T(2016, 3, 11, 9, 0, 12), 2, "a"), (T(2016, 3, 11, 9, 0, 17), 3, "a"),
+                                    (T(2016, 3, 11, 9, 0, 22, 1), 4, "a"), (None, 5, "a"), (T(1969, 12, 31, 23, 59, 58), 6, "b")], ["dt", "v", "k"])
+        grouped = lambda df: (df.columns, sorted((tuple(span(x) if isinstance(x, Row) else x for x in r)) for r in df.collect()))
+        tumbling = ev.groupBy(F.window("dt", "5 seconds")).agg(F.sum("v"))
+        sql_rows = lambda t: [tuple(span(x) if isinstance(x, Row) else str(x) if isinstance(x, datetime.datetime) else x for x in r) for r in spark.sql(t).collect()]
+        one = "FROM VALUES (timestamp'2016-03-11 09:00:07') t(ts)"
+        return {
+            "tumbling": grouped(tumbling),
+            "sliding": grouped(ev.groupBy(F.window("dt", "10 seconds", "5 seconds", "2 seconds")).agg(F.sum("v")))[1],
+            "select": sorted((r[0], span(r[1])) for r in ev.select("v", F.window("dt", "10 seconds", "5 seconds").alias("w")).collect()),
+            "sessions": grouped(ev.groupBy("k", F.session_window("dt", "5 seconds")).agg(F.sum("v")))[1],
+            "gap per row": grouped(ev.groupBy(F.session_window("dt", F.when(F.col("v") == 2, "10 seconds").otherwise("5 seconds"))).agg(F.sum("v")))[1],
+            "window_time": [(span(r[0]), str(r[2])) for r in sorted(tumbling.select("*", F.window_time("window")).collect(), key=lambda r: r[0][0])][:2],
+            "sql window": sql_rows("SELECT a, window.start, window.end, count(*) as cnt FROM VALUES ('A1', '2021-01-01 00:00:00'), ('A1', '2021-01-01 00:04:30'), "
+                                   "('A1', '2021-01-01 00:06:00'), ('A2', '2021-01-01 00:01:00') AS tab(a, b) GROUP by a, window(b, '5 minutes') ORDER BY a, start"),
+            "sql sessions": sql_rows("SELECT a, session_window.start, session_window.end, count(*) as cnt FROM VALUES ('A1', '2021-01-01 00:00:00'), ('A1', '2021-01-01 00:04:30'), "
+                                     "('A1', '2021-01-01 00:10:00'), ('A2', '2021-01-01 00:01:00'), ('A2', '2021-01-01 00:04:30') AS tab(a, b) GROUP by a, "
+                                     "session_window(b, CASE WHEN a = 'A1' THEN '5 minutes' WHEN a = 'A2' THEN '1 minute' ELSE '10 minutes' END) ORDER BY a, start"),
+            "sql sliding": sql_rows(f"SELECT window(ts, '10 seconds', '5 seconds') {one}") + sql_rows(f"SELECT window(ts, '90 minutes', '1 hour', '-10 minutes') {one}"),
+            "sql window_time": sql_rows(f"SELECT window_time(w) AS e FROM (SELECT window(ts, '5 seconds') AS w {one})"),
+            "refused": [tried(lambda: spark.sql(f"SELECT window(ts, '{w}', '{s}') {one}").collect()) for w, s in (("1 month", "1 month"), ("5 seconds", "10 seconds"))]
+                       + [tried(lambda: ev.groupBy(F.window("dt", "5 seconds"), F.session_window("dt", "5 seconds")).count())],
+        }
+    got["time windows"] = tried(time_windows)
+    tw = got["time windows"]
+    a, m, d = "2016-03-11 09:00:", "1969-12-31 23:59:", "1970-01-01 00:00:"
+    checks["Spark's time windows answer as PySpark's, both doors one rule: F.window and window(…) a row per window (tumbling, sliding, a start; a time before 1970 too; a NULL time none), groupBy session_window merges each group's sessions (a gap per row too), window_time the end less a microsecond; a month, a slide past its window and two windows refused"] = \
+        isinstance(tw, dict) and tw["tumbling"] == (["window", "sum(v)"], [((m + "55", "1970-01-01 00:00:00"), 6), ((a + "05", a + "10"), 1), ((a + "10", a + "15"), 2), ((a + "15", a + "20"), 3), ((a + "20", a + "25"), 4)]) \
+        and tw["sliding"] == [((m + "52", d + "02"), 6), ((m + "57", d + "07"), 6), ((a + "02", a + "12"), 1), ((a + "07", a + "17"), 3), ((a + "12", a + "22"), 5), ((a + "17", a + "27"), 7), ((a + "22", a + "32"), 4)] \
+        and tw["select"] == [(1, (a + "00", a + "10")), (1, (a + "05", a + "15")), (2, (a + "05", a + "15")), (2, (a + "10", a + "20")), (3, (a + "10", a + "20")), (3, (a + "15", a + "25")),
+                             (4, (a + "15", a + "25")), (4, (a + "20", a + "30")), (6, (m + "50", "1970-01-01 00:00:00")), (6, (m + "55", d + "05"))] \
+        and tw["sessions"] == [("a", (a + "07", a + "22"), 6), ("a", (a + "22.000001", a + "27.000001"), 4), ("b", (m + "58", d + "03"), 6)] \
+        and tw["gap per row"] == [((m + "58", d + "03"), 6), ((a + "07", a + "22"), 6), ((a + "22.000001", a + "27.000001"), 4)] \
+        and tw["window_time"] == [((m + "55", "1970-01-01 00:00:00"), m + "59.999999"), ((a + "05", a + "10"), a + "09.999999")] \
+        and tw["sql window"] == [("A1", "2021-01-01 00:00:00", "2021-01-01 00:05:00", 2), ("A1", "2021-01-01 00:05:00", "2021-01-01 00:10:00", 1), ("A2", "2021-01-01 00:00:00", "2021-01-01 00:05:00", 1)] \
+        and tw["sql sessions"] == [("A1", "2021-01-01 00:00:00", "2021-01-01 00:09:30", 2), ("A1", "2021-01-01 00:10:00", "2021-01-01 00:15:00", 1),
+                                   ("A2", "2021-01-01 00:01:00", "2021-01-01 00:02:00", 1), ("A2", "2021-01-01 00:04:30", "2021-01-01 00:05:30", 1)] \
+        and tw["sql sliding"] == [((a + "05", a + "15"),), ((a + "00", a + "10"),), (("2016-03-11 08:50:00", "2016-03-11 10:20:00"),), (("2016-03-11 07:50:00", "2016-03-11 09:20:00"),)] \
+        and tw["sql window_time"] == [(a + "09.999999",)] \
+        and "Intervals greater than a month is not supported (1 month)." in str(tw["refused"][0]) and "must be <= the `window_duration`" in str(tw["refused"][1]) \
+        and "Multiple time/session window expressions" in str(tw["refused"][2])
     checks["date_trunc of an instant in the autumn overlap (01:30:15 PDT, then PST) to the hour, minute and day keeps the instant's own offset, in F and in Spark SQL, as Spark 4.0.1's does (12-04 audit L7)"] = \
         isinstance(sz, dict) and sz["overlap"] == [[1730620800, 1730622600, 1730617200], [1730624400, 1730626200, 1730617200]] \
         and sz["overlap sql"] == [[1730620800, 1730622600], [1730624400, 1730626200]]

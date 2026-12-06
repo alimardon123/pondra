@@ -23,7 +23,6 @@
  "percentile_disc:1": "rows [[\"0 secs\"]] against [[\"INTERVAL '0-0' YEAR TO MONTH\"]]",
  "round:0": "rows [[{\"d\": \"3.0\"}]] against [[{\"d\": \"3\"}]]",
  "split:0": "rows [[[\"oneAtwoBthreeC\"]]] against [[[\"one\", \"two\", \"three\", \"\"]]]",
- "to_char:5": "rows [[\"6\"]] against [[\"2016\"]]",
  "try_add:1": "rows [[2147483648]] against [[null]]",
  "try_multiply:1": "rows [[-21474836480]] against [[null]]",
  "try_subtract:1": "rows [[-2147483649]] against [[null]]",

@@ -74,6 +74,11 @@ aren't the charset's) and `encode(text, charset)` `spark_encode` (an error for a
 `validate_utf8` and `try_validate_utf8` are `spark_validate_utf8` and `spark_try_validate_utf8`, and
 `conv(n, from_base, to_base)` is `spark_conv`. Its `skewness` and `kurtosis` are the aggregates `spark_skewness` and
 `spark_kurtosis`, the population's, where DuckDB's are the sample's, and its `product` is `spark_product`.
+Spark's time windows are `spark_windows(time, width[, slide[, start]])`, the list of windows (each a struct of `start` and
+`end`) a time falls in, which Spark's `window(…)` unnests to a row each; `spark_session_window(time, gap)`, a time's own
+session; the window function `spark_sessions(time, gap) OVER (PARTITION BY …)`, each row's session once the overlapping
+ones are merged, which a `GROUP BY session_window(…)` groups by; and `spark_window_time(window)`, the end less a
+microsecond. Lengths are Spark's text, `'10 minutes'`.
 Pondra's own `skewness(x)` and `kurtosis(x)` are DuckDB's, the sample's, and `kurtosis_pop(x)` the population's; `entropy(x)` is the base-2 entropy of x's values.
 Spark's `xpath(xml, path)`, `xpath_string`, `xpath_boolean`, `xpath_double`, `xpath_number`, `xpath_float`,
 `xpath_int`, `xpath_long` and `xpath_short` are `spark_xpath`, …: an XPath 1.0 path evaluated on XML text, its nodes'
@@ -96,6 +101,11 @@ and `spark_btrim`. Its higher-order functions take a lambda the same way:
 `spark_exists`, `spark_forall`, `spark_zip_with(a, b, (x, y) -> …)`, `spark_map_filter(m, (k, v) -> …)`,
 `spark_transform_keys`, `spark_transform_values` and `spark_map_zip_with(m1, m2, (k, v1, v2) -> …)`, each NULL where an
 array or a map is.
+
+Spark's `to_number(text, format)`, `try_to_number` and `to_char(number, format)` (`to_varchar`) are
+`spark_to_number`, `spark_try_to_number` and `spark_to_char`: Spark's number formats (`$99,999.00`, `S999`, `999MI`,
+`999PR`), read into a DECIMAL or written as text (a date or a timestamp in Java's letters, as `date_format`), so Pondra's
+`to_char` keeps Postgres's templates.
 A query in Spark's grammar, `spark_sql('…')`, calls Spark's where it says the plain
 name:
 

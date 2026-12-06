@@ -50,7 +50,9 @@ use std::time::Duration;
 /// 15: a suspended materialized view (`Rerun::suspended`, M17), which a node from before keeps running (`SUSPENDED`).
 /// 16: a GROUP BY view's groups worked out again in a change's commit, its table's markers (`TableMeta::resets`, M18a),
 /// which a node from before would combine as rows (`RESETS`).
-pub const FORMAT: u32 = 16;
+/// 17: each file's commits in its table's record (`DataFile::since`, `gone`, `TableMeta::at`: step 14b-3), which a node
+/// from before drops when it writes the entry again, so a version of the table told from them would be wrong (`STAMPS`).
+pub const FORMAT: u32 = 17;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -108,6 +110,12 @@ pub const SUSPENDED: u32 = 15;
 /// they replace. A node from before reads a marker as a row. A lake moves to it only by `require`, at the first such
 /// change.
 pub const RESETS: u32 = 16;
+
+/// The format whose tables' records keep each file's commits (`stamps.rs`): a version of the table is the files its commit
+/// left, told from the record alone, for another engine's snapshot or a share's version. A node from before drops them when
+/// it writes an entry again. A lake moves to it by itself, as to `BOUNDS`: once every node knows it, or as a lake this build
+/// makes or a form alone opens (`first`); every entry is stamped from its next write on (`Catalog::write`).
+pub const STAMPS: u32 = 17;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
@@ -344,7 +352,7 @@ pub fn raise(lake: Arc<Lake>, members: Arc<dyn Members>) {
                 marked = done.map_err(|e| eprintln!("the lake's format: {e:#}")).is_ok();
             }
             if ready >= LISTS {
-                let to = ready.min(BOUNDS); // (each format up to it: what every node knows)
+                let to = by_itself(ready); // (each format up to it: what every node knows)
                 if let Err(e) = set(&lake, to).await {
                     eprintln!("the lake's format {to}: {e:#}");
                 }
@@ -361,7 +369,12 @@ pub fn raise(lake: Arc<Lake>, members: Arc<dyn Members>) {
 /// The format a lake this build makes starts at: its files' typed ranges (`BOUNDS`, and with them its tables' column lists)
 /// at once, since no release older than this build has read it (the mark alone, `BASE`, for a test posing as a build from
 /// before the lists).
-fn first() -> u32 { if known() >= LISTS { known().min(BOUNDS) } else { BASE } }
+fn first() -> u32 { if known() >= LISTS { by_itself(known()) } else { BASE } }
+
+/// The newest format a lake moves to by itself once every node knows `ready` (at least `LISTS`): `STAMPS` once they know
+/// it, else `BOUNDS` at most. The formats between move only by `require`, when something needs one, unless `STAMPS` takes
+/// the lake past them: then every node knows them too.
+fn by_itself(ready: u32) -> u32 { if ready >= STAMPS { STAMPS } else { ready.min(BOUNDS) } }
 
 /// A form that leads its lake alone, with no leader's loop (`pondra sql`, a program's node): a lake in memory, or one this
 /// process made in a local folder, moves to where a lake this build makes starts (`first`) as it opens, in one small commit.
@@ -443,7 +456,7 @@ mod tests {
         assert_eq!((fixed(&new).await?, fixed(&old).await?), (true, false), "FLOAT[3] keeps its size in the lake made here at once");
         alone(&new).await?;
         alone(&old).await?;
-        assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (BOUNDS, 5), "the lake made here moves on, the other stays");
+        assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (STAMPS, 5), "the lake made here moves on, the other stays");
         for (lake, d) in [(new, here), (old, before)] {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(d);

@@ -112,6 +112,8 @@ mod duck_lists;
 mod duck_list_aggs;
 mod duck_misc;
 mod dialect_stmts;
+mod duck_text;
+mod duck_types;
 mod friendly;
 mod matcher;
 mod pattern;
@@ -345,6 +347,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod status;
 #[cfg(feature = "lake")] mod kv;
 #[cfg(feature = "lake")] mod store;
+#[cfg(feature = "lake")] mod stamps; // (a table's versions told file by file: step 14b-3)
 #[cfg(feature = "lake")] mod frozen; // (a backup takes writes from its runs alone: ADR-070)
 #[cfg(feature = "lake")] mod naming; // (what a lake and its objects may be called)
 #[cfg(feature = "lake")] mod pins;

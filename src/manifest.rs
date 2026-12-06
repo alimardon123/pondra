@@ -396,9 +396,18 @@ pub async fn unseal(lake: &Lake, table: &str, meta: &mut TableMeta, mut list: Ve
         return Ok(());
     }
     let now = crate::log::now_ms();
+    let stamped = crate::format::of(&lake.cat).await?.format >= crate::format::STAMPS;
     for i in which.iter().rev() {
         let m = list.remove(*i);
-        meta.files.extend(files(lake, &m).await?);
+        // (back as it was: one sealed before the lake stamped as one put there before then, since 1, not this commit; and,
+        // stamped, what deletes it has, so the write's stamp tells those it adds: `stamps::stamp`)
+        meta.files.extend(files(lake, &m).await?.into_iter().map(|mut f| {
+            f.since = f.since.max(1);
+            if stamped {
+                f.deletes_added.push((0, f.deletes.len() as u32, f.deleted));
+            }
+            f
+        }));
         meta.garbage.push((m.path, now));
     }
     let old = meta.sealed.take();
