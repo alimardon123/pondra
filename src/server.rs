@@ -646,8 +646,8 @@ async fn shuffle_open(State(app): State<App>, who: Option<axum::Extension<crate:
 }
 
 /// This node's share of an `INSERT … SELECT`, written into the table's folder (see `spmd::insert`):
-/// its columns and files.
-async fn insert_share(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json((slice, table, stamp)): Json<(crate::spmd::Slice, String, Option<crate::log::Reserved>)>) -> Result<Json<(crate::spmd::Columns, Vec<crate::store::DataFile>)>, E> {
+/// its columns, files, and what the table's checks did with its rows.
+async fn insert_share(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json((slice, table, stamp)): Json<(crate::spmd::Slice, String, Option<crate::log::Reserved>)>) -> Result<Json<crate::write::Written>, E> {
     let who = signed_of(who);
     Ok(Json(crate::spmd::insert_share(&app.lake, &slice, &table, stamp, &who.scope).await?))
 }

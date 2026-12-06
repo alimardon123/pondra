@@ -63,39 +63,7 @@ struct Changes {
     named: BTreeSet<(String, String)>,
     /// What its statements' checks found (`rules::Expected`), statement by statement: committed with its rows (`Found`), and
     /// rolled back with them, as a savepoint holds it too (`Mark`).
-    found: Vec<Found>,
-}
-
-/// What a statement's checks found (`rules::Expected`), as a transaction keeps it and its COMMIT carries it to the leader, who
-/// makes it the rows that commit with the transaction's (`views::table_checked`): each check's count, and the rows it left out
-/// (as IPC, `ipc`) with the check that did, row by row.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Found {
-    counts: Vec<(crate::rules::Expect, i64)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    dropped: Option<(String, Vec<crate::rules::Expect>)>,
-}
-
-impl Found {
-    fn of(e: crate::rules::Expected) -> Result<Found> {
-        let dropped = match e.dropped {
-            Some((rows, why)) => Some((ipc(&[rows])?, why)),
-            None => None,
-        };
-        Ok(Found { counts: e.counts, dropped })
-    }
-
-    fn expected(&self) -> Result<crate::rules::Expected> {
-        let dropped = match &self.dropped {
-            Some((rows, why)) => {
-                let rows = unipc(rows)?;
-                let schema = rows.first().map(|b| b.schema()).context("a statement's rows left out")?;
-                Some((datafusion::arrow::compute::concat_batches(&schema, &rows)?, why.clone()))
-            }
-            None => None,
-        };
-        Ok(crate::rules::Expected { counts: self.counts.clone(), dropped })
-    }
+    found: Vec<crate::rules::Found>,
 }
 
 /// A statement of the open transaction `id` wrote rows of `table` whose checks found `found`: kept with its rows (`Changes::found`).
@@ -103,7 +71,7 @@ fn kept_found(table: &str, id: &str, found: crate::rules::Expected) -> Result<()
     if found.is_empty() {
         return Ok(());
     }
-    let found = Found::of(found)?;
+    let found = crate::rules::Found::of(found)?;
     let n = crate::temp::here().context(NO_SESSION)?;
     let mut book = n.at.book.lock().unwrap();
     let t = book.txns.get_mut(&n.name).filter(|t| t.state == State::Open).context("no transaction in progress")?;
@@ -2945,7 +2913,7 @@ pub struct Commit {
     /// Per table, what its statements' checks found (`Changes::found`), which the leader makes into the rows that commit with
     /// its rows (`write_changes`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub found: BTreeMap<String, Vec<Found>>,
+    pub found: BTreeMap<String, Vec<crate::rules::Found>>,
     /// The rows themselves, table by table as `tables` lists them (new, old), when this node leads: handed over as they
     /// are, with nothing encoded to send or read back (`commit`). Empty when the commit came over HTTP.
     #[serde(skip)]

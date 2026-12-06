@@ -13,7 +13,7 @@ pub mod types;
 
 #[cfg(feature = "lake")]
 use crate::store::TableMeta;
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -310,6 +310,51 @@ impl Expected {
     }
 }
 
+/// What a write's checks found (`Expected`), as it goes where its rows are committed: a transaction keeps it to its COMMIT,
+/// and a bulk write's node sends it with its files (`write::Checked`). Each check's count, and the rows left out as base64
+/// Arrow IPC, each with the place in `counts` of the check that left it out.
+#[cfg(feature = "lake")]
+#[derive(Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Found {
+    counts: Vec<(Expect, i64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dropped: Option<(String, Vec<u32>)>,
+}
+
+#[cfg(feature = "lake")]
+impl Found {
+    pub fn of(e: Expected) -> Result<Found> {
+        use base64::Engine;
+        let dropped = match e.dropped {
+            Some((rows, why)) => {
+                let at = why.iter().map(|w| e.counts.iter().position(|(c, _)| c == w).map(|i| i as u32).context("a row left out by a check not counted")).collect::<Result<Vec<_>>>()?;
+                // (a small one uncompressed: a ZSTD context costs more than a few rows' bytes save; `query::read_ipc` reads both)
+                let bytes = match rows.get_array_memory_size() < 1 << 20 {
+                    true => crate::answer::ipc(std::slice::from_ref(&rows))?,
+                    false => crate::log::encode_ipc(std::slice::from_ref(&rows))?,
+                };
+                Some((base64::engine::general_purpose::STANDARD.encode(bytes), at))
+            }
+            None => None,
+        };
+        Ok(Found { counts: e.counts, dropped })
+    }
+
+    pub fn expected(&self) -> Result<Expected> {
+        use base64::Engine;
+        let dropped = match &self.dropped {
+            Some((rows, at)) => {
+                let rows = crate::query::read_ipc(&base64::engine::general_purpose::STANDARD.decode(rows)?)?;
+                let schema = rows.first().map(|b| b.schema()).context("a write's rows left out")?;
+                let why = at.iter().map(|&i| self.counts.get(i as usize).map(|(e, _)| e.clone()).context("a row left out by a check not counted")).collect::<Result<Vec<_>>>()?;
+                Some((datafusion::arrow::compute::concat_batches(&schema, &rows)?, why))
+            }
+            None => None,
+        };
+        Ok(Expected { counts: self.counts.clone(), dropped })
+    }
+}
+
 /// `rows` through `rules`, in their order (a table's `expect`, a view's): a row a `Drop` check breaks leaves the batch, and
 /// each check some row breaks is counted (a `Keep` check only counts). A `Fail` check refuses the write (23514), unless
 /// `filling` (a view's rows that were there when it was made: left out and kept instead). A row breaks a check when its
@@ -321,7 +366,10 @@ pub fn expected(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, 
         return Ok((rows, found));
     }
     // (a delete marker breaks no check, as `checks` has it; a NULL marker is none)
-    let markers = rows.column_by_name("_deleted").and_then(|d| d.as_boolean_opt()).map(datafusion::arrow::compute::prep_null_mask_filter);
+    let markers = rows.column_by_name("_deleted").and_then(|d| d.as_boolean_opt()).map(|d| match d.null_count() {
+        0 => d.clone(),
+        _ => datafusion::arrow::compute::prep_null_mask_filter(d), // (which takes a NULL as false, and wants some)
+    });
     let plans = match planned {
         Some((p, schema)) => Some((p.of(base, schema, &rules.iter().map(|e| e.check.as_str()).collect::<Vec<_>>()), fit::conform(&rows, schema)?)),
         None => None,
@@ -785,7 +833,7 @@ mod tests {
         let rows = batch(vec![("id", ints(&[Some(1)])), ("j", texts(&[Some(r#"{"a": 1, "b": 2}"#)])), ("_deleted", bools(&[false]))]);
         // (a row written before 6abfd77: its jsonb text is not the form jsonb writes)
         let gone = batch(vec![("id", ints(&[Some(2)])), ("j", texts(&[Some(r#"{"b":2,"a":1}"#)])), ("_deleted", bools(&[true]))]);
-        let out = with_markers(&t, vec![rows], vec![gone]).unwrap();
+        let out = with_markers(&t, vec![rows], vec![gone], Expected::default()).unwrap();
         assert!(Arc::ptr_eq(out.table(), &t), "the rows are shaped for the table they went in with");
         assert_eq!(out.rows().num_rows(), 2);
         let j = out.rows().column_by_name("j").unwrap().as_string::<i32>();
@@ -800,7 +848,7 @@ mod tests {
         let j = Column { held: Some("jsonb".into()), ..plain("j") };
         let t = Arc::new(table(&["id"], vec![(plain("id"), DataType::Int64), (j, DataType::Utf8)], &[]));
         let gone = batch(vec![("id", ints(&[Some(2)])), ("j", texts(&[Some(r#"{"a":"#)])), ("_deleted", bools(&[true]))]);
-        let err = with_markers(&t, vec![], vec![gone]).err().expect("a marker's jsonb that is not JSON");
+        let err = with_markers(&t, vec![], vec![gone], Expected::default()).err().expect("a marker's jsonb that is not JSON");
         assert_eq!(crate::codes::of(&err), "22P02");
         assert!(crate::codes::words(&err).contains("(column j holds jsonb)"), "{}", crate::codes::words(&err));
     }
