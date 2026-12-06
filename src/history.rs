@@ -124,7 +124,7 @@ pub fn rows(n: u64) { with(|_, note| note.rows = Some(n)); }
 /// It ran across `n` nodes.
 pub fn spread(n: usize) { with(|_, note| note.nodes = Some(n as u64)); }
 
-/// The statement its door parsed from the statement's own text (`write::parse`, the Postgres door's `run`): the history
+/// The statement its door parsed from the statement's own text (`write::parse`, in `routines::one_of`: every door's): the history
 /// writer takes the table it wrote from here, and doesn't parse the text again (`touched`).
 pub fn parsed(stmt: &crate::write::Stmt) { with(|_, note| note.wrote = Some(Wrote::of(Some(stmt)))); }
 
