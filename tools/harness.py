@@ -9470,6 +9470,22 @@ def across():
         theirs == twin == [{"id": 1, "v": "a!"}, {"id": 2, "v": "B"}, {"id": 3, "v": "C"}, {"id": 5, "v": "e"}, {"id": 6, "v": "f"}]
     again = q(steps[0].format(t="b.t", fix="", src="", drop=""), h=h, job="across-0")
     checks["a retried job applies once"] = again.get("duplicate") is True and sql(A.port + 2, "SELECT v FROM t WHERE id = 1") == [{"v": "a!"}]
+    # POST /insert names its table as SQL does (12-06): another lake's (b.t) is written there, through its leader, its job once;
+    # public.src is this lake's src; a schema this lake doesn't have is refused. Each was a table made here under the name as
+    # sent before (b.t's hid that lake's t from SQL here)
+    ins = lambda name, body, job: call(A.port + 1, "POST", f"/insert/{name}?job={job}", body.encode(), headers={"x-pondra-owner": owner})
+    there = [ins("b.t", "SELECT 7 AS id, 'g' AS v", "across-insert-1"), ins("b.t", "SELECT 7 AS id, 'g' AS v", "across-insert-1")]
+    stray = lambda schema: q(f"SELECT count(*) AS n FROM pondra.tables WHERE lake <> 'b' AND schema = '{schema}'", A.port) == [{"n": 0}]
+    checks["POST /insert/b.t from a follower writes that lake's t, its job once, and makes no table here"] = \
+        sql(A.port + 2, "SELECT count(*) AS n FROM t WHERE id = 7") == [{"n": 1}] and there[1].get("duplicate") is True and stray("b")
+    ins("public.src", "SELECT 9 AS id, 'z' AS v", "across-insert-2")
+    checks["POST /insert/public.src writes src: no second table"] = q("SELECT count(*) AS n FROM src", A.port) == [{"n": 3}] \
+        and q("SELECT count(*) AS n FROM pondra.tables WHERE name = 'src' AND lake <> 'b'", A.port) == [{"n": 1}]
+    try:
+        nosuch = ins("nosuch.v", "SELECT 1 AS id", "across-insert-3")
+    except RuntimeError as e:
+        nosuch = str(e)
+    checks["POST /insert/nosuch.v is refused, naming the schema, and makes no table"] = "no schema nosuch" in str(nosuch) and stray("nosuch")
     b.kill()
     idle = call(A.port + 1, "POST", "/sql", b"UPDATE b.t SET v = 'idle' WHERE id = 6", timeout=180, headers={"x-pondra-owner": owner})  # (once its leader's lease lapses)
     seen = until(lambda: q("SELECT v FROM b.t WHERE id = 6", A.port), [{"v": "idle"}], 30)  # (another node: once it reads that lake's catalog again)
@@ -9478,7 +9494,7 @@ def across():
     ok = all(checks.values())
     print(json.dumps({"across": checks, "ok": ok}, indent=1))
     if not ok:
-        print(outs, theirs, twin, again, idle)
+        print(outs, theirs, twin, again, idle, there, nosuch)
         sys.exit(1)
     return f"across: changes to an attached lake from any node: all {len(checks)} checks pass"
 
@@ -14400,13 +14416,14 @@ def agent_branch():
         except Exception as e:
             info["exceptions"].append(f"to main by name: {e}"[:300])
 
-        # 8: the row doors write its branch too (step 6 piece 6d-2): HTTP /append, Flight DoPut and COPY FROM STDIN place `t` by
+        # 8: the row doors write its branch too (step 6 piece 6d-2): HTTP /append and /insert, Flight DoPut and COPY FROM STDIN place `t` by
         # its path, as SQL does, and the rows go to its branch's leader; Kafka's topics are this database's, so a produce is refused
         try:
             before = xs(bot)
             s8, b8 = raw(bot, '{"x": 30}\n', path="/append/t?producer=bot&seq=1")
             k8 = produce({"x": 40})
             d8 = put_t(bot)
+            i8 = raw(bot, "SELECT 80 AS x", path="/insert/t?job=bot-insert-1")
             copy8 = "accepted"
             pc = None
             try:
@@ -14432,15 +14449,16 @@ def agent_branch():
             except psycopg.Error as e:
                 tx8 = f"{e.sqlstate} {e}"
             after = xs(bot)
-            info["row_doors"] = {"append": [s8, b8[:300]], "kafka": k8, "doput": d8[:300], "copy": copy8[:300], "in_txn": [tx8[:300], notes8], "branch": [before, after]}
+            info["row_doors"] = {"append": [s8, b8[:300]], "kafka": k8, "doput": d8[:300], "insert": [i8[0], i8[1][:300]], "copy": copy8[:300], "in_txn": [tx8[:300], notes8], "branch": [before, after]}
             checks["as bot in a transaction, COPY t FROM STDIN and INSERT INTO t VALUES (70) each run at once, with a notice that ROLLBACK won't undo it"] = \
                 tx8 == "accepted" and sum("ran at once" in n and "ROLLBACK won't undo it" in n for n in notes8) == 2
             checks["POST /append/t as bot answers 200: its row goes to its branch"] = s8 == 200
             checks["a Kafka produce to topic t as bot (SASL PLAIN) is refused, not acked: a topic is this database's table"] = k8 != "ok"
             checks["a Flight DoPut into t as bot answers ok: its row goes to its branch"] = d8 == "ok"
             checks["COPY t FROM STDIN as bot over Postgres (autocommit) is taken: its row goes to its branch"] = copy8 == "accepted"
-            checks["its branch's t gains 30 (/append), 40 (DoPut), 50 (COPY), 60 and 70 (in the transaction ROLLBACK ended), once each, and nothing from Kafka"] = \
-                isinstance(before, list) and isinstance(after, list) and sorted(after) == sorted(before + [30, 40, 50, 60, 70])
+            checks["POST /insert/t as bot answers 200: its row goes to its branch (12-06 audit L8)"] = i8[0] == 200
+            checks["its branch's t gains 30 (/append), 40 (DoPut), 50 (COPY), 60 and 70 (in the transaction ROLLBACK ended), 80 (/insert), once each, and nothing from Kafka"] = \
+                isinstance(before, list) and isinstance(after, list) and sorted(after) == sorted(before + [30, 40, 50, 60, 70, 80])
             checks["after the row doors, main's t still reads {1}"] = xs(boss) == [1]
         except Exception as e:
             info["exceptions"].append(f"row doors: {e}"[:300])
