@@ -109,6 +109,7 @@ mod duck_aggs;
 mod duck_names;
 mod duck_lists;
 mod duck_list_aggs;
+mod duck_misc;
 mod dialect_stmts;
 mod friendly;
 mod matcher;

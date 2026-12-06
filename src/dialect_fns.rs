@@ -156,6 +156,35 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // exact for any two integers; `^` is Pondra's power, so the operator is not written)
         ("xor", 2) => format!("(({0} | {1}) - ({0} & {1}))", a[0], a[1]),
         ("zeroifnull", 1) => format!("coalesce({}, 0)", a[0]),
+        // (DuckDB's names, as the SQL they mean: the dates' by DuckDB's counts, Sunday 0; the clocks; the arithmetic by name, with
+        // the operators' own types; DOUBLEs' floor of a quotient and the remainder with the divisor's sign; a hex text, odd
+        // length with a 0 in front, as DuckDB reads it)
+        ("dayofweek", 1) => format!("CAST(date_part('dow', {}) AS BIGINT)", a[0]),
+        ("dayofyear", 1) => format!("CAST(date_part('doy', {}) AS BIGINT)", a[0]),
+        ("days_in_month", 1) => format!("CAST(date_part('day', date_trunc('month', {0}) + INTERVAL '1 month' - INTERVAL '1 day') AS BIGINT)", a[0]),
+        ("make_timestamptz", 6) => format!("CAST({} AS TIMESTAMP WITH TIME ZONE)", call("make_timestamp", &a[..6])?.unwrap_or_default()),
+        ("make_timestamptz", 7) => format!("({} AT TIME ZONE {})", call("make_timestamp", &a[..6])?.unwrap_or_default(), a[6]),
+        ("current_localtime" | "get_current_time", 0) => "current_time()".into(),
+        ("current_localtimestamp", 0) => "CAST(now() AS TIMESTAMP)".into(),
+        ("get_current_timestamp" | "transaction_timestamp", 0) => "now()".into(),
+        ("ago", 1) => format!("(now() - CAST({} AS INTERVAL))", a[0]),
+        ("add", 2) => format!("({} + {})", a[0], a[1]),
+        ("add", 1) => format!("({})", a[0]),
+        ("subtract", 2) => format!("({} - {})", a[0], a[1]),
+        ("subtract", 1) => format!("(-({}))", a[0]),
+        ("multiply", 2) => format!("({} * {})", a[0], a[1]),
+        ("fdiv", 2) => format!("floor(CAST({0} AS DOUBLE) / CAST({1} AS DOUBLE))", a[0], a[1]),
+        ("fmod", 2) => format!("(CAST({0} AS DOUBLE) - CAST({1} AS DOUBLE) * floor(CAST({0} AS DOUBLE) / CAST({1} AS DOUBLE)))", a[0], a[1]),
+        ("from_hex", 1) => format!("decode(CASE WHEN length({0}) % 2 = 1 THEN '0' || {0} ELSE {0} END, 'hex')", a[0]),
+        // (a set of rows, as unnest: the positions of a list from 1, dimension 1; the pieces of a split, an empty text one row)
+        ("generate_subscripts", 2) if a[1].to_string() == "1" => format!("unnest(generate_series(1, cardinality({})))", a[0]),
+        ("regexp_split_to_table", 2) => format!("unnest(regexp_split_to_array({}, {}))", a[0], a[1]),
+        // (a NULL map is NULL; a key's value is compared as IS NOT DISTINCT FROM, so a NULL value matches a NULL one)
+        ("map_contains_value", 2) => format!("array_has(map_values({}), {})", a[0], a[1]),
+        ("map_contains_entry", 3) => format!(
+            "CASE WHEN {0} IS NULL THEN NULL ELSE cardinality(map_extract({0}, {1})) > 0 AND array_element(map_extract({0}, {1}), 1) IS NOT DISTINCT FROM {2} END",
+            a[0], a[1], a[2]
+        ),
         // (NULL matches NULL in DECODE, as Snowflake and Oracle have it)
         ("decode", n) if n >= 3 => {
             let pairs: Vec<String> = a[1..].chunks(2).filter(|c| c.len() == 2).map(|c| format!("WHEN {} IS NOT DISTINCT FROM {} THEN {}", a[0], c[0], c[1])).collect();
@@ -607,6 +636,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     crate::duck_aggs::register(ctx);
     crate::duck_names::register(ctx);
     crate::duck_lists::register(ctx);
+    crate::duck_misc::register(ctx);
     crate::duck_list_aggs::register(ctx); // list_median(l), list_var_pop(l)…: each list aggregate, the session's own, one answer per row
 }
 

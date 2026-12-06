@@ -213,6 +213,14 @@ FORMS = {
     "approx_quantile and approx_top_k": "SELECT round(approx_quantile(x, 0.5)) AS q, approx_quantile(x, [0.25, 0.75]) AS qs, approx_top_k(k, 2) AS top FROM t",
     "histogram_exact and sem": "SELECT histogram_exact(CAST(k AS INTEGER), [0, 1]) AS h, round(sem(x), 9) AS e FROM t",
     "lttb": "SELECT p.x AS px, p.y AS py FROM (SELECT unnest(lttb(id, x, 4 ORDER BY id)) AS p FROM t) AS u",
+    "dayofweek, dayofyear, days_in_month": "SELECT dayofweek(DATE '2024-03-10') AS a, dayofyear(TIMESTAMP '2024-03-10 01:02:03') AS b, days_in_month(DATE '2024-02-10') AS c",
+    "make_timestamptz, ago": "SELECT CAST(epoch(make_timestamptz(2024, 3, 10, 1, 2, 3.5, 'Europe/Paris')) * 10 AS BIGINT) AS a, ago(INTERVAL 1 DAY) <= now() AS b",
+    "add, subtract, multiply, divide, fdiv, fmod": "SELECT add(7, 2) AS a, subtract(7) AS b, multiply(7, 2) AS c, divide(-7, 2) AS d, divide(7.5, 2) AS e, fdiv(-7, 2) AS f, fmod(-7.5, 2) AS g",
+    "from_hex, from_binary, to_binary": "SELECT from_hex('abc') = from_hex('0abc') AS a, from_binary('1000000001') = from_hex('0201') AS b, to_binary(-5) AS c, to_binary('ab') AS d",
+    "generate_subscripts": "SELECT generate_subscripts([4, 5, 6], 1) AS a",
+    "regexp_split_to_table": "SELECT regexp_split_to_table('a,,b', ',') AS b",
+    "map_concat, map_contains_entry, map_contains_value": "SELECT map_values(map_concat(MAP {'a': 1, 'b': 2}, MAP {'b': 3, 'c': 4})) AS a, map_contains_entry(MAP {'a': NULL}, 'a', NULL) AS b, map_contains_value(MAP {'a': 1}, 2) AS c",
+    "bar": "SELECT bar(5, 0, 10, 10) AS a, bar(3.3, 0, 10, 10) AS b, bar(-1, 0, 10, 10) AS c, bar(2.4, 0, 10, 2.5) AS d",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
@@ -246,6 +254,5 @@ GAPS = {
     "DESCRIBE a NOT NULL column": (["CREATE TABLE dsn (a INTEGER NOT NULL)", "DESCRIBE SELECT a FROM dsn"], "2027-01-15", "differs", "a query's column read from a NOT NULL column says null YES: the table's NOT NULL is a rule its writes keep, not its answer's schema"),
     "PRAGMA table_info": ("PRAGMA table_info('u')", "2027-06-01", "refused", "refused by name, saying DESCRIBE u"),
     "quantile_cont of a DECIMAL": ("SELECT quantile_cont(x, 0.5) AS q FROM t", "2027-06-01", "differs", "a DECIMAL's continuous quantile is a DOUBLE, as Postgres's percentile_cont gives (8.25); DuckDB's keeps the column's scale (8.2)"),
-    "dayofweek, dayofyear": ("SELECT dayofweek(DATE '2026-12-01') AS a, dayofyear(DATE '2026-12-01') AS b", "2027-06-01", "refused", "Spark's names, which count Sunday as 1 (DuckDB's as 0), kept free in Pondra's own SQL: extract(dow FROM d) and extract(doy FROM d) are DuckDB's and Postgres's"),
     "SUMMARIZE a query": ("SUMMARIZE SELECT id FROM u", "2027-06-01", "differs", "avg, std and the quartiles are numbers (exact); DuckDB's are text, its quartiles approximate"),
 }

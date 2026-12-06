@@ -121,6 +121,7 @@ duck_math engine
 duck_aggs engine
 duck_lists engine
 duck_list_aggs engine
+duck_misc engine
 dialect_stmts engine
 quantiles engine
 diff engine
