@@ -148,6 +148,11 @@ pub fn register(ctx: &SessionContext) {
             ctx.register_udf(ScalarUDF::new_from_impl(Templated { inner, kind }));
         }
     }
+    // (DataFusion's `to_char` is `date_format` too, and stays so under that name alone: a session built again from this
+    // one registers each function under all its names, so left as it was it took `to_char` back in some sessions)
+    if let Ok(date_format) = ctx.udf("date_format") {
+        ctx.register_udf(crate::duck_lists::alone(date_format, "date_format"));
+    }
     crate::pg_bytea::register(ctx);
 }
 

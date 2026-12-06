@@ -1,0 +1,6 @@
++345_624
+
+About 150 of DuckDB's function names (#1303): dates, structs and maps, math and paths, quantiles and aggregates, each
+list aggregate as list_<x>(l), arithmetic by name, and three wrong answers fixed (a list's length, arg_max with NULLs,
+names lost to DataFusion's at random). Measured on CI: this pull request with main merged (887ae908) made the module
+65,060,126 wasm bytes, against main's 64,714,502.

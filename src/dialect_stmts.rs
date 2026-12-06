@@ -14,6 +14,8 @@
 //!   `ALTER TABLE t CHANGE / MODIFY …` (Pondra's `ALTER COLUMN c TYPE …`, `ALTER COLUMN c AFTER b`), and `DATABASE()`,
 //!   `USER()` and their kind; BigQuery's `DECLARE x TYPE DEFAULT v`;
 //! - SQL Server's `OUTPUT inserted.…`, which would otherwise run with the clause left out, and `OPTION (…)`;
+//! - Postgres's `FOR UPDATE … SKIP LOCKED` (a locked row is waited for, or refused at once with NOWAIT), at the front
+//!   by a pass of its own (`skip_locked_pass`), and in a transaction by its locking read (`txn::lock_clause`);
 //! - Snowflake's `CREATE STREAM … ON TABLE` and `FLATTEN(INPUT => …)`;
 //! - DuckDB's and SQLite's `PRAGMA …`, CockroachDB's `UPSERT INTO`, and Postgres's `CREATE EXTENSION` (Pondra's
 //!   INSTALL and LOAD);
@@ -129,6 +131,24 @@ pub(crate) fn pass() -> crate::passes::Pass {
         words: HEADS.iter().copied().chain(clauses).collect(),
         marks: vec![&["/*!"], &["]", "."], &[".", "["], &["[dbo]"], &["from", "["], &["join", "["], &["into", "["], &["update", "["], &["table", "["]],
         run: crate::passes::Run::Refuse(refused),
+    }
+}
+
+/// Postgres's `FOR UPDATE … SKIP LOCKED`, refused by name at every door, in a transaction (`txn::lock_clause`) or not.
+pub(crate) const SKIP_LOCKED: &str = "SKIP LOCKED isn't built here: a locked row is waited for, or refused at once with NOWAIT (55P03)";
+
+/// The front's pass for SKIP LOCKED (`skip_locked`), triggered by `locked`: a statement without the word pays nothing.
+pub(crate) fn skip_locked_pass() -> crate::passes::Pass {
+    crate::passes::Pass { name: "dialect_stmts.skip_locked", order: 25, words: vec!["locked"], marks: vec![], run: crate::passes::Run::Refuse(skip_locked) }
+}
+
+/// Refused (0A000) when a statement of `sql` says SKIP LOCKED, as words (in a string or a comment, or quoted, they are not).
+/// Outside a transaction a locking read is a plain read, but nothing skips a locked row here, whatever the session.
+fn skip_locked(sql: &str) -> anyhow::Result<()> {
+    let Some(tokens) = crate::text::tokens(sql) else { return Ok(()) }; // (the parse reports it)
+    match tokens.solid_refs().windows(2).any(|w| word(Some(w[0])).as_deref() == Some("SKIP") && word(Some(w[1])).as_deref() == Some("LOCKED")) {
+        true => Err(crate::codes::coded("0A000", SKIP_LOCKED)),
+        false => Ok(()),
     }
 }
 
@@ -451,6 +471,17 @@ fn headed(s: &[Token]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skip_locked_is_refused_by_name_only_where_it_is_words() {
+        let code = |sql: &str| skip_locked(sql).err().map(|e| crate::codes::of(&e).to_string());
+        assert_eq!(code("SELECT n FROM t WHERE id = 1 FOR UPDATE SKIP LOCKED").as_deref(), Some("0A000"));
+        assert_eq!(code("select n from t for share of t skip  /* c */ locked limit 1").as_deref(), Some("0A000"), "a comment between");
+        for sql in ["SELECT 'skip locked'", "SELECT 1 -- skip locked", "SELECT \"skip\" locked FROM t", "SELECT skip, locked FROM t", "SELECT n FROM t FOR UPDATE NOWAIT"] {
+            assert_eq!(code(sql), None, "{sql}");
+        }
+        assert!(crate::passes::get().refuse("SELECT n FROM t FOR UPDATE SKIP LOCKED").is_err(), "the front refuses it");
+    }
 
     #[test]
     fn other_databases_statements_are_refused_with_what_to_write() {

@@ -1,0 +1,32 @@
+# Postgres's `a # b`, bitwise XOR, and Postgres's and DuckDB's `~x`, bitwise NOT, in x's own type. `#` binds as `<<` and
+# `>>` do, below `+` and `-`; `^` stays a power, as in Postgres.
+query IIII
+SELECT 5 # 3, 1 + 2 # 4 << 1, ~15, ~(-1)
+----
+6 14 -16 0
+
+query TT
+SELECT arrow_typeof(~CAST(5 AS SMALLINT)), arrow_typeof(CAST(5 AS INT) # CAST(3 AS INT))
+----
+Int16 Int32
+
+query II
+SELECT ~CAST(5 AS SMALLINT), xor(5, 3)
+----
+-6 6
+
+statement ok
+CREATE TABLE bits (x INT)
+
+statement ok
+INSERT INTO bits VALUES (1), (2), (NULL)
+
+query II
+SELECT x, ~x # 1 FROM bits ORDER BY x NULLS LAST
+----
+1 -1
+2 -4
+NULL NULL
+
+statement error operator does not exist: ~
+SELECT ~1.5
