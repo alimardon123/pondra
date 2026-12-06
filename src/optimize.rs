@@ -2110,9 +2110,14 @@ fn grouped_set(set: &Arc<dyn ExecutionPlan>, keys: &[Arc<dyn PhysicalExpr>]) -> 
 /// that table, before the joins: like a WHERE filter would, rather than after the joins have
 /// multiplied its rows (TPC-H q18 joins 57 orders instead of 6 million lineitems). Always for
 /// subqueries that reduce their input (an aggregate or a limit); any other only onto a table no
-/// bigger than what it is joined to: a semi join against a big table is better left after the
-/// joins that shrink its other side. Before the join order is chosen, which then knows the table
-/// is cut (`size`).
+/// bigger than what it is joined to, or one its keys cut to fewer rows than that (`cuts`): a semi
+/// join against a big table is better left after the joins that shrink its other side. Through a
+/// projection that passes the columns it reads as they are, only by such a cut: the keys
+/// `GroupOnlyJoined` puts over a grouping's joins go down them too. TPC-DS q64's `cs_ui` joined
+/// all 1.4 million catalog returns to 14 million catalog sales before its 72 items kept 1
+/// thousand of them, at each of its two uses, and a spread query sent the returns whole to every
+/// node for it (74 MB on 3 nodes, 12-05).
+/// Before the join order is chosen, which then knows the table is cut (`size`).
 #[derive(Debug)]
 struct SemiJoinDown;
 
@@ -2133,6 +2138,11 @@ impl OptimizerRule for SemiJoinDown {
             JoinType::RightSemi | JoinType::RightAnti => (&semi.left, &semi.right, semi.on.clone(), semi.join_type == JoinType::RightAnti),
             _ => return Ok(Transformed::no(plan)),
         };
+        // (through a projection that passes on, as they are, the columns it reads)
+        let (passed, outer) = match outer.as_ref() {
+            LogicalPlan::Projection(p) => (Some(p), &p.input),
+            _ => (None, outer),
+        };
         let LogicalPlan::Join(inner) = outer.as_ref() else { return Ok(Transformed::no(plan)) };
         if semi.null_aware || on.is_empty() || inner.join_type != JoinType::Inner {
             return Ok(Transformed::no(plan));
@@ -2142,6 +2152,9 @@ impl OptimizerRule for SemiJoinDown {
         on.iter().for_each(|(_, o)| used.extend(o.column_refs()));
         if let Some(f) = &semi.filter {
             used.extend(f.column_refs().into_iter().filter(|c| !set.schema().has_column(c)));
+        }
+        if passed.is_some_and(|p| !used.iter().all(|&c| p.expr.iter().any(|e| matches!(e, Expr::Column(x) if x == c)))) {
+            return Ok(Transformed::no(plan));
         }
         let owns = |p: &LogicalPlan| used.iter().all(|c| p.schema().has_column(c));
         // Below it, the subquery's rows are the hash table (the left input, built first) that the table probes.
@@ -2158,15 +2171,42 @@ impl OptimizerRule for SemiJoinDown {
         // read it (TPC-DS q58's one week of dates: 0.8 s, DuckDB 0.05 s), not the big one whose rows
         // the joins above cut first.
         let reduced = set.exists(|p| Ok(matches!(p, LogicalPlan::Aggregate(_) | LogicalPlan::Limit(_))))?;
-        if !reduced && !matches!((size(mine), size(other)), (Some(a), Some(b)) if a.rows <= b.rows) {
+        // (a side its keys cut to fewer rows than the other side's: as many of its rows as the keys are a share of its
+        // values; the most values of a column it is matched on, a key's rows matching one value of each. Keys of a table
+        // and its filters alone, whose rows `size` counts by the filters' share: a join's or a grouping's rows it guesses,
+        // and TPC-DS q10's customers who bought, store sales of four months, it counted as 120)
+        let cuts = |m: &Size, o: &Size| {
+            let values = on.iter().filter_map(|(_, x)| match x { Expr::Column(c) => m.distinct.get(&c.name).copied(), _ => None }).max();
+            !anti && filtered_table(set) && matches!((size(set), values), (Some(s), Some(v)) if v > 0 && m.rows as f64 * (s.rows as f64 / v as f64).min(1.0) <= o.rows as f64)
+        };
+        // (through a projection, only a cut: a join's own size, the bigger of its sides', is no measure of what its
+        // filtered side keeps, and TPC-DS q10's customers who bought, sent down onto the half million customers before the
+        // county filter of their addresses kept 6 thousand, were 1.2x as slow on one node; q30, q32 and q92 likewise)
+        let sizes = size(mine).zip(size(other));
+        let by_size = passed.is_none() && (reduced || sizes.as_ref().is_some_and(|(a, b)| a.rows <= b.rows));
+        if !by_size && !sizes.as_ref().is_some_and(|(a, b)| cuts(a, b)) {
             return Ok(Transformed::no(plan));
         }
         let (left, right) = match Arc::ptr_eq(mine, &inner.left) {
             true => (below(&inner.left)?, inner.right.clone()),
             false => (inner.left.clone(), below(&inner.right)?),
         };
-        let j = Join::try_new(left, right, inner.on.clone(), inner.filter.clone(), inner.join_type, inner.join_constraint, inner.null_equality, inner.null_aware)?;
-        Ok(Transformed::yes(LogicalPlan::Join(j)))
+        let j = LogicalPlan::Join(Join::try_new(left, right, inner.on.clone(), inner.filter.clone(), inner.join_type, inner.join_constraint, inner.null_equality, inner.null_aware)?);
+        Ok(Transformed::yes(match passed {
+            Some(p) => LogicalPlan::Projection(Projection::try_new(p.expr.clone(), Arc::new(j))?),
+            None => j,
+        }))
+    }
+}
+
+/// Is `p` a table, or a table's filtered rows (under projections and aliases)?
+fn filtered_table(p: &LogicalPlan) -> bool {
+    match p {
+        LogicalPlan::SubqueryAlias(a) => filtered_table(&a.input),
+        LogicalPlan::Projection(p) => filtered_table(&p.input),
+        LogicalPlan::Filter(f) => filtered_table(&f.input),
+        LogicalPlan::TableScan(_) => true,
+        _ => false,
     }
 }
 
@@ -3634,6 +3674,82 @@ mod tests {
         let (before, grouped) = (answer(plan).await?, answer(after).await?);
         assert_eq!(before.len(), 50, "the pairs of the 50 items sold");
         assert_eq!(grouped, before, "the same rows");
+        Ok(())
+    }
+
+    /// A table as the lake counts one, with no rows: its rows, and each column's distinct values and range (`size`).
+    #[derive(Debug)]
+    struct Counted(datafusion::arrow::datatypes::SchemaRef, datafusion::common::Statistics);
+
+    #[async_trait::async_trait]
+    impl datafusion::catalog::TableProvider for Counted {
+        fn schema(&self) -> datafusion::arrow::datatypes::SchemaRef {
+            self.0.clone()
+        }
+        fn table_type(&self) -> datafusion::datasource::TableType {
+            datafusion::datasource::TableType::Base
+        }
+        async fn scan(&self, _: &dyn datafusion::catalog::Session, projection: Option<&Vec<usize>>, _: &[Expr], _: Option<usize>) -> Result<Arc<dyn ExecutionPlan>> {
+            let schema = match projection {
+                Some(p) => Arc::new(self.0.project(p)?),
+                None => self.0.clone(),
+            };
+            Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema)))
+        }
+        fn statistics(&self) -> Option<datafusion::common::Statistics> {
+            Some(self.1.clone())
+        }
+    }
+
+    /// TPC-DS q64's `cs_ui`, its catalog sales grouped by item, joined to the 72 items of a price and colour: the items'
+    /// keys (`GroupOnlyJoined`) go down through the grouping's projection and join to the sales table, which they cut to
+    /// fewer rows than the returns joined to it (`SemiJoinDown`'s `cuts`), not over the join of all 1.4 million returns.
+    /// Keys that keep most items stay over the join, as before.
+    #[tokio::test]
+    async fn a_few_keys_cut_a_big_table_before_its_join() -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{stats::Precision, ColumnStatistics, ScalarValue, Statistics};
+        let table = |rows: usize, columns: &[(&str, usize, i64)]| {
+            let schema = Arc::new(Schema::new(columns.iter().map(|c| Field::new(c.0, DataType::Int64, false)).collect::<Vec<_>>()));
+            let column = |&(_, distinct, most): &(&str, usize, i64)| ColumnStatistics {
+                distinct_count: Precision::Inexact(distinct),
+                min_value: Precision::Inexact(ScalarValue::Int64(Some(0))),
+                max_value: Precision::Inexact(ScalarValue::Int64(Some(most))),
+                ..ColumnStatistics::new_unknown()
+            };
+            let stats = Statistics { num_rows: Precision::Inexact(rows), total_byte_size: Precision::Absent, column_statistics: columns.iter().map(column).collect() };
+            Arc::new(Counted(schema, stats))
+        };
+        let ctx = session();
+        ctx.register_table("sales", table(14_400_000, &[("s_item", 102_000, 102_000), ("s_order", 1_600_000, 1_600_000), ("s_price", 1_000, 1_000)]))?;
+        ctx.register_table("returns", table(1_440_000, &[("r_item", 102_000, 102_000), ("r_order", 1_440_000, 1_600_000), ("r_cash", 1_000, 1_000)]))?;
+        ctx.register_table("items", table(102_000, &[("i_item", 102_000, 102_000), ("i_price", 100, 99)]))?;
+        // (the table the items' keys probe: the input of the semi join that reads them)
+        let probed = |plan: &LogicalPlan| {
+            let mut probed = None;
+            plan.apply(|p| {
+                if let LogicalPlan::Join(j) = p {
+                    if j.join_type == JoinType::RightSemi && j.left.exists(|k| Ok(matches!(k, LogicalPlan::SubqueryAlias(a) if a.alias.table() == KEYS)))? {
+                        probed = Some(j.right.display_indent().to_string());
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            probed
+        };
+        let sql = |price: u32| {
+            format!(
+                "WITH g AS (SELECT s_item, sum(s_price) AS sale, sum(r_cash) AS refund FROM sales, returns WHERE s_item = r_item AND s_order = r_order GROUP BY s_item) \
+                 SELECT s_item, sale FROM g, items WHERE s_item = i_item AND i_price < {price}"
+            )
+        };
+        let few = ctx.sql(&sql(1)).await?.into_optimized_plan()?;
+        let cut = probed(&few).expect("the items' keys");
+        assert!(cut.starts_with("TableScan: sales"), "the cheap items' keys cut the sales before their join:\n{cut}\n{}", few.display_indent());
+        let most = ctx.sql(&sql(90)).await?.into_optimized_plan()?;
+        let over = probed(&most).expect("the items' keys");
+        assert!(over.contains("Inner Join") && over.contains("TableScan: returns"), "keys of most items stay over the join:\n{over}");
         Ok(())
     }
 }

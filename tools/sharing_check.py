@@ -158,6 +158,16 @@ def sharing_check(bin, work, port, s3):
     checks["WITH HISTORY: an older version reads as it was; a table shared without it refuses a version"] = \
         frame(old[["id", "region", "total"]]) == every and st_eu == 400 and "history" in eu_said
 
+    # The client's predicate hints (jsonPredicateHints): files whose statistics hold no row that can match are left out,
+    # so a filter on the partition_by column hands out only its region's files; the client filters rows still.
+    eu_hint = json.dumps({"op": "equal", "children": [{"op": "column", "name": "region", "valueType": "string"}, {"op": "literal", "value": "EU", "valueType": "string"}]})
+    files_of = lambda body: sum('"file"' in line for line in door(port, "POST", "/shares/acme/schemas/sales/tables/orders/query", token, body, {"delta-sharing-capabilities": "responseformat=delta"})[2].splitlines())
+    all_files, eu_files = files_of({}), files_of({"jsonPredicateHints": eu_hint})
+    hinted = delta_sharing.load_as_pandas(f"{path}#acme.sales.orders", jsonPredicateHints=eu_hint)
+    checks["predicate hints: only the files that may hold a matching row are handed out (a region's of three), and they read == the provider's rows"] = \
+        0 < eu_files < all_files and set(hinted["region"]) == {"EU"} \
+        and frame(hinted[["id", "region", "total"]]) == rows("SELECT id, region, total FROM sales.orders WHERE region = 'EU'")
+
     # A table made in place of another (CREATE OR REPLACE) that publishes Delta goes on in the same log, as Delta's own
     # replace does; a share of the new table never serves the versions before it, which are the other table's (11-30 M2).
     q("CREATE TABLE pay (id BIGINT, salary BIGINT) WITH (publish = 'delta')")

@@ -101,6 +101,7 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `FROM t [SELECT …] [WHERE …] [GROUP BY …] [ORDER BY …] [LIMIT n]` | DuckDB's form: the `FROM` first, then any clauses |
 | `$name` | a [variable](#variables) or a parameter, bound by the node and never pasted into the text |
 | `(expr).field` | a field of a struct: `({'a': 1}).a` |
+| `x::text` of a list, a struct or a map | its text as DuckDB writes it: `[1, NULL]`, `{'a': 1, 'b': x}`, `{k=1}`. A value inside that has a comma, a quote, a bracket, `:` or `=`, is empty or reads NULL is quoted: `['a,b', '']` |
 | `SELECT … FOR UPDATE` | accepted, and no row is locked: a transaction still commits whole ([transactions](#transactions)) |
 | `FROM t AT (VERSION => n)`, `AT (TIMESTAMP => '…')`, `AT (OFFSET => -3600)` | the table as it was after commit `n`, at that time, or that many seconds ago ([below](#a-tables-past)) |
 | `FROM t VERSION AS OF n`, `FROM t TIMESTAMP AS OF '…'`, `FROM t FOR SYSTEM_TIME AS OF '…'` | the same, in Delta's, Spark's and SQL:2011's words: what follows is a number, a string, `TIMESTAMP '…'`, a variable, `(an expression)` or a call (`now()`) |
@@ -120,6 +121,7 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `FETCH FIRST n ROWS ONLY`, `OFFSET n ROWS FETCH NEXT m ROWS ONLY` | the standard's `LIMIT` |
 | `[x * 2 FOR x IN l IF x > 0]`, `list_transform(l, x -> x + 1)`, `LAMBDA x: x + 1` | list comprehensions and lambdas (`list_filter`, `array_any_match` and the others take them too) |
 | `max_by(x, y)`, `arg_max`, `min_by`, `arg_min`, `list(x)`, `string_split(s, ',')`, `split(s, ',')` | DuckDB's names (`max_by` leaves out rows whose `y` is NULL) |
+| `regexp_extract_all(s, re[, group[, options]])`, `jaro_similarity(a, b)`, `jaro_winkler_similarity(a, b)`, `damerau_levenshtein(a, b)`, `hamming(a, b)` (`mismatches`), `jaccard(a, b)`, `format_bytes(n)` (`formatreadablesize`), `formatreadabledecimalsize(n)`, `to_base(n, radix[, min_length])` | DuckDB's text functions Pondra lacked: each match's group as a list (`regexp_extract_all`'s options `i`, `c` and `l`); the similarities and distances counted in bytes, as DuckDB counts them; sizes as `1.5 KiB` or `1.5 kB`; a number in a radix from 2 to 36 |
 | `strftime(ts, '%Y-%m')`, `strptime(s, '%d/%m/%Y')`, `epoch(ts)`, `regexp_extract(s, '@(.+)$', 1)` | DuckDB's dates and patterns: `regexp_extract` gives the group's text (the whole match without a group number), and `''` when nothing matches. A format takes DuckDB's codes (`%f` microseconds, `%g` milliseconds, `%n` nanoseconds; SQLite's `strftime('%f', ts)` is seconds with milliseconds), and a code DuckDB hasn't, such as `%F`, is refused (`22023`) |
 | `date_diff('day', a, b)`, `DATEDIFF(day, a, b)`, `DATEADD(day, 7, ts)`, `date_add(ts, INTERVAL 7 DAY)` | the part boundaries from `a` to `b`, as DuckDB counts them (a week is 7 of the days between, whole ones), and a date moved by `n` parts. A part is `year`, `quarter`, `month`, `week`, `day`, `hour`, `minute`, `second`, `millisecond` or `microsecond`, or a short name (`dd`, `hh`, `mi`); `m`, `y` and `w` alone are refused (`22023`), since DuckDB and SQL Server read them apart (`m` is DuckDB's minute and SQL Server's month). So is `DATEDIFF(week, a, b)`, the part a bare word: SQL Server counts Sundays crossed and Snowflake Mondays. `date_diff('week', a, b)` counts whole weeks |
 | `d + INTERVAL '1 hour'`, `d - n * INTERVAL '30 minutes'` | a `DATE` plus hours, minutes or seconds is a `TIMESTAMP` (the date's midnight plus them), as Postgres and DuckDB answer it; a `DATE` plus days or months is still a `DATE`. An interval times or over a number is scaled as Postgres scales one |
@@ -254,6 +256,14 @@ refuses the rest by name, with SQLSTATE `0A000`: a condition on it, a constant o
 columns (a row with no list would need a value there), and a `RIGHT` or `FULL` join. A function of
 constants (`generate_series(1, 3)`) is planned as it always was, and `WITH ORDINALITY` numbers each
 row's elements from 1, as Postgres does.
+
+A `LATERAL (SELECT …)` with no `FROM` makes one row from each row before it, so a computed column is
+named once and read by name after: `FROM orders o CROSS JOIN LATERAL (SELECT o.qty * o.price AS total) x`
+reads `x.total` in the `SELECT`, the `WHERE` and the `ORDER BY`, in the same one plan. Two of them chain, the
+second reading the first. A `LEFT JOIN` one takes `ON true` and no `WHERE` of its own (each row has its one
+row then), and is refused by name otherwise. As DuckDB does, a subquery in a `FROM` that reads an earlier item
+of it (`FROM orders o, (SELECT o.qty * 2 AS q) x`, or by a bare name, `(SELECT qty * 2 AS q)`) is `LATERAL`
+without the word, unless a query around it has an item of that name, which it then reads, as Postgres does.
 
 <Aside type="caution">
 A `LATERAL (SELECT …)` over a function's rows is this rule's, as above. One over an aggregate or a scan
