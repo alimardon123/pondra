@@ -3152,7 +3152,7 @@ mod tests {
     /// `s` moves `t`'s column under a materialized view of both; the move goes, the view runs its query with `t` read as it
     /// was, and the move's answer names the view and holds no row of either table. The same mover's own new view of `s` plans for them, and is
     /// refused. At a door, a mover granted SELECT only is refused before the move starts (`rights::may_run`, which
-    /// `routines::one_of` and Postgres's `run` ask): an ALTER needs an admin token or a superuser, who sees every table, so
+    /// `routines::one_of` asks, for every door): an ALTER needs an admin token or a superuser, who sees every table, so
     /// the move below, asked of `apply` itself, is the lake's part for an asker a later grant (an owner's ALTER) may make.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_columns_move_keeps_a_view_its_mover_may_not_read() -> Result<()> {
