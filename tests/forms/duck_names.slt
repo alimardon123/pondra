@@ -1,7 +1,7 @@
 # DuckDB's scalar names that Pondra has under others or not at all (duck_names.rs, and dialect_fns.rs's rewrites), each
 # record DuckDB 2.0's answer for the call, on every form. Timestamps are CAST to VARCHAR, as timestamps.slt's are.
 
-# list_unique and array_unique count the distinct values that aren't NULL (a BIGINT); a NULL list is NULL
+# list_unique and array_unique count the distinct values that aren't NULL (a UBIGINT, as DuckDB's); a NULL list is NULL
 query II
 SELECT list_unique([1, 1, NULL, -3, 1, 5]), array_unique([1, 1, 2])
 ----

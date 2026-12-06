@@ -182,7 +182,8 @@ PLAIN = {"std", "sync", "collections", "time", "path", "num", "borrow", "regex",
          "node_metrics", "Metric",  # (a metric of the registry's, `node_metrics::Metric`: its words and how to read it, as well)
          "Refused",  # (a refused statement of the registry's, `refusals::Refused`: its words and what it says)
          "Publisher",  # (a publisher of the registry's, `objects::Publisher`: its format, kinds, levels and a function)
-         "outside", "View"}  # (a format a table is published in, the registry's `outside::View`: its names and functions)
+         "outside", "View",  # (a format a table is published in, the registry's `outside::View`: its names and functions)
+         "aho_corasick", "AhoCorasick"}  # (an automaton of fixed words, as a Regex is: built once, then only read)
 # Where a `"PONDRA_…"` name isn't a setting anything reads, by file, with the reason.
 NOT_READ = {
     "ci.rs": "GitHub secrets' names, which `pondra ci init` sets for a repository's workflows",
