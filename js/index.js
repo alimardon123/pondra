@@ -130,7 +130,8 @@ const columnsOf = (rows) => [...new Set(rows.flatMap((r) => Object.keys(r)))].ma
 
 // The clause of one moment: `VERSION => n`, `TIMESTAMP => '…'` or `OFFSET => -seconds`; exactly one of the three. An offset
 // is seconds back, as `pondra sql --at -30` reads them, so it is written negative, SQL's way (12-05 audit M10); a version is
-// a whole number, and anything else is refused here, never written as NaN.
+// a whole number, and anything else is refused here, never written as NaN. Each is written in digits, however big: a
+// version given as a BigInt or a string of digits as it is (past 2^53 a Number isn't), never `1e+21` (12-06 audit L3).
 const atClause = ({ version, timestamp, offset } = {}) => {
   const given = [["VERSION", version], ["TIMESTAMP", timestamp], ["OFFSET", offset]].filter(([, v]) => v !== undefined && v !== null);
   if (given.length !== 1) throw new Error("at() takes one of version, timestamp or offset");
@@ -140,7 +141,8 @@ const atClause = ({ version, timestamp, offset } = {}) => {
   if (!Number.isFinite(n) || n < 0 || (kind === "VERSION" && !Number.isInteger(n))) {
     throw new Error(`at(): ${kind === "VERSION" ? "version is a whole number" : "offset is seconds back"}, 0 or more, not ${String(value)}`);
   }
-  return kind === "VERSION" ? `VERSION => ${n}` : `OFFSET => -${Number(n.toFixed(6))}`;
+  if (kind === "OFFSET") return `OFFSET => -${n.toLocaleString("en-US", { useGrouping: false, maximumFractionDigits: 6 })}`;
+  return `VERSION => ${typeof value === "bigint" ? value : /^\s*\d+\s*$/.test(String(value)) ? BigInt(String(value).trim()) : BigInt(n)}`;
 };
 
 /** A query read as of one moment: `SELECT * FROM (sql) AT (VERSION => n) AS q`. Only a query: a statement, or several, is refused (0A000). */

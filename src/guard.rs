@@ -151,6 +151,15 @@ fn key(sql: &str) -> u64 {
     h.finish()
 }
 
+/// Whether query `sql` spread pays, where it ran both ways (`pays`' first answer); None where it hasn't yet.
+pub fn settled(lake: &crate::store::Lake, sql: &str) -> Option<bool> {
+    let seen = lake.state::<Seen>().ok()?;
+    match (best(&seen.took, sql), spread_runs(&seen, sql), crate::env::is_set("PONDRA_LINK")) {
+        (Some(here), (Some(spread), runs), false) if spread < here || runs >= 2 => Some(spread < here),
+        _ => None,
+    }
+}
+
 /// Does spreading query `sql` pay: moving `moved` bytes (as they are in memory) in `steps` steps
 /// over `link`, to share out a query over tables of `bytes` among `n` nodes? No if nothing has run
 /// here yet.
