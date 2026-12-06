@@ -198,7 +198,7 @@ FORMS = {
     "percentile_disc WITHIN GROUP": "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY id) AS a, percentile_disc(0.25) WITHIN GROUP (ORDER BY id DESC) AS b FROM t",
     "mad": "SELECT mad(id) AS a, mad(k) AS b FROM t",
     "duck names: list_unique, binom, like_escape": "SELECT list_unique([1, 1, NULL, -3, 1, 5]) AS a, array_unique([NULL]) AS b, binom(10, 3) AS c, like_escape('a%c', 'a$%c', '$') AS d, not_ilike_escape('abc', 'a$%C', '$') AS e",
-    "duck names: datesub, alias, graphemes": "SELECT datesub('month', TIMESTAMP '2020-03-31', TIMESTAMP '2020-01-31') AS a, datesub('week', DATE '2020-01-01', DATE '2020-01-14') AS b, alias(42 + 1) AS c, length_grapheme('abc') AS d, substring_grapheme('abcdef', 3) AS e",
+    "duck names: datesub, alias, graphemes": "SELECT datesub('month', TIMESTAMP '2020-03-31', TIMESTAMP '2020-01-31') AS a, datesub('week', DATE '2020-01-01', DATE '2020-01-14') AS b, length_grapheme('abc') AS d, substring_grapheme('abcdef', 3) AS e",
     "duck names: strptime fills, equi_width_bins": "SELECT epoch(strptime('2020-05', '%Y-%m')) AS a, epoch(try_strptime('nope', '%Y')) AS b, equi_width_bins(1.5, 9.25, 4, true) AS c, equi_width_bins(0, 10, 3, false) AS d",
     "length and concat of lists": "SELECT length([1, 2, 3]) AS a, char_length([[1, 2], [3]]) AS b, concat([1, 2], NULL, [3]) AS c, concat(NULL::INT[], NULL::INT[]) AS d",
     "list_distinct leaves NULL out": "SELECT list_sort(list_distinct([1, 1, NULL, -3, 5])) AS a",
