@@ -392,22 +392,32 @@ impl ScalarUDFImpl for SparkCompared {
 /// date into a TIMESTAMP column reads it as wall-clock time there, as Spark's session writes it and as a comparison with the
 /// column reads it (12-05 audit H3: `casts::zoned`). `written` puts it around what an INSERT and a MERGE's INSERT give, and
 /// pondra.spark around the columns a DataFrame appends; a query's answer and a column of another type take `x` as it is.
+///
+/// `spark_zoned(x, zone)` is the same mark for a query's types to read (12-06 audit H2): where they cast `x`, text or a date,
+/// to a TIMESTAMP (compared with a TIMESTAMP query's value, `IN` a query's rows of one, or a query's own item compared with
+/// one), that cast reads it in the zone (`Zoned`), as Spark's casts read it. `before` puts it around each side of such a
+/// comparison and the query's item; it is simplified away as the query is planned, as `spark_compared` is.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkStored {
     signature: Signature,
+    name: &'static str,
 }
 
 impl SparkStored {
     pub(super) fn new() -> Self {
-        SparkStored { signature: Signature::user_defined(Volatility::Immutable) }
+        SparkStored { signature: Signature::user_defined(Volatility::Immutable), name: STORED }
+    }
+    pub(super) fn zoned() -> Self {
+        SparkStored { name: ZONED, ..Self::new() }
     }
 }
 
 const STORED: &str = "spark_stored";
+const ZONED: &str = "spark_zoned";
 
 impl ScalarUDFImpl for SparkStored {
     fn name(&self) -> &str {
-        STORED
+        self.name
     }
     fn signature(&self) -> &Signature {
         &self.signature
@@ -415,7 +425,7 @@ impl ScalarUDFImpl for SparkStored {
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
         match types {
             [x, _] => Ok(vec![x.clone(), DataType::Utf8]),
-            _ => plan_err!("{STORED} takes a value and a time zone"),
+            _ => plan_err!("{} takes a value and a time zone", self.name),
         }
     }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
@@ -424,17 +434,92 @@ impl ScalarUDFImpl for SparkStored {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let x = &args.arg_fields[0];
         let Some(z) = args.scalar_arguments.get(1).copied().flatten().and_then(|z| z.try_as_str().flatten()) else {
-            return plan_err!("{STORED}: its time zone is a literal");
+            return plan_err!("{}: its time zone is a literal", self.name);
         };
         if let Err(why) = zone(z) {
-            return plan_err!("{STORED}: {why}");
+            return plan_err!("{}: {why}", self.name);
         }
         let marked = std::collections::HashMap::from([(crate::casts::ZONE_MARK.to_string(), named(z))]);
-        Ok(Arc::new(Field::new(STORED, x.data_type().clone(), x.is_nullable()).with_metadata(marked)))
+        Ok(Arc::new(Field::new(self.name, x.data_type().clone(), x.is_nullable()).with_metadata(marked)))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         Ok(args.args[0].clone())
     }
+    fn simplify(&self, mut args: Vec<Expr>, _: &SimplifyContext) -> Result<ExprSimplifyResult> {
+        Ok(match self.name {
+            ZONED if !args.is_empty() => ExprSimplifyResult::Simplified(args.swap_remove(0)), // (read already: `Zoned` ran after type coercion)
+            _ => ExprSimplifyResult::Original(args), // (a write's: read as it is written, `casts::zoned`)
+        })
+    }
+}
+
+/// After type coercion: a cast to a TIMESTAMP of text or a date marked with a Spark session's zone (`spark_zoned`,
+/// `spark_stored`: `casts::ZONE_MARK` in its field, a column of a query's that is one too) reads it in that zone,
+/// `spark_timestamp(x, zone)`, as Spark's casts read it, so a comparison with a query's value or `IN` its rows finds what
+/// the session's write in the zone put in (12-06 audit H2). Anything unmarked is as it was; each item keeps its name.
+#[derive(Debug)]
+pub(crate) struct Zoned;
+
+impl datafusion::optimizer::AnalyzerRule for Zoned {
+    fn name(&self) -> &str {
+        ZONED
+    }
+    fn analyze(&self, plan: datafusion::logical_expr::LogicalPlan, _: &datafusion::common::config::ConfigOptions) -> Result<datafusion::logical_expr::LogicalPlan> {
+        use datafusion::common::tree_node::{TransformedResult, TreeNode};
+        use datafusion::common::tree_node::TreeNodeRecursion;
+        let mut any = false;
+        plan.apply_with_subqueries(|p| {
+            p.apply_expressions(|e| {
+                any = marked(e);
+                Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+            })
+        })?;
+        if !any {
+            return Ok(plan); // (no mark, as in every statement but a Spark session's in a zone: no rewrite)
+        }
+        plan.transform_up_with_subqueries(|plan| {
+            let schema = datafusion::logical_expr::utils::merge_schema(&plan.inputs());
+            let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
+            plan.map_expressions(|e| {
+                let name = names.save(&e);
+                let e = e.transform_up(|e| read_in_zone(e, &schema))?;
+                Ok(e.update_data(|e| name.restore(e)))
+            })
+        })
+        .data()
+    }
+}
+
+/// Whether an expression holds a zone's mark (`spark_zoned`, `spark_stored`) anywhere.
+fn marked(e: &Expr) -> bool {
+    use datafusion::common::tree_node::TreeNode;
+    e.exists(|e| Ok(matches!(e, Expr::ScalarFunction(f) if matches!(f.func.name(), ZONED | STORED)))).unwrap_or(false)
+}
+
+/// `e`, a cast to a TIMESTAMP of text or a date whose field is marked with a zone, as `spark_timestamp(x, zone)`.
+fn read_in_zone(e: Expr, schema: &datafusion::common::DFSchema) -> Result<datafusion::common::tree_node::Transformed<Expr>> {
+    use datafusion::common::tree_node::Transformed;
+    use datafusion::logical_expr::ExprSchemable;
+    let Expr::Cast(c) = &e else { return Ok(Transformed::no(e)) };
+    let to = c.field.data_type();
+    let DataType::Timestamp(..) = to else { return Ok(Transformed::no(e)) };
+    let Ok((_, field)) = c.expr.to_field(schema) else { return Ok(Transformed::no(e)) }; // (a type it can't tell here: as it is)
+    let Some(z) = field.metadata().get(crate::casts::ZONE_MARK) else { return Ok(Transformed::no(e)) };
+    let want = match field.data_type() {
+        DataType::Date32 | DataType::Date64 => DataType::Date32,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => DataType::Utf8,
+        _ => return Ok(Transformed::no(e)),
+    };
+    let x = match field.data_type() == &want {
+        true => (*c.expr).clone(),
+        false => cast((*c.expr).clone(), want),
+    };
+    let f = Arc::new(ScalarUDF::new_from_impl(SparkZone::new("spark_timestamp", Way::Cast)));
+    let read = Expr::ScalarFunction(ScalarFunction::new_udf(f, vec![x, Expr::Literal(ScalarValue::from(z.as_str()), None)]));
+    Ok(Transformed::yes(match *to == DataType::Timestamp(TimeUnit::Microsecond, None) {
+        true => read,
+        false => cast(read, to.clone()),
+    }))
 }
 
 /// A write's values in the session's zone (12-05 audit H3): text or a date a statement writes into a TIMESTAMP column is
@@ -575,8 +660,9 @@ fn set_compared(a: &mut ast::Assignment, target: &[ast::Ident], z: &str) -> anyh
 ///   `spark_wall(x, zone)`, which leaves anything else as it is.
 /// - `unix_timestamp`, `from_unixtime`, `current_date`, `from_utc_timestamp`, `to_utc_timestamp`, `convert_timezone` and
 ///   `make_timestamp` without a zone (its `try_` and `_ltz` forms too): F's forms.
-/// None: the expression as it is (an argument maybe walled), for the turn.
-pub(super) fn before(e: &mut ast::Expr, z: &str) -> anyhow::Result<Option<ast::Expr>> {
+/// None: the expression as it is (an argument maybe walled), for the turn. `pairs`: whether two columns compared are read
+/// against each other here (not in a LATERAL subquery or a MERGE, whose equalities later passes read as written).
+pub(super) fn before(e: &mut ast::Expr, z: &str, pairs: bool) -> anyhow::Result<Option<ast::Expr>> {
     let q = quoted(z);
     Ok(match e {
         ast::Expr::TypedString(t) if instant_type(&t.data_type) => Some(super::expr(&format!("spark_timestamp({}, {q})", t.value))?),
@@ -593,20 +679,34 @@ pub(super) fn before(e: &mut ast::Expr, z: &str) -> anyhow::Result<Option<ast::E
             None
         }
         ast::Expr::Function(f) if f.name.0.len() == 1 && f.over.is_none() && f.filter.is_none() => function(f, z)?,
-        // (each side that may be text or a date, as Spark compares it with the other: `spark_compared`)
+        // (each side that may be text or a date, as Spark compares it with the other: `spark_compared`; a query's value and
+        // the side it is compared with marked, `queried`)
         ast::Expr::BinaryOp { left, op, right } if compares(op) => {
-            let (l, r) = (compared(left, right, z)?, compared(right, left, z)?);
+            let (l, r) = (compared(left, right, z, pairs)?, compared(right, left, z, pairs)?);
             if let Some(l) = l {
                 **left = l;
             }
             if let Some(r) = r {
                 **right = r;
             }
+            let (ql, qr) = (queried(left, z)?, queried(right, z)?);
+            if ql {
+                zoned(right, z)?;
+            }
+            if qr {
+                zoned(left, z)?;
+            }
+            None
+        }
+        ast::Expr::InSubquery { expr: x, subquery, .. } => {
+            if item_zoned(subquery, z)? {
+                zoned(x, z)?;
+            }
             None
         }
         ast::Expr::Between { expr: x, low, high, .. } => {
             for side in [low, high] {
-                if let Some(to) = compared(side, x, z)? {
+                if let Some(to) = compared(side, x, z, pairs)? {
                     **side = to;
                 }
             }
@@ -614,7 +714,7 @@ pub(super) fn before(e: &mut ast::Expr, z: &str) -> anyhow::Result<Option<ast::E
         }
         ast::Expr::InList { expr: x, list, .. } => {
             for item in list.iter_mut() {
-                if let Some(to) = compared(item, x, z)? {
+                if let Some(to) = compared(item, x, z, pairs)? {
                     *item = to;
                 }
             }
@@ -632,13 +732,14 @@ fn compares(op: &ast::BinaryOperator) -> bool {
 
 /// `spark_compared(x, other, zone)` where `x` may be text or a date and `other` a TIMESTAMP, so the types pick when the
 /// query is planned; None where neither can be: `x` a number, a boolean, NULL, an interval or a timestamp's call, or
-/// `other` a literal. Two columns are left as they are (a join's key stays one before it is planned), and so is a side
-/// with a query in it (it would be written twice). pondra.spark's `_compared` applies this rule to the SQL of F's
+/// `other` a literal. Two columns are each one where `pairs` (a join's keys: simplified to the columns, or a date's
+/// instant, before the join's keys are taken from its condition, 12-06 audit H2), else as they are; a side with a query in
+/// it is left to `queried` (it would be written twice). pondra.spark's `_compared` applies this rule to the SQL of F's
 /// operators' sides (12-05 audit L11).
-fn compared(x: &ast::Expr, other: &ast::Expr, z: &str) -> anyhow::Result<Option<ast::Expr>> {
+fn compared(x: &ast::Expr, other: &ast::Expr, z: &str, pairs: bool) -> anyhow::Result<Option<ast::Expr>> {
     let column = |e: &ast::Expr| matches!(e, ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_));
     let literal = |e: &ast::Expr| matches!(e, ast::Expr::Value(_) | ast::Expr::TypedString(_) | ast::Expr::Interval(_));
-    if !maybe_text(x) || literal(other) || column(x) && column(other) || has_query(x) || has_query(other) {
+    if !maybe_text(x) || literal(other) || !pairs && column(x) && column(other) || has_query(x) || has_query(other) {
         return Ok(None);
     }
     let mut call = super::expr(&format!("{COMPARED}(x, y, {})", quoted(z)))?;
@@ -652,13 +753,45 @@ fn compared(x: &ast::Expr, other: &ast::Expr, z: &str) -> anyhow::Result<Option<
     Ok(Some(call))
 }
 
+/// Whether `e` is a query's one value (`(SELECT max(d) FROM u)`): its item marked with the zone where it may be text or a
+/// date (`item_zoned`), so once the query is typed a cast of it to a TIMESTAMP reads it there (`Zoned`), as does one of
+/// the side it is compared with (`zoned`).
+fn queried(e: &mut ast::Expr, z: &str) -> anyhow::Result<bool> {
+    match e {
+        ast::Expr::Subquery(q) => item_zoned(q, z),
+        _ => Ok(false),
+    }
+}
+
+/// Whether query `q` gives one column, its SELECT's one item (not `*`, a UNION's or a VALUES'): that item as
+/// `spark_zoned(item, zone)` where it may be text or a date.
+fn item_zoned(q: &mut ast::Query, z: &str) -> anyhow::Result<bool> {
+    let ast::SetExpr::Select(s) = q.body.as_mut() else { return Ok(false) };
+    let [ast::SelectItem::UnnamedExpr(item) | ast::SelectItem::ExprWithAlias { expr: item, .. }] = s.projection.as_mut_slice() else {
+        return Ok(false);
+    };
+    if maybe_text(item) {
+        *item = called(ZONED, item, z)?;
+    }
+    Ok(true)
+}
+
+/// `x` as `spark_zoned(x, zone)` where it may be text or a date and holds no query: compared with a query's value or `IN`
+/// its rows, a cast of it to the query's TIMESTAMP reads it in the zone.
+fn zoned(x: &mut ast::Expr, z: &str) -> anyhow::Result<()> {
+    if maybe_text(x) && !has_query(x) {
+        *x = called(ZONED, x, z)?;
+    }
+    Ok(())
+}
+
 /// Whether `x` may be text or a date: not a number, a boolean, NULL, an interval or a timestamp's call.
 fn maybe_text(x: &ast::Expr) -> bool {
     match x {
         ast::Expr::Value(v) => matches!(v.value, ast::Value::SingleQuotedString(_) | ast::Value::DoubleQuotedString(_)),
         ast::Expr::TypedString(t) => type_name(&t.data_type) == "DATE",
         ast::Expr::Interval(_) => false,
-        ast::Expr::Function(f) => !matches!(crate::text::object(&f.name).as_str(), "spark_timestamp" | "spark_instant" | COMPARED),
+        ast::Expr::Function(f) => !matches!(crate::text::object(&f.name).as_str(), "spark_timestamp" | "spark_instant" | COMPARED | ZONED),
         _ => true,
     }
 }
