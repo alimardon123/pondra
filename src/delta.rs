@@ -211,23 +211,29 @@ pub struct Copies {
     table: String,
     folder: String,
     formats: Vec<String>,
+    states: Vec<String>,
 }
 
 impl Copies {
-    /// Those of `formats` whose state the catalog holds for `table`: only those have objects of the table's in `folder` (a
-    /// staged table has none, and its folder is its live table's).
+    /// Those of `formats` with objects of the table's in `folder`: each one whose state the catalog holds for `table`, and
+    /// each of a table published from its record, which keeps none (`iceberg::told`). A staged table has none: its folder is
+    /// its live table's.
     pub async fn of(lake: &Lake, table: &str, folder: &str, formats: &[String]) -> Result<Copies> {
-        let mut found = vec![];
+        let (mut found, mut states) = (vec![], vec![]);
         for format in formats {
-            if lake.cat.get_raw(&state_key(table, format)).await?.is_some() {
+            let kept = lake.cat.get_raw(&state_key(table, format)).await?.is_some();
+            if kept {
+                states.push(format.clone());
+            }
+            if kept || crate::sys::staged_for(table).is_none() {
                 found.push(format.clone());
             }
         }
-        Ok(Copies { table: table.to_string(), folder: folder.to_string(), formats: found })
+        Ok(Copies { table: table.to_string(), folder: folder.to_string(), formats: found, states })
     }
 
     /// Their catalog keys, for the caller's commit to delete.
-    pub fn keys(&self) -> impl Iterator<Item = String> + '_ { self.formats.iter().map(|f| state_key(&self.table, f)) }
+    pub fn keys(&self) -> impl Iterator<Item = String> + '_ { self.states.iter().map(|f| state_key(&self.table, f)) }
 
     /// Deletes their objects (each format's Delta log or Iceberg metadata), once the commit is in. A failure is logged: no
     /// state names them any more, so they are garbage.
@@ -647,5 +653,26 @@ mod tests {
         let s: Value = serde_json::from_str(&table_schema(&meta, true).unwrap()).unwrap();
         let got: Vec<(u64, &str, &str)> = s["fields"].as_array().unwrap().iter().map(|f| (f["metadata"][MAPPING_ID].as_u64().unwrap(), f["name"].as_str().unwrap(), f["metadata"]["delta.columnMapping.physicalName"].as_str().unwrap())).collect();
         assert_eq!(got, [(4, "d", "d"), (1, "a", "a"), (2, "bee", "b")]);
+    }
+
+    /// A table's copies in other formats go with it, though one published from its record keeps no state for them (its
+    /// Iceberg metadata, `iceberg::told`); a staged table's folder is its live table's, so it takes none; a state there goes.
+    #[tokio::test]
+    async fn a_tables_copies_go_though_it_kept_no_state() {
+        let lake = Lake::open(&format!("memory://copies-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        for f in ["v3.metadata.json", "version-hint.text", "d-snap-1.avro"] {
+            lake.put(&format!("data/u/metadata/{f}"), b"{}".to_vec()).await.unwrap();
+        }
+        lake.put("data/u/_delta_log/00000000000000000000.json", b"{}".to_vec()).await.unwrap();
+        let objects = async |dir: &str| futures::TryStreamExt::try_collect::<Vec<_>>(lake.store.list(Some(&Path::from(dir)))).await.unwrap().len();
+        let formats = ["iceberg".to_string(), "delta".to_string()];
+        let staged = Copies::of(&lake, "u$new-0123abcd", "u", &formats).await.unwrap();
+        staged.delete(&lake).await;
+        assert!(staged.keys().next().is_none() && objects("data/u/metadata").await == 3, "a staged table's: none");
+        lake.cat.commit(vec![(state_key("u", "delta"), json(&Published::default()))], &[]).await.unwrap();
+        let copies = Copies::of(&lake, "u", "u", &formats).await.unwrap();
+        assert_eq!(copies.keys().collect::<Vec<_>>(), ["x/u"], "the states it kept, for the caller's commit");
+        copies.delete(&lake).await;
+        assert_eq!((objects("data/u/metadata").await, objects("data/u/_delta_log").await), (0, 0), "both copies gone");
     }
 }

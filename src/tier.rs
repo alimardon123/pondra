@@ -1500,7 +1500,9 @@ pub async fn expire_with(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opti
             dead.extend(old.into_iter().chain(deletes).map(|(p, _)| p).filter(|p| !named.contains(p) && !shared.iter().any(|f| p.starts_with(f))));
             (meta.garbage, meta.garbage_deletes) = (keep, kept);
             let garbage: std::collections::HashSet<&String> = meta.garbage.iter().map(|(p, _)| p).collect();
+            let lost = meta.replaced.iter().filter(|f| !garbage.contains(&f.path)).map(|f| f.gone).max().unwrap_or(0);
             meta.replaced.retain(|f| garbage.contains(&f.path));
+            crate::stamps::told_from(&mut meta, lost); // (before the files go: no version told names one)
             puts.push((key, json(&meta)));
         }
     }
