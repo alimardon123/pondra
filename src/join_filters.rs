@@ -29,15 +29,16 @@ pub(crate) struct Join {
     pub probe: usize,
 }
 
-/// The joins below `region` (what the nodes run) whose sides are both shuffled by key, and that DataFusion would let
+/// The joins below `region` (what the nodes run) whose sides are both hashed by key, and that DataFusion would let
 /// filter their probe side by their build keys (`allowed`). `exchange(p)`: which exchange `p` is, if it is one, and
-/// whether it hashes (as `skew::joins` takes it).
-pub(crate) fn joins(region: &Arc<dyn ExecutionPlan>, exchange: &dyn Fn(&Arc<dyn ExecutionPlan>) -> Option<(usize, bool)>) -> Vec<Join> {
+/// whether it hashes. The probe side's rows move (`own(k)`: exchange `k` keeps each node's own keys of a table every node
+/// reads whole, and sends nothing); the build side's may stay so, as every node then hashes all of its keys.
+pub(crate) fn joins(region: &Arc<dyn ExecutionPlan>, exchange: &dyn Fn(&Arc<dyn ExecutionPlan>) -> Option<(usize, bool)>, own: &dyn Fn(usize) -> bool) -> Vec<Join> {
     let mut out = vec![];
     let hashed = |c: &Arc<dyn ExecutionPlan>| exchange(c).filter(|x| x.1).map(|x| x.0);
     let _ = datafusion::common::tree_node::TreeNode::apply(region, |p| {
         if let Some(j) = p.downcast_ref::<HashJoinExec>() {
-            if let (Some(build), Some(probe), PartitionMode::Partitioned, true) = (hashed(j.left()), hashed(j.right()), *j.partition_mode(), allowed(j)) {
+            if let (Some(build), Some(probe), PartitionMode::Partitioned, true) = (hashed(j.left()), hashed(j.right()).filter(|&k| !own(k)), *j.partition_mode(), allowed(j)) {
                 out.push(Join { build, probe });
             }
         }
