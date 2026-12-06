@@ -606,6 +606,14 @@ fn told(meta: &TableMeta) -> bool { unserved(meta).is_none() && crate::stamps::n
 async fn folder(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()> {
     let Some((_, out)) = derive(lake, table, meta, true, true).await? else { return Ok(()) };
     let mut metadata = out["metadata"].clone();
+    let from = let_go(meta); // (the versions whose files stay while the file does)
+    if let Some(list) = metadata["snapshots"].as_array_mut() {
+        list.retain(|s| s["sequence-number"].as_u64().is_some_and(|n| n >= from));
+    }
+    let ids: Vec<Value> = metadata["snapshots"].as_array().into_iter().flatten().map(|s| s["snapshot-id"].clone()).collect();
+    if let Some(log) = metadata["snapshot-log"].as_array_mut() {
+        log.retain(|e| ids.contains(&e["snapshot-id"]));
+    }
     let c = metadata["last-sequence-number"].as_u64().context("a version's sequence number")?;
     let dir = metadata_dir(meta.folder(table));
     let (hint, file) = (format!("{dir}/version-hint.text"), |v: u64| format!("{dir}/v{v}.metadata.json"));
@@ -1275,7 +1283,7 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool, history
     let history = history && told.is_some(); // (before the record is stamped, no version before the current is told)
     let (shape_s, framed_s) = (shape.to_string(), framed.to_string());
     let print = {
-        let c = told.map(|c| c.to_string()).unwrap_or_default();
+        let c = told.map(|c| format!("{c}/{}", meta.stamped)).unwrap_or_default(); // (and from where: the history it tells)
         let b = before.as_ref().map(|b| b.version.to_string()).unwrap_or_default();
         let held: Vec<u8> = [here.as_bytes(), shape_s.as_bytes(), framed_s.as_bytes(), inline.as_bytes(), c.as_bytes(), b.as_bytes()].into_iter().chain(parts.manifests.iter().map(|m| m.path.as_bytes())).flat_map(|b| [b, b"\0"].concat()).collect();
         (i64::from_be_bytes(crate::manifest::named_by(&held)[..8].try_into().expect("8 bytes")) & i64::MAX).max(1)
@@ -1393,7 +1401,7 @@ fn kept_id(lake: &Lake, table: &str, old: &TableMeta) -> Vec<u8> { json(&Publish
 /// `listed_from`, after the last version that let a file go.)
 fn before_record(before: &Published, meta: &TableMeta) -> Vec<(Value, String)> {
     let c0 = meta.stamped;
-    let safe = crate::stamps::files_at(meta, c0).is_some() && !meta.took.contains(&c0) && !meta.moved.contains(&c0) && let_go(meta) <= c0;
+    let safe = crate::stamps::files_at(meta, c0).is_some() && !meta.took.contains(&c0) && !meta.moved.contains(&c0);
     let ours = |s: &Value| s["summary"][OURS].as_str().and_then(|v| v.parse::<u64>().ok()).or_else(|| s["summary"][OURS].as_u64());
     let first = |s: &Value| ours(s).is_some_and(|v| v < c0) && s["sequence-number"].as_u64().is_some_and(|n| n < c0); // (numbered below the record's)
     match safe {
@@ -1402,9 +1410,10 @@ fn before_record(before: &Published, meta: &TableMeta) -> Vec<(Value, String)> {
     }
 }
 
-/// The first version a table served from its record lists (`history`): the last that let a file go, whose files are kept
-/// only until the lake's retention runs out (its record's `replaced`); those before name them (I1, the 11-09 review: the
-/// history listed is one it can serve, as `listed_from`). 0: none let go. (Once the files go, `stamps::told_from`.)
+/// The first version a table's folder metadata lists (`folder`): the last that let a file go, whose files are kept only
+/// until the lake's retention runs out (its record's `replaced`), while the file stays until the next version; those before
+/// name them (I1, the 11-09 review: the history listed is one it can serve, as `listed_from`). 0: none let go. A load lists
+/// every version its record tells, whose records go with their files (`stamps::told_from`).
 fn let_go(meta: &TableMeta) -> u64 { meta.replaced.iter().map(|f| f.gone).max().unwrap_or(0) }
 
 /// A load's metadata as a client that asks for refs alone (`snapshots=refs`) takes it: the snapshot `main` names, as
@@ -1534,8 +1543,7 @@ impl Making<'_> {
     async fn history(&self, meta: &TableMeta, st: &mut Published, sealed: &[(&crate::manifest::Manifest, Vec<DataFile>)], now: u64, kept: &Served) -> Result<Vec<(Value, String)>> {
         use futures::StreamExt;
         // Owned moments, so no closure over a borrow lives in the future (axum's handlers must be `Send` for every lifetime).
-        let from = let_go(meta);
-        let told: Vec<(u64, u64)> = meta.moments.iter().copied().filter(|&(c, _)| from <= c && c < now && crate::stamps::files_at(meta, c).is_some()).collect();
+        let told: Vec<(u64, u64)> = meta.moments.iter().copied().filter(|&(c, _)| c < now && crate::stamps::files_at(meta, c).is_some()).collect();
         let made: Vec<Arc<((Value, String), Vec<String>)>> = futures::stream::iter(told.into_iter().map(|(c, ms)| self.past(meta, &*st, sealed, c, ms, kept))).buffered(16).try_collect().await?;
         let mut out: Vec<(Value, String)> = vec![];
         for x in made {
