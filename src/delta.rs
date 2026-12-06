@@ -67,7 +67,7 @@ impl std::error::Error for Taken {}
 /// last published, by its key (`seen`), so a table that hasn't changed since is skipped without loading its manifests.
 /// Two lakes in one process publish apart: a table of one is never taken as seen by the other's. And for Delta: each
 /// table's log as this node last wrote it (`heads`, by folder), read from the log after a restart, another node's
-/// commit or a table made anew there; each sealed manifest's newest file and newest deletes (commits, `marks`, by path), so one older than the log's
+/// commit, a table made anew there or its log deleted (a drop: `forget`); each sealed manifest's newest file and newest deletes (commits, `marks`, by path), so one older than the log's
 /// last commit, which holds no file changed since (a manifest never changes), isn't read. Neither is needed to be right.
 pub struct Publishing {
     one: tokio::sync::Mutex<()>,
@@ -245,6 +245,7 @@ impl Copies {
     /// Deletes their objects (each format's Delta log or Iceberg metadata), once the commit is in. A failure is logged: no
     /// state names them any more, so they are garbage.
     pub async fn delete(&self, lake: &Lake) {
+        forget(lake, &self.folder);
         for format in &self.formats {
             let Some(view) = crate::outside::named(format) else { continue };
             let dir = format!("data/{}/{}", self.folder, view.folder);
@@ -254,6 +255,14 @@ impl Copies {
                 Err(e) => eprintln!("{}: deleting its {format} copy: {e:#}", self.table),
             }
         }
+    }
+}
+
+/// Forgets the Delta log's newest commit this node knows in `folder` (`Publishing::heads`): its log is deleted (a drop), or
+/// is to be read again (an undrop: the drop may have been another node's). The next commit there reads the log.
+pub fn forget(lake: &Lake, folder: &str) {
+    if let Ok(kept) = lake.state::<Publishing>() {
+        kept.heads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&format!("data/{folder}/"));
     }
 }
 
@@ -831,8 +840,15 @@ mod tests {
         }
         let mut anew = TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
         (anew.publish, anew.files, anew.made) = (vec!["delta".into()], vec![file(5)], Some((99, 1)));
-        commit(&anew).await;
+        let anew = commit(&anew).await;
         assert_eq!((paths(&version(0).await, "add"), version(5).await.len()), (vec!["data/f5.parquet".to_string()], 0));
+        // (that table dropped, its log with it, and undropped as it was: its log begun again, its Delta id kept)
+        let id = said(&version(0).await).id;
+        Copies::of(&lake, "t", "t", &["delta".to_string()]).await.unwrap().delete(&lake).await;
+        assert!(version(0).await.is_empty(), "the log went with the drop");
+        commit(&anew).await;
+        let again = version(0).await;
+        assert_eq!((paths(&again, "add"), said(&again).id, version(1).await.len()), (vec!["data/f5.parquet".to_string()], id, 0));
     }
 
     /// A table's copies in other formats go with it, though one published from its record keeps no state for them (its
