@@ -879,7 +879,6 @@ mod tests {
     #[tokio::test]
     async fn a_listing_reads_only_its_schema_s_shown_tables() {
         let lake = crate::store::Lake::open(&format!("memory://listing-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
-        crate::format::alone(&lake).await.unwrap();
         let made = || crate::store::TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
         for name in ["s.a", "s.b", "c"] {
             lake.cat.commit(vec![(crate::store::table_key(name), crate::store::json(&made()))], &[]).await.unwrap();
