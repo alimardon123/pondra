@@ -5,10 +5,14 @@
 //! value written into an integer column, or a constant or a setval's value cast into one, is rounded the
 //! same way (`into`).
 //!
+//! A list, a struct or a map cast to text is written as DuckDB writes it (`nested_text`): `[1, NULL]`, `{'a': 1, 'b': x}`,
+//! `{k=1}`. Arrow writes a list's NULL as nothing, and refuses a struct and a map.
+//!
 //! In Spark SQL (a session's `SET language = 'spark'`, and `spark_sql('…')`) a cast to an integer is written as a cast of
 //! `pondra_truncate(x)` as the statement arrives (`sparksql.rs`): the fraction is cut toward zero, as Spark and Polars
 //! cast (`CAST(2.7 AS INT)` is 2 and `CAST(-2.7 AS INT)` is -2), and `Rounds` leaves a value already cut alone.
-use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveArray, StringArray};
+use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveArray, StringArray, StringBuilder};
+use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Float32Type, Float64Type};
 use datafusion::arrow::error::ArrowError;
@@ -257,9 +261,10 @@ fn decimal<T: DecimalType>(a: &PrimitiveArray<T>, rounds: bool) -> Result<Primit
 }
 
 /// `pondra_whole(x)` (`whole`: rounds, at `[0]`) and `pondra_truncate(x)` (`truncated`: cuts toward zero, at
-/// `[1]`): what `Rounds` puts in a cast to an integer. One static holds both (`tools/per_node_check.py` lists
+/// `[1]`): what `Rounds` puts in a cast to an integer; and `pondra_nested_text(x)` (`nested_text`, at `[2]`), what it
+/// puts in a cast of a list, a struct or a map to text. One static holds them (`tools/per_node_check.py` lists
 /// this one, and a second would need its own entry there).
-static WHOLE: LazyLock<[Arc<ScalarUDF>; 2]> = LazyLock::new(|| [udf(false), udf(true)]);
+static WHOLE: LazyLock<[Arc<ScalarUDF>; 3]> = LazyLock::new(|| [udf(false), udf(true), Arc::new(ScalarUDF::new_from_impl(NestedText { signature: Signature::any(1, Volatility::Immutable) }))]);
 
 fn udf(truncate: bool) -> Arc<ScalarUDF> {
     Arc::new(ScalarUDF::new_from_impl(Whole { truncate, signature: Signature::any(1, Volatility::Immutable) }))
@@ -291,6 +296,180 @@ impl ScalarUDFImpl for Whole {
             ColumnarValue::Scalar(v) => ColumnarValue::Scalar(ScalarValue::try_from_array(&f(&v.to_array()?)?, 0)?),
         })
     }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct NestedText {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for NestedText {
+    fn name(&self) -> &str {
+        "pondra_nested_text"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        Ok(match &args.args[0] {
+            ColumnarValue::Array(a) => ColumnarValue::Array(nested_text(a)?),
+            ColumnarValue::Scalar(v) => ColumnarValue::Scalar(ScalarValue::try_from_array(&nested_text(&v.to_array()?)?, 0)?),
+        })
+    }
+}
+
+/// Is a value of this type a list, a struct or a map: one whose text `nested_text` writes.
+fn nested(t: &DataType) -> bool {
+    matches!(t, DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) | DataType::Struct(_) | DataType::Map(..))
+}
+
+/// Lists', structs' or maps' text, as DuckDB writes it (and `list_literal` reads a list's back): a list in brackets
+/// (`[1, NULL]`), a struct's fields by their names (`{'a': 1, 'b': x}`), a map's entries (`{k=1}`). A value inside that is
+/// empty, starts or ends with a space, reads NULL, or holds a comma, a quote, a bracket, a brace, a parenthesis, `:`, `=`
+/// or `\` is quoted (`'a,b'`, its `'` and `\` after a `\`), and a struct's names always are. Any other value is written as
+/// Arrow writes it. A NULL list is NULL.
+pub fn nested_text(a: &ArrayRef) -> Result<ArrayRef> {
+    let writer = Writer::of(a.as_ref())?;
+    let mut out = StringBuilder::with_capacity(a.len(), a.len() * 16);
+    let mut s = String::new();
+    for i in 0..a.len() {
+        if a.is_null(i) {
+            out.append_null();
+            continue;
+        }
+        s.clear();
+        writer.write(i, &mut s)?;
+        out.append_value(&s);
+    }
+    Ok(Arc::new(out.finish()))
+}
+
+/// How a column's values are written, made once for the column: each list's items are at their offsets in one array of
+/// items, each struct's fields in one array a field, so each leaf array is read by one formatter. Its NULLs are the
+/// array's logical ones (a NULL literal's array, and a dictionary's NULL values, have no null buffer of their own).
+struct Writer<'a> {
+    array: &'a dyn Array,
+    nulls: Option<datafusion::arrow::buffer::NullBuffer>,
+    kind: Kind<'a>,
+}
+
+enum Kind<'a> {
+    Leaf(ArrayFormatter<'a>),
+    List(Box<Writer<'a>>),
+    Struct(Vec<(&'a str, Writer<'a>)>),
+    Map(Box<Writer<'a>>, Box<Writer<'a>>),
+}
+
+impl<'a> Writer<'a> {
+    fn of(a: &'a dyn Array) -> Result<Self> {
+        let kind = match a.data_type() {
+            DataType::List(_) => Kind::List(Box::new(Writer::of(a.as_list::<i32>().values().as_ref())?)),
+            DataType::LargeList(_) => Kind::List(Box::new(Writer::of(a.as_list::<i64>().values().as_ref())?)),
+            DataType::FixedSizeList(..) => Kind::List(Box::new(Writer::of(a.as_fixed_size_list().values().as_ref())?)),
+            DataType::Struct(fields) => {
+                Kind::Struct(fields.iter().zip(a.as_struct().columns()).map(|(f, c)| Ok((f.name().as_str(), Writer::of(c.as_ref())?))).collect::<Result<_>>()?)
+            }
+            DataType::Map(..) => Kind::Map(Box::new(Writer::of(a.as_map().keys().as_ref())?), Box::new(Writer::of(a.as_map().values().as_ref())?)),
+            _ => Kind::Leaf(ArrayFormatter::try_new(a, &FormatOptions::default())?),
+        };
+        Ok(Writer { array: a, nulls: a.logical_nulls(), kind })
+    }
+
+    /// Row `i`'s text, after what `s` holds.
+    fn write(&self, i: usize, s: &mut String) -> Result<()> {
+        if self.nulls.as_ref().is_some_and(|n| n.is_null(i)) {
+            s.push_str("NULL");
+            return Ok(());
+        }
+        let a = self.array;
+        match &self.kind {
+            Kind::Leaf(f) => {
+                let text = f.value(i).try_to_string()?;
+                if quotes_needed(&text) {
+                    quoted(&text, s);
+                } else {
+                    s.push_str(&text);
+                }
+            }
+            Kind::List(items) => {
+                let (start, end) = match a.data_type() {
+                    DataType::LargeList(_) => {
+                        let o = a.as_list::<i64>().value_offsets();
+                        (o[i] as usize, o[i + 1] as usize)
+                    }
+                    DataType::FixedSizeList(_, n) => {
+                        let start = a.as_fixed_size_list().value_offset(i) as usize;
+                        (start, start + *n as usize)
+                    }
+                    _ => {
+                        let o = a.as_list::<i32>().value_offsets();
+                        (o[i] as usize, o[i + 1] as usize)
+                    }
+                };
+                s.push('[');
+                for j in start..end {
+                    if j > start {
+                        s.push_str(", ");
+                    }
+                    items.write(j, s)?;
+                }
+                s.push(']');
+            }
+            Kind::Struct(fields) => {
+                s.push('{');
+                for (n, (name, field)) in fields.iter().enumerate() {
+                    if n > 0 {
+                        s.push_str(", ");
+                    }
+                    quoted(name, s);
+                    s.push_str(": ");
+                    field.write(i, s)?;
+                }
+                s.push('}');
+            }
+            Kind::Map(keys, values) => {
+                let o = a.as_map().value_offsets();
+                s.push('{');
+                for j in o[i] as usize..o[i + 1] as usize {
+                    if j > o[i] as usize {
+                        s.push_str(", ");
+                    }
+                    keys.write(j, s)?;
+                    s.push('=');
+                    values.write(j, s)?;
+                }
+                s.push('}');
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Does a value's text inside a list, a struct or a map need quotes to be read back as itself (DuckDB's rule).
+fn quotes_needed(t: &str) -> bool {
+    t.is_empty()
+        || t.starts_with(char::is_whitespace)
+        || t.ends_with(char::is_whitespace)
+        || t.eq_ignore_ascii_case("null")
+        || t.contains([',', '\'', '"', '[', ']', '{', '}', '(', ')', ':', '=', '\\'])
+}
+
+/// `t` in single quotes, its `'` and `\` each after a `\`.
+fn quoted(t: &str, s: &mut String) {
+    s.push('\'');
+    for c in t.chars() {
+        if c == '\'' || c == '\\' {
+            s.push('\\');
+        }
+        s.push(c);
+    }
+    s.push('\'');
 }
 
 /// A list's text: Postgres's array literal (`{a,"b,c",NULL}`), or pgvector's and DuckDB's list in brackets (`[1,2,3]`): a bare NULL
@@ -373,7 +552,7 @@ fn unescaped(s: &str) -> String {
     out
 }
 
-/// Registers `pondra_whole` and `pondra_truncate` in a session (`engine.rs`), for plans that name them.
+/// Registers `pondra_whole`, `pondra_truncate` and `pondra_nested_text` in a session (`engine.rs`), for plans that name them.
 pub fn register(ctx: &SessionContext) {
     for f in WHOLE.iter() {
         ctx.register_udf(f.as_ref().clone());
@@ -383,7 +562,8 @@ pub fn register(ctx: &SessionContext) {
 /// Puts `pondra_whole` in every cast (and `TRY_CAST`) of a decimal with places or a float to an
 /// integer. It runs after type coercion, so the casts coercion
 /// adds round too. `arrow_cast(x, 'Int64')` becomes the cast it stands for here (the optimizer's
-/// simplifier would make it one later, past this rule). A fixed-size list cast to text is cast as a list first (`listed`).
+/// simplifier would make it one later, past this rule). A list, a struct or a map cast to text is a cast of its
+/// `pondra_nested_text` (`listed`).
 #[derive(Debug)]
 pub struct Rounds;
 
@@ -439,19 +619,21 @@ fn to_text(e: &Expr) -> bool {
     }
 }
 
-/// A fixed-size list cast to text (a `VECTOR(3)`'s `v::text`) as a cast of the list it is: Arrow casts a list to its text
-/// (`[1.0, 2.0, 3.0]`), and refuses a fixed-size one (one of size 1 it casts as its one value).
+/// A list, a struct or a map cast to text (a `VECTOR(3)`'s `v::text` too) as a cast of its `pondra_nested_text`: Arrow
+/// writes a list's NULL as nothing, refuses a struct, a map and a fixed-size list (one of size 1 it casts as its one value).
 fn listed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let value = match &e {
         Expr::Cast(c) if to_text(&e) => c.expr.as_ref(),
         Expr::TryCast(c) if to_text(&e) => c.expr.as_ref(),
         _ => return Ok(Transformed::no(e)),
     };
-    let Ok(DataType::FixedSizeList(item, _)) = value.get_type(schema) else { return Ok(Transformed::no(e)) };
-    let list = |v: Expr| Box::new(Expr::Cast(Cast::new(Box::new(v), DataType::List(item))));
+    if !value.get_type(schema).is_ok_and(|t| nested(&t)) {
+        return Ok(Transformed::no(e));
+    }
+    let text = |v: Expr| Box::new(WHOLE[2].call(vec![v]));
     Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(list(*c.expr), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(list(*c.expr), c.field)),
+        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(text(*c.expr), c.field)),
+        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(text(*c.expr), c.field)),
         e => e,
     }))
 }
@@ -593,6 +775,33 @@ mod tests {
         assert_eq!(text.matches("pondra_truncate").count(), 1, "{text}");
         assert_eq!(text.matches("pondra_whole").count(), 0, "{text}");
         assert_eq!(array_value_to_string(ctx.sql(sql).await.unwrap().collect().await.unwrap()[0].column(0), 0).unwrap(), "2");
+    }
+
+    /// A list, a struct and a map cast to text are written as DuckDB writes them: NULL inside as NULL, a struct's names
+    /// quoted, a value quoted where it would read as something else, a fixed-size list as a list; a NULL list stays NULL.
+    #[tokio::test]
+    async fn nested_values_are_written_as_duckdb_writes_them() {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (sql, text) in [
+            ("SELECT [1, NULL]::text", "[1, NULL]"),
+            ("SELECT CAST(named_struct('a', 1, 'b', 'x y') AS VARCHAR)", "{'a': 1, 'b': x y}"),
+            (r"SELECT ['a,b', '', ' x', 'y ', 'NULL', 'it''s', 'a\b', '(', 'é', 'a-b']::text", r"['a,b', '', ' x', 'y ', 'NULL', 'it\'s', 'a\\b', '(', é, a-b]"),
+            ("SELECT named_struct('a', NULL, 'b', [1, 2], 'c', named_struct('d', 'q'))::text", "{'a': NULL, 'b': [1, 2], 'c': {'d': q}}"),
+            ("SELECT [named_struct('a', 1), NULL]::text", "[{'a': 1}, NULL]"),
+            ("SELECT [[NULL, 'a b'], NULL]::text", "[[NULL, a b], NULL]"),
+            ("SELECT TRY_CAST(named_struct('it''s', [1]) AS VARCHAR)", r"{'it\'s': [1]}"),
+            ("SELECT map(['k', 'a,b'], [1, NULL])::text", "{k=1, 'a,b'=NULL}"),
+            ("SELECT CAST(NULL AS INT[])::text", "NULL"),
+        ] {
+            let batches = ctx.sql(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let c = batches[0].column(0);
+            let got = if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() };
+            assert_eq!(got, text, "{sql}");
+        }
+        let rows: ArrayRef = Arc::new(datafusion::arrow::array::ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1), None]), None, Some(vec![]), Some(vec![Some(3)])]).slice(1, 3));
+        let t = nested_text(&rows).unwrap();
+        let t: Vec<Option<&str>> = t.as_string::<i32>().iter().collect();
+        assert_eq!(t, vec![None, Some("[]"), Some("[3]")]);
     }
 
     /// `truncated` cuts the fraction toward zero in each type, keeping the decimal's type, NaN and NULL as
