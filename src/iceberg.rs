@@ -1222,9 +1222,13 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool, history
     };
     let kept = lake.state::<Served>()?;
     // (a load takes only what was written, and writes what wasn't; a plan takes either; a load of its history, only that)
-    let lock = |m: &Mutex<lru::LruCache<String, (i64, bool, bool, Arc<(Published, Value)>)>>| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(table).filter(|(p, w, h, _)| *p == print && (*w || !write) && (*h || !history)).map(|(.., x)| x.clone());
-    if let Some(hit) = lock(&kept.tables) {
-        return Ok(Some((*hit).clone()));
+    let lock = |m: &Mutex<lru::LruCache<String, (i64, bool, bool, Arc<(Published, Value)>)>>| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(table).filter(|(p, w, h, _)| *p == print && (*w || !write) && (*h || !history)).map(|(_, _, h, x)| (*h, x.clone()));
+    if let Some((listed, hit)) = lock(&kept.tables) {
+        let (st, mut out) = (*hit).clone();
+        if listed && !history {
+            refs_only(&mut out["metadata"]); // (a load of refs alone gets the current snapshot, whatever the file lists)
+        }
+        return Ok(Some((st, out)));
     }
     let mk = Making { lake, dir: dir.clone(), here: here.clone(), shape: shape_s, schema, layout, cols: columns(meta), write };
     let mut st = Published { uuid, version: 1, shape, location: here.clone(), rows: (meta.rows_at, meta.purged()), derived: true, ..Default::default() };
@@ -1295,6 +1299,17 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool, history
     let both = Arc::new((st, out));
     kept.tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(table.to_string(), (print, write, history, both.clone()));
     Ok(Some((*both).clone()))
+}
+
+/// A load's metadata as a client that asks for refs alone (`snapshots=refs`) takes it: the snapshot `main` names, as
+/// Iceberg's REST catalogs answer it; its metadata file still lists them all.
+fn refs_only(metadata: &mut Value) {
+    let current = metadata["current-snapshot-id"].clone();
+    for key in ["snapshots", "snapshot-log"] {
+        if let Some(list) = metadata[key].as_array_mut() {
+            list.retain(|s| s["snapshot-id"] == current);
+        }
+    }
 }
 
 /// What a version's inline files hold, as its print and its inline manifest's name take it: each file's path, rows,
@@ -2781,6 +2796,11 @@ mod tests {
         assert_eq!(out["metadata"]["current-snapshot-id"].as_u64(), Some(c));
         let file_of = st.objects.iter().rev().find(|o| o.ends_with(".metadata.json")).unwrap();
         assert!(out["metadata-location"].as_str().unwrap().ends_with(file_of.as_str()) && lake.object(file_of).await.is_ok(), "its metadata written");
+        // (refs again, after its history: the current snapshot alone, from the same answer and file)
+        let (_, refs) = derived(&lake, "t", true, false).await.unwrap().unwrap();
+        let ids = |key: &str| refs["metadata"][key].as_array().unwrap().iter().map(|s| s["snapshot-id"].as_u64()).collect::<Vec<_>>();
+        assert_eq!((ids("snapshots"), ids("snapshot-log")), (vec![Some(c)], vec![Some(c)]));
+        assert_eq!(refs["metadata-location"], out["metadata-location"]);
         for ((_, list), want) in st.snapshots.iter().zip([&first, &second, &third]) {
             let tasks = from_manifests(&lake, &Layout::of(&meta), &lake.object(list).await.unwrap()).await.unwrap();
             assert_eq!(&names(&tasks), want, "{list}");
