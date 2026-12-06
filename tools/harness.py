@@ -14463,6 +14463,16 @@ def agent_branch():
         except Exception as e:
             info["exceptions"].append(f"row doors: {e}"[:300])
 
+        # 8b (12-06 audit L9): its own branch is listed to it, and its names are its branch's there, as SQL places them; a
+        # superuser's stay this database's, the branch left out
+        try:
+            d8b = {who: as_(auth, "SELECT DISTINCT lake FROM pondra.describe('t')") for who, auth in (("bot", bot), ("boss", boss))}
+            info["describe_t"] = d8b
+            checks["as bot, pondra.describe('t') describes its branch's t (bot_agent), as SQL reads t there; a superuser's is this database's"] = \
+                d8b["bot"] == [{"lake": "bot_agent"}] and isinstance(d8b["boss"], list) and len(d8b["boss"]) == 1 and d8b["boss"] != d8b["bot"]
+        except Exception as e:
+            info["exceptions"].append(f"describe: {e}"[:300])
+
         # 9-10: a table bot holds no grant on is unseen; READ ONLY beside WRITES TO BRANCH wins
         try:
             s9, b9 = raw(bot, "SELECT * FROM hidden")
