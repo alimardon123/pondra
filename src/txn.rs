@@ -2116,7 +2116,7 @@ async fn point(l: &Locks<'_>, key: &[String], set_to: &[(String, String)], snaps
 /// holds takes the inserted row. Its new rows come back shaped, each once: the inserted row by `proposed_rows`, and a DO
 /// UPDATE's new version by `shape_new` once the passes are done (its CHECKs meet the row read under the lock, as Postgres's
 /// do). None: SQL works the upsert out (`change`'s planned MERGE).
-async fn upsert_point(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<TableMeta>, m: &crate::change::Merge, p: &crate::change::PointUpsert, snapshot: u64) -> Result<Option<Changed>> {
+async fn upsert_point(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<TableMeta>, m: &crate::change::Merge, p: &crate::change::PointUpsert, snapshot: u64) -> Result<Option<(Changed, crate::rules::Expected)>> {
     let rules = writer.rules();
     let (lake, name, meta) = (&l.app.lake, l.name, l.meta);
     let Some(query) = m.upsert_query() else { return Ok(None) };
@@ -2132,10 +2132,21 @@ async fn upsert_point(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Ar
     })
     .await?;
     let Some((old, mut new)) = done else { return Ok(None) };
-    if !old.is_empty() {
-        shape_new(writer, &mut new).await?; // (a held row's new version, by the SET: a row no one holds takes `inserted`, shaped)
-    }
-    Ok(Some((old, new, at, keys)))
+    let found = match old.is_empty() {
+        false => shape_new(writer, &mut new).await?, // (a held row's new version, by the SET: a row no one holds takes `inserted`, shaped)
+        true => {
+            // (`inserted` was shaped as a proposal: its checks that keep or leave out a row are decided on it as it goes in)
+            let mut found = crate::rules::Expected::default();
+            for b in new.iter_mut().filter(|b| b.num_rows() > 0) {
+                let (rows, f) = writer.rules().decide(name, b.clone(), crate::defaults::base())?;
+                found.add(f)?;
+                *b = rows;
+            }
+            found
+        }
+    };
+    let old = crate::change::kept_back(stored, old, &found)?;
+    Ok(Some(((old, new, at, keys), found)))
 }
 
 /// One pass of `upsert_point` as of commit `at`, under the key's lock: `(old, new)` as `change_one` gives them, with a key no
@@ -2166,8 +2177,9 @@ fn inserted_row(meta: &TableMeta, proposed: &RecordBatch) -> Result<RecordBatch>
 
 /// The rows an UPDATE, DELETE or MERGE changes, with the commit they were read at and the keys they lock: one key's by the
 /// serving path's point read when the statement is an UPDATE of one key (`point`), else by planning (`changing`). The new
-/// versions meet the table's NOT NULL and DEFAULT (invariant 130).
-async fn change(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<TableMeta>, stmt: &Stmt, snapshot: u64, scope: &crate::rights::Scope) -> Result<Changed> {
+/// versions meet the table's NOT NULL and DEFAULT (invariant 130), and its checks that keep or leave out a row, which find what
+/// commits with the change (an old row whose new version they left out stays as it is: `change::kept_back`).
+async fn change(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<TableMeta>, stmt: &Stmt, snapshot: u64, scope: &crate::rights::Scope) -> Result<(Changed, crate::rules::Expected)> {
     let rules = writer.rules();
     // (one key's read without planning: not for a writer a filter on the table's rows holds, whose rows are planned so the
     // filter reads them)
@@ -2175,7 +2187,7 @@ async fn change(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<Tabl
     if let (Stmt::Merge(m), true) = (stmt, whole) {
         if let Some(p) = m.point_upsert(l.name, stored, scope) {
             if let Some(c) = upsert_point(l, writer, stored, m, &p, snapshot).await? {
-                return Ok(c); // (its new rows come shaped: `upsert_point`)
+                return Ok(c); // (its new rows come shaped and decided: `upsert_point`)
             }
         }
     }
@@ -2190,18 +2202,21 @@ async fn change(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<Tabl
         Some(c) => c,
         None => changing(l, rules, stmt, snapshot).await?,
     };
-    shape_new(writer, &mut changed.1).await?; // (every batch of the new rows: as the table holds them)
-    Ok(changed)
+    let found = shape_new(writer, &mut changed.1).await?; // (every batch of the new rows: as the table holds them)
+    changed.0 = crate::change::kept_back(stored, std::mem::take(&mut changed.0), &found)?;
+    Ok((changed, found))
 }
 
-/// A change's new rows as the table holds them: each batch with rows through its writer (`Writer::shape`, `Change`), once.
-async fn shape_new(writer: &crate::writer::Writer, new: &mut [RecordBatch]) -> Result<()> {
+/// A change's new rows as the table holds them: each batch with rows through its writer (`Writer::shape`, `Change`), once; and
+/// what their checks that keep or leave out a row found.
+async fn shape_new(writer: &crate::writer::Writer, new: &mut [RecordBatch]) -> Result<crate::rules::Expected> {
+    let mut found = crate::rules::Expected::default();
     for b in new.iter_mut().filter(|b| b.num_rows() > 0) {
-        let (rows, found) = writer.shape(crate::rules::Rows::Whole(b.clone())).await?.into_parts();
-        found.unreached(writer.table())?; // (a transaction's: carried to its COMMIT next)
+        let (rows, f) = writer.shape(crate::rules::Rows::Whole(b.clone())).await?.into_parts();
+        found.add(f)?;
         *b = rows;
     }
-    Ok(())
+    Ok(found)
 }
 
 /// A statement's writer of `name` (`stored`), as `by` (SQL's own write: its statement's actions, `Ask::Sql`): an INSERT's
@@ -2354,10 +2369,11 @@ pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cra
             (vec![], vec![rows], at, keys)
         }
         None => {
-            let changed = change(&l, &writer, &stored, stmt, snapshot, scope).await?;
+            let (changed, found) = change(&l, &writer, &stored, stmt, snapshot, scope).await?;
             if stored.key_checked() && sets_key(&meta, stmt) {
                 moved_keys(lake, &name, &stored, &changed.0, &changed.1, true).await?; // (at its statement, as Postgres checks it: a SAVEPOINT can roll it back)
             }
+            kept_found(&name, &id, found)?; // (its checks' counts and rows left out, with its rows)
             changed
         }
     };
@@ -2411,7 +2427,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
     }
     let l = Locks { app, name: &name, meta: &meta, owner: owner.to_string(), txn: false, locking: true, committed: true, wait: lock_wait(), taken, scope };
     let writer = statement_writer(app, by, &name, &stored, stmt, false)?;
-    let (old, new, _, _) = change(&l, &writer, &stored, stmt, lake.visible(), scope).await?;
+    let ((old, new, _, _), found) = change(&l, &writer, &stored, stmt, lake.visible(), scope).await?;
     if stored.key_checked() && sets_key(&meta, stmt) {
         moved_keys(lake, &name, &stored, &old, &new, false).await?; // (under its locks, which its new keys are too)
     }
@@ -2431,7 +2447,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
     let out = tally(&old, &new);
     // (the new rows `change` shaped for the table's rules, which these are: the markers go through them too, `rules::with_markers`)
     let rules = stored.rules()?;
-    let Some(rows) = crate::change::upserts_shaped(&stored, &rules, &old, &new)? else {
+    let Some(rows) = crate::change::upserts_shaped(&stored, &rules, &old, &new, found)? else {
         // (no row matched: a MERGE's answer is `change::run`'s, which has no counts; an UPDATE or DELETE's has them)
         return Ok(if upsert { j!({"rows": 0}) } else { j!({"rows": 0, "updated": 0, "deleted": 0, "inserted": 0}) });
     };
@@ -3511,12 +3527,7 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
         for f in c.found.get(name).into_iter().flatten() {
             also.extend(crate::views::table_checked(&stored, name, &producer, &f.expected()?)?);
         }
-        if !also.is_empty() {
-            match p.iter_mut().find(|a| a.table == *name) {
-                Some(a) => a.also = also,
-                None => p.push(crate::log::Append { table: name.clone(), src: crate::log::Src { producer: producer.clone(), seq: 1, prev: None, door: false }, batch: RecordBatch::new_empty(crate::answer::schema(&stored.logical_columns())?), ack: tokio::sync::oneshot::channel().0, placed: None, also }),
-            }
-        }
+        crate::change::carry(&mut p, name, &stored, &producer, also)?;
         pending.extend(p);
     }
     if pending.is_empty() && defined.is_empty() && drops.is_empty() && altered.is_empty() && c.renamed.is_empty() && c.indexes.is_empty() {

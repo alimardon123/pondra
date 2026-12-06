@@ -20,8 +20,9 @@ use futures::{StreamExt, TryStreamExt};
 /// each hold one partition value, which a writer does when the table publishes its spec
 /// (`iceberg::Layout`). Not a bucketed table's (`bucket(n, c)`): a file's footer gives its column's range, which says its
 /// day or its truncated value but not its bucket, so those appends are copied too, split as the table's own writes are
-/// (audit 11-21 M1). (A keyed table's: not yet.)
-pub fn fits_as_written(meta: &TableMeta) -> bool { !meta.mapped() && meta.key.is_empty() && crate::iceberg::Layout::followable(meta) && !bucketed(meta) }
+/// (audit 11-21 M1). (A keyed table's: not yet.) Not a table with checks that keep or leave out a row: its rows are copied
+/// through them (`write::write_files`), so what they find commits with them.
+pub fn fits_as_written(meta: &TableMeta) -> bool { !meta.mapped() && meta.key.is_empty() && crate::iceberg::Layout::followable(meta) && !bucketed(meta) && meta.expect.is_empty() }
 
 /// Is a field of the table's partition spec a bucket?
 fn bucketed(meta: &TableMeta) -> bool {
@@ -274,6 +275,9 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
 /// Whether they went in now (else they were in already).
 pub async fn upserts(lake: &Lake, seq: &crate::log::Sequencer, table: &str, rows: RecordBatch, job: &str) -> Result<bool> {
     use crate::log::{Append, Outcome, Src};
+    if lake.cat.meta(&table_key(table)).await?.is_some_and(|m| !m.expect.is_empty()) {
+        return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT and ON VIOLATION DROP ROW checks don't reach another engine's change to a keyed table yet")));
+    }
     let first = loop {
         if let Some(first) = lake.ids.take(rows.num_rows() as u64) {
             break first;
