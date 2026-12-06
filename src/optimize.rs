@@ -134,6 +134,16 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
 }
 
 /// DataFusion's analyzer rules, with Pondra's before its type coercion.
+/// The analyzer rules an extension adds (the registry's section): each runs just after type coercion, so it reads the plan's
+/// types and the casts coercion made of them (Spark's `sparksql::Zoned`: a marked date or text cast to a TIMESTAMP read in
+/// the session's zone).
+#[derive(Default)]
+pub struct Analyzers(pub Vec<Arc<dyn AnalyzerRule + Send + Sync>>);
+
+impl crate::registry::Section for Analyzers {
+    const NAME: &'static str = "analyzer rules";
+}
+
 pub fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     let mut rules = Analyzer::new().rules;
     let at = rules.iter().position(|r| r.name() == "type_coercion").unwrap_or(0);
@@ -147,6 +157,10 @@ pub fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     rules.insert(0, Arc::new(crate::type_names::SqlNames)); // (first of all: DESCRIBE's rows and information_schema's types by their SQL names)
     let at = rules.iter().position(|r| r.name() == "type_coercion").map_or(0, |i| i.saturating_sub(1)); // (before Quotients, which is just before type coercion)
     rules.insert(at, Arc::new(crate::column_types::sql::Casts)); // (before type coercion: a cast to INET, a string beside one in IN or BETWEEN)
+    let at = rules.iter().position(|r| r.name() == "type_coercion").map_or(rules.len(), |i| i + 1);
+    for rule in crate::registry::get().section::<Analyzers>().0.iter().rev() {
+        rules.insert(at, rule.clone()); // (just after type coercion, in the order they were added: what reads the casts it makes)
+    }
     rules.push(Arc::new(crate::casts::Rounds)); // (after type coercion: the casts it adds round too)
     rules.push(Arc::new(Runnable)); // (after type coercion: a function's simplifier reads its arguments' types)
     rules.push(Arc::new(FoldedCasts)); // (after type coercion, whose casts it folds)
