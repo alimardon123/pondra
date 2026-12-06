@@ -3,16 +3,17 @@
 //! constant's the same way. `Checked` marks each `+`, `-` and `*` the plan's nodes work out as checked (`BinaryExpr`'s
 //! `fail_on_overflow`, which DataFusion's planner never sets: a DECIMAL's product, a date's sum too); `Constants` writes a
 //! constant's that overflows as a call that refuses where it is worked out (`CASE WHEN false THEN …` isn't), before the
-//! simplifier folds it; `sum` is DataFusion's with a BIGINT's checked (`sparksql::sums` is Spark's, in Spark's words).
-use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, BooleanArray, Int64Array};
+//! simplifier folds it; `sum` is DataFusion's (or `fsum`'s) with a BIGINT's added in 128 bits and its answer checked
+//! (`sparksql::sums` is Spark's, in Spark's words).
+use datafusion::arrow::array::{new_null_array, Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Decimal128Array, Int64Array, PrimitiveArray};
 use datafusion::arrow::buffer::NullBuffer;
-use datafusion::arrow::datatypes::{DataType, FieldRef, Int64Type};
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{AggregateFunction, ScalarFunction};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-use datafusion::logical_expr::utils::AggregateOrderSensitivity;
+use datafusion::logical_expr::utils::{format_state_name, AggregateOrderSensitivity};
 use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Documentation, EmitTo, Expr, ExprSchemable, GroupsAccumulator, LogicalPlan, Operator,
     ReversedUDAF, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, SetMonotonicity, Signature, StatisticsArgs, Volatility,
@@ -53,8 +54,9 @@ impl PhysicalOptimizerRule for Checked {
     }
 }
 
-/// `e` with each `+`, `-` and `*` in it checked.
-fn checked(e: &Arc<dyn PhysicalExpr>) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
+/// `e` with each `+`, `-` and `*` in it checked (and for an expression planned outside the physical rules: a MATCH_RECOGNIZE
+/// DEFINE's, a row rule's filter).
+pub(crate) fn checked(e: &Arc<dyn PhysicalExpr>) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     Arc::clone(e).transform_up(|x| match x.downcast_ref::<BinaryExpr>() {
         Some(b) if matches!(b.op(), Operator::Plus | Operator::Minus | Operator::Multiply) => {
             let b = BinaryExpr::new(Arc::clone(b.left()), *b.op(), Arc::clone(b.right())).with_fail_on_overflow(true);
@@ -313,7 +315,10 @@ impl AggregateUDFImpl for CheckedSum {
         self.sum.inner().return_type(types)
     }
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
-        self.sum.inner().state_fields(args) // (a BIGINT's is its sum so far, NULL where there is none: `Sums` keeps that one too)
+        match !args.is_distinct && args.return_type() == &DataType::Int64 {
+            true => Ok(vec![Field::new(format_state_name(args.name, "sum"), WIDE, true).into()]), // (NULL where there is none)
+            false => self.sum.inner().state_fields(args),
+        }
     }
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         match Self::checked(&args) {
@@ -357,122 +362,129 @@ impl AggregateUDFImpl for CheckedSum {
     }
 }
 
-/// One sum (no GROUP BY, or a window's frame): the BIGINTs added, checked, and how many were, for a frame whose rows have
-/// all left it (NULL then, as a sum of none is).
+/// A BIGINT sum's partial state: the sum so far, past BIGINT's range if it must be (only the whole sum is refused).
+const WIDE: DataType = DataType::Decimal128(38, 0);
+
+fn over(words: &'static str) -> datafusion::error::DataFusionError {
+    crate::codes::for_datafusion(crate::codes::coded("22003", words))
+}
+
+/// A BIGINT's values, or partial sums' (`WIDE`), each with whether it is there (not NULL, and kept by the filter).
+fn each<'a, T: ArrowPrimitiveType>(xs: &'a PrimitiveArray<T>, filter: Option<&'a BooleanArray>) -> impl Iterator<Item = Option<i128>> + 'a
+where
+    T::Native: Into<i128>,
+{
+    (0..xs.len()).map(move |r| (xs.is_valid(r) && filter.is_none_or(|f| f.is_valid(r) && f.value(r))).then(|| xs.value(r).into()))
+}
+
+/// One sum (no GROUP BY, or a window's frame): the BIGINTs added in 128 bits, so only an answer past BIGINT's range is
+/// refused, whatever the rows' order, and how many were added, for a frame whose rows have all left it (NULL then, as a
+/// sum of none is).
 #[derive(Debug, Default)]
 struct Total {
     words: &'static str,
-    sum: i64,
+    sum: i128,
     count: u64,
 }
 
 impl Total {
-    fn add(&mut self, xs: &ArrayRef, sign: i64) -> Result<()> {
-        let xs = xs.as_primitive::<Int64Type>();
+    fn add(&mut self, xs: &ArrayRef, sign: i128) {
         let n = (xs.len() - xs.null_count()) as u64;
-        if n == 0 {
-            return Ok(());
-        }
-        let over = || crate::codes::for_datafusion(crate::codes::coded("22003", self.words));
-        let part = datafusion::arrow::compute::sum_checked(xs).map_err(|_| over())?.unwrap_or(0);
-        self.sum = match sign {
-            1 => self.sum.checked_add(part),
-            _ => self.sum.checked_sub(part),
-        }
-        .ok_or_else(over)?;
+        let part: i128 = match xs.data_type() {
+            DataType::Decimal128(..) => each(xs.as_primitive::<Decimal128Type>(), None).flatten().sum(),
+            _ => match datafusion::arrow::compute::sum_checked(xs.as_primitive::<Int64Type>()) {
+                Ok(part) => part.unwrap_or(0).into(), // (the common case: no batch past BIGINT's range on its own)
+                Err(_) => each(xs.as_primitive::<Int64Type>(), None).flatten().sum(),
+            },
+        };
+        self.sum += sign * part;
         self.count = if sign == 1 { self.count + n } else { self.count.saturating_sub(n) };
-        Ok(())
-    }
-    fn value(&self) -> ScalarValue {
-        ScalarValue::Int64((self.count > 0).then_some(self.sum))
     }
 }
 
 impl Accumulator for Total {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        self.add(&values[0], 1)
+        self.add(&values[0], 1);
+        Ok(())
     }
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-        self.add(&states[0], 1) // (each partial sum counts as one: only whether there is any is read)
+        self.add(&states[0], 1); // (each partial sum counts as one: only whether there is any is read)
+        Ok(())
     }
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        self.add(&values[0], -1)
+        self.add(&values[0], -1);
+        Ok(())
     }
     fn supports_retract_batch(&self) -> bool {
         true
     }
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        Ok(vec![self.value()])
+        Ok(vec![ScalarValue::Decimal128((self.count > 0).then_some(self.sum), 38, 0)])
     }
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        Ok(self.value())
+        match self.count {
+            0 => Ok(ScalarValue::Int64(None)),
+            _ => Ok(ScalarValue::Int64(Some(i64::try_from(self.sum).map_err(|_| over(self.words))?))),
+        }
     }
     fn size(&self) -> usize {
         size_of::<Self>()
     }
 }
 
-/// A sum per group, checked: each group's BIGINT so far, and whether it has one.
+/// A sum per group, in 128 bits as `Total`'s: each group's so far, and whether it has one.
 #[derive(Debug, Default)]
 struct Sums {
     words: &'static str,
-    sums: Vec<i64>,
+    sums: Vec<i128>,
     seen: Vec<bool>,
 }
 
 impl Sums {
-    fn add(&mut self, xs: &ArrayRef, groups: &[usize], filter: Option<&BooleanArray>, total: usize) -> Result<()> {
+    fn add(&mut self, xs: &ArrayRef, groups: &[usize], filter: Option<&BooleanArray>, total: usize) {
         self.sums.resize(total, 0);
         self.seen.resize(total, false);
-        let xs = xs.as_primitive::<Int64Type>();
-        let mut over = false;
-        let mut add = |g: usize, x: i64| {
-            let (s, o) = self.sums[g].overflowing_add(x);
-            self.sums[g] = s;
+        let mut add = |g: usize, x: i128| {
+            self.sums[g] += x;
             self.seen[g] = true;
-            over |= o;
         };
-        if xs.null_count() == 0 && filter.is_none() {
-            groups.iter().zip(xs.values().iter()).for_each(|(&g, &x)| add(g, x)); // (no test per row: the common case)
-        } else {
-            for (r, &g) in groups.iter().enumerate() {
-                if !xs.is_null(r) && filter.is_none_or(|f| f.is_valid(r) && f.value(r)) {
-                    add(g, xs.value(r));
-                }
+        match xs.data_type() {
+            DataType::Decimal128(..) => groups.iter().zip(each(xs.as_primitive::<Decimal128Type>(), filter)).for_each(|(&g, x)| x.into_iter().for_each(|x| add(g, x))),
+            _ if xs.null_count() == 0 && filter.is_none() => {
+                groups.iter().zip(xs.as_primitive::<Int64Type>().values().iter()).for_each(|(&g, &x)| add(g, x.into())) // (the common case)
             }
-        }
-        match over {
-            true => Err(crate::codes::for_datafusion(crate::codes::coded("22003", self.words))),
-            false => Ok(()),
+            _ => groups.iter().zip(each(xs.as_primitive::<Int64Type>(), filter)).for_each(|(&g, x)| x.into_iter().for_each(|x| add(g, x))),
         }
     }
 }
 
 impl GroupsAccumulator for Sums {
     fn update_batch(&mut self, values: &[ArrayRef], groups: &[usize], filter: Option<&BooleanArray>, total: usize) -> Result<()> {
-        self.add(&values[0], groups, filter, total)
+        self.add(&values[0], groups, filter, total);
+        Ok(())
     }
     fn merge_batch(&mut self, states: &[ArrayRef], groups: &[usize], total: usize) -> Result<()> {
-        self.add(&states[0], groups, None, total)
+        self.add(&states[0], groups, None, total);
+        Ok(())
     }
     /// Each row its own group's state (a partial aggregate that stops grouping): its BIGINT, NULL where the filter drops it.
     fn convert_to_state(&self, values: &[ArrayRef], filter: Option<&BooleanArray>) -> Result<Vec<ArrayRef>> {
-        use datafusion::arrow::compute::{not, nullif, prep_null_mask_filter};
-        Ok(vec![match filter {
-            None => values[0].clone(),
-            Some(f) => nullif(&values[0], &not(&prep_null_mask_filter(f))?)?,
-        }])
+        let wide: Decimal128Array = each(values[0].as_primitive::<Int64Type>(), filter).collect();
+        Ok(vec![Arc::new(wide.with_precision_and_scale(38, 0)?)])
     }
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
         let sums = emit_to.take_needed(&mut self.sums);
         let seen = emit_to.take_needed(&mut self.seen);
+        let sums = sums.into_iter().map(i64::try_from).collect::<std::result::Result<Vec<i64>, _>>().map_err(|_| over(self.words))?;
         Ok(Arc::new(Int64Array::new(sums.into(), Some(NullBuffer::from(seen)))))
     }
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
-        Ok(vec![self.evaluate(emit_to)?])
+        let sums = emit_to.take_needed(&mut self.sums);
+        let seen = emit_to.take_needed(&mut self.seen);
+        Ok(vec![Arc::new(Decimal128Array::new(sums.into(), Some(NullBuffer::from(seen))).with_precision_and_scale(38, 0)?)])
     }
     fn size(&self) -> usize {
-        self.sums.capacity() * size_of::<i64>() + self.seen.capacity()
+        self.sums.capacity() * size_of::<i128>() + self.seen.capacity()
     }
 }
 
@@ -495,7 +507,7 @@ mod tests {
         Ok(batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| b.columns().iter().map(|c| text(c.as_ref(), r)).collect::<Vec<_>>().join(","))).collect())
     }
 
-    /// Past a whole number's range, `+`, `-`, `*` and `sum` refuse (22003), where DataFusion's wrapped round: in each node
+    /// Past a whole number's range, `+`, `-`, `*` and a sum's answer refuse (22003), where DataFusion's wrapped round: in each node
     /// that works them out, and in a constant the simplifier would have folded. Floats, DECIMALs and answers in range are
     /// as they were, and a constant's overflow where it isn't worked out (`CASE WHEN false`) is not refused.
     #[tokio::test]
@@ -526,6 +538,10 @@ mod tests {
             (format!("SELECT x - 1, i - 1, k * 3 FROM {big}"), "9223372036854775806,2147483646,3"),
             ("SELECT CASE WHEN k > 1 THEN 9223372036854775807 + 1 ELSE 0 END FROM (VALUES (1)) v(k)".to_string(), "0"),
             ("SELECT 1 + 2, sum(x), sum(x + 1) FROM (VALUES (1), (2)) v(x)".to_string(), "3,3,5"),
+            // (a sum past BIGINT's range on its way that ends in it answers, in any order: only the answer is checked)
+            ("SELECT sum(x) FROM (VALUES (9223372036854775807), (1), (-5)) v(x)".to_string(), "9223372036854775803"),
+            ("SELECT k, sum(x) FROM (VALUES (1, 9223372036854775807), (1, 1), (1, -5)) v(k, x) GROUP BY k".to_string(), "1,9223372036854775803"),
+            ("SELECT max(s) FROM (SELECT sum(x) OVER () AS s FROM (VALUES (9223372036854775807), (1), (-5)) v(x))".to_string(), "9223372036854775803"),
             ("SELECT x * 10 > 1e308 FROM (VALUES (CAST(1e308 AS DOUBLE))) v(x)".to_string(), "true"),
             ("SELECT sum(p * (1 - d)) FROM (VALUES (CAST(10.50 AS DECIMAL(15, 2)), CAST(0.10 AS DECIMAL(15, 2)))) v(p, d)".to_string(), "9.4500"),
         ] {
