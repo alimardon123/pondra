@@ -1675,7 +1675,26 @@ class DataFrame:
 
     # aggregations
     def groupBy(self, *cols):
-        return GroupedData(self, self._bound(_cols(cols)))
+        keys = self._bound(_cols(cols))
+        windows = [k for k in keys if k.sql.startswith(_TIME_WINDOWS)]
+        if len(windows) > 1:
+            raise errors.AnalysisException("Multiple time/session window expressions would result in a cartesian product of rows, "
+                                           "therefore they are currently not supported.", "0A000")
+        return self._windowed(keys, windows[0]) if windows else GroupedData(self, keys)
+
+    def _windowed(self, keys, w):
+        """groupBy over a time window (F.window, F.session_window), as Spark plans it and Spark SQL's turn writes it: the frame
+        with the window as a column of its own, then grouped by that column. F.window's is a row for each window a time falls
+        in (`spark_windows`); F.session_window's each row's session once the sessions of its group by the other keys are
+        merged (`spark_sessions`), and the rows without one left out."""
+        others = [k for k in keys if k is not w]
+        if w.sql.startswith(_TIME_WINDOWS[1]):
+            part = ", ".join(self._group_sql(k) for k in others)
+            made = Column(f"spark_sessions({w.sql[len(_TIME_WINDOWS[1]):-2]}) OVER ({'PARTITION BY ' + part if part else ''})", w._name)
+            framed = self.select("*", made).where(Column(f"{_name_sql(w._name)} IS NOT NULL", "kept"))
+        else:
+            framed = self.select("*", w)
+        return GroupedData(framed, [Column(_name_sql(w._name), w._name) if k is w else Column(self._group_sql(k), k._name) for k in keys])
 
     groupby = groupBy
 
@@ -1975,6 +1994,10 @@ def _resql(c, sql):
     out = copy.copy(c)
     out.sql = sql
     return out
+
+
+# The SQL of F.window's and F.session_window's columns (`functions.window`), which groupBy groups by as Spark does.
+_TIME_WINDOWS = ("unnest(spark_windows(", "unnest(spark_session_window(")
 
 
 class GroupedData:
