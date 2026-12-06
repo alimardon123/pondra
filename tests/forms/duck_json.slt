@@ -108,3 +108,60 @@ query T
 SELECT json_set(NULL, '$.a', '1')
 ----
 NULL
+
+query T
+SELECT from_json('{"a":1,"b":"x"}', '{"a":"INTEGER","b":"VARCHAR"}')::text
+----
+{'a': 1, 'b': x}
+
+query T
+SELECT json_transform('{"o":{"p":[1,2,3],"q":true}}', '{"o":{"p":["BIGINT"],"q":"BOOLEAN"}}')::text
+----
+{'o': {'p': [1, 2, 3], 'q': true}}
+
+query T
+SELECT from_json('[1,2,"3",null,4.0]', '["BIGINT"]')::text
+----
+[1, 2, 3, NULL, 4]
+
+query T
+SELECT from_json('{"b":1}', '{"a":"INTEGER","b":"INTEGER"}')::text
+----
+{'a': NULL, 'b': 1}
+
+query T
+SELECT from_json('{"a":"x","c":1.5}', '{"a":"INTEGER","c":"INTEGER"}')::text
+----
+{'a': NULL, 'c': 2}
+
+query T
+SELECT from_json('{"a":"2024-01-02"}', '{"a":"DATE"}')::text
+----
+{'a': 2024-01-02}
+
+query T
+SELECT from_json(NULL, '{"a":"INTEGER"}')::text
+----
+NULL
+
+statement error 22023
+SELECT from_json('{"a":1}', '{"a":"FOO"}')
+
+# The strict forms (DuckDB's): a key the structure lacks is left out, a number's fraction rounds; a key the document
+# lacks, or a value that won't cast, is refused where from_json answers NULL
+query T
+SELECT from_json_strict('{"a":1.5,"c":2}', '{"a":"INTEGER"}')::text
+----
+{'a': 2}
+
+statement error 22023
+SELECT json_transform_strict('{"a":1}', '{"a":"INTEGER","b":"VARCHAR"}')
+
+statement error 22P02
+SELECT from_json_strict('{"a":"x"}', '{"a":"INTEGER"}')
+
+# json_group_structure: the structure of a group's values (a text value is VARCHAR, as a VARCHAR column's is in DuckDB)
+query TT
+SELECT json_group_structure(j), (SELECT json_group_structure(x) FROM (VALUES (1), (2)) w(x)) FROM (VALUES ('{"a":1}'), ('x')) v(j)
+----
+"VARCHAR" "UBIGINT"
