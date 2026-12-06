@@ -12244,6 +12244,22 @@ def server():
         "open_iceberg": _raises_text(lambda: call(port, "GET", "/db/lake/v1/namespaces/hr/tables")),
         "open_lists": at("lake", "SELECT name FROM pondra.tables ORDER BY name"),
     }
+    # (12-06 audit M5: a row door into another database's table asks a grant naming it, as SQL does; it asked only that the
+    # database opens to the caller, so bob's ON ALL TABLES of hr appended to lake.notes)
+    seen["bob_append"] = _raises_text(lambda: call(port, "POST", "/db/hr/append/lake.notes", b'{"text": "bob appended"}\n', headers={"Authorization": "Basic " + base64.b64encode(bob.encode()).decode()}))
+    seen["bob_appended"] = at("lake", "SELECT count(*) AS n FROM notes WHERE text = 'bob appended'")
+    checks["a row door into another database's table asks a grant naming it, as SQL does: bob's /append into lake.notes is refused, nothing lands (12-06 audit M5)"] = \
+        "GRANT INSERT ON lake.notes" in str(seen["bob_append"]) and seen["bob_appended"] == [{"n": 0}]
+    # (12-06 audit H3: a row door's batch into another database's table that a GROUP BY view joins went around that
+    # database's leader's check, so the view missed its rows; refused by name now, and nothing lands)
+    for q in ["CREATE TABLE dim (k INT, name TEXT)", "CREATE TABLE facts (k INT, v INT)", "INSERT INTO dim VALUES (1, 'one')",
+              "CREATE MATERIALIZED VIEW by_name AS SELECT d.name, sum(f.v) AS v FROM facts f JOIN dim d ON f.k = d.k GROUP BY d.name"]:
+        at("lake", q)
+    until(lambda: at("hr", "SELECT count(*) AS n FROM lake.dim", boss), [{"n": 1}], 15)  # (hr's view of lake follows its catalog)
+    seen["dim_append"] = _raises_text(lambda: call(port, "POST", "/db/hr/append/lake.dim", b'{"k": 2, "name": "two"}\n', headers={"Authorization": "Basic " + base64.b64encode(boss.encode()).decode()}))
+    seen["dim_rows"] = at("lake", "SELECT count(*) AS n FROM dim")
+    checks["a row door's rows into another database's table a GROUP BY view joins are refused by name (0A000), not committed around its view (12-06 audit H3)"] = \
+        "GROUP BY views that join it" in seen["dim_append"] and seen["dim_rows"] == [{"n": 1}]
     at("sales", "CREATE USER sam PASSWORD 'sam-password-1' SUPERUSER")
     until(lambda: str(at("sales", "SELECT 1 AS x")).startswith("ERROR 401"), True, 15)
     seen["boss_locked"] = until(lambda: str(at("hr", "SELECT amount FROM sales.orders", boss)).startswith("ERROR"), True, 15) and at("hr", "SELECT amount FROM sales.orders", boss)
