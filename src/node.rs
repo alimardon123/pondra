@@ -2123,11 +2123,12 @@ mod tests {
     }
 
     /// The records of who reads what (`ddl::depends_hook`) say what a scan of every view, stored view and task says
-    /// (`ddl::readers_scanned`), after each statement that makes, moves, replaces or drops a reader. (Here, with the node: a
-    /// task made as its server makes one, `tasks::create`.)
+    /// (`ddl::readers_scanned`), after each statement that makes, moves, replaces or drops a reader; and every `dep/` record,
+    /// `dep/%task/` and `dep/%fn/` and `writes` too, is what a scan of the entries derives (`ddl::records_under`). (Here, with
+    /// the node: a task made as its server makes one, `tasks::create`.)
     #[tokio::test]
     async fn the_dependency_records_say_what_a_scan_says() {
-        use crate::ddl::{lake_name, readers, readers_scanned, refusing_readers};
+        use crate::ddl::{lake_name, readers, readers_scanned, records_under, refusing_readers, DEPENDS};
         use serde_json::json as j;
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
@@ -2141,6 +2142,10 @@ mod tests {
                         let got = readers(&lake, name).await.unwrap();
                         assert_eq!(got, readers_scanned(&lake, name).await.unwrap(), "{step}: what reads {name}");
                     }
+                    let (mut kept, mut scanned) = (records_under(&lake, &[DEPENDS.into()], true).await.unwrap(), records_under(&lake, &[DEPENDS.into()], false).await.unwrap());
+                    kept.sort();
+                    scanned.sort();
+                    assert_eq!(kept, scanned, "{step}: every record, as a scan derives it");
                 }
             };
             let run = |sql: String| {
@@ -2198,6 +2203,13 @@ mod tests {
             run("DROP TABLE plain".into()).await; // (accepted with an index, a function and a share reading it, as before)
             run("CREATE MACRO m_call(a) AS (a + 1)".into()).await;
             run("CREATE VIEW calls_m AS SELECT m_call(1) AS y".into()).await;
+            for (step, sql) in [
+                ("a task after a task", "CREATE TASK tail AFTER nightly AS SELECT 1"),
+                ("a materialized view after a task", "CREATE MATERIALIZED VIEW mv_after WITH (refresh = 'full') AFTER nightly AS SELECT x, count(*) AS n FROM t GROUP BY x"),
+            ] {
+                run(sql.to_string()).await;
+                says(step).await;
+            }
             let refused = crate::write::on_node(&app, crate::write::parse("DROP MACRO m_call").unwrap(), None, &node).await.unwrap_err(); // (a view calling it refuses the drop: 2BP01)
             assert_eq!(crate::codes::of(&refused), "2BP01", "{refused:#}");
             marks.abort();
@@ -2259,7 +2271,10 @@ mod tests {
                 assert_eq!(refused("DROP VIEW v").await, ("2BP01", "v is read by view w: DROP VIEW v CASCADE drops them too, or drop them first".into()), "keep {keep}");
                 assert_eq!(refused("DROP MATERIALIZED VIEW mv").await, ("2BP01", "mv is followed by view pv: DROP MATERIALIZED VIEW mv CASCADE drops them too, or drop them first".into()), "keep {keep}");
                 assert_eq!(refused("DROP FUNCTION m").await, ("2BP01", "m is called by view c: DROP FUNCTION m CASCADE drops them too, or drop them first".into()), "keep {keep}");
-                assert_eq!(refused("DROP TASK x").await, ("2BP01", "task y runs after x: drop y first, or make it again without it".into()), "keep {keep}");
+                assert_eq!(refused("DROP TASK x").await, ("2BP01", "x is waited for by task y: drop them first".into()), "keep {keep}");
+                make("CREATE MATERIALIZED VIEW mv_x WITH (refresh = 'full') AFTER x AS SELECT x, count(*) AS n FROM t GROUP BY x").await;
+                assert_eq!(refused("DROP TASK x").await, ("2BP01", "x is waited for by materialized view mv_x, task y: drop them first".into()), "keep {keep}: a materialized view after it too");
+                make("DROP MATERIALIZED VIEW mv_x").await;
                 // (a replace is not a DROP: each object is made again with its readers left as they are)
                 make("CREATE OR REPLACE VIEW v AS SELECT * FROM t WHERE true").await;
                 make("CREATE OR REPLACE MACRO m(a) AS (a + 2)").await;
@@ -2281,6 +2296,106 @@ mod tests {
                 marks.abort();
                 crate::memory_lake::forget_memory(&lake.url);
             }
+        })
+        .await
+    }
+
+    /// An ALTER of a column (DROP, RENAME, TYPE) is refused only by a view that names it (`rules::alter::reads_column`, read as
+    /// `column_readers`), or by a materialized view or task over the table, whatever it names: a view that doesn't name the
+    /// column doesn't stop it (Postgres's rule for a view's column), and a RENAME's new name counts as a column it reads.
+    #[tokio::test]
+    async fn an_alter_of_a_column_is_refused_only_by_a_view_that_names_it() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let refused = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    let e = crate::write::on_node(&app, stmt, None, &node).await.err().unwrap_or_else(|| panic!("{sql}: not refused"));
+                    (crate::codes::of(&e).to_string(), format!("{e:#}"))
+                }
+            };
+            run("CREATE TABLE t (id BIGINT, note VARCHAR, other VARCHAR)").await.unwrap();
+            run("CREATE VIEW v AS SELECT id FROM t").await.unwrap();
+            run("ALTER TABLE t DROP COLUMN note").await.unwrap(); // (v reads no column but id: it goes ahead)
+            run("CREATE VIEW w AS SELECT id, other FROM t").await.unwrap();
+            let (c, said) = refused("ALTER TABLE t RENAME COLUMN other TO o2").await;
+            assert_eq!(c, "0A000", "{said}");
+            assert!(said.contains("t is used by view w,") && !said.contains("view v"), "{said}");
+            run("DROP VIEW w").await.unwrap();
+            run("CREATE TABLE u (id BIGINT, o2 VARCHAR)").await.unwrap();
+            run("CREATE VIEW j AS SELECT t.id, u.o2 FROM t JOIN u ON t.id = u.id").await.unwrap();
+            let (c, said) = refused("ALTER TABLE t RENAME COLUMN other TO o2").await;
+            assert_eq!(c, "0A000", "{said}");
+            assert!(said.contains("t is used by view j,"), "a new name the view reads: {said}");
+            run("DROP VIEW j").await.unwrap();
+            run("CREATE VIEW s AS SELECT * FROM t").await.unwrap();
+            let (c, said) = refused("ALTER TABLE t DROP COLUMN other").await;
+            assert_eq!(c, "2BP01", "{said}");
+            assert!(said.contains("t is used by view s,") && !said.contains("view v"), "{said}");
+            run("DROP VIEW s").await.unwrap();
+            run("CREATE MATERIALIZED VIEW m AS SELECT id FROM t").await.unwrap();
+            let (c, said) = refused("ALTER TABLE t DROP COLUMN other").await;
+            assert_eq!(c, "2BP01", "{said}");
+            assert!(said.contains("materialized view m"), "{said}");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// `EXPLAIN DROP … CASCADE` (M13b) says the drops the DROP would make, deepest first and the object last, and drops none of
+    /// them: a table read by a view read by a materialized view gives three rows, all still there after. A streaming task that
+    /// reads the table refuses it as the DROP does; a schema's CASCADE is 0A000; a role that can't see the view gets 42501 and
+    /// no name of it.
+    #[tokio::test]
+    async fn explain_drop_cascade_says_what_it_would_drop_and_drops_nothing() {
+        use crate::users::{Access, Grant, On};
+        use datafusion::arrow::array::RecordBatch;
+        use datafusion::arrow::util::display::array_value_to_string;
+        // (the rows as text, in their order)
+        fn texts(batches: Vec<RecordBatch>) -> Vec<String> {
+            batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| array_value_to_string(b.column(c), r).unwrap()).collect::<Vec<_>>().join(" "))).collect()
+        }
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            // (as a door runs a statement, `statement::run`: EXPLAIN and DROP alike)
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
+                    anyhow::Ok(crate::statement::whole(ran).await?.rows)
+                }
+            };
+            for sql in ["CREATE TABLE t (x BIGINT)", "CREATE VIEW pv AS SELECT * FROM t", "CREATE MATERIALIZED VIEW m AS SELECT x, count(*) AS n FROM pv GROUP BY x"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let said = texts(run("EXPLAIN DROP TABLE t CASCADE").await.expect("EXPLAIN DROP TABLE t CASCADE"));
+            assert_eq!(said, ["drop DROP MATERIALIZED VIEW \"m\"", "drop DROP VIEW \"pv\"", "drop DROP TABLE t"]);
+            run("SELECT * FROM m").await.expect("m is still there");
+            run("SELECT count(*) FROM t").await.expect("t is still there");
+            // (a streaming task that reads t, which a scheduled one doesn't: the EXPLAIN and the DROP refuse it the same way, and
+            // neither drops anything)
+            crate::tasks::create(&lake, "feed", &serde_json::from_value(serde_json::json!({"source": "t", "target": "feed_out", "sql": "SELECT * FROM t"})).unwrap(), &node.scope).await.unwrap();
+            let (explained, dropped) = (run("EXPLAIN DROP TABLE t CASCADE").await.expect_err("refused"), run("DROP TABLE t CASCADE").await.expect_err("refused"));
+            assert_eq!((crate::codes::of(&explained), format!("{explained:#}")), (crate::codes::of(&dropped), format!("{dropped:#}")));
+            run("DROP TASK feed").await.unwrap();
+            // (a schema's CASCADE is not taken apart: 0A000, as the DROP's own form says)
+            assert_eq!(crate::codes::of(&run("EXPLAIN DROP SCHEMA s CASCADE").await.expect_err("0A000")), "0A000");
+            // (a role granted SELECT on t only sees the table, not the views over it: 42501, naming neither view)
+            let ann = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None }])));
+            let e = crate::routines::explained_drop(&lake, "EXPLAIN DROP TABLE t CASCADE", &ann).await.expect_err("a view it can't see");
+            assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("42501", "t: EXPLAIN DROP lists objects this role can't see".to_string()));
+            // (nothing above dropped anything: pv still reads t, and m still reads pv)
+            run("SELECT * FROM pv").await.expect("pv is still there");
+            run("SELECT * FROM m").await.expect("m is still there");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
         })
         .await
     }
@@ -2323,17 +2438,15 @@ mod tests {
             run("CREATE INDEX ix_t ON t (x)").await;
             run("CREATE SHARE s").await;
             run("ALTER SHARE s ADD TABLE t").await;
-            // (SQL that reads no table is `unparsed` too, as a view or macro that reads none: `m_call` and `calls_m`)
+            // (a macro or view that names no relation (`m_call`, `calls_m`) reads none: only the function it calls)
             let all = [
                 (Some("t"), Some("table"), "m", "function", "reads"),
-                (None, None, "m_call", "function", "unparsed"),
                 (Some("t"), Some("table"), "ix_t", "index", "indexes"),
                 (Some("t"), Some("table"), "mv", "materialized view", "source"),
                 (Some("t"), Some("table"), "s", "share", "shares"),
                 (Some("t"), Some("table"), "feed", "task", "source"),
                 (Some("feed_out"), Some("table"), "feed", "task", "target"), // (a streaming task makes its target)
                 (Some("m_call"), Some("function"), "calls_m", "view", "calls"),
-                (None, None, "calls_m", "view", "unparsed"),
                 (Some("t"), Some("table"), "v", "view", "reads"),
             ];
             let want: Vec<Vec<Option<String>>> = all.into_iter().map(row).collect();
@@ -2352,7 +2465,7 @@ mod tests {
             assert!(lake.cat.records_kept());
             assert_eq!(ask("records", node.scope.clone()).await, want, "a lake that keeps its records: the same rows");
             let ann = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None }])));
-            assert_eq!(ask("ann", ann).await, [all[0], all[1], all[2], all[5]].into_iter().map(row).collect::<Vec<_>>(), "SELECT on t: the macro's read and call, the index on t and the task's source, no view or materialized view, no share, no target she isn't granted");
+            assert_eq!(ask("ann", ann).await, [all[0], all[1], all[4]].into_iter().map(row).collect::<Vec<_>>(), "SELECT on t: the macro's read, the index on t and the task's source, no view or materialized view, no share, no target she isn't granted");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })

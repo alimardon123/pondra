@@ -142,6 +142,9 @@ async fn own(lake: &Lake, sql: &str, scope: &Scope) -> Result<Own> {
     if let Some(q) = crate::explain_view::answer(lake, sql, scope).await? {
         return Ok(Own::Answer(q)); // (`EXPLAIN CREATE MATERIALIZED VIEW …`: how it would be kept, making nothing, M11)
     }
+    if let Some(q) = crate::routines::explained_drop(lake, sql, scope).await? {
+        return Ok(Own::Answer(q)); // (`EXPLAIN DROP … CASCADE`: the drops it would make, dropping nothing, M13b)
+    }
     if let Some(q) = crate::objects::show_create(lake, sql, scope).await? {
         return Ok(Own::Answer(q)); // (`SHOW CREATE TABLE t`: the statements that make it again)
     }

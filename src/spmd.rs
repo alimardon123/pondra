@@ -3085,7 +3085,17 @@ async fn read(lake: &Lake, sql: &str) -> Result<Option<Vec<String>>> {
 /// each, CTE names left out. None for anything that isn't one query. Whether the query can be
 /// split is not decided here but from its plan (`spread`), operator by operator.
 pub fn tables(sql: &str) -> Option<Vec<String>> {
-    use datafusion::sql::sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
+    use datafusion::sql::sqlparser::{ast::Statement, dialect::GenericDialect, parser::Parser};
+    let stmts = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [Statement::Query(_)] = &stmts[..] else { return None };
+    let tables = named(&stmts);
+    (!tables.is_empty()).then_some(tables)
+}
+
+/// Every relation `stmts` name, anywhere in them, once each, CTE names left out (an unquoted part lower-cased, as SQL
+/// resolves it).
+fn named(stmts: &[datafusion::sql::sqlparser::ast::Statement]) -> Vec<String> {
+    use datafusion::sql::sqlparser::ast::*;
     use std::ops::ControlFlow;
     #[derive(Default)]
     struct Names {
@@ -3105,13 +3115,23 @@ pub fn tables(sql: &str) -> Option<Vec<String>> {
             ControlFlow::Continue(())
         }
     }
-    let stmts = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
-    let [stmt @ Statement::Query(_)] = &stmts[..] else { return None };
     let mut names = Names::default();
-    let _ = crate::walk::visit(stmt, &mut names);
+    for stmt in stmts {
+        let _ = crate::walk::visit(stmt, &mut names);
+    }
     let mut seen = std::collections::HashSet::new();
-    let tables: Vec<String> = names.tables.into_iter().filter(|t| !names.ctes.contains(t) && seen.insert(t.clone())).collect();
-    (!tables.is_empty()).then_some(tables)
+    names.tables.iter().filter(|t| !names.ctes.contains(*t) && seen.insert((*t).clone())).cloned().collect()
+}
+
+/// Every relation `sql`'s statements name (`named`): a query's, an INSERT's, an UPDATE's… None when it won't parse, or
+/// when it names none and isn't only queries (a COPY, a CALL, EXECUTE TASK, OPTIMIZE: what those touch isn't in their
+/// relations). A query that names none (`SELECT 1`) is `Some(vec![])`.
+pub fn relations(sql: &str) -> Option<Vec<String>> {
+    use datafusion::sql::sqlparser::{ast::Statement, dialect::GenericDialect, parser::Parser};
+    let stmts = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let queries = !stmts.is_empty() && stmts.iter().all(|s| matches!(s, Statement::Query(_)));
+    let names = named(&stmts);
+    (!names.is_empty() || queries).then_some(names)
 }
 
 // ---------------------------------------------------------------- a node's share of a table
