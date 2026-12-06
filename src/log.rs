@@ -268,6 +268,12 @@ pub enum Outcome {
 
 // ---------------------------------------------------------------- the batcher (every node)
 
+/// Do a table's rows go through its leader's checked append, under the lake's lock (`constraints::queue`), not the log's
+/// plain queue? An enforced UNIQUE's are checked there (`constraints.rs`); a table GROUP BY views join has their groups
+/// worked out again there, as an INSERT's are (M18b2). The one rule: this lake's queue (`Log::queued`) and a row door's
+/// batch into another database's table (`write::flush_there`) both ask it.
+pub fn routed(meta: &TableMeta) -> bool { crate::constraints::checked(meta) || meta.looked_up }
+
 pub struct Append {
     pub table: String,
     pub src: Src,
@@ -465,7 +471,7 @@ impl Log {
                     true => batch,
                     false => crate::rules::checked(&rules, &table, batch, true, crate::defaults::base())?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
                 };
-                if crate::constraints::checked(&m) || m.looked_up {
+                if routed(&m) {
                     // (an enforced UNIQUE: checked on the leader, `constraints.rs`; a table GROUP BY views join: their groups
                     // worked out again there, under the lake's lock, as an INSERT's are: M18b2)
                     return Ok(Either::Right(crate::constraints::queue(self.lake.clone(), table, src, batch)?));

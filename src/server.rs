@@ -136,10 +136,16 @@ async fn list_here(State(app): State<App>, Query(p): Query<HashMap<String, Strin
 
 /// `POST /functions/<name>`: a function this lake has, run by an Arrow Flight server of your own
 /// (see `udf.rs`): `{"flight": "http://host:port", "args": ["Binary"], "returns": "Utf8"}`.
-/// `DELETE /functions/<name>` takes it away; `GET /functions` lists them.
+/// `DELETE /functions/<name>` takes it away; `GET /functions` lists them. The name is a plain word, as an extension's
+/// function's (`text::plain`).
 async fn create_function(State(app): State<App>, Path(name): Path<String>, body: Bytes) -> Result<Json<Value>, E> {
     if let Some(says) = crate::kept::function_named(&name) {
         return Err(E(crate::codes::coded("0A000", says))); // (a name kept free for 1.1, as SQL refuses it: `kept.rs`)
+    }
+    // (one word, as an extension's function: `s.caption(x)` is a dot call, `caption(s, x)`, so a dotted name would never be
+    // called; 12-06 audit L13)
+    if !crate::text::plain(&name) {
+        return Err(E(crate::codes::coded("42602", format!("{name}: a function's name is lower-case letters, digits and _"))));
     }
     let udf: crate::udf::Udf = serde_json::from_slice(&body).map_err(|e| E(anyhow::anyhow!("{e}: {{\"flight\": \"http://host:port\", \"args\": [\"Binary\"], \"returns\": \"Utf8\"}}")))?;
     for t in udf.args.iter().chain([&udf.returns]) {
