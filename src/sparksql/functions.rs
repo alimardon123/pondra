@@ -115,7 +115,7 @@ pub fn spark_functions() -> &'static Spark {
 fn spark_of(ctx: &SessionContext) -> Spark {
     use datafusion::execution::FunctionRegistry;
     let new = |name: &str, aliases: &[String]| std::iter::once(name).chain(aliases.iter().map(String::as_str)).all(|n| ctx.udf(n).is_err() && ctx.udaf(n).is_err() && ctx.udwf(n).is_err());
-    let ours = |n: &str| matches!(n, "monthname" | "url_encode" | "url_decode" | "weekday"); // (Pondra's SQL's are DuckDB's: `April`, `%20`, 0 for Sunday; Spark's `Apr`, `+`, 0 for Monday)
+    let ours = |n: &str| matches!(n, "monthname" | "url_encode" | "url_decode" | "weekday" | "bit_count"); // (Pondra's SQL's are DuckDB's: `April`, `%20`, 0 for Sunday, a TINYINT bit count; Spark's `Apr`, `+`, 0 for Monday, an INT)
     let (scalar, shared): (Vec<_>, Vec<_>) = datafusion_spark::all_default_scalar_functions().into_iter().partition(|f| new(f.name(), f.aliases()) && !ours(f.name()));
     let aggregate = datafusion_spark::all_default_aggregate_functions().into_iter().filter(|f| new(f.name(), f.aliases()));
     let mut names: std::collections::HashMap<String, String> = shared.iter().flat_map(|f| std::iter::once(f.name().to_string()).chain(f.aliases().iter().cloned()).map(|n| (n, format!("spark_{}", f.name())))).collect();
@@ -131,6 +131,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["raise_error", "assert_true"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `raise::SparkRaise`)
     names.insert("sentences".into(), "spark_sentences".into()); // (and this: `sentences::SparkSentences`)
     names.insert("array_intersect".into(), "spark_array_intersect".into()); // (and this: DataFusion's, `add`)
+    names.insert("instr".into(), "strpos".into()); // (and this: strpos, an INTEGER as Spark's is; DuckDB's `instr` is a BIGINT)
     names.extend(["reverse", "decode", "encode", "validate_utf8", "try_validate_utf8", "conv"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`)
     names.extend(super::moments::MOMENTS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `moments::SparkMoment`)
     names.insert("product".into(), "spark_product".into()); // (and this: `moments::SparkProduct`)
