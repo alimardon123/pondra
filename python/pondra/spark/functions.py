@@ -80,7 +80,7 @@ def array_contains(col, value):
     """Whether the array holds `value`. NULL where the array or the value is NULL, and where the array doesn't hold it but has
     a NULL in it (Spark's three-valued answer; the node's is false)."""
     x, v = _col(col), _lit(value)
-    holds_null = f"(array_length(array_intersect({x.sql}, make_array(NULL))) > 0)"
+    holds_null = f"(array_length(spark_array_intersect({x.sql}, make_array(NULL))) > 0)"
     return Column(f"(CASE WHEN {x.sql} IS NULL OR {v.sql} IS NULL THEN NULL WHEN array_contains({x.sql}, {v.sql}) THEN true "
                   f"WHEN {holds_null} THEN NULL ELSE false END)", f"array_contains({x._name}, {v._name})")
 
@@ -1039,7 +1039,7 @@ def _on_date(name, sql=None):
     return lambda c: Column(f"{sql or name}(CAST(CAST({_wall(_col(c).sql)} AS TIMESTAMP) AS DATE))", f"{name}({_col(c)._name})")
 
 
-weekday, monthname = _on_date("weekday"), _on_date("monthname", "spark_monthname")  # (the node's monthname is DuckDB's, April)
+weekday, monthname = _on_date("weekday", "spark_weekday"), _on_date("monthname", "spark_monthname")  # (the node's are DuckDB's: weekday 0 is Sunday, monthname April)
 
 
 def url_encode(str):
@@ -1876,22 +1876,29 @@ def arrays_overlap(a1, a2):
     """Whether the arrays share an element that isn't NULL. Otherwise NULL when both are non-empty and one holds a NULL,
     and false. The node counts two NULLs as the same element, so those are told apart here."""
     x, y = _col(a1), _col(a2)
-    both = f"array_intersect({x.sql}, {y.sql})"  # (distinct, a NULL in it once)
+    both = f"spark_array_intersect({x.sql}, {y.sql})"  # (distinct, a NULL in it once)
     shared = (f"(CASE WHEN array_length({both}) = 0 THEN false WHEN array_length({both}) > 1 THEN true "
               f"ELSE ({both})[1] IS NOT NULL END)")
 
     def holds_null(s):
-        return f"(array_length(array_intersect({s}, make_array(NULL))) > 0)"
+        return f"(array_length(spark_array_intersect({s}, make_array(NULL))) > 0)"
 
     return Column(f"(CASE WHEN {x.sql} IS NULL OR {y.sql} IS NULL THEN NULL WHEN {shared} THEN true "
                   f"WHEN ({holds_null(x.sql)} OR {holds_null(y.sql)}) AND array_length({x.sql}) > 0 AND array_length({y.sql}) > 0 "
                   f"THEN NULL ELSE false END)", f"arrays_overlap({x._name}, {y._name})")
 
 
+def array_intersect(col1, col2):
+    """The elements both arrays hold, each once, a NULL both hold kept once, as Spark's: the node's `spark_array_intersect`
+    (its `array_intersect` is DuckDB's, which leaves NULLs out)."""
+    x, y = _col(col1), _col(col2)
+    return Column(f"spark_array_intersect({x.sql}, {y.sql})", f"array_intersect({x._name}, {y._name})")
+
+
 def flatten(col):
     """The elements of the arrays in an array. NULL where the array is NULL or holds a NULL array (the node drops the NULL)."""
     x = _col(col)
-    return Column(f"(CASE WHEN {x.sql} IS NULL OR array_length(array_intersect({x.sql}, make_array(NULL))) > 0 "
+    return Column(f"(CASE WHEN {x.sql} IS NULL OR array_length(spark_array_intersect({x.sql}, make_array(NULL))) > 0 "
                   f"THEN NULL ELSE flatten({x.sql}) END)", f"flatten({x._name})")
 
 

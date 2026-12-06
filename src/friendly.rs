@@ -10,7 +10,7 @@
 //!   `array_transform(…, x -> …)`, `LAMBDA x: …` as `x -> …`, DuckDB's `PIVOT` and `UNPIVOT` statements as the
 //!   standard's (`reordered`), and `x [NOT] IN [list]` and `x [NOT] GLOB 'pattern'`.
 //! - In the syntax tree (`rewrite`): `FETCH FIRST`, `ORDER BY ALL`, `({…}).a`, `max_by` and
-//!   `arg_max`, `string_split`, `::json`, `json_extract`, `payload->>'$.a'`, `PIVOT`, `UNPIVOT`, `TABLESAMPLE` (which
+//!   `arg_max`, `split`, `::json`, `json_extract`, `payload->>'$.a'`, `PIVOT`, `UNPIVOT`, `TABLESAMPLE` (which
 //!   DataFusion ignored), `COLUMNS(…)`, `* RENAME`, a select's alias in its WHERE.
 //! - Whole statements: `SUMMARIZE` (`summarize`).
 //! - Where a query is planned (`lambdas`): a higher-order function's `x -> …` as a lambda.
@@ -53,7 +53,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
     use crate::passes::{Hook, Parse, Pass, Run};
     let tables = DUCKDB_TYPES.iter().map(|(n, _)| *n).chain(OTHER_TYPES.iter().map(|t| t.name)).chain(crate::dialect_fns::OURS.iter().map(|f| f.name)).chain(TAKES_BYTEA.iter().copied());
     let mut forms = vec![
-        "fetch", "all", "max_by", "min_by", "arg_max", "arg_min", "string_split", "str_split", "json", "jsonb", "json_value", "get_json_object", "tablesample", "sample", "pondra_sample", "pondra_limit_percent", "unnest",
+        "fetch", "all", "max_by", "min_by", "arg_max", "arg_min", "json", "jsonb", "json_value", "get_json_object", "tablesample", "sample", "pondra_sample", "pondra_limit_percent", "unnest",
         "pivot", "unpivot", "rename", "apply", "list_apply", "array_apply", "columns", "filter", "list", "split", "lateral", "strftime", "strptime", "epoch", "regexp_extract", "datediff",
         "date_diff", "dateadd", "date_add", "date_sub", "timestampadd", "timeadd", "group_concat", "array_agg", "iff", "iif", "zeroifnull", "decode", "array_construct", "array_size",
         "object_construct", "isnull", "charindex", "convert", "try_convert", "getdate", "sysdatetime", "eomonth", "datepart", "curdate", "unix_timestamp", "unix_seconds", "timestamp_seconds",
@@ -64,13 +64,13 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "array_aggr", "list_count", "list_min", "list_avg", "list_product", "list_last", "list_string_agg", "fsum", "sumkahan", "kahan_sum", "favg", "age", "struct_insert", "struct_update", "grouping_id",
         "len", "lcase", "ucase", "mid", "locate", "replicate", "square", "truncate", "newid", "generate_uuid", "uuid_string", "startswith", "endswith", "rlike", "editdistance", "editdist3", "to_varchar", "div0", "dayname", "n_unique", "xor", "try", "weighted_avg", "wavg",
         "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last", "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow",
-        "alias", "list_unique", "array_unique", "list_reverse_sort",
+        "alias", "list_unique", "array_unique", "list_reverse_sort", "weekday", "array_intersect",
         "array_reverse_sort", "like_escape", "not_like_escape", "ilike_escape", "not_ilike_escape", "constant_or_null", "datesub", "try_strptime",
-        "dayofweek", "dayofyear", "days_in_month", "make_timestamptz", "current_localtime", "current_localtimestamp", "get_current_time", "get_current_timestamp", "transaction_timestamp", "ago", "add", "subtract", "multiply", "fdiv", "fmod", "from_hex", "generate_subscripts", "regexp_split_to_table", "map_contains_value", "map_contains_entry", "hive_partition_component",
-        "sign", "strlen", "even", "isinf", "isfinite", "prefix", "suffix", "unicode", "ord", "dayofmonth", "weekofyear", "yearweek", "century", "decade", "millennium", "julian",
-        "to_years", "to_months", "to_weeks", "to_days", "to_hours", "to_minutes", "to_seconds", "to_milliseconds", "to_microseconds", "to_decades", "to_centuries", "to_millennia", "epoch_us",
-        "epoch_ns", "geomean", "geometric_mean", "list_sort", "array_sort", "to_base64", "base64", "from_base64", "monthname", "date_part",
-        "list_select", "array_select", "list_where", "array_where", "list_grade_up", "array_grade_up", "grade_up", "json_group_structure",
+        "dayofweek", "dayofyear", "days_in_month", "make_timestamptz", "current_localtime", "current_localtimestamp", "get_current_time", "get_current_timestamp", "transaction_timestamp", "ago", "add", "subtract", "multiply", "fdiv", "fmod", "from_hex", "generate_subscripts", "regexp_split_to_table", "map_contains_value", "map_contains_entry",
+        "hive_partition_component", "sign", "strlen", "even", "prefix", "suffix", "unicode", "ord", "dayofmonth", "weekofyear", "yearweek", "julian",
+        "to_years", "to_months", "to_weeks", "to_days", "to_hours", "to_minutes", "to_seconds", "to_milliseconds", "to_microseconds", "to_decades", "to_centuries", "to_millennia",
+        "geomean", "geometric_mean", "list_sort", "array_sort", "to_base64", "base64", "from_base64", "monthname", "date_part",
+        "list_select", "array_select", "list_where", "array_where", "list_grade_up", "array_grade_up", "grade_up", "json_group_structure", "bin", "encode",
     ];
     forms.extend(tables);
     vec![
@@ -192,7 +192,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|try_strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|datesub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|list_last|list_string_agg|dayofweek|dayofyear|days_in_month|make_timestamptz|current_localtime(?:stamp)?|get_current_time(?:stamp)?|transaction_timestamp|ago|add|subtract|multiply|fdiv|fmod|from_hex|generate_subscripts|regexp_split_to_table|map_contains_(?:value|entry)|hive_partition_component|sign|strlen|even|isinf|isfinite|prefix|suffix|unicode|ord|dayofmonth|weekofyear|yearweek|century|decade|millennium|julian|to_years|to_months|to_weeks|to_days|to_hours|to_minutes|to_seconds|to_milliseconds|to_microseconds|to_decades|to_centuries|to_millennia|epoch_us|epoch_ns|geomean|geometric_mean|list_sort|array_sort|to_base64|base64|from_base64|monthname|date_part|unnest|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|editdist3|alias|list_unique|array_unique|list_reverse_sort|array_reverse_sort|like_escape|not_like_escape|ilike_escape|not_ilike_escape|constant_or_null|to_varchar|div0|dayname|n_unique|list_select|array_select|list_where|array_where|list_grade_up|array_grade_up|grade_up|grouping_id|xor|try|weighted_avg|wavg|argmax|argmin|arg_max_null|arg_min_null|arg_max_nulls_last|arg_min_nulls_last|listagg|count_star|arbitrary|sum_no_overflow|json_group_structure)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|try_strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|datesub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|list_last|list_string_agg|dayofweek|dayofyear|days_in_month|make_timestamptz|current_localtime(?:stamp)?|get_current_time(?:stamp)?|transaction_timestamp|ago|add|subtract|multiply|fdiv|fmod|from_hex|generate_subscripts|regexp_split_to_table|map_contains_(?:value|entry)|hive_partition_component|sign|strlen|even|prefix|suffix|unicode|ord|dayofmonth|weekofyear|yearweek|julian|to_years|to_months|to_weeks|to_days|to_hours|to_minutes|to_seconds|to_milliseconds|to_microseconds|to_decades|to_centuries|to_millennia|geomean|geometric_mean|list_sort|array_sort|to_base64|base64|from_base64|monthname|date_part|unnest|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|editdist3|alias|list_unique|array_unique|list_reverse_sort|array_reverse_sort|like_escape|not_like_escape|ilike_escape|not_ilike_escape|constant_or_null|to_varchar|div0|dayname|n_unique|list_select|array_select|list_where|array_where|list_grade_up|array_grade_up|grade_up|weekday|array_intersect|bin|encode|grouping_id|xor|try|weighted_avg|wavg|argmax|argmin|arg_max_null|arg_min_null|arg_max_nulls_last|arg_min_nulls_last|listagg|count_star|arbitrary|sum_no_overflow|json_group_structure)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -1615,6 +1615,14 @@ impl VisitorMut for Friendly {
                 _ => {}
             }
         }
+        // (DuckDB's `alias(x) AS name`, the whole of a select's item, is the name it is given; inside another call, x's own)
+        for item in s.projection.iter_mut() {
+            if let SelectItem::ExprWithAlias { expr: e @ Expr::Function(_), alias } = item {
+                if matches!(&*e, Expr::Function(f) if function_name(f) == "alias" && args(f).len() == 1 && f.over.is_none()) {
+                    *e = Expr::value(Value::SingleQuotedString(alias.value.clone()));
+                }
+            }
+        }
         self.names.push(s.projection.iter().map(|i| match i {
             SelectItem::UnnamedExpr(e) => Some(e.to_string()),
             _ => None,
@@ -2590,11 +2598,20 @@ fn strftime_codes(f: &str, from: Codes, call: &str) -> Result<String> {
 fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
     Ok(Some(match (name, a.len()) {
         // (each format's codes as chrono's: DuckDB's `%f` is microseconds, SQLite's seconds with milliseconds)
-        ("strftime", 2) => match (string_of(a[0]), string_of(a[1])) {
-            (Some(f), None) if f.contains('%') => format!("to_char({}, {})", a[1], quote(&strftime_codes(f, Sqlite, name)?)),
-            (_, Some(f)) => format!("to_char({}, {})", a[0], quote(&strftime_codes(f, DuckDb, name)?)),
-            _ => format!("to_char({}, {})", a[0], a[1]),
-        },
+        // (a format with no code is its text, as DuckDB writes it: `to_char` would read it as a Postgres template, where
+        // `strftime(d, 'day')` is `sunday`; DuckDB refuses an empty format)
+        ("strftime", 2) => {
+            let (x, chrono) = match (string_of(a[0]), string_of(a[1])) {
+                (_, Some("")) => return Err(crate::codes::coded("22023", format!("{name}: the format is empty"))),
+                (Some(f), None) if f.contains('%') => (a[1], strftime_codes(f, Sqlite, name)?),
+                (_, Some(f)) => (a[0], strftime_codes(f, DuckDb, name)?),
+                _ => return Ok(Some(format!("to_char({}, {})", a[0], a[1]))),
+            };
+            match chrono.contains('%') {
+                true => format!("to_char({x}, {})", quote(&chrono)),
+                false => format!("CASE WHEN ({x}) IS NULL THEN NULL ELSE {} END", quote(&chrono)),
+            }
+        }
         // (a literal format is read by `duck_strptime` (`try_strptime`: NULL where the text doesn't match), which fills the parts
         // a format leaves out; a format that is a column is Postgres's to_timestamp, and try_strptime's must be a literal)
         ("strptime" | "try_strptime", 2) => match string_of(a[1]) {
@@ -2618,12 +2635,13 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                     None => return Ok(None),
                 },
             };
-            let pattern = match string_of(a[1]) {
-                Some(p) => quote(&format!("({p})")), // (the whole match is the first group: the pattern's own come after)
-                None => format!("concat('(', {}, ')')", a[1]),
+            // (a NULL pattern is a NULL answer, as a NULL text is)
+            let (pattern, given) = match string_of(a[1]) {
+                Some(p) => (quote(&format!("({p})")), format!("({}) IS NOT NULL", a[0])), // (the whole match is the first group: the pattern's own come after)
+                None => (format!("('(' || {} || ')')", a[1]), format!("({}) IS NOT NULL AND ({}) IS NOT NULL", a[0], a[1])), // (`||`, as concat would read a NULL as '')
             };
             let flags = flags.map(|f| format!(", {f}")).unwrap_or_default();
-            let at = |g: usize| format!("coalesce(regexp_match({s}, {pattern}{flags})[{g}], CASE WHEN ({s}) IS NOT NULL THEN '' END)", s = a[0]);
+            let at = |g: usize| format!("coalesce(regexp_match({s}, {pattern}{flags})[{g}], CASE WHEN {given} THEN '' END)", s = a[0]);
             let Some(names) = names else { return Ok(Some(at(group as usize))) };
             // (a struct of the groups by those names, each `''` where nothing matches, NULL for a NULL text)
             if let Some(groups) = string_of(a[1]).and_then(|p| regex::Regex::new(p).ok()).map(|r| r.captures_len() - 1) {
@@ -2632,7 +2650,7 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                 }
             }
             let fields: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("{}, {}", quote(n), at(i + 2))).collect();
-            format!("CASE WHEN ({s}) IS NOT NULL THEN named_struct({}) END", fields.join(", "), s = a[0])
+            format!("CASE WHEN {given} THEN named_struct({}) END", fields.join(", "))
         }
         ("date_diff" | "datediff", 3) => {
             let Some(part) = part_word(a[0], name)? else { return Ok(None) };
@@ -2834,7 +2852,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                         false => format!("first_value({x} ORDER BY {order}){only}"),
                     })?);
                 }
-                ("string_split" | "str_split" | "split", 2) => f.name = ObjectName::from(vec![Ident::new("string_to_array")]),
+                ("split", 2) => f.name = ObjectName::from(vec![Ident::new("string_split")]), // (DuckDB's: `dialect_fns`' string_split)
                 // (DuckDB's names for what Pondra's functions do, the call as written otherwise: its ORDER BY, FILTER, OVER)
                 ("first" | "arbitrary", 1) => f.name = ObjectName::from(vec![Ident::new("first_value")]),
                 ("sum_no_overflow", 1) => f.name = ObjectName::from(vec![Ident::new("sum")]),
@@ -4447,11 +4465,15 @@ mod tests {
         };
         assert_eq!(call("strftime(created_at, '%Y-%m-%d')").unwrap(), "to_char(created_at, '%Y-%m-%d')");
         assert_eq!(call("strftime('%Y', created_at)").unwrap(), "to_char(created_at, '%Y')");
+        // (a format with no code is its text, never a Postgres template; an empty one refused, as DuckDB refuses it)
+        assert_eq!(call("strftime(d, 'day')").unwrap(), "CASE WHEN (d) IS NULL THEN NULL ELSE 'day' END");
+        assert_eq!(call("strftime(d, 'Q %%')").unwrap(), "to_char(d, 'Q %%')");
+        assert!(call("strftime(d, '')").unwrap_err().to_string().contains("the format is empty"));
         assert_eq!(call("strptime('01/03/2026', '%d/%m/%Y')").unwrap(), "duck_strptime('01/03/2026', '%d/%m/%Y')");
         assert_eq!(call("epoch(ts)").unwrap(), "date_part('epoch', ts)");
-        assert_eq!(call("split(tags, ',')").unwrap(), "string_to_array(tags, ',')");
+        assert_eq!(call("split(tags, ',')").unwrap(), "string_split(tags, ',')");
         assert_eq!(call("regexp_extract(email, '@(.+)$', 1)").unwrap(), "coalesce(regexp_match(email, '(@(.+)$)')[2], CASE WHEN (email) IS NOT NULL THEN '' END)");
-        assert_eq!(call("regexp_extract(email, p)").unwrap(), "coalesce(regexp_match(email, concat('(', p, ')'))[1], CASE WHEN (email) IS NOT NULL THEN '' END)");
+        assert_eq!(call("regexp_extract(email, p)").unwrap(), "coalesce(regexp_match(email, ('(' || p || ')'))[1], CASE WHEN (email) IS NOT NULL AND (p) IS NOT NULL THEN '' END)");
         // (DuckDB's options in the third place, and its names of groups for a struct)
         assert_eq!(call("regexp_extract(s, '[a-z]', 'i')").unwrap(), "coalesce(regexp_match(s, '([a-z])', 'i')[1], CASE WHEN (s) IS NOT NULL THEN '' END)");
         let named = call("regexp_extract(s, '(\\d+)-(\\d+)', ['y', 'm'], 'i')").unwrap();
@@ -4538,7 +4560,8 @@ mod tests {
         assert_eq!(crate::codes::of(&call("struct_pack(1, b := 'x')").unwrap_err()), "42601");
         assert_eq!(call("count_if(k = 1)").unwrap(), "count(CASE WHEN k = 1 THEN 1 END)");
         assert_eq!(call("isodow(d)").unwrap(), "CAST((CAST(date_part('dow', d) AS BIGINT) + 6) % 7 + 1 AS BIGINT)");
-        assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, concat('\\A(?:', '[pq]', ')\\z'))");
+        assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, '\\A(?:[pq])\\z')");
+        assert_eq!(call("regexp_full_match(y, p, 'i')").unwrap(), "regexp_like(y, '\\A(?:' || (p) || ')\\z', 'i')");
         assert_eq!(call("make_timestamp(1000000)").unwrap(), "to_timestamp_micros(1000000)");
         // (DuckDB's names: their answers are in `tests/forms/duck_names.slt`)
         assert_eq!(call("editdist3(a, b)").unwrap(), "levenshtein(a, b)");
