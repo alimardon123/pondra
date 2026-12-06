@@ -461,6 +461,11 @@ pub struct Folding {
     limits: Limits,
 }
 
+impl Folding {
+    /// The bytes its memories and tables have grown to, which its accumulator counts as its own (audit 12-06 M8).
+    pub fn bytes(&self) -> usize { self.store.data().memory }
+}
+
 impl std::fmt::Debug for Folding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Folding") }
 }
@@ -1054,6 +1059,7 @@ mod tests {
         // another node's partial: 9 and 1 in its one group, merged into our second
         let theirs = f.fold(&mut other, Fold::Update, "geo_mean", &new(1), &[floats(vec![Some(9.0), Some(1.0)])], &UInt32Array::from(vec![0, 0]), Limits::now()).unwrap();
         assert!(kept.is_some() && other.is_some(), "each keeps its instance for its next batch");
+        assert!(kept.as_ref().unwrap().bytes() > 0, "a kept instance's memory is counted");
         let merged = f.fold(&mut kept, Fold::Merge, "geo_mean", &ours, &theirs, &UInt32Array::from(vec![1]), Limits::now()).unwrap();
         let done = f.fold(&mut kept, Fold::Finish, "geo_mean", &merged, &[], &UInt32Array::from(Vec::<u32>::new()), Limits::now()).unwrap();
         let done = done[0].as_any().downcast_ref::<Float64Array>().unwrap();
