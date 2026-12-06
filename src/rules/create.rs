@@ -600,7 +600,7 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
     // CHECKs, named as Postgres names them when they aren't (`rules::check_name`: `{table}_{column}_check`, `{table}_check`),
     // past the names its rules that keep or leave out a row took
     let table = object(&c.name).rsplit('.').next().unwrap_or_default().to_string();
-    let expect: Vec<crate::rules::Expect> = vec![]; // (their words come with step 9 Q1a-3b)
+    let expect = carried(c)?;
     let mut checks: Vec<(String, String)> = vec![];
     let mut check = |name: Option<&ast::Ident>, expr: &ast::Expr| {
         let cond = expr.to_string();
@@ -624,7 +624,9 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
     if let ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o) = &c.table_options {
         for o in o {
             if let ast::SqlOption::KeyValue { key, value } = o {
-                opts.insert(key.value.to_lowercase(), option_text(value));
+                if key.value != CARRIED {
+                    opts.insert(key.value.to_lowercase(), option_text(value));
+                }
             }
         }
     }
@@ -663,6 +665,309 @@ impl Declared {
 /// read it so, by the column's name as the table's columns have it.
 pub fn required(column: &str, not_null: &[String], key: &[String], identity: &BTreeMap<String, Identity>) -> bool {
     not_null.iter().any(|c| c == column) || key.iter().any(|c| c == column) || identity.contains_key(column)
+}
+
+/// The option a CREATE TABLE's parse carries its checks that keep or leave out a row in (`carry`): `write::parse` puts it
+/// there from their words (`listed`), and refuses a statement that writes it itself.
+pub const CARRIED: &str = "expect";
+
+/// `c` carries `expect`, its checks that keep or leave out a row, to `declared` (`CARRIED`).
+pub fn carry(c: &mut ast::CreateTable, expect: &[crate::rules::Expect]) {
+    let o = ast::SqlOption::KeyValue { key: ast::Ident::new(CARRIED), value: ast::Expr::value(ast::Value::SingleQuotedString(serde_json::to_string(expect).unwrap_or_default())) };
+    match &mut c.table_options {
+        ast::CreateTableOptions::With(v) | ast::CreateTableOptions::Options(v) => v.push(o),
+        other => *other = ast::CreateTableOptions::With(vec![o]),
+    }
+}
+
+/// The checks that keep or leave out a row `c` carries (`carry`).
+pub fn carried(c: &ast::CreateTable) -> Result<Vec<crate::rules::Expect>> {
+    let (ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o)) = &c.table_options else { return Ok(vec![]) };
+    match o.iter().find_map(|o| match o {
+        ast::SqlOption::KeyValue { key, value } if key.value == CARRIED => Some(option_text(value)),
+        _ => None,
+    }) {
+        Some(j) => serde_json::from_str(&j).context("a CREATE TABLE's checks"),
+        None => Ok(vec![]),
+    }
+}
+
+/// Does a statement's own text give `CARRIED`, which only `carry` may (`write::parse` refuses it)?
+pub fn carries(c: &ast::CreateTable) -> bool {
+    matches!(&c.table_options, ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o) if o.iter().any(|o| matches!(o, ast::SqlOption::KeyValue { key, .. } if key.value.eq_ignore_ascii_case(CARRIED))))
+}
+
+/// What `listed` reads of a statement's checks that keep or leave out a row: words sqlparser doesn't take.
+#[derive(Debug, PartialEq)]
+pub enum Listed {
+    /// A CREATE TABLE (or an ALTER TABLE … ADD CHECK (…) ON VIOLATION FAIL): the text to parse instead, without them (each
+    /// CHECK given no name named where it stands, so names follow the written order), and them.
+    Text(String, Vec<crate::rules::Expect>),
+    /// `ALTER TABLE t ADD [CONSTRAINT n] EXPECT (…) | CHECK (…) ON VIOLATION DROP ROW`: its table as written, and
+    /// the check (an empty name: its leader names it among the table's, `rules::check_name`).
+    Add { table: String, rule: crate::rules::Expect },
+}
+
+/// A statement's tokens but whitespace and comments, with their bytes: what `listed` and a view's list read.
+pub(crate) struct Words<'a> {
+    sql: &'a str,
+    t: std::sync::Arc<crate::text::Tokens>,
+    solid: Vec<usize>,
+}
+
+impl<'a> Words<'a> {
+    pub(crate) fn of(sql: &'a str) -> Option<Words<'a>> {
+        use datafusion::sql::sqlparser::tokenizer::Token;
+        let t = crate::text::tokens(sql)?;
+        let solid = (0..t.toks.len()).filter(|&i| !matches!(t.toks[i], Token::Whitespace(_))).collect();
+        Some(Words { sql, t, solid })
+    }
+    pub(crate) fn len(&self) -> usize { self.solid.len() }
+    pub(crate) fn token(&self, i: usize) -> Option<&datafusion::sql::sqlparser::tokenizer::Token> { self.solid.get(i).map(|&j| &self.t.toks[j]) }
+    /// Token `i`, an unquoted word, in capitals; "" for anything else.
+    pub(crate) fn word(&self, i: usize) -> String {
+        match self.token(i) {
+            Some(datafusion::sql::sqlparser::tokenizer::Token::Word(w)) if w.quote_style.is_none() => w.value.to_uppercase(),
+            _ => String::new(),
+        }
+    }
+    pub(crate) fn is(&self, i: usize, t: datafusion::sql::sqlparser::tokenizer::Token) -> bool { self.token(i) == Some(&t) }
+    /// Token `i` as a name: unquoted in lower case, quoted as written.
+    pub(crate) fn name(&self, i: usize) -> Option<String> {
+        match self.token(i) {
+            Some(datafusion::sql::sqlparser::tokenizer::Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_lowercase()),
+            Some(datafusion::sql::sqlparser::tokenizer::Token::Word(w)) => Some(w.value.clone()),
+            _ => None,
+        }
+    }
+    pub(crate) fn start(&self, i: usize) -> usize { self.t.start[self.solid[i]] }
+    pub(crate) fn end(&self, i: usize) -> usize { self.t.end[self.solid[i]] }
+    /// Tokens `a` to `b` as written (a token's own Display drops a string's doubled quote, `'it''s'`).
+    pub(crate) fn text(&self, a: usize, b: usize) -> &'a str { &self.sql[self.start(a)..self.end(b)] }
+    /// The `)` closing the `(` at `open`.
+    pub(crate) fn close(&self, open: usize) -> Option<usize> {
+        use datafusion::sql::sqlparser::tokenizer::Token;
+        let mut depth = 0usize;
+        for i in open..self.len() {
+            match self.token(i)? {
+                Token::LParen => depth += 1,
+                Token::RParen if depth == 1 => return Some(i),
+                Token::RParen => depth = depth.checked_sub(1)?,
+                _ => {}
+            }
+        }
+        None
+    }
+    /// The items of the list whose `(` is at `open`, each its first and last token, and the index of its `)`.
+    pub(crate) fn items(&self, open: usize) -> Option<(Vec<(usize, usize)>, usize)> {
+        use datafusion::sql::sqlparser::tokenizer::Token;
+        let close = self.close(open)?;
+        let (mut items, mut from, mut depth) = (vec![], open + 1, 0usize);
+        for i in open + 1..close {
+            match self.token(i)? {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::Comma if depth == 0 => {
+                    items.push((from, i - 1));
+                    from = i + 1;
+                }
+                _ => {}
+            }
+        }
+        items.push((from, close - 1));
+        Some((items.into_iter().filter(|(a, b)| a <= b).collect(), close))
+    }
+}
+
+/// A check as its words are read (`rule_at`): its name if given, what it does, its condition (grouped once,
+/// `grouping::expression`), the tokens it spans, and whether it said ON VIOLATION.
+pub(crate) struct Rule {
+    pub name: Option<String>,
+    pub on: crate::rules::OnViolation,
+    pub check: String,
+    pub span: (usize, usize),
+    pub open: usize,
+    pub said: bool,
+}
+
+/// The check that starts at token `k`: `[CONSTRAINT n] CHECK (…) [ON VIOLATION DROP ROW | FAIL [UPDATE]]` or
+/// `[CONSTRAINT n] EXPECT (…)` (a word `expect` with no `(` after it is a name). None where none starts. EXPECT takes no
+/// ON VIOLATION (42601, M19: his yes 12-02).
+pub(crate) fn rule_at(w: &Words, k: usize) -> Result<Option<Rule>> {
+    use crate::rules::OnViolation;
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    let (name, at) = match w.word(k).as_str() {
+        "CONSTRAINT" => (Some(w.name(k + 1).context("CONSTRAINT <name> CHECK (…)")?), k + 2),
+        _ => (None, k),
+    };
+    let on = match w.word(at).as_str() {
+        "CHECK" => OnViolation::Fail,
+        "EXPECT" if w.is(at + 1, Token::LParen) => OnViolation::Keep,
+        _ => return Ok(None),
+    };
+    let said = w.word(at);
+    ensure!(w.is(at + 1, Token::LParen), "{said} (…): the condition in parentheses");
+    let close = w.close(at + 1).with_context(|| format!("{said} (…): the condition in parentheses"))?;
+    ensure!(close > at + 2, "{said} (…): a condition");
+    let check = crate::grouping::expression(w.text(at + 2, close - 1)).into_owned(); // (grouped once, here: every write runs it)
+    if !(w.word(close + 1) == "ON" && w.word(close + 2) == "VIOLATION") {
+        return Ok(Some(Rule { name, on, check, span: (k, close), open: at, said: false }));
+    }
+    if on == OnViolation::Keep {
+        return Err(crate::codes::coded("42601", "EXPECT (…) should hold: a row that breaks it is kept and counted, and takes no ON VIOLATION. CHECK (…) must hold: write CHECK (…) ON VIOLATION DROP ROW to leave such a row out, or CHECK (…) to fail its write"));
+    }
+    let (on, end) = match (w.word(close + 3).as_str(), w.word(close + 4).as_str()) {
+        ("DROP", "ROW") => (OnViolation::Drop, close + 4),
+        ("FAIL", "UPDATE") => (OnViolation::Fail, close + 4),
+        ("FAIL", _) => (OnViolation::Fail, close + 3),
+        _ => bail!("after {said} (…): ON VIOLATION DROP ROW, or ON VIOLATION FAIL"),
+    };
+    Ok(Some(Rule { name, on, check, span: (k, end), open: at, said: true }))
+}
+
+/// A CREATE TABLE's or an ALTER TABLE … ADD's checks that keep (`EXPECT (…)`) or leave out (`CHECK (…) ON VIOLATION DROP
+/// ROW`) a row, which sqlparser doesn't read: taken out of the text, from the table's list or a column's definition, and
+/// given back (`Listed`). None for every other statement, at the cost of a look at its head and one case-blind scan of its
+/// text for either word.
+pub fn listed(sql: &str) -> Result<Option<Listed>> {
+    use crate::rules::{Expect, OnViolation};
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    let head = crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
+    if !(head.eq_ignore_ascii_case("create") || head.eq_ignore_ascii_case("alter")) || !(crate::text::contains_ci(sql, "expect") || crate::text::contains_ci(sql, "violation")) {
+        return Ok(None);
+    }
+    let Some(w) = Words::of(sql) else { return Ok(None) };
+    let mut i = 0;
+    let skip = |words: &[&str], i: &mut usize| {
+        while words.contains(&w.word(*i).as_str()) {
+            *i += 1;
+        }
+    };
+    if w.word(0) == "ALTER" {
+        // ALTER TABLE [IF EXISTS] [ONLY] t ADD [CONSTRAINT n] …: a check that keeps or leaves out a row, the change itself
+        if w.word(1) != "TABLE" {
+            return Ok(None);
+        }
+        i = 2;
+        if w.word(i) == "IF" && w.word(i + 1) == "EXISTS" {
+            i += 2;
+        }
+        if w.word(i) == "ONLY" {
+            i += 1;
+        }
+        let first = i;
+        i += 1;
+        while w.is(i, Token::Period) {
+            i += 2;
+        }
+        let table = w.text(first, i - 1).to_string();
+        if w.word(i) != "ADD" {
+            return Ok(None);
+        }
+        let Some(r) = rule_at(&w, i + 1)? else { return Ok(None) };
+        if r.on == OnViolation::Fail && !r.said {
+            return Ok(None); // (sqlparser's own: a plain ADD CHECK)
+        }
+        ensure!((r.span.1 + 1..w.len()).all(|j| w.is(j, Token::SemiColon)), "ALTER TABLE {table} ADD … {} (…): one change, the statement's last", w.word(r.open));
+        return Ok(Some(match r.on {
+            OnViolation::Fail => Listed::Text(format!("{}{}", &sql[..w.end(w.close(r.open + 1).unwrap_or(r.span.1))], &sql[w.end(r.span.1)..]), vec![]), // (ON VIOLATION FAIL: a plain CHECK)
+            on => Listed::Add { table, rule: Expect { name: r.name.unwrap_or_default(), check: r.check, on, id: String::new() } },
+        }));
+    }
+    // CREATE [OR REPLACE] [GLOBAL | LOCAL] [TEMP | TEMPORARY | UNLOGGED | TRANSIENT] TABLE [IF NOT EXISTS] t (…)
+    i = 1;
+    skip(&["OR", "REPLACE"], &mut i);
+    skip(&["GLOBAL", "LOCAL"], &mut i);
+    skip(&["TEMP", "TEMPORARY", "UNLOGGED", "TRANSIENT"], &mut i);
+    if w.word(i) != "TABLE" {
+        return Ok(None);
+    }
+    i += 1;
+    if w.word(i) == "IF" && w.word(i + 1) == "NOT" && w.word(i + 2) == "EXISTS" {
+        i += 3;
+    }
+    i += 1;
+    while w.is(i, Token::Period) {
+        i += 2;
+    }
+    let table = w.name(i - 1).unwrap_or_default(); // (its own name, the last part: what a check given no name is named after)
+    if !w.is(i, Token::LParen) {
+        return Ok(None);
+    }
+    let Some((items, close)) = w.items(i) else { return Ok(None) };
+    // Every check in the list, where it stands: a table's item, or within a column's definition (past its name and type)
+    let mut found: Vec<(usize, Rule)> = vec![]; // (its item, the check)
+    let mut given: Vec<String> = vec![]; // (every name a constraint is given: a check given none is named past them)
+    for (n, &(a, b)) in items.iter().enumerate() {
+        if w.word(a) == "CONSTRAINT" {
+            given.extend(w.name(a + 1));
+        }
+        if let Some(r) = rule_at(&w, a)? {
+            if r.span.1 != b && (r.on != OnViolation::Fail || r.said) {
+                bail!("after {} (…): ON VIOLATION DROP ROW, or ON VIOLATION FAIL", w.word(r.open));
+            }
+            found.push((n, r));
+            continue;
+        }
+        if matches!(w.word(a).as_str(), "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "FOREIGN" | "EXCLUDE" | "LIKE" | "INDEX" | "KEY") {
+            continue; // (a table's constraint of another kind)
+        }
+        let mut k = a + 1;
+        while k <= b {
+            if w.word(k) == "CONSTRAINT" {
+                given.extend(w.name(k + 1));
+            }
+            match rule_at(&w, k)? {
+                Some(r) if r.span.1 <= b => {
+                    k = r.span.1 + 1;
+                    found.push((n, r));
+                }
+                _ => k += 1,
+            }
+        }
+    }
+    if !found.iter().any(|(_, r)| r.on != OnViolation::Fail || r.said) {
+        return Ok(None); // (plain CHECKs only: sqlparser's, named by `declared` as here)
+    }
+    // Names, in written order (`rules::check_name`); then each item written again: a check that keeps or leaves out a row
+    // taken out (an item that is one, gone), ON VIOLATION FAIL's words taken off, a plain CHECK given its name where it stands
+    let mut edits: Vec<Vec<(usize, usize, String)>> = vec![vec![]; items.len()]; // (per item: bytes from, to, written instead)
+    let mut gone = vec![false; items.len()];
+    let (mut expect, mut named): (Vec<Expect>, Vec<String>) = (vec![], vec![]);
+    for (n, r) in found {
+        let taken = |c: &str| given.iter().any(|g| g == c) || named.iter().any(|g| g == c);
+        let name = r.name.clone().unwrap_or_else(|| crate::rules::check_name(&table, &r.check, r.on, &taken));
+        named.push(name.clone());
+        match r.on {
+            OnViolation::Fail => {
+                if r.name.is_none() {
+                    edits[n].push((w.start(r.open), w.start(r.open), format!("CONSTRAINT \"{}\" ", name.replace('"', "\"\""))));
+                }
+                if r.said {
+                    let cond = w.close(r.open + 1).unwrap_or(r.span.1);
+                    edits[n].push((w.end(cond), w.end(r.span.1), String::new()));
+                }
+            }
+            on => {
+                match r.span.0 == items[n].0 && r.span.1 == items[n].1 {
+                    true => gone[n] = true,
+                    false => edits[n].push((w.start(r.span.0), w.end(r.span.1), String::new())),
+                }
+                expect.push(Expect { name, check: r.check, on, id: String::new() });
+            }
+        }
+    }
+    let kept: Vec<String> = items.iter().enumerate().filter(|(n, _)| !gone[*n]).map(|(n, &(a, b))| {
+        let (at, mut text) = (w.start(a), w.text(a, b).to_string());
+        let mut e = std::mem::take(&mut edits[n]);
+        e.sort_by_key(|(f, _, _)| std::cmp::Reverse(*f));
+        for (from, to, put) in e {
+            text.replace_range(from - at..to - at, &put);
+        }
+        text
+    }).collect();
+    let rest = format!("{}{}{}", &sql[..w.end(i)], kept.join(", "), &sql[w.start(close)..]);
+    Ok(Some(Listed::Text(rest, expect)))
 }
 
 /// A new table's checks as its leader takes them (`table_def`, whatever door sent its definition): each must hold of one row
@@ -1025,5 +1330,58 @@ mod tests {
         assert!(!same_checks(&spec(named.clone(), serde_json::json!([])), &m), "a check that keeps a row taken out");
         assert!(!same_checks(&spec(serde_json::json!([]), serde_json::to_value(&m.expect).unwrap()), &m), "a CHECK taken out");
         assert!(!same_checks(&spec(named, serde_json::json!([{"name": "big", "check": "a < 10", "on": OnViolation::Drop, "id": ""}])), &m), "what it does changed");
+    }
+
+    /// A table's checks that keep or leave out a row, from their words (`listed`): taken out of the list, a table's item or
+    /// within a column's definition, each named in written order (a plain CHECK where it stands), and carried on the parse to
+    /// `declared`. ON VIOLATION FAIL is a plain CHECK; EXPECT takes no ON VIOLATION (42601).
+    #[test]
+    fn a_tables_checks_are_read_from_their_words() {
+        use crate::rules::{Expect, OnViolation::{Drop, Fail, Keep}};
+        let rule = |name: &str, check: &str, on| Expect { name: name.into(), check: check.into(), on, id: String::new() };
+        let sql = "CREATE TABLE sales.orders (id BIGINT, amount NUMERIC(12,2) CHECK (amount > 0), customer BIGINT,\n  CONSTRAINT has_customer CHECK (customer IS NOT NULL) ON VIOLATION DROP ROW, EXPECT (amount < 10000))";
+        let Some(Listed::Text(rest, expect)) = listed(sql).unwrap() else { panic!("read") };
+        assert_eq!(rest, r#"CREATE TABLE sales.orders (id BIGINT, amount NUMERIC(12,2) CONSTRAINT "orders_amount_check" CHECK (amount > 0), customer BIGINT)"#);
+        assert_eq!(expect, [rule("has_customer", "customer IS NOT NULL", Drop), rule("orders_amount_expect", "amount < 10000", Keep)]);
+        let d = declared(&create(sql)).unwrap();
+        assert_eq!(d.checks, [("orders_amount_check".to_string(), "amount > 0".to_string())]);
+        assert_eq!(d.expect, expect, "carried on the parse");
+        // (a column's, beside its other options; ON VIOLATION FAIL a plain CHECK; names numbered in written order)
+        let d = declared(&create("CREATE TABLE t (a INT CHECK (a > 0) ON VIOLATION DROP ROW NOT NULL, b INT EXPECT (b < 5), CHECK (a < 9) ON VIOLATION FAIL, CHECK (a <> 3))")).unwrap();
+        assert_eq!(d.not_null, ["a"]);
+        assert_eq!(d.expect, [rule("t_a_check", "a > 0", Drop), rule("t_b_expect", "b < 5", Keep)]);
+        assert_eq!(d.checks, [("t_a_check1".to_string(), "a < 9".to_string()), ("t_a_check2".to_string(), "a <> 3".to_string())]);
+        let e = listed("CREATE TABLE t (a INT, CONSTRAINT c EXPECT (a > 0) ON VIOLATION DROP ROW)").unwrap_err();
+        assert_eq!(crate::codes::of(&e), "42601", "{e:#}");
+        assert!(format!("{:#}", listed("CREATE TABLE t (a INT, CHECK (a > 0) ON VIOLATION SKIP)").unwrap_err()).contains("ON VIOLATION DROP ROW, or ON VIOLATION FAIL"));
+        // (none: a column named expect, a statement with neither word, a plain CHECK alone)
+        for sql in ["CREATE TABLE t (expect INT, expected_at TIMESTAMP)", "SELECT 1", "CREATE TABLE t (a INT CHECK (a > 0))", "INSERT INTO t VALUES ('on violation drop row')"] {
+            assert_eq!(listed(sql).unwrap(), None, "{sql}");
+        }
+        assert!(matches!(crate::write::parse("CREATE TABLE t (a INT) WITH (expect = '[]')"), Some(Stmt::Invalid(m)) if m.contains("written in its list")), "a statement's own carrier is refused");
+    }
+
+    /// `ALTER TABLE t ADD [CONSTRAINT n] EXPECT (…) | CHECK (…) ON VIOLATION DROP ROW` is the change itself; ON VIOLATION FAIL
+    /// is a plain ADD CHECK, which sqlparser reads, as one with no ON VIOLATION; a plain one given no name is named by the leader.
+    #[test]
+    fn an_alter_adds_a_tables_check_from_its_words() {
+        use crate::constraints::Change;
+        use crate::rules::{Expect, OnViolation::{Drop, Fail, Keep}};
+        let rule = |name: &str, check: &str, on| Expect { name: name.into(), check: check.into(), on, id: String::new() };
+        let change = |sql: &str| match crate::write::parse(sql) {
+            Some(Stmt::Ddl(d)) => match &d[..] {
+                [crate::ddl::Ddl::Constraint { table, change }] => (table.clone(), change.clone()),
+                _ => panic!("{sql}: not one constraint's change"),
+            },
+            _ => panic!("{sql}: not a DDL"),
+        };
+        assert_eq!(listed("ALTER TABLE s.t ADD CONSTRAINT big EXPECT (a < 50);").unwrap(), Some(Listed::Add { table: "s.t".into(), rule: rule("big", "a < 50", Keep) }));
+        let (table, c) = change(r#"ALTER TABLE s."T" ADD CHECK (a < 1e6) ON VIOLATION DROP ROW"#);
+        assert_eq!(table, "s.T");
+        assert!(matches!(c, Change::AddRule(e) if e == rule("", "a < 1e6", Drop)));
+        assert!(matches!(change("ALTER TABLE t ADD CONSTRAINT p CHECK (a > 0) ON VIOLATION FAIL").1, Change::AddCheck(n, c) if n == "p" && c == "a > 0"));
+        assert!(matches!(change("ALTER TABLE t ADD CHECK (a > 0)").1, Change::AddRule(e) if e == rule("", "a > 0", Fail)));
+        assert_eq!(listed("ALTER TABLE t ADD CHECK (a > 0)").unwrap(), None, "sqlparser's own");
+        assert!(listed("ALTER TABLE t ADD EXPECT (a > 0), ADD COLUMN b INT").is_err(), "one change, the last");
     }
 }

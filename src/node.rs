@@ -4289,6 +4289,40 @@ mod tests {
         .await
     }
 
+    /// A table's checks from their words, through a door's statements: CREATE TABLE with a CHECK, a DROP ROW and an
+    /// EXPECT; its writes meet them; ALTER TABLE … ADD … EXPECT keeps the rows there; a plain ADD CHECK given no name is
+    /// numbered past the names taken (it was refused as "already exists" the second time); a taken name is 42710.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tables_checks_from_their_words_hold_keep_and_count() {
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            in_session(&app, "s", "CREATE TABLE t (a BIGINT CHECK (a <> 13), CHECK (a > 0) ON VIOLATION DROP ROW, EXPECT (a < 100))").await.unwrap();
+            let e = in_session(&app, "s", "INSERT INTO t VALUES (13)").await.expect_err("a CHECK must hold");
+            assert!(format!("{e:#}").contains("violates check constraint \"t_a_check\""), "{e:#}");
+            in_session(&app, "s", "INSERT INTO t VALUES (-1), (5), (500)").await.unwrap();
+            let (rows, counts, _) = findings(&app, "t").await;
+            assert_eq!(rows, j!([{"a": 5}, {"a": 500}]));
+            assert_eq!(counts, j!([{"expectation": "t_a_check1", "n": 1}, {"expectation": "t_a_expect", "n": 1}]));
+            in_session(&app, "s", "ALTER TABLE t ADD CONSTRAINT big EXPECT (a < 50)").await.unwrap(); // (500 stays)
+            in_session(&app, "s", "ALTER TABLE t ADD CHECK (a <> 7)").await.unwrap();
+            in_session(&app, "s", "ALTER TABLE t ADD CHECK (a <> 8)").await.unwrap();
+            let e = in_session(&app, "s", "ALTER TABLE t ADD CONSTRAINT big CHECK (a > 1) ON VIOLATION DROP ROW").await.expect_err("taken");
+            assert!(format!("{e:#}").contains("already exists"), "{e:#}");
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+            assert_eq!(meta.checks.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["t_a_check", "t_a_check2", "t_a_check3"]);
+            assert_eq!(meta.expect.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["t_a_check1", "t_a_expect", "big"]);
+            assert_eq!((findings(&app, "t").await.0), j!([{"a": 5}, {"a": 500}]), "the rows there stay");
+            in_session(&app, "s", "INSERT INTO t VALUES (60)").await.unwrap();
+            let (_, counts, _) = findings(&app, "t").await;
+            assert_eq!(counts, j!([{"expectation": "big", "n": 1}, {"expectation": "t_a_check1", "n": 1}, {"expectation": "t_a_expect", "n": 1}]));
+            let e = in_session(&app, "s", "CREATE TEMP TABLE tt (a INT, EXPECT (a > 0))").await.expect_err("a temporary table's");
+            assert!(format!("{e:#}").contains("temporary table"), "{e:#}");
+            marks.abort();
+        })
+        .await
+    }
+
     /// A bulk insert whose checks changed while its rows were written is refused, and the table holds no rows.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_bulk_insert_whose_checks_changed_meanwhile_is_refused() {

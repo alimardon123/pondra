@@ -751,6 +751,30 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             None => Stmt::Invalid(format!("{e:#}")),
         }),
     }
+    // CREATE TABLE t (…, EXPECT (…), CHECK (…) ON VIOLATION DROP ROW) and ALTER TABLE t ADD …: a table's checks that keep or
+    // leave out a row (step 9 Q1a), which the parser doesn't take: carried on the parsed statement (`rules::create::carry`)
+    use crate::rules::create::Listed;
+    match crate::rules::create::listed(sql) {
+        Ok(Some(Listed::Text(rest, expect))) => {
+            return Some(match parse(&rest) {
+                Some(Stmt::Create(mut c)) => {
+                    crate::rules::create::carry(&mut c, &expect);
+                    Stmt::Create(c)
+                }
+                Some(other) if expect.is_empty() => other, // (ALTER TABLE … ADD CHECK (…) ON VIOLATION FAIL: a plain CHECK)
+                other => other.unwrap_or_else(|| Stmt::Invalid("CREATE TABLE t (…, EXPECT (…), CHECK (…) ON VIOLATION DROP ROW)".into())),
+            });
+        }
+        Ok(Some(Listed::Add { table, rule })) => {
+            let named = Parser::new(&datafusion::sql::sqlparser::dialect::GenericDialect {}).try_with_sql(&table).and_then(|mut p| p.parse_object_name(false));
+            return Some(match named {
+                Ok(name) => Stmt::Ddl(vec![Ddl::Constraint { table: object(&name), change: crate::constraints::Change::AddRule(rule) }]),
+                Err(e) => Stmt::Invalid(format!("ALTER TABLE {table}: {e}")),
+            });
+        }
+        Ok(None) => {}
+        Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
+    }
     if head == "undrop" {
         return Some(undrop(first_word(sql)));
     }
@@ -795,6 +819,8 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Statement::CreateTable(c) if c.location.is_some() || c.file_format.is_some() || c.hive_formats.as_ref().is_some_and(|h| h.location.is_some() || h.storage.is_some() || h.row_format.is_some() || h.serde_properties.is_some()) => {
             Stmt::Refused("0A000", "CREATE TABLE … LOCATION / STORED AS: a lake's tables keep their files in the lake; files elsewhere are CREATE EXTERNAL TABLE t … STORED AS PARQUET LOCATION '…' (a view of them), and a Delta or Iceberg table elsewhere is ATTACH 'url' AS name (TYPE delta | iceberg)".into())
         }
+        // (the checks a table's words give ride on its options, `rules::create::carry`: never the statement's own)
+        Statement::CreateTable(c) if crate::rules::create::carries(&c) => Stmt::Invalid(format!("CREATE TABLE … WITH ({} = …): a table's checks are written in its list: EXPECT (…), CHECK (…) ON VIOLATION DROP ROW", crate::rules::create::CARRIED)),
         Statement::CreateTable(c) => Stmt::Create(Box::new(c)),
         // What a write may say that Pondra doesn't do is refused by name, never read and dropped:
         // INSERT OVERWRITE appended, and RETURNING answered no rows.
@@ -1100,6 +1126,10 @@ async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &cr
     }
     // (what the statement declares, read from its AST alone: `rules/create.rs`, refused in the order a node always has)
     let d = crate::rules::create::declared(c)?;
+    if !d.expect.is_empty() && !c.temporary {
+        // (asked here too: a leader from before would take the definition without them, and its writes past them)
+        crate::format::require(from, crate::format::RULES, "a table's EXPECT or ON VIOLATION DROP ROW checks").await?;
+    }
     if d.keyed() && !columns.iter().any(|(c, _)| c == "_deleted") {
         columns.push(("_deleted".into(), "Boolean".into())); // (so DELETE works; writes leave it out)
     }
@@ -2152,7 +2182,8 @@ fn writes_alone(app: &crate::app::App, query: &str) -> bool {
 /// one), partitions or publishing (nor does the node publish its new tables)?
 fn plain(c: &ast::CreateTable) -> bool {
     let Ok(d) = crate::rules::create::declared(c) else { return false }; // (refused when the table is defined)
-    d.key.is_empty() && d.identity.is_empty() && d.constraints.is_empty() && !d.options.contains_key("partition_by") && d.list("publish").is_none_or(|p| p.is_empty()) && default_publish().is_empty()
+    // (a table with checks that keep or leave out a row is made, then filled: its rows meet them as an INSERT's, Q1a-2b)
+    d.key.is_empty() && d.identity.is_empty() && d.constraints.is_empty() && d.expect.is_empty() && !d.options.contains_key("partition_by") && d.list("publish").is_none_or(|p| p.is_empty()) && default_publish().is_empty()
 }
 
 /// Can a transaction keep `c`, a CREATE TABLE … AS or one `table_def` can't defer, until COMMIT, made under a hidden name
@@ -3193,9 +3224,29 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
             },
         };
         app.settle(&d).await?;
+        breaking(lake, &mut out, &by.scope).await?;
         told(&out);
     }
     Ok(out)
+}
+
+/// An added check that keeps or leaves out a row (`constraints::added_rule`'s `breaking`): how many rows already there break
+/// it, said in a notice to a caller who reads the whole table, counted here, outside the lake's lock. They stay; the table's
+/// checks count the rows written from now on (`pondra.checks`).
+async fn breaking(lake: &Lake, out: &mut Value, scope: &crate::rights::Scope) -> Result<()> {
+    let (Some(cond), Some(table)) = (out["breaking"].as_str(), out["table"].as_str()) else { return Ok(()) };
+    let (table, constraint) = (table.to_string(), out["constraint"].as_str().unwrap_or_default().to_string());
+    if !(scope.whole() || scope.reads_all(&table)) {
+        return Ok(());
+    }
+    let sql = format!("SELECT count(*) AS n FROM {} WHERE {cond}", sql_name(&table));
+    let found = crate::engine::sql(&crate::constraints::every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await?;
+    let n = found.first().and_then(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().map(|a| a.value(0))).unwrap_or(0);
+    if n > 0 {
+        let rows = if n == 1 { "row" } else { "rows" };
+        out["notice"] = j!(format!("constraint \"{constraint}\" of relation \"{table}\": {n} {rows} already there break it; they stay, and the rows written from now on are checked"));
+    }
+    Ok(())
 }
 
 /// One request of a statement, sent as `by_inbox` describes: to the lake it writes (an attached lake's leader, if the name is

@@ -236,6 +236,9 @@ pub enum Change {
     Add(Constraint, bool),      // SQL's column names; true: nothing if one of its name is there (`CREATE UNIQUE INDEX IF NOT EXISTS`)
     AddCheck(String, String),   // name, condition
     Drop { name: String, if_exists: bool },
+    /// A check named or not (an empty name: named here, among the table's, `rules::check_name`): a plain CHECK given no
+    /// name, or one that keeps (EXPECT) or leaves out (ON VIOLATION DROP ROW) a row, which `rules::create::listed` reads.
+    AddRule(crate::rules::Expect),
 }
 
 /// `ALTER TABLE t ADD [CONSTRAINT n] UNIQUE (…) | CHECK (…) | … NOT ENFORCED`, `ALTER TABLE t DROP
@@ -243,9 +246,10 @@ pub enum Change {
 pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Change>> {
     let table = table.rsplit('.').next().unwrap_or(table);
     Some(match op {
-        ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::Check(k), .. } => {
-            Ok(Change::AddCheck(k.name.as_ref().map(crate::text::ident).unwrap_or_else(|| format!("{table}_check")), k.expr.to_string()))
-        }
+        ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::Check(k), .. } => Ok(match &k.name {
+            Some(n) => Change::AddCheck(crate::text::ident(n), k.expr.to_string()),
+            None => Change::AddRule(crate::rules::Expect { name: String::new(), check: k.expr.to_string(), on: crate::rules::OnViolation::Fail, id: String::new() }), // (named by its leader, past the names taken)
+        }),
         ast::AlterTableOperation::AddConstraint { constraint, .. } => match of(constraint, table) {
             Ok(Some(c)) => Ok(Change::Add(c, false)),
             Ok(None) => Err(anyhow::anyhow!("ALTER TABLE … ADD {constraint}: tables take PRIMARY KEY, UNIQUE, CHECK, and FOREIGN KEY said NOT ENFORCED")),
@@ -263,6 +267,21 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
     let mut m: TableMeta = lake.cat.get(&key).await?.ok_or_else(|| anyhow::anyhow!("relation \"{table}\" does not exist"))?;
     ensure!(!crate::sys::hidden(table) && lake.cat.get::<crate::views::View>(&crate::views::view_key(table)).await?.is_none(), "{table} is a view's: a constraint is on a table");
     let taken = |m: &TableMeta, n: &str| m.constraints.iter().any(|c| c.name == n) || m.checks.iter().any(|(c, _)| c == n) || m.expect.iter().any(|e| e.name == n);
+    let change = match change {
+        Change::AddRule(mut e) => {
+            if e.name.is_empty() {
+                e.name = crate::rules::check_name(table.rsplit('.').next().unwrap_or(table), &e.check, e.on, &|n| taken(&m, n)); // (M1)
+            }
+            if taken(&m, &e.name) {
+                return Err(crate::codes::coded("42710", format!("constraint \"{}\" for relation \"{table}\" already exists", e.name)));
+            }
+            match e.on {
+                crate::rules::OnViolation::Fail => Change::AddCheck(e.name, e.check),
+                _ => return added_rule(lake, table, m, e).await,
+            }
+        }
+        other => other,
+    };
     let out = match change {
         Change::Add(c, if_not_exists) => {
             if if_not_exists && taken(&m, &c.name) {
@@ -300,7 +319,11 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             }
             serde_json::json!({"table": table, "constraint": name})
         }
+        Change::AddRule(_) => unreachable!("an AddRule is an AddCheck or added above"),
         Change::AddCheck(name, cond) => {
+            if let Some(e) = crate::rules::not_a_row_rule(&cond) {
+                return Err(e.context(format!("CONSTRAINT {name}")));
+            }
             ensure!(!taken(&m, &name), "constraint \"{name}\" for relation \"{table}\" already exists");
             let sql = format!("SELECT count(*) AS n FROM {} WHERE NOT ({cond})", crate::write::sql_name(table));
             let found = crate::engine::sql(&every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await?;
@@ -324,6 +347,23 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
         }
     };
     lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await?;
+    Ok(out)
+}
+
+/// A check that keeps or leaves out a row (`e`, named) added to `table` (its entry `m`): checked as a new table's are
+/// (`rules::create::rules_of`), given its id, and committed with the tables its findings go to, the lake moved to the format
+/// that knows it first. The rows already there stay: the answer names the condition that counts those that break it
+/// (`breaking`, which the node that ran it says in a notice, outside this lock: `write::ddl_listed`).
+async fn added_rule(lake: &Lake, table: &str, mut m: TableMeta, mut e: crate::rules::Expect) -> Result<serde_json::Value> {
+    let columns: Vec<(String, String)> = m.logical().columns().map(|(c, t)| (c.to_string(), t.to_string())).collect();
+    e.id = String::new(); // (its own, new: added again under its name, it counts from 0)
+    crate::rules::create::rules_of(table, &columns, &m.checks, &m.constraints, std::slice::from_mut(&mut e))?;
+    crate::format::require(lake, crate::format::RULES, "a table's EXPECT or ON VIOLATION DROP ROW checks").await?;
+    let mut puts = crate::views::checked_tables(lake, std::slice::from_ref(&e), m.retention_secs).await?;
+    let out = serde_json::json!({"table": table, "constraint": e.name, "breaking": format!("({}) IS FALSE", e.check)});
+    m.expect.push(e);
+    puts.push((crate::store::table_key(table), crate::store::json(&m)));
+    lake.cat.commit(puts, &[]).await?;
     Ok(out)
 }
 
