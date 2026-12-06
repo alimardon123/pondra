@@ -27,3 +27,10 @@ query T
 SELECT list_distinct([NULL, NULL])::text
 ----
 []
+
+# DuckDB's list_has_all and list_has_any: NULL for a NULL list, a NULL item never matched; list_intersect: [] for a
+# NULL second list, never a NULL item (array_intersect is it, in DuckDB's door); list_resize: a NULL size is 0
+query BBBBTTTTT
+SELECT list_has_all([1, 2], NULL) IS NULL, list_has_all([1], [1, NULL]), list_has_any([1, NULL], [NULL]), list_has_any([1, 2], CAST(NULL AS INT[])) IS NULL, list_intersect([3, 1, 2], NULL)::text, array_sort(list_intersect([3, 1, 2, 2, NULL], [2, 2, NULL, 3]))::text, array_intersect([1, NULL], [NULL, 1])::text, list_resize([3, 1, 2], NULL)::text, list_resize([3, 1, 2], NULL, 9)::text
+----
+true true false true [] [2, 3] [1] [] []

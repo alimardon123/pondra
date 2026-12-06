@@ -273,12 +273,21 @@ FORMS = {
     "quantile_disc and quantile skip NULLs": "SELECT quantile_disc(x, 0.5) AS a, quantile(x, 0.5) AS b, quantile_disc(x, [0.25, 0.75]) AS c, quantile_disc(x, 0.0) AS d, quantile(x, 1.0) AS e FROM (VALUES (1), (2), (3), (4), (NULL)) v(x)",
     "character_length and char_length count characters": "SELECT character_length('héllo') AS a, char_length(NULL) AS b, length('héllo') AS c, character_length('') AS d",
     "error of a NULL is NULL": "SELECT error(NULL) AS a, CASE WHEN id < 0 THEN error('no') ELSE id END AS b FROM u",
+    "strftime of a format with no code is its text": "SELECT strftime(DATE '2024-03-10', 'day') AS a, strftime(TIMESTAMP '2024-03-10 01:02:03', 'Mon %d') AS b, strftime(NULL::DATE, 'abc') AS c, strftime(DATE '2024-03-10', 'YYYY-%m') AS d",
+    "regexp_extract and regexp_full_match of a NULL pattern": "SELECT regexp_extract('abc', NULL) AS a, regexp_extract('abc', NULL::VARCHAR, 1) AS b, regexp_full_match('abc', NULL) AS c, regexp_full_match('abc', NULL::VARCHAR, 'i') AS d, regexp_full_match(y, 'p|q') AS e FROM u",
+    "weekday is Sunday 0": "SELECT weekday(DATE '2024-03-10') AS a, weekday(TIMESTAMP '2024-03-11 05:00:00') AS b, weekday(NULL::DATE) AS c",
+    "alias of a select's whole item": "SELECT alias(id) AS n, upper(alias(y)) AS m, alias(y) FROM u",
+    "string_split and string_split_regex: '' and NULL separators": "SELECT string_split('a,b', '') AS a, split('', ',') AS b, str_split(',a,', ',') AS c, string_split('abc', NULL) AS d, string_split(NULL, ',') AS e, string_split_regex('a  b', ' *') AS f, str_split_regex('abc', NULL) AS g, string_split_regex(',a,', ',') AS h, string_split(y, '') AS i FROM u",
+    "list_has_all, list_has_any, list_intersect, list_resize with NULLs": "SELECT list_has_all([1, 2], NULL) AS a, list_has_all([1], [1, NULL]) AS b, list_has_any([1, NULL], [NULL]) AS c, list_has_any([1, 2], NULL::INT[]) AS d, list_intersect([3, 1, 2], NULL) AS e, list_sort(list_intersect([3, 1, 2, 2, NULL], [2, 2, NULL, 3])) AS f, list_resize([3, 1, 2], NULL) AS g, list_resize([3, 1, 2], NULL, 9) AS h, list_resize(NULL::INT[], 2) AS i, array_intersect([1, NULL], [NULL, 1]) AS j",
+    "equi_width_bins of dates and timestamps, even": "SELECT equi_width_bins(DATE '2024-01-01', DATE '2024-03-02', 4, false) AS a, equi_width_bins(TIMESTAMP '2024-01-01 00:00:07', TIMESTAMP '2024-01-03 05:00:00', 3, false) AS b",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
 # "named" (DuckDB's rows, other columns' names), why). Dates: 2026-12-15 the forms DuckDB's users write most, 2027-01-15
 # the rest, 2027-03-01 what the duckdb2 review put after 1.0, 2027-06-01 where Postgres's meaning is kept on purpose.
 GAPS = {
+    "equi_width_bins of moments, nice": ("SELECT equi_width_bins(DATE '2024-01-05', DATE '2024-01-07', 5, true) AS a", "2027-03-01", "refused", "DuckDB rounds dates' and timestamps' bounds to calendar units of its own choosing, which Pondra doesn't: refused by name (0A000), the even bins (false) answer as DuckDB's"),
+    "string_to_array and regexp_split_to_array keep Postgres's": ("SELECT string_to_array('abc', NULL) AS a, regexp_split_to_array('abc', NULL) AS b, string_to_array('a,b', '') AS c", "2027-06-01", "differs", "Postgres's names keep Postgres's answers (a NULL separator cuts each character, a NULL pattern is NULL, '' keeps the whole text); DuckDB's string_split and string_split_regex answer as DuckDB does"),
     "array_zip and struct_values: a tuple's fields": ("SELECT array_zip([1, 2], ['a', 'b', 'c']) AS a, struct_values({'a': 1, 'b': 'x'}) AS b", "2027-01-15", "differs", "a DuckDB tuple (a struct with no names) is a struct with fields named '1', '2', … here, as list_zip's: an Arrow struct names its fields"),
     "array_distinct keeps one NULL": ("SELECT array_distinct([1, 1, NULL, 2]) AS a", "2027-03-01", "differs", "array_distinct keeps one NULL, as Spark's does (one function serves both); list_distinct leaves it out, as DuckDB 2.0's list_distinct and array_distinct do"),
     "editdist3 and levenshtein count characters": ("SELECT editdist3('héllo', 'hello') AS a, levenshtein('日本', '日') AS b", "2027-03-01", "differs", "an edit is one character, as Postgres's levenshtein counts; DuckDB 2.0 counts bytes ('héllo' to 'hello' is 2 there)"),

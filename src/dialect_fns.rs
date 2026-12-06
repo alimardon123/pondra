@@ -159,7 +159,8 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (DuckDB's names, as the SQL they mean: the dates' by DuckDB's counts, Sunday 0; the clocks; the arithmetic by name, with
         // the operators' own types; DOUBLEs' floor of a quotient and the remainder with the divisor's sign; a hex text, odd
         // length with a 0 in front, as DuckDB reads it)
-        ("dayofweek", 1) => format!("CAST(date_part('dow', {}) AS BIGINT)", a[0]),
+        ("dayofweek" | "weekday", 1) => format!("CAST(date_part('dow', {}) AS BIGINT)", a[0]), // (DuckDB's weekday: 0 is Sunday; Spark's door keeps its own)
+        ("array_intersect", 2) => format!("list_intersect({}, {})", a[0], a[1]), // (DuckDB's: no NULL items; `duck_lists`, where array_intersect stays Spark's)
         ("dayofyear", 1) => format!("CAST(date_part('doy', {}) AS BIGINT)", a[0]),
         ("days_in_month", 1) => format!("CAST(date_part('day', date_trunc('month', {0}) + INTERVAL '1 month' - INTERVAL '1 day') AS BIGINT)", a[0]),
         ("make_timestamptz", 6) => format!("CAST({} AS TIMESTAMP WITH TIME ZONE)", call("make_timestamp", &a[..6])?.unwrap_or_default()),
@@ -260,8 +261,15 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // the seconds with a fraction, or from microseconds since 1970)
         ("isodow", 1) => format!("CAST((CAST(date_part('dow', {}) AS BIGINT) + 6) % 7 + 1 AS BIGINT)", a[0]),
         // (the whole text, `\A` to `\z`: `^` and `$` would be a line's in multi-line mode, 12-05 audit L8)
-        ("regexp_full_match", 2) => format!("regexp_like({}, concat('\\A(?:', {}, ')\\z'))", a[0], a[1]),
-        ("regexp_full_match", 3) => format!("regexp_like({}, concat('\\A(?:', {}, ')\\z'), {})", a[0], a[1], a[2]),
+        // (the pattern anchored at both ends; one that isn't a literal joined with `||`, where `concat` would read a NULL
+        // pattern as '': a NULL pattern is a NULL answer)
+        ("regexp_full_match", 2 | 3) => {
+            let whole = match string(a[1]) {
+                Some(p) => quote(&format!("\\A(?:{p})\\z")),
+                None => format!("'\\A(?:' || ({}) || ')\\z'", a[1]),
+            };
+            format!("regexp_like({}, {whole}{})", a[0], a.get(2).map(|f| format!(", {f}")).unwrap_or_default())
+        }
         ("make_timestamp", 1) => format!("to_timestamp_micros({})", a[0]),
         ("make_timestamp", 6) => format!(
             "(CAST(make_date({}, {}, {}) AS TIMESTAMP) + CAST({} AS BIGINT) * INTERVAL '1 hour' + CAST({} AS BIGINT) * INTERVAL '1 minute' + CAST(round(CAST({} AS DOUBLE) * 1000000) AS BIGINT) * INTERVAL '1 microsecond')",
@@ -654,7 +662,9 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(divide::safe_divide());
     ctx.register_udf(duck::len());
     ctx.register_udf(duck::epoch_ms());
-    ctx.register_udf(duck::split_regex());
+    for how in [duck::How::Text, duck::How::Regex, duck::How::Postgres] {
+        ctx.register_udf(duck::split(how));
+    }
     ctx.register_udf(duck::age());
     ctx.register_udaf(duck::product());
     ctx.register_udaf(duck::histogram());
@@ -678,7 +688,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
 }
 
 /// DuckDB's functions that its arguments' types decide (`len`, a list's or a string's; `epoch_ms`, both ways), or that DataFusion hasn't:
-/// `string_split_regex` (Postgres's `regexp_split_to_array`) and the aggregates `product`, `histogram`, `skewness`, `kurtosis`,
+/// `string_split`, `string_split_regex` and Postgres's `regexp_split_to_array` (`split`), and the aggregates `product`, `histogram`, `skewness`, `kurtosis`,
 /// `kurtosis_pop` and `entropy`.
 mod duck {
     use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, ListBuilder, MapArray, StringBuilder, StructArray, UInt64Array};
@@ -697,8 +707,33 @@ mod duck {
 
     pub(super) fn epoch_ms() -> ScalarUDF { ScalarUDF::new_from_impl(EpochMs(Signature::any(1, Volatility::Immutable))) }
 
-    pub(super) fn split_regex() -> ScalarUDF {
-        ScalarUDF::new_from_impl(SplitRegex(Signature::string(2, Volatility::Immutable), vec!["regexp_split_to_array".into(), "str_split_regex".into()]))
+    /// Which cut a split makes: DuckDB's `string_split` cuts at a text, DuckDB's `string_split_regex` at a pattern's matches,
+    /// and Postgres's `regexp_split_to_array` at a pattern's matches as Postgres cuts them.
+    #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
+    pub(super) enum How {
+        Text,
+        Regex,
+        Postgres,
+    }
+
+    impl How {
+        fn name(self) -> &'static str {
+            match self {
+                How::Text => "string_split",
+                How::Regex => "string_split_regex",
+                How::Postgres => "regexp_split_to_array",
+            }
+        }
+    }
+
+    /// The split `how` makes, as a function, with DuckDB's short name for it (`str_split`, `str_split_regex`).
+    pub(super) fn split(how: How) -> ScalarUDF {
+        let aliases = match how {
+            How::Text => vec!["str_split".to_string()],
+            How::Regex => vec!["str_split_regex".to_string()],
+            How::Postgres => vec![],
+        };
+        ScalarUDF::new_from_impl(Split { how, signature: Signature::string(2, Volatility::Immutable), aliases })
     }
 
     pub(super) fn histogram() -> AggregateUDF { AggregateUDF::from(Histogram(Signature::any(1, Volatility::Immutable))) }
@@ -746,37 +781,52 @@ mod duck {
         }
     }
 
-    /// `string_split_regex(s, pattern)`: `s` cut at each match of the pattern, a list of the pieces.
+    /// `string_split(s, sep)`, `string_split_regex(s, pattern)` or `regexp_split_to_array(s, pattern)` (see `How`): `s` cut
+    /// into a list of the pieces. A NULL `s` gives a NULL. A NULL separator or pattern gives `s` whole, as DuckDB's splits
+    /// do, or a NULL, as Postgres's does.
     #[derive(Debug, PartialEq, Eq, Hash)]
-    struct SplitRegex(Signature, Vec<String>);
+    struct Split {
+        how: How,
+        signature: Signature,
+        aliases: Vec<String>,
+    }
 
-    impl ScalarUDFImpl for SplitRegex {
-        fn name(&self) -> &str { "string_split_regex" }
-        fn aliases(&self) -> &[String] { &self.1 }
-        fn signature(&self) -> &Signature { &self.0 }
+    impl ScalarUDFImpl for Split {
+        fn name(&self) -> &str { self.how.name() }
+        fn aliases(&self) -> &[String] { &self.aliases }
+        fn signature(&self) -> &Signature { &self.signature }
         fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)))) }
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
             let one_row = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-            let [s, p] = &args.args[..] else { return exec_err!("string_split_regex takes a string and a pattern") };
+            let [s, p] = &args.args[..] else { return exec_err!("{} takes a string and a pattern", self.name()) };
             let (s, p) = (s.cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?, p.cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?);
             let (s, p) = (s.as_string::<i32>(), p.as_string::<i32>());
             let mut out = ListBuilder::new(StringBuilder::new());
             let mut compiled: Option<(String, regex::Regex)> = None; // (the last row's pattern, compiled once for rows that share it)
             for i in 0..s.len() {
-                if s.is_null(i) || p.is_null(i) {
+                if s.is_null(i) || (p.is_null(i) && self.how == How::Postgres) {
                     out.append(false);
                     continue;
                 }
-                let pattern = p.value(i);
-                let re = match compiled.take() {
-                    Some((q, re)) if q == pattern => re,
-                    _ => regex::Regex::new(pattern).map_err(|e| DataFusionError::Execution(format!("string_split_regex: the pattern {pattern:?}: {e}")))?,
+                let text = s.value(i);
+                let pattern = (!p.is_null(i)).then(|| p.value(i)); // (None: DuckDB's splits keep the whole string)
+                let cut = match (self.how, pattern) {
+                    (How::Text, _) => split_text(text, pattern),
+                    (_, None) => vec![text],
+                    (_, Some(pattern)) => {
+                        let re = match compiled.take() {
+                            Some((q, re)) if q == pattern => re,
+                            _ => regex::Regex::new(pattern).map_err(|e| DataFusionError::Execution(format!("{}: the pattern {pattern:?}: {e}", self.name())))?,
+                        };
+                        let cut = pieces(&re, text, self.how == How::Regex);
+                        compiled = Some((pattern.to_string(), re));
+                        cut
+                    }
                 };
-                for piece in pieces(&re, s.value(i)) {
+                for piece in cut {
                     out.values().append_value(piece);
                 }
                 out.append(true);
-                compiled = Some((pattern.to_string(), re));
             }
             let array: ArrayRef = Arc::new(out.finish());
             Ok(match one_row {
@@ -786,12 +836,13 @@ mod duck {
         }
     }
 
-    /// `s` cut at each match of `re`, as Postgres's regexp_split_to_array cuts it: a match of nothing at the start or the
-    /// end, or right after another match, cuts nothing.
-    pub(super) fn pieces<'a>(re: &regex::Regex, s: &'a str) -> Vec<&'a str> {
+    /// `s` cut at each match of `re`. A match of nothing at the start or the end cuts nothing. Postgres's
+    /// regexp_split_to_array (`after_match` false) also cuts nothing at a match of nothing right after another match;
+    /// DuckDB's (`after_match` true) cuts there.
+    pub(super) fn pieces<'a>(re: &regex::Regex, s: &'a str, after_match: bool) -> Vec<&'a str> {
         let (mut out, mut from, mut after) = (Vec::new(), 0, None);
         for m in re.find_iter(s) {
-            if m.is_empty() && (m.start() == 0 || m.start() == s.len() || after == Some(m.start())) {
+            if m.is_empty() && (m.start() == 0 || m.start() == s.len() || (!after_match && after == Some(m.start()))) {
                 continue;
             }
             out.push(&s[from..m.start()]);
@@ -799,6 +850,17 @@ mod duck {
         }
         out.push(&s[from..]);
         out
+    }
+
+    /// `s` cut at each `sep`, as DuckDB's string_split cuts it: whole when `sep` is NULL, a character each when it is empty
+    /// (an empty `s` is one empty piece), else at each occurrence of `sep`.
+    pub(super) fn split_text<'a>(s: &'a str, sep: Option<&str>) -> Vec<&'a str> {
+        match sep {
+            None => vec![s],
+            Some("") if s.is_empty() => vec![s],
+            Some("") => s.char_indices().map(|(i, c)| &s[i..i + c.len_utf8()]).collect(),
+            Some(sep) => s.split(sep).collect(),
+        }
     }
 
     /// Postgres's `age(a, b)`, DuckDB's too: `a - b` in years, months and days and a time, as the two moments' calendar
@@ -1459,12 +1521,36 @@ mod tests {
 
     #[test]
     fn a_regex_cuts_a_string_as_postgres_cuts_it() {
-        let cut = |s: &str, p: &str| super::duck::pieces(&regex::Regex::new(p).unwrap(), s).join("|");
+        let cut = |s: &str, p: &str| super::duck::pieces(&regex::Regex::new(p).unwrap(), s, false).join("|");
         assert_eq!(cut("a1b2c", "[0-9]"), "a|b|c");
         assert_eq!(cut("abc", ""), "a|b|c"); // (a match of nothing at either end cuts nothing)
         assert_eq!(cut("a, b,c", r",\s*"), "a|b|c");
         assert_eq!(cut("", ","), "");
         assert_eq!(cut(",a,", ","), "|a|");
+        assert_eq!(cut("a  b", " *"), "a|b"); // (Postgres: no cut right after the match of two spaces)
+    }
+
+    #[test]
+    fn a_regex_cuts_a_string_as_duckdb_cuts_it_after_a_match_too() {
+        let cut = |s: &str, p: &str| super::duck::pieces(&regex::Regex::new(p).unwrap(), s, true).join("|");
+        assert_eq!(cut("a  b", " *"), "a||b"); // (an empty match right after another match cuts)
+        assert_eq!(cut("abc", ""), "a|b|c");
+        assert_eq!(cut("abc", "x*"), "a|b|c");
+        assert_eq!(cut(",a,", ","), "|a|");
+        assert_eq!(cut("", ","), "");
+    }
+
+    #[test]
+    fn a_text_is_cut_at_each_separator_or_into_characters() {
+        let cut = super::duck::split_text;
+        assert_eq!(cut(",a,", Some(",")), ["", "a", ""]);
+        assert_eq!(cut("a,,b", Some(",")), ["a", "", "b"]);
+        assert_eq!(cut("a, b", Some(", ")), ["a", "b"]); // (a separator of several characters cuts at each)
+        assert_eq!(cut("a,b", Some("")), ["a", ",", "b"]);
+        assert_eq!(cut("héllo", Some("")), ["h", "é", "l", "l", "o"]);
+        assert_eq!(cut("", Some("")), [""]);
+        assert_eq!(cut("", Some(",")), [""]);
+        assert_eq!(cut("abc", None), ["abc"]); // (a NULL separator keeps the whole string)
     }
 
     #[test]
@@ -1657,5 +1743,51 @@ mod tests {
         assert!(r.is_null(0) && !r.is_null(1) && r.is_null(2) && rows.contains("2.5"), "{rows}");
         let one = ctx.sql("SELECT safe_divide(CAST(1e27 AS DECIMAL(38, 10)), CAST(0.001 AS DECIMAL(38, 10))) AS r").await.unwrap().collect().await.unwrap();
         assert!(one[0].column(0).is_null(0), "a folded overflow is NULL too");
+    }
+
+    /// The first row's cut as a list of text, or None for a NULL list.
+    async fn cuts(ctx: &datafusion::prelude::SessionContext, sql: &str) -> Option<Vec<String>> {
+        use datafusion::arrow::array::{Array, AsArray};
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        let c = batches[0].column(0);
+        if c.is_null(0) {
+            return None;
+        }
+        Some(c.as_list::<i32>().value(0).as_string::<i32>().iter().map(|s| s.unwrap().to_string()).collect())
+    }
+
+    #[tokio::test]
+    async fn string_split_answers_as_duckdb_and_postgres_name_it() {
+        // (DuckDB 2.0's string_split and string_split_regex, with their NULLs and empty pieces; Postgres's
+        // regexp_split_to_array keeps its cuts and its NULL pattern)
+        let ctx = datafusion::prelude::SessionContext::new();
+        register(&ctx);
+        let cases: Vec<(&str, Option<Vec<&str>>)> = vec![
+            ("SELECT string_split(NULL, ',')", None),
+            ("SELECT string_split(NULL, NULL)", None),
+            ("SELECT string_split('abc', NULL)", Some(vec!["abc"])),
+            ("SELECT string_split('a,b', '')", Some(vec!["a", ",", "b"])),
+            ("SELECT str_split('héllo', '')", Some(vec!["h", "é", "l", "l", "o"])),
+            ("SELECT string_split('', ',')", Some(vec![""])),
+            ("SELECT string_split('', '')", Some(vec![""])),
+            ("SELECT string_split(',a,', ',')", Some(vec!["", "a", ""])),
+            ("SELECT string_split('a,,b', ',')", Some(vec!["a", "", "b"])),
+            ("SELECT string_split_regex(NULL, NULL)", None),
+            ("SELECT str_split_regex('abc', NULL)", Some(vec!["abc"])),
+            ("SELECT string_split_regex('', NULL)", Some(vec![""])),
+            ("SELECT string_split_regex('abc', '')", Some(vec!["a", "b", "c"])),
+            ("SELECT string_split_regex('abc', 'x*')", Some(vec!["a", "b", "c"])),
+            ("SELECT string_split_regex(',a,', ',')", Some(vec!["", "a", ""])),
+            ("SELECT string_split_regex('', ',')", Some(vec![""])),
+            ("SELECT string_split_regex('a  b', ' *')", Some(vec!["a", "", "b"])),
+            ("SELECT regexp_split_to_array('a  b', ' *')", Some(vec!["a", "b"])),
+            ("SELECT regexp_split_to_array(NULL, ',')", None),
+            ("SELECT regexp_split_to_array('abc', NULL)", None),
+        ];
+        for (sql, want) in cases {
+            let got = cuts(&ctx, sql).await;
+            let got: Option<Vec<&str>> = got.as_ref().map(|v| v.iter().map(String::as_str).collect());
+            assert_eq!(got, want, "{sql}");
+        }
     }
 }
