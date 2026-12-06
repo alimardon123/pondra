@@ -752,8 +752,10 @@ impl Table {
             key_checked: d.keyed(),
             unique: d.constraints.iter().filter(|c| c.enforced && c.kind == Kind::Unique).map(|c| (c.name.clone(), c.columns.clone())).collect(),
             checks: d.checks.clone(),
+            expect: vec![], // (a definition's own come with its words: step 9 Q1a-3)
             mapped: false,
             planned: Default::default(),
+            planned_expect: Default::default(),
         })
     }
 }
