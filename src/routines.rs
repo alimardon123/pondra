@@ -1163,24 +1163,24 @@ async fn cascade_steps(lake: &Lake, sql: &str) -> Result<Option<Vec<(String, Opt
         false => crate::ddl::refusing_readers(lake, &local).await?,
     };
     let mut out = vec![];
-    views_reading(lake, &local, readers, 0, &mut out).await?;
+    views_reading(lake, &local, readers, if function { "calls" } else { "reads" }, 0, &mut out).await?;
     let ifx = if if_exists { "IF EXISTS " } else { "" };
     out.push((format!("{drop} {ifx}{name}"), None));
     Ok(Some(out))
 }
 
 /// The views that read or call `name` (`readers`: its labels, as `refusing_readers` or `callers` gives them), deepest first
-/// (each one's readers before it), with the notice a drop of each gives: `drop cascades to view v1`.
-async fn views_reading(lake: &Lake, name: &str, readers: Vec<String>, depth: usize, out: &mut Vec<(String, Option<String>)>) -> Result<()> {
+/// (each one's readers before it), with the notice a drop of each gives: `drop cascades to view v1`. `how` they use it: reads or calls.
+async fn views_reading(lake: &Lake, name: &str, readers: Vec<String>, how: &str, depth: usize, out: &mut Vec<(String, Option<String>)>) -> Result<()> {
     ensure!(depth < 16, "{name}: views that read views that read it, 16 deep: drop them by hand");
     for r in readers {
-        let Some((kind, view)) = crate::ddl::view_label(&r) else { bail!("{r} reads or calls {name}: DROP … CASCADE drops views only: drop it first") };
+        let Some((kind, view)) = crate::ddl::view_label(&r) else { return Err(crate::codes::coded("2BP01", format!("{r} {how} {name}: DROP … CASCADE drops views only: drop it first"))) };
         let drop = format!("DROP {kind} {}", crate::write::sql_name(view)); // (quoted as stored: a view named "V" stays V)
         if out.iter().any(|(s, _)| *s == drop) {
             continue; // (read by two views: dropped once)
         }
         let below = crate::ddl::refusing_readers(lake, view).await?;
-        Box::pin(views_reading(lake, view, below, depth + 1, out)).await?; // (a view of a view: the future recurses)
+        Box::pin(views_reading(lake, view, below, "reads", depth + 1, out)).await?; // (a view of a view: the future recurses)
         out.push((drop, Some(format!("drop cascades to {} {view}", kind.to_lowercase()))));
     }
     Ok(())
