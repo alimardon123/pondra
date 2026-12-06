@@ -15,6 +15,7 @@
 //! before that commit aren't told.
 
 use crate::store::{DataFile, TableMeta};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// The commits that changed a table's files whose times its record keeps, at most (`TableMeta::moments`): the versions
@@ -33,10 +34,26 @@ pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, now: u64) -> 
     let held: HashMap<&str, &DataFile> = old.map(|o| o.files.iter().map(|f| (f.path.as_str(), f)).collect()).unwrap_or_default();
     let since = |f: &DataFile| f.since.max(1);
     for f in new.files.iter_mut() {
-        match held.get(f.path.as_str()) {
-            Some(h) => f.since = since(*h),
-            None if f.since == 0 => (f.since, changed) = (c, true),
-            None => {} // (one back from a manifest, `manifest::unseal`, or carried with its stamp: a clone's, a branch's)
+        // (the deletes it had before this write: its old entry's, or what `manifest::unseal` marked as it came back)
+        let before = match held.get(f.path.as_str()) {
+            Some(h) => {
+                (f.since, f.deletes_added) = (since(*h), h.deletes_added.clone());
+                Some((h.deletes.len(), h.deleted))
+            }
+            None if f.since == 0 => {
+                (f.since, changed) = (c, true);
+                f.deletes_added.clear(); // (its deletes came with it)
+                None
+            }
+            None => f.deletes_added.pop_if(|(at, ..)| *at == 0).map(|(_, n, d)| (n as usize, d)), // (back from a manifest, or carried: a clone's)
+        };
+        match before {
+            Some((n, d)) if f.deletes.len() > n => {
+                f.deletes_added.push((c, n as u32, d));
+                changed = true;
+            }
+            Some((n, _)) if f.deletes.len() < n => from = c, // (deletes taken off a file it keeps: told from here)
+            _ => {}
         }
     }
     let was: HashSet<&str> = old.map(|o| o.garbage.iter().map(|(p, _)| p.as_str()).collect()).unwrap_or_default();
@@ -91,12 +108,28 @@ fn kept_elsewhere(old: Option<&TableMeta>, p: &str) -> bool {
 /// Was file `f`, one its table holds now (inline or sealed), in it at commit `c`?
 pub fn held_at(f: &DataFile, c: u64) -> bool { f.since <= c && (f.gone == 0 || c < f.gone) }
 
-/// The files of table `m`'s record that were in it at commit `c`: inline ones and let-go ones (`replaced`; one let go
-/// before the lake stamped isn't, it went before `stamped`). Its sealed files are its manifests' (`manifest::files`), each
-/// taken by `held_at`. None: a version before the record's versions are told from (`TableMeta::stamped`).
-pub fn files_at(m: &TableMeta, c: u64) -> Option<impl Iterator<Item = &DataFile>> {
+/// File `f` as it was at commit `c`: without the deletes added to it after (`DataFile::deletes_added`).
+pub fn as_of(f: &DataFile, c: u64) -> Cow<'_, DataFile> {
+    match f.deletes_added.iter().find(|(at, ..)| *at > c) {
+        None => Cow::Borrowed(f),
+        Some(&(_, n, deleted)) => {
+            let mut then = f.clone();
+            then.deletes.truncate(n as usize);
+            then.deleted = deleted;
+            then.deletes_added.retain(|(at, ..)| *at <= c);
+            Cow::Owned(then)
+        }
+    }
+}
+
+/// The files of table `m`'s record that were in it at commit `c`, each as it was then (`as_of`): inline ones and let-go
+/// ones (`replaced`; one let go before the lake stamped isn't, it went before `stamped`). Its sealed files are its
+/// manifests' (`manifest::files`), each taken by `held_at` and `as_of`. None: a version before the record's versions are
+/// told from (`TableMeta::stamped`).
+pub fn files_at(m: &TableMeta, c: u64) -> Option<impl Iterator<Item = Cow<'_, DataFile>>> {
     let told = m.stamped > 0 && m.stamped <= c;
-    told.then(|| m.files.iter().filter(move |f| held_at(f, c)).chain(m.replaced.iter().filter(move |f| f.gone > 0 && held_at(f, c))))
+    let live = m.files.iter().filter(move |f| held_at(f, c));
+    told.then(|| live.chain(m.replaced.iter().filter(move |f| f.gone > 0 && held_at(f, c))).map(move |f| as_of(f, c)))
 }
 
 #[cfg(test)]
@@ -150,6 +183,14 @@ mod tests {
         assert_eq!(m.moments.iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![5, 6, 8, 9], "the commits that changed its files");
         let old = m.replaced.iter().find(|f| f.path == "old").unwrap();
         assert_eq!((old.since, old.gone, old.stats.is_empty()), (1, 9, true));
+        // (rows of c deleted by position: c keeps its path, and a version before reads it without them)
+        let before = m.clone();
+        let c = m.files.iter_mut().find(|f| f.path == "c").unwrap();
+        c.deletes.push(crate::scan::Delete::Positions { path: "c-deletes".into(), file: "c".into(), rows: 5, bytes: 10 });
+        c.deleted = 5;
+        stamp(Some(&before), &mut m, 11, 11_000);
+        let c_at = |v: u64| files_at(&m, v).unwrap().find(|f| f.path == "c").map(|f| (f.deletes.len(), f.deleted));
+        assert_eq!((c_at(10), c_at(11)), (Some((0, 0)), Some((1, 5))), "as it was then");
         // (the files compacted at 8 deleted, their records with them: `tier::expire`)
         let before = m.clone();
         m.garbage.retain(|(p, _)| p == "old");
@@ -158,7 +199,29 @@ mod tests {
         assert_eq!(m.stamped, 8, "told from the last let-go record's commit on");
         assert!(files_at(&m, 7).is_none());
         assert_eq!(paths_at(&m, 8), ["c", "old"]);
-        assert_eq!(m.moments.iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![8, 9]);
+        assert_eq!(m.moments.iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![8, 9, 11]);
+    }
+
+    /// A file back from a manifest (`manifest::unseal`) whose write adds deletes to it: they are told from that write, as a
+    /// kept file's are; one that adds none keeps no mark.
+    #[test]
+    fn a_file_back_from_a_manifest_tells_the_deletes_its_write_adds() {
+        let mut m = TableMeta::default();
+        m.files = vec![file("a")];
+        let old = m.clone();
+        stamp(Some(&old), &mut m, 3, 0);
+        let old = m.clone();
+        let back = |deletes: usize| DataFile {
+            since: 2,
+            deletes: (0..deletes).map(|i| crate::scan::Delete::Positions { path: format!("d{i}"), file: "s".into(), rows: 1, bytes: 1 }).collect(),
+            deleted: deletes as u64,
+            deletes_added: vec![(0, 1, 1)], // (it had one as it came back)
+            ..file("s")
+        };
+        m.files.extend([back(2), DataFile { path: "t".into(), ..back(1) }]);
+        stamp(Some(&old), &mut m, 4, 0);
+        assert_eq!((m.files[1].deletes_added.clone(), m.files[2].deletes_added.clone()), (vec![(4, 1, 1)], vec![]));
+        assert_eq!(as_of(&m.files[1], 3).deletes.len(), 1, "before 4: the one it had");
     }
 
     /// A table made again under its name starts its versions over; a sealed file let go without its record cuts them.

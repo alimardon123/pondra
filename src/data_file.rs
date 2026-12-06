@@ -100,6 +100,12 @@ pub struct DataFile {
     /// A file the table let go (`TableMeta::replaced`): the commit that took it out. 0: one taken out before format 17.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub gone: u64,
+    /// Each commit since the lake stamped that added to its `deletes` (they only grow while it keeps its path), oldest
+    /// first: (the commit, how many `deletes` it had before, and its `deleted` before), so a version before that commit
+    /// reads it without them (`stamps::as_of`). A commit of 0: `manifest::unseal`'s mark of what it had as it came back,
+    /// which the write's stamp settles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deletes_added: Vec<(u64, u32, u64)>,
 }
 
 fn is_zero(n: &u64) -> bool { *n == 0 }
