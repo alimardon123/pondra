@@ -336,6 +336,9 @@ FORMS = {
     "epoch_ms of a time and of intervals": "SELECT epoch_ms(TIME '01:02:03.5') AS a, epoch_ms(INTERVAL '1 month') AS b, epoch_ms(INTERVAL '-3 days') AS c, epoch_ms(INTERVAL '1 year 2 months') AS d",
     "timezone of a time is 0": "SELECT timezone(TIME '01:02:03.5') AS a, timezone_hour(TIME '01:02:03.5') AS b, timezone_minute(TIME '01:02:03.5') AS c",
     "last_day of a timestamp is a date": "SELECT last_day(TIMESTAMP '2024-02-10 01:02:03') AS a, last_day(DATE '2024-02-10') AS b, last_day(NULL::TIMESTAMP) AS c",
+    "epoch_us and epoch_ns of a time, an interval and a date": "SELECT epoch_us(TIME '01:02:03.5') AS a, epoch_ns(INTERVAL '1 day 1 second') AS b, epoch_us(INTERVAL '1 month') AS c, epoch_us(DATE '1970-01-02') AS d, epoch_ns(CAST('1970-01-01 00:00:01+01' AS TIMESTAMPTZ)) AS e, epoch_us(CAST(NULL AS INTERVAL)) AS f",
+    "isfinite and isinf of a date and a timestamp": "SELECT isfinite(DATE '2024-01-01') AS a, isinf(TIMESTAMP '2024-01-01 00:00:00') AS b, isfinite(CAST(NULL AS DATE)) AS c, isinf(CAST('inf' AS DOUBLE)) AS d",
+    "century, decade, millennium of an interval and before year 1": "SELECT century(INTERVAL '3 days') AS a, century(INTERVAL '300 years') AS b, century(INTERVAL '-150 years') AS c, millennium(INTERVAL '2500 years') AS d, decade(INTERVAL '-25 years') AS e, century(DATE '0001-01-01' - INTERVAL 1 DAY) AS f, century(DATE '0001-01-01' - INTERVAL '101 years') AS g",
     "make_time with a DOUBLE of seconds, make_date of a day count": "SELECT make_time(1, 2, 3.25) AS a, make_date(19000) AS b, make_date(-1) AS c, make_time(1, 2, 3) AS d",
 }
 

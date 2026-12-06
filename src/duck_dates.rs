@@ -23,7 +23,10 @@ pub fn register(ctx: &SessionContext) {
         ("hour", Some(DatePart::Hour)), ("minute", Some(DatePart::Minute)), ("second", Some(DatePart::Second)),
     ];
     for (name, part) in parts {
-        ctx.register_udf(ScalarUDF::new_from_impl(Part { name, part, signature: sig() }));
+        ctx.register_udf(ScalarUDF::new_from_impl(Part { name, part, years: 1, signature: sig() }));
+    }
+    for (name, years) in [("decade", 10), ("century", 100), ("millennium", 1000)] {
+        ctx.register_udf(ScalarUDF::new_from_impl(Part { name, part: Some(DatePart::Year), years, signature: sig() }));
     }
     for (name, ns) in [("make_timestamp_ms", false), ("make_timestamp_ns", true)] {
         ctx.register_udf(ScalarUDF::new_from_impl(Make { name, ns, signature: sig() }));
@@ -32,6 +35,12 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(ScalarUDF::new_from_impl(MakeDate(Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(3)], Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(MakeTime(Signature::any(3, Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(LastDay(sig())));
+    for (name, unit_ns) in [("epoch_us", 1_000), ("epoch_ns", 1)] {
+        ctx.register_udf(ScalarUDF::new_from_impl(Epoch { name, unit_ns, signature: sig() }));
+    }
+    for (name, finite) in [("isfinite", true), ("isinf", false)] {
+        ctx.register_udf(ScalarUDF::new_from_impl(Finite { name, finite, signature: sig() }));
+    }
     let zones: [(&'static str, fn(i64) -> i64); 3] = [("timezone", |s| s), ("timezone_hour", |s| s / 3600), ("timezone_minute", |s| s / 60 % 60)];
     for (name, of) in zones {
         ctx.register_udf(ScalarUDF::new_from_impl(Zone { name, of, signature: sig() }));
@@ -48,11 +57,15 @@ fn answer(out: ArrayRef, scalar: bool) -> Result<ColumnarValue> {
 
 /// DuckDB's date part `name` of a date, a timestamp or an interval (a time for the sub-second parts), a BIGINT. `part` is None
 /// for `era`, which the kernel doesn't have: 1 for a year after 0, else 0. The kernel's milliseconds, microseconds and
-/// nanoseconds of a timestamp or a time count within the second, where DuckDB's count the seconds too.
+/// nanoseconds of a timestamp or a time count within the second, where DuckDB's count the seconds too. `years` is 10, 100
+/// or 1000 for `decade`, `century` and `millennium`: an interval's whole years over it, and a date's decade its year over
+/// 10; a date's century and millennium count from year 1 (2000 is in the 20th century, 2001 the 21st), and before it
+/// down from -1 (year 0, 1 BC, is in century -1), as DuckDB's do.
 #[derive(Debug, PartialEq, Eq)]
 struct Part {
     name: &'static str,
     part: Option<DatePart>,
+    years: i64,
     signature: Signature,
 }
 
@@ -92,6 +105,14 @@ impl ScalarUDFImpl for Part {
         let out: Int64Array = match (self.part, array.data_type()) {
             (_, DataType::Null) => Int64Array::new_null(array.len()),
             (None, _) => kernel(DatePart::Year)?.unary(|y| (y > 0) as i64),
+            (Some(DatePart::Year), t) if self.years > 1 => {
+                let (per, counted) = (self.years, self.years > 10 && !matches!(t, DataType::Interval(_)));
+                kernel(DatePart::Year)?.unary(|y| match (counted, y > 0) {
+                    (false, _) => y / per,
+                    (true, true) => (y - 1) / per + 1,
+                    (true, false) => y / per - 1,
+                })
+            }
             // An interval's quarter is its months' quarter, 14 months being two months into a year.
             (Some(DatePart::Quarter), DataType::Interval(_)) => kernel(DatePart::Month)?.unary(|m| m / 3 + 1),
             (Some(p @ (DatePart::Millisecond | DatePart::Microsecond | DatePart::Nanosecond)), DataType::Timestamp(..) | DataType::Time64(_)) => {
@@ -313,6 +334,73 @@ fn last_of_month(days: i32) -> Option<i32> {
     i32::try_from(first_of_next.pred_opt()?.signed_duration_since(epoch).num_days()).ok()
 }
 
+/// `epoch_us(x)` and `epoch_ns(x)`: a date's or a timestamp's microseconds or nanoseconds since 1970 (a TIMESTAMP's own
+/// clock, a zoned one's instant), and a TIME's or an INTERVAL's as `epoch_of` counts them, a BIGINT.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Epoch {
+    name: &'static str,
+    unit_ns: i64,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Epoch {
+    fn name(&self) -> &str { self.name }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        match args {
+            [DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Time64(_) | DataType::Interval(_) | DataType::Null] => Ok(DataType::Int64),
+            [t] => Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("{} takes a date, a timestamp, a time or an interval, not {t}", self.name)))),
+            _ => plan_err!("{} takes one value", self.name),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
+        match x.data_type() {
+            DataType::Time64(_) | DataType::Interval(_) => epoch_of(x, args.number_rows, self.unit_ns as i128),
+            DataType::Null => Ok(ColumnarValue::Scalar(ScalarValue::Int64(None))),
+            t => {
+                let unit = if self.unit_ns == 1 { TimeUnit::Nanosecond } else { TimeUnit::Microsecond };
+                let zone = match t {
+                    DataType::Timestamp(_, z) => z,
+                    _ => None,
+                };
+                x.cast_to(&DataType::Timestamp(unit, zone), None)?.cast_to(&DataType::Int64, None)
+            }
+        }
+    }
+}
+
+/// `isfinite(x)` and `isinf(x)` of a number (a NaN is neither, as DuckDB has it), and of a date or a timestamp, which is
+/// never infinite here; NULL for NULL.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Finite {
+    name: &'static str,
+    finite: bool,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Finite {
+    fn name(&self) -> &str { self.name }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        match args {
+            [t] if t.is_numeric() || t.is_null() || matches!(t, DataType::Date32 | DataType::Date64 | DataType::Timestamp(..)) => Ok(DataType::Boolean),
+            [t] => Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("{} takes a number, a date or a timestamp, not {t}", self.name)))),
+            _ => plan_err!("{} takes one value", self.name),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let scalar = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
+        let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
+        let array = x.to_array(args.number_rows)?;
+        let out: datafusion::arrow::array::BooleanArray = match array.data_type() {
+            t if t.is_numeric() => cast(&array, &DataType::Float64)?.as_primitive::<Float64Type>().iter().map(|v| v.map(|v| if self.finite { v.is_finite() } else { v.is_infinite() })).collect(),
+            _ => (0..array.len()).map(|i| array.is_valid(i).then_some(self.finite)).collect(),
+        };
+        answer(Arc::new(out), scalar)
+    }
+}
+
 /// `epoch_ms` of a TIME or an INTERVAL, as `dialect_fns` takes it: how many `unit_ns`-long units of time it counts, a BIGINT.
 /// A TIME counts from midnight; an INTERVAL counts its months as 30 days and its days as 24 hours, as DuckDB does.
 pub(crate) fn epoch_of(x: &ColumnarValue, rows: usize, unit_ns: i128) -> Result<ColumnarValue> {
@@ -354,6 +442,11 @@ mod tests {
         assert_eq!(row("SELECT year(INTERVAL '14 months'), month(INTERVAL '14 months'), day(INTERVAL '40 days'), quarter(INTERVAL '14 months')").await.unwrap(), ["1", "2", "40", "1"]);
         assert_eq!(row("SELECT era(DATE '2021-01-01'), era(DATE '0001-01-01' - INTERVAL 1 DAY), year(DATE '0001-01-01' - INTERVAL 1 DAY)").await.unwrap(), ["1", "0", "0"]);
         assert_eq!(row("SELECT year(NULL)").await.unwrap(), ["NULL"]);
+        assert_eq!(row("SELECT century(DATE '2000-06-01'), century(DATE '2001-01-01'), millennium(DATE '2000-06-01'), millennium(DATE '2001-01-01'), decade(DATE '2019-05-01')").await.unwrap(), ["20", "21", "2", "3", "201"]);
+        let bc = "DATE '0001-01-01' - INTERVAL";
+        assert_eq!(row(&format!("SELECT century({bc} 1 DAY), century({bc} '100 years'), century({bc} '101 years'), decade({bc} '11 years'), millennium({bc} 1 DAY)")).await.unwrap(), ["-1", "-1", "-2", "-1", "-1"]);
+        assert_eq!(row("SELECT century(INTERVAL '3 days'), century(INTERVAL '300 years'), century(INTERVAL '-150 years'), millennium(INTERVAL '2500 years'), decade(INTERVAL '-25 years')").await.unwrap(), ["0", "3", "-1", "2", "-2"]);
+        assert_eq!(row("SELECT arrow_typeof(century(DATE '2000-01-01')), decade(CAST(NULL AS DATE))").await.unwrap(), ["Int64", "NULL"]);
         assert_eq!(row("SELECT arrow_typeof(year(DATE '2021-01-01'))").await.unwrap(), ["Int64"]);
     }
 
@@ -406,5 +499,11 @@ mod tests {
         assert_eq!(row("SELECT make_date(19000), make_date(-1)").await.unwrap(), ["2022-01-08", "1969-12-31"]);
         assert_eq!(row("SELECT epoch_ms(make_time(1, 2, 3.25)), make_time(1, 2, 3), make_time(1, 2, CAST(3.25 AS DECIMAL(4, 2))), last_day('2024-02-10')").await.unwrap(), ["3723250", "01:02:03", "01:02:03.250", "2024-02-29"]);
         assert!(row("SELECT make_time(1, 60, 0.0)").await.unwrap_err().contains("out of range"));
+    }
+
+    #[tokio::test]
+    async fn epoch_us_epoch_ns_isinf_and_isfinite_take_dates_times_and_intervals() {
+        assert_eq!(row("SELECT epoch_us(TIME '01:02:03.5'), epoch_ns(INTERVAL '1 day 1 second'), epoch_us(INTERVAL '1 month'), epoch_us(DATE '1970-01-02'), epoch_ns(TIMESTAMP '1970-01-01 00:00:01.5'), epoch_us(CAST(NULL AS INTERVAL))").await.unwrap(), ["3723500000", "86401000000000", "2592000000000", "86400000000", "1500000000", "NULL"]);
+        assert_eq!(row("SELECT isfinite(DATE '2024-01-01'), isinf(TIMESTAMP '2024-01-01 00:00:00'), isfinite(CAST(NULL AS DATE)), isinf(CAST('inf' AS DOUBLE)), isinf(CAST('nan' AS DOUBLE)), isfinite(CAST('nan' AS DOUBLE)), isfinite(2)").await.unwrap(), ["true", "false", "NULL", "true", "false", "false", "true"]);
     }
 }

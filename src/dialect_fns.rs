@@ -434,9 +434,6 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("sign", 1) => format!("CAST(CASE WHEN isnan(CAST({0} AS DOUBLE)) THEN 0 ELSE signum({0}) END AS TINYINT)", a[0]), // (NaN's sign is 0, as DuckDB's)
         ("strlen", 1) => format!("CAST(octet_length({}) AS BIGINT)", a[0]), // (bytes, as DuckDB counts them, a BIGINT as its answer)
         ("even", 1) => format!("CASE WHEN CAST({0} AS DOUBLE) >= 0 THEN ceil(CAST({0} AS DOUBLE) / 2) * 2 ELSE floor(CAST({0} AS DOUBLE) / 2) * 2 END", a[0]),
-        // (Arrow orders NaN above infinity, so a NaN is neither: `<` is false for it, as DuckDB's isfinite says)
-        ("isinf", 1) => format!("(abs(CAST({} AS DOUBLE)) = CAST('inf' AS DOUBLE))", a[0]),
-        ("isfinite", 1) => format!("(abs(CAST({} AS DOUBLE)) < CAST('inf' AS DOUBLE))", a[0]),
         ("prefix", 2) => format!("starts_with({}, {})", a[0], a[1]),
         ("suffix", 2) => format!("ends_with({}, {})", a[0], a[1]),
         // (a code point, and -1 for the empty text, as DuckDB's unicode gives it)
@@ -445,14 +442,6 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("weekofyear", 1) => format!("CAST(date_part('week', {}) AS BIGINT)", a[0]),
         // (the ISO year and week as one number: 2027-01-01 is week 53 of 2026, 202653)
         ("yearweek", 1) => format!("CAST(date_part('isoyear', {0}) * 100 + date_part('week', {0}) AS BIGINT)", a[0]),
-        ("century" | "decade" | "millennium", 1) => {
-            let y = format!("CAST(date_part('year', {}) AS BIGINT)", a[0]);
-            match name {
-                "century" => format!("(({y} - 1) / 100 + 1)"),
-                "decade" => format!("({y} / 10)"),
-                _ => format!("(({y} - 1) / 1000 + 1)"),
-            }
-        }
         // (the Julian day with the day's fraction, as DuckDB keeps it for a moment with a time: 2440588.25 at 06:00 on 1970-01-01)
         ("julian", 1) => format!("(CAST({} AS DOUBLE) / 86400000000 + 2440588)", micros(&format!("CAST({} AS TIMESTAMP)", a[0]))),
         // (a number of units as an interval; a fraction is taken where Pondra's intervals take one, which DuckDB's years, months, weeks and days refuse;
@@ -474,8 +463,6 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             };
             format!("(CAST({} AS DOUBLE) * INTERVAL '{unit}')", a[0])
         }
-        ("epoch_us", 1) => micros(&a[0].to_string()),
-        ("epoch_ns", 1) => format!("({} * 1000)", micros(&a[0].to_string())),
         ("geomean" | "geometric_mean", 1) => format!("exp(avg(ln({})))", a[0]),
         // (DuckDB's lists sort their NULLs last by default; a third argument of list_sort is left as written)
         ("list_sort" | "array_sort", 1) => format!("array_sort({}, 'ASC', 'NULLS LAST')", a[0]),
@@ -1729,8 +1716,6 @@ mod tests {
         assert_eq!(said("sign(x)").unwrap(), "CAST(CASE WHEN isnan(CAST(x AS DOUBLE)) THEN 0 ELSE signum(x) END AS TINYINT)");
         assert_eq!(said("strlen(s)").unwrap(), "CAST(octet_length(s) AS BIGINT)");
         assert_eq!(said("even(x)").unwrap(), "CASE WHEN CAST(x AS DOUBLE) >= 0 THEN ceil(CAST(x AS DOUBLE) / 2) * 2 ELSE floor(CAST(x AS DOUBLE) / 2) * 2 END");
-        assert_eq!(said("isinf(x)").unwrap(), "(abs(CAST(x AS DOUBLE)) = CAST('inf' AS DOUBLE))");
-        assert_eq!(said("isfinite(x)").unwrap(), "(abs(CAST(x AS DOUBLE)) < CAST('inf' AS DOUBLE))");
         assert_eq!(said("prefix(s, 'a')").unwrap(), "starts_with(s, 'a')");
         assert_eq!(said("suffix(s, 'c')").unwrap(), "ends_with(s, 'c')");
         assert_eq!(said("unicode(s)").unwrap(), "CAST(CASE WHEN s = '' THEN -1 ELSE ascii(s) END AS INTEGER)");
@@ -1738,14 +1723,9 @@ mod tests {
         assert_eq!(said("dayofmonth(d)").unwrap(), "CAST(date_part('day', d) AS BIGINT)");
         assert_eq!(said("weekofyear(d)").unwrap(), "CAST(date_part('week', d) AS BIGINT)");
         assert_eq!(said("yearweek(d)").unwrap(), "CAST(date_part('isoyear', d) * 100 + date_part('week', d) AS BIGINT)");
-        assert_eq!(said("century(d)").unwrap(), "((CAST(date_part('year', d) AS BIGINT) - 1) / 100 + 1)");
-        assert_eq!(said("decade(d)").unwrap(), "(CAST(date_part('year', d) AS BIGINT) / 10)");
-        assert_eq!(said("millennium(d)").unwrap(), "((CAST(date_part('year', d) AS BIGINT) - 1) / 1000 + 1)");
         assert_eq!(said("julian(d)").unwrap(), format!("(CAST({} AS DOUBLE) / 86400000000 + 2440588)", us("CAST(d AS TIMESTAMP)")));
         assert_eq!(said("to_days(3)").unwrap(), "(CAST(3 AS DOUBLE) * INTERVAL '1 day')");
         assert_eq!(said("to_centuries(2)").unwrap(), "(CAST(2 AS DOUBLE) * INTERVAL '100 years')");
-        assert_eq!(said("epoch_us(ts)").unwrap(), us("ts"));
-        assert_eq!(said("epoch_ns(ts)").unwrap(), format!("({} * 1000)", us("ts")));
         assert_eq!(said("geomean(x)").unwrap(), "exp(avg(ln(x)))");
         assert_eq!(said("geometric_mean(x)").unwrap(), "exp(avg(ln(x)))");
         assert_eq!(said("list_sort(l)").unwrap(), "array_sort(l, 'ASC', 'NULLS LAST')");
