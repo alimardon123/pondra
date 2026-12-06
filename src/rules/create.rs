@@ -1003,20 +1003,6 @@ pub fn rules_of(table: &str, columns: &[(String, String)], checks: &[(String, St
     Ok(())
 }
 
-/// Does a definition (`spec`, as `write::create_spec` writes it) declare the checks `m` has: the ones that fail a write by
-/// their conditions (a check given no name is named as Postgres names it, which tables made before named `{table}_check`),
-/// the ones that keep or leave out a row by condition and what they do.
-pub fn same_checks(spec: &serde_json::Value, m: &crate::store::TableMeta) -> bool {
-    let checks: Vec<(String, String)> = serde_json::from_value(spec["checks"].clone()).unwrap_or_default();
-    let expect: Vec<crate::rules::Expect> = serde_json::from_value(spec["expect"].clone()).unwrap_or_default();
-    let sorted = |mut v: Vec<String>| {
-        v.sort();
-        v
-    };
-    let rules = |e: &[crate::rules::Expect]| sorted(e.iter().map(|e| format!("{} {}", e.on.word(), e.check)).collect());
-    sorted(checks.into_iter().map(|(_, c)| c).collect()) == sorted(m.checks.iter().map(|(_, c)| c.clone()).collect()) && rules(&expect) == rules(&m.expect)
-}
-
 /// The refusal a constraint meets when it names a column the table doesn't have (42703). `columns` are the planned columns
 /// (name, type), the delete marker among them, as `create_table` has them.
 pub fn constraint_columns(columns: &[(String, String)], constraints: &[Constraint]) -> Result<()> {
@@ -1326,10 +1312,10 @@ mod tests {
         m.expect = vec![keep.clone()];
         let spec = |checks: serde_json::Value, expect: serde_json::Value| serde_json::json!({"checks": checks, "expect": expect});
         let named = serde_json::json!([["t_a_check", "a > 0"]]);
-        assert!(same_checks(&spec(named.clone(), serde_json::json!([{"name": "other", "check": "a < 10", "on": keep.on, "id": ""}])), &m));
-        assert!(!same_checks(&spec(named.clone(), serde_json::json!([])), &m), "a check that keeps a row taken out");
-        assert!(!same_checks(&spec(serde_json::json!([]), serde_json::to_value(&m.expect).unwrap()), &m), "a CHECK taken out");
-        assert!(!same_checks(&spec(named, serde_json::json!([{"name": "big", "check": "a < 10", "on": OnViolation::Drop, "id": ""}])), &m), "what it does changed");
+        assert!(m.same_checks(&spec(named.clone(), serde_json::json!([{"name": "other", "check": "a < 10", "on": keep.on, "id": ""}])));
+        assert!(!m.same_checks(&spec(named.clone(), serde_json::json!([]))), "a check that keeps a row taken out");
+        assert!(!m.same_checks(&spec(serde_json::json!([]), serde_json::to_value(&m.expect).unwrap())), "a CHECK taken out");
+        assert!(!m.same_checks(&spec(named, serde_json::json!([{"name": "big", "check": "a < 10", "on": OnViolation::Drop, "id": ""}]))), "what it does changed");
     }
 
     /// A table's checks that keep or leave out a row, from their words (`listed`): taken out of the list, a table's item or

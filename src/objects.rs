@@ -1216,7 +1216,7 @@ async fn or_alter(lake: &Lake, name: &str, sql: &str, scope: &Scope, alter: &Alt
         let had = old.col(c);
         ensure!(not_null.contains(c) == had.is_some_and(|h| h.not_null) && defaults.get(c) == had.and_then(|h| h.default.as_ref()), "{table}.{c}: NOT NULL and DEFAULT of a column there can't change yet");
     }
-    ensure!(crate::rules::create::same_checks(&s, &old), "{table}'s CHECK and EXPECT constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT");
+    ensure!(old.same_checks(&s), "{table}'s CHECK and EXPECT constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT");
     let constraints: Vec<crate::constraints::Constraint> = serde_json::from_value(s["constraints"].clone()).unwrap_or_default();
     ensure!(constraints == old.constraints, "{table}'s UNIQUE, PRIMARY KEY and FOREIGN KEY constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT");
     let enums: BTreeMap<String, crate::table_record::Enum> = serde_json::from_value(s["enums"].clone()).unwrap_or_default();
