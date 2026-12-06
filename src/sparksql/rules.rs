@@ -57,6 +57,9 @@ pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
     // (the first match, whole, or NULL: Pondra's first group, with the pattern in one more)
     ("spark_regexp_substr", &[(2, "CASE WHEN $_1 IS NULL OR $_2 IS NULL THEN NULL ELSE regexp_match($_1, '(' || $_2 || ')')[1] END")]),
     ("spark_count_if", &[(1, "count(CASE WHEN $_1 THEN 1 END)")]), // (the rows it is true for)
+    // (the x at the greatest or least y, a NULL x too: Spark's; Pondra's max_by is DuckDB's, which leaves a NULL x out)
+    ("spark_max_by", &[(2, "first_value(CASE WHEN $_2 IS NOT NULL THEN $_1 END ORDER BY $_2 DESC NULLS LAST)")]),
+    ("spark_min_by", &[(2, "first_value(CASE WHEN $_2 IS NOT NULL THEN $_1 END ORDER BY $_2 ASC NULLS LAST)")]),
     ("spark_every", &[(1, "bool_and($_1)")]),
     ("spark_some", &[(1, "bool_or($_1)")]),
     ("spark_std", &[(1, "stddev_samp($_1)")]),
@@ -346,6 +349,7 @@ mod tests {
                    "SELECT CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE array_transform(arrays_zip(a, b), __spark0 -> named_struct('y', __spark0['2'], 'x', __spark0['1'])) END FROM t");
         assert_eq!(w("SELECT spark_listagg(a) WITHIN GROUP (ORDER BY a DESC) FROM t"), "SELECT string_agg(a, '' ORDER BY a DESC) FROM t");
         assert_eq!(w("SELECT spark_percentile(a, 0.3) OVER () FROM t"), "SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY a) OVER () FROM t");
+        assert_eq!(w("SELECT spark_max_by(a, b) FILTER (WHERE a > 0) FROM t"), "SELECT first_value(CASE WHEN b IS NOT NULL THEN a END ORDER BY b DESC NULLS LAST) FILTER (WHERE a > 0) FROM t");
         // (a view keeps its text: it is written out where it is read)
         assert_eq!(w("CREATE VIEW v AS SELECT spark_lcase(a) FROM t"), "CREATE VIEW v AS SELECT spark_lcase(a) FROM t");
     }

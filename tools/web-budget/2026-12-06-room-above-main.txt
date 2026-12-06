@@ -1,0 +1,8 @@
++60_000
+
+Room above main again, as the README keeps it (128 KB above main's module). Measured on CI at brotli 11 as
+web_check.mjs runs it: main's module at 9beb0ccb (#1292's run 47591517373) is 10,372,884 B, 74,688 B under the line of
+10,447,572 B. #1296 (Spark's time windows: window, session_window, window_time) with that main under it (run
+47600022279) is 10,453,308 B for 48,116 more wasm bytes (64,328,479 B), which fits its gate (tools/web-wasm/: the line
+follows main by 256 KB) but goes 5,736 B past this ceiling. This puts the line at 10,507,572 B, 134,688 B above main's
+module and 54,264 B above #1296's.
