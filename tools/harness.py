@@ -9581,7 +9581,7 @@ def hot_under_line():
             "CREATE TABLE hw (a BIGINT, b BIGINT, c BIGINT, d BIGINT)"] + [  # (the second check's: made here too, before any node starts)
             "INSERT INTO hw SELECT value, value * 2, value % 1000, value + 7 FROM generate_series(1, 1000000)" for _ in range(HOT_HELD_FILES)]:
         subprocess.run([BIN, "sql", "--dir", lake, statement], check=True, capture_output=True, timeout=900)  # (a bulk INSERT is a file of its own)
-    env = {"PONDRA_HOT_GB": "2", "PONDRA_MEMORY_MAX_GB": "1"}
+    env = {"PONDRA_HOT_GB": "2", "PONDRA_MEMORY_MAX_GB": "1", "PONDRA_TMP_WATCHLOG": "1"}  # TEMP
     node = Node(lake, A.port, env=env).start()
     q = lambda s: sql(A.port, s)
     def answer(s):  # (status, SQLSTATE, body): the answer, or the refusal as the node sends it (`scale`'s `answer`)
@@ -9703,6 +9703,29 @@ def hot_under_line():
             and stopped2 - stopped_before2 == 1 and held_after2 < held_before2 and near and after_ok)
         checks[f"the stopped query's freed memory goes back to the OS at once: {HOT_FREE_AFTER} s after its answer, jemalloc holds at most {HOT_FREE_SLACK} MB of free pages (the watch's purge)"] = (
             free is not None and free <= HOT_FREE_SLACK << 20)
+        # TEMP: the second check's query again on fresh nodes, its free pages and the watch's trace when they stay
+        reps = []
+        for rep in range(12):
+            node.kill()
+            node = Node(lake, A.port, env=env).start()
+            warm("hw", HOT_HELD_BYTES)
+            logged = os.path.getsize(node.log)
+            t0 = time.monotonic()
+            st, _, _ = answer(f"SELECT value % 3 AS g, cardinality(array_agg(value)) AS n FROM generate_series(1, {big}) GROUP BY 1")
+            answered = time.monotonic()
+            time.sleep(max(0.0, answered + HOT_FREE_AFTER - time.monotonic()))
+            fr, rs = metrics_of(A.port).get('pondra_allocator_bytes{kind="free"}'), resident_of(node.p.pid)
+            time.sleep(1.5)
+            fr2 = metrics_of(A.port).get('pondra_allocator_bytes{kind="free"}')
+            rec = {"status": st, "answered ms": round((answered - t0) * 1000), "free, rss (MB)": [None if fr is None else int(fr) >> 20, rs >> 20], "free 2 s on": None if fr2 is None else int(fr2) >> 20}
+            with open(node.log, errors="replace") as log:
+                log.seek(logged)
+                lines = [l.rstrip() for l in log if "TMP" in l or "stopped" in l]
+            rec["trace"] = lines[-60:] if fr is None or fr > HOT_FREE_SLACK << 20 else lines[-6:]
+            reps.append(rec)
+            print(f"TMP rep {rep}: {rec['free, rss (MB)']} answered {rec['answered ms']}", file=sys.stderr, flush=True)
+        seen["TMP reps"] = reps
+        checks["TMP reps: every rep's free pages at most the slack"] = all(r["free, rss (MB)"][0] is not None and r["free, rss (MB)"][0] <= HOT_FREE_SLACK for r in reps)
     finally:
         node.kill()
         clean_up()

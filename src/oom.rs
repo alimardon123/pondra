@@ -221,6 +221,12 @@ pub(crate) fn trace() {
     let _ = datafusion::common::runtime::set_join_set_tracer(&TRACER);
 }
 
+/// TEMP: ms since the process's first call (the watch's start).
+pub(crate) fn tmp_t() -> u128 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis()
+}
+
 /// The watch's loop (`start`).
 fn watch() {
     let Some(trim) = trim_line() else { return };
@@ -233,6 +239,9 @@ fn watch() {
         let mut last_stop = None; // when the last stop was made: it holds the watch (`pending`)
         let mut said = false; // the line for this stretch over the line, said once
         let mut wound = None; // when a stopped request was last seen winding down: the watch purges for SETTLE after it
+        let tmp_on = crate::env::is_set("PONDRA_TMP_WATCHLOG");
+        let _ = tmp_t();
+        let mut tmp_stop: Option<Instant> = None;
         loop {
             let mut settling = false; // (a stop this watch made still holds, or its request is still ending)
             let resident = crate::machine::process().resident().unwrap_or(0);
@@ -262,6 +271,10 @@ fn watch() {
                     wound = Some(now);
                 }
                 let after = wound.is_some_and(|at| now.duration_since(at) < SETTLE); // (winding, or just done)
+                let tmp_log = tmp_on && (winding || after || last_stop.is_some() || tmp_stop.is_some_and(|at| at.elapsed() < Duration::from_secs(3)));
+                let tmp_free = || crate::metrics::allocator().into_iter().find(|(k, _)| *k == "free").map_or(0, |(_, v)| v >> 20);
+                let (tmp_before, tmp_felt, tmp_pending) = if tmp_log { (tmp_free(), felt, pending(last_stop, felt, line, now)) } else { (0, 0, false) };
+                let tmp_purge_at = Instant::now();
                 if pending(last_stop, felt, line, now) || after {
                     // A stopped query's memory goes back to the allocator as its tasks drop, and from there to the system
                     // over ten seconds: handed back now, the node is under its line again before the next query comes
@@ -270,6 +283,10 @@ fn watch() {
                     felt = crate::machine::process().resident().unwrap_or(felt);
                     WATCH.seen.store(felt, Relaxed);
                     crate::panics::note(felt);
+                }
+                if tmp_log {
+                    eprintln!("TMPWATCH t={} winding={winding} after={after} pending={tmp_pending} running={} rss={}->{} free={}->{} purge_us={} wound_ago={:?}",
+                        tmp_t(), crate::panics::running(), tmp_felt >> 20, felt >> 20, tmp_before, tmp_free(), tmp_purge_at.elapsed().as_micros(), wound.map(|w: Instant| now.duration_since(w).as_millis()));
                 }
                 if felt < line {
                     said = false;
@@ -282,6 +299,8 @@ fn watch() {
                     if let Some(first) = crate::panics::stop_one(now, line / 10) {
                         let again = if first { "'s first try (it runs again frugally)" } else { "" };
                         eprintln!("stopped a query{again}: the node held {} MB, its line {} MB (PONDRA_MEMORY_MAX_GB)", mb(felt), mb(line));
+                        if tmp_on { eprintln!("TMPSTOPPED t={}", tmp_t()); }
+                        tmp_stop = Some(now);
                         last_stop = Some(now);
                     } else if !winding && !std::mem::replace(&mut said, true) {
                         // (nothing to stop yet: a request old enough that grew the node is stopped at a later look,
@@ -301,6 +320,9 @@ fn watch() {
                 Some(line) if crate::panics::running() || wound.is_some_and(|at| at.elapsed() < SETTLE) => tokio::time::sleep(every(felt, trim, line, settling)).await,
                 _ => {
                     let timer = if crate::store::ledgers().iter().any(|l| l.givable()) { Duration::from_secs(2) } else { Duration::from_secs(30) };
+                    if tmp_on && tmp_stop.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
+                        eprintln!("TMPIDLE t={} timer={:?} free={}", tmp_t(), timer, crate::metrics::allocator().into_iter().find(|(k, _)| *k == "free").map_or(0, |(_, v)| v >> 20));
+                    }
                     WATCH.idle.store(true, Relaxed);
                     let _ = tokio::time::timeout(timer, WATCH.wake.notified()).await;
                     WATCH.idle.store(false, Relaxed);
