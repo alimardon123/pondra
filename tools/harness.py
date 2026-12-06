@@ -8327,6 +8327,88 @@ def files_asked():
     return f"files_asked: Iceberg lists and metadata written when a client loads a version: all {len(checks)} checks pass"
 
 
+def every_table():
+    """Every table served by the Iceberg REST catalog (redesign step 14d-4), on two nodes: a table that publishes no Iceberg
+    is listed and loaded from its record, the load writing its version's manifests, list and metadata (named d-…, put if
+    absent) and no version hint; PyIceberg planning on the server and on its own, and DuckDB through the catalog, read
+    Pondra's rows, its deletes applied; a version since is another snapshot, and the earlier one a client loaded is still
+    read by its id; a keyed table is refused by name, and not listed; a commit through the catalog is refused naming
+    publish = 'iceberg'; a table nobody loads has no Iceberg object."""
+    import glob as g
+    import pyarrow as pa
+    from pyiceberg.catalog import load_catalog
+    import duckdb, site
+    lake = new_lake()
+    a = Node(lake, A.port, tier_secs=0.5).start()
+    b = Node(lake, A.port + 1, tier_secs=0.5).start()
+    q = lambda s: sql(A.port, s)
+    io = {"s3.endpoint": os.environ.get("AWS_ENDPOINT"), "s3.access-key-id": os.environ.get("AWS_ACCESS_KEY_ID"), "s3.secret-access-key": os.environ.get("AWS_SECRET_ACCESS_KEY"),
+          "s3.region": os.environ.get("AWS_REGION", "auto"), "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"} if A.s3 else {}
+    server = load_catalog("served", type="rest", uri=f"http://127.0.0.1:{A.port + 1}", **io)
+    own = load_catalog("own", type="rest", uri=f"http://127.0.0.1:{A.port + 1}", **{"scan-planning-mode": "client", **io})
+    q("CREATE TABLE s (id BIGINT, day DATE, name VARCHAR) WITH (partition_by = 'day')")
+    q("CREATE TABLE quiet (id BIGINT)")
+    q("CREATE TABLE kv (k BIGINT PRIMARY KEY, v VARCHAR)")
+    q("INSERT INTO quiet VALUES (1)")
+    q("INSERT INTO kv VALUES (1, 'a')")
+    plan = lambda: call(A.port, "POST", "/v1/namespaces/default/tables/s/plan", b"{}")  # (from the record: no load)
+    rows = lambda p: sum(t["data-file"]["record-count"] for t in p["file-scan-tasks"]) - sum(d["record-count"] for d in p.get("delete-files", [])) if isinstance(p, dict) else None
+    for lo in (0, 100):
+        q(f"INSERT INTO s SELECT value, DATE '2024-01-30' + CAST(value % 3 AS INT), 'n' || value FROM generate_series({lo}, {lo + 99})")
+    q("DELETE FROM s WHERE id % 10 = 0")
+    q("CHECKPOINT")
+    want = q("SELECT count(*) AS n FROM s")[0]["n"]
+    until(lambda: rows(_try(plan)), want, 30)
+    meta = lambda t: sorted(os.path.basename(f) for f in g.glob(f"{lake}/data/{t}/metadata/*"))
+    checks = {}
+    listed = sorted(".".join(t) for t in server.list_tables("default"))
+    checks["listed: the tables that publish no Iceberg, not the keyed one"] = "default.s" in listed and "default.quiet" in listed and "default.kv" not in listed
+    if not A.s3:
+        checks["before a load: no Iceberg object"] = meta("s") == [] and meta("quiet") == []
+        if not checks["before a load: no Iceberg object"]:
+            print("before a load:", meta("s"), meta("quiet"))
+    ts = server.load_table("default.s")
+    tc = own.load_table("default.s")
+    by_id = lambda tbl: sorted(r["id"] for r in tbl.to_pylist())
+    first = ts.metadata.current_snapshot_id  # (tc's may be a later one: the node may fold or seal the files between the loads)
+    if tc.metadata.current_snapshot_id != first:
+        print("every_table: the two loads read two versions:", first, tc.metadata.current_snapshot_id)
+    checks["PyIceberg, planning on the server and on its own, reads Pondra's rows, its deletes applied"] = \
+        ts.scan().to_arrow().num_rows == want and by_id(tc.scan().to_arrow()) == by_id(ts.scan().to_arrow()) == [r["id"] for r in q("SELECT id FROM s ORDER BY id")]
+    con = duckdb.connect()
+    for ext in ("avro", "iceberg", "httpfs"):  # (from pip packages, duckdb-extension-…, when there are some: as open_check.py)
+        found = [f for d in site.getsitepackages() for f in g.glob(f"{d}/duckdb_extension_{ext}/**/{ext}.duckdb_extension", recursive=True)]
+        con.execute(f"LOAD '{found[0]}'" if found else f"INSTALL {ext}; LOAD {ext}")
+    con.execute(f"ATTACH 'pondra' AS rest (TYPE iceberg, ENDPOINT 'http://127.0.0.1:{A.port}', AUTHORIZATION_TYPE 'none')")
+    duck_n = con.execute("SELECT count(*) FROM rest.default.s").fetchone()[0]
+    checks["DuckDB through the catalog (the leader's load, of the same objects) reads Pondra's rows"] = duck_n == want
+    if not A.s3:
+        names = meta("s")
+        checks["after the loads: the version's list and metadata, named for it, its manifests, no hint; nothing for a table nobody loaded"] = \
+            names.count(f"d-snap-{first}.avro") == 1 and f"d-{first}.metadata.json" in names and any(n.endswith("-m0.avro") for n in names) \
+            and "version-hint.text" not in names and all(n.startswith("d-") for n in names) and meta("quiet") == []
+    q("INSERT INTO s VALUES (1000, DATE '2024-02-09', 'later')")
+    q("CHECKPOINT")
+    until(lambda: rows(_try(plan)), want + 1, 30)
+    later = server.load_table("default.s")
+    # (a load lists the version as the record holds it now, one snapshot: the clients that loaded the earlier one read it by
+    # its id, planning on the server, which finds its list by its name, and on their own)
+    checks["a version since: another snapshot; the earlier one still read by its id by the clients that loaded it, planning on the server and on their own"] = \
+        later.metadata.current_snapshot_id != first and later.scan().to_arrow().num_rows == want + 1 \
+        and ts.scan(snapshot_id=first).to_arrow().num_rows == want and tc.scan(snapshot_id=tc.metadata.current_snapshot_id).to_arrow().num_rows == want
+    keyed = _raises_text(lambda: server.load_table("default.kv"))
+    checks["a keyed table refused by name"] = "keyed" in keyed
+    write = _raises_text(lambda: later.append(pa.table({"id": pa.array([5000], pa.int64()), "day": pa.array([None], pa.date32()), "name": ["x"]})))
+    checks["a commit through the catalog refused, naming publish = 'iceberg'; the table as it was"] = "publish = 'iceberg'" in write and q("SELECT count(*) AS n FROM s")[0]["n"] == want + 1
+    [x.kill() for x in (a, b)]
+    ok = all(checks.values())
+    print(json.dumps({"every_table": checks, "ok": ok}, indent=1))
+    if not ok:
+        print(listed, want, duck_n, keyed[:300], write[:300], meta("s") if not A.s3 else None)
+        sys.exit(1)
+    return f"every_table: the Iceberg catalog serves every table from its record: all {len(checks)} checks pass"
+
+
 def adopted():
     """Other engines' appends recorded as written (ADR-029 phase 1, round 27), on two nodes, the
     follower taking PyIceberg's commits: tables made through the catalog (a partition spec, a
@@ -29483,6 +29565,9 @@ def sparksql():
         "sorted out": [r["name"] for r in rows(spark.sql("SELECT name FROM people ORDER BY d DESC"))] + [r["name"] for r in sql(A.port, "SELECT * FROM spark_sql('SELECT name FROM people ORDER BY d')")],
         "args": [r["id"] for r in rows(spark.sql("SELECT id FROM people WHERE id > :m ORDER BY id", args={"m": 2}))],
         "frame": rows(spark.sql("SELECT count(*) AS n FROM {d} WHERE `name` <> \"bob\"", d=spark.table("people"))),
+        # (a query over a DataFrame or a temporary view keeps its ORDER BY, as over a table: the names it reads come first)
+        "frame sorted": [[r["id"] for r in rows(spark.sql("SELECT id FROM {d} ORDER BY id DESC", d=spark.table("people")))],
+                         tried(lambda: (spark.table("people").createOrReplaceTempView("people_v"), [r["name"] for r in rows(spark.sql("SELECT name FROM people_v ORDER BY d DESC"))])[1])],
         "door": q("SELECT f, arrow_typeof(f) AS t FROM spark_sql('SELECT floor(CAST(2.5 AS DOUBLE)) AS f')"),
         # Casts to an integer: Spark's cut the fraction toward zero, Pondra's SQL rounds it (invariant 293).
         "spark cast": q("SELECT * FROM spark_sql('SELECT CAST(2.7 AS INT) AS a, CAST(-2.7 AS BIGINT) AS b, CAST(9007199254740993 AS BIGINT) AS c, 7 DIV 2 AS d')"),
@@ -29566,9 +29651,10 @@ def sparksql():
     checks["two lateral views cross, not pair"] = got["two"] == [{"id": 1, "a": 1, "b": 1}, {"id": 1, "a": 1, "b": 2}, {"id": 1, "a": 1, "b": 3}, {"id": 1, "a": 2, "b": 1}]
     checks["explode in the select list: named col, as Spark names it"] = got["explode"] == [{"col": 1}, {"col": 2}, {"col": 3}]
     checks["DIV, <=>, RLIKE, !"] = got["operators"] == [{"d": 3, "e": -3, "n": True, "r": True, "t": True}]
-    checks["a frame built on spark.sql composes; its ORDER BY is kept, by a column it leaves out too; args; {df}"] = \
+    checks["a frame built on spark.sql composes; its ORDER BY is kept, by a column it leaves out too, over a {df} and a temporary view too; args; {df}"] = \
         got["composed"] == [{"id": 1, "f": 2}, {"id": 4, "f": 7}] and got["sorted"] == [4, 3, 2, 1] \
-        and got["sorted out"] == ["dee", "ann", "cy", "bob", "bob", "cy", "ann", "dee"] and got["args"] == [3, 4] and got["frame"] == [{"n": 3}]
+        and got["sorted out"] == ["dee", "ann", "cy", "bob", "bob", "cy", "ann", "dee"] and got["args"] == [3, 4] and got["frame"] == [{"n": 3}] \
+        and got["frame sorted"] == [[4, 3, 2, 1], ["dee", "ann", "cy", "bob"]]
     checks["spark_sql('…') from any door, and a view over it"] = got["door"] == [{"f": 2, "t": "Int64"}] and got["view"] == [{"s": 6}]
     checks["refused by name: " + ", ".join(refused)] = "takes a query" in refused["a statement that isn't a query"] and "LATERAL VIEW inline" in refused["inline"] \
         and "over a join" in refused["a lateral view over a join"] \
@@ -29589,6 +29675,15 @@ def sparksql():
     checks["a cast to an integer cuts the fraction toward zero in Spark's dialect (spark_sql, a session's SET, the frames' cast; 2.7 is 2, -2.7 is -2), and rounds in Pondra's SQL (3, -3)"] = \
         [(str(r["c"]), r["d"]) for r in got["spark cast"]] == [("9007199254740993", 3)] and [(r["a"], r["b"]) for r in got["spark cast"]] == [(2, -2)] \
         and got["plain cast"] == [{"a": 3, "b": -3}] and got["dialect cast"] == [{"a": 2, "b": -2}] and got["frame cast"] == [(-2, -2), (2, 2)]
+    # (Spark's types of numbers: `0.5` a DECIMAL, `1e3` a DOUBLE, and a DECIMAL beside a FLOAT or DOUBLE in one VALUES column,
+    # array, map or if a DOUBLE, as Spark widens the two; DataFusion's widening to the decimal would fail on NaN)
+    got["widened"] = tried(lambda: ([r["v"] for r in rows(spark.sql("SELECT * FROM VALUES (0.0), (FLOAT('NAN')), (NULL) AS t(v)"))],
+        q("SELECT arrow_typeof(v) AS v, arrow_typeof(a) AS a, arrow_typeof(i) AS i, arrow_typeof(e) AS e FROM spark_sql('SELECT * FROM VALUES (0.5, array(0.5, double(1)), if(true, 0.5, 1 / 2), 1e3), (PI(), NULL, NULL, NULL) AS t(v, a, i, e)') LIMIT 1")))
+    widened = got["widened"] if isinstance(got["widened"], tuple) else ([], [{}])
+    checks["a DECIMAL beside a FLOAT or DOUBLE is a DOUBLE in spark.sql, as Spark widens them (a VALUES column with NaN, an array, if), and 1e3 is a DOUBLE"] = \
+        len(widened[0]) == 3 and 0.0 in widened[0] and None in widened[0] and any(isinstance(v, float) and math.isnan(v) for v in widened[0]) \
+        and widened[1][0].get("v") == "Float64" and "Float64" in widened[1][0].get("a", "") and "Decimal" not in widened[1][0].get("a", "Decimal") \
+        and widened[1][0].get("i") == "Float64" and widened[1][0].get("e") == "Float64"
     # (11-30 audit H2: an expression's text is Spark SQL wherever PySpark takes one, selectExpr, expr and filter, so its `/`
     # is Spark's and "ann" a string; a column's `/` is Spark's too)
     people = spark.table("people")
@@ -29914,6 +30009,28 @@ def sparksql():
         and br["mode"] == [["a", 1], ["b", 3], ["c", None]] \
         and br["mode names"] == ["g", "mode(v)", "mode() WITHIN GROUP (ORDER BY v DESC)"] and br["spark.sql"] == [[2]] \
         and br["Pondra's SQL"] == [{"b": 2.0, "m": 1}]
+    # (Spark's format_number: d places, half even, the whole part grouped by commas, on a DOUBLE's exact value and a DECIMAL's;
+    # and PySpark 4's correlated subqueries, Column.outer in a scalar() or an exists())
+    numbered = spark.createDataFrame([(5, 1234567.891)], "a int, x double")
+    people = spark.createDataFrame([(1, "a", 10), (2, "a", 30), (3, "b", 5)], "id int, g string, v int")
+    got["format_number and outer"] = tried(lambda: {
+        "numbers": [list(r) for r in numbered.select(F.format_number("a", 4), F.format_number(numbered.x, 2), F.format_number("x", 0),
+                                                     F.format_number(F.lit(-0.001), 2), F.format_number("a", -1)).collect()],
+        "names": numbered.select(F.format_number("a", 4), F.format_number(numbered.x, 6)).columns,
+        "spark.sql": [list(r) for r in spark.sql("SELECT format_number(CAST(2.345 AS DECIMAL(5, 3)), 2) AS a, "
+                                                 "format_number(CAST(0.125 AS DOUBLE), 2) AS b, format_number(12345, 1) AS c").collect()],
+        "scalar": [list(r) for r in people.alias("p").select("id", (F.col("v") * 100 / people.alias("q").where(
+            F.col("q.g") == F.col("p.g").outer()).select(F.sum("v")).scalar()).alias("pct")).orderBy("id").collect()],
+        "exists": [r[0] for r in people.alias("p").where(people.alias("q").where(
+            (F.col("q.g") == F.col("p.g").outer()) & (F.col("q.id") != F.col("p.id").outer())).exists()).select("id").orderBy("id").collect()],
+        "Pondra's SQL": q("SELECT spark_format_number(1234.5, 1) AS f"),
+    })
+    fo = got["format_number and outer"]
+    checks["Spark's format_number gives d places, rounded half even, the whole part grouped by commas (1,234,567.89; 0.125 is 0.12; -0.001 is -0.00; a DECIMAL rounds on its digits; a negative d is NULL); a subquery's outer() column correlates its scalar() and exists() with the query around it; Pondra's SQL has spark_format_number"] = \
+        isinstance(fo, dict) and fo["numbers"] == [["5.0000", "1,234,567.89", "1,234,568", "-0.00", None]] \
+        and fo["names"] == ["format_number(a, 4)", "format_number(x, 6)"] and fo["spark.sql"] == [["2.34", "0.12", "12,345.0"]] \
+        and fo["scalar"] == [[1, 25.0], [2, 75.0], [3, 100.0]] and fo["exists"] == [1, 2] \
+        and fo["Pondra's SQL"] == [{"f": "1,234.5"}]
     # (Spark's AES: the bytes Spark writes (PySpark's docstring: GCM under a 32-byte key and a zero IV, with an AAD and without),
     # each mode's round trip under each key length, try_aes_decrypt's NULL, and the errors Spark gives)
     sealed = spark.createDataFrame([("Spark", "abcdefghijklmnop12345678ABCDEFGH", "GCM", "DEFAULT", "000000000000000000000000",
@@ -37676,7 +37793,7 @@ SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, 
 
 def all_tests():
     A.runs, A.batches = min(A.runs, 5), min(A.batches, 30)
-    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, compacting, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, measure_checks, max_memory, agent_branch, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, duckdb_forms, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost, formats, files_asked)
+    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, compacting, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, measure_checks, max_memory, agent_branch, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, duckdb_forms, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost, formats, every_table, files_asked)
     k, n = (int(x) for x in A.shard.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"--shard {A.shard}: K/N, with K from 1 to N")
@@ -37882,7 +37999,7 @@ def shard(sections, k, n):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "measure_checks", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost", "formats", "files_asked"])
+    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "measure_checks", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost", "formats", "every_table", "files_asked"])
     ap.add_argument("--s3", action="store_true", help="use s3://$PONDRA_BUCKET/test-… instead of a temp dir")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--runs", type=int, default=20)
@@ -37895,7 +38012,7 @@ if __name__ == "__main__":
     ap.add_argument("--shard", default="1/1", help="all: only the K-th of N shares of its sections, each about as long (CI runs them side by side)")
     A = ap.parse_args()
     try:
-        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "files_asked": files_asked}[A.mode]()
+        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked}[A.mode]()
         if result is False:
             sys.exit(1)  # (a section that answers False failed: its checks are printed above)
     except BaseException as e:  # a failure ends the run, though threads may still wait on a node (crash's producers retry for ever)
