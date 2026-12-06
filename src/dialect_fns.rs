@@ -271,10 +271,14 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                 ("last", 2) => format!("array_element({l}, -1)"),
                 ("string_agg" | "group_concat", 2) => format!("array_to_string({l}, ',')"),
                 ("string_agg" | "group_concat", 3) => format!("array_to_string({l}, {})", a[2]),
+                (other, 2) if crate::duck_list_aggs::takes(other) => format!("list_{other}({l})"),
                 (other, _) => return Err(crate::codes::coded("42883", format!("{name}(list, '{other}'): the aggregates a list takes by name are sum, min, max, avg, product, count, first, last and string_agg; unnest(list) in a subquery takes any"))),
             }
         }
         ("list_count", 1) => count_of(a[0]),
+        // (DuckDB's list_last, which takes the last item as it is, NULL or not, and list_string_agg, which takes no separator)
+        ("list_last", 1) => format!("array_element({}, -1)", a[0]),
+        ("list_string_agg", 1) => format!("array_to_string({}, ',')", a[0]),
         ("age", 1) => format!("age(CAST(current_date AS TIMESTAMP), {})", a[0]), // (Postgres's: from today's midnight)
         ("date", 1) => format!("CAST({} AS DATE)", a[0]),
         ("date", 3) => format!("make_date({}, {}, {})", a[0], a[1], a[2]),
@@ -537,6 +541,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udaf(duck::moments4(duck::Which::KurtosisPop));
     ctx.register_udaf(duck::entropy());
     ctx.register_udf(duck::struct_insert());
+    crate::duck_list_aggs::register(ctx); // list_median(l), list_var_pop(l)…: each list aggregate, the session's own, one answer per row
 }
 
 /// DuckDB's functions that its arguments' types decide (`len`, a list's or a string's; `epoch_ms`, both ways), or that DataFusion hasn't:
