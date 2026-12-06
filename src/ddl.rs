@@ -1585,17 +1585,11 @@ impl Reads {
     }
 
     /// SQL that may write (a task's, a procedure's statement): the table it writes first, as `writes` (`depends_records` keeps
-    /// the first how a name has, so a table it reads and writes is one `writes` record), then every relation it names as `reads`.
-    /// The text itself for SQL we can't read, and that names no table to write.
+    /// the first how a name has, so a table it reads and writes is one `writes` record), then what it names as `reads` (`sql`).
+    /// (`write::parse` runs the write front: only here, never for a view's SQL)
     fn run(&mut self, sql: &str) {
-        let written = crate::write::parse(sql).and_then(|s| s.wrote()).and_then(|(t, _)| stored_name(&t));
-        match (written, crate::spmd::relations(sql)) {
-            (None, None) => self.unparsed.push(sql.to_string()),
-            (written, named) => {
-                self.names.extend(written.map(|t| (t, "writes")));
-                self.names.extend(named.unwrap_or_default().iter().filter_map(|t| stored_name(t)).map(|t| (t, "reads")));
-            }
-        }
+        self.names.extend(crate::write::parse(sql).and_then(|s| s.wrote()).and_then(|(t, _)| stored_name(&t)).map(|t| (t, "writes")));
+        self.sql(sql, "reads");
     }
 
     /// A table an entry names outright (an index's, a share's), as `how`: as `stored_name` keeps it.

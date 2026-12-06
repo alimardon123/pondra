@@ -2272,9 +2272,9 @@ mod tests {
                 assert_eq!(refused("DROP MATERIALIZED VIEW mv").await, ("2BP01", "mv is followed by view pv: DROP MATERIALIZED VIEW mv CASCADE drops them too, or drop them first".into()), "keep {keep}");
                 assert_eq!(refused("DROP FUNCTION m").await, ("2BP01", "m is called by view c: DROP FUNCTION m CASCADE drops them too, or drop them first".into()), "keep {keep}");
                 assert_eq!(refused("DROP TASK x").await, ("2BP01", "x is waited for by task y: drop them first".into()), "keep {keep}");
-            make("CREATE MATERIALIZED VIEW mv_x WITH (refresh = 'full') AFTER x AS SELECT x, count(*) AS n FROM t GROUP BY x").await;
-            assert_eq!(refused("DROP TASK x").await, ("2BP01", "x is waited for by materialized view mv_x, task y: drop them first".into()), "keep {keep}: a materialized view after it too");
-            make("DROP MATERIALIZED VIEW mv_x").await;
+                make("CREATE MATERIALIZED VIEW mv_x WITH (refresh = 'full') AFTER x AS SELECT x, count(*) AS n FROM t GROUP BY x").await;
+                assert_eq!(refused("DROP TASK x").await, ("2BP01", "x is waited for by materialized view mv_x, task y: drop them first".into()), "keep {keep}: a materialized view after it too");
+                make("DROP MATERIALIZED VIEW mv_x").await;
                 // (a replace is not a DROP: each object is made again with its readers left as they are)
                 make("CREATE OR REPLACE VIEW v AS SELECT * FROM t WHERE true").await;
                 make("CREATE OR REPLACE MACRO m(a) AS (a + 2)").await;
