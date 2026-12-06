@@ -23,6 +23,33 @@ SELECT '{a,b}'::text[]
 ----
 [a, b]
 
+# A list, a struct and a map cast to text are written as DuckDB writes them: a NULL inside as NULL, a struct's names
+# quoted, a value quoted where it would read as something else (a comma, nothing, the word NULL).
+query T
+SELECT [1, NULL, 3]::text
+----
+[1, NULL, 3]
+
+query T
+SELECT {'a': 1, 'b': 'x y'}::VARCHAR
+----
+{'a': 1, 'b': x y}
+
+query T
+SELECT ['a,b', '', 'NULL', 'c']::text
+----
+['a,b', '', 'NULL', c]
+
+query T
+SELECT CAST(MAP {'k': 1} AS VARCHAR) || '!'
+----
+{k=1}!
+
+query T
+SELECT [{'a': NULL}, NULL]::text
+----
+[{'a': NULL}, NULL]
+
 statement ok
 CREATE TABLE s (id INT, qty INT)
 

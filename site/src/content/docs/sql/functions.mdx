@@ -101,6 +101,11 @@ and `spark_btrim`. Its higher-order functions take a lambda the same way:
 `spark_exists`, `spark_forall`, `spark_zip_with(a, b, (x, y) -> …)`, `spark_map_filter(m, (k, v) -> …)`,
 `spark_transform_keys`, `spark_transform_values` and `spark_map_zip_with(m1, m2, (k, v1, v2) -> …)`, each NULL where an
 array or a map is.
+
+Spark's `to_number(text, format)`, `try_to_number` and `to_char(number, format)` (`to_varchar`) are
+`spark_to_number`, `spark_try_to_number` and `spark_to_char`: Spark's number formats (`$99,999.00`, `S999`, `999MI`,
+`999PR`), read into a DECIMAL or written as text (a date or a timestamp in Java's letters, as `date_format`), so Pondra's
+`to_char` keeps Postgres's templates.
 A query in Spark's grammar, `spark_sql('…')`, calls Spark's where it says the plain
 name:
 
