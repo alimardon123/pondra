@@ -628,7 +628,9 @@ mod tests {
     #[tokio::test]
     async fn whole_numbers_refuse_to_overflow() {
         let ctx = session();
-        let big = "(VALUES (CAST(9223372036854775807 AS BIGINT), CAST(2147483647 AS INT), 1)) v(x, i, k)";
+        let one = "(VALUES (CAST(9223372036854775807 AS BIGINT), CAST(2147483647 AS INT), 1))";
+        let big = format!("{one} v(x, i, k)");
+        let mut wrong = Vec::new(); // (every case's mismatch, at once)
         for sql in [
             format!("SELECT x + 1 FROM {big}"),
             format!("SELECT -2 - x FROM {big}"),
@@ -643,15 +645,18 @@ mod tests {
             format!("SELECT sum(x + k) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM {big}"),
             format!("SELECT row_number() OVER (PARTITION BY x + k) FROM {big}"),
             format!("SELECT max(k) OVER (ORDER BY x * 2) FROM {big}"),
-            format!("SELECT a.k FROM {big} AS a JOIN {big} AS b ON a.x + a.k = b.x"),
+            format!("SELECT a.k FROM {one} AS a(x, i, k) JOIN {one} AS b(x, i, k) ON a.x + a.k = b.x"),
             "SELECT sum(x) FROM (VALUES (9223372036854775807), (1)) v(x)".to_string(),
             "SELECT k, sum(x) FROM (VALUES (1, 9223372036854775807), (1, 1), (2, 5)) v(k, x) GROUP BY k".to_string(),
             "SELECT 9223372036854775807 + 1".to_string(),
             "SELECT CAST(2147483647 AS INT) * CAST(2 AS INT)".to_string(),
             "SELECT -(-9223372036854775807 - 1)".to_string(),
         ] {
-            let e = rows(&ctx, &sql).await.expect_err(&sql);
-            assert_eq!(crate::codes::of(&e), "22003", "{sql}: {e:#}");
+            match rows(&ctx, &sql).await {
+                Ok(r) => wrong.push(format!("{sql}: answered {r:?}")),
+                Err(e) if crate::codes::of(&e) != "22003" => wrong.push(format!("{sql}: {e:#}")),
+                Err(_) => {}
+            }
         }
         for (sql, want) in [
             (format!("SELECT x - 1, i - 1, k * 3 FROM {big}"), "9223372036854775806,2147483646,3"),
@@ -664,14 +669,24 @@ mod tests {
             ("SELECT x * 10 > 1e308 FROM (VALUES (CAST(1e308 AS DOUBLE))) v(x)".to_string(), "true"),
             ("SELECT sum(p * (1 - d)) FROM (VALUES (CAST(10.50 AS DECIMAL(15, 2)), CAST(0.10 AS DECIMAL(15, 2)))) v(p, d)".to_string(), "9.4500"),
         ] {
-            assert_eq!(rows(&ctx, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")), vec![want.to_string()], "{sql}");
+            match rows(&ctx, &sql).await {
+                Ok(r) if r == [want] => {}
+                got => wrong.push(format!("{sql}: {got:?}, not {want}")),
+            }
         }
         // (a window aggregate's FILTER is kept: one with arithmetic in it is left as DataFusion planned it)
         let sql = "SELECT sum(x + 1) FILTER (WHERE x > 1) OVER (ORDER BY x) FROM (VALUES (1), (2), (3)) v(x)";
-        assert_eq!(rows(&ctx, sql).await.unwrap(), ["NULL", "3", "7"]);
+        match rows(&ctx, sql).await {
+            Ok(r) if r == ["NULL", "3", "7"] => {}
+            got => wrong.push(format!("{sql}: {got:?}")),
+        }
         // (a BIGINT's column against a column, a constant either side, and a NULL: each row's own answer)
         let sql = "SELECT x + k, x - 1, 5 * k, x * NULL FROM (VALUES (1, NULL), (NULL, 2), (-9223372036854775807, 4)) v(x, k)";
-        assert_eq!(rows(&ctx, sql).await.unwrap(), ["NULL,0,NULL,NULL", "NULL,NULL,10,NULL", "-9223372036854775803,-9223372036854775808,20,NULL"]);
+        match rows(&ctx, sql).await {
+            Ok(r) if r == ["NULL,0,NULL,NULL", "NULL,NULL,10,NULL", "-9223372036854775803,-9223372036854775808,20,NULL"] => {}
+            got => wrong.push(format!("{sql}: {got:?}")),
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// What checking costs: the same sums and products with DataFusion's wrapping ones (its `sum`, no `checked_arithmetic`)
