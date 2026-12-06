@@ -21521,7 +21521,7 @@ def objects():
     info["replaced"] = [replaced, new_one]
     checks["materialized views: IF NOT EXISTS, OR REPLACE (its rows there when it answers, a new one's too), refused while another follows"] = same == [{"n": 2, "s": 40}] \
         and replaced == [{"s": 80}] and new_one == [{"region": "eu", "n": 2}, {"region": "us", "n": 1}] \
-        and q("SELECT sum(amount) AS s FROM eu") == [{"s": 80}] and followed[0] == 500 and "follow" in str(followed[2])
+        and q("SELECT sum(amount) AS s FROM eu") == [{"s": 80}] and list(followed[:2]) == [409, "2BP01"] and "follow" in str(followed[2])
     q("CREATE FUNCTION twice(x BIGINT) RETURNS BIGINT RETURN x * 2")
     q("CREATE FUNCTION IF NOT EXISTS twice(x BIGINT) RETURNS BIGINT RETURN x * 3")
     q("CREATE TASK tick SCHEDULE '1 hour' AS SELECT 1")
