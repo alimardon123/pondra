@@ -8,10 +8,11 @@
 //! Snowflake, a share follows its table through a rename and loses it with a drop (`tables_moved`),
 //! so a new table under a dropped one's name is shared only once it is granted.
 //!
-//! The door hands out a shared table as Delta: a table shared without its history straight from its record, made as a
-//! recipient asks with nothing written (`read_delta::served`); one shared WITH HISTORY, or a keyed one, from the Delta log it
-//! publishes (`delta.rs`). Either way a recipient sees what Delta's readers see (deletion vectors, renamed columns) and
-//! nothing that isn't durable yet (invariant 16).
+//! The door hands out a shared table as Delta: straight from its record, made as a recipient asks with nothing written
+//! (`read_delta::served`), a share WITH HISTORY its past versions too, from the record's stamps (`stamps.rs`); a keyed
+//! table from the Delta log it publishes (`delta.rs`), as one shared WITH HISTORY before the lake stamped. Either way a
+//! recipient sees what Delta's readers see (deletion vectors, renamed columns) and nothing that isn't durable yet
+//! (invariant 16).
 use crate::store::{json, table_key, Lake, TableMeta};
 use crate::words::{Words, W};
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -342,10 +343,11 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
             ensure!(!s.tables.iter().any(|x| x.schema == schema && x.name == as_table), "share {name} already has a table {schema}.{as_table} (ALTER SHARE {name} REMOVE TABLE {schema}.{as_table})");
             let partitions = partitions_of(&t, &meta, partitions)?;
             let mut puts = vec![];
-            // (the door serves a table shared without its history from its record, as a recipient asks, with nothing
-            // written; a table shared WITH HISTORY, or a keyed one, whose merged versions only a log holds, publishes
-            // Delta, and the door hands out a version of that log)
-            let publish = (history || !meta.key.is_empty()) && !meta.publish.iter().any(|f| f == "delta");
+            // (the door serves a table from its record, as a recipient asks, with nothing written, its past versions from
+            // the record's stamps (lake format 17); a keyed one, whose merged versions only a log holds, or one shared WITH
+            // HISTORY before the lake stamps, publishes Delta, and the door hands out a version of that log)
+            let stamps = crate::format::of(&lake.cat).await?.format >= crate::format::STAMPS;
+            let publish = (!meta.key.is_empty() || history && !stamps) && !meta.publish.iter().any(|f| f == "delta");
             if publish {
                 meta.publish.push("delta".into());
                 puts.push((table_key(&t), json(&meta)));
