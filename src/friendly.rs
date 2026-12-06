@@ -67,6 +67,9 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "alias", "list_unique", "array_unique", "list_reverse_sort",
         "array_reverse_sort", "like_escape", "not_like_escape", "ilike_escape", "not_ilike_escape", "constant_or_null", "datesub", "try_strptime",
         "dayofweek", "dayofyear", "days_in_month", "make_timestamptz", "current_localtime", "current_localtimestamp", "get_current_time", "get_current_timestamp", "transaction_timestamp", "ago", "add", "subtract", "multiply", "fdiv", "fmod", "from_hex", "generate_subscripts", "regexp_split_to_table", "map_contains_value", "map_contains_entry",
+        "sign", "strlen", "even", "isinf", "isfinite", "prefix", "suffix", "unicode", "ord", "dayofmonth", "weekofyear", "yearweek", "century", "decade", "millennium", "julian",
+        "to_years", "to_months", "to_weeks", "to_days", "to_hours", "to_minutes", "to_seconds", "to_milliseconds", "to_microseconds", "to_decades", "to_centuries", "to_millennia", "epoch_us",
+        "epoch_ns", "geomean", "geometric_mean", "list_sort", "array_sort", "to_base64", "base64", "from_base64", "monthname", "date_part",
     ];
     forms.extend(tables);
     vec![
@@ -188,7 +191,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|try_strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|datesub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|list_last|list_string_agg|dayofweek|dayofyear|days_in_month|make_timestamptz|current_localtime(?:stamp)?|get_current_time(?:stamp)?|transaction_timestamp|ago|add|subtract|multiply|fdiv|fmod|from_hex|generate_subscripts|regexp_split_to_table|map_contains_(?:value|entry)|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|editdist3|alias|list_unique|array_unique|list_reverse_sort|array_reverse_sort|like_escape|not_like_escape|ilike_escape|not_ilike_escape|constant_or_null|to_varchar|div0|dayname|n_unique|grouping_id|xor|try|weighted_avg|wavg|argmax|argmin|arg_max_null|arg_min_null|arg_max_nulls_last|arg_min_nulls_last|listagg|count_star|arbitrary|sum_no_overflow)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|try_strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|datesub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|list_last|list_string_agg|dayofweek|dayofyear|days_in_month|make_timestamptz|current_localtime(?:stamp)?|get_current_time(?:stamp)?|transaction_timestamp|ago|add|subtract|multiply|fdiv|fmod|from_hex|generate_subscripts|regexp_split_to_table|map_contains_(?:value|entry)|sign|strlen|even|isinf|isfinite|prefix|suffix|unicode|ord|dayofmonth|weekofyear|yearweek|century|decade|millennium|julian|to_years|to_months|to_weeks|to_days|to_hours|to_minutes|to_seconds|to_milliseconds|to_microseconds|to_decades|to_centuries|to_millennia|epoch_us|epoch_ns|geomean|geometric_mean|list_sort|array_sort|to_base64|base64|from_base64|monthname|date_part|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|editdist3|alias|list_unique|array_unique|list_reverse_sort|array_reverse_sort|like_escape|not_like_escape|ilike_escape|not_ilike_escape|constant_or_null|to_varchar|div0|dayname|n_unique|grouping_id|xor|try|weighted_avg|wavg|argmax|argmin|arg_max_null|arg_min_null|arg_max_nulls_last|arg_min_nulls_last|listagg|count_star|arbitrary|sum_no_overflow)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -832,18 +835,22 @@ fn positional_join(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
     }
 }
 
-/// DuckDB's `LIMIT 25%` (and `LIMIT 25 PERCENT`), a share of the rows: refused (0A000) with the form that says it, since
-/// a LIMIT here is a count the plan knows before it reads, and a share needs the rows counted first.
+/// DuckDB's `LIMIT 25%` (and `LIMIT 25 PERCENT`), a share of the rows, as `LIMIT pondra_limit_percent(25)`, which
+/// `limit_percent_of` makes the query's share. A share is from 0% to 100% (22003 past it, as DuckDB); `LIMIT 25 % 7` is a
+/// remainder, as it was.
 fn limit_percent(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    let mut edits = Vec::new();
     for i in (0..t.toks.len()).filter(|&i| t.word(i, Keyword::LIMIT)) {
         let n = t.next(i);
         let Some(Token::Number(share, _)) = t.toks.get(n) else { continue };
         let after = t.next(n);
-        if t.toks.get(after) == Some(&Token::Mod) || t.word(after, Keyword::PERCENT) {
-            return Err(crate::codes::coded("0A000", format!("LIMIT {share}% is DuckDB's share of the rows: a LIMIT counts rows here, so keep the share with QUALIFY row_number() OVER (ORDER BY …) <= count(*) OVER () * {share} / 100")));
+        let remainder = matches!(t.toks.get(t.next(after)), Some(Token::Number(..) | Token::LParen));
+        if (t.toks.get(after) == Some(&Token::Mod) && !remainder) || t.word(after, Keyword::PERCENT) {
+            ensure!(share.parse::<f64>().is_ok_and(|p| (0.0..=100.0).contains(&p)), crate::codes::coded("22003", format!("LIMIT {share}%: a share of the rows is from 0% to 100%")));
+            edits.push((t.start[n], t.end(after), format!("pondra_limit_percent({share})")));
         }
     }
-    Ok(Vec::new())
+    Ok(edits)
 }
 
 /// DuckDB 1.2's prefix alias, `name: expr` in a SELECT list and `name: table` in a FROM list, as the AS form DuckDB reads
@@ -1583,7 +1590,7 @@ impl VisitorMut for Friendly {
         if self.collecting() {
             return ControlFlow::Continue(());
         }
-        or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)))
+        or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)).and_then(|_| limit_percent_of(q)))
     }
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
@@ -1600,7 +1607,7 @@ impl VisitorMut for Friendly {
             SelectItem::UnnamedExpr(e) => Some(e.to_string()),
             _ => None,
         }).collect());
-        let wanted = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty() || positional(s);
+        let wanted = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty() || positional(s) || s.projection.iter().any(|i| unnested(i).is_some());
         let from = s.from.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
         // (each table or subquery of the FROM, a join's too, and whether it is LATERAL: what a select inside one can read, `scope_items`)
         let items: Vec<(String, bool)> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).map(|r| (r.to_string(), matches!(r, TableFactor::Derived { lateral: true, .. }))).collect();
@@ -2304,6 +2311,69 @@ fn order_by_all(q: &mut Query, n: Option<usize>) -> Result<()> {
     Ok(())
 }
 
+/// DuckDB's `LIMIT 25%` (`LIMIT pondra_limit_percent(25)` from `limit_percent`): of the query's n rows, in its order and
+/// past its OFFSET k, the first `floor(n * 25 / 100)`. The query is numbered by its ORDER BY's keys, read as its answer's
+/// columns (`ORDER BY 2` the second's name, `t.x` the column x), and counted, beside its own rows:
+/// `SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER (ORDER BY keys) AS __pondra_n, count(*)
+/// OVER () AS __pondra_c FROM (query) …) … WHERE __pondra_n > k AND __pondra_n <= k + floor(__pondra_c * 25 / 100.0)`.
+fn limit_percent_of(q: &mut Query) -> Result<()> {
+    let Some(LimitClause::LimitOffset { limit: Some(Expr::Function(f)), offset, .. }) = &q.limit_clause else { return Ok(()) };
+    if function_name(f) != "pondra_limit_percent" {
+        return Ok(());
+    }
+    let given = args(f);
+    let [share] = given.as_slice() else { bail!("pondra_limit_percent takes the share") };
+    let (share, k) = (share.to_string(), offset.as_ref().map_or_else(|| "0".to_string(), |o| o.value.to_string()));
+    let keys = match q.order_by.take() {
+        Some(OrderBy { kind: OrderByKind::Expressions(es), .. }) => es,
+        Some(_) => bail!(crate::codes::coded("0A000", "LIMIT …%: ORDER BY ALL over * names no column here; order by the columns' names")),
+        None => vec![],
+    };
+    let keys = keys.into_iter().map(|mut o| {
+        o.expr = match o.expr {
+            Expr::Value(ValueWithSpan { value: Value::Number(i, _), .. }) => match i.parse().ok().and_then(|i| output_name(&q.body, i)) {
+                Some(name) => Expr::Identifier(name),
+                None => bail!(crate::codes::coded("0A000", format!("LIMIT …% ordered by column {i}: it has no name here; order by its name, or give it one (AS …)"))),
+            },
+            Expr::CompoundIdentifier(mut names) => Expr::Identifier(names.pop().expect("a name")),
+            e => e,
+        };
+        Ok(o)
+    }).collect::<Result<Vec<_>>>()?;
+    let template = format!("SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER () AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT 1) AS __pondra_q) AS __pondra_r WHERE __pondra_n > {k} AND __pondra_n <= {k} + floor(__pondra_c * {share} / 100.0) ORDER BY __pondra_n");
+    let Statement::Query(mut w) = Parser::parse_sql(&GenericDialect {}, &template)?.remove(0) else { unreachable!("a query") };
+    let SetExpr::Select(outer) = &mut *w.body else { unreachable!("a select") };
+    let TableFactor::Derived { subquery: numbered, .. } = &mut outer.from[0].relation else { unreachable!("a derived table") };
+    let SetExpr::Select(inner) = &mut *numbered.body else { unreachable!("a select") };
+    if let SelectItem::ExprWithAlias { expr: Expr::Function(Function { over: Some(WindowType::WindowSpec(spec)), .. }), .. } = &mut inner.projection[1] {
+        spec.order_by = keys;
+    }
+    let TableFactor::Derived { subquery: rows, .. } = &mut inner.from[0].relation else { unreachable!("a derived table") };
+    std::mem::swap(&mut rows.body, &mut q.body);
+    (q.body, q.order_by, q.limit_clause) = (w.body, w.order_by, None);
+    Ok(())
+}
+
+/// The name of the answer's column `i` (from 1) as the query writes it (its alias, or the column it is), where the columns
+/// before it are written one by one; None for an expression without an alias, or past a `*`.
+fn output_name(body: &SetExpr, i: usize) -> Option<Ident> {
+    let mut b = body;
+    while let SetExpr::SetOperation { left, .. } = b {
+        b = left;
+    }
+    let SetExpr::Select(s) = b else { return None };
+    let before = s.projection.get(..i.checked_sub(1)?)?;
+    if before.iter().any(|p| matches!(p, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) {
+        return None;
+    }
+    match s.projection.get(i - 1)? {
+        SelectItem::ExprWithAlias { alias, .. } => Some(alias.clone()),
+        SelectItem::UnnamedExpr(Expr::Identifier(n)) => Some(n.clone()),
+        SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ns)) => ns.last().cloned(),
+        _ => None,
+    }
+}
+
 pub(crate) fn function_name(f: &Function) -> String { f.name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.to_lowercase()).unwrap_or_default() }
 
 fn args(f: &Function) -> Vec<&Expr> {
@@ -2675,12 +2745,13 @@ fn expression(e: &mut Expr) -> Result<()> {
                 }
             }
             match (n.as_str(), a.len()) {
-                // (DuckDB's `TRY(x)`, NULL where x fails: around a cast, as it is mostly written, TRY_CAST)
+                // (DuckDB's `TRY(x)`, NULL where x fails: around a cast, as it is mostly written, TRY_CAST; around anything else,
+                // a lambda `tried::Tried` works out row by row where the batch fails)
                 ("try", 1) if f.name.0.len() == 1 && f.over.is_none() => match a[0] {
                     Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: x, data_type, array, format } => {
                         *e = Expr::Cast { kind: CastKind::TryCast, expr: x.clone(), data_type: data_type.clone(), array: *array, format: format.clone() };
                     }
-                    _ => return Err(crate::codes::coded("0A000", "TRY(…) takes a cast here: TRY(CAST(x AS t)) is TRY_CAST(x AS t), NULL where the cast fails; Pondra has no NULL-on-error for other expressions")),
+                    x => *e = grouped(expr(&format!("pondra_try(NULL, __tried -> ({x}))"))?),
                 },
                 // (DuckDB's `arg_max(arg, val)` (max_by, argmax; and the min's): the arg at the greatest val, the rows with a NULL
                 // arg or val left out; `arg_max_null` keeps a NULL arg, `arg_max_nulls_last` a NULL val too, sorted last. With an
@@ -2760,6 +2831,34 @@ fn expression(e: &mut Expr) -> Result<()> {
                         _ => Err(crate::codes::coded("42601", format!("{n}(s, name := value, …): the struct first, then each field a named argument"))),
                     }).collect::<Result<Vec<_>>>()?;
                     *e = grouped(expr(&format!("{n}({})", parts.join(", ")))?);
+                }
+                // (DuckDB's `unnest(x, max_depth := n)`, n levels of a list of lists, and `unnest(x, recursive := true)`, every
+                // level: x flattened, once for each level after the first (a list of no lists is its own flatten) or to its
+                // last (`unnest_deep`), and unnested once. With max_depth, recursive says nothing more, as in DuckDB)
+                ("unnest", 1) if matches!(&f.args, FunctionArguments::List(l) if l.args.iter().any(|x| matches!(x, FunctionArg::Named { .. }))) => {
+                    let FunctionArguments::List(l) = &f.args else { unreachable!() };
+                    let (mut depth, mut every) = (None, false);
+                    for x in &l.args {
+                        let FunctionArg::Named { name, arg: FunctionArgExpr::Expr(v), .. } = x else { continue };
+                        match (name.value.to_lowercase().as_str(), v) {
+                            ("recursive", Expr::Value(ValueWithSpan { value: Value::Boolean(b), .. })) => every = *b,
+                            ("recursive", Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. })) => every = n.parse::<f64>().is_ok_and(|n| n != 0.0),
+                            ("max_depth", Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. })) => match n.parse::<u32>() {
+                                Ok(n @ 1..) => depth = Some(n),
+                                _ => return Err(crate::codes::coded("22023", format!("unnest's max_depth is a whole number of levels, from 1: not {n}"))),
+                            },
+                            _ => return Err(crate::codes::coded("42601", format!("unnest(x, …) takes recursive := true or false, and max_depth := n: not {x}"))),
+                        }
+                    }
+                    let x = a[0].to_string();
+                    let inner = match depth {
+                        Some(n) => (1..n).fold(x, |x, _| format!("flatten({x})")),
+                        None if every => format!("pondra_unnest_deep({x})"),
+                        None => x,
+                    };
+                    if let FunctionArguments::List(l) = &mut f.args {
+                        l.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(expr(&inner)?))];
+                    }
                 }
                 // (DuckDB's dates and patterns, and the part-first DATEDIFF and DATEADD of Snowflake and SQL Server: `dates`)
                 ("strftime" | "strptime" | "try_strptime" | "epoch" | "regexp_extract" | "date_diff" | "datediff" | "dateadd" | "date_add" | "date_sub" | "timestampadd" | "timeadd", _) => {
@@ -3266,7 +3365,8 @@ fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
                 match (n.as_str(), vals.len()) {
                     ("lower" | "lcase", 1) => Held::Text(t(0)?.to_lowercase()),
                     ("upper" | "ucase", 1) => Held::Text(t(0)?.to_uppercase()),
-                    ("length" | "len" | "char_length" | "character_length" | "strlen", 1) => Held::Number(t(0)?.chars().count() as f64),
+                    ("length" | "len" | "char_length" | "character_length", 1) => Held::Number(t(0)?.chars().count() as f64),
+                    ("strlen" | "octet_length", 1) => Held::Number(t(0)?.len() as f64), // (bytes, as DuckDB's strlen counts them)
                     ("starts_with" | "prefix" | "startswith", 2) => Held::Bool(t(0)?.starts_with(&t(1)?)),
                     ("ends_with" | "suffix" | "endswith", 2) => Held::Bool(t(0)?.ends_with(&t(1)?)),
                     ("contains", 2) => Held::Bool(t(0)?.contains(&t(1)?)),
@@ -3314,25 +3414,41 @@ fn struct_stars(s: &Select) -> Vec<String> {
 }
 
 /// Each `s.*` of `struct_stars` as its STRUCT's fields, `s['a'] AS a, s['b'] AS b`; one that names no STRUCT column is
-/// left as written (DataFusion then says there's no table of that name).
+/// left as written (DataFusion then says there's no table of that name). DuckDB's `unnest(s)` of a STRUCT the same way
+/// (DataFusion named its columns `t.s.a`), the item's own alias left out as DuckDB leaves it: `s` a column of the FROM,
+/// or a literal (`unnest({'a': 1})`); an `unnest` of anything else is left as written.
 fn star_fields(s: &mut Select, cols: &[Column]) -> Result<()> {
     let stars = struct_stars(s);
-    if stars.is_empty() {
+    if stars.is_empty() && !s.projection.iter().any(|i| unnested(i).is_some()) {
         return Ok(());
     }
+    let column = |e: &Expr| -> Option<&Column> {
+        let held = |c: &&Column| !c.fields.is_empty();
+        match e {
+            Expr::Identifier(n) => cols.iter().filter(held).find(|c| c.name.eq_ignore_ascii_case(&n.value)),
+            Expr::CompoundIdentifier(ns) if ns.len() == 2 => cols.iter().filter(held).find(|c| c.name.eq_ignore_ascii_case(&ns[1].value) && c.table.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&ns[0].value))),
+            _ => None,
+        }
+    };
     let mut out = Vec::with_capacity(s.projection.len());
     for item in std::mem::take(&mut s.projection) {
-        let col = match &item {
+        let fields: Option<(Expr, Vec<String>)> = match &item {
             SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) if n.0.len() == 1 => {
                 let star = n.0[0].as_ident().map(|i| i.value.clone()).unwrap_or_default();
-                stars.contains(&star).then(|| cols.iter().find(|c| c.name.eq_ignore_ascii_case(&star) && !c.fields.is_empty())).flatten()
+                let c = stars.contains(&star).then(|| cols.iter().find(|c| c.name.eq_ignore_ascii_case(&star) && !c.fields.is_empty())).flatten();
+                c.map(|c| expr(&name(&c.name)).map(|e| (e, c.fields.clone()))).transpose()?
             }
-            _ => None,
+            i => match unnested(i) {
+                Some(Expr::Dictionary(d)) => Some((Expr::Nested(Box::new(Expr::Dictionary(d.clone()))), d.iter().map(|f| f.key.value.clone()).collect())),
+                Some(e) => column(e).map(|c| (e.clone(), c.fields.clone())),
+                None => None,
+            },
         };
-        match col {
-            Some(c) => {
-                for f in &c.fields {
-                    out.push(SelectItem::ExprWithAlias { expr: expr(&format!("{}[{}]", name(&c.name), quote(f)))?, alias: Ident::with_quote('"', f.clone()) });
+        match fields {
+            Some((of, fields)) => {
+                for f in fields {
+                    let field = AccessExpr::Subscript(Subscript::Index { index: Expr::value(Value::SingleQuotedString(f.clone())) });
+                    out.push(SelectItem::ExprWithAlias { expr: Expr::CompoundFieldAccess { root: Box::new(of.clone()), access_chain: vec![field] }, alias: Ident::with_quote('"', f) });
                 }
             }
             None => out.push(item),
@@ -3340,6 +3456,16 @@ fn star_fields(s: &mut Select, cols: &[Column]) -> Result<()> {
     }
     s.projection = out;
     Ok(())
+}
+
+/// A select item `unnest(x)` (aliased or not), x a name or a struct literal: what it unnests.
+fn unnested(item: &SelectItem) -> Option<&Expr> {
+    let (SelectItem::UnnamedExpr(Expr::Function(f)) | SelectItem::ExprWithAlias { expr: Expr::Function(f), .. }) = item else { return None };
+    let FunctionArguments::List(l) = &f.args else { return None };
+    match l.args.as_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(e @ (Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Dictionary(_))))] if function_name(f) == "unnest" => Some(e),
+        _ => None,
+    }
 }
 
 fn has_columns(s: &Select) -> bool {
@@ -3624,27 +3750,7 @@ fn lateral(s: &mut Select, cols: &[Column]) {
             _ => continue,
         };
         if !named.is_empty() {
-            struct Put<'a>(&'a HashMap<String, Expr>, usize);
-            impl VisitorMut for Put<'_> {
-                type Break = ();
-                fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-                    self.1 += 1;
-                    ControlFlow::Continue(())
-                }
-                fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-                    self.1 -= 1;
-                    ControlFlow::Continue(())
-                }
-                fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-                    if let (0, Expr::Identifier(i)) = (self.1, &*e) {
-                        if let Some(x) = self.0.get(&i.value.to_lowercase()).filter(|_| i.quote_style.is_none()) {
-                            *e = Expr::Nested(Box::new(x.clone()));
-                        }
-                    }
-                    ControlFlow::Continue(())
-                }
-            }
-            let _ = crate::walk::visit_mut(e, &mut Put(&named, 0));
+            Put::put(&named, e, 0);
         }
         if let SelectItem::ExprWithAlias { expr, alias } = item {
             if !cols.iter().any(|c| c.name.eq_ignore_ascii_case(&alias.value)) {
@@ -3660,30 +3766,70 @@ fn with_aliases(s: &mut Select, cols: &[Column]) -> Result<()> {
     if used.is_empty() {
         return Ok(());
     }
-    struct Put<'a>(&'a HashMap<String, Expr>, usize);
-    impl VisitorMut for Put<'_> {
-        type Break = ();
-        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-            self.1 += 1;
-            ControlFlow::Continue(())
-        }
-        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-            self.1 -= 1;
-            ControlFlow::Continue(())
-        }
-        fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-            if let (0, Expr::Identifier(i)) = (self.1, &*e) {
-                if let Some(x) = self.0.get(&i.value.to_lowercase()).filter(|_| i.quote_style.is_none()) {
-                    *e = Expr::Nested(Box::new(x.clone()));
-                }
-            }
-            ControlFlow::Continue(())
-        }
-    }
     if let Some(w) = &mut s.selection {
-        let _ = crate::walk::visit_mut(w, &mut Put(&used, 0));
+        Put::put(&used, w, 0);
     }
     Ok(())
+}
+
+/// Each alias of `named` read in an expression of the select's own (`lateral`, `with_aliases`): the alias's expression in
+/// place of each unquoted name of it, not in a subquery (`depth`), nor where a higher-order function's lambda names it
+/// (`list_reduce(l, (a, b) -> a + b) AS a, … AS b`: its `a` and `b` are the lambda's). `held` counts the higher-order
+/// calls the walk is in, whose arguments were done as it reached them.
+struct Put<'a> {
+    named: &'a HashMap<String, Expr>,
+    depth: usize,
+    held: usize,
+}
+
+impl Put<'_> {
+    fn put(named: &HashMap<String, Expr>, e: &mut Expr, depth: usize) { let _ = crate::walk::visit_mut(e, &mut Put { named, depth, held: 0 }); }
+}
+
+/// Whether `e` is a higher-order function's call (`HIGHER`).
+fn higher(e: &Expr) -> bool { matches!(e, Expr::Function(f) if HIGHER.contains(&function_name(f).as_str())) }
+
+impl VisitorMut for Put<'_> {
+    type Break = ();
+    fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        if !higher(e) {
+            return ControlFlow::Continue(());
+        }
+        if let (0, Expr::Function(f)) = (self.held, &mut *e) {
+            if let FunctionArguments::List(l) = &mut f.args {
+                for (k, a) in l.args.iter_mut().enumerate() {
+                    let (FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(x), .. }) = a else { continue };
+                    let bound: Vec<String> = match (k > 0).then(|| lambda(x)).flatten() {
+                        Some(Expr::Lambda(LambdaFunction { params: OneOrManyWithParens::One(p), .. })) => vec![p.name.value.to_lowercase()],
+                        Some(Expr::Lambda(LambdaFunction { params: OneOrManyWithParens::Many(ps), .. })) => ps.iter().map(|p| p.name.value.to_lowercase()).collect(),
+                        _ => vec![],
+                    };
+                    let free: HashMap<String, Expr> = self.named.iter().filter(|(n, _)| !bound.contains(n)).map(|(n, x)| (n.clone(), x.clone())).collect();
+                    Put::put(&free, x, self.depth);
+                }
+            }
+        }
+        self.held += 1;
+        ControlFlow::Continue(())
+    }
+    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        if higher(e) {
+            self.held -= 1;
+        } else if let (0, 0, Expr::Identifier(i)) = (self.depth, self.held, &*e) {
+            if let Some(x) = self.named.get(&i.value.to_lowercase()).filter(|_| i.quote_style.is_none()) {
+                *e = Expr::Nested(Box::new(x.clone()));
+            }
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 // ---------------------------------------------------------------- DESCRIBE
@@ -3780,7 +3926,7 @@ pub async fn summarize<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> R
 // ---------------------------------------------------------------- lambdas
 
 /// The higher-order functions, by every name they go by: their second argument is a lambda.
-const HIGHER: &[&str] = &["array_transform", "list_transform", "array_filter", "list_filter", "array_any_match", "any_match", "list_any_match", "array_first", "list_first"];
+const HIGHER: &[&str] = &["array_transform", "list_transform", "array_filter", "list_filter", "array_any_match", "any_match", "list_any_match", "array_first", "list_first", "list_reduce", "array_reduce", "reduce", "pondra_try"];
 
 /// A query whose text holds a higher-order function's `x -> …`, as a statement whose lambdas are
 /// lambdas. SQL's text keeps them as `->` everywhere (the generic dialect reads that as JSON's
@@ -3794,6 +3940,7 @@ pub fn lambdas(sql: &str) -> Option<datafusion::sql::parser::Statement> {
     let [stmt @ Statement::Query(_)] = stmts.as_mut_slice() else { return None };
     let mut found = false;
     let _ = crate::walk::visit_expressions_mut(stmt, |e| {
+        let mut with_index = None;
         if let Expr::Function(f) = e {
             if HIGHER.contains(&function_name(f).as_str()) {
                 if let FunctionArguments::List(l) = &mut f.args {
@@ -3801,16 +3948,106 @@ pub fn lambdas(sql: &str) -> Option<datafusion::sql::parser::Statement> {
                         if let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = a {
                             if let Some(lambda) = lambda(x) {
                                 *x = lambda;
+                                fields_of_params(x);
                                 found = true;
                             }
                         }
                     }
                 }
+                with_index = indexed(f);
             }
+        }
+        if let Some(x) = with_index {
+            *e = x;
         }
         ControlFlow::<()>::Continue(())
     });
     found.then(|| datafusion::sql::parser::Statement::Statement(Box::new(stmts.remove(0))))
+}
+
+/// A lambda's `x.a`, `x` its parameter, as the field `x['a']` (DuckDB's), where SQL would read table x's column a.
+fn fields_of_params(e: &mut Expr) {
+    let Expr::Lambda(l) = e else { return };
+    let names: Vec<String> = match &l.params {
+        OneOrManyWithParens::One(p) => vec![crate::text::ident(&p.name)],
+        OneOrManyWithParens::Many(ps) => ps.iter().map(|p| crate::text::ident(&p.name)).collect(),
+    };
+    let _ = crate::walk::visit_expressions_mut(&mut *l.body, |e| {
+        if let Expr::CompoundIdentifier(ids) = e {
+            if ids.len() > 1 && names.contains(&crate::text::ident(&ids[0])) {
+                let field = |id: &Ident| AccessExpr::Subscript(Subscript::Index { index: Expr::value(Value::SingleQuotedString(crate::text::ident(id))) });
+                *e = Expr::CompoundFieldAccess { root: Box::new(Expr::Identifier(ids[0].clone())), access_chain: ids[1..].iter().map(field).collect() };
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
+/// DuckDB's lambda that takes each element's position too (`list_transform(l, (x, i) -> x + i)`, `list_filter(l, (x, i)
+/// -> i > 1)`, from 1), as a lambda of one parameter, which is what DataFusion's take: over the list zipped with its
+/// positions, `x` each pair's first field and `i` its second; a filter's pairs are then read back to their elements.
+/// None for any other call, and for a body with a lambda of its own that names `x` or `i` again.
+fn indexed(f: &Function) -> Option<Expr> {
+    let filter = match function_name(f).as_str() {
+        "array_transform" | "list_transform" => false,
+        "array_filter" | "list_filter" => true,
+        _ => return None,
+    };
+    let FunctionArguments::List(l) = &f.args else { return None };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(list)), FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Lambda(lambda)))] = l.args.as_slice() else { return None };
+    let OneOrManyWithParens::Many(params) = &lambda.params else { return None };
+    let [x, i] = params.as_slice() else { return None };
+    let (x, i) = (crate::text::ident(&x.name), crate::text::ident(&i.name));
+    let mut body = (*lambda.body).clone();
+    let named_again = crate::walk::visit_expressions(&body, |e| match e {
+        Expr::Lambda(inner) => match &inner.params {
+            OneOrManyWithParens::One(p) => [p].into_iter().any(|p| [&x, &i].contains(&&crate::text::ident(&p.name))),
+            OneOrManyWithParens::Many(ps) => ps.iter().any(|p| [&x, &i].contains(&&crate::text::ident(&p.name))),
+        }
+        .then_some(ControlFlow::Break(()))
+        .unwrap_or(ControlFlow::Continue(())),
+        _ => ControlFlow::Continue(()),
+    });
+    if named_again.is_break() {
+        return None;
+    }
+    const PAIR: &str = "__pair";
+    let field = |n: &str| Expr::CompoundFieldAccess {
+        root: Box::new(Expr::Identifier(Ident::new(PAIR))),
+        access_chain: vec![AccessExpr::Subscript(Subscript::Index { index: Expr::value(Value::SingleQuotedString(n.into())) })],
+    };
+    let _ = crate::walk::visit_expressions_mut(&mut body, |e| {
+        let read = match e {
+            Expr::Identifier(id) if crate::text::ident(id) == x => Some(field("1")),
+            Expr::Identifier(id) if crate::text::ident(id) == i => Some(field("2")),
+            Expr::CompoundIdentifier(ids) if ids.len() > 1 && crate::text::ident(&ids[0]) == x => Some(Expr::CompoundFieldAccess {
+                root: Box::new(field("1")),
+                access_chain: ids[1..].iter().map(|id| AccessExpr::Dot(Expr::Identifier(id.clone()))).collect(),
+            }),
+            _ => None,
+        };
+        if let Some(read) = read {
+            *e = read;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let one = |body: Expr| Expr::Lambda(LambdaFunction { params: OneOrManyWithParens::One(LambdaFunctionParameter { name: Ident::new(PAIR), data_type: None }), body: Box::new(body), syntax: LambdaSyntax::Arrow });
+    let pairs = templated("arrays_zip($_1, range(1, CAST(array_length($_1) AS BIGINT) + 1))", &[list.clone()]);
+    let call = |name: &str, args: Vec<Expr>| {
+        let mut g = f.clone();
+        if let Some(last) = g.name.0.last_mut() {
+            *last = ObjectNamePart::Identifier(Ident::new(name));
+        }
+        if let FunctionArguments::List(l) = &mut g.args {
+            l.args = args.into_iter().map(|a| FunctionArg::Unnamed(FunctionArgExpr::Expr(a))).collect();
+        }
+        Expr::Function(g)
+    };
+    Some(if filter {
+        call("array_transform", vec![call("array_filter", vec![pairs, one(body)]), one(field("1"))])
+    } else {
+        call("array_transform", vec![pairs, one(body)])
+    })
 }
 
 /// `x -> body` (or `(x, y) -> body`) read as JSON's arrow, as a lambda. The arrow binds tighter
@@ -3946,14 +4183,26 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_of_a_share_is_refused_by_name() {
-        for sql in ["SELECT id FROM t ORDER BY id LIMIT 25%", "SELECT id FROM t LIMIT 10 PERCENT"] {
-            let e = text(sql).unwrap_err();
-            assert_eq!(crate::codes::of(&e), "0A000", "{sql}");
-            assert!(e.to_string().contains("QUALIFY row_number()"), "{sql}: {e}");
-        }
+    fn a_limit_of_a_share_is_the_share_of_the_rows() {
+        assert_eq!(text("SELECT id FROM t ORDER BY id LIMIT 25%").unwrap(), "SELECT id FROM t ORDER BY id LIMIT pondra_limit_percent(25)");
+        assert_eq!(text("SELECT id FROM t LIMIT 12.5 PERCENT OFFSET 2").unwrap(), "SELECT id FROM t LIMIT pondra_limit_percent(12.5) OFFSET 2");
+        assert_eq!(crate::codes::of(&text("SELECT id FROM t LIMIT 150%").unwrap_err()), "22003");
         assert_eq!(text("SELECT id % 3 FROM t LIMIT 2").unwrap(), "SELECT id % 3 FROM t LIMIT 2");
+        assert_eq!(text("SELECT id FROM t LIMIT 25 % 7").unwrap(), "SELECT id FROM t LIMIT 25 % 7"); // (a remainder)
         assert_eq!(text("SELECT * FROM t TABLESAMPLE (10 PERCENT) LIMIT 3").unwrap(), "SELECT * FROM t TABLESAMPLE (10 PERCENT) LIMIT 3");
+        let shared = |sql: &str| -> Result<String> {
+            let mut q = query(sql)?;
+            limit_percent_of(&mut q)?;
+            Ok(q.to_string())
+        };
+        let s = shared("SELECT id, t.name AS n FROM t ORDER BY 2 DESC, t.id LIMIT pondra_limit_percent(25) OFFSET 2").unwrap();
+        for part in ["SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER (ORDER BY n DESC, id) AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT id, t.name AS n FROM t) AS __pondra_q) AS __pondra_r", "WHERE __pondra_n > 2 AND __pondra_n <= 2 + floor(__pondra_c * 25 / 100.0) ORDER BY __pondra_n"] {
+            assert!(s.contains(part) && !s.contains("LIMIT"), "{s}");
+        }
+        let s = shared("WITH w AS (SELECT 1 AS id) SELECT id FROM w UNION ALL SELECT 2 LIMIT pondra_limit_percent(50)").unwrap();
+        assert!(s.starts_with("WITH w AS (SELECT 1 AS id) SELECT * EXCLUDE") && s.contains("row_number() OVER () AS __pondra_n") && s.contains("FROM (SELECT id FROM w UNION ALL SELECT 2) AS __pondra_q"), "{s}");
+        assert_eq!(crate::codes::of(&shared("SELECT id + 1 FROM t ORDER BY 1 LIMIT pondra_limit_percent(10)").unwrap_err()), "0A000");
+        assert_eq!(shared("SELECT id FROM t LIMIT 3").unwrap(), "SELECT id FROM t LIMIT 3");
     }
 
     #[test]
@@ -4529,11 +4778,55 @@ mod tests {
         assert!(matches!(columns_call(e), Some(Pattern::Names(n)) if n == ["a", "b"]));
     }
 
+    /// DuckDB's `TRY(x)`: a cast is TRY_CAST; anything else a lambda of `tried`'s, which the planner reads as one.
+    #[test]
+    fn a_try_is_a_try_cast_or_a_lambda_worked_out_row_by_row() {
+        let t = text("SELECT TRY(CAST(s AS INT)) AS a, TRY(100 / x) AS b FROM t").unwrap().to_string();
+        assert!(t.contains("TRY_CAST(s AS INT) AS a") && t.contains("pondra_try(NULL, __tried -> (100 / x))"), "{t}");
+        assert!(lambdas(&t).unwrap().to_string().contains("pondra_try(NULL, __tried -> (100 / x))"), "{t}");
+    }
+
+    #[test]
+    fn a_structs_unnest_is_its_fields_by_name() {
+        let col = |n: &str, fields: &[&str]| Column { table: Some("u".into()), name: n.into(), numeric: false, sql_type: "STRUCT".into(), nullable: true, fields: fields.iter().map(|f| f.to_string()).collect() };
+        let cols = [col("s", &["a", "b"]), col("l", &[])];
+        let read = |sql: &str| -> String {
+            let Statement::Query(mut q) = Parser::parse_sql(&GenericDialect {}, sql).expect("parses").remove(0) else { panic!() };
+            let SetExpr::Select(s) = q.body.as_mut() else { panic!() };
+            star_fields(s, &cols).unwrap();
+            q.to_string()
+        };
+        // (DuckDB's names, the fields', and its alias left out; a list's unnest and a name no column has are as written)
+        assert_eq!(read("SELECT id, unnest(s) AS q, unnest(l), unnest(z) FROM u"), r#"SELECT id, s['a'] AS "a", s['b'] AS "b", unnest(l), unnest(z) FROM u"#);
+        let s = read("SELECT unnest(u.s), unnest({'x': 1}) FROM u");
+        assert!(s.contains(r#"u.s['a'] AS "a", u.s['b'] AS "b", "#) && s.contains(r#"['x'] AS "x""#) && !s.contains("unnest"), "{s}");
+    }
+
     #[test]
     fn lambdas_read() {
         let s = lambdas("SELECT array_filter(l, x -> x > 1 AND x < 5), j -> 'a' FROM t").unwrap().to_string();
         assert!(s.contains("x -> x > 1 AND x < 5"), "{s}");
         assert!(lambdas("SELECT j -> 'a' FROM t").is_none());
+        let s = lambdas("SELECT list_filter(l, x -> x.a = 2 AND t.b = x.\"C\".d) FROM t").unwrap().to_string();
+        assert!(s.contains("x -> x['a'] = 2 AND t.b = x['C']['d']"), "{s}");
+    }
+
+    /// A lambda that takes each element's position too reads the list zipped with its positions, from 1: a transform
+    /// maps the pairs, a filter keeps pairs and reads their elements back. A lambda inside that names `x` again keeps it.
+    #[test]
+    fn a_lambdas_second_parameter_is_the_position() {
+        let pairs = "arrays_zip(l, range(1, CAST(array_length(l) AS BIGINT) + 1))";
+        for (sql, wrote) in [
+            ("SELECT list_transform(l, (x, i) -> x + i) FROM t", format!("array_transform({pairs}, __pair -> __pair['1'] + __pair['2'])")),
+            ("SELECT list_filter(l, (x, I) -> i % 2 = 0 AND x > 1) FROM t", format!("array_transform(array_filter({pairs}, __pair -> __pair['2'] % 2 = 0 AND __pair['1'] > 1), __pair -> __pair['1'])")),
+            ("SELECT list_transform(s, (x, i) -> x.a * i) FROM t", "array_transform(arrays_zip(s, range(1, CAST(array_length(s) AS BIGINT) + 1)), __pair -> __pair['1']['a'] * __pair['2'])".into()),
+        ] {
+            let s = lambdas(sql).unwrap().to_string();
+            assert!(s.contains(&wrote), "{sql}: {s}");
+        }
+        let kept = lambdas("SELECT list_transform(l, (x, i) -> list_transform(m, x -> x + i)) FROM t").unwrap().to_string();
+        assert!(kept.contains("list_transform(l, (x, i) -> list_transform(m, x -> x + i))"), "{kept}");
+        assert!(lambdas("SELECT list_transform(l, x -> x + 1) FROM t").unwrap().to_string().contains("list_transform(l, x -> x + 1)"));
     }
 }
 

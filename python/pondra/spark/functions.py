@@ -998,13 +998,13 @@ year, quarter, month, day, dayofmonth, dayofyear, weekofyear, dayofweek, dayname
     _field(n) for n in ("year", "quarter", "month", "day", "dayofmonth", "dayofyear", "weekofyear", "dayofweek", "dayname"))
 
 
-def _on_date(name):
-    """The node's `name` of a date, of a date, a timestamp or text of one (Spark reads the text as a date; the node's
-    function takes a DATE alone)."""
-    return lambda c: Column(f"{name}(CAST(CAST({_wall(_col(c).sql)} AS TIMESTAMP) AS DATE))", f"{name}({_col(c)._name})")
+def _on_date(name, sql=None):
+    """The node's `name` (or `sql`) of a date, of a date, a timestamp or text of one (Spark reads the text as a date;
+    the node's function takes a DATE alone)."""
+    return lambda c: Column(f"{sql or name}(CAST(CAST({_wall(_col(c).sql)} AS TIMESTAMP) AS DATE))", f"{name}({_col(c)._name})")
 
 
-weekday, monthname = _on_date("weekday"), _on_date("monthname")
+weekday, monthname = _on_date("weekday"), _on_date("monthname", "spark_monthname")  # (the node's monthname is DuckDB's, April)
 
 
 def datediff(end, start):

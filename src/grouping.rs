@@ -186,12 +186,26 @@ fn unnest(e: ast::Expr) -> ast::Expr {
     }
 }
 
-/// `x -> …` is a lambda when the left side is a bare name the body uses; such an arrow is never JSON's.
+/// `x -> …` is a lambda when the left side is a bare name the body uses (`x`, `x.a`); `(x) -> …` and `(x, i) -> …` too,
+/// when the body uses one of the names in parentheses. Such an arrow is never JSON's.
 fn lambda_like(left: &ast::Expr, right: &ast::Expr) -> bool {
-    let ast::Expr::Identifier(name) = left else { return false };
+    use ast::Expr as X;
+    let one = |e: &X| match e {
+        X::Identifier(n) => Some(n.value.clone()),
+        _ => None,
+    };
+    let names = match left {
+        X::Nested(n) => one(n).into_iter().collect(),
+        X::Tuple(t) => t.iter().map(one).collect::<Option<Vec<_>>>().unwrap_or_default(),
+        e => one(e).into_iter().collect(),
+    };
     let mut used = false;
     let _ = crate::walk::visit_expressions(right, |e| {
-        used |= matches!(e, ast::Expr::Identifier(n) if n.value == name.value);
+        used |= match e {
+            X::Identifier(n) => names.contains(&n.value),
+            X::CompoundIdentifier(ids) => ids.first().is_some_and(|n| names.contains(&n.value)),
+            _ => false,
+        };
         ControlFlow::<()>::Continue(())
     });
     used
@@ -431,6 +445,11 @@ mod tests {
         assert!(matches!(text("SELECT list_transform(l, x -> 'p' || x) FROM t"), Cow::Borrowed(_)), "a lambda whose body uses its name");
         assert!(matches!(text("SELECT list_transform(l, x -> x * 2) FROM t"), Cow::Borrowed(_)));
         assert_eq!(grouped("SELECT list_transform(l, x -> col || x) FROM t"), "SELECT list_transform(l, x -> col || x) FROM t", "a lambda whose body uses its name, with a column in it: as it was");
+        // (its names in parentheses, or a field of its name, with a comparison in the body: each a lambda, as it was)
+        for sql in ["SELECT list_filter(l, (x) -> x = 1) FROM t", "SELECT list_filter(l, (x, i) -> i % 2 = 1 AND x <> 'c') FROM t", "SELECT list_filter(l, x -> x.a = 1) FROM t", "SELECT list_filter(l, x -> x IS NULL) FROM t"] {
+            assert!(matches!(text(sql), Cow::Borrowed(_)), "{sql}");
+        }
+        assert_eq!(grouped("SELECT * FROM t WHERE (doc) -> 'a' = 'x'"), "SELECT * FROM t WHERE ((doc) -> 'a') = 'x'", "a name in parentheses the key doesn't use: JSON's");
     }
 
     #[test]
