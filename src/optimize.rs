@@ -2058,10 +2058,11 @@ pub(crate) fn set_grouped(p: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn E
         (JoinType::RightSemi | JoinType::RightAnti, PartitionMode::Partitioned | PartitionMode::CollectLeft) => true, // (collected: gathered whole on every node)
         _ => return Ok(None),
     };
-    // (a LEFT join's looked-up side is its probe side: where the kept side's keys cut it, it waits for them and is filtered
-    // before it is sent, `spmd::worth_waiting`, which a grouped side is not. TPC-DS q37 and q82, items of a few prices
-    // looked up in a month of sales: 0.1 and 0.6 MB sent filtered, 1.2 and 2.3 MB grouped: 12-06, SF10, 3 nodes)
-    if !set_left && crate::spmd::worth_waiting(j.left(), j.right()) {
+    // (a LEFT join's looked-up side is its probe side: where the kept side's keys may filter it and cut it, it waits for
+    // them and is filtered before it is sent, `join_filters::allowed`, `spmd::worth_waiting`, which a grouped side is
+    // not. TPC-DS q37 and q82, items of a few prices looked up in a month of sales: 0.1 and 0.6 MB sent filtered, 1.2 and
+    // 2.3 MB grouped: 12-06, SF10, 3 nodes. INTERSECT's keys match NULLs, which no filter does: q14's are grouped)
+    if !set_left && crate::join_filters::allowed(j) && crate::spmd::worth_waiting(j.left(), j.right()) {
         return Ok(None);
     }
     let keys: Vec<_> = j.on().iter().map(|(l, r)| if set_left { l.clone() } else { r.clone() }).collect();
@@ -3651,6 +3652,12 @@ mod tests {
             let lt2 = Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(k(&store), datafusion::logical_expr::Operator::Lt, datafusion::physical_expr::expressions::lit(2i64)));
             Arc::new(FilterExec::try_new(lt2, store)?) as Arc<dyn ExecutionPlan>
         };
+        // (INTERSECT's join matches NULL keys, which no filter of its keys does: grouped)
+        let on = |l: &Arc<dyn ExecutionPlan>, r: &Arc<dyn ExecutionPlan>| vec![(k(l), k(r))];
+        let (kept, set) = (hashed(few.clone()), hashed(share("catalog", sales.clone(), 100)));
+        let intersect = Arc::new(HashJoinExec::try_new(kept.clone(), set.clone(), on(&kept, &set), None, &JoinType::LeftSemi, None, PartitionMode::Partitioned, NullEquality::NullEqualsNull, false)?) as Arc<dyn ExecutionPlan>;
+        let text = displayable(SetsGrouped.optimize(intersect, &ConfigOptions::default())?.as_ref()).indent(true).to_string();
+        assert!(text.contains("AggregateExec: mode=Partial, gby=[k@0 as k]"), "INTERSECT's set grouped:\n{text}");
         let plan = join(hashed(few), hashed(share("catalog", sales.clone(), 100)), JoinType::LeftSemi, PartitionMode::Partitioned);
         assert!(crate::spmd::worth_waiting(plan.children()[0], plan.children()[1]), "the set waits for the kept keys");
         let after = SetsGrouped.optimize(plan, &ConfigOptions::default())?;
