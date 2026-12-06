@@ -1,14 +1,14 @@
 //! DuckDB's date parts (`year(d)`, `week(ts)`, `millisecond(t)`, `era(d)`), each a BIGINT, and the functions around them that
 //! DataFusion doesn't have: `make_timestamp_ms` and `make_timestamp_ns`, `to_quarters` and a zone's offset (`timezone`).
 
-use chrono::{Offset, TimeZone};
+use chrono::{Datelike, Offset, TimeZone};
 use datafusion::arrow::array::timezone::Tz;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, IntervalMonthDayNanoArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Date32Array, Int64Array, IntervalMonthDayNanoArray, Time64MicrosecondArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::compute::kernels::temporal::{date_part, DatePart};
-use datafusion::arrow::datatypes::{DataType, Int32Type, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit, TimestampMicrosecondType};
+use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Float64Type, Int32Type, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
-use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -16,18 +16,31 @@ use std::sync::Arc;
 /// Registers the date parts and the functions around them in `ctx`.
 pub fn register(ctx: &SessionContext) {
     let sig = || Signature::any(1, Volatility::Immutable);
-    let parts: [(&'static str, Option<DatePart>); 10] = [
+    let parts: [(&'static str, Option<DatePart>); 13] = [
         ("year", Some(DatePart::Year)), ("month", Some(DatePart::Month)), ("day", Some(DatePart::Day)), ("quarter", Some(DatePart::Quarter)),
         ("week", Some(DatePart::Week)), ("isoyear", Some(DatePart::YearISO)), ("millisecond", Some(DatePart::Millisecond)),
         ("microsecond", Some(DatePart::Microsecond)), ("nanosecond", Some(DatePart::Nanosecond)), ("era", None),
+        ("hour", Some(DatePart::Hour)), ("minute", Some(DatePart::Minute)), ("second", Some(DatePart::Second)),
     ];
     for (name, part) in parts {
-        ctx.register_udf(ScalarUDF::new_from_impl(Part { name, part, signature: sig() }));
+        ctx.register_udf(ScalarUDF::new_from_impl(Part { name, part, years: 1, signature: sig() }));
+    }
+    for (name, years) in [("decade", 10), ("century", 100), ("millennium", 1000)] {
+        ctx.register_udf(ScalarUDF::new_from_impl(Part { name, part: Some(DatePart::Year), years, signature: sig() }));
     }
     for (name, ns) in [("make_timestamp_ms", false), ("make_timestamp_ns", true)] {
         ctx.register_udf(ScalarUDF::new_from_impl(Make { name, ns, signature: sig() }));
     }
     ctx.register_udf(ScalarUDF::new_from_impl(Quarters(sig())));
+    ctx.register_udf(ScalarUDF::new_from_impl(MakeDate(Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(3)], Volatility::Immutable))));
+    ctx.register_udf(ScalarUDF::new_from_impl(MakeTime(Signature::any(3, Volatility::Immutable))));
+    ctx.register_udf(ScalarUDF::new_from_impl(LastDay(sig())));
+    for (name, unit_ns) in [("epoch_us", 1_000), ("epoch_ns", 1)] {
+        ctx.register_udf(ScalarUDF::new_from_impl(Epoch { name, unit_ns, signature: sig() }));
+    }
+    for (name, finite) in [("isfinite", true), ("isinf", false)] {
+        ctx.register_udf(ScalarUDF::new_from_impl(Finite { name, finite, signature: sig() }));
+    }
     let zones: [(&'static str, fn(i64) -> i64); 3] = [("timezone", |s| s), ("timezone_hour", |s| s / 3600), ("timezone_minute", |s| s / 60 % 60)];
     for (name, of) in zones {
         ctx.register_udf(ScalarUDF::new_from_impl(Zone { name, of, signature: sig() }));
@@ -44,11 +57,15 @@ fn answer(out: ArrayRef, scalar: bool) -> Result<ColumnarValue> {
 
 /// DuckDB's date part `name` of a date, a timestamp or an interval (a time for the sub-second parts), a BIGINT. `part` is None
 /// for `era`, which the kernel doesn't have: 1 for a year after 0, else 0. The kernel's milliseconds, microseconds and
-/// nanoseconds of a timestamp or a time count within the second, where DuckDB's count the seconds too.
+/// nanoseconds of a timestamp or a time count within the second, where DuckDB's count the seconds too. `years` is 10, 100
+/// or 1000 for `decade`, `century` and `millennium`: an interval's whole years over it, and a date's decade its year over
+/// 10; a date's century and millennium count from year 1 (2000 is in the 20th century, 2001 the 21st), and before it
+/// down from -1 (year 0, 1 BC, is in century -1), as DuckDB's do.
 #[derive(Debug, PartialEq, Eq)]
 struct Part {
     name: &'static str,
     part: Option<DatePart>,
+    years: i64,
     signature: Signature,
 }
 
@@ -62,17 +79,18 @@ impl ScalarUDFImpl for Part {
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         let [t] = args else { return plan_err!("{} takes one value", self.name) };
         let sub = matches!(self.part, Some(DatePart::Millisecond | DatePart::Microsecond | DatePart::Nanosecond));
+        let time = sub || matches!(self.part, Some(DatePart::Hour | DatePart::Minute | DatePart::Second));
         let interval = !matches!(self.part, None | Some(DatePart::Week | DatePart::YearISO));
         let ok = match t {
             DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Null => true,
             DataType::Interval(_) => interval,
-            DataType::Time64(_) => sub,
+            DataType::Time64(_) => time,
             _ => false,
         };
         if ok {
             return Ok(DataType::Int64);
         }
-        let takes = match (interval, sub) {
+        let takes = match (interval, time) {
             (true, true) => "a date, a time, a timestamp or an interval",
             (true, false) => "a date, a timestamp or an interval",
             _ => "a date or a timestamp",
@@ -87,6 +105,14 @@ impl ScalarUDFImpl for Part {
         let out: Int64Array = match (self.part, array.data_type()) {
             (_, DataType::Null) => Int64Array::new_null(array.len()),
             (None, _) => kernel(DatePart::Year)?.unary(|y| (y > 0) as i64),
+            (Some(DatePart::Year), t) if self.years > 1 => {
+                let (per, counted) = (self.years, self.years > 10 && !matches!(t, DataType::Interval(_)));
+                kernel(DatePart::Year)?.unary(|y| match (counted, y > 0) {
+                    (false, _) => y / per,
+                    (true, true) => (y - 1) / per + 1,
+                    (true, false) => y / per - 1,
+                })
+            }
             // An interval's quarter is its months' quarter, 14 months being two months into a year.
             (Some(DatePart::Quarter), DataType::Interval(_)) => kernel(DatePart::Month)?.unary(|m| m / 3 + 1),
             (Some(p @ (DatePart::Millisecond | DatePart::Microsecond | DatePart::Nanosecond)), DataType::Timestamp(..) | DataType::Time64(_)) => {
@@ -98,6 +124,10 @@ impl ScalarUDFImpl for Part {
                 let (sub, secs) = (kernel(p)?, kernel(DatePart::Second)?);
                 sub.iter().zip(secs.iter()).map(|(s, w)| s.zip(w).map(|(s, w)| s + w * scale)).collect()
             }
+            // (the kernel's nanoseconds within the minute are an i32, which two seconds overflow: read from the interval here)
+            (Some(DatePart::Nanosecond), DataType::Interval(_)) => cast(&array, &DataType::Interval(IntervalUnit::MonthDayNano))?
+                .as_primitive::<IntervalMonthDayNanoType>()
+                .unary::<_, Int64Type>(|d| d.nanoseconds % 60_000_000_000),
             (Some(p), _) => kernel(p)?,
         };
         answer(Arc::new(out), scalar)
@@ -167,7 +197,7 @@ impl ScalarUDFImpl for Zone {
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         match args {
-            [DataType::Timestamp(..) | DataType::Null] => Ok(DataType::Int64),
+            [DataType::Timestamp(..) | DataType::Time64(_) | DataType::Null] => Ok(DataType::Int64),
             [t] => Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("{} takes a timestamp, not {t}", self.name)))),
             _ => plan_err!("{} takes one value", self.name),
         }
@@ -176,6 +206,10 @@ impl ScalarUDFImpl for Zone {
         let scalar = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
         let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
         let array = x.to_array(args.number_rows)?;
+        // (a TIME has no zone: its offset is 0, as a TIMESTAMP without one is)
+        if matches!(array.data_type(), DataType::Time64(_)) {
+            return answer(Arc::new(Int64Array::new(vec![0i64; array.len()].into(), array.nulls().cloned())), scalar);
+        }
         let zone = match array.data_type() {
             DataType::Timestamp(_, Some(z)) => Some(z.parse::<Tz>()?),
             _ => None,
@@ -191,6 +225,199 @@ impl ScalarUDFImpl for Zone {
         });
         answer(Arc::new(out), scalar)
     }
+}
+
+/// `make_date(n)`: the DATE n days after 1970-01-01. Three parts (`make_date(y, m, d)`) are DataFusion's, which this keeps.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct MakeDate(Signature);
+
+impl ScalarUDFImpl for MakeDate {
+    fn name(&self) -> &str { "make_date" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, _args: &[DataType]) -> Result<DataType> { Ok(DataType::Date32) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if args.args.len() == 3 {
+            return delegate(&datafusion::functions::datetime::make_date(), args, DataType::Date32);
+        }
+        let [n] = &args.args[..] else { return exec_err!("make_date takes one or three values") };
+        n.cast_to(&DataType::Int32, None)?.cast_to(&DataType::Date32, None)
+    }
+}
+
+/// `make_time(h, m, s)`: a TIME to the microsecond, its seconds whole or not (`make_time(1, 2, 3.25)` is 01:02:03.25), as
+/// DuckDB's and Postgres's are; NULL where a part is NULL, and refused past the next midnight.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct MakeTime(Signature);
+
+impl ScalarUDFImpl for MakeTime {
+    fn name(&self) -> &str { "make_time" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        match args {
+            [_, _, _] => Ok(DataType::Time64(TimeUnit::Microsecond)),
+            _ => plan_err!("make_time takes three values"),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let scalar = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
+        let n = args.number_rows;
+        let [h, m, s] = &args.args[..] else { return exec_err!("make_time takes three values") };
+        let (hs, ms, ss) = (cast(&h.to_array(n)?, &DataType::Int64)?, cast(&m.to_array(n)?, &DataType::Int64)?, cast(&s.to_array(n)?, &DataType::Float64)?);
+        let (hours, minutes, seconds) = (hs.as_primitive::<Int64Type>(), ms.as_primitive::<Int64Type>(), ss.as_primitive::<Float64Type>());
+        let mut out = Vec::with_capacity(n);
+        for ((h, m), s) in hours.iter().zip(minutes.iter()).zip(seconds.iter()) {
+            out.push(match (h, m, s) {
+                (Some(h), Some(m), Some(s)) => {
+                    if !(0..=24).contains(&h) || !(0..60).contains(&m) || !(0.0..61.0).contains(&s) {
+                        return exec_err!("Time out of range: {h}:{m}:{s}");
+                    }
+                    let micros = (h * 3600 + m * 60) * 1_000_000 + (s * 1e6).round() as i64;
+                    // (no time past the next midnight, which DuckDB refuses too)
+                    if micros > 86_400_000_000 {
+                        return exec_err!("Time out of range: {h}:{m}:{s}");
+                    }
+                    Some(micros)
+                }
+                _ => None,
+            });
+        }
+        answer(Arc::new(Time64MicrosecondArray::from(out)), scalar)
+    }
+}
+
+/// Calls DataFusion's `inner` on `args` with each as an Int32 (the whole numbers its forms take), answering in `returns`.
+fn delegate(inner: &ScalarUDF, args: ScalarFunctionArgs, returns: DataType) -> Result<ColumnarValue> {
+    let values = args.args.iter().map(|v| v.cast_to(&DataType::Int32, None)).collect::<Result<Vec<_>>>()?;
+    let arg_fields: Vec<FieldRef> = values.iter().map(|_| Arc::new(Field::new("", DataType::Int32, true))).collect();
+    inner.invoke_with_args(ScalarFunctionArgs {
+        args: values,
+        arg_fields,
+        number_rows: args.number_rows,
+        return_field: Arc::new(Field::new("", returns, true)),
+        config_options: args.config_options,
+    })
+}
+
+/// `last_day(d)`: the DATE of the last day of d's month, for a DATE or a TIMESTAMP (the day its time falls on), or a text
+/// that reads as one (Spark's `last_day('2024-02-10')`).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct LastDay(Signature);
+
+impl ScalarUDFImpl for LastDay {
+    fn name(&self) -> &str { "last_day" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        match args {
+            [DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 | DataType::Null] => Ok(DataType::Date32),
+            [t] => plan_err!("last_day takes a date or a timestamp, not {t}"),
+            _ => plan_err!("last_day takes one value"),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let scalar = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
+        let [x] = &args.args[..] else { return exec_err!("last_day takes one value") };
+        let days = cast(&x.to_array(args.number_rows)?, &DataType::Date32)?;
+        let out: Date32Array = days.as_primitive::<Date32Type>().unary_opt::<_, Date32Type>(last_of_month);
+        answer(Arc::new(out), scalar)
+    }
+}
+
+/// The last day of the month a DATE (days since 1970-01-01) is in, as days since 1970-01-01.
+fn last_of_month(days: i32) -> Option<i32> {
+    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?;
+    let day = chrono::NaiveDate::from_num_days_from_ce_opt(days.checked_add(719_163)?)?;
+    let (year, month) = (day.year(), day.month());
+    let first_of_next = match month {
+        12 => chrono::NaiveDate::from_ymd_opt(year + 1, 1, 1)?,
+        _ => chrono::NaiveDate::from_ymd_opt(year, month + 1, 1)?,
+    };
+    i32::try_from(first_of_next.pred_opt()?.signed_duration_since(epoch).num_days()).ok()
+}
+
+/// `epoch_us(x)` and `epoch_ns(x)`: a date's or a timestamp's microseconds or nanoseconds since 1970 (a TIMESTAMP's own
+/// clock, a zoned one's instant), and a TIME's or an INTERVAL's as `epoch_of` counts them, a BIGINT.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Epoch {
+    name: &'static str,
+    unit_ns: i64,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Epoch {
+    fn name(&self) -> &str { self.name }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        match args {
+            [DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Time64(_) | DataType::Interval(_) | DataType::Null] => Ok(DataType::Int64),
+            [t] => Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("{} takes a date, a timestamp, a time or an interval, not {t}", self.name)))),
+            _ => plan_err!("{} takes one value", self.name),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
+        match x.data_type() {
+            DataType::Time64(_) | DataType::Interval(_) => epoch_of(x, args.number_rows, self.unit_ns as i128),
+            DataType::Null => Ok(ColumnarValue::Scalar(ScalarValue::Int64(None))),
+            t => {
+                let unit = if self.unit_ns == 1 { TimeUnit::Nanosecond } else { TimeUnit::Microsecond };
+                let zone = match t {
+                    DataType::Timestamp(_, z) => z,
+                    _ => None,
+                };
+                x.cast_to(&DataType::Timestamp(unit, zone), None)?.cast_to(&DataType::Int64, None)
+            }
+        }
+    }
+}
+
+/// `isfinite(x)` and `isinf(x)` of a number (a NaN is neither, as DuckDB has it), and of a date or a timestamp, which is
+/// never infinite here; NULL for NULL.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Finite {
+    name: &'static str,
+    finite: bool,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Finite {
+    fn name(&self) -> &str { self.name }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        match args {
+            [t] if t.is_numeric() || t.is_null() || matches!(t, DataType::Date32 | DataType::Date64 | DataType::Timestamp(..)) => Ok(DataType::Boolean),
+            [t] => Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("{} takes a number, a date or a timestamp, not {t}", self.name)))),
+            _ => plan_err!("{} takes one value", self.name),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let scalar = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
+        let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
+        let array = x.to_array(args.number_rows)?;
+        let out: datafusion::arrow::array::BooleanArray = match array.data_type() {
+            t if t.is_numeric() => cast(&array, &DataType::Float64)?.as_primitive::<Float64Type>().iter().map(|v| v.map(|v| if self.finite { v.is_finite() } else { v.is_infinite() })).collect(),
+            _ => (0..array.len()).map(|i| array.is_valid(i).then_some(self.finite)).collect(),
+        };
+        answer(Arc::new(out), scalar)
+    }
+}
+
+/// `epoch_ms` of a TIME or an INTERVAL, as `dialect_fns` takes it: how many `unit_ns`-long units of time it counts, a BIGINT.
+/// A TIME counts from midnight; an INTERVAL counts its months as 30 days and its days as 24 hours, as DuckDB does.
+pub(crate) fn epoch_of(x: &ColumnarValue, rows: usize, unit_ns: i128) -> Result<ColumnarValue> {
+    let scalar = matches!(x, ColumnarValue::Scalar(_));
+    let array = x.to_array(rows)?;
+    let out: Int64Array = match array.data_type() {
+        DataType::Time64(_) => cast(&array, &DataType::Time64(TimeUnit::Microsecond))?
+            .as_primitive::<Time64MicrosecondType>()
+            .unary_opt::<_, Int64Type>(|us| i64::try_from(us as i128 * 1_000 / unit_ns).ok()),
+        _ => cast(&array, &DataType::Interval(IntervalUnit::MonthDayNano))?
+            .as_primitive::<IntervalMonthDayNanoType>()
+            .unary_opt::<_, Int64Type>(|d| {
+                let days = d.months as i128 * 30 + d.days as i128;
+                i64::try_from((days * 86_400_000_000_000 + d.nanoseconds as i128) / unit_ns).ok()
+            }),
+    };
+    answer(Arc::new(out), scalar)
 }
 
 #[cfg(test)]
@@ -215,6 +442,11 @@ mod tests {
         assert_eq!(row("SELECT year(INTERVAL '14 months'), month(INTERVAL '14 months'), day(INTERVAL '40 days'), quarter(INTERVAL '14 months')").await.unwrap(), ["1", "2", "40", "1"]);
         assert_eq!(row("SELECT era(DATE '2021-01-01'), era(DATE '0001-01-01' - INTERVAL 1 DAY), year(DATE '0001-01-01' - INTERVAL 1 DAY)").await.unwrap(), ["1", "0", "0"]);
         assert_eq!(row("SELECT year(NULL)").await.unwrap(), ["NULL"]);
+        assert_eq!(row("SELECT century(DATE '2000-06-01'), century(DATE '2001-01-01'), millennium(DATE '2000-06-01'), millennium(DATE '2001-01-01'), decade(DATE '2019-05-01')").await.unwrap(), ["20", "21", "2", "3", "201"]);
+        let bc = "DATE '0001-01-01' - INTERVAL";
+        assert_eq!(row(&format!("SELECT century({bc} 1 DAY), century({bc} '100 years'), century({bc} '101 years'), decade({bc} '11 years'), millennium({bc} 1 DAY)")).await.unwrap(), ["-1", "-1", "-2", "-1", "-1"]);
+        assert_eq!(row("SELECT century(INTERVAL '3 days'), century(INTERVAL '300 years'), century(INTERVAL '-150 years'), millennium(INTERVAL '2500 years'), decade(INTERVAL '-25 years')").await.unwrap(), ["0", "3", "-1", "2", "-2"]);
+        assert_eq!(row("SELECT arrow_typeof(century(DATE '2000-01-01')), decade(CAST(NULL AS DATE))").await.unwrap(), ["Int64", "NULL"]);
         assert_eq!(row("SELECT arrow_typeof(year(DATE '2021-01-01'))").await.unwrap(), ["Int64"]);
     }
 
@@ -242,5 +474,36 @@ mod tests {
         assert!(err.contains("year takes"), "{err}");
         let err = row("SELECT week(INTERVAL '14 months')").await.unwrap_err();
         assert!(err.contains("week takes"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_clock_parts_of_a_date_a_time_and_an_interval_answer_as_duckdb_does() {
+        assert_eq!(row("SELECT hour(DATE '2024-01-01'), hour(TIMESTAMP '2024-01-01 01:02:03.5'), minute(TIME '01:02:03.5'), second(TIME '01:02:03.5')").await.unwrap(), ["0", "1", "2", "3"]);
+        assert_eq!(row("SELECT hour(INTERVAL '30 hours'), minute(INTERVAL '90 minutes'), second(INTERVAL '1 minute 2.5 seconds')").await.unwrap(), ["30", "30", "2"]);
+        assert_eq!(row("SELECT hour(INTERVAL '-30 hours'), minute(INTERVAL '-90 minutes'), second(INTERVAL '-1 minute 2.5 seconds')").await.unwrap(), ["-30", "-30", "-57"]);
+        assert_eq!(row("SELECT millisecond(INTERVAL '1 minute 1.5 seconds'), nanosecond(INTERVAL '1 minute 2.5 seconds')").await.unwrap(), ["1500", "2500000000"]);
+        assert_eq!(row("SELECT hour(CAST(NULL AS TIME)), second(CAST(NULL AS INTERVAL))").await.unwrap(), ["NULL", "NULL"]);
+    }
+
+    #[tokio::test]
+    async fn the_time_and_interval_epoch_ms_and_a_times_zone_answer_as_duckdb_does() {
+        assert_eq!(row("SELECT epoch_ms(TIME '01:02:03.5'), epoch_ms(INTERVAL '1 month'), epoch_ms(INTERVAL '-3 days')").await.unwrap(), ["3723500", "2592000000", "-259200000"]);
+        assert_eq!(row("SELECT epoch_ms(INTERVAL '1 year 2 months')").await.unwrap(), ["36288000000"]);
+        assert_eq!(row("SELECT timezone(TIME '01:02:03.5'), timezone_hour(TIME '01:02:03.5'), timezone_minute(TIME '01:02:03.5')").await.unwrap(), ["0", "0", "0"]);
+    }
+
+    #[tokio::test]
+    async fn last_day_make_date_and_make_time_answer_as_duckdb_does() {
+        assert_eq!(row("SELECT last_day(TIMESTAMP '2024-02-10 01:02:03'), last_day(DATE '2024-02-10'), last_day(NULL::TIMESTAMP)").await.unwrap(), ["2024-02-29", "2024-02-29", "NULL"]);
+        assert_eq!(row("SELECT last_day(TIMESTAMP '1969-12-31 23:00:00'), last_day(TIMESTAMP '2100-02-03 00:00:00')").await.unwrap(), ["1969-12-31", "2100-02-28"]);
+        assert_eq!(row("SELECT make_date(19000), make_date(-1)").await.unwrap(), ["2022-01-08", "1969-12-31"]);
+        assert_eq!(row("SELECT epoch_ms(make_time(1, 2, 3.25)), make_time(1, 2, 3), make_time(1, 2, CAST(3.25 AS DECIMAL(4, 2))), last_day('2024-02-10')").await.unwrap(), ["3723250", "01:02:03", "01:02:03.250", "2024-02-29"]);
+        assert!(row("SELECT make_time(1, 60, 0.0)").await.unwrap_err().contains("out of range"));
+    }
+
+    #[tokio::test]
+    async fn epoch_us_epoch_ns_isinf_and_isfinite_take_dates_times_and_intervals() {
+        assert_eq!(row("SELECT epoch_us(TIME '01:02:03.5'), epoch_ns(INTERVAL '1 day 1 second'), epoch_us(INTERVAL '1 month'), epoch_us(DATE '1970-01-02'), epoch_ns(TIMESTAMP '1970-01-01 00:00:01.5'), epoch_us(CAST(NULL AS INTERVAL))").await.unwrap(), ["3723500000", "86401000000000", "2592000000000", "86400000000", "1500000000", "NULL"]);
+        assert_eq!(row("SELECT isfinite(DATE '2024-01-01'), isinf(TIMESTAMP '2024-01-01 00:00:00'), isfinite(CAST(NULL AS DATE)), isinf(CAST('inf' AS DOUBLE)), isinf(CAST('nan' AS DOUBLE)), isfinite(CAST('nan' AS DOUBLE)), isfinite(2)").await.unwrap(), ["true", "false", "NULL", "true", "false", "false", "true"]);
     }
 }
