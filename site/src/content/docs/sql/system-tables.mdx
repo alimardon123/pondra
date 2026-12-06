@@ -1,6 +1,6 @@
 ---
 title: System columns and tables
-description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
+description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.depends, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -288,6 +288,24 @@ COMMENT ON TABLE shelf IS 'one row a shelf';
 SELECT kind, name, comment, definition FROM pondra.objects WHERE name = 'shelf';
 SELECT kind, statements FROM pondra.kinds WHERE kind IN ('table', 'task');
 ```
+
+## What reads what
+
+`pondra.depends` has a row per edge the catalog keeps: a view, materialized view, task, function, index or
+share that reads a table, view or function, or a view that calls a user function, by name.
+
+| Column | Meaning |
+|---|---|
+| `name` | what is read or called, as the record keeps it: `t`, `s.t` or `lake.s.t`; null for SQL that won't parse or reads no table |
+| `kind` | `table`, `view`, `materialized view`, `function` or `task` where this lake has an object of that name, else null |
+| `reader` | the entry that reads or calls it, by its name: a view, a materialized view, a task, a function, an index or a share |
+| `reader_kind` | that entry's kind: `materialized view`, `view`, `task`, `function`, `index` or `share` |
+| `how` | how it reads: `reads` (in its SQL), `source` or `target` (a materialized view's or task's source, a task's target), `after` (a task it follows), `indexes`, `shares`, `calls` (a user function its SQL calls) or `unparsed` (SQL that won't parse, or reads no table, with no name) |
+
+A row is shown where you may see both of its ends: a table, view or materialized view you may read, a view or
+materialized view you may read as the reader, a function or task to anyone, and a share to the lake's admin only. A
+name with no kind in this lake is shown only where you may read it as a table. A lake that keeps no records of its dependencies (`pondra sql`)
+derives the same rows from its entries.
 
 ## Parts and finding things
 

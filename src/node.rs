@@ -1841,6 +1841,9 @@ mod tests {
             run("CREATE VIEW ab AS SELECT a.id, a.v, b.w FROM a JOIN s.b AS b ON a.id = b.id").await;
             run("INSERT INTO a VALUES (1, 10), (2, 20)").await;
             run("INSERT INTO s.b VALUES (1, 100), (2, 200)").await;
+            for sql in ["CREATE TABLE gone (x BIGINT)", "CREATE TABLE moved (x BIGINT)", "CREATE TABLE swapped (x BIGINT)", "CREATE TABLE rep (x BIGINT)", "INSERT INTO rep VALUES (7)"] {
+                run(sql).await;
+            }
             let (v, ms) = (lake.visible(), crate::log::now_ms());
             tokio::time::sleep(std::time::Duration::from_millis(3)).await;
             run("UPDATE a SET v = 11 WHERE id = 1").await;
@@ -1856,9 +1859,21 @@ mod tests {
                 let beside = format!("SELECT n.id, n.v AS now, t.v AS then FROM a AS n JOIN {db}.a AS t ON n.id = t.id ORDER BY n.id");
                 assert!(rows(beside).await.contains("| 1  | 11  | 10   |"), "{db}: beside the table as it is");
                 let e = query(format!("SELECT * FROM {db}.later")).await.unwrap_err();
-                assert!(format!("{e:#}").contains("later"), "{db}: a table made after isn't there: {e:#}");
+                assert_eq!(crate::codes::of(&e), "22023", "{db}: a table made after isn't there: {e:#}");
             }
             assert_ne!(rows("SELECT * FROM a ORDER BY id".into()).await, rows("SELECT * FROM nov1.a ORDER BY id".into()).await, "the rows moved");
+            // (after the moment: one dropped, one renamed, one rebuilt by rename-and-swap; one replaced in place, which reads its old rows)
+            for sql in ["DROP TABLE gone", "ALTER TABLE moved RENAME TO moved2", "ALTER TABLE swapped RENAME TO swapped_old", "CREATE TABLE swapped (x BIGINT)", "CREATE OR REPLACE TABLE rep (x BIGINT)"] {
+                run(sql).await;
+            }
+            for db in ["nov1", "back"] {
+                for gone in ["gone", "moved", "swapped"] {
+                    let e = query(format!("SELECT * FROM {db}.{gone}")).await.unwrap_err();
+                    assert_eq!(crate::codes::of(&e), "22023", "{db}.{gone}: {e:#}");
+                    assert!(format!("{e:#}").contains("isn't read at a moment"), "{db}.{gone}: {e:#}");
+                }
+                assert_eq!(rows(format!("SELECT * FROM {db}.rep")).await, rows(format!("SELECT * FROM rep AT (VERSION => {v})")).await, "{db}: replaced in place, its old rows");
+            }
             for sql in ["INSERT INTO nov1.a VALUES (9, 9)", "UPDATE nov1.a SET v = 0", "DELETE FROM nov1.s.b", "CREATE TABLE nov1.c (x INT)", "DROP TABLE nov1.a", "ALTER TABLE nov1.a ADD COLUMN x INT"] {
                 let e = said(sql.into()).await.expect_err(sql);
                 assert_eq!(crate::codes::of(&e), "25006", "{sql}: {e:#}");
@@ -1876,6 +1891,33 @@ mod tests {
             assert_eq!(rows("SELECT * FROM back.a ORDER BY id".into()).await, rows(format!("SELECT * FROM a AT (VERSION => {v}) ORDER BY id")).await, "the other stays");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// 12-05 L3: a moment keeps its database's URL (`attach_at.rs`): `shop` detached, another attached as `shop`, and `nov1`
+    /// (which stood at the first) is refused by name (22023) rather than read from the other.
+    #[tokio::test]
+    async fn a_moment_refuses_another_database_under_its_name() {
+        use crate::auth::Principal;
+        crate::auth::as_node(async {
+            let ((app, marks), (shop, shop_marks), (other, other_marks)) = (lake_app().await, lake_app().await, lake_app().await);
+            let node = Principal::node();
+            for (db, sql) in [(&shop, "CREATE TABLE t (x BIGINT)"), (&shop, "INSERT INTO t VALUES (1)"), (&other, "CREATE TABLE t (x BIGINT)")] {
+                crate::write::on_node(db, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            app.lake.attach("shop", shop.lake.clone()).unwrap();
+            let v = shop.lake.visible();
+            let sql = format!("ATTACH shop AS nov1 AT (VERSION => {v})");
+            crate::write::on_node(&app, crate::write::parse(&sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            app.lake.attached.write().unwrap().retain(|(n, _)| n != "shop"); // (DETACH shop: an attached-at-start one is only let go of this way)
+            app.lake.attach("shop", other.lake.clone()).unwrap();
+            let e = app.query("SELECT * FROM nov1.t", Some("0"), &node.scope).await.expect_err("another database under the name");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains("DETACH nov1"), "{e:#}");
+            marks.abort();
+            shop_marks.abort();
+            other_marks.abort();
         })
         .await
     }
@@ -2205,6 +2247,80 @@ mod tests {
         .await
     }
 
+    /// `pondra.depends` lists the edges `ddl::edges` gives, one row each, as a query reads them: a view, a materialized view, a
+    /// streaming task, a macro, a view calling another macro, an index and a share over `t`. The rows are the same before the
+    /// records are kept (a lake that keeps none derives them from its entries) and after. A user granted only SELECT on `t` sees
+    /// the rows whose reader they may read (no view or materialized view they aren't granted, no share), and the task's
+    /// target, a table they aren't granted (the task made it), is hidden from them too.
+    #[tokio::test]
+    async fn the_depends_table_says_what_the_records_say() {
+        use crate::users::{Access, Grant, On};
+        use datafusion::arrow::array::{Array, RecordBatch};
+        use datafusion::arrow::util::display::array_value_to_string;
+        // (the rows as text, a NULL as None: `kind` is NULL where this lake has no object of the name)
+        fn rows_of(batches: &[RecordBatch]) -> Vec<Vec<Option<String>>> {
+            batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| (!b.column(c).is_null(r)).then(|| array_value_to_string(b.column(c), r).unwrap())).collect::<Vec<Option<String>>>())).collect()
+        }
+        let row = |(name, kind, reader, reader_kind, how): (Option<&str>, Option<&str>, &str, &str, &str)| -> Vec<Option<String>> {
+            [name, kind, Some(reader), Some(reader_kind), Some(how)].into_iter().map(|s| s.map(str::to_string)).collect()
+        };
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            run("CREATE TABLE t (x BIGINT)").await;
+            run("CREATE VIEW v AS SELECT * FROM t").await;
+            run("CREATE MATERIALIZED VIEW mv AS SELECT x, count(*) AS n FROM t GROUP BY x").await;
+            crate::tasks::create(&lake, "feed", &serde_json::from_value(serde_json::json!({"source": "t", "target": "feed_out", "sql": "SELECT * FROM t"})).unwrap(), &node.scope).await.unwrap();
+            run("CREATE MACRO m(a) AS (SELECT count(*) FROM t)").await;
+            run("CREATE MACRO m_call(a) AS (a + 1)").await;
+            run("CREATE VIEW calls_m AS SELECT m_call(1) AS y").await;
+            run("CREATE INDEX ix_t ON t (x)").await;
+            run("CREATE SHARE s").await;
+            run("ALTER SHARE s ADD TABLE t").await;
+            // (SQL that reads no table is `unparsed` too, as a view or macro that reads none: `m_call` and `calls_m`)
+            let all = [
+                (Some("t"), Some("table"), "m", "function", "reads"),
+                (None, None, "m_call", "function", "unparsed"),
+                (Some("t"), Some("table"), "ix_t", "index", "indexes"),
+                (Some("t"), Some("table"), "mv", "materialized view", "source"),
+                (Some("t"), Some("table"), "s", "share", "shares"),
+                (Some("t"), Some("table"), "feed", "task", "source"),
+                (Some("feed_out"), Some("table"), "feed", "task", "target"), // (a streaming task makes its target)
+                (Some("m_call"), Some("function"), "calls_m", "view", "calls"),
+                (None, None, "calls_m", "view", "unparsed"),
+                (Some("t"), Some("table"), "v", "view", "reads"),
+            ];
+            let want: Vec<Vec<Option<String>>> = all.into_iter().map(row).collect();
+            // (each ask's text is its own: an answer is kept under its text and scope)
+            let ask = |tag: &'static str, scope: crate::rights::Scope| {
+                let app = app.clone();
+                async move {
+                    let sql = format!("/* {tag} */ SELECT name, kind, reader, reader_kind, how FROM pondra.depends ORDER BY reader_kind, reader, how");
+                    rows_of(&app.query(&sql, Some("0"), &scope).await.unwrap_or_else(|e| panic!("{tag}: {e:#}")))
+                }
+            };
+            // (the catalog keeps no records yet: the rows are derived from the entries)
+            assert!(!lake.cat.records_kept());
+            assert_eq!(ask("scanned", node.scope.clone()).await, want, "a lake with no records: derived from its entries");
+            lake.cat.keep_records().await.unwrap();
+            assert!(lake.cat.records_kept());
+            assert_eq!(ask("records", node.scope.clone()).await, want, "a lake that keeps its records: the same rows");
+            let ann = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None }])));
+            assert_eq!(ask("ann", ann).await, [all[0], all[1], all[2], all[5]].into_iter().map(row).collect::<Vec<_>>(), "SELECT on t: the macro's read and call, the index on t and the task's source, no view or materialized view, no share, no target she isn't granted");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// The folder records the catalog keeps (`ddl::folder_hook`, step 5 piece 10c) say what every table says
     /// (`ddl::folder_users`) after each statement that moves a folder's use: a rename (the folder stays), a new table under
     /// the old name (`a__2`), a drop (kept), an undrop, a clone (a share), a clone's source dropped, a purge. A leader's start
@@ -2423,6 +2539,41 @@ mod tests {
             crate::format::as_if_a_node_knew(&lake, crate::format::WINDOWS);
             run(HOP).await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
             assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::WINDOWS, "every node knows the format: the window slides");
+        })
+        .await
+    }
+
+    /// A view kept by key (its newest row, M10a) waits for every node to know format 18 (`format::KEYED`): a node from before
+    /// runs it as a plain rerun. A plain view doesn't wait; CREATE keeps whether a Top fits the view's run (`Rerun::top`).
+    #[tokio::test]
+    async fn a_keyed_view_waits_for_every_node_to_know_its_format() {
+        crate::auth::as_node(async {
+            let url = format!("memory://keyed-format-{}", uuid::Uuid::new_v4().simple());
+            let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = crate::node::start_app(lake.clone(), alone, None, &crate::node::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.map_err(|e| (crate::codes::of(&e), format!("{e:#}"))) }
+            };
+            run("CREATE TABLE t (id BIGINT, n BIGINT)").await.unwrap();
+            const KEYED_VIEW: &str = "CREATE MATERIALIZED VIEW newest (PRIMARY KEY (id)) AS SELECT id, n FROM t";
+            crate::format::as_if_a_node_knew(&lake, crate::format::KEYED - 1);
+            let (code, msg) = run(KEYED_VIEW).await.unwrap_err();
+            assert_eq!(code, "0A000", "{msg}");
+            assert!(msg.contains("format 18"), "{msg}");
+            run("CREATE MATERIALIZED VIEW whole WITH (refresh = 'full') AS SELECT count(*) AS n FROM t").await.unwrap_or_else(|e| panic!("a plain view: {e:?}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::KEYED, "and the lake stays where that node reads it");
+            crate::format::as_if_a_node_knew(&lake, crate::format::KEYED);
+            run(KEYED_VIEW).await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::KEYED, "every node knows the format: the view is kept by key");
+            run("CREATE MATERIALIZED VIEW by_sum (PRIMARY KEY (id)) AS SELECT id, sum(n) AS s FROM t GROUP BY id").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+            for (name, fits) in [("newest", true), ("by_sum", false), ("whole", false)] {
+                let view = lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert_eq!(view.rerun.unwrap().top, Some(fits), "{name}: whether a Top fits its run, as CREATE found it");
+            }
         })
         .await
     }

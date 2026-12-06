@@ -1755,6 +1755,9 @@ fn folder_records(entry: &str, value: &[u8]) -> Vec<(String, Vec<u8>)> {
 /// A folder's name as one part of a record's key: `/` and `%` escaped, so one folder's records never start another's.
 fn folder_part(folder: &str) -> String { folder.replace('%', "%25").replace('/', "%2F") }
 
+/// `folder_part`'s inverse. `%2F` first: an escaped `%` is `%25`, and no `%2F` starts inside one (`%252F` is `%2F`, not `/`).
+fn folder_unpart(part: &str) -> String { part.replace("%2F", "/").replace("%25", "%") }
+
 /// The tables that use `folder`, and how: its records where the catalog keeps them (`folder_hook`), else from every table
 /// (a lake a guest leads: `pondra sql`).
 pub async fn folder_used(lake: &Lake, folder: &str) -> Result<Vec<(String, Use)>> {
@@ -2260,10 +2263,132 @@ pub(crate) async fn readers_scanned(lake: &Lake, name: &str) -> Result<Vec<Strin
 /// scheduled), then every function, index and share, each by name.
 fn labels(from: &std::collections::BTreeSet<String>) -> Vec<String> {
     let mut out = vec![];
-    for (prefix, what) in [("v/", "materialized view"), ("q/", "view"), ("k/", "task"), ("j/", "task"), ("r/", "function"), ("ix/", "index"), ("sh/", "share")] {
+    for (prefix, what) in READER_LABELS {
         out.extend(from.range(prefix.to_string()..).take_while(|k| k.starts_with(prefix)).map(|k| format!("{what} {}", &k[prefix.len()..])));
     }
     out
+}
+
+/// What each kind of entry that reads is called (`labels`, `pondra.depends`' `reader_kind`), by its prefix.
+const READER_LABELS: [(&str, &str); 7] = [("v/", "materialized view"), ("q/", "view"), ("k/", "task"), ("j/", "task"), ("r/", "function"), ("ix/", "index"), ("sh/", "share")];
+
+/// A `dep/` key, split (`depends_records`): the name it is for (`None` for `dep/%/`, the SQL that won't parse), whether it is a
+/// `calls` key (`dep/%fn/{f}/{entry}`), and its entry (`q/shop.v`). A name holds no `/` (`folder_part` escapes it), so the first
+/// one after `dep/` ends the name, and any `/` after it is the entry's own.
+fn split_depends_key(key: &str) -> Option<(Option<String>, bool, String)> {
+    let rest = key.strip_prefix(DEPENDS)?;
+    let (calls, rest) = match rest.strip_prefix("%fn/") {
+        Some(r) => (true, r),
+        None => (false, rest),
+    };
+    let (name, entry) = rest.split_once('/')?;
+    if !READ_KINDS.iter().any(|p| entry.starts_with(p)) {
+        return None;
+    }
+    let name = match (name, calls) {
+        ("%", false) => None, // (`folder_part` escapes a name's `%`, so a bare one is the marker)
+        _ => Some(folder_unpart(name)),
+    };
+    Some((name, calls, entry.to_string()))
+}
+
+/// One edge `pondra.depends` lists (`edges`): the entry `entry` (its key, `q/shop.v`) reads `name` (`None` for SQL that won't
+/// parse) as `how`, or calls it (`calls`, a user function).
+pub(crate) struct Edge {
+    pub(crate) name: Option<String>,
+    pub(crate) calls: bool,
+    pub(crate) entry: String,
+    pub(crate) how: String,
+}
+
+/// Every edge `pondra.depends` lists: the `dep/` records where the catalog keeps them (`depends_hook`), else the records each
+/// entry derives (`depends_records`, of the kinds `READ_KINDS`, as `reader_keys_scanned` scans them): the one function, so the
+/// table says what the records say, and a lake that keeps none says the same.
+pub(crate) async fn edges(lake: &Lake) -> Result<Vec<Edge>> {
+    let keys: Vec<(String, String)> = if lake.cat.records_kept() {
+        lake.cat.scan::<String>(DEPENDS, "dep0").await?
+    } else {
+        let mut out = vec![];
+        for prefix in READ_KINDS {
+            for (k, raw) in lake.cat.scan_raw(prefix, &format!("{}0", &prefix[..prefix.len() - 1])).await? {
+                for (key, value) in depends_records(&k, &raw) {
+                    out.push((key, serde_json::from_slice::<String>(&value)?));
+                }
+            }
+        }
+        out
+    };
+    Ok(keys.into_iter().filter_map(|(key, how)| split_depends_key(&key).map(|(name, calls, entry)| Edge { name, calls, entry, how })).collect())
+}
+
+/// What `name` (a stored name, as `edges` has it) is in this lake, for `pondra.depends`' `kind`: the first of a table, view,
+/// materialized view, function and task with a record under its local name, else none. A user function a SQL text calls is a
+/// function only where its `r/` record is.
+async fn kind_of(lake: &Lake, name: Option<&str>, calls: bool) -> Result<Option<&'static str>> {
+    let Some(local) = name.and_then(|n| local_in(&lake_name(lake), n)) else { return Ok(None) };
+    let kinds = match calls {
+        true => vec![("r/", "function")],
+        false => vec![("t/", "table"), ("q/", "view"), ("v/", "materialized view"), ("r/", "function"), ("j/", "task")],
+    };
+    for (prefix, kind) in kinds {
+        if lake.cat.get_raw(&format!("{prefix}{local}")).await?.is_some() {
+            return Ok(Some(kind));
+        }
+    }
+    Ok(None)
+}
+
+/// `pondra.depends`, as it is now (when `text` names it): the edges `edges` gives, each as `kind_of` names it, and only those
+/// `scope` may see (`depends_seen`).
+pub async fn depends_tables(lake: &Lake, text: &str, scope: &crate::rights::Scope) -> Result<Vec<(&'static str, Arc<dyn datafusion::catalog::TableProvider>)>> {
+    use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
+    use datafusion::datasource::MemTable;
+    if !crate::find::names(text, "pondra", "depends") {
+        return Ok(vec![]);
+    }
+    let mut rows: Vec<[Option<String>; 5]> = vec![];
+    let mut kinds: std::collections::HashMap<(Option<String>, bool), Option<&'static str>> = std::collections::HashMap::new(); // (a name read by many: looked up once)
+    for e in edges(lake).await? {
+        let Some((reader_kind, reader)) = READER_LABELS.iter().copied().find(|(p, _)| e.entry.starts_with(*p)).map(|(p, what)| (what, &e.entry[p.len()..])) else { continue };
+        let kind = match kinds.get(&(e.name.clone(), e.calls)) {
+            Some(k) => *k,
+            None => {
+                let k = kind_of(lake, e.name.as_deref(), e.calls).await?;
+                kinds.insert((e.name.clone(), e.calls), k);
+                k
+            }
+        };
+        if !depends_seen(lake, scope, e.name.as_deref(), kind, reader, reader_kind) {
+            continue;
+        }
+        rows.push([e.name, kind.map(str::to_string), Some(reader.to_string()), Some(reader_kind.to_string()), Some(e.how)]);
+    }
+    let col = |i: usize| Arc::new(rows.iter().map(|r| r[i].clone()).collect::<StringArray>()) as ArrayRef;
+    let batch = RecordBatch::try_from_iter(["name", "kind", "reader", "reader_kind", "how"].into_iter().enumerate().map(|(i, n)| (n.to_string(), col(i))))?;
+    let table: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?);
+    Ok(vec![("depends", table)])
+}
+
+/// Does `scope` see an edge of `pondra.depends`, both ends: its name as `pondra.tables` and `pondra.objects` filter it (a table,
+/// view or materialized view when the scope may read it, `sees` or `sees_named` for another lake's; a function or task for anyone,
+/// as `pondra.objects` lists them to every scope; nothing it can't name a kind for, unless it may read it as a table), and its
+/// reader the same way (a view or materialized view by `sees`; a share for a whole scope only, as `pondra.objects` shows a share's
+/// tables to the lake's admin; an index is its table's, which the name is).
+fn depends_seen(lake: &Lake, scope: &crate::rights::Scope, name: Option<&str>, kind: Option<&str>, reader: &str, reader_kind: &str) -> bool {
+    use crate::rights::Object;
+    let name_seen = match (name, kind) {
+        (None, _) | (Some(_), Some("function" | "task")) => true,
+        (Some(n), _) => match local_in(&lake_name(lake), n) {
+            Some(local) => scope.sees(Object::Table(&local)),
+            None => scope.sees_named(n),
+        },
+    };
+    let reader_seen = match reader_kind {
+        "view" | "materialized view" => scope.sees(Object::Table(reader)),
+        "share" => scope.sees(Object::Lake),
+        _ => true,
+    };
+    name_seen && reader_seen
 }
 
 /// Why a column that isn't held as `t` (uuid, json or jsonb) can't become one: its rows were never
@@ -2807,6 +2932,9 @@ pub(crate) async fn keep_readers(lake: &Lake, name: &str, column: &str, was: Vec
                     v.written = Some(v.sql.clone()); // (what SHOW CREATE gives stays its query as written)
                 }
                 v.sql = f;
+                if let Some(r) = v.rerun.as_mut() {
+                    r.top = None; // (what CREATE found of its old query)
+                }
             }
             let follows = v.sessions.is_none() && v.once.is_none() && m.history.is_none() && m.finish.is_none() && crate::views::shown(v.query()) == v.query();
             let gives = match follows {
@@ -3030,6 +3158,29 @@ fn reads(lake: &Lake, sql: &str, t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `dep/` key splits at its name's end (`folder_part` escapes the `/` in a name, so the first one is the end) and its entry
+    /// is the rest, whatever `/`s it holds; a name `folder_part` escapes comes back as it was, `%` and `%fn` and all, and the bare
+    /// `%` of `dep/%/` is the SQL that won't parse. A key with no entry of a kind that reads is none.
+    #[test]
+    fn depends_keys_split_into_their_name_and_entry() {
+        let key = |name: &str, entry: &str| format!("{DEPENDS}{}/{entry}", folder_part(name));
+        let split = |k: &str| split_depends_key(k).map(|(name, calls, entry)| (name, calls, entry));
+        let some = |name: Option<&str>, calls: bool, entry: &str| Some((name.map(str::to_string), calls, entry.to_string()));
+        assert_eq!(split(&key("t", "q/v")), some(Some("t"), false, "q/v"), "a plain name");
+        assert_eq!(split(&key("s.t", "v/daily")), some(Some("s.t"), false, "v/daily"), "a name with its schema");
+        assert_eq!(split(&key("lake.s.t", "j/nightly")), some(Some("lake.s.t"), false, "j/nightly"), "a name in three parts");
+        assert_eq!(split(&key("a/b", "k/feed")), some(Some("a/b"), false, "k/feed"), "a name holding a `/`, escaped");
+        assert_eq!(split(&key("100%", "q/x")), some(Some("100%"), false, "q/x"), "a name holding a `%`");
+        assert_eq!(split(&key("%fn", "q/x")), some(Some("%fn"), false, "q/x"), "a name that spells `%fn`");
+        assert_eq!(split(&key("a%2Fb", "q/x")), some(Some("a%2Fb"), false, "q/x"), "a name holding an escape's own spelling");
+        assert_eq!(split("dep/%/q/bad"), some(None, false, "q/bad"), "the SQL that won't parse");
+        assert_eq!(split(&format!("{CALLS}{}/q/a/b", folder_part("m"))), some(Some("m"), true, "q/a/b"), "a call, its entry holding a `/`");
+        assert_eq!(split(&format!("{CALLS}{}/r/f", folder_part("a/b"))), some(Some("a/b"), true, "r/f"), "a call of a function named with `/`");
+        assert_eq!(split("dep/t/zz/x"), None, "an entry of no kind that reads");
+        assert_eq!(split("dep/t"), None, "no entry at all");
+        assert_eq!(folder_unpart(&folder_part("x%/y%2F%%25")), "x%/y%2F%%25", "folder_part's inverse");
+    }
 
     /// `depends_records` keys each name a view or task reads (as `stored_name` keeps it), a source and a target as written, and
     /// `dep/%/` for SQL that won't parse (or reads no table); an entry that won't decode gives none. A lake from before the

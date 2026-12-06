@@ -1768,7 +1768,9 @@ fn disk_tier(url: &str, store: &Store, node: &Arc<NodeState>) -> Option<Arc<crat
             return None;
         }
     };
-    let cap = crate::env::gib("PONDRA_CACHE_GB").map(|bytes| bytes as u64);
+    let cap = crate::env::gib("PONDRA_CACHE_GB")
+        .map(|bytes| bytes as u64)
+        .or_else(|| crate::cache::default_tier_cap(crate::machine::process().space(&dir), crate::machine::hosted(), crate::env::get("PONDRA_CACHE_DIR").is_some()));
     if cap == Some(0) {
         return None;
     }
@@ -1776,6 +1778,22 @@ fn disk_tier(url: &str, store: &Store, node: &Arc<NodeState>) -> Option<Arc<crat
     let disk = crate::cache::Disk::open(dir, cap, store.clone(), node.clone()).ok()?;
     disk.watch(); // (re-sized every second: the room spills leave it)
     Some(disk)
+}
+
+/// The most a node's start-up warm-up fetches from the bucket (`Lake::warm`), or half the SSD tier if that is less.
+const WARM_MOST: u64 = 8 << 30;
+
+/// Fetches `keys` in order, one at a time through `fetch` (which says how many bytes it fetched), and stops once the bytes
+/// fetched reach `cap`: the prefix it takes. Returns those bytes.
+async fn warm_up_to<F: std::future::Future<Output = u64>>(keys: impl IntoIterator<Item = String>, cap: u64, fetch: impl Fn(String) -> F) -> u64 {
+    let mut got = 0;
+    for key in keys {
+        if got >= cap {
+            break;
+        }
+        got += fetch(key).await;
+    }
+    got
 }
 
 /// Room a lake on local disk keeps for its own upkeep: a quarter of the disk, 256 MB at most (of
@@ -2811,25 +2829,20 @@ impl Lake {
         }
     }
 
-    /// A node starting on a lake in object storage: copy the log tail and the newest table
-    /// files (up to half the SSD tier) to local disk in the background, so a first query on a
-    /// fresh node doesn't wait on the bucket either.
+    /// A node starting on a lake in object storage: copy the log tail and the newest table files to local disk in the
+    /// background, one object at a time, until `WARM_MOST` (or half the SSD tier) is fetched, so a first query on a fresh
+    /// node doesn't wait on the bucket either. One slot at a time: the copies a miss or a commit asks for never queue behind it.
     pub async fn warm(&self) -> Result<()> {
         let Some(disk) = &self.disk else { return Ok(()) };
         let tables = self.cat.scan::<TableMeta>("t/", "t0").await?;
         let tiered = tables.iter().map(|(_, m)| m.tiered).min().unwrap_or(0);
-        for (_, seg) in self.cat.segments(&seg_key(tiered + 1), "s0").await? {
-            if !seg.path.is_empty() {
-                disk.fetch_later(seg.path.clone());
-            }
-        }
-        let mut budget = disk.limit() / 2;
-        for f in tables.iter().flat_map(|(_, m)| m.files.iter().rev()) {
-            if f.bytes <= budget && !f.path.starts_with("_base/") {
-                budget -= f.bytes;
-                disk.fetch_later(f.path.clone());
-            }
-        }
+        let logs: Vec<String> = self.cat.segments(&seg_key(tiered + 1), "s0").await?.into_iter().map(|(_, seg)| seg.path.clone()).filter(|p| !p.is_empty()).collect();
+        let files: Vec<String> = tables.iter().flat_map(|(_, m)| m.files.iter().rev()).map(|f| f.path.clone()).filter(|p| !p.starts_with("_base/")).collect();
+        let fetch = |key: String| {
+            let disk = disk.clone();
+            async move { disk.fetch_now(key).await }
+        };
+        warm_up_to(logs.into_iter().chain(files), WARM_MOST.min(disk.limit() / 2), fetch).await;
         Ok(())
     }
 
@@ -4971,6 +4984,25 @@ impl Drop for Sending {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The warm-up fetches a prefix of its objects, in order, and stops once the bytes it fetched reach the cap; no cap, none.
+    #[tokio::test]
+    async fn warming_takes_the_objects_up_to_the_cap() {
+        let sizes = [4u64, 4, 4, 4];
+        let taken = Mutex::new(vec![]);
+        let fetch = |key: String| {
+            let i: usize = key.parse().unwrap();
+            taken.lock().unwrap().push(i);
+            async move { sizes[i] }
+        };
+        let keys = || (0..4).map(|i: usize| i.to_string());
+        assert_eq!(warm_up_to(keys(), 10, &fetch).await, 12, "4 + 4 + 4 pass 10: the fourth is not fetched");
+        assert_eq!(std::mem::take(&mut *taken.lock().unwrap()), vec![0, 1, 2]);
+        assert_eq!(warm_up_to(keys(), 8, &fetch).await, 8, "a cap reached exactly: the second is the last");
+        assert_eq!(std::mem::take(&mut *taken.lock().unwrap()), vec![0, 1]);
+        assert_eq!(warm_up_to(keys(), 0, &fetch).await, 0, "no cap: nothing");
+        assert!(taken.lock().unwrap().is_empty());
+    }
 
     /// The engine gives every lake its sessions and the memory watch (`EngineHooks`), and Delta and Iceberg say which of
     /// a lake's files they publish (`Published`): the catalog names none of them.

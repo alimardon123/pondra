@@ -21,6 +21,10 @@ pub struct Moment {
     /// The database it is, by its name here: this one's own, or one attached.
     pub of: String,
     pub when: When,
+    /// The URL of the database it is when attached: another database attached under the same name is not it, and a read
+    /// at the moment refuses (`query::session_reading`). Empty for a moment attached before this was kept: not checked.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
 }
 
 /// A commit of that database, or a time (microseconds since 1970, UTC).
@@ -83,9 +87,9 @@ pub async fn attach(lake: &Lake, name: &str, of: &str, at: &str, expr: &str, sco
             }
         }
     }
-    let m = Moment { of: of.into(), when };
+    let m = Moment { of: of.into(), when, url: there.url.clone() };
     if let Some(a) = lake.cat.get::<Attachment>(&attachment_key(name)).await? {
-        ensure!(a.at.as_ref() == Some(&m), "{name} is attached already{}", a.at.map(|m| format!(", as {} at {}", m.of, m.said())).unwrap_or_else(|| format!(", to {}", a.dir)));
+        ensure!(a.at.as_ref().is_some_and(|x| x.of == m.of && x.when == m.when), "{name} is attached already{}", a.at.map(|m| format!(", as {} at {}", m.of, m.said())).unwrap_or_else(|| format!(", to {}", a.dir)));
         return Ok(j!({"attached": name, "of": of, "at": m.said(), "unchanged": true}));
     }
     lake.cat.commit(vec![(attachment_key(name), json(&Attachment { dir: String::new(), read_only: true, endpoint: None, at: Some(m.clone()), agent: None }))], &[]).await?;
@@ -126,11 +130,11 @@ mod tests {
 
     #[test]
     fn a_moment_is_said_as_at_says_it_and_read_as_its_database_at_it() -> Result<()> {
-        let m = Moment { of: "shop".into(), when: When::Time(1_764_547_200_123_456) };
+        let m = Moment { of: "shop".into(), when: When::Time(1_764_547_200_123_456), url: String::new() };
         assert_eq!(m.said(), "TIMESTAMP => '2025-12-01T00:00:00.123456Z'");
         let spec = Spec::of(&m.read("shop", "s.t")?)?;
         assert_eq!((spec.table.as_str(), spec.at.as_str(), spec.expr.as_str()), ("s.t", "timestamp", "'2025-12-01T00:00:00.123456Z'"), "this database's own: named as here");
-        let m = Moment { of: "shop".into(), when: When::Version(5) };
+        let m = Moment { of: "shop".into(), when: When::Version(5), url: String::new() };
         let spec = Spec::of(&m.read("home", "t")?)?;
         assert_eq!((spec.table.as_str(), spec.at.as_str(), spec.expr.as_str(), m.said()), ("shop.t", "version", "5", "VERSION => 5".to_string()), "an attached one's: by its name");
         assert_eq!(serde_json::to_string(&m)?, r#"{"of":"shop","when":{"version":5}}"#);
