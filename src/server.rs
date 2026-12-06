@@ -962,9 +962,10 @@ async fn insert(State(app): State<App>, Path(name): Path<String>, Query(p): Quer
     let who = who.map_or_else(|| crate::auth::Principal::of(crate::auth::Role::None), |w| w.0);
     let (start, scope) = (crate::clock::Instant::now(), who.scope.clone());
     let (out, unseen) = crate::rights::noting(async {
+        let placed = &crate::path::table(&app.lake, &name).await?; // (as SQL and `/append` place it: an agent's `t` is its branch's, 12-06 audit L8)
         match p.staged {
-            Some(1) => insert_staged(&app, &name, &p.job, &body, &who).await,
-            _ => insert_rows(&app, &name, p, body, &scope).await,
+            Some(1) => insert_staged(&app, placed, &p.job, &body, &who).await,
+            _ => insert_rows(&app, placed, p, body, &who).await,
         }
     })
     .await;
@@ -972,8 +973,20 @@ async fn insert(State(app): State<App>, Path(name): Path<String>, Query(p): Quer
     out
 }
 
-async fn insert_rows(app: &App, name: &str, p: InsertParams, query: String, scope: &crate::rights::Scope) -> Result<Json<Value>, E> {
+async fn insert_rows(app: &App, name: &str, p: InsertParams, query: String, who: &crate::auth::Principal) -> Result<Json<Value>, E> {
     ensure!(!app.members.reader(), "read-only node");
+    let scope = &who.scope;
+    // The name as SQL resolves it (`ddl::resolve`): a schema this lake doesn't have is refused, as CREATE TABLE refuses it,
+    // and `public.t` is `t`. Another database's table (an agent's branch's) is SQL's INSERT … SELECT, which that database's
+    // leader records, its job once (`write::on_node_as`, as a staged INSERT's). Taken as a name here, each made a table of
+    // this lake (12-06: `/insert/other.t` hid the database's `t` from SQL, `public.t` was a second `t`).
+    let name = &match crate::ddl::resolve(&app.lake, name).await? {
+        (Some(_), _) => {
+            let query = crate::routines::expand(&app.lake, &query, scope).await?; // (as SQL's text is, sent: its macros, its files)
+            return Ok(Json(insert_as(app, crate::write::Stmt::InsertInto(name.to_string(), vec![], query), p.job, false, who).await?));
+        }
+        (None, local) => local,
+    };
     // A table there is: its writer, whose rights are a door's that takes rows whole (`writer::Ask::Files`: INSERT, refused
     // under a filter on the rows its caller may insert). One it makes: CREATE TABLE's and INSERT's, and no writer yet, since
     // it has no entry and so no rules.
@@ -1009,6 +1022,13 @@ async fn insert_rows(app: &App, name: &str, p: InsertParams, query: String, scop
     }
 }
 
+/// An INSERT `/insert` runs as SQL's statement (a staged page's rows, another database's table): its role's right to run
+/// it asked first, as SQL's door asks it (`rights::may_run`), then written as SQL writes it, `job` once (`write::on_node_as`).
+async fn insert_as(app: &App, stmt: crate::write::Stmt, job: String, files: bool, who: &crate::auth::Principal) -> anyhow::Result<Value> {
+    crate::rights::may_run(who.role, &stmt)?;
+    crate::write::on_node_as(app, stmt, Some(job), files, who).await
+}
+
 /// A joined page's rows, staged (`staged=1`): this node runs `INSERT INTO name (columns) SELECT c0 AS "a", … FROM` the files the
 /// page put in `stage/<slug>/<job>/` (`auth::page_creates`), as the signed-in user, through its own write (`write::on_node_as`):
 /// the table's types, NOT NULL, CHECK, keys, identity and defaults, the INSERT grant, the job's duplicate answer and the record
@@ -1042,13 +1062,12 @@ async fn insert_staged(app: &App, name: &str, job: &str, body: &str, who: &crate
     let picks: Vec<String> = columns.iter().enumerate().map(|(i, c)| format!("c{i} AS \"{}\"", c.replace('"', "\"\""))).collect();
     let url = format!("{}/stage/{slug}/{job}/*.parquet", app.lake.url.trim_end_matches('/')).replace('\'', "''");
     let stmt = crate::write::Stmt::InsertInto(name.to_string(), columns, format!("SELECT {} FROM '{url}'", picks.join(", ")));
-    crate::rights::may_run(who.role, &stmt)?;
     // (the page's INSERT without a column list: the order it put the values by, which the leader checks, `log::placed_for`)
     let placed = match (placed, crate::ddl::resolve(&app.lake, name).await) {
         (Some(p), Ok((None, table))) => Some((table, p)),
         _ => None,
     };
-    let out = crate::log::placed_as(placed, crate::write::on_node_as(app, stmt, Some(format!("staged:{slug}:{job}")), true, who)).await;
+    let out = crate::log::placed_as(placed, insert_as(app, stmt, format!("staged:{slug}:{job}"), true, who)).await;
     unstage.now().await; // (before the answer, so a resend of the same job stages afresh)
     Ok(Json(out?))
 }

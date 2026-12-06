@@ -1506,6 +1506,12 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
         let shuffles: Vec<Slice> = cells.iter().map(|&(step, i)| part(nodes, slices, i, step, &hosts, &adapts[&step], false)).collect();
         let runs = cells.iter().zip(&shuffles).map(|(&(_, i), s)| once(lake, nodes, mine, i, &hosts, s, scope));
         let mut outs = built(lake, job, &nodes[mine], &hosts, &cells, steps, runs).await;
+        if outs.iter().filter_map(|o| o.as_ref().err()).any(apart) {
+            // (a member that planned it apart said so: it isn't run again one step after another, which plans it the same way)
+            crate::metrics::add(&lake.node.metrics.fewer_planned, 1);
+            refused::<()>(format!("plans differ: {:#}", outs.iter().find_map(|o| o.as_ref().err().filter(|e| apart(e))).expect("an apart")));
+            return Err(Apart.into());
+        }
         if outs.iter().any(Result::is_err) {
             // A member gone (step 11.5b): a live one stands in for it, as in the stepped run, and what failed runs again,
             // here one step after another (each step's takes then find the step below them put, not its first try's
@@ -1702,6 +1708,12 @@ impl std::fmt::Display for Apart {
 }
 
 impl std::error::Error for Apart {}
+
+/// Whether a step's error, here or a member's, says the members planned the query apart (`pieces::take`, `step`, `finished`).
+fn apart(e: &anyhow::Error) -> bool {
+    let said = format!("{e:#}");
+    said.contains("planned the query apart") || said.contains("planned the query differently")
+}
 
 /// A node that failed its step twice: the shuffle runs again without it.
 #[derive(Debug)]
@@ -2590,8 +2602,18 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
         (None, 0) => opens().await?,
         (None, _) => bail!("shuffle expired"),
     };
-    let out = exchange_step(lake, &job, sh, s.analyze).await;
-    if let (Err(e), true) = (&out, sh.step < job.exchanges.len()) {
+    // A step past this node's exchanges: it planned the query with fewer than its coordinator did (a copy held here,
+    // `reuse.rs`, that each use runs there), so it says so at once. A step that panics fails as any step does. Either
+    // way its failure is put for the takes of its pieces: TPC-DS q47's members indexed past their 5 exchanges, panicked,
+    // and the coordinator's own steps waited the whole `WAITED` for their pieces (603 s, GCP 12-06).
+    let out = match sh.step <= job.exchanges.len() {
+        true => futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(exchange_step(lake, &job, sh, s.analyze))).await.unwrap_or_else(|p| {
+            let said = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+            Err(anyhow::anyhow!("step {} panicked here: {said}", sh.step))
+        }),
+        false => Err(anyhow::anyhow!("this member planned {} exchanges where its coordinator asks for step {}: the members planned the query apart", job.exchanges.len(), sh.step)),
+    };
+    if let (Err(e), true) = (&out, sh.step != job.exchanges.len()) {
         // (a take of this step's pieces waiting for them ends with its error: `pieces::kept_when`; pieces a try put
         // stay put, since a step is the same work every time)
         let failed = Err((crate::codes::of(e), format!("{e:#}")));
@@ -3582,6 +3604,41 @@ mod tests {
         }
         all.sort_unstable();
         assert_eq!(all, (0..10_000).collect::<Vec<_>>(), "every row once over the three parts");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A member asked for a step past its own plan's exchanges planned the query with fewer than its coordinator did (a
+    /// copy it holds that each use runs there): it answers at once that the members planned the query apart, and puts
+    /// that for the takes of the step's pieces, which end with it. It indexed past its exchanges and panicked, and the
+    /// coordinator's own steps waited `WAITED` (600 s) for pieces it would never put (TPC-DS q47, GCP 12-06). The
+    /// coordinator then runs the query on one node at once (`apart`), not again one step after another.
+    #[tokio::test]
+    async fn a_step_past_a_members_plan_says_apart_at_once_and_its_takes_end() -> Result<()> {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        let dir = std::env::temp_dir().join(format!("pondra-apart-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("data/t"))?;
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+        let path = "data/t/a.parquet";
+        let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(dir.join(path))?, schema.clone(), None)?;
+        w.write(&RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(0..1000))])?)?;
+        w.close()?;
+        let lake = Lake::open(dir.to_str().expect("a path"), true, false, NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"]]}"#).await?;
+        let file = DataFile { path: path.into(), rows: 1000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
+        let scope = crate::rights::Scope::everything();
+        let id = uuid::Uuid::new_v4().to_string();
+        let sh = Shuffle { id: id.clone(), nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: true, hosts: vec![], stands_in: false, write: None };
+        let slice = |sh: &Shuffle| Slice { sql: "SELECT k % 7 AS g, count(*) AS n FROM t GROUP BY k % 7".into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: Some(sh.clone()), id: id.clone(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false };
+        let job = Job::open(&lake, &slice(&sh), &scope).await?.context("a job")?;
+        let n = job.exchanges.len();
+        assert!(n >= 1, "a grouping shuffles once at least");
+        let past = Shuffle { step: n + 2, ..sh };
+        let Err(e) = step(&lake, &slice(&past), &past, &scope).await else { panic!("a step past its exchanges answered") };
+        assert!(apart(&e), "it says the members planned the query apart: {e:#}");
+        let took = tokio::time::timeout(Duration::from_secs(5), pieces::kept_when(&job, n + 2, 0)).await.expect("a take of the step's pieces ends at once");
+        assert!(took.is_err_and(|e| apart(&e)), "with the step's error");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
