@@ -74,6 +74,11 @@ aren't the charset's) and `encode(text, charset)` `spark_encode` (an error for a
 `validate_utf8` and `try_validate_utf8` are `spark_validate_utf8` and `spark_try_validate_utf8`, and
 `conv(n, from_base, to_base)` is `spark_conv`. Its `skewness` and `kurtosis` are the aggregates `spark_skewness` and
 `spark_kurtosis`, the population's, where DuckDB's are the sample's, and its `product` is `spark_product`.
+Spark's time windows are `spark_windows(time, width[, slide[, start]])`, the list of windows (each a struct of `start` and
+`end`) a time falls in, which Spark's `window(…)` unnests to a row each; `spark_session_window(time, gap)`, a time's own
+session; the window function `spark_sessions(time, gap) OVER (PARTITION BY …)`, each row's session once the overlapping
+ones are merged, which a `GROUP BY session_window(…)` groups by; and `spark_window_time(window)`, the end less a
+microsecond. Lengths are Spark's text, `'10 minutes'`.
 Pondra's own `skewness(x)` and `kurtosis(x)` are DuckDB's, the sample's, and `kurtosis_pop(x)` the population's; `entropy(x)` is the base-2 entropy of x's values.
 Spark's `xpath(xml, path)`, `xpath_string`, `xpath_boolean`, `xpath_double`, `xpath_number`, `xpath_float`,
 `xpath_int`, `xpath_long` and `xpath_short` are `spark_xpath`, …: an XPath 1.0 path evaluated on XML text, its nodes'
