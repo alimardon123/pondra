@@ -146,6 +146,7 @@ FORMS = {
     "integer division //": "SELECT 7 // 2 AS a",
     "^ is a power": "SELECT 2 ^ 10 AS a, 2 * 3 ^ 2 AS b",
     "power **": "SELECT 2 ** 10 AS a",
+    "a number past every decimal is a double": "SELECT 1e308 AS a, -1.5e-200 AS b, 1e308 > 1e307 AS c, CAST(1e308 AS DOUBLE) / 10 AS d",
     "a power of whole numbers is a double (12-05 audit H5)": "SELECT 2 ^ 10 / 3 AS a, 2 ^ -1 AS b, 10 ^ 19 AS c, 3 ** 2 / 2 AS d, sum(k ^ 2) / count(*) AS e FROM t",
     "a sign before a power is its base's, powers from the left": "SELECT -2 ^ 2 AS a, -(2 ** 2) AS b, 2 ** 3 ** 2 AS c, 2 * 3 ** 2 + 1 AS d, 7.5 // 2 AS e, -7 // 2 AS f",
     "FILTER clause": "SELECT count(*) FILTER (WHERE k = 1) AS a, sum(x) FILTER (k = 2) AS b FROM t",

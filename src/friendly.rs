@@ -2003,6 +2003,26 @@ fn typed_literal(e: &mut Expr) -> Result<Option<String>> {
     }
 }
 
+/// What a number written with an exponent reads as where DataFusion's decimal can't hold it or add to it: past 76 digits
+/// (its scale, `1e-77`, or its whole number, `1e308`), the double its text is, as DuckDB reads it; a whole number past 38
+/// digits (`1e40`), its digits, the DECIMAL(41, 0) they read as, as Postgres's numeric (DataFusion's DECIMAL(1, -40) can't
+/// take `1e40 + 1`). None for one a decimal holds as written (`1e15`, `2.5e3`, `1e-76`).
+fn past_decimal(n: &str) -> Result<Option<String>> {
+    let Some((mant, exp)) = n.split_once(['e', 'E']) else { return Ok(None) };
+    let Ok(exp) = exp.parse::<i64>() else { return Ok(None) };
+    let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
+    let digits = format!("{int}{frac}").trim_start_matches('0').len().max(1) as i64;
+    let scale = frac.len() as i64 - exp;
+    let whole = digits - scale.min(0);
+    Ok(if digits.max(scale).max(whole) > 76 {
+        Some(format!("CAST('{n}' AS DOUBLE)"))
+    } else if scale < 0 && whole > 38 {
+        plain_decimal(n)?
+    } else {
+        None
+    })
+}
+
 /// A number written with an exponent, as plain digits (`1E-7` is `0.0000001`, `-2.5e3` is `-2500`):
 /// the digits move, no float, so it is exact. None when `s` isn't such a number. Past 10,000 digits
 /// of shift it is refused (22003), as Postgres's own limit is far beyond what this would write out.
@@ -2505,6 +2525,14 @@ fn expression(e: &mut Expr) -> Result<()> {
     if let Expr::BinaryOp { op: op @ BinaryOperator::DuckIntegerDivide, .. } = e {
         *op = BinaryOperator::Divide;
         return Ok(());
+    }
+    // (a number no decimal holds, `1e308` or `1e-200`, is the float its text is, as DuckDB reads it: DataFusion refuses it;
+    // `1e40` its digits)
+    if let Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) = e {
+        if let Some(text) = past_decimal(n)? {
+            *e = expr(&text)?;
+            return Ok(());
+        }
     }
     if let Some(text) = typed_literal(e)? {
         *e = grouped(expr(&text)?); // (a literal in Postgres's spelling, as the expression DataFusion reads)
@@ -4272,6 +4300,17 @@ mod tests {
         assert_eq!(plain_decimal("-2.5e3").unwrap().as_deref(), Some("-2500"));
         assert_eq!(plain_decimal("0001e2").unwrap().as_deref(), Some("100"));
         assert_eq!(plain_decimal("12.5").unwrap(), None);
+        // (past 76 digits: a float; a whole number past 38 digits: its digits; `1e-76`, `1e38` a decimal still, as `1e15` is)
+        let past = |n: &str| past_decimal(n).unwrap();
+        for n in ["1e308", "1.5E-200", "1e129", "1e-77", "1e76"] {
+            assert_eq!(past(n), Some(format!("CAST('{n}' AS DOUBLE)")), "{n}");
+        }
+        assert_eq!(past("1e40").as_deref(), Some(format!("1{}", "0".repeat(40)).as_str()));
+        assert_eq!(past("2.5e74").map(|t| t.len()), Some(75));
+        assert_eq!(past("0e50").as_deref(), Some("0"));
+        for n in ["1e37", "1e-76", "1e15", "12.5", "0.5e2", "2.5e3"] {
+            assert_eq!(past(n), None, "{n}");
+        }
         // (a bytea literal in either of Postgres's forms is its X'…': `\xff00`, and the escape form's `a\\b`, whose
         // `\\` is one backslash; a refusal is Postgres's own code and message, and the gate looks at the word)
         let bytea = |sql: &str| typed_literal(&mut expr(sql).unwrap()).unwrap();
