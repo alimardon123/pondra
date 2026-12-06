@@ -180,11 +180,15 @@ async fn log_of(app: &App, t: &Shared, version: Option<i64>) -> Result<(String, 
     let meta = lake.cat.meta(&crate::store::table_key(&t.table)).await.map_err(internal)?.ok_or_else(|| missing(format!("{}.{} is gone from the lake", t.schema, t.name)))?;
     let folder = format!("data/{}", meta.folder(&t.table));
     let root = format!("{}/{folder}", lake.url.trim_end_matches('/'));
+    // (a table shared without its history, which publishes no Delta log, is served from its record as a recipient asks:
+    // nothing written, and only its newest version, the only one such a share hands out)
+    let record = (!t.history && !meta.publish.iter().any(|f| f == "delta")).then_some((lake, t.table.as_str(), &*meta));
     let at = |version: Option<i64>| {
         let (reach, root) = (&reach, &root);
         async move {
-            crate::read_delta::replay(reach, root, version).await.map_err(|e| match version {
+            crate::read_delta::shared(reach, root, version, record).await.map_err(|e| match version {
                 Some(v) => invalid(format!("{}.{} has no version {v} to read: {}", t.schema, t.name, crate::ext::said(&e))),
+                None if record.is_some() => Fail(StatusCode::SERVICE_UNAVAILABLE, "TEMPORARILY_UNAVAILABLE", format!("{}.{} can't be handed out as Delta now: {}", t.schema, t.name, crate::ext::said(&e))),
                 None => Fail(StatusCode::SERVICE_UNAVAILABLE, "TEMPORARILY_UNAVAILABLE", format!("{}.{} isn't available to share yet; its newest rows are still being written to the open format, so try again shortly: {}", t.schema, t.name, crate::ext::said(&e))),
             })
         }
@@ -295,8 +299,9 @@ async fn metadata(State(app): State<App>, c: Caller, Path((share, schema, table)
 }
 
 /// `POST …/query`: the table's files at its newest version (or `version`, `timestamp`: a table
-/// shared WITH HISTORY), each with a link; `limitHint` stops once enough rows are listed. Hints
-/// about rows (`predicateHints`) may be ignored, as the protocol allows: the client filters.
+/// shared WITH HISTORY), each with a link; `limitHint` stops once enough rows are listed, and
+/// `jsonPredicateHints` leaves out the files whose statistics hold no row it can match (`may_match`).
+/// The protocol's hints are a best effort: the client filters the rows still. Its SQL `predicateHints` are left unread.
 async fn query(State(app): State<App>, c: Caller, Path((share, schema, table)): Path<(String, String, String)>, body: axum::body::Bytes) -> Response {
     let ask: Value = serde_json::from_slice(&body).unwrap_or_default();
     let r: Result<(Arc<Log>, bool, Vec<Value>), Fail> = async {
@@ -310,7 +315,8 @@ async fn query(State(app): State<App>, c: Caller, Path((share, schema, table)): 
         ensure_not(ask["startingVersion"].is_number() || ask["endingVersion"].is_number(), "startingVersion/endingVersion asks for a change stream, which this share doesn't serve; request a single version or timestamp instead")?;
         let (folder, log) = log_of(&app, t, at).await?;
         let delta = delta_form(&c, t, &log)?;
-        let files = files(&app, &c, t, &folder, &log, delta, ask["limitHint"].as_u64()).await?;
+        let hint = ask["jsonPredicateHints"].as_str().and_then(|h| serde_json::from_str::<Value>(h).ok());
+        let files = files(&app, &c, t, &folder, &log, delta, ask["limitHint"].as_u64(), hint.as_ref()).await?;
         Ok((log, delta, files))
     }.await;
     c.audit(&app, &format!("query {share}.{schema}.{table}"), &r, |(l, _, f)| format!("version {}: {} files", l.version, f.len()));
@@ -329,8 +335,10 @@ async fn changes(State(app): State<App>, c: Caller, Path((share, schema, table))
 }
 
 /// The version's files a recipient may have (a shared partition's only), each with its link.
-async fn files(app: &App, c: &Caller, t: &Shared, folder: &str, log: &Log, delta: bool, limit: Option<u64>) -> Result<Vec<Value>, Fail> {
+#[allow(clippy::too_many_arguments)]
+async fn files(app: &App, c: &Caller, t: &Shared, folder: &str, log: &Log, delta: bool, limit: Option<u64>, hint: Option<&Value>) -> Result<Vec<Value>, Fail> {
     let parts = if t.partitions.is_empty() { None } else { Some(partitions(app, t).await.map_err(internal)?) };
+    let named = physical_names(&log.metadata);
     let mut adds: Vec<&Value> = log.live().collect();
     adds.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str())); // (one order, every time)
     let (mut keys, mut kept, mut rows) = (vec![], vec![], 0u64);
@@ -339,6 +347,9 @@ async fn files(app: &App, c: &Caller, t: &Shared, folder: &str, log: &Log, delta
         let key = format!("{folder}/{}", crate::read_delta::unescape(rel));
         // (a file whose partition isn't known here is left out: never one the share doesn't hold)
         if parts.as_ref().is_some_and(|p| p.get(&key).is_none_or(|v| !t.partitions.contains(v))) {
+            continue;
+        }
+        if hint.is_some_and(|h| !may_match(h, add, &named, 0)) {
             continue;
         }
         if limit.is_some_and(|l| rows >= l) {
@@ -365,6 +376,104 @@ async fn files(app: &App, c: &Caller, t: &Shared, folder: &str, log: &Log, delta
 }
 
 /// Every file of the table (current, and replaced but kept), by key, with its partition value.
+/// A column's name in the files and their statistics, by the name a client knows it by: its physical name where the
+/// table maps its columns (Delta's column mapping), else the same.
+fn physical_names(metadata: &Value) -> HashMap<String, String> {
+    let schema: Value = metadata["schemaString"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+    schema["fields"].as_array().into_iter().flatten().filter_map(|f| Some((f["name"].as_str()?.to_string(), f["metadata"]["delta.columnMapping.physicalName"].as_str()?.to_string()))).collect()
+}
+
+/// Whether a file (its add action) may hold a row that Delta Sharing's predicate `hint` matches: false only when its
+/// statistics, or its partition's value, show that none can. An op or a type it doesn't know, a column with no
+/// statistics, a `not`: true, so a file is never left out that the client needs.
+fn may_match(hint: &Value, add: &Value, named: &HashMap<String, String>, depth: usize) -> bool {
+    let children = || hint["children"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if depth > 64 {
+        return true;
+    }
+    match hint["op"].as_str().unwrap_or_default() {
+        "and" => children().iter().all(|c| may_match(c, add, named, depth + 1)),
+        "or" => children().is_empty() || children().iter().any(|c| may_match(c, add, named, depth + 1)),
+        "isNull" => match children() {
+            [c] if c["op"] == "column" => Bounds::of(add, named, &c["name"]).is_none_or(|b| b.nulls != Some(0)),
+            _ => true,
+        },
+        op @ ("equal" | "lessThan" | "lessThanOrEqual" | "greaterThan" | "greaterThanOrEqual") => {
+            let (column, literal, flipped) = match children() {
+                [a, b] if a["op"] == "column" && b["op"] == "literal" => (a, b, false),
+                [a, b] if a["op"] == "literal" && b["op"] == "column" => (b, a, true),
+                _ => return true,
+            };
+            let Some(b) = Bounds::of(add, named, &column["name"]) else { return true };
+            if b.rows.is_some_and(|r| r > 0 && b.nulls == Some(r)) {
+                return false; // (every row NULL: no comparison holds)
+            }
+            let kind = literal["valueType"].as_str().unwrap_or_default();
+            let lit = &literal["value"];
+            let order = |v: &Value| compare(kind, v, lit);
+            let (lo, hi) = (b.min.as_ref().and_then(order), b.max.as_ref().and_then(order));
+            use std::cmp::Ordering::*;
+            // (as `column op literal`: the literal on the left flips the op)
+            let op = match (op, flipped) {
+                ("lessThan", true) => "greaterThan",
+                ("lessThanOrEqual", true) => "greaterThanOrEqual",
+                ("greaterThan", true) => "lessThan",
+                ("greaterThanOrEqual", true) => "lessThanOrEqual",
+                (op, _) => op,
+            };
+            !match op {
+                "equal" => lo == Some(Greater) || hi == Some(Less),
+                "lessThan" => matches!(lo, Some(Greater | Equal)),
+                "lessThanOrEqual" => lo == Some(Greater),
+                "greaterThan" => matches!(hi, Some(Less | Equal)),
+                _ => hi == Some(Less),
+            }
+        }
+        _ => true,
+    }
+}
+
+/// A column's least and greatest value in a file, its NULLs and rows: from its statistics, or from its partition value.
+struct Bounds {
+    min: Option<Value>,
+    max: Option<Value>,
+    nulls: Option<u64>,
+    rows: Option<u64>,
+}
+
+impl Bounds {
+    fn of(add: &Value, named: &HashMap<String, String>, name: &Value) -> Option<Bounds> {
+        let name = name.as_str()?;
+        let name = named.get(name).map_or(name, String::as_str);
+        if let Some(v) = add["partitionValues"].get(name) {
+            let n = add["stats"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()).and_then(|s| s["numRecords"].as_u64());
+            return Some(match v.as_str() {
+                Some(text) => Bounds { min: Some(Value::from(text)), max: Some(Value::from(text)), nulls: Some(0), rows: n },
+                None => Bounds { min: None, max: None, nulls: n, rows: n },
+            });
+        }
+        let stats: Value = serde_json::from_str(add["stats"].as_str()?).ok()?;
+        let at = |key: &str| name.split('.').try_fold(&stats[key], |v, p| v.get(p)).filter(|v| !v.is_null()).cloned();
+        Some(Bounds { min: at("minValues"), max: at("maxValues"), nulls: at("nullCount").and_then(|v| v.as_u64()), rows: stats["numRecords"].as_u64() })
+    }
+}
+
+/// A value of a file's statistics against a literal of the hint's `valueType`: None when either can't be read as one.
+fn compare(kind: &str, v: &Value, lit: &Value) -> Option<std::cmp::Ordering> {
+    let text = |v: &Value| v.as_str().map(str::to_string).or_else(|| v.is_number().then(|| v.to_string()));
+    match kind {
+        "int" | "long" => text(v)?.parse::<i128>().ok()?.partial_cmp(&text(lit)?.parse::<i128>().ok()?),
+        "float" | "double" => text(v)?.parse::<f64>().ok()?.partial_cmp(&text(lit)?.parse::<f64>().ok()?),
+        "string" => Some(v.as_str()?.cmp(lit.as_str()?)),
+        "date" => Some(chrono::NaiveDate::parse_from_str(v.as_str()?, "%Y-%m-%d").ok()?.cmp(&chrono::NaiveDate::parse_from_str(lit.as_str()?, "%Y-%m-%d").ok()?)),
+        "timestamp" => {
+            let micros = |t: &str| chrono::DateTime::parse_from_rfc3339(t).map(|d| d.timestamp_micros()).ok().or_else(|| chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f").ok().map(|d| d.and_utc().timestamp_micros()));
+            micros(v.as_str()?)?.partial_cmp(&micros(lit.as_str()?)?)
+        }
+        _ => None,
+    }
+}
+
 async fn partitions(app: &App, t: &Shared) -> anyhow::Result<HashMap<String, String>> {
     let meta = app.lake.cat.meta(&crate::store::table_key(&t.table)).await?.unwrap_or_default();
     let mut all: Vec<crate::store::DataFile> = meta.files.iter().chain(&meta.replaced).cloned().collect();
@@ -454,6 +563,37 @@ async fn file(State(app): State<App>, method: axum::http::Method, Path(link): Pa
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    /// A file is left out only when its statistics show no row can match: comparisons either way round, `and`, `or`,
+    /// `isNull`, a mapped column by its name; an op, a type or a column it doesn't know keeps the file.
+    #[test]
+    fn hints_leave_out_only_files_no_row_of_matches() {
+        let stats = json!({"numRecords": 10, "minValues": {"id": 10, "day": "2024-01-05", "at": "2024-01-05T10:00:00.000Z", "s": {"x": "b"}, "col-1": 1.5},
+            "maxValues": {"id": 20, "day": "2024-01-09", "at": "2024-01-05T11:00:00.000Z", "s": {"x": "d"}, "col-1": 2.5}, "nullCount": {"id": 0, "day": 2}});
+        let add = json!({"path": "f.parquet", "partitionValues": {"region": "EU"}, "stats": stats.to_string()});
+        let named: super::HashMap<String, String> = [("price".to_string(), "col-1".to_string())].into();
+        let col = |n: &str, t: &str| json!({"op": "column", "name": n, "valueType": t});
+        let lit = |v: serde_json::Value, t: &str| json!({"op": "literal", "value": v, "valueType": t});
+        let cmp = |op: &str, a: serde_json::Value, b: serde_json::Value| json!({"op": op, "children": [a, b]});
+        let may = |h: &serde_json::Value| super::may_match(h, &add, &named, 0);
+        assert!(may(&cmp("equal", col("id", "long"), lit(json!("15"), "long"))));
+        assert!(!may(&cmp("equal", col("id", "long"), lit(json!("21"), "long"))));
+        assert!(!may(&cmp("lessThan", col("id", "int"), lit(json!("10"), "int"))) && may(&cmp("lessThanOrEqual", col("id", "int"), lit(json!("10"), "int"))));
+        assert!(!may(&cmp("greaterThan", col("id", "int"), lit(json!("20"), "int"))) && may(&cmp("greaterThanOrEqual", col("id", "int"), lit(json!("20"), "int"))));
+        assert!(!may(&cmp("lessThan", lit(json!("20"), "int"), col("id", "int"))), "20 < id: the literal on the left");
+        assert!(!may(&cmp("greaterThan", col("day", "date"), lit(json!("2024-01-09"), "date"))) && may(&cmp("equal", col("day", "date"), lit(json!("2024-01-07"), "date"))));
+        assert!(!may(&cmp("greaterThan", col("at", "timestamp"), lit(json!("2024-01-05T11:00:00Z"), "timestamp"))));
+        assert!(!may(&cmp("equal", col("s.x", "string"), lit(json!("e"), "string"))) && may(&cmp("equal", col("s.x", "string"), lit(json!("c"), "string"))));
+        assert!(!may(&cmp("greaterThan", col("price", "double"), lit(json!("3"), "double"))), "a mapped column by the name the client knows");
+        assert!(!may(&cmp("equal", col("region", "string"), lit(json!("US"), "string"))) && may(&cmp("equal", col("region", "string"), lit(json!("EU"), "string"))));
+        assert!(!may(&json!({"op": "isNull", "children": [col("id", "long")]})) && may(&json!({"op": "isNull", "children": [col("day", "date")]})));
+        let (no, yes) = (cmp("equal", col("id", "long"), lit(json!("99"), "long")), cmp("equal", col("id", "long"), lit(json!("12"), "long")));
+        assert!(!may(&json!({"op": "and", "children": [yes, no]})) && may(&json!({"op": "or", "children": [no, yes]})));
+        assert!(may(&json!({"op": "not", "children": [yes]})) && may(&json!({"op": "in", "children": []})), "an op it doesn't take keeps the file");
+        assert!(may(&cmp("equal", col("other", "long"), lit(json!("99"), "long"))) && may(&cmp("equal", col("id", "bool"), lit(json!("true"), "bool"))));
+    }
+
     #[test]
     fn pages() {
         let p = super::page((0..5).map(|i| serde_json::json!(i)).collect(), &[("maxResults".to_string(), "2".to_string())].into());

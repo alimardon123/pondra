@@ -1488,9 +1488,34 @@ def try_to_timestamp(c, fmt=None):
     return Column(sql, f"try_to_timestamp({x._name})")
 
 
-def try_to_number(c, fmt):
-    raise NotImplementedError("try_to_number(s, format): the number formats ($, commas, decimals) aren't here; "
-                              "write TRY_CAST(s AS DECIMAL(38, 0)) for plain digits")
+def _number_format(name, fn, col, format, shown=None):
+    """`to_number`, `try_to_number`, `to_char` and `to_varchar`: Spark's number formats (`$99.99`, `S9,999.00`, `MI`,
+    `PR`), as the node's `spark_*` rule both doors call. The format is a column, so a literal is `F.lit('$99.99')`, as
+    PySpark reads it. `to_char` of a timestamp writes its wall-clock time in the session's zone, which it is given."""
+    x, f = _col(col), _col(format)
+    z = _session_zone() if fn == "spark_to_char" else None
+    zone = "" if z is None else f", {_lit(z).sql}"
+    return Column(f"{fn}({x.sql}, {f.sql}{zone})", f"{shown or name}({x._name}, {f._name})")
+
+
+def to_number(col, format):
+    """The decimal that text reads as in `format`; an error where it doesn't."""
+    return _number_format("to_number", "spark_to_number", col, format)
+
+
+def try_to_number(col, format):
+    """The decimal that text reads as in `format`; NULL where it doesn't."""
+    return _number_format("try_to_number", "spark_try_to_number", col, format)
+
+
+def to_char(col, format):
+    """A number written in `format`, bytes as 'base64', 'hex' or 'utf-8', or a date or a timestamp as `date_format`."""
+    return _number_format("to_char", "spark_to_char", col, format)
+
+
+def to_varchar(col, format):
+    """`to_char`, by its other name (PySpark's column is named to_char too)."""
+    return _number_format("to_varchar", "spark_to_char", col, format, "to_char")
 
 
 def mask(col, upperChar=None, lowerChar=None, digitChar=None, otherChar=None):
