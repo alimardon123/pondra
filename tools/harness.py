@@ -8333,8 +8333,9 @@ def every_table():
     is listed and loaded from its record, the load writing its version's manifests, list and metadata (named d-…, put if
     absent) and no version hint; PyIceberg planning on the server and on its own, and DuckDB through the catalog, read
     Pondra's rows, its deletes applied; a version since is another snapshot, and the earlier one a client loaded is still
-    read by its id; a keyed table is refused by name, and not listed; a commit through the catalog is refused naming
-    publish = 'iceberg'; a table nobody loads has no Iceberg object."""
+    read by its id; a load lists the table's history from the record's stamps, each version a snapshot numbered by its
+    commit, read again by its id or a time; a keyed table is refused by name, and not listed; a commit through the catalog
+    is refused naming publish = 'iceberg'; a table nobody loads has no Iceberg object."""
     import glob as g
     import pyarrow as pa
     from pyiceberg.catalog import load_catalog
@@ -8385,8 +8386,9 @@ def every_table():
     checks["DuckDB through the catalog (the leader's load, of the same objects) reads Pondra's rows"] = duck_n == want
     if not A.s3:
         names = meta("s")
+        listed_at = os.path.basename(ts.metadata.snapshot_by_id(first).manifest_list)
         checks["after the loads: the version's list and metadata, named for it, its manifests, no hint; nothing for a table nobody loaded"] = \
-            names.count(f"d-snap-{first}.avro") == 1 and f"d-{first}.metadata.json" in names and any(n.endswith("-m0.avro") for n in names) \
+            listed_at in names and listed_at.startswith("d-snap-") and os.path.basename(ts.metadata_location) in names and any(n.endswith("-m0.avro") for n in names) \
             and "version-hint.text" not in names and all(n.startswith("d-") for n in names) and meta("quiet") == []
     q("INSERT INTO s VALUES (1000, DATE '2024-02-09', 'later')")
     q("CHECKPOINT")
@@ -8397,6 +8399,16 @@ def every_table():
     checks["a version since: another snapshot; the earlier one still read by its id by the clients that loaded it, planning on the server and on their own"] = \
         later.metadata.current_snapshot_id != first and later.scan().to_arrow().num_rows == want + 1 \
         and ts.scan(snapshot_id=first).to_arrow().num_rows == want and tc.scan(snapshot_id=tc.metadata.current_snapshot_id).to_arrow().num_rows == want
+    # (its history, from the record's stamps: each version the snapshot its commit numbers, oldest first; the first read
+    # again by its id after a later load, planning on the server and on its own, and by a time)
+    again = own.load_table("default.s")
+    ids = [x.snapshot_id for x in later.metadata.snapshots]
+    at_first = later.metadata.snapshot_by_id(first)
+    checks["a load lists the table's history from its record: its versions, each a snapshot numbered by its commit, oldest first; the first read again by its id (planning on the server and on its own) and by its time"] = \
+        len(ids) >= 2 and ids == sorted(ids) and ids[-1] == later.metadata.current_snapshot_id and first in ids \
+        and later.scan(snapshot_id=first).to_arrow().num_rows == want and again.scan(snapshot_id=first).to_arrow().num_rows == want \
+        and at_first is not None and later.snapshot_as_of_timestamp(at_first.timestamp_ms) is not None \
+        and later.scan(snapshot_id=later.snapshot_as_of_timestamp(at_first.timestamp_ms).snapshot_id).to_arrow().num_rows == want
     keyed = _raises_text(lambda: server.load_table("default.kv"))
     checks["a keyed table refused by name"] = "keyed" in keyed
     write = _raises_text(lambda: later.append(pa.table({"id": pa.array([5000], pa.int64()), "day": pa.array([None], pa.date32()), "name": ["x"]})))
