@@ -277,11 +277,20 @@ async fn metadata(app: &App, me: &Broker, ver: i16, r: &mut Rd, who: &crate::aut
         }
     };
     // (every topic the client `knows`, by any privilege on its table: not `ddl::listed_for`'s, which lists what it may
-    // read, as a producer granted INSERT alone must find its topic. A view is no topic, nor another lake's table.)
-    let tables: std::collections::BTreeSet<String> = app.lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().map(|(k, _)| k[2..].to_string()).filter(|t| !crate::sys::hidden(t) && who.scope.knows(t)).collect();
+    // read, as a producer granted INSERT alone must find its topic. A view is no topic, nor another lake's table. Topics
+    // named are looked up, all are listed by their keys: every entry was parsed for each request, 25 ms for one topic at
+    // 10,000 tables.)
+    let shown = |t: &str| !crate::sys::hidden(t) && who.scope.knows(t);
     let topics: Vec<(String, bool)> = match asked {
-        None => tables.into_iter().map(|t| (t, true)).collect(),
-        Some(names) => names.into_iter().map(|n| (n.clone(), tables.contains(&n))).collect(),
+        None => app.lake.cat.scan_raw("t/", "t0").await?.into_keys().map(|k| k[2..].to_string()).filter(|t| shown(t)).map(|t| (t, true)).collect(),
+        Some(names) => {
+            let mut topics = Vec::with_capacity(names.len());
+            for n in names {
+                let there = shown(&n) && app.lake.cat.meta(&table_key(&n)).await?.is_some(); // (as produce and fetch find it)
+                topics.push((n, there));
+            }
+            topics
+        }
     };
     let mut w = vec![];
     if ver >= 3 {
@@ -1036,6 +1045,21 @@ async fn first_segment(app: &App) -> Result<u64> {
     Ok(first(lo).await?.unwrap_or(lo))
 }
 
+/// The oldest segment kept, as found at most a second ago: segments only expire, so one found earlier is no newer than
+/// the oldest, and an offset raised to it still reads every row kept. Each waiting fetch searched again at every commit of
+/// any table: 65% of a caught-up consumer's fetch (callgrind, 12-06), each step of the search a scan of the catalog.
+async fn oldest(app: &App) -> Result<u64> {
+    let kept = app.lake.state::<Brokers>()?;
+    if let Some((at, n)) = *kept.oldest.lock().unwrap_or_else(|e| e.into_inner()) {
+        if at.elapsed() < Duration::from_secs(1) {
+            return Ok(n);
+        }
+    }
+    let n = first_segment(app).await?;
+    *kept.oldest.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), n));
+    Ok(n)
+}
+
 /// The first segment committed at or after `t_ms`.
 async fn after_time(app: &App, t_ms: i64) -> Result<u64> {
     let (mut lo, mut hi) = (first_segment(app).await?, app.lake.visible() + 1);
@@ -1107,7 +1131,7 @@ async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal)
     let answers = loop {
         hwm.borrow_and_update();
         let moved_now = moved.has_changed().unwrap_or(true); // (moved since it was let in: no rows read, answered now)
-        let (visible, first) = (app.lake.visible(), first_segment(app).await?);
+        let (visible, first) = (app.lake.visible(), oldest(app).await?);
         let (mut answers, mut budget, mut any) = (vec![], req.max_bytes, false);
         for (name, parts) in &req.topics {
             let meta = app.lake.cat.meta(&table_key(name)).await?;
@@ -1290,6 +1314,7 @@ pub struct Brokers {
     me: std::sync::OnceLock<Value>,
     peers: std::sync::Mutex<HashMap<String, Value>>, // (by node address)
     coordinator: std::sync::OnceLock<(i32, String, i32)>,
+    oldest: std::sync::Mutex<Option<(Instant, u64)>>, // (`oldest`: the oldest segment kept, as found, and when)
 }
 
 impl crate::lake_state::LakeState for Brokers {
