@@ -266,7 +266,6 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
     let key = crate::store::table_key(table);
     let mut m: TableMeta = lake.cat.get(&key).await?.ok_or_else(|| anyhow::anyhow!("relation \"{table}\" does not exist"))?;
     ensure!(!crate::sys::hidden(table) && lake.cat.get::<crate::views::View>(&crate::views::view_key(table)).await?.is_none(), "{table} is a view's: a constraint is on a table");
-    let taken = |m: &TableMeta, n: &str| m.constraints.iter().any(|c| c.name == n) || m.checks.iter().any(|(c, _)| c == n) || m.expect.iter().any(|e| e.name == n);
     let change = match change {
         Change::AddRule(mut e) => {
             if e.name.is_empty() {
@@ -324,7 +323,9 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             if let Some(e) = crate::rules::not_a_row_rule(&cond) {
                 return Err(e.context(format!("CONSTRAINT {name}")));
             }
-            ensure!(!taken(&m, &name), "constraint \"{name}\" for relation \"{table}\" already exists");
+            if taken(&m, &name) {
+                return Err(crate::codes::coded("42710", format!("constraint \"{name}\" for relation \"{table}\" already exists")));
+            }
             let sql = format!("SELECT count(*) AS n FROM {} WHERE NOT ({cond})", crate::write::sql_name(table));
             let found = crate::engine::sql(&every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await?;
             let n = found.first().and_then(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().map(|a| a.value(0))).unwrap_or(0);
@@ -348,6 +349,28 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
     };
     lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await?;
     Ok(out)
+}
+
+/// Is `n` the name of one of a table's constraints or checks.
+fn taken(m: &TableMeta, n: &str) -> bool {
+    m.constraints.iter().any(|c| c.name == n) || m.checks.iter().any(|(c, _)| c == n) || m.expect.iter().any(|e| e.name == n)
+}
+
+/// A plain CHECK given no name (an `AddRule` that fails a write), named on the node that runs the ALTER, from its catalog
+/// (`rules::check_name`), as the `AddCheck` every leader reads, one from before step 9 too. A name taken meanwhile is the
+/// leader's to refuse (`apply`); an attached lake's table is named by its own leader.
+pub async fn named_here(lake: &Lake, d: &mut crate::ddl::Ddl) -> Result<()> {
+    let crate::ddl::Ddl::Constraint { table, change } = d else { return Ok(()) };
+    let Change::AddRule(e) = &*change else { return Ok(()) };
+    if e.on != crate::rules::OnViolation::Fail || !e.name.is_empty() {
+        return Ok(());
+    }
+    let check = e.check.clone();
+    let (None, name) = crate::ddl::resolve(lake, table).await? else { return Ok(()) };
+    let Some(m) = lake.cat.get::<TableMeta>(&crate::store::table_key(&name)).await? else { return Ok(()) };
+    let named = crate::rules::check_name(name.rsplit('.').next().unwrap_or(&name), &check, crate::rules::OnViolation::Fail, &|n| taken(&m, n));
+    *change = Change::AddCheck(named, check);
+    Ok(())
 }
 
 /// A check that keeps or leaves out a row (`e`, named) added to `table` (its entry `m`): checked as a new table's are
