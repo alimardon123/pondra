@@ -142,7 +142,7 @@ pub fn statements_in(text: &str, zone: &str) -> Result<Vec<ast::Statement>> {
 
 fn turned(text: &str, zone: Option<&str>) -> Result<Vec<ast::Statement>> {
     let mut stmts = crate::parsed::signed_all(Parser::parse_sql(&Spark, text).context("Spark SQL")?);
-    let mut t = Turn { names: &spark_functions().names, zone };
+    let mut t = Turn { names: &spark_functions().names, zone, as_written: 0 };
     if let ControlFlow::Break(e) = crate::walk::visit_mut(&mut stmts, &mut t) {
         return Err(e);
     }
@@ -201,6 +201,7 @@ impl Dialect for Spark {
 struct Turn<'a> {
     names: &'a HashMap<String, String>, // Spark's name (or alias) → the name its own version has here
     zone: Option<&'a str>, // the session's time zone, where it was given (`statements_in`)
+    as_written: u32, // inside a LATERAL subquery or a MERGE, whose equalities later passes read as written (`zones::before`)
 }
 
 impl VisitorMut for Turn<'_> {
@@ -248,7 +249,7 @@ impl VisitorMut for Turn<'_> {
                 }
                 let was = e.to_string();
                 let mut now = e.clone();
-                if let ControlFlow::Break(_) = crate::walk::visit_mut(&mut now, &mut Turn { names, zone }) {
+                if let ControlFlow::Break(_) = crate::walk::visit_mut(&mut now, &mut Turn { names, zone, as_written: 0 }) {
                     continue; // (said when the walk reaches it)
                 }
                 if now.to_string() == was || matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
@@ -268,7 +269,23 @@ impl VisitorMut for Turn<'_> {
 
     /// Spark's `range(…)`, its name in any case, is its rows as `id`: a BIGINT from `start` (0) up to `end` by `step`, as
     /// DataFusion's `range` is with its column `value`. A fourth argument, the partitions, says nothing here.
+    /// A LATERAL subquery's equalities are its correlation, which `lateral_join` reads as written; a MERGE's ON, its key
+    /// (`change::Merge::key_sources`): two columns there stay as they are (`zones::before`).
+    fn pre_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<Self::Break> {
+        self.as_written += u32::from(matches!(t, TableFactor::Derived { lateral: true, .. }));
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_statement(&mut self, s: &mut ast::Statement) -> ControlFlow<Self::Break> {
+        self.as_written += u32::from(matches!(s, ast::Statement::Merge(_)));
+        ControlFlow::Continue(())
+    }
+    fn post_visit_statement(&mut self, s: &mut ast::Statement) -> ControlFlow<Self::Break> {
+        self.as_written -= u32::from(matches!(s, ast::Statement::Merge(_)));
+        ControlFlow::Continue(())
+    }
+
     fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<Self::Break> {
+        self.as_written -= u32::from(matches!(t, TableFactor::Derived { lateral: true, .. }));
         let TableFactor::Table { name, args: Some(args), alias, .. } = &*t else { return ControlFlow::Continue(()) };
         if crate::text::object(name) != "range" || args.args.is_empty() || args.args.len() > 4 {
             return ControlFlow::Continue(());
@@ -315,7 +332,7 @@ impl VisitorMut for Turn<'_> {
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
         let mut instant = None;
         if let Some(z) = self.zone {
-            match zones::before(e, z) {
+            match zones::before(e, z, self.as_written == 0) {
                 Ok(Some(to)) => {
                     *e = to;
                     return ControlFlow::Continue(());
@@ -1029,30 +1046,39 @@ mod tests {
         assert_eq!(q("SELECT * FROM t WHERE ts BETWEEN '2024-03-01' AND DATE '2024-03-02'"),
             format!("SELECT * FROM t WHERE ts BETWEEN spark_compared('2024-03-01', ts, {z}) AND spark_compared(DATE '2024-03-02', ts, {z})"));
         assert_eq!(q("SELECT * FROM t WHERE ts IN ('2024-03-01 10:00:00')"), format!("SELECT * FROM t WHERE ts IN (spark_compared('2024-03-01 10:00:00', ts, {z}))"));
-        // (two columns, a number, and a literal beside a column: the literal is read against the column, `s` may be text)
-        assert_eq!(q("SELECT * FROM t WHERE a = b AND n > 5 AND s = 'x'"), format!("SELECT * FROM t WHERE a = b AND n > 5 AND s = spark_compared('x', s, {z})"));
-        // (a query on the other side: as it is)
-        assert_eq!(q("SELECT * FROM t WHERE ts >= (SELECT max(ts) FROM u)"), "SELECT * FROM t WHERE ts >= (SELECT max(ts) FROM u)");
+        // (two columns each read against the other, a number as it is, and a literal beside a column read against it)
+        assert_eq!(q("SELECT * FROM t WHERE a = b AND n > 5 AND s = 'x'"),
+            format!("SELECT * FROM t WHERE spark_compared(a, b, {z}) = spark_compared(b, a, {z}) AND n > 5 AND s = spark_compared('x', s, {z})"));
+        // (…but not in a LATERAL subquery or a MERGE's ON, whose equalities are a correlation and a key later passes read as written)
+        let lateral = q("SELECT * FROM c, LATERAL (SELECT * FROM o WHERE o.cid = c.id ORDER BY o.at LIMIT 1) AS top WHERE c.a = c.b");
+        assert!(lateral.contains("WHERE o.cid = c.id") && lateral.contains(&format!("spark_compared(c.a, c.b, {z}) = spark_compared(c.b, c.a, {z})")), "{lateral}");
+        // (a query's value, or IN its rows: its item and the other side marked, read once the query is typed, `Zoned`)
+        assert_eq!(q("SELECT * FROM t WHERE ts >= (SELECT max(ts) FROM u) AND d IN (SELECT d AS e FROM u) AND n IN (SELECT * FROM u) AND 5 < (SELECT 4)"),
+            format!("SELECT * FROM t WHERE spark_zoned(ts, {z}) >= (SELECT spark_zoned(max(ts), {z}) FROM u) AND spark_zoned(d, {z}) IN (SELECT spark_zoned(d, {z}) AS e FROM u) \
+                     AND n IN (SELECT * FROM u) AND 5 < (SELECT 4)"));
         assert!(super::statements_in("SELECT 1", "Mars/Olympus").unwrap_err().to_string().contains("'Mars/Olympus' isn't a time zone"));
         assert_eq!(super::statements("SELECT year(ts) AS y FROM t").unwrap()[0].to_string(), "SELECT spark_year(ts) AS y FROM t"); // (no zone: as it was)
     }
 
     /// In a session's zone, what a write gives a TIMESTAMP column is read there too (12-05 audit H3, `zones::written`): an
-    /// INSERT's and a MERGE's INSERT's values marked (`spark_stored`; a VALUES column that says DEFAULT somewhere left as it
-    /// is, any other query wrapped whole), an UPDATE's and a MERGE's SET read as a comparison with the column reads them
+    /// INSERT's and a MERGE's INSERT's values marked (`spark_stored`; a DEFAULT among a VALUES column's values too, a column
+    /// every row says DEFAULT for left as it is, any other query wrapped whole), an UPDATE's and a MERGE's SET read as a comparison with the column reads them
     /// (`spark_compared`, the column in the target's name in a MERGE). Without a zone, as written.
     #[test]
     fn a_session_zone_reads_what_a_write_gives() {
         let q = |s: &str| super::statements_in(s, "America/Los_Angeles").unwrap().iter().map(|s| s.to_string()).collect::<String>();
         let z = "'America/Los_Angeles'";
         assert_eq!(q("INSERT INTO t VALUES (1, '2024-01-01 10:00:00'), (2, DEFAULT)"),
-            format!("INSERT INTO t VALUES (spark_stored(1, {z}), '2024-01-01 10:00:00'), (spark_stored(2, {z}), DEFAULT)"));
+            format!("INSERT INTO t VALUES (spark_stored(1, {z}), spark_stored('2024-01-01 10:00:00', {z})), (spark_stored(2, {z}), spark_stored(DEFAULT, {z}))"));
+        assert_eq!(q("INSERT INTO t VALUES (DEFAULT, '2024-01-01 10:00:00'), (DEFAULT, DEFAULT)"),
+            format!("INSERT INTO t VALUES (DEFAULT, spark_stored('2024-01-01 10:00:00', {z})), (DEFAULT, spark_stored(DEFAULT, {z}))"), "(a column every row says DEFAULT for: the table's own)");
         assert_eq!(q("INSERT INTO t (id, ts) VALUES (1, '2024-01-01 10:00:00')"), format!("INSERT INTO t (id, ts) VALUES (spark_stored(1, {z}), spark_stored('2024-01-01 10:00:00', {z}))"));
         assert_eq!(q("INSERT INTO t SELECT id, d AS ts FROM s"), format!("INSERT INTO t SELECT spark_stored(id, {z}), spark_stored(d, {z}) AS ts FROM s"));
         assert_eq!(q("INSERT INTO t SELECT * FROM s"), format!("INSERT INTO t SELECT spark_stored(COLUMNS(*), {z}) FROM (SELECT * FROM s) AS __spark_written"));
         assert_eq!(q("INSERT INTO t SELECT id, d FROM s UNION ALL SELECT id, d FROM u"),
             format!("INSERT INTO t SELECT spark_stored(COLUMNS(*), {z}) FROM (SELECT id, d FROM s UNION ALL SELECT id, d FROM u) AS __spark_written"));
         assert_eq!(q("UPDATE t SET ts = '2024-01-01 10:00:00', n = 5 WHERE id = 1"), format!("UPDATE t SET ts = spark_compared('2024-01-01 10:00:00', ts, {z}), n = 5 WHERE id = 1"));
+        assert_eq!(q("UPDATE t SET ts = DEFAULT WHERE id = 1"), "UPDATE t SET ts = DEFAULT WHERE id = 1", "(the column's own default)");
         assert_eq!(q("MERGE INTO t AS x USING s ON x.id = s.id WHEN MATCHED THEN UPDATE SET ts = s.v WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (s.id, s.v)"),
             format!("MERGE INTO t AS x USING s ON x.id = s.id WHEN MATCHED THEN UPDATE SET ts = spark_compared(s.v, x.ts, {z}) WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (spark_stored(s.id, {z}), spark_stored(s.v, {z}))"));
         assert_eq!(q("CREATE TABLE c AS SELECT d FROM s"), "CREATE TABLE c AS SELECT d FROM s", "(a new table's columns take the query's types: nothing to read)");

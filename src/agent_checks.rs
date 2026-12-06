@@ -57,35 +57,54 @@ fn tree<'a, 'f>(front: &'a (dyn Front + 'static), stmts: &'a mut [Statement], fa
         if level == Checks::Off {
             return Ok(false);
         }
-        let mut seen = Seen { views: &facts.measure_views, found: vec![], joined: vec![] };
-        for stmt in stmts.iter().filter(|s| matches!(s, Statement::Query(_))) {
+        let mut seen = Seen { views: &facts.measure_views, found: vec![], joined: vec![], ctes: BTreeSet::new() };
+        for stmt in stmts.iter().filter(|s| checked(s)) {
             let _ = crate::walk::visit(stmt, &mut seen); // (every SELECT of the query: its CTEs and subqueries too)
         }
-        let Seen { mut found, joined, .. } = seen;
+        let Seen { mut found, joined, ctes, .. } = seen;
         if !joined.is_empty() {
-            let tables: BTreeSet<String> = joined.iter().flat_map(items).filter_map(|(_, t)| t).collect();
+            let tables: BTreeSet<String> = joined.iter().flat_map(|s| items(s, &ctes)).filter_map(|(_, t)| t).collect();
             let keyed = front.key_facts(tables).await?; // (one read for every join of the statement)
-            found.extend(joined.iter().flat_map(|s| fan_out(s, &keyed)));
+            found.extend(joined.iter().flat_map(|s| fan_out(s, &keyed, &ctes)));
         }
         crate::set::tell_checks(level, found)?;
         Ok(false)
     })
 }
 
-/// What a walk of a statement's SELECTs finds: `hand_measures`' findings, and a copy of each SELECT that joins two items
-/// and calls one of `COUNTING` (what `fan_out` reads, once their key facts are read).
+/// The statements whose queries the checks read: a query, and the query an INSERT or a CREATE TABLE … AS runs, which an
+/// agent's answer reaches as well (12-06 audit M11).
+fn checked(s: &Statement) -> bool {
+    match s {
+        Statement::Query(_) => true,
+        Statement::Insert(i) => i.source.is_some(),
+        Statement::CreateTable(c) => c.query.is_some(),
+        _ => false,
+    }
+}
+
+/// What a walk of a statement's SELECTs finds: `hand_measures`' findings, a copy of each SELECT that joins two items and
+/// calls one of `COUNTING` (what `fan_out` reads, once their key facts are read), and the names of the statement's CTEs,
+/// which a FROM reads as their own rows, not a table's (a CTE named as a table, grouped to one row a key, is no fan-out).
 struct Seen<'v> {
     views: &'v HashMap<String, Arc<Definition>>,
     found: Vec<String>,
     joined: Vec<Select>,
+    ctes: BTreeSet<String>,
 }
 
 impl Visitor for Seen<'_> {
     type Break = ();
 
+    fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
+        // (a query's WITH comes before the SELECTs that read it: the walk visits a query before its parts)
+        self.ctes.extend(query.with.iter().flat_map(|w| w.cte_tables.iter().map(|c| text::ident(&c.alias.name).to_lowercase())));
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
         if !self.views.is_empty() {
-            self.found.extend(hand_measures(select, self.views));
+            self.found.extend(hand_measures(select, self.views, &self.ctes));
         }
         let joined = select.from.iter().map(|f| 1 + f.joins.len()).sum::<usize>() >= 2;
         if joined && !counted(select).is_empty() {
@@ -105,8 +124,9 @@ fn counted(select: &Select) -> Vec<ast::Function> {
 }
 
 /// The FROM items of a select, each by the name the query knows it by (its alias, or its table's last name part), with
-/// the table it reads when it is a plain table (`orders o` is `o`, of `orders`). A derived table reads no table.
-fn items(select: &Select) -> Vec<(String, Option<String>)> {
+/// the table it reads when it is a plain table (`orders o` is `o`, of `orders`). A derived table reads no table, and nor
+/// does a name one of `ctes` (the statement's CTEs) has.
+fn items(select: &Select, ctes: &BTreeSet<String>) -> Vec<(String, Option<String>)> {
     select
         .from
         .iter()
@@ -114,7 +134,8 @@ fn items(select: &Select) -> Vec<(String, Option<String>)> {
         .filter_map(|r| match r {
             TableFactor::Table { name, alias, args, .. } => {
                 let known = alias.as_ref().map(|a| text::ident(&a.name)).unwrap_or_else(|| last_part(name));
-                Some((known, args.is_none().then(|| text::object(name))))
+                let cte = name.0.len() == 1 && ctes.contains(&last_part(name).to_lowercase());
+                Some((known, (args.is_none() && !cte).then(|| text::object(name))))
             }
             TableFactor::Derived { alias: Some(a), .. } => Some((text::ident(&a.name), None)),
             _ => None,
@@ -128,8 +149,8 @@ fn last_name(table: &str) -> &str { table.rsplit('.').next().unwrap_or(table).tr
 /// Finding 1: an aggregate over the one side of a one-to-many join. Each equality of two qualified columns (a join's ON, or a
 /// WHERE's of a comma join) is read both ways, and `facts` says which way is one to many (`one_to_many`); an aggregate that
 /// reads only the one side's columns is then told, since the join repeats each of its rows once per row of the many side.
-fn fan_out(select: &Select, facts: &HashMap<String, Vec<Constraint>>) -> Vec<String> {
-    let items = items(select);
+fn fan_out(select: &Select, facts: &HashMap<String, Vec<Constraint>>, ctes: &BTreeSet<String>) -> Vec<String> {
+    let items = items(select, ctes);
     let table_of = |alias: &str| items.iter().find(|(n, _)| n == alias).and_then(|(_, t)| t.clone());
     let mut conds: Vec<&Expr> = vec![];
     for from in &select.from {
@@ -291,14 +312,18 @@ fn one_alias(f: &ast::Function) -> Option<String> {
 }
 
 /// Finding 2: an aggregate over one table `t` whose text, with every qualifier cut, is a measure's expression of a view
-/// with measures over `t` alone (no FROM but `t`, no WHERE of its own: `alone`). A query that reads such a view itself is
-/// not told, and a private measure (one only the view's other measures read) is never offered.
-fn hand_measures(select: &Select, views: &HashMap<String, Arc<Definition>>) -> Vec<String> {
+/// with measures over `t` alone (no FROM but `t`, no WHERE of its own: `alone`), when the view can answer the query: each
+/// column it groups by or filters on is one of the view's dimensions (`by_dimensions`; `SELECT status, count(*) FROM
+/// orders GROUP BY status` is not told of a view with no `status`, since `MEASURE` there can't say it: 12-06 audit M11). A
+/// query that reads such a view itself is not told, nor a CTE named as `t`, and a private measure (one only the view's
+/// other measures read) is never offered.
+fn hand_measures(select: &Select, views: &HashMap<String, Arc<Definition>>, ctes: &BTreeSet<String>) -> Vec<String> {
     let [from] = select.from.as_slice() else { return vec![] };
     let TableFactor::Table { name, args: None, .. } = &from.relation else { return vec![] };
-    if !from.joins.is_empty() {
+    if !from.joins.is_empty() || (name.0.len() == 1 && ctes.contains(&last_part(name).to_lowercase())) {
         return vec![];
     }
+    let used = grouped_and_filtered(select);
     let table = text::object(name);
     if views.keys().any(|v| v.eq_ignore_ascii_case(&table)) {
         return vec![];
@@ -319,7 +344,7 @@ fn hand_measures(select: &Select, views: &HashMap<String, Arc<Definition>>) -> V
         let mut told: Vec<String> = vec![]; // (a view's measure once, by its shortest name)
         for view in &names {
             let def = &views[*view];
-            if alone(def).is_none_or(|t| !last_name(&t).eq_ignore_ascii_case(table)) {
+            if alone(def).is_none_or(|t| !last_name(&t).eq_ignore_ascii_case(table)) || !by_dimensions(def, &used) {
                 continue;
             }
             for (m, e) in def.measures.iter().filter(|(m, _)| !def.private.contains(m)) {
@@ -332,6 +357,70 @@ fn hand_measures(select: &Select, views: &HashMap<String, Arc<Definition>>) -> V
         }
     }
     out
+}
+
+/// The columns a select groups by or filters on, each by its last name part in lower case: its GROUP BY's (a position,
+/// `GROUP BY 1`, the select item's; GROUP BY ALL every item's but the aggregates), the items' outside any aggregate,
+/// and its WHERE's.
+fn grouped_and_filtered(select: &Select) -> BTreeSet<String> {
+    let items = projected(select);
+    let mut read: Vec<&Expr> = select.selection.iter().collect();
+    match &select.group_by {
+        ast::GroupByExpr::Expressions(es, _) => {
+            for e in es {
+                let position = match e {
+                    Expr::Value(v) => match &v.value {
+                        ast::Value::Number(n, _) => n.parse::<usize>().ok(),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                read.push(position.and_then(|n| n.checked_sub(1)).and_then(|i| items.get(i).copied()).unwrap_or(e));
+            }
+        }
+        ast::GroupByExpr::All(_) => {}
+    }
+    let mut out = BTreeSet::new();
+    let mut columns = |e: &Expr| {
+        let _ = crate::walk::visit_expressions(e, |x| {
+            match x {
+                Expr::Identifier(i) => {
+                    out.insert(text::ident(i).to_lowercase());
+                }
+                Expr::CompoundIdentifier(p) => {
+                    out.insert(p.last().map(|i| text::ident(i).to_lowercase()).unwrap_or_default());
+                }
+                _ => {}
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    };
+    read.into_iter().for_each(&mut columns);
+    // (an item outside any aggregate is a grouped column too, GROUP BY ALL's among them)
+    for item in items.into_iter().filter(|e| !aggregated(e)) {
+        columns(item);
+    }
+    out
+}
+
+/// Whether an expression calls an aggregate anywhere (one of `COUNTING`, or min, max and the like): such an item is
+/// worked out per group, not grouped by.
+fn aggregated(e: &Expr) -> bool {
+    static AGGREGATES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r"(?i)^(?:{}|min|max|bool_and|bool_or|every|any_value|first|last|median|mode|stddev\w*|var\w*)$", COUNTING.join("|"))).expect("a regex")
+    });
+    let mut found = false;
+    let _ = crate::walk::visit_expressions(e, |x| {
+        found |= matches!(x, Expr::Function(f) if AGGREGATES.is_match(&text::object(&f.name)));
+        ControlFlow::<()>::Continue(())
+    });
+    found
+}
+
+/// Whether each of `used` is a dimension of the view: by its name, or as the column its expression is (`d` of
+/// `SELECT status AS d`, and `status` of it too).
+fn by_dimensions(def: &Definition, used: &BTreeSet<String>) -> bool {
+    used.iter().all(|c| def.dimensions.iter().any(|(name, e)| name.eq_ignore_ascii_case(c) || cut(e) == *c))
 }
 
 /// The table a view with measures reads alone, with no WHERE of its own: None for one that joins, or filters its rows.
@@ -403,7 +492,9 @@ mod tests {
 
     const JOIN: &str = "SELECT {} FROM orders o JOIN lines l ON l.order_id = o.id";
 
-    fn fan(sql: &str, facts: &HashMap<String, Vec<Constraint>>) -> Vec<String> { fan_out(&select(sql), facts) }
+    fn fan(sql: &str, facts: &HashMap<String, Vec<Constraint>>) -> Vec<String> { fan_out(&select(sql), facts, &BTreeSet::new()) }
+
+    fn hand(sql: &str, views: &HashMap<String, Arc<Definition>>) -> Vec<String> { hand_measures(&select(sql), views, &BTreeSet::new()) }
 
     #[test]
     fn a_sum_over_the_one_side_of_a_foreign_key_join_is_told() {
@@ -451,17 +542,53 @@ mod tests {
 
     #[test]
     fn a_hand_computed_measure_is_told_with_its_view() {
-        let found = hand_measures(&select("SELECT region, sum(o.amount) FROM orders o GROUP BY region"), &sales());
+        let found = hand("SELECT region, sum(o.amount) FROM orders o GROUP BY region", &sales());
         assert_eq!(found, vec!["sum(o.amount) over orders is the measure revenue of sales: SELECT MEASURE(revenue) … FROM sales".to_string()]);
     }
 
     #[test]
     fn a_sum_over_another_table_or_a_read_of_the_view_is_not_told() {
-        assert!(hand_measures(&select("SELECT sum(amount) FROM lines"), &sales()).is_empty());
-        assert!(hand_measures(&select("SELECT sum(amount) FROM sales"), &sales()).is_empty());
+        assert!(hand("SELECT sum(amount) FROM lines", &sales()).is_empty());
+        assert!(hand("SELECT sum(amount) FROM sales", &sales()).is_empty());
         let mut private = sales();
         Arc::get_mut(private.get_mut("sales").unwrap()).unwrap().private.insert("revenue".into());
-        assert!(hand_measures(&select("SELECT sum(amount) FROM orders"), &private).is_empty(), "a private measure is not offered");
+        assert!(hand("SELECT sum(amount) FROM orders", &private).is_empty(), "a private measure is not offered");
+    }
+
+    /// 12-06 audit M11: a query the view can't answer by its dimensions is not told (it groups by, or filters on, a column
+    /// the view hasn't as a dimension), nor a CTE named as the table; a position, an item outside the aggregates and a WHERE
+    /// each say a column the query reads.
+    #[test]
+    fn a_query_the_view_cannot_answer_is_not_told() {
+        assert!(hand("SELECT status, count(*) FROM orders GROUP BY status", &sales()).is_empty(), "status is no dimension of sales");
+        assert!(hand("SELECT sum(amount) FROM orders WHERE status = 'paid'", &sales()).is_empty(), "nor a filter on it");
+        assert!(hand("SELECT status, sum(amount) FROM orders GROUP BY 1", &sales()).is_empty(), "a position is its item");
+        assert_eq!(hand("SELECT sum(amount) FROM orders WHERE region = 'eu'", &sales()).len(), 1, "region is a dimension");
+        assert_eq!(hand("SELECT o.region, sum(amount) AS s FROM orders o GROUP BY ALL", &sales()).len(), 1);
+        let ctes = BTreeSet::from(["orders".to_string()]);
+        assert!(hand_measures(&select("SELECT sum(amount) FROM orders"), &sales(), &ctes).is_empty(), "a CTE named orders");
+        let facts = orders_and_lines();
+        let grouped = "SELECT sum(o.amount) FROM orders o JOIN lines l ON l.order_id = o.id";
+        assert!(fan_out(&select(grouped), &facts, &BTreeSet::from(["lines".to_string()])).is_empty(), "lines is a CTE: one row a key, as it may be");
+    }
+
+    /// The checks read a query, and the query an INSERT or a CREATE TABLE … AS runs (12-06 audit M11); a CTE's name is
+    /// gathered before the SELECTs that read it.
+    #[test]
+    fn an_insert_and_a_create_table_as_are_checked_and_ctes_are_seen() {
+        let parse = |sql: &str| Parser::parse_sql(&GenericDialect {}, sql).expect("parses").pop().expect("a statement");
+        assert!(checked(&parse("SELECT 1")));
+        assert!(checked(&parse("INSERT INTO t SELECT sum(amount) FROM orders")));
+        assert!(checked(&parse("CREATE TABLE t AS SELECT sum(amount) FROM orders")));
+        assert!(!checked(&parse("CREATE TABLE t (a INT)")));
+        let views = sales();
+        let mut seen = Seen { views: &views, found: vec![], joined: vec![], ctes: BTreeSet::new() };
+        let stmt = parse("WITH orders AS (SELECT 1 AS amount) INSERT INTO t SELECT sum(amount) FROM orders");
+        let _ = crate::walk::visit(&stmt, &mut seen);
+        assert!(seen.found.is_empty(), "{:?}", seen.found);
+        let mut seen = Seen { views: &views, found: vec![], joined: vec![], ctes: BTreeSet::new() };
+        let _ = crate::walk::visit(&parse("CREATE TABLE t AS SELECT region, sum(amount) FROM orders GROUP BY region"), &mut seen);
+        assert_eq!(seen.found.len(), 1, "{:?}", seen.found);
     }
 
     /// A session on a branch (an agent's, `bot_agent`) has its names written in full by its path: each check reads them
@@ -479,9 +606,9 @@ mod tests {
         let mut views = sales();
         views.insert("bot_agent.sales".into(), theirs.clone());
         views.insert("bot_agent.public.sales".into(), theirs);
-        let found = hand_measures(&select("SELECT sum(amount) FROM bot_agent.public.orders"), &views);
+        let found = hand("SELECT sum(amount) FROM bot_agent.public.orders", &views);
         assert_eq!(found, vec!["sum(amount) over orders is the measure revenue of sales: SELECT MEASURE(revenue) … FROM sales".to_string()], "one view, told once");
-        assert!(hand_measures(&select("SELECT sum(amount) FROM bot_agent.public.sales"), &views).is_empty(), "a read of the branch's view");
+        assert!(hand("SELECT sum(amount) FROM bot_agent.public.sales", &views).is_empty(), "a read of the branch's view");
     }
 
     /// The front reads a text for the checks only where it could find something: a JOIN (or a comma join) beside a

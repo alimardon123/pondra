@@ -587,7 +587,7 @@ pub(crate) fn rewrite(d: &Definition, alias: &str, s: &mut ast::Select, order: O
         return Err(refused("0A000", "a query with measures reads its view alone: join inside the view, where its joins are checked"));
     }
     if s.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) {
-        return Err(refused("0A000", "name the dimensions beside a measure: a * can't be used with one"));
+        return Err(refused("42803", "name the dimensions beside a measure: a * can't be used with one")); // (as measures::rewrite's, 12-06 audit L14)
     }
     let uses = Uses::new(d, alias, None, routine);
     let measured = |e: &Expr| -> bool {

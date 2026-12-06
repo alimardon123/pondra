@@ -863,6 +863,19 @@ a 5 1 10 1
 a 9 2 11 6
 b 4 3 NULL NULL
 
+# ORDER BY and QUALIFY read a USING column as the left side's too (12-06 audit L11: it was ambiguous)
+query II
+SELECT n, p FROM au_tr ASOF JOIN au_pr USING (sym, ts) ORDER BY ts DESC
+----
+2 11
+1 10
+
+query TI
+SELECT sym, n FROM au_tr ASOF LEFT JOIN au_pr USING (sym, ts) QUALIFY row_number() OVER (PARTITION BY sym ORDER BY ts DESC) = 1 ORDER BY sym
+----
+a 2
+b 3
+
 # DuckDB's LIMIT 25%: of the query's rows, in its order, past its OFFSET, the first floor(n * 25 / 100)
 query I
 SELECT x FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)) AS v(x) ORDER BY x DESC LIMIT 20% OFFSET 2

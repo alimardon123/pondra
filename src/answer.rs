@@ -1181,8 +1181,7 @@ pub fn sql_name(d: &DataType) -> String {
         D::Dictionary(_, v) => sql_name(v),
         D::RunEndEncoded(_, v) => sql_name(v.data_type()),
         D::Struct(fields) => {
-            let plain = |n: &str| n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-            let named = |n: &str| if plain(n) { n.to_string() } else { format!("\"{}\"", n.replace('"', "\"\"")) };
+            let named = |n: &str| if crate::text::plain(n) { n.to_string() } else { format!("\"{}\"", n.replace('"', "\"\"")) };
             format!("STRUCT<{}>", fields.iter().map(|f| format!("{} {}", named(f.name()), sql_name(f.data_type()))).collect::<Vec<_>>().join(", "))
         }
         D::Map(entries, _) => match entries.data_type() {

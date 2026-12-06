@@ -1616,7 +1616,7 @@ fn glue_expr(base: &SessionState, text: &str, frame: &DFSchema) -> Result<Arc<dy
     if let Some(name) = called {
         return Err(coded("0A000", format!("{name} is a Python or external function, which a DEFINE that reads the match (FIRST, LAST, an aggregate) can't call yet: call it on the row's own values, as {name}(b.price, PREV(b.price))")));
     }
-    Ok(base.create_physical_expr(expr, frame)?)
+    Ok(crate::checked::checked(&base.create_physical_expr(expr, frame)?)?.data)
 }
 
 /// A DEFINE's error, named by its variable. The SQLSTATE is the error's own: a refusal's, or the one its words give (a

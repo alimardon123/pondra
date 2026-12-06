@@ -313,6 +313,8 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             }
         }
         ("list_count", 1) => count_of(a[0]),
+        // (DuckDB's json_group_structure(x), its macro: the structure of the group's values, as one JSON array's item)
+        ("json_group_structure", 1) => format!("(json_structure(json_group_array({})) -> 0)", a[0]),
         // (DuckDB's distinct values of a list that aren't NULL, a BIGINT; its values sorted descending, NULLs last)
         ("list_unique" | "array_unique", 1) => format!("CAST(cardinality(array_filter(array_distinct({}), __v -> __v IS NOT NULL)) AS BIGINT UNSIGNED)", a[0]), // (a UBIGINT, as DuckDB's)
         ("list_reverse_sort" | "array_reverse_sort", 1) => format!("array_sort({}, 'DESC', 'NULLS LAST')", a[0]),

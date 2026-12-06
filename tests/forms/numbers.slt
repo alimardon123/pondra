@@ -34,3 +34,17 @@ query I
 SELECT 7 / 2
 ----
 3
+
+# A number past every decimal (more than 76 digits, whole or after the point) is a double, as DuckDB reads it: DataFusion
+# refused it
+query TTTT
+SELECT CAST(1e308 AS VARCHAR), CAST(-1.5e-200 AS VARCHAR), arrow_typeof(1e308), 1e308 > 1e307
+----
+1e308 -1.5e-200 Float64 true
+
+# A whole number past 38 digits written with an exponent is its digits, as Postgres's numeric: `1e40 + 1` is exact
+# (DataFusion read 1e40 as DECIMAL(1, -40), which nothing adds to)
+query TT
+SELECT 1e40 + 1, arrow_typeof(1e40)
+----
+10000000000000000000000000000000000000001 Decimal256(41, 0)
