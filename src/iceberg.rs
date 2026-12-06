@@ -618,13 +618,19 @@ async fn folder(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()> {
     let dir = metadata_dir(meta.folder(table));
     let (hint, file) = (format!("{dir}/version-hint.text"), |v: u64| format!("{dir}/v{v}.metadata.json"));
     let before = lake.object(&hint).await.ok().and_then(|b| std::str::from_utf8(&b).ok().and_then(|t| t.trim().parse::<u64>().ok()));
-    if before.is_some_and(|b| b >= c) {
+    let then: Value = match before {
+        Some(b) => lake.object(&file(b)).await.ok().and_then(|x| serde_json::from_slice(&x).ok()).unwrap_or_default(),
+        None => Value::Null,
+    };
+    // (a lake moved, its files with it (`ALTER DATABASE … SET LOCATION`): the metadata there names where it was, so the
+    // version is written again where it is now, and the files before, which name the old place, aren't listed)
+    let moved = before.is_some() && then["location"] != metadata["location"];
+    if before.is_some_and(|b| b >= c) && !moved {
         return Ok(());
     }
     // (the earlier files: the one before's log and itself, each by its version, `v{n}`)
     let mut earlier: Vec<Value> = vec![];
-    if let Some(b) = before {
-        let then: Value = lake.object(&file(b)).await.ok().and_then(|x| serde_json::from_slice(&x).ok()).unwrap_or_default();
+    if let Some(b) = before.filter(|_| !moved) {
         earlier.extend(then["metadata-log"].as_array().cloned().unwrap_or_default());
         earlier.push(json!({"metadata-file": lake.full(&file(b)), "timestamp-ms": then["last-updated-ms"]}));
     }
@@ -632,7 +638,10 @@ async fn folder(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()> {
     let version = |e: &Value| e["metadata-file"].as_str().and_then(|f| f.rsplit('/').next()).and_then(|n| n.strip_prefix('v')?.strip_suffix(".metadata.json")?.parse::<u64>().ok());
     let (kept, gone): (Vec<Value>, Vec<Value>) = earlier.into_iter().partition(|e| version(e).is_some_and(|v| listed.contains(&v)));
     metadata["metadata-log"] = json!(kept);
-    put_once(lake, &file(c), metadata.to_string().into_bytes()).await?;
+    match moved {
+        true => drop(lake.store.put(&Path::from(file(c)), metadata.to_string().into_bytes().into()).await?), // (over the one naming the old place)
+        false => put_once(lake, &file(c), metadata.to_string().into_bytes()).await?,
+    }
     lake.store.put(&Path::from(hint), c.to_string().into_bytes().into()).await?; // (only a hint)
     for f in gone.iter().filter_map(|e| e["metadata-file"].as_str().and_then(|f| inside(lake, f))).filter(|f| f.starts_with(&format!("{dir}/v"))) {
         lake.delete(&f).await;
@@ -1526,8 +1535,8 @@ impl Making<'_> {
         for (k, v) in [("operation", op.to_string()), ("added-data-files", added.to_string()), ("total-data-files", files.to_string()), ("total-records", rows.to_string())] {
             summary.insert(k.into(), v.into());
         }
-        if stamped {
-            summary.insert(OURS.into(), seq.to_string().into());
+        if let Some(n) = crate::stamps::logged_at(meta, seq).filter(|_| stamped) {
+            summary.insert(OURS.into(), n.to_string().into()); // (none: a rollback to it restores its time, `rollback`)
         }
         let id = if stamped { self.id(seq) } else { id };
         let snapshot = json!({"snapshot-id": id, "sequence-number": seq, "timestamp-ms": now, "manifest-list": self.lake.full(list), "schema-id": 0, "summary": summary});
@@ -2971,7 +2980,7 @@ mod tests {
         let said = |k: &str| out["metadata"]["snapshots"].as_array().unwrap().iter().map(|s| s["summary"][k].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
         assert_eq!(said("operation"), ["append", "append", "replace"]);
         assert_eq!(said("added-data-files"), [(crate::manifest::INLINE + 2).to_string(), "1".into(), "1".into()]);
-        assert_eq!(said(OURS), versions.iter().map(|(c, _)| c.to_string()).collect::<Vec<_>>());
+        assert_eq!(said(OURS), versions.iter().map(|(c, _)| crate::stamps::logged_at(&meta, *c).unwrap().to_string()).collect::<Vec<_>>(), "each its place in the log");
         // (each entry the version that put its file in: added by that version's snapshot, listed as added before after it)
         let entries = async |list: &str| -> Vec<(String, i64, u64)> {
             let mut out = vec![];

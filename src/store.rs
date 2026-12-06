@@ -1012,6 +1012,11 @@ pub struct TableMeta {
     /// `stamps::MOMENTS`, the versions other engines are told of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moments: Vec<(u64, u64)>,
+    /// Each moment's place in the log: its commit, with the log's last commit then (`stamps::logged_at`), the version of
+    /// ours its rows are as of, which `VERSION AS OF` takes (an Iceberg snapshot's `pondra.version`, what a rollback to it
+    /// restores). A moment stamped without one (by a node before it) is restored by its time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logged: Vec<(u64, u64)>,
     /// The moments that only rewrote its files, their rows the version's before (a compaction, a merge): Iceberg's
     /// `replace` and Delta's `dataChange: false`, which a reader of the table's changes passes over (`stamps::stamp`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4583,6 +4588,9 @@ impl Catalog {
     /// stays as it was. The new entry, parsed here, is kept as the next read's parse (`parsed`).
     async fn stamped(&self, puts: &mut [(String, Bytes)], c: u64) -> Result<()> {
         let now = crate::log::now_ms();
+        // (the log's last commit as of this write: the segment it commits, if it commits one, else the last before)
+        let next = puts.iter().find(|(k, _)| k == "n").and_then(|(_, v)| serde_json::from_slice::<u64>(v).ok()).unwrap_or_else(|| self.last_n.load(Relaxed));
+        let n = next.saturating_sub(1);
         for (key, value) in puts.iter_mut().filter(|(k, _)| k.starts_with("t/")) {
             let old = self.kv.get(key, false).await.map_err(|e| self.fenced(e))?;
             if old.as_ref() == Some(&*value) {
@@ -4590,7 +4598,7 @@ impl Catalog {
             }
             let Ok(mut new) = serde_json::from_slice::<TableMeta>(value) else { continue }; // (not an entry this build reads: as it came)
             let old = old.and_then(|raw| self.parsed(key, &raw).ok());
-            crate::stamps::stamp(old.as_deref(), &mut new, c, now);
+            crate::stamps::stamp(old.as_deref(), &mut new, c, n, now);
             *value = Bytes::from(json(&new));
             self.metas.lock().unwrap().put(key, value, &Arc::new(new));
         }
