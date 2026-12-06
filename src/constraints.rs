@@ -262,7 +262,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
     let key = crate::store::table_key(table);
     let mut m: TableMeta = lake.cat.get(&key).await?.ok_or_else(|| anyhow::anyhow!("relation \"{table}\" does not exist"))?;
     ensure!(!crate::sys::hidden(table) && lake.cat.get::<crate::views::View>(&crate::views::view_key(table)).await?.is_none(), "{table} is a view's: a constraint is on a table");
-    let taken = |m: &TableMeta, n: &str| m.constraints.iter().any(|c| c.name == n) || m.checks.iter().any(|(c, _)| c == n);
+    let taken = |m: &TableMeta, n: &str| m.constraints.iter().any(|c| c.name == n) || m.checks.iter().any(|(c, _)| c == n) || m.expect.iter().any(|e| e.name == n);
     let out = match change {
         Change::Add(c, if_not_exists) => {
             if if_not_exists && taken(&m, &c.name) {
@@ -312,10 +312,11 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             serde_json::json!({"table": table, "constraint": name})
         }
         Change::Drop { name, if_exists } => {
-            let before = m.constraints.len() + m.checks.len();
+            let before = m.constraints.len() + m.checks.len() + m.expect.len();
             m.constraints.retain(|c| c.name != name);
             m.checks.retain(|(c, _)| *c != name);
-            if m.constraints.len() + m.checks.len() == before {
+            m.expect.retain(|e| e.name != name); // (its counts stay under its id: added again, it counts from 0)
+            if m.constraints.len() + m.checks.len() + m.expect.len() == before {
                 ensure!(if_exists, "constraint \"{name}\" of relation \"{table}\" does not exist");
                 return Ok(serde_json::json!({"table": table, "constraint": name, "exists": false}));
             }

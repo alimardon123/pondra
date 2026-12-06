@@ -4250,6 +4250,45 @@ mod tests {
         .await
     }
 
+    /// A table made with checks that keep or leave out a row (a definition that has them, as a project file's or another
+    /// door's spec): the lake moves to the format that knows them, the tables their findings go to are made with it, each check
+    /// gets its own id; its writes meet them; `pondra.checks` and SHOW CREATE TABLE show them; RENAME COLUMN rewrites them,
+    /// DROP COLUMN and DROP CONSTRAINT take them away, and their names are taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_made_with_such_checks_keeps_shows_and_changes_them() {
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (lake, scope) = (&app.lake, &crate::auth::Principal::node().scope);
+            let spec = j!({"columns": [["a", "Int64"], ["b", "Utf8"]], "expect": [{"name": "small", "check": "a < 100", "on": "keep"}, {"name": "positive", "check": "a > 0", "on": "drop"}]});
+            crate::write::create_table(lake, "t", &spec.to_string()).await.unwrap();
+            assert_eq!(crate::format::of(&lake.cat).await.unwrap().format, crate::format::RULES, "the lake moved to the format that knows them");
+            let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+            assert!(meta.expect.iter().all(|e| !e.id.is_empty()) && meta.expect[0].id != meta.expect[1].id, "{:?}", meta.expect);
+            in_session(&app, "s", "INSERT INTO t VALUES (-1, 'x'), (5, 'y'), (500, 'z')").await.unwrap();
+            let (rows, counts, _) = findings(&app, "t").await;
+            assert_eq!(rows, j!([{"a": 5}, {"a": 500}]));
+            assert_eq!(counts, j!([{"expectation": "positive", "n": 1}, {"expectation": "small", "n": 1}]));
+            let json = |b: Vec<datafusion::arrow::array::RecordBatch>| serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&b).unwrap()).unwrap();
+            let shown = json(app.query("SELECT object, rule, on_violation, failed_rows FROM pondra.checks ORDER BY rule", None, scope).await.unwrap());
+            assert_eq!(shown, j!([{"object": "t", "rule": "positive", "on_violation": "drop", "failed_rows": 1}, {"object": "t", "rule": "small", "on_violation": "keep", "failed_rows": 1}]));
+            let made = format!("{}", json(app.query("SHOW CREATE TABLE t", None, scope).await.unwrap()));
+            assert!(made.contains("CONSTRAINT small EXPECT (a < 100)") && made.contains("CONSTRAINT positive CHECK (a > 0) ON VIOLATION DROP ROW"), "{made}");
+            let e = in_session(&app, "s", "ALTER TABLE t ADD CONSTRAINT small CHECK (a < 1000)").await.expect_err("its name is taken");
+            assert!(format!("{e:#}").contains("already exists"), "{e:#}");
+            in_session(&app, "s", "ALTER TABLE t RENAME COLUMN a TO amount").await.unwrap();
+            let rules = |m: crate::store::TableMeta| m.expect.iter().map(|e| format!("{} {}", e.name, e.check)).collect::<Vec<_>>();
+            let meta = || async { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap() };
+            assert_eq!(rules(meta().await), ["small amount < 100", "positive amount > 0"], "renamed with its column");
+            in_session(&app, "s", "ALTER TABLE t DROP CONSTRAINT small").await.unwrap();
+            assert_eq!(rules(meta().await), ["positive amount > 0"]);
+            in_session(&app, "s", "ALTER TABLE t DROP COLUMN amount").await.unwrap();
+            assert!(rules(meta().await).is_empty(), "the check reading it went with it");
+            marks.abort();
+        })
+        .await
+    }
+
     /// A bulk insert whose checks changed while its rows were written is refused, and the table holds no rows.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_bulk_insert_whose_checks_changed_meanwhile_is_refused() {

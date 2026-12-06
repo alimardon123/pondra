@@ -716,6 +716,7 @@ pub(crate) fn table_sql(name: &str, m: &TableMeta) -> String {
         parts.push(format!("PRIMARY KEY ({})", list_sql(&m.key)));
     }
     parts.extend(m.checks.iter().map(|(n, c)| format!("CONSTRAINT {} CHECK ({c})", ident(n))));
+    parts.extend(m.expect.iter().map(|e| format!("CONSTRAINT {} {}", ident(&e.name), expect_sql(e)))); // (EXPECT (…), CHECK (…) ON VIOLATION DROP ROW)
     parts.extend(m.constraints.iter().map(|c| c.sql(&ident)));
     let mut s = format!("CREATE TABLE {name} (\n  {}\n)", parts.join(",\n  "));
     if let Some(p) = &m.partition {
@@ -1215,8 +1216,7 @@ async fn or_alter(lake: &Lake, name: &str, sql: &str, scope: &Scope, alter: &Alt
         let had = old.col(c);
         ensure!(not_null.contains(c) == had.is_some_and(|h| h.not_null) && defaults.get(c) == had.and_then(|h| h.default.as_ref()), "{table}.{c}: NOT NULL and DEFAULT of a column there can't change yet");
     }
-    let checks: Vec<(String, String)> = serde_json::from_value(s["checks"].clone()).unwrap_or_default();
-    ensure!(checks == old.checks, "{table}'s CHECK constraints can't change yet");
+    ensure!(crate::rules::create::same_checks(&s, &old), "{table}'s CHECK and EXPECT constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT");
     let constraints: Vec<crate::constraints::Constraint> = serde_json::from_value(s["constraints"].clone()).unwrap_or_default();
     ensure!(constraints == old.constraints, "{table}'s UNIQUE, PRIMARY KEY and FOREIGN KEY constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT");
     let enums: BTreeMap<String, crate::table_record::Enum> = serde_json::from_value(s["enums"].clone()).unwrap_or_default();

@@ -568,6 +568,8 @@ pub struct Declared {
     pub defaults: BTreeMap<String, String>,
     /// Each CHECK: its name (Postgres's when none is written) and its condition, as written.
     pub checks: Vec<(String, String)>,
+    /// The checks that keep (EXPECT) or leave out (ON VIOLATION DROP ROW) a row instead of failing its write, ids not given.
+    pub expect: Vec<crate::rules::Expect>,
     /// The WITH options, the names lowercased and the values as text.
     pub options: BTreeMap<String, String>,
     /// The MERGE functions by column (`merge = 'total:sum'`).
@@ -595,23 +597,27 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
         ast::ColumnOption::Default(e) => Some((ident(&c.name), e.to_string())),
         _ => None,
     })).collect();
-    // CHECKs, named as Postgres names them when they aren't: `{table}_{column}_check`, `{table}_check`.
+    // CHECKs, named as Postgres names them when they aren't (`rules::check_name`: `{table}_{column}_check`, `{table}_check`),
+    // past the names its rules that keep or leave out a row took
     let table = object(&c.name).rsplit('.').next().unwrap_or_default().to_string();
+    let expect: Vec<crate::rules::Expect> = vec![]; // (their words come with step 9 Q1a-3b)
     let mut checks: Vec<(String, String)> = vec![];
-    let mut check = |name: Option<&ast::Ident>, base: String, expr: &ast::Expr| {
-        let name = name.map(ident).unwrap_or_else(|| (1..).map(|i| if i == 1 { base.clone() } else { format!("{base}{}", i - 1) }).find(|n| !checks.iter().any(|(c, _)| c == n)).unwrap_or(base));
-        checks.push((name, expr.to_string()));
+    let mut check = |name: Option<&ast::Ident>, expr: &ast::Expr| {
+        let cond = expr.to_string();
+        let taken = |n: &str| checks.iter().any(|(c, _)| c == n) || expect.iter().any(|e| e.name == n);
+        let name = name.map(ident).unwrap_or_else(|| crate::rules::check_name(&table, &cond, crate::rules::OnViolation::Fail, &taken));
+        checks.push((name, cond));
     };
     for col in &c.columns {
         for o in &col.options {
             if let ast::ColumnOption::Check(k) = &o.option {
-                check(k.name.as_ref().or(o.name.as_ref()), format!("{table}_{}_check", ident(&col.name)), &k.expr);
+                check(k.name.as_ref().or(o.name.as_ref()), &k.expr);
             }
         }
     }
     for k in &c.constraints {
         if let ast::TableConstraint::Check(k) = k {
-            check(k.name.as_ref(), format!("{table}_check"), &k.expr);
+            check(k.name.as_ref(), &k.expr);
         }
     }
     let mut opts: BTreeMap<String, String> = BTreeMap::new();
@@ -639,7 +645,7 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
     if let Some(k) = opts.keys().find(|k| !OPTIONS.contains(&k.as_str())) {
         return Err(crate::codes::coded("22023", format!("CREATE TABLE … WITH ({k} = …): tables take {}", OPTIONS.join(", ")))); // (invalid_parameter_value, as Postgres refuses an option it doesn't know)
     }
-    let mut d = Declared { key, identity, not_null, defaults, checks, options: opts, merge: BTreeMap::new(), constraints: vec![] };
+    let mut d = Declared { key, identity, not_null, defaults, checks, expect, options: opts, merge: BTreeMap::new(), constraints: vec![] };
     d.merge = d.list("merge").unwrap_or_default().iter().filter_map(|m| m.split_once(':')).map(|(c, f)| (c.into(), f.into())).collect();
     d.constraints = constraints_of(c, &table).map_err(definition)?;
     Ok(d)
@@ -657,6 +663,53 @@ impl Declared {
 /// read it so, by the column's name as the table's columns have it.
 pub fn required(column: &str, not_null: &[String], key: &[String], identity: &BTreeMap<String, Identity>) -> bool {
     not_null.iter().any(|c| c == column) || key.iter().any(|c| c == column) || identity.contains_key(column)
+}
+
+/// A new table's checks as its leader takes them (`table_def`, whatever door sent its definition): each must hold of one row
+/// (`rules::not_a_row_rule`) and plan over `columns`; the ones that keep or leave out a row (`expect`) are Keep or Drop, named
+/// apart from every other constraint (42710), and each given an id where it has none (`pondra$expectations`' `id`: a check
+/// dropped and added again counts from 0).
+pub fn rules_of(table: &str, columns: &[(String, String)], checks: &[(String, String)], constraints: &[Constraint], expect: &mut [crate::rules::Expect]) -> Result<()> {
+    use crate::rules::OnViolation;
+    let empty = datafusion::arrow::record_batch::RecordBatch::new_empty(crate::answer::schema(columns)?);
+    let conditions = checks.iter().map(|(n, c)| (n, c)).chain(expect.iter().map(|e| (&e.name, &e.check)));
+    for (n, c) in conditions {
+        if let Some(e) = crate::rules::not_a_row_rule(c) {
+            return Err(e.context(format!("CONSTRAINT {n}")));
+        }
+        crate::rules::fit::breaking(crate::defaults::base(), &empty, c).with_context(|| format!("CONSTRAINT {n} CHECK ({c})"))?;
+    }
+    let mut names: Vec<&str> = checks.iter().map(|(n, _)| n.as_str()).chain(constraints.iter().map(|c| c.name.as_str())).collect();
+    for e in expect.iter() {
+        ensure!(e.on != OnViolation::Fail, "CONSTRAINT {}: a check that fails its write is one of the table's checks", e.name);
+        ensure!(!e.name.is_empty(), "a check that keeps or leaves out a row is named");
+        if names.contains(&e.name.as_str()) {
+            return Err(crate::codes::coded("42710", format!("constraint \"{}\" for relation \"{table}\" already exists", e.name)));
+        }
+        names.push(&e.name);
+    }
+    let mut ids: Vec<String> = vec![];
+    for e in expect.iter_mut() {
+        if e.id.is_empty() || ids.contains(&e.id) {
+            e.id = uuid::Uuid::new_v4().to_string();
+        }
+        ids.push(e.id.clone());
+    }
+    Ok(())
+}
+
+/// Does a definition (`spec`, as `write::create_spec` writes it) declare the checks `m` has: the ones that fail a write by
+/// their conditions (a check given no name is named as Postgres names it, which tables made before named `{table}_check`),
+/// the ones that keep or leave out a row by condition and what they do.
+pub fn same_checks(spec: &serde_json::Value, m: &crate::store::TableMeta) -> bool {
+    let checks: Vec<(String, String)> = serde_json::from_value(spec["checks"].clone()).unwrap_or_default();
+    let expect: Vec<crate::rules::Expect> = serde_json::from_value(spec["expect"].clone()).unwrap_or_default();
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    let rules = |e: &[crate::rules::Expect]| sorted(e.iter().map(|e| format!("{} {}", e.on.word(), e.check)).collect());
+    sorted(checks.into_iter().map(|(_, c)| c).collect()) == sorted(m.checks.iter().map(|(_, c)| c.clone()).collect()) && rules(&expect) == rules(&m.expect)
 }
 
 /// The refusal a constraint meets when it names a column the table doesn't have (42703). `columns` are the planned columns
@@ -707,6 +760,10 @@ impl Table {
             written.insert(ident(&w.name), (held, labels));
         }
         let d = declared(c)?;
+        if !d.expect.is_empty() {
+            // (a page's table: its writes don't yet carry what such checks find, so nothing would count or keep their rows)
+            return Err(crate::codes::coded("0A000", format!("{}: EXPECT and ON VIOLATION DROP ROW checks are a node's table's for now", c.name)));
+        }
         // The columns as the node's table holds them: each type as `create_spec` and `create_table` write it, the delete marker last.
         let mut fields: Vec<(String, String)> = schema
             .fields()
@@ -752,7 +809,7 @@ impl Table {
             key_checked: d.keyed(),
             unique: d.constraints.iter().filter(|c| c.enforced && c.kind == Kind::Unique).map(|c| (c.name.clone(), c.columns.clone())).collect(),
             checks: d.checks.clone(),
-            expect: vec![], // (a definition's own come with its words: step 9 Q1a-3)
+            expect: vec![], // (refused above while a temporary table's writes don't carry what they find)
             mapped: false,
             planned: Default::default(),
             planned_expect: Default::default(),
@@ -921,5 +978,52 @@ mod tests {
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// A CHECK given no name is named as Postgres names one (`rules::check_name`), column-level or table-level alike.
+    #[test]
+    fn checks_given_no_name_are_named_as_postgres_names_them() {
+        let d = declared(&create("CREATE TABLE t (a INT CHECK (a > 0), b INT, CHECK (a > b), CHECK (b > 0), CHECK (a < 9), CONSTRAINT mine CHECK (b < 9))")).unwrap();
+        let names: Vec<&str> = d.checks.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["t_a_check", "t_check", "t_b_check", "t_a_check1", "mine"]);
+        assert!(d.expect.is_empty());
+    }
+
+    /// A table's checks as its leader takes them: each holds of one row, those that keep or leave out a row are named apart
+    /// from every constraint (42710) and given ids, a given id kept unless another check has it.
+    #[test]
+    fn a_tables_rules_are_checked_and_given_ids_by_its_leader() {
+        use crate::rules::{Expect, OnViolation};
+        let columns = vec![("a".to_string(), "Int64".to_string()), ("b".to_string(), "Utf8".to_string())];
+        let rule = |name: &str, check: &str, on: OnViolation, id: &str| Expect { name: name.into(), check: check.into(), on, id: id.into() };
+        let checks = vec![("t_a_check".to_string(), "a > 0".to_string())];
+        let mut expect = vec![rule("t_a_expect", "a < 10", OnViolation::Keep, ""), rule("t_b_check", "b <> 'x'", OnViolation::Drop, "kept"), rule("again", "a <> 5", OnViolation::Keep, "kept")];
+        rules_of("t", &columns, &checks, &[], &mut expect).unwrap();
+        assert!(!expect[0].id.is_empty() && expect[1].id == "kept" && expect[2].id != "kept" && expect[0].id != expect[2].id, "{expect:?}");
+        let refused = |checks: &[(String, String)], mut expect: Vec<Expect>| rules_of("t", &columns, checks, &[], &mut expect).map(|_| ()).unwrap_err();
+        let e = refused(&checks, vec![rule("t_a_check", "a < 10", OnViolation::Keep, "")]);
+        assert_eq!(crate::codes::of(&e), "42710", "{e:#}");
+        assert!(format!("{e:#}").contains(r#"constraint "t_a_check" for relation "t" already exists"#), "{e:#}");
+        assert!(format!("{:#}", refused(&[], vec![rule("f", "a > 0", OnViolation::Fail, "")])).contains("one of the table's checks"));
+        assert_eq!(crate::codes::of(&refused(&[], vec![rule("s", "sum(a) > 0", OnViolation::Keep, "")])), "42803");
+        assert_eq!(crate::codes::of(&refused(&[("c".into(), "a IN (SELECT 1)".into())], vec![])), "0A000", "a plain CHECK too");
+        assert!(refused(&[], vec![rule("n", "nope > 0", OnViolation::Drop, "")]).to_string().contains("CONSTRAINT n"), "a column it hasn't");
+    }
+
+    /// A definition declares the checks a table has when their conditions and what they do are the same: the names
+    /// Postgres gives (`t_a_check`) are not the ones tables made before had (`t_check`).
+    #[test]
+    fn a_definition_declares_a_tables_checks_by_what_they_check() {
+        use crate::rules::{Expect, OnViolation};
+        let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+        m.checks = vec![("t_check".into(), "a > 0".into())];
+        let keep = Expect { name: "big".into(), check: "a < 10".into(), on: OnViolation::Keep, id: "x".into() };
+        m.expect = vec![keep.clone()];
+        let spec = |checks: serde_json::Value, expect: serde_json::Value| serde_json::json!({"checks": checks, "expect": expect});
+        let named = serde_json::json!([["t_a_check", "a > 0"]]);
+        assert!(same_checks(&spec(named.clone(), serde_json::json!([{"name": "other", "check": "a < 10", "on": keep.on, "id": ""}])), &m));
+        assert!(!same_checks(&spec(named.clone(), serde_json::json!([])), &m), "a check that keeps a row taken out");
+        assert!(!same_checks(&spec(serde_json::json!([]), serde_json::to_value(&m.expect).unwrap()), &m), "a CHECK taken out");
+        assert!(!same_checks(&spec(named, serde_json::json!([{"name": "big", "check": "a < 10", "on": OnViolation::Drop, "id": ""}])), &m), "what it does changed");
     }
 }
