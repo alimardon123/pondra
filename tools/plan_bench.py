@@ -125,10 +125,11 @@ def cpu_ms(pid):
 
 
 def wait_written(lake, before, secs, ending):
-    """Until the metadata folder holds one more object whose name ends with `ending` than `before` did: a round's last."""
-    deadline, had = time.time() + secs, sum(f.endswith(ending) for f in before)
+    """Until the metadata folder holds an object whose name ends with `ending` that `before` didn't: a round's last. (By
+    name, not count: a round of a table published from its record writes `v{c}.metadata.json` and deletes the one before.)"""
+    deadline = time.time() + secs
     while time.time() < deadline:
-        if sum(f.endswith(ending) for f in metadata_objects(lake)) > had:
+        if any(f.endswith(ending) and f not in before for f in metadata_objects(lake)):
             return
         time.sleep(0.05)
     raise RuntimeError(f"no new {ending} under {TABLE}'s metadata within {secs} s")
@@ -138,7 +139,13 @@ def metadata_objects(lake):
     root = os.path.join(lake, "data", TABLE, "metadata")
     if not os.path.isdir(root):  # (unpublished: nothing there before a load)
         return {}
-    return {f: os.path.getsize(os.path.join(root, f)) for f in os.listdir(root)}
+    out = {}
+    for f in os.listdir(root):
+        try:
+            out[f] = os.path.getsize(os.path.join(root, f))
+        except FileNotFoundError:  # (a round deleted it while it was listed: the file before a version's own)
+            pass
+    return out
 
 
 def main():
