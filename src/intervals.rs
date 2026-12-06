@@ -1,7 +1,8 @@
 //! Postgres's interval arithmetic (round 31): `n * INTERVAL '37 seconds'`, `INTERVAL '1 month' *
 //! 2.5`, `INTERVAL '1 day' / 3`, which DataFusion refuses. An interval scaled as Postgres scales one
 //! (`interval_mul`): what a fraction of a month leaves goes to days (30 a month), what a fraction of
-//! a day leaves goes to time (24 hours a day). And `DATE '…' + INTERVAL '1 hour'`: a TIMESTAMP, as
+//! a day leaves goes to time (24 hours a day). One that no interval holds is refused (22008), as
+//! Postgres and DuckDB refuse it: it was the largest interval, silently. And `DATE '…' + INTERVAL '1 hour'`: a TIMESTAMP, as
 //! Postgres and DuckDB answer it, where DataFusion kept a DATE and dropped the hour (`on_a_date`).
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float64Array, IntervalMonthDayNanoArray};
 use datafusion::arrow::datatypes::{DataType, IntervalMonthDayNano, IntervalUnit};
@@ -76,20 +77,25 @@ impl ScalarUDFImpl for Scale {
         let n = args.number_rows;
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
         let (i, f): (&IntervalMonthDayNanoArray, &Float64Array) = (arrays[0].as_primitive(), arrays[1].as_primitive());
-        let out: IntervalMonthDayNanoArray = (0..n.max(i.len())).map(|r| (!i.is_null(r) && !f.is_null(r)).then(|| scale(i.value(r), f.value(r)))).collect();
+        let out: IntervalMonthDayNanoArray = (0..n.max(i.len())).map(|r| (!i.is_null(r) && !f.is_null(r)).then(|| scale(i.value(r), f.value(r))).transpose()).collect::<Result<_>>()?;
         Ok(ColumnarValue::Array(Arc::new(out) as ArrayRef))
     }
 }
 
 /// Postgres's `interval_mul`: months, then what a fraction of a month leaves as days (30 a month),
-/// then what a fraction of a day leaves as time (24 hours a day), in nanoseconds here.
-fn scale(i: IntervalMonthDayNano, f: f64) -> IntervalMonthDayNano {
+/// then what a fraction of a day leaves as time (24 hours a day), in nanoseconds here. A part past what
+/// its field holds (or a factor that isn't a number) is refused: `as` would have kept the largest one.
+fn scale(i: IntervalMonthDayNano, f: f64) -> Result<IntervalMonthDayNano> {
     const DAY_NS: f64 = 86_400e9;
     let months = i.months as f64 * f;
     let month_days = (months - months.trunc()) * 30.0;
     let days = i.days as f64 * f;
     let rest = (days - days.trunc() + month_days - month_days.trunc()) * DAY_NS;
-    IntervalMonthDayNano::new(months.trunc() as i32, days.trunc() as i32 + month_days.trunc() as i32, (i.nanoseconds as f64 * f + rest).round() as i64)
+    let held = |x: f64, past: f64| (x.is_finite() && x.abs() < past).then_some(x);
+    match (held(months.trunc(), 2f64.powi(31)), held(days.trunc() + month_days.trunc(), 2f64.powi(31)), held((i.nanoseconds as f64 * f + rest).round(), 2f64.powi(63))) {
+        (Some(m), Some(d), Some(ns)) => Ok(IntervalMonthDayNano::new(m as i32, d as i32, ns as i64)),
+        _ => Err(crate::codes::for_datafusion(crate::codes::coded("22008", "interval out of range"))),
+    }
 }
 
 #[cfg(test)]
@@ -99,9 +105,20 @@ mod tests {
     #[test]
     fn scales_as_postgres() {
         let i = |m, d, s: i64| IntervalMonthDayNano::new(m, d, s * 1_000_000_000);
+        let scale = |i, f| scale(i, f).unwrap();
         assert_eq!(scale(i(0, 0, 37), 3.0), i(0, 0, 111)); // 3 * '37 seconds'
         assert_eq!(scale(i(1, 0, 0), 2.5), i(2, 15, 0)); // '1 month' * 2.5 = '2 mons 15 days'
         assert_eq!(scale(i(0, 1, 0), 1.0 / 3.0), i(0, 0, 28_800)); // '1 day' / 3 = '08:00:00'
         assert_eq!(scale(i(1, 1, 0), -1.0), i(-1, -1, 0));
+    }
+
+    /// An interval no field holds is refused (Postgres's and DuckDB's "interval out of range"), not kept as the largest one.
+    #[test]
+    fn an_interval_past_its_fields_is_refused() {
+        let i = |m, d, s: i64| IntervalMonthDayNano::new(m, d, s * 1_000_000_000);
+        for (x, f) in [(i(0, 0, 3600), 3e6), (i(12, 0, 0), 2e8), (i(0, 1, 0), 3e9), (i(0, 1, 0), f64::NAN), (i(1, 0, 0), f64::INFINITY)] {
+            assert!(scale(x, f).unwrap_err().to_string().contains("interval out of range"), "{x:?} * {f}");
+        }
+        assert_eq!(scale(i(0, 0, 3600), 2e6).unwrap(), i(0, 0, 7_200_000_000)); // 2,000,000 hours: 228 years, held
     }
 }

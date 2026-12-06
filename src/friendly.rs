@@ -4428,7 +4428,7 @@ mod tests {
         assert_eq!(call("make_timestamp(1000000)").unwrap(), "to_timestamp_micros(1000000)");
         // (DuckDB's names: their answers are in `tests/forms/duck_names.slt`)
         assert_eq!(call("editdist3(a, b)").unwrap(), "levenshtein(a, b)");
-        assert_eq!(call("list_unique(l)").unwrap(), "CAST(cardinality(array_filter(array_distinct(l), __v -> __v IS NOT NULL)) AS BIGINT)");
+        assert_eq!(call("list_unique(l)").unwrap(), "CAST(cardinality(array_filter(array_distinct(l), __v -> __v IS NOT NULL)) AS BIGINT UNSIGNED)");
         assert_eq!(call("list_reverse_sort(l)").unwrap(), "array_sort(l, 'DESC', 'NULLS LAST')");
         assert_eq!(call("not_like_escape(s, 'a$%c', '$')").unwrap(), "(s NOT LIKE 'a\\%c')");
         assert_eq!(call("like_escape(s, 'a$$\\b', '$')").unwrap(), "(s LIKE 'a\\$\\\\b')"); // (the escape escaped, a backslash doubled)
