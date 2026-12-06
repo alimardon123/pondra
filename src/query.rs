@@ -2269,8 +2269,8 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                 catalog.schema(s).expect("registered").register_table(t.to_string(), view)?;
             }
             // (a name the statement uses there that wasn't read: dropped, renamed or made again since the moment, or hidden from
-            // its reader. The same words for each, so they don't tell which tables there are: `past.rs`)
-            if let Some(gone) = there.iter().flatten().find(|n| !read_names.contains(*n)) {
+            // its reader. The same words for each, so they don't tell which tables there are: `past.rs`. Not while listing)
+            if let Some(gone) = there.iter().flatten().find(|n| !listing && !read_names.contains(*n)) {
                 return Err(crate::codes::coded("22023", format!("{ns}.{gone}: {} has no table {gone} that was there at {}: one dropped, renamed or made again since isn't read at a moment", m.of, m.said())));
             }
             ctx.register_catalog(ns.clone(), catalog);
