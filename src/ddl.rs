@@ -1857,6 +1857,7 @@ pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal)
         return Err(crate::codes::coded("42P01", format!("no dropped table {name} is kept (pondra.dropped lists those that are)")));
     };
     let at = lake.visible();
+    crate::delta::forget(lake, d.meta.folder(name)); // (its Delta log went with the drop: published again from version 0)
     let mut puts = vec![];
     for (t, meta) in [(name.to_string(), Some(d.meta)), (crate::sys::deleted(name), d.deleted)] {
         if let Some(mut meta) = meta {

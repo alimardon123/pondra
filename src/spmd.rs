@@ -2000,7 +2000,8 @@ impl Job {
             _ => return Ok(None),
         };
         let (id, key, in_store) = s.shuffle.as_ref().map(|sh| (sh.id.clone(), sh.key(), sh.in_store)).expect("a shuffle");
-        let which = |p: &Arc<dyn ExecutionPlan>| exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, p)).map(|k| (k, hashed(p) && !exchanges[k].own));
+        let relied = relied(&region, &exchanges);
+        let which = |p: &Arc<dyn ExecutionPlan>| exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, p)).map(|k| (k, hashed(p) && !exchanges[k].own && !relied.contains(&k)));
         let joins = crate::skew::joins(&region, &which, exchanges.len());
         let filters = filters(&region, &exchanges);
         let runs = segments(&step_reads(&exchanges, &subqueries), &joins, &filters);
@@ -2225,6 +2226,9 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
     if hashed(p) && one? == Ranged && by_range(p.children()[0], &hash_keys(p), exchanges) {
         return Some(Ranged); // (a key's rows are on one node already: this stays within it)
     }
+    if hashed(p) && one? != Whole && kept(p, exchanges).is_some() {
+        return Some(Keyed); // (every row is on the node this would send it to: it repartitions within each)
+    }
     if hashed(p) && one? != Whole {
         if has("preserve_order=true") {
             return refused(format!("{} (a shuffle keeps no order)", line.trim()));
@@ -2258,7 +2262,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
         },
         "AggregateExec" => everywhere(p, exchanges), // (a final aggregate over all rows)
         "HashJoinExec" if kids[..] == [Ranged, Ranged] && meets(p, exchanges) => Some(Ranged), // (collected or partitioned alike)
-        "HashJoinExec" if has("mode=Partitioned,") => join(&line, kids[0], kids[1], true).or_else(|| {
+        "HashJoinExec" if has("mode=Partitioned,") => keys_sent(p, exchanges).and_then(|_| join(&line, kids[0], kids[1], true)).or_else(|| {
             // A side read whole on every node where each node must hold only its own keys (the
             // kept side of an outer, semi or anti join): every node keeps its own share of it.
             let whole = match (kids[0], kids[1]) {
@@ -2400,6 +2404,94 @@ fn ranged(p: &Arc<dyn ExecutionPlan>, i: usize, sent: &[Exchange]) -> bool {
         });
     }
     matches!(p.name(), "CoalesceBatchesExec" | "CooperativeExec" | "RepartitionExec" | "CoalescePartitionsExec" | "SortExec" | "LeanExec" | "HeldValuesExec" | "HeldValuesInExec" | "SortPreservingMergeExec" | "CountsExec") && ranged(p.children()[0], i, sent)
+}
+
+/// Whether hash repartition `p` would send every row to the node it is on already: its keys, in order, are the keys
+/// of one hash exchange below it over as many partitions, each passed up unchanged (`hashed_from`), so each row hashes
+/// as it did there, and that exchange put it on this node. TPC-DS q35's customers, kept by their key on every node
+/// (an `own` exchange) and joined to their demographics read whole, were shuffled by that key twice more, each time to
+/// where they were: two steps of its seven that moved nothing, each started only once the steps before it had ended
+/// (`segments`: 12-06, SF10 on 3 nodes). That exchange, by its place in `sent`.
+fn kept(p: &Arc<dyn ExecutionPlan>, sent: &[Exchange]) -> Option<usize> {
+    use datafusion::physical_expr::expressions::Column;
+    let Partitioning::Hash(keys, parts) = p.output_partitioning() else { return None };
+    if !hashed(p) {
+        return None;
+    }
+    let from: Vec<(usize, usize)> = keys.iter().map(|k| hashed_from(p.children()[0], k.downcast_ref::<Column>()?.index(), sent)).collect::<Option<_>>()?;
+    let (x, _) = *from.first()?;
+    let Partitioning::Hash(theirs, their_parts) = sent[x].plan.output_partitioning() else { return None };
+    (their_parts == parts && theirs.len() == keys.len() && from.into_iter().enumerate().all(|(at, f)| f == (x, at))).then_some(x)
+}
+
+/// The exchanges of `region` whose rows a repartition above them keeps where they were sent (`kept`): no join of
+/// theirs may adapt (`skew::adapt`), as its side that stays would leave its rows on the nodes that made them.
+fn relied(region: &Arc<dyn ExecutionPlan>, exchanges: &[Exchange]) -> Vec<usize> {
+    let mut out = vec![];
+    let _ = region.apply(|n| {
+        if hashed(n) && !exchanges.iter().any(|x| Arc::ptr_eq(&x.plan, n)) {
+            out.extend(kept(n, exchanges));
+        }
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    });
+    out
+}
+
+/// Join `p`'s build side, kept where it was (`kept`), sent after all where its keys would filter its shuffled probe
+/// side's scans and waiting for them pays (`filters`, `worth_waiting`): its rows go nowhere, but its keys keep the
+/// probe's from going. TPC-DS q35's customers who bought in stores, joined to their demographics, kept most of its
+/// catalog sales from being shuffled to meet them (12-06, SF10 on 3 nodes: 0.6 M rows of 1.6 M).
+fn keys_sent(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<()> {
+    let j = p.downcast_ref::<datafusion::physical_plan::joins::HashJoinExec>()?;
+    let probe = exchanges.iter().find(|x| Arc::ptr_eq(&x.plan, j.right()));
+    let filters = probe.is_some_and(|x| !x.own && !x.whole && hashed(&x.plan)) && crate::join_filters::allowed(j) && worth_waiting(j.left(), j.right());
+    if filters && !exchanges.iter().any(|x| Arc::ptr_eq(&x.plan, j.left())) && kept(j.left(), exchanges).is_some() {
+        add(exchanges, Exchange { plan: j.left().clone(), own: false, whole: false });
+    }
+    Some(())
+}
+
+/// Which hash exchange below `p` (`sent`, those found so far) column `i` of `p`'s output is a key of, as it hashed it,
+/// and where among its keys: passed up unchanged through projections, filters, aggregations' groups and joins, and
+/// through no exchange. Every row is then on the node that exchange sent its key to. Not through grouping sets (each
+/// node makes their NULLs), a side an outer join pads with NULLs (they sit with the other side's unmatched rows), or
+/// a join of two shuffled sides: one may go whole to every node after all, or share out a hot partition (`skew::adapt`),
+/// and the other's rows then stay where they were made.
+fn hashed_from(p: &Arc<dyn ExecutionPlan>, i: usize, sent: &[Exchange]) -> Option<(usize, usize)> {
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_plan::{aggregates::AggregateExec, filter::FilterExec, joins::HashJoinExec, projection::ProjectionExec};
+    let below = |e: &Arc<dyn datafusion::physical_plan::PhysicalExpr>, c: &Arc<dyn ExecutionPlan>| hashed_from(c, e.downcast_ref::<Column>()?.index(), sent);
+    if let Some(k) = sent.iter().position(|x| Arc::ptr_eq(&x.plan, p)) {
+        let Partitioning::Hash(on, _) = p.output_partitioning() else { return None };
+        return on.iter().position(|e| e.downcast_ref::<Column>().is_some_and(|c| c.index() == i)).filter(|_| !sent[k].whole).map(|at| (k, at));
+    }
+    if let Some(x) = p.downcast_ref::<ProjectionExec>() {
+        return below(&x.expr().get(i)?.expr, x.input());
+    }
+    if let Some(f) = p.downcast_ref::<FilterExec>() {
+        return hashed_from(f.input(), f.projection().as_ref().map_or(Some(i), |cols| cols.get(i).copied())?, sent);
+    }
+    if let Some(a) = p.downcast_ref::<AggregateExec>() {
+        return a.group_expr().is_single().then(|| a.group_expr().expr().get(i)).flatten().and_then(|(e, _)| below(e, a.input()));
+    }
+    if let Some(j) = p.downcast_ref::<HashJoinExec>() {
+        use datafusion::common::{JoinSide, JoinType::*};
+        let shuffled = |c: &Arc<dyn ExecutionPlan>| sent.iter().any(|x| Arc::ptr_eq(&x.plan, c) && !x.own && !x.whole);
+        if shuffled(j.left()) && shuffled(j.right()) {
+            return None;
+        }
+        let i = j.projection.as_ref().map_or(Some(i), |cols| cols.get(i).copied())?;
+        let (_, columns) = datafusion::physical_plan::joins::utils::build_join_schema(&j.left().schema(), &j.right().schema(), j.join_type());
+        return match (columns.get(i)?, j.join_type()) {
+            (c, Right | Full) if c.side == JoinSide::Left => None,
+            (c, Left | Full) if c.side == JoinSide::Right => None,
+            (c, _) if c.side == JoinSide::Left => hashed_from(j.left(), c.index, sent),
+            (c, _) if c.side == JoinSide::Right => hashed_from(j.right(), c.index, sent),
+            _ => None,
+        };
+    }
+    let through = matches!(p.name(), "CoalesceBatchesExec" | "CooperativeExec" | "RepartitionExec" | "CoalescePartitionsExec" | "SortExec" | "LeanExec" | "HeldValuesExec" | "HeldValuesInExec" | "SortPreservingMergeExec");
+    through.then(|| hashed_from(p.children()[0], i, sent)).flatten()
 }
 
 /// A join of two sides cut by the same ranges that runs where the rows are: a pair of its keys is
@@ -4210,5 +4302,67 @@ mod tests {
             };
             assert_eq!(filters(&join, &exchanges), want, "{how}, a few customers {few}");
         }
+    }
+
+    /// A shuffle by the key its rows were sent by stays within each node (`kept`), and the join of the exchange that sent
+    /// them doesn't adapt (`relied`): TPC-DS q35's customers, each node keeping its own (an `own` exchange), met their
+    /// store sales and their demographics (read whole), and were shuffled by their key again to meet their web sales.
+    /// Not by another key, into other partitions, from a side an outer join pads, or past a join of two shuffled sides.
+    #[test]
+    fn a_shuffle_by_the_key_its_rows_were_sent_by_stays_within_each_node() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{JoinType, NullEquality};
+        use datafusion::physical_plan::{coalesce_partitions::CoalescePartitionsExec, empty::EmptyExec, expressions::Column, joins::{HashJoinExec, PartitionMode}, repartition::RepartitionExec};
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true), Field::new("d", DataType::Int64, true)]));
+        let col = |name: &str, at: usize| Arc::new(Column::new(name, at)) as Arc<dyn datafusion::physical_plan::PhysicalExpr>;
+        let rows = || Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)) as Arc<dyn ExecutionPlan>;
+        let hashed = |p: Arc<dyn ExecutionPlan>, by: (&str, usize), parts: usize| Arc::new(RepartitionExec::try_new(p, Partitioning::Hash(vec![col(by.0, by.1)], parts)).unwrap()) as Arc<dyn ExecutionPlan>;
+        let whole = |t: &str| Arc::new(ShareExec::of(rows(), t, 500_000, true)) as Arc<dyn ExecutionPlan>;
+        let share = |t: &str| Arc::new(ShareExec::new(rows(), t, 4_000_000, None, None).unwrap()) as Arc<dyn ExecutionPlan>;
+        let join = |l: &Arc<dyn ExecutionPlan>, r: &Arc<dyn ExecutionPlan>, on: (&str, usize), how: JoinType, mode: PartitionMode, keep: Option<Vec<usize>>| -> Arc<dyn ExecutionPlan> {
+            let on = vec![(col(on.0, on.1), col(on.0, on.1))];
+            Arc::new(HashJoinExec::try_new(l.clone(), r.clone(), on, None, &how, keep, mode, NullEquality::NullEqualsNothing, false).unwrap())
+        };
+        let (customers, sales) = (hashed(whole("customer"), ("k", 0), 4), hashed(share("store_sales"), ("k", 0), 4));
+        let bought = join(&customers, &sales, ("k", 0), JoinType::LeftSemi, PartitionMode::Partitioned, None);
+        let built: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(bought));
+        let demographics = join(&built, &whole("customer_demographics"), ("d", 1), JoinType::Inner, PartitionMode::CollectLeft, Some(vec![0, 1]));
+        // (the web sales few: waiting for the customers' keys wouldn't pay, `keys_sent`)
+        let (again, web) = (hashed(demographics.clone(), ("k", 0), 4), hashed(Arc::new(ShareExec::new(rows(), "web_sales", 1_000, None, None).unwrap()), ("k", 0), 4));
+        let marked = join(&again, &web, ("k", 0), JoinType::LeftMark, PartitionMode::Partitioned, None);
+        let mut exchanges = vec![];
+        assert_eq!(spread(&marked, &mut exchanges), Some(Spread::Keyed));
+        let at = |exchanges: &[Exchange], p: &Arc<dyn ExecutionPlan>| exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, p));
+        assert_eq!(exchanges.len(), 3, "the customers kept, the store sales and the web sales sent; the customers' rows sent nowhere again");
+        assert_eq!((at(&exchanges, &again), at(&exchanges, &web).is_some()), (None, true));
+        assert_eq!(relied(&marked, &exchanges), vec![at(&exchanges, &customers).unwrap()], "no join of the customers' exchange adapts");
+        // (half a billion catalog sales: the customers who bought in stores are sent after all, rows to where they are, so
+        // their keys keep most catalog sales from moving)
+        let (built, catalog) = (hashed(Arc::new(CoalescePartitionsExec::new(join(&customers, &sales, ("k", 0), JoinType::LeftSemi, PartitionMode::Partitioned, None))), ("k", 0), 4), hashed(Arc::new(ShareExec::new(rows(), "catalog_sales", 500_000_000, None, None).unwrap()), ("k", 0), 4));
+        let marked = join(&built, &catalog, ("k", 0), JoinType::LeftMark, PartitionMode::Partitioned, None);
+        let mut exchanges = vec![];
+        assert_eq!(spread(&marked, &mut exchanges), Some(Spread::Keyed));
+        assert!(at(&exchanges, &built).is_some() && worth_waiting(&built, &catalog), "sent for its keys");
+        assert_eq!(filters(&marked, &exchanges), vec![crate::join_filters::Join { build: at(&exchanges, &built).unwrap(), probe: at(&exchanges, &catalog).unwrap() }]);
+        // (another key, or the same into other partitions: each row hashes elsewhere)
+        for (other, why) in [(hashed(demographics.clone(), ("d", 1), 4), "by their demographics"), (hashed(demographics.clone(), ("k", 0), 8), "into 8 partitions")] {
+            let mut exchanges = vec![];
+            assert_eq!(spread(&other, &mut exchanges), Some(Spread::Keyed), "{why}");
+            assert!(at(&exchanges, &other).is_some() && relied(&other, &exchanges).is_empty(), "{why}: sent");
+        }
+        // (a left join keeps every customer, its sales padded with NULLs where they bought nothing)
+        let padded = join(&customers, &sales, ("k", 0), JoinType::Left, PartitionMode::Partitioned, None);
+        for (by, kept) in [(("k", 0), true), (("k", 2), false)] {
+            let p = hashed(padded.clone(), by, 4);
+            let mut exchanges = vec![];
+            assert_eq!(spread(&p, &mut exchanges), Some(Spread::Keyed));
+            assert_eq!(at(&exchanges, &p).is_none(), kept, "by the {} side's key", if kept { "kept" } else { "padded" });
+        }
+        // (two shuffled sides: either may go whole to every node after all, the other's rows staying where they were made)
+        let met = join(&hashed(share("store_returns"), ("k", 0), 4), &sales, ("k", 0), JoinType::Inner, PartitionMode::Partitioned, Some(vec![0, 1]));
+        let p = hashed(Arc::new(CoalescePartitionsExec::new(met)), ("k", 0), 4);
+        let mut exchanges = vec![];
+        assert_eq!(spread(&p, &mut exchanges), Some(Spread::Keyed));
+        assert!(at(&exchanges, &p).is_some(), "past a join of two shuffled sides: sent");
     }
 }
