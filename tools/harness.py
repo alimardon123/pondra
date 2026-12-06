@@ -8284,7 +8284,8 @@ def files_asked():
     until(lambda: rows(_try(version)), want, 30)
     meta = lambda: sorted(os.path.basename(f) for f in g.glob(f"{lake}/data/p/metadata/*"))
     # (lists, metadata files, the hint, manifests, and whether every object is one a load derived)
-    kinds = lambda names: (sum(n.startswith("d-snap-") for n in names), sum(n.endswith(".metadata.json") for n in names), "version-hint.text" in names,
+    lists = lambda n: n.endswith(".avro") and not (n.endswith("-m0.avro") or n.endswith("-m1.avro"))  # (a past version's is d-<hash>.avro)
+    kinds = lambda names: (sum(lists(n) for n in names), sum(n.endswith(".metadata.json") for n in names), "version-hint.text" in names,
                            sum(n.endswith("-m0.avro") or n.endswith("-m1.avro") for n in names), all(n.startswith("d-") for n in names))
     checks, before = {}, None
     if not A.s3:
@@ -8324,7 +8325,7 @@ def files_asked():
     ok = all(checks.values())
     print(json.dumps({"files_asked": checks, "ok": ok}, indent=1))
     if not ok:
-        print(before, want, duck_n, sorted(meta()) if not A.s3 else None)
+        print(before, want, duck_n, ids, sorted(meta()) if not A.s3 else None)
         sys.exit(1)
     return f"files_asked: Iceberg objects written when a client loads a version: all {len(checks)} checks pass"
 
