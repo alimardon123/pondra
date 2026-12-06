@@ -664,7 +664,7 @@ pub fn ident(n: &str) -> String {
         "localtime", "localtimestamp", "merge", "not", "null", "offset", "on", "only", "or", "order", "partition", "partitioned", "placing", "primary", "references", "returning",
         "select", "sequence", "session_user", "some", "symmetric", "table", "then", "to", "trailing", "true", "ttl", "union", "unique", "user", "using", "variadic", "when", "where",
         "window", "with"];
-    let bare = n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') && !RESERVED.contains(&n);
+    let bare = crate::text::plain(n) && !RESERVED.contains(&n);
     if bare { n.to_string() } else { format!("\"{}\"", n.replace('"', "\"\"")) }
 }
 

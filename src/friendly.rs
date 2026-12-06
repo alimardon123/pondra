@@ -1463,7 +1463,7 @@ fn sql_type(t: &datafusion::arrow::datatypes::DataType) -> String {
         D::List(f) | D::LargeList(f) | D::ListView(f) => format!("{}[]", sql_type(f.data_type())),
         D::FixedSizeList(f, n) => format!("{}[{n}]", sql_type(f.data_type())),
         D::Struct(fs) => {
-            let field = |n: &str| match n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+            let field = |n: &str| match crate::text::plain(n) {
                 true => n.to_string(),
                 false => name(n),
             };
