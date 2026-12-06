@@ -812,11 +812,11 @@ pub async fn drop_task(lake: &Lake, name: &str, if_exists: bool) -> Result<serde
     }
     if scheduled {
         if let Some((f, _)) = tasks(lake).await?.iter().find(|(_, t)| t.after.contains(&name)) {
-            bail!("task {f} runs after {name}: drop {f} first, or make it again without it");
+            return Err(crate::codes::coded("2BP01", format!("task {f} runs after {name}: drop {f} first, or make it again without it")));
         }
         let views = lake.cat.scan::<crate::views::View>("v/", "v0").await?;
         if let Some((v, _)) = views.iter().find(|(_, v)| v.rerun.as_ref().is_some_and(|r| r.moves.after.contains(&name))) {
-            bail!("materialized view {} runs after {name}: drop it first, or make it again without AFTER {name}", &v[2..]);
+            return Err(crate::codes::coded("2BP01", format!("materialized view {} runs after {name}: drop it first, or make it again without AFTER {name}", &v[2..])));
         }
         // (kept to be undropped with its last tick: back, it runs as a resumed task does, from where it was)
         let keys = [task_key(&name), tick_key(&name)];

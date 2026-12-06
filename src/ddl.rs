@@ -582,14 +582,14 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             let mut meant = None; // (what it and its columns mean, put on the new one: `about.rs`)
             if lake.cat.get::<Value>(&crate::views::view_key(&here)).await?.is_some() || lake.cat.get::<Value>(&once).await?.is_some() || lake.cat.get::<Value>(&crate::feeds::feed_key(&here)).await?.is_some() {
                 meant = crate::about::before_replace(lake, &here).await?;
-                drop_view(lake, &name, true, false).await?; // (refused, saying so, while another view follows it; replaced, not kept)
+                drop_view(lake, &name, true, Removal::Replaced).await?; // (refused, saying so, while another view follows it; replaced, not kept)
             }
             let made = Box::pin(apply(lake, *then, by)).await?;
             if let Some(meant) = meant {
                 crate::about::carry(lake, &here, meant).await?;
             }
             if let Err(e) = crate::about::said_on(lake, &here, said).await {
-                drop_view(lake, &here, true, false).await?; // (refused: nothing made, so nothing kept)
+                drop_view(lake, &here, true, Removal::Replaced).await?; // (refused: nothing made, so nothing kept)
                 return Err(e);
             }
             Ok(made)
@@ -651,11 +651,11 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             let (mut with, mut lost, mut keep_ms) = (vec![], vec![], KEEP_MS);
             for r in &routines {
                 let kind = lake.cat.get::<crate::expander::Routine>(&crate::routines::key(r)).await?.map(|r| r.kind_name());
-                crate::routines::drop(lake, r, true).await?;
+                crate::routines::drop(lake, r, true, Removal::Schema).await?;
                 with.extend(kind.map(|k| (k.to_string(), r.clone())));
             }
             for v in &views {
-                match drop_view(lake, v, true, true).await? {
+                match drop_view(lake, v, true, Removal::Schema).await? {
                     (_, Some(kind)) => with.push((kind.to_string(), v.clone())),
                     (out, None) if out["dropped"] == true => lost.push(j!({"kind": "view", "name": v, "why": "a topic's view isn't kept (its offsets would start over): make it again from its topic"})),
                     _ => {}
@@ -708,7 +708,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                         Err(e) => Err(e),
                     };
                     if let Err(e) = made {
-                        drop_view(lake, &name, true, false).await?; // (refused: nothing made, so nothing kept)
+                        drop_view(lake, &name, true, Removal::Replaced).await?; // (refused: nothing made, so nothing kept)
                         return Err(e);
                     }
                     return Ok(j!({"view": name, "feed": true}));
@@ -728,7 +728,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                 Err(e) => Err(e),
             };
             if let Err(e) = made {
-                drop_view(lake, &name, true, false).await?; // (refused: nothing made, so nothing kept)
+                drop_view(lake, &name, true, Removal::Replaced).await?; // (refused: nothing made, so nothing kept)
                 return Err(e);
             }
             let mut out = j!({"view": name, "materialized": true});
@@ -739,7 +739,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             }
             Ok(out)
         }
-        Ddl::DropView { name, if_exists } => Ok(drop_view(lake, &name, if_exists, true).await?.0),
+        Ddl::DropView { name, if_exists } => Ok(drop_view(lake, &name, if_exists, Removal::User).await?.0),
         Ddl::Attach { name, dir, read_only, endpoint } => {
             attachable(lake, &name, false).await?;
             openable(&lake.url, &dir)?; // (what `sync` would never open is refused here, at once)
@@ -861,7 +861,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::Swap { name, with } => swap(lake, &name, &with).await,
         Ddl::ReplaceTable { name, staged, rewrite } => crate::replace::replace(lake, &name, &staged, rewrite.as_ref()).await,
         Ddl::CreateRoutine { name, routine, replace } => crate::routines::create(lake, &name, routine, replace).await,
-        Ddl::DropRoutine { name, if_exists } => crate::routines::drop(lake, &name, if_exists).await,
+        Ddl::DropRoutine { name, if_exists } => crate::routines::drop(lake, &name, if_exists, Removal::User).await,
         Ddl::CreateSecret { name, params, replace, if_not_exists } => crate::ext::create(lake, &name, params, replace, if_not_exists).await,
         Ddl::DropSecret { name, if_exists, purge } => crate::ext::drop(lake, &name, if_exists, purge).await,
         Ddl::InstallExtension { name, record } => crate::extension::install(lake, &name, record).await,
@@ -1428,6 +1428,7 @@ pub(crate) async fn drop_table(lake: &Lake, name: &str, if_exists: bool, purge: 
         }
     }
     if lake.cat.get::<StoredView>(&query_key(name)).await?.is_some_and(|v| v.external) {
+        ensure_unread(lake, name, "read", Some(format!("DROP TABLE {name} CASCADE"))).await?; // (DROP TABLE is the one caller that reaches an external table here)
         let kept = match purge {
             true => vec![],
             false => crate::undrop::aside(lake, "external table", name, &[query_key(name)]).await?,
@@ -1448,14 +1449,7 @@ pub(crate) async fn drop_table(lake: &Lake, name: &str, if_exists: bool, purge: 
 /// (`txn::kept_ddl`): not a view's own table or one a topic feeds (`table_only`), and read by no view or task.
 pub(crate) async fn droppable(lake: &Lake, name: &str) -> Result<()> {
     table_only(lake, name, "dropped").await?;
-    let readers = refusing_readers(lake, name).await?;
-    if !readers.is_empty() {
-        // (CASCADE drops views only: with a task among the readers, it would refuse too)
-        let views_only = readers.iter().all(|r| r.starts_with("view ") || r.starts_with("materialized view "));
-        let how = if views_only { format!("DROP TABLE {name} CASCADE drops them too, or drop them first") } else { "drop them first".to_string() };
-        bail!("{name} is read by {}: {how}", readers.join(", "));
-    }
-    Ok(())
+    ensure_unread(lake, name, "read", Some(format!("DROP TABLE {name} CASCADE"))).await
 }
 
 /// A table's drop worked out by the leader, under the lake's lock, but not written: its checks met (`droppable`), its rows
@@ -1857,6 +1851,7 @@ pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal)
         return Err(crate::codes::coded("42P01", format!("no dropped table {name} is kept (pondra.dropped lists those that are)")));
     };
     let at = lake.visible();
+    crate::delta::forget(lake, d.meta.folder(name)); // (its Delta log went with the drop: published again from version 0)
     let mut puts = vec![];
     for (t, meta) in [(name.to_string(), Some(d.meta)), (crate::sys::deleted(name), d.deleted)] {
         if let Some(mut meta) = meta {
@@ -2204,12 +2199,73 @@ pub(crate) async fn readers(lake: &Lake, name: &str) -> Result<Vec<String>> {
     Ok(labels(&reader_keys(lake, name).await?))
 }
 
-/// `readers` for a DROP, an ALTER or a migration that refuses while a reader is there: the views, stored views and streaming
-/// tasks it always refused for, and no others. The new kinds don't refuse yet (this piece only adds edges): an index or a
-/// share goes with its table as it did, and a function or a scheduled task that reads it is for M13b to decide.
+/// The entries a DROP refuses for: views, stored views and streaming tasks (`v/`, `q/`, `k/`). Not refused: scheduled tasks
+/// (`j/`), functions (`r/`), indexes and shares that read a table; they go with it, as they did (a function is refused only
+/// by a view that calls it: `callers`).
+const REFUSING: [&str; 3] = ["v/", "q/", "k/"];
+
+/// `readers` for a DROP, an ALTER or a migration that refuses while a reader is there: the entries `REFUSING` names.
 pub(crate) async fn refusing_readers(lake: &Lake, name: &str) -> Result<Vec<String>> {
-    let refusing: std::collections::BTreeSet<String> = reader_keys(lake, name).await?.into_iter().filter(|k| ["v/", "q/", "k/"].iter().any(|p| k.starts_with(p))).collect();
+    let refusing: std::collections::BTreeSet<String> = reader_keys(lake, name).await?.into_iter().filter(|k| REFUSING.iter().any(|p| k.starts_with(p))).collect();
     Ok(labels(&refusing))
+}
+
+/// The views, materialized views and streaming tasks that call user function `local` (labels, as `refusing_readers`). `calls_of`
+/// keys a call by the function's last name part, so a function `s.f` and a function `f` can't be told apart: when another
+/// function has the same last part, this names none (M14 can key calls by the resolved name). A lake that keeps no records
+/// reads each `REFUSING` entry instead.
+pub(crate) async fn callers(lake: &Lake, local: &str) -> Result<Vec<String>> {
+    let last = crate::text::split(local).1.to_lowercase();
+    let other = crate::routines::listed(lake).await?.keys().any(|k| k != local && crate::text::split(k).1.to_lowercase() == last);
+    if other {
+        return Ok(vec![]);
+    }
+    let mut from = std::collections::BTreeSet::new();
+    if lake.cat.records_kept() {
+        let (start, end) = (format!("{CALLS}{}/", folder_part(&last)), format!("{CALLS}{}0", folder_part(&last)));
+        from.extend(lake.cat.scan::<String>(&start, &end).await?.into_iter().map(|(k, _)| k[start.len()..].to_string()));
+    } else {
+        for prefix in REFUSING {
+            for (k, raw) in lake.cat.scan_raw(prefix, &format!("{}0", &prefix[..prefix.len() - 1])).await? {
+                if calls_of(&k, &raw).contains(&last) {
+                    from.insert(k);
+                }
+            }
+        }
+    }
+    from.retain(|k| REFUSING.iter().any(|p| k.starts_with(p)));
+    Ok(labels(&from))
+}
+
+/// A reader's name, from its label (`labels`): `mv` from "materialized view mv", `v` from "view v".
+pub(crate) fn reader_name(label: &str) -> &str {
+    READER_LABELS.iter().find_map(|(_, what)| label.strip_prefix(what).and_then(|rest| rest.strip_prefix(' '))).unwrap_or(label)
+}
+
+/// A reader's label (`labels`) split into what a DROP … CASCADE drops it as, and its name: a view or a materialized view.
+pub(crate) fn view_label(r: &str) -> Option<(&'static str, &str)> {
+    match (r.strip_prefix("materialized view "), r.strip_prefix("view ")) {
+        (Some(v), _) => Some(("MATERIALIZED VIEW", v)),
+        (None, Some(v)) => Some(("VIEW", v)),
+        _ => None,
+    }
+}
+
+/// The 2BP01 refusal (dependent_objects_still_exist) for a drop that `readers` (`how`: read, followed, called) stand in the way
+/// of. `cascade` names the statement that drops them too; it is offered only when every reader is a view or a materialized view.
+pub(crate) fn still_used(name: &str, how: &str, readers: &[String], cascade: Option<String>) -> anyhow::Error {
+    let hint = match cascade {
+        Some(c) if readers.iter().all(|r| view_label(r).is_some()) => format!("{c} drops them too, or drop them first"),
+        _ => "drop them first".to_string(),
+    };
+    crate::codes::coded("2BP01", format!("{name} is {how} by {}: {hint}", readers.join(", ")))
+}
+
+/// Refused (`still_used`) while a view, materialized view or streaming task reads `name` (`refusing_readers`).
+pub(crate) async fn ensure_unread(lake: &Lake, name: &str, how: &str, cascade: Option<String>) -> Result<()> {
+    let readers = refusing_readers(lake, name).await?;
+    ensure!(readers.is_empty(), still_used(name, how, &readers, cascade));
+    Ok(())
 }
 
 /// The entries that read table `name`, by key (`v/daily`, `j/nightly`…): from the records where the catalog keeps them, else
@@ -3053,12 +3109,25 @@ async fn made_from(lake: &Lake, name: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// Why a view, function or table goes. A user's DROP refuses while something still reads it (2BP01, `still_used`); a
+/// schema's DROP CASCADE takes its own objects together, so nothing refuses; a replace (`CREATE OR REPLACE`, or a view
+/// made and then refused) puts the object back, so it is not kept to be undropped. Only `User` refuses.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Removal {
+    User,
+    Schema,
+    Replaced,
+}
+
 /// `DROP VIEW` or `DROP MATERIALIZED VIEW`: a stored view, or a live one with its tables and state
-/// (and out of the shares that hand them out). With `keep` (a DROP's, not a view replaced or one
-/// made and then refused) its definition is kept to be undropped, and the kind it is kept as comes
-/// back with what it answers. A topic's view isn't kept: its offsets start over when it is made again.
-async fn drop_view(lake: &Lake, name: &str, if_exists: bool, keep: bool) -> Result<(Value, Option<&'static str>)> {
+/// (and out of the shares that hand them out). Unless `Replaced`, its definition is kept to be undropped, and the kind it is
+/// kept as comes back with what it answers. A topic's view isn't kept: its offsets start over when it is made again.
+async fn drop_view(lake: &Lake, name: &str, if_exists: bool, removal: Removal) -> Result<(Value, Option<&'static str>)> {
+    let keep = removal != Removal::Replaced;
     if lake.cat.get::<crate::feeds::Feed>(&crate::feeds::feed_key(name)).await?.is_some() {
+        if removal == Removal::User {
+            ensure_unread(lake, name, "read", Some(format!("DROP VIEW {name} CASCADE"))).await?;
+        }
         let offsets: Vec<String> = lake.cat.scan::<u64>(&crate::store::producer_key(&format!("feed:{name}:")), &crate::store::producer_key(&format!("feed:{name};"))).await?.into_iter().map(|(k, _)| k).collect();
         let gone: Vec<String> = [crate::feeds::feed_key(name), table_key(name)].into_iter().chain(offsets.iter().cloned()).collect();
         let (unshared, from) = crate::shares::tables_moved(lake, &[(name, None)]).await?;
@@ -3067,6 +3136,9 @@ async fn drop_view(lake: &Lake, name: &str, if_exists: bool, keep: bool) -> Resu
         return Ok((left_shares(j!({"view": name, "dropped": true}), from), None));
     }
     if let Some(v) = lake.cat.get::<StoredView>(&query_key(name)).await? {
+        if removal == Removal::User {
+            ensure_unread(lake, name, "read", Some(format!("DROP VIEW {name} CASCADE"))).await?;
+        }
         made_from(lake, name, "drop").await?;
         let kind = if v.external { "external table" } else { "view" };
         let kept = if keep { crate::undrop::aside(lake, kind, name, &[query_key(name)]).await? } else { vec![] };
@@ -3081,11 +3153,13 @@ async fn drop_view(lake: &Lake, name: &str, if_exists: bool, keep: bool) -> Resu
         return Ok((j!({"view": name, "dropped": false}), None));
     };
     let kept = view.once.as_ref().map_or(format!("{name}_final"), |o| o.into.clone()); // (what it keeps once)
-    // (what follows it by name would be left without rows: a flow is dropped from its end)
+    // (what follows it by name would be left without rows: a flow is dropped from its end. A schema's DROP takes its
+    // plain views with it, and a replace leaves them, as they did: only a user's DROP refuses for a plain view)
     let mut followers = refusing_readers(lake, name).await?;
     followers.extend(refusing_readers(lake, &kept).await?);
-    followers.retain(|r| !r.starts_with("view ") && r != &format!("materialized view {name}") && r != &format!("materialized view {shown}"));
-    ensure!(followers.is_empty(), "{shown} is followed by {}: drop them first", followers.join(", "));
+    followers.retain(|r| (removal == Removal::User || !r.starts_with("view ")) && r != &format!("materialized view {name}") && r != &format!("materialized view {shown}"));
+    let cascade = (removal == Removal::User).then(|| format!("DROP MATERIALIZED VIEW {shown} CASCADE"));
+    ensure!(followers.is_empty(), still_used(shown, "followed", &followers, cascade));
     let producers = crate::views::producers(name);
     let mut gone: Vec<String> = [crate::views::view_key(name), format!("w/{name}")].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
     let mut tables: Vec<String> = vec![name.to_string(), kept, crate::sys::deleted(name)];

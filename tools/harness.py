@@ -3119,7 +3119,7 @@ def kafka():
     assert p.flush(30) == 0
     checks["Debezium's own encodings: a Decimal's bytes, ms and µs times, BYTEA's base64, as the source has them"] = \
         sql_("SELECT id, balance::VARCHAR AS balance, num::VARCHAR AS num, ts3::VARCHAR AS ts3, t::VARCHAR AS t, t3::VARCHAR AS t3, encode(b, 'hex') AS b FROM kinds") == \
-        [{"id": 1, "balance": "-3.25", "num": "123.4567", "ts3": "2026-09-01T10:00:00.123", "t": "12:34:56.789012", "t3": "12:34:56.789", "b": "00ff10"}]
+        [{"id": 1, "balance": "-3.25", "num": "123.4567", "ts3": "2026-09-01 10:00:00.123", "t": "12:34:56.789012", "t3": "12:34:56.789", "b": "00ff10"}]
     # A scale past 76 is refused as INVALID_RECORD, and the node stays up: a scale of -2^40 once asked for a terabyte
     # of zeros and aborted it (11-06 audit H1). A Decimal sent as a JSON number (JsonConverter's decimal.format=NUMERIC)
     # loads as sent, as it did before Debezium's encodings were read (11-06 audit M3).
@@ -21550,7 +21550,7 @@ def objects():
     info["replaced"] = [replaced, new_one]
     checks["materialized views: IF NOT EXISTS, OR REPLACE (its rows there when it answers, a new one's too), refused while another follows"] = same == [{"n": 2, "s": 40}] \
         and replaced == [{"s": 80}] and new_one == [{"region": "eu", "n": 2}, {"region": "us", "n": 1}] \
-        and q("SELECT sum(amount) AS s FROM eu") == [{"s": 80}] and followed[0] == 500 and "follow" in str(followed[2])
+        and q("SELECT sum(amount) AS s FROM eu") == [{"s": 80}] and list(followed[:2]) == [409, "2BP01"] and "follow" in str(followed[2])
     q("CREATE FUNCTION twice(x BIGINT) RETURNS BIGINT RETURN x * 2")
     q("CREATE FUNCTION IF NOT EXISTS twice(x BIGINT) RETURNS BIGINT RETURN x * 3")
     q("CREATE TASK tick SCHEDULE '1 hour' AS SELECT 1")

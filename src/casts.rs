@@ -10,6 +10,12 @@
 //! the map's key type (`keyed`), as DuckDB reads `m[1]` of a `MAP(INT, …)`.
 //! A text cast to an integer reads `0x1F`, `0o17`, `0b101` and `1_000` as Postgres reads them (`radix::read`).
 //!
+//! A timestamp or a time cast to text is written as DuckDB 2.0 writes it (`stamp_text`, `pondra_stamp_text`): a space between
+//! its date and its time (`2024-01-02 03:04:05`), a fraction with only its digits (`.5`, where Arrow writes `.500`), and a
+//! zoned timestamp's offset short (`+00` for Arrow's `Z`, `-05` for `-05:00`, `+05:30` as it is). A list, a struct or a map of
+//! them is written so too (`leaf_text`). `StampCasts` runs before type coercion, so only the casts a query writes are rewritten:
+//! an implicit cast that DataFusion's coercion adds (`'x' || ts`) is left as Arrow writes it (`T`, `.500`, `Z`).
+//!
 //! In Spark SQL (a session's `SET language = 'spark'`, and `spark_sql('…')`) a cast to an integer is written as a cast of
 //! `pondra_truncate(x)` as the statement arrives (`sparksql.rs`): the fraction is cut toward zero, as Spark and Polars
 //! cast (`CAST(2.7 AS INT)` is 2 and `CAST(-2.7 AS INT)` is -2), and `Rounds` leaves a value already cut alone.
@@ -263,10 +269,11 @@ fn decimal<T: DecimalType>(a: &PrimitiveArray<T>, rounds: bool) -> Result<Primit
 }
 
 /// `pondra_whole(x)` (`whole`: rounds, at `[0]`) and `pondra_truncate(x)` (`truncated`: cuts toward zero, at
-/// `[1]`): what `Rounds` puts in a cast to an integer; and `pondra_nested_text(x)` (`nested_text`, at `[2]`), what it
-/// puts in a cast of a list, a struct or a map to text. One static holds them (`tools/per_node_check.py` lists
-/// this one, and a second would need its own entry there).
-static WHOLE: LazyLock<[Arc<ScalarUDF>; 3]> = LazyLock::new(|| [udf(false), udf(true), Arc::new(ScalarUDF::new_from_impl(NestedText { signature: Signature::any(1, Volatility::Immutable) }))]);
+/// `[1]`): what `Rounds` puts in a cast to an integer; `pondra_nested_text(x)` (`nested_text`, at `[2]`), what it puts in
+/// a cast of a list, a struct or a map to text; and `pondra_stamp_text(x)` (`stamp_text`, at `[3]`), what `StampCasts` puts
+/// in a cast of a timestamp or a time to text. One static holds them (`tools/per_node_check.py` lists this one, and a
+/// second would need its own entry there).
+static WHOLE: LazyLock<[Arc<ScalarUDF>; 4]> = LazyLock::new(|| [udf(false), udf(true), text_udf(false), text_udf(true)]);
 
 fn udf(truncate: bool) -> Arc<ScalarUDF> {
     Arc::new(ScalarUDF::new_from_impl(Whole { truncate, signature: Signature::any(1, Volatility::Immutable) }))
@@ -300,14 +307,26 @@ impl ScalarUDFImpl for Whole {
     }
 }
 
+/// A UDF that writes its argument as text: `pondra_nested_text` (`nested_text`), or `pondra_stamp_text` (`stamp_text`).
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct NestedText {
+struct Text {
+    stamp: bool,
     signature: Signature,
 }
 
-impl ScalarUDFImpl for NestedText {
+fn text_udf(stamp: bool) -> Arc<ScalarUDF> {
+    Arc::new(ScalarUDF::new_from_impl(Text { stamp, signature: Signature::any(1, Volatility::Immutable) }))
+}
+
+impl Text {
+    fn write(&self, a: &ArrayRef) -> Result<ArrayRef> {
+        if self.stamp { stamp_text(a) } else { nested_text(a) }
+    }
+}
+
+impl ScalarUDFImpl for Text {
     fn name(&self) -> &str {
-        "pondra_nested_text"
+        if self.stamp { "pondra_stamp_text" } else { "pondra_nested_text" }
     }
 
     fn signature(&self) -> &Signature {
@@ -320,8 +339,8 @@ impl ScalarUDFImpl for NestedText {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         Ok(match &args.args[0] {
-            ColumnarValue::Array(a) => ColumnarValue::Array(nested_text(a)?),
-            ColumnarValue::Scalar(v) => ColumnarValue::Scalar(ScalarValue::try_from_array(&nested_text(&v.to_array()?)?, 0)?),
+            ColumnarValue::Array(a) => ColumnarValue::Array(self.write(a)?),
+            ColumnarValue::Scalar(v) => ColumnarValue::Scalar(ScalarValue::try_from_array(&self.write(&v.to_array()?)?, 0)?),
         })
     }
 }
@@ -392,7 +411,7 @@ impl<'a> Writer<'a> {
         let a = self.array;
         match &self.kind {
             Kind::Leaf(f) => {
-                let text = leaf_text(a, f.value(i).try_to_string()?);
+                let text = leaf(a, f, i)?;
                 if quotes_needed(&text) {
                     quoted(&text, s);
                 } else {
@@ -476,7 +495,42 @@ fn leaf_text(a: &dyn Array, text: String) -> String {
             false => format!("{}.{kept}{rest}", &text[..dot]),
         };
     }
+    if let DataType::Timestamp(_, Some(_)) = a.data_type() {
+        text = short_offset(text);
+    }
     text
+}
+
+/// A zoned timestamp's offset as Postgres and DuckDB write it: `Z` (Arrow's UTC) is `+00`, `+05:00` is `+05`, `-05:00` is
+/// `-05`, and any other offset (`+05:30`) is as it is.
+fn short_offset(mut text: String) -> String {
+    if let Some(z) = text.strip_suffix('Z') {
+        return format!("{z}+00");
+    }
+    let n = text.len();
+    if n >= 6 && text.ends_with(":00") && matches!(text.as_bytes()[n - 6], b'+' | b'-') {
+        text.truncate(n - 3);
+    }
+    text
+}
+
+/// Row `i` of a leaf array (`f`, its formatter) as its text: `leaf_text`'s.
+fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
+    Ok(leaf_text(a, f.value(i).try_to_string()?))
+}
+
+/// A timestamp's or a time's text at the top level (`pondra_stamp_text`): `leaf`'s, with no quotes (those are for items
+/// inside a list). NULL stays NULL.
+pub fn stamp_text(a: &ArrayRef) -> Result<ArrayRef> {
+    let f = ArrayFormatter::try_new(a.as_ref(), &FormatOptions::default())?;
+    let mut out = StringBuilder::with_capacity(a.len(), a.len() * 24);
+    for i in 0..a.len() {
+        match a.is_null(i) {
+            true => out.append_null(),
+            false => out.append_value(leaf(a.as_ref(), &f, i)?),
+        }
+    }
+    Ok(Arc::new(out.finish()))
 }
 
 /// Does a value's text inside a list, a struct or a map need quotes to be read back as itself (DuckDB's rule).
@@ -580,7 +634,7 @@ fn unescaped(s: &str) -> String {
     out
 }
 
-/// Registers `pondra_whole`, `pondra_truncate` and `pondra_nested_text` in a session (`engine.rs`), for plans that name them.
+/// Registers `pondra_whole`, `pondra_truncate`, `pondra_nested_text` and `pondra_stamp_text` in a session (`engine.rs`), for plans that name them.
 pub fn register(ctx: &SessionContext) {
     for f in WHOLE.iter() {
         ctx.register_udf(f.as_ref().clone());
@@ -611,10 +665,7 @@ impl AnalyzerRule for Rounds {
             if !any {
                 return Ok(Transformed::no(plan));
             }
-            let mut schema = datafusion::logical_expr::utils::merge_schema(&plan.inputs());
-            if let LogicalPlan::TableScan(ts) = &plan {
-                schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?); // (its filters name its own columns)
-            }
+            let schema = plan_schema(&plan)?;
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
             plan.map_expressions(|e| {
                 let name = names.save(&e);
@@ -624,6 +675,67 @@ impl AnalyzerRule for Rounds {
         })
         .data()
     }
+}
+
+/// The schema a plan's expressions are over: its inputs' columns, and a table scan's own (its filters name them).
+fn plan_schema(plan: &LogicalPlan) -> Result<DFSchema> {
+    let mut schema = datafusion::logical_expr::utils::merge_schema(&plan.inputs());
+    if let LogicalPlan::TableScan(ts) = plan {
+        schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?); // (its filters name its own columns)
+    }
+    Ok(schema)
+}
+
+/// A timestamp or a time cast to text as `pondra_stamp_text` (`stamp_text`). It runs before type coercion, so only the casts
+/// a query writes are rewritten: a cast coercion adds (`'x' || ts`) is left as Arrow writes it.
+#[derive(Debug)]
+pub struct StampCasts;
+
+impl AnalyzerRule for StampCasts {
+    fn name(&self) -> &str {
+        "pondra_stamp_casts"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+        plan.transform_up_with_subqueries(|plan| {
+            // (most plans cast nothing to text: their inputs' schemas aren't merged for nothing)
+            let mut any = false;
+            plan.apply_expressions(|e| {
+                any = e.exists(|e| Ok(to_text(e)))?;
+                Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+            })?;
+            if !any {
+                return Ok(Transformed::no(plan));
+            }
+            let schema = plan_schema(&plan)?;
+            let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
+            plan.map_expressions(|e| {
+                let name = names.save(&e);
+                let e = e.transform_up(|e| stamped(e, &schema))?;
+                Ok(e.update_data(|e| name.restore(e)))
+            })
+        })
+        .data()
+    }
+}
+
+/// A cast to text of a timestamp or a time as a cast of its `pondra_stamp_text`.
+fn stamped(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let value = match &e {
+        Expr::Cast(c) if to_text(&e) => c.expr.as_ref(),
+        Expr::TryCast(c) if to_text(&e) => c.expr.as_ref(),
+        _ => return Ok(Transformed::no(e)),
+    };
+    let Ok(t) = value.get_type(schema) else { return Ok(Transformed::no(e)) };
+    if !matches!(t, DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_)) {
+        return Ok(Transformed::no(e));
+    }
+    let text = |v: Expr| Box::new(WHOLE[3].call(vec![v]));
+    Ok(Transformed::yes(match e {
+        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(text(*c.expr), c.field)),
+        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(text(*c.expr), c.field)),
+        e => e,
+    }))
 }
 
 /// Whether `e` is `m[k]` of a literal key (`get_field(m, k)`, which `keyed` may cast).
@@ -1013,6 +1125,36 @@ mod tests {
             let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
             let got: Vec<String> = (0..3).map(|i| array_value_to_string(batches[0].column(i), 0).unwrap()).collect();
             assert_eq!(got, want, "{sql}");
+        }
+    }
+
+    /// A timestamp or a time cast to text is written as DuckDB 2.0 writes it (checked 12-06): a space between
+    /// date and time, the fraction's digits only, a zone's offset short; NULL stays NULL, TRY_CAST is the same, a date is as it
+    /// was. A list of zoned timestamps writes its items as `leaf_text` does. An implicit cast (`'x' || ts`, added after the
+    /// analyzer's first rules) is left as Arrow writes it.
+    #[tokio::test]
+    async fn a_timestamp_cast_to_text_is_written_as_duckdb_writes_it() {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (sql, text) in [
+            ("SELECT CAST(TIMESTAMP '2024-01-02 03:04:05' AS VARCHAR)", "2024-01-02 03:04:05"),
+            ("SELECT CAST(TIMESTAMP '2024-01-02 03:04:05.5' AS VARCHAR)", "2024-01-02 03:04:05.5"),
+            ("SELECT CAST(TIMESTAMP '2024-01-02 03:04:05.123456' AS VARCHAR)", "2024-01-02 03:04:05.123456"),
+            ("SELECT CAST(CAST('2024-01-02 03:04:05.123456789' AS TIMESTAMP(9)) AS VARCHAR)", "2024-01-02 03:04:05.123456789"),
+            ("SELECT CAST(arrow_cast(TIMESTAMP '2024-01-02 03:04:05.120', 'Timestamp(Millisecond, None)') AS VARCHAR)", "2024-01-02 03:04:05.12"),
+            ("SELECT CAST(TIME '03:04:05.5' AS VARCHAR)", "03:04:05.5"),
+            ("SELECT CAST(CAST('2024-01-02 03:04:05.5+00' AS TIMESTAMPTZ) AS VARCHAR)", "2024-01-02 03:04:05.5+00"),
+            ("SELECT CAST(arrow_cast(CAST('2024-01-02 03:04:05.5+00' AS TIMESTAMPTZ), 'Timestamp(Microsecond, Some(\"+05:30\"))') AS VARCHAR)", "2024-01-02 08:34:05.5+05:30"), // (the instant at +00, written at +05:30)
+            ("SELECT CAST(arrow_cast(CAST('2024-01-02 03:04:05.5+00' AS TIMESTAMPTZ), 'Timestamp(Microsecond, Some(\"America/New_York\"))') AS VARCHAR)", "2024-01-01 22:04:05.5-05"), // (the instant at +00, written in New York: a named zone's offset)
+            ("SELECT TRY_CAST(TIMESTAMP '2024-01-02 03:04:05.5' AS VARCHAR)", "2024-01-02 03:04:05.5"),
+            ("SELECT CAST(CAST(NULL AS TIMESTAMP) AS VARCHAR)", "NULL"),
+            ("SELECT CAST(DATE '2024-01-02' AS VARCHAR)", "2024-01-02"),
+            ("SELECT [CAST('2024-01-02 03:04:05+00' AS TIMESTAMPTZ)]::text", "['2024-01-02 03:04:05+00']"),
+            ("SELECT 'x' || TIMESTAMP '2024-01-02 03:04:05.5'", "x2024-01-02T03:04:05.500"),
+        ] {
+            let batches = ctx.sql(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let c = batches[0].column(0);
+            let got = if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() };
+            assert_eq!(got, text, "{sql}");
         }
     }
 
