@@ -1308,6 +1308,10 @@ fn top_alias(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
 enum Ask {
     Values(String),
     Columns(String),
+    /// Columns that would only help (a `SELECT unnest(s)` of a struct column): a probe that fails is no columns, so
+    /// a query the probe can't plan alone (one inside a LATERAL that reads the row's columns, one over the catalog of
+    /// the door it came by) goes on as written.
+    Maybe(String),
 }
 
 #[derive(Clone, Debug)]
@@ -1456,11 +1460,15 @@ async fn answer<H: crate::front::Host + ?Sized>(host: &H, ask: Ask) -> Result<Ve
 }
 
 async fn answered<H: crate::front::Host + ?Sized>(host: &H, ask: Ask) -> Result<Vec<Column>> {
-    let (sql, values) = match ask {
-        Ask::Values(q) => (q, true),
-        Ask::Columns(q) => (q, false),
+    let (sql, values, maybe) = match ask {
+        Ask::Values(q) => (q, true, false),
+        Ask::Columns(q) => (q, false, false),
+        Ask::Maybe(q) => (q, false, true),
     };
-    let df = host.ask(&sql).await?;
+    let df = match host.ask(&sql).await {
+        Err(_) if maybe => return Ok(Vec::new()),
+        df => df?,
+    };
     if !values {
         let fields = |t: &datafusion::arrow::datatypes::DataType| match t {
             datafusion::arrow::datatypes::DataType::Struct(fs) => fs.iter().map(|f| f.name().clone()).collect(),
@@ -1608,14 +1616,15 @@ impl VisitorMut for Friendly {
             SelectItem::UnnamedExpr(e) => Some(e.to_string()),
             _ => None,
         }).collect());
-        let wanted = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty() || positional(s) || s.projection.iter().any(|i| unnested(i).is_some());
+        let needed = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty() || positional(s);
+        let wanted = needed || s.projection.iter().any(|i| unnested(i).is_some());
         let from = s.from.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
         // (each table or subquery of the FROM, a join's too, and whether it is LATERAL: what a select inside one can read, `scope_items`)
         let items: Vec<(String, bool)> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).map(|r| (r.to_string(), matches!(r, TableFactor::Derived { lateral: true, .. }))).collect();
         let cols = match wanted && !from.is_empty() {
             true => {
                 let probe = self.over(format!("SELECT * FROM {from} LIMIT 0"));
-                self.ask(|| Ask::Columns(probe)).or_else(|| (!self.collecting()).then(Vec::new))
+                self.ask(|| if needed { Ask::Columns(probe) } else { Ask::Maybe(probe) }).or_else(|| (!self.collecting()).then(Vec::new))
             }
             false => wanted.then(Vec::new),
         };
