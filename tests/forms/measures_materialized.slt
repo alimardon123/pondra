@@ -17,7 +17,7 @@ statement ok
 CREATE MATERIALIZED VIEW daily AS SELECT day, region, sum(amount) AS MEASURE revenue, count(*) AS MEASURE orders, avg(amount) AS MEASURE avg_order, min(amount) AS MEASURE smallest, max(amount) AS MEASURE largest, revenue / orders AS MEASURE per_order FROM sold
 
 query TTRIRRRR rowsort
-SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM daily
+SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM (SELECT * FROM daily) AS t
 ----
 2026-01-05 north 30 2 15 10 20 15
 2026-01-06 north 30 1 30 30 30 30
@@ -27,7 +27,7 @@ statement ok
 CREATE MATERIALIZED VIEW buyers AS SELECT region, count(DISTINCT customer) AS MEASURE customers FROM sold
 
 query TI rowsort
-SELECT region, customers FROM buyers
+SELECT region, customers FROM (SELECT * FROM buyers) AS t
 ----
 north 2
 south 1
@@ -41,7 +41,7 @@ statement ok
 INSERT INTO sold VALUES (DATE '2026-01-05', 'north', 30, 3)
 
 query TTRIRRRR rowsort
-SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM daily
+SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM (SELECT * FROM daily) AS t
 ----
 2026-01-05 north 60 3 20 10 30 20
 2026-01-06 north 30 1 30 30 30 30
@@ -52,7 +52,7 @@ statement ok
 INSERT INTO sold VALUES (DATE '2026-01-07', 'south', 12, 4)
 
 query TTRIRRRR rowsort
-SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM daily
+SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM (SELECT * FROM daily) AS t
 ----
 2026-01-05 north 60 3 20 10 30 20
 2026-01-06 north 30 1 30 30 30 30
@@ -64,7 +64,7 @@ statement ok
 UPDATE sold SET amount = 25 WHERE day = DATE '2026-01-06' AND region = 'north'
 
 query TTRIRRRR rowsort
-SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM daily
+SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM (SELECT * FROM daily) AS t
 ----
 2026-01-05 north 60 3 20 10 30 20
 2026-01-06 north 25 1 25 25 25 25
@@ -76,7 +76,7 @@ statement ok
 DELETE FROM sold WHERE day = DATE '2026-01-05' AND region = 'north' AND amount = 10
 
 query TTRIRRRR rowsort
-SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM daily
+SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM (SELECT * FROM daily) AS t
 ----
 2026-01-05 north 50 2 25 20 30 25
 2026-01-06 north 25 1 25 25 25 25
@@ -89,7 +89,7 @@ statement ok
 REFRESH MATERIALIZED VIEW buyers
 
 query TI rowsort
-SELECT region, customers FROM buyers
+SELECT region, customers FROM (SELECT * FROM buyers) AS t
 ----
 north 3
 south 2
@@ -114,7 +114,7 @@ statement ok
 CREATE OR REPLACE MATERIALIZED VIEW daily AS SELECT region, day, sum(amount) AS MEASURE revenue, count(*) AS MEASURE orders, avg(amount) AS MEASURE avg_order, min(amount) AS MEASURE smallest, max(amount) AS MEASURE largest, revenue / orders AS MEASURE per_order FROM sold
 
 query TTRIRRRR rowsort
-SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM daily
+SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM (SELECT * FROM daily) AS t
 ----
 2026-01-05 north 50 2 25 20 30 25
 2026-01-06 north 25 1 25 25 25 25
@@ -129,7 +129,7 @@ statement ok
 UNDROP MATERIALIZED VIEW daily
 
 query TTRIRRRR rowsort
-SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM daily
+SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, largest, per_order FROM (SELECT * FROM daily) AS t
 ----
 2026-01-05 north 50 2 25 20 30 25
 2026-01-06 north 25 1 25 25 25 25
@@ -140,5 +140,329 @@ SELECT CAST(day AS VARCHAR), region, revenue, orders, avg_order, smallest, large
 statement error 42P17 has no GROUP BY
 CREATE MATERIALIZED VIEW bad AS SELECT region, sum(amount) AS MEASURE r FROM sold GROUP BY region
 
+# M8b: a query naming a measure of daily reads its stored rows where they add up (sum, count, min, max, and expressions of
+# those, at its grain or coarser), else the base rows. daily_v is the same SELECT as a plain view with measures: it reads the
+# base rows, so each query below gives the same answer over both. daily's rows now: north 01-05 (20, 30), north 01-06 (25),
+# south 01-06 (40), south 01-07 (12); by hand, north revenue 75, orders 3, per_order 25; south 52, 2, 26.
+statement ok
+CREATE VIEW daily_v AS SELECT region, day, sum(amount) AS MEASURE revenue, count(*) AS MEASURE orders, avg(amount) AS MEASURE avg_order, min(amount) AS MEASURE smallest, max(amount) AS MEASURE largest, revenue / orders AS MEASURE per_order FROM sold
+
+query TRIR rowsort
+SELECT region, MEASURE(revenue), MEASURE(orders), MEASURE(per_order) FROM daily
+----
+north 75 3 25
+south 52 2 26
+
+query TRIR rowsort
+SELECT region, MEASURE(revenue), MEASURE(orders), MEASURE(per_order) FROM daily_v
+----
+north 75 3 25
+south 52 2 26
+
+# Smallest of the stored rows: south's is the smaller of 40 and 12.
+query TRR rowsort
+SELECT region, revenue, smallest FROM daily WHERE day >= DATE '2026-01-06'
+----
+north 25 25
+south 52 12
+
+query TRR rowsort
+SELECT region, revenue, smallest FROM daily_v WHERE day >= DATE '2026-01-06'
+----
+north 25 25
+south 52 12
+
+# One row in all: 50 + 25 + 40 + 12 and 2 + 1 + 1 + 1.
+query RI
+SELECT MEASURE(revenue), MEASURE(orders) FROM daily
+----
+127 5
+
+query RI
+SELECT MEASURE(revenue), MEASURE(orders) FROM daily_v
+----
+127 5
+
+# No rows: the sum is NULL, the count 0.
+query RI
+SELECT MEASURE(revenue), MEASURE(orders) FROM daily WHERE region = 'west'
+----
+NULL 0
+
+query RI
+SELECT MEASURE(revenue), MEASURE(orders) FROM daily_v WHERE region = 'west'
+----
+NULL 0
+
+# An average doesn't add up from finished values: the base rows. North's amounts are 20, 30, 25; south's 40 and 12.
+query TR rowsort
+SELECT region, avg_order FROM daily
+----
+north 25
+south 26
+
+query TR rowsort
+SELECT region, avg_order FROM daily_v
+----
+north 25
+south 26
+
+query TR
+SELECT CAST(date_trunc('month', day) AS VARCHAR) AS m, MEASURE(revenue) FROM daily GROUP BY 1
+----
+2026-01-01T00:00:00 127
+
+query TR
+SELECT CAST(date_trunc('month', day) AS VARCHAR) AS m, MEASURE(revenue) FROM daily_v GROUP BY 1
+----
+2026-01-01T00:00:00 127
+
+# A plain aggregate beside a measure is worked out over the base rows: north has 3 of them, south 2.
+query TRI rowsort
+SELECT region, revenue, count(*) FROM daily
+----
+north 75 3
+south 52 2
+
+query TRI rowsort
+SELECT region, revenue, count(*) FROM daily_v
+----
+north 75 3
+south 52 2
+
+query TR
+SELECT d.region, sum(revenue) FROM daily d WHERE d.region = 'north' GROUP BY d.region HAVING MEASURE(orders) > 1
+----
+north 75
+
+query TR
+SELECT d.region, sum(revenue) FROM daily_v d WHERE d.region = 'north' GROUP BY d.region HAVING MEASURE(orders) > 1
+----
+north 75
+
+# Read through a CTE that keeps some of its rows: the CTE's WHERE is the query's.
+query RI
+WITH n AS (SELECT * FROM daily WHERE region = 'north') SELECT MEASURE(revenue), MEASURE(orders) FROM n
+----
+75 3
+
+query RI
+WITH n AS (SELECT * FROM daily_v WHERE region = 'north') SELECT MEASURE(revenue), MEASURE(orders) FROM n
+----
+75 3
+
+# In a transaction, its writes aren't in daily's rows yet: a measure reads the base rows, with them (south 52 + 8).
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO sold VALUES (DATE '2026-01-09', 'south', 8, 6)
+
+query TR rowsort
+SELECT region, MEASURE(revenue) FROM daily
+----
+north 75
+south 60
+
+statement ok
+ROLLBACK
+
+query TR rowsort
+SELECT region, MEASURE(revenue) FROM daily
+----
+north 75
+south 52
+
+# A view made from a query that names a measure reads the base rows: the same answers as daily_v's.
+statement ok
+CREATE MATERIALIZED VIEW by_region AS SELECT region, revenue FROM daily
+
+query TR rowsort
+SELECT region, revenue FROM by_region
+----
+north 75
+south 52
+
+# A sum beside a distinct count is kept by key, after its commit: right away, its revenue is the new total (north 175).
+statement ok
+CREATE MATERIALIZED VIEW mixed AS SELECT region, sum(amount) AS MEASURE revenue, count(DISTINCT customer) AS MEASURE customers FROM sold
+
+statement ok
+INSERT INTO sold VALUES (DATE '2026-01-08', 'north', 100, 5)
+
+query TR rowsort
+SELECT region, MEASURE(revenue) FROM mixed
+----
+north 175
+south 52
+
+# M8c: a measure at a coarser grain is worked out from the view's kept parts (its sums, counts and averages' own state), as its
+# plain view works it out from the base rows: the same answers over daily and daily_v. The rows now: north 01-05 (20, 30), 01-06
+# (25), 01-08 (100); south 01-06 (40), 01-07 (12). By hand: north's average 175 over 4 rows is 43.75, its per_order too; south's 26.
+query TRR rowsort
+SELECT region, MEASURE(avg_order), MEASURE(per_order) FROM daily GROUP BY region
+----
+north 43.75 43.75
+south 26 26
+
+query TRR rowsort
+SELECT region, MEASURE(avg_order), MEASURE(per_order) FROM daily_v GROUP BY region
+----
+north 43.75 43.75
+south 26 26
+
+# One day: 01-06 has north's 25 and south's 40, an average of 32.5 over 2 rows.
+query RI
+SELECT MEASURE(avg_order), MEASURE(orders) FROM daily WHERE day = DATE '2026-01-06'
+----
+32.5 2
+
+query RI
+SELECT MEASURE(avg_order), MEASURE(orders) FROM daily_v WHERE day = DATE '2026-01-06'
+----
+32.5 2
+
+# No rows: the average is NULL, the count 0.
+query RI
+SELECT MEASURE(avg_order), MEASURE(orders) FROM daily WHERE region = 'nowhere'
+----
+NULL 0
+
+query RI
+SELECT MEASURE(avg_order), MEASURE(orders) FROM daily_v WHERE region = 'nowhere'
+----
+NULL 0
+
+# Through a CTE with a WHERE: north's 43.75 again.
+query R
+WITH n AS (SELECT * FROM daily WHERE region = 'north') SELECT MEASURE(avg_order) FROM n
+----
+43.75
+
+query R
+WITH n AS (SELECT * FROM daily_v WHERE region = 'north') SELECT MEASURE(avg_order) FROM n
+----
+43.75
+
+# A DECIMAL table: its sums and averages at a coarser grain keep the table's type, over the view and its plain view alike.
+statement ok
+CREATE TABLE sold_d (day DATE, region VARCHAR, amount DECIMAL(10, 2))
+
+statement ok
+INSERT INTO sold_d VALUES (DATE '2026-02-01', 'north', 1.10), (DATE '2026-02-01', 'north', 2.10), (DATE '2026-02-02', 'south', 3.33)
+
+statement ok
+CREATE MATERIALIZED VIEW daily_d AS SELECT day, region, sum(amount) AS MEASURE revenue, avg(amount) AS MEASURE avg_order FROM sold_d
+
+statement ok
+CREATE VIEW daily_dv AS SELECT day, region, sum(amount) AS MEASURE revenue, avg(amount) AS MEASURE avg_order FROM sold_d
+
+query TRRT rowsort
+SELECT region, MEASURE(revenue), MEASURE(avg_order), arrow_typeof(MEASURE(revenue)) FROM daily_d GROUP BY region
+----
+north 3.2 1.6 Decimal128(20, 2)
+south 3.33 3.33 Decimal128(20, 2)
+
+query TRRT rowsort
+SELECT region, MEASURE(revenue), MEASURE(avg_order), arrow_typeof(MEASURE(revenue)) FROM daily_dv GROUP BY region
+----
+north 3.2 1.6 Decimal128(20, 2)
+south 3.33 3.33 Decimal128(20, 2)
+
+# stddev: the sample standard deviation by region, from the view's kept state. North's amounts 20, 30, 25, 100 give 37.72; south's
+# 40 and 12 give 19.80.
+statement ok
+CREATE MATERIALIZED VIEW spread AS SELECT day, region, stddev(amount) AS MEASURE spread FROM sold
+
+statement ok
+CREATE VIEW spread_v AS SELECT day, region, stddev(amount) AS MEASURE spread FROM sold
+
+query TR rowsort
+SELECT region, round(MEASURE(spread), 2) FROM spread GROUP BY region
+----
+north 37.72
+south 19.8
+
+query TR rowsort
+SELECT region, round(MEASURE(spread), 2) FROM spread_v GROUP BY region
+----
+north 37.72
+south 19.8
+
+# No finish (sums and counts only, the view's columns are its answers): by region, and with no rows, the same over both.
+statement ok
+CREATE MATERIALIZED VIEW totals AS SELECT region, day, sum(amount) AS MEASURE revenue, count(*) AS MEASURE orders, count(amount) AS MEASURE priced FROM sold
+
+statement ok
+CREATE VIEW totals_v AS SELECT region, day, sum(amount) AS MEASURE revenue, count(*) AS MEASURE orders, count(amount) AS MEASURE priced FROM sold
+
+query TRII rowsort
+SELECT region, MEASURE(revenue), MEASURE(orders), MEASURE(priced) FROM totals GROUP BY region
+----
+north 175 4 4
+south 52 2 2
+
+query TRII rowsort
+SELECT region, MEASURE(revenue), MEASURE(orders), MEASURE(priced) FROM totals_v GROUP BY region
+----
+north 175 4 4
+south 52 2 2
+
+query RII
+SELECT MEASURE(revenue), MEASURE(orders), MEASURE(priced) FROM totals WHERE region = 'nowhere'
+----
+NULL 0 0
+
+query RII
+SELECT MEASURE(revenue), MEASURE(orders), MEASURE(priced) FROM totals_v WHERE region = 'nowhere'
+----
+NULL 0 0
+
+# A DELETE that empties 01-07 south: by region, the averages still match the plain view's (north 43.75, south 40).
+statement ok
+DELETE FROM sold WHERE day = DATE '2026-01-07'
+
+query TRR rowsort
+SELECT region, MEASURE(avg_order), MEASURE(per_order) FROM daily GROUP BY region
+----
+north 43.75 43.75
+south 40 40
+
+query TRR rowsort
+SELECT region, MEASURE(avg_order), MEASURE(per_order) FROM daily_v GROUP BY region
+----
+north 43.75 43.75
+south 40 40
+
+statement ok
+DROP MATERIALIZED VIEW by_region
+
+statement ok
+DROP MATERIALIZED VIEW mixed
+
+statement ok
+DROP VIEW daily_v
+
 statement ok
 DROP MATERIALIZED VIEW daily
+
+statement ok
+DROP MATERIALIZED VIEW totals
+
+statement ok
+DROP VIEW totals_v
+
+statement ok
+DROP MATERIALIZED VIEW spread
+
+statement ok
+DROP VIEW spread_v
+
+statement ok
+DROP MATERIALIZED VIEW daily_d
+
+statement ok
+DROP VIEW daily_dv
+
+statement ok
+DROP TABLE sold_d

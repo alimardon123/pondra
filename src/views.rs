@@ -1676,6 +1676,9 @@ where
 
 /// A view's run (its `turn`) in a task of its own on the queries' runtime; how it went noted as it ends.
 fn aside(lake: &Arc<Lake>, turn: Turn, run: impl std::future::Future<Output = Result<()>> + Send + 'static) {
+    // (on the heap at once: a view's run is a future of 100s of KB, which each frame of a spawn held a copy of, past a
+    // page's 1 MB stack: M8c's fill crashed one, `memory access out of bounds`)
+    let run = Box::pin(run);
     // (a view's run is the node's own work, as its refresh is, whoever reads it after: `auth::as_node`)
     lake.node.tasks.aside(crate::spawns::Node, async move {
         turn.ended(&run.await);

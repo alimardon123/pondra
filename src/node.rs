@@ -980,6 +980,50 @@ mod tests {
         (app, marks)
     }
 
+    /// Each version a table's writes leave is told later from its newest record alone (step 14b-3, `stamps::files_at`): an
+    /// append table's rounds and a keyed table's, whose folds replace files, each version's files as its write left them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_version_a_tables_writes_leave_is_told_from_its_record() {
+        use std::collections::BTreeSet;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped from here)
+            run("CREATE TABLE a (id BIGINT, v BIGINT)".into()).await;
+            run("CREATE TABLE k (id BIGINT, v BIGINT, PRIMARY KEY (id))".into()).await;
+            let entry = async |t: &str| lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap().unwrap();
+            let mut seen: Vec<(&str, u64, BTreeSet<String>)> = vec![];
+            for round in 0..12u64 {
+                let lo = round * 100;
+                run(format!("INSERT INTO a SELECT value, value FROM range({lo}, {})", lo + 100)).await;
+                run(format!("INSERT INTO k SELECT value, value FROM range({lo}, {})", lo + 100)).await;
+                run(format!("UPDATE k SET v = v + 1 WHERE id % 7 = {}", round % 7)).await; // (newer versions of old keys: folds)
+                app.tier_all(0).await.unwrap();
+                for t in ["a", "k"] {
+                    let m = entry(t).await;
+                    seen.push((t, m.at, m.files.iter().map(|f| f.path.clone()).collect()));
+                }
+            }
+            let (a, k) = (entry("a").await, entry("k").await);
+            assert!(a.stamped > 0 && k.stamped > 0 && !k.replaced.is_empty(), "both stamped, and k's folds replaced files");
+            for (t, c, files) in &seen {
+                let last = if *t == "a" { &a } else { &k };
+                let told: BTreeSet<String> = crate::stamps::files_at(last, *c).expect("told").map(|f| f.path.clone()).collect();
+                assert_eq!(&told, files, "{t} as of {c}");
+            }
+            marks.abort();
+        })
+        .await
+    }
+
     /// Phase 0 answers a key lookup with no planning (ADR-036 §6), and leaves what isn't one to SQL: a key's literal or
     /// parameter, a key with no row, a count, a write, a parameter with no value, and an alias read as its value
     /// (`statement::lookup`; here, for the rows a node's `App` writes).
