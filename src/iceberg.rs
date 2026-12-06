@@ -624,7 +624,7 @@ async fn folder(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()> {
     };
     // (a lake moved, its files with it (`ALTER DATABASE … SET LOCATION`): the metadata there names where it was, so the
     // version is written again where it is now, and the files before, which name the old place, aren't listed)
-    let moved = before.is_some() && then["location"] != metadata["location"];
+    let moved = then["location"].as_str().is_some_and(|l| Some(l) != metadata["location"].as_str());
     if before.is_some_and(|b| b >= c) && !moved {
         return Ok(());
     }
