@@ -2729,12 +2729,45 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
 
 /// The renames whose readers and grants follow them: every one whose `from` isn't `staying`.
 pub(crate) fn followed<'a>(renames: &[(&'a str, &'a str)], staying: &[&str]) -> Vec<(&'a str, &'a str)> {
-    renames.iter().copied().filter(|(from, _)| readers_follow(staying.contains(from))).collect()
+    renames.iter().copied().filter(|(from, _)| readers_follow(None, None, None, staying.contains(from))).collect()
 }
 
-/// Do a rename's readers (plain views) and grants follow it, when it `stays` (its name is one another rename or a table the
-/// transaction makes takes: `staying`, or it runs at once in a transaction)? The one rule: M14c's inputs go here.
-fn readers_follow(stays: bool) -> bool { !stays }
+/// What a setting says of the readers of a renamed object (`readers_follow`): `object` follows the object a reader reads
+/// through renames, `name` stays on the name it reads. Stored as the about key `binding` of a view, as the statement's
+/// option of a RENAME, and as the database's default under the plain key `binding`.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Binding {
+    Object,
+    Name,
+}
+
+impl Binding {
+    /// The words a setting takes, in the order of the variants.
+    pub const WORDS: &'static [&'static str] = &["object", "name"];
+
+    /// The setting a word says (22023 for another word, naming the two).
+    pub(crate) fn parse(word: &str) -> Result<Binding> {
+        match Self::WORDS.iter().position(|w| *w == word) {
+            Some(i) => Ok([Binding::Object, Binding::Name][i]),
+            None => Err(crate::codes::coded("22023", format!("binding is {}, not '{word}'", Self::WORDS.iter().map(|w| format!("'{w}'")).collect::<Vec<_>>().join(" or ")))),
+        }
+    }
+
+    /// The setting an about's `binding` key holds, if it holds one.
+    pub(crate) fn of(about: &crate::store::About) -> Option<Binding> { about.get("binding")?.as_str().and_then(|w| Self::parse(w).ok()) }
+}
+
+/// Do a rename's readers (plain views) and grants follow it? The first setting given decides, the most specific first: the
+/// reader's own (`reader`), the RENAME statement's (`statement`), the database's default (`database`); with none, a rename
+/// follows unless its name `stays` (another rename or a table the transaction makes takes it: `staying`, or it runs at once
+/// in a transaction). Any setting given replaces the built-in rule entirely.
+pub(crate) fn readers_follow(reader: Option<Binding>, statement: Option<Binding>, database: Option<Binding>, stays: bool) -> bool {
+    match reader.or(statement).or(database) {
+        Some(setting) => setting == Binding::Object,
+        None => !stays,
+    }
+}
 
 /// The `from` names of `renames` that stay: another rename takes the name, or the transaction makes a table under it (dbt's
 /// rename-and-replace: readers and grants stay on the name, which reads whatever takes it).
@@ -3530,6 +3563,39 @@ fn reads(lake: &Lake, sql: &str, t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `readers_follow`: each setting beats the ones after it (the reader's, the statement's, the database's), and with none the
+    /// built-in rule holds: a rename follows unless its name stays. Any setting replaces the rule.
+    #[test]
+    fn readers_follow_takes_the_most_specific_setting() {
+        use Binding::{Name as N, Object as O};
+        let f = readers_follow;
+        assert!(f(None, None, None, false), "the built-in rule: a rename's readers follow");
+        assert!(!f(None, None, None, true), "the built-in rule: a name that stays keeps its readers");
+        assert!(f(None, None, Some(O), true), "the database's setting replaces the rule");
+        assert!(!f(None, None, Some(N), false), "the database's setting replaces the rule");
+        assert!(f(None, Some(O), Some(N), false), "the statement beats the database");
+        assert!(!f(None, Some(N), Some(O), false), "the statement beats the database");
+        assert!(f(None, Some(O), None, true), "the statement replaces the rule");
+        assert!(!f(None, Some(N), None, false), "the statement replaces the rule");
+        assert!(!f(Some(N), Some(O), Some(O), false), "the reader's own beats the statement and the database");
+        assert!(f(Some(O), Some(N), Some(N), true), "the reader's own beats the statement and the database");
+        assert!(f(Some(O), None, None, true), "the reader's own replaces the rule");
+        assert!(!f(Some(N), None, None, false), "the reader's own replaces the rule");
+    }
+
+    /// A setting is the word `object` or `name`; another word is 22023 naming the two, and an about's `binding` key reads so.
+    #[test]
+    fn a_binding_is_one_of_two_words() {
+        assert_eq!(Binding::parse("object").unwrap(), Binding::Object);
+        assert_eq!(Binding::parse("name").unwrap(), Binding::Name);
+        let e = Binding::parse("maybe").unwrap_err();
+        assert_eq!(crate::codes::of(&e), "22023");
+        assert_eq!(format!("{e:#}"), "binding is 'object' or 'name', not 'maybe'");
+        let about: crate::store::About = [("binding".to_string(), serde_json::json!("name"))].into();
+        assert_eq!(Binding::of(&about), Some(Binding::Name));
+        assert_eq!(Binding::of(&Default::default()), None);
+    }
 
     /// A `dep/` key splits at its name's end (`folder_part` escapes the `/` in a name, so the first one is the end) and its entry
     /// is the rest, whatever `/`s it holds; a name `folder_part` escapes comes back as it was, `%` and `%fn` and all, and the bare
