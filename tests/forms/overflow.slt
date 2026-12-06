@@ -10,8 +10,9 @@ INSERT INTO o VALUES (9223372036854775807, 2147483647), (1, 1)
 statement error 22003
 SELECT b + 1 FROM o
 
+# (an INT times an INT: `i * 2` is a BIGINT, a whole literal being one)
 statement error 22003
-SELECT i * 2 FROM o
+SELECT i * i FROM o
 
 statement error 22003
 SELECT b FROM o WHERE -b - 2 < 0

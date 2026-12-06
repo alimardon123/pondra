@@ -7,7 +7,9 @@
 //! (`sparksql::sums` is Spark's, in Spark's words).
 use datafusion::arrow::array::{new_null_array, Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Decimal128Array, Int64Array, PrimitiveArray};
 use datafusion::arrow::buffer::NullBuffer;
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type};
+use datafusion::arrow::compute::kernels::numeric;
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, Schema};
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{DFSchema, Result, ScalarValue};
@@ -18,7 +20,11 @@ use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Documentation, EmitTo, Expr, ExprSchemable, GroupsAccumulator, LogicalPlan, Operator,
     ReversedUDAF, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, SetMonotonicity, Signature, StatisticsArgs, Volatility,
 };
+use datafusion::logical_expr::interval_arithmetic::Interval;
+use datafusion::logical_expr::sort_properties::ExprProperties;
+use datafusion::logical_expr::statistics::Distribution;
 use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
+use datafusion::physical_expr_common::datum::apply;
 use datafusion::physical_expr::expressions::BinaryExpr;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -60,10 +66,102 @@ pub(crate) fn checked(e: &Arc<dyn PhysicalExpr>) -> Result<Transformed<Arc<dyn P
     Arc::clone(e).transform_up(|x| match x.downcast_ref::<BinaryExpr>() {
         Some(b) if matches!(b.op(), Operator::Plus | Operator::Minus | Operator::Multiply) => {
             let b = BinaryExpr::new(Arc::clone(b.left()), *b.op(), Arc::clone(b.right())).with_fail_on_overflow(true);
-            Ok(Transformed::yes(Arc::new(b) as Arc<dyn PhysicalExpr>))
+            Ok(Transformed::yes(Arc::new(Fast(b)) as Arc<dyn PhysicalExpr>))
         }
         _ => Ok(Transformed::no(x)),
     })
+}
+
+/// A checked `+`, `-` or `*` (DataFusion's `BinaryExpr`, `fail_on_overflow`), BIGINTs' as fast as a wrapping one: each
+/// answer and whether it overflowed in one loop the compiler vectorizes, where DataFusion's checked kernels take six times
+/// a wrapping one's time (a `Result` a value). Only where one overflowed (or a value under a NULL did) do they decide.
+/// Its bounds, statistics and orderings are the `BinaryExpr`'s, which other rules read.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Fast(BinaryExpr);
+
+impl std::fmt::Display for Fast {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl PhysicalExpr for Fast {
+    fn data_type(&self, schema: &Schema) -> Result<DataType> {
+        self.0.data_type(schema)
+    }
+    fn nullable(&self, schema: &Schema) -> Result<bool> {
+        self.0.nullable(schema)
+    }
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        let (l, r) = (self.0.left(), self.0.right());
+        if l.data_type(batch.schema_ref())? != DataType::Int64 || r.data_type(batch.schema_ref())? != DataType::Int64 {
+            return self.0.evaluate(batch);
+        }
+        let (l, r) = (l.evaluate(batch)?, r.evaluate(batch)?);
+        let fast = match self.0.op() {
+            Operator::Plus => bigints(&l, &r, i64::overflowing_add),
+            Operator::Minus => bigints(&l, &r, i64::overflowing_sub),
+            _ => bigints(&l, &r, i64::overflowing_mul),
+        };
+        match (fast, self.0.op()) {
+            (Some(answer), _) => Ok(answer),
+            (None, Operator::Plus) => apply(&l, &r, numeric::add),
+            (None, Operator::Minus) => apply(&l, &r, numeric::sub),
+            (None, _) => apply(&l, &r, numeric::mul),
+        }
+    }
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        self.0.children()
+    }
+    fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn PhysicalExpr>>) -> Result<Arc<dyn PhysicalExpr>> {
+        let [l, r]: [Arc<dyn PhysicalExpr>; 2] = children.try_into().map_err(|_| datafusion::common::DataFusionError::Internal("a binary expression has two children".into()))?;
+        Ok(Arc::new(Fast(BinaryExpr::new(l, *self.0.op(), r).with_fail_on_overflow(true))))
+    }
+    fn evaluate_bounds(&self, children: &[&Interval]) -> Result<Interval> {
+        self.0.evaluate_bounds(children)
+    }
+    fn propagate_constraints(&self, interval: &Interval, children: &[&Interval]) -> Result<Option<Vec<Interval>>> {
+        self.0.propagate_constraints(interval, children)
+    }
+    fn evaluate_statistics(&self, children: &[&Distribution]) -> Result<Distribution> {
+        self.0.evaluate_statistics(children)
+    }
+    fn propagate_statistics(&self, parent: &Distribution, children: &[&Distribution]) -> Result<Option<Vec<Distribution>>> {
+        self.0.propagate_statistics(parent, children)
+    }
+    fn get_properties(&self, children: &[ExprProperties]) -> Result<ExprProperties> {
+        self.0.get_properties(children)
+    }
+    fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt_sql(f)
+    }
+}
+
+/// `f` of two BIGINT sides (a column's, or a constant's on one side), or None where any overflowed (a value under a NULL
+/// too) or both are constants, for DataFusion's checked kernel to decide.
+fn bigints(l: &ColumnarValue, r: &ColumnarValue, f: impl Fn(i64, i64) -> (i64, bool)) -> Option<ColumnarValue> {
+    let mut over = false;
+    let mut each = |x: i64, y: i64| {
+        let (v, o) = f(x, y);
+        over |= o;
+        v
+    };
+    let (values, nulls): (Vec<i64>, _) = match (l, r) {
+        (ColumnarValue::Array(a), ColumnarValue::Array(b)) => {
+            let (a, b) = (a.as_primitive::<Int64Type>(), b.as_primitive::<Int64Type>());
+            (a.values().iter().zip(b.values()).map(|(&x, &y)| each(x, y)).collect(), NullBuffer::union(a.nulls(), b.nulls()))
+        }
+        (ColumnarValue::Array(a), ColumnarValue::Scalar(ScalarValue::Int64(Some(y)))) => {
+            let a = a.as_primitive::<Int64Type>();
+            (a.values().iter().map(|&x| each(x, *y)).collect(), a.nulls().cloned())
+        }
+        (ColumnarValue::Scalar(ScalarValue::Int64(Some(x))), ColumnarValue::Array(b)) => {
+            let b = b.as_primitive::<Int64Type>();
+            (b.values().iter().map(|&y| each(*x, y)).collect(), b.nulls().cloned())
+        }
+        _ => return None,
+    };
+    (!over).then(|| ColumnarValue::Array(Arc::new(Int64Array::new(values.into(), nulls))))
 }
 
 /// Each of `es` checked, and whether any had arithmetic to check.
@@ -392,9 +490,10 @@ impl Total {
         let n = (xs.len() - xs.null_count()) as u64;
         let part: i128 = match xs.data_type() {
             DataType::Decimal128(..) => each(xs.as_primitive::<Decimal128Type>(), None).flatten().sum(),
-            _ => match datafusion::arrow::compute::sum_checked(xs.as_primitive::<Int64Type>()) {
-                Ok(part) => part.unwrap_or(0).into(), // (the common case: no batch past BIGINT's range on its own)
-                Err(_) => each(xs.as_primitive::<Int64Type>(), None).flatten().sum(),
+            _ => match xs.as_primitive::<Int64Type>() {
+                // (the common case, in half the time of arrow's `sum_checked`, whose `Result` a value doesn't vectorize)
+                xs if xs.null_count() == 0 => xs.values().iter().map(|&x| i128::from(x)).sum(),
+                xs => each(xs, None).flatten().sum(),
             },
         };
         self.sum += sign * part;
@@ -516,9 +615,10 @@ mod tests {
         let big = "(VALUES (CAST(9223372036854775807 AS BIGINT), CAST(2147483647 AS INT), 1)) v(x, i, k)";
         for sql in [
             format!("SELECT x + 1 FROM {big}"),
+            format!("SELECT -2 - x FROM {big}"),
             format!("SELECT x * 2 FROM {big}"),
             format!("SELECT -x - 2 FROM {big}"),
-            format!("SELECT i + 1 FROM {big}"),
+            format!("SELECT i + i FROM {big}"), // (an INT and an INT; `i + 1` is a BIGINT here, as a whole literal is one)
             format!("SELECT k FROM {big} WHERE x + k > 0"),
             format!("SELECT k FROM {big} ORDER BY x + k"),
             format!("SELECT k + x, count(*) FROM {big} GROUP BY k + x"),
@@ -547,6 +647,9 @@ mod tests {
         ] {
             assert_eq!(rows(&ctx, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")), vec![want.to_string()], "{sql}");
         }
+        // (a BIGINT's column against a column, a constant either side, and a NULL: each row's own answer)
+        let sql = "SELECT x + k, x - 1, 5 * k, x * NULL FROM (VALUES (1, NULL), (NULL, 2), (-9223372036854775807, 4)) v(x, k)";
+        assert_eq!(rows(&ctx, sql).await.unwrap(), ["NULL,0,NULL,NULL", "NULL,NULL,10,NULL", "-9223372036854775803,-9223372036854775808,20,NULL"]);
     }
 
     /// What checking costs: the same sums and products with DataFusion's wrapping ones (its `sum`, no `checked_arithmetic`)
@@ -560,14 +663,14 @@ mod tests {
         wrapping.register_udaf(datafusion::functions_aggregate::sum::sum_udaf().as_ref().clone());
         let mut queries = vec![
             "SELECT sum(value * 3 + 1), sum(value - 7) FROM range(100000000)",
+            "SELECT sum(value), sum(-value) FROM range(100000000)",
+            "SELECT max(value * 3 + 1), min(value - 7) FROM range(100000000)",
             "SELECT value % 1000 AS k, sum(value * 2) FROM range(100000000) GROUP BY k ORDER BY k LIMIT 1",
             "SELECT sum(CAST(value AS DECIMAL(15, 2)) * (1 - CAST(0.05 AS DECIMAL(15, 2))) * (1 + CAST(0.08 AS DECIMAL(15, 2)))) FROM range(20000000)",
         ];
         if let Ok(path) = std::env::var("LINEITEM") {
             // (TPC-H's q1 too, over a lineitem in Parquet: `LINEITEM=lineitem.parquet`)
-            for ctx in [&checked, &wrapping] {
-                ctx.register_parquet("lineitem", &path, Default::default()).await.unwrap();
-            }
+            checked.register_parquet("lineitem", &path, Default::default()).await.unwrap(); // (the wrapping session shares its catalog)
             queries.push("SELECT l_returnflag, l_linestatus, sum(l_quantity), sum(l_extendedprice), sum(l_extendedprice * (1 - l_discount)), \
                 sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)), avg(l_quantity), avg(l_extendedprice), avg(l_discount), count(*) FROM lineitem \
                 WHERE l_shipdate <= DATE '1998-12-01' - INTERVAL '90' DAY GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus");
