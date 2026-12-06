@@ -2225,6 +2225,37 @@ mod tests {
         .await;
     }
 
+    /// Consumers at one offset share one fetch step (`kafka::Fetched`): two asking at once are answered from one read, with
+    /// the same bytes, and a table dropped and made again under its name gives none of the old rows.
+    #[tokio::test(start_paused = true)]
+    async fn kafka_consumers_at_one_offset_share_a_step() {
+        use crate::auth::Principal;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            for sql in ["CREATE TABLE t (a BIGINT)", "INSERT INTO t VALUES (1), (2), (3)"] {
+                run(sql).await.unwrap();
+            }
+            let token = Principal::token(crate::auth::Role::Read);
+            let wait = std::time::Duration::from_secs(1);
+            let kept = Default::default(); // (a connection's last fetch's steps: held while it is)
+            let first = crate::kafka::fetch_held(&app, &token, "t", 0, wait, std::sync::Arc::clone(&kept)).await.unwrap();
+            let second = crate::kafka::fetch_one(&app, &token, "t", 0, wait).await.unwrap();
+            assert!(!first.is_empty() && first == second, "two asking at one offset get the same rows");
+            let fetched = app.lake.state::<crate::kafka::Fetched>().unwrap();
+            assert_eq!(fetched.1.load(std::sync::atomic::Ordering::Relaxed), 1, "the step is read once");
+            assert!(crate::ledger::Charged::held(&*fetched) > 0, "the step held for the connection is charged");
+            drop(kept);
+            run("DROP TABLE t").await.unwrap();
+            run("CREATE TABLE t (a BIGINT)").await.unwrap();
+            let again = crate::kafka::fetch_one(&app, &token, "t", 0, wait).await.unwrap();
+            assert!(again.ends_with(&0i32.to_be_bytes()), "none of the dropped table's rows");
+            marks.abort();
+        })
+        .await;
+    }
+
     /// The write-set rule (designs/redesign/redesign.md §4, step 5 piece 10e): a statement reads and writes the catalog
     /// records of what it names, not of every table. Among 2,000 tables, each reads and writes fewer than 50. (Here, with
     /// the node: a test in `write` may not start one, a floor below.)

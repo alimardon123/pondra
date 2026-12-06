@@ -100,7 +100,7 @@ impl<V: Clone + Send + Sync + 'static> Shared<V> {
     }
 
     /// The bytes the steps followers hold now keep.
-    fn held(&self) -> usize {
+    pub(crate) fn held(&self) -> usize {
         let steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
         steps.values().filter_map(|s| s.upgrade()?.get().map(|(_, n)| *n)).sum()
     }
