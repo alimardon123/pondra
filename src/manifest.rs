@@ -398,7 +398,8 @@ pub async fn unseal(lake: &Lake, table: &str, meta: &mut TableMeta, mut list: Ve
     let now = crate::log::now_ms();
     for i in which.iter().rev() {
         let m = list.remove(*i);
-        meta.files.extend(files(lake, &m).await?);
+        // (one sealed before the lake stamped is back as one put there before then: since 1, not this commit, `stamps::stamp`)
+        meta.files.extend(files(lake, &m).await?.into_iter().map(|f| DataFile { since: f.since.max(1), ..f }));
         meta.garbage.push((m.path, now));
     }
     let old = meta.sealed.take();
