@@ -3440,14 +3440,18 @@ struct Touched {
 }
 
 impl Touched {
-    /// Notes commit `id`: `t` as `tables_changed` says it (None: anything else changed).
-    fn note(&mut self, id: u64, t: Option<BTreeMap<String, bool>>) {
+    /// Notes commit `id`: `t` as `tables_changed` says it (None: anything else changed). A quiet commit (`quiet`: no read sees
+    /// it, a round's marks moved and segments let go) changes the entries it puts and nothing a read sees: no rows, no `rest`.
+    fn note(&mut self, id: u64, t: Option<BTreeMap<String, bool>>, quiet: bool) {
         match t {
+            None if quiet => {}
             None => self.rest = self.rest.max(id),
             Some(t) => {
                 for (name, entry) in t {
                     let e = self.tables.entry(name).or_default();
-                    e.1 = e.1.max(id);
+                    if !quiet {
+                        e.1 = e.1.max(id);
+                    }
                     if entry {
                         e.0 = e.0.max(id);
                     }
@@ -3984,8 +3988,9 @@ impl Catalog {
         }
         self.streamed.fetch_max(d.id, Relaxed);
         // (every commit, quiet or not: a marked one may put a table's entry, which `quiet` lets pass, and `seen` keeps by it)
-        self.touched.lock().unwrap().note(d.id, tables);
-        if !quiet(d) {
+        let quiet = quiet(d);
+        self.touched.lock().unwrap().note(d.id, tables, quiet);
+        if !quiet {
             self.loud.fetch_max(d.id, Relaxed);
         }
         if moves_rights(self.marks, d) {
@@ -5344,8 +5349,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// A kept answer's stamp (`seen`, `still`) holds until what it read changes: a commit to another table, or a table's
-    /// rows where it read only the entry, keeps it; a view, a table's entry, or a commit that never arrived (the gap) doesn't.
+    /// A kept answer's stamp (`seen`, `still`) holds until what it read changes: a commit to another table, a table's rows
+    /// where it read only the entry, or a quiet commit where it read the rows, keeps it; a view, a table's entry, or a commit
+    /// that never arrived (the gap) doesn't.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stamp_holds_until_what_it_read_changes() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-stamp-{}", uuid::Uuid::new_v4()));
@@ -5369,6 +5375,12 @@ pub(crate) mod tests {
         let at = writer.cat.version().expect("a leader's version");
         writer.cat.commit(vec![("s/5".into(), seg("a"))], &[]).await?;
         assert!(writer.cat.seen(["a".to_string()], Part::Rows, at).is_none(), "a commit to a after the version it was made at: not kept");
+        // A quiet commit (a round's marks moved, a segment let go: tier.rs) puts a's entry and changes no rows a read sees.
+        let at = writer.cat.version().expect("a leader's version");
+        let (rows, entry) = (writer.cat.seen(["a".to_string()], Part::Rows, at).expect("read at its version"), writer.cat.seen(["a".to_string()], Part::Entries, at).expect("read at its version"));
+        writer.cat.commit(vec![("t/a".into(), b"3".to_vec()), (QUIET.into(), json(&true))], &["s/5".into()]).await?;
+        assert!(writer.cat.still(&rows), "a quiet commit keeps what read a's rows");
+        assert!(!writer.cat.still(&entry), "and not what read its entry");
         writer.cat.checkpoint().await?; // (a reader's view sees only what is flushed)
         let reader = Lake::open(dir.to_str().unwrap(), false, true, crate::node_state::NodeState::unhosted()).await?;
         let at = reader.cat.version().expect("a streamed reader holds the whole catalog");
