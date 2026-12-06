@@ -94,6 +94,12 @@ SELECT 'pq' GLOB 'p*', 'pq' GLOB 'P*', 'a*' GLOB 'a\*', 'ab' GLOB 'a\*', 'abc' G
 ----
 true false true false true
 
+# A class reads &, ~ and a nested [ as characters, as DuckDB 2.0 does (12-06 audit L16)
+query BBBB
+SELECT '&' GLOB '[a&&b]', 'x' GLOB '[a&&b]', 'b' GLOB '[a~~b]', '[' GLOB '[a[]'
+----
+true false true true
+
 statement ok
 CREATE TABLE tsp (x INT)
 
@@ -201,6 +207,17 @@ SELECT COLUMNS(c -> length(c) <> 3) FROM sp
 
 statement error 0A000 reads md5
 SELECT COLUMNS(c -> md5(c) = 'x') FROM sp
+
+# a lambda's SIMILAR TO matches the whole name, as DuckDB 2.0 answers it: 'id' takes id, not idx (12-06 audit M2)
+query I
+SELECT COLUMNS(c -> c SIMILAR TO 'id') FROM sp
+----
+1
+
+query IT
+SELECT COLUMNS(c -> c SIMILAR TO 'id|name') FROM sp
+----
+1 a
 
 query TI
 SELECT CAST(TRY(CAST('x' AS INTEGER)) AS VARCHAR) AS a, TRY(CAST('3' AS INTEGER)) AS b
@@ -729,6 +746,15 @@ SELECT regexp_extract_all('abc', 'a', 1)
 statement error 22023 Unrecognized Regex option e
 SELECT regexp_extract_all('abc', 'a', 0, 'e')
 
+# DuckDB 2.0's options: s lets . take a newline; m, n and p change nothing; g is regexp_replace's (12-06 audit L15)
+query III
+SELECT len(regexp_extract_all('a' || chr(10) || 'b', 'a.b', 0, 's')), len(regexp_extract_all('a' || chr(10) || 'b', 'a.b', 0, 'm')), len(regexp_extract_all('a' || chr(10) || 'b', 'a.b', 0, 'p'))
+----
+1 0 0
+
+statement error 22023 Option 'g' (global replace) is only valid for regexp_replace
+SELECT regexp_extract_all('abc', 'a', 0, 'g')
+
 query RR
 SELECT round(jaro_similarity('martha', 'marhta'), 6), round(jaro_winkler_similarity('martha', 'marhta'), 6)
 ----
@@ -787,6 +813,12 @@ query TTTT
 SELECT formatreadabledecimalsize(-1500), formatreadabledecimalsize(1000000000000), formatreadabledecimalsize(9223372036854775807), format_bytes(NULL)
 ----
 -1.5 kB 1.0 TB 9223.3 PB NULL
+
+# the tenth floors, from the KiB count: DuckDB 2.0's answers (12-06 audit L15)
+query TTT
+SELECT format_bytes(1258292), format_bytes(1572863), format_bytes(2097151)
+----
+1.1 MiB 1.4 MiB 1.9 MiB
 
 query TTTTT
 SELECT to_base(10, 2), to_base(255, 16), to_base(5, 2, 8), to_base(0, 36), to_base(35, 36)
@@ -927,3 +959,30 @@ query II
 SELECT unnest({'a': 1, 'b': 2})
 ----
 1 2
+
+# DuckDB's #n in GROUP BY is the FROM's column, as in the list; in ORDER BY it is the list's item, as ORDER BY n (12-06 audit L12)
+statement ok
+CREATE TABLE np_t (k INT, s TEXT)
+
+statement ok
+INSERT INTO np_t VALUES (1, 'x'), (2, 'y'), (1, 'z')
+
+query II
+SELECT #1, count(*) FROM np_t GROUP BY #1 ORDER BY #1
+----
+1 2
+2 1
+
+query IT
+SELECT k, s FROM np_t ORDER BY #2 DESC, #1
+----
+1 z
+2 y
+1 x
+
+query TI
+SELECT #2, count(*) FROM np_t GROUP BY #2 ORDER BY #1
+----
+x 1
+y 1
+z 1

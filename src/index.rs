@@ -423,8 +423,7 @@ pub(crate) async fn followed(lake: &Lake, moves: &[(&str, Option<&str>)], entrie
             }
             None => {}
         }
-        let lacks = entries.iter().find(|(n, _)| *n == i.table).is_some_and(|(_, m)| i.columns().iter().any(|c| !m.live().any(|(s, _, _)| s == c)));
-        if lacks {
+        if i.columns().iter().any(|c| crate::objects::lacks(entries, &i.table, c)) {
             put.retain(|(p, _)| *p != k);
             gone.push(k);
         }

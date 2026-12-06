@@ -1683,4 +1683,32 @@ mod tests {
             }
         }
     }
+
+    /// `spark_sum(DISTINCT x)` over BIGINTs is checked like `spark_sum(x)` (audit 12-06 L5): the distinct values raise 22003
+    /// with Spark's words where their sum is past a BIGINT (DataFusion's would wrap), in a window's frame and beside another
+    /// DISTINCT too; a sum that fits is the number; none is NULL.
+    #[tokio::test]
+    async fn spark_s_distinct_sum_raises_where_a_bigint_overflows() {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        for sql in [
+            "SELECT spark_sum(DISTINCT x) FROM (VALUES (9223372036854775807), (1), (1)) AS t(x)",
+            "SELECT spark_sum(DISTINCT x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (9223372036854775807, 1), (1, 2)) AS t(x, y) ORDER BY y DESC",
+            // (beside another DISTINCT, the plan keeps the distinct sum: a lone one becomes a sum over a GROUP BY, `Total`)
+            "SELECT spark_sum(DISTINCT x), count(DISTINCT y) FROM (VALUES (9223372036854775807, 1), (1, 2), (1, 3)) AS t(x, y)",
+        ] {
+            let (code, text) = raised(&ctx, sql).await.unwrap_or_else(|| panic!("{sql} answers, where Spark's raises"));
+            assert_eq!(code, "22003", "{sql}: Spark's SQLSTATE");
+            assert!(text.contains("[ARITHMETIC_OVERFLOW] long overflow"), "{sql}: {text}");
+        }
+        for (sql, want) in [
+            ("SELECT spark_sum(DISTINCT x) FROM (VALUES (1), (1), (2)) AS t(x)", "3"),
+            ("SELECT spark_sum(DISTINCT x), count(DISTINCT y) FROM (VALUES (1, 1), (1, 2), (2, 2)) AS t(x, y)", "3"),
+            ("SELECT spark_sum(DISTINCT x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (2, 1), (2, 2), (5, 3)) AS t(x, y) ORDER BY y DESC", "7"),
+            ("SELECT spark_sum(DISTINCT x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (2, 1), (2, 2), (5, 3)) AS t(x, y) ORDER BY y LIMIT 2 OFFSET 1", "2"),
+            ("SELECT spark_sum(DISTINCT x) FROM (VALUES (CAST(NULL AS BIGINT)), (CAST(NULL AS BIGINT))) AS t(x)", "NULL"),
+            ("SELECT spark_sum(DISTINCT x) FROM (VALUES (CAST(1 AS BIGINT)), (CAST(1 AS BIGINT))) AS t(x) WHERE x > 5", "NULL"),
+        ] {
+            assert_eq!(text_of(&ctx, sql).await.unwrap(), want, "{sql}");
+        }
+    }
 }

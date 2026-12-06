@@ -2970,13 +2970,18 @@ def clients():
     py_refused = [_raises_text(lambda m=m: admin.at(**m)) for m in ({"version": "x"}, {"version": 2.5}, {"offset": -1})]
     js_index = "file://" + os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "js", "index.js"))
     js_code = "import { atQuery } from " + json.dumps(js_index) + "; const out = []; " \
-        "for (const m of [{ offset: 30 }, { version: 5 }, { version: 'x' }, { version: 2.5 }, { offset: -1 }]) { try { out.push(atQuery('SELECT 1', m).split('AT (')[1]); } catch (e) { out.push('refused: ' + e.message); } } " \
+        "for (const m of [{ offset: 30 }, { version: 5 }, { offset: 1e21 }, { version: 9007199254740993n }, { version: 'x' }, { version: 2.5 }, { offset: -1 }]) { try { out.push(atQuery('SELECT 1', m).split('AT (')[1]); } catch (e) { out.push('refused: ' + e.message); } } " \
         "console.log(JSON.stringify(out));"
     ran = subprocess.run(["node", "--input-type=module", "-e", js_code], capture_output=True, text=True, timeout=60) if shutil.which("node") else None
     js_said = json.loads(ran.stdout.strip().splitlines()[-1]) if ran and ran.returncode == 0 and ran.stdout.strip() else None
     checks["db.at: an offset is written as seconds back, and a version that is no whole number or an offset below 0 is refused, in Python and in JS (12-05 audit M10)"] = \
         all("version is a whole number" in t for t in py_refused[:2]) and "offset is seconds back" in py_refused[2] \
-        and bool(js_said) and js_said[:2] == ["OFFSET => -30) AS q", "VERSION => 5) AS q"] and all(t.startswith("refused: at(): ") for t in js_said[2:])
+        and bool(js_said) and js_said[:2] == ["OFFSET => -30) AS q", "VERSION => 5) AS q"] and all(t.startswith("refused: at(): ") for t in js_said[4:])
+    # (in digits however big: never `1e+21`, nor a version past 2^53 rounded, 12-06 audit L3)
+    from pondra.client import _at_clause
+    checks["db.at: a huge offset and a version past 2^53 are written in their digits, in Python and in JS (12-06 audit L3)"] = \
+        bool(js_said) and js_said[2:4] == ["OFFSET => -1000000000000000000000) AS q", "VERSION => 9007199254740993) AS q"] \
+        and [_at_clause(offset=1e21), _at_clause(version=9007199254740993), _at_clause(version="9007199254740993")] == ["OFFSET => -1000000000000000000000", "VERSION => 9007199254740993", "VERSION => 9007199254740993"]
     if not checks["db.at: an offset is written as seconds back, and a version that is no whole number or an offset below 0 is refused, in Python and in JS (12-05 audit M10)"]:
         print("db.at:", back, py_refused, js_said, ran and ran.stderr[-300:])
     a.kill(); b.kill()
@@ -14569,20 +14574,22 @@ def agent_branch():
             info["branch_went"] = went
             checks["bot's Postgres session, its branch dropped under it, is refused 3D000 saying its branch isn't attached, not read in main"] = \
                 went is not None and went[0] == "3D000" and "isn't attached here" in went[1]
-            exp = as_(boss, "ALTER ROLE agent WRITES TO BRANCH EXPIRING '3 seconds'")
+            exp = as_(boss, "ALTER ROLE agent WRITES TO BRANCH EXPIRING '10 seconds'")
             ins13 = as_(bot, "INSERT INTO t VALUES (8)")
             on13 = xs(bot)
-            # (kept from its last use, 12-05 audit M2: read each 2 s, past twice its 3 s, it keeps its 8)
+            # (kept from its last use, 12-05 audit M2: read each 3 s for 15 s, past its 10 s, it keeps its 8. A sign-in renews
+            # it once half its span is gone, so each read finds 4 s left at least: 3 s read each 2 s left 1, which a loaded
+            # runner's slow read went past, 12-06 #1312)
             kept13 = []
-            for _ in range(3):
-                time.sleep(2)
+            for _ in range(5):
+                time.sleep(3)
                 kept13.append(xs(bot))
             gone = until(lambda: "bot_agent" in branches(), False, 30)
             fresh = xs(bot)
             back = "bot_agent" in branches()
             info["expiring"] = {"alter": exp, "insert": ins13, "on_branch": on13, "kept": kept13, "gone": gone is False, "fresh": fresh, "listed_again": back}
-            checks["EXPIRING '3 seconds': bot's INSERT of 8 lands on its branch, which reads {1, 8}"] = not str(ins13).startswith("ERROR") and on13 == [1, 8]
-            checks["EXPIRING counts from its last use: bot's reads each 2 s for 6 s keep its branch, each reading {1, 8}"] = kept13 == [[1, 8]] * 3
+            checks["EXPIRING '10 seconds': bot's INSERT of 8 lands on its branch, which reads {1, 8}"] = not str(ins13).startswith("ERROR") and on13 == [1, 8]
+            checks["EXPIRING counts from its last use: bot's reads each 3 s for 15 s keep its branch, each reading {1, 8}"] = kept13 == [[1, 8]] * 5
             checks["EXPIRING: bot_agent is no longer listed by pondra.databases within 30 s of expiring"] = gone is False
             checks["EXPIRING: bot's next SELECT reads a fresh branch of main, {1}, and bot_agent is listed again"] = fresh == [1] and back
         except Exception as e:
@@ -23453,9 +23460,9 @@ def vectors():
 
 
 def remembered():
-    """The Postgres port answers a repeated query as HTTP does (`App::remembers`): the same text at the same
-    catalog version, from any connection, runs once (`pondra_queries_total`), and a commit makes the next one
-    run again with the new rows. Never what may answer otherwise: a transaction's reads (its own writes), now(),
+    """The Postgres port answers a repeated query as HTTP does (`App::remembers`): the same text, while nothing it reads
+    has changed, from any connection, runs once (`pondra_queries_total`), and a commit to a table it reads makes the next
+    one run again with the new rows. Never what may answer otherwise: a transaction's reads (its own writes), now(),
     random(), a temporary table, a session with a DataFusion setting. A user granted some tables has its answers
     remembered under what it may read: it is told a table another user's remembered answer read isn't there (it holds
     no privilege on it), a user granted fewer columns is refused, a REVOKE is another key; and its key lookups are answered of the columns it may
@@ -23497,6 +23504,15 @@ def remembered():
     before = ran()
     after = b.execute(Q).fetchall()
     checks["after a commit the next ask runs again, with the new row, as HTTP answers it"] = ran() - before == 1 and after[0][0] == 335 and q(Q) == [{"n": 335, "s": after[0][1]}]
+
+    # 2a. A commit to another table keeps the answer: nothing it reads has changed, so nothing runs (sqlp1205/R1).
+    q("CREATE TABLE r_u (id BIGINT)")
+    q("INSERT INTO r_u VALUES (1)")
+    time.sleep(0.3)  # (the audit log's line, 50 ms after the DDL: a commit no read sees)
+    before = ran()
+    kept = [c.execute(Q).fetchall() for c in (a, b)]
+    info["a commit to another table: runs"] = ran() - before
+    checks["a commit to another table keeps the answer: no run, the same answer as before it"] = ran() - before == 0 and kept == [after, after]
 
     # 2b. One results cache for every door: an answer HTTP's Arrow kept is the port's, and the port's is HTTP's Arrow's.
     Q2, Q3 = "SELECT count(*) AS n FROM r_t WHERE id % 3 = 2", "SELECT count(*) AS n FROM r_t WHERE id % 3 = 0"

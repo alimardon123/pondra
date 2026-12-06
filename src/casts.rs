@@ -391,7 +391,7 @@ impl<'a> Writer<'a> {
         let a = self.array;
         match &self.kind {
             Kind::Leaf(f) => {
-                let text = f.value(i).try_to_string()?;
+                let text = leaf_text(a, f.value(i).try_to_string()?);
                 if quotes_needed(&text) {
                     quoted(&text, s);
                 } else {
@@ -450,6 +450,32 @@ impl<'a> Writer<'a> {
         }
         Ok(())
     }
+}
+
+/// A leaf's text as DuckDB 2.0 writes it inside a list, a struct or a map (12-06 audit L17): a timestamp with a space between
+/// its date and its time, and a time's or timestamp's fraction with only the digits it has (`.5`, not `.500`), as DuckDB
+/// writes `['2024-01-02 03:04:05.5']`. The quotes a colon brings come from `quotes_needed`, as they did. Other leaves are as
+/// Arrow writes them.
+fn leaf_text(a: &dyn Array, text: String) -> String {
+    let stamp = matches!(a.data_type(), DataType::Timestamp(..));
+    if !stamp && !matches!(a.data_type(), DataType::Time32(_) | DataType::Time64(_)) {
+        return text;
+    }
+    let mut text = match stamp {
+        true => text.replacen('T', " ", 1),
+        false => text,
+    };
+    if let Some(dot) = text.find('.') {
+        let frac = &text[dot + 1..];
+        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
+        let kept = frac[..digits].trim_end_matches('0');
+        let rest = &frac[digits..];
+        text = match kept.is_empty() {
+            true => format!("{}{rest}", &text[..dot]),
+            false => format!("{}.{kept}{rest}", &text[..dot]),
+        };
+    }
+    text
 }
 
 /// Does a value's text inside a list, a struct or a map need quotes to be read back as itself (DuckDB's rule).
@@ -820,6 +846,9 @@ mod tests {
             ("SELECT TRY_CAST(named_struct('it''s', [1]) AS VARCHAR)", r"{'it\'s': [1]}"),
             ("SELECT map(['k', 'a,b'], [1, NULL])::text", "{k=1, 'a,b'=NULL}"),
             ("SELECT CAST(NULL AS INT[])::text", "NULL"),
+            // (a timestamp inside: a space between date and time, and only the fraction's digits, as DuckDB 2.0 writes them, 12-06 audit L17)
+            ("SELECT [TIMESTAMP '2024-01-02 03:04:05']::text", "['2024-01-02 03:04:05']"),
+            ("SELECT named_struct('a', TIMESTAMP '2024-01-02 03:04:05.5')::text", "{'a': '2024-01-02 03:04:05.5'}"),
         ] {
             let batches = ctx.sql(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
             let c = batches[0].column(0);
