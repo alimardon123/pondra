@@ -6723,9 +6723,10 @@ def columns():
         "a clash": _raises(lambda: q("ALTER TABLE events RENAME COLUMN user TO id")),
         "a system column": _raises(lambda: q("ALTER TABLE events RENAME COLUMN _row_id TO r")),
     }
-    # A column a view reads: refused by name with Postgres's codes (a type change and a rename 0A000, a drop 2BP01).
+    # A column a view reads: refused by name with Postgres's codes (a type change and a rename 0A000, a drop 2BP01). The view
+    # is `SELECT *`: a rename carries a view that names the column plainly (M14a), so this one stays a view it can't carry.
     q("CREATE TABLE typed (c INT, d VARCHAR)")
-    q("CREATE VIEW typed_v AS SELECT c, d FROM typed")
+    q("CREATE VIEW typed_v AS SELECT * FROM typed")
     def refusal(stmt):  # (status, SQLSTATE, message) of a statement refused over HTTP
         status, head, text = reply(A.port, "POST", "/sql", stmt.encode())
         return status, head.get("x-pondra-sqlstate"), text

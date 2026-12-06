@@ -383,7 +383,8 @@ impl Alter {
             Alter::Drop { if_exists, .. } => Change::Drop { if_exists: *if_exists },
             Alter::Type { sql_type, .. } => Change::Type(sql_type.clone()),
         };
-        Ok(crate::ddl::column_changed(lake, name, m, self.column(), change).await?.map(|_| Default::default()))
+        // (`false`: a kept RENAME refuses while a view names the column; `ddl_now` at once carries such views: `alter_column`)
+        Ok(crate::ddl::column_changed(lake, name, m, self.column(), change, false).await?.map(|_| Default::default()))
     }
 
     /// A column's ALTER as a transaction keeps it, for the kinds it keeps (not SET NOT NULL: T3c).

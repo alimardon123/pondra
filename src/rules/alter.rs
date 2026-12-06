@@ -2,7 +2,7 @@
 //! (`ddl::alter_column`, `write::alter_spec`), reading the statement and naming its faults here. Every form is a node's
 //! member (a page too, ADR-072), so every form says the same thing.
 use crate::text::ident;
-use datafusion::sql::sqlparser::ast;
+use datafusion::sql::sqlparser::{ast, tokenizer::Span};
 use std::ops::ControlFlow;
 
 /// Is `e` NULL, through parentheses and casts? `DEFAULT NULL` is no default.
@@ -197,6 +197,197 @@ impl ast::Visitor for Reads<'_> {
 /// `Break` when `hit`: a walk for `reads_column` ends at its first hit.
 fn stop(hit: bool) -> ControlFlow<()> {
     if hit { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+}
+
+/// A view's query `sql` once column `from` of the table `is` names (`is(name)`: a relation name as written, true for the
+/// renamed table) is renamed `to`, as written: each reference changed where it stands, comments, spacing and the rest kept.
+/// A select item that is the bare column (`c`, `t.c`) keeps its output name (`to AS from`), so the view's columns stay.
+/// Some(sql) unchanged where it names neither. None where it can't tell, so the RENAME refuses: a query that isn't one
+/// SELECT of plain tables (a subquery, a CTE, a set operation, UNNEST or a table function, LATERAL, a nested join), a join
+/// that is NATURAL or USING either name, `by_position`, a wildcard item, an unqualified `to` anywhere or `q.to` on the
+/// renamed table, an unqualified `from` while FROM holds another relation too, `from` in a struct's field (`c.f`), a field
+/// access chain or a lambda naming it, a function with no parentheses named `from`, an alias of `from` or `to` on anything
+/// but the column `from` (ORDER BY resolves aliases first), and an unnamed item naming `from` that isn't the bare column
+/// (`upper(c)`: its output name would change).
+pub fn column_renamed(sql: &str, is: &dyn Fn(&str) -> bool, from: &str, to: &str) -> Option<String> {
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [ast::Statement::Query(q)] = statements.as_slice() else { return None };
+    let ast::SetExpr::Select(s) = q.body.as_ref() else { return None };
+    let mut queries = Queries(0);
+    let _ = crate::walk::visit(&statements[0], &mut queries);
+    if queries.0 != 1 || by_position(sql) || s.projection.iter().any(|i| matches!(i, ast::SelectItem::Wildcard(_) | ast::SelectItem::QualifiedWildcard(..))) {
+        return None;
+    }
+    // (the FROM relations' names: the renamed table's (its alias, else its name's suffixes: `t`, `s.t`, …) and the others')
+    let (mut targets, mut others, mut relations) = (Vec::new(), Vec::new(), 0);
+    for t in &s.from {
+        for j in &t.joins {
+            match join_constraint(&j.join_operator) {
+                Some(ast::JoinConstraint::Natural) => return None,
+                Some(ast::JoinConstraint::Using(names)) if names.iter().any(|n| n.0.iter().any(|p| p.as_ident().is_some_and(|i| ident(i) == from || ident(i) == to))) => return None,
+                _ => {}
+            }
+        }
+        for f in std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)) {
+            let ast::TableFactor::Table { name, alias, args: None, .. } = f else { return None };
+            if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+                return None;
+            }
+            let names: Vec<String> = match alias {
+                Some(a) => vec![ident(&a.name)],
+                None => {
+                    let parts = name.0.iter().map(|p| p.as_ident().map(ident)).collect::<Option<Vec<_>>>()?;
+                    (0..parts.len()).map(|i| parts[i..].join(".")).collect()
+                }
+            };
+            relations += 1;
+            if is(&crate::text::object(name)) { targets.extend(names) } else { others.extend(names) }
+        }
+    }
+    if targets.is_empty() {
+        return Some(sql.to_string()); // (it reads no table `is` names, and no query but this one does)
+    }
+    // (an unnamed item that is the bare column keeps its output name: `c2 AS c`; one naming it otherwise would change it)
+    let mut bare = Vec::new();
+    for item in &s.projection {
+        match item {
+            ast::SelectItem::UnnamedExpr(e) => match bare_column(e, from) {
+                Some(column) => bare.push(column.span),
+                None if names_any(e, from) => return None,
+                None => {}
+            },
+            ast::SelectItem::ExprWithAlias { expr, alias } if [from, to].contains(&ident(alias).as_str()) && bare_column(expr, from).is_none() => return None,
+            ast::SelectItem::ExprWithAlias { .. } => {}
+            _ => return None,
+        }
+    }
+    let mut rename = Rename { from, to, targets: &targets, others: &others, relations, bare: &bare, edits: Vec::new() };
+    if crate::walk::visit(&statements[0], &mut rename).is_break() {
+        return None;
+    }
+    let at = crate::text::Offsets::of(sql);
+    let mut edits = rename.edits.into_iter().map(|(span, with)| at.range(span).map(|(a, b)| (a, b, with))).collect::<Option<Vec<_>>>()?;
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+    let mut out = sql.to_string();
+    for (a, b, with) in edits {
+        out.replace_range(a..b, &with);
+    }
+    Some(out)
+}
+
+/// The column `column` of an expression that is it bare: `c`, or `q.c` whose qualifier doesn't name it (`c.f` is a field).
+fn bare_column<'e>(e: &'e ast::Expr, column: &str) -> Option<&'e ast::Ident> {
+    match e {
+        ast::Expr::Identifier(i) if ident(i) == column => Some(i),
+        ast::Expr::CompoundIdentifier(parts) => {
+            let (last, qualifier) = parts.split_last()?;
+            (ident(last) == column && !qualifier.iter().any(|p| ident(p) == column)).then_some(last)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `e` names `column` anywhere: as an identifier, or as any part of a compound name.
+fn names_any(e: &ast::Expr, column: &str) -> bool {
+    crate::walk::visit_expressions(e, |x| match x {
+        ast::Expr::Identifier(i) if ident(i) == column => ControlFlow::Break(()),
+        ast::Expr::CompoundIdentifier(parts) if parts.iter().any(|p| ident(p) == column) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// How many queries a statement holds: the one it is, and each subquery and CTE in it.
+struct Queries(usize);
+
+impl ast::Visitor for Queries {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+        self.0 += 1;
+        ControlFlow::Continue(())
+    }
+}
+
+/// What `column_renamed` changes in one query, found by a walk of it: each reference to the column as its span and its
+/// new text, and a break where it can't tell.
+struct Rename<'a> {
+    from: &'a str,
+    to: &'a str,
+    /// The names the renamed table goes by in the query, and the other FROM relations' names.
+    targets: &'a [String],
+    others: &'a [String],
+    relations: usize,
+    /// The spans of the bare columns of unnamed items (`c` of `SELECT c`): renamed as `to AS from`.
+    bare: &'a [Span],
+    edits: Vec<(Span, String)>,
+}
+
+impl Rename<'_> {
+    fn rename(&mut self, at: Span) {
+        let with = match self.bare.contains(&at) {
+            true => format!("{} AS {}", crate::objects::ident(self.to), crate::objects::ident(self.from)),
+            false => crate::objects::ident(self.to),
+        };
+        self.edits.push((at, with));
+    }
+}
+
+impl ast::Visitor for Rename<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+        let refuse = match expr {
+            ast::Expr::Identifier(i) => return self.plain(i),
+            ast::Expr::CompoundIdentifier(parts) => return self.qualified(parts),
+            ast::Expr::Function(f) => matches!(f.args, ast::FunctionArguments::None) && crate::text::object(&f.name) == self.from,
+            ast::Expr::Lambda(_) => true,
+            ast::Expr::CompoundFieldAccess { .. } => names_any(expr, self.from),
+            _ => false,
+        };
+        stop(refuse)
+    }
+}
+
+impl Rename<'_> {
+    /// An unqualified name: `to` can't be told from the column, and `from` is the column only with one relation in FROM.
+    fn plain(&mut self, i: &ast::Ident) -> ControlFlow<()> {
+        let name = ident(i);
+        if name == self.to {
+            return ControlFlow::Break(());
+        }
+        if name == self.from {
+            if self.relations != 1 {
+                return ControlFlow::Break(());
+            }
+            self.rename(i.span);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// A name `q.c` (or `s.t.c`, a struct's `c.f` among them): the column when its qualifier names the renamed table.
+    fn qualified(&mut self, parts: &[ast::Ident]) -> ControlFlow<()> {
+        let Some((last, qualifier)) = parts.split_last() else { return ControlFlow::Continue(()) };
+        if qualifier.iter().any(|p| ident(p) == self.from) {
+            return ControlFlow::Break(()); // (a struct's field, or a field of one)
+        }
+        let qualifier = qualifier.iter().map(ident).collect::<Vec<_>>().join(".");
+        let (target, other) = (self.targets.contains(&qualifier), self.others.contains(&qualifier));
+        let name = ident(last);
+        if name == self.to && target {
+            return ControlFlow::Break(()); // (the renamed table's new name is its own already)
+        }
+        if name != self.from {
+            return ControlFlow::Continue(());
+        }
+        match (target, other) {
+            (true, false) => self.rename(last.span),
+            (false, true) => {} // (another relation's column)
+            _ => return ControlFlow::Break(()),
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Why `column` of view `name` (`kind`: VIEW or MATERIALIZED VIEW) can't move in its query, and the way that always
@@ -472,6 +663,32 @@ mod tests {
         assert!(check_reads("abs(t.m) < 3", "m"));
         assert!(!check_reads("nm > 0", "m"));
         assert!(!check_reads("'m' <> name", "m"));
+    }
+
+    #[test]
+    fn a_column_rename_rewrites_a_view_as_written() {
+        let t = |n: &str| n == "t";
+        let r = |sql: &str, from: &str, to: &str| super::column_renamed(sql, &t, from, to);
+        assert_eq!(r("SELECT c FROM t", "c", "c2").as_deref(), Some("SELECT c2 AS c FROM t"));
+        assert_eq!(r("SELECT c + 1 AS x FROM t WHERE c > 0 ORDER BY c", "c", "c2").as_deref(), Some("SELECT c2 + 1 AS x FROM t WHERE c2 > 0 ORDER BY c2"));
+        assert_eq!(r("SELECT /* the id */ c\nFROM t -- all", "c", "c2").as_deref(), Some("SELECT /* the id */ c2 AS c\nFROM t -- all"));
+        assert_eq!(r("SELECT t.c FROM t", "c", "c2").as_deref(), Some("SELECT t.c2 AS c FROM t"));
+        assert_eq!(r("SELECT x.c FROM t AS x", "c", "c2").as_deref(), Some("SELECT x.c2 AS c FROM t AS x"));
+        assert_eq!(r("SELECT t.c, u.d FROM t JOIN u ON t.id = u.id", "c", "c2").as_deref(), Some("SELECT t.c2 AS c, u.d FROM t JOIN u ON t.id = u.id"));
+        assert_eq!(r("SELECT u.c FROM t JOIN u ON t.id = u.id", "c", "c2").as_deref(), Some("SELECT u.c FROM t JOIN u ON t.id = u.id"));
+        assert_eq!(r("SELECT d FROM t", "c", "c2").as_deref(), Some("SELECT d FROM t"));
+        assert_eq!(r("SELECT \"C\" FROM t", "C", "c2").as_deref(), Some("SELECT c2 AS \"C\" FROM t"));
+        assert_eq!(r("SELECT \"C\" FROM t", "c", "c2").as_deref(), Some("SELECT \"C\" FROM t"));
+        assert_eq!(r("SELECT c FROM t", "c", "Order Id").as_deref(), Some("SELECT \"Order Id\" AS c FROM t"));
+        assert_eq!(r("SELECT c FROM t JOIN u ON t.id = u.id", "c", "c2"), None);
+        for sql in ["SELECT * FROM t", "SELECT c FROM t JOIN u USING (c)", "SELECT c FROM t NATURAL JOIN u", "SELECT id FROM t WHERE c IN (SELECT c FROM t)",
+            "WITH w AS (SELECT c FROM t) SELECT c FROM w", "SELECT c FROM t UNION ALL SELECT c FROM t", "SELECT upper(c) FROM t", "SELECT d AS c FROM t ORDER BY c",
+            "SELECT c2 FROM t", "SELECT c.f FROM t", "SELECT t.c.f FROM t", "SELECT c FROM t AS x(p, q)", "SELECT c FROM t, (SELECT 1 AS k) AS x"] {
+            assert_eq!(r(sql, "c", "c2"), None, "{sql}");
+        }
+        assert_eq!(r("SELECT current_date FROM t", "current_date", "d2"), None);
+        assert_eq!(r("SELECT x -> c FROM t", "c", "c2"), None);
+        assert_eq!(r("not sql (", "c", "c2"), None);
     }
 
     #[test]
