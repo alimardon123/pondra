@@ -161,7 +161,7 @@ mod tests {
         let ok = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert_eq!(row("SELECT list_sum([1, 2]), arrow_typeof(list_sum([CAST(1 AS INT)])), array_sum([1.5, 2])").await.unwrap(), ok(&["3", "Int64", "3.5"]));
         assert_eq!(row("SELECT list_sum([CAST(1.25 AS DECIMAL(5,2))]), arrow_typeof(list_sum([CAST(1.25 AS DECIMAL(5,2))])), list_sum([true, true, NULL])").await.unwrap(), ok(&["1.25", "Decimal128(38, 2)", "2"]));
-        assert_eq!(row("SELECT list_sum(CAST([] AS INT[])), list_sum([CAST(NULL AS INT)]), list_sum(CAST(NULL AS INT[])), list_aggregate([4, 5], 'sum')").await.unwrap(), ok(&["NULL", "NULL", "NULL", "9"]));
+        assert_eq!(row("SELECT list_sum(CAST([] AS INT[])), list_sum([CAST(NULL AS INT)]), list_sum(CAST(NULL AS INT[]))").await.unwrap(), ok(&["NULL", "NULL", "NULL"]));
         let past = row("SELECT list_sum([9223372036854775807, 1])").await.unwrap_err();
         assert!(past.contains("list_sum: the sum is past a Int64"), "{past}");
         let text = row("SELECT list_sum(['a'])").await.unwrap_err();

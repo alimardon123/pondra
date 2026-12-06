@@ -4197,7 +4197,7 @@ mod tests {
             Ok(q.to_string())
         };
         let s = shared("SELECT id, t.name AS n FROM t ORDER BY 2 DESC, t.id LIMIT pondra_limit_percent(25) OFFSET 2").unwrap();
-        for part in ["SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER (ORDER BY n DESC, id) AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT id, t.name AS n FROM t) AS __pondra_q) AS __pondra_r", "WHERE __pondra_n > 2 AND __pondra_n <= 2 + floor(__pondra_c * 25 / 100.0) ORDER BY __pondra_n"] {
+        for part in ["SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER (ORDER BY n DESC, id) AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT id, t.name AS n FROM t) AS __pondra_q) AS __pondra_r", "WHERE __pondra_n > 2 AND __pondra_n <= 2 + FLOOR(__pondra_c * 25 / 100.0) ORDER BY __pondra_n"] {
             assert!(s.contains(part) && !s.contains("LIMIT"), "{s}");
         }
         let s = shared("WITH w AS (SELECT 1 AS id) SELECT id FROM w UNION ALL SELECT 2 LIMIT pondra_limit_percent(50)").unwrap();
@@ -4782,9 +4782,14 @@ mod tests {
     /// DuckDB's `TRY(x)`: a cast is TRY_CAST; anything else a lambda of `tried`'s, which the planner reads as one.
     #[test]
     fn a_try_is_a_try_cast_or_a_lambda_worked_out_row_by_row() {
-        let t = text("SELECT TRY(CAST(s AS INT)) AS a, TRY(100 / x) AS b FROM t").unwrap().to_string();
-        assert!(t.contains("TRY_CAST(s AS INT) AS a") && t.contains("pondra_try(NULL, __tried -> (100 / x))"), "{t}");
-        assert!(lambdas(&t).unwrap().to_string().contains("pondra_try(NULL, __tried -> (100 / x))"), "{t}");
+        let call = |sql: &str| {
+            let mut e = expr(sql).unwrap();
+            expression(&mut e).map(|_| e.to_string())
+        };
+        assert_eq!(call("TRY(CAST(s AS INT))").unwrap(), "TRY_CAST(s AS INT)");
+        let t = call("TRY(100 / x)").unwrap();
+        assert!(t.contains("pondra_try(NULL, __tried -> (100 / x))"), "{t}");
+        assert!(lambdas(&format!("SELECT {t} AS b FROM t")).unwrap().to_string().contains("pondra_try(NULL, __tried -> (100 / x))"), "{t}");
     }
 
     #[test]
