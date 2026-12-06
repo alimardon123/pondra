@@ -4,8 +4,9 @@
 //! come from the first file's head (`infer`), and each file is read whole, in pieces of `PIECE` bytes pushed through one
 //! instance of the part (`wasm::Reading`): a read holds a piece and a row, whatever the file's size. `COPY … TO` writes
 //! the format's files through DataFusion's own COPY (`copy::write_as`), so a file, a folder and `PARTITION_BY` folders are as for
-//! CSV: each file by one instance of the part (`wasm::Writing`), a batch's bytes at a time, put as one object.
-use crate::wasm::{Limits, Loaded};
+//! CSV: each file by one instance of the part (`wasm::Writing`), a batch's bytes at a time, put as one object, at most `MOST_OPEN`
+//! files at once.
+use crate::wasm::{Limits, Loaded, Writing};
 use anyhow::Result;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -27,6 +28,7 @@ use datafusion::datasource::physical_plan::{FileOpenFuture, FileOpener, FileScan
 use datafusion::datasource::projection::{ProjectionOpener, SplitProjection};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::table_schema::TableSchema;
+use datafusion::object_store::path::Path;
 use datafusion::object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
@@ -34,13 +36,21 @@ use datafusion::physical_plan::projection::ProjectionExprs;
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{StreamExt, TryStreamExt};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 /// The bytes of a file pushed to the part at once: a read holds one piece (and a row it cuts) in the part's memory.
 const PIECE: u64 = 8 << 20;
 
 /// The bytes of a file's head its columns are inferred from: the whole file up to this, else its first this many.
 const HEAD: u64 = 1 << 20;
+
+/// The most files of a COPY written at once, an instance of the part each: past it, the file written to least lately is
+/// finished, and its partition's later rows go to a file of their own beside it (`_1`, `_2`, …), as DuckDB's
+/// partitioned_write_max_open_files (audit 12-06 M9).
+const MOST_OPEN: usize = if cfg!(test) { 2 } else { 100 };
 
 /// DataFusion's format of `added`, an extension's file format in `part`, for a read with `given` (the format's own options,
 /// as the caller wrote them: `delim => ';'`). An option the format doesn't take is refused before the part is asked.
@@ -175,10 +185,14 @@ impl FileSink for Sink {
     fn config(&self) -> &FileSinkConfig { &self.config }
 
     async fn spawn_writer_tasks_and_join(&self, _: &Arc<TaskContext>, demux: SpawnedTask<datafusion::error::Result<()>>, mut files: DemuxedStreamReceiver, store: Arc<dyn ObjectStore>) -> datafusion::error::Result<u64> {
-        // (every file at once: the demux fills each file's channel as its rows come, and waits on one that is full)
+        // (every file at once, as the demux sends it: the demux fills each file's channel as its rows come, and waits on one that
+        // is full; a file past MOST_OPEN waits for a room, which another file's finished part gives it)
+        let open = Arc::new(Open { room: Arc::new(Semaphore::new(MOST_OPEN)), files: Mutex::new(BTreeMap::new()), tick: AtomicU64::new(0) });
         let mut writes = tokio::task::JoinSet::new();
+        let mut me = 0;
         while let Some((path, batches)) = files.recv().await {
-            writes.spawn(file(self.read.clone(), BufWriter::new(store.clone(), path), batches));
+            writes.spawn(file(self.read.clone(), store.clone(), path, open.clone(), me, batches));
+            me += 1;
         }
         let mut rows = 0;
         while let Some(written) = writes.join_next().await {
@@ -189,39 +203,152 @@ impl FileSink for Sink {
     }
 }
 
-/// One file of a COPY: its batches through one instance of the part (opened with the first's columns: the demux sends
-/// every file one, empty when the query has no rows), the bytes to `out`. How many rows.
-async fn file(read: Read, mut out: BufWriter, mut batches: tokio::sync::mpsc::Receiver<RecordBatch>) -> datafusion::error::Result<u64> {
+/// The files of one COPY, for at most `MOST_OPEN` of them to have an open part: each file's tick (when it was last written,
+/// the least recent is finished first) and the signal that finishes its part.
+struct Open {
+    room: Arc<Semaphore>,
+    files: Mutex<BTreeMap<usize, (u64, Arc<Notify>)>>,
+    tick: AtomicU64,
+}
+
+impl Open {
+    /// Records file `me` as just written.
+    fn wrote(&self, me: usize, finish: &Arc<Notify>) {
+        let tick = self.tick.fetch_add(1, Ordering::Relaxed);
+        self.files.lock().unwrap().insert(me, (tick, finish.clone()));
+    }
+
+    /// Forgets file `me`, its part finished.
+    fn closed(&self, me: usize) { self.files.lock().unwrap().remove(&me); }
+
+    /// A permit for a part of file `me`: while none is free, the file written to least lately is asked to finish its part.
+    async fn room(&self, me: usize) -> OwnedSemaphorePermit {
+        loop {
+            if let Ok(permit) = self.room.clone().try_acquire_owned() {
+                return permit;
+            }
+            let least = self.files.lock().unwrap().iter().filter(|(id, _)| **id != me).min_by_key(|(_, (tick, _))| *tick).map(|(_, (_, finish))| finish.clone());
+            if let Some(finish) = least {
+                finish.notify_one();
+            }
+            // (asks again every so often: the file asked may be busy, and a signal it doesn't take yet is kept)
+            tokio::select! {
+                permit = self.room.clone().acquire_owned() => return permit.expect("the room is never closed"),
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+    }
+}
+
+/// One open part of a file: its writer (out of it while a batch or the end is in the part's hands), the object its bytes
+/// go to, and the room it holds, given back with it.
+struct Part {
+    w: Option<Writing>,
+    out: BufWriter,
+    _room: OwnedSemaphorePermit,
+}
+
+/// Finishes a file's open part: its last bytes, then its object put, and its room given back.
+async fn finish_part(part: &mut Option<Part>, open: &Open, me: usize) -> datafusion::error::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let Some(p) = part.as_mut() else { return Ok(()) };
+    let w = p.w.take().expect("an open part has its writer");
+    p.out.write_all(&blocking(move || w.finish()).await?).await?;
+    p.out.shutdown().await?;
+    *part = None;
+    open.closed(me);
+    Ok(())
+}
+
+/// One file of a COPY: its batches through instances of the part, one open at a time, each part's bytes to an object of its
+/// own (`named`). A part opens with the batch's columns when the file has none, once it has a room (the demux sends every
+/// file a first batch, empty when the query has no rows, so the first part is always written); it is finished when asked,
+/// or at the end. How many rows.
+async fn file(read: Read, store: Arc<dyn ObjectStore>, path: Path, open: Arc<Open>, me: usize, mut batches: tokio::sync::mpsc::Receiver<RecordBatch>) -> datafusion::error::Result<u64> {
     use tokio::io::AsyncWriteExt;
     let Some(first) = batches.recv().await else { return Ok(0) };
+    let finish = Arc::new(Notify::new());
+    let mut part: Option<Part> = None;
+    let mut first = Some(first);
     let written = async {
-        let columns = first.schema();
-        let mut w = blocking(move || read.part.write(&read.format, columns, &read.options, Limits::now())).await?;
-        let (mut rows, mut next) = (0, Some(first));
-        while let Some(batch) = next {
+        let (mut rows, mut parts) = (0u64, 0usize);
+        loop {
+            let batch = match first.take() {
+                Some(batch) => batch,
+                None => tokio::select! {
+                    biased;
+                    _ = finish.notified(), if part.is_some() => {
+                        finish_part(&mut part, &open, me).await?;
+                        continue;
+                    }
+                    batch = batches.recv() => match batch {
+                        Some(batch) => batch,
+                        None => break,
+                    },
+                },
+            };
+            if part.is_none() {
+                let room = open.room(me).await;
+                let at = named(&path, parts);
+                parts += 1;
+                let (r, columns) = (read.clone(), batch.schema());
+                let w = blocking(move || r.part.write(&r.format, columns, &r.options, Limits::now())).await?;
+                part = Some(Part { w: Some(w), out: BufWriter::new(store.clone(), at), _room: room });
+            }
             rows += batch.num_rows() as u64;
-            let (bytes, back) = blocking(move || {
+            let p = part.as_mut().expect("a part is open");
+            let w = p.w.take().expect("an open part has its writer");
+            let (bytes, w) = blocking(move || {
                 let mut w = w;
                 Ok((w.batch(&batch)?, w))
             })
             .await?;
-            w = back;
-            out.write_all(&bytes).await?;
-            next = batches.recv().await;
+            p.w = Some(w);
+            p.out.write_all(&bytes).await?;
+            open.wrote(me, &finish);
         }
-        out.write_all(&blocking(move || w.finish()).await?).await?;
+        finish_part(&mut part, &open, me).await?;
         Ok::<_, DataFusionError>(rows)
     }
     .await;
     match written {
-        Ok(rows) => {
-            out.shutdown().await?;
-            Ok(rows)
-        }
+        Ok(rows) => Ok(rows),
         Err(e) => {
-            let _ = out.abort().await; // (a part put so far goes)
+            if let Some(p) = part.as_mut() {
+                let _ = p.out.abort().await; // (a part put so far goes)
+            }
+            open.closed(me);
             Err(e)
         }
+    }
+}
+
+/// The path of a file's `k`th part: `path` for the first, else its name with `_{k}` before its last `.` (DataFusion names a
+/// partition's file `{write_id}_{part}.{ext}`, so `abc_0.csvw` is `abc_0_1.csvw` for the second).
+fn named(path: &Path, k: usize) -> Path {
+    if k == 0 {
+        return path.clone();
+    }
+    let whole: &str = path.as_ref();
+    let at = whole.rfind('/').map_or(0, |i| i + 1);
+    let (dir, name) = whole.split_at(at);
+    let name = match name.rfind('.') {
+        Some(i) => format!("{}_{k}{}", &name[..i], &name[i..]),
+        None => format!("{name}_{k}"),
+    };
+    Path::from(format!("{dir}{name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_later_part_is_a_file_beside_the_first() {
+        let first = Path::from("thirds/third=0/abc_0.csvw");
+        assert_eq!(named(&first, 0).as_ref(), "thirds/third=0/abc_0.csvw");
+        assert_eq!(named(&first, 1).as_ref(), "thirds/third=0/abc_0_1.csvw");
+        assert_eq!(named(&Path::from("out/abc"), 2).as_ref(), "out/abc_2");
     }
 }
 
