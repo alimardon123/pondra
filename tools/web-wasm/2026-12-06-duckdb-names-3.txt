@@ -1,0 +1,6 @@
++365_763
+
+DuckDB's names, batch 3 (#1320): TRY(x) around any expression, MAP(K, V) as a column's type, lambdas with a position
+and list_reduce, unnest of a struct by its fields and unnest(…, recursive := true), LIMIT n%, SHOW threads, and about 40
+DuckDB names written as Pondra's SQL (sign … list_sort, list_sum, url_encode). Measured on CI: this pull request with
+main merged (a1c94564) made the module 65,578,591 wasm bytes, against main's 65,212,828 (f79dc499).
