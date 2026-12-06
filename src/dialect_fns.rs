@@ -762,6 +762,9 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     crate::duck_structs::register(ctx);
     ctx.register_udf(duck::bit_not()); // pondra_bit_not(x): Postgres's and DuckDB's `~x` (`friendly`)
     crate::duck_math::register(ctx);
+    crate::letter_case::register(ctx); // upper, lower and initcap: each letter on its own, as Postgres maps it
+    ctx.register_udf(crate::div::udf()); // div(y, x): Postgres's whole quotient
+    crate::radix::register(ctx); // pondra_whole_text(x): what `radix::WholeTexts` puts under a text's cast to an integer
     crate::quantiles::register(ctx);
     crate::duck_aggs::register(ctx);
     crate::duck_names::register(ctx);

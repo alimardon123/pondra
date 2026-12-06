@@ -356,6 +356,8 @@ FORMS = {
     "aggregate, list_aggregate's other name": "SELECT aggregate([1, 2, 3], 'sum') AS a, aggregate(['b', 'a'], 'string_agg', '-') AS b, aggregate([1, NULL, 2], 'count') AS c, aggregate([1, 2, 3], 'last') AS d",
     "a NULL part of date_part, date_trunc and date_diff": "SELECT typeof(date_part(NULL, TIMESTAMP '2024-01-01 01:02:03')) AS a, date_part(NULL, TIMESTAMP '2024-01-01 01:02:03') AS b, typeof(date_trunc(NULL, TIMESTAMP '2024-01-01 01:02:03')) AS c, typeof(date_diff(NULL, DATE '2024-01-01', DATE '2024-02-01')) AS d, datesub(NULL, DATE '2024-01-01', DATE '2024-02-01') AS e, typeof(datepart(NULL, DATE '2024-01-01')) AS f",
     "time_bucket of a DATE, datesub, julian, the local clock's type": "SELECT CAST(time_bucket(INTERVAL 1 MONTH, DATE '2026-03-17') AS VARCHAR) AS a, datesub('hour', TIMESTAMP '2024-01-01 10:00:00', TIMESTAMP '2024-01-02 01:30:00') AS b, julian(TIMESTAMP '2024-01-01 06:00:00') AS c, typeof(current_localtimestamp()) AS d",
+    "a text cast to an integer reads 0x and _": "SELECT CAST('0x1F' AS INTEGER) AS a, CAST('1_000' AS INTEGER) AS b",
+    "lower and upper map each letter on its own": "SELECT lower('ΑΣ') AS a, upper('é') AS b, lower('İ') AS c",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
@@ -388,4 +390,5 @@ GAPS = {
     "PRAGMA table_info": ("PRAGMA table_info('u')", "2027-06-01", "refused", "refused by name, saying DESCRIBE u"),
     "quantile_cont of a DECIMAL": ("SELECT quantile_cont(x, 0.5) AS q FROM t", "2027-06-01", "differs", "a DECIMAL's continuous quantile is a DOUBLE, as Postgres's percentile_cont gives (8.25); DuckDB's keeps the column's scale (8.2)"),
     "SUMMARIZE a query": ("SUMMARIZE SELECT id FROM u", "2027-06-01", "differs", "avg, std and the quartiles are numbers (exact); DuckDB's are text, its quartiles approximate"),
+    "upper keeps ß": ("SELECT upper('straße') AS a", "2027-06-01", "differs", "upper maps each letter on its own and keeps ß, as Postgres does; DuckDB 2.0 writes the capital ẞ (STRAẞE)"),
 }
