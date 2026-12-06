@@ -1991,6 +1991,16 @@ struct Exchange {
     whole: bool,
 }
 
+/// Let the loads this node's scans of `job` started go now, not when the kept job is forgotten (`hot::open_gates`): its
+/// plan's, and its scalar subqueries', which are planned with it and kept apart from it (`hoist`). A subquery's scans held
+/// theirs until the job was forgotten, and a table's share it reads is one load with the plan's own (`hot`'s `busy`):
+/// TPC-DS q14, whose `avg_sales` reads every sales table, run 5 times in a row on 3 local nodes, left its members 13 and
+/// 12 files waiting throughout, and its sixth run read store_sales, catalog_sales and date_dim from their files on both
+/// members, while the coordinator read them from memory (12-06, SF10).
+fn loads_go(job: &Job) {
+    std::iter::once(&job.plan).chain(job.subqueries.iter().map(|q| &q.plan)).for_each(crate::hot::open_gates);
+}
+
 /// The plan with its scalar subqueries taken out, and the subqueries (innermost first). An
 /// operator that answers them (`ScalarSubqueryExec`) does it when its step runs, and whatever uses
 /// the answer may sit in an earlier step, below a shuffle — TPC-H q22 filters customers by an
@@ -2738,14 +2748,14 @@ async fn exchange_step(lake: &Lake, job: &Arc<Job>, sh: &Shuffle, analyze: bool)
         maybe_crash("after_shuffle_write", &job.node); // (a member gone with its files written, not recorded: the sim's)
         fails_once(sh, "PONDRA_DEBUG_FAIL_STEP")?;
         job.done.store(true, std::sync::atomic::Ordering::Relaxed);
-        crate::hot::open_gates(&job.plan); // (its scans' loads go now, not when the kept job is forgotten)
+        loads_go(job);
         return Ok((with_shown(format!("{}\n{}", job.shape, serde_json::to_string(&wrote)?), analyze, &top)?, vec![]));
     }
     if last {
         let out = drain(&top, stage_ctx(&job.ctx), &job.id, &format!("out-{tag}"), &job.node).await?;
         fails_once(sh, "PONDRA_DEBUG_FAIL_STEP")?;
         job.done.store(true, std::sync::atomic::Ordering::Relaxed); // (the sweep frees its scratch shortly)
-        crate::hot::open_gates(&job.plan); // (its scans' loads go now, not when the kept job is forgotten)
+        loads_go(job);
         return Ok((with_shown(job.shape.clone(), analyze, &top)?, out));
     }
     // Split by the exchange's hash (the same on every node): a bucket per node and partition. A
