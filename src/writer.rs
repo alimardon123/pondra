@@ -54,9 +54,10 @@ pub fn may(who: Option<&Principal>, table: &str, meta: Option<&TableMeta>, delet
     crate::rights::changing(!meta.key.is_empty(), deletes).try_for_each(ask)
 }
 
-/// One load at a row door (a COPY FROM STDIN, a DoPut's stream, a produce's partition), as the audit log keeps it: one
-/// line when it ends, the INSERT it stands for (`audit::rows`, as `/append`'s), in its caller's name, with the first
-/// error it met. A load dropped before it ended (its client went away) ends as failed.
+/// One load at a row door that takes rows, not a statement (a DoPut's stream, a produce's partition; a COPY FROM STDIN is
+/// a statement, `audit::Held`), as the audit log keeps it: one line when it ends, the INSERT it stands for (`audit::rows`,
+/// as `/append`'s), in its caller's name, with the first error it met. A load dropped before it ended (its client went
+/// away) ends as failed.
 pub struct Load {
     app: App,
     who: Principal, // (whose load it is: its audit line's)
