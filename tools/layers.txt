@@ -115,7 +115,6 @@ cursors engine
 ddl engine
 defaults engine
 dialect_fns engine
-duck_json engine
 dialect_stmts engine
 diff engine
 redirect engine
@@ -277,6 +276,7 @@ pg_copy extensions:postgres
 pg_formats extensions:postgres
 pg_functions extensions:postgres
 pg_column_types extensions:postgres
+duck_json extensions:postgres
 pg_json extensions:postgres
 pg_json_edit extensions:postgres
 pg_json_make extensions:postgres

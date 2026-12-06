@@ -23,7 +23,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::sync::{Arc, LazyLock};
 
-/// The functions and aggregates of this module, in a session (`dialect_fns::register` calls it last).
+/// The functions and aggregates of this module, in a session (`pg_json::register` calls it, after its own).
 pub fn register(ctx: &SessionContext) {
     let one = || Signature::any(1, Volatility::Immutable);
     let two = || Signature::any(2, Volatility::Immutable);
