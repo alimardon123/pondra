@@ -4099,7 +4099,7 @@ mod tests {
         assert_eq!(call("list_aggregate(l, 'max')").unwrap(), "array_max(l)");
         assert_eq!(call("list_aggregate(l, 'median')").unwrap(), "list_median(l)");
         assert_eq!(call("list_last(l)").unwrap(), "array_element(l, -1)");
-        assert_eq!(call("list_string_agg(l)").unwrap(), "array_to_string(l, ',')");
+        assert_eq!(call("list_string_agg(l)").unwrap(), "CASE WHEN cardinality(array_filter(l, __v -> __v IS NOT NULL)) > 0 THEN array_to_string(l, ',') END");
         assert_eq!(crate::codes::of(&call("list_aggregate(l, 'nosuch')").unwrap_err()), "42883");
         assert!(wanted("SELECT l[:2] FROM t") && wanted("SELECT l[2:] FROM t") && wanted("SELECT time_bucket(i, ts) FROM t") && wanted("SELECT fsum(x) FROM t"));
         // (`s.*` of a STRUCT column: a qualifier that names no table of the FROM)

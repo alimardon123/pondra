@@ -98,3 +98,9 @@ query TT
 SELECT list_string_agg(['a', NULL, 'c']), list_string_agg(['a', 'b', 'c'])
 ----
 a,c a,b,c
+
+# string_agg of no item to join: NULL, as DuckDB's (the separator's form too)
+query BB
+SELECT list_string_agg(CAST([] AS TEXT[])) IS NULL, list_aggregate(CAST([NULL, NULL] AS TEXT[]), 'string_agg', '-') IS NULL
+----
+true true
