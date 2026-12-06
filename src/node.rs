@@ -2300,6 +2300,61 @@ mod tests {
         .await
     }
 
+    /// `EXPLAIN DROP … CASCADE` (M13b) says the drops the DROP would make, deepest first and the object last, and drops none of
+    /// them: a table read by a view read by a materialized view gives three rows, all still there after. A streaming task that
+    /// reads the table refuses it as the DROP does; a schema's CASCADE is 0A000; a role that can't see the view gets 42501 and
+    /// no name of it.
+    #[tokio::test]
+    async fn explain_drop_cascade_says_what_it_would_drop_and_drops_nothing() {
+        use crate::users::{Access, Grant, On};
+        use datafusion::arrow::array::RecordBatch;
+        use datafusion::arrow::util::display::array_value_to_string;
+        // (the rows as text, in their order)
+        fn texts(batches: Vec<RecordBatch>) -> Vec<String> {
+            batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| array_value_to_string(b.column(c), r).unwrap()).collect::<Vec<_>>().join(" "))).collect()
+        }
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            // (as a door runs a statement, `statement::run`: EXPLAIN and DROP alike)
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
+                    anyhow::Ok(crate::statement::whole(ran).await?.rows)
+                }
+            };
+            for sql in ["CREATE TABLE t (x BIGINT)", "CREATE VIEW pv AS SELECT * FROM t", "CREATE MATERIALIZED VIEW m AS SELECT x, count(*) AS n FROM pv GROUP BY x"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let said = texts(run("EXPLAIN DROP TABLE t CASCADE").await.expect("EXPLAIN DROP TABLE t CASCADE"));
+            assert_eq!(said, ["drop DROP MATERIALIZED VIEW \"m\"", "drop DROP VIEW \"pv\"", "drop DROP TABLE t"]);
+            run("SELECT * FROM m").await.expect("m is still there");
+            run("SELECT count(*) FROM t").await.expect("t is still there");
+            // (a streaming task that reads t, which a scheduled one doesn't: the EXPLAIN and the DROP refuse it the same way, and
+            // neither drops anything)
+            crate::tasks::create(&lake, "feed", &serde_json::from_value(serde_json::json!({"source": "t", "target": "feed_out", "sql": "SELECT * FROM t"})).unwrap(), &node.scope).await.unwrap();
+            let (explained, dropped) = (run("EXPLAIN DROP TABLE t CASCADE").await.expect_err("refused"), run("DROP TABLE t CASCADE").await.expect_err("refused"));
+            assert_eq!((crate::codes::of(&explained), format!("{explained:#}")), (crate::codes::of(&dropped), format!("{dropped:#}")));
+            run("DROP TASK feed").await.unwrap();
+            // (a schema's CASCADE is not taken apart: 0A000, as the DROP's own form says)
+            assert_eq!(crate::codes::of(&run("EXPLAIN DROP SCHEMA s CASCADE").await.expect_err("0A000")), "0A000");
+            // (a role granted SELECT on t only sees the table, not the views over it: 42501, naming neither view)
+            let ann = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None }])));
+            let e = crate::routines::explained_drop(&lake, "EXPLAIN DROP TABLE t CASCADE", &ann).await.expect_err("a view it can't see");
+            assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("42501", "t: EXPLAIN DROP lists objects this role can't see".to_string()));
+            // (nothing above dropped anything: pv still reads t, and m still reads pv)
+            run("SELECT * FROM pv").await.expect("pv is still there");
+            run("SELECT * FROM m").await.expect("m is still there");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// `pondra.depends` lists the edges `ddl::edges` gives, one row each, as a query reads them: a view, a materialized view, a
     /// streaming task, a macro, a view calling another macro, an index and a share over `t`. The rows are the same before the
     /// records are kept (a lake that keeps none derives them from its entries) and after. A user granted only SELECT on `t` sees
