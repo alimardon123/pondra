@@ -81,6 +81,7 @@ replica catalog
 scan catalog
 sketch catalog
 store catalog
+stamps catalog
 column_types catalog
 file_formats catalog
 frozen catalog
@@ -120,6 +121,7 @@ diff engine
 redirect engine
 diff_steps engine
 divide engine
+duck_text engine
 eager engine
 engine engine
 expander engine

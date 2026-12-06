@@ -2553,7 +2553,11 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    view'). A materialized view with measures (M8a) takes the same check in `Ddl::CreateMaterialized` and keeps
    its grain's GROUP BY, its default form (`measures::kept`, which the engine asks through the `views::Keeps`
    registry section): the GROUP BY view's own machinery keeps it, and `View::defined` keeps its query as written
-   for SHOW CREATE, the listings and `pg_matviews` (`View::definition`). tests/forms/measures_materialized.slt.
+   for SHOW CREATE, the listings and `pg_matviews` (`View::definition`). A query naming one of its measures (M8b)
+   reads its kept parts where they add up (M8c: `measures::from_rows` re-merges each partial column over `"parts:<view>"`,
+   `query::parts_table`, averages and variances included, at its grain or coarser) when `Definition::stored` is set (kept
+   in each commit, filled: `host::own_measure_views`), no plain aggregate sits beside the measures, and the statement isn't
+   a materialized view's own query; else the base rows, as any view with measures. tests/forms/measures_materialized.slt.
 348. **A view's key facts are its own entry's, name only its columns, and nothing checks them** (`facts.rs`):
    a stored view's in `StoredView::facts`, a materialized view's in its table's constraints, never enforced;
    set by the statement that makes the view; a `CREATE OR REPLACE VIEW` that drops a column one names is
