@@ -68,6 +68,7 @@ FORMS = {
     "MAP(VARCHAR, INTEGER) column type": ["CREATE TABLE mt (m MAP(VARCHAR, INTEGER))", "INSERT INTO mt VALUES (MAP {'a': 1}), (MAP {'b': 2, 'c': 3})", "SELECT m['a'] AS a, m['c'] AS c FROM mt ORDER BY c NULLS FIRST"],
     "a cast to MAP(K, V), a map's value a list": "SELECT CAST(MAP {'a': [1, 2]} AS MAP(VARCHAR, BIGINT[]))['a'][2] AS a",
 
+    "sign, strlen, unicode, list_unique, to_days: NULLs, NaN and types": "SELECT sign(CAST('nan' AS DOUBLE)) AS a, typeof(sign(3)) AS b, typeof(strlen('x')) AS c, typeof(unicode('a')) AS d, typeof(list_unique([1])) AS e, to_days(NULL) IS NULL AS f, strlen(NULL) AS g, unicode(NULL) AS h",
     "list_sum of integers, url_encode, url_decode": "SELECT list_sum([1, 2]) AS a, list_sum([1.5, 2]) AS b, url_encode('a b/c?é~') AS c, url_decode('a%20b+c%2F') AS d",
     "LIMIT percent": "SELECT id FROM t ORDER BY id LIMIT 25%",
     "LIMIT percent after an OFFSET": "SELECT x FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)) AS v(x) ORDER BY x DESC LIMIT 20% OFFSET 2",
@@ -289,6 +290,7 @@ FORMS = {
 # "named" (DuckDB's rows, other columns' names), why). Dates: 2026-12-15 the forms DuckDB's users write most, 2027-01-15
 # the rest, 2027-03-01 what the duckdb2 review put after 1.0, 2027-06-01 where Postgres's meaning is kept on purpose.
 GAPS = {
+    "list_sum of integers is a BIGINT": ("SELECT typeof(list_sum([1, 2])) AS a", "2027-03-01", "differs", "an integer list's sum is a BIGINT here, as sum(x) of integers is; DuckDB 2.0's is a HUGEINT (128 bits), which Pondra has no type for"),
     "POSITIONAL JOIN": ("SELECT * FROM u POSITIONAL JOIN w", "2027-01-15", "refused", "refused by name with the row_number() form to write: a table's rows have no order of their own here (it was read as `u AS positional JOIN w`, every row with every row, until D1)"),
     "list_zip, list_concat, flatten": ("SELECT list_zip([1, 2], ['a', 'b']) AS a, list_concat([1], [2]) AS b, flatten([[1], [2, 3]]) AS c", "2027-01-15", "differs", "list_zip's struct fields are named '1', '2'"),
     "TRY around a part that isn't one": ("SELECT TRY(date_diff('x', DATE '2026-01-01', DATE '2026-01-02')) AS a", "2027-03-01", "refused", "a date part the front refuses (22023) as it reads the call, before TRY is read: TRY catches what fails as rows are worked out"),
