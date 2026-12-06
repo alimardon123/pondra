@@ -2879,6 +2879,10 @@ mod tests {
         assert_eq!(count(plan(&lake, "t", &json!({"snapshot-id": versions[1].0 - 1})).await.unwrap()), first.len(), "a commit between (the seal's): the version before");
         assert_eq!(count(plan(&lake, "t", &json!({})).await.unwrap()), third.len());
         assert_eq!(plan(&lake, "t", &json!({"snapshot-id": versions[0].0 - 1})).await.err().unwrap().0.as_u16(), 400, "before the record tells");
+        // (a page a plan of the version current then still fetches once later commits have landed: the version is a past one
+        // of the record's now, its files by its stamps; daily audit 12-06 M4)
+        let token = |c: u64| crate::text::hex(serde_json::to_string(&Next { scan: Scan { snapshot: Some(c as i64), filter: Value::Null, case: true }, after: String::new(), until: None }).unwrap().as_bytes());
+        assert_eq!(count(fetched(&lake, "t", &token(versions[1].0)).await.unwrap()), second.len(), "its files, all after the first's path");
         // (the sweep keeps what every listed snapshot names)
         let kept = derived_objects(&lake, "t", &meta).await.unwrap();
         assert!(st.snapshots.iter().all(|(_, l)| kept.contains(l)), "every list");
