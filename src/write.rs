@@ -1021,8 +1021,10 @@ async fn declared_of(columns: &[ast::ColumnDef]) -> Result<Vec<datafusion::arrow
 /// Columns as a node declares them (`ext_names::declared`), in the node's own session: its config and its settings'
 /// dialect, so DuckDB's `STRUCT(a INT)` reads here as it does in a query.
 pub async fn declared(cols: &str) -> Result<Vec<datafusion::arrow::datatypes::FieldRef>> {
-    let ctx = SessionContext::new_with_config(crate::optimize::config(datafusion::prelude::SessionConfig::new())); // (TIMESTAMPTZ in UTC)
-    let ctx = crate::set::apply(ctx).await?; // (the session's dialect: DuckDB's STRUCT(a INT), …)
+    let config = crate::optimize::config(datafusion::prelude::SessionConfig::new()); // (TIMESTAMPTZ in UTC)
+    let types = Arc::new(crate::column_types::sql::Named(config.options().clone())); // (DuckDB's MAP(K, V), as a query's cast reads it)
+    let state = datafusion::execution::SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types).build();
+    let ctx = crate::set::apply(SessionContext::new_with_state(state)).await?; // (the session's dialect: DuckDB's STRUCT(a INT), …)
     crate::ext_names::declared(ctx, cols).await
 }
 
@@ -2261,6 +2263,11 @@ pub(crate) fn filtered_there(table: &str) -> anyhow::Error {
 /// there, for its producer's mark (`log::mark_name`); `placed`: the order its rows were put by, which that leader checks
 /// (`log::placed_for`).
 pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta, batch: RecordBatch, src: Src, placed: Option<u64>) -> Result<crate::log::Ack> {
+    // (its entry there now, each batch: a table whose rows its leader checks under its lock (`log::routed`) is refused by
+    // name, as a flush from here would commit around that check and its joined views would miss the rows: 12-06 audit H3)
+    if other.cat.meta(&table_key(table)).await?.is_some_and(|m| crate::log::routed(&m)) {
+        return Err(crate::codes::coded("0A000", format!("{table} is another database's table with an enforced UNIQUE or GROUP BY views that join it: its rows are checked by its leader, which a row door here doesn't reach yet: write them with INSERT")));
+    }
     let mark = (!src.producer.is_empty()).then(|| producer_key(&crate::log::mark_name(&src, meta)));
     let (ack, _) = tokio::sync::oneshot::channel();
     let append = Append { table: table.into(), src, batch, ack, placed };

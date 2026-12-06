@@ -275,11 +275,7 @@ struct Txn {
     by_key: BTreeMap<String, ByKey>, // (a keyed table's kept rows' keys: `ByKey`)
     reads: BTreeMap<String, Reads>,
     marks: Vec<Mark>,       // its savepoints, oldest first (ADR-067 §9)
-    made: Vec<Made>,        // the tables it made, in order: its own until COMMIT (`kept_ddl`)
-    dropped: Vec<Dropped>,  // the tables it dropped that were there before it: theirs until COMMIT (`kept_ddl`)
-    altered: Vec<Altered>,  // the tables it altered, in the order of their first ALTER: its own until COMMIT (`kept_ddl`)
-    renamed: Vec<Renamed>,  // the tables it renamed (RENAME TO), in order: under their new names to it until COMMIT (`kept_ddl`)
-    indexes: Vec<KeptIndex>, // the indexes it made, in order: its own until COMMIT (`index_kept`), written at once by `made_at_once`
+    kept: Kept,             // the DDL it keeps until COMMIT (`Kept`)
     staged: Vec<Staged>,   // the tables its CREATE TABLEs made under hidden names (`made_as`): dropped at its end, unless COMMIT named them
     failed: Option<String>,
     used: Instant,          // when a statement last ended (or began): the idle timeout counts from it
@@ -294,12 +290,28 @@ struct Mark {
     name: String,
     tables: BTreeMap<String, Changes>,
     reads: BTreeMap<String, Reads>,
-    made: Vec<Made>,
-    dropped: Vec<Dropped>,
-    altered: Vec<Altered>,
-    renamed: Vec<Renamed>,
-    indexes: Vec<KeptIndex>,
+    kept: Kept,
     keys: BTreeMap<String, Vec<String>>, // (each keyed table's key whose rows it kept: a DROP since forgets its `ByKey`)
+}
+
+/// The DDL a transaction keeps until COMMIT (step 10: `kept_ddl`, `index_kept`), as one: a savepoint takes it whole and ROLLBACK
+/// TO puts it back whole (`Mark`), its end forgets it, and what runs at once leaves it and every savepoint's (`Txn::ran`). So a
+/// kind added here is saved, restored and forgotten with the rest (12-06 audit M13).
+#[derive(Clone, Default)]
+struct Kept {
+    made: Vec<Made>,         // the tables it made, in order: its own until COMMIT
+    dropped: Vec<Dropped>,   // the tables it dropped that were there before it: theirs until COMMIT
+    altered: Vec<Altered>,   // the tables it altered, in the order of their first ALTER: its own until COMMIT
+    renamed: Vec<Renamed>,   // the tables it renamed (RENAME TO), in order: under their new names to it until COMMIT
+    indexes: Vec<KeptIndex>, // the indexes it made, in order: its own until COMMIT, written at once by `made_at_once`
+}
+
+impl Txn {
+    /// Takes out of its kept DDL, and every savepoint's, what `forget` takes (`made_at_once`: what ran at once is kept no more).
+    fn ran(&mut self, forget: impl Fn(&mut Kept)) {
+        forget(&mut self.kept);
+        self.marks.iter_mut().for_each(|m| forget(&mut m.kept));
+    }
 }
 
 /// An index a transaction keeps until COMMIT (step 10, T11: `index_kept`): made as `index::made` makes it, on its table as the
@@ -628,10 +640,10 @@ pub fn own_in(lake: &Lake, name: &str) -> Option<Option<Arc<TableMeta>>> {
         }
         // (an ALTER's entry first: a table it made and then altered reads as altered; then one it renamed to the name, which
         // its old name no longer is)
-        let altered_or_made = t.altered.iter().find(|a| a.name == name).map(|a| &a.meta).or_else(|| t.made.iter().find(|m| m.name == name).map(|m| &m.meta));
-        match altered_or_made.or_else(|| t.renamed.iter().find(|r| r.to == name).map(|r| &r.meta)) {
+        let altered_or_made = t.kept.altered.iter().find(|a| a.name == name).map(|a| &a.meta).or_else(|| t.kept.made.iter().find(|m| m.name == name).map(|m| &m.meta));
+        match altered_or_made.or_else(|| t.kept.renamed.iter().find(|r| r.to == name).map(|r| &r.meta)) {
             Some(m) => Some(Some(m.clone())),
-            None => (t.dropped.iter().any(|d| d.name == name) || t.renamed.iter().any(|r| r.from == name)).then_some(None),
+            None => (t.kept.dropped.iter().any(|d| d.name == name) || t.kept.renamed.iter().any(|r| r.from == name)).then_some(None),
         }
     })
     .flatten()
@@ -646,8 +658,8 @@ pub fn own_tables_in(lake: &Lake) -> (Vec<String>, Vec<String>) {
     }
     with_txn(|t| match t.lake.upgrade().is_some_and(|l| std::ptr::eq(&*l, lake)) {
         true => {
-            let own: Vec<String> = t.made.iter().map(|m| &m.name).chain(t.altered.iter().filter(|a| a.read.is_some()).map(|a| &a.name)).chain(t.renamed.iter().map(|r| &r.to)).cloned().collect();
-            let gone = t.dropped.iter().map(|d| &d.name).chain(t.renamed.iter().map(|r| &r.from)).filter(|n| !own.contains(n)).cloned().collect();
+            let own: Vec<String> = t.kept.made.iter().map(|m| &m.name).chain(t.kept.altered.iter().filter(|a| a.read.is_some()).map(|a| &a.name)).chain(t.kept.renamed.iter().map(|r| &r.to)).cloned().collect();
+            let gone = t.kept.dropped.iter().map(|d| &d.name).chain(t.kept.renamed.iter().map(|r| &r.from)).filter(|n| !own.contains(n)).cloned().collect();
             (own, gone)
         }
         false => Default::default(),
@@ -783,10 +795,10 @@ fn last_of_each(rows: &RecordBatch, texts: Vec<String>) -> Result<(RecordBatch, 
 /// the one the ALTER read, its columns in that order (`Read::is`): otherwise its COMMIT can't go either, 40001 now.
 pub async fn read_in(lake: &Lake, name: &str, own: Arc<TableMeta>) -> Result<Arc<TableMeta>> {
     // (one it renamed to the name: the lake's entry of its old name, as it is now, if it is still the table the RENAME read)
-    if let Some(r) = with_txn(|t| t.renamed.iter().find(|r| r.to == name && Arc::ptr_eq(&r.meta, &own)).cloned()).flatten() {
+    if let Some(r) = with_txn(|t| t.kept.renamed.iter().find(|r| r.to == name && Arc::ptr_eq(&r.meta, &own)).cloned()).flatten() {
         return lake.cat.meta(&table_key(&r.from)).await?.filter(|m| r.read.is(&r.from, m)).ok_or_else(|| renamed_away(&r.from, &r.to));
     }
-    let Some((read, seen)) = with_txn(|t| t.altered.iter().find(|a| a.name == name && Arc::ptr_eq(&a.meta, &own)).and_then(|a| Some((a.read.clone()?, a.seen.clone())))).flatten() else {
+    let Some((read, seen)) = with_txn(|t| t.kept.altered.iter().find(|a| a.name == name && Arc::ptr_eq(&a.meta, &own)).and_then(|a| Some((a.read.clone()?, a.seen.clone())))).flatten() else {
         return Ok(own); // (one it made: nobody else's yet)
     };
     let there = lake.cat.meta(&table_key(name)).await?.filter(|m| read.is(name, m)).ok_or_else(|| altered_meanwhile(name, None))?;
@@ -795,7 +807,7 @@ pub async fn read_in(lake: &Lake, name: &str, own: Arc<TableMeta>) -> Result<Arc
     }
     let read_as = Arc::new(there.with_columns_of(&own));
     with_txn(|t| {
-        if let Some(a) = t.altered.iter_mut().find(|a| a.name == name && Arc::ptr_eq(&a.meta, &own)) {
+        if let Some(a) = t.kept.altered.iter_mut().find(|a| a.name == name && Arc::ptr_eq(&a.meta, &own)) {
             a.seen = Some((there, read_as.clone()));
         }
     });
@@ -808,7 +820,7 @@ pub fn stored_as(lake: &Lake, name: &str) -> Option<String> {
     if once() {
         return None;
     }
-    with_txn(|t| t.lake.upgrade().is_some_and(|l| std::ptr::eq(&*l, lake)).then(|| t.renamed.iter().find(|r| r.to == name).map(|r| r.from.clone())).flatten()).flatten()
+    with_txn(|t| t.lake.upgrade().is_some_and(|l| std::ptr::eq(&*l, lake)).then(|| t.kept.renamed.iter().find(|r| r.to == name).map(|r| r.from.clone())).flatten()).flatten()
 }
 
 /// A write to `name`, a table this session's transaction renamed (T3c: `statement`, and a COPY's, `pg.rs`), takes the
@@ -817,7 +829,7 @@ pub fn stored_as(lake: &Lake, name: &str) -> Option<String> {
 /// other name, and for a table its CREATE TABLE made under a hidden name (T9: nobody else writes or reads that one, so its
 /// rows are kept under the name and written to it at COMMIT before it is named, `made_rows`).
 pub async fn renamed_first(app: &crate::app::App, name: &str) -> Result<Option<String>> {
-    if !with_txn(|t| t.renamed.iter().any(|r| r.to == name && !r.made)).unwrap_or(false) {
+    if !with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name && !r.made)).unwrap_or(false) {
         return Ok(None);
     }
     Ok(Box::pin(made_at_once(app)).await?.map(|ran| crate::rules::txn::ran_before_write(name, &ran)))
@@ -827,7 +839,7 @@ pub async fn renamed_first(app: &crate::app::App, name: &str) -> Result<Option<S
 /// takes the renames at once first (`renamed_first`); its rows would be another table's until COMMIT (0A000). But a table its
 /// CREATE TABLE made under a hidden name keeps them (T9: `made_rows`).
 fn renamed_unwritten(t: &Txn, name: &str) -> Result<()> {
-    match t.renamed.iter().find(|r| r.to == name && !r.made) {
+    match t.kept.renamed.iter().find(|r| r.to == name && !r.made) {
         Some(r) => Err(crate::codes::coded("0A000", format!("{name} is {} renamed in this transaction, which takes effect at COMMIT: its rows are written after COMMIT", r.from))),
         None => Ok(()),
     }
@@ -897,7 +909,7 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
                 };
             }
             let Some((name, meta, out)) = crate::write::entry_for(lake, &name, &spec, dropped).await? else { return Ok(None) };
-            with_txn(|t| t.made.push(Made { name, spec, meta: Arc::new(meta) })).context(NO_SESSION)?;
+            with_txn(|t| t.kept.made.push(Made { name, spec, meta: Arc::new(meta) })).context(NO_SESSION)?;
             Ok(Some(out))
         }
         Stmt::Ddl(ds) if !ds.is_empty() && ds.iter().all(|d| matches!(d, crate::ddl::Ddl::DropTable { made_by: None, .. })) => {
@@ -910,7 +922,7 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
                 if other.is_some() {
                     return Ok(None); // (an attached lake's: its own leader's, at once)
                 }
-                let (made, renamed) = with_txn(|t| (t.made.iter().any(|m| m.name == name), t.renamed.iter().find(|r| r.to == name).map(|r| r.made))).unwrap_or_default();
+                let (made, renamed) = with_txn(|t| (t.kept.made.iter().any(|m| m.name == name), t.kept.renamed.iter().find(|r| r.to == name).map(|r| r.made))).unwrap_or_default();
                 match renamed {
                     Some(true) => {
                         drops.push((name, Some(None))); // (one its staged CREATE TABLE made: forgotten, as a table it made; its end drops it, `Staged`)
@@ -942,14 +954,14 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
                     out = j!({"table": name, "dropped": what.is_some()});
                     let Some(what) = what else { continue };
                     // (its rows kept, its reads and the table it made go: nothing of the table is left to write)
-                    t.made.retain(|m| m.name != name);
-                    t.renamed.retain(|r| !(r.made && r.to == name));
-                    t.altered.retain(|a| a.name != name);
-                    t.indexes.retain(|i| i.index.table != name); // (its indexes go with it)
+                    t.kept.made.retain(|m| m.name != name);
+                    t.kept.renamed.retain(|r| !(r.made && r.to == name));
+                    t.kept.altered.retain(|a| a.name != name);
+                    t.kept.indexes.retain(|i| i.index.table != name); // (its indexes go with it)
                     t.tables.remove(&name);
                     t.by_key.remove(&name);
                     t.reads.remove(&name);
-                    t.dropped.extend(what);
+                    t.kept.dropped.extend(what);
                 }
             })
             .context(NO_SESSION)?;
@@ -1000,7 +1012,7 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
     if other.is_some() || crate::sys::hidden(&name) || lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&name)).await?.is_some() || crate::ddl::query_owned(lake, &name).await?.is_some() {
         return Ok(None);
     }
-    if with_txn(|t| t.renamed.iter().any(|r| r.to == name)).unwrap_or(false) {
+    if with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name)).unwrap_or(false) {
         return Ok(None); // (one it renamed to the name: renamed at once first, and altered at once, `made_at_once`)
     }
     writable("ALTER TABLE")?;
@@ -1065,15 +1077,15 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
             }
         }
         if let Some(s) = &gone_column {
-            t.indexes.retain(|i| !(i.index.table == name && i.index.columns().contains(s)));
+            t.kept.indexes.retain(|i| !(i.index.table == name && i.index.columns().contains(s)));
         }
         let meta = Arc::new(m);
-        match t.altered.iter_mut().find(|a| a.name == name) {
+        match t.kept.altered.iter_mut().find(|a| a.name == name) {
             Some(a) => {
                 a.alters.push(alter);
                 (a.meta, a.seen) = (meta, None);
             }
-            None => t.altered.push(Altered { name: name.clone(), read, alters: vec![alter], meta, seen: None }),
+            None => t.kept.altered.push(Altered { name: name.clone(), read, alters: vec![alter], meta, seen: None }),
         }
         Ok(())
     })
@@ -1082,20 +1094,20 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
 }
 
 /// Does this session's open transaction hold an index it kept under this name (`index_kept`)? Its name is taken for the tables it makes.
-fn index_held(name: &str) -> bool { with_txn(|t| t.indexes.iter().any(|i| i.name == name)).unwrap_or(false) }
+fn index_held(name: &str) -> bool { with_txn(|t| t.kept.indexes.iter().any(|i| i.name == name)).unwrap_or(false) }
 
 /// What this transaction has of table `name` as a statement that changes it reads it (`alter_kept`, `index_kept`): a table it made
 /// or altered, its entry as it has it (`Read` None), a staged CREATE TABLE's (the lake's entry under its hidden name), else the
 /// lake's now, with the `Read` it is. None: no table of the name. Err: one it dropped or renamed away.
 async fn read_kept(lake: &Lake, name: &str) -> Result<Option<(Arc<TableMeta>, Option<Read>)>> {
-    if let Some(from) = with_txn(|t| t.renamed.iter().find(|r| r.to == name && r.made).map(|r| r.from.clone())).flatten() {
+    if let Some(from) = with_txn(|t| t.kept.renamed.iter().find(|r| r.to == name && r.made).map(|r| r.from.clone())).flatten() {
         return Ok(lake.cat.meta(&table_key(&from)).await?.map(|m| (m, None)));
     }
-    let own = with_txn(|t| match t.altered.iter().find(|a| a.name == name) {
+    let own = with_txn(|t| match t.kept.altered.iter().find(|a| a.name == name) {
         Some(a) => Some((Some(a.meta.clone()), a.read.clone())),
-        None => match t.made.iter().find(|m| m.name == name) {
+        None => match t.kept.made.iter().find(|m| m.name == name) {
             Some(m) => Some((Some(m.meta.clone()), None)),
-            None => (t.dropped.iter().any(|d| d.name == name) || t.renamed.iter().any(|r| r.from == name)).then_some((None, None)),
+            None => (t.kept.dropped.iter().any(|d| d.name == name) || t.kept.renamed.iter().any(|r| r.from == name)).then_some((None, None)),
         },
     })
     .context(NO_SESSION)?;
@@ -1123,14 +1135,14 @@ async fn index_kept(lake: &Lake, c: crate::index::Change) -> Result<Option<Value
     if other.is_some() || crate::sys::hidden(&name) || lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&name)).await?.is_some() || crate::ddl::query_owned(lake, &name).await?.is_some() {
         return Ok(None);
     }
-    if with_txn(|t| t.renamed.iter().any(|r| r.to == name && !r.made)).unwrap_or(false) {
+    if with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name && !r.made)).unwrap_or(false) {
         return Ok(None);
     }
     let Some((meta, _)) = read_kept(lake, &name).await? else { return Ok(None) };
     writable("CREATE INDEX")?;
     let (held, dropped) = with_txn(|t| {
-        let held: BTreeSet<String> = t.made.iter().map(|m| m.name.clone()).chain(t.renamed.iter().map(|r| r.to.clone())).chain(t.indexes.iter().map(|i| i.name.clone())).collect();
-        (held, t.dropped.iter().map(|d| d.name.clone()).collect::<Vec<String>>())
+        let held: BTreeSet<String> = t.kept.made.iter().map(|m| m.name.clone()).chain(t.kept.renamed.iter().map(|r| r.to.clone())).chain(t.kept.indexes.iter().map(|i| i.name.clone())).collect();
+        (held, t.kept.dropped.iter().map(|d| d.name.clone()).collect::<Vec<String>>())
     })
     .context(NO_SESSION)?;
     // (the lake's index names on the tables it dropped: free for it, as the drops are at COMMIT)
@@ -1144,7 +1156,7 @@ async fn index_kept(lake: &Lake, c: crate::index::Change) -> Result<Option<Value
         Ok((name, mut index)) => {
             index.made_by = Some(made_by(&id)); // (its transaction's mark: a COMMIT sent again finds its own, `write_changes_in`)
             let out = crate::index::answer_made(&name, &index.table);
-            with_txn(|t| t.indexes.push(KeptIndex { name, index })).context(NO_SESSION)?;
+            with_txn(|t| t.kept.indexes.push(KeptIndex { name, index })).context(NO_SESSION)?;
             Ok(Some(out))
         }
         Err(name) => Ok(Some(crate::index::answer_exists(&name))),
@@ -1160,7 +1172,7 @@ fn written(name: &str) -> bool { with_txn(|t| t.tables.contains_key(name) || t.r
 /// (T3a) and not refused at once (`ddl_pending`).
 async fn named_if_written(app: &crate::app::App, name: &str) -> Result<()> {
     let (other, name) = crate::ddl::resolve(&app.lake, name).await?;
-    if other.is_some() || !with_txn(|t| t.renamed.iter().any(|r| r.made && r.to == name)).unwrap_or(false) || !written(&name) {
+    if other.is_some() || !with_txn(|t| t.kept.renamed.iter().any(|r| r.made && r.to == name)).unwrap_or(false) || !written(&name) {
         return Ok(());
     }
     if let Some(ran) = Box::pin(made_at_once(app)).await? {
@@ -1180,10 +1192,10 @@ async fn rename_kept(lake: &Lake, name: &str, to: &str) -> Result<Option<Value>>
         return Ok(None);
     }
     let (name, to) = crate::ddl::rename_names(lake, &name, to).await?;
-    if with_txn(|t| t.indexes.iter().any(|i| i.index.table == name)).unwrap_or(false) {
+    if with_txn(|t| t.kept.indexes.iter().any(|i| i.index.table == name)).unwrap_or(false) {
         return Ok(None); // (a table an index it kept is on: that index is made at once first, `made_at_once`, and this RENAME's followers move it)
     }
-    let renamed_on = with_txn(|t| t.renamed.iter().any(|r| r.to == name)).context(NO_SESSION)?;
+    let renamed_on = with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name)).context(NO_SESSION)?;
     if renamed_on && written(&name) {
         return Ok(None); // (one its CREATE TABLE made and it wrote, its rows kept under the name, T9: refused at once, `ddl_at_once`)
     }
@@ -1212,10 +1224,10 @@ async fn rename_kept(lake: &Lake, name: &str, to: &str) -> Result<Option<Value>>
     if meta.is_some() {
         crate::ddl::renamable(lake, &name).await?; // (met again at COMMIT, `write_changes`)
     }
-    with_txn(|t| match (t.renamed.iter().position(|r| r.to == name), meta) {
-        (Some(i), _) if t.renamed[i].from == to => drop(t.renamed.remove(i)),
-        (Some(i), _) => t.renamed[i].to = to.clone(),
-        (None, Some(meta)) => t.renamed.push(Renamed { from: name.clone(), to: to.clone(), read: Read::of(&name, &meta), made: false, meta }),
+    with_txn(|t| match (t.kept.renamed.iter().position(|r| r.to == name), meta) {
+        (Some(i), _) if t.kept.renamed[i].from == to => drop(t.kept.renamed.remove(i)),
+        (Some(i), _) => t.kept.renamed[i].to = to.clone(),
+        (None, Some(meta)) => t.kept.renamed.push(Renamed { from: name.clone(), to: to.clone(), read: Read::of(&name, &meta), made: false, meta }),
         (None, None) => {}
     })
     .context(NO_SESSION)?;
@@ -1253,7 +1265,7 @@ async fn made_as(app: &crate::app::App, c: &datafusion::sql::sqlparser::ast::Cre
     let mut out = made.map_err(|e| crate::replace::named(e, &staged, &name))?;
     crate::write::seen_there(lake, Some(table_key(&staged))).await; // (a follower reads it before what follows)
     let meta = lake.cat.meta(&table_key(&staged)).await?.with_context(|| format!("{name}: its table is gone"))?;
-    with_txn(|t| t.renamed.push(Renamed { from: staged.clone(), to: name.clone(), read: Read::of(&staged, &meta), made: true, meta })).context(NO_SESSION)?;
+    with_txn(|t| t.kept.renamed.push(Renamed { from: staged.clone(), to: name.clone(), read: Read::of(&staged, &meta), made: true, meta })).context(NO_SESSION)?;
     if let Some(t) = out.get_mut("table") {
         *t = Value::from(name); // (its answer names the table the statement named)
     }
@@ -1402,7 +1414,7 @@ fn savepoint(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let name = savepoint_name(sql)?;
     on_open(s, "SAVEPOINT", "SAVEPOINT", |t| {
         refused(t, || None)?;
-        t.marks.push(Mark { name, tables: t.tables.clone(), reads: t.reads.clone(), made: t.made.clone(), dropped: t.dropped.clone(), altered: t.altered.clone(), renamed: t.renamed.clone(), indexes: t.indexes.clone(), keys: key_columns_of(t) });
+        t.marks.push(Mark { name, tables: t.tables.clone(), reads: t.reads.clone(), kept: t.kept.clone(), keys: key_columns_of(t) });
         Ok(())
     })
 }
@@ -1427,10 +1439,10 @@ fn rollback_to(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let name = savepoint_name(sql)?;
     on_open(s, "ROLLBACK TO SAVEPOINT", "ROLLBACK", |t| {
         let i = mark_of(t, &name)?;
-        let Mark { tables, reads, made, dropped, altered, renamed, indexes, keys, .. } = t.marks[i].clone();
+        let Mark { tables, reads, kept, keys, .. } = t.marks[i].clone();
         let keys: BTreeMap<String, Vec<String>> = key_columns_of(t).into_iter().chain(keys).collect(); // (the savepoint's, where both have one)
         t.by_key = keys.iter().map(|(name, key)| Ok((name.clone(), ByKey::of(key, tables.get(name))?))).collect::<Result<_>>()?;
-        (t.tables, t.reads, t.made, t.dropped, t.altered, t.renamed, t.indexes) = (tables, reads, made, dropped, altered, renamed, indexes);
+        (t.tables, t.reads, t.kept) = (tables, reads, kept);
         t.marks.truncate(i + 1);
         t.failed = None;
         Ok(())
@@ -1500,7 +1512,7 @@ fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Opt
     let id = uuid::Uuid::new_v4().simple().to_string(); // (fresh each time: a leader refuses locks to an id that ended)
     let txn = Txn {
         id, job, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: false, leader: leader_of(app), protocol,
-        locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(), marks: vec![], made: vec![], dropped: vec![], altered: vec![], renamed: vec![], indexes: vec![], staged: vec![], failed: None,
+        locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(), marks: vec![], kept: Kept::default(), staged: vec![], failed: None,
         used: Instant::now(), busy: 0, next: -1,
     };
     book.txns.insert(s.to_string(), txn);
@@ -1740,7 +1752,7 @@ async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
                     gone.push(place(t));
                     t.locked = false;
                 }
-                (t.state, t.tables, t.by_key, t.reads, t.marks, t.made, t.dropped, t.altered, t.renamed, t.indexes, t.staged) = (State::Ended(Instant::now()), BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+                (t.state, t.tables, t.by_key, t.reads, t.marks, t.kept, t.staged) = (State::Ended(Instant::now()), BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), vec![], Kept::default(), vec![]);
             }
             book.txns.retain(|_, t| !matches!(t.state, State::Ended(at) if at.elapsed() >= ENDED_FOR));
             let holding: Vec<Place> = book.txns.values().filter(|t| t.locked && t.state == State::Open).map(place).collect();
@@ -1852,21 +1864,18 @@ pub fn on_branch(word: &str, table: &str, scope: &crate::rights::Scope) -> Resul
 /// runs as it did, and nothing is refused that ran before. What ran ("the DROP TABLE of a, the CREATE TABLE of b and the ALTER
 /// TABLE of c"), None for nothing.
 pub async fn made_at_once(app: &crate::app::App) -> Result<Option<String>> {
-    let dropped = with_txn(|t| t.dropped.clone()).unwrap_or_default();
+    let dropped = with_txn(|t| t.kept.dropped.clone()).unwrap_or_default();
     for d in &dropped {
         if !app.lake.cat.get::<TableMeta>(&table_key(&d.name)).await?.is_some_and(|m| d.is(&m)) {
             return Err(dropped_meanwhile(&d.name));
         }
         Box::pin(at_once(crate::write::drop_now(app, &d.name, d.purge))).await?;
         crate::write::seen_here(app).await; // (a follower reads it gone before what follows)
-        with_txn(|t| {
-            t.dropped.retain(|x| x.name != d.name);
-            t.marks.iter_mut().for_each(|k| k.dropped.retain(|x| x.name != d.name));
-        });
+        with_txn(|t| t.ran(|k| k.dropped.retain(|x| x.name != d.name)));
     }
     // (its renames next, each of the table it read: one whose new name another still holds after that one, and a swap's through a
     // name of its own, `a → b, b → a` as `a → b__<id>, b → a, b__<id> → b`)
-    let mut renamed: Vec<(String, Renamed)> = with_txn(|t| t.renamed.iter().map(|r| (r.from.clone(), r.clone())).collect()).unwrap_or_default();
+    let mut renamed: Vec<(String, Renamed)> = with_txn(|t| t.kept.renamed.iter().map(|r| (r.from.clone(), r.clone())).collect()).unwrap_or_default();
     let ran_renames: Vec<String> = renamed.iter().filter(|(_, r)| !r.made).map(|(_, r)| format!("{} to {}", r.from, r.to)).collect();
     let ran_made: Vec<String> = renamed.iter().filter(|(_, r)| r.made).map(|(_, r)| r.to.clone()).collect(); // (a staged CREATE TABLE's: `made_as`)
     while !renamed.is_empty() {
@@ -1885,23 +1894,19 @@ pub async fn made_at_once(app: &crate::app::App) -> Result<Option<String>> {
         match swap {
             true => renamed.push((was, Renamed { from: to, ..r })),
             false => drop(with_txn(|t| {
-                t.renamed.retain(|x| x.from != was);
-                t.marks.iter_mut().for_each(|k| k.renamed.retain(|x| x.from != was));
+                t.ran(|k| k.renamed.retain(|x| x.from != was));
                 t.staged.iter_mut().filter(|s| s.name == was).for_each(|s| s.drop = None); // (a staged CREATE TABLE's: named now)
             })),
         }
     }
-    let made = with_txn(|t| t.made.clone()).unwrap_or_default();
+    let made = with_txn(|t| t.kept.made.clone()).unwrap_or_default();
     for m in &made {
         // (its definition carries the transaction's mark: a COMMIT finds it its own, `write_changes`)
         Box::pin(at_once(crate::write::define(app, &m.name, &m.spec))).await?;
         crate::write::seen_there(&app.lake, Some(table_key(&m.name))).await; // (a follower reads it before what follows: a COPY's writer)
-        with_txn(|t| {
-            t.made.retain(|x| x.name != m.name);
-            t.marks.iter_mut().for_each(|k| k.made.retain(|x| x.name != m.name));
-        });
+        with_txn(|t| t.ran(|k| k.made.retain(|x| x.name != m.name)));
     }
-    let altered = with_txn(|t| t.altered.clone()).unwrap_or_default();
+    let altered = with_txn(|t| t.kept.altered.clone()).unwrap_or_default();
     for a in &altered {
         if let Some(read) = &a.read {
             if !app.lake.cat.get::<TableMeta>(&table_key(&a.name)).await?.is_some_and(|m| read.is(&a.name, &m)) {
@@ -1912,20 +1917,14 @@ pub async fn made_at_once(app: &crate::app::App) -> Result<Option<String>> {
             Box::pin(at_once(alter.now(app, &a.name))).await?;
         }
         crate::write::seen_there(&app.lake, Some(table_key(&a.name))).await; // (a follower reads its new entry before what follows)
-        with_txn(|t| {
-            t.altered.retain(|x| x.name != a.name);
-            t.marks.iter_mut().for_each(|k| k.altered.retain(|x| x.name != a.name));
-        });
+        with_txn(|t| t.ran(|k| k.altered.retain(|x| x.name != a.name)));
     }
     // (the indexes it kept, last: they are on the tables above, and what runs at once after this moves them, `follow`)
-    let indexes = with_txn(|t| t.indexes.clone()).unwrap_or_default();
+    let indexes = with_txn(|t| t.kept.indexes.clone()).unwrap_or_default();
     for k in &indexes {
         Box::pin(at_once(crate::write::ddl_now(app, crate::ddl::Ddl::Index(crate::index::Change::Put { name: k.name.clone(), index: k.index.clone() })))).await?;
         crate::write::seen_there(&app.lake, Some(crate::index::key(&k.name))).await; // (a follower reads it before what follows)
-        with_txn(|t| {
-            t.indexes.retain(|x| x.name != k.name);
-            t.marks.iter_mut().for_each(|m| m.indexes.retain(|x| x.name != k.name));
-        });
+        with_txn(|t| t.ran(|kept| kept.indexes.retain(|x| x.name != k.name)));
     }
     let names = |n: Vec<String>, word: &str| (!n.is_empty()).then(|| format!("the {word} of {}", n.join(", ")));
     let mut ran: Vec<String> = [
@@ -3047,7 +3046,7 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
         release_txn(&t);
         return Ok(("ROLLBACK", None, j!({})));
     }
-    if t.made.is_empty() && t.dropped.is_empty() && t.altered.is_empty() && t.renamed.is_empty() && t.indexes.is_empty() && t.tables.values().all(|c| c.new.is_empty() && c.old.is_empty() && c.loads.is_empty()) {
+    if t.kept.made.is_empty() && t.kept.dropped.is_empty() && t.kept.altered.is_empty() && t.kept.renamed.is_empty() && t.kept.indexes.is_empty() && t.tables.values().all(|c| c.new.is_empty() && c.old.is_empty() && c.loads.is_empty()) {
         release_txn(&t); // (it only read)
         return Ok(("COMMIT", None, j!({})));
     }
@@ -3077,8 +3076,8 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
     }
     let placed = t.tables.iter().filter(|(_, c)| !c.placed.is_empty()).map(|(n, c)| (n.clone(), c.placed.clone())).collect();
     let named = t.tables.iter().filter(|(_, c)| !c.named.is_empty()).map(|(n, c)| (n.clone(), c.named.clone())).collect();
-    let made = t.made.iter().map(|m| (m.name.clone(), m.spec.clone())).collect();
-    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, made, dropped: t.dropped.clone(), altered: t.altered.clone(), renamed: t.renamed.clone(), indexes: t.indexes.clone(), loads, load_rows };
+    let made = t.kept.made.iter().map(|m| (m.name.clone(), m.spec.clone())).collect();
+    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), loads, load_rows };
     let sent = match &app.seq {
         Some(seq) => commit_here(&app.lake, seq, &app.lock, c).await,
         None => crate::write::post(&app.lake.node, &app.members.leader().addr, &crate::write::Request::Txn(c)).await,
@@ -3088,7 +3087,7 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
     }
     let sent = sent?;
     // (the tables its staged CREATE TABLEs made are named now: those it dropped since go as `t` does, `Staged`)
-    for s in t.staged.iter_mut().filter(|s| t.renamed.iter().any(|r| r.made && r.from == s.name)) {
+    for s in t.staged.iter_mut().filter(|s| t.kept.renamed.iter().any(|r| r.made && r.from == s.name)) {
         s.drop = None;
     }
     crate::write::seen_here(app).await; // (the next statement here reads it)
@@ -4000,7 +3999,7 @@ mod tests {
         let txn = || Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], made: vec![], dropped: vec![], altered: vec![], renamed: vec![], indexes: vec![], staged: vec![], failed: None, used: Instant::now(), busy: 0, next: -1,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), busy: 0, next: -1,
         };
         a.book.lock().unwrap().txns.insert("ann~t".into(), txn());
         assert!(held(&a, "ann~t") && !held(&b, "ann~t"), "in a's book alone");
@@ -4034,7 +4033,7 @@ mod tests {
         let txn = Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], made: vec![], dropped: vec![], altered: vec![], renamed: vec![], indexes: vec![], staged: vec![], failed: None, used: Instant::now(), busy: 0, next: -1,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), busy: 0, next: -1,
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
         let here = Some(crate::temp::Named { name: "ann~t".into(), at: at.clone() });

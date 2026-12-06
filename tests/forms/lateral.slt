@@ -60,3 +60,15 @@ SELECT lt.id, x.amt FROM lt, (SELECT amt FROM lo WHERE lo.lid = lt.id ORDER BY t
 ----
 1 30
 2 5
+
+# (WITH ORDINALITY over a set function of the row's column: its body's `unnest(l)` needs no columns asked of a FROM that
+# reads the outer row: a struct's unnest asks them only where it can)
+query III rowsort
+SELECT lt.id, g.v, g.o FROM lt, generate_series(lt.n, lt.n + 1) WITH ORDINALITY AS g(v, o)
+----
+1 2 1
+1 3 2
+2 1 1
+2 2 2
+3 3 1
+3 4 2

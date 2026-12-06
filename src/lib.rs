@@ -101,12 +101,14 @@ mod codes;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page's refusals call it; a node's statements and Python too)
 mod needs;
 mod dialect_fns;
+mod duck_json;
 mod duck_dates;
 mod duck_structs;
 mod duck_math;
 mod quantiles;
 mod duck_aggs;
 mod duck_names;
+mod duck_scalars;
 mod duck_lists;
 mod duck_list_aggs;
 mod duck_misc;
@@ -117,8 +119,11 @@ mod friendly;
 mod matcher;
 mod pattern;
 mod lateral;
+mod unnest_deep;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
 mod lateral_join;
+mod tried;
+mod list_reduce;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the one writer of a measures query: the front's pass and a node's doors call it)
 mod measure_query;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
@@ -159,6 +164,7 @@ mod lifted;
 mod type_names;
 mod one_row;
 mod set_all;
+mod checked;
 mod optimize;
 mod or_ranges;
 mod in_turn;

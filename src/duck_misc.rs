@@ -165,14 +165,14 @@ fn to_binary(x: &ArrayRef) -> Result<ArrayRef> {
     Ok(Arc::new(out.into_iter().collect::<StringArray>()))
 }
 
-/// `error(msg)`: refused with `msg` as its words (P0001) when a row reaches it, so a CASE that skips it never does.
+/// `error(msg)`: refused with `msg` as its words (P0001) when a row reaches it, so a CASE that skips it never does; a NULL
+/// `msg` is a NULL, as in DuckDB 2.0.
 fn raise(msg: &ArrayRef) -> Result<ArrayRef> {
-    if msg.is_empty() {
-        return Ok(new_null_array(&DataType::Null, 0));
-    }
     let text = cast(msg, &DataType::Utf8)?;
-    let why = text.as_string::<i32>().iter().flatten().next().unwrap_or("error");
-    Err(for_datafusion(coded("P0001", why)))
+    match text.as_string::<i32>().iter().flatten().next() {
+        Some(why) => Err(for_datafusion(coded("P0001", why))),
+        None => Ok(new_null_array(&DataType::Null, msg.len())),
+    }
 }
 
 const EIGHTHS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
@@ -284,5 +284,6 @@ mod tests {
         assert!(shown("SELECT bar(5, 0, 10, 10) AS a, bar(3.3, 0, 10, 10) AS b").await.unwrap().contains("█████     "));
         assert!(shown("SELECT CASE WHEN false THEN error('x') ELSE 1 END AS a").await.unwrap().contains("| 1 |"));
         assert!(shown("SELECT error('boom') AS a").await.is_err());
+        assert!(shown("SELECT error(NULL) AS a, 1 AS b").await.unwrap().contains("|   | 1 |")); // (DuckDB 2.0: NULL)
     }
 }

@@ -18,6 +18,18 @@ SELECT ceiling(1.2) = ceil(1.2)
 ----
 true
 
+# (ceil, ceiling and floor make a DECIMAL whole, DECIMAL(p, 0), as DuckDB 2.0 does: 2, not 2.0, and ceil(0.5) is 1)
+query TTTT
+SELECT CAST(ceiling(1.2) AS VARCHAR), CAST(ceil(0.5) AS VARCHAR), CAST(floor(-0.5) AS VARCHAR), typeof(ceil(9.9))
+----
+2 1 -1 DECIMAL(2,0)
+
+# (a NULL or a DECIMAL beside a number: a DOUBLE's nextafter, as DuckDB 2.0 takes them)
+query TT
+SELECT nextafter(NULL, 1.0) IS NULL, typeof(nextafter(1.5, 2))
+----
+true DOUBLE
+
 # (a DOUBLE as the forms runner writes it: 0 for DuckDB's 0.0, Infinity for its inf, 12 digits)
 query T
 SELECT lgamma(2)

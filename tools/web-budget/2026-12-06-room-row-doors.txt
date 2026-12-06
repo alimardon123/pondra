@@ -1,0 +1,8 @@
++80_000
+
+Room above main again, as the README keeps it (128 KB above main's module). Measured on CI at brotli 11 as
+web_check.mjs runs it: main's module at 22c1ce64 (#1299's run 47612249342) is 10,451,049 B, 56,523 B under the line of
+10,507,572 B. #1307 (row doors into another database: its named grants, and a refusal by name where its leader checks
+the rows) on that main (run 47620777489) is 10,522,633 B for 3,552 more wasm bytes (64,721,594 B): layout alone, well
+inside its gate (tools/web-wasm/: the line follows main by 256 KB), but 15,061 B past this ceiling. This puts the line at
+10,587,572 B, 136,523 B above main's module and 64,939 B above #1307's.

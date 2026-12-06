@@ -131,6 +131,7 @@ duck_names engine
 redirect engine
 diff_steps engine
 divide engine
+duck_scalars engine
 duck_text engine
 eager engine
 engine engine
@@ -170,6 +171,8 @@ kept engine
 refusals engine
 lateral engine
 lateral_join engine
+tried engine
+list_reduce engine
 late_rows engine
 layout engine
 learned engine
@@ -183,6 +186,7 @@ multiply engine
 once engine
 one_row engine
 oom engine
+checked engine
 optimize engine
 or_ranges engine
 page_records engine
@@ -232,6 +236,7 @@ top engine
 txn engine
 types engine
 undrop engine
+unnest_deep engine
 users engine
 vars engine
 versions engine
@@ -288,6 +293,7 @@ pg_copy extensions:postgres
 pg_formats extensions:postgres
 pg_functions extensions:postgres
 pg_column_types extensions:postgres
+duck_json extensions:postgres
 pg_json extensions:postgres
 pg_json_edit extensions:postgres
 pg_json_make extensions:postgres

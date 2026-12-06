@@ -85,7 +85,8 @@ fn calls(sql: &str) -> Result<Vec<(Range<usize>, String)>> {
 
 /// The rows for `name`: the object it names, else the part its last word names in the object the rest names.
 async fn described(lake: &Lake, name: &str, all: &[Object], scope: &crate::rights::Scope) -> Result<Vec<Row>> {
-    let here = crate::ddl::lake_name(lake);
+    // (an agent's names are its branch's, where its sessions start, as SQL places them: `path::home`, 12-06 audit L9)
+    let here = scope.branch().map_or_else(|| crate::ddl::lake_name(lake), str::to_string);
     let words = crate::text::parts(name);
     if words.is_empty() {
         return Err(crate::codes::coded("22023", "pondra.describe: give a name: a table, a view, or one of its parts (crm.sales.revenue)"));
