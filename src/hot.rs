@@ -845,7 +845,7 @@ impl TableProvider for HotFiles {
                 held.push(Held::rows_only(f.rows));
                 continue;
             }
-            match hot.get(&cut(f).map_or_else(|| key(f, deletes), |c| cut_key(f, c)), &schema) {
+            match Seen::get(state, &hot, &cut(f).map_or_else(|| key(f, deletes), |c| cut_key(f, c)), &schema) {
                 Some(h) => held.push(h),
                 None => cold.push(f),
             }
@@ -1094,6 +1094,30 @@ impl HotSource {
     /// The scan's columns the source reads: its projection, or all of them.
     fn projection_indices(&self) -> Vec<usize> {
         self.projection.clone().unwrap_or_else(|| (0..self.schema.fields().len()).collect())
+    }
+}
+
+/// What a statement's scans found held, each file's columns as its first scan found them: every later scan of them in the
+/// statement reads them as that one did, from memory or from the file, though a load ends while the statement is planned
+/// (the loads earlier queries started go once those are over, `Gate`). Two uses of one subplan are then alike (`reuse`), and
+/// every node holds a copy alike: TPC-DS q14's `cross_items` and q27's rollup branches were held on one node and not on
+/// another, as a load of `store_sales` or `store` ended between two scans of it, the nodes planned the query apart, and
+/// it ran on one node (GCP 12-06, SF10 on 3 nodes, about once in every 10 runs while the tables loaded).
+#[derive(Default)]
+pub struct Seen(Mutex<HashMap<(String, Vec<String>), Option<Held>>>);
+
+impl Seen {
+    /// A statement's session given its own (`query::session_for`).
+    pub fn onto(ctx: &datafusion::prelude::SessionContext) {
+        ctx.state_ref().write().config_mut().set_extension(Arc::new(Seen::default()));
+    }
+
+    /// `file`'s columns of `schema` as the statement's first scan of them found them (a session of no statement: as now).
+    fn get(state: &dyn Session, hot: &Hot, file: &str, schema: &SchemaRef) -> Option<Held> {
+        let Some(seen) = state.config().get_extension::<Seen>() else { return hot.get(file, schema) };
+        let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
+        let found = seen.0.lock().unwrap().entry((file.to_string(), columns)).or_insert_with(|| hot.get(file, schema)).clone();
+        found
     }
 }
 
@@ -1755,6 +1779,49 @@ mod tests {
         }
         all.sort_unstable();
         assert_eq!(all, (0..n).collect::<Vec<_>>(), "every row once over the members");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A load that ends while a statement is planned (one an earlier query started) leaves its scans of the file alike: the
+    /// statement's first scan read it from the file, so every one does (`Seen`); the next statement reads it from memory.
+    #[tokio::test]
+    async fn a_statements_scans_of_a_file_read_it_alike_while_it_loads() -> Result<()> {
+        use datafusion::physical_plan::displayable;
+        use datafusion::parquet::arrow::ArrowWriter;
+        let batch = RecordBatch::try_from_iter(vec![("i", Arc::new(Int64Array::from_iter_values(0..1_000)) as ArrayRef)])?;
+        let dir = std::env::temp_dir().join(format!("pondra-seen-lake-{}", uuid::Uuid::new_v4().simple()));
+        let path = "data/t/a.parquet";
+        std::fs::create_dir_all(dir.join("data/t"))?;
+        let mut w = ArrowWriter::try_new(std::fs::File::create(dir.join(path))?, batch.schema(), None)?;
+        w.write(&batch)?;
+        w.close()?;
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let file = DataFile { path: path.into(), rows: 1_000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
+        let schema = batch.schema();
+        let table = || Arc::new(HotFiles { lake: lake.arc(), files: vec![file.clone()], schema: schema.clone(), meta: TableMeta::default(), known: Default::default(), cuts: None });
+        let statement = || {
+            let ctx = lake.session();
+            Seen::onto(&ctx);
+            ctx
+        };
+        let scan = |ctx: datafusion::prelude::SessionContext| {
+            let table = table();
+            async move { anyhow::Ok(displayable(ctx.read_table(table)?.create_physical_plan().await?.as_ref()).indent(true).to_string()) }
+        };
+        scan(lake.session()).await?; // (its first read notes it)
+        let earlier = lake.session().read_table(table())?.create_physical_plan().await?; // (its second starts its load, which waits for this plan)
+        let ctx = statement();
+        let first = scan(ctx.clone()).await?;
+        drop(earlier);
+        let mut waited = 0;
+        while lake.hot().get(path, &schema).is_none() {
+            assert!(waited < 200, "the file loaded once the earlier query was over");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            waited += 1;
+        }
+        assert_eq!(scan(ctx).await?, first, "the statement's second scan read it as its first did, from the file");
+        assert_ne!(scan(statement()).await?, first, "the next statement reads it from memory");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
