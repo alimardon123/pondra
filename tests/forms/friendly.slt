@@ -184,3 +184,25 @@ SELECT * SIMILAR TO 'id|name' FROM sp
 
 statement error COLUMNS
 SELECT * LIKE 'zz%' FROM sp
+
+# DuckDB's COLUMNS(c -> …): the columns whose names the lambda's body holds for; TRY(CAST(…)) is TRY_CAST
+query II
+SELECT COLUMNS(c -> c LIKE 'i%') FROM sp
+----
+1 10
+
+query IT
+SELECT COLUMNS(c -> length(c) <> 3) FROM sp
+----
+1 a
+
+statement error 0A000 reads md5
+SELECT COLUMNS(c -> md5(c) = 'x') FROM sp
+
+query TI
+SELECT CAST(TRY(CAST('x' AS INTEGER)) AS VARCHAR) AS a, TRY(CAST('3' AS INTEGER)) AS b
+----
+NULL 3
+
+statement error 0A000 TRY_CAST
+SELECT TRY(1 + 1) AS a

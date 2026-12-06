@@ -887,6 +887,14 @@ pub(crate) async fn deeper(app: &App, sql: &str, who: &Who, job: Option<String>)
     one(app, sql, Who { depth: who.depth + 1, ..who.clone() }, job).await
 }
 
+/// `one` as a `dyn` future, for a caller whose own future every door holds (`statement::one_statement`, inside `run`'s):
+/// a statement's whole tree of futures is polled and dropped through one vtable made here, so its drop glue isn't made
+/// again in each codegen unit that drops the holder's. (Held as its own type, 3c-0 grew the page's module by 553 KB,
+/// most of it that drop glue in 8 more units.)
+pub(crate) fn one_boxed<'a>(app: &'a App, sql: &'a str, who: Who, job: Option<String>) -> futures::future::BoxFuture<'a, Result<Answer>> {
+    Box::pin(one(app, sql, who, job))
+}
+
 /// Run one statement here as the caller could have sent it (the audit log told: `audit.rs`).
 pub async fn one(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
     crate::context::scope(one_in(app, sql, who, job)).await // (each statement of a script or a procedure: read in a context of its own)
