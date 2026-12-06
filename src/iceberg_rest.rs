@@ -175,11 +175,12 @@ async fn tables(axum::extract::State(app): axum::extract::State<crate::app::App>
 /// whole lake's. An entry that is missing, or doesn't read or parse, is left out: one bad entry doesn't fail the listing.
 async fn served_in(lake: &Lake, schema: &str, shown: &std::collections::HashSet<&str>) -> std::collections::BTreeSet<String> {
     use futures::StreamExt;
-    futures::stream::iter(shown.iter().copied())
+    let names: Vec<String> = shown.iter().map(|t| t.to_string()).collect(); // (owned, so the handler's future is Send: no borrowed name across an await)
+    futures::stream::iter(names)
         .map(|t| async move {
-            let name = crate::text::join(schema, t); // (the in-lake name: its record's key is `t/{name}`)
+            let name = crate::text::join(schema, &t); // (the in-lake name: its record's key is `t/{name}`)
             let meta = lake.cat.meta(&crate::store::table_key(&name)).await.ok().flatten()?;
-            crate::iceberg::served_from_record(&name, &meta).then(|| t.to_string())
+            crate::iceberg::served_from_record(&name, &meta).then_some(t)
         })
         .buffer_unordered(16)
         .filter_map(std::future::ready)
