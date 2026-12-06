@@ -944,7 +944,7 @@ async fn followers<'a>(lake: &Lake, objects: &'a [Declared], name: &str) -> Resu
         let mut more: Vec<String> = views.iter().filter(|(n, v)| !set.contains(n) && set.iter().any(|s| v.follows(s))).map(|(n, _)| n.clone()).collect();
         for s in &set {
             for r in crate::ddl::refusing_readers(lake, s).await? {
-                if let Some(plain) = r.strip_prefix("view ") {
+                if let Some(("VIEW", plain)) = crate::ddl::view_label(&r) {
                     if !set.iter().chain(&more).any(|n| n == plain) {
                         more.push(plain.to_string());
                     }
