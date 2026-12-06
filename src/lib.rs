@@ -108,6 +108,7 @@ mod quantiles;
 mod duck_aggs;
 mod duck_names;
 mod duck_lists;
+mod duck_list_aggs;
 mod dialect_stmts;
 mod friendly;
 mod matcher;

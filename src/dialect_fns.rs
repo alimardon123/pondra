@@ -271,8 +271,9 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                 ("count", 2) => count_of(l),
                 ("first", 2) => format!("array_element({l}, 1)"),
                 ("last", 2) => format!("array_element({l}, -1)"),
-                ("string_agg" | "group_concat", 2) => format!("array_to_string({l}, ',')"),
-                ("string_agg" | "group_concat", 3) => format!("array_to_string({l}, {})", a[2]),
+                ("string_agg" | "group_concat", 2) => joined(l, "','"),
+                ("string_agg" | "group_concat", 3) => joined(l, &a[2].to_string()),
+                (other, 2) if crate::duck_list_aggs::takes(other) => format!("list_{other}({l})"),
                 (other, _) => return Err(crate::codes::coded("42883", format!("{name}(list, '{other}'): the aggregates a list takes by name are sum, min, max, avg, product, count, first, last and string_agg; unnest(list) in a subquery takes any"))),
             }
         }
@@ -321,6 +322,9 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                 _ => span(1),
             }
         }
+        // (DuckDB's list_last, which takes the last item as it is, NULL or not, and list_string_agg, which takes no separator)
+        ("list_last", 1) => format!("array_element({}, -1)", a[0]),
+        ("list_string_agg", 1) => joined(a[0], "','"),
         ("age", 1) => format!("age(CAST(current_date AS TIMESTAMP), {})", a[0]), // (Postgres's: from today's midnight)
         ("date", 1) => format!("CAST({} AS DATE)", a[0]),
         ("date", 3) => format!("make_date({}, {}, {})", a[0], a[1], a[2]),
@@ -383,6 +387,8 @@ fn whole_months(lo: &str, hi: &str) -> String {
     let held = format!("{month} + (least({}, {last}) - 1) * INTERVAL '1 day' + ({lo} - date_trunc('day', {lo}))", part("day", lo));
     format!("({} * 12 + {} - ({} * 12 + {}) - CASE WHEN {hi} < {held} THEN 1 ELSE 0 END)", part("year", hi), part("month", hi), part("year", lo), part("month", lo))
 }
+/// DuckDB's string_agg of a list's items: joined by `sep`, NULLs passed over, and NULL when no item is there to join.
+fn joined(l: &Expr, sep: &str) -> String { format!("CASE WHEN {} > 0 THEN array_to_string({l}, {sep}) END", count_of(l)) }
 
 /// Is `e` written as a DATE: a DATE literal, or a cast to DATE?
 fn dated(e: &Expr) -> bool {
@@ -601,6 +607,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     crate::duck_aggs::register(ctx);
     crate::duck_names::register(ctx);
     crate::duck_lists::register(ctx);
+    crate::duck_list_aggs::register(ctx); // list_median(l), list_var_pop(l)…: each list aggregate, the session's own, one answer per row
 }
 
 /// DuckDB's functions that its arguments' types decide (`len`, a list's or a string's; `epoch_ms`, both ways), or that DataFusion hasn't:
