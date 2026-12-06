@@ -120,7 +120,7 @@ statement error 42P01
 ALTER TABLE nope ADD COLUMN x INT
 
 statement ok
-CREATE VIEW atv AS SELECT key FROM at2
+CREATE VIEW atv AS SELECT key, name FROM at2
 
 statement error 0A000
 ALTER TABLE at2 RENAME COLUMN name TO label
@@ -130,6 +130,12 @@ ALTER TABLE at2 DROP COLUMN name
 
 statement ok
 ALTER TABLE at2 ADD COLUMN later INT
+
+statement ok
+ALTER TABLE at2 RENAME COLUMN later TO later2
+
+statement ok
+ALTER TABLE at2 DROP COLUMN later2
 
 statement ok
 ALTER VIEW atv RENAME TO atw

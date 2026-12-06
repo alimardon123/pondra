@@ -2300,6 +2300,51 @@ mod tests {
         .await
     }
 
+    /// An ALTER of a column (DROP, RENAME, TYPE) is refused only by a view that names it (`rules::alter::reads_column`, read as
+    /// `column_readers`), or by a materialized view or task over the table, whatever it names: a view that doesn't name the
+    /// column doesn't stop it (Postgres's rule for a view's column), and a RENAME's new name counts as a column it reads.
+    #[tokio::test]
+    async fn an_alter_of_a_column_is_refused_only_by_a_view_that_names_it() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let refused = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    let e = crate::write::on_node(&app, stmt, None, &node).await.err().unwrap_or_else(|| panic!("{sql}: not refused"));
+                    (crate::codes::of(&e).to_string(), format!("{e:#}"))
+                }
+            };
+            run("CREATE TABLE t (id BIGINT, note VARCHAR, other VARCHAR)").await.unwrap();
+            run("CREATE VIEW v AS SELECT id FROM t").await.unwrap();
+            run("ALTER TABLE t DROP COLUMN note").await.unwrap(); // (v reads no column but id: it goes ahead)
+            run("CREATE VIEW w AS SELECT id, other FROM t").await.unwrap();
+            let (c, said) = refused("ALTER TABLE t RENAME COLUMN other TO o2").await;
+            assert_eq!(c, "0A000", "{said}");
+            assert!(said.contains("t is used by view w,") && !said.contains("view v"), "{said}");
+            run("DROP VIEW w").await.unwrap();
+            run("CREATE TABLE u (id BIGINT, o2 VARCHAR)").await.unwrap();
+            run("CREATE VIEW j AS SELECT t.id, u.o2 FROM t JOIN u ON t.id = u.id").await.unwrap();
+            let (c, said) = refused("ALTER TABLE t RENAME COLUMN other TO o2").await;
+            assert_eq!(c, "0A000", "{said}");
+            assert!(said.contains("t is used by view j,"), "a new name the view reads: {said}");
+            run("DROP VIEW j").await.unwrap();
+            run("CREATE VIEW s AS SELECT * FROM t").await.unwrap();
+            let (c, said) = refused("ALTER TABLE t DROP COLUMN other").await;
+            assert_eq!(c, "2BP01", "{said}");
+            assert!(said.contains("t is used by view s,") && !said.contains("view v"), "{said}");
+            run("DROP VIEW s").await.unwrap();
+            run("CREATE MATERIALIZED VIEW m AS SELECT id FROM t").await.unwrap();
+            let (c, said) = refused("ALTER TABLE t DROP COLUMN other").await;
+            assert_eq!(c, "2BP01", "{said}");
+            assert!(said.contains("materialized view m"), "{said}");
+            marks.abort();
+        })
+        .await
+    }
+
     /// `EXPLAIN DROP … CASCADE` (M13b) says the drops the DROP would make, deepest first and the object last, and drops none of
     /// them: a table read by a view read by a materialized view gives three rows, all still there after. A streaming task that
     /// reads the table refuses it as the DROP does; a schema's CASCADE is 0A000; a role that can't see the view gets 42501 and

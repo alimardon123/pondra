@@ -2220,10 +2220,35 @@ pub(crate) async fn readers(lake: &Lake, name: &str) -> Result<Vec<String>> {
 /// by a view that calls it: `callers`).
 const REFUSING: [&str; 3] = ["v/", "q/", "k/"];
 
+/// The entries `refusing_readers` names, by key.
+async fn refusing_keys(lake: &Lake, name: &str) -> Result<std::collections::BTreeSet<String>> {
+    Ok(reader_keys(lake, name).await?.into_iter().filter(|k| REFUSING.iter().any(|p| k.starts_with(p))).collect())
+}
+
 /// `readers` for a DROP, an ALTER or a migration that refuses while a reader is there: the entries `REFUSING` names.
 pub(crate) async fn refusing_readers(lake: &Lake, name: &str) -> Result<Vec<String>> {
-    let refusing: std::collections::BTreeSet<String> = reader_keys(lake, name).await?.into_iter().filter(|k| REFUSING.iter().any(|p| k.starts_with(p))).collect();
-    Ok(labels(&refusing))
+    Ok(labels(&refusing_keys(lake, name).await?))
+}
+
+/// The readers `refusing_readers` names that an ALTER of `columns` (a column, and for a RENAME its new name too) of table
+/// `name` must wait for: a view (`q/`) whose SQL may read one of them (`rules::alter::reads_column`; one we can't read
+/// counts), and every materialized view and streaming task (their options and kept state name source and target columns
+/// their SQL doesn't: a session's time, a stream join's time, a task's target filled by position, `shard_by`).
+pub(crate) async fn column_readers(lake: &Lake, name: &str, columns: &[&str]) -> Result<Vec<String>> {
+    let mut kept = std::collections::BTreeSet::new();
+    for key in refusing_keys(lake, name).await? {
+        let reads = match key.starts_with("q/") {
+            false => true,
+            true => match lake.cat.get_raw(&key).await? {
+                Some(raw) => sql_of(&key, &raw).is_none_or(|sql| columns.iter().any(|c| crate::rules::alter::reads_column(&sql, c))),
+                None => true,
+            },
+        };
+        if reads {
+            kept.insert(key);
+        }
+    }
+    Ok(labels(&kept))
 }
 
 /// The views, materialized views and streaming tasks that call user function `local` (labels, as `refusing_readers`). `calls_of`
@@ -2484,11 +2509,6 @@ fn not_held(column: &str, t: &str) -> String {
     format!("{column} can't become {shown}: a column is {shown} only from when it is made, since the rows there were never checked as {shown} (a new {shown} column can take them: UPDATE … SET new = {column}::{t})")
 }
 
-/// `ALTER TABLE t RENAME COLUMN a TO b`, `DROP COLUMN a`, `ALTER COLUMN a TYPE BIGINT`: the
-/// catalog changes, the files never do (ADR-022). A column keeps the name it was written under
-/// (`TableMeta::columns`); `names` says what SQL calls it, `dropped` that nothing reads it again.
-/// A type only widens (what every file holds still reads as it). Refused while a view or task
-/// names the table's columns: it would break.
 /// A column whose name says it is the system's (`_row_id`, `_deleted`, a stored name's `~2`…): no ALTER changes it.
 fn system_column(c: &str) -> bool { crate::text::NAMES.contains(&c) || c == "_old_version" || c == "_deleted" || c.contains('~') }
 
@@ -2537,22 +2557,28 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
     Ok(j!({"table": name, "altered": what}))
 }
 
-/// `RENAME COLUMN a TO b`, `DROP COLUMN [IF EXISTS] a`, `ALTER COLUMN a TYPE t` made to table `name`'s entry `m`, as
+/// `ALTER TABLE t RENAME COLUMN a TO b`, `DROP COLUMN [IF EXISTS] a`, `ALTER COLUMN a TYPE t` made to table `name`'s entry `m`, as
 /// `alter_column` makes it at once, but not written: what changed (None: nothing did, a column dropped IF EXISTS that isn't
 /// there or a type it has). A transaction keeps it until COMMIT (step 10, T3b: `txn::kept_ddl`), and the leader makes it again
-/// there on the entry it holds. Refused as at once: a view or task that names the table's columns, a column there or not, a
-/// role a dropped column has, a type that doesn't widen.
+/// there on the entry it holds. The catalog changes, the files never do (ADR-022). A column keeps the name it was written under
+/// (`TableMeta::columns`); `names` says what SQL calls it, `dropped` that nothing reads it again. A type only widens (what every
+/// file holds still reads as it). Refused as at once: a column there or not, a view that names the column (or a RENAME's new
+/// name) or any materialized view or task over the table (`column_readers`), a role a dropped column has, a type that doesn't widen.
 pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, column: &str, change: Change) -> Result<Option<Value>> {
     let system = system_column;
-    // (Postgres's codes for a column a view uses: `rules::alter::used_by`)
-    let readers = refusing_readers(lake, name).await?;
-    if !readers.is_empty() {
-        return Err(crate::rules::alter::used_by(name, &readers, matches!(change, Change::Drop { .. })));
-    }
     let Some(stored) = m.stored(column).map(str::to_string) else {
         ensure!(matches!(change, Change::Drop { if_exists: true }), crate::rules::alter::no_column(name, column));
         return Ok(None);
     };
+    // (Postgres's codes for a column a view uses: `rules::alter::used_by`)
+    let mut columns = vec![column];
+    if let Change::Rename(to) = &change {
+        columns.push(to);
+    }
+    let readers = column_readers(lake, name, &columns).await?;
+    if !readers.is_empty() {
+        return Err(crate::rules::alter::used_by(name, &readers, matches!(change, Change::Drop { .. })));
+    }
     // (its own: the edits below take the entry; a spec before it too, `TableMeta::specs`, whose files are read, and published,
     // by its columns)
     let partition: Vec<String> = m.partition.iter().chain(m.specs.values()).filter_map(|p| crate::partition::Spec::parse(p).ok()).flat_map(|s| s.columns().into_iter().map(str::to_string).collect::<Vec<_>>()).collect();
