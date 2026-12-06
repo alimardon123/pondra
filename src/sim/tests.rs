@@ -1676,6 +1676,11 @@ async fn a_spread_query_answers_alike_with_its_steps_at_once_or_one_after_anothe
                 let began = second.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
                 let ended = first.iter().map(|s| s.1).fold(f64::NEG_INFINITY, f64::max);
                 assert_eq!(began + 0.001 < ended, !stepped, "seed {seed}, {way}: query {i}'s step 1 began at {began} ms, its step 0 ended at {ended} ms: {trace}");
+                // What comes before its first step, on the coordinator: its slices, then its plan.
+                let (slices, plan) = (of("the slices"), of("the plan"));
+                let (Some(slices), Some(plan)) = (slices.last(), plan.last()) else { panic!("seed {seed}, {way}: query {i}'s slices and plan are in its trace: {trace}") };
+                let first_began = first.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+                assert!(slices.1 <= plan.0 + 0.001 && plan.1 <= first_began + 0.001, "seed {seed}, {way}: query {i}'s slices, then its plan, then its first step: {trace}");
                 println!("seed {seed}, {way}: query {i} answered as on one node; step 1 began at {began:.1} ms, step 0 ended at {ended:.1} ms");
             }
             assert_eq!(reruns().await, (Some(0.0), Some(0.0)), "seed {seed}, {way}: no shuffle was run again");

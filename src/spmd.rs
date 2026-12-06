@@ -1071,6 +1071,7 @@ impl Drop for Ends<'_> {
 /// the ways after it move more). Keyed tables, and tables of attached lakes, are always read whole.
 #[allow(clippy::too_many_arguments)]
 async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<(crate::log::Reserved, &crate::log::To)>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
+    let mut began = crate::clock::Instant::now(); // (the slices' and the plan's times, in the statement's trace)
     let ext = crate::ext::of(lake, tables, scope).await?;
     let learned = crate::learned::of(tables);
     // (a write's: what each member's part writes, with a block of row ids of its own, as a split INSERT's shares take them)
@@ -1127,10 +1128,12 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
         // query has run both ways and stays here (`guard::settled`), nor for a write's, nor one stepped.
         let early = write.is_none() && !lake.node.pieces_in_store && !lake.node.shuffles_stepped && crate::guard::settled(lake, sql) != Some(false);
         let others = || nodes.iter().enumerate().filter(|&(i, _)| i != mine).map(|(_, n)| n);
+        crate::history::span("the slices", &nodes[mine], began);
         if early {
             open_early_everywhere(lake, nodes, mine, &slices);
         }
-        let opened = Job::open(lake, &slices[mine], scope).await;
+        let opened = timed("the plan", &nodes[mine], Job::open(lake, &slices[mine], scope)).await;
+        began = crate::clock::Instant::now();
         if early && !matches!(opened, Ok(Some(_))) {
             let_go(lake, others(), &id); // (the members' jobs of it, opened early, go now)
         }
