@@ -163,12 +163,28 @@ async fn tables(axum::extract::State(app): axum::extract::State<crate::app::App>
     let catalog = if std::sync::Arc::ptr_eq(&lake, &app.lake) { crate::naming::lake_name(&app.lake) } else { parts[0].clone() };
     let listed = crate::ddl::listed_for(&app.lake, &who.scope).await.map_err(|e| refused(500, "ServiceFailureException", crate::ext::said(&e)))?;
     let shown: std::collections::HashSet<&str> = listed.iter().filter(|o| o.lake == catalog && o.schema == schema).map(|o| o.name.as_str()).collect();
-    let tables = lake.cat.scan::<crate::store::TableMeta>("t/", "t0").await.map_err(|e| refused(500, "ServiceFailureException", crate::ext::said(&e)))?;
-    let served = tables.iter().filter(|(k, m)| crate::iceberg::served_from_record(&k[2..], m)).map(|(k, _)| crate::text::split(&k[2..]));
-    let names: std::collections::BTreeSet<String> = published.iter().filter(|(_, p)| p.version > 0).map(|(k, _)| crate::text::split(&k[2..])).chain(served)
-        .filter(|(s, t)| *s == schema && shown.contains(t)).map(|(_, t)| t.to_string()).collect();
+    let served = served_in(&lake, &schema, &shown).await;
+    let names: std::collections::BTreeSet<String> = published.iter().filter(|(_, p)| p.version > 0).map(|(k, _)| crate::text::split(&k[2..]))
+        .filter(|(s, t)| *s == schema && shown.contains(t)).map(|(_, t)| t.to_string()).chain(served).collect();
     let ids: Vec<Value> = names.iter().map(|t| json!({"namespace": parts, "name": t})).collect();
     Ok(axum::Json(json!({"identifiers": ids})))
+}
+
+/// The shown tables of `schema` that the catalog serves from their records (daily audit 12-06 M10). Each is read by its own
+/// key from the catalog's parsed entries (`Catalog::meta`, 16 at a time), so a listing reads the tables it shows, not the
+/// whole lake's. An entry that is missing, or doesn't read or parse, is left out: one bad entry doesn't fail the listing.
+async fn served_in(lake: &Lake, schema: &str, shown: &std::collections::HashSet<&str>) -> std::collections::BTreeSet<String> {
+    use futures::StreamExt;
+    futures::stream::iter(shown.iter().copied())
+        .map(|t| async move {
+            let name = crate::text::join(schema, t); // (the in-lake name: its record's key is `t/{name}`)
+            let meta = lake.cat.meta(&crate::store::table_key(&name)).await.ok().flatten()?;
+            crate::iceberg::served_from_record(&name, &meta).then(|| t.to_string())
+        })
+        .buffer_unordered(16)
+        .filter_map(std::future::ready)
+        .collect()
+        .await
 }
 
 /// A table's name as SQL says it, from its namespace (`spaces`).
@@ -855,5 +871,21 @@ mod tests {
         assert_eq!(said("XX000", Doing::Other), (500, "ServiceFailureException".into()));
         assert_eq!(said("42P07", Doing::Other), (409, "AlreadyExistsException".into()));
         assert_eq!(said("2BP01", Doing::DropNamespace), (409, "NamespaceNotEmptyException".into()));
+    }
+
+    /// A listing reads the shown tables of its schema by their own keys: `s.b` (not shown), `c` (another schema) and the
+    /// unparsable `s.bad` are left out, and the rest of the lake is not read.
+    #[tokio::test]
+    async fn a_listing_reads_only_its_schema_s_shown_tables() {
+        let lake = crate::store::Lake::open(&format!("memory://listing-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        crate::format::alone(&lake).await.unwrap();
+        let made = || crate::store::TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+        for name in ["s.a", "s.b", "c"] {
+            lake.cat.commit(vec![(crate::store::table_key(name), crate::store::json(&made()))], &[]).await.unwrap();
+        }
+        lake.cat.commit(vec![(crate::store::table_key("s.bad"), b"not a table entry".to_vec())], &[]).await.unwrap();
+        let shown: std::collections::HashSet<&str> = ["a", "bad"].into();
+        let served = super::served_in(&lake, "s", &shown).await;
+        assert_eq!(served, std::collections::BTreeSet::from(["a".to_string()]));
     }
 }
