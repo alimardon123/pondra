@@ -550,7 +550,7 @@ mod tests {
     }
 
     /// What checking costs: the same sums and products with DataFusion's wrapping ones (its `sum`, no `checked_arithmetic`)
-    /// and checked, each the best of three. `cargo test --release --lib checked_costs -- --ignored --nocapture`.
+    /// and checked, each the best of three. `[LINEITEM=…] cargo test --release --lib checked_costs -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore]
     async fn checked_costs() {
@@ -558,11 +558,21 @@ mod tests {
         let rules = checked.state().physical_optimizers().iter().filter(|r| r.name() != "checked_arithmetic").cloned().collect();
         let wrapping = SessionContext::new_with_state(SessionStateBuilder::new_from_existing(checked.state()).with_physical_optimizer_rules(rules).build());
         wrapping.register_udaf(datafusion::functions_aggregate::sum::sum_udaf().as_ref().clone());
-        for sql in [
+        let mut queries = vec![
             "SELECT sum(value * 3 + 1), sum(value - 7) FROM range(100000000)",
             "SELECT value % 1000 AS k, sum(value * 2) FROM range(100000000) GROUP BY k ORDER BY k LIMIT 1",
             "SELECT sum(CAST(value AS DECIMAL(15, 2)) * (1 - CAST(0.05 AS DECIMAL(15, 2))) * (1 + CAST(0.08 AS DECIMAL(15, 2)))) FROM range(20000000)",
-        ] {
+        ];
+        if let Ok(path) = std::env::var("LINEITEM") {
+            // (TPC-H's q1 too, over a lineitem in Parquet: `LINEITEM=lineitem.parquet`)
+            for ctx in [&checked, &wrapping] {
+                ctx.register_parquet("lineitem", &path, Default::default()).await.unwrap();
+            }
+            queries.push("SELECT l_returnflag, l_linestatus, sum(l_quantity), sum(l_extendedprice), sum(l_extendedprice * (1 - l_discount)), \
+                sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)), avg(l_quantity), avg(l_extendedprice), avg(l_discount), count(*) FROM lineitem \
+                WHERE l_shipdate <= DATE '1998-12-01' - INTERVAL '90' DAY GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus");
+        }
+        for sql in queries {
             let mut best = [f64::MAX; 2];
             for _ in 0..3 {
                 for (i, ctx) in [&wrapping, &checked].into_iter().enumerate() {
