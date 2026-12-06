@@ -293,7 +293,10 @@ pub fn expected(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, 
         return Ok((rows, found));
     }
     // (a delete marker breaks no check, as `checks` has it; a NULL marker is none)
-    let markers = rows.column_by_name("_deleted").and_then(|d| d.as_boolean_opt()).map(datafusion::arrow::compute::prep_null_mask_filter);
+    let markers = rows.column_by_name("_deleted").and_then(|d| d.as_boolean_opt()).map(|d| match d.null_count() {
+        0 => d.clone(),
+        _ => datafusion::arrow::compute::prep_null_mask_filter(d), // (which takes a NULL as false, and wants some)
+    });
     let plans = match planned {
         Some((p, schema)) => Some((p.of(base, schema, &rules.iter().map(|e| e.check.as_str()).collect::<Vec<_>>()), fit::conform(&rows, schema)?)),
         None => None,
