@@ -309,10 +309,11 @@ pub async fn list(lake: &Lake, scope: &Scope) -> Result<Vec<Object>> {
         all.retain(|o| o.kind != "secret");
     }
     // (nor what an agent's branch holds: a superuser reads it from here to review it, `users::across`, but it is the node's,
-    // made again at the agent's next sign-in, as `databases` leaves the branch itself out)
+    // made again at the agent's next sign-in, as `databases` leaves the branch itself out. Its agent's own is listed to it,
+    // where its sessions start and its writes land: 12-06 audit L9)
     let (attached, mut agents): (Vec<(String, Arc<Lake>)>, Vec<String>) = (lake.attached.read().unwrap().clone(), vec![]);
     for (name, _) in attached {
-        if agent_branch(bases_of(lake, &name).await.as_ref()) {
+        if scope.branch() != Some(name.as_str()) && agent_branch(bases_of(lake, &name).await.as_ref()) {
             agents.push(name);
         }
     }
@@ -664,7 +665,7 @@ pub fn ident(n: &str) -> String {
         "localtime", "localtimestamp", "merge", "not", "null", "offset", "on", "only", "or", "order", "partition", "partitioned", "placing", "primary", "references", "returning",
         "select", "sequence", "session_user", "some", "symmetric", "table", "then", "to", "trailing", "true", "ttl", "union", "unique", "user", "using", "variadic", "when", "where",
         "window", "with"];
-    let bare = n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') && !RESERVED.contains(&n);
+    let bare = crate::text::plain(n) && !RESERVED.contains(&n);
     if bare { n.to_string() } else { format!("\"{}\"", n.replace('"', "\"\"")) }
 }
 

@@ -168,6 +168,8 @@ pub struct FileCommit {
     /// The producer its commit is recorded under, once: `job:{job}` if None (a view's filling names its own, `fill:{view}`,
     /// which says the view is filled: `views::Streamed`).
     pub producer: Option<String>,
+    /// Another engine's own id for the version its commit makes, and its summary's keys (ADR-028, `stamps::name`).
+    pub name: Option<(i64, serde_json::Map<String, serde_json::Value>)>,
 }
 
 impl FileCommit {
@@ -214,6 +216,9 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
             let (removed, deleted) = carry(lake, &c.table, &meta, c).await?;
             let gone = take_out(lake, &c.table, &mut meta, &removed).await?;
             let hit = mark(lake, &c.table, &mut meta, &deleted).await?;
+            if let Some((id, summary)) = &c.name {
+                crate::stamps::name(&mut meta, *id, summary);
+            }
             let mut files = added.clone();
             crate::sketch::add(&mut meta, &mut files);
             if inline.by_source.contains_key(&c.table) {

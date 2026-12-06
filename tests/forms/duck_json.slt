@@ -1,0 +1,167 @@
+# DuckDB's JSON functions (duck_json.rs) at every form, each answered as DuckDB 2.0 answers it: one record per function.
+query T
+SELECT json('{ "a" :  1 }')
+----
+{"a":1}
+
+query B
+SELECT json_valid('{}')
+----
+true
+
+query B
+SELECT json_valid('x')
+----
+false
+
+query T
+SELECT json_type('{"a":[1]}', '$.a')
+----
+ARRAY
+
+query T
+SELECT json_type('-1')
+----
+BIGINT
+
+query T
+SELECT json_type('1.5')
+----
+DOUBLE
+
+query B
+SELECT json_exists('{"a":null}', '$.a')
+----
+true
+
+query T
+SELECT json_object('a', 1, 'b', 'x')
+----
+{"a":1,"b":"x"}
+
+query T
+SELECT json_array(1, 'x', NULL, true)
+----
+[1,"x",null,true]
+
+query T
+SELECT json_quote(1.5)
+----
+1.5
+
+query T
+SELECT array_to_json([1, 2])
+----
+[1,2]
+
+query T
+SELECT json_group_array(x) FROM (VALUES (1), (NULL), (3)) t(x)
+----
+[1,null,3]
+
+query T
+SELECT json_group_object(k, v) FROM (VALUES ('a', 1), ('b', 2)) t(k, v)
+----
+{"a":1,"b":2}
+
+query T
+SELECT json_merge_patch('{"a":1,"b":2}', '{"b":null,"c":3}')
+----
+{"a":1,"c":3}
+
+query T
+SELECT json_deep_merge('{"a":{"x":1}}', '{"a":{"y":2}}')
+----
+{"a":{"x":1,"y":2}}
+
+query T
+SELECT json_normalize('{"b":1,"a":2}')
+----
+{"a":2,"b":1}
+
+query T
+SELECT json_set('{"a":1}', '$.b', '2')
+----
+{"a":1,"b":2}
+
+query T
+SELECT json_insert('{"a":[1,2]}', '$.a[#]', '9')
+----
+{"a":[1,2,9]}
+
+query T
+SELECT json_replace('{"a":1}', '$.b', '2')
+----
+{"a":1}
+
+query T
+SELECT json_remove('{"a":1}', '$.a')
+----
+{}
+
+query T
+SELECT json_structure('{"a":[1,2.5],"b":"x"}')
+----
+{"a":["DOUBLE"],"b":"VARCHAR"}
+
+query T
+SELECT json_set(NULL, '$.a', '1')
+----
+NULL
+
+query T
+SELECT from_json('{"a":1,"b":"x"}', '{"a":"INTEGER","b":"VARCHAR"}')::text
+----
+{'a': 1, 'b': x}
+
+query T
+SELECT json_transform('{"o":{"p":[1,2,3],"q":true}}', '{"o":{"p":["BIGINT"],"q":"BOOLEAN"}}')::text
+----
+{'o': {'p': [1, 2, 3], 'q': true}}
+
+query T
+SELECT from_json('[1,2,"3",null,4.0]', '["BIGINT"]')::text
+----
+[1, 2, 3, NULL, 4]
+
+query T
+SELECT from_json('{"b":1}', '{"a":"INTEGER","b":"INTEGER"}')::text
+----
+{'a': NULL, 'b': 1}
+
+query T
+SELECT from_json('{"a":"x","c":1.5}', '{"a":"INTEGER","c":"INTEGER"}')::text
+----
+{'a': NULL, 'c': 2}
+
+query T
+SELECT from_json('{"a":"2024-01-02"}', '{"a":"DATE"}')::text
+----
+{'a': 2024-01-02}
+
+query T
+SELECT from_json(NULL, '{"a":"INTEGER"}')::text
+----
+NULL
+
+statement error 22023
+SELECT from_json('{"a":1}', '{"a":"FOO"}')
+
+# The strict forms (DuckDB's): a key the structure lacks is left out, a number's fraction rounds; a key the document
+# lacks, or a value that won't cast, is refused where from_json answers NULL
+query T
+SELECT from_json_strict('{"a":1.5,"c":2}', '{"a":"INTEGER"}')::text
+----
+{'a': 2}
+
+statement error 22023
+SELECT json_transform_strict('{"a":1}', '{"a":"INTEGER","b":"VARCHAR"}')
+
+statement error 22P02
+SELECT from_json_strict('{"a":"x"}', '{"a":"INTEGER"}')
+
+# json_group_structure: the structure of a group's values (a text value is VARCHAR, as a VARCHAR column's is in DuckDB)
+query TT
+SELECT json_group_structure(j), (SELECT json_group_structure(x) FROM (VALUES (1), (2)) w(x)) FROM (VALUES ('{"a":1}'), ('x')) v(j)
+----
+"VARCHAR" "UBIGINT"
