@@ -269,7 +269,7 @@ fn index_step(step: &str) -> Result<i64> {
 }
 
 /// The element a step names in an array of `len`, if it is there (a negative step counts from the end).
-fn position(len: usize, raw: i64) -> Option<usize> {
+pub(crate) fn position(len: usize, raw: i64) -> Option<usize> {
     let at = if raw < 0 { len as i64 + raw } else { raw };
     (0..len as i64).contains(&at).then_some(at as usize)
 }

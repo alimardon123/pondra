@@ -99,8 +99,7 @@ fn duck_name(t: &DataType) -> String {
         DataType::Timestamp(_, Some(_)) => "TIMESTAMP WITH TIME ZONE".to_string(), // (DuckDB's one, in microseconds)
         DataType::List(f) | DataType::LargeList(f) => format!("{}[]", duck_name(f.data_type())),
         DataType::Struct(fields) => {
-            let plain = |n: &str| n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-            let named = |n: &str| if plain(n) { n.to_string() } else { format!("\"{}\"", n.replace('"', "\"\"")) };
+            let named = |n: &str| if crate::text::plain(n) { n.to_string() } else { format!("\"{}\"", n.replace('"', "\"\"")) };
             let fields: Vec<String> = fields.iter().map(|f| format!("{} {}", named(f.name()), duck_name(f.data_type()))).collect();
             format!("STRUCT({})", fields.join(", "))
         }

@@ -450,6 +450,40 @@ mod tests {
         Ok(())
     }
 
+    /// A merge whose round seals in the same write (`tier::tidy`): its merged file takes an old file's place in the order,
+    /// yet stays inline till its commit has stamped it, so an earlier version doesn't hold it beside the files it replaced
+    /// (daily audit 12-06 H1: a share read at a past version counted the merged rows twice).
+    #[tokio::test]
+    async fn a_merge_sealed_in_its_round_is_not_in_the_versions_before_it() -> anyhow::Result<()> {
+        use crate::store::{json, table_key, DataFile, Made, TableMeta};
+        let lake = crate::store::Lake::open(&format!("memory://merge-seal-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        crate::format::alone(&lake).await?; // (format 17: every entry stamped)
+        let file = |n: usize| DataFile { path: format!("data/t/data/f{n}.parquet"), rows: 2, bytes: 10, ord: n as u64, ..Default::default() };
+        let commit = async |meta: &TableMeta| -> anyhow::Result<TableMeta> {
+            lake.cat.commit(vec![(table_key("t"), json(meta))], &[]).await?;
+            Ok((*lake.table_meta_if("t").await?.expect("there")).clone())
+        };
+        let mut meta = TableMeta::made(Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+        meta.files = (0..super::INLINE + 40).map(file).collect();
+        let mut meta = commit(&meta).await?;
+        let first = meta.at;
+        // (the two oldest merged into one that takes the first's place in the order, then sealed in the same write)
+        let gone: Vec<DataFile> = meta.files.drain(..2).collect();
+        meta.discard(&gone);
+        meta.files.push(DataFile { path: "data/t/data/merged.parquet".into(), rows: 4, ord: 0, ..file(0) });
+        assert!(super::seal(&lake, "t", &mut meta).await?);
+        let meta = commit(&meta).await?;
+        let mut held: Vec<String> = crate::stamps::files_at(&meta, first).expect("told").map(|f| f.path.clone()).collect();
+        for m in super::list(&lake, &meta).await? {
+            held.extend(super::files(&lake, &m).await?.into_iter().filter(|f| crate::stamps::held_at(f, first)).map(|f| f.path));
+        }
+        held.sort();
+        let mut want: Vec<String> = (0..super::INLINE + 40).map(|n| file(n).path).collect();
+        want.sort();
+        assert_eq!(held, want, "the first version's files: not the merged one");
+        Ok(())
+    }
+
     /// A lake's manifests are its own (`Lake::manifests`): the same path in two lakes of one process reads each lake's object,
     /// and what one lake reads is kept in its cache alone. (They were the node's, keyed by path alone: a second lake with an
     /// object at the same path read the first one's.)

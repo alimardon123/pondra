@@ -47,11 +47,13 @@ impl From<Refused> for anyhow::Error {
 /// (`rights::changing`): UPDATE for a keyed table (its rows replace their keys'), and DELETE when `deletes` (rows marked
 /// `_deleted`, or a COPY that names that column). `who` None is the request being served's.
 pub fn may(who: Option<&Principal>, table: &str, meta: Option<&TableMeta>, deletes: bool) -> Result<()> {
-    use crate::rights::{Action, Object, Via};
-    let ask = |action| crate::rights::may_via(who, action, Object::Table(table), Via::Writer);
-    ask(Action::Insert)?;
-    let Some(meta) = meta else { return Ok(()) };
-    crate::rights::changing(!meta.key.is_empty(), deletes).try_for_each(ask)
+    load(meta, deletes).try_for_each(|action| crate::rights::may_via(who, action, crate::rights::Object::Table(table), crate::rights::Via::Writer))
+}
+
+/// What a load asks (`may`), in order: INSERT, then with the table's entry what its rows change (`rights::changing`).
+fn load(meta: Option<&TableMeta>, deletes: bool) -> impl Iterator<Item = crate::rights::Action> {
+    let keyed = meta.map(|m| !m.key.is_empty());
+    std::iter::once(crate::rights::Action::Insert).chain(keyed.into_iter().flat_map(move |k| crate::rights::changing(k, deletes)))
 }
 
 /// One load at a row door (a COPY FROM STDIN, a DoPut's stream, a produce's partition), as the audit log keeps it: one
@@ -125,6 +127,15 @@ impl Ask {
             Ask::Files => crate::rights::may_via(who, crate::rights::Action::Insert, crate::rights::Object::Table(table), crate::rights::Via::Door),
         }
     }
+
+    /// What it asks of a table with this entry (`asked`'s actions), for another database's named grants (`users::named_there`).
+    fn actions(&self, meta: &TableMeta, marked: bool) -> Vec<crate::rights::Action> {
+        match self {
+            Ask::Load { deletes } => load(Some(meta), *deletes || marked).collect(),
+            Ask::Sql(actions) => actions.clone(),
+            Ask::Files => vec![crate::rights::Action::Insert],
+        }
+    }
 }
 
 /// A writer's caller: `who`, or the request being served's (this file's one read of it: `tools/scope_check.py`).
@@ -171,6 +182,7 @@ impl Writer {
             return Err(Refused::Rights(crate::write::filtered_there(table)));
         }
         let meta = other.table_meta(&local).await.map_err(Refused::Table)?;
+        crate::users::named_there(ns, &local, &ask.actions(&meta, false), &scope).map_err(Refused::Rights)?; // (as SQL's: `users::across_write`)
         let rules = meta.rules().map_err(Refused::Table)?;
         let mut w = Self::with(app, who, table, meta, rules, how, ask)?;
         w.there = Some((other, local));
@@ -221,6 +233,12 @@ impl Writer {
         if let Ask::Load { .. } = self.ask {
             let marked = shaped.rows().column_by_name("_deleted").and_then(|c| c.as_any().downcast_ref::<datafusion::arrow::array::BooleanArray>()).is_some_and(|d| d.true_count() > 0);
             self.ask.asked(self.who.as_ref(), &name, Some(&self.meta), marked).map_err(Refused::Rights)?;
+            if let (Some((_, local)), true) = (&self.there, marked) {
+                // (another database's table: DELETE named there too, as `open` asked the rest)
+                let (who, nothing) = (caller(self.who.as_ref()), crate::rights::Scope::nothing());
+                let ns = self.table.split('.').next().unwrap_or_default();
+                crate::users::named_there(ns, local, &self.ask.actions(&self.meta, true), who.as_ref().map_or(&nothing, |p| &p.scope)).map_err(Refused::Rights)?;
+            }
         }
         // (the caller's, or the request's being served: a door's COPY between its messages holds its caller in hand)
         if let (Some(who), false) = (caller(self.who.as_ref()), matches!(self.how, How::Change)) {
