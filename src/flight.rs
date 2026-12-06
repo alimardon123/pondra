@@ -334,7 +334,7 @@ fn first_announced(batches: &[RecordBatch]) -> Schema { crate::answer::arrow_sch
 async fn query(app: &App, sql: &str, who: crate::routines::Who) -> anyhow::Result<crate::answer::Answer> {
     reads_only(sql)?;
     let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
-    let how = How { job: None, spread: None, after: None, stale: None };
+    let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
     let got = crate::auth::reading(statement::run(app, req, how, who, ARROW)).await?; // (nothing it runs moves a sequence: a view's nextval neither)
     let Some(answer) = got else { return Ok(crate::answer::Answer::rows(vec![])) }; // (its answer went to the stream in pieces: `answered` takes those)
     Ok(match answer.settled().await? {
@@ -398,7 +398,7 @@ async fn kept(app: &App, sql: &str, who: crate::routines::Who, txn: Option<Strin
     let lake = app.lake.clone(); // (the answer is kept in this lake: its ticket is read at this lake's doors)
     let batches = worked(w, lake.clone(), crate::temp::named(&app.lake, txn), Box::pin(async move {
         let req = crate::routines::Request { sql, ..Default::default() };
-        let how = How { job: None, spread: None, after: None, stale: None };
+        let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
         rows_of(statement::run(&app, req, how, who, crate::answer::Takes::Rows).await.map_err(w.err())?).await.map_err(w.err())
     }))
     .await?;
@@ -564,7 +564,7 @@ async fn write(app: &App, who: crate::routines::Who, sql: &str) -> Result<i64, S
         return Err(refused("22023", "not a write statement"));
     }
     let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
-    let how = How { job: None, spread: None, after: None, stale: None };
+    let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
     let (returning, w) = (crate::returning::of(sql).is_some(), Worded::of(&who.scope));
     let got = statement::run(app, req, how, who, crate::answer::Takes::Rows).await.map_err(w.err())?;
     let whole = statement::whole(got).await.map_err(w.err())?;
