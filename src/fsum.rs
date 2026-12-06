@@ -6,7 +6,7 @@
 //! Here each addition's rounding error is kept in a second double (the two-sum trick) and added
 //! back at the end: the answer is the true sum rounded once, in any order and on any number of
 //! nodes (short of a sum within about n·2⁻¹⁰⁶ of a rounding tie). Integers, decimals and
-//! `sum(DISTINCT …)` stay DataFusion's own `sum`.
+//! `sum(DISTINCT …)` stay DataFusion's own `sum`, a BIGINT's checked (`checked::sum`).
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Float64Array};
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type};
@@ -23,9 +23,10 @@ use datafusion::physical_expr::NullState;
 use datafusion::prelude::SessionContext;
 use std::sync::Arc;
 
-/// Replaces `sum` in a session.
+/// Replaces `sum` in a session, a BIGINT's checked (`checked::sum`: DataFusion's wraps round).
 pub fn register(ctx: &SessionContext) {
-    ctx.register_udaf(AggregateUDF::from(ExactSum::default()));
+    let words = "bigint out of range: a sum past a BIGINT (cast its values to DECIMAL(38, 0) to sum past it)";
+    ctx.register_udaf(crate::checked::sum("sum", words, AggregateUDF::from(ExactSum::default())));
 }
 
 /// Adds `v` to the sum `hi`, and what rounding took off it to `lo`. There is no branch: once `hi` is

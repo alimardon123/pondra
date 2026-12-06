@@ -101,6 +101,7 @@ mod codes;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page's refusals call it; a node's statements and Python too)
 mod needs;
 mod dialect_fns;
+mod duck_json;
 mod duck_dates;
 mod duck_structs;
 mod duck_math;
@@ -159,6 +160,7 @@ mod lifted;
 mod type_names;
 mod one_row;
 mod set_all;
+mod checked;
 mod optimize;
 mod or_ranges;
 mod in_turn;
