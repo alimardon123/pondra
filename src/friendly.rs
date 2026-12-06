@@ -4178,7 +4178,9 @@ mod tests {
         assert_eq!(call("editdist3(a, b)").unwrap(), "levenshtein(a, b)");
         assert_eq!(call("list_unique(l)").unwrap(), "CAST(cardinality(array_filter(array_distinct(l), __v -> __v IS NOT NULL)) AS BIGINT)");
         assert_eq!(call("list_reverse_sort(l)").unwrap(), "array_sort(l, 'DESC', 'NULLS LAST')");
-        assert_eq!(call("not_like_escape(s, 'a$%c', '$')").unwrap(), "(s NOT LIKE 'a$%c' ESCAPE '$')");
+        assert_eq!(call("not_like_escape(s, 'a$%c', '$')").unwrap(), "(s NOT LIKE 'a\\%c')");
+        assert_eq!(call("like_escape(s, 'a$$\\b', '$')").unwrap(), "(s LIKE 'a\\$\\\\b')"); // (the escape escaped, a backslash doubled)
+        assert_eq!(call("ilike_escape(s, p, '$')").unwrap(), "(s ILIKE p ESCAPE '$')");
         assert_eq!(call("constant_or_null(a, b, c)").unwrap(), "CASE WHEN b IS NULL OR c IS NULL THEN NULL ELSE a END");
         assert_eq!(call("try_strptime(s, '%Y')").unwrap(), "try_strptime(s, '%Y')");
         assert!(call("alias(x + 1)").unwrap().contains("'(x + 1)'"), "{:?}", call("alias(x + 1)"));
