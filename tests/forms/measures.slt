@@ -65,7 +65,7 @@ WITH s AS (SELECT day, region, count(DISTINCT customer) AS MEASURE customers FRO
 ----
 2
 
-statement error no ORDER BY
+statement error 42P17 no ORDER BY
 WITH s AS (SELECT region, sum(amount) AS MEASURE revenue FROM sold ORDER BY region) SELECT MEASURE(revenue) FROM s
 
 statement ok
@@ -80,5 +80,5 @@ WITH s AS (SELECT r.name, sum(o.amount) AS MEASURE revenue FROM sold o JOIN regi
 North 60
 South 40
 
-statement error not on a key
+statement error 42P17 not on a key
 WITH s AS (SELECT r.code, sum(o.amount) AS MEASURE revenue FROM sold o JOIN regions_m20 r ON o.region = r.name) SELECT MEASURE(revenue) FROM s

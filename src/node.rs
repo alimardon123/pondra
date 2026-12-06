@@ -2078,6 +2078,66 @@ mod tests {
         .unwrap();
     }
 
+    /// The records of who reads what (`ddl::depends_hook`) say what a scan of every view, stored view and task says
+    /// (`ddl::readers_scanned`), after each statement that makes, moves, replaces or drops a reader. (Here, with the node: a
+    /// task made as its server makes one, `tasks::create`.)
+    #[tokio::test]
+    async fn the_dependency_records_say_what_a_scan_says() {
+        use crate::ddl::{lake_name, readers, readers_scanned};
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let me = lake_name(&lake);
+            let node = crate::auth::Principal::node();
+            let says = |step: &'static str| {
+                let lake = lake.clone();
+                async move {
+                    for name in ["t", "u", "mv", "v", "w", "one", "feed", "feed_out", "nothing"] {
+                        let got = readers(&lake, name).await.unwrap();
+                        assert_eq!(got, readers_scanned(&lake, name).await.unwrap(), "{step}: what reads {name}");
+                    }
+                }
+            };
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            run("CREATE TABLE t (x BIGINT)".into()).await;
+            run("CREATE TABLE u (x BIGINT)".into()).await;
+            lake.cat.keep_records().await.unwrap();
+            assert!(lake.cat.records_kept());
+            says("two tables").await;
+            for (step, sql) in [
+                ("a view", "CREATE VIEW v AS SELECT * FROM t".to_string()),
+                ("a materialized view", "CREATE MATERIALIZED VIEW mv AS SELECT x, count(*) AS n FROM t GROUP BY x".to_string()),
+                ("a view naming a table in three parts", format!("CREATE VIEW w AS SELECT * FROM {me}.public.u")),
+                ("a view that reads no table", "CREATE VIEW one AS SELECT 1 AS one".to_string()),
+            ] {
+                run(sql).await;
+                says(step).await;
+            }
+            crate::tasks::create(&lake, "feed", &serde_json::from_value(j!({"source": "t", "target": "feed_out", "sql": "SELECT * FROM t"})).unwrap(), &node.scope).await.unwrap();
+            says("a task").await;
+            assert_eq!(readers(&lake, "t").await.unwrap(), ["materialized view mv", "view v", "task feed"]);
+            for (step, sql) in [
+                ("a view replaced to read another table", "CREATE OR REPLACE VIEW v AS SELECT * FROM u"),
+                ("a view dropped", "DROP VIEW v"),
+            ] {
+                run(sql.to_string()).await;
+                says(step).await;
+            }
+            assert_eq!(readers(&lake, "t").await.unwrap(), ["materialized view mv", "task feed"]);
+            assert_eq!(readers(&lake, "u").await.unwrap(), ["view w"]);
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// The folder records the catalog keeps (`ddl::folder_hook`, step 5 piece 10c) say what every table says
     /// (`ddl::folder_users`) after each statement that moves a folder's use: a rename (the folder stays), a new table under
     /// the old name (`a__2`), a drop (kept), an undrop, a clone (a share), a clone's source dropped, a purge. A leader's start

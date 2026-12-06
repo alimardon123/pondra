@@ -744,9 +744,18 @@ impl Backend {
         let out = if let Some(r) = session_command(sql) {
             self.guarded(sql, async move { Ok(r) }).await
         } else if let Some(copy) = Copy::of(sql) {
-            // (its query reads Postgres's catalog as `piped`'s do: `current_user` this connection's, rewritten once, by `over_http`)
-            // (boxed: a future `guarded` takes by value is held at each layer it passes, its 19 KB made the door's 580 KB)
-            self.guarded(sql, Box::pin(async move { crate::pg_catalog::speaking_as(user, false, self.copy_out(copy?)).await })).await
+            // (its query said Pondra's way first, as `piped`'s are (`read_for_run`: version(), the catalog's names), and read
+            // under Postgres's catalog as this connection's user, rewritten once. Boxed: a future `guarded` takes by value is
+            // held at each layer it passes, its 19 KB made the door's 580 KB)
+            self.guarded(sql, Box::pin(async move {
+                let mut copy = copy?;
+                let mut rewritten = false;
+                if let Some(q) = copy.query.take() {
+                    let (text, _, said) = self.read_for_run(&q, user).await?;
+                    (copy.query, rewritten) = (Some(text), said);
+                }
+                crate::pg_catalog::speaking_as(user, rewritten, self.copy_out(copy)).await
+            })).await
         } else if self.protocols_only(forget.as_ref()) {
             self.guarded(sql, async { Ok(Response::Execution(tag(&Kind::new("DEALLOCATE"), None))) }).await
         } else {
@@ -2212,6 +2221,9 @@ impl SimpleQueryHandler for Backend {
         let user = self.user_of(client);
         let mut out = vec![];
         let statements = crate::routines::split(query);
+        if statements.is_empty() {
+            return Ok(vec![Response::EmptyQuery]); // (a query of nothing but comments or blanks: Postgres's EmptyQueryResponse)
+        }
         // (pgwire writes the answers once all the statements have run: so only a lone statement's answer comes as its plan
         // makes it, written here; each of several is collected, as before answers streamed)
         let streams = statements.len() == 1;

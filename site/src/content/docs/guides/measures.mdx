@@ -655,7 +655,10 @@ An agent over [MCP](/pondra/reference/mcp/) gets them with the `questions` tool,
 ## What is refused
 
 A measure is refused where it would count a row twice or has no single value per row. Each refusal says
-what to write instead:
+what to write instead, and carries a code a client can read at every door: 42P17 for a view with measures that
+can't be as written (its shape, a join not onto a key, measures that name each other), 42803 for a measure where it
+has no value (in a `WHERE` or a `GROUP BY`, inside an aggregate, beside a `*`), 42703 for a measure the view doesn't
+have, and 0A000 for what isn't taken yet (a join beside a measure, a measure with `AT (…)` in a materialized view):
 
 | You write | Refused with | Write instead |
 |---|---|---|
@@ -675,10 +678,13 @@ what to write instead:
 | `SELECT region, revenue, tickets FROM sales JOIN support USING (region) WHERE status = 'paid' GROUP BY region` | `WHERE sales.status: status is a dimension of sales alone, …` | Filter `sales` alone first, in a `WITH` query |
 | `CREATE VIEW … AS WITH RECURSIVE r AS (…) SELECT n, count(*) AS MEASURE c FROM r` | `a view with measures has no WITH RECURSIVE: make the recursive part a view of its own` | A plain view of the recursive query, and the view with measures over it |
 
-<Aside type="caution">
-A materialized view can't have measures yet (`AS MEASURE` there is refused). Make a view with measures,
-and a materialized view of `MEASURE(…)` over it.
-</Aside>
+### In a materialized view
+
+A materialized view can hold measures too, written as a view's, with no GROUP BY: its other columns are its grain.
+It keeps each measure worked out at its grain from each change, as a GROUP BY view keeps its groups (an average its
+sum and count), so `SELECT * FROM daily` reads them without reading the rows under it, and `SHOW CREATE` gives its
+query as written. Reading one of its measures by name at a coarser grain (`MEASURE(revenue)` by region) comes next;
+until then, make a view with measures of the same SELECT and read it there.
 
 ## Key facts on views
 
