@@ -666,7 +666,7 @@ mod tests {
             ("SELECT sum(x) FROM (VALUES (9223372036854775807), (1), (-5)) v(x)".to_string(), "9223372036854775803"),
             ("SELECT k, sum(x) FROM (VALUES (1, 9223372036854775807), (1, 1), (1, -5)) v(k, x) GROUP BY k".to_string(), "1,9223372036854775803"),
             ("SELECT max(s) FROM (SELECT sum(x) OVER () AS s FROM (VALUES (9223372036854775807), (1), (-5)) v(x))".to_string(), "9223372036854775803"),
-            ("SELECT x * 10 > 1e308 FROM (VALUES (CAST(1e308 AS DOUBLE))) v(x)".to_string(), "true"),
+            ("SELECT x * 10 > CAST('1e308' AS DOUBLE) FROM (VALUES (CAST('1e308' AS DOUBLE))) v(x)".to_string(), "true"),
             ("SELECT sum(p * (1 - d)) FROM (VALUES (CAST(10.50 AS DECIMAL(15, 2)), CAST(0.10 AS DECIMAL(15, 2)))) v(p, d)".to_string(), "9.4500"),
         ] {
             match rows(&ctx, &sql).await {
