@@ -4375,6 +4375,7 @@ dependencies = [
  "slatedb",
  "slatedb-common",
  "snap",
+ "strsim",
  "subtle",
  "sysinfo",
  "tikv-jemalloc-sys",

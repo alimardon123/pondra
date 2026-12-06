@@ -158,6 +158,16 @@ def sharing_check(bin, work, port, s3):
     checks["WITH HISTORY: an older version reads as it was; a table shared without it refuses a version"] = \
         frame(old[["id", "region", "total"]]) == every and st_eu == 400 and "history" in eu_said
 
+    # The client's predicate hints (jsonPredicateHints): files whose statistics hold no row that can match are left out,
+    # so a filter on the partition_by column hands out only its region's files; the client filters rows still.
+    eu_hint = json.dumps({"op": "equal", "children": [{"op": "column", "name": "region", "valueType": "string"}, {"op": "literal", "value": "EU", "valueType": "string"}]})
+    files_of = lambda body: sum('"file"' in line for line in door(port, "POST", "/shares/acme/schemas/sales/tables/orders/query", token, body, {"delta-sharing-capabilities": "responseformat=delta"})[2].splitlines())
+    all_files, eu_files = files_of({}), files_of({"jsonPredicateHints": eu_hint})
+    hinted = delta_sharing.load_as_pandas(f"{path}#acme.sales.orders", jsonPredicateHints=eu_hint)
+    checks["predicate hints: only the files that may hold a matching row are handed out (a region's of three), and they read == the provider's rows"] = \
+        0 < eu_files < all_files and set(hinted["region"]) == {"EU"} \
+        and frame(hinted[["id", "region", "total"]]) == rows("SELECT id, region, total FROM sales.orders WHERE region = 'EU'")
+
     # A table made in place of another (CREATE OR REPLACE) that publishes Delta goes on in the same log, as Delta's own
     # replace does; a share of the new table never serves the versions before it, which are the other table's (11-30 M2).
     q("CREATE TABLE pay (id BIGINT, salary BIGINT) WITH (publish = 'delta')")
@@ -174,6 +184,29 @@ def sharing_check(bin, work, port, s3):
         p0 >= 0 and st_was == 400 and "in place of" in was_said and frame(pay[["id"]]) == [(11,)] and "salary" not in pay.columns
     q("ALTER SHARE acme REMOVE TABLE pay")  # (the share as the checks below list it)
     q("DROP TABLE pay")
+
+    # A table shared without its history, publishing no Delta (step 14, 12-05): served from its record when the recipient
+    # asks, with no `_delta_log` written; its deleted rows as deletion vectors (Delta's form); one version until it changes.
+    q("CREATE TABLE plain (id BIGINT, v VARCHAR)")
+    q("INSERT INTO plain SELECT x, 'v' || x FROM generate_series(1, 500) AS s(x)")
+    tier()
+    q("ALTER SHARE acme ADD TABLE plain")
+    first = delta_sharing.load_as_pandas(f"{path}#acme.public.plain")
+    version_of = lambda: int(door(port, "GET", "/shares/acme/schemas/public/tables/plain/version", token)[1].get("delta-table-version", -1))
+    pv = [version_of(), version_of()]
+    q("DELETE FROM plain WHERE id % 5 = 0")
+    tier()
+    later = delta_sharing.load_as_pandas(f"{path}#acme.public.plain")
+    pv2 = version_of()
+    st_pp, _, pp_said = door(port, "POST", "/shares/acme/schemas/public/tables/plain/query", token, {})
+    st_old, _, old_said = door(port, "POST", "/shares/acme/schemas/public/tables/plain/query", token, {"version": pv[0]})
+    logged = [] if s3 else [os.path.basename(r) for r, ds, _ in os.walk(os.path.join(lake, "data")) if "_delta_log" in ds]
+    checks["a table shared without its history: served from its record as asked, no Delta log written; deleted rows as deletion vectors; one version until it changes"] = \
+        frame(first[["id", "v"]]) == [(x, f"v{x}") for x in range(1, 501)] and frame(later[["id", "v"]]) == rows("SELECT id, v FROM plain") \
+        and len(later) == 400 and pv[0] == pv[1] > 0 and pv2 not in (pv[0], -1) and st_pp == 400 and "deleted rows" in pp_said \
+        and st_old == 400 and "history" in old_said and not any("plain" in d for d in logged) and (s3 or any("orders" in d for d in logged))
+    q("ALTER SHARE acme REMOVE TABLE plain")
+    q("DROP TABLE plain")
 
     # Columns renamed: Delta's column mapping, read by the new name.
     q("ALTER TABLE kv RENAME COLUMN v TO label")

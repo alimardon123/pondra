@@ -90,6 +90,7 @@ base64 = "0.22" # (Flight's basic-auth handshake; already built for object_store
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["frame"] }
 snap = "1"
+strsim = "0.11" # (DuckDB's text distances, `duck_text.rs`: jaro, damerau_levenshtein; already in Cargo.lock)
 zstd = { version = "0.13", optional = true }
 crc-fast = "1.10"
 # S3 / R2 / MinIO. SlateDB and our own I/O use object_store 0.14; DataFusion 55 reads through 0.13.
