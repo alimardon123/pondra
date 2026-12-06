@@ -25,6 +25,8 @@ pub static KAFKA: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::lake_state::Registered>().add::<Clients>(); // (what a lake keeps for the clusters it reads, and for its own door)
         #[cfg(feature = "doors")]
         r.section_mut::<crate::lake_state::Registered>().add::<crate::kafka::Brokers>();
+        #[cfg(feature = "doors")]
+        r.section_mut::<crate::lake_state::Registered>().add::<crate::kafka::Fetched>();
     },
 };
 

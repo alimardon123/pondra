@@ -718,12 +718,12 @@ mod tests {
         let write = |meta: &mut crate::store::TableMeta, c: u64, edit: &dyn Fn(&mut crate::store::TableMeta)| {
             let old = meta.clone();
             edit(meta);
-            crate::stamps::stamp(Some(&old), meta, c, c * 1000);
+            crate::stamps::stamp(Some(&old), meta, c, c, c * 1000);
         };
         write(&mut meta, 4, &|m| m.files = (0..crate::manifest::INLINE + 2).map(file).collect());
         let unsealed = meta.clone();
         assert!(crate::manifest::seal(&lake, "t", &mut meta).await.unwrap(), "its oldest files sealed");
-        crate::stamps::stamp(Some(&unsealed), &mut meta, 5, 5000);
+        crate::stamps::stamp(Some(&unsealed), &mut meta, 5, 5, 5000);
         write(&mut meta, 7, &|m| m.files.push(file(100)));
         write(&mut meta, 9, &|m| {
             let gone: Vec<_> = m.files.drain(m.files.len() - 2..).collect();

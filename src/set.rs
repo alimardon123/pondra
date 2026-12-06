@@ -569,8 +569,9 @@ fn language_named(value: &str) -> Result<String> {
 
 /// `SHOW name` of a setting a session may set, or a Postgres one the session keeps: one row, its column named as the
 /// setting, as Postgres answers it (`now`: `search_path` is `public` until set). `SHOW ALL` is every setting, with what
-/// each is now (`pondra.settings`). DataFusion's own (`datafusion.*`, `TIME ZONE`) and a name never set that no setting
-/// has are left to DataFusion's `SHOW`.
+/// each is now (`pondra.settings`), and `SHOW name` of a node's own is its row's value there (`SHOW cores`). `SHOW threads`
+/// is the threads a query runs on (DuckDB's name; DataFusion's `target_partitions`, which a session's `SET threads` sets).
+/// DataFusion's own (`datafusion.*`, `TIME ZONE`) and a name never set that no setting has are left to DataFusion's `SHOW`.
 pub fn show(sql: &str) -> Option<String> {
     if crate::text::head(sql) != "show" {
         return None;
@@ -580,14 +581,18 @@ pub fn show(sql: &str) -> Option<String> {
     if n == "all" {
         return Some("SELECT name, value, type, default_value, scope, change FROM pondra.settings ORDER BY name".into());
     }
-    if name(&n).contains('.') {
-        return None;
+    if let Some(kept) = Some(name(&n)).filter(|k| k.contains('.')) {
+        return (kept == "datafusion.execution.target_partitions").then(|| format!("SELECT CAST(value AS BIGINT) AS {n} FROM information_schema.df_settings WHERE name = '{kept}'"));
     }
     if n == "ack" {
         return Some(ack()); // (the node's, now: `replica::Ack`, from `pondra.metrics`, which reads the lake)
     }
-    let v = now(&n)?;
-    Some(format!("SELECT '{}' AS {n}", v.replace('\'', "''")))
+    match now(&n) {
+        Some(v) => Some(format!("SELECT '{}' AS {n}", v.replace('\'', "''"))),
+        // (a node's or the process's, its row's value; a session's own never set, as `application_name` after RESET ALL, is
+        // DataFusion's SHOW, '' as Postgres's)
+        None => crate::settings::named(&n).filter(|s| s.scope != crate::settings::Scope::Session).map(|s| format!("SELECT coalesce(nullif(value, ''), default_value) AS {n} FROM pondra.settings WHERE name = '{}'", s.name())),
+    }
 }
 
 /// `SHOW ack`: what a write's acknowledgement promises in this session now, in `replica::Ack::promise`'s words (which
@@ -777,6 +782,10 @@ mod tests {
         });
         at.end(&s);
         assert_eq!(show("show all;").as_deref(), Some("SELECT name, value, type, default_value, scope, change FROM pondra.settings ORDER BY name"));
+        // (DuckDB's SHOW threads: the threads a query runs on, a session's SET threads too; a node's own setting, its row's value)
+        assert_eq!(show("SHOW threads").as_deref(), Some("SELECT CAST(value AS BIGINT) AS threads FROM information_schema.df_settings WHERE name = 'datafusion.execution.target_partitions'"));
+        assert_eq!(show("SHOW cores").as_deref(), Some("SELECT coalesce(nullif(value, ''), default_value) AS cores FROM pondra.settings WHERE name = 'cores'"));
+        assert_eq!((show("SHOW TIMEZONE"), show("SHOW no_such_setting")), (None, None));
         let list = crate::lists::all().iter().find(|l| l.name == "settings").expect("pondra.settings");
         let rows = crate::lists::rows(list);
         let row = |n: &str| rows.iter().find(|r| r["name"] == n).unwrap_or_else(|| panic!("{n} is listed")).clone();

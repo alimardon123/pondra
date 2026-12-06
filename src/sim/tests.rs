@@ -1361,6 +1361,71 @@ async fn a_spread_querys_members_hold_their_share_hot_once_their_steps_ran() {
     }
 }
 
+/// A spread query's scalar subquery is planned with it and kept apart from its plan (`spmd::hoist`), and the loads its scans
+/// start go with the plan's when the member's last step has run (`spmd::loads_go`): run twice, a subquery over a table the
+/// rest of the query doesn't read leaves every member holding its share of that table hot too, well before the job is
+/// forgotten (TPC-DS q14's `avg_sales` left its members reading every sales table from files, run after run).
+#[tokio::test(start_paused = true)]
+async fn a_spread_querys_subquery_leaves_its_share_hot_on_every_member_too() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        for t in ["t", "u"] {
+            c.sql(0, &format!("CREATE TABLE {t} (k BIGINT, v BIGINT)")).await.unwrap();
+            for i in 0..4 {
+                c.sql(0, &format!("INSERT INTO {t} SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+                c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+            }
+            for m in 1..3 {
+                c.until(&format!("member {m} sees {t}'s rows"), Duration::from_secs(30), || async { count(&c, m, t).await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            }
+        }
+        let hot = |m: usize| {
+            let c = &c;
+            async move {
+                let (_, metrics) = c.ask(m, "GET", "/metrics", vec![]).await.unwrap();
+                String::from_utf8_lossy(&metrics).lines().find(|l| l.starts_with("pondra_hot_bytes ")).and_then(|l| l.rsplit(' ').next()?.parse::<f64>().ok()).unwrap_or(0.0)
+            }
+        };
+        let run = |q: &'static str| {
+            let c = &c;
+            async move {
+                for i in 0..2 {
+                    // (a comment of its own each time: a second run of the same text is a remembered answer, and plans nothing)
+                    let (status, answer) = c.ask(0, "POST", "/sql?spread=1", format!("{q} -- {i}").into_bytes()).await.unwrap();
+                    assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&answer));
+                }
+            }
+        };
+        // (t's shares hot first, by the query without its subquery: what each member holds of t alone)
+        run("SELECT a.v, count(*) AS n FROM t a JOIN t b ON a.k = b.k + 1 GROUP BY a.v ORDER BY a.v").await;
+        c.until("every member holds its share of t hot", Duration::from_secs(10), || async {
+            let mut all = true;
+            for m in 0..3 {
+                all &= hot(m).await > 0.0;
+            }
+            all
+        }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let mut before = vec![];
+        for m in 0..3 {
+            before.push(hot(m).await);
+        }
+        // (in HAVING, as q14's: the subquery stays one, answered by the job's first steps on every node, `spmd::hoist`)
+        run("SELECT a.v, count(*) AS n FROM t a JOIN t b ON a.k = b.k + 1 GROUP BY a.v HAVING sum(a.k) > (SELECT avg(k) FROM u) ORDER BY a.v").await;
+        // (well inside the 30 s a job done is kept)
+        c.until("every member holds its share of u hot too", Duration::from_secs(10), || async {
+            let mut all = true;
+            for m in 0..3 {
+                all &= hot(m).await > before[m];
+            }
+            all
+        }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+}
+
 /// A join within a shuffled job's step checks its keys before a costly filter on its probe side, as on one node (step 11.8c:
 /// `KeysBelow::in_step` and `KeysUnused` around the step's pushdown, `spmd::filtered`): the sales filter of six conditions,
 /// under the member's share of sales (`ShareExec`), gets a `KeysExec` under it in the step that reads sales and joins the

@@ -39,6 +39,17 @@ pub struct Step {
 /// that comes after the others have theirs, so a bulk commit isn't held in memory until the lake's next.
 const KEPT_BYTES: usize = 4 << 20;
 
+/// The most rows a step takes where more are there: a follower far behind takes its backlog in steps of about this many
+/// (each at least one commit's), not all at once.
+const STEP_ROWS: u64 = 1 << 16;
+
+/// A follower at most this many commits behind takes them all in one step, without looking at what they hold first (so the
+/// many followers at the head share each step as before).
+const NEAR: u64 = 64;
+
+/// How many commits' segments `step_end` lists at once.
+const LISTED: u64 = 4096;
+
 /// What followers at one position ask for at once, made once (single-flight, as `cache`'s `in_flight` fetches a file's
 /// ranges once): each step's rows (`Reads`), and a door's wire form of them (`Watched`), by the table, the step's ends
 /// and what is read. Each follower read and encoded every commit's rows itself: with 1,000 followers of a table, a
@@ -100,7 +111,7 @@ impl<V: Clone + Send + Sync + 'static> Shared<V> {
     }
 
     /// The bytes the steps followers hold now keep.
-    fn held(&self) -> usize {
+    pub(crate) fn held(&self) -> usize {
         let steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
         steps.values().filter_map(|s| s.upgrade()?.get().map(|(_, n)| *n)).sum()
     }
@@ -143,10 +154,28 @@ async fn shared_read(lake: &Lake, table: &str, after: u64, upto: u64, kind: Kind
     Ok((rows.as_ref().clone(), held)) // (each batch's columns are shared, not copied)
 }
 
+/// Where the step after `after` ends, the lake's newest commit being `now`: there when the follower is `NEAR` it, else at
+/// the commit where this table's rows since `after` reach `STEP_ROWS` (`Segment::rows_of`; at least one commit's), the
+/// segments listed `LISTED` commits at a time, so a follower far behind neither reads nor lists its whole backlog at once.
+async fn step_end(lake: &Lake, table: &str, after: u64, now: u64) -> anyhow::Result<u64> {
+    if now - after <= NEAR { return Ok(now); }
+    let (mut from, mut rows) = (after, 0u64);
+    while from < now {
+        let to = now.min(from + LISTED);
+        for (key, seg) in lake.cat.segments(&crate::store::seg_key(from + 1), &crate::store::seg_key(to + 1)).await? {
+            rows += seg.rows_of(table);
+            if rows >= STEP_ROWS { return Ok(key[2..].parse::<u64>()?); }
+        }
+        from = to;
+    }
+    Ok(now)
+}
+
 /// The rows of `table` committed after `after`, each step those of the commits since the last, as they land: the lake's
-/// high-water mark wakes it. Commits that hold none of the table's rows (another table's) make no step. It never ends by
-/// itself: its caller ends it (its sign-in's `rights::follow_until`, its door's drain), but a read that fails is its last
-/// step. Followers at one position share each step's read (`Shared`), each holding the last it took until its next.
+/// high-water mark wakes it. Commits that hold none of the table's rows (another table's) make no step. A follower far
+/// behind takes its backlog in steps of about `STEP_ROWS` rows (`step_end`). It never ends by itself: its caller ends it
+/// (its sign-in's `rights::follow_until`, its door's drain), but a read that fails is its last step. Followers at one
+/// position share each step's read (`Shared`), each holding the last it took until its next.
 pub fn steps(lake: Arc<Lake>, table: String, after: u64, kind: Kind) -> impl Stream<Item = anyhow::Result<Step>> + Send + 'static {
     let hwm = lake.hwm.subscribe();
     futures::stream::unfold(Some((lake, hwm, after, table, Held::default())), move |state| async move {
@@ -156,9 +185,13 @@ pub fn steps(lake: Arc<Lake>, table: String, after: u64, kind: Kind) -> impl Str
             hwm.borrow_and_update();
             let now = lake.visible();
             if now > after {
-                match shared_read(&lake, &table, after, now, kind).await {
-                    Ok((rows, _)) if empty(&rows) => after = now, // (nothing of this table's: no step)
-                    Ok((rows, took)) => return Some((Ok(Step { rows, from: after, to: now }), Some((lake, hwm, now, table, took)))),
+                let upto = match step_end(&lake, &table, after, now).await {
+                    Ok(upto) => upto,
+                    Err(e) => return Some((Err(e), None)),
+                };
+                match shared_read(&lake, &table, after, upto, kind).await {
+                    Ok((rows, _)) if empty(&rows) => after = upto, // (nothing of this table's: no step)
+                    Ok((rows, took)) => return Some((Ok(Step { rows, from: after, to: upto }), Some((lake, hwm, upto, table, took)))),
                     Err(e) => return Some((Err(e), None)),
                 }
                 continue;
@@ -222,5 +255,36 @@ mod tests {
         assert!(big.0.is_none() && shared.held() == 0, "a step past KEPT_BYTES isn't held");
         let _ = ask(1, Kind::Rows).await.unwrap(); // (each call drops the steps no one holds)
         assert_eq!(shared.steps.lock().unwrap().len(), 1, "only the step just taken is listed");
+    }
+
+    /// A follower far behind takes its backlog in steps of about `STEP_ROWS` rows, each going on from the last, every row
+    /// once: 80 commits of 1,000 rows, more than `NEAR` commits and `STEP_ROWS` rows behind.
+    #[tokio::test]
+    async fn a_follower_far_behind_takes_its_backlog_in_steps() {
+        use crate::log::{Append, Outcome, Sequencer, Src};
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        let lake = Lake::open(&format!("memory://follow-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.expect("a lake in memory");
+        crate::write::create_table(&lake, "t", r#"{"columns": [["a", "Int64"]]}"#).await.expect("a table");
+        let seq = Sequencer::start(lake.clone(), None).await.expect("a sequencer");
+        for k in 0..80i64 {
+            let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(k * 1000..k * 1000 + 1000)) as ArrayRef)]).expect("a batch");
+            let src = Src { producer: format!("follow-test-{k}"), seq: 1, prev: None, door: false };
+            let (ack, _) = tokio::sync::oneshot::channel();
+            let flush = crate::log::pack(&lake, &[Append { table: "t".into(), src, batch, ack, placed: None }]).await.expect("packed");
+            assert!(matches!(seq.submit(flush).await.expect("committed"), Outcome::Acks(_)), "commit {k}");
+        }
+        let mut stream = Box::pin(steps(lake.clone(), "t".into(), 0, Kind::Rows));
+        let (mut sizes, mut total, mut from) = (vec![], 0usize, 0u64);
+        while total < 80_000 { // (a step never ends by itself: no item is asked for once every row is in)
+            let step = stream.next().await.expect("a step").expect("read");
+            assert_eq!(step.from, from, "each step goes on from the last");
+            from = step.to;
+            let rows: usize = step.rows.iter().map(RecordBatch::num_rows).sum();
+            total += rows;
+            sizes.push(rows);
+        }
+        assert!(sizes.len() > 1, "more than one step: {sizes:?}");
+        assert!(sizes[..sizes.len() - 1].iter().all(|&n| n <= STEP_ROWS as usize + 1_000), "{sizes:?}");
+        assert_eq!(total, 80_000, "every row once");
     }
 }

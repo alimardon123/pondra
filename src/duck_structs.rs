@@ -368,12 +368,13 @@ impl ScalarUDFImpl for NegDot {
         let (a, b) = (a.as_list::<i32>(), b.as_list::<i32>());
         let mut out = Float64Builder::new();
         for row in 0..a.len() {
-            if a.is_null(row) || b.is_null(row) {
+            let (x, y) = (a.value(row), b.value(row));
+            let (x, y) = (x.as_primitive::<Float64Type>(), y.as_primitive::<Float64Type>());
+            // (a NULL list or a NULL item gives a NULL, as `dot_product` does; DuckDB 2.0 refuses a NULL item)
+            if a.is_null(row) || b.is_null(row) || x.null_count() > 0 || y.null_count() > 0 {
                 out.append_null();
                 continue;
             }
-            let (x, y) = (a.value(row), b.value(row));
-            let (x, y) = (x.as_primitive::<Float64Type>(), y.as_primitive::<Float64Type>());
             if x.len() != y.len() {
                 return exec_err!("{}: lists of {} and {} numbers", self.name(), x.len(), y.len());
             }
@@ -453,6 +454,7 @@ mod tests {
         assert_eq!(row("SELECT array_value(1, 2, 3), list_negative_inner_product([1, 2, 3], [1, 2, 3]), array_negative_dot_product([1.0, 2.0, 3.0], [1.0, 2.0, 3.0])").await.unwrap(), ok(&["[1, 2, 3]", "-14.0", "-14.0"]));
         assert_eq!(row("SELECT array_cross_product([1, 2, 3], [2, 3, 4]), array_zip([1, 2], ['a', 'b'])").await.unwrap(), ok(&["[-1.0, 2.0, -1.0]", "[{1: 1, 2: a}, {1: 2, 2: b}]"]));
         assert_eq!(row("SELECT list_negative_dot_product(NULL, [1.0]), array_cross_product(NULL, [1, 2, 3])").await.unwrap(), ok(&["NULL", "NULL"]));
+        assert_eq!(row("SELECT list_negative_inner_product([1, 2], [3, NULL]), list_negative_inner_product(make_array(), make_array()) = 0").await.unwrap(), ok(&["NULL", "true"]));
         let short = row("SELECT array_cross_product([1, 2], [2, 3])").await.unwrap_err();
         assert!(short.contains("array_cross_product takes lists of 3 numbers"), "{short}");
     }

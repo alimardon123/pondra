@@ -94,6 +94,12 @@ SELECT 'pq' GLOB 'p*', 'pq' GLOB 'P*', 'a*' GLOB 'a\*', 'ab' GLOB 'a\*', 'abc' G
 ----
 true false true false true
 
+# A class reads &, ~ and a nested [ as characters, as DuckDB 2.0 does (12-06 audit L16)
+query BBBB
+SELECT '&' GLOB '[a&&b]', 'x' GLOB '[a&&b]', 'b' GLOB '[a~~b]', '[' GLOB '[a[]'
+----
+true false true true
+
 statement ok
 CREATE TABLE tsp (x INT)
 
@@ -202,13 +208,259 @@ SELECT COLUMNS(c -> length(c) <> 3) FROM sp
 statement error 0A000 reads md5
 SELECT COLUMNS(c -> md5(c) = 'x') FROM sp
 
+# a lambda's SIMILAR TO matches the whole name, as DuckDB 2.0 answers it: 'id' takes id, not idx (12-06 audit M2)
+query I
+SELECT COLUMNS(c -> c SIMILAR TO 'id') FROM sp
+----
+1
+
+query IT
+SELECT COLUMNS(c -> c SIMILAR TO 'id|name') FROM sp
+----
+1 a
+
 query TI
 SELECT CAST(TRY(CAST('x' AS INTEGER)) AS VARCHAR) AS a, TRY(CAST('3' AS INTEGER)) AS b
 ----
 NULL 3
 
-statement error 0A000 TRY_CAST
-SELECT TRY(1 + 1) AS a
+# TRY(x) around anything but a cast: x, NULL in each row where working it out fails
+query II
+SELECT TRY(1 + 1) AS a, TRY(1 / 0) AS b
+----
+2 NULL
+
+query II
+SELECT x, TRY(100 / x) AS a FROM (VALUES (0), (5), (0), (4)) v(x) ORDER BY 2 NULLS FIRST, 1
+----
+0 NULL
+0 NULL
+5 20
+4 25
+
+query TI
+SELECT s, TRY(CAST(s AS INTEGER) + 1) AS a FROM (VALUES ('x'), ('2')) v(s) ORDER BY s
+----
+2 3
+x NULL
+
+# DuckDB's unnest(x, max_depth := n), n levels of a list of lists, and recursive := true, every level; and its MAP(K, V) type
+query I
+SELECT unnest([[1, 2], [3]], max_depth := 2) AS v
+----
+1
+2
+3
+
+query T
+SELECT unnest([[1, 2], [3]], max_depth := 1)::text AS v
+----
+[1, 2]
+[3]
+
+query I
+SELECT unnest([[[1], [2, 3]], [[4], NULL, []]], recursive := true) AS v
+----
+1
+2
+3
+4
+
+query I
+SELECT unnest([5, 6], recursive := true, max_depth := 3) AS v
+----
+5
+6
+
+statement error 22023 from 1
+SELECT unnest([1], max_depth := 0)
+
+statement error 0A000 fields as columns
+SELECT unnest([[{'a': 1}]], recursive := true)
+
+statement ok
+CREATE TABLE fm (id INT, m MAP(VARCHAR, INTEGER))
+
+statement ok
+INSERT INTO fm VALUES (1, MAP {'a': 1, 'b': 2}), (2, MAP {'b': 3})
+
+query IIT
+SELECT id, m['b'], m['a']::text FROM fm ORDER BY id
+----
+1 2 1
+2 3 NULL
+
+# DuckDB's lambda that takes each element's position too, from 1: a transform and a filter.
+query T
+SELECT list_transform([7, 8], (x, i) -> x + i)::text AS a
+----
+[8, 10]
+
+query T
+SELECT list_filter(['a', 'b', 'c'], (x, i) -> i % 2 = 1 AND x <> 'c')::text AS a
+----
+[a]
+
+query T
+SELECT list_transform([], (x, i) -> x + i)::text AS a
+----
+[]
+
+query T
+SELECT list_transform([2, 3], LAMBDA x, i: x * i)::text AS a
+----
+[2, 6]
+
+# DuckDB's list_reduce: a list folded by a lambda of two, from its first item or from a value given.
+query III
+SELECT list_reduce([1, 2, 3], (a, b) -> a + b) AS a, list_reduce([1, 2, 3], (a, b, i) -> a + b * i, 10) AS b, list_reduce([7], (a, b) -> a * b) AS c
+----
+6 24 7
+
+query T
+SELECT reduce(['x', 'y', 'z'], LAMBDA a, b: a || b) AS a
+----
+xyz
+
+# A lambda's name in parentheses, or a field of its name, with a comparison in the body (not JSON's arrow); a lambda's
+# name that an earlier item's alias has too is the lambda's, in the select list and in WHERE.
+query TII
+SELECT list_filter([1, 2, 3], (x) -> x = 2)::text AS a, len(list_filter([{'a': 1}, {'a': 2}], x -> x.a = 2)) AS b, len(list_filter([1, NULL], x -> x IS NULL)) AS c
+----
+[2] 1 1
+
+query ITI
+SELECT 10 AS x, list_transform([1, 2], x -> x * 2)::text AS y, x + 1 AS z
+----
+10 [2, 4] 11
+
+query I
+SELECT k AS a FROM (VALUES (1), (2)) v(k) WHERE len(list_filter([1, 2, 3], a -> a > 1)) = 2 AND a > 1
+----
+2
+
+statement error 22023 an empty list has no answer
+SELECT list_reduce(CAST([] AS BIGINT[]), (a, b) -> a + b) AS a
+
+# DuckDB's functions written as Pondra's (D1): each answer is DuckDB 2.0's for the same query
+
+query III
+SELECT sign(-3.5) AS a, sign(0) AS b, sign(7) AS c
+----
+-1 0 1
+
+query II
+SELECT strlen('héllo') AS a, strlen('') AS b
+----
+6 0
+
+query RRRRRR
+SELECT even(2.9) AS a, even(-2.9) AS b, even(2) AS c, even(0) AS d, even(-0.5) AS e, even(1) AS f
+----
+4 -4 2 0 -2 2
+
+query BBBB
+SELECT isinf(CAST('-inf' AS DOUBLE)) AS a, isinf(CAST('nan' AS DOUBLE)) AS b, isfinite(CAST('nan' AS DOUBLE)) AS c, isfinite(2) AS d
+----
+true false false true
+
+query BBB
+SELECT prefix('abc', 'ab') AS a, suffix('abc', 'bc') AS b, prefix('abc', 'b') AS c
+----
+true true false
+
+query III
+SELECT unicode('é') AS a, unicode('') AS b, ord('é') AS c
+----
+233 -1 233
+
+query IIII
+SELECT dayofmonth(DATE '2026-02-10') AS a, weekofyear(DATE '2026-01-01') AS b, yearweek(DATE '2026-01-01') AS c, yearweek(DATE '2027-01-01') AS d
+----
+10 1 202601 202653
+
+query IIIIRR
+SELECT century(DATE '2000-12-31') AS a, century(DATE '2001-01-01') AS b, decade(DATE '2029-01-01') AS c, millennium(DATE '2000-01-01') AS d, julian(DATE '1970-01-01') AS e, julian(TIMESTAMP '1970-01-01 06:00:00') AS f
+----
+20 21 202 2 2440588 2440588.25
+
+query BBBBBBB
+SELECT to_years(3) = INTERVAL '3 years' AS a, to_seconds(7.5) = INTERVAL '7.5 seconds' AS b, to_hours(3) = INTERVAL '3 hours' AS c, to_centuries(2) = INTERVAL '200 years' AS d, to_millennia(1) = INTERVAL '1000 years' AS e, to_weeks(2) = INTERVAL '14 days' AS f, to_milliseconds(3) = INTERVAL '3 milliseconds' AS g
+----
+true true true true true true true
+
+# Their edges and types, each DuckDB 2.0's: NaN's sign is 0, strlen a BIGINT, unicode an INTEGER, list_unique a UBIGINT,
+# to_days(NULL) a NULL interval, and an interval past what one holds refused (it was the largest one, silently)
+query ITTTTB
+SELECT sign(CAST('nan' AS DOUBLE)) AS a, typeof(sign(3)) AS b, typeof(strlen('x')) AS c, typeof(unicode('a')) AS d, typeof(list_unique([1])) AS e, to_days(NULL) IS NULL AS f
+----
+0 TINYINT BIGINT INTEGER UBIGINT true
+
+statement error 22008 interval out of range
+SELECT to_hours(3000000000)
+
+statement error 22008 interval out of range
+SELECT to_years(200000000)
+
+query II
+SELECT epoch_us(TIMESTAMP '1970-01-01 00:00:01.5') AS a, epoch_ns(TIMESTAMP '1970-01-01 00:00:01.5') AS b
+----
+1500000 1500000000
+
+query I
+SELECT count_star() AS a FROM f
+----
+3
+
+query I
+SELECT arbitrary(x) AS a FROM (VALUES (5)) v(x)
+----
+5
+
+query RR
+SELECT geomean(x) AS a, geometric_mean(x) AS b FROM (VALUES (1.0), (NULL), (4.0)) v(x)
+----
+2 2
+
+query BIBBB
+SELECT list_sort([3, NULL, 1])[3] IS NULL AS a, list_sort([3, NULL, 1])[1] AS b, list_reverse_sort([3, NULL, 1])[3] IS NULL AS c, list_sort([3, NULL, 1], 'DESC')[3] IS NULL AS d, list_sort([3, NULL, 1], 'ASC', 'NULLS FIRST')[1] IS NULL AS e
+----
+true 1 true true true
+
+query III
+SELECT list_unique([1, 1, NULL, 2]) AS a, list_unique(CAST([] AS INT[])) AS b, list_unique([NULL]) AS c
+----
+2 0 0
+
+query TTB
+SELECT to_base64(CAST('abc' AS BLOB)) AS a, base64(CAST('abc' AS BLOB)) AS b, from_base64('YWJj') = CAST('abc' AS BLOB) AS c
+----
+YWJj YWJj true
+
+query TT
+SELECT monthname(DATE '2026-02-10') AS a, dayname(DATE '2026-02-10') AS b
+----
+February Tuesday
+
+query III
+SELECT date_part(['year', 'month'], DATE '2026-02-10')['month'] AS a, date_part(['year', 'month', 'day'], DATE '2026-02-10')['day'] AS b, date_part('year', DATE '2026-02-10') AS c
+----
+2 10 2026
+
+# DuckDB's list_sum keeps its items' kind (an integer list's sum is an integer: DataFusion's was a DOUBLE), url_encode and
+# url_decode percent-encode as DuckDB writes it (D1): each answer is DuckDB 2.0's
+query IRT
+SELECT list_sum([1, 2]) AS a, list_sum([1.5, 2]) AS b, arrow_typeof(list_sum([1, 2])) AS c
+----
+3 3.5 Int64
+
+query TT
+SELECT url_encode('a b/c?é~') AS a, url_decode('a%20b+c%2F') AS b
+----
+a%20b%2Fc%3F%C3%A9~ a b+c/
+
+statement error 22021 aren't UTF-8
+SELECT url_decode('%C3')
 
 # Postgres's percentile_disc, DuckDB's quantile_disc, mad and weighted_avg (D1), over the grouped rows (1,1),(1,5),(1,9),(2,4)
 statement ok
@@ -494,6 +746,15 @@ SELECT regexp_extract_all('abc', 'a', 1)
 statement error 22023 Unrecognized Regex option e
 SELECT regexp_extract_all('abc', 'a', 0, 'e')
 
+# DuckDB 2.0's options: s lets . take a newline; m, n and p change nothing; g is regexp_replace's (12-06 audit L15)
+query III
+SELECT len(regexp_extract_all('a' || chr(10) || 'b', 'a.b', 0, 's')), len(regexp_extract_all('a' || chr(10) || 'b', 'a.b', 0, 'm')), len(regexp_extract_all('a' || chr(10) || 'b', 'a.b', 0, 'p'))
+----
+1 0 0
+
+statement error 22023 Option 'g' (global replace) is only valid for regexp_replace
+SELECT regexp_extract_all('abc', 'a', 0, 'g')
+
 query RR
 SELECT round(jaro_similarity('martha', 'marhta'), 6), round(jaro_winkler_similarity('martha', 'marhta'), 6)
 ----
@@ -553,6 +814,12 @@ SELECT formatreadabledecimalsize(-1500), formatreadabledecimalsize(1000000000000
 ----
 -1.5 kB 1.0 TB 9223.3 PB NULL
 
+# the tenth floors, from the KiB count: DuckDB 2.0's answers (12-06 audit L15)
+query TTT
+SELECT format_bytes(1258292), format_bytes(1572863), format_bytes(2097151)
+----
+1.1 MiB 1.4 MiB 1.9 MiB
+
 query TTTTT
 SELECT to_base(10, 2), to_base(255, 16), to_base(5, 2, 8), to_base(0, 36), to_base(35, 36)
 ----
@@ -596,9 +863,43 @@ a 5 1 10 1
 a 9 2 11 6
 b 4 3 NULL NULL
 
-# DuckDB's LIMIT 25%: refused by name, with the form that keeps a share
-statement error 0A000 QUALIFY
-SELECT * FROM sp LIMIT 25%
+# ORDER BY and QUALIFY read a USING column as the left side's too (12-06 audit L11: it was ambiguous)
+query II
+SELECT n, p FROM au_tr ASOF JOIN au_pr USING (sym, ts) ORDER BY ts DESC
+----
+2 11
+1 10
+
+query TI
+SELECT sym, n FROM au_tr ASOF LEFT JOIN au_pr USING (sym, ts) QUALIFY row_number() OVER (PARTITION BY sym ORDER BY ts DESC) = 1 ORDER BY sym
+----
+a 2
+b 3
+
+# DuckDB's LIMIT 25%: of the query's rows, in its order, past its OFFSET, the first floor(n * 25 / 100)
+query I
+SELECT x FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)) AS v(x) ORDER BY x DESC LIMIT 20% OFFSET 2
+----
+8
+7
+
+query I
+SELECT count(*) AS a FROM (SELECT x FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)) AS v(x) LIMIT 33%)
+----
+3
+
+query II
+SELECT x % 3 AS g, count(*) AS n FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)) AS v(x) GROUP BY 1 ORDER BY 1 LIMIT 50 PERCENT
+----
+0 3
+
+query I
+SELECT count(*) FROM (SELECT * FROM sp LIMIT 0%)
+----
+0
+
+statement error 22003 from 0% to 100%
+SELECT * FROM sp LIMIT 150%
 
 # DuckDB's #n: the FROM's n-th column, named as it is
 query ITI
@@ -608,3 +909,80 @@ SELECT #1, #3, #2 + 1 AS n FROM sp WHERE #1 = 1
 
 statement error 42703 #9
 SELECT #9 FROM sp
+
+# DuckDB's strftime: a format with no code is its text, where to_char would read it as a Postgres template; an empty
+# format refused, as DuckDB refuses it
+query TTBT
+SELECT strftime(DATE '2024-03-10', 'day'), strftime(TIMESTAMP '2024-03-10 01:02:03', 'Mon %d'), strftime(CAST(NULL AS DATE), 'abc') IS NULL, strftime(DATE '2024-03-10', 'YYYY-%m')
+----
+day Mon 10 true YYYY-03
+
+statement error 22023 the format is empty
+SELECT strftime(DATE '2024-03-10', '')
+
+# DuckDB's regexp_extract and regexp_full_match: a NULL pattern is a NULL answer
+query BBBBT
+SELECT regexp_extract('abc', CAST(NULL AS VARCHAR)) IS NULL, regexp_full_match('abc', CAST(NULL AS VARCHAR)) IS NULL, regexp_full_match('abc', 'a.c'), regexp_full_match('abc', 'A.C', 'i'), regexp_extract('abc', 'b')
+----
+true true true true b
+
+# DuckDB's weekday: 0 is Sunday, as its dayofweek
+query II
+SELECT weekday(DATE '2024-03-10'), weekday(TIMESTAMP '2024-03-11 05:00:00')
+----
+0 1
+
+# DuckDB's alias(x) AS name, the whole of a select's item, is the name; inside another call, x's own
+query TT
+SELECT alias(x) AS n, upper(alias(x)) AS u FROM (VALUES (1)) v(x)
+----
+n X
+
+# DuckDB's string_split (split, str_split): each character for '', the whole text for a NULL separator; its
+# string_split_regex cuts right after a match too, and keeps the whole text for a NULL pattern (Postgres's
+# regexp_split_to_array answers NULL)
+query ITIIIITB
+SELECT cardinality(string_split('a,b', '')), string_split('a,b', '')[2], cardinality(split('', ',')), cardinality(str_split(',a,', ',')), cardinality(string_split('abc', NULL)), cardinality(string_split_regex('a  b', ' *')), str_split_regex('abc', NULL)[1], regexp_split_to_array('abc', NULL) IS NULL
+----
+3 , 1 3 1 3 abc true
+
+# DuckDB's unnest of a STRUCT: its fields as columns named by them (a, b), an alias of the item left out
+statement ok
+CREATE TABLE ust AS SELECT 1 AS id, {'a': 1, 'b': 'x'} AS s
+
+query IIT
+SELECT id, unnest(s) AS q FROM ust
+----
+1 1 x
+
+query II
+SELECT unnest({'a': 1, 'b': 2})
+----
+1 2
+
+# DuckDB's #n in GROUP BY is the FROM's column, as in the list; in ORDER BY it is the list's item, as ORDER BY n (12-06 audit L12)
+statement ok
+CREATE TABLE np_t (k INT, s TEXT)
+
+statement ok
+INSERT INTO np_t VALUES (1, 'x'), (2, 'y'), (1, 'z')
+
+query II
+SELECT #1, count(*) FROM np_t GROUP BY #1 ORDER BY #1
+----
+1 2
+2 1
+
+query IT
+SELECT k, s FROM np_t ORDER BY #2 DESC, #1
+----
+1 z
+2 y
+1 x
+
+query TI
+SELECT #2, count(*) FROM np_t GROUP BY #2 ORDER BY #1
+----
+x 1
+y 1
+z 1

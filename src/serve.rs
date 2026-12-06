@@ -172,9 +172,10 @@ impl Point {
 
 /// `sql` as a point query, if it is one (`Point`) the request being served may read (`rights::Scope::reads`: a user
 /// granted some tables, every column it returns and its key's; SQL refuses the rest, naming the column). Worked out once
-/// per catalog version, for everyone. Not per `visible()`, which only the log's segments move: an `ALTER TABLE` or a
-/// tiering round left a kept `Point` with the table's old columns and files. A node whose catalog has no version (a
-/// follower between seeds) works it out each time.
+/// per version of what it reads (its table's entry, `Catalog::seen`; the catalog's version where that isn't known), for
+/// everyone. Not per `visible()`, which only the log's segments move: an `ALTER TABLE` or a tiering round changes the
+/// table's entry, and leaves no kept `Point` with the table's old columns and files. A node whose catalog has no version
+/// (a follower between seeds) works it out each time.
 pub async fn point(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<Arc<Point>>> {
     Ok(worked_out(lake, sql).await?.filter(|p| scope.reads(&p.table, p.names.iter().chain(&p.meta.key).map(String::as_str))))
 }
@@ -186,22 +187,27 @@ async fn worked_out(lake: &Lake, sql: &str) -> Result<Option<Arc<Point>>> {
     }
     let Some(now) = lake.cat.version() else { return Ok(point_of(lake, sql).await?.map(Arc::new)) };
     let plans = lake.state::<PointPlans>()?;
-    if let Some((v, p)) = plans.0.lock().unwrap().get(sql) {
-        if *v == now {
+    if let Some((kept, p)) = plans.0.lock().unwrap().get(sql) {
+        if kept.holds(&lake.cat, now) {
             return Ok(p.clone());
         }
     }
     let p = point_of(lake, sql).await?.map(Arc::new);
+    // (a plan holds its table's columns and files, which its entry says: the rows are read live, so only the entry keeps it)
+    let kept = match &p {
+        Some(p) => lake.cat.seen([p.table.clone()], crate::store::Part::Entries, now).map(crate::store::KeptBy::Seen).unwrap_or(crate::store::KeptBy::At(now)),
+        None => crate::store::KeptBy::At(now),
+    };
     let bytes = 64 + sql.len() + p.as_ref().map_or(0, |p| p.bytes());
-    let left = plans.0.lock().unwrap().put(sql.to_string(), (now, p.clone()), bytes);
+    let left = plans.0.lock().unwrap().put(sql.to_string(), (kept, p.clone()), bytes);
     drop(left); // (after the lock)
     Ok(p)
 }
 
-/// The statements `point` worked out on a lake, by statement, with the catalog version each was worked out at: the
-/// newest 4096, each charged its statement and plan to the lake's line, which takes them back when it needs the memory
-/// (`cache_bytes{cache="point_plans"}`).
-pub struct PointPlans(Arc<Mutex<ByteLru<String, (u64, Option<Arc<Point>>)>>>);
+/// The statements `point` worked out on a lake, by statement, with what each was worked out from (`KeptBy`: the versions
+/// of its table's entry, or the catalog's version): the newest 4096, each charged its statement and plan to the lake's
+/// line, which takes them back when it needs the memory (`cache_bytes{cache="point_plans"}`).
+pub struct PointPlans(Arc<Mutex<ByteLru<String, (crate::store::KeptBy, Option<Arc<Point>>)>>>);
 
 #[cfg(test)]
 impl PointPlans {
@@ -211,7 +217,7 @@ impl PointPlans {
 
 impl crate::lake_state::LakeState for PointPlans {
     const NAME: &'static str = "point_plans";
-    const ABOUT: &'static str = "the statements worked out as point queries, with the catalog version each was worked out at";
+    const ABOUT: &'static str = "the statements worked out as point queries, with the versions of their tables' entries each was worked out at";
 
     fn make() -> Self { PointPlans(Arc::new(Mutex::new(ByteLru::new(usize::MAX).with_count(4096)))) }
 
@@ -734,7 +740,7 @@ mod tests {
         let (plans_a, plans_b) = (a.state::<PointPlans>()?, b.state::<PointPlans>()?);
         assert!(Arc::ptr_eq(&plans_a, &a.state::<PointPlans>()?) && !Arc::ptr_eq(&plans_a, &plans_b), "one a lake, its own");
         let sql = "SELECT v FROM kv WHERE k = 1";
-        let _ = plans_a.0.lock().unwrap().put(sql.to_string(), (1, None), 100);
+        let _ = plans_a.0.lock().unwrap().put(sql.to_string(), (crate::store::KeptBy::At(1), None), 100);
         assert!(plans_b.0.lock().unwrap().get(sql).is_none(), "lake b has lake a's plan");
         assert!(a.cached_bytes().contains(&("point_plans", 100)), "on lake a's line: {:?}", a.cached_bytes());
         assert!(!Arc::ptr_eq(&a.state::<TailKeys>()?.0, &b.state::<TailKeys>()?.0), "each lake its own tails' keys");

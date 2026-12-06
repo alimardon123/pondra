@@ -23,8 +23,7 @@ pub(crate) fn temporary(name: &str) -> bool {
 
 /// A name's part as SQL reads it back: bare when it is a plain lower-case word, else in double quotes.
 pub(crate) fn part(p: &str) -> ast::Ident {
-    let plain = p.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_') && p.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if plain { ast::Ident::new(p) } else { ast::Ident::with_quote('"', p) }
+    if crate::text::plain(p) { ast::Ident::new(p) } else { ast::Ident::with_quote('"', p) }
 }
 
 /// How deep views may read views when a definition runs over another database's tables (`redirect`).

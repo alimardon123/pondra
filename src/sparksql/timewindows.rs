@@ -21,6 +21,9 @@ const UNITS: [(&str, i64); 7] = [
 /// is refused, where Spark's would make the rows until its memory ran out.
 const MOST_WINDOWS: i64 = 1_000_000;
 
+/// The most windows one batch may build (about 256 MB of starts and ends): past it the batch is refused before any is made.
+const MOST_BATCH_WINDOWS: i64 = 16_000_000;
+
 /// A length as Spark's windows read its text (`IntervalUtils.stringToInterval`): `[interval] n unit [n unit …]`, any case,
 /// each `n` a whole number with its sign (a second's may have a fraction) and each unit one of `UNITS` or its plural, their
 /// sum in microseconds. Months and years are refused as Spark refuses them: a window's length is fixed.
@@ -212,6 +215,12 @@ impl ScalarUDFImpl for SparkWindows {
         let times = args.args[0].to_array(n)?;
         let time = times.data_type().clone();
         let times = times.as_primitive::<TimestampMicrosecondType>();
+        let rows = times.len() - times.null_count();
+        let per_row = (i128::from(width) + i128::from(slide) - 1) / i128::from(slide);
+        let total = per_row * rows as i128; // (in i128: a batch's windows can't overflow it)
+        if total > i128::from(MOST_BATCH_WINDOWS) {
+            return Err(crate::codes::for_datafusion(crate::codes::coded("54000", format!("window: a batch of {rows} times falls in up to {total} windows ({per_row} each); Pondra builds at most {MOST_BATCH_WINDOWS} a batch: use a wider slide"))));
+        }
         let (mut starts, mut ends, mut offsets) = (vec![], vec![], Vec::with_capacity(n + 1));
         offsets.push(0i32);
         for t in times.iter() {
@@ -484,5 +493,31 @@ mod tests {
         let (starts, ends) = (got.column(0).as_primitive::<TimestampMicrosecondType>(), got.column(1).as_primitive::<TimestampMicrosecondType>());
         let rows: Vec<Option<(i64, i64)>> = (0..5).map(|i| got.is_valid(i).then(|| (starts.value(i), ends.value(i)))).collect();
         assert_eq!(rows, [Some((t(7.0), t(22.0))), Some((t(7.0), t(22.0))), None, Some((t(22.000001), t(27.000001))), Some((t(7.0), t(22.0)))]);
+    }
+
+    /// A batch whose windows would run past `MOST_BATCH_WINDOWS` is refused before any is built, and a small batch still gets
+    /// its windows (two a row).
+    #[test]
+    fn a_batch_of_too_many_windows_is_refused_not_built() {
+        let call = |times: Vec<Option<i64>>, width: &str, slide: &str| {
+            let n = times.len();
+            let times: ArrayRef = Arc::new(datafusion::arrow::array::TimestampMicrosecondArray::from(times));
+            let text = |t: &str| ColumnarValue::Scalar(ScalarValue::Utf8(Some(t.into())));
+            let field = |name: &str| Arc::new(Field::new(name, DataType::Utf8, true));
+            SparkWindows::new().invoke_with_args(ScalarFunctionArgs {
+                args: vec![ColumnarValue::Array(times.clone()), text(width), text(slide)],
+                arg_fields: vec![Arc::new(Field::new("t", times.data_type().clone(), true)), field("w"), field("s")],
+                number_rows: n,
+                return_field: Arc::new(Field::new("r", DataType::Null, true)),
+                config_options: Default::default(),
+            })
+        };
+        let err = call(vec![Some(1_000_000_000); 8192], "1 day", "1 second").unwrap_err();
+        assert_eq!(crate::codes::of(&anyhow::anyhow!(err)), "54000", "8,192 days' seconds, refused");
+        let small = call(vec![Some(7_000_000), Some(12_000_000), Some(22_000_000)], "10 seconds", "5 seconds").unwrap();
+        let ColumnarValue::Array(small) = small else { unreachable!("an array of windows") };
+        let list = small.as_list::<i32>();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list.values().len(), 6, "2 windows a row, 6 in all");
     }
 }

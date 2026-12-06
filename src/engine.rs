@@ -52,9 +52,10 @@ pub fn with_files(ctx: SessionContext) -> SessionContext {
 /// the AI functions. A lake keeps it with its own tier added (`Lake::session_on`), and a node's statements add theirs.
 pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     let config = crate::optimize::config(config.with_information_schema(true));
+    let options = config.options().clone();
     let state = SessionStateBuilder::new().with_config(config).with_runtime_env(rt).with_default_features();
     let state = state.with_analyzer_rules(crate::optimize::analyzer_rules()).with_optimizer_rules(crate::optimize::rules()).with_physical_optimizer_rules(crate::optimize::physical_rules());
-    let mut state = state.with_type_planner(Arc::new(crate::column_types::sql::Named)); // (INET, FILE as a cast's type)
+    let mut state = state.with_type_planner(Arc::new(crate::column_types::sql::Named(options))); // (INET, FILE, MAP(K, V) as a cast's type)
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::column_types::sql::Compared)); // (ip = '10.0.0.1')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, substrings()); // (SUBSTRING of bytes too)
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::intervals::planner()); // (n * INTERVAL '37 seconds')

@@ -27,3 +27,54 @@ query T
 SELECT list_distinct([NULL, NULL])::text
 ----
 []
+
+# DuckDB's list_has_all and list_has_any: NULL for a NULL list, a NULL item never matched; list_intersect: [] for a
+# NULL second list, never a NULL item (array_intersect is it, in DuckDB's door); list_resize: a NULL size is 0
+query BBBBTTTTT
+SELECT list_has_all([1, 2], NULL) IS NULL, list_has_all([1], [1, NULL]), list_has_any([1, NULL], [NULL]), list_has_any([1, 2], CAST(NULL AS INT[])) IS NULL, list_intersect([3, 1, 2], NULL)::text, array_sort(list_intersect([3, 1, 2, 2, NULL], [2, 2, NULL, 3]))::text, array_intersect([1, NULL], [NULL, 1])::text, list_resize([3, 1, 2], NULL)::text, list_resize([3, 1, 2], NULL, 9)::text
+----
+true true false true [] [2, 3] [1] [] []
+
+# array_position and list_indexof answer an INTEGER, array_length a BIGINT; NULL where no item is
+query IIIT
+SELECT list_position([5, 6], 6), list_indexof([5, 6], 9), array_length([5, 6]), typeof(list_position([5, 6], 6))
+----
+2 NULL 2 INTEGER
+
+# array_extract of a text is its character (1 the first, -1 the last, '' at 0 or past the end); a list's item as it was
+query TTIIT
+SELECT array_extract('abc', 1), array_extract('abc', -1), length(array_extract('abc', 0)), length(array_extract('abc', 5)), list_element('héllo', 2)
+----
+a c 0 0 é
+
+# contains of a list is whether it holds the item: NULL for a NULL item or list, true past a NULL item; text is the string's
+query BBBBB
+SELECT contains([1, 2], 3), contains([1, 2, NULL], CAST(NULL AS INT)) IS NULL, contains([1, NULL], 1), contains(CAST(NULL AS INT[]), 1) IS NULL, contains('abc', 'b')
+----
+false true true true true
+
+# repeat of a list is the list n times ([] for 0 or less), of bytes the bytes n times (a BLOB); text as before
+query TIIT
+SELECT repeat([1, 2], 2)::text, cardinality(repeat([1, 2], -1)), octet_length(repeat(X'0102', 2)), repeat('ab', 2)
+----
+[1, 2, 1, 2] 0 4 abab
+
+# to_hex of text and bytes is uppercase hex of their bytes; bin of text is its bytes' bits
+query TTT
+SELECT to_hex('é'), to_hex(X'0a61'), bin('é')
+----
+C3A9 0A61 1100001110101001
+
+# encode of text is its UTF-8 bytes and decode of bytes the text they spell; unicode and ord are the first character's code point
+query ITTIIT
+SELECT octet_length(encode('é')), decode(encode('é')), decode(X'c3a9'), unicode('é'), ord('a'), arrow_typeof(unicode('é'))
+----
+2 é é 233 97 Int32
+
+query I
+SELECT unicode('')
+----
+-1
+
+statement error invalid byte sequence for encoding
+SELECT decode(X'ff')

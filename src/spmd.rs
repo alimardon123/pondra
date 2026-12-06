@@ -977,6 +977,39 @@ async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, analyze: bo
     Ok(None)
 }
 
+/// Tell each member of `nodes` but this one (`mine`) to open its part of a shuffle (`slices`, by member) now
+/// (`open_early`), aside: none is waited for, and a member that couldn't plan its part early plans it as its first step
+/// comes, as it would have.
+fn open_early_everywhere(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice]) {
+    for (n, s) in nodes.iter().zip(slices).enumerate().filter(|&(i, _)| i != mine).map(|(_, p)| p) {
+        let (node, host, s) = (lake.node.clone(), n.clone(), s.clone());
+        let _ = lake.node.tasks.aside(crate::auth::caller(), async move { tokio::time::timeout(OPENS_WITHIN, ask::<_, ()>(&node, &host, "shuffle/open", &s)).await });
+    }
+}
+
+/// How long a coordinator's word to open a shuffle early waits for its member's answer (`open_early_everywhere`).
+const OPENS_WITHIN: Duration = Duration::from_secs(60);
+
+/// `POST /cluster/shuffle/open`: shuffle part `s`'s job opened here now, none of its steps run, as its coordinator plans
+/// its own part (`spread_once`): this node plans its part meanwhile, not once its first step comes. A step that comes
+/// while it plans waits for it under the job's lock (`step`) and finds it open; a shuffle given up on is not opened.
+pub async fn open_early(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<()> {
+    let sh = s.shuffle.as_ref().context("a shuffle's part")?;
+    let key = sh.key();
+    let lock = opening(lake, &key)?;
+    let _one = lock.lock().await;
+    let open = held(lake, |held| {
+        ensure!(!held.dropped.contains_key(&sh.id), "shuffle abandoned");
+        Ok(held.jobs.contains_key(&key))
+    })?;
+    let opened = match open {
+        Ok(false) => Job::open(lake, s, scope).await.map(|_| ()),
+        other => other.map(|_| ()),
+    };
+    held(lake, |held| held.opening.remove(&key))?;
+    opened
+}
+
 /// Forget shuffle `id` here, and tell members `others` to forget it: the nodes that kept its buckets let them go now. Its
 /// run's end calls it (`Ends`). They are told aside, each given `GONE_AFTER`: a member frozen holds up neither the run's
 /// error nor its run again (12-01 audit M4), and forgets the shuffle by itself once it goes stale (`gc`).
@@ -1089,13 +1122,29 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
         let sliced: Vec<&str> = slices[mine].parts.iter().map(|p| p.table.as_str()).collect();
         let whole = whole(lake, tables, &sliced, scope).await?;
         slices.iter_mut().for_each(|s| s.whole = whole.clone());
-        if let Some(job) = Job::open(lake, &slices[mine], scope).await? {
+        // The members plan their parts while this node plans its own, not once their first step comes (`open_early`): a
+        // plan is on the way of every spread query, 20 to 120 ms of CPU for TPC-DS's at SF10 (local, 12-06). Not where its
+        // query has run both ways and stays here (`guard::settled`), nor for a write's, nor one stepped.
+        let early = write.is_none() && !lake.node.pieces_in_store && !lake.node.shuffles_stepped && crate::guard::settled(lake, sql) != Some(false);
+        let others = || nodes.iter().enumerate().filter(|&(i, _)| i != mine).map(|(_, n)| n);
+        if early {
+            open_early_everywhere(lake, nodes, mine, &slices);
+        }
+        let opened = Job::open(lake, &slices[mine], scope).await;
+        if early && !matches!(opened, Ok(Some(_))) {
+            let_go(lake, others(), &id); // (the members' jobs of it, opened early, go now)
+        }
+        if let Some(job) = opened? {
+            let give_up = || match early {
+                true => let_go(lake, others(), &id),
+                false => forget(lake, &job.id),
+            };
             if write.is_some() && !writable(&job) {
-                forget(lake, &job.id);
+                give_up();
                 return Ok(refused("its plan does more on its coordinator than gather what its members wrote"));
             }
             if guard.is_some_and(|(link, read)| !job.pays(lake, sql, link, read, nodes.len(), write.is_some())) {
-                forget(lake, &job.id);
+                give_up();
                 return Ok(refused("it wouldn't pay"));
             }
             crate::chosen::note(|| format!("shuffled {how:?}{}", scheme.as_ref().map(|s| format!(", by ranges of {:?}", s.columns)).unwrap_or_default()));
@@ -1457,6 +1506,12 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
         let shuffles: Vec<Slice> = cells.iter().map(|&(step, i)| part(nodes, slices, i, step, &hosts, &adapts[&step], false)).collect();
         let runs = cells.iter().zip(&shuffles).map(|(&(_, i), s)| once(lake, nodes, mine, i, &hosts, s, scope));
         let mut outs = built(lake, job, &nodes[mine], &hosts, &cells, steps, runs).await;
+        if outs.iter().filter_map(|o| o.as_ref().err()).any(apart) {
+            // (a member that planned it apart said so: it isn't run again one step after another, which plans it the same way)
+            crate::metrics::add(&lake.node.metrics.fewer_planned, 1);
+            refused::<()>(format!("plans differ: {:#}", outs.iter().find_map(|o| o.as_ref().err().filter(|e| apart(e))).expect("an apart")));
+            return Err(Apart.into());
+        }
         if outs.iter().any(Result::is_err) {
             // A member gone (step 11.5b): a live one stands in for it, as in the stepped run, and what failed runs again,
             // here one step after another (each step's takes then find the step below them put, not its first try's
@@ -1653,6 +1708,12 @@ impl std::fmt::Display for Apart {
 }
 
 impl std::error::Error for Apart {}
+
+/// Whether a step's error, here or a member's, says the members planned the query apart (`pieces::take`, `step`, `finished`).
+fn apart(e: &anyhow::Error) -> bool {
+    let said = format!("{e:#}");
+    said.contains("planned the query apart") || said.contains("planned the query differently")
+}
 
 /// A node that failed its step twice: the shuffle runs again without it.
 #[derive(Debug)]
@@ -1884,7 +1945,12 @@ impl Job {
         let (plan, hoisted) = hoist(plan)?;
         let plan = sorted_everywhere(by_key(plan, ctx.state().config().target_partitions())?)?;
         // (each copy held for its uses one plan wherever it is used, so the exchanges in it run once: `holds`)
-        let mut plans = crate::reuse::alike(std::iter::once(plan).chain(hoisted.iter().map(|h| h.0.clone())).collect())?.into_iter();
+        let alike = crate::reuse::alike(std::iter::once(plan).chain(hoisted.iter().map(|h| h.0.clone())).collect())?;
+        let (mut plans, done) = (vec![], Default::default());
+        for p in alike {
+            plans.push(whole_keys(&ctx, p, &done).await?);
+        }
+        let mut plans = plans.into_iter();
         let plan = plans.next().context("a plan")?;
         let hoisted: Vec<Hoisted> = hoisted.into_iter().zip(plans).map(|((_, index, results), plan)| (plan, index, results)).collect();
         // The subqueries first: their exchanges are the job's first steps, and every step after
@@ -2007,6 +2073,16 @@ struct Exchange {
     whole: bool,
 }
 
+/// Let the loads this node's scans of `job` started go now, not when the kept job is forgotten (`hot::open_gates`): its
+/// plan's, and its scalar subqueries', which are planned with it and kept apart from it (`hoist`). A subquery's scans held
+/// theirs until the job was forgotten, and a table's share it reads is one load with the plan's own (`hot`'s `busy`):
+/// TPC-DS q14, whose `avg_sales` reads every sales table, run 5 times in a row on 3 local nodes, left its members 13 and
+/// 12 files waiting throughout, and its sixth run read store_sales, catalog_sales and date_dim from their files on both
+/// members, while the coordinator read them from memory (12-06, SF10).
+fn loads_go(job: &Job) {
+    std::iter::once(&job.plan).chain(job.subqueries.iter().map(|q| &q.plan)).for_each(crate::hot::open_gates);
+}
+
 /// The plan with its scalar subqueries taken out, and the subqueries (innermost first). An
 /// operator that answers them (`ScalarSubqueryExec`) does it when its step runs, and whatever uses
 /// the answer may sit in an earlier step, below a shuffle — TPC-H q22 filters customers by an
@@ -2046,7 +2122,8 @@ fn by_key(plan: Arc<dyn ExecutionPlan>, parts: usize) -> Result<Arc<dyn Executio
         let left = if j.left().name() == "CoalescePartitionsExec" { j.left().children()[0] } else { j.left() };
         let hash = |side: &Arc<dyn ExecutionPlan>, keys| RepartitionExec::try_new(side.clone(), Partitioning::Hash(keys, parts)).map(|r| Arc::new(r) as Arc<dyn ExecutionPlan>);
         let sides = vec![hash(left, j.on().iter().map(|k| k.0.clone()).collect())?, hash(j.right(), j.on().iter().map(|k| k.1.clone()).collect())?];
-        Ok(Transformed::yes(j.builder().with_partition_mode(PartitionMode::Partitioned).with_new_children(sides)?.recompute_properties().reset_state().build_exec()?))
+        let joined = j.builder().with_partition_mode(PartitionMode::Partitioned).with_new_children(sides)?.recompute_properties().reset_state().build_exec()?;
+        Ok(Transformed::yes(crate::optimize::set_grouped(&joined)?.unwrap_or(joined))) // (a semi join's set, sent by key: grouped first)
     })?.data)
 }
 
@@ -2530,8 +2607,18 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
         (None, 0) => opens().await?,
         (None, _) => bail!("shuffle expired"),
     };
-    let out = exchange_step(lake, &job, sh, s.analyze).await;
-    if let (Err(e), true) = (&out, sh.step < job.exchanges.len()) {
+    // A step past this node's exchanges: it planned the query with fewer than its coordinator did (a copy held here,
+    // `reuse.rs`, that each use runs there), so it says so at once. A step that panics fails as any step does. Either
+    // way its failure is put for the takes of its pieces: TPC-DS q47's members indexed past their 5 exchanges, panicked,
+    // and the coordinator's own steps waited the whole `WAITED` for their pieces (603 s, GCP 12-06).
+    let out = match sh.step <= job.exchanges.len() {
+        true => futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(exchange_step(lake, &job, sh, s.analyze))).await.unwrap_or_else(|p| {
+            let said = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+            Err(anyhow::anyhow!("step {} panicked here: {said}", sh.step))
+        }),
+        false => Err(anyhow::anyhow!("this member planned {} exchanges where its coordinator asks for step {}: the members planned the query apart", job.exchanges.len(), sh.step)),
+    };
+    if let (Err(e), true) = (&out, sh.step != job.exchanges.len()) {
         // (a take of this step's pieces waiting for them ends with its error: `pieces::kept_when`; pieces a try put
         // stay put, since a step is the same work every time)
         let failed = Err((crate::codes::of(e), format!("{e:#}")));
@@ -2575,6 +2662,84 @@ fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<
 /// have, reading them as they come.
 const KEYS_WAITED: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The nodes `whole_keys` has done, by address: each one with what it became.
+type Rewritten = std::sync::Mutex<HashMap<usize, (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)>>;
+
+/// `plan` with the keys of each join whose build side every node reads whole (a dimension filtered: TPC-DS q17's three
+/// quarters of dates) offered to the scans of its probe side below an exchange, as one node's join offers its own: the
+/// build keys are worked out here as the job opens, once, and are the same on every node, all of them. A step's own
+/// joins offer theirs only to its own scans (`StepFilters`), so the scans of an earlier step read every row the join
+/// then drops. TPC-DS q17 at SF10 on 3 nodes (local, 12-06): one node read 1.73 M rows of catalog_sales (14 row groups),
+/// the members 14.4 M (117), shuffled them, and joined them to 274 dates. A join's below it are offered theirs first.
+/// A node used in several places (a copy held for its uses, `reuse::alike`) is done once, in `done`, and stays one node
+/// in all of them, so the exchanges in it still run once (`spread`).
+fn whole_keys<'a>(ctx: &'a SessionContext, p: Arc<dyn ExecutionPlan>, done: &'a Rewritten) -> futures::future::BoxFuture<'a, Result<Arc<dyn ExecutionPlan>>> {
+    Box::pin(async move {
+        let at = Arc::as_ptr(&p) as *const () as usize;
+        if let Some((_, d)) = done.lock().map_err(|_| anyhow::anyhow!("whole_keys: poisoned"))?.get(&at) {
+            return Ok(d.clone());
+        }
+        let mut kids = vec![];
+        for c in p.children() {
+            kids.push(whole_keys(ctx, c.clone(), done).await?);
+        }
+        let new = replace_children_if_necessary(p.clone(), kids)?;
+        let new = match new.downcast_ref::<datafusion::physical_plan::joins::HashJoinExec>() {
+            Some(j) => match whole_keys_offered(ctx, j).await? {
+                Some(probe) => new.clone().with_new_children(vec![j.left().clone(), probe])?,
+                None => new,
+            },
+            None => new,
+        };
+        // (`p` is kept with it, so no node made later takes its address while this pass runs)
+        done.lock().map_err(|_| anyhow::anyhow!("whole_keys: poisoned"))?.insert(at, (p, new.clone()));
+        Ok(new)
+    })
+}
+
+/// Join `j`'s probe side with its build keys offered to its scans (`whole_keys`), or None where its build side isn't
+/// read whole (or holds a subquery's answer, or what may answer otherwise each time), its probe side has no exchange,
+/// or the keys wouldn't drop half of the probe side's or more: its build rows (its keys at most) under half the values its
+/// key columns take there, as far as the plan tells (`values`), and a million at most, worked out once more here.
+async fn whole_keys_offered(ctx: &SessionContext, j: &datafusion::physical_plan::joins::HashJoinExec) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    use datafusion::physical_expr::expressions::{lit, Column, DynamicFilterPhysicalExpr};
+    const MOST: usize = 1_000_000;
+    fn whole(p: &Arc<dyn ExecutionPlan>) -> bool {
+        let read = |n: &Arc<dyn ExecutionPlan>| matches!(n.name(), "CoalescePartitionsExec" | "CoalesceBatchesExec" | "ProjectionExec" | "FilterExec" | "WholeExec" | "DataSourceExec" | "CooperativeExec" | "EmptyExec" | "UnionExec")
+            || n.name() == "RepartitionExec" && !hashed(n);
+        let subquery = |n: &Arc<dyn ExecutionPlan>| displayable(n.as_ref()).one_line().to_string().contains("scalar_subquery(");
+        !p.exists(|n| Ok(!read(n) || subquery(n))).unwrap_or(true) && p.exists(|n| Ok(n.name() == "WholeExec")).unwrap_or(false) && !crate::reuse::answers_otherwise(p).unwrap_or(true)
+    }
+    let probe_columns: Option<Vec<usize>> = j.on().iter().map(|(_, r)| r.downcast_ref::<Column>().map(Column::index)).collect();
+    let moves = j.right().exists(|n| Ok(hashed(n))).unwrap_or(false);
+    if !crate::join_filters::allowed(j) || !moves || !whole(j.left()) || rows(j.left()).is_none_or(|r| r > MOST) {
+        return Ok(None);
+    }
+    let Some(values) = probe_columns.and_then(|c| values(j.right(), &c)) else { return Ok(None) };
+    let config = ctx.state().config_options().as_ref().clone();
+    let types = j.on().iter().map(|(l, _)| l.data_type(&j.left().schema())).collect::<datafusion::error::Result<Vec<_>>>()?;
+    let mut keys = crate::join_filters::Keys::new(&types, config.optimizer.hash_join_inlist_pushdown_max_size)?;
+    // (a copy of the build side, its state its own: the join builds from it again when its step runs)
+    let mut built = datafusion::physical_plan::execute_stream(reset_plan_states(j.left().clone())?, ctx.task_ctx())?;
+    let mut n = 0usize;
+    while let Some(b) = futures::StreamExt::next(&mut built).await {
+        let b = b?;
+        n += b.num_rows();
+        if n > MOST || n.saturating_mul(2) > values {
+            return Ok(None);
+        }
+        let columns = j.on().iter().map(|(l, _)| l.evaluate(&b)?.into_array(b.num_rows())).collect::<datafusion::error::Result<Vec<_>>>()?;
+        keys.add(&columns)?;
+    }
+    let probe: Vec<Arc<dyn datafusion::physical_expr::PhysicalExpr>> = j.on().iter().map(|(_, r)| r.clone()).collect();
+    let filter = Arc::new(DynamicFilterPhysicalExpr::new(probe.clone(), lit(true)));
+    filter.update(keys.filter(&probe, &j.right().schema(), config.optimizer.hash_join_inlist_pushdown_max_distinct_values)?)?;
+    filter.mark_complete();
+    // (the offer itself left out: its scans hold the filter, and the join drops the rows they couldn't)
+    let offered = crate::join_filters::offered(j.right().clone(), filter, None, &config)?;
+    Ok(Some(offered.children()[0].clone()))
+}
+
 /// Whether streamed probe step `step` waits for its join's merged build keys before it reads (`join_filters::OfferExec`):
 /// when its build step runs at once with it (`segments`: the coordinator tells it once that step is in, `built`), and
 /// its plans say the wait pays (`worth_waiting`).
@@ -2596,7 +2761,7 @@ fn waits(job: &Job, step: usize) -> bool {
 /// SF10, 12-05: items filtered to 15 (1,020 by the plan's estimate), joined to a month of inventory, expected 2.6 M rows,
 /// and every member shipped its whole share of store_sales (catalog_sales) to probe them: 53.5 MB at once on 3 nodes
 /// against 0.5 MB one step after another, q82 1.26 s at once, 0.68 s one step after another, 0.43 s on one node.
-fn worth_waiting(build: &Arc<dyn ExecutionPlan>, probe: &Arc<dyn ExecutionPlan>) -> bool {
+pub(crate) fn worth_waiting(build: &Arc<dyn ExecutionPlan>, probe: &Arc<dyn ExecutionPlan>) -> bool {
     let few = |b: usize| b <= 2_000_000 || keys(build).is_some_and(|k| k <= 2_000_000 && distinct(probe).is_some_and(|d| k.saturating_mul(2) <= d));
     matches!((rows(build), rows(probe)), (Some(b), Some(p)) if p >= b.saturating_mul(4) && b.saturating_mul(2) as u64 <= tables_rows(build) && few(b))
 }
@@ -2619,7 +2784,7 @@ fn hashed_by(plan: &Arc<dyn ExecutionPlan>) -> Option<Vec<usize>> {
 
 /// How many keys a build exchange's plan hashes at most, as far as its plan tells (`values`, over its key columns).
 fn keys(build: &Arc<dyn ExecutionPlan>) -> Option<usize> {
-    hashed_by(build)?.into_iter().try_fold(1usize, |n, i| Some(n.saturating_mul(values(build, i)?)))
+    hashed_by(build)?.into_iter().try_fold(1usize, |n, i| Some(n.saturating_mul(values(build, &[i])?)))
 }
 
 /// How many keys a probe exchange's plan hashes, by its columns' distinct values (the catalog's, as its shares report
@@ -2630,36 +2795,45 @@ fn distinct(probe: &Arc<dyn ExecutionPlan>) -> Option<usize> {
     Some(s.num_rows.get_value().map_or(n, |&r| n.min(r)))
 }
 
-/// The most values column `i` of `plan` can take: the fewest rows any operator expects on the way down to the column's
-/// table (a column takes no more values than the rows it comes in, and a join or a filter only drops values), and its
-/// distinct values where they are known. Items filtered to 1,020 rows and joined to inventory carry at most 1,020 item
-/// keys, however many rows the join is expected to make. The way stops at a table (`ShareExec`) and where it can't
-/// follow the column (a computed one, an aggregate, a union).
-fn values(plan: &Arc<dyn ExecutionPlan>, i: usize) -> Option<usize> {
+/// The most values columns `columns` of `plan` can take together: the fewest rows any operator expects on the way down to
+/// the columns' tables (columns take no more values than the rows they come in, and a join or a filter only drops values),
+/// and their distinct values where they are known. Items filtered to 1,020 rows and joined to inventory carry at most 1,020
+/// item keys, however many rows the join is expected to make; an item's brand, class and category, at most as many as
+/// there are items. Columns from both sides of a join take at most each side's values times the other's. The way stops at
+/// a table (`ShareExec`) and where it can't follow a column (a computed one, an aggregate, a union).
+pub(crate) fn values(plan: &Arc<dyn ExecutionPlan>, columns: &[usize]) -> Option<usize> {
     use datafusion::common::JoinSide;
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_plan::{filter::FilterExec, joins::{utils::build_join_schema, HashJoinExec}, projection::ProjectionExec};
     let s = stats(plan);
-    let here = [s.as_ref().and_then(|s| s.num_rows.get_value().copied()), s.as_ref().and_then(|s| s.column_statistics.get(i)?.distinct_count.get_value().copied())];
+    let here = [
+        s.as_ref().and_then(|s| s.num_rows.get_value().copied()),
+        s.as_ref().and_then(|s| columns.iter().try_fold(1usize, |n, &i| Some(n.saturating_mul(*s.column_statistics.get(i)?.distinct_count.get_value()?)))),
+    ];
     let below = if plan.downcast_ref::<ShareExec>().is_some() {
         None // (a table's rows and values as the catalog has them: what this node's own scan below says may differ from another's)
     } else if let Some(p) = plan.downcast_ref::<ProjectionExec>() {
-        p.expr().get(i).and_then(|e| e.expr.downcast_ref::<Column>()).and_then(|c| values(p.input(), c.index()))
+        let at: Option<Vec<usize>> = columns.iter().map(|&i| p.expr().get(i).and_then(|e| e.expr.downcast_ref::<Column>()).map(Column::index)).collect();
+        at.and_then(|at| values(p.input(), &at))
     } else if let Some(f) = plan.downcast_ref::<FilterExec>() {
-        f.projection().as_ref().map_or(Some(i), |p| p.get(i).copied()).and_then(|i| values(f.input(), i))
+        let at: Option<Vec<usize>> = columns.iter().map(|&i| f.projection().as_ref().map_or(Some(i), |p| p.get(i).copied())).collect();
+        at.and_then(|at| values(f.input(), &at))
     } else if let Some(j) = plan.downcast_ref::<HashJoinExec>() {
-        let i = j.projection.as_ref().map_or(Some(i), |p| p.get(i).copied());
         let (_, at) = build_join_schema(&j.left().schema(), &j.right().schema(), j.join_type());
-        match i.and_then(|i| at.get(i)) {
-            Some(c) if c.side == JoinSide::Left => values(j.left(), c.index),
-            Some(c) if c.side == JoinSide::Right => values(j.right(), c.index),
-            _ => None,
-        }
+        let sides: Option<Vec<_>> = columns.iter().map(|&i| j.projection.as_ref().map_or(Some(i), |p| p.get(i).copied()).and_then(|i| at.get(i))).collect();
+        sides.and_then(|sides| {
+            let of = |side: JoinSide| sides.iter().filter(|c| c.side == side).map(|c| c.index).collect::<Vec<_>>();
+            let (left, right) = (of(JoinSide::Left), of(JoinSide::Right));
+            if left.len() + right.len() < sides.len() {
+                return None; // (a mark)
+            }
+            [(j.left(), left), (j.right(), right)].iter().filter(|(_, c)| !c.is_empty()).try_fold(1usize, |n, (side, c)| Some(n.saturating_mul(values(side, c)?)))
+        })
     } else {
         // (an operator that passes its one input's columns on as they are: an exchange, a coalesce, a share)
         let names = |p: &Arc<dyn ExecutionPlan>| p.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
         match plan.children()[..] {
-            [child] if names(child) == names(plan) => values(child, i),
+            [child] if names(child) == names(plan) => values(child, columns),
             _ => None,
         }
     };
@@ -2754,14 +2928,14 @@ async fn exchange_step(lake: &Lake, job: &Arc<Job>, sh: &Shuffle, analyze: bool)
         maybe_crash("after_shuffle_write", &job.node); // (a member gone with its files written, not recorded: the sim's)
         fails_once(sh, "PONDRA_DEBUG_FAIL_STEP")?;
         job.done.store(true, std::sync::atomic::Ordering::Relaxed);
-        crate::hot::open_gates(&job.plan); // (its scans' loads go now, not when the kept job is forgotten)
+        loads_go(job);
         return Ok((with_shown(format!("{}\n{}", job.shape, serde_json::to_string(&wrote)?), analyze, &top)?, vec![]));
     }
     if last {
         let out = drain(&top, stage_ctx(&job.ctx), &job.id, &format!("out-{tag}"), &job.node).await?;
         fails_once(sh, "PONDRA_DEBUG_FAIL_STEP")?;
         job.done.store(true, std::sync::atomic::Ordering::Relaxed); // (the sweep frees its scratch shortly)
-        crate::hot::open_gates(&job.plan); // (its scans' loads go now, not when the kept job is forgotten)
+        loads_go(job);
         return Ok((with_shown(job.shape.clone(), analyze, &top)?, out));
     }
     // Split by the exchange's hash (the same on every node): a bucket per node and partition. A
@@ -3517,6 +3691,123 @@ mod tests {
         Ok(())
     }
 
+    /// A join whose build side every node reads whole offers its keys to the scans of its probe side below an exchange,
+    /// as its job opens (`whole_keys`): the scan prunes the row groups none of the keys fall in, and the join answers as
+    /// before. Each step's own joins offer theirs only within the step, so the scan read all ten (TPC-DS q17's
+    /// catalog_sales below its exchange, joined to three quarters of dates: 14.4 M rows read spread, 1.7 M on one node).
+    /// A join used twice stays one plan in both uses.
+    #[tokio::test]
+    async fn a_whole_build_offers_its_keys_to_the_scans_below_an_exchange() -> Result<()> {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{JoinType, NullEquality};
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+        use datafusion::physical_plan::repartition::RepartitionExec;
+        let dir = std::env::temp_dir().join(format!("pondra-wholekeys-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let path = dir.join("f.parquet");
+        let props = datafusion::parquet::file::properties::WriterProperties::builder().set_max_row_group_size(1000).build();
+        let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&path)?, schema.clone(), Some(props))?;
+        w.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..10_000))])?)?;
+        w.close()?;
+        let ctx = SessionContext::new();
+        ctx.register_parquet("f", path.to_str().expect("a path"), Default::default()).await?;
+        let scan = ctx.table("f").await?.create_physical_plan().await?;
+        let dim = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![5, 6, 7]))])?;
+        let dim: Arc<dyn ExecutionPlan> = Arc::new(ShareExec::of(datafusion::datasource::memory::MemorySourceConfig::try_new_exec(&[vec![dim]], schema, None)?, "d", 3, true));
+        let k = || Arc::new(Column::new("k", 0)) as Arc<dyn datafusion::physical_expr::PhysicalExpr>;
+        let moved: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(scan, Partitioning::Hash(vec![k()], 2))?);
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(dim, moved, vec![(k(), k())], None, &JoinType::Inner, None, PartitionMode::CollectLeft, NullEquality::NullEqualsNothing, false)?);
+        // (the join used twice, as a copy held for two uses is: it stays one node in both)
+        let twice = datafusion::physical_plan::union::UnionExec::try_new(vec![join.clone(), join])?;
+        let twice = whole_keys(&ctx, twice, &Default::default()).await?;
+        let (offered, again) = (twice.children()[0].clone(), twice.children()[1].clone());
+        assert!(Arc::ptr_eq(&offered, &again), "one plan in both uses");
+        let rows: usize = datafusion::physical_plan::collect(offered.clone(), ctx.task_ctx()).await?.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 3, "the join answers as before");
+        let shown = datafusion::physical_plan::display::DisplayableExecutionPlan::with_metrics(offered.as_ref()).indent(true).to_string();
+        let scan = shown.lines().find(|l| l.contains("f.parquet")).expect("the probe side's scan");
+        assert!(scan.contains("DynamicFilter [ k@0 >= 5 AND k@0 <= 7"), "the build keys reach the scan below the exchange: {shown}");
+        assert!(scan.contains("row_groups_pruned_statistics=10 total → 1 matched"), "and prune its row groups: {shown}");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A member asked for a step past its own plan's exchanges planned the query with fewer than its coordinator did (a
+    /// copy it holds that each use runs there): it answers at once that the members planned the query apart, and puts
+    /// that for the takes of the step's pieces, which end with it. It indexed past its exchanges and panicked, and the
+    /// coordinator's own steps waited `WAITED` (600 s) for pieces it would never put (TPC-DS q47, GCP 12-06). The
+    /// coordinator then runs the query on one node at once (`apart`), not again one step after another.
+    #[tokio::test]
+    async fn a_step_past_a_members_plan_says_apart_at_once_and_its_takes_end() -> Result<()> {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        let dir = std::env::temp_dir().join(format!("pondra-apart-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("data/t"))?;
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+        let path = "data/t/a.parquet";
+        let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(dir.join(path))?, schema.clone(), None)?;
+        w.write(&RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(0..1000))])?)?;
+        w.close()?;
+        let lake = Lake::open(dir.to_str().expect("a path"), true, false, NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"]]}"#).await?;
+        let file = DataFile { path: path.into(), rows: 1000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
+        let scope = crate::rights::Scope::everything();
+        let id = uuid::Uuid::new_v4().to_string();
+        let sh = Shuffle { id: id.clone(), nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: true, hosts: vec![], stands_in: false, write: None };
+        let slice = |sh: &Shuffle| Slice { sql: "SELECT k % 7 AS g, count(*) AS n FROM t GROUP BY k % 7".into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: Some(sh.clone()), id: id.clone(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false };
+        let job = Job::open(&lake, &slice(&sh), &scope).await?.context("a job")?;
+        let n = job.exchanges.len();
+        assert!(n >= 1, "a grouping shuffles once at least");
+        let past = Shuffle { step: n + 2, ..sh };
+        let Err(e) = step(&lake, &slice(&past), &past, &scope).await else { panic!("a step past its exchanges answered") };
+        assert!(apart(&e), "it says the members planned the query apart: {e:#}");
+        let took = tokio::time::timeout(Duration::from_secs(5), pieces::kept_when(&job, n + 2, 0)).await.expect("a take of the step's pieces ends at once");
+        assert!(took.is_err_and(|e| apart(&e)), "with the step's error");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A member opens its part of a shuffle on its coordinator's early word (`open_early`), planned while the coordinator
+    /// plans its own, and runs none of its steps: its first step finds that job open and runs it, planned once. A shuffle
+    /// given up on before the word comes is not opened.
+    #[tokio::test]
+    async fn a_member_opens_its_part_early_and_its_first_step_finds_it_open() -> Result<()> {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        let dir = std::env::temp_dir().join(format!("pondra-early-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("data/t"))?;
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+        let path = "data/t/a.parquet";
+        let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(dir.join(path))?, schema.clone(), None)?;
+        w.write(&RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(0..1000))])?)?;
+        w.close()?;
+        let lake = Lake::open(dir.to_str().expect("a path"), true, false, NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"]]}"#).await?;
+        let file = DataFile { path: path.into(), rows: 1000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
+        let scope = crate::rights::Scope::everything();
+        let shuffle = |id: String| Shuffle { id, nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: false, hosts: vec![], stands_in: false, write: None };
+        let slice = |sh: &Shuffle| Slice { sql: "SELECT k % 7 AS g, count(*) AS n FROM t GROUP BY k % 7".into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: Some(sh.clone()), id: sh.id.clone(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false };
+        let sh = shuffle(uuid::Uuid::new_v4().to_string());
+        open_early(&lake, &slice(&sh), &scope).await?;
+        let early = held(&lake, |h| h.jobs.get(&sh.key()).cloned())?.context("its job opened early")?;
+        assert!(early.steps.borrow().put.is_empty(), "no step of it ran");
+        // (its steps come at once, as its coordinator chose once it had planned its own part)
+        let first = Shuffle { streamed: true, ..sh.clone() };
+        step(&lake, &slice(&first), &first, &scope).await?;
+        let ran = held(&lake, |h| h.jobs.get(&sh.key()).cloned())?.context("still open")?;
+        assert!(Arc::ptr_eq(&early, &ran), "its first step ran the job opened early");
+        assert!(ran.steps.borrow().put.get(&0).is_some_and(Result::is_ok), "and put its pieces");
+        let gone = shuffle(uuid::Uuid::new_v4().to_string());
+        forget(&lake, &gone.id);
+        assert!(open_early(&lake, &slice(&gone), &scope).await.is_err(), "a shuffle given up on says so");
+        assert!(held(&lake, |h| h.jobs.get(&gone.key()).is_none())?, "and isn't opened");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// A big file of the lake's own is dealt by byte ranges taken in turn (step 11.12a): each member reads ranges of every
     /// stretch of it, so a filter that keeps a window of a file sorted by its column spreads over them. Twelve ranges of
     /// 120 MB over three members (about four each, interleaved, the file listed once in each part); none under the least;
@@ -3668,6 +3959,19 @@ mod tests {
         }
         // (an inner join collected splits as it is, and stays)
         assert!(displayable(by_key(collected(JoinType::Inner), 4).unwrap().as_ref()).indent(false).to_string().contains("mode=CollectLeft"));
+        // (a semi join's looked-up side, 8 million rows of 100 keys, shuffled by key here: grouped by its keys before it
+        // is sent, as TPC-DS q14's INTERSECT, `optimize::set_grouped`)
+        use datafusion::common::{stats::Precision, ColumnStatistics};
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+        let few = ColumnStatistics { distinct_count: Precision::Inexact(100), ..Default::default() };
+        let set: Arc<dyn ExecutionPlan> = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), "catalog", 8_000_000, None, Some(vec![few])).unwrap());
+        let k = |p: &Arc<dyn ExecutionPlan>| Arc::new(Column::new_with_schema("k", &p.schema()).unwrap()) as Arc<dyn datafusion::physical_plan::PhysicalExpr>;
+        let set: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(set.clone(), Partitioning::Hash(vec![k(&set)], 4)).unwrap());
+        let left = keyed("store");
+        let on = vec![(k(&left), k(&set))];
+        let semi = Arc::new(HashJoinExec::try_new(Arc::new(CoalescePartitionsExec::new(left)), set, on, None, &JoinType::LeftSemi, None, PartitionMode::CollectLeft, NullEquality::NullEqualsNothing, false).unwrap());
+        let shuffled = displayable(by_key(semi, 4).unwrap().as_ref()).indent(false).to_string();
+        assert!(shuffled.contains("mode=Partitioned") && shuffled.contains("AggregateExec: mode=Partial, gby=[k@0 as k]"), "the set grouped before it is sent:\n{shuffled}");
     }
 
     /// A table every member reads whole reports each column's distinct values and range, as one node's scan of it does.
