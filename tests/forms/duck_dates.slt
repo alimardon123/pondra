@@ -80,3 +80,58 @@ SELECT year(TIME '10:00:00')
 
 statement error week takes
 SELECT week(INTERVAL '14 months')
+
+query IIII
+SELECT hour(DATE '2024-01-01'), hour(TIME '01:02:03.5'), minute(TIME '01:02:03.5'), second(TIME '01:02:03.5')
+----
+0 1 2 3
+
+query III
+SELECT hour(INTERVAL '30 hours'), minute(INTERVAL '90 minutes'), second(INTERVAL '1 minute 2.5 seconds')
+----
+30 30 2
+
+query III
+SELECT hour(INTERVAL '-30 hours'), minute(INTERVAL '-90 minutes'), second(INTERVAL '-1 minute 2.5 seconds')
+----
+-30 -30 -57
+
+query II
+SELECT millisecond(INTERVAL '1 minute 1.5 seconds'), nanosecond(INTERVAL '1 minute 2.5 seconds')
+----
+1500 2500000000
+
+query I
+SELECT epoch_ms(TIME '01:02:03.5')
+----
+3723500
+
+query I
+SELECT epoch_ms(INTERVAL '-3 days')
+----
+-259200000
+
+query I
+SELECT epoch_ms(INTERVAL '1 month')
+----
+2592000000
+
+query I
+SELECT timezone(TIME '01:02:03.5')
+----
+0
+
+query T
+SELECT last_day(TIMESTAMP '2024-02-10 01:02:03')
+----
+2024-02-29
+
+query T
+SELECT make_date(19000)
+----
+2022-01-08
+
+query I
+SELECT epoch_ms(make_time(1, 2, 3.25))
+----
+3723250

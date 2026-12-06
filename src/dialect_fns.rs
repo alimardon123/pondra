@@ -177,6 +177,12 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("fdiv", 2) => format!("floor(CAST({0} AS DOUBLE) / CAST({1} AS DOUBLE))", a[0], a[1]),
         ("fmod", 2) => format!("(CAST({0} AS DOUBLE) - CAST({1} AS DOUBLE) * floor(CAST({0} AS DOUBLE) / CAST({1} AS DOUBLE)))", a[0], a[1]),
         ("from_hex", 1) => format!("decode(CASE WHEN length({0}) % 2 = 1 THEN '0' || {0} ELSE {0} END, 'hex')", a[0]),
+        // (DuckDB's bin of a text is its bytes' bits, as to_binary writes them; encode of a text is its UTF-8 bytes, and decode
+        // of bytes the text they spell, refused where they are not UTF-8 (Postgres's `convert_to` and `convert_from`; the
+        // two-argument forms are Postgres's own, `pg_bytea`))
+        ("bin", 1) => format!("to_binary({})", a[0]),
+        ("encode", 1) => format!("convert_to(CAST({} AS VARCHAR), 'UTF8')", a[0]),
+        ("decode", 1) => format!("convert_from({}, 'UTF8')", a[0]),
         // (a set of rows, as unnest: the positions of a list from 1, dimension 1; the pieces of a split, an empty text one row)
         ("generate_subscripts", 2) if a[1].to_string() == "1" => format!("unnest(generate_series(1, cardinality({})))", a[0]),
         ("regexp_split_to_table", 2) => format!("unnest(regexp_split_to_array({}, {}))", a[0], a[1]),
@@ -764,7 +770,7 @@ mod duck {
         fn signature(&self) -> &Signature { &self.0 }
         fn return_type(&self, args: &[DataType]) -> Result<DataType> {
             match args {
-                [t] if moment(t) => Ok(DataType::Int64),
+                [t] if moment(t) || matches!(t, DataType::Time64(_) | DataType::Interval(_)) => Ok(DataType::Int64),
                 [t] if t.is_integer() || t.is_null() => Ok(DataType::Timestamp(TimeUnit::Microsecond, None)),
                 [t] => plan_err!("epoch_ms takes a moment (its milliseconds since 1970) or a whole number of milliseconds (the moment they make), not {t}"),
                 _ => plan_err!("epoch_ms takes one value"),
@@ -775,6 +781,8 @@ mod duck {
             let ms = |zone| DataType::Timestamp(TimeUnit::Millisecond, zone);
             match x.data_type() {
                 DataType::Timestamp(_, zone) => x.cast_to(&ms(zone), None)?.cast_to(&DataType::Int64, None),
+                // (a TIME's and an INTERVAL's milliseconds: `duck_dates::epoch_of`)
+                DataType::Time64(_) | DataType::Interval(_) => crate::duck_dates::epoch_of(x, args.number_rows, 1_000_000),
                 t if moment(&t) => x.cast_to(&ms(None), None)?.cast_to(&DataType::Int64, None),
                 _ => x.cast_to(&DataType::Int64, None)?.cast_to(&ms(None), None)?.cast_to(args.return_field.data_type(), None),
             }

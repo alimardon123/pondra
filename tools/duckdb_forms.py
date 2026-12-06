@@ -279,7 +279,20 @@ FORMS = {
     "alias of a select's whole item": "SELECT alias(id) AS n, upper(alias(y)) AS m, alias(y) FROM u",
     "string_split and string_split_regex: '' and NULL separators": "SELECT string_split('a,b', '') AS a, split('', ',') AS b, str_split(',a,', ',') AS c, string_split('abc', NULL) AS d, string_split(NULL, ',') AS e, string_split_regex('a  b', ' *') AS f, str_split_regex('abc', NULL) AS g, string_split_regex(',a,', ',') AS h, string_split(y, '') AS i FROM u",
     "list_has_all, list_has_any, list_intersect, list_resize with NULLs": "SELECT list_has_all([1, 2], NULL) AS a, list_has_all([1], [1, NULL]) AS b, list_has_any([1, NULL], [NULL]) AS c, list_has_any([1, 2], NULL::INT[]) AS d, list_intersect([3, 1, 2], NULL) AS e, list_sort(list_intersect([3, 1, 2, 2, NULL], [2, 2, NULL, 3])) AS f, list_resize([3, 1, 2], NULL) AS g, list_resize([3, 1, 2], NULL, 9) AS h, list_resize(NULL::INT[], 2) AS i, array_intersect([1, NULL], [NULL, 1]) AS j",
+    "list_position, list_indexof, array_length: INTEGER and BIGINT": "SELECT list_position([5, 6], 6) AS a, list_indexof([5, 6], 9) AS b, array_length([5, 6]) AS c, typeof(list_position([5, 6], 6)) AS d, typeof(array_length([5, 6])) AS e",
+    "array_extract of text, by character": "SELECT array_extract('abc', 1) AS a, array_extract('abc', -1) AS b, length(array_extract('abc', 0)) AS c, length(array_extract('abc', 5)) AS d, list_element('héllo', 2) AS e, list_extract('héllo', -2) AS f, typeof(array_extract('abc', 1)) AS g",
+    "contains of a list, with NULLs": "SELECT contains([1, 2], 3) AS a, contains([1, 2, NULL], NULL) AS b, contains([1, NULL], 1) AS c, contains([]::INT[], 1) AS d, contains('abc', 'b') AS e",
+    "repeat of a list and of bytes": "SELECT repeat([1, 2], 2) AS a, repeat([1, 2], 0) AS b, repeat([1, 2], NULL::INT) AS c, octet_length(repeat(X'0102', 2)) AS d, repeat('ab', 2) AS e",
+    "to_hex and bin of text and bytes": "SELECT to_hex('é') AS a, to_hex(X'0a61') AS b, to_hex(NULL::VARCHAR) AS c, bin('a') AS d, bin('é') AS e, bin(10) AS f",
+    "encode and decode of text, unicode and ord": "SELECT octet_length(encode('é')) AS a, decode(encode('é')) AS b, decode(X'c3a9') AS c, octet_length(encode('')) AS d, unicode('é') AS e, ord('a') AS f, unicode('') AS g, typeof(unicode('é')) AS h",
     "equi_width_bins of dates and timestamps, even": "SELECT equi_width_bins(DATE '2024-01-01', DATE '2024-03-02', 4, false) AS a, equi_width_bins(TIMESTAMP '2024-01-01 00:00:07', TIMESTAMP '2024-01-03 05:00:00', 3, false) AS b",
+    "hour, minute, second of a date, a time and an interval": "SELECT hour(DATE '2024-01-01') AS a, hour(TIME '01:02:03.5') AS b, minute(TIME '01:02:03.5') AS c, second(TIME '01:02:03.5') AS d, hour(INTERVAL '30 hours') AS e, minute(INTERVAL '90 minutes') AS f, second(INTERVAL '1 minute 2.5 seconds') AS g",
+    "hour, minute, second of a negative interval, and NULLs": "SELECT hour(INTERVAL '-30 hours') AS a, minute(INTERVAL '-90 minutes') AS b, second(INTERVAL '-1 minute 2.5 seconds') AS c, hour(CAST(NULL AS TIME)) AS d, second(CAST(NULL AS INTERVAL)) AS e",
+    "millisecond and nanosecond of an interval with minutes": "SELECT millisecond(INTERVAL '1 minute 1.5 seconds') AS a, microsecond(INTERVAL '1 minute 1.5 seconds') AS b, nanosecond(INTERVAL '1 minute 2.5 seconds') AS c",
+    "epoch_ms of a time and of intervals": "SELECT epoch_ms(TIME '01:02:03.5') AS a, epoch_ms(INTERVAL '1 month') AS b, epoch_ms(INTERVAL '-3 days') AS c, epoch_ms(INTERVAL '1 year 2 months') AS d",
+    "timezone of a time is 0": "SELECT timezone(TIME '01:02:03.5') AS a, timezone_hour(TIME '01:02:03.5') AS b, timezone_minute(TIME '01:02:03.5') AS c",
+    "last_day of a timestamp is a date": "SELECT last_day(TIMESTAMP '2024-02-10 01:02:03') AS a, last_day(DATE '2024-02-10') AS b, last_day(NULL::TIMESTAMP) AS c",
+    "make_time with a DOUBLE of seconds, make_date of a day count": "SELECT make_time(1, 2, 3.25) AS a, make_date(19000) AS b, make_date(-1) AS c, make_time(1, 2, 3) AS d",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
