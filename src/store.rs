@@ -1012,6 +1012,16 @@ pub struct TableMeta {
     /// `stamps::MOMENTS`, the versions other engines are told of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moments: Vec<(u64, u64)>,
+    /// The moments that only rewrote its files, their rows the version's before (a compaction, a merge): Iceberg's
+    /// `replace` and Delta's `dataChange: false`, which a reader of the table's changes passes over (`stamps::stamp`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<u64>,
+    /// The moments that took rows out, not only rewrote files: a file let go with its rows, or rows deleted by position.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub took: Vec<u64>,
+    /// The moments another engine's commit made, each with that engine's own id for the version (ADR-028).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<crate::stamps::Name>,
     /// The rules made from this parse, once (`rules`): never in the catalog, and a clone starts without them.
     #[serde(skip)]
     pub rules: crate::memo::Memo<crate::table_record::Table>,

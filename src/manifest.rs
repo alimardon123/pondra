@@ -332,8 +332,15 @@ pub async fn seal(lake: &Lake, table: &str, meta: &mut TableMeta) -> Result<bool
         return Ok(false);
     }
     let (dir, schema) = (format!("data/{}/_manifests", meta.folder(table)), crate::sys::with_sys(meta).schema()?);
+    // (a file this write puts in is sealed by a later one, once its commit has stamped it: `stamps::stamp` reads no manifest)
+    let stamped = meta.stamped > 0;
+    meta.files.sort_by_key(|f| (stamped && f.since == 0, f.ord));
+    let n = (meta.files.len() - SEAL).min(meta.files.iter().take_while(|f| !stamped || f.since > 0).count());
+    let mut sealing: Vec<DataFile> = meta.files.drain(..n).collect();
     meta.files.sort_by_key(|f| f.ord);
-    let mut sealing: Vec<DataFile> = meta.files.drain(..meta.files.len() - SEAL).collect();
+    if sealing.is_empty() {
+        return Ok(false);
+    }
     sealing.sort_by(|a, b| (&a.part, a.ord).cmp(&(&b.part, b.ord))); // (a manifest covers few partitions)
     let mut list = list(lake, meta).await?;
     list.extend(write(lake, &dir, &sealing, &schema).await?);
@@ -422,6 +429,27 @@ pub async fn unseal(lake: &Lake, table: &str, meta: &mut TableMeta, mut list: Ve
 
 #[cfg(test)]
 mod tests {
+    /// A file a write puts in isn't sealed before its commit stamps it (`stamps::stamp` reads no manifest), so each sealed
+    /// file carries the commit that put it in; a record not stamped yet seals as before.
+    #[tokio::test]
+    async fn a_file_is_sealed_once_its_commit_has_stamped_it() -> anyhow::Result<()> {
+        use crate::store::{DataFile, Made, TableMeta};
+        let lake = crate::store::Lake::open(&format!("memory://seal-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let file = |n: usize, since: u64| DataFile { path: format!("data/t/data/f{n}.parquet"), rows: 1, bytes: 10, ord: n as u64, since, ..Default::default() };
+        for stamped in [5, 0] {
+            let mut meta = TableMeta::made(Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+            meta.stamped = stamped;
+            meta.files = (0..super::INLINE).map(|n| file(n, stamped)).chain((super::INLINE..super::INLINE + 100).map(|n| file(n, 0))).collect();
+            assert!(super::seal(&lake, &format!("t{stamped}"), &mut meta).await?);
+            let inline: Vec<u64> = meta.files.iter().map(|f| f.ord).collect();
+            match stamped {
+                0 => assert_eq!(inline, (super::INLINE + 100 - super::SEAL..super::INLINE + 100).map(|n| n as u64).collect::<Vec<_>>(), "the newest SEAL"),
+                _ => assert_eq!(inline, (super::INLINE..super::INLINE + 100).map(|n| n as u64).collect::<Vec<_>>(), "the new ones, all of them"),
+            }
+        }
+        Ok(())
+    }
+
     /// A lake's manifests are its own (`Lake::manifests`): the same path in two lakes of one process reads each lake's object,
     /// and what one lake reads is kept in its cache alone. (They were the node's, keyed by path alone: a second lake with an
     /// object at the same path read the first one's.)
