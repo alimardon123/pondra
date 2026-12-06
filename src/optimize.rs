@@ -2048,7 +2048,8 @@ impl PhysicalOptimizerRule for SetsGrouped {
 /// Join `p` with the side it only looks keys up in grouped by its keys before it is sent (`SetsGrouped`): a semi or anti
 /// join with both sides shuffled by key, or a RIGHT one whose looked-up side is gathered whole on every node. A spread
 /// query's join planned to collect its kept side, shuffled by key after all (`spmd::by_key`, as INTERSECT's in TPC-DS
-/// q14), comes here too. None: not such a join, or its side carries under 8 rows a key.
+/// q14), comes here too. None: not such a join, its side carries under 8 rows a key, or the other side's keys filter it
+/// before it is sent.
 pub(crate) fn set_grouped(p: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     use datafusion::physical_plan::joins::PartitionMode;
     let Some(j) = p.downcast_ref::<HashJoinExec>().filter(|j| j.filter().is_none()) else { return Ok(None) };
@@ -2057,6 +2058,12 @@ pub(crate) fn set_grouped(p: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn E
         (JoinType::RightSemi | JoinType::RightAnti, PartitionMode::Partitioned | PartitionMode::CollectLeft) => true, // (collected: gathered whole on every node)
         _ => return Ok(None),
     };
+    // (a LEFT join's looked-up side is its probe side: where the kept side's keys cut it, it waits for them and is filtered
+    // before it is sent, `spmd::worth_waiting`, which a grouped side is not. TPC-DS q37 and q82, items of a few prices
+    // looked up in a month of sales: 0.1 and 0.6 MB sent filtered, 1.2 and 2.3 MB grouped: 12-06, SF10, 3 nodes)
+    if !set_left && crate::spmd::worth_waiting(j.left(), j.right()) {
+        return Ok(None);
+    }
     let keys: Vec<_> = j.on().iter().map(|(l, r)| if set_left { l.clone() } else { r.clone() }).collect();
     let Some(grouped) = grouped_set(if set_left { j.left() } else { j.right() }, &keys)? else { return Ok(None) };
     let schema = grouped.schema();
@@ -3636,6 +3643,23 @@ mod tests {
                 assert_eq!(got, want.collect::<Vec<i64>>(), "{how}: the same rows");
             }
         }
+        // (a few kept keys, 10% of a million rows of 20 keys: the set waits for them and is filtered before it is sent, as
+        // it was; grouped, it would not be)
+        let few = {
+            let stats = ColumnStatistics { distinct_count: Precision::Inexact(20), min_value: Precision::Exact(0i64.into()), max_value: Precision::Exact(19i64.into()), ..Default::default() };
+            let store = Arc::new(crate::spmd::ShareExec::new(scan((0..20).collect()), "store", 1_000_000, None, Some(vec![stats])).unwrap()) as Arc<dyn ExecutionPlan>;
+            let lt2 = Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(k(&store), datafusion::logical_expr::Operator::Lt, datafusion::physical_expr::expressions::lit(2i64)));
+            Arc::new(FilterExec::try_new(lt2, store)?) as Arc<dyn ExecutionPlan>
+        };
+        let plan = join(hashed(few), hashed(share("catalog", sales.clone(), 100)), JoinType::LeftSemi, PartitionMode::Partitioned);
+        assert!(crate::spmd::worth_waiting(plan.children()[0], plan.children()[1]), "the set waits for the kept keys");
+        let after = SetsGrouped.optimize(plan, &ConfigOptions::default())?;
+        let text = displayable(after.as_ref()).indent(true).to_string();
+        assert!(!text.contains("AggregateExec"), "filtered by the kept keys, not grouped:\n{text}");
+        let batches = datafusion::physical_plan::collect(after, ctx.clone()).await?;
+        let mut got: Vec<i64> = batches.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().iter().flatten().collect::<Vec<_>>()).collect();
+        got.sort();
+        assert_eq!(got, vec![0, 1], "the same rows");
         // Two keys from one table, an item's brand and class (q14's brand, class and category), its 1,000 items joined to
         // 4 million sales: each may take 1,000 values, but together no more than there are items, 4,000 sales rows a key.
         let distinct = |n| ColumnStatistics { distinct_count: Precision::Inexact(n), ..Default::default() };

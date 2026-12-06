@@ -2581,7 +2581,7 @@ fn waits(job: &Job, step: usize) -> bool {
 /// SF10, 12-05: items filtered to 15 (1,020 by the plan's estimate), joined to a month of inventory, expected 2.6 M rows,
 /// and every member shipped its whole share of store_sales (catalog_sales) to probe them: 53.5 MB at once on 3 nodes
 /// against 0.5 MB one step after another, q82 1.26 s at once, 0.68 s one step after another, 0.43 s on one node.
-fn worth_waiting(build: &Arc<dyn ExecutionPlan>, probe: &Arc<dyn ExecutionPlan>) -> bool {
+pub(crate) fn worth_waiting(build: &Arc<dyn ExecutionPlan>, probe: &Arc<dyn ExecutionPlan>) -> bool {
     let few = |b: usize| b <= 2_000_000 || keys(build).is_some_and(|k| k <= 2_000_000 && distinct(probe).is_some_and(|d| k.saturating_mul(2) <= d));
     matches!((rows(build), rows(probe)), (Some(b), Some(p)) if p >= b.saturating_mul(4) && b.saturating_mul(2) as u64 <= tables_rows(build) && few(b))
 }
