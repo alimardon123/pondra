@@ -225,6 +225,16 @@ fn played(id: &str, i: usize) -> String { format!("{id}~{i}") }
 /// The shuffle a job's key is of (`Shuffle::key`): the key itself, or a stand-in's without its part.
 fn shuffle_of(key: &str) -> &str { key.split_once('~').map_or(key, |(id, _)| id) }
 
+/// `query` by a shuffle: its rows, or None where no split of its plan is correct, or pays.
+#[allow(clippy::too_many_arguments)]
+async fn shuffled(lake: &Lake, nodes: &[String], me: &str, sql: &str, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
+    match shuffle(lake, nodes, me, sql, analyze, tables, main, guard, None, None, scope).await? {
+        Some(Out::Rows(rows)) => Ok(Some(rows)),
+        Some(Out::Written(..)) => bail!("a query's shuffle wrote files"),
+        None => Ok(refused("no split of its plan is correct, or pays")),
+    }
+}
+
 /// The ways a shuffle is tried, cheapest first.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 pub enum How {
@@ -253,6 +263,12 @@ pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, force: bool, a
             None => return Ok(refused("a node's link can't be measured")),
         },
     };
+    // (a query that shuffled before shuffles again: the plan here that looks for a gather is made no more, 17 to 40 ms of
+    // a TPC-DS shuffle's start on one local node, before its own plan; on GCP's 2 cores, its first step began 82 to 182 ms
+    // after its statement, 12-06)
+    if crate::guard::shuffles(lake, sql) {
+        return shuffled(lake, nodes, me, sql, analyze, &tables, &main, guard, scope).await;
+    }
     let mine = nodes.iter().position(|n| n == me).context("not a member")?;
     let parts = deal(lake, &meta, &main, nodes.len()).await?;
     let id = uuid::Uuid::new_v4().to_string(); // (the folder every node spills this query's results into)
@@ -260,7 +276,7 @@ pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, force: bool, a
     let (whole, upto) = (whole(lake, &tables, &[&main], scope).await?, lake.visible());
     let slice = |parts| Slice { sql: sql.into(), parts, shuffle: None, id: id.clone(), whole: whole.clone(), upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze };
     let slices: Vec<Slice> = parts.into_iter().map(|p| slice(vec![p])).collect();
-    let (ctx, plan) = plan(lake, &slices[mine], scope).await?;
+    let (ctx, plan) = timed("a gather's plan", me, plan(lake, &slices[mine], scope)).await?;
     // Gather when everything below the plan's first gather splits over the nodes as it is (each
     // node's share of the main table, the others whole); shuffle when it takes exchanges.
     let cut = find_cut(&plan).filter(|c| {
@@ -268,11 +284,8 @@ pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, force: bool, a
         !hashed(c) && spread(&c.children()[0], &mut exchanges) == Some(Spread::Split) && exchanges.is_empty()
     });
     let Some(cut) = cut else {
-        return match shuffle(lake, nodes, me, sql, analyze, &tables, &main, guard, None, None, scope).await? {
-            Some(Out::Rows(rows)) => Ok(Some(rows)),
-            Some(Out::Written(..)) => bail!("a query's shuffle wrote files"),
-            None => Ok(refused("no split of its plan is correct, or pays")),
-        };
+        crate::guard::took_shuffle(lake, sql);
+        return shuffled(lake, nodes, me, sql, analyze, &tables, &main, guard, scope).await;
     };
     if let Some((link, read)) = guard {
         let moved = crate::guard::bytes_out(&cut.children()[0]).unwrap_or(3 * read) * (nodes.len() as u64 - 1) / nodes.len() as u64;
@@ -1071,6 +1084,7 @@ impl Drop for Ends<'_> {
 /// the ways after it move more). Keyed tables, and tables of attached lakes, are always read whole.
 #[allow(clippy::too_many_arguments)]
 async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<(crate::log::Reserved, &crate::log::To)>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
+    let mut began = crate::clock::Instant::now(); // (the slices' and the plan's times, in the statement's trace)
     let ext = crate::ext::of(lake, tables, scope).await?;
     let learned = crate::learned::of(tables);
     // (a write's: what each member's part writes, with a block of row ids of its own, as a split INSERT's shares take them)
@@ -1127,10 +1141,12 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
         // query has run both ways and stays here (`guard::settled`), nor for a write's, nor one stepped.
         let early = write.is_none() && !lake.node.pieces_in_store && !lake.node.shuffles_stepped && crate::guard::settled(lake, sql) != Some(false);
         let others = || nodes.iter().enumerate().filter(|&(i, _)| i != mine).map(|(_, n)| n);
+        crate::history::span("the slices", &nodes[mine], began);
         if early {
             open_early_everywhere(lake, nodes, mine, &slices);
         }
-        let opened = Job::open(lake, &slices[mine], scope).await;
+        let opened = timed("the plan", &nodes[mine], Job::open(lake, &slices[mine], scope)).await;
+        began = crate::clock::Instant::now();
         if early && !matches!(opened, Ok(Some(_))) {
             let_go(lake, others(), &id); // (the members' jobs of it, opened early, go now)
         }
