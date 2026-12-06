@@ -1,26 +1,34 @@
-//! DuckDB's math, path and uuid functions that Pondra's session names otherwise or doesn't have: the other names of `ceil`,
-//! `lcm` and `gcd`; `lgamma`, `gamma`, `nextafter`, `signbit`, `round_even` (`roundbankers`); `md5_number_lower`,
+//! DuckDB's math, path and uuid functions that Pondra's session names otherwise or doesn't have: `ceil` (`ceiling`) and
+//! `floor` whole for a DECIMAL, the other names of `lcm` and `gcd`; `lgamma`, `gamma`, `nextafter`, `signbit`, `round_even` (`roundbankers`); `md5_number_lower`,
 //! `md5_number_upper`, `regexp_escape`, `parse_formatted_bytes`; `path_join` and the `parse_path` family; `uuid_extract_version`
 //! and `uuid_extract_timestamp`; `normalized_interval`.
-use datafusion::arrow::array::{new_empty_array, ArrayRef};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalMonthDayNano, IntervalUnit, TimeUnit};
+use datafusion::arrow::array::{new_empty_array, ArrayRef, AsArray};
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, IntervalMonthDayNano, IntervalUnit, TimeUnit};
 use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
 use datafusion::execution::FunctionRegistry;
+use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use md5::{Digest, Md5};
 use std::sync::Arc;
 
-/// The functions of this module, in a session (and the other names of DataFusion's `ceil`, `lcm` and `gcd`).
+/// The functions of this module, in a session (and the other names of DataFusion's `lcm` and `gcd`, and its `ceil` and `floor`
+/// made whole for a DECIMAL: `Whole`).
 pub fn register(ctx: &SessionContext) {
-    for (name, alias) in [("ceil", "ceiling"), ("lcm", "least_common_multiple"), ("gcd", "greatest_common_divisor")] {
+    for (name, alias) in [("lcm", "least_common_multiple"), ("gcd", "greatest_common_divisor")] {
         if let Ok(f) = ctx.udf(name) {
             ctx.register_udf((*f).clone().with_aliases([alias]));
         }
     }
+    for (name, up, aliases) in [("ceil", true, vec!["ceiling".to_string()]), ("floor", false, vec![])] {
+        if let Ok(inner) = ctx.udf(name) {
+            let signature = Signature::user_defined(inner.signature().volatility);
+            ctx.register_udf(ScalarUDF::new_from_impl(Whole { inner, up, signature, aliases }));
+        }
+    }
     ctx.register_udf(ScalarUDF::new_from_impl(Gamma { log: false, signature: Signature::numeric(1, Volatility::Immutable) }));
     ctx.register_udf(ScalarUDF::new_from_impl(Gamma { log: true, signature: Signature::numeric(1, Volatility::Immutable) }));
-    ctx.register_udf(ScalarUDF::new_from_impl(NextAfter(Signature::numeric(2, Volatility::Immutable))));
+    ctx.register_udf(ScalarUDF::new_from_impl(NextAfter(Signature::user_defined(Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(SignBit(Signature::numeric(1, Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(RoundEven(Signature::any(2, Volatility::Immutable))).with_aliases(["roundbankers"]));
     for upper in [false, true] {
@@ -100,11 +108,18 @@ struct NextAfter(Signature);
 impl ScalarUDFImpl for NextAfter {
     fn name(&self) -> &str { "nextafter" }
     fn signature(&self) -> &Signature { &self.0 }
+    /// Both FLOAT where one is and the other is a FLOAT, a whole number or NULL; else both DOUBLE (a DECIMAL, a NULL and a
+    /// text as DuckDB 2.0 takes them: `nextafter(NULL, 1.0)` is a NULL DOUBLE, `nextafter('1.5', 2)` a DOUBLE).
+    fn coerce_types(&self, args: &[DataType]) -> Result<Vec<DataType>> {
+        if args.len() != 2 {
+            return plan_err!("nextafter takes two numbers");
+        }
+        let narrow = |t: &DataType| *t == DataType::Float32 || t.is_integer() || t.is_null();
+        let single = args.contains(&DataType::Float32) && args.iter().all(narrow);
+        Ok(vec![if single { DataType::Float32 } else { DataType::Float64 }; 2])
+    }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-        Ok(match args {
-            [DataType::Float32, y] if *y == DataType::Float32 || y.is_integer() => DataType::Float32,
-            _ => DataType::Float64,
-        })
+        Ok(if args[0] == DataType::Float32 { DataType::Float32 } else { DataType::Float64 })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ret = args.return_field.data_type().clone();
@@ -113,6 +128,51 @@ impl ScalarUDFImpl for NextAfter {
             let (x, y) = (float(&v[0]), float(&v[1]));
             let r = if single { libm::nextafterf(x as f32, y as f32) as f64 } else { libm::nextafter(x, y) };
             ScalarValue::Float64(Some(r)).cast_to(&ret)
+        })
+    }
+}
+
+/// `ceil(x)` (`ceiling`) and `floor(x)`: DataFusion's, but a DECIMAL(p, s) answers a DECIMAL(p, 0), as DuckDB 2.0's and
+/// Postgres's do: `ceil(1.2)` is 2, not 2.0, and `ceil(0.5)` is 1 (DataFusion's kept the scale, so 1.0 overflowed DECIMAL(1, 1)).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Whole {
+    inner: Arc<ScalarUDF>,
+    up: bool,
+    signature: Signature,
+    aliases: Vec<String>,
+}
+
+impl ScalarUDFImpl for Whole {
+    fn name(&self) -> &str { self.inner.name() }
+    fn aliases(&self) -> &[String] { &self.aliases }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn documentation(&self) -> Option<&datafusion::logical_expr::Documentation> { self.inner.documentation() }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        let fields: Vec<FieldRef> = types.iter().map(|t| Arc::new(Field::new("x", t.clone(), true))).collect();
+        Ok(fields_with_udf(&fields, self.inner.as_ref())?.iter().map(|f| f.data_type().clone()).collect())
+    }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        match types {
+            [DataType::Decimal128(p, s)] if *s > 0 => Ok(DataType::Decimal128(*p, 0)),
+            _ => self.inner.return_type(types),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let DataType::Decimal128(p, s) = args.args[0].data_type() else { return self.inner.invoke_with_args(args) };
+        if s <= 0 {
+            return self.inner.invoke_with_args(args);
+        }
+        let (f, up) = (10i128.pow(s as u32), self.up);
+        let whole = |v: i128| v / f + match v % f { r if up && r > 0 => 1, r if !up && r < 0 => -1, _ => 0 };
+        Ok(match &args.args[0] {
+            ColumnarValue::Scalar(v) => ColumnarValue::Scalar(match v {
+                ScalarValue::Decimal128(v, ..) => ScalarValue::Decimal128(v.map(whole), p, 0),
+                _ => return exec_err!("{}: a DECIMAL that isn't one", self.name()),
+            }),
+            ColumnarValue::Array(a) => {
+                let out = a.as_primitive::<Decimal128Type>().unary::<_, Decimal128Type>(whole).with_precision_and_scale(p, 0)?;
+                ColumnarValue::Array(Arc::new(out))
+            }
         })
     }
 }
@@ -524,6 +584,22 @@ mod tests {
         let gamma = row("SELECT gamma(5.5)").await.unwrap();
         assert!((gamma[0].parse::<f64>().unwrap() - 52.34277778455352).abs() < 1e-9, "{gamma:?}");
         assert_eq!(row("SELECT nextafter(1::float, 2::float), arrow_typeof(nextafter(1::float, 2::float)), signbit(-1.5), signbit(0.5::DOUBLE), signbit(NULL::DOUBLE)").await.unwrap(), ok(&["1.0000001", "Float32", "true", "false", "NULL"]));
+        // (DuckDB 2.0: a NULL or a DECIMAL beside a number is a DOUBLE's nextafter, a FLOAT beside a whole number a FLOAT's)
+        assert_eq!(row("SELECT nextafter(NULL, 1.0), nextafter(1.0, 2.0) > 1.0, arrow_typeof(nextafter(1.5, 2)), arrow_typeof(nextafter(1::float, 0)), arrow_typeof(nextafter(1::float, NULL))").await.unwrap(), ok(&["NULL", "true", "Float64", "Float32", "Float32"]));
+    }
+
+    #[tokio::test]
+    async fn ceil_and_floor_make_a_decimal_whole() {
+        // (DuckDB 2.0: ceil(1.2) 2 DECIMAL(2,0), ceil(0.5) 1, ceil(-0.5) 0, floor(-0.5) -1, ceil(99.99::DECIMAL(4,2)) 100 DECIMAL(4,0))
+        let sql = "SELECT CAST(ceil(1.2) AS VARCHAR), CAST(ceiling(0.5) AS VARCHAR), CAST(ceil(-0.5) AS VARCHAR), CAST(floor(-0.5) AS VARCHAR), \
+                   CAST(floor(1.7) AS VARCHAR), ceil(CAST(99.99 AS DECIMAL(4, 2))), arrow_typeof(ceil(CAST(99.99 AS DECIMAL(4, 2)))), \
+                   floor(CAST(-99.99 AS DECIMAL(4, 2))), ceil(1.5::DOUBLE), ceil(NULL), ceil(CAST(5 AS DECIMAL(4, 0)))";
+        assert_eq!(row(sql).await.unwrap(), ok(&["2", "1", "0", "-1", "1", "100", "Decimal128(4, 0)", "-100", "2.0", "NULL", "5"]));
+        let col = "SELECT ceil(x) AS c, floor(x) AS f FROM (VALUES (CAST(1.25 AS DECIMAL(5, 2))), (CAST(-1.25 AS DECIMAL(5, 2)))) v(x) ORDER BY c";
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let batches = crate::engine::sql(&ctx, col).await.unwrap().collect().await.unwrap();
+        let shown = datafusion::arrow::util::pretty::pretty_format_batches(&batches).unwrap().to_string();
+        assert!(shown.contains("| -1 | -2 |") && shown.contains("| 2  | 1  |"), "{shown}");
         assert_eq!(row("SELECT round_even(24.5, 0) AS a, roundbankers(25.5, 0) AS b, round_even(2.345, 2) AS c, arrow_typeof(round_even(2.345, 2)) AS d, round_even(2.345::DOUBLE, 2) AS e, round_even(NULL::DOUBLE, 2) AS f").await.unwrap(), ok(&["24", "26", "2.34", "Decimal128(4, 2)", "2.35", "NULL"]));
     }
 

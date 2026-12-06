@@ -8333,8 +8333,9 @@ def every_table():
     is listed and loaded from its record, the load writing its version's manifests, list and metadata (named d-…, put if
     absent) and no version hint; PyIceberg planning on the server and on its own, and DuckDB through the catalog, read
     Pondra's rows, its deletes applied; a version since is another snapshot, and the earlier one a client loaded is still
-    read by its id; a keyed table is refused by name, and not listed; a commit through the catalog is refused naming
-    publish = 'iceberg'; a table nobody loads has no Iceberg object."""
+    read by its id; a load lists the table's history from the record's stamps, each version a snapshot numbered by its
+    commit, read again by its id or a time; a keyed table is refused by name, and not listed; a commit through the catalog
+    is refused naming publish = 'iceberg'; a table nobody loads has no Iceberg object."""
     import glob as g
     import pyarrow as pa
     from pyiceberg.catalog import load_catalog
@@ -8385,8 +8386,9 @@ def every_table():
     checks["DuckDB through the catalog (the leader's load, of the same objects) reads Pondra's rows"] = duck_n == want
     if not A.s3:
         names = meta("s")
+        listed_at = os.path.basename(ts.metadata.snapshot_by_id(first).manifest_list)
         checks["after the loads: the version's list and metadata, named for it, its manifests, no hint; nothing for a table nobody loaded"] = \
-            names.count(f"d-snap-{first}.avro") == 1 and f"d-{first}.metadata.json" in names and any(n.endswith("-m0.avro") for n in names) \
+            listed_at in names and listed_at.startswith("d-snap-") and os.path.basename(ts.metadata_location) in names and any(n.endswith("-m0.avro") for n in names) \
             and "version-hint.text" not in names and all(n.startswith("d-") for n in names) and meta("quiet") == []
     q("INSERT INTO s VALUES (1000, DATE '2024-02-09', 'later')")
     q("CHECKPOINT")
@@ -8397,6 +8399,16 @@ def every_table():
     checks["a version since: another snapshot; the earlier one still read by its id by the clients that loaded it, planning on the server and on their own"] = \
         later.metadata.current_snapshot_id != first and later.scan().to_arrow().num_rows == want + 1 \
         and ts.scan(snapshot_id=first).to_arrow().num_rows == want and tc.scan(snapshot_id=tc.metadata.current_snapshot_id).to_arrow().num_rows == want
+    # (its history, from the record's stamps: each version the snapshot its commit numbers, oldest first; the first read
+    # again by its id after a later load, planning on the server and on its own, and by a time)
+    again = own.load_table("default.s")
+    ids = [x.snapshot_id for x in later.metadata.snapshots]
+    at_first = later.metadata.snapshot_by_id(first)
+    checks["a load lists the table's history from its record: its versions, each a snapshot numbered by its commit, oldest first; the first read again by its id (planning on the server and on its own) and by its time"] = \
+        len(ids) >= 2 and ids == sorted(ids) and ids[-1] == later.metadata.current_snapshot_id and first in ids \
+        and later.scan(snapshot_id=first).to_arrow().num_rows == want and again.scan(snapshot_id=first).to_arrow().num_rows == want \
+        and at_first is not None and later.snapshot_as_of_timestamp(at_first.timestamp_ms) is not None \
+        and later.scan(snapshot_id=later.snapshot_as_of_timestamp(at_first.timestamp_ms).snapshot_id).to_arrow().num_rows == want
     keyed = _raises_text(lambda: server.load_table("default.kv"))
     checks["a keyed table refused by name"] = "keyed" in keyed
     write = _raises_text(lambda: later.append(pa.table({"id": pa.array([5000], pa.int64()), "day": pa.array([None], pa.date32()), "name": ["x"]})))
@@ -9458,6 +9470,22 @@ def across():
         theirs == twin == [{"id": 1, "v": "a!"}, {"id": 2, "v": "B"}, {"id": 3, "v": "C"}, {"id": 5, "v": "e"}, {"id": 6, "v": "f"}]
     again = q(steps[0].format(t="b.t", fix="", src="", drop=""), h=h, job="across-0")
     checks["a retried job applies once"] = again.get("duplicate") is True and sql(A.port + 2, "SELECT v FROM t WHERE id = 1") == [{"v": "a!"}]
+    # POST /insert names its table as SQL does (12-06): another lake's (b.t) is written there, through its leader, its job once;
+    # public.src is this lake's src; a schema this lake doesn't have is refused. Each was a table made here under the name as
+    # sent before (b.t's hid that lake's t from SQL here)
+    ins = lambda name, body, job: call(A.port + 1, "POST", f"/insert/{name}?job={job}", body.encode(), headers={"x-pondra-owner": owner})
+    there = [ins("b.t", "SELECT 7 AS id, 'g' AS v", "across-insert-1"), ins("b.t", "SELECT 7 AS id, 'g' AS v", "across-insert-1")]
+    stray = lambda schema: q(f"SELECT count(*) AS n FROM pondra.tables WHERE lake <> 'b' AND schema = '{schema}'", A.port) == [{"n": 0}]
+    checks["POST /insert/b.t from a follower writes that lake's t, its job once, and makes no table here"] = \
+        sql(A.port + 2, "SELECT count(*) AS n FROM t WHERE id = 7") == [{"n": 1}] and there[1].get("duplicate") is True and stray("b")
+    ins("public.src", "SELECT 9 AS id, 'z' AS v", "across-insert-2")
+    checks["POST /insert/public.src writes src: no second table"] = q("SELECT count(*) AS n FROM src", A.port) == [{"n": 3}] \
+        and q("SELECT count(*) AS n FROM pondra.tables WHERE name = 'src' AND lake <> 'b'", A.port) == [{"n": 1}]
+    try:
+        nosuch = ins("nosuch.v", "SELECT 1 AS id", "across-insert-3")
+    except RuntimeError as e:
+        nosuch = str(e)
+    checks["POST /insert/nosuch.v is refused, naming the schema, and makes no table"] = "no schema nosuch" in str(nosuch) and stray("nosuch")
     b.kill()
     idle = call(A.port + 1, "POST", "/sql", b"UPDATE b.t SET v = 'idle' WHERE id = 6", timeout=180, headers={"x-pondra-owner": owner})  # (once its leader's lease lapses)
     seen = until(lambda: q("SELECT v FROM b.t WHERE id = 6", A.port), [{"v": "idle"}], 30)  # (another node: once it reads that lake's catalog again)
@@ -9466,7 +9494,7 @@ def across():
     ok = all(checks.values())
     print(json.dumps({"across": checks, "ok": ok}, indent=1))
     if not ok:
-        print(outs, theirs, twin, again, idle)
+        print(outs, theirs, twin, again, idle, there, nosuch)
         sys.exit(1)
     return f"across: changes to an attached lake from any node: all {len(checks)} checks pass"
 
@@ -10544,6 +10572,9 @@ def found():
     finally:
         server.kill()
     checks["a Flight function is callable as soon as it is made, and gone once dropped"] = made == [{"s": "HI"}] and "shout" in gone
+    # (a dotted name would never be called: `s.shout(x)` is a dot call, `shout(s, x)`; 12-06 audit L13)
+    dotted = _raises_text(lambda: call(port, "POST", "/functions/s.shout", json.dumps({"flight": f"http://127.0.0.1:{fport + 5}", "args": ["Utf8"], "returns": "Utf8"}).encode()))
+    checks["a Flight function's name is one plain word, as an extension's"] = dotted.startswith("400") and "lower-case letters, digits and _" in dotted
     # ADBC: a handshake without base64 padding ("reader:r" is 8 bytes), ingest modes, table types.
     shaken = adbc.connect(f"grpc://127.0.0.1:{fport + 1}", db_kwargs={"username": "reader", "password": "r"})
     cur = shaken.cursor(); cur.execute("SELECT count(*) AS n FROM kept"); seen["handshake"] = cur.fetchone(); cur.close(); shaken.close()
@@ -12232,6 +12263,22 @@ def server():
         "open_iceberg": _raises_text(lambda: call(port, "GET", "/db/lake/v1/namespaces/hr/tables")),
         "open_lists": at("lake", "SELECT name FROM pondra.tables ORDER BY name"),
     }
+    # (12-06 audit M5: a row door into another database's table asks a grant naming it, as SQL does; it asked only that the
+    # database opens to the caller, so bob's ON ALL TABLES of hr appended to lake.notes)
+    seen["bob_append"] = _raises_text(lambda: call(port, "POST", "/db/hr/append/lake.notes", b'{"text": "bob appended"}\n', headers={"Authorization": "Basic " + base64.b64encode(bob.encode()).decode()}))
+    seen["bob_appended"] = at("lake", "SELECT count(*) AS n FROM notes WHERE text = 'bob appended'")
+    checks["a row door into another database's table asks a grant naming it, as SQL does: bob's /append into lake.notes is refused, nothing lands (12-06 audit M5)"] = \
+        "GRANT INSERT ON lake.notes" in str(seen["bob_append"]) and seen["bob_appended"] == [{"n": 0}]
+    # (12-06 audit H3: a row door's batch into another database's table that a GROUP BY view joins went around that
+    # database's leader's check, so the view missed its rows; refused by name now, and nothing lands)
+    for q in ["CREATE TABLE dim (k INT, name TEXT)", "CREATE TABLE facts (k INT, v INT)", "INSERT INTO dim VALUES (1, 'one')",
+              "CREATE MATERIALIZED VIEW by_name AS SELECT d.name, sum(f.v) AS v FROM facts f JOIN dim d ON f.k = d.k GROUP BY d.name"]:
+        at("lake", q)
+    until(lambda: at("hr", "SELECT count(*) AS n FROM lake.dim", boss), [{"n": 1}], 15)  # (hr's view of lake follows its catalog)
+    seen["dim_append"] = _raises_text(lambda: call(port, "POST", "/db/hr/append/lake.dim", b'{"k": 2, "name": "two"}\n', headers={"Authorization": "Basic " + base64.b64encode(boss.encode()).decode()}))
+    seen["dim_rows"] = at("lake", "SELECT count(*) AS n FROM dim")
+    checks["a row door's rows into another database's table a GROUP BY view joins are refused by name (0A000), not committed around its view (12-06 audit H3)"] = \
+        "GROUP BY views that join it" in seen["dim_append"] and seen["dim_rows"] == [{"n": 1}]
     at("sales", "CREATE USER sam PASSWORD 'sam-password-1' SUPERUSER")
     until(lambda: str(at("sales", "SELECT 1 AS x")).startswith("ERROR 401"), True, 15)
     seen["boss_locked"] = until(lambda: str(at("hr", "SELECT amount FROM sales.orders", boss)).startswith("ERROR"), True, 15) and at("hr", "SELECT amount FROM sales.orders", boss)
@@ -14388,13 +14435,14 @@ def agent_branch():
         except Exception as e:
             info["exceptions"].append(f"to main by name: {e}"[:300])
 
-        # 8: the row doors write its branch too (step 6 piece 6d-2): HTTP /append, Flight DoPut and COPY FROM STDIN place `t` by
+        # 8: the row doors write its branch too (step 6 piece 6d-2): HTTP /append and /insert, Flight DoPut and COPY FROM STDIN place `t` by
         # its path, as SQL does, and the rows go to its branch's leader; Kafka's topics are this database's, so a produce is refused
         try:
             before = xs(bot)
             s8, b8 = raw(bot, '{"x": 30}\n', path="/append/t?producer=bot&seq=1")
             k8 = produce({"x": 40})
             d8 = put_t(bot)
+            i8 = raw(bot, "SELECT 80 AS x", path="/insert/t?job=bot-insert-1")
             copy8 = "accepted"
             pc = None
             try:
@@ -14420,18 +14468,29 @@ def agent_branch():
             except psycopg.Error as e:
                 tx8 = f"{e.sqlstate} {e}"
             after = xs(bot)
-            info["row_doors"] = {"append": [s8, b8[:300]], "kafka": k8, "doput": d8[:300], "copy": copy8[:300], "in_txn": [tx8[:300], notes8], "branch": [before, after]}
+            info["row_doors"] = {"append": [s8, b8[:300]], "kafka": k8, "doput": d8[:300], "insert": [i8[0], i8[1][:300]], "copy": copy8[:300], "in_txn": [tx8[:300], notes8], "branch": [before, after]}
             checks["as bot in a transaction, COPY t FROM STDIN and INSERT INTO t VALUES (70) each run at once, with a notice that ROLLBACK won't undo it"] = \
                 tx8 == "accepted" and sum("ran at once" in n and "ROLLBACK won't undo it" in n for n in notes8) == 2
             checks["POST /append/t as bot answers 200: its row goes to its branch"] = s8 == 200
             checks["a Kafka produce to topic t as bot (SASL PLAIN) is refused, not acked: a topic is this database's table"] = k8 != "ok"
             checks["a Flight DoPut into t as bot answers ok: its row goes to its branch"] = d8 == "ok"
             checks["COPY t FROM STDIN as bot over Postgres (autocommit) is taken: its row goes to its branch"] = copy8 == "accepted"
-            checks["its branch's t gains 30 (/append), 40 (DoPut), 50 (COPY), 60 and 70 (in the transaction ROLLBACK ended), once each, and nothing from Kafka"] = \
-                isinstance(before, list) and isinstance(after, list) and sorted(after) == sorted(before + [30, 40, 50, 60, 70])
+            checks["POST /insert/t as bot answers 200: its row goes to its branch (12-06 audit L8)"] = i8[0] == 200
+            checks["its branch's t gains 30 (/append), 40 (DoPut), 50 (COPY), 60 and 70 (in the transaction ROLLBACK ended), 80 (/insert), once each, and nothing from Kafka"] = \
+                isinstance(before, list) and isinstance(after, list) and sorted(after) == sorted(before + [30, 40, 50, 60, 70, 80])
             checks["after the row doors, main's t still reads {1}"] = xs(boss) == [1]
         except Exception as e:
             info["exceptions"].append(f"row doors: {e}"[:300])
+
+        # 8b (12-06 audit L9): its own branch is listed to it, and its names are its branch's there, as SQL places them; a
+        # superuser's stay this database's, the branch left out
+        try:
+            d8b = {who: as_(auth, "SELECT DISTINCT lake FROM pondra.describe('t')") for who, auth in (("bot", bot), ("boss", boss))}
+            info["describe_t"] = d8b
+            checks["as bot, pondra.describe('t') describes its branch's t (bot_agent), as SQL reads t there; a superuser's is this database's"] = \
+                d8b["bot"] == [{"lake": "bot_agent"}] and isinstance(d8b["boss"], list) and len(d8b["boss"]) == 1 and d8b["boss"] != d8b["bot"]
+        except Exception as e:
+            info["exceptions"].append(f"describe: {e}"[:300])
 
         # 9-10: a table bot holds no grant on is unseen; READ ONLY beside WRITES TO BRANCH wins
         try:
@@ -30385,6 +30444,10 @@ def sparksql():
             spark.sql("INSERT INTO zone_src VALUES (3, '2024-01-03 10:00:00', DATE '2024-01-03')")
             spark.sql("INSERT INTO zone_texts VALUES (1, '2024-01-01 10:00:00')")
             spark.sql("INSERT INTO zone_texts VALUES (2, DATE '2024-01-02')")
+            # (a DEFAULT beside text in a column: the text still in the zone, the DEFAULT the column's, NULL; SET's DEFAULT
+            # the column's too: 12-06 audit M3)
+            spark.sql("INSERT INTO zone_texts VALUES (9, '2024-01-10 10:00:00'), (10, DEFAULT)")
+            spark.sql("UPDATE zone_texts SET ts = DEFAULT WHERE id = 10")
             spark.sql("INSERT INTO zone_texts SELECT id, s FROM zone_src")
             spark.sql("INSERT INTO zone_texts SELECT id + 1, d FROM zone_src")
             spark.sql("INSERT INTO zone_texts SELECT * FROM (SELECT id + 2 AS id, d FROM zone_src)")
@@ -30395,6 +30458,13 @@ def sparksql():
             return {
                 "writes": [[r[0], r[1]] for r in spark.sql("SELECT id, unix_seconds(ts) FROM zone_texts ORDER BY id").collect()],
                 "found by its text": [r[0] for r in spark.sql("SELECT id FROM zone_texts WHERE ts = '2024-01-06 10:00:00' OR ts = '2024-01-03 00:00:00' ORDER BY id").collect()],
+                # (and by a join with the date or text it was written from, IN their rows and a query's value: 12-06 audit H2)
+                "joined": [[r[0] for r in spark.sql(q).collect()] for q in (
+                    "SELECT t.id FROM zone_texts t JOIN zone_src s ON t.ts = s.d ORDER BY t.id",
+                    "SELECT t.id FROM zone_src s JOIN zone_texts t ON s.s = t.ts ORDER BY t.id",
+                    "SELECT id FROM zone_texts WHERE ts IN (SELECT d FROM zone_src) ORDER BY id",
+                    "SELECT id FROM zone_texts WHERE ts = (SELECT max(s) FROM zone_src) ORDER BY id")]
+                + [sorted(r[0] for r in spark.table("zone_texts").join(spark.table("zone_src").select("d"), F.col("ts") == F.col("d")).select("id").collect())],
                 "epoch": [r[0] for r in ts.select(F.unix_seconds("ts")).collect()],
                 "rows": [str(r[0]) for r in ts.collect()],
                 "fields": [[r[0], r[1], r[2], str(r[3])] for r in ts.select(F.hour("ts"), F.dayofmonth("ts"), F.date_format("ts", "yyyy-MM-dd HH:mm"), F.to_date("ts")).collect()],
@@ -30522,9 +30592,11 @@ def sparksql():
         isinstance(sz, dict) and sz["write then read"] == [1, "2024-01-01 10:00:00"] and sz["compared"] == [1, 1, 1, 1, 1, 1, 1]
     # (Los Angeles is UTC-8 in January: its 10:00 is 18:00 UTC, its midnight 08:00 UTC; Spark 4 writes a DATE so, and text so
     # where its store assignment is LEGACY)
-    checks["text and a date written into a TIMESTAMP column are wall-clock time in the session's zone, by INSERT VALUES, INSERT SELECT (items and *), a DataFrame's insertInto, UPDATE and MERGE's SET and INSERT, so a row is found by the text it was written with (12-05 audit H3)"] = \
-        isinstance(sz, dict) and sz["writes"] == [[1, 1704650400], [2, 1704823200], [3, 1704304800], [4, 1704268800], [5, 1704268800], [6, 1704564000], [8, 1704736800]] \
+    checks["text and a date written into a TIMESTAMP column are wall-clock time in the session's zone, by INSERT VALUES (a DEFAULT beside them too), INSERT SELECT (items and *), a DataFrame's insertInto, UPDATE and MERGE's SET and INSERT, so a row is found by the text it was written with (12-05 audit H3, 12-06 M3)"] = \
+        isinstance(sz, dict) and sz["writes"] == [[1, 1704650400], [2, 1704823200], [3, 1704304800], [4, 1704268800], [5, 1704268800], [6, 1704564000], [8, 1704736800], [9, 1704909600], [10, None]] \
         and sz["found by its text"] == [4, 5, 6]
+    checks["a TIMESTAMP column joined with the DATE or text column it was written from in the session's zone, IN that column's rows, compared with a query's value of it, or joined by F's operator, finds its rows: both sides read in the zone, as Spark's (12-06 audit H2)"] = \
+        isinstance(sz, dict) and sz["joined"] == [[4, 5], [3], [4, 5], [3], [4, 5]]
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"sparksql": checks, "ok": ok, "info": info}, indent=1, default=str))

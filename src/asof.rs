@@ -164,7 +164,9 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
         Ok(())
     }
     // A USING's columns as DuckDB shows them: once, the left side's, in `*` (each FROM item's columns, the right side's
-    // without them) and where a name stands alone in the select (not in its subqueries, which have their own FROM).
+    // without them) and where a name stands alone in the select (not in its subqueries, which have their own FROM): its
+    // items, WHERE, GROUP BY, HAVING, QUALIFY, and its query's ORDER BY but where an item's alias has the name.
+    #[derive(Clone)]
     struct Using {
         left: Ident,
         right: Ident,
@@ -212,11 +214,33 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
         let _ = crate::walk::visit_mut(&mut s.selection, &mut alone);
         let _ = crate::walk::visit_mut(&mut s.group_by, &mut alone);
         let _ = crate::walk::visit_mut(&mut s.having, &mut alone);
+        let _ = crate::walk::visit_mut(&mut s.qualify, &mut alone); // (12-06 audit L11)
         Ok(())
     }
-    struct Joins(bool);
+    // A query's ORDER BY, over the USINGs of the select it orders (`Joins::last`): a bare USING column is the left side's,
+    // unless an item of the select is named so (then it is that item's, as ORDER BY reads an alias first).
+    fn ordered(q: &mut Query, usings: Vec<Using>) {
+        let SetExpr::Select(s) = &*q.body else { return };
+        let aliases: Vec<String> = s.projection.iter().filter_map(|p| match p {
+            SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.to_lowercase()),
+            _ => None,
+        }).collect();
+        for mut u in usings {
+            u.cols.retain(|c| !aliases.contains(&c.value.to_lowercase()));
+            let _ = crate::walk::visit_mut(&mut q.order_by, &mut Alone(&u, 0));
+        }
+    }
+    // Whether a join was found, and the USINGs of the select last left (its query's ORDER BY reads them: `ordered`).
+    struct Joins(bool, Vec<Using>);
     impl VisitorMut for Joins {
         type Break = anyhow::Error;
+        fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<anyhow::Error> {
+            let usings = std::mem::take(&mut self.1);
+            if !usings.is_empty() {
+                ordered(q, usings);
+            }
+            ControlFlow::Continue(())
+        }
         fn post_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
             let (mut kept, mut using) = (Vec::new(), Vec::new());
             if let Err(e) = s.from.iter_mut().try_for_each(|t| joins(t, &mut self.0, &mut kept, &mut using)) {
@@ -225,6 +249,7 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
             if let Err(e) = using.iter().try_for_each(|u| shown(s, u)) {
                 return ControlFlow::Break(e);
             }
+            self.1 = using;
             for k in kept {
                 s.selection = Some(match s.selection.take() {
                     Some(w) => Expr::BinaryOp { left: Box::new(Expr::Nested(Box::new(w))), op: BinaryOperator::And, right: Box::new(k) },
@@ -246,7 +271,7 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
             }
         }
     }
-    let mut v = Joins(false);
+    let mut v = Joins(false, Vec::new());
     if let ControlFlow::Break(e) = crate::walk::visit_mut(stmts, &mut v) {
         return Err(e);
     }
@@ -586,8 +611,17 @@ mod tests {
         assert_eq!(planned("SELECT * FROM tr ASOF JOIN pr USING (sym, ts)"), "SELECT tr.*, pr.* EXCLUDE (sym, ts) FROM tr LEFT JOIN pr ON (tr.sym = pr.sym) AND pondra_asof(tr.ts >= pr.ts) WHERE pr.ts IS NOT NULL");
         assert_eq!(
             planned("SELECT sym, ts, p, pr.ts AS pts FROM tr ASOF LEFT JOIN pr USING (sym, ts) WHERE ts > (SELECT min(ts) FROM pr) ORDER BY ts"),
-            "SELECT tr.sym, tr.ts, p, pr.ts AS pts FROM tr LEFT JOIN pr ON (tr.sym = pr.sym) AND pondra_asof(tr.ts >= pr.ts) WHERE tr.ts > (SELECT min(ts) FROM pr) ORDER BY ts"
+            "SELECT tr.sym, tr.ts, p, pr.ts AS pts FROM tr LEFT JOIN pr ON (tr.sym = pr.sym) AND pondra_asof(tr.ts >= pr.ts) WHERE tr.ts > (SELECT min(ts) FROM pr) ORDER BY tr.ts"
         );
+        // (12-06 audit L11: ORDER BY and QUALIFY read a USING column as the left side's too, where it was ambiguous; an
+        // item's alias of the name is the item's)
+        assert_eq!(
+            planned("SELECT p FROM tr ASOF JOIN pr USING (sym, ts) ORDER BY ts DESC"),
+            "SELECT p FROM tr LEFT JOIN pr ON (tr.sym = pr.sym) AND pondra_asof(tr.ts >= pr.ts) WHERE pr.ts IS NOT NULL ORDER BY tr.ts DESC"
+        );
+        assert!(planned("SELECT p AS ts FROM tr ASOF LEFT JOIN pr USING (sym, ts) ORDER BY ts").ends_with("ORDER BY ts"));
+        let q = planned("SELECT sym, p FROM tr ASOF JOIN pr USING (sym, ts) QUALIFY row_number() OVER (PARTITION BY sym ORDER BY ts) = 1");
+        assert!(q.contains("PARTITION BY tr.sym ORDER BY tr.ts"), "{q}");
         assert_eq!(planned("SELECT * FROM u ASOF JOIN (SELECT 2 AS id) v USING (id)"), "SELECT u.*, v.* EXCLUDE (id) FROM u LEFT JOIN (SELECT 2 AS id) v ON pondra_asof(u.id >= v.id) WHERE v.id IS NOT NULL");
         let refused = |sql: &str| super::as_of(&crate::friendly::text(sql).unwrap()).unwrap_err().to_string();
         assert!(refused("SELECT * FROM u ASOF JOIN (SELECT 2 AS id) USING (id)").contains("aliased subquery"));

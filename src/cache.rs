@@ -23,7 +23,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The SSD tier's size limit (`Disk::resize`): what it holds, plus the disk's free room, less a fifth of the disk (`total`)
 /// kept free for spills and the lake's own upkeep, so the tier never takes the disk past 80% full; `cap` (PONDRA_CACHE_GB)
@@ -31,6 +31,16 @@ use std::sync::{Arc, Mutex};
 pub(crate) fn tier_most(cap: Option<u64>, held: u64, free: u64, total: u64) -> u64 {
     let most = held.saturating_add(free).saturating_sub(total / 5);
     cap.map_or(most, |cap| most.min(cap))
+}
+
+/// The tier's cap when PONDRA_CACHE_GB is not set, as `Disk::open` takes it. A program's own process (`hosted`), or a node
+/// with no PONDRA_CACHE_DIR (a notebook's sandbox may have a few GB), keeps a quarter of the disk's free room, 20 GB at most
+/// (20 GB where the room can't be read). A server with its own folder takes the room up to 80% (`tier_most`): no cap.
+pub(crate) fn default_tier_cap(space: Option<(u64, u64)>, hosted: bool, dir_set: bool) -> Option<u64> {
+    if dir_set && !hosted {
+        return None;
+    }
+    Some(space.map_or(20 << 30, |(free, _)| (free / 4).min(20 << 30)))
 }
 
 /// The local SSD tier: whole lake objects under `dir`, at their lake paths, least recently used
@@ -85,9 +95,8 @@ impl Disk {
             (None, None) => return,
         };
         self.most.store(most, Ordering::Relaxed);
-        for (old, _) in ix.set_most(usize::try_from(most).unwrap_or(usize::MAX)) {
-            std::fs::remove_file(self.dir.join(old)).ok();
-        }
+        let left = ix.set_most(usize::try_from(most).unwrap_or(usize::MAX));
+        self.let_go(ix, left);
     }
 
     /// Re-sizes the tier every second, so spills and other files that take the disk's room give it back. The loop holds the
@@ -134,31 +143,58 @@ impl Disk {
     }
 
     fn index_put(&self, key: String, len: u64) {
-        // What leaves is deleted: the least recently used past the tier's size, or this file itself when it alone is past
-        // it (the rest of the tier stays). Under the lock, so a put of the same key waits for the delete.
+        // What leaves goes: the least recently used past the tier's size, or this file itself when it alone is past it (the
+        // rest of the tier stays).
         let mut ix = self.index.lock().unwrap();
-        for (old, _) in ix.put(key, len, usize::try_from(len).unwrap_or(usize::MAX)) {
-            std::fs::remove_file(self.dir.join(old)).ok();
-        }
+        let left = ix.put(key, len, usize::try_from(len).unwrap_or(usize::MAX));
+        self.let_go(ix, left);
     }
 
-    /// Fetch a whole object into the tier in the background (at most 4 at a time), unless it is
-    /// already here or on its way.
+    /// Takes evicted files out of the tier. Under the lock each is renamed to a temporary name, so the index no longer has it
+    /// and a re-fetch's `put` of the same key is not deleted by the removal; the removal runs once the lock is let go. A
+    /// temporary file a crash leaves is swept by `open`.
+    fn let_go(&self, ix: MutexGuard<'_, ByteLru<String, u64>>, evicted: Vec<(String, u64)>) {
+        let renamed: Vec<PathBuf> = evicted
+            .into_iter()
+            .filter_map(|(old, _)| {
+                let tmp = self.dir.join(format!("{old}.{}.tmp", uuid::Uuid::new_v4().simple()));
+                std::fs::rename(self.dir.join(&old), &tmp).ok().map(|_| tmp)
+            })
+            .collect();
+        drop(ix);
+        renamed.iter().for_each(|tmp| {
+            std::fs::remove_file(tmp).ok();
+        });
+    }
+
+    /// Fetch a whole object into the tier in the background (at most 4 at a time), unless it is already here or on its way.
     pub fn fetch_later(self: &Arc<Self>, key: String) {
-        if self.get(&key).is_some() || !self.busy.lock().unwrap().insert(key.clone()) {
+        if self.get(&key).is_some() || self.busy.lock().unwrap().contains(&key) {
             return;
         }
         let disk = self.clone();
         self.background(async move {
-            let _slot = disk.slots.clone().acquire_owned().await;
-            let path = object_store::path::Path::from(key.as_str());
-            if let Ok(r) = disk.store.get_opts(&path, Default::default()).await {
-                if let Ok(bytes) = r.bytes().await {
-                    disk.put(&key, &bytes);
-                }
-            }
-            disk.busy.lock().unwrap().remove(&key);
+            disk.fetch_now(key).await;
         });
+    }
+
+    /// Fetch a whole object into the tier, one slot of the 4 while it comes, unless it is already here or on its way; the
+    /// bytes fetched (none where it was there already). Both the background fetches and the warm-up use it.
+    pub async fn fetch_now(&self, key: String) -> u64 {
+        if self.get(&key).is_some() || !self.busy.lock().unwrap().insert(key.clone()) {
+            return 0;
+        }
+        let _slot = self.slots.clone().acquire_owned().await;
+        let path = object_store::path::Path::from(key.as_str());
+        let mut fetched = 0;
+        if let Ok(r) = self.store.get_opts(&path, Default::default()).await {
+            if let Ok(bytes) = r.bytes().await {
+                fetched = bytes.len() as u64;
+                self.put(&key, &bytes);
+            }
+        }
+        self.busy.lock().unwrap().remove(&key);
+        fetched
     }
 
     /// A byte range of a cached object.
@@ -591,6 +627,29 @@ mod tests {
         assert_eq!(tier_most(None, 50 * GB, 10 * GB, 100 * GB), 40 * GB, "free below a fifth: what it holds less the shortfall");
         assert_eq!(tier_most(None, 0, 0, 375 * GB), 0, "a full disk: nothing");
         assert_eq!(tier_most(None, 0, 0, 0), 0, "no disk: nothing, no underflow");
+    }
+
+    #[test]
+    fn the_tier_defaults_to_a_quarter_of_the_free_room_unless_a_server_has_its_own_folder() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(default_tier_cap(Some((375 * GB, 375 * GB)), true, true), Some(20 * GB), "a program's own process: 20 GB at most");
+        assert_eq!(default_tier_cap(Some((40 * GB, 100 * GB)), false, false), Some(10 * GB), "no folder set: a quarter of the free room");
+        assert_eq!(default_tier_cap(None, false, false), Some(20 * GB), "room not readable: 20 GB");
+        assert_eq!(default_tier_cap(Some((375 * GB, 375 * GB)), false, true), None, "a server with its folder: the room, up to 80%");
+    }
+
+    /// An evicted file leaves the tier by its name: the least recently used go, and no file of theirs is left in the folder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_evicted_file_leaves_the_tier_by_its_name() {
+        let dir = std::env::temp_dir().join(format!("pondra-evict-{}", uuid::Uuid::new_v4().simple()));
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let disk = Disk::open(dir.clone(), Some(10), store, crate::node_state::NodeState::unhosted()).unwrap();
+        disk.put("a", &[0; 6]);
+        disk.put("b", &[1; 6]); // (past the limit: `a` goes)
+        assert!(disk.get("a").is_none() && disk.get("b").is_some());
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, vec!["b"], "a's file is gone, and no temporary file of it is left");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A range of a lake's file longer than a block, not on disk, is fetched in pieces and put together in order; one

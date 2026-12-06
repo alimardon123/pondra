@@ -287,8 +287,23 @@ fn worth(p: &Arc<dyn ExecutionPlan>) -> Result<bool> {
     if groups_at_top(p) {
         return Ok(true); // (a grouping's estimate is often its input's: the groups are what a CTE named twice holds)
     }
-    let read = leaves(p).into_iter().map(|l| rows(&l)).try_fold(0usize, |most, n| n.map(|n| most.max(n)));
-    Ok(matches!((rows(p), read), (Some(out), Some(read)) if read > 0 && out.saturating_mul(SHARE) <= read))
+    Ok(matches!((rows(p), read(p)), (Some(out), Some(read)) if read > 0 && out.saturating_mul(SHARE) <= read))
+}
+
+/// The most rows any table `p` reads holds, as its statistics say: a scan's, or the catalog's for a table a spread query
+/// shares out or reads whole on every node (`ShareExec`, `WholeExec`), as `p`'s own estimate counts them. What one node
+/// holds of a shared table differs from node to node, and so did their copies: TPC-DS q90's web sales joined to its web
+/// pages (274 K rows expected) were held on two of 3 nodes and not on the third, whose share was under 8 times that
+/// (2.0 M rows, against 2.2 and 2.9 M), the nodes planned the query apart, and it ran on one node (12-06, SF10).
+fn read(p: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+    fn tables(p: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
+        match p.children() {
+            _ if matches!(p.name(), "ShareExec" | "WholeExec") => vec![p.clone()],
+            kids if kids.is_empty() => vec![p.clone()],
+            kids => kids.into_iter().flat_map(tables).collect(),
+        }
+    }
+    tables(p).into_iter().map(|t| rows(&t)).try_fold(0usize, |most, n| n.map(|n| most.max(n)))
 }
 
 /// Does `p` call what may answer otherwise at each run (11-09 audit H3): a function its signature says is volatile
@@ -671,6 +686,29 @@ mod tests {
     use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
     use datafusion::execution::SessionStateBuilder;
     use datafusion::prelude::{SessionConfig, SessionContext};
+
+    /// A spread query's copy is weighed by the rows of the tables it reads as the catalog has them, alike on every node,
+    /// not by what this node holds of them: each node's share of the files differs (`read`). A query on one node reads
+    /// its scans' own.
+    #[test]
+    fn a_copy_is_weighed_alike_on_every_node() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::physical_plan::projection::ProjectionExec;
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let scan = |n: i64| -> Arc<dyn ExecutionPlan> {
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from((0..n).collect::<Vec<_>>()))]).unwrap();
+            MemorySourceConfig::try_new_exec(&[vec![batch]], schema.clone(), None).unwrap()
+        };
+        let over = |p: Arc<dyn ExecutionPlan>| -> Arc<dyn ExecutionPlan> {
+            let k = datafusion::physical_expr::expressions::col("k", &schema).unwrap();
+            Arc::new(ProjectionExec::try_new(vec![(k, "k".to_string())], p).unwrap())
+        };
+        // (two nodes' shares of a table of 1,000 rows: 200 and 300 of them here)
+        let shares: Vec<_> = [200, 300].into_iter().map(|n| over(Arc::new(crate::spmd::ShareExec::new(scan(n), "sales", 1000, None, None).unwrap()))).collect();
+        assert_eq!(shares.iter().map(read).collect::<Vec<_>>(), vec![Some(1000), Some(1000)], "the table's rows on every node");
+        assert_eq!(read(&over(scan(300))), Some(300), "one node's scan: its own rows");
+    }
 
     async fn session(rt: Arc<RuntimeEnv>, reuse: bool) -> Result<SessionContext> {
         let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(4), rt);

@@ -395,7 +395,8 @@ that isn't one of the file's answers `404`. Both are plain text. A `304` isn't s
 
 The body of `POST /functions/{name}` is `{"flight": "http://host:port", "args": ["Utf8"], "returns":
 "Utf8", "rows": N}`, where `rows` is optional. A body that doesn't read answers `500` with the shape it
-expects. See [functions](/pondra/sql/functions/#functions-you-bring). The answer is `{"function": name}`,
+expects. The name is lower-case letters, digits and `_`, as an extension's function's: `s.f(x)` in SQL is a
+dot call, `f(s, x)`, so a name with a dot is refused (`400`, 42602). See [functions](/pondra/sql/functions/#functions-you-bring). The answer is `{"function": name}`,
 and `{"dropped": name}` for `DELETE`.
 
 `GET /secrets/{name}` is what `pondra.secret(name)` calls inside a Python procedure. Any other

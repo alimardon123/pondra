@@ -900,14 +900,20 @@ def _stored(sql):
     """A value a write gives, in the session's zone where it isn't UTC: marked with it (`spark_stored`), so text or a date
     written into a TIMESTAMP column is wall-clock time there, as the node reads an INSERT's in Spark SQL (12-05 audit H3)."""
     z = _session_zone()
-    return sql if z is None else f"spark_stored({sql}, {_lit(z).sql})"
+    return sql if z is None or _default(sql) else f"spark_stored({sql}, {_lit(z).sql})"
 
 
 def _set(sql, column):
     """A SET's value for `column`, in the session's zone where it isn't UTC: as a comparison with the column reads it
     (`spark_compared`: text or a date is its instant there where the column is a TIMESTAMP), as the node reads Spark SQL's."""
     z = _session_zone()
-    return sql if z is None else f"spark_compared({sql}, {column}, {_lit(z).sql})"
+    return sql if z is None or _default(sql) else f"spark_compared({sql}, {column}, {_lit(z).sql})"
+
+
+def _default(sql):
+    """The word DEFAULT, a column's own default: left as it is, as the node's Spark front leaves a SET's and a one-row
+    INSERT's (src/sparksql/zones.rs)."""
+    return sql.strip().upper() == "DEFAULT"
 
 
 def _wall(sql):
@@ -1027,13 +1033,23 @@ year, quarter, month, day, dayofmonth, dayofyear, weekofyear, dayofweek, dayname
     _field(n) for n in ("year", "quarter", "month", "day", "dayofmonth", "dayofyear", "weekofyear", "dayofweek", "dayname"))
 
 
-def _on_date(name):
-    """The node's `name` of a date, of a date, a timestamp or text of one (Spark reads the text as a date; the node's
-    function takes a DATE alone)."""
-    return lambda c: Column(f"{name}(CAST(CAST({_wall(_col(c).sql)} AS TIMESTAMP) AS DATE))", f"{name}({_col(c)._name})")
+def _on_date(name, sql=None):
+    """The node's `name` (or `sql`) of a date, of a date, a timestamp or text of one (Spark reads the text as a date;
+    the node's function takes a DATE alone)."""
+    return lambda c: Column(f"{sql or name}(CAST(CAST({_wall(_col(c).sql)} AS TIMESTAMP) AS DATE))", f"{name}({_col(c)._name})")
 
 
-weekday, monthname = _on_date("weekday"), _on_date("monthname")
+weekday, monthname = _on_date("weekday"), _on_date("monthname", "spark_monthname")  # (the node's monthname is DuckDB's, April)
+
+
+def url_encode(str):
+    """Spark's (`spark_url_encode`): `+` for a space, as Java's URLEncoder writes it (the node's url_encode is DuckDB's, `%20`)."""
+    return _f("url_encode", str, sql="spark_url_encode")
+
+
+def url_decode(str):
+    """Spark's (`spark_url_decode`): `+` is a space (the node's url_decode is DuckDB's)."""
+    return _f("url_decode", str, sql="spark_url_decode")
 
 
 def datediff(end, start):
