@@ -998,7 +998,9 @@ impl Backend {
     async fn copy_in<C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, sql: &str, c: Copy) -> PgWireResult<Response> {
         self.stopping()?;
         let mut held = crate::audit::Held::new::<PgWireError>(&self.app, &self.who(), sql).await?;
-        let (copy, n, kept) = self.copy_begun(client, c).await.inspect_err(|e| held.end(Some(said(e))))?;
+        let (begun, unseen) = crate::rights::noting(self.copy_begun(client, c)).await; // (a table it can't see: refused in the audit log)
+        held.told_unseen(unseen);
+        let (copy, n, kept) = begun.inspect_err(|e| held.end(Some(said(e))))?;
         let busy = self.app.lake.node.drain.carried(); // (this call's own `busy` is held: `on_query`, `on_execute`)
         *self.copy.lock().unwrap() = Some(Pending { copy, data: vec![], ends: Default::default(), rows: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, held, _busy: busy, kept, kept_bytes: 0 });
         Ok(Response::CopyIn(CopyResponse::new(0, n, stream::empty())))

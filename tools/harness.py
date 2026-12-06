@@ -15755,10 +15755,12 @@ def guarded():
             return f"ERROR {e}"
     said["COPY, granted"], said["COPY, not granted"] = copy_rows("orders"), copy_rows("hr")
     # (a Kafka client sends no rows for a topic that isn't there for it, so Kafka's line for hr is carol's refused orders)
-    loads = {(f"INSERT INTO {t} (rows through {door})", outcome) for door in ("Flight DoPut", "Kafka produce", "COPY FROM STDIN")
-             for t, outcome in (("orders", "ok"), ("hr", "refused")) if (door, t) != ("Kafka produce", "hr")}
+    # (a COPY is a statement: its line is its own text)
+    loads = {(f"INSERT INTO {t} (rows through {door})", outcome) for door in ("Flight DoPut", "Kafka produce")
+             for t, outcome in (("orders", "ok"), ("hr", "refused")) if (door, t) != ("Kafka produce", "hr")} \
+        | {("COPY orders FROM STDIN", "ok"), ("COPY hr FROM STDIN", "refused")}
     def loads_audited():
-        got = ask(P, "SELECT \"user\", statement, outcome FROM pondra.audit WHERE statement LIKE '%rows through%' ORDER BY at", auth=boss)
+        got = ask(P, "SELECT \"user\", statement, outcome FROM pondra.audit WHERE statement LIKE '%rows through%' OR statement LIKE 'COPY %' ORDER BY at", auth=boss)
         return {(r["statement"], r["outcome"]) for r in got if r["user"] == "bob"} if isinstance(got, list) else set()
     checks["a load through Flight's DoPut, Kafka's produce or COPY FROM STDIN is in the audit log as its user's, and a refused one always"] = \
         until(lambda: loads <= loads_audited(), True, 15) and said["COPY, granted"] == "ok" and "no table hr" in said["COPY, not granted"]

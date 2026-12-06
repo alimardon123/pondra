@@ -333,6 +333,7 @@ pub struct Held {
     stop: Option<(Duration, String)>, // (its timeout, and what it says past it)
     _turn: Option<tokio::sync::OwnedSemaphorePermit>,
     end: Option<Option<String>>,
+    unseen: bool, // (told that a table it holds no privilege on isn't there: `rights::noting`)
 }
 
 impl Held {
@@ -343,7 +344,7 @@ impl Held {
         }
         let quota = crate::users::quota(&app.lake, Some(by));
         let stop = quota.timeout.map(|t| (t, timed_out(&quota, t)));
-        let mut held = Held { app: app.clone(), by: by.clone(), sql: sql.to_string(), class: class(sql), start: Instant::now(), stop, _turn: None, end: None };
+        let mut held = Held { app: app.clone(), by: by.clone(), sql: sql.to_string(), class: class(sql), start: Instant::now(), stop, _turn: None, end: None, unseen: false };
         match quota.turn().await {
             Ok(turn) => held._turn = turn,
             Err(m) => {
@@ -366,6 +367,12 @@ impl Held {
     pub fn end(&mut self, error: Option<String>) {
         self.end.get_or_insert(error);
     }
+
+    /// It was told that a table it holds no privilege on isn't there (`rights::noting`): failed, the audit log writes it
+    /// as refused, as `statement` writes one.
+    pub fn told_unseen(&mut self, unseen: bool) {
+        self.unseen |= unseen;
+    }
 }
 
 impl Drop for Held {
@@ -377,8 +384,9 @@ impl Drop for Held {
             Some(m) if refusal(m) => "refused",
             Some(_) => "failed",
         };
-        if on() && (written(self.class) || outcome == "refused") {
-            log(&self.app, Some(&self.by), self.class, redacted(&self.sql, self.class), outcome, error.clone(), Some(took.as_millis() as i64));
+        let logged = if error.is_some() && self.unseen { "refused" } else { outcome };
+        if on() && (written(self.class) || logged == "refused") {
+            log(&self.app, Some(&self.by), self.class, redacted(&self.sql, self.class), logged, error.clone(), Some(took.as_millis() as i64));
         }
         crate::history::ended(&self.app, Some(&self.by), self.class, &self.sql, outcome, error, took, Default::default()); // (`pondra.history`)
     }
