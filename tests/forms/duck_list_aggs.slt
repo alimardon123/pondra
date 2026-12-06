@@ -1,0 +1,106 @@
+# DuckDB's list aggregates (duck_list_aggs.rs): list_<x>(l) is the aggregate x over a list's items, one answer per row, and
+# list_aggregate(l, 'x') the same; list_last and list_string_agg are rewrites (friendly.rs, dialect_fns.rs). DuckDB 2.0's answers.
+# (not on main yet, so not here: list_mad, whose answer over [1, 2, 3, 3] is 0.5, and list_sem, 0.414578…)
+
+query I
+SELECT list_approx_count_distinct([1, 2, 3, 3])
+----
+3
+
+query III
+SELECT list_bit_and([1, 2, 3, 3]), list_bit_or([1, 2, 3, 3]), list_bit_xor([1, 2, 3, 3])
+----
+0 3 3
+
+query TT
+SELECT list_bool_and([true, false]), list_bool_or([true, false])
+----
+false true
+
+query R
+SELECT round(list_entropy([1, 2, 3, 3]), 6)
+----
+1.5
+
+query T
+SELECT map_extract(list_histogram([1, 2, 3, 3]), 3)
+----
+[2]
+
+query RR
+SELECT round(list_kurtosis([1, 2, 3, 3]), 6), round(list_kurtosis_pop([1, 2, 3, 3]), 6)
+----
+-1.289256 -1.371901
+
+query R
+SELECT list_median([1, 2, 3, 3])
+----
+2.5
+
+query I
+SELECT list_mode([1, 2, 3, 3])
+----
+3
+
+query R
+SELECT round(list_skewness([1, 2, 3, 3]), 6)
+----
+-0.854563
+
+query RR
+SELECT round(list_stddev_pop([1, 2, 3, 3]), 6), round(list_stddev_samp([1, 2, 3, 3]), 6)
+----
+0.829156 0.957427
+
+query RR
+SELECT round(list_var_pop([1, 2, 3, 3]), 6), round(list_var_samp([1, 2, 3, 3]), 6)
+----
+0.6875 0.916667
+
+# (the NULLs are passed over; list_mode takes the least of a tie)
+query RIII
+SELECT list_median([1, NULL, 3]), list_mode([1, NULL, 3]), list_bit_xor([1, NULL, 3]), list_approx_count_distinct([1, NULL, 3])
+----
+2 1 2 2
+
+# (a NULL list gives NULL; an empty one what the aggregate gives over no rows)
+query R
+SELECT list_median(CAST(NULL AS INTEGER[]))
+----
+NULL
+
+query IRR
+SELECT list_approx_count_distinct([]), list_entropy([]), list_median([])
+----
+0 0 NULL
+
+query R
+SELECT list_median([1.5, 2.5])
+----
+2
+
+query IT
+SELECT list_mode(['x', 'y', 'y']), list_string_agg(['x', 'y', 'y'])
+----
+y x,y,y
+
+query RI
+SELECT list_aggregate([1, 2, 3, 3], 'median'), list_aggregate([1, 2, 3, 3], 'mode')
+----
+2.5 3
+
+query II
+SELECT list_last([1, NULL, 3]), list_last([1, 3, NULL])
+----
+3 NULL
+
+query TT
+SELECT list_string_agg(['a', NULL, 'c']), list_string_agg(['a', 'b', 'c'])
+----
+a,c a,b,c
+
+# string_agg of no item to join: NULL, as DuckDB's (the separator's form too)
+query BB
+SELECT list_string_agg(CAST([] AS TEXT[])) IS NULL, list_aggregate(CAST([NULL, NULL] AS TEXT[]), 'string_agg', '-') IS NULL
+----
+true true

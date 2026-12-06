@@ -995,7 +995,7 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
     let names = |v: &mut dyn Iterator<Item = &String>| v.cloned().collect::<Vec<_>>().join(", ");
     // (ALTER TABLE … RENAME, DROP and ALTER COLUMN are refused while views read the table: a
     // migration drops them first, and the apply makes them again after it)
-    let readers = crate::ddl::readers(lake, &d.name).await?;
+    let readers = crate::ddl::refusing_readers(lake, &d.name).await?;
     let first = if readers.is_empty() { String::new() } else { format!(", after dropping what reads it ({}): the apply makes them again", readers.join(", ")) };
     ensure!(declared.len() >= have.len() && have.iter().zip(&declared).all(|((a, _), (b, ..))| a == b),
         "its columns are ({}) here and ({}) in the project: a column renamed, dropped or moved is a migration's (ALTER TABLE {} RENAME COLUMN … TO …, DROP COLUMN …{first})",
