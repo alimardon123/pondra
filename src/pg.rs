@@ -1106,9 +1106,6 @@ impl Backend {
     /// as HTTP's Arrow answer). No rows when they went to `told` as its plan made them (`query::handed`).
     async fn answer(&self, front: &crate::front::Expanded) -> anyhow::Result<Vec<RecordBatch>> {
         let scope = self.signed().await?.scope; // (what its sign-in may read: planned for it, and its answer kept under its key)
-        // (past `query::stream_bytes`, its rows go to `told` as its plan makes them: each waits for the client as long as an
-        // idle session lives, so a portal suspended between Executes holds its answer until then)
-        let _armed = crate::query::arm_rows(|| crate::env::secs("PONDRA_SESSION_IDLE_SECS"));
         match crate::statement::query(&self.app, front, &crate::statement::How::NONE, false, &scope, crate::answer::Takes::KeptRows).await? {
             Some(answer) => Ok(answer.whole().await?.rows),
             None => Ok(vec![]), // (handed: `run` sends the statement's end)

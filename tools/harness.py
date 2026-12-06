@@ -4054,8 +4054,9 @@ def refreshed():
     # When it moves (M17): AFTER a task, once it has ended well, never on a commit alone; at a cron schedule's tick; the words
     # given back by SHOW CREATE and pondra.flows; a task a view follows isn't dropped
     q("CREATE TABLE loaded (n BIGINT)")
-    q("CREATE TASK load_more SCHEDULE '1 day' AS INSERT INTO loaded VALUES (1)")
-    q("CREATE TASK moves_hour SCHEDULE '1 hour' AS INSERT INTO loaded VALUES (2)")  # (another schedule: a view can't follow both)
+    # (schedules that never tick in a run: a '1 hour' task inserted a row of its own when a run crossed the hour)
+    q("CREATE TASK load_more SCHEDULE 'cron 0 0 1 1 * UTC' AS INSERT INTO loaded VALUES (1)")
+    q("CREATE TASK moves_yearly SCHEDULE 'cron 0 0 2 1 * UTC' AS INSERT INTO loaded VALUES (2)")  # (another schedule: a view can't follow both)
     q("CREATE MATERIALIZED VIEW after_load WITH (refresh = 'full') AFTER load_more AS SELECT count(*) AS n FROM loaded")
     q("CREATE MATERIALIZED VIEW at_minute WITH (refresh = 'full') SCHEDULE 'cron * * * * * UTC' AS SELECT count(*) AS n FROM loaded")
     if 60 - time.time() % 60 < 12:
@@ -4074,9 +4075,9 @@ def refreshed():
         "no task": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r6 WITH (refresh = 'full') AFTER nobody AS SELECT count(*) AS n FROM orders")),
         "both": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r7 WITH (refresh = 'full') SCHEDULE '1 minute' AFTER load_more AS SELECT count(*) AS n FROM orders")),
         "never": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r8 WITH (refresh = 'full') SCHEDULE 'now and then' AS SELECT count(*) AS n FROM orders")),
-        "two schedules": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r9 WITH (refresh = 'full') AFTER load_more, moves_hour AS SELECT count(*) AS n FROM orders")),
+        "two schedules": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r9 WITH (refresh = 'full') AFTER load_more, moves_yearly AS SELECT count(*) AS n FROM orders")),
     }
-    q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP TASK load_more"); q("DROP TASK moves_hour")
+    q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP TASK load_more"); q("DROP TASK moves_yearly")
     # SUSPEND holds a view that runs its query again still, REFRESH still runs it, RESUME lets it move; one kept in each commit refused
     q("CREATE MATERIALIZED VIEW held WITH (refresh = 'full') AS SELECT count(*) AS n FROM loaded")
     q("ALTER MATERIALIZED VIEW held SUSPEND")
@@ -30199,6 +30200,31 @@ def sparksql():
                                                 [None] * 6, [None] * 6] \
         and xp["names"] == ["xpath(x, a/b/text())", "xpath_number(x, sum(a/b))"] and xp["spark.sql"] == [[["1", "2"], 3, 4464, 0.25, "a"]] \
         and "Invalid XML document" in xp["not XML"] and xp["Pondra's SQL"] == [{"i": 8}]
+    # (Spark's number formats: to_number, try_to_number, to_char and to_varchar, F's and spark.sql's one rule each, the node's
+    # spark_to_number, spark_try_to_number and spark_to_char; PySpark 4.0.1's answers)
+    ns = spark.createDataFrame([("$78.12",), ("$5",), ("78.12",), (None,)], ["s"])
+    nums = spark.createDataFrame([(78.12, 12454, -3), (0.5, 7, 100)], ["d", "n", "m"])
+    got["number formats"] = tried(lambda: {
+        "try": [None if r[0] is None else str(r[0]) for r in ns.select(F.try_to_number(ns.s, F.lit("$99.99"))).collect()],
+        "names": ns.select(F.try_to_number(ns.s, F.lit("$99.99")), F.to_number("s", F.lit("$99.99"))).columns,
+        "to": _raises_text(lambda: ns.select(F.to_number(ns.s, F.lit("$99.99"))).collect()),
+        "char": [list(r) for r in nums.select(F.to_char(nums.d, F.lit("$99.99")), F.to_varchar("n", F.lit("99,999")), F.to_char(nums.m, F.lit("S999")),
+                                              F.to_char(nums.m, F.lit("999PR")), F.to_char(nums.n, F.lit("999"))).collect()],
+        "char names": nums.select(F.to_char(nums.d, F.lit("$99.99")), F.to_varchar("n", F.lit("99,999"))).columns,
+        "spark.sql": [[str(v) for v in r] for r in spark.sql("SELECT to_char(CAST(-12454.8 AS DECIMAL(10,1)), '99,999.9MI') AS a, to_char(454, '00000') AS b, "
+                                                 "try_to_number('12,454.8-', '99,999.9S') AS c, to_number('<454>', '999PR') AS d, "
+                                                 "to_char(X'537061726b2053514c', 'base64') AS e, to_char(DATE'2016-04-08', 'yyyy-MM-dd') AS f, to_char('12', '999') AS g").collect()],
+        "bad format": _raises_text(lambda: spark.sql("SELECT to_number('1', '9S9') AS a").collect()),
+        "Pondra's SQL": q("SELECT spark_to_char(78.12, '$99.99') AS c, spark_try_to_number('x', '99') IS NULL AS n"),
+    })
+    nf = got["number formats"]
+    checks["Spark's to_number, try_to_number, to_char and to_varchar read and write its number formats ($, S, MI, PR, 0 and 9 digits, separators; # where too many digits), bytes as base64, and a date as date_format: F's and spark.sql's are Spark's; Pondra's SQL has spark_to_char…"] = \
+        isinstance(nf, dict) and nf["try"] == ["78.12", "5.00", None, None] \
+        and nf["names"] == ["try_to_number(s, $99.99)", "to_number(s, $99.99)"] and "INVALID_FORMAT.MISMATCH_INPUT" in nf["to"] \
+        and nf["char"] == [["$78.12", "12,454", "  -3", "  <3>", "###"], ["$ 0.50", "     7", "+100", "100  ", "  7"]] \
+        and nf["char names"] == ["to_char(d, $99.99)", "to_char(n, 99,999)"] \
+        and nf["spark.sql"] == [["12,454.8-", "00454", "-12454.8", "-454", "U3BhcmsgU1FM", "2016-04-08", " 12"]] \
+        and "INVALID_FORMAT.UNEXPECTED_TOKEN" in nf["bad format"] and nf["Pondra's SQL"] == [{"c": "$78.12", "n": True}]
     # (Spark's functions that are Pondra's SQL around their arguments, one rule each for F and spark.sql, the node's
     # `sparksql/rules.rs`; Spark's string literals read as Spark reads them, and its encode; PySpark 4.0.1's answers)
     one = spark.createDataFrame([(1,)], ["x"])

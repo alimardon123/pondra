@@ -478,6 +478,7 @@ pub mod task {
         F: Future + 'static,
         F::Output: 'static,
     {
+        let future = Box::pin(future); // (on the heap first: a large future moved by value through each frame below overflowed the page's 1 MB stack)
         let (abort, registration) = FutureAbort::new_pair();
         let done = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = tokio::sync::oneshot::channel();

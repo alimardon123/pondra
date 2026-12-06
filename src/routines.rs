@@ -887,6 +887,14 @@ pub(crate) async fn deeper(app: &App, sql: &str, who: &Who, job: Option<String>)
     one(app, sql, Who { depth: who.depth + 1, ..who.clone() }, job).await
 }
 
+/// `one` as a `dyn` future, for a caller whose own future every door holds (`statement::one_statement`, inside `run`'s):
+/// a statement's whole tree of futures is polled and dropped through one vtable made here, so its drop glue isn't made
+/// again in each codegen unit that drops the holder's. (Held as its own type, 3c-0 grew the page's module by 553 KB,
+/// most of it that drop glue in 8 more units.)
+pub(crate) fn one_boxed<'a>(app: &'a App, sql: &'a str, who: Who, job: Option<String>) -> futures::future::BoxFuture<'a, Result<Answer>> {
+    Box::pin(one(app, sql, who, job))
+}
+
 /// Run one statement here as the caller could have sent it (the audit log told: `audit.rs`).
 pub async fn one(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
     crate::context::scope(one_in(app, sql, who, job)).await // (each statement of a script or a procedure: read in a context of its own)
@@ -905,12 +913,20 @@ async fn one_in(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<A
         return Ok(done.answer());
     }
     let shows = who.scope.shows_code(); // (a failed transaction's words, as its caller is told them)
-    // (the gate runs inside the audited statement, so a refusal there is audited and fails the transaction too: a write
-    // in a READ ONLY one (25006) leaves it failed, and the next statement gets 25P02)
-    let out = crate::audit::statement(app, by.as_ref(), sql, Box::pin(async move {
-        let busy = crate::txn::next(app, sql).await?; // (a failed transaction takes nothing but its end; READ COMMITTED reads the newest commit; the guard keeps the transaction busy while this runs)
-        crate::txn::began(busy.id(), one_or_locked(app, sql, who, job)).await // (the transaction it began in: a write that outlives it is refused, 25000)
-    }))
+    guarded(app, by.as_ref(), shows, sql, Box::pin(one_or_locked(app, sql, who, job))).await // (on the heap: procedures call procedures deep)
+}
+
+/// `f`, a statement `sql`, as a session's transaction takes one, audited as `sql` (`audit::statement`; the gate runs
+/// inside it, so a refusal there is audited and fails the transaction too: a write in a READ ONLY one (25006) leaves it
+/// failed, and the next statement gets 25P02). A failed transaction takes nothing but its end, READ COMMITTED reads the
+/// newest commit, and the transaction stays busy while `f` runs (`txn::next`); a write that outlives the transaction it
+/// began in is refused (25000, `txn::began`); an error fails the transaction it ran in (`txn::failed`, told as `shows`
+/// says). Every statement `one` runs, and a read `statement::run` runs in a transaction.
+pub(crate) async fn guarded<T>(app: &App, by: Option<&crate::auth::Principal>, shows: bool, sql: &str, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    let out = crate::audit::statement(app, by, sql, async move {
+        let busy = crate::txn::next(app, sql).await?; // (the guard keeps the transaction busy while this runs)
+        crate::txn::began(busy.id(), f).await
+    })
     .await;
     if let Err(e) = &out {
         crate::txn::failed(&crate::codes::told(e, shows)); // (in a transaction: it fails with the statement)
