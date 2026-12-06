@@ -1,0 +1,16 @@
+# pondra.depends: one row per edge the records keep, as a query reads it (`ddl::edges`, node.rs's
+# the_depends_table_says_what_the_records_say): a view and an index over t, and the kind and reader kind each names.
+statement ok
+CREATE TABLE dep_t (x BIGINT)
+
+statement ok
+CREATE VIEW dep_v AS SELECT * FROM dep_t
+
+statement ok
+CREATE INDEX dep_ix ON dep_t (x)
+
+query TTTTT
+SELECT name, kind, reader, reader_kind, how FROM pondra.depends ORDER BY reader_kind, reader, how
+----
+dep_t table dep_ix index indexes
+dep_t table dep_v view reads

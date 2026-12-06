@@ -2205,6 +2205,80 @@ mod tests {
         .await
     }
 
+    /// `pondra.depends` lists the edges `ddl::edges` gives, one row each, as a query reads them: a view, a materialized view, a
+    /// streaming task, a macro, a view calling another macro, an index and a share over `t`. The rows are the same before the
+    /// records are kept (a lake that keeps none derives them from its entries) and after. A user granted only SELECT on `t` sees
+    /// the rows whose reader they may read (no view or materialized view they aren't granted, no share), and the task's
+    /// target, a table they aren't granted (the task made it), is hidden from them too.
+    #[tokio::test]
+    async fn the_depends_table_says_what_the_records_say() {
+        use crate::users::{Access, Grant, On};
+        use datafusion::arrow::array::{Array, RecordBatch};
+        use datafusion::arrow::util::display::array_value_to_string;
+        // (the rows as text, a NULL as None: `kind` is NULL where this lake has no object of the name)
+        fn rows_of(batches: &[RecordBatch]) -> Vec<Vec<Option<String>>> {
+            batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| (!b.column(c).is_null(r)).then(|| array_value_to_string(b.column(c), r).unwrap())).collect::<Vec<Option<String>>>())).collect()
+        }
+        let row = |(name, kind, reader, reader_kind, how): (Option<&str>, Option<&str>, &str, &str, &str)| -> Vec<Option<String>> {
+            [name, kind, Some(reader), Some(reader_kind), Some(how)].into_iter().map(|s| s.map(str::to_string)).collect()
+        };
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            run("CREATE TABLE t (x BIGINT)").await;
+            run("CREATE VIEW v AS SELECT * FROM t").await;
+            run("CREATE MATERIALIZED VIEW mv AS SELECT x, count(*) AS n FROM t GROUP BY x").await;
+            crate::tasks::create(&lake, "feed", &serde_json::from_value(serde_json::json!({"source": "t", "target": "feed_out", "sql": "SELECT * FROM t"})).unwrap(), &node.scope).await.unwrap();
+            run("CREATE MACRO m(a) AS (SELECT count(*) FROM t)").await;
+            run("CREATE MACRO m_call(a) AS (a + 1)").await;
+            run("CREATE VIEW calls_m AS SELECT m_call(1) AS y").await;
+            run("CREATE INDEX ix_t ON t (x)").await;
+            run("CREATE SHARE s").await;
+            run("ALTER SHARE s ADD TABLE t").await;
+            // (SQL that reads no table is `unparsed` too, as a view or macro that reads none: `m_call` and `calls_m`)
+            let all = [
+                (Some("t"), Some("table"), "m", "function", "reads"),
+                (None, None, "m_call", "function", "unparsed"),
+                (Some("t"), Some("table"), "ix_t", "index", "indexes"),
+                (Some("t"), Some("table"), "mv", "materialized view", "source"),
+                (Some("t"), Some("table"), "s", "share", "shares"),
+                (Some("t"), Some("table"), "feed", "task", "source"),
+                (Some("feed_out"), Some("table"), "feed", "task", "target"), // (a streaming task makes its target)
+                (Some("m_call"), Some("function"), "calls_m", "view", "calls"),
+                (None, None, "calls_m", "view", "unparsed"),
+                (Some("t"), Some("table"), "v", "view", "reads"),
+            ];
+            let want: Vec<Vec<Option<String>>> = all.into_iter().map(row).collect();
+            // (each ask's text is its own: an answer is kept under its text and scope)
+            let ask = |tag: &'static str, scope: crate::rights::Scope| {
+                let app = app.clone();
+                async move {
+                    let sql = format!("/* {tag} */ SELECT name, kind, reader, reader_kind, how FROM pondra.depends ORDER BY reader_kind, reader, how");
+                    rows_of(&app.query(&sql, Some("0"), &scope).await.unwrap_or_else(|e| panic!("{tag}: {e:#}")))
+                }
+            };
+            // (the catalog keeps no records yet: the rows are derived from the entries)
+            assert!(!lake.cat.records_kept());
+            assert_eq!(ask("scanned", node.scope.clone()).await, want, "a lake with no records: derived from its entries");
+            lake.cat.keep_records().await.unwrap();
+            assert!(lake.cat.records_kept());
+            assert_eq!(ask("records", node.scope.clone()).await, want, "a lake that keeps its records: the same rows");
+            let ann = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None }])));
+            assert_eq!(ask("ann", ann).await, [all[0], all[1], all[2], all[5]].into_iter().map(row).collect::<Vec<_>>(), "SELECT on t: the macro's read and call, the index on t and the task's source, no view or materialized view, no share, no target she isn't granted");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// The folder records the catalog keeps (`ddl::folder_hook`, step 5 piece 10c) say what every table says
     /// (`ddl::folder_users`) after each statement that moves a folder's use: a rename (the folder stays), a new table under
     /// the old name (`a__2`), a drop (kept), an undrop, a clone (a share), a clone's source dropped, a purge. A leader's start
