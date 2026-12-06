@@ -104,6 +104,7 @@ pub fn router(app: App) -> Router {
         .route("/cluster/insert", post(insert_share))
         .route("/cluster/shuffle", get(bucket))
         .route("/cluster/shuffle/filter", post(shuffle_filter))
+        .route("/cluster/shuffle/open", post(shuffle_open))
         .route("/cluster/job", post(job))
         .route("/cluster/probe", get(|Query(p): Query<HashMap<String, usize>>| async move { crate::guard::probe(p.get("bytes").copied().unwrap_or(0)) }))
         .route("/cluster/beat", post(beat))
@@ -477,7 +478,7 @@ fn stoppable(path: &str, query: Option<&str>) -> bool {
 /// The routes whose work is queries' (`panics::work`): planned and run on a runtime of their own,
 /// so appends, commits, heartbeats and the commit stream keep theirs.
 fn queries(path: &str) -> bool {
-    matches!(path, "/sql" | "/mcp" | "/live" | "/tier" | "/cluster/stage" | "/cluster/copy" | "/cluster/insert" | "/cluster/job") || path.starts_with("/sql/pages/") || path.starts_with("/insert/")
+    matches!(path, "/sql" | "/mcp" | "/live" | "/tier" | "/cluster/stage" | "/cluster/shuffle/open" | "/cluster/copy" | "/cluster/insert" | "/cluster/job") || path.starts_with("/sql/pages/") || path.starts_with("/insert/")
 }
 
 /// A 401 for MCP says where its identity providers are (RFC 9728, as MCP's clients look for them):
@@ -635,6 +636,13 @@ async fn stage(State(app): State<App>, who: Option<axum::Extension<crate::auth::
     let (shape, parts) = crate::spmd::stage(&app.lake, &slice, &who.scope).await?;
     let done = slice.shuffle.is_none().then(|| crate::spill::Gone(slice.id.clone(), app.lake.node.clone()));
     Ok(Body::from_stream(crate::spmd::reply(&shape, parts, done)).into_response())
+}
+
+/// A shuffle's job opened here, its part planned, none of its steps run: its coordinator's word as it plans its own part
+/// (`spmd::open_early`).
+async fn shuffle_open(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(slice): Json<crate::spmd::Slice>) -> Result<Json<()>, E> {
+    let who = signed_of(who);
+    Ok(Json(crate::spmd::open_early(&app.lake, &slice, &who.scope).await?))
 }
 
 /// This node's share of an `INSERT … SELECT`, written into the table's folder (see `spmd::insert`):
