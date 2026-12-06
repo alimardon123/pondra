@@ -6,7 +6,8 @@
 //! same way (`into`).
 //!
 //! A list, a struct or a map cast to text is written as DuckDB writes it (`nested_text`): `[1, NULL]`, `{'a': 1, 'b': x}`,
-//! `{k=1}`. Arrow writes a list's NULL as nothing, and refuses a struct and a map.
+//! `{k=1}`. Arrow writes a list's NULL as nothing, and refuses a struct and a map. A map's literal key in `m[k]` is cast to
+//! the map's key type (`keyed`), as DuckDB reads `m[1]` of a `MAP(INT, …)`.
 //!
 //! In Spark SQL (a session's `SET language = 'spark'`, and `spark_sql('…')`) a cast to an integer is written as a cast of
 //! `pondra_truncate(x)` as the statement arrives (`sparksql.rs`): the fraction is cut toward zero, as Spark and Polars
@@ -577,7 +578,7 @@ impl AnalyzerRule for Rounds {
             // (most plans cast nothing to an integer: their inputs' schemas aren't merged for nothing)
             let mut any = false;
             plan.apply_expressions(|e| {
-                any = e.exists(|e| Ok(to_integer(e).is_some() || to_text(e)))?;
+                any = e.exists(|e| Ok(to_integer(e).is_some() || to_text(e) || map_key(e)))?;
                 Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
             })?;
             if !any {
@@ -590,11 +591,38 @@ impl AnalyzerRule for Rounds {
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
             plan.map_expressions(|e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema)))?;
+                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema)))?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })
         .data()
+    }
+}
+
+/// Whether `e` is `m[k]` of a literal key (`get_field(m, k)`, which `keyed` may cast).
+fn map_key(e: &Expr) -> bool {
+    matches!(e, Expr::ScalarFunction(f) if f.func.name() == "get_field" && matches!(f.args.as_slice(), [_, Expr::Literal(..)]))
+}
+
+/// A map's literal key in `m[k]` cast to the map's key type, as DuckDB reads `m[1]` of a `MAP(INT, …)`: Arrow compares
+/// keys of one type only, and the literal is a BIGINT (a struct's field name is left as it is).
+fn keyed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let Expr::ScalarFunction(f) = &e else { return Ok(Transformed::no(e)) };
+    let key = match (map_key(&e), f.args.first().map(|m| m.get_type(schema))) {
+        (true, Some(Ok(DataType::Map(entries, _)))) => match entries.data_type() {
+            DataType::Struct(fields) if !fields.is_empty() => fields[0].data_type().clone(),
+            _ => return Ok(Transformed::no(e)),
+        },
+        _ => return Ok(Transformed::no(e)),
+    };
+    let Some(Expr::Literal(k, meta)) = f.args.get(1) else { return Ok(Transformed::no(e)) };
+    match k.cast_to(&key) {
+        Ok(cast) if k.data_type() != key => {
+            let mut f = f.clone();
+            f.args[1] = Expr::Literal(cast, meta.clone());
+            Ok(Transformed::yes(Expr::ScalarFunction(f)))
+        }
+        _ => Ok(Transformed::no(e)),
     }
 }
 
@@ -955,6 +983,25 @@ mod tests {
             let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
             let got: Vec<String> = (0..3).map(|i| array_value_to_string(batches[0].column(i), 0).unwrap()).collect();
             assert_eq!(got, want, "{sql}");
+        }
+    }
+
+    /// DuckDB's `MAP(K, V)` as a cast's type (`column_types::sql::Named`), typed as `MAP {…}` types one, and a map's value a map too.
+    #[tokio::test]
+    async fn a_map_type_is_the_type_a_map_literal_has() {
+        use datafusion::arrow::array::Array as _;
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (sql, answer) in [
+            ("SELECT arrow_typeof(CAST(MAP {'a': 1} AS MAP(VARCHAR, BIGINT))) = arrow_typeof(MAP {'a': 1})", "true"),
+            ("SELECT CAST(MAP {'a': 1} AS MAP(VARCHAR, INT))['a'] + 1", "2"),
+            ("SELECT arrow_typeof(CAST(MAP {'a': ['x']} AS MAP(VARCHAR, VARCHAR[]))) = arrow_typeof(MAP {'a': ['x']})", "true"),
+            ("SELECT CAST(MAP {1: MAP {'a': [1.5]}} AS MAP(INT, MAP(VARCHAR, DOUBLE[])))[1]['a'][1]", "1.5"),
+            ("SELECT CAST(NULL AS MAP(VARCHAR, INT))", "NULL"),
+        ] {
+            let batches = crate::engine::sql(&ctx, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let c = batches[0].column(0);
+            let got = if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() };
+            assert_eq!(got, answer, "{sql}");
         }
     }
 }

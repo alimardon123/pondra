@@ -10,13 +10,57 @@
 //! without what listing a version doesn't need). A stamp is the catalog's commit number `c`, not the log's `n`: one write,
 //! one stamp, so a version's files never change after it (a tier round and a compaction may both come at one `n`).
 //!
+//! Each version also says how it changed the table (`TableMeta::moved`: only rewrote files, a compaction; `took`: took
+//! rows out), and whose it is when another engine's commit made it (`TableMeta::named`, its own id for it): what an
+//! engine reading the table's changes needs (Iceberg's snapshot operations and ids, Delta's `dataChange`).
+//!
 //! Only once the lake is format 17 (`format::STAMPS`): a node from before writes an entry again without its stamps. A file
 //! put in a record before then reads as there from the first stamped commit (`TableMeta::stamped`, since 1), and versions
 //! before that commit aren't told.
 
 use crate::store::{DataFile, TableMeta};
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+
+/// A version another engine's commit made (ADR-028, `TableMeta::named`): its id in that engine's format (an Iceberg
+/// snapshot id) and its summary's own keys (`pondra.job`, say), so the engine finds the version it made. The commit that
+/// takes the engine's files in puts it with `c` 0 (`name`), and `stamp` gives it the commit.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Name {
+    #[serde(default)]
+    pub c: u64,
+    pub id: i64,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub summary: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Name the version entry `meta`'s write makes with another engine's `id` and `summary` (`Name`), where its record is
+/// stamped: unstamped, no version of it is told.
+pub fn name(meta: &mut TableMeta, id: i64, summary: &serde_json::Map<String, serde_json::Value>) {
+    if meta.stamped > 0 {
+        meta.named.retain(|n| n.c > 0);
+        meta.named.push(Name { c: 0, id, summary: summary.clone() });
+    }
+}
+
+/// A table's id for its version `c` in another engine's format, of its versions so named (`TableMeta::named`): the id the
+/// engine's commit named it with (`Name`), else the commit itself.
+pub fn id_of(named: &[Name], c: u64) -> i64 { named.iter().find(|n| n.c == c).map_or(c as i64, |n| n.id) }
+
+/// The commit of table `m`'s version whose id in another engine's format is `id` (`id_of`'s inverse).
+pub fn commit_of(m: &TableMeta, id: i64) -> Option<u64> { m.named.iter().find(|n| n.id == id).map(|n| n.c).or_else(|| u64::try_from(id).ok()) }
+
+/// How version `c` of table `m` changed it, as Iceberg's snapshot operations say it: `replace` (only its files rewritten,
+/// `TableMeta::moved`), `overwrite` (rows out and in), `delete` (rows out only) or `append`.
+pub fn operation(m: &TableMeta, c: u64, added: bool) -> &'static str {
+    match (m.moved.contains(&c), m.took.contains(&c), added) {
+        (true, ..) => "replace",
+        (false, true, true) => "overwrite",
+        (false, true, false) => "delete",
+        _ => "append",
+    }
+}
 
 /// The commits that changed a table's files whose times its record keeps, at most (`TableMeta::moments`): the versions
 /// another engine is told of.
@@ -33,6 +77,7 @@ pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, now: u64) -> 
     }
     let held: HashMap<&str, &DataFile> = old.map(|o| o.files.iter().map(|f| (f.path.as_str(), f)).collect()).unwrap_or_default();
     let since = |f: &DataFile| f.since.max(1);
+    let mut took = false; // (rows out: deleted by position, or a file let go)
     for f in new.files.iter_mut() {
         // (the deletes it had before this write: its old entry's, or what `manifest::unseal` marked as it came back)
         let before = match held.get(f.path.as_str()) {
@@ -50,7 +95,7 @@ pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, now: u64) -> 
         match before {
             Some((n, d)) if f.deletes.len() > n => {
                 f.deletes_added.push((c, n as u32, d));
-                changed = true;
+                (changed, took) = (true, true);
             }
             Some((n, _)) if f.deletes.len() < n => from = c, // (deletes taken off a file it keeps: told from here)
             _ => {}
@@ -59,9 +104,10 @@ pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, now: u64) -> 
     changed |= old.is_some_and(|o| o.list() != new.list()); // (its columns changed: a version of its own, as Delta's metadata commit)
     let was: HashSet<&str> = old.map(|o| o.garbage.iter().map(|(p, _)| p.as_str()).collect()).unwrap_or_default();
     let newly: HashSet<String> = new.garbage.iter().filter(|(p, _)| !was.contains(p.as_str())).map(|(p, _)| p.clone()).collect();
+    let mut let_go = false;
     for r in new.replaced.iter_mut().filter(|r| r.gone == 0 && newly.contains(&r.path)) {
         r.since = held.get(r.path.as_str()).map_or(match r.since { 0 => c, s => s }, |h| since(*h)); // (0: put in and taken out in this one)
-        (r.gone, changed) = (c, true);
+        (r.gone, changed, let_go) = (c, true, true);
     }
     let recorded: HashSet<&str> = new.replaced.iter().map(|r| r.path.as_str()).collect();
     let mut kept = vec![];
@@ -73,15 +119,36 @@ pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, now: u64) -> 
         }
     }
     changed |= !kept.is_empty();
+    let_go |= !kept.is_empty();
     new.replaced.extend(kept);
     // (records let go with their files, `tier::expire`: a version before the last of them can't be told whole)
     if let Some(o) = old {
         let recorded: HashSet<&str> = new.replaced.iter().map(|r| r.path.as_str()).collect();
         from = o.replaced.iter().filter(|r| r.gone > 0 && !recorded.contains(r.path.as_str())).map(|r| r.gone).fold(from, u64::max);
     }
+    // (how: files in, or let go, with the commit that put rows in its files and its purges as they were and no row
+    // deleted, only rewrote them; else a file let go took its rows out)
+    let added = new.files.iter().chain(&new.replaced).any(|f| f.since == c);
+    let moved = !took && (added || let_go) && old.is_some_and(|o| o.rows_at == new.rows_at && o.purged() == new.purged());
+    took |= let_go && !moved;
+    changed |= new.named.iter().any(|n| n.c == 0); // (an engine's commit names a version, `name`)
     new.stamped = from;
     new.moments.retain(|(m, _)| *m >= from);
-    note(new, changed || from == c, c, now)
+    let noted = note(new, changed || from == c, c, now);
+    if changed {
+        new.moved.retain(|m| *m != c);
+        new.took.retain(|m| *m != c);
+        new.moved.extend(moved.then_some(c));
+        new.took.extend(took.then_some(c));
+    }
+    for n in new.named.iter_mut().filter(|n| n.c == 0) {
+        n.c = c;
+    }
+    let told: HashSet<u64> = new.moments.iter().map(|(m, _)| *m).collect();
+    new.moved.retain(|m| told.contains(m));
+    new.took.retain(|m| told.contains(m));
+    new.named.retain(|n| told.contains(&n.c));
+    noted
 }
 
 /// Keep commit `c`'s time when it changed the files, as one of the newest `MOMENTS`; whether it did.
@@ -237,6 +304,51 @@ mod tests {
         stamp(Some(&old), &mut m, 4, 0);
         assert_eq!((m.files[1].deletes_added.clone(), m.files[2].deletes_added.clone()), (vec![(4, 1, 1)], vec![]));
         assert_eq!(as_of(&m.files[1], 3).deletes.len(), 1, "before 4: the one it had");
+    }
+
+    /// Each version says how it changed the table (`TableMeta::moved`, `took`: `operation`), and one another engine's
+    /// commit made keeps that engine's id for it (`name`, `id_of`) for as long as the version is told.
+    #[test]
+    fn a_version_says_how_it_changed_and_whose_it_is() {
+        let mut m = TableMeta::default();
+        m.files = vec![file("a")];
+        let summary: serde_json::Map<String, serde_json::Value> = [("pondra.job".to_string(), "j1".into())].into_iter().collect();
+        name(&mut m, 7, &summary);
+        assert!(m.named.is_empty(), "unstamped: no version of it told");
+        let write = |m: &mut TableMeta, c: u64, edit: &dyn Fn(&mut TableMeta)| {
+            let old = m.clone();
+            edit(m);
+            stamp(Some(&old), m, c, c);
+        };
+        let all = |m: &mut TableMeta| m.files.drain(..).collect::<Vec<_>>();
+        write(&mut m, 3, &|_| {});
+        write(&mut m, 4, &|m| (m.files.push(file("b")), m.rows_at = 4).1);
+        write(&mut m, 5, &|m| {
+            let gone = all(m);
+            m.discard(&gone); // (compacted: its rows as they were)
+            m.files.push(file("ab"));
+        });
+        write(&mut m, 6, &|m| {
+            let gone = all(m);
+            m.discard(&gone); // (rewritten without some rows, a copy-on-write delete with rows in)
+            (m.files.push(file("ab2")), m.rows_at = 6);
+        });
+        write(&mut m, 7, &|m| {
+            m.files[0].deletes.push(crate::scan::Delete::Positions { path: "d".into(), file: "ab2".into(), rows: 1, bytes: 1 });
+            m.files[0].deleted = 1;
+        });
+        write(&mut m, 8, &|m| {
+            (m.files.push(file("e")), m.rows_at = 8);
+            name(m, 42, &summary);
+        });
+        let ops: Vec<&str> = [4, 5, 6, 7, 8].iter().map(|c| operation(&m, *c, m.files.iter().chain(&m.replaced).any(|f| f.since == *c))).collect();
+        assert_eq!(ops, ["append", "replace", "overwrite", "delete", "append"]);
+        assert_eq!((id_of(&m.named, 8), id_of(&m.named, 7)), (42, 7));
+        assert_eq!(m.named, vec![Name { c: 8, id: 42, summary: summary.clone() }]);
+        for c in 9..9 + MOMENTS as u64 {
+            write(&mut m, c, &|m| (m.files.push(file(&format!("f{c}"))), m.rows_at = c).1);
+        }
+        assert!(m.named.is_empty() && m.moved.is_empty() && m.took.is_empty(), "gone with their versions");
     }
 
     /// A table made again under its name starts its versions over; a sealed file let go without its record cuts them.

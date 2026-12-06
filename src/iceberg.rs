@@ -1230,7 +1230,7 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool, history
         }
         return Ok(Some((st, out)));
     }
-    let mk = Making { lake, dir: dir.clone(), here: here.clone(), shape: shape_s, schema, layout, cols: columns(meta), write };
+    let mk = Making { lake, dir: dir.clone(), here: here.clone(), shape: shape_s, schema, layout, cols: columns(meta), write, named: meta.named.clone() };
     let mut st = Published { uuid, version: 1, shape, location: here.clone(), rows: (meta.rows_at, meta.purged()), derived: true, ..Default::default() };
     let mut sealed = vec![];
     for m in &parts.manifests {
@@ -1271,7 +1271,7 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool, history
         None => (print, 1, made_at(meta, &parts.manifests)),
     };
     let list = format!("{dir}/d-snap-{print}.avro");
-    let snapshot = mk.snapshot(&st, id, seq, now, &list).await?;
+    let snapshot = mk.snapshot(meta, &st, id, seq, now, &list).await?;
     st.snapshots = match (history, told) {
         (true, Some(c)) => mk.history(meta, &mut st, &sealed, c, &kept).await?,
         _ => vec![],
@@ -1312,6 +1312,16 @@ fn refs_only(metadata: &mut Value) {
     }
 }
 
+/// File `f`'s position-delete files, each with the commit that added it (`DataFile::deletes_added`; those it came with, its
+/// own `since`).
+fn deletes_since(f: &DataFile) -> Vec<(String, u64)> {
+    let paths = f.deletes.iter().enumerate().filter_map(|(i, d)| match d {
+        crate::scan::Delete::Positions { path, .. } => Some((i, path.clone())),
+        _ => None,
+    });
+    paths.map(|(i, p)| (p, f.deletes_added.iter().rev().find(|(_, n, _)| *n as usize <= i).map_or(f.since.max(1), |(at, ..)| (*at).max(1)))).collect()
+}
+
 /// What a version's inline files hold, as its print and its inline manifest's name take it: each file's path, rows,
 /// deleted rows and position-delete files.
 fn held_text(files: &[DataFile]) -> String {
@@ -1339,6 +1349,8 @@ struct Making<'a> {
     layout: Layout,
     cols: Vec<Column>,
     write: bool,
+    /// The versions another engine's commit named (`TableMeta::named`): their snapshot ids.
+    named: Vec<crate::stamps::Name>,
 }
 
 impl Making<'_> {
@@ -1359,8 +1371,16 @@ impl Making<'_> {
         let mut out = vec![];
         for (spec, files) in by_spec {
             for content in [0, 1].into_iter().filter(|c| *c == 0 || files.iter().any(|f| !f.deletes.is_empty())) {
+                // (each entry the commit that put it in, `stamps`: those of the newest added by its snapshot, the others
+                // listed as they were added before, so a writer's check of what was added since it read sees only new ones)
+                let seqs: Vec<(String, u64)> = match content {
+                    0 => files.iter().map(|f| (f.path.clone(), f.since.max(1))).collect(),
+                    _ => files.iter().flat_map(|f| deletes_since(f)).collect(),
+                };
+                let v = seqs.iter().map(|(_, s)| *s).max().unwrap_or(1);
+                let earlier = seqs.iter().filter(|(_, s)| *s != v).map(|(p, s)| (self.lake.full(p), (*s, self.id(*s)))).collect();
                 let path = derived_name(&self.dir, &[key, self.here.as_bytes(), self.shape.as_bytes(), spec.to_string().as_bytes()], &format!("-m{content}.avro"));
-                let (a, body, _) = manifest_of(self.lake, path, &self.schema, &self.layout, spec, &self.cols, (1, 1), &files, content, &BTreeMap::new())?;
+                let (a, body, _) = manifest_of(self.lake, path, &self.schema, &self.layout, spec, &self.cols, (v, self.id(v)), &files, content, &earlier)?;
                 self.put(&a.path, body).await?;
                 out.push(a);
             }
@@ -1368,13 +1388,33 @@ impl Making<'_> {
         Ok(out)
     }
 
-    /// Snapshot `id` of the version whose manifests `st` names, its manifest list `list` written (every entry is sequence
-    /// number 1, so a delete file applies to the data files beside it).
-    async fn snapshot(&self, st: &Published, id: i64, seq: u64, now: u64, list: &str) -> Result<Value> {
+    /// Version `c`'s snapshot id: the one another engine's commit named it with (`stamps::Name`), else `c`.
+    fn id(&self, c: u64) -> i64 { crate::stamps::id_of(&self.named, c) }
+
+    /// Snapshot `seq` (its commit, or 1 unstamped) of the version whose manifests `st` names, its manifest list `list`
+    /// written: its id `self.id`, or `id` unstamped; its summary how it changed the table (`stamps::operation`), the keys of
+    /// the engine's commit that named it, and the version of ours it is (`OURS`).
+    async fn snapshot(&self, meta: &TableMeta, st: &Published, id: i64, seq: u64, now: u64, list: &str) -> Result<Value> {
         let data = |a: &&Avro| a.content == 0;
-        let all = named_at(st, 1);
+        let all = named_at(st, seq);
         let (files, rows) = (all.iter().copied().filter(data).map(|a| a.files).sum::<u64>(), all.iter().copied().filter(data).map(|a| a.rows).sum::<u64>());
-        let summary = json!({"operation": "append", "added-data-files": files.to_string(), "total-data-files": files.to_string(), "total-records": rows.to_string()});
+        let added: u64 = all.iter().copied().filter(data).filter(|a| a.seq == seq).map(|a| a.added.map_or(a.files, |x| x.0)).sum();
+        let stamped = meta.stamped > 0 && seq >= meta.stamped;
+        let mut summary = match stamped {
+            true => meta.named.iter().find(|n| n.c == seq).map(|n| n.summary.clone()).unwrap_or_default(),
+            false => Default::default(),
+        };
+        let op = match stamped {
+            true => crate::stamps::operation(meta, seq, added > 0),
+            false => "append",
+        };
+        for (k, v) in [("operation", op.to_string()), ("added-data-files", added.to_string()), ("total-data-files", files.to_string()), ("total-records", rows.to_string())] {
+            summary.insert(k.into(), v.into());
+        }
+        if stamped {
+            summary.insert(OURS.into(), seq.to_string().into());
+        }
+        let id = if stamped { self.id(seq) } else { id };
         let snapshot = json!({"snapshot-id": id, "sequence-number": seq, "timestamp-ms": now, "manifest-list": self.lake.full(list), "schema-id": 0, "summary": summary});
         self.put(list, list_bytes(self.lake, st, &snapshot)).await?;
         Ok(snapshot)
@@ -1427,7 +1467,7 @@ impl Making<'_> {
         }
         let list = derived_name(&self.dir, &[b"snap", c.to_string().as_bytes(), self.here.as_bytes(), self.shape.as_bytes()], ".avro");
         let objects = then.more.values().flatten().map(|a| a.path.clone()).chain([list.clone()]).collect();
-        let x = Arc::new(((self.snapshot(&then, c as i64, c, ms, &list).await?, list), objects));
+        let x = Arc::new(((self.snapshot(meta, &then, c as i64, c, ms, &list).await?, list), objects));
         kept.past.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(name, (self.write, x.clone()));
         Ok(x)
     }
@@ -1574,7 +1614,7 @@ impl Scan {
         let current = self.snapshot == st.snapshots.last().and_then(|(s, _)| s["snapshot-id"].as_i64());
         // (a past version of a table served from its record, which its stamps tell: its files from the record, nothing read
         // of the objects a load made of it)
-        let past = self.snapshot.filter(|_| st.derived && !current).and_then(|id| u64::try_from(id).ok()).filter(|c| *c <= meta.at && crate::stamps::files_at(&meta, *c).is_some());
+        let past = self.snapshot.filter(|_| st.derived && !current).and_then(|id| crate::stamps::commit_of(&meta, id)).filter(|c| *c <= meta.at && crate::stamps::files_at(&meta, *c).is_some());
         if let Some(c) = past {
             let files = past_of(lake, table, &meta, c).await.map_err(failed)?;
             return page_of(lake, &meta, &files, self, span, PAGE, first).map_err(failed);
@@ -2397,7 +2437,7 @@ pub async fn record(lake: &Lake, seq: &crate::log::Sequencer, commits: Vec<Commi
             (Some(w), _) => w.files.clone(),
             (None, _) => vec![],
         };
-        files.push(crate::adopt::FileCommit { table: c.table.clone(), job: c.job(), added, removed: c.removed.clone(), deleted: c.deleted.clone(), new: None, producer: None });
+        files.push(crate::adopt::FileCommit { table: c.table.clone(), job: c.job(), added, removed: c.removed.clone(), deleted: c.deleted.clone(), new: None, producer: None, name: Some((c.snapshot, c.summary.clone())) });
     }
     if !files.is_empty() {
         crate::adopt::file(lake, seq, &files).await?;
@@ -2766,6 +2806,7 @@ mod tests {
         assert!(crate::manifest::seal(&lake, "t", &mut meta).await.unwrap(), "its oldest files sealed");
         let mut meta = commit(&meta).await; // (no file in or out: no version)
         meta.files.push(file(500));
+        meta.rows_at = meta.at; // (rows in, as a file commit's: `log::Filing`)
         let mut meta = commit(&meta).await;
         let gone: Vec<DataFile> = meta.files.drain(meta.files.len() - 2..).collect();
         meta.discard(&gone);
@@ -2794,6 +2835,29 @@ mod tests {
         assert_eq!(out["metadata"]["snapshot-log"].as_array().unwrap().len(), 3);
         assert_eq!(out["metadata"]["snapshots"][2]["parent-snapshot-id"].as_u64(), Some(versions[1].0), "each the parent of the next");
         assert_eq!(out["metadata"]["current-snapshot-id"].as_u64(), Some(c));
+        // (each says how it changed the table and which version of ours it is; the last only rewrote two files into one)
+        let said = |k: &str| out["metadata"]["snapshots"].as_array().unwrap().iter().map(|s| s["summary"][k].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+        assert_eq!(said("operation"), ["append", "append", "replace"]);
+        assert_eq!(said("added-data-files"), [(crate::manifest::INLINE + 2).to_string(), "1".into(), "1".into()]);
+        assert_eq!(said(OURS), versions.iter().map(|(c, _)| c.to_string()).collect::<Vec<_>>());
+        // (each entry the version that put its file in: added by that version's snapshot, listed as added before after it)
+        let entries = async |list: &str| -> Vec<(String, i64, u64)> {
+            let mut out = vec![];
+            for m in crate::avro::records(&lake.object(list).await.unwrap()).unwrap() {
+                let path = inside(&lake, m["manifest_path"].as_str().unwrap()).unwrap();
+                for e in crate::avro::records(&lake.object(&path).await.unwrap()).unwrap() {
+                    out.push((e["data_file"]["file_path"].as_str().unwrap().rsplit('/').next().unwrap().to_string(), e["status"].as_i64().unwrap(), e["sequence_number"].as_u64().unwrap()));
+                }
+            }
+            out
+        };
+        let at_second = entries(&st.snapshots[1].1).await;
+        assert_eq!(at_second.len(), second.len());
+        assert!(at_second.iter().all(|(f, status, seq)| match f.as_str() {
+            "f500.parquet" => (*status, *seq) == (1, versions[1].0),
+            _ => *seq == versions[0].0,
+        }), "{at_second:?}");
+        assert_eq!(at_second.iter().filter(|e| e.1 == 0).count(), crate::manifest::SEAL, "the inline files the first put in, listed again");
         let file_of = st.objects.iter().rev().find(|o| o.ends_with(".metadata.json")).unwrap();
         assert!(out["metadata-location"].as_str().unwrap().ends_with(file_of.as_str()) && lake.object(file_of).await.is_ok(), "its metadata written");
         // (refs again, after its history: the current snapshot alone, from the same answer and file)
@@ -2815,6 +2879,10 @@ mod tests {
         assert_eq!(count(plan(&lake, "t", &json!({"snapshot-id": versions[1].0 - 1})).await.unwrap()), first.len(), "a commit between (the seal's): the version before");
         assert_eq!(count(plan(&lake, "t", &json!({})).await.unwrap()), third.len());
         assert_eq!(plan(&lake, "t", &json!({"snapshot-id": versions[0].0 - 1})).await.err().unwrap().0.as_u16(), 400, "before the record tells");
+        // (a page a plan of the version current then still fetches once later commits have landed: the version is a past one
+        // of the record's now, its files by its stamps; daily audit 12-06 M4)
+        let token = |c: u64| crate::text::hex(serde_json::to_string(&Next { scan: Scan { snapshot: Some(c as i64), filter: Value::Null, case: true }, after: String::new(), until: None }).unwrap().as_bytes());
+        assert_eq!(count(fetched(&lake, "t", &token(versions[1].0)).await.unwrap()), second.len(), "its files, all after the first's path");
         // (the sweep keeps what every listed snapshot names)
         let kept = derived_objects(&lake, "t", &meta).await.unwrap();
         assert!(st.snapshots.iter().all(|(_, l)| kept.contains(l)), "every list");

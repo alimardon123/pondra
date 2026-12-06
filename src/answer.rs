@@ -1147,7 +1147,7 @@ pub fn compact(b: RecordBatch) -> RecordBatch {
 pub fn type_name(t: &DataType) -> String { fixed_name(t, false) }
 
 /// A type by its SQL name: the one name every door prints for it (an answer's header, `DESCRIBE`, `SHOW COLUMNS`,
-/// `information_schema.columns`: `type_names.rs`), and one `CAST` takes, but a map's (no cast makes one).
+/// `information_schema.columns`: `type_names.rs`), and one `CAST` takes.
 /// Storage's detail goes (a string's view, a dictionary's keys, a list's width in bits); what changes values stays (a
 /// decimal's precision and scale, a timestamp's unit and zone).
 pub fn sql_name(d: &DataType) -> String {
@@ -1181,8 +1181,7 @@ pub fn sql_name(d: &DataType) -> String {
         D::Dictionary(_, v) => sql_name(v),
         D::RunEndEncoded(_, v) => sql_name(v.data_type()),
         D::Struct(fields) => {
-            let plain = |n: &str| n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-            let named = |n: &str| if plain(n) { n.to_string() } else { format!("\"{}\"", n.replace('"', "\"\"")) };
+            let named = |n: &str| if crate::text::plain(n) { n.to_string() } else { format!("\"{}\"", n.replace('"', "\"\"")) };
             format!("STRUCT<{}>", fields.iter().map(|f| format!("{} {}", named(f.name()), sql_name(f.data_type()))).collect::<Vec<_>>().join(", "))
         }
         D::Map(entries, _) => match entries.data_type() {

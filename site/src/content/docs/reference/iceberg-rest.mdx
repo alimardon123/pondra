@@ -31,8 +31,10 @@ table finds it. Views are not in the catalog. Set `publish` on a table that exis
 
 Any other table is served from its record. A load answers its version as it is now and, on a lake at
 format 17 or later, each earlier version the record still tells (its last 100 changes), each its own
-snapshot: its id and sequence number are the commit that made it, its time the commit's. A client that
-asks for refs alone (`?snapshots=refs`) gets the current snapshot. The node writes the manifests,
+snapshot: its id and sequence number are the commit that made it, its time the commit's, and its summary
+says how it changed the table: `append`, `delete`, `overwrite`, or `replace` where it only rewrote files
+(a compaction), which a reader of the table's changes passes over. Each file's entry names the version
+that put it in. A client that asks for refs alone (`?snapshots=refs`) gets the current snapshot. The node writes the manifests,
 manifest lists and metadata file these name when a client first loads them (`d-` and a hash of what they hold,
 under the table's `metadata/` folder, the same objects whichever node writes them). A commit writes
 nothing for it, so a table nobody reads through the catalog costs nothing. A client that loaded a
