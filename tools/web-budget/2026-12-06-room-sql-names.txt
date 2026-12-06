@@ -1,0 +1,9 @@
++125_000
+
+Room above main again, as the README keeps it (128 KB above main's module), on the owner's go-ahead (12-06). Measured on
+CI at brotli 11 as web_check.mjs runs it: main's newest module, #1288's (c9bffce8, run 47602482548), is 10,440,465 B,
+only 7,107 B under the line of 10,447,572 B. #1301 (DuckDB's JSON names, run 47606398898) is 10,454,201 B for 84,815
+more wasm bytes, and #1300 (whole numbers refuse to overflow, run 47606548136) 10,458,140 B for 52,164 more: each fits
+its gate (tools/web-wasm/: the line follows main by 256 KB) but goes past this ceiling. This puts the line at
+10,572,572 B, 132,107 B above main's module. The same file goes on both PRs, byte for byte, so whichever lands first
+carries it.
