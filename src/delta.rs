@@ -66,8 +66,8 @@ impl std::error::Error for Taken {}
 /// What a lake keeps of its publishing (invariant 301): its rounds take turns (`one`), and each table's metadata as it was
 /// last published, by its key (`seen`), so a table that hasn't changed since is skipped without loading its manifests.
 /// Two lakes in one process publish apart: a table of one is never taken as seen by the other's. And for Delta: each
-/// table's log as this node last wrote it (`heads`, by folder), read from the log after a restart or another node's
-/// commit; each sealed manifest's newest file and newest deletes (commits, `marks`, by path), so one older than the log's
+/// table's log as this node last wrote it (`heads`, by folder), read from the log after a restart, another node's
+/// commit or a table made anew there; each sealed manifest's newest file and newest deletes (commits, `marks`, by path), so one older than the log's
 /// last commit, which holds no file changed since (a manifest never changes), isn't read. Neither is needed to be right.
 pub struct Publishing {
     one: tokio::sync::Mutex<()>,
@@ -301,8 +301,8 @@ async fn publish(lake: &Lake, table: &str, meta: &TableMeta, _at: u64) -> Result
     for again in [false, true] {
         let known = kept.heads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&dir).cloned();
         let head = match known {
-            Some(h) => Some(h),
-            None => read_head(lake, &dir).await?,
+            Some(h) if h.said.as_ref().is_some_and(|s| s.made == meta.made) => Some(h),
+            _ => read_head(lake, &dir).await?, // (a table made anew in the folder: its log may be gone with the one before)
         };
         match commit(lake, table, meta, &parts, &dir, head, &kept).await {
             Ok(head) => {
@@ -825,6 +825,14 @@ mod tests {
         let v4 = version(4).await;
         assert_eq!((paths(&v4, "add"), paths(&v4, "remove")), (vec!["data/f4.parquet".to_string()], vec!["data/old.parquet".to_string()]));
         assert_eq!(said(&v4).id, said(&v0).id, "its Delta id kept");
+        // (the table dropped, its log with it, and one made anew in its folder: a log begun again, not a version 5 after none)
+        for v in 0..=4u64 {
+            lake.store.delete(&Path::from(format!("data/t/_delta_log/{v:020}.json"))).await.unwrap();
+        }
+        let mut anew = TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+        (anew.publish, anew.files, anew.made) = (vec!["delta".into()], vec![file(5)], Some((99, 1)));
+        commit(&anew).await;
+        assert_eq!((paths(&version(0).await, "add"), version(5).await.len()), (vec!["data/f5.parquet".to_string()], 0));
     }
 
     /// A table's copies in other formats go with it, though one published from its record keeps no state for them (its
