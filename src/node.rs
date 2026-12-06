@@ -2198,9 +2198,89 @@ mod tests {
             run("DROP TABLE plain".into()).await; // (accepted with an index, a function and a share reading it, as before)
             run("CREATE MACRO m_call(a) AS (a + 1)".into()).await;
             run("CREATE VIEW calls_m AS SELECT m_call(1) AS y".into()).await;
-            run("DROP MACRO m_call".into()).await; // (a view calling it doesn't refuse the drop, as main lets it: M13b's to decide)
+            let refused = crate::write::on_node(&app, crate::write::parse("DROP MACRO m_call").unwrap(), None, &node).await.unwrap_err(); // (a view calling it refuses the drop: 2BP01)
+            assert_eq!(crate::codes::of(&refused), "2BP01", "{refused:#}");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// A DROP that something still reads or calls is refused (2BP01): a view a view reads, a materialized view a plain view
+    /// reads, a function a view calls, a task that runs AFTER a task. A replace lets them go; CASCADE takes the readers with the
+    /// object, through `statement::run` (which takes CASCADE apart in `routines::steps`); a schema's DROP CASCADE takes its own
+    /// objects with no refusal. Run on a lake that keeps no records, and on one whose records are kept.
+    #[tokio::test]
+    async fn a_drop_a_reader_is_left_by_is_refused_and_cascade_takes_it() {
+        crate::auth::as_node(async {
+            for keep in [false, true] {
+                let (app, marks) = lake_app().await;
+                let lake = app.lake.clone();
+                let node = crate::auth::Principal::node();
+                let make = |sql: &'static str| {
+                    let (app, node) = (app.clone(), node.clone());
+                    async move {
+                        let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                        crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    }
+                };
+                // (the refusal's code and words, for a statement that must be refused)
+                let refused = |sql: &'static str| {
+                    let (app, node) = (app.clone(), node.clone());
+                    async move {
+                        let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                        let e = crate::write::on_node(&app, stmt, None, &node).await.err().unwrap_or_else(|| panic!("{sql}: not refused"));
+                        (crate::codes::of(&e), format!("{e:#}"))
+                    }
+                };
+                // (through `statement::run`, as a door runs it: CASCADE is taken apart there)
+                let through = |sql: &'static str| {
+                    let (app, node) = (app.clone(), node.clone());
+                    async move {
+                        let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                        let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                        let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await;
+                        crate::statement::whole(ran.unwrap_or_else(|e| panic!("{sql}: {e:#}"))).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    }
+                };
+                make("CREATE TABLE t (x BIGINT)").await;
+                if keep {
+                    lake.cat.keep_records().await.unwrap();
+                    assert!(lake.cat.records_kept());
+                }
+                make("CREATE VIEW v AS SELECT * FROM t").await;
+                make("CREATE VIEW w AS SELECT * FROM v").await;
+                make("CREATE MACRO m(a) AS (a + 1)").await;
+                make("CREATE VIEW c AS SELECT m(1) AS y").await;
+                make("CREATE MATERIALIZED VIEW mv AS SELECT x, count(*) AS n FROM t GROUP BY x").await;
+                make("CREATE VIEW pv AS SELECT * FROM mv").await;
+                make("CREATE TASK x SCHEDULE '1 hour' AS SELECT count(*) FROM t").await;
+                make("CREATE TASK y AFTER x AS SELECT count(*) FROM t").await;
+                assert_eq!(refused("DROP VIEW v").await, ("2BP01", "v is read by view w: DROP VIEW v CASCADE drops them too, or drop them first".into()), "keep {keep}");
+                assert_eq!(refused("DROP MATERIALIZED VIEW mv").await, ("2BP01", "mv is followed by view pv: DROP MATERIALIZED VIEW mv CASCADE drops them too, or drop them first".into()), "keep {keep}");
+                assert_eq!(refused("DROP FUNCTION m").await, ("2BP01", "m is called by view c: DROP FUNCTION m CASCADE drops them too, or drop them first".into()), "keep {keep}");
+                assert_eq!(refused("DROP TASK x").await, ("2BP01", "task y runs after x: drop y first, or make it again without it".into()), "keep {keep}");
+                // (a replace is not a DROP: each object is made again with its readers left as they are)
+                make("CREATE OR REPLACE VIEW v AS SELECT * FROM t WHERE true").await;
+                make("CREATE OR REPLACE MACRO m(a) AS (a + 2)").await;
+                make("CREATE OR REPLACE MATERIALIZED VIEW mv AS SELECT x, count(*) AS n FROM t GROUP BY x").await;
+                // (a schema's DROP CASCADE: a view over a view and a view calling a macro of the schema, none refused)
+                make("CREATE SCHEMA s").await;
+                make("CREATE TABLE s.t2 (x BIGINT)").await;
+                make("CREATE VIEW s.a AS SELECT * FROM s.t2").await;
+                make("CREATE VIEW s.b AS SELECT * FROM s.a").await;
+                make("CREATE MACRO s.dbl(a) AS (a * 2)").await;
+                make("CREATE VIEW s.c AS SELECT s.dbl(x) AS y FROM s.t2").await;
+                make("DROP SCHEMA s CASCADE").await;
+                // (CASCADE takes the readers with the object, and each reader of a reader first)
+                through("DROP VIEW v CASCADE").await;
+                through("DROP MATERIALIZED VIEW mv CASCADE").await;
+                through("DROP FUNCTION m CASCADE").await;
+                assert!(crate::ddl::refusing_readers(&lake, "t").await.unwrap().is_empty(), "keep {keep}: no view or task reads t any more");
+                assert!(crate::ddl::callers(&lake, "m").await.unwrap().is_empty());
+                marks.abort();
+                crate::memory_lake::forget_memory(&lake.url);
+            }
         })
         .await
     }
