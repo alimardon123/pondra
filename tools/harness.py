@@ -34415,7 +34415,8 @@ def duckdb_forms():
         if isinstance(v, bool) or v is None or isinstance(v, str):
             return v
         if isinstance(v, (int, float, decimal.Decimal)):
-            return round(float(v), 6)
+            f = float(v)
+            return "NaN" if f != f else round(f, 6)  # (a NaN is never equal to itself, so two rows of one would never match)
         if type(v).__name__ == "MonthDayNano":  # (an interval as DuckDB's Python gives one: a month as 30 days)
             return str(datetime.timedelta(days=v.months * 30 + v.days, microseconds=v.nanoseconds // 1000))
         if isinstance(v, (list, tuple)):

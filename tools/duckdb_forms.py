@@ -343,6 +343,9 @@ FORMS = {
     "isfinite and isinf of a date and a timestamp": "SELECT isfinite(DATE '2024-01-01') AS a, isinf(TIMESTAMP '2024-01-01 00:00:00') AS b, isfinite(CAST(NULL AS DATE)) AS c, isinf(CAST('inf' AS DOUBLE)) AS d",
     "century, decade, millennium of an interval and before year 1": "SELECT century(INTERVAL '3 days') AS a, century(INTERVAL '300 years') AS b, century(INTERVAL '-150 years') AS c, millennium(INTERVAL '2500 years') AS d, decade(INTERVAL '-25 years') AS e, century(DATE '0001-01-01' - INTERVAL 1 DAY) AS f, century(DATE '0001-01-01' - INTERVAL '101 years') AS g",
     "make_time with a DOUBLE of seconds, make_date of a day count": "SELECT make_time(1, 2, 3.25) AS a, make_date(19000) AS b, make_date(-1) AS c, make_time(1, 2, 3) AS d",
+    "|| of two values neither of them text": "SELECT TRUE || FALSE AS a, 1 || 2 AS b, DATE '2024-01-01' || 7 AS c, 1.5 || NULL AS d, CAST(2.5 AS DOUBLE) || TRUE AS e",
+    "a DOUBLE's edges: inf and NaN, not an error": "SELECT sqrt(CAST(-1 AS DOUBLE)) AS a, ln(CAST(0 AS DOUBLE)) AS b, CAST(1 AS DOUBLE) / 0 AS c, power(-8, 1.0 / 3) AS d",
+    "interval comparisons by span": "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS a, INTERVAL '1 day' < INTERVAL '25 hours' AS b, INTERVAL '1 month' = INTERVAL '30 days' AS c, INTERVAL '1 month' > INTERVAL '29 days' AS d, INTERVAL '24 hours' BETWEEN INTERVAL '1 day' AND INTERVAL '2 days' AS e, INTERVAL '1 day' IN (INTERVAL '24 hours') AS f, INTERVAL '1 day' IS NOT DISTINCT FROM INTERVAL '24 hours' AS g, INTERVAL '1 day' <> INTERVAL '24 hours' AS h",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
@@ -373,4 +376,10 @@ GAPS = {
     "PRAGMA table_info": ("PRAGMA table_info('u')", "2027-06-01", "refused", "refused by name, saying DESCRIBE u"),
     "quantile_cont of a DECIMAL": ("SELECT quantile_cont(x, 0.5) AS q FROM t", "2027-06-01", "differs", "a DECIMAL's continuous quantile is a DOUBLE, as Postgres's percentile_cont gives (8.25); DuckDB's keeps the column's scale (8.2)"),
     "SUMMARIZE a query": ("SUMMARIZE SELECT id FROM u", "2027-06-01", "differs", "avg, std and the quartiles are numbers (exact); DuckDB's are text, its quartiles approximate"),
+    "SIMILAR TO's % and _ and . keep SQL's meaning": ("SELECT 'ab' SIMILAR TO 'a%' AS a, 'abc' SIMILAR TO 'a.c' AS b", "2027-06-01", "differs", "x SIMILAR TO p matches the whole text, with % any text, _ one character and . literal (Postgres's and SQL's; the rest of p a regular expression): 'ab' SIMILAR TO 'a%' is true here; DuckDB 2.0 reads p as an unanchored regular expression, where 'ab' SIMILAR TO 'a%' is false and 'abc' SIMILAR TO 'a.c' true"),
+    "ORDER BY … DESC puts NULLs first": ("SELECT x, row_number() OVER (ORDER BY x DESC) AS n FROM (VALUES (1), (NULL), (2)) v(x)", "2027-06-01", "differs", "a NULL sorts above every value, so first in DESC and last in ASC, as Postgres sorts it; DuckDB puts NULLs last either way (NULLS FIRST or NULLS LAST says which, in both)"),
+    "LIKE's escape is a backslash": ("SELECT 'a_b' LIKE 'a\\_b' AS a, 'a\\b' LIKE 'a\\b' AS b", "2027-06-01", "differs", "a backslash in a LIKE pattern makes the next character literal unless ESCAPE says another, as in Postgres; DuckDB has no escape unless ESCAPE gives one"),
+    "substring from before the first character": ("SELECT substring('abcdef', -1, 3) AS a", "2027-06-01", "differs", "a start before 1 counts the positions before the text, as Postgres counts them ('a'); DuckDB counts a negative start from the end ('f')"),
+    "split_part of field 0": ("SELECT split_part('a,b,c', ',', 0) AS a", "2027-06-01", "refused", "field 0 is refused (22023), as Postgres refuses it; DuckDB answers ''"),
+    "intervals group by their fields": ("SELECT count(DISTINCT i) AS a FROM (VALUES (INTERVAL '1 day'), (INTERVAL '24 hours')) v(i)", "2027-03-01", "differs", "GROUP BY, DISTINCT, min, max, a join's keys and a window's ORDER BY take '1 day' and '24 hours' as two intervals; comparisons and ORDER BY compare spans (a month 30 days, a day 24 hours), as Postgres and DuckDB do everywhere"),
 }

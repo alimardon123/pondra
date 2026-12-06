@@ -21,12 +21,26 @@
 //!
 //! A MATCH_RECOGNIZE DEFINE that reads the match (FIRST, LAST, an aggregate) is an expression no plan holds, planned by
 //! `matcher::glue_expr` without the optimizer's rules: it takes the same rewrite there (`alone`).
+//!
+//! A sort of floats ordered -0.0 before 0.0 (Arrow's sort takes floats in the total order of their bits), where Postgres and
+//! DuckDB tie them, as `=` does: `ORDER BY x, l LIMIT 1` gave the -0.0 row though the 0.0 one's `l` came first, and a
+//! window's PARTITION BY made two partitions of them (`random_sql.py --seed 11`, 12-06, L6). `ZeroSorts` sorts each float
+//! key of an ORDER BY and of a window's PARTITION BY and ORDER BY as `pondra_zero_key(x)`, `x` with -0.0 made 0.0 (a
+//! function, so the simplifier doesn't fold it as it folds `x + 0.0`). The rows keep their values, and a window keeps its
+//! name.
 
-use datafusion::common::{DFSchema, Result, ScalarValue};
-use datafusion::common::tree_node::Transformed;
-use datafusion::logical_expr::expr::{Case, InList};
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
+use datafusion::arrow::array::{Array, AsArray};
+use datafusion::arrow::datatypes::{DataType, Float32Type, Float64Type};
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::{exec_err, DFSchema, Result, ScalarValue};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::logical_expr::expr::{Case, InList, ScalarFunction};
+use datafusion::logical_expr::expr_rewriter::NamePreserver;
+use datafusion::logical_expr::logical_plan::Window;
+use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
+use std::sync::{Arc, LazyLock};
 
 /// Takes a float IN list's zero out as an `=` (the module's doc).
 #[derive(Debug)]
@@ -109,6 +123,101 @@ fn split(e: &Expr, schema: &DFSchema) -> Option<Expr> {
     }
     let rest = Expr::InList(InList::new(i.expr.clone(), rest.into_iter().cloned().collect(), i.negated));
     Some(if i.negated { rest.and(one) } else { rest.or(one) })
+}
+
+/// A float sort key or window partition key with its -0.0 made 0.0 (the module's doc).
+#[derive(Debug)]
+pub struct ZeroSorts;
+
+impl AnalyzerRule for ZeroSorts {
+    fn name(&self) -> &str {
+        "pondra_zero_sorts"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+        plan.transform_up_with_subqueries(|plan| match plan {
+            LogicalPlan::Sort(mut sort) => {
+                let mut changed = false;
+                for k in &mut sort.expr {
+                    if let Some(e) = zero_key(&k.expr, sort.input.schema()) {
+                        k.expr = e;
+                        changed = true;
+                    }
+                }
+                Ok(if changed { Transformed::yes(LogicalPlan::Sort(sort)) } else { Transformed::no(LogicalPlan::Sort(sort)) })
+            }
+            LogicalPlan::Window(w) => {
+                let schema = w.input.schema().clone();
+                let names = NamePreserver::new_for_projection(); // (a window's column keeps the name its keys gave it)
+                let mut changed = false;
+                let exprs = w.window_expr.iter().map(|e| {
+                    let name = names.save(e);
+                    let t = e.clone().transform_up(|e| match e {
+                        Expr::WindowFunction(mut f) => {
+                            let mut any = false;
+                            for p in &mut f.params.partition_by {
+                                if let Some(k) = zero_key(p, &schema) {
+                                    *p = k;
+                                    any = true;
+                                }
+                            }
+                            for k in &mut f.params.order_by {
+                                if let Some(e) = zero_key(&k.expr, &schema) {
+                                    k.expr = e;
+                                    any = true;
+                                }
+                            }
+                            let e = Expr::WindowFunction(f);
+                            Ok(if any { Transformed::yes(e) } else { Transformed::no(e) })
+                        }
+                        e => Ok(Transformed::no(e)),
+                    })?;
+                    changed |= t.transformed;
+                    Ok(if t.transformed { name.restore(t.data) } else { t.data })
+                }).collect::<Result<Vec<_>>>()?;
+                if !changed {
+                    return Ok(Transformed::no(LogicalPlan::Window(w)));
+                }
+                Ok(Transformed::yes(LogicalPlan::Window(Window::try_new(exprs, w.input)?)))
+            }
+            plan => Ok(Transformed::no(plan)),
+        })
+        .data()
+    }
+}
+
+/// `pondra_zero_key(x)` for a REAL or DOUBLE key `x` that isn't one already; None for any other.
+fn zero_key(e: &Expr, schema: &DFSchema) -> Option<Expr> {
+    let done = matches!(e, Expr::ScalarFunction(f) if f.func.name() == "pondra_zero_key");
+    let wide = e.get_type(schema).is_ok_and(|t| matches!(t, DataType::Float32 | DataType::Float64)); // (a FLOAT16 key is left as it is)
+    (!done && wide).then(|| Expr::ScalarFunction(ScalarFunction::new_udf(ZERO_KEY.clone(), vec![e.clone()])))
+}
+
+static ZERO_KEY: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(ZeroKey(Signature::any(1, Volatility::Immutable)))));
+
+/// `pondra_zero_key(x)`: a float `x` with -0.0 made 0.0 (`x + 0.0`), for `ZeroSorts`; no session knows it by name.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ZeroKey(Signature);
+
+impl ScalarUDFImpl for ZeroKey {
+    fn name(&self) -> &str { "pondra_zero_key" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> { Ok(types[0].clone()) }
+    fn output_ordering(&self, inputs: &[datafusion::logical_expr::sort_properties::ExprProperties]) -> Result<datafusion::logical_expr::sort_properties::SortProperties> {
+        Ok(inputs[0].sort_properties) // (it never moves a value past another: rows sorted by `x` are sorted by it)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        Ok(match &args.args[0] {
+            ColumnarValue::Scalar(ScalarValue::Float64(v)) => ColumnarValue::Scalar(ScalarValue::Float64(v.map(|x| x + 0.0))),
+            ColumnarValue::Scalar(ScalarValue::Float32(v)) => ColumnarValue::Scalar(ScalarValue::Float32(v.map(|x| x + 0.0))),
+            ColumnarValue::Array(a) => match a.data_type() {
+                DataType::Float64 => ColumnarValue::Array(Arc::new(a.as_primitive::<Float64Type>().unary::<_, Float64Type>(|x| x + 0.0))),
+                DataType::Float32 => ColumnarValue::Array(Arc::new(a.as_primitive::<Float32Type>().unary::<_, Float32Type>(|x| x + 0.0))),
+                t => return exec_err!("pondra_zero_key of {t}"),
+            },
+            v => return exec_err!("pondra_zero_key of {}", v.data_type()),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -198,5 +307,27 @@ mod tests {
             let text = datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap();
             assert_eq!(text, "-0.0", "{sql}: the value as it was");
         }
+    }
+
+    /// The first column of `sql`'s rows, as text, and its name.
+    async fn texts(ctx: &SessionContext, sql: &str) -> (String, Vec<String>) {
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        let name = batches[0].schema().field(0).name().clone();
+        let rows = batches.iter().flat_map(|b| (0..b.num_rows()).map(|r| datafusion::arrow::util::display::array_value_to_string(b.column(0), r).unwrap())).collect();
+        (name, rows)
+    }
+
+    /// A sort and a window tie -0.0 and 0.0, as Postgres and DuckDB do (`ZeroSorts`): `random_sql.py --seed 11` (12-06) had
+    /// an `ORDER BY … LIMIT 1` give the -0.0 row. The rows keep their values, and a window column its name.
+    #[tokio::test]
+    async fn the_two_zeros_tie_in_a_sort_and_a_window() {
+        let ctx = session(true);
+        assert_eq!(texts(&ctx, "SELECT i FROM t ORDER BY a, i DESC LIMIT 2").await.1, ["2", "1"], "the zeros tie, then i decides");
+        assert_eq!(texts(&ctx, "SELECT i FROM t ORDER BY CAST(a AS REAL) DESC, i").await.1, ["4", "3", "5", "1", "2"], "a REAL key, NULL first in DESC");
+        assert_eq!(texts(&ctx, "SELECT rank() OVER (ORDER BY a) AS r FROM t ORDER BY i").await.1, ["1", "1", "4", "5", "3"], "one rank for the two zeros");
+        assert_eq!(texts(&ctx, "SELECT count(*) OVER (PARTITION BY a) AS n FROM t ORDER BY i").await.1, ["2", "2", "1", "1", "1"], "one partition");
+        assert_eq!(texts(&ctx, "SELECT a FROM t WHERE i < 3 ORDER BY a, i").await.1, ["-0.0", "0.0"], "the -0.0 kept as it was");
+        let (name, _) = texts(&ctx, "SELECT * FROM (SELECT rank() OVER (ORDER BY a) FROM t)").await;
+        assert!(name.starts_with("rank() ORDER BY [t.a ASC NULLS LAST]"), "the window's own name: {name}");
     }
 }
