@@ -165,7 +165,7 @@ FORMS = {
     "struct_update, struct_concat": "SELECT struct_update(s, c := id) AS a, struct_concat(s, {'n': k}) AS b FROM t WHERE id < 2",
     "struct_contains, struct_position, struct_indexof": "SELECT struct_contains(ROW(3, 3, 0), 3) AS a, struct_has(ROW(3, 3, 0), 9) AS b, struct_position(ROW(3, 3, 0), 3) AS c, struct_indexof(ROW(3, 3, 0), 9) AS d FROM u WHERE id = 1",
     "map_contains, map_extract_value": "SELECT map_contains(MAP {'key1': 10, 'key2': 20}, 'key2') AS a, map_extract_value(MAP {'key1': 10, 'key2': 20}, 'key2') AS b, map_extract_value(MAP {'key1': 10, 'key2': 20}, 'nope') AS c FROM u WHERE id = 1",
-    "array_value, array_cross_product, the negative products": "SELECT array_value(1, 2) AS a, array_cross_product([1, 2, 3], [2, 3, 4]) AS b, list_negative_inner_product([1, 2, 3], [1, 2, 3]) AS c, array_negative_dot_product([1, 2, 3], [1, 2, 3]) AS d FROM u WHERE id = 1",
+    "array_value, array_cross_product, the negative products": "SELECT array_value(1, 2) AS a, array_cross_product([1, 2, 3], [2, 3, 4]) AS b, list_negative_inner_product([1, 2, 3], [1, 2, 3]) AS c, list_negative_dot_product([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]) AS d FROM u WHERE id = 1",
     "age, Postgres's too": "SELECT age(TIMESTAMP '2026-12-01', TIMESTAMP '2026-01-01') AS a, age(TIMESTAMP '2026-12-01 10:00', TIMESTAMP '2026-01-15 12:00') AS b, age(DATE '2026-01-15', DATE '2026-03-01') AS c",
     "string_split_regex": "SELECT string_split_regex('a1b2c', '[0-9]') AS a, string_split_regex('abc', '') AS b, string_split_regex('', ',') AS c",
     "prefix alias x: expr": "SELECT d: id * 2 FROM u",
