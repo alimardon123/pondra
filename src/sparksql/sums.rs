@@ -1,7 +1,7 @@
 //! Spark's `sum`, as `spark_sum` (Spark SQL's `sum` and F's `sum` call it): DataFusion's `sum` but for a sum of whole
 //! numbers, a BIGINT, which raises 22003 where it overflows, as Spark 4's does with ANSI mode on (12-04 audit M5).
-//! DataFusion's adds wrapping round, so `sum` of the largest BIGINT and 1 was the smallest. A DOUBLE's or a DECIMAL's sum,
-//! an interval's, and `sum(DISTINCT …)`, are DataFusion's own.
+//! DataFusion's adds wrapping round, so `sum` of the largest BIGINT and 1 was the smallest, and so did its `sum(DISTINCT …)`
+//! (`Distinct` here). A DOUBLE's or a DECIMAL's sum and an interval's are DataFusion's own.
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array};
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{DataType, FieldRef, Int64Type};
@@ -34,6 +34,11 @@ fn checked(args: &AccumulatorArgs) -> bool {
     !args.is_distinct && args.return_field.data_type() == &DataType::Int64
 }
 
+/// Whether a DISTINCT sum is of BIGINTs (`Distinct`).
+fn distinct_bigint(args: &AccumulatorArgs) -> bool {
+    args.is_distinct && args.return_field.data_type() == &DataType::Int64
+}
+
 impl AggregateUDFImpl for SparkSum {
     fn name(&self) -> &str {
         NAME
@@ -53,6 +58,7 @@ impl AggregateUDFImpl for SparkSum {
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         match checked(&args) {
             true => Ok(Box::new(Total::default())),
+            false if distinct_bigint(&args) => Ok(Box::new(Distinct::default())),
             false => self.0.accumulator(args),
         }
     }
@@ -68,6 +74,7 @@ impl AggregateUDFImpl for SparkSum {
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         match checked(&args) {
             true => Ok(Box::new(Total::default())),
+            false if distinct_bigint(&args) => Ok(Box::new(Distinct::default())),
             false => self.0.create_sliding_accumulator(args),
         }
     }
@@ -132,6 +139,62 @@ impl Accumulator for Total {
     }
     fn size(&self) -> usize {
         size_of::<Self>()
+    }
+}
+
+/// A DISTINCT sum of BIGINTs, checked (audit 12-06 L5: DataFusion's wraps): each distinct value with how many rows hold it,
+/// and their sum in 128 bits, read as a BIGINT or 22003 where it is past one, so the order the values come in doesn't count.
+/// A row entering or leaving a window's frame costs one step. Its state is DataFusion's: a list of the distinct values.
+#[derive(Debug, Default)]
+struct Distinct {
+    held: std::collections::HashMap<i64, usize>,
+    sum: i128,
+}
+
+impl Accumulator for Distinct {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for x in values[0].as_primitive::<Int64Type>().iter().flatten() {
+            let n = self.held.entry(x).or_default();
+            if *n == 0 {
+                self.sum += i128::from(x);
+            }
+            *n += 1;
+        }
+        Ok(())
+    }
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        for values in states[0].as_list::<i32>().iter().flatten() {
+            self.update_batch(&[values])?; // (another part's distinct values: a row each)
+        }
+        Ok(())
+    }
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for x in values[0].as_primitive::<Int64Type>().iter().flatten() {
+            if let std::collections::hash_map::Entry::Occupied(mut n) = self.held.entry(x) {
+                *n.get_mut() -= 1;
+                if *n.get() == 0 {
+                    n.remove();
+                    self.sum -= i128::from(x);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        let values: Vec<ScalarValue> = self.held.keys().map(|x| ScalarValue::Int64(Some(*x))).collect();
+        Ok(vec![ScalarValue::List(ScalarValue::new_list(&values, &DataType::Int64, true))])
+    }
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        match self.held.is_empty() {
+            true => Ok(ScalarValue::Int64(None)),
+            false => Ok(ScalarValue::Int64(Some(i64::try_from(self.sum).map_err(|_| overflow())?))),
+        }
+    }
+    fn size(&self) -> usize {
+        size_of::<Self>() + self.held.capacity() * size_of::<(i64, usize)>()
     }
 }
 
