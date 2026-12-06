@@ -142,6 +142,8 @@ def sharing_check(bin, work, port, s3):
     # A version before the change; rows deleted after: deletion vectors (Delta's form), never handed out whole.
     st, h, _ = door(port, "GET", "/shares/acme/schemas/sales/tables/orders/version", token)
     v0 = int(h.get("delta-table-version", -1))
+    t0 = time.time()
+    ts0 = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t0)) + f".{int(t0 * 1000) % 1000:03d}Z"  # (after v0, before the DELETE)
     q("DELETE FROM sales.orders WHERE id % 10 = 0")
     q("UPDATE sales.orders SET total = -1 WHERE id = 7")
     tier()
@@ -154,9 +156,14 @@ def sharing_check(bin, work, port, s3):
         frame(after[["id", "region", "total"]]) == now and len(now) == 2700 and st_parquet == 400 and "deleted rows" in said \
         and st_delta == 200 and "responseformat=delta" in hd.get("delta-sharing-capabilities", "")
     old = delta_sharing.load_as_pandas(f"{path}#acme.sales.orders", version=v0)
+    then = delta_sharing.load_as_pandas(f"{path}#acme.sales.orders", timestamp=ts0)
     st_eu, _, eu_said = door(port, "POST", "/shares/acme/schemas/sales/tables/orders_eu/query", token, {"version": v0}, {"delta-sharing-capabilities": "responseformat=delta"})
-    checks["WITH HISTORY: an older version reads as it was; a table shared without it refuses a version"] = \
-        frame(old[["id", "region", "total"]]) == every and st_eu == 400 and "history" in eu_said
+    st_next, h_next, _ = door(port, "GET", f"/shares/acme/schemas/sales/tables/orders/version?startingTimestamp={ts0}", token)
+    st_later, _, later_said = door(port, "POST", "/shares/acme/schemas/sales/tables/orders/query", token, {"version": 1 << 62}, {"delta-sharing-capabilities": "responseformat=delta"})
+    checks["WITH HISTORY, from the table's record (its stamps): an older version and the version at a time read as they were; the next version after a time is numbered; a version not yet made and a table shared without its history refuse"] = \
+        frame(old[["id", "region", "total"]]) == every and frame(then[["id", "region", "total"]]) == every \
+        and st_next == 200 and int(h_next.get("delta-table-version", -1)) > v0 and st_later == 400 and "no version" in later_said \
+        and st_eu == 400 and "history" in eu_said
 
     # The client's predicate hints (jsonPredicateHints): files whose statistics hold no row that can match are left out,
     # so a filter on the partition_by column hands out only its region's files; the client filters rows still.
@@ -186,7 +193,8 @@ def sharing_check(bin, work, port, s3):
     q("DROP TABLE pay")
 
     # A table shared without its history, publishing no Delta (step 14, 12-05): served from its record when the recipient
-    # asks, with no `_delta_log` written; its deleted rows as deletion vectors (Delta's form); one version until it changes.
+    # asks, with no `_delta_log` written (nor for sales.orders, shared WITH HISTORY: its stamps tell its versions); its
+    # deleted rows as deletion vectors (Delta's form); one version until it changes.
     q("CREATE TABLE plain (id BIGINT, v VARCHAR)")
     q("INSERT INTO plain SELECT x, 'v' || x FROM generate_series(1, 500) AS s(x)")
     tier()
@@ -204,7 +212,7 @@ def sharing_check(bin, work, port, s3):
     checks["a table shared without its history: served from its record as asked, no Delta log written; deleted rows as deletion vectors; one version until it changes"] = \
         frame(first[["id", "v"]]) == [(x, f"v{x}") for x in range(1, 501)] and frame(later[["id", "v"]]) == rows("SELECT id, v FROM plain") \
         and len(later) == 400 and pv[0] == pv[1] > 0 and pv2 not in (pv[0], -1) and st_pp == 400 and "deleted rows" in pp_said \
-        and st_old == 400 and "history" in old_said and not any("plain" in d for d in logged) and (s3 or any("orders" in d for d in logged))
+        and st_old == 400 and "history" in old_said and not any("plain" in d or "orders" in d for d in logged)
     q("ALTER SHARE acme REMOVE TABLE plain")
     q("DROP TABLE plain")
 
