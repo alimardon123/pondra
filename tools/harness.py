@@ -20004,7 +20004,7 @@ def begin():
         unset == {"insert": ("23502", 0), "update": ("23502", 0), "keyed": ("23502", 0)}
     a.kill(); b.kill()
     ok = all(checks.values())
-    print(json.dumps({"begin": checks, "ok": ok, "info": {"transfers": done[0], "retried": retried[0], "errors": errors[:3], "codes": codes, "status": status, "refused": refused, "errs": errs, "many": many, "keyed": keyed, "unset": unset, "t11": info.get("t11")}}, indent=1, default=str))
+    print(json.dumps({"begin": checks, "ok": ok, "info": {"transfers": done[0], "retried": retried[0], "errors": errors[:3], "codes": codes, "status": status, "refused": refused, "errs": errs, "many": many, "keyed": keyed, "unset": unset, "t10": info.get("t10"), "t11": info.get("t11")}}, indent=1, default=str))
     if not ok:
         sys.exit(1)
 

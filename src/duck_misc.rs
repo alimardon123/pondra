@@ -2,10 +2,10 @@
 //! (`unbin` its other name) and `to_binary` (bits), `error(msg)` (Postgres's RAISE, SQLSTATE P0001), `bar(x, min, max[, width])`
 //! (a text bar) and `map_concat(m1, m2, …)`. A NULL in gives a NULL out. The names Pondra's SQL can say exactly are rewrites (`dialect_fns::call`).
 use crate::codes::{coded, for_datafusion};
-use datafusion::arrow::array::{new_empty_array, new_null_array, Array, ArrayRef, AsArray, BinaryArray, Float64Array, Int64Array, MapArray, StringArray, StructArray};
+use datafusion::arrow::array::{new_empty_array, new_null_array, Array, ArrayRef, AsArray, BinaryArray, MapArray, PrimitiveArray, StringArray, StructArray};
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Float64Type, Int64Type};
+use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type, UInt64Type, UInt8Type};
 use datafusion::common::{plan_err, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
@@ -60,8 +60,10 @@ impl ScalarUDFImpl for Misc {
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         Ok(match self.kind {
-            Kind::Divide if args.iter().all(whole) => DataType::Int64,
-            Kind::Divide => DataType::Float64,
+            Kind::Divide => match args {
+                [a, b] => divide_type(a, b)?,
+                _ => return plan_err!("divide takes two arguments"),
+            },
             Kind::FromBinary => DataType::Binary,
             Kind::ToBinary | Kind::Bar => DataType::Utf8,
             Kind::Error => DataType::Null,
@@ -97,38 +99,94 @@ fn answer(out: ArrayRef, args: &[ColumnarValue]) -> Result<ColumnarValue> {
     }
 }
 
-fn whole(t: &DataType) -> bool {
-    matches!(t, DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64)
+/// The type of `divide(a, b)`: DuckDB's common type of the two. A DOUBLE with anything is a DOUBLE, a FLOAT with the rest a
+/// FLOAT, a DECIMAL a DOUBLE; two whole numbers of one signedness are the wider, and of mixed signedness the signed one when
+/// it is wider than the unsigned, else a BIGINT (a HUGEINT over an unsigned 64-bit, which Pondra has no type for: refused).
+fn divide_type(a: &DataType, b: &DataType) -> Result<DataType> {
+    if [a, b].contains(&&DataType::Float64) {
+        return Ok(DataType::Float64);
+    }
+    if [a, b].contains(&&DataType::Float32) {
+        return Ok(DataType::Float32);
+    }
+    let (Some((bits_a, signed_a)), Some((bits_b, signed_b))) = (whole(a), whole(b)) else { return Ok(DataType::Float64) };
+    Ok(match (signed_a, signed_b) {
+        (true, true) | (false, false) => int_type(bits_a.max(bits_b), signed_a),
+        _ => {
+            let (signed_bits, unsigned_bits) = if signed_a { (bits_a, bits_b) } else { (bits_b, bits_a) };
+            if signed_bits > unsigned_bits {
+                int_type(signed_bits, true)
+            } else if unsigned_bits == 64 {
+                return plan_err!("divide of {a} and {b} is a HUGEINT, which Pondra does not have");
+            } else {
+                DataType::Int64
+            }
+        }
+    })
 }
 
-/// `divide(a, b)`: whole numbers divided give a whole number, truncated as DuckDB's; otherwise a DOUBLE. A zero divisor is refused (22012).
+/// A whole number type's width in bits and whether it is signed (None for any other type).
+fn whole(t: &DataType) -> Option<(u32, bool)> {
+    Some(match t {
+        DataType::Int8 => (8, true),
+        DataType::Int16 => (16, true),
+        DataType::Int32 => (32, true),
+        DataType::Int64 => (64, true),
+        DataType::UInt8 => (8, false),
+        DataType::UInt16 => (16, false),
+        DataType::UInt32 => (32, false),
+        DataType::UInt64 => (64, false),
+        _ => return None,
+    })
+}
+
+/// The whole number type of a width and signedness (64 bits for any width past 32).
+fn int_type(bits: u32, signed: bool) -> DataType {
+    match (bits, signed) {
+        (8, true) => DataType::Int8,
+        (16, true) => DataType::Int16,
+        (32, true) => DataType::Int32,
+        (_, true) => DataType::Int64,
+        (8, false) => DataType::UInt8,
+        (16, false) => DataType::UInt16,
+        (32, false) => DataType::UInt32,
+        (_, false) => DataType::UInt64,
+    }
+}
+
+/// `divide(a, b)`: the quotient in `ty` (see `divide_type`), a whole one truncated as DuckDB's. A zero divisor under a
+/// value is refused (22012), a NULL on either side is a NULL.
 fn divide(columns: &[ArrayRef], ty: &DataType) -> Result<ArrayRef> {
     let (a, b) = (cast(&columns[0], ty)?, cast(&columns[1], ty)?);
-    let out: ArrayRef = match ty {
-        DataType::Int64 => {
-            let mut out = Vec::with_capacity(a.len());
-            for (x, y) in a.as_primitive::<Int64Type>().iter().zip(b.as_primitive::<Int64Type>().iter()) {
-                match (x, y) {
-                    (Some(_), Some(0)) => return Err(for_datafusion(coded("22012", "Division by zero"))),
-                    (Some(x), Some(y)) => out.push(Some(x.checked_div(y).ok_or_else(|| for_datafusion(coded("22003", "integer out of range")))?)),
-                    _ => out.push(None),
-                }
-            }
-            Arc::new(Int64Array::from(out))
-        }
-        _ => {
-            let mut out = Vec::with_capacity(a.len());
-            for (x, y) in a.as_primitive::<Float64Type>().iter().zip(b.as_primitive::<Float64Type>().iter()) {
-                match (x, y) {
-                    (Some(_), Some(y)) if y == 0.0 => return Err(for_datafusion(coded("22012", "Division by zero"))),
-                    (Some(x), Some(y)) => out.push(Some(x / y)),
-                    _ => out.push(None),
-                }
-            }
-            Arc::new(Float64Array::from(out))
-        }
-    };
-    Ok(out)
+    match ty {
+        DataType::Int8 => quotients::<Int8Type>(&a, &b, i8::checked_div),
+        DataType::Int16 => quotients::<Int16Type>(&a, &b, i16::checked_div),
+        DataType::Int32 => quotients::<Int32Type>(&a, &b, i32::checked_div),
+        DataType::Int64 => quotients::<Int64Type>(&a, &b, i64::checked_div),
+        DataType::UInt8 => quotients::<UInt8Type>(&a, &b, u8::checked_div),
+        DataType::UInt16 => quotients::<UInt16Type>(&a, &b, u16::checked_div),
+        DataType::UInt32 => quotients::<UInt32Type>(&a, &b, u32::checked_div),
+        DataType::UInt64 => quotients::<UInt64Type>(&a, &b, u64::checked_div),
+        DataType::Float32 => quotients::<Float32Type>(&a, &b, |x, y| Some(x / y)),
+        _ => quotients::<Float64Type>(&a, &b, |x, y| Some(x / y)),
+    }
+}
+
+/// Each pair of `a` and `b`'s values divided by `div` (None where it overflows): a zero divisor is refused (22012), where
+/// the dividend is there to divide.
+fn quotients<T: ArrowPrimitiveType>(a: &ArrayRef, b: &ArrayRef, div: fn(T::Native, T::Native) -> Option<T::Native>) -> Result<ArrayRef>
+where
+    T::Native: Default + PartialEq,
+{
+    let mut out: Vec<Option<T::Native>> = Vec::with_capacity(a.len());
+    for (x, y) in a.as_primitive::<T>().iter().zip(b.as_primitive::<T>().iter()) {
+        out.push(match (x, y) {
+            (Some(_), Some(y)) if y == T::Native::default() => return Err(for_datafusion(coded("22012", "Division by zero"))),
+            (Some(x), Some(y)) => Some(div(x, y).ok_or_else(|| for_datafusion(coded("22003", "integer out of range")))?),
+            _ => None,
+        });
+    }
+    Ok(Arc::new(out.into_iter().collect::<PrimitiveArray<T>>()))
 }
 
 /// The bytes of a string of 0s and 1s, eight digits to a byte, the last byte the string's last eight (the first padded with 0s).
@@ -276,6 +334,15 @@ mod tests {
     async fn divide_is_whole_for_whole_numbers_and_a_double_otherwise() {
         assert!(shown("SELECT divide(7, 2) AS a, divide(-7, 2) AS b, divide(7.5, 2) AS c").await.unwrap().contains("| 3 | -3 | 3.75 |"));
         assert!(shown("SELECT divide(7, 0) AS a").await.is_err());
+        // (DuckDB 2.0: the arguments' common type; SMALLINT / SMALLINT is a SMALLINT, SMALLINT / UINTEGER a BIGINT. The UINTEGER
+        // is arrow_cast's here: this session reads SQL without the server's names for types)
+        assert!(shown("SELECT divide(CAST(7 AS SMALLINT), CAST(2 AS SMALLINT)) AS a, arrow_typeof(divide(CAST(7 AS SMALLINT), CAST(2 AS SMALLINT))) AS t").await.unwrap().contains("| 3 | Int16 |"));
+        assert!(shown("SELECT divide(CAST(7 AS SMALLINT), arrow_cast(2, 'UInt32')) AS a, arrow_typeof(divide(CAST(7 AS SMALLINT), arrow_cast(2, 'UInt32'))) AS t").await.unwrap().contains("| 3 | Int64 |"));
+        assert!(shown("SELECT divide(CAST(7 AS FLOAT), CAST(2 AS FLOAT)) AS a, arrow_typeof(divide(CAST(7 AS FLOAT), CAST(2 AS FLOAT))) AS t").await.unwrap().contains("| 3.5 | Float32 |"));
+        assert!(shown("SELECT divide(CAST(7 AS INTEGER), CAST(2 AS DOUBLE)) AS a, arrow_typeof(divide(CAST(7 AS INTEGER), CAST(2 AS DOUBLE))) AS t").await.unwrap().contains("| 3.5 | Float64 |"));
+        assert!(shown("SELECT divide(CAST(NULL AS SMALLINT), CAST(2 AS SMALLINT)) AS a, arrow_typeof(divide(CAST(NULL AS SMALLINT), CAST(2 AS SMALLINT))) AS t").await.unwrap().contains("| Int16 |"));
+        assert!(shown("SELECT divide(CAST(NULL AS INTEGER), 0) AS a").await.unwrap().contains("|   |"));
+        assert!(shown("SELECT divide(CAST(7 AS SMALLINT), CAST(0 AS SMALLINT)) AS a").await.is_err());
     }
 
     #[tokio::test]
