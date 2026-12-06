@@ -116,9 +116,18 @@ cursors engine
 ddl engine
 defaults engine
 dialect_fns engine
+duck_dates engine
+duck_structs engine
+duck_math engine
+duck_aggs engine
+duck_lists engine
+duck_list_aggs engine
+duck_misc engine
 duck_types engine
 dialect_stmts engine
+quantiles engine
 diff engine
+duck_names engine
 redirect engine
 diff_steps engine
 divide engine
@@ -174,6 +183,7 @@ multiply engine
 once engine
 one_row engine
 oom engine
+checked engine
 optimize engine
 or_ranges engine
 page_records engine
@@ -279,6 +289,7 @@ pg_copy extensions:postgres
 pg_formats extensions:postgres
 pg_functions extensions:postgres
 pg_column_types extensions:postgres
+duck_json extensions:postgres
 pg_json extensions:postgres
 pg_json_edit extensions:postgres
 pg_json_make extensions:postgres

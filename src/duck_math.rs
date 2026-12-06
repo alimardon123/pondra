@@ -1,0 +1,631 @@
+//! DuckDB's math, path and uuid functions that Pondra's session names otherwise or doesn't have: `ceil` (`ceiling`) and
+//! `floor` whole for a DECIMAL, the other names of `lcm` and `gcd`; `lgamma`, `gamma`, `nextafter`, `signbit`, `round_even` (`roundbankers`); `md5_number_lower`,
+//! `md5_number_upper`, `regexp_escape`, `parse_formatted_bytes`; `path_join` and the `parse_path` family; `uuid_extract_version`
+//! and `uuid_extract_timestamp`; `normalized_interval`.
+use datafusion::arrow::array::{new_empty_array, ArrayRef, AsArray};
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, IntervalMonthDayNano, IntervalUnit, TimeUnit};
+use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
+use datafusion::execution::FunctionRegistry;
+use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
+use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
+use datafusion::prelude::SessionContext;
+use md5::{Digest, Md5};
+use std::sync::Arc;
+
+/// The functions of this module, in a session (and the other names of DataFusion's `lcm` and `gcd`, and its `ceil` and `floor`
+/// made whole for a DECIMAL: `Whole`).
+pub fn register(ctx: &SessionContext) {
+    for (name, alias) in [("lcm", "least_common_multiple"), ("gcd", "greatest_common_divisor")] {
+        if let Ok(f) = ctx.udf(name) {
+            ctx.register_udf((*f).clone().with_aliases([alias]));
+        }
+    }
+    for (name, up, aliases) in [("ceil", true, vec!["ceiling".to_string()]), ("floor", false, vec![])] {
+        if let Ok(inner) = ctx.udf(name) {
+            let signature = Signature::user_defined(inner.signature().volatility);
+            ctx.register_udf(ScalarUDF::new_from_impl(Whole { inner, up, signature, aliases }));
+        }
+    }
+    ctx.register_udf(ScalarUDF::new_from_impl(Gamma { log: false, signature: Signature::numeric(1, Volatility::Immutable) }));
+    ctx.register_udf(ScalarUDF::new_from_impl(Gamma { log: true, signature: Signature::numeric(1, Volatility::Immutable) }));
+    ctx.register_udf(ScalarUDF::new_from_impl(NextAfter(Signature::user_defined(Volatility::Immutable))));
+    ctx.register_udf(ScalarUDF::new_from_impl(SignBit(Signature::numeric(1, Volatility::Immutable))));
+    ctx.register_udf(ScalarUDF::new_from_impl(RoundEven(Signature::any(2, Volatility::Immutable))).with_aliases(["roundbankers"]));
+    for upper in [false, true] {
+        ctx.register_udf(ScalarUDF::new_from_impl(Md5Number { upper, signature: Signature::string(1, Volatility::Immutable) }));
+    }
+    ctx.register_udf(ScalarUDF::new_from_impl(RegexpEscape(Signature::string(1, Volatility::Immutable))));
+    ctx.register_udf(ScalarUDF::new_from_impl(FormattedBytes(Signature::string(1, Volatility::Immutable))));
+    ctx.register_udf(ScalarUDF::new_from_impl(PathJoin(Signature::variadic(vec![DataType::Utf8], Volatility::Immutable))));
+    for (part, most) in [(Part::Parts, 2), (Part::Dirname, 2), (Part::Dirpath, 2), (Part::Filename, 3)] {
+        ctx.register_udf(ScalarUDF::new_from_impl(ParsePath { part, signature: arity(1..=most) }));
+    }
+    for timestamp in [false, true] {
+        ctx.register_udf(ScalarUDF::new_from_impl(UuidOf { timestamp, signature: Signature::string(1, Volatility::Immutable) }));
+    }
+    ctx.register_udf(ScalarUDF::new_from_impl(NormalizedInterval(Signature::any(1, Volatility::Immutable))));
+}
+
+/// One row at a time: each argument cast to its type in `types` (one per argument), `f` of the row's values, and NULL where
+/// any of the first `nulls` arguments is NULL. A call of scalars answers a scalar.
+fn per_row(args: &ScalarFunctionArgs, types: &[DataType], ret: &DataType, nulls: usize, f: impl Fn(&[ScalarValue]) -> Result<ScalarValue>) -> Result<ColumnarValue> {
+    let cols = args.args.iter().zip(types).map(|(a, t)| a.cast_to(t, None)?.into_array(args.number_rows)).collect::<Result<Vec<ArrayRef>>>()?;
+    let mut out = Vec::with_capacity(args.number_rows);
+    for i in 0..args.number_rows {
+        let row = cols.iter().map(|c| ScalarValue::try_from_array(c, i)).collect::<Result<Vec<_>>>()?;
+        out.push(if row[..nulls].iter().any(|v| v.is_null()) { ScalarValue::try_from(ret)? } else { f(&row)? });
+    }
+    let arr = if out.is_empty() { new_empty_array(ret) } else { ScalarValue::iter_to_array(out)? };
+    Ok(match args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_))) {
+        true => ColumnarValue::Scalar(ScalarValue::try_from_array(&arr, 0)?),
+        false => ColumnarValue::Array(arr),
+    })
+}
+
+/// The text of the row's `i`th value (`""` for a NULL or no value, which a function reads as its default).
+fn text(v: &[ScalarValue], i: usize) -> &str {
+    match v.get(i) {
+        Some(ScalarValue::Utf8(Some(s))) => s.as_str(),
+        _ => "",
+    }
+}
+
+/// The DOUBLE of the row's value, which `per_row` has cast to one.
+fn float(v: &ScalarValue) -> f64 {
+    match v {
+        ScalarValue::Float64(Some(x)) => *x,
+        _ => f64::NAN,
+    }
+}
+
+fn refused(code: &'static str, why: impl Into<String>) -> DataFusionError { crate::codes::for_datafusion(crate::codes::coded(code, why)) }
+
+fn arity(most: std::ops::RangeInclusive<usize>) -> Signature { Signature::one_of(most.map(TypeSignature::Any).collect(), Volatility::Immutable) }
+
+/// `gamma(x)` and `lgamma(x)`: Γ(x) and ln|Γ(x)|, as C's `tgamma` and `lgamma` (DuckDB's too).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Gamma {
+    log: bool,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Gamma {
+    fn name(&self) -> &str { if self.log { "lgamma" } else { "gamma" } }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Float64) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        per_row(&args, &[DataType::Float64], &DataType::Float64, 1, |v| {
+            let x = float(&v[0]);
+            Ok(ScalarValue::Float64(Some(if self.log { libm::lgamma(x) } else { libm::tgamma(x) })))
+        })
+    }
+}
+
+/// `nextafter(x, y)`: the next float after `x` toward `y`, a FLOAT when `x` is one and `y` is a FLOAT or a whole number.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct NextAfter(Signature);
+
+impl ScalarUDFImpl for NextAfter {
+    fn name(&self) -> &str { "nextafter" }
+    fn signature(&self) -> &Signature { &self.0 }
+    /// Both FLOAT where one is and the other is a FLOAT, a whole number or NULL; else both DOUBLE (a DECIMAL, a NULL and a
+    /// text as DuckDB 2.0 takes them: `nextafter(NULL, 1.0)` is a NULL DOUBLE, `nextafter('1.5', 2)` a DOUBLE).
+    fn coerce_types(&self, args: &[DataType]) -> Result<Vec<DataType>> {
+        if args.len() != 2 {
+            return plan_err!("nextafter takes two numbers");
+        }
+        let narrow = |t: &DataType| *t == DataType::Float32 || t.is_integer() || t.is_null();
+        let single = args.contains(&DataType::Float32) && args.iter().all(narrow);
+        Ok(vec![if single { DataType::Float32 } else { DataType::Float64 }; 2])
+    }
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        Ok(if args[0] == DataType::Float32 { DataType::Float32 } else { DataType::Float64 })
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ret = args.return_field.data_type().clone();
+        let single = ret == DataType::Float32;
+        per_row(&args, &[DataType::Float64, DataType::Float64], &ret, 2, |v| {
+            let (x, y) = (float(&v[0]), float(&v[1]));
+            let r = if single { libm::nextafterf(x as f32, y as f32) as f64 } else { libm::nextafter(x, y) };
+            ScalarValue::Float64(Some(r)).cast_to(&ret)
+        })
+    }
+}
+
+/// `ceil(x)` (`ceiling`) and `floor(x)`: DataFusion's, but a DECIMAL(p, s) answers a DECIMAL(p, 0), as DuckDB 2.0's and
+/// Postgres's do: `ceil(1.2)` is 2, not 2.0, and `ceil(0.5)` is 1 (DataFusion's kept the scale, so 1.0 overflowed DECIMAL(1, 1)).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Whole {
+    inner: Arc<ScalarUDF>,
+    up: bool,
+    signature: Signature,
+    aliases: Vec<String>,
+}
+
+impl ScalarUDFImpl for Whole {
+    fn name(&self) -> &str { self.inner.name() }
+    fn aliases(&self) -> &[String] { &self.aliases }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn documentation(&self) -> Option<&datafusion::logical_expr::Documentation> { self.inner.documentation() }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        let fields: Vec<FieldRef> = types.iter().map(|t| Arc::new(Field::new("x", t.clone(), true))).collect();
+        Ok(fields_with_udf(&fields, self.inner.as_ref())?.iter().map(|f| f.data_type().clone()).collect())
+    }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        match types {
+            [DataType::Decimal128(p, s)] if *s > 0 => Ok(DataType::Decimal128(*p, 0)),
+            _ => self.inner.return_type(types),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let DataType::Decimal128(p, s) = args.args[0].data_type() else { return self.inner.invoke_with_args(args) };
+        if s <= 0 {
+            return self.inner.invoke_with_args(args);
+        }
+        let (f, up) = (10i128.pow(s as u32), self.up);
+        let whole = |v: i128| v / f + match v % f { r if up && r > 0 => 1, r if !up && r < 0 => -1, _ => 0 };
+        Ok(match &args.args[0] {
+            ColumnarValue::Scalar(v) => ColumnarValue::Scalar(match v {
+                ScalarValue::Decimal128(v, ..) => ScalarValue::Decimal128(v.map(whole), p, 0),
+                _ => return exec_err!("{}: a DECIMAL that isn't one", self.name()),
+            }),
+            ColumnarValue::Array(a) => {
+                let out = a.as_primitive::<Decimal128Type>().unary::<_, Decimal128Type>(whole).with_precision_and_scale(p, 0)?;
+                ColumnarValue::Array(Arc::new(out))
+            }
+        })
+    }
+}
+
+/// `signbit(x)`: whether the sign bit of `x` is set (a DECIMAL's zero is positive, as its digits are).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SignBit(Signature);
+
+impl ScalarUDFImpl for SignBit {
+    fn name(&self) -> &str { "signbit" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Boolean) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        per_row(&args, &[DataType::Float64], &DataType::Boolean, 1, |v| Ok(ScalarValue::Boolean(Some(float(&v[0]).is_sign_negative()))))
+    }
+}
+
+/// `round_even(x, n)` and `roundbankers(x, n)`: `x` rounded to `n` places, a half to the even neighbour. A DECIMAL keeps its
+/// precision and takes `n` as its scale (at most its own); any other number answers its own type.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct RoundEven(Signature);
+
+impl ScalarUDFImpl for RoundEven {
+    fn name(&self) -> &str { "round_even" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { exec_err!("round_even's type depends on its places") }
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [x, n] = args.arg_fields else { return plan_err!("round_even takes a number and its places: round_even(x, n)") };
+        if !(n.data_type().is_integer() || *n.data_type() == DataType::Null) {
+            return plan_err!("round_even's places are a whole number, not {}", n.data_type());
+        }
+        let t = match x.data_type() {
+            DataType::Decimal128(p, s) => {
+                let places = match args.scalar_arguments.get(1) {
+                    Some(Some(ScalarValue::Int64(Some(k)))) => Some(*k),
+                    Some(Some(ScalarValue::Int32(Some(k)))) => Some(i64::from(*k)),
+                    _ => None,
+                };
+                DataType::Decimal128(*p, places.map_or(*s, |k| k.max(0).min(i64::from(*s)) as i8))
+            }
+            DataType::Null => DataType::Float64,
+            t if t.is_numeric() => t.clone(),
+            t => return plan_err!("round_even takes a number, not {t}"),
+        };
+        Ok(Arc::new(Field::new("round_even", t, true)))
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ret = args.return_field.data_type().clone();
+        if let (DataType::Decimal128(_, s), DataType::Decimal128(p, out)) = (args.args[0].data_type(), ret.clone()) {
+            return per_row(&args, &[DataType::Decimal128(p, s), DataType::Int64], &ret, 2, |v| {
+                let (ScalarValue::Decimal128(Some(x), ..), ScalarValue::Int64(Some(n))) = (&v[0], &v[1]) else { return ScalarValue::try_from(&ret) };
+                Ok(ScalarValue::Decimal128(Some(round_decimal(*x, s, *n, out)?), p, out))
+            });
+        }
+        per_row(&args, &[DataType::Float64, DataType::Int64], &ret, 2, |v| {
+            let (ScalarValue::Float64(Some(x)), ScalarValue::Int64(Some(n))) = (&v[0], &v[1]) else { return ScalarValue::try_from(&ret) };
+            ScalarValue::Float64(Some(round_float(*x, *n))).cast_to(&ret)
+        })
+    }
+}
+
+/// A DECIMAL's raw digits `x` at scale `s`, rounded to `n` places and written at scale `out` (at most `s`, and `n`'s own
+/// scale when `n` is in range).
+fn round_decimal(x: i128, s: i8, n: i64, out: i8) -> Result<i128> {
+    let (n, s) = (n.clamp(-40, 40), i64::from(s)); // (a place past 38 digits rounds every DECIMAL to 0, or keeps it)
+    let (raw, at) = if n >= s {
+        (x, s)
+    } else if n >= 0 {
+        (half_even(x, (s - n) as u32), n)
+    } else {
+        (half_even(x, (s - n) as u32) * 10i128.checked_pow((-n) as u32).unwrap_or(0), 0)
+    };
+    raw.checked_mul(10i128.pow((i64::from(out) - at) as u32)).ok_or_else(|| DataFusionError::Execution("round_even: the result is past a DECIMAL(38)".into()))
+}
+
+/// `x` divided by 10^`drop`, rounded half to the even neighbour (0 once 10^`drop` is past 38 digits).
+fn half_even(x: i128, drop: u32) -> i128 {
+    let Some(d) = 10u128.checked_pow(drop) else { return 0 };
+    let (a, r) = (x.unsigned_abs() / d, x.unsigned_abs() % d);
+    let q = (a + u128::from(r > d - r || (r == d - r && a % 2 == 1))) as i128;
+    if x < 0 { -q } else { q }
+}
+
+/// `x` rounded to `n` places as DuckDB rounds a DOUBLE: `x` times 10^`n`, rounded half to even, and divided back. A place
+/// past a DOUBLE's range keeps `x` on the right of the point, and rounds `x` to 0 on the left.
+fn round_float(x: f64, n: i64) -> f64 {
+    if n >= 0 {
+        let p = 10f64.powi(n.min(400) as i32);
+        let y = x * p;
+        if y.is_finite() { y.round_ties_even() / p } else { x }
+    } else {
+        let q = 10f64.powi(n.unsigned_abs().min(400) as i32);
+        let r = (x / q).round_ties_even();
+        if q.is_finite() { r * q } else { r * 0.0 }
+    }
+}
+
+/// `md5_number_lower(s)` and `md5_number_upper(s)`: the last and the first 8 bytes of md5(s), each read little-endian, as the
+/// UBIGINTs DuckDB makes of them (its md5_number, a 128-bit number, has no Pondra type).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Md5Number {
+    upper: bool,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Md5Number {
+    fn name(&self) -> &str { if self.upper { "md5_number_upper" } else { "md5_number_lower" } }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::UInt64) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        per_row(&args, &[DataType::Utf8], &DataType::UInt64, 1, |v| {
+            let digest = Md5::digest(text(v, 0).as_bytes());
+            let half = if self.upper { &digest.as_slice()[..8] } else { &digest.as_slice()[8..] };
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(half);
+            Ok(ScalarValue::UInt64(Some(u64::from_le_bytes(bytes))))
+        })
+    }
+}
+
+/// `regexp_escape(s)`: `s` with a `\` before each ASCII character but a letter, a digit and `_`, as DuckDB writes it.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct RegexpEscape(Signature);
+
+impl ScalarUDFImpl for RegexpEscape {
+    fn name(&self) -> &str { "regexp_escape" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        per_row(&args, &[DataType::Utf8], &DataType::Utf8, 1, |v| {
+            let mut out = String::new();
+            for c in text(v, 0).chars() {
+                if c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_' {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            Ok(ScalarValue::Utf8(Some(out)))
+        })
+    }
+}
+
+/// `parse_formatted_bytes(s)`: the bytes a size stands for, read as DuckDB reads a memory limit: a number, then a unit (the
+/// next word; `k`, `kb`, `kilobyte(s)` are 1000s, `kib` 1024s, `b`, `byte(s)` bytes), the number truncated to whole bytes.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct FormattedBytes(Signature);
+
+impl ScalarUDFImpl for FormattedBytes {
+    fn name(&self) -> &str { "parse_formatted_bytes" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::UInt64) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        per_row(&args, &[DataType::Utf8], &DataType::UInt64, 1, |v| Ok(ScalarValue::UInt64(Some(formatted_bytes(text(v, 0))?))))
+    }
+}
+
+fn formatted_bytes(s: &str) -> Result<u64> {
+    let s = s.trim_start();
+    let end = s.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '-'))).unwrap_or(s.len());
+    if end == 0 {
+        return Err(refused("22023", "Memory must have a number (e.g. 1GB)"));
+    }
+    let value: f64 = s[..end].parse().map_err(|_| refused("22023", format!("Invalid memory limit: '{}'", &s[..end])))?;
+    if value < 0.0 {
+        return Err(refused("22023", "Memory cannot be negative"));
+    }
+    let unit = s[end..].split_whitespace().next().unwrap_or("").to_lowercase();
+    let scale = match unit.as_str() {
+        "b" | "byte" | "bytes" => 1.0,
+        "k" | "kb" | "kilobyte" | "kilobytes" => 1e3,
+        "kib" => 1024.0,
+        "m" | "mb" | "megabyte" | "megabytes" => 1e6,
+        "mib" => 1048576.0,
+        "g" | "gb" | "gigabyte" | "gigabytes" => 1e9,
+        "gib" => 1073741824.0,
+        "t" | "tb" | "terabyte" | "terabytes" => 1e12,
+        "tib" => 1099511627776.0,
+        _ => return Err(refused("22023", format!("Unknown unit for memory: '{unit}' (expected: KB, MB, GB, TB for 1000^i units or KiB, MiB, GiB, TiB for 1024^i units)"))),
+    };
+    let bytes = value * scale;
+    if bytes < 18446744073709551616.0 { Ok(bytes as u64) } else { Err(refused("22003", "Memory value out of range: value is too large")) }
+}
+
+/// `path_join(part, …)`: the parts joined with `/`. Each part is cut at either separator, its `.`s and empty pieces dropped,
+/// and its `..` takes back the piece before it (none, for a root). A root (a leading separator) is the first part's only.
+/// A trailing separator on the last part is kept. A later part that starts with a separator is refused.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PathJoin(Signature);
+
+impl ScalarUDFImpl for PathJoin {
+    fn name(&self) -> &str { "path_join" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let n = args.args.len();
+        per_row(&args, &vec![DataType::Utf8; n], &DataType::Utf8, n, |v| {
+            let pieces: Vec<&str> = (0..v.len()).map(|i| text(v, i)).collect();
+            let root = pieces.first().is_some_and(|p| p.starts_with(['/', '\\']));
+            let mut out: Vec<&str> = Vec::new();
+            for (i, p) in pieces.iter().enumerate() {
+                if i > 0 && p.starts_with(['/', '\\']) {
+                    let so_far = if out.is_empty() { ".".to_string() } else { out.join("/") };
+                    return exec_err!("Path: cannot join incompatible paths: \"{p}\" onto \"{so_far}\"");
+                }
+                for c in p.split(['/', '\\']).filter(|c| !c.is_empty() && *c != ".") {
+                    let last = out.last().copied();
+                    match (c, last) {
+                        ("..", Some(l)) if l != ".." => {
+                            out.pop();
+                        }
+                        ("..", None) if root => {}
+                        _ => out.push(c),
+                    }
+                }
+            }
+            let mut s = String::new();
+            if root {
+                s.push('/');
+            }
+            s.push_str(&out.join("/"));
+            if !out.is_empty() && pieces.last().is_some_and(|l| l.ends_with(['/', '\\'])) {
+                s.push('/');
+            }
+            Ok(ScalarValue::Utf8(Some(if s.is_empty() { ".".to_string() } else { s })))
+        })
+    }
+}
+
+/// Which of `parse_path`'s family a function is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Part {
+    Parts,
+    Dirname,
+    Dirpath,
+    Filename,
+}
+
+/// `parse_path(p[, sep])`, `parse_dirname`, `parse_dirpath` and `parse_filename(p[, trim[, sep]])`: a path's parts (a list),
+/// its top directory, its directory path, or its file name (without its extension when `trim`), cut at the separators `sep`
+/// names.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ParsePath {
+    part: Part,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for ParsePath {
+    fn name(&self) -> &str {
+        match self.part {
+            Part::Parts => "parse_path",
+            Part::Dirname => "parse_dirname",
+            Part::Dirpath => "parse_dirpath",
+            Part::Filename => "parse_filename",
+        }
+    }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(match self.part {
+            Part::Parts => DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))),
+            _ => DataType::Utf8,
+        })
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let types = if self.part == Part::Filename { vec![DataType::Utf8, DataType::Boolean, DataType::Utf8] } else { vec![DataType::Utf8, DataType::Utf8] };
+        let sep = if self.part == Part::Filename { 2 } else { 1 };
+        let ret = self.return_type(&[])?;
+        per_row(&args, &types[..args.args.len()], &ret, 1, |v| {
+            let (p, seps) = (text(v, 0), separators(text(v, sep)));
+            Ok(match self.part {
+                Part::Parts => {
+                    let items: Vec<ScalarValue> = parts(p, seps).into_iter().map(|s| ScalarValue::Utf8(Some(s.to_string()))).collect();
+                    ScalarValue::List(ScalarValue::new_list(&items, &DataType::Utf8, true))
+                }
+                Part::Dirname => ScalarValue::Utf8(Some(dirname(p, seps).to_string())),
+                Part::Dirpath => ScalarValue::Utf8(Some(dirpath(p, seps).to_string())),
+                Part::Filename => ScalarValue::Utf8(Some(filename(p, seps, matches!(v.get(1), Some(ScalarValue::Boolean(Some(true))))).to_string())),
+            })
+        })
+    }
+}
+
+/// The separators a path is cut at: `system` and `forward_slash` name `/`, `backslash` names `\`, and any other name (or
+/// none, or NULL) is both.
+fn separators(name: &str) -> &'static [char] {
+    match name {
+        "system" | "forward_slash" => &['/'],
+        "backslash" => &['\\'],
+        _ => &['/', '\\'],
+    }
+}
+
+/// `p` cut at `seps`, its empty parts dropped; a leading separator is a part of its own (`/`).
+fn parts<'a>(p: &'a str, seps: &[char]) -> Vec<&'a str> {
+    let mut out: Vec<&str> = p.split(seps).filter(|x| !x.is_empty()).collect();
+    if p.starts_with(seps) {
+        out.insert(0, &p[..1]);
+    }
+    out
+}
+
+/// `p`'s top directory: its first part when a separator follows it (`/` when the path starts with one), else nothing.
+fn dirname<'a>(p: &'a str, seps: &[char]) -> &'a str {
+    match p.find(seps) {
+        Some(0) => &p[..1],
+        Some(i) => &p[..i],
+        None => "",
+    }
+}
+
+/// `p` without its file name: the text before its last separator (nothing when there is none).
+fn dirpath<'a>(p: &'a str, seps: &[char]) -> &'a str { p.rfind(seps).map_or("", |i| &p[..i]) }
+
+/// `p`'s file name: the text after its last separator, and without its extension (from its last `.`) when `trim`.
+fn filename<'a>(p: &'a str, seps: &[char], trim: bool) -> &'a str {
+    let name = p.rfind(seps).map_or(p, |i| &p[i + 1..]);
+    match name.rfind('.') {
+        Some(i) if trim => &name[..i],
+        _ => name,
+    }
+}
+
+/// `uuid_extract_version(u)`, its version, and `uuid_extract_timestamp(u)`, a version 7's time (its first 48 bits as
+/// milliseconds since 1970, read as a signed number). The version's digit is DuckDB's: a letter digit answers its code less
+/// `'0'`, so an `a` is 49.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct UuidOf {
+    timestamp: bool,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for UuidOf {
+    fn name(&self) -> &str { if self.timestamp { "uuid_extract_timestamp" } else { "uuid_extract_version" } }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(match self.timestamp {
+            true => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false => DataType::UInt32,
+        })
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ret = self.return_type(&[])?;
+        per_row(&args, &[DataType::Utf8], &ret, 1, |v| {
+            let s = text(v, 0);
+            let u = uuid::Uuid::parse_str(s).map_err(|_| refused("22P02", format!("Could not convert string '{s}' to UUID")))?;
+            let b = u.as_bytes();
+            let n = u32::from(b[6] >> 4);
+            let version = if n < 10 { n } else { n + 39 };
+            if !self.timestamp {
+                return Ok(ScalarValue::UInt32(Some(version)));
+            }
+            if version != 7 {
+                return Err(refused("22023", format!("Given UUID is with version {version}, not version 7.")));
+            }
+            let raw = b[..6].iter().fold(0u64, |acc, &x| acc << 8 | u64::from(x));
+            let ms = ((raw << 16) as i64) >> 16; // (the 48 bits, sign-extended as DuckDB reads them)
+            Ok(ScalarValue::TimestampMicrosecond(Some(ms * 1000), Some("UTC".into())))
+        })
+    }
+}
+
+/// `normalized_interval(i)`: `i` with its hours past 24 made days and its days past 30 made months, as DuckDB makes them
+/// (a day is 24 hours and a month 30 days; the carries are floored, so the time and the days stay non-negative).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct NormalizedInterval(Signature);
+
+impl ScalarUDFImpl for NormalizedInterval {
+    fn name(&self) -> &str { "normalized_interval" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        match args {
+            [DataType::Interval(_) | DataType::Null] => Ok(DataType::Interval(IntervalUnit::MonthDayNano)),
+            _ => plan_err!("normalized_interval takes an INTERVAL"),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ret = DataType::Interval(IntervalUnit::MonthDayNano);
+        per_row(&args, &[ret.clone()], &ret, 1, |v| {
+            let ScalarValue::IntervalMonthDayNano(Some(i)) = &v[0] else { return ScalarValue::try_from(&ret) };
+            let day = 86_400_000_000_000i64;
+            let days = i64::from(i.days) + i.nanoseconds.div_euclid(day);
+            let months = i32::try_from(i64::from(i.months) + days.div_euclid(30)).map_err(|_| refused("22003", "normalized_interval: the months are past an INTERVAL's"))?;
+            Ok(ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(months, days.rem_euclid(30) as i32, i.nanoseconds.rem_euclid(day)))))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::Array;
+    use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::prelude::SessionConfig;
+    use std::sync::Arc;
+
+    /// Each column of `sql`'s one row as text (`NULL` for a NULL), or the error's words.
+    async fn row(sql: &str) -> Result<Vec<String>, String> {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let batches = crate::engine::sql(&ctx, sql).await.map_err(|e| format!("{e:#}"))?.collect().await.map_err(|e| format!("{e:#}"))?;
+        let b = &batches[0];
+        Ok(b.columns().iter().map(|c| if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() }).collect())
+    }
+
+    fn ok(s: &[&str]) -> Vec<String> { s.iter().map(|x| x.to_string()).collect() }
+
+    #[tokio::test]
+    async fn the_other_names_and_the_math() {
+        // (DuckDB 2.0: lcm(42, 57) 798, gcd(12, 18) 6, lgamma(2) 0.0, gamma(0) inf)
+        assert_eq!(row("SELECT ceiling(2.5) = ceil(2.5), least_common_multiple(42, 57), greatest_common_divisor(12, 18), lgamma(2) = 0.0, gamma(0) = CAST('Infinity' AS DOUBLE)").await.unwrap(), ok(&["true", "798", "6", "true", "true"]));
+        let gamma = row("SELECT gamma(5.5)").await.unwrap();
+        assert!((gamma[0].parse::<f64>().unwrap() - 52.34277778455352).abs() < 1e-9, "{gamma:?}");
+        assert_eq!(row("SELECT nextafter(1::float, 2::float), arrow_typeof(nextafter(1::float, 2::float)), signbit(-1.5), signbit(0.5::DOUBLE), signbit(NULL::DOUBLE)").await.unwrap(), ok(&["1.0000001", "Float32", "true", "false", "NULL"]));
+        // (DuckDB 2.0: a NULL or a DECIMAL beside a number is a DOUBLE's nextafter, a FLOAT beside a whole number a FLOAT's)
+        assert_eq!(row("SELECT nextafter(NULL, 1.0), nextafter(1.0, 2.0) > 1.0, arrow_typeof(nextafter(1.5, 2)), arrow_typeof(nextafter(1::float, 0)), arrow_typeof(nextafter(1::float, NULL))").await.unwrap(), ok(&["NULL", "true", "Float64", "Float32", "Float32"]));
+    }
+
+    #[tokio::test]
+    async fn ceil_and_floor_make_a_decimal_whole() {
+        // (DuckDB 2.0: ceil(1.2) 2 DECIMAL(2,0), ceil(0.5) 1, ceil(-0.5) 0, floor(-0.5) -1, ceil(99.99::DECIMAL(4,2)) 100 DECIMAL(4,0))
+        let sql = "SELECT CAST(ceil(1.2) AS VARCHAR), CAST(ceiling(0.5) AS VARCHAR), CAST(ceil(-0.5) AS VARCHAR), CAST(floor(-0.5) AS VARCHAR), \
+                   CAST(floor(1.7) AS VARCHAR), ceil(CAST(99.99 AS DECIMAL(4, 2))), arrow_typeof(ceil(CAST(99.99 AS DECIMAL(4, 2)))), \
+                   floor(CAST(-99.99 AS DECIMAL(4, 2))), ceil(1.5::DOUBLE), ceil(NULL), ceil(CAST(5 AS DECIMAL(4, 0)))";
+        assert_eq!(row(sql).await.unwrap(), ok(&["2", "1", "0", "-1", "1", "100", "Decimal128(4, 0)", "-100", "2.0", "NULL", "5"]));
+        let col = "SELECT ceil(x) AS c, floor(x) AS f FROM (VALUES (CAST(1.25 AS DECIMAL(5, 2))), (CAST(-1.25 AS DECIMAL(5, 2)))) v(x) ORDER BY c";
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let batches = crate::engine::sql(&ctx, col).await.unwrap().collect().await.unwrap();
+        let shown = datafusion::arrow::util::pretty::pretty_format_batches(&batches).unwrap().to_string();
+        assert!(shown.contains("| -1 | -2 |") && shown.contains("| 2  | 1  |"), "{shown}");
+        assert_eq!(row("SELECT round_even(24.5, 0) AS a, roundbankers(25.5, 0) AS b, round_even(2.345, 2) AS c, arrow_typeof(round_even(2.345, 2)) AS d, round_even(2.345::DOUBLE, 2) AS e, round_even(NULL::DOUBLE, 2) AS f").await.unwrap(), ok(&["24", "26", "2.34", "Decimal128(4, 2)", "2.35", "NULL"]));
+    }
+
+    #[tokio::test]
+    async fn the_bits_the_digests_and_the_escapes() {
+        assert_eq!(row("SELECT encode(unbin('0110'), 'hex'), encode(unbin('100000000'), 'hex'), unbin(NULL)").await.unwrap(), ok(&["06", "0100", "NULL"]));
+        let bad = row("SELECT unbin('012')").await.unwrap_err(); // (from_binary's other name, `duck_misc`)
+        assert!(bad.contains("'2' is not a binary digit"), "{bad}");
+        assert_eq!(row("SELECT md5_number_lower('abc'), md5_number_upper('abc'), md5_number_lower('')").await.unwrap(), ok(&["8250560606382298838", "12704604231530709392", "9098107892288553193"]));
+        assert_eq!(row("SELECT regexp_escape('https://duckdb.org'), regexp_escape('a_b é.')").await.unwrap(), ok(&["https\\:\\/\\/duckdb\\.org", "a_b\\ é\\."]));
+    }
+
+    #[tokio::test]
+    async fn sizes_and_paths_as_duckdb_reads_them() {
+        assert_eq!(row("SELECT parse_formatted_bytes('16 KiB'), parse_formatted_bytes('16 KB'), parse_formatted_bytes('1.5 KB'), parse_formatted_bytes('1 GiB'), parse_formatted_bytes(NULL)").await.unwrap(), ok(&["16384", "16000", "1500", "1073741824", "NULL"]));
+        assert!(row("SELECT parse_formatted_bytes('100')").await.unwrap_err().contains("Unknown unit for memory"));
+        assert!(row("SELECT parse_formatted_bytes('-1 KB')").await.unwrap_err().contains("Memory cannot be negative"));
+        assert_eq!(row("SELECT path_join('dir', 'subdir', 'file'), path_join('a/', '../b'), parse_dirname('path/to/file.csv'), parse_dirpath('path/to/file.csv'), parse_filename('path/to/file.csv'), parse_filename('path/to/file.csv', true)").await.unwrap(), ok(&["dir/subdir/file", "b", "path", "path/to", "file.csv", "file"]));
+        assert_eq!(row("SELECT parse_path('path/to/file.csv', 'system'), parse_filename('a\\b/c.txt', true, 'backslash'), parse_dirname('a\\b/c.txt', 'backslash')").await.unwrap(), ok(&["[path, to, file.csv]", "b/c", "a"]));
+        assert!(row("SELECT path_join('dir', '/file')").await.unwrap_err().contains("cannot join incompatible paths"));
+    }
+
+    #[tokio::test]
+    async fn uuids_and_intervals() {
+        assert_eq!(row("SELECT uuid_extract_version('019482e4-1441-7aad-8127-eec99573b0a0'), uuid_extract_version('019482e41441baad8127eec99573b0a0'), epoch_ms(uuid_extract_timestamp('019482e4-1441-7aad-8127-eec99573b0a0')), uuid_extract_version(NULL)").await.unwrap(), ok(&["7", "50", "1737362773057", "NULL"]));
+        assert!(row("SELECT uuid_extract_timestamp('4a9b9e2c-3f1e-4b8a-9c2d-1e2f3a4b5c6d')").await.unwrap_err().contains("Given UUID is with version 4, not version 7"));
+        assert_eq!(row("SELECT normalized_interval(INTERVAL '40 days') = INTERVAL '1 month 10 days', normalized_interval(INTERVAL '30 days') = INTERVAL '1 month', normalized_interval(CAST(NULL AS INTERVAL))").await.unwrap(), ok(&["true", "true", "NULL"]));
+    }
+}

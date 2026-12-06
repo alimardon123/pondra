@@ -50,7 +50,7 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     AFFIXES.iter().for_each(|&name| ctx.register_udf(ScalarUDF::new_from_impl(Affix::new(name))));
     [TryOp::Add, TryOp::Subtract, TryOp::Multiply, TryOp::Divide].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::new(op))); });
     [TryOp::Add, TryOp::Subtract, TryOp::Multiply].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::strict(op))); }); // (Spark's `+`, `-`, `*`)
-    ctx.register_udaf(super::sums::SparkSum::udaf()); // (Spark's `sum`, `sums.rs`)
+    ctx.register_udaf(super::sums::udaf()); // (Spark's `sum`, `sums.rs`)
     ctx.register_udaf(TryAvg::udaf());
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkArrayInsert::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkSequence::new(cap)));
@@ -128,7 +128,8 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["reverse", "decode", "encode", "validate_utf8", "try_validate_utf8", "conv"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`)
     names.extend(super::moments::MOMENTS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `moments::SparkMoment`)
     names.insert("product".into(), "spark_product".into()); // (and this: `moments::SparkProduct`)
-    names.insert("sum".into(), super::sums::NAME.into()); // (and this: `sums::SparkSum`)
+    names.insert("percentile_disc".into(), "spark_percentile_disc".into()); // (and this: a DOUBLE of a number, `quantiles`)
+    names.insert("sum".into(), super::sums::NAME.into()); // (and this: `sums`, `checked::sum` in Spark's words)
     names.extend(super::xpath::XPATHS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `xpath::SparkXPath`)
     names.extend(super::rules::names()); // (and Spark's functions that are Pondra's SQL around their arguments: `rules.rs`)
     names.extend(["from_xml", "schema_of_xml", "to_xml"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `xml`)

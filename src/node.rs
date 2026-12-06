@@ -2233,7 +2233,7 @@ mod tests {
     /// task made as its server makes one, `tasks::create`.)
     #[tokio::test]
     async fn the_dependency_records_say_what_a_scan_says() {
-        use crate::ddl::{lake_name, readers, readers_scanned};
+        use crate::ddl::{lake_name, readers, readers_scanned, refusing_readers};
         use serde_json::json as j;
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
@@ -2282,6 +2282,29 @@ mod tests {
             }
             assert_eq!(readers(&lake, "t").await.unwrap(), ["materialized view mv", "task feed"]);
             assert_eq!(readers(&lake, "u").await.unwrap(), ["view w"]);
+            for (step, sql) in [
+                ("a scheduled task", "CREATE TASK nightly SCHEDULE '5 minutes' AS SELECT count(*) FROM t"),
+                ("a function", "CREATE MACRO m(a) AS (SELECT count(*) FROM t)"),
+                ("an index", "CREATE INDEX ix_t ON t (x)"),
+                ("a share", "CREATE SHARE s"),
+                ("a table in a share", "ALTER SHARE s ADD TABLE t"),
+            ] {
+                run(sql.to_string()).await;
+                says(step).await;
+            }
+            assert_eq!(readers(&lake, "t").await.unwrap(), ["materialized view mv", "task feed", "task nightly", "function m", "index ix_t", "share s"]);
+            // (a DROP or an ALTER refuses for the views and streaming tasks only, as it did: the rest go with the table, or
+            // are M13b's to refuse)
+            assert_eq!(refusing_readers(&lake, "t").await.unwrap(), ["materialized view mv", "task feed"]);
+            run("CREATE TABLE plain (x BIGINT)".into()).await;
+            run("CREATE INDEX ix_plain ON plain (x)".into()).await;
+            run("CREATE MACRO m_plain(a) AS (SELECT count(*) FROM plain)".into()).await;
+            run("CREATE SHARE s_plain".into()).await;
+            run("ALTER SHARE s_plain ADD TABLE plain".into()).await;
+            run("DROP TABLE plain".into()).await; // (accepted with an index, a function and a share reading it, as before)
+            run("CREATE MACRO m_call(a) AS (a + 1)".into()).await;
+            run("CREATE VIEW calls_m AS SELECT m_call(1) AS y".into()).await;
+            run("DROP MACRO m_call".into()).await; // (a view calling it doesn't refuse the drop, as main lets it: M13b's to decide)
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })

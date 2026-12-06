@@ -1,0 +1,24 @@
+# DuckDB's regexp_extract with its options in the third place (the whole match), and with a list of names: a struct of
+# the groups by those names, each '' where nothing matches, NULL for a NULL text.
+query T
+SELECT regexp_extract('aaaBBBCC', '[A-Z][A-Z]', 'i')
+----
+aa
+
+query TTT
+SELECT r['y'], r['m'], r['d'] FROM (SELECT regexp_extract('2023-04-15', '(\d+)-(\d+)-(\d+)', ['y', 'm', 'd']) AS r)
+----
+2023 04 15
+
+query TT
+SELECT r['first_name'], r['last_name'] FROM (SELECT regexp_extract('John Doe', '([a-z]+) ([a-z]+)', ['first_name', 'last_name'], 'i') AS r)
+----
+John Doe
+
+query TT
+SELECT r['a'] = '', regexp_extract(NULL, '(\d+)', ['a']) IS NULL FROM (SELECT regexp_extract('x', '(\d+)-(\d+)', ['a', 'b']) AS r)
+----
+true true
+
+statement error the pattern has 1 groups for 2 names
+SELECT regexp_extract('12', '(\d+)', ['a', 'b'])

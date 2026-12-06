@@ -70,6 +70,7 @@ clap = { version = "4", features = ["derive", "string"], optional = true } # (`s
 futures = "0.3"
 async-trait = "0.1"
 lru = "0.18"
+unicode-segmentation = "1.13" # (graphemes, `duck_names.rs`: already built for comfy-table's column widths)
 chrono = { version = "0.4", default-features = false } # (already built for object_store: ObjectMeta timestamps)
 chrono-tz = { version = "0.10", default-features = false, optional = true } # (already built for arrow: time zones; tasks' cron schedules)
 url = "2"
@@ -79,6 +80,8 @@ http = { version = "1", optional = true } # (an AWS catalog's requests signed by
 datafusion-functions-json = "0.55" # json_get(…), ->, ->> over JSON strings (Kafka raw values, semi-structured columns)
 datafusion-spark = "55.1" # Spark's functions DataFusion doesn't name itself (format_string, pmod, parse_url…): PySpark's vocabulary in SQL
 regex = "1" # (COPY FROM: its NULL string; already built for arrow-csv)
+libm = "0.2" # (DuckDB's gamma, lgamma and nextafter: `duck_math.rs`; already in Cargo.lock through a dependency)
+md-5 = "0.11" # (md5_number_lower and md5_number_upper: `duck_math.rs`; already built for DataFusion's md5)
 quick-xml = { version = "0.41", default-features = false } # (Spark's xpath functions read XML: sparksql/xpath.rs; already built for object_store's bucket listings)
 aho-corasick = "1" # (the front's one matcher over every pass's trigger, `passes.rs`; already built for regex)
 csv-core = "0.1.13" # (the CSV reader Arrow reads with: a COPY INTO refusal's line is found by reading the file as it does)

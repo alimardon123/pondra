@@ -298,6 +298,8 @@ print(o.join(F.broadcast(owners), "user").count())
 | `explain()` | prints the plan |
 | `rdd` | raises `NotImplementedError`: RDDs aren't here |
 | `createOrReplaceTempView(name)`, `createTempView(name)`, `registerTempTable(name)` | a name that `spark.sql` reads in this session |
+| `createOrReplaceGlobalTempView(name)`, `createGlobalTempView(name)` | a name that every session on the connection reads as `global_temp.name`, in `spark.sql` and `spark.table`; `spark.catalog.dropGlobalTempView(name)` drops it (`True`, or `False` when there was none) |
+| `sameSemantics(other)`, `semanticHash()` | whether two DataFrames compute the same rows the same way, the names given to their columns aside (two DataFrames of data each made on its own are not the same); a number for that |
 | `cache()`, `persist()`, `unpersist()`, `repartition(n)`, `coalesce(n)` | return the DataFrame as it is: the lake is the cache |
 
 ```python
@@ -343,9 +345,12 @@ RDDs: use DataFrame methods, or spark.sql
 | `summary(*stats)` | the same, with 25%, 50% and 75% added. `stats` picks the rows: `count`, `mean`, `stddev`, `min`, `max` or a percentage |
 | `corr(col1, col2)` | the Pearson correlation of two columns |
 | `cov(col1, col2)` | the sample covariance of two columns |
+| `stat` | these statistics under PySpark's other name: `df.stat.corr(…)`, `cov`, `crosstab`, `approxQuantile` |
 | `crosstab(col1, col2)` | the count of each pair: a row per value of `col1`, a column per value of `col2`, named by value (`null` for NULL), and `col1_col2` first |
 | `approxQuantile(col, probabilities, relativeError)` | the values at those probabilities, a list (of lists for several columns). It always answers exactly, the element at each rank: `relativeError` is not used |
 | `unpivot(ids, values, variableColumnName, valueColumnName)`, `melt(...)` | one row per value column: the ids, the column's name, and its value |
+| `transpose(indexColumn)` | a row per other column (`key` its name) and a column per value of the index column (the first, without one), named by its text and in its order; a NULL one is left out. The other columns share their least common type (a number's widest) or it is an error, as Spark's, and the index has at most 500 values |
+| `to(schema)` | the columns a `StructType` names, in its order and as its types: found by name in any case, NULL where the DataFrame has none. A number is stored as any number and any value as text; another type is refused, as Spark's ANSI assignment refuses it |
 
 ## Nulls and conditionals
 
