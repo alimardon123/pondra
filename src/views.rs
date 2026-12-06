@@ -3305,14 +3305,16 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, scope: &crate::rights
     ])?;
     // (a check's row: its object, the check, and the rows that broke it, None to a caller who may not count them)
     let count = |id: &str, x: &Expect| failed.get(&(id.to_string(), x.name.clone())).copied().unwrap_or(0);
-    let mut all: Vec<(String, &Expect, Option<i64>)> = views.iter().flat_map(|(n, v)| v.expect.iter().map(move |x| (n, v, x))).map(|(n, v, x)| (n.to_string(), x, counted(n, v).then(|| count(&v.fill.as_ref().map_or(String::new(), |f| f.id.clone()), x)))).collect();
-    // (a table's checks that keep or leave out a row, each counted under its own id)
-    let tables: Vec<(String, TableMeta)> = lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().filter(|(_, m)| !m.expect.is_empty()).map(|(k, m)| (k.trim_start_matches("t/").to_string(), m)).collect();
-    for (n, m) in tables.iter().filter(|(n, _)| !crate::sys::hidden(n) && scope.sees(crate::rights::Object::Table(n))) {
-        let counts = scope.whole() || scope.reads_all(n);
-        all.extend(m.expect.iter().map(|x| (n.clone(), x, counts.then(|| count(&x.id, x)))));
+    let mut all: Vec<(String, Expect, Option<i64>)> = views.iter().flat_map(|(n, v)| v.expect.iter().map(move |x| (n, v, x))).map(|(n, v, x)| (n.to_string(), x.clone(), counted(n, v).then(|| count(&v.fill.as_ref().map_or(String::new(), |f| f.id.clone()), x)))).collect();
+    // (a table's checks: those that must hold, which no row written breaks, then those that keep or leave out a row, each
+    // counted under its own id)
+    let tables = lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().filter(|(_, m)| !m.expect.is_empty() || !m.checks.is_empty());
+    for (n, m) in tables.map(|(k, m)| (k.trim_start_matches("t/").to_string(), m)).filter(|(n, _)| !crate::sys::hidden(n) && scope.sees(crate::rights::Object::Table(n))) {
+        let counts = scope.whole() || scope.reads_all(&n);
+        let must = m.checks.iter().map(|(name, check)| (Expect { name: name.clone(), check: check.clone(), on: OnViolation::Fail, id: String::new() }, 0));
+        all.extend(must.chain(m.expect.iter().map(|x| (x.clone(), count(&x.id, x)))).map(|(x, c)| (n.clone(), x, counts.then_some(c))));
     }
-    let e = |f: &dyn Fn(&(String, &Expect, Option<i64>)) -> String| std::sync::Arc::new(all.iter().map(|x| Some(f(x))).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef;
+    let e = |f: &dyn Fn(&(String, Expect, Option<i64>)) -> String| std::sync::Arc::new(all.iter().map(|x| Some(f(x))).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef;
     let checks = RecordBatch::try_from_iter(vec![
         ("object", e(&|(n, _, _)| n.clone())),
         ("rule", e(&|(_, x, _)| x.name.clone())),
