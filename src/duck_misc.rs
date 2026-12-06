@@ -334,9 +334,10 @@ mod tests {
     async fn divide_is_whole_for_whole_numbers_and_a_double_otherwise() {
         assert!(shown("SELECT divide(7, 2) AS a, divide(-7, 2) AS b, divide(7.5, 2) AS c").await.unwrap().contains("| 3 | -3 | 3.75 |"));
         assert!(shown("SELECT divide(7, 0) AS a").await.is_err());
-        // (DuckDB 2.0: the arguments' common type; SMALLINT / SMALLINT is a SMALLINT, SMALLINT / UINTEGER a BIGINT)
+        // (DuckDB 2.0: the arguments' common type; SMALLINT / SMALLINT is a SMALLINT, SMALLINT / UINTEGER a BIGINT. The UINTEGER
+        // is arrow_cast's here: this session reads SQL without the server's names for types)
         assert!(shown("SELECT divide(CAST(7 AS SMALLINT), CAST(2 AS SMALLINT)) AS a, arrow_typeof(divide(CAST(7 AS SMALLINT), CAST(2 AS SMALLINT))) AS t").await.unwrap().contains("| 3 | Int16 |"));
-        assert!(shown("SELECT divide(CAST(7 AS SMALLINT), CAST(2 AS UINTEGER)) AS a, arrow_typeof(divide(CAST(7 AS SMALLINT), CAST(2 AS UINTEGER))) AS t").await.unwrap().contains("| 3 | Int64 |"));
+        assert!(shown("SELECT divide(CAST(7 AS SMALLINT), arrow_cast(2, 'UInt32')) AS a, arrow_typeof(divide(CAST(7 AS SMALLINT), arrow_cast(2, 'UInt32'))) AS t").await.unwrap().contains("| 3 | Int64 |"));
         assert!(shown("SELECT divide(CAST(7 AS FLOAT), CAST(2 AS FLOAT)) AS a, arrow_typeof(divide(CAST(7 AS FLOAT), CAST(2 AS FLOAT))) AS t").await.unwrap().contains("| 3.5 | Float32 |"));
         assert!(shown("SELECT divide(CAST(7 AS INTEGER), CAST(2 AS DOUBLE)) AS a, arrow_typeof(divide(CAST(7 AS INTEGER), CAST(2 AS DOUBLE))) AS t").await.unwrap().contains("| 3.5 | Float64 |"));
         assert!(shown("SELECT divide(CAST(NULL AS SMALLINT), CAST(2 AS SMALLINT)) AS a, arrow_typeof(divide(CAST(NULL AS SMALLINT), CAST(2 AS SMALLINT))) AS t").await.unwrap().contains("| Int16 |"));
