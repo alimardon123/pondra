@@ -277,11 +277,20 @@ async fn metadata(app: &App, me: &Broker, ver: i16, r: &mut Rd, who: &crate::aut
         }
     };
     // (every topic the client `knows`, by any privilege on its table: not `ddl::listed_for`'s, which lists what it may
-    // read, as a producer granted INSERT alone must find its topic. A view is no topic, nor another lake's table.)
-    let tables: std::collections::BTreeSet<String> = app.lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().map(|(k, _)| k[2..].to_string()).filter(|t| !crate::sys::hidden(t) && who.scope.knows(t)).collect();
+    // read, as a producer granted INSERT alone must find its topic. A view is no topic, nor another lake's table. Topics
+    // named are looked up, all are listed by their keys: every entry was parsed for each request, 25 ms for one topic at
+    // 10,000 tables.)
+    let shown = |t: &str| !crate::sys::hidden(t) && who.scope.knows(t);
     let topics: Vec<(String, bool)> = match asked {
-        None => tables.into_iter().map(|t| (t, true)).collect(),
-        Some(names) => names.into_iter().map(|n| (n.clone(), tables.contains(&n))).collect(),
+        None => app.lake.cat.scan_raw("t/", "t0").await?.into_keys().map(|k| k[2..].to_string()).filter(|t| shown(t)).map(|t| (t, true)).collect(),
+        Some(names) => {
+            let mut topics = Vec::with_capacity(names.len());
+            for n in names {
+                let there = shown(&n) && app.lake.cat.meta(&table_key(&n)).await?.is_some(); // (as produce and fetch find it)
+                topics.push((n, there));
+            }
+            topics
+        }
     };
     let mut w = vec![];
     if ver >= 3 {
