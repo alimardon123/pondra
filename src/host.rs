@@ -70,7 +70,12 @@ impl Host for Asking {
     }
 
     async fn measure_views(&self, sql: &str) -> Result<Arc<HashMap<String, Arc<Definition>>>> {
-        let all = with_temporary(measure_views(&self.lake, sql).await?, sql);
+        let mut all = with_temporary(measure_views(&self.lake, sql).await?, sql);
+        // (a materialized view's rows answer for its measures only as its base rows would for this asker now: not in a
+        // transaction, whose writes they don't hold yet, nor for an asker whose grants filter rows, M8b)
+        if all.values().any(|d| d.stored_rows) && (crate::txn::open() || self.scope.filters_rows()) {
+            all = Arc::new(all.iter().map(|(k, d)| (k.clone(), if d.stored_rows { Arc::new(Definition { stored_rows: false, ..(**d).clone() }) } else { d.clone() })).collect());
+        }
         if self.scope.whole() {
             return Ok(all);
         }
@@ -186,6 +191,22 @@ async fn own_measure_views(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Defini
             // (and the keys its dimensions link to, by its key facts: what a drill-across joins on, `across.rs`)
             d.linked(local, &view.facts);
             out.insert(local.to_string(), Arc::new(d));
+        }
+    }
+    // A materialized view with measures (M8b): its rows keep each measure at its grain in every commit, so a measure that adds
+    // up is read from them, once it is filled. A view kept by key or on a schedule lags its commits: its measures read the base.
+    for (key, raw) in lake.cat.scan_raw("v/", "v0").await? {
+        let Some(local) = key.strip_prefix("v/") else { continue };
+        if !Definition::marked(&raw) || key.ends_with("$open") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<crate::views::View>(&raw) else { continue }; // (one bad entry must not fail every query)
+        let Some(defined) = v.defined.as_deref() else { continue };
+        if let Ok(Some(mut d)) = Definition::parse(defined) {
+            d.stored_rows = v.rerun.is_none() && v.fill.as_ref().is_none_or(|f| f.upto.is_some());
+            if !out.contains_key(local) {
+                out.insert(local.to_string(), Arc::new(d));
+            }
         }
     }
     let all = Arc::new(out);
