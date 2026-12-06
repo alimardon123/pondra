@@ -525,9 +525,6 @@ fn writable(job: &Job) -> bool {
     !job.whole && job.cut.as_ref().is_none_or(|c| Arc::ptr_eq(c, &job.plan) && c.name() == "CoalescePartitionsExec") // (whole: each would write them all)
 }
 
-/// A table's columns as written: stored names and types.
-pub type Columns = Vec<(String, String)>;
-
 /// This node's share of an `INSERT`, written into the table's folder: its files.
 pub async fn insert_share(lake: &Lake, s: &Slice, table: &str, stamp: Option<crate::log::Reserved>, scope: &crate::rights::Scope) -> Result<crate::write::Written> {
     crate::learned::given(lake, &s.learned, crate::ext::scope(true, async {
@@ -3475,7 +3472,7 @@ mod tests {
         };
         let columns = |t: &str| vec![("i".to_string(), t.to_string())];
         let failed = ["t/a.parquet", "t/b.parquet"];
-        let wrote = |columns: Columns, files: Vec<DataFile>| crate::write::Written { columns, files, checked: Default::default() };
+        let wrote = |columns: Vec<(String, String)>, files: Vec<DataFile>| crate::write::Written { columns, files, checked: Default::default() };
         let shares = vec![Ok(wrote(columns("Int64"), vec![put(failed[0]).await])), Err(anyhow::anyhow!("a node stopped")), Ok(wrote(columns("Int64"), vec![put(failed[1]).await]))];
         assert!(gathered(&lake, "t", shares).is_err_and(|e| e.to_string() == "a node stopped"), "the failed share's error");
         assert!(settled(&failed, 0).await, "the other shares' files are deleted: {} left", there(&failed).await);

@@ -195,9 +195,6 @@ impl Writer {
         Ok(Writer { app: app.clone(), who, table: table.to_string(), there: None, meta, rules, how, ask })
     }
 
-    /// The table, as the catalog names it.
-    pub fn table(&self) -> &str { &self.table }
-
     /// The table's entry, for a door that reads its wire against it (Kafka's and JSON's rows without a key).
     pub fn meta(&self) -> &Arc<TableMeta> { &self.meta }
 
