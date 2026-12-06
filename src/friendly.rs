@@ -4188,7 +4188,7 @@ mod tests {
         assert!(call("alias(x)").unwrap().contains("'x'"));
         // (DuckDB's dates, quotients and maps as the SQL they mean: `duck_misc` has the functions that can't be written so)
         assert_eq!(call("dayofweek(d)").unwrap(), "CAST(date_part('dow', d) AS BIGINT)");
-        assert_eq!(call("fdiv(7, 2)").unwrap(), "floor(CAST(7 AS DOUBLE) / CAST(2 AS DOUBLE))");
+        assert_eq!(call("fdiv(7, 2)").unwrap(), "(FLOOR(CAST(7 AS DOUBLE) / CAST(2 AS DOUBLE)))");
         assert_eq!(call("add(a, b)").unwrap(), "(a + b)");
         assert_eq!(call("map_contains_value(m, 1)").unwrap(), "array_has(map_values(m), 1)");
         assert!(wanted("SELECT dayofyear(d), from_hex(h) FROM t") && wanted("SELECT regexp_split_to_table(s, ',') FROM t"));

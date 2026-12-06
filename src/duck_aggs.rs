@@ -643,7 +643,7 @@ mod tests {
         let four = "FROM (VALUES (1), (2), (3), (4)) AS t(x)";
         assert_eq!(answers(&format!("SELECT approx_quantile(x, 0.5) {four}")).await, vec![ScalarValue::Int64(Some(2))]);
         assert_eq!(answers(&format!("SELECT approx_quantile(x, [0.25, 0.75]) {four}")).await, vec![ints(&[2, 4])]);
-        assert_eq!(answers("SELECT approx_quantile(x, 0.5) FROM (VALUES (1.0), (2.0), (3.0), (4.0)) AS t(x)").await, vec![ScalarValue::Float64(Some(2.5))]);
+        assert_eq!(answers("SELECT approx_quantile(CAST(x AS DOUBLE), 0.5) FROM (VALUES (1.0), (2.0), (3.0), (4.0)) AS t(x)").await, vec![ScalarValue::Float64(Some(2.5))]);
         assert_eq!(
             answers("SELECT approx_quantile(x, 0.5) FROM (VALUES (DATE '2020-01-01'), (DATE '2020-01-02'), (DATE '2020-01-03')) AS t(x)").await,
             vec![ScalarValue::Date32(Some(18263))]

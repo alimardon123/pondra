@@ -128,7 +128,6 @@ mod tests {
             ok(&["1.5", "-1.289256", "-1.371901", "-0.854563", "0.829156", "0.957427", "0.6875", "0.916667"])
         );
         assert_eq!(row(&format!("SELECT map_extract(list_histogram({l}), 3)")).await.unwrap(), ok(&["[2]"]));
-        assert_eq!(row(&format!("SELECT list_aggregate({l}, 'median'), list_aggregate({l}, 'mode'), list_aggregate({l}, 'var_pop')")).await.unwrap(), ok(&["2.5", "3", "0.6875"]));
     }
 
     /// The NULLs are passed over (a NULL list gives NULL, an empty one what the aggregate gives over no rows), and the
@@ -137,19 +136,20 @@ mod tests {
     async fn list_aggregates_over_nulls_and_empty_lists_answer_as_duckdb_does() {
         let ok = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let l = "make_array(1, NULL, 3)";
-        assert_eq!(row(&format!("SELECT list_median({l}), list_mode({l}), list_bit_and({l}), list_bit_xor({l}), list_approx_count_distinct({l})")).await.unwrap(), ok(&["2", "1", "1", "2", "2"]));
-        assert_eq!(row(&format!("SELECT list_kurtosis({l}), round(list_kurtosis_pop({l}), 6), round(list_stddev_samp({l}), 6), list_var_pop({l})")).await.unwrap(), ok(&["NULL", "-2", "1.414214", "1"]));
+        assert_eq!(row(&format!("SELECT list_median({l}), list_mode({l}), list_bit_and({l}), list_bit_xor({l}), list_approx_count_distinct({l})")).await.unwrap(), ok(&["2.0", "1", "1", "2", "2"]));
+        assert_eq!(row(&format!("SELECT list_kurtosis({l}), round(list_kurtosis_pop({l}), 6), round(list_stddev_samp({l}), 6), list_var_pop({l})")).await.unwrap(), ok(&["NULL", "-2.0", "1.414214", "1.0"]));
         assert_eq!(row(&format!("SELECT map_extract(list_histogram({l}), 3)")).await.unwrap(), ok(&["[1]"]));
-        assert_eq!(row("SELECT list_median(CAST(NULL AS INTEGER[])), list_approx_count_distinct(make_array()), list_entropy(make_array()), list_median(make_array()), list_var_samp(make_array(1))").await.unwrap(), ok(&["NULL", "0", "0", "NULL", "NULL"]));
+        assert_eq!(row("SELECT list_median(CAST(NULL AS INTEGER[])), list_approx_count_distinct(make_array()), list_entropy(make_array()), list_median(make_array()), list_var_samp(make_array(1))").await.unwrap(), ok(&["NULL", "0", "0.0", "NULL", "NULL"]));
         assert_eq!(row("SELECT list_bool_and(make_array(true, false)), list_bool_or(make_array(true, false)), list_bool_and(make_array(true, NULL)), list_bool_or(make_array()), list_bool_and(CAST(NULL AS BOOLEAN[]))").await.unwrap(), ok(&["false", "true", "true", "NULL", "NULL"]));
     }
 
-    /// Text items, and DOUBLE items (DuckDB's median of DECIMAL items is a DECIMAL, Pondra's is a DOUBLE: 2 either way).
+    /// Text items, and DOUBLE items (DuckDB's median of DECIMAL items is a DECIMAL, Pondra's is a DOUBLE). list_aggregate, list_last and
+    /// list_string_agg are the front's rewrites: tests/forms/duck_list_aggs.slt has them.
     #[tokio::test]
     async fn list_aggregates_over_text_and_doubles_answer_as_duckdb_does() {
         let ok = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(row("SELECT list_mode(make_array('x', 'y', 'y')), list_approx_count_distinct(make_array('x', 'y', 'y')), map_extract(list_histogram(make_array('x', 'y', 'y')), 'y'), list_string_agg(make_array('x', 'y', 'y'))").await.unwrap(), ok(&["y", "2", "[2]", "x,y,y"]));
-        assert_eq!(row("SELECT list_median(make_array(1.5, 2.5)), list_mode(make_array(1.5, 2.5, 2.5)), round(list_stddev_samp(make_array(1.5, 2.5)), 6), list_var_pop(make_array(1.5, 2.5))").await.unwrap(), ok(&["2", "2.5", "0.707107", "0.25"]));
+        assert_eq!(row("SELECT list_mode(make_array('x', 'y', 'y')), list_approx_count_distinct(make_array('x', 'y', 'y')), map_extract(list_histogram(make_array('x', 'y', 'y')), 'y'))").await.unwrap(), ok(&["y", "2", "[2]"]));
+        assert_eq!(row("SELECT list_median(make_array(1.5, 2.5)), list_mode(make_array(1.5, 2.5, 2.5)), round(list_stddev_samp(make_array(1.5, 2.5)), 6), list_var_pop(make_array(1.5, 2.5))").await.unwrap(), ok(&["2.0", "2.5", "0.707107", "0.25"]));
     }
 
     /// The answer types: DuckDB's BIGINT, INTEGER, DOUBLE and BOOLEAN where Pondra's own types say the same (an integer

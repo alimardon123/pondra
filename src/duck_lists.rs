@@ -6,8 +6,9 @@
 //!
 //! A session built from another (`SessionStateBuilder::new_from_existing`) registers each function again under all its
 //! names, in no set order, so a function under a name another took from it would take it back in some sessions: here
-//! `array_distinct` is made again without its alias `list_distinct`, and `character_length` without `length`
-//! (`pg_bytea`'s). A test checks that every name is one function's.
+//! `array_distinct` is made again without its alias `list_distinct`, and `character_length` is made under each of its
+//! names, so none is left to DataFusion's (`pg_bytea` makes `length` again, Postgres's). A test checks that every name
+//! is one function's; `alone` makes a function again under one of its names only.
 use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayRef, AsArray, Int64Array, ListArray, MutableArrayData};
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::{cast, filter, is_not_null};
@@ -22,12 +23,17 @@ use std::sync::Arc;
 /// The functions of this module, in a session. `pg_bytea` makes `length` again (Postgres's, over bytea too) after this
 /// one, through `or_items`.
 pub fn register(ctx: &datafusion::prelude::SessionContext) {
-    ctx.register_udf(named(datafusion::functions::unicode::character_length(), Kind::Items, "character_length", vec!["char_length".into()]));
+    let chars = datafusion::functions::unicode::character_length();
+    ctx.register_udf(named(chars.clone(), Kind::Items, "character_length", vec!["char_length".into()]));
+    ctx.register_udf(named(chars, Kind::Items, "length", vec![]));
     ctx.register_udf(wrapped(datafusion::functions::string::concat().as_ref().clone(), Kind::Joined));
     let distinct = datafusion::functions_nested::set_ops::array_distinct_udf();
     ctx.register_udf(named(distinct.clone(), Kind::Same, "array_distinct", vec![]));
     ctx.register_udf(named(distinct, Kind::NoNulls, "list_distinct", vec![]));
 }
+
+/// `inner` under `name` alone, answering as it does.
+pub fn alone(inner: Arc<ScalarUDF>, name: &str) -> ScalarUDF { named(inner, Kind::Same, name, vec![]) }
 
 /// `inner`, under its own names, counting a list's items where it is given one.
 pub fn or_items(inner: ScalarUDF) -> ScalarUDF { wrapped(inner, Kind::Items) }

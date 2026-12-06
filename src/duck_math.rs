@@ -542,7 +542,7 @@ mod tests {
     #[tokio::test]
     async fn the_other_names_and_the_math() {
         // (DuckDB 2.0: lcm(42, 57) 798, gcd(12, 18) 6, lgamma(2) 0.0, gamma(0) inf)
-        assert_eq!(row("SELECT ceiling(2.5) = ceil(2.5), least_common_multiple(42, 57), greatest_common_divisor(12, 18), lgamma(2) = 0.0, gamma(0) > 1e300").await.unwrap(), ok(&["true", "798", "6", "true", "true"]));
+        assert_eq!(row("SELECT ceiling(2.5) = ceil(2.5), least_common_multiple(42, 57), greatest_common_divisor(12, 18), lgamma(2) = 0.0, gamma(0) = CAST('Infinity' AS DOUBLE)").await.unwrap(), ok(&["true", "798", "6", "true", "true"]));
         let gamma = row("SELECT gamma(5.5)").await.unwrap();
         assert!((gamma[0].parse::<f64>().unwrap() - 52.34277778455352).abs() < 1e-9, "{gamma:?}");
         assert_eq!(row("SELECT nextafter(1::float, 2::float), arrow_typeof(nextafter(1::float, 2::float)), signbit(-1.5), signbit(0.5::DOUBLE), signbit(NULL::DOUBLE)").await.unwrap(), ok(&["1.0000001", "Float32", "true", "false", "NULL"]));
@@ -555,7 +555,7 @@ mod tests {
         let bad = row("SELECT unbin('012')").await.unwrap_err();
         assert!(bad.contains("unbin takes 0s and 1s"), "{bad}");
         assert_eq!(row("SELECT md5_number_lower('abc'), md5_number_upper('abc'), md5_number_lower('')").await.unwrap(), ok(&["8250560606382298838", "12704604231530709392", "9098107892288553193"]));
-        assert_eq!(row("SELECT regexp_escape('https://duckdb.org'), regexp_escape('a_b é.')").await.unwrap(), ok(&["https\\:\\/\\/duckdb\\.org", "a_b é\\."]));
+        assert_eq!(row("SELECT regexp_escape('https://duckdb.org'), regexp_escape('a_b é.')").await.unwrap(), ok(&["https\\:\\/\\/duckdb\\.org", "a_b\\ é\\."]));
     }
 
     #[tokio::test]

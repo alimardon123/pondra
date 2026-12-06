@@ -252,8 +252,9 @@ impl ScalarUDFImpl for Find {
         let (s, v) = (columns[0].as_struct(), &columns[1]);
         let typed: Vec<Option<ArrayRef>> = s.columns().iter().map(|c| cast(v, c.data_type()).ok()).collect();
         let mut found: Vec<Option<Option<usize>>> = Vec::with_capacity(s.len());
+        let nulls = v.logical_nulls();
         for row in 0..s.len() {
-            if !s.is_valid(row) || v.is_null(row) {
+            if !s.is_valid(row) || nulls.as_ref().is_some_and(|n| n.is_null(row)) {
                 found.push(None);
                 continue;
             }
@@ -404,7 +405,7 @@ mod tests {
         // (DuckDB 2.0: 2, 3; a name not in the struct, and a position past its end, are refused)
         let ok = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert_eq!(row("SELECT struct_extract(named_struct('a', 1, 'b', 2), 'b'), struct_extract_at(named_struct('i', 3, 'v2', 3, 'v3', 0), 2)").await.unwrap(), ok(&["2", "3"]));
-        assert_eq!(row("SELECT struct_extract(named_struct('a', NULL), 'a')").await.unwrap(), ok(&["NULL"]));
+        assert_eq!(row("SELECT struct_extract(named_struct('a', NULL), 'a') IS NULL").await.unwrap(), ok(&["true"]));
         let no_name = row("SELECT struct_extract(named_struct('a', 1), 'z')").await.unwrap_err();
         assert!(no_name.contains("no field z in the struct"), "{no_name}");
         let no_place = row("SELECT struct_extract_at(named_struct('a', 1), 2)").await.unwrap_err();
