@@ -2970,13 +2970,18 @@ def clients():
     py_refused = [_raises_text(lambda m=m: admin.at(**m)) for m in ({"version": "x"}, {"version": 2.5}, {"offset": -1})]
     js_index = "file://" + os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "js", "index.js"))
     js_code = "import { atQuery } from " + json.dumps(js_index) + "; const out = []; " \
-        "for (const m of [{ offset: 30 }, { version: 5 }, { version: 'x' }, { version: 2.5 }, { offset: -1 }]) { try { out.push(atQuery('SELECT 1', m).split('AT (')[1]); } catch (e) { out.push('refused: ' + e.message); } } " \
+        "for (const m of [{ offset: 30 }, { version: 5 }, { offset: 1e21 }, { version: 9007199254740993n }, { version: 'x' }, { version: 2.5 }, { offset: -1 }]) { try { out.push(atQuery('SELECT 1', m).split('AT (')[1]); } catch (e) { out.push('refused: ' + e.message); } } " \
         "console.log(JSON.stringify(out));"
     ran = subprocess.run(["node", "--input-type=module", "-e", js_code], capture_output=True, text=True, timeout=60) if shutil.which("node") else None
     js_said = json.loads(ran.stdout.strip().splitlines()[-1]) if ran and ran.returncode == 0 and ran.stdout.strip() else None
     checks["db.at: an offset is written as seconds back, and a version that is no whole number or an offset below 0 is refused, in Python and in JS (12-05 audit M10)"] = \
         all("version is a whole number" in t for t in py_refused[:2]) and "offset is seconds back" in py_refused[2] \
-        and bool(js_said) and js_said[:2] == ["OFFSET => -30) AS q", "VERSION => 5) AS q"] and all(t.startswith("refused: at(): ") for t in js_said[2:])
+        and bool(js_said) and js_said[:2] == ["OFFSET => -30) AS q", "VERSION => 5) AS q"] and all(t.startswith("refused: at(): ") for t in js_said[4:])
+    # (in digits however big: never `1e+21`, nor a version past 2^53 rounded, 12-06 audit L3)
+    from pondra.client import _at_clause
+    checks["db.at: a huge offset and a version past 2^53 are written in their digits, in Python and in JS (12-06 audit L3)"] = \
+        bool(js_said) and js_said[2:4] == ["OFFSET => -1000000000000000000000) AS q", "VERSION => 9007199254740993) AS q"] \
+        and [_at_clause(offset=1e21), _at_clause(version=9007199254740993), _at_clause(version="9007199254740993")] == ["OFFSET => -1000000000000000000000", "VERSION => 9007199254740993", "VERSION => 9007199254740993"]
     if not checks["db.at: an offset is written as seconds back, and a version that is no whole number or an offset below 0 is refused, in Python and in JS (12-05 audit M10)"]:
         print("db.at:", back, py_refused, js_said, ran and ran.stderr[-300:])
     a.kill(); b.kill()
