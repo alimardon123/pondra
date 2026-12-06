@@ -87,7 +87,7 @@ impl Spill {
         if self.rows.is_empty() {
             return Ok(());
         }
-        let bytes = crate::log::encode_ipc(&self.rows)?;
+        let bytes = crate::log::encode_piece(&self.rows)?;
         crate::store::spill_fits(bytes.len() as u64)?; // (a piece asks for its room first: a full disk refuses it, 53100)
         std::fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(format!("{}-{}.arrow", self.name, self.files.len()));
@@ -110,7 +110,7 @@ impl Spill {
         futures::stream::iter(self.parts()).then(|piece| async move {
             let bytes = match piece {
                 Piece::File(path) => tokio::fs::read(path).await?,
-                Piece::Rows(rows, _) => crate::log::encode_ipc(&rows).map_err(std::io::Error::other)?,
+                Piece::Rows(rows, _) => crate::log::encode_piece(&rows).map_err(std::io::Error::other)?,
             };
             Ok(frame(&bytes))
         })
