@@ -1649,9 +1649,13 @@ pub(crate) async fn plan(lake: &Lake, table: &str, asked: &Value) -> Result<Valu
     if !asked["start-snapshot-id"].is_null() {
         return Err(bad(format!("an incremental scan of {table} (start-snapshot-id): plan the scan of each snapshot instead")));
     }
+    let scan = Scan { snapshot: asked["snapshot-id"].as_i64(), filter: asked["filter"].clone(), case: asked["case-sensitive"].as_bool().unwrap_or(true) };
+    if let Some(answer) = scan.told(lake, table, &Span::default(), true).await? {
+        return Ok(answer);
+    }
     let st = published(lake, table).await?;
     let current = st.snapshots.last().and_then(|(s, _)| s["snapshot-id"].as_i64());
-    let scan = Scan { snapshot: asked["snapshot-id"].as_i64().or(current), filter: asked["filter"].clone(), case: asked["case-sensitive"].as_bool().unwrap_or(true) };
+    let scan = Scan { snapshot: scan.snapshot.or(current), ..scan };
     scan.answer(lake, table, &st, &Span::default(), true).await
 }
 
@@ -1659,6 +1663,9 @@ pub(crate) async fn plan(lake: &Lake, table: &str, asked: &Value) -> Result<Valu
 /// token says it, and the page's tasks.
 pub(crate) async fn fetched(lake: &Lake, table: &str, token: &str) -> Result<Value, Refusal> {
     let next: Next = crate::avro::unhex(token).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| refused(404, "NoSuchPlanTaskException", format!("no plan task {token}")))?;
+    if let Some(answer) = next.scan.told(lake, table, &next.span(), false).await? {
+        return Ok(answer);
+    }
     let st = published(lake, table).await?;
     next.scan.answer(lake, table, &st, &next.span(), false).await
 }
@@ -1736,6 +1743,28 @@ fn failed(e: anyhow::Error) -> Refusal { refused(500, "ServiceFailureException",
 
 impl Scan {
     fn filter(&self) -> Option<&Value> { Some(&self.filter).filter(|f| !f.is_null()) }
+
+    /// The scan of a table served from its record whose stamps tell the version asked (the current one when none is):
+    /// its files from the record alone (`past_of`), kept by the version, the Iceberg objects a load makes of it neither made
+    /// nor read (a node just started reads its manifests of ours once, as a plan of a past version did). None: a scan the
+    /// path through the table's state answers (`answer`), a snapshot listed from before its record told its versions.
+    async fn told(&self, lake: &Lake, table: &str, span: &Span, first: bool) -> Result<Option<Value>, Refusal> {
+        let Some(meta) = lake.table_meta_if(table).await.map_err(failed)? else { return Ok(None) };
+        let Some(newest) = crate::stamps::newest(&meta).filter(|_| served_from_record(table, &meta)) else { return Ok(None) };
+        let c = match self.snapshot {
+            None => newest,
+            Some(id) => match crate::stamps::commit_of(&meta, id) {
+                Some(c) if c == newest || meta.moments.iter().any(|(m, _)| *m == c) => c,
+                _ => return Ok(None),
+            },
+        };
+        if c > meta.at || crate::stamps::files_at(&meta, c).is_none() {
+            return Ok(None);
+        }
+        let scan = Scan { snapshot: Some(crate::stamps::id_of(&meta.named, c)), filter: self.filter.clone(), case: self.case };
+        let files = past_of(lake, table, &meta, c).await.map_err(failed)?;
+        page_of(lake, &meta, &files, &scan, span, PAGE, first).map(Some).map_err(failed)
+    }
 
     /// Its plan's page of the files `span` holds (`page_of`), of its snapshot's files (`files_of`).
     async fn answer(&self, lake: &Lake, table: &str, st: &Published, span: &Span, first: bool) -> Result<Value, Refusal> {
@@ -1844,7 +1873,8 @@ async fn past_of(lake: &Lake, table: &str, meta: &TableMeta, c: u64) -> Result<A
         return Ok(kept);
     }
     let parts = publishable(lake, meta).await?.context("a table served from its record")?;
-    let files = Arc::new(recorded(lake, parts, Some((meta, c))).await?);
+    let at = (crate::stamps::newest(meta) != Some(c)).then_some((meta, c)); // (the current version: the record's files as they are)
+    let files = Arc::new(recorded(lake, parts, at).await?);
     let weight = files.weight();
     let left = versions.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(key, files.clone(), weight);
     drop(left); // (after letting go of the lock)
