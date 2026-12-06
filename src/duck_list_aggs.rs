@@ -139,7 +139,7 @@ mod tests {
         assert_eq!(row(&format!("SELECT list_median({l}), list_mode({l}), list_bit_and({l}), list_bit_xor({l}), list_approx_count_distinct({l})")).await.unwrap(), ok(&["2.0", "1", "1", "2", "2"]));
         assert_eq!(row(&format!("SELECT list_kurtosis({l}), round(list_kurtosis_pop({l}), 6), round(list_stddev_samp({l}), 6), list_var_pop({l})")).await.unwrap(), ok(&["NULL", "-2.0", "1.414214", "1.0"]));
         assert_eq!(row(&format!("SELECT map_extract(list_histogram({l}), 3)")).await.unwrap(), ok(&["[1]"]));
-        assert_eq!(row("SELECT list_median(CAST(NULL AS INTEGER[])), list_approx_count_distinct(make_array()), list_entropy(make_array()), list_median(make_array()), list_var_samp(make_array(1))").await.unwrap(), ok(&["NULL", "0", "0.0", "NULL", "NULL"]));
+        assert_eq!(row("SELECT list_median(CAST(NULL AS INTEGER[])), list_approx_count_distinct(make_array()), list_entropy(make_array()), list_median(make_array()) IS NULL, list_var_samp(make_array(1))").await.unwrap(), ok(&["NULL", "0", "0.0", "true", "NULL"]));
         assert_eq!(row("SELECT list_bool_and(make_array(true, false)), list_bool_or(make_array(true, false)), list_bool_and(make_array(true, NULL)), list_bool_or(make_array()), list_bool_and(CAST(NULL AS BOOLEAN[]))").await.unwrap(), ok(&["false", "true", "true", "NULL", "NULL"]));
     }
 
@@ -148,7 +148,7 @@ mod tests {
     #[tokio::test]
     async fn list_aggregates_over_text_and_doubles_answer_as_duckdb_does() {
         let ok = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(row("SELECT list_mode(make_array('x', 'y', 'y')), list_approx_count_distinct(make_array('x', 'y', 'y')), map_extract(list_histogram(make_array('x', 'y', 'y')), 'y'))").await.unwrap(), ok(&["y", "2", "[2]"]));
+        assert_eq!(row("SELECT list_mode(make_array('x', 'y', 'y')), list_approx_count_distinct(make_array('x', 'y', 'y')), map_extract(list_histogram(make_array('x', 'y', 'y')), 'y')").await.unwrap(), ok(&["y", "2", "[2]"]));
         assert_eq!(row("SELECT list_median(make_array(1.5, 2.5)), list_mode(make_array(1.5, 2.5, 2.5)), round(list_stddev_samp(make_array(1.5, 2.5)), 6), list_var_pop(make_array(1.5, 2.5))").await.unwrap(), ok(&["2.0", "2.5", "0.707107", "0.25"]));
     }
 

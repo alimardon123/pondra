@@ -546,7 +546,7 @@ mod tests {
         let gamma = row("SELECT gamma(5.5)").await.unwrap();
         assert!((gamma[0].parse::<f64>().unwrap() - 52.34277778455352).abs() < 1e-9, "{gamma:?}");
         assert_eq!(row("SELECT nextafter(1::float, 2::float), arrow_typeof(nextafter(1::float, 2::float)), signbit(-1.5), signbit(0.5::DOUBLE), signbit(NULL::DOUBLE)").await.unwrap(), ok(&["1.0000001", "Float32", "true", "false", "NULL"]));
-        assert_eq!(row("SELECT round_even(24.5, 0), roundbankers(25.5, 0), round_even(2.345, 2), arrow_typeof(round_even(2.345, 2)), round_even(2.345::DOUBLE, 2), round_even(NULL::DOUBLE, 2)").await.unwrap(), ok(&["24", "26", "2.34", "Decimal128(4, 2)", "2.35", "NULL"]));
+        assert_eq!(row("SELECT round_even(24.5, 0) AS a, roundbankers(25.5, 0) AS b, round_even(2.345, 2) AS c, arrow_typeof(round_even(2.345, 2)) AS d, round_even(2.345::DOUBLE, 2) AS e, round_even(NULL::DOUBLE, 2) AS f").await.unwrap(), ok(&["24", "26", "2.34", "Decimal128(4, 2)", "2.35", "NULL"]));
     }
 
     #[tokio::test]
