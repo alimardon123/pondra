@@ -12231,6 +12231,12 @@ def server():
         "open_iceberg": _raises_text(lambda: call(port, "GET", "/db/lake/v1/namespaces/hr/tables")),
         "open_lists": at("lake", "SELECT name FROM pondra.tables ORDER BY name"),
     }
+    # (12-06 audit M5: a row door into another database's table asks a grant naming it, as SQL does; it asked only that the
+    # database opens to the caller, so bob's ON ALL TABLES of hr appended to lake.notes)
+    seen["bob_append"] = _raises_text(lambda: call(port, "POST", "/db/hr/append/lake.notes", b'{"text": "bob appended"}\n', headers={"Authorization": "Basic " + base64.b64encode(bob.encode()).decode()}))
+    seen["bob_appended"] = at("lake", "SELECT count(*) AS n FROM notes WHERE text = 'bob appended'")
+    checks["a row door into another database's table asks a grant naming it, as SQL does: bob's /append into lake.notes is refused, nothing lands (12-06 audit M5)"] = \
+        "GRANT INSERT ON lake.notes" in str(seen["bob_append"]) and seen["bob_appended"] == [{"n": 0}]
     at("sales", "CREATE USER sam PASSWORD 'sam-password-1' SUPERUSER")
     until(lambda: str(at("sales", "SELECT 1 AS x")).startswith("ERROR 401"), True, 15)
     seen["boss_locked"] = until(lambda: str(at("hr", "SELECT amount FROM sales.orders", boss)).startswith("ERROR"), True, 15) and at("hr", "SELECT amount FROM sales.orders", boss)
