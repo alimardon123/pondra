@@ -192,17 +192,21 @@ impl OpenFile for Open {
         self.2 = Some(groups_within(self.1.metadata(), ranges));
         Ok(())
     }
+
+    fn groups(&self) -> Option<Vec<(u64, u64)>> { self.2.is_none().then(|| self.1.metadata().row_groups().iter().map(|g| (start(g), g.num_rows().max(0) as u64)).collect()) }
 }
 
 /// The row groups a scan of `ranges` of a file reads: those whose first page (its first column's dictionary page, or
 /// else its first data page) starts in one of them, as DataFusion's Parquet reader picks them for a file's byte range
 /// (`prune_by_range`), so a split read from memory (`hot.rs`) holds the rows its read from the file would.
 pub(crate) fn groups_within(meta: &ParquetMetaData, ranges: &[(u64, u64)]) -> Vec<usize> {
-    let starts = |g: &datafusion::parquet::file::metadata::RowGroupMetaData| {
-        let c = g.column(0);
-        c.dictionary_page_offset().unwrap_or_else(|| c.data_page_offset()).max(0) as u64
-    };
-    meta.row_groups().iter().enumerate().filter(|(_, g)| ranges.iter().any(|&(from, to)| (from..to).contains(&starts(g)))).map(|(i, _)| i).collect()
+    meta.row_groups().iter().enumerate().filter(|(_, g)| ranges.iter().any(|&(from, to)| (from..to).contains(&start(g)))).map(|(i, _)| i).collect()
+}
+
+/// Where row group `g` starts: its first column's dictionary page, or else its first data page.
+fn start(g: &datafusion::parquet::file::metadata::RowGroupMetaData) -> u64 {
+    let c = g.column(0);
+    c.dictionary_page_offset().unwrap_or_else(|| c.data_page_offset()).max(0) as u64
 }
 
 /// About the bytes the columns `mask` takes decode to, from the file's footer: each column chunk's uncompressed bytes,

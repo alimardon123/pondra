@@ -2708,6 +2708,10 @@ async fn tell(lake: &Lake, job: &Job, here: &str, hosts: &[String], step: usize,
 
 /// What `step` runs once its job is open here: the subqueries its exchanges allow, then its stage.
 async fn exchange_step(lake: &Lake, job: &Arc<Job>, sh: &Shuffle, analyze: bool) -> Result<(String, Vec<Spill>)> {
+    // (a step past this node's last: the coordinator planned the query with more exchanges than this node did. Its
+    // answer says so, as a step of another shape would, and the query runs on one node; GCP 12-05, TPC-DS q47 on 3
+    // nodes, the members asked for step 7 of their 5 panicked, and the coordinator waited 600 s on them)
+    ensure!(sh.step <= job.exchanges.len(), Apart);
     // The subqueries whose exchanges are done are answered first, here as on every node: each once, by the first step
     // that may (a streamed job's run at once), the others waiting for its answer.
     for q in job.subqueries.iter().filter(|q| sh.step >= q.from) {
