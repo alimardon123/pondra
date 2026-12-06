@@ -1152,7 +1152,7 @@ pub(crate) async fn followed(lake: &Lake, moves: &[(&str, Option<&str>)], entrie
                     gone.push(k);
                 }
                 None => {
-                    let dropped = rest.strip_prefix("column/").and_then(|tc| tc.rsplit_once('/')).is_some_and(|(t, c)| entries.iter().find(|(n, _)| n == t).is_some_and(|(_, m)| !m.live().any(|(s, _, _)| s == c)));
+                    let dropped = rest.strip_prefix("column/").and_then(|tc| tc.rsplit_once('/')).is_some_and(|(t, c)| crate::ddl::lacks(entries, t, c));
                     if dropped {
                         gone.push(k);
                     }
