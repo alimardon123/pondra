@@ -62,6 +62,20 @@ Views are made and dropped as on a node. A view reads its tables as they are whe
 another view. `DROP TABLE` refuses a table that a view reads (`2BP01`), and `DROP TABLE … CASCADE` drops those views
 too. A kept page keeps its views.
 
+[Materialized views](/pondra/guides/views/) are kept as on a node. An `INSERT`, `UPDATE` or `DELETE` the page
+acknowledges is already in a view kept from the change, and in a view of that view, and `pondra.flows` says how each
+is kept. A view that runs whole (a median, a top N) catches up a moment after the commit, as on a node. Checks
+(`CHECK … ON VIOLATION DROP ROW`, `EXPECT`) count and keep their rows in `pondra.checks` and `pondra.rejects`. A
+kept page keeps its materialized views, and keeps them from the change after a reload.
+
+```js norun
+await sql('CREATE TABLE sales (region VARCHAR, amount BIGINT)');
+await sql(`CREATE MATERIALIZED VIEW by_region AS
+  SELECT region, count(*) AS n, sum(amount) AS total FROM sales GROUP BY region`);
+await sql("INSERT INTO sales VALUES ('eu', 10), ('us', 5), ('eu', 7)");
+console.log(await sql('SELECT * FROM by_region ORDER BY region')); // eu: 2 orders, 17; us: 1, 5
+```
+
 Enum types are made as on a node, `CREATE TYPE mood AS ENUM ('sad', 'ok')`, and so is a column's own
 `ENUM('a', 'b')`. A column of one holds text and refuses a value its labels don't list (`22P02`), and so does a cast
 (`'ok'::mood`). `ALTER TYPE … ADD VALUE` adds a label, `RENAME TO` renames the type, and `DROP TYPE` refuses a type a
@@ -234,6 +248,6 @@ const page = new Page();
 A page refuses these with `0A000`: `DECLARE`, `MERGE` and
 `INSERT … ON CONFLICT`, a table's past (`AT (VERSION => …)`), SQL functions and sequences, and the
 `ALTER TABLE` forms beyond the ones above (a column's type or default, constraints). Users and grants, tasks, shares,
-secrets, backups, attached lakes, materialized views and `COPY` are a node's, and a page refuses them the same way,
+secrets, backups, attached lakes and `COPY` are a node's, and a page refuses them the same way,
 saying where to do each.
 </Aside>

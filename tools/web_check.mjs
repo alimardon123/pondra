@@ -1038,6 +1038,10 @@ async function keptChecks(page, lake) {
     ['kept: CREATE TABLE k AS FROM k.csv', "CREATE TABLE k AS FROM 'k.csv'"],
     ['kept: INSERT INTO k', "INSERT INTO k VALUES (9, 'z')"],
     ['kept: CREATE TABLE "a-b"', 'CREATE TABLE "a-b" AS SELECT 1 AS x'],
+    // (a materialized view, kept on the change as a node keeps it: after the reload, (c) writes to its table and reads it)
+    ['kept: CREATE TABLE ks', 'CREATE TABLE ks (region VARCHAR, amount BIGINT)'],
+    ['kept: CREATE MATERIALIZED VIEW ks_by_region', 'CREATE MATERIALIZED VIEW ks_by_region AS SELECT region, count(*) AS n, sum(amount) AS total FROM ks GROUP BY region'],
+    ['kept: INSERT INTO ks', "INSERT INTO ks VALUES ('eu', 10), ('us', 5)"],
   ]) {
     const made = await ask(name, 'POST', '/sql', undefined, text, 'kept');
     if (made) judge(name, made, { status: 200, sqlstate: null });
@@ -1093,6 +1097,18 @@ async function keptChecks(page, lake) {
   if (after && before) judge('kept after reload: SELECT * FROM k', after, { status: 200, sqlstate: null, out: dec.decode(before.body) });
   const letters = await ask('kept after reload: FROM "a-b"', 'POST', '/sql?format=csv', undefined, 'SELECT * FROM "a-b"', 'kept');
   if (letters) judge('kept after reload: FROM "a-b"', letters, { status: 200, sqlstate: null, out: 'x\n1\n' });
+  // The materialized view made before the reload is kept on the change after it, as a node keeps one: an INSERT is in it when
+  // acknowledged (the views design's M7). The two are dropped after, so the listings below are as they were.
+  for (const [name, text, out] of [
+    ['kept after reload: INSERT INTO ks', "INSERT INTO ks VALUES ('eu', 7)"],
+    ['kept after reload: the view is kept on the change', 'SELECT region, n, total FROM ks_by_region ORDER BY region', 'region,n,total\neu,2,17\nus,1,5\n'],
+    ['kept after reload: the view is kept from the change', "SELECT refresh FROM pondra.flows WHERE name = 'ks_by_region'", 'refresh\nincremental\n'],
+    ['kept after reload: DROP MATERIALIZED VIEW ks_by_region', 'DROP MATERIALIZED VIEW ks_by_region'],
+    ['kept after reload: DROP TABLE ks', 'DROP TABLE ks'],
+  ]) {
+    const answer = await ask(name, 'POST', out ? '/sql?format=csv' : '/sql', undefined, text, 'kept');
+    if (answer) judge(name, answer, out ? { status: 200, sqlstate: null, out } : { status: 200, sqlstate: null });
+  }
   const listed = await ask('kept after reload: GET /objects', 'GET', '/objects', undefined, undefined, 'kept');
   // k's rows (a CREATE of 3 rows, then an INSERT of 1): /objects counts the rows of the lake's files, not the log, so it
   // says 3 while the INSERT's row is in the log, as on a node, and 4 once the reopened page's first tier round (at once on
