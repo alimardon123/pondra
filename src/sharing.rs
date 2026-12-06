@@ -1,9 +1,11 @@
 //! The Delta Sharing door (ADR-046 §3): `/delta-sharing/…` on every node, the open protocol
 //! Databricks' recipients, pandas, Spark, Power BI and Tableau speak. A recipient signs in with
 //! its token (`shares.rs`) and lists the shares granted to it, their schemas and tables; for a
-//! table it gets a version of the table's Delta log (`delta.rs`) as files with short-lived links
-//! (`vend.rs`), and reads them with its own compute. A node answers a little JSON a query and
-//! never reads the rows. Every request is a line of `pondra.audit`, refusals too.
+//! table it gets a version as Delta, made from the table's record when asked (`read_delta::served`;
+//! a past one from its stamps, a version numbered by the commit that made it) or read from the Delta
+//! log it publishes (`delta.rs`), as files with short-lived links (`vend.rs`), and reads them with
+//! its own compute. A node answers a little JSON a query and never reads the rows. Every request is
+//! a line of `pondra.audit`, refusals too.
 //!
 //! A table that needs nothing of a Delta reader is answered in the protocol's Parquet form (every
 //! client reads it); one with deletion vectors or renamed columns only to a client that reads
@@ -180,9 +182,9 @@ async fn log_of(app: &App, t: &Shared, version: Option<i64>) -> Result<(String, 
     let meta = lake.cat.meta(&crate::store::table_key(&t.table)).await.map_err(internal)?.ok_or_else(|| missing(format!("{}.{} is gone from the lake", t.schema, t.name)))?;
     let folder = format!("data/{}", meta.folder(&t.table));
     let root = format!("{}/{folder}", lake.url.trim_end_matches('/'));
-    // (a table shared without its history, which publishes no Delta log, is served from its record as a recipient asks:
-    // nothing written, and only its newest version, the only one such a share hands out)
-    let record = (!t.history && !meta.publish.iter().any(|f| f == "delta")).then_some((lake, t.table.as_str(), &*meta));
+    // (a table that publishes no Delta log is served from its record as a recipient asks, nothing written: its newest
+    // version, or a past one its stamps tell, for a share WITH HISTORY)
+    let record = from_record(&meta).then_some((lake, t.table.as_str(), &*meta));
     let at = |version: Option<i64>| {
         let (reach, root) = (&reach, &root);
         async move {
@@ -204,9 +206,19 @@ async fn log_of(app: &App, t: &Shared, version: Option<i64>) -> Result<(String, 
     Ok((folder, log))
 }
 
-/// The versions of a table's log and when each was written (ms), oldest first.
+/// Is a shared table served from its record (`read_delta::served`), not from a Delta log it publishes?
+fn from_record(meta: &crate::store::TableMeta) -> bool { !meta.publish.iter().any(|f| f == "delta") }
+
+/// The versions of a table and when each was written (ms), oldest first: those its record's stamps tell
+/// (`TableMeta::moments`; before it is stamped, its one version), or its Delta log's.
 async fn times(app: &App, t: &Shared) -> Result<Vec<(i64, u64)>, Fail> {
     let meta = app.lake.cat.meta(&crate::store::table_key(&t.table)).await.map_err(internal)?.ok_or_else(|| missing(format!("{}.{} is gone", t.schema, t.name)))?;
+    if from_record(&meta) {
+        return Ok(match meta.moments.is_empty() {
+            false => meta.moments.iter().map(|(c, ms)| (*c as i64, *ms)).collect(),
+            true => vec![(log_of(app, t, None).await?.1.version, meta.made.map_or(0, |m| m.1))],
+        });
+    }
     let dir = format!("data/{}/_delta_log/", meta.folder(&t.table));
     let listed: Vec<_> = futures::TryStreamExt::try_collect(app.lake.store.list(Some(&object_store::path::Path::from(dir)))).await.map_err(|e| internal(e.into()))?;
     let mut out: Vec<(i64, u64)> = listed.iter().filter_map(|o| {

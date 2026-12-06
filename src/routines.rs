@@ -949,7 +949,7 @@ async fn one_or_locked(app: &App, sql: &str, who: Who, job: Option<String>) -> R
 
 /// A statement that runs code (a CALL, a script's block, START CALL, EXECUTE TASK) is a CALL to its caller, whatever its
 /// body's last statement was.
-fn called(answer: Answer) -> Answer { answer.kinded(crate::answer::Kind::new("CALL"), None) }
+pub(crate) fn called(answer: Answer) -> Answer { answer.kinded(crate::answer::Kind::new("CALL"), None) }
 
 pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
     if let Some(cmd) = crate::cursors::of(sql) {
