@@ -1467,11 +1467,22 @@ fn slices_here() -> usize {
 /// messages are appended in row order. A schema with a dictionary column is never cut: each slice would carry its own
 /// dictionaries, which a reader takes as replacements of the first.
 pub(crate) fn encode_sliced(batches: &[RecordBatch], slices: impl Fn(usize) -> usize) -> Result<Vec<u8>> {
+    encode_as(batches, slices, CompressionType::ZSTD)
+}
+
+/// `encode_ipc`, compressed by LZ4: what a shuffle's pieces are sent and kept as (`spill.rs`). They live for one query,
+/// and LZ4 writes them about 2 times as fast as ZSTD and reads them 3 times as fast, at about 1.6 times the bytes
+/// (TPC-DS web_sales' keys and sums, 12-06). On 3 nodes of 2 cores, TPC-DS SF10's shuffles went 5 to 27% faster.
+pub fn encode_piece(batches: &[RecordBatch]) -> Result<Vec<u8>> {
+    encode_as(batches, |values| (values / SLICE).clamp(1, slices_here()), CompressionType::LZ4_FRAME)
+}
+
+fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: CompressionType) -> Result<Vec<u8>> {
     let values: usize = batches.iter().map(values_of).fold(0, usize::saturating_add);
     // (compressed only where a usize is 8 bytes: arrow-ipc 59 writes a compressed buffer's length as a `usize`, 4 bytes on a
     // page's wasm32, and reads it back as 8, so a page's log couldn't be read ("Invalid uncompressed length"); 60 fixes it,
     // as for a page's spill, `optimize.rs`)
-    let opts = IpcWriteOptions::default().try_with_compression((values >= 1024 && usize::BITS == 64).then_some(CompressionType::ZSTD))?;
+    let opts = IpcWriteOptions::default().try_with_compression((values >= 1024 && usize::BITS == 64).then_some(codec))?;
     let schema = batches[0].schema();
     let dictionaries = schema.fields().iter().any(|f| has_dictionary(f.data_type()));
     let generator = IpcDataGenerator {};
@@ -1576,6 +1587,17 @@ mod tests {
 
     /// The log calls its commit hooks and names none (step 5 piece 6): this build's views are one, and two of one name
     /// stop the registry's build.
+    /// A shuffle's piece is LZ4 (`encode_piece`): its buffers are LZ4 frames, none ZSTD's, and it reads back as written.
+    #[test]
+    fn a_shuffles_piece_is_lz4_and_reads_back() {
+        let batch = RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from_iter_values(0..10_000)) as ArrayRef)]).unwrap();
+        let piece = encode_piece(std::slice::from_ref(&batch)).unwrap();
+        let has = |magic: &[u8]| piece.windows(4).any(|w| w == magic);
+        assert!(has(&[0x04, 0x22, 0x4D, 0x18]), "an LZ4 frame");
+        assert!(!has(&[0x28, 0xB5, 0x2F, 0xFD]), "no ZSTD frame");
+        assert_eq!(decode(&piece).unwrap(), vec![batch]);
+    }
+
     #[test]
     fn commits_call_the_hooks_the_registry_has() {
         assert_eq!(hooks().iter().map(|h| h.name).collect::<Vec<_>>(), ["views"], "the engine adds the views' hook, and nothing else adds one yet");

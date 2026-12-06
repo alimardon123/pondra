@@ -1016,6 +1016,11 @@ pub struct TableMeta {
     /// `stamps::MOMENTS`, the versions other engines are told of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moments: Vec<(u64, u64)>,
+    /// Each moment's place in the log: its commit, with the log's last commit then (`stamps::logged_at`), the version of
+    /// ours its rows are as of, which `VERSION AS OF` takes (an Iceberg snapshot's `pondra.version`, what a rollback to it
+    /// restores). A moment stamped without one (by a node before it) is restored by its time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logged: Vec<(u64, u64)>,
     /// The moments that only rewrote its files, their rows the version's before (a compaction, a merge): Iceberg's
     /// `replace` and Delta's `dataChange: false`, which a reader of the table's changes passes over (`stamps::stamp`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3455,6 +3460,75 @@ pub struct Catalog {
     metrics: Arc<crate::metrics::Metrics>, // its node's, which count its records read and written
     stages: Arc<Stages>,          // where its commits spend their time, with `PONDRA_TRACE_COMMIT` (`stage`)
     written: Mutex<Vec<(&'static str, Instant, std::collections::HashSet<String>)>>, // each round that follows the tables committed (`written`): its last read of them all, and the ones since
+    touched: Mutex<Touched>,      // which commit last changed each table, and what else a read may see (`seen`, `still`)
+}
+
+/// Which commit last changed each table, its entry (`t/…`) or its rows (the log's segments), and the last that changed
+/// anything else a read may see (`rest`): what a remembered answer or a point plan is kept by (`Catalog::seen`,
+/// sqlp1205/R1). Tables written since the node started only (one never written since reads as 0); it never shrinks, a
+/// replaced table's staged name (`$new-…`) adding one entry each time.
+#[derive(Default)]
+struct Touched {
+    rest: u64,
+    tables: HashMap<String, (u64, u64)>, // (entry, rows)
+}
+
+impl Touched {
+    /// Notes commit `id`: `t` as `tables_changed` says it (None: anything else changed). A quiet commit (`quiet`: no read sees
+    /// it, a round's marks moved and segments let go) changes the entries it puts and nothing a read sees: no rows, no `rest`.
+    fn note(&mut self, id: u64, t: Option<BTreeMap<String, bool>>, quiet: bool) {
+        match t {
+            None if quiet => {}
+            None => self.rest = self.rest.max(id),
+            Some(t) => {
+                for (name, entry) in t {
+                    let e = self.tables.entry(name).or_default();
+                    if !quiet {
+                        e.1 = e.1.max(id);
+                    }
+                    if entry {
+                        e.0 = e.0.max(id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Notes commits up to `id` as ones that may have changed anything (ones that never arrived, a snapshot read whole).
+    fn all(&mut self, id: u64) { self.rest = self.rest.max(id); }
+}
+
+/// Which part of a table a kept answer or plan reads: its rows (the log's segments), or only its entry (`t/…`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Rows,
+    Entries,
+}
+
+/// The last commits that changed what a kept answer or plan reads (`Catalog::seen`): `rest`, and each table's number for `part`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    rest: u64,
+    part: Part,
+    tables: Vec<(String, u64)>,
+}
+
+/// What a kept answer or plan is kept by: the catalog's version, as before (`At`: still the rule where what it read isn't
+/// known), or the last commits that changed what it read (`Seen`, sqlp1205/R1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeptBy {
+    At(u64),
+    Seen(Seen),
+}
+
+impl KeptBy {
+    /// Whether it still holds, with the catalog at version `now` (`Catalog::version`).
+    pub fn holds(&self, cat: &Catalog, now: u64) -> bool {
+        match self {
+            KeptBy::At(v) => *v == now,
+            KeptBy::Seen(s) => cat.still(s),
+        }
+    }
 }
 
 /// A scan in progress: the streamed changes it may still lay over its (older) view stay.
@@ -3539,6 +3613,53 @@ fn quiet(d: &Delta) -> bool {
             matches!(k.as_str(), "c" | "n" | "b" | QUIET) || k.starts_with("d/") || unread(k) || expiry(k) || (marked && (k.starts_with("t/") || k.starts_with("sq/")))
                 || (k.starts_with("s/") && serde_json::from_slice::<Segment>(v).is_ok_and(|s| only(&s)))
         })
+}
+
+/// The tables `d` changes, each true where its entry changed (else only its rows: a segment of the log naming it); None
+/// where it changes anything else a read may see (a view, a grant, a function, a setting…): `Touched`. A table kept under
+/// another's name (`x$deleted`, the rows a DELETE took from `x`) changes that one's rows too.
+fn tables_changed(d: &Delta) -> Option<BTreeMap<String, bool>> {
+    #[derive(Deserialize)]
+    struct Names {
+        #[serde(default)]
+        parts: BTreeMap<String, serde::de::IgnoredAny>,
+        #[serde(default)]
+        files: BTreeMap<String, serde::de::IgnoredAny>,
+    }
+    let hooks = catalog_hooks();
+    // (what no read sees, or what its own key says: the numbers taken, a producer's progress, a sequence's state (only
+    // `nextval`, never remembered, and the system lists), retention's expiries, a catalog hook's records, and COPY INTO's
+    // load records (`ld/`: read by COPY INTO and `pondra.loads`, which no kept answer reads: `copy::PREFIXES`))
+    let neutral = |k: &str| {
+        matches!(k, "c" | "n" | "b" | QUIET) || ["d/", "p/", "sq/", "ld/"].iter().any(|p| k.starts_with(p)) || k.starts_with(crate::log::EXPIRY) || hooks.iter().any(|h| k.starts_with(h.records))
+    };
+    let mut out: BTreeMap<String, bool> = BTreeMap::new();
+    for (k, v) in &d.puts {
+        if neutral(k) {
+            continue;
+        }
+        if let Some(t) = k.strip_prefix("t/") {
+            out.insert(t.to_string(), true);
+        } else if k.starts_with("s/") {
+            let s: Names = serde_json::from_slice(v).ok()?;
+            for n in s.parts.keys().chain(s.files.keys()) {
+                out.entry(n.clone()).or_insert(false); // (its rows; an entry already true stays so)
+            }
+        } else {
+            return None;
+        }
+    }
+    for k in &d.deletes {
+        if neutral(k) || k.starts_with("s/") {
+            continue; // (tier.rs drops segments only below every table's `tiered`)
+        }
+        out.insert(k.strip_prefix("t/")?.to_string(), true);
+    }
+    let owners: Vec<String> = out.keys().filter_map(|n| n.split_once('$').map(|(a, _)| a.to_string())).collect();
+    for a in owners {
+        out.entry(a).or_insert(false); // (a kept under another's name: that one's rows change too)
+    }
+    Some(out)
 }
 
 /// What the leader streams to the other nodes (`GET /cluster/log`), in order.
@@ -3699,6 +3820,7 @@ impl Catalog {
         }
         cat.streamed.store(c, Relaxed);
         cat.loud.store(c, Relaxed);
+        cat.touched.get_mut().unwrap().all(c); // (what changed before it: not told apart)
         cat.rights.store(c, Relaxed);
         cat.told_rights();
         cat.mirror.store(true, Relaxed);
@@ -3736,7 +3858,7 @@ impl Catalog {
         let (feed, order) = (broadcast::channel(4096).0, tokio::sync::Mutex::new(1));
         let (last_n, view, pruned, pins, streamed, hold, mirror, flushed, committed, loud, rights, rights_held) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw))), segs: Arc::new(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default() }
+        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw))), segs: Arc::new(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -3860,6 +3982,7 @@ impl Catalog {
     }
 
     fn apply(&self, d: &Delta) {
+        let tables = tables_changed(d); // (before the overlay's lock: a segment's names are read, which no reader waits on)
         let mut o = self.overlay.lock().unwrap();
         if d.id <= self.pruned.load(Relaxed) {
             return; // our own view has it, and newer changes to its keys may already be dropped
@@ -3876,6 +3999,7 @@ impl Catalog {
             self.hold.fetch_max(d.id - 1, Relaxed);
             self.rights_held.fetch_max(d.id, Relaxed); // (any of them may have changed who may do what: told once they are readable here)
             self.written.lock().unwrap().clear(); // (the tables those wrote are unknown: each round's next look reads every table)
+            self.touched.lock().unwrap().all(d.id - 1); // (what those changed is unknown too)
         }
         {
             let mut written = self.written.lock().unwrap(); // (the tables this commit writes, for each round that follows them)
@@ -3897,7 +4021,10 @@ impl Catalog {
             false => d.deletes.iter().for_each(|k| o.set(k.clone(), (d.id, None))),
         }
         self.streamed.fetch_max(d.id, Relaxed);
-        if !quiet(d) {
+        // (every commit, quiet or not: a marked one may put a table's entry, which `quiet` lets pass, and `seen` keeps by it)
+        let quiet = quiet(d);
+        self.touched.lock().unwrap().note(d.id, tables, quiet);
+        if !quiet {
             self.loud.fetch_max(d.id, Relaxed);
         }
         if moves_rights(self.marks, d) {
@@ -4030,6 +4157,7 @@ impl Catalog {
         self.pruned.fetch_max(c, Relaxed); // older streamed commits are in the snapshot
         self.streamed.fetch_max(c, Relaxed);
         self.loud.fetch_max(c, Relaxed);
+        self.touched.lock().unwrap().all(c); // (what changed in it isn't told apart)
         self.rights.fetch_max(c.max(self.rights_held.swap(0, Relaxed)), Relaxed); // (a whole snapshot: what changed in it isn't told apart)
         self.written.lock().unwrap().clear(); // (…nor which tables: each round's next look reads every table)
         self.last_n.fetch_max(n, Relaxed);
@@ -4108,6 +4236,32 @@ impl Catalog {
             true => Some(self.loud.load(Relaxed).min(self.committed.load(Relaxed))), // (`apply` comes just before `committed`)
             false => self.mirror.load(Relaxed).then(|| self.loud.load(Relaxed)),
         }
+    }
+
+    /// What an answer or plan made from the catalog as it was at `at` (`version()` read before anything it is made from) is
+    /// kept by, if it reads only `tables`: the last commit that changed each (its rows, or only its entry: `part`), and
+    /// `rest`. None where one of those is newer than `at`: it may have changed while the answer was made (sqlp1205/R1).
+    pub fn seen(&self, tables: impl IntoIterator<Item = String>, part: Part, at: u64) -> Option<Seen> {
+        let t = self.touched.lock().unwrap();
+        if t.rest > at {
+            return None;
+        }
+        let number = |e: &(u64, u64)| match part {
+            Part::Rows => e.1,
+            Part::Entries => e.0,
+        };
+        let tables: Vec<(String, u64)> = tables.into_iter().map(|n| (n.clone(), t.tables.get(&n).map_or(0, number))).collect();
+        tables.iter().all(|(_, c)| *c <= at).then_some(Seen { rest: t.rest, part, tables })
+    }
+
+    /// Whether nothing `s` names has changed since.
+    pub fn still(&self, s: &Seen) -> bool {
+        let t = self.touched.lock().unwrap();
+        let number = |e: &(u64, u64)| match s.part {
+            Part::Rows => e.1,
+            Part::Entries => e.0,
+        };
+        t.rest == s.rest && s.tables.iter().all(|(n, c)| t.tables.get(n).map_or(0, number) == *c)
     }
 
     /// The rights version: the last commit that changed who may do what (`moves_rights`), or that may have (commits that never
@@ -4602,6 +4756,9 @@ impl Catalog {
     /// stays as it was. The new entry, parsed here, is kept as the next read's parse (`parsed`).
     async fn stamped(&self, puts: &mut [(String, Bytes)], c: u64) -> Result<()> {
         let now = crate::log::now_ms();
+        // (the log's last commit as of this write: the segment it commits, if it commits one, else the last before)
+        let next = puts.iter().find(|(k, _)| k == "n").and_then(|(_, v)| serde_json::from_slice::<u64>(v).ok()).unwrap_or_else(|| self.last_n.load(Relaxed));
+        let n = next.saturating_sub(1);
         for (key, value) in puts.iter_mut().filter(|(k, _)| k.starts_with("t/")) {
             let old = self.kv.get(key, false).await.map_err(|e| self.fenced(e))?;
             if old.as_ref() == Some(&*value) {
@@ -4609,7 +4766,7 @@ impl Catalog {
             }
             let Ok(mut new) = serde_json::from_slice::<TableMeta>(value) else { continue }; // (not an entry this build reads: as it came)
             let old = old.and_then(|raw| self.parsed(key, &raw).ok());
-            crate::stamps::stamp(old.as_deref(), &mut new, c, now);
+            crate::stamps::stamp(old.as_deref(), &mut new, c, n, now);
             *value = Bytes::from(json(&new));
             self.metas.lock().unwrap().put(key, value, &Arc::new(new));
         }
@@ -5220,6 +5377,78 @@ pub(crate) mod tests {
         assert!(!quiet_with(&[("d/3", "x"), ("s/3", &user), (&expiring, "1"), ("n", "4"), ("c", "9")], &[]), "a table's rows keep the commit loud");
         assert!(!quiet_with(&[("d/3", "x"), ("s/3", &user), ("c", "9")], &["p/sql:auto-y"]), "a table's rows keep the commit loud, with a mark gone");
         assert!(!quiet_with(&[(&expiring, "1"), (&marker, "\"Done\""), ("n", "4"), ("c", "9")], &[]), "expiries alone are as loud as nothing: unmarked numbers are loud");
+    }
+
+    /// Which tables a commit changed, and whether their entries (`tables_changed`): a segment names its tables' rows, a `t/`
+    /// key an entry; numbers and sequences' state change none; a view's record or a grant changes what a read may see.
+    #[test]
+    fn a_commit_says_which_tables_it_changed() {
+        let seg = |table: &str| serde_json::json!({"path": "", "parts": {table: [[0, 10, 1]]}, "ts_ms": 1}).to_string();
+        let changed = |puts: &[(&str, &str)], deletes: &[&str]| tables_changed(&Delta { id: 9, puts: puts.iter().map(|(k, v)| (k.to_string(), Bytes::from(v.to_string()))).collect(), deletes: deletes.iter().map(|k| k.to_string()).collect() });
+        let says = |t: &[(&str, bool)]| Some(t.iter().map(|(n, e)| (n.to_string(), *e)).collect::<BTreeMap<String, bool>>());
+        assert_eq!(changed(&[("s/3", &seg("a")), ("c", "9")], &[]), says(&[("a", false)]), "a plain insert: a's rows");
+        assert_eq!(changed(&[("t/a", "{}"), ("c", "9")], &[]), says(&[("a", true)]), "a table's entry");
+        assert_eq!(changed(&[("t/a", "{}")], &["t/b"]), says(&[("a", true), ("b", true)]), "a table's entry, and one dropped");
+        assert_eq!(changed(&[("t/a", "{}"), ("s/3", &format!("{{\"path\":\"\",\"parts\":{{\"a\":[[0,10,1]],\"b\":[[10,10,1]]}},\"ts_ms\":1}}"))], &[]), says(&[("a", true), ("b", false)]), "an entry and a segment for both");
+        assert_eq!(changed(&[("s/3", &seg("a$deleted")), ("c", "9")], &[]), says(&[("a$deleted", false), ("a", false)]), "a DELETE's rows, kept under the table's name");
+        assert_eq!(changed(&[("n", "4"), ("b", "2"), ("c", "9")], &[]), says(&[]), "numbers alone change no table");
+        assert_eq!(changed(&[("sq/s", "{}"), ("c", "9")], &[]), says(&[]), "a sequence's state");
+        assert_eq!(changed(&[("ld/u/9f", "{}"), ("s/3", &seg("u")), ("p/job:x", "1"), ("c", "9")], &[]), says(&[("u", false)]), "a COPY INTO's load record, and its rows");
+        assert_eq!(changed(&[("q/v", "{}")], &[]), None, "a view changes what a read may see");
+        assert_eq!(changed(&[("t/a", "{}"), ("q/v", "{}")], &[]), None, "a table and a view");
+        assert_eq!(changed(&[], &["s/3"]), says(&[]), "a segment dropped by retention");
+        assert_eq!(changed(&[("s.t", "{}")], &[]), None, "a key no commit is known to write");
+        assert_eq!(changed(&[("s/3", &seg("s.t")), ("c", "9")], &[]), says(&[("s.t", false)]), "a schema's table's rows, whole name");
+        for h in catalog_hooks() {
+            let record = format!("{}x/pondra$audit", h.records);
+            assert_eq!(changed(&[("t/a", "{}"), (&record, "own"), ("c", "9")], &[]), says(&[("a", true)]), "a table's entry, with its {} records", h.name);
+        }
+    }
+
+    /// A kept answer's stamp (`seen`, `still`) holds until what it read changes: a commit to another table, a table's rows
+    /// where it read only the entry, or a quiet commit where it read the rows, keeps it; a view, a table's entry, or a commit
+    /// that never arrived (the gap) doesn't.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stamp_holds_until_what_it_read_changes() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-stamp-{}", uuid::Uuid::new_v4()));
+        let seg = |table: &str| json(&Segment { parts: BTreeMap::from([(table.to_string(), vec![(0, 0, 1)])]), ..Default::default() });
+        let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        writer.cat.commit(vec![("t/a".into(), b"1".to_vec())], &[]).await?;
+        let at = writer.cat.version().expect("a leader's version");
+        let (rows, entry) = (writer.cat.seen(["a".to_string()], Part::Rows, at).expect("read at its version"), writer.cat.seen(["a".to_string()], Part::Entries, at).expect("read at its version"));
+        assert!(writer.cat.still(&rows) && writer.cat.still(&entry), "as made");
+        writer.cat.commit(vec![("s/3".into(), seg("b"))], &[]).await?;
+        assert!(writer.cat.still(&rows), "a segment for b changes nothing a read of a sees");
+        writer.cat.commit(vec![("s/4".into(), seg("a"))], &[]).await?;
+        assert!(!writer.cat.still(&rows), "a segment for a changes its rows");
+        assert!(writer.cat.still(&entry), "and not its entry");
+        writer.cat.commit(vec![("t/a".into(), b"2".to_vec())], &[]).await?;
+        assert!(!writer.cat.still(&entry), "a table's entry does");
+        let at = writer.cat.version().expect("a leader's version");
+        let fresh = writer.cat.seen(["a".to_string()], Part::Rows, at).expect("read at its version");
+        writer.cat.commit(vec![("q/v".into(), b"{}".to_vec())], &[]).await?;
+        assert!(!writer.cat.still(&fresh), "a view's record changes what a read may see");
+        let at = writer.cat.version().expect("a leader's version");
+        writer.cat.commit(vec![("s/5".into(), seg("a"))], &[]).await?;
+        assert!(writer.cat.seen(["a".to_string()], Part::Rows, at).is_none(), "a commit to a after the version it was made at: not kept");
+        // A quiet commit (a round's marks moved, a segment let go: tier.rs) puts a's entry and changes no rows a read sees.
+        let at = writer.cat.version().expect("a leader's version");
+        let (rows, entry) = (writer.cat.seen(["a".to_string()], Part::Rows, at).expect("read at its version"), writer.cat.seen(["a".to_string()], Part::Entries, at).expect("read at its version"));
+        writer.cat.commit(vec![("t/a".into(), b"3".to_vec()), (QUIET.into(), json(&true))], &["s/5".into()]).await?;
+        assert!(writer.cat.still(&rows), "a quiet commit keeps what read a's rows");
+        assert!(!writer.cat.still(&entry), "and not what read its entry");
+        writer.cat.checkpoint().await?; // (a reader's view sees only what is flushed)
+        let reader = Lake::open(dir.to_str().unwrap(), false, true, crate::node_state::NodeState::unhosted()).await?;
+        let at = reader.cat.version().expect("a streamed reader holds the whole catalog");
+        let kept = reader.cat.seen(["a".to_string()], Part::Rows, at).expect("read at its version");
+        // A commit that never arrived: what it changed is unknown, so nothing read before it is kept.
+        let n = writer.cat.committed();
+        reader.cat.apply(&Delta { id: n + 2, puts: vec![("c".into(), Bytes::from(json(&(n + 2))))], deletes: vec![] });
+        assert!(!reader.cat.still(&kept), "a gap in the stream keeps nothing");
+        reader.cat.close().await?;
+        writer.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     /// A change a page's caller sees keeps its id and only the keys it may hold: a change with nothing kept is still

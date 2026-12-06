@@ -110,6 +110,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     if ordered {
         rules.insert(at, Arc::new(OuterLast)); // (the inner joins it gathers are the order's to choose)
     }
+    rules.insert(at, Arc::new(NullsDropped)); // (first: the joins it makes inner are the order's too)
     let grouped = rules.iter().position(|r| r.name() == "group_only_joined").map_or(rules.len(), |i| i + 1);
     rules.insert(grouped, Arc::new(crate::eager::Eager)); // (after the join order: it groups the big table first)
     let marked = rules.iter().position(|r| r.name() == "decorrelate_predicate_subquery").map_or(0, |i| i + 1);
@@ -2267,6 +2268,89 @@ impl OptimizerRule for OuterLast {
     }
 }
 
+/// An outer join made inner where a join above it, on a column of its padded side, drops the rows
+/// it pads with NULLs anyway. DataFusion's own rule sees only a WHERE that stays a filter right
+/// above the join. TPC-DS q93's `store_sales LEFT JOIN store_returns …, reason WHERE sr_reason_sk =
+/// r_reason_sk` is a join's key once planned, and stayed outer (one node 0.84 s; inner, 0.33 s);
+/// q05's `web_returns LEFT JOIN web_sales` meets `web_site` on `ws_web_site_sk` through a UNION ALL
+/// and a subquery, and three nodes shuffled its 7.2 M web sales (125 MB) to find the few returned
+/// (inner, 1 MB). No filter is added: DataFusion's `filter_null_join_keys` makes the same joins
+/// inner by an `IS NOT NULL` on every join key, and made q22 5.6 and q04 2.8 times slower (12-06).
+#[derive(Debug)]
+struct NullsDropped;
+
+impl OptimizerRule for NullsDropped {
+    fn name(&self) -> &str {
+        "nulls_dropped"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        None // (from the top: what drops a NULL above says which joins below it make inner)
+    }
+
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        dropped(plan, &HashSet::new())
+    }
+}
+
+/// `plan` with each outer join whose padded side has a column in `nulls` (a column whose NULLs
+/// something above drops: an inner join's key) made inner, or one-sided where only one side's are.
+/// What drops a row above drops every row made of it, through the nodes that make each row of one
+/// row below them (a projection's columns, a filter, a subquery's names, a UNION ALL's inputs, an
+/// inner join's sides, an outer join's kept side) — never through one that counts, ranks, groups
+/// or cuts rows (a LIMIT, or a sort's that keeps its first rows: without the padded rows, others
+/// would take their places).
+fn dropped(plan: LogicalPlan, nulls: &HashSet<Column>) -> Result<Transformed<LogicalPlan>> {
+    let of = |schema: &DFSchema| nulls.iter().filter(|c| schema.has_column(c)).cloned().collect::<HashSet<_>>();
+    let by_place = |out: &DFSchema, input: &DFSchema| out.columns().into_iter().zip(input.columns()).filter(|(o, _)| nulls.contains(o)).map(|(_, i)| i).collect::<HashSet<_>>();
+    let mut join_type = None;
+    let below: Vec<HashSet<Column>> = match &plan {
+        LogicalPlan::Join(j) => {
+            let (mut left, mut right) = (of(j.left.schema()), of(j.right.schema()));
+            let now = match crate::asof::marked(j) {
+                true => j.join_type, // (an as-of join's padded rows are its answer: `asof::KeepOuter`)
+                false => datafusion::optimizer::eliminate_outer_join::eliminate_outer(j.join_type, !left.is_empty(), !right.is_empty()),
+            };
+            join_type = Some(now).filter(|&t| t != j.join_type);
+            if now == JoinType::Inner && j.null_equality == NullEquality::NullEqualsNothing {
+                for (l, r) in &j.on {
+                    left.extend(l.try_as_col().cloned());
+                    right.extend(r.try_as_col().cloned());
+                }
+            }
+            match now {
+                JoinType::Inner => vec![left, right],
+                JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => vec![left, HashSet::new()],
+                JoinType::Right | JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => vec![HashSet::new(), right],
+                JoinType::Full => vec![],
+            }
+        }
+        LogicalPlan::Projection(p) => {
+            let picked = p.schema.columns().into_iter().zip(&p.expr).filter(|(c, _)| nulls.contains(c));
+            vec![picked.filter_map(|(_, e)| e.clone().unalias().try_as_col().cloned()).collect()]
+        }
+        LogicalPlan::SubqueryAlias(a) => vec![by_place(&a.schema, a.input.schema())],
+        LogicalPlan::Union(u) => u.inputs.iter().map(|i| by_place(&u.schema, i.schema())).collect(),
+        LogicalPlan::Filter(_) => vec![nulls.clone()],
+        LogicalPlan::Sort(s) if s.fetch.is_none() => vec![nulls.clone()],
+        _ => vec![],
+    };
+    let mut below = below.into_iter();
+    let plan = plan.map_children(|c| dropped(c, &below.next().unwrap_or_default()))?;
+    match join_type {
+        // (its schema as it was, its padded side's columns still nullable, as DataFusion's own rule leaves it)
+        Some(t) => plan.transform_data(|p| match p {
+            LogicalPlan::Join(j) => Ok(Transformed::yes(LogicalPlan::Join(Join { join_type: t, ..j }))),
+            p => Ok(Transformed::no(p)),
+        }),
+        None => Ok(plan),
+    }
+}
+
 /// `plan`'s inner joins with every LEFT JOIN among their inputs lifted above the ones that read
 /// none of its padded side, its columns in another order; `plan` itself when there is none. (An
 /// as-of join stays where it is: its plan has a shape of its own.)
@@ -3172,6 +3256,35 @@ mod tests {
             }
         }
         text
+    }
+
+    /// An outer join is inner where a join above it, through a UNION ALL and a subquery, meets a column of its padded
+    /// side (TPC-DS q05's returns LEFT JOIN sales, then the sales' site): the answer is the same, and the plan has no
+    /// LEFT JOIN. A LIMIT between them keeps it: without the padded rows, others would take their places.
+    #[tokio::test]
+    async fn an_outer_join_whose_padded_rows_a_join_above_drops_is_inner() {
+        let tables = ["CREATE TABLE sales (item INT, ord INT, site INT, amt INT) AS VALUES (1, 1, 10, 5), (2, 2, 20, 6), (3, 3, NULL, 7)",
+            "CREATE TABLE returns (item INT, ord INT, ret INT) AS VALUES (1, 1, 100), (9, 9, 200), (3, 3, 300)",
+            "CREATE TABLE site (sk INT, name VARCHAR) AS VALUES (10, 'a'), (20, 'b')"];
+        let (with, without) = (session(), session_without(Some("nulls_dropped")));
+        for ctx in [&with, &without] {
+            for t in tables {
+                ctx.sql(t).await.unwrap().collect().await.unwrap();
+            }
+        }
+        let q05 = "SELECT name, sum(amt) AS amt, sum(ret) AS ret FROM (SELECT site AS s, amt, 0 AS ret FROM sales \
+            UNION ALL SELECT site AS s, 0 AS amt, ret FROM returns LEFT JOIN sales ON returns.item = sales.item AND returns.ord = sales.ord) x, site \
+            WHERE s = sk GROUP BY name ORDER BY name";
+        let cut = "SELECT name, ret FROM (SELECT site AS s, ret FROM returns LEFT JOIN sales ON returns.item = sales.item AND returns.ord = sales.ord \
+            ORDER BY ret DESC LIMIT 2) x, site WHERE s = sk ORDER BY name";
+        let rows = |r: &[[&str; 3]]| r.iter().map(|r| r.iter().map(|v| Some(v.to_string())).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(answer(&with, q05).await.1, rows(&[["a", "5", "100"], ["b", "6", "0"]]));
+        assert_eq!(answer(&with, q05).await, answer(&without, q05).await);
+        assert!(!plan_of(&with, q05).await.contains("Left Join"), "{}", plan_of(&with, q05).await);
+        assert!(plan_of(&without, q05).await.contains("Left Join"), "DataFusion's own rules keep it outer");
+        let rows_of = |ctx: &datafusion::prelude::SessionContext| { let ctx = ctx.clone(); async move { ctx.sql(cut).await.unwrap().collect().await.unwrap().iter().map(|b| b.num_rows()).sum::<usize>() } };
+        assert_eq!(rows_of(&with).await, 0, "the two greatest returns have no sale, so no site");
+        assert!(plan_of(&with, cut).await.contains("Left Join"), "{}", plan_of(&with, cut).await);
     }
 
     /// A DECIMAL `x * 0` and `x % 1` of a column that can't be NULL (`DecimalIdentities`): the product is the zero of its
