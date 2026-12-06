@@ -24,7 +24,7 @@ os.environ.setdefault("PONDRA_BIN", os.path.join(HERE, "..", "..", "target", "re
 
 import pondra
 from pondra.spark import Row, SparkSession
-from pondra.spark import functions as F
+from pondra.spark import functions as F, types
 
 FIXTURE = os.path.join(HERE, "examples.json")
 BASELINE = os.path.join(HERE, "baseline.json")
@@ -365,6 +365,8 @@ def main():
             if only and unit["api"] not in only:
                 continue
             base = {"spark": session, "Row": Row, "sys": sys, **TYPING}  # (the module imports sys too: try_add's sys.maxsize)
+            if unit["api"].startswith("DataFrame."):  # (DataFrame's module imports StructType: its doctests see it)
+                base["StructType"] = types.StructType
             for ex, outcome, detail in check_unit(unit, base):
                 key = f"{unit['api']}:{ex['line']}"
                 if key in known and outcome == "wrong":
