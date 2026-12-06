@@ -1,6 +1,6 @@
 //! DuckDB's names that need a function of their own: `divide` (a whole quotient of whole numbers, a DOUBLE's of others), `from_binary`
-//! and `to_binary` (bits), `error(msg)` (Postgres's RAISE, SQLSTATE P0001), `bar(x, min, max[, width])` (a text bar) and
-//! `map_concat(m1, m2, …)`. A NULL in gives a NULL out. The names Pondra's SQL can say exactly are rewrites (`dialect_fns::call`).
+//! (`unbin` its other name) and `to_binary` (bits), `error(msg)` (Postgres's RAISE, SQLSTATE P0001), `bar(x, min, max[, width])`
+//! (a text bar) and `map_concat(m1, m2, …)`. A NULL in gives a NULL out. The names Pondra's SQL can say exactly are rewrites (`dialect_fns::call`).
 use crate::codes::{coded, for_datafusion};
 use datafusion::arrow::array::{new_empty_array, new_null_array, Array, ArrayRef, AsArray, BinaryArray, Float64Array, Int64Array, MapArray, StringArray, StructArray};
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
@@ -23,7 +23,10 @@ pub fn register(ctx: &SessionContext) {
         Misc { kind: Kind::MapConcat, signature: Signature::variadic_any(Volatility::Immutable) },
     ];
     for udf in udfs {
-        ctx.register_udf(ScalarUDF::new_from_impl(udf));
+        // (DuckDB's unbin is from_binary under a second name: one function answers both)
+        let unbin = matches!(udf.kind, Kind::FromBinary);
+        let f = ScalarUDF::new_from_impl(udf);
+        ctx.register_udf(if unbin { f.with_aliases(["unbin"]) } else { f });
     }
 }
 
