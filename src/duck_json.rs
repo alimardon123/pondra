@@ -1,21 +1,23 @@
 //! DuckDB's JSON functions under their names: `json`, `json_valid`, `json_type`, `json_exists`, the makers `json_object`,
 //! `json_array`, `json_quote` and `array_to_json`, the aggregates `json_group_array` and `json_group_object`, the changes
 //! `json_merge_patch`, `json_deep_merge`, `json_normalize`, `json_pretty`, `json_set`, `json_insert`, `json_replace` and
-//! `json_remove`, and `json_structure`. The text is DuckDB's: compact, a key in the order it has, a NULL in gives a NULL out
-//! (`json_array` and `json_group_array` keep a NULL as `null`). A document is read and refused as `pg_json` reads it; a
-//! value is written as DuckDB writes it (`column`). Numbers are serde_json's, so a double of very large or very small size
-//! is written in another notation than DuckDB's.
+//! `json_remove`, `json_structure`, and `from_json` and `json_transform`, which read a document as a structure's types.
+//! The text is DuckDB's: compact, a key in the order it has, a NULL in gives a NULL out (`json_array` and
+//! `json_group_array` keep a NULL as `null`). A document is read and refused as `pg_json` reads it; a value is written
+//! as DuckDB writes it (`column`). Numbers are serde_json's, so a double of very large or very small size is written in
+//! another notation than DuckDB's.
 use crate::pg_functions::{function, marked, text_arg, texts_out};
 use crate::pg_json::{checked, is_json, is_text, json_refusal};
 use crate::pg_json_edit::position;
 use crate::pg_json_make::{as_text, fail, is_json_field, is_null_at, make, refuse, text_at, Arg};
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, GenericListArray, OffsetSizeTrait};
+use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, BooleanArray, GenericListArray, OffsetSizeTrait};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Date32Type, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int64Type, TimeUnit, TimestampMicrosecondType, UInt64Type};
 use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::common::scalar::ScalarStructBuilder;
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Signature, TypeSignature, Volatility};
+use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
 use regex::Regex;
@@ -51,6 +53,9 @@ pub fn register(ctx: &SessionContext) {
     ];
     for f in functions {
         ctx.register_udf(f);
+    }
+    for name in ["from_json", "json_transform"] {
+        ctx.register_udf(ScalarUDF::new_from_impl(Transform { name, signature: two() }));
     }
     ctx.register_udaf(AggregateUDF::new_from_impl(Group { object: false, signature: one() }));
     ctx.register_udaf(AggregateUDF::new_from_impl(Group { object: true, signature: two() }));
@@ -615,12 +620,216 @@ impl Accumulator for Gathered {
     fn size(&self) -> usize { size_of::<Self>() + self.items.len() * size_of::<(String, Value)>() }
 }
 
+/// `from_json(j, structure)` and `json_transform(j, structure)`, one impl under both names: each document read as the types
+/// its structure names, which is a text literal read at plan time.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Transform {
+    name: &'static str,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Transform {
+    fn name(&self) -> &str { self.name }
+
+    fn signature(&self) -> &Signature { &self.signature }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Err(refuse("22023", format!("{} takes its structure as a literal", self.name))) }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let Some(Some(ScalarValue::Utf8(Some(s)) | ScalarValue::Utf8View(Some(s)) | ScalarValue::LargeUtf8(Some(s)))) = args.scalar_arguments.get(1) else {
+            return Err(refuse("22023", format!("{}'s structure is a text literal", self.name)));
+        };
+        let structure = serde_json::from_str::<Value>(s).map_err(|_| refuse("22023", format!("{}'s structure is not JSON", self.name)))?;
+        Ok(Arc::new(field_of(self.name, &structure, self.name)?))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let docs = args.args[0].to_array(args.number_rows)?;
+        Ok(ColumnarValue::Array(transform(&docs, args.return_field.as_ref())?))
+    }
+}
+
+/// The field a structure names, under `name`: a type name's type (JSON is text marked as JSON), an object's members as a
+/// STRUCT in their order, a one-item array's item as a LIST. Any other structure is refused (22023).
+fn field_of(name: &str, v: &Value, func: &str) -> Result<Field> {
+    let dt = match v {
+        Value::String(t) if t.trim().eq_ignore_ascii_case("JSON") => return Ok(crate::column_types::mark(Field::new(name, DataType::Utf8, true), &crate::pg_column_types::JSON)),
+        Value::String(t) => type_named(t).ok_or_else(|| refuse("22023", format!("{func} has no type named {}", t.trim())))?,
+        Value::Object(m) if !m.is_empty() => DataType::Struct(m.iter().map(|(k, x)| field_of(k, x, func)).collect::<Result<Vec<_>>>()?.into()),
+        // (a list's item carries no JSON mark: `scalar_of` builds the list with `new_list_nullable`, whose item has none)
+        Value::Array(items) if items.len() == 1 => DataType::List(Arc::new(field_of("item", &items[0], func)?.with_metadata(Default::default()))),
+        _ => return Err(refuse("22023", format!("{func}'s structure is a type name, an object of members or a one-item array"))),
+    };
+    Ok(Field::new(name, dt, true))
+}
+
+/// The type a type name names (any case, a space around it aside), None for any other name.
+fn type_named(t: &str) -> Option<DataType> {
+    let t = t.trim().to_ascii_uppercase();
+    if let Some((p, s)) = t.strip_prefix("DECIMAL(").and_then(|r| r.strip_suffix(')')).and_then(|r| r.split_once(',')) {
+        let (p, s) = (p.trim().parse::<u8>().ok()?, s.trim().parse::<i8>().ok()?);
+        return ((1..=38).contains(&p) && (0..=p as i8).contains(&s)).then_some(DataType::Decimal128(p, s));
+    }
+    Some(match t.as_str() {
+        "BOOLEAN" => DataType::Boolean,
+        "TINYINT" => DataType::Int8,
+        "SMALLINT" => DataType::Int16,
+        "INTEGER" | "INT" => DataType::Int32,
+        "BIGINT" => DataType::Int64,
+        "UTINYINT" => DataType::UInt8,
+        "USMALLINT" => DataType::UInt16,
+        "UINTEGER" => DataType::UInt32,
+        "UBIGINT" => DataType::UInt64,
+        "FLOAT" | "REAL" => DataType::Float32,
+        "DOUBLE" => DataType::Float64,
+        "VARCHAR" | "TEXT" => DataType::Utf8View,
+        "DATE" => DataType::Date32,
+        "TIMESTAMP" => DataType::Timestamp(TimeUnit::Microsecond, None),
+        _ => return None,
+    })
+}
+
+/// A number rounded half to even, as a whole number (None where it isn't finite).
+fn rounded(f: f64) -> Option<i128> { f.is_finite().then(|| f.round_ties_even() as i128) }
+
+/// `v` as a whole number, as DuckDB casts it: a number is itself (a fraction rounds), a text parses (a space around it is
+/// trimmed), a boolean is 1 or 0. None for anything else.
+fn whole(v: &Value) -> Option<i128> {
+    match v {
+        Value::Bool(b) => Some(i128::from(*b)),
+        Value::Number(n) => n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from)).or_else(|| rounded(n.as_f64()?)),
+        Value::String(s) => s.trim().parse().ok().or_else(|| rounded(s.trim().parse().ok()?)),
+        _ => None,
+    }
+}
+
+/// `v` as a whole number in `lo..=hi` (None past it: DuckDB's NULL, not a wrap).
+fn within(v: &Value, lo: i128, hi: i128) -> Option<i128> { whole(v).filter(|x| (lo..=hi).contains(x)) }
+
+/// `v` as a real number (a boolean is 1 or 0, a text parses).
+fn real(v: &Value) -> Option<f64> {
+    match v {
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// `v` as a truth: a boolean, a number (not 0), or the text `true` or `false` in any case.
+fn truth(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Number(_) => real(v).map(|x| x != 0.0),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `v` as a DECIMAL(p, s): the text of the number (or of the text) cast by Pondra's cast, which rounds the digits half
+/// away from zero as DuckDB does (1.005 is 1.01). None where it won't go in the type.
+fn decimal(v: &Value, p: u8, s: i8) -> Option<ScalarValue> {
+    let text = match v {
+        Value::Number(n) => n.to_string(),
+        Value::String(t) => t.trim().to_string(),
+        Value::Bool(b) => u8::from(*b).to_string(),
+        _ => return None,
+    };
+    let cast = crate::casts::into(&ScalarValue::Utf8(Some(text)).to_array().ok()?, &DataType::Decimal128(p, s)).ok()?;
+    ScalarValue::try_from_array(&cast, 0).ok()
+}
+
+/// A text as a DATE or TIMESTAMP, by Arrow's cast of it (a space around it trimmed); None for a value that isn't text or
+/// a text that isn't one of them.
+fn from_text(v: &Value, t: &DataType) -> Option<ScalarValue> {
+    let Value::String(s) = v else { return None };
+    ScalarValue::Utf8(Some(s.trim().to_string())).cast_to(t).ok()
+}
+
+/// The value of a leaf field (a type that is neither a STRUCT nor a LIST) as `v` casts to it: None where it won't.
+fn leaf(v: &Value, f: &Field) -> Option<ScalarValue> {
+    let t = f.data_type();
+    Some(match t {
+        DataType::Boolean => ScalarValue::Boolean(truth(v)),
+        DataType::Int8 => ScalarValue::Int8(within(v, i8::MIN.into(), i8::MAX.into()).map(|x| x as i8)),
+        DataType::Int16 => ScalarValue::Int16(within(v, i16::MIN.into(), i16::MAX.into()).map(|x| x as i16)),
+        DataType::Int32 => ScalarValue::Int32(within(v, i32::MIN.into(), i32::MAX.into()).map(|x| x as i32)),
+        DataType::Int64 => ScalarValue::Int64(within(v, i64::MIN.into(), i64::MAX.into()).map(|x| x as i64)),
+        DataType::UInt8 => ScalarValue::UInt8(within(v, 0, u8::MAX.into()).map(|x| x as u8)),
+        DataType::UInt16 => ScalarValue::UInt16(within(v, 0, u16::MAX.into()).map(|x| x as u16)),
+        DataType::UInt32 => ScalarValue::UInt32(within(v, 0, u32::MAX.into()).map(|x| x as u32)),
+        DataType::UInt64 => ScalarValue::UInt64(within(v, 0, u64::MAX.into()).map(|x| x as u64)),
+        DataType::Float32 => ScalarValue::Float32(real(v).map(|x| x as f32)),
+        DataType::Float64 => ScalarValue::Float64(real(v)),
+        DataType::Decimal128(p, s) => return decimal(v, *p, *s),
+        DataType::Utf8 if is_json_field(f) => ScalarValue::Utf8(match v {
+            Value::Null => None,
+            _ => Some(text(v)),
+        }),
+        DataType::Utf8View => ScalarValue::Utf8View(match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Null => None,
+            _ => Some(text(v)),
+        }),
+        DataType::Date32 | DataType::Timestamp(..) => return from_text(v, t),
+        _ => return None,
+    })
+}
+
+/// `v` as a value of `f`'s type: NULL where `v` is NULL; a STRUCT of its members, each by its key (a value that isn't an
+/// object gives a STRUCT of NULLs); a LIST of its items (NULL where it isn't an array); else the leaf, NULL where it won't go.
+fn scalar_of(v: &Value, f: &Field) -> Result<ScalarValue> {
+    let null = Value::Null;
+    match (f.data_type(), v) {
+        (_, Value::Null) => ScalarValue::try_from(f.data_type()),
+        (DataType::Struct(fields), _) => {
+            let mut row = ScalarStructBuilder::new();
+            for child in fields.iter() {
+                let x = v.as_object().and_then(|m| m.get(child.name())).unwrap_or(&null);
+                row = row.with_scalar(child.clone(), scalar_of(x, child)?);
+            }
+            row.build()
+        }
+        (DataType::List(item), Value::Array(xs)) => {
+            let items = xs.iter().map(|x| scalar_of(x, item)).collect::<Result<Vec<_>>>()?;
+            Ok(ScalarValue::List(ScalarValue::new_list_nullable(&items, item.data_type())))
+        }
+        (DataType::List(_), _) => ScalarValue::try_from(f.data_type()),
+        _ => match leaf(v, f) {
+            Some(s) => Ok(s),
+            None => ScalarValue::try_from(f.data_type()),
+        },
+    }
+}
+
+/// A column of documents as `f`'s type, a row each (NULL where a document is NULL).
+fn transform(docs: &ArrayRef, f: &Field) -> Result<ArrayRef> {
+    if docs.is_empty() {
+        return Ok(new_empty_array(f.data_type()));
+    }
+    let rows = text_arg(docs)?
+        .into_iter()
+        .map(|d| -> Result<ScalarValue> {
+            match d {
+                Some(s) => scalar_of(&read(&s)?, f),
+                None => ScalarValue::try_from(f.data_type()),
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ScalarValue::iter_to_array(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::Array;
     use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::execution::runtime_env::RuntimeEnv;
-    use datafusion::prelude::SessionConfig;
+    use super::register;
+    use datafusion::prelude::{SessionConfig, SessionContext};
     use std::sync::Arc;
 
     /// Each column of `sql`'s one row as text (`NULL` for a NULL), or the error's words.
@@ -697,5 +906,31 @@ mod tests {
         // (DuckDB 2.0: {"a":["DOUBLE"],"b":"VARCHAR"}; ["JSON"]; ["UBIGINT"]; ["NULL"]; {"a":{"b":["BOOLEAN"]}})
         let ok = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert_eq!(row("SELECT json_structure('{\"a\":[1,2.5],\"b\":\"x\"}'), json_structure('[1,\"a\"]'), json_structure('[1,null]'), json_structure('[]'), json_structure('{\"a\":{\"b\":[true,null]}}')").await.unwrap(), ok(&["{\"a\":[\"DOUBLE\"],\"b\":\"VARCHAR\"}", "[\"JSON\"]", "[\"UBIGINT\"]", "[\"NULL\"]", "{\"a\":{\"b\":[\"BOOLEAN\"]}}"]));
+    }
+
+    #[tokio::test]
+    async fn json_transform_reads_a_document_as_its_structure() {
+        // (DuckDB 2.0: {'a': 1, 'b': 'x'} for both names; {'o': {'p': [1, 2, 3], 'q': True}}; [1, 2, 3, NULL, 4];
+        // {'a': None, 'b': 1}; {'a': 1, 'zz': None}; {'a': None, 'c': 2} (1.5 is 2); NULL; {'a': {"x":[1,2]}}; {'a': 2024-01-02})
+        let ok = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(row("SELECT from_json('{\"a\":1,\"b\":\"x\"}', '{\"a\":\"INTEGER\",\"b\":\"VARCHAR\"}'), json_transform('{\"a\":1,\"b\":\"x\"}', '{\"a\":\"INTEGER\",\"b\":\"VARCHAR\"}')").await.unwrap(), ok(&["{a: 1, b: x}", "{a: 1, b: x}"]));
+        assert_eq!(row("SELECT from_json('{\"o\":{\"p\":[1,2,3],\"q\":true}}', '{\"o\":{\"p\":[\"BIGINT\"],\"q\":\"BOOLEAN\"}}')").await.unwrap(), ok(&["{o: {p: [1, 2, 3], q: true}}"]));
+        assert_eq!(row("SELECT from_json('[1,2,\"3\",null,4.0]', '[\"BIGINT\"]')").await.unwrap(), ok(&["[1, 2, 3, , 4]"]));
+        assert_eq!(row("SELECT from_json('{\"b\":1}', '{\"a\":\"INTEGER\",\"b\":\"INTEGER\"}'), from_json('{\"a\":1}', '{\"a\":\"INTEGER\",\"zz\":\"INTEGER\"}')").await.unwrap(), ok(&["{a: , b: 1}", "{a: 1, zz: }"]));
+        assert_eq!(row("SELECT from_json('{\"a\":\"x\",\"c\":1.5}', '{\"a\":\"INTEGER\",\"c\":\"INTEGER\"}'), from_json(NULL, '{\"a\":\"INTEGER\"}')").await.unwrap(), ok(&["{a: , c: 2}", "NULL"]));
+        assert_eq!(row("SELECT from_json('{\"a\":{\"x\":[1,2]}}', '{\"a\":\"JSON\"}'), from_json('{\"a\":\"2024-01-02\"}', '{\"a\":\"DATE\"}')").await.unwrap(), ok(&["{a: {\"x\":[1,2]}}", "{a: 2024-01-02}"]));
+    }
+
+    #[tokio::test]
+    async fn json_transform_refuses_a_type_name_it_does_not_know() {
+        // (DuckDB 2.0: Catalog Error: Type with name FOO does not exist)
+        let ctx = SessionContext::new();
+        register(&ctx);
+        let e = match ctx.sql("SELECT from_json('{\"a\":1}', '{\"a\":\"FOO\"}')").await {
+            Err(e) => e,
+            Ok(df) => df.collect().await.err().expect("should be refused"),
+        };
+        assert!(e.to_string().contains("FOO"));
+        assert_eq!(crate::codes::of(&anyhow::Error::new(e)), "22023");
     }
 }

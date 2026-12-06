@@ -108,3 +108,41 @@ query T
 SELECT json_set(NULL, '$.a', '1')
 ----
 NULL
+
+query T
+SELECT from_json('{"a":1,"b":"x"}', '{"a":"INTEGER","b":"VARCHAR"}')::text
+----
+{'a': 1, 'b': x}
+
+query T
+SELECT json_transform('{"o":{"p":[1,2,3],"q":true}}', '{"o":{"p":["BIGINT"],"q":"BOOLEAN"}}')::text
+----
+{'o': {'p': [1, 2, 3], 'q': true}}
+
+query T
+SELECT from_json('[1,2,"3",null,4.0]', '["BIGINT"]')::text
+----
+[1, 2, 3, NULL, 4]
+
+query T
+SELECT from_json('{"b":1}', '{"a":"INTEGER","b":"INTEGER"}')::text
+----
+{'a': NULL, 'b': 1}
+
+query T
+SELECT from_json('{"a":"x","c":1.5}', '{"a":"INTEGER","c":"INTEGER"}')::text
+----
+{'a': NULL, 'c': 2}
+
+query T
+SELECT from_json('{"a":"2024-01-02"}', '{"a":"DATE"}')::text
+----
+{'a': 2024-01-02}
+
+query T
+SELECT from_json(NULL, '{"a":"INTEGER"}')::text
+----
+NULL
+
+statement error 22023
+SELECT from_json('{"a":1}', '{"a":"FOO"}')
