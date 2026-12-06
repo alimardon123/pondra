@@ -149,6 +149,7 @@ async fn conn(app: App, me: Arc<Broker>, socket: crate::tls::Conn) -> Result<()>
     let epoch = app.lake.cat.rights_version(); // (before it is asked: a user made after it moves the version past it)
     let mut who = crate::auth::Principal { epoch, ..crate::auth::Principal::of(if app.open().await { Role::Admin } else { Role::None }) }.at("kafka", from);
     let mut said = (who.role > Role::None).then_some(Said::Open); // (how it signed in, to check again: `again`)
+    let took = Arc::new(std::sync::Mutex::new(Vec::new())); // (the fetch steps the last fetch took, held until the next)
     while let Ok(size) = rd.read_i32().await {
         if let Some(s) = said.as_ref() {
             if let Some(now) = who.again(&app, || again(&app, s)).await {
@@ -164,7 +165,7 @@ async fn conn(app: App, me: Arc<Broker>, socket: crate::tls::Conn) -> Result<()>
         if app.lake.node.drain.draining() || busy.as_ref().is_some_and(|b| !b.counted()) {
             break; // (stopping: not taken, see above)
         }
-        let reply = request(&app, &me, &mut who, &mut said, &peer, Bytes::from(buf)).await?;
+        let reply = request(&app, &me, &mut who, &mut said, &peer, Bytes::from(buf), &took).await?;
         if tx.send((reply, busy)).await.is_err() {
             break;
         }
@@ -194,7 +195,7 @@ async fn again(app: &App, said: &Said) -> std::result::Result<crate::auth::Princ
     }
 }
 
-async fn request(app: &App, me: &Broker, who: &mut crate::auth::Principal, said: &mut Option<Said>, peer: &crate::tls::Peer, buf: Bytes) -> Result<Reply> {
+async fn request(app: &App, me: &Broker, who: &mut crate::auth::Principal, said: &mut Option<Said>, peer: &crate::tls::Peer, buf: Bytes, took: &Arc<std::sync::Mutex<Vec<crate::follow::Held>>>) -> Result<Reply> {
     let mut r = Rd { b: buf, at: 0 };
     let (key, ver, corr) = (r.i16()?, r.i16()?, r.i32()?);
     r.nstr()?; // client id
@@ -223,8 +224,8 @@ async fn request(app: &App, me: &Broker, who: &mut crate::auth::Principal, said:
         OFFSET_FETCH => done(offset_fetch(app, ver, &mut r).await?),
         FETCH => {
             let app = app.clone();
-            let (req, who) = (FetchReq::read(ver, &mut r)?, who.clone());
-            async move { Some(frame(corr, fetch(&app, ver, req, &who).await.unwrap_or_else(|e| fetch_error(ver, &e)))) }.boxed()
+            let (req, who, took) = (FetchReq::read(ver, &mut r)?, who.clone(), took.clone());
+            async move { Some(frame(corr, fetch(&app, ver, req, &who, took).await.unwrap_or_else(|e| fetch_error(ver, &e)))) }.boxed()
         }
         _ => bail!("api {key}"),
     })
@@ -1115,21 +1116,29 @@ impl FetchReq {
 /// `node::tests`).
 #[cfg(test)]
 pub(crate) async fn fetch_one(app: &App, who: &crate::auth::Principal, topic: &str, offset: u64, wait: Duration) -> Result<Vec<u8>> {
-    fetch(app, 4, FetchReq { max_wait: wait, max_bytes: 1 << 20, topics: vec![(topic.to_string(), vec![(0, offset, 1 << 20)])] }, who).await
+    fetch_held(app, who, topic, offset, wait, Default::default()).await
+}
+
+/// `fetch_one`, keeping the steps it took in `took` as a connection keeps its last fetch's (a test's: to hold them).
+#[cfg(test)]
+pub(crate) async fn fetch_held(app: &App, who: &crate::auth::Principal, topic: &str, offset: u64, wait: Duration, took: Arc<std::sync::Mutex<Vec<crate::follow::Held>>>) -> Result<Vec<u8>> {
+    fetch(app, 4, FetchReq { max_wait: wait, max_bytes: 1 << 20, topics: vec![(topic.to_string(), vec![(0, offset, 1 << 20)])] }, who, took).await
 }
 
 /// Records from each asked offset on, one batch per log segment. With nothing new yet, it waits
 /// up to the client's max wait for the next commit, or until a commit moves the lake's rights or its credential ends
 /// (`rights::moved_or_ended`): answered then with what it has, nothing, its next request signs in again (`conn`), so
 /// rows written after a REVOKE never reach its long poll.
-async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal) -> Result<Vec<u8>> {
+async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal, took: Arc<std::sync::Mutex<Vec<crate::follow::Held>>>) -> Result<Vec<u8>> {
     let (mut hwm, mut moved) = (app.lake.hwm.subscribe(), app.lake.cat.rights_changed());
     if who.stale(&app.lake) {
         moved.mark_changed(); // (moved since its request was let in, `conn`'s `again`: answered with nothing)
     }
     let deadline = tokio::time::Instant::now() + req.max_wait;
+    let mut held = vec![]; // (the steps this pass read through `visible`, kept by `took`)
     let answers = loop {
         hwm.borrow_and_update();
+        held.clear(); // (an earlier pass's are keyed by an older `visible`)
         let moved_now = moved.has_changed().unwrap_or(true); // (moved since it was let in: no rows read, answered now)
         let (visible, first) = (app.lake.visible(), oldest(app).await?);
         let (mut answers, mut budget, mut any) = (vec![], req.max_bytes, false);
@@ -1145,7 +1154,7 @@ async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal)
                     Some(_) if !who.scope.knows(&crate::auth::catalog_name(name)) => (UNKNOWN_TOPIC, vec![]), // (as one that isn't there: `metadata`)
                     Some(_) if crate::rights::may(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(name)).is_err() => (TOPIC_AUTHORIZATION_FAILED, vec![]),
                     Some(_) if index == 0 && offset <= end && moved_now => (0, vec![]),
-                    Some(meta) if index == 0 && offset <= end => (0, read(app, name, meta, offset, visible, limit.min(budget)).await?),
+                    Some(meta) if index == 0 && offset <= end => (0, step(app, name, meta, offset, visible, limit.min(budget), &mut held).await?),
                     Some(_) if index == 0 => (OFFSET_OUT_OF_RANGE, vec![]),
                     _ => (UNKNOWN_TOPIC, vec![]),
                 };
@@ -1164,6 +1173,7 @@ async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal)
             more = tokio::time::timeout_at(deadline, hwm.changed()) => if more.is_err() { break answers },
         }
     };
+    *took.lock().unwrap_or_else(|e| e.into_inner()) = held;
     let mut w = vec![];
     w.put_i32(0); // throttle
     if ver >= 7 {
@@ -1205,19 +1215,30 @@ fn fetch_error(ver: i16, e: &anyhow::Error) -> Vec<u8> {
     w
 }
 
+/// What `read` made: the record batches, and whether they hold every row of the table from the offset up to and with
+/// `visible` (none skipped for the limit, none left for a piece).
+struct Read {
+    batches: Vec<u8>,
+    through: bool,
+}
+
 /// Record batches of `table` from `offset` on, up to about `limit` bytes (at least one batch).
-async fn read(app: &App, table: &str, meta: &TableMeta, offset: u64, visible: u64, limit: usize) -> Result<Vec<u8>> {
+async fn read(app: &App, table: &str, meta: &TableMeta, offset: u64, visible: u64, limit: usize) -> Result<Read> {
     // (from a few segments back: a big one's rows run on past its number, `log::span`)
     let offset = offset.max(crate::log::ord(meta.begins() + 1, 0)); // (the log before it was made is another table's)
-    let (mut out, mut at) = (vec![], (offset >> crate::log::ORD_BITS).saturating_sub(64));
+    let (mut out, mut at, mut limited) = (vec![], (offset >> crate::log::ORD_BITS).saturating_sub(64), false);
     let s = meta.schema()?;
     'fetch: while out.is_empty() && at <= visible {
         let upto = visible.min(at + 4095); // (segments without this table are skipped, 4,096 at a time)
         for (key, seg) in app.lake.cat.segments(&seg_key(at), &seg_key(upto + 1)).await? {
             let n: u64 = key[2..].parse()?;
             let held = seg.rows_of(table);
-            if crate::log::ord(n, held) <= offset || out.len() >= limit {
+            if crate::log::ord(n, held) <= offset {
                 continue; // (none of its rows at the offset or after)
+            }
+            if out.len() >= limit {
+                limited = true; // (its rows are left for the next fetch)
+                continue;
             }
             let start = offset.saturating_sub(crate::log::ord(n, 0)).min(held);
             let logged: u64 = seg.parts.get(table).map_or(0, |p| p.iter().map(|x| x.2).sum());
@@ -1243,7 +1264,56 @@ async fn read(app: &App, table: &str, meta: &TableMeta, offset: u64, visible: u6
         }
         at = upto + 1;
     }
-    Ok(out)
+    Ok(Read { batches: out, through: at > visible && !limited })
+}
+
+/// Each fetch step consumers at one offset ask for, read and encoded once for all of them (`follow::Shared`, as
+/// /watch's `Watched`), while one holds it.
+#[derive(Default)]
+pub struct Fetched(crate::follow::Shared<Arc<Read>>, #[cfg(test)] pub(crate) std::sync::atomic::AtomicUsize);
+
+impl crate::lake_state::LakeState for Fetched {
+    const NAME: &'static str = "kafka_fetched";
+    const ABOUT: &'static str = "each fetch step its consumers are taking, its record batches read and encoded once for all of them, while one holds it";
+    fn make() -> Self {
+        Fetched::default()
+    }
+    fn cache(self: Arc<Self>) -> Option<Arc<dyn crate::ledger::Charged>> {
+        Some(self)
+    }
+}
+
+impl crate::ledger::Charged for Fetched {
+    fn held(&self) -> usize {
+        self.0.held()
+    }
+}
+
+/// The fetch step's size every client asks for by default (librdkafka's, Java's and kafka-python's
+/// `max.partition.fetch.bytes`): only a fetch asking for this shares its read.
+const STEP: usize = 1 << 20;
+
+/// `read`, made once for every consumer at this offset asking with the default limit (`Fetched`); any other limit
+/// reads alone, as before. A step read through `visible` is kept in `held` (the connection holds it until its next
+/// fetch, so a consumer polled late after the same commit finds it); one that stopped short is let go at once (it
+/// may be a megabyte, and the consumer behind moves on from it).
+async fn step(app: &App, table: &str, meta: &TableMeta, offset: u64, visible: u64, limit: usize, held: &mut Vec<crate::follow::Held>) -> Result<Vec<u8>> {
+    if limit != STEP {
+        return Ok(read(app, table, meta, offset, visible, limit).await?.batches);
+    }
+    let at = offset.max(crate::log::ord(meta.begins() + 1, 0)); // (a table made again under its name never shares with the old one)
+    let fetched = app.lake.state::<Fetched>()?;
+    // (a step is the table's whole rows, so it is the same for every consumer let read the topic: each is checked, `SelectAll`,
+    // before it asks; an ALTER at the same `visible` may serve a step made before it, as /watch's steps are: server.rs's `watch`)
+    let (r, h) = fetched.0.once(&app.lake, table, (at, visible, crate::follow::Kind::Rows), |r| r.batches.len(), || async {
+        #[cfg(test)]
+        fetched.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        read(app, table, meta, at, visible, STEP).await.map(Arc::new)
+    }).await?;
+    if r.through {
+        held.push(h);
+    }
+    Ok(r.batches.clone())
 }
 
 /// Rows (under SQL's names) as (key, value): the value a JSON row of the table's columns in SQL's order, as `SELECT *`
