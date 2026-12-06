@@ -980,6 +980,112 @@ mod tests {
         (app, marks)
     }
 
+    /// A remembered answer is kept by the versions of the tables it reads (sqlp1205/R1): a commit to another table keeps it;
+    /// one to a table it reads, to a view over one (through a view over a view too), to a view's definition, to a grant or
+    /// to a schema's table doesn't. A point plan is kept by its table's entry: a commit to another table or a row's change
+    /// keeps it, an ALTER TABLE doesn't (`PointPlans`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_is_kept_by_the_versions_of_what_it_reads() {
+        use futures::TryStreamExt;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            // (the answer as the door sends it, and whether a remembered one: `chosen`'s note)
+            let run = |sql: &str| {
+                let sql = sql.to_string();
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: sql.clone(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let (answer, chosen) = crate::chosen::recorded(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None })).await;
+                    let body: Vec<bytes::Bytes> = answer.unwrap_or_else(|e| panic!("{sql}: {e:#}")).expect("an answer").encoded().try_collect().await.unwrap();
+                    (body.concat(), chosen.iter().any(|c| c.starts_with("remembered")))
+                }
+            };
+            for sql in ["CREATE TABLE a (v BIGINT)", "CREATE TABLE b (v BIGINT)", "CREATE TABLE k (id BIGINT PRIMARY KEY, v BIGINT)", "CREATE SCHEMA s", "CREATE TABLE s.t (v BIGINT)", "INSERT INTO a VALUES (1)", "INSERT INTO k VALUES (1, 10)", "INSERT INTO s.t VALUES (1)"] {
+                run(sql).await;
+            }
+            const N: &str = "SELECT count(*) AS n FROM a";
+            let (first, _) = run(N).await;
+            let (again, kept) = run(N).await;
+            assert!(kept && again == first, "asked again: remembered");
+            run("INSERT INTO b VALUES (1)").await;
+            assert!(run(N).await.1, "a commit to another table keeps the answer");
+            run("INSERT INTO a VALUES (2)").await;
+            let (two, kept) = run(N).await;
+            assert!(!kept && two.windows(5).any(|w| w == b"\"n\":2"), "a commit to a table it reads: not kept, and the new count");
+            run("DELETE FROM a").await;
+            let (none, kept) = run(N).await;
+            assert!(!kept && none.windows(5).any(|w| w == b"\"n\":0"), "a DELETE from it (unkeyed): not kept");
+            run("INSERT INTO a VALUES (3)").await;
+            run("CREATE VIEW va AS SELECT v FROM a").await;
+            run("CREATE VIEW vva AS SELECT v FROM va").await;
+            const V: &str = "SELECT count(*) AS n FROM vva";
+            run(V).await;
+            assert!(run(V).await.1, "a view over a view: asked again, remembered");
+            run("INSERT INTO a VALUES (4)").await;
+            assert!(!run(V).await.1, "a view over a view: a commit to the table under it");
+            run(V).await;
+            run("CREATE OR REPLACE VIEW va AS SELECT v FROM a WHERE v > 0").await;
+            assert!(!run(V).await.1, "a view's definition replaced");
+            run("CREATE USER ann PASSWORD 'ann-password-1'").await;
+            run(N).await;
+            assert!(run(N).await.1, "asked again, before a grant");
+            run("GRANT SELECT ON a TO ann").await;
+            assert!(!run(N).await.1, "a grant");
+            run(N).await;
+            run("INSERT INTO s.t VALUES (2)").await;
+            const S: &str = "SELECT count(*) AS n FROM s.t";
+            run(S).await;
+            assert!(run(S).await.1, "a schema's table: asked again, remembered");
+            run("INSERT INTO s.t VALUES (3)").await;
+            assert!(!run(S).await.1, "a schema's table, committed to");
+            // Point plans: `SELECT … WHERE id = 1` on a keyed table is kept by its entry.
+            let (point, scope) = ("SELECT v FROM k WHERE id = 1", node.scope.clone());
+            let plan = || async { crate::serve::point(&app.lake, point, &scope).await.unwrap().expect("a point query") };
+            let p1 = plan().await;
+            assert!(std::sync::Arc::ptr_eq(&p1, &plan().await), "worked out once");
+            run("INSERT INTO b VALUES (2)").await;
+            assert!(std::sync::Arc::ptr_eq(&p1, &plan().await), "a commit to another table keeps the plan");
+            run("UPDATE k SET v = 20 WHERE id = 1").await;
+            assert!(run(point).await.0.windows(2).any(|w| w == b"20"), "the lookup returns the new row");
+            assert!(std::sync::Arc::ptr_eq(&p1, &plan().await), "a row's change keeps the plan: its entry didn't move");
+            run("ALTER TABLE k ADD COLUMN w BIGINT").await;
+            assert!(!std::sync::Arc::ptr_eq(&p1, &plan().await), "worked out again after an ALTER TABLE");
+        })
+        .await;
+    }
+
+    /// What `reading` says a run read (sqlp1205/R1): the tables its statements read where they say them all, and None
+    /// where they don't (a listing, the system's lists, `information_schema`, an unknown name, a table function, a table
+    /// that ages out, a function the engine doesn't have, a SQL function of the lake's users): such an answer is kept by
+    /// the catalog's version, as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_says_the_tables_it_read_where_it_says_them_all() {
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            for sql in ["CREATE TABLE r_t (id BIGINT PRIMARY KEY, v BIGINT)", "CREATE TABLE tt (id BIGINT PRIMARY KEY, ts TIMESTAMP)", "ALTER TABLE tt SET (ttl = 'ts:60')", "CREATE FUNCTION twice(x BIGINT) RETURNS BIGINT RETURN x * 3", "CREATE MATERIALIZED VIEW r_mv AS SELECT v, count(*) AS n FROM r_t GROUP BY v"] {
+                run(sql).await.unwrap();
+            }
+            let reads = |sql: &str| {
+                let (lake, scope, sql) = (app.lake.clone(), node.scope.clone(), sql.to_string());
+                async move {
+                    let (ctx, tables) = crate::query::reading(crate::query::session_for(&lake, &sql, "", None, &scope)).await;
+                    ctx.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    tables
+                }
+            };
+            let set = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect::<std::collections::BTreeSet<String>>());
+            assert_eq!(reads("SELECT v FROM r_t").await, set(&["r_t"]), "a table read: its name");
+            for sql in ["SELECT * FROM pondra.tables", "SELECT * FROM information_schema.tables", "SELECT * FROM nosuch", "SELECT v FROM r_t WHERE v IN (SELECT n FROM \"parts:r_mv\")", "SELECT * FROM range(1, 3)", "SELECT * FROM tt", "SELECT twice(v) FROM r_t", "SELECT file_read('/etc/hostname')"] {
+                assert_eq!(reads(sql).await, None, "{sql}: not all it reads");
+            }
+        })
+        .await;
+    }
+
     /// Each version a table's writes leave is told later from its newest record alone (step 14b-3, `stamps::files_at`): an
     /// append table's rounds and a keyed table's, whose folds replace files, each version's files as its write left them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

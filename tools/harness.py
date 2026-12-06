@@ -23460,9 +23460,9 @@ def vectors():
 
 
 def remembered():
-    """The Postgres port answers a repeated query as HTTP does (`App::remembers`): the same text at the same
-    catalog version, from any connection, runs once (`pondra_queries_total`), and a commit makes the next one
-    run again with the new rows. Never what may answer otherwise: a transaction's reads (its own writes), now(),
+    """The Postgres port answers a repeated query as HTTP does (`App::remembers`): the same text, while nothing it reads
+    has changed, from any connection, runs once (`pondra_queries_total`), and a commit to a table it reads makes the next
+    one run again with the new rows. Never what may answer otherwise: a transaction's reads (its own writes), now(),
     random(), a temporary table, a session with a DataFusion setting. A user granted some tables has its answers
     remembered under what it may read: it is told a table another user's remembered answer read isn't there (it holds
     no privilege on it), a user granted fewer columns is refused, a REVOKE is another key; and its key lookups are answered of the columns it may
@@ -23504,6 +23504,15 @@ def remembered():
     before = ran()
     after = b.execute(Q).fetchall()
     checks["after a commit the next ask runs again, with the new row, as HTTP answers it"] = ran() - before == 1 and after[0][0] == 335 and q(Q) == [{"n": 335, "s": after[0][1]}]
+
+    # 2a. A commit to another table keeps the answer: nothing it reads has changed, so nothing runs (sqlp1205/R1).
+    q("CREATE TABLE r_u (id BIGINT)")
+    q("INSERT INTO r_u VALUES (1)")
+    time.sleep(0.3)  # (the audit log's line, 50 ms after the DDL: a commit no read sees)
+    before = ran()
+    kept = [c.execute(Q).fetchall() for c in (a, b)]
+    info["a commit to another table: runs"] = ran() - before
+    checks["a commit to another table keeps the answer: no run, the same answer as before it"] = ran() - before == 0 and kept == [after, after]
 
     # 2b. One results cache for every door: an answer HTTP's Arrow kept is the port's, and the port's is HTTP's Arrow's.
     Q2, Q3 = "SELECT count(*) AS n FROM r_t WHERE id % 3 = 2", "SELECT count(*) AS n FROM r_t WHERE id % 3 = 0"
