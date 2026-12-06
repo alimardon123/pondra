@@ -292,8 +292,8 @@ pub fn expected(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, 
     if rules.is_empty() || rows.num_rows() == 0 {
         return Ok((rows, found));
     }
-    let deleted = rows.column_by_name("_deleted").and_then(|d| d.as_boolean_opt().cloned());
-    let marker = |i: usize| deleted.as_ref().is_some_and(|d| d.is_valid(i) && d.value(i));
+    // (a delete marker breaks no check, as `checks` has it; a NULL marker is none)
+    let markers = rows.column_by_name("_deleted").and_then(|d| d.as_boolean_opt()).map(datafusion::arrow::compute::prep_null_mask_filter);
     let plans = match planned {
         Some((p, schema)) => Some((p.of(base, schema, &rules.iter().map(|e| e.check.as_str()).collect::<Vec<_>>()), fit::conform(&rows, schema)?)),
         None => None,
@@ -308,21 +308,25 @@ pub fn expected(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, 
             },
             None => fit::breaking(base, &rows, &e.check)?,
         };
-        let broke: Vec<usize> = (0..n).filter(|&i| bad.value(i) && !marker(i)).collect();
-        if broke.is_empty() {
+        let bad = match &markers {
+            Some(m) => datafusion::arrow::compute::kernels::boolean::and_not(&bad, m)?,
+            None => bad,
+        };
+        let broke = bad.true_count();
+        if broke == 0 {
             continue;
         }
         if e.on == OnViolation::Fail && !filling {
             return Err(anyhow::Error::new(crate::codes::Violation(format!("new row for relation \"{name}\" violates check constraint \"{}\": CHECK ({})", e.name, e.check), "23514")));
         }
         if e.on != OnViolation::Keep {
-            for &i in &broke {
+            for i in bad.values().set_indices() {
                 if keep[i] {
                     (keep[i], why[i]) = (false, Some(r));
                 }
             }
         }
-        found.counts.push((e.clone(), broke.len() as i64));
+        found.counts.push((e.clone(), broke as i64));
     }
     if keep.iter().all(|k| *k) {
         return Ok((rows, found));
