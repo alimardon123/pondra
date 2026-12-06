@@ -2087,6 +2087,15 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         default.register_schema(&s, Arc::new(MemorySchemaProvider::new()))?;
     }
     let named_only = found.is_some(); // (each entry is a table it names)
+    // (a name it reads that is neither a table nor a view here, its text's or its views': read by a path its entries don't
+    // say (a materialized view's parts, a table at a moment, a system list…), so `reading` keeps its run by the catalog's version)
+    let unknown = match (&found, &mentioned) {
+        (Some((tables, views)), Some(m)) => local(&catalog, &m.tables).any(|n| {
+            let known = |n: &str| tables.contains_key(&table_key(n)) || views.iter().any(|(v, _)| v == n);
+            !known(&n) && !known(&n.to_lowercase())
+        }),
+        _ => true,
+    };
     let (mut read, mut ttl) = (std::collections::BTreeSet::new(), false); // (what `reading` notes: the tables read, and one whose rows age out without a commit)
     let (made, dropped) = crate::txn::own_tables_in(lake); // (the tables this session's transaction made: its own, `txn::made_in`; and dropped)
     let entries = match found {
@@ -2383,7 +2392,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     // (what a remembered run notes (`reading`): the tables its entries read, and whether it read anything they don't say:
     // a listing, an unparsed text, a view or a file's name, a function the engine doesn't have, a table that ages out, the
     // system tables, another lake, a request's tables)
-    let other = !named_only || temp_views || ext_read || past_read || feed_read || ttl || every || system_read
+    let other = !named_only || unknown || temp_views || ext_read || past_read || feed_read || ttl || every || system_read
         || !lake.attached.read().unwrap().is_empty()
         || SENT.try_with(|s| !s.is_empty()).unwrap_or(false)
         || mentioned.as_ref().is_none_or(|m| m.functions.iter().any(|f| !process_functions().contains(f)));

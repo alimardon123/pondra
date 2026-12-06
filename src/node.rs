@@ -1079,7 +1079,7 @@ mod tests {
             };
             let set = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect::<std::collections::BTreeSet<String>>());
             assert_eq!(reads("SELECT v FROM r_t").await, set(&["r_t"]), "a table read: its name");
-            for sql in ["SELECT * FROM pondra.tables", "SELECT * FROM information_schema.tables", "SELECT * FROM nosuch", "SELECT * FROM range(1, 3)", "SELECT * FROM tt", "SELECT twice(v) FROM r_t", "SELECT file_read('/etc/hostname')"] {
+            for sql in ["SELECT * FROM pondra.tables", "SELECT * FROM information_schema.tables", "SELECT * FROM nosuch", "SELECT v FROM r_t WHERE v IN (SELECT 1 FROM \"parts:r_t\")", "SELECT * FROM range(1, 3)", "SELECT * FROM tt", "SELECT twice(v) FROM r_t", "SELECT file_read('/etc/hostname')"] {
                 assert_eq!(reads(sql).await, None, "{sql}: not all it reads");
             }
         })
