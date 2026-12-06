@@ -611,8 +611,8 @@ pub const SESSION_DURABLE: &str = " (this session: SET ack = 'durable'; RESET ac
 /// The statement `sql` runs when it is an `EXECUTE name(…)` of a statement this session prepared (its PREPARE's, its
 /// parameters not bound: what it does is what counts, `statement::acked`); None for any other text.
 pub fn executed(sql: &str) -> Option<String> {
-    if crate::text::first_words(sql, 1) != ["EXECUTE"] {
-        return None;
+    if !crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().is_some_and(|w| w.eq_ignore_ascii_case("execute")) {
+        return None; // (a word read, nothing allocated: the Postgres door asks it of every answer it types, L3)
     }
     let Some(Statement::Execute { name: Some(name), .. }) = Parser::parse_sql(&GenericDialect {}, sql).ok()?.pop() else { return None };
     let name = name.to_string().to_lowercase();
@@ -621,6 +621,12 @@ pub fn executed(sql: &str) -> Option<String> {
         Statement::Prepare { statement, .. } => Some(statement.to_string()),
         _ => None,
     }
+}
+
+/// Did this session PREPARE a statement `name` (lower case, as PREPARE keeps one)? The Postgres door asks it of a
+/// DEALLOCATE whose name one of its Parses gave (`pg::Backend::protocols_only`).
+pub fn prepared(name: &str) -> bool {
+    crate::temp::current().is_some_and(|s| crate::temp::peek(&s, |x| x.prepared.contains_key(name).then_some(())).is_some())
 }
 
 /// Did the current session ask for durable acks (`SET ack = 'durable'`): each write answered once it is in the bucket
@@ -914,5 +920,14 @@ mod tests {
         let mut kept: Vec<(String, &str)> = [&TABLE, &FILE].iter().map(|d| (d.name.to_string(), d.var)).chain([("ack".into(), "PONDRA_ACK"), ("language".into(), "PONDRA_LANGUAGE"), ("statement_timeout".into(), "PONDRA_STATEMENT_TIMEOUT")]).collect();
         kept.sort();
         assert_eq!(rows, kept);
+    }
+
+    /// An EXECUTE is read for the statement it runs by its word, and only of one the session prepared: none without a
+    /// session (`executed`, `prepared`).
+    #[test]
+    fn only_an_execute_of_a_prepared_statement_runs_one() {
+        assert_eq!(executed("SELECT 1"), None);
+        assert_eq!(executed("/* c */ EXECUTE p(1)"), None);
+        assert!(!prepared("p"));
     }
 }
