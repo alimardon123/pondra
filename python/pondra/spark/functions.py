@@ -931,6 +931,35 @@ def _timestamp(sql, fmt=None):
     return f"spark_timestamp({sql}, {_lit(_session_zone() or 'UTC').sql}{pattern})"
 
 
+def window(timeColumn, windowDuration, slideDuration=None, startTime=None):
+    """Spark's: the windows a time falls in, a row each (none for a NULL time), each a struct of its `start` and `end`:
+    tumbling ones of `windowDuration`, or with `slideDuration` one starting every slide; `startTime` moves their grid.
+    Lengths are Spark's text (`'10 minutes'`, `'1 hour 30 minutes'`; a month is refused). groupBy(window(…)) groups by
+    each (`DataFrame._windowed`). One Rust rule for both doors: `spark_windows`, as Spark SQL's `window(…)` is turned."""
+    for arg, v in (("windowDuration", windowDuration), ("slideDuration", slideDuration), ("startTime", startTime)):
+        if v is not None and not isinstance(v, str):
+            raise TypeError(f"[NOT_STR] Argument `{arg}` should be a str, got {type(v).__name__}.")
+    x = _col(timeColumn)
+    lengths = [windowDuration] + ([slideDuration or windowDuration, startTime] if startTime else [slideDuration] if slideDuration else [])
+    return Column(f"unnest(spark_windows({_timestamp(x.sql)}, {', '.join(_lit(v).sql for v in lengths)}))", "window")
+
+
+def session_window(timeColumn, gapDuration):
+    """Spark's: a time's session, from it to it and `gapDuration` (Spark's text, `'5 minutes'`, or a Column of it, a gap
+    per row). groupBy(session_window(…)) merges the sessions of each group that overlap, a row a session (`spark_sessions`);
+    alone, it is the row's own (`spark_session_window`). A NULL time or a gap of nothing is no session: its row goes."""
+    if not isinstance(gapDuration, (str, Column)):
+        raise TypeError(f"[NOT_COLUMN_OR_STR] Argument `gapDuration` should be a Column or str, got {type(gapDuration).__name__}.")
+    x, gap = _col(timeColumn), gapDuration if isinstance(gapDuration, Column) else _lit(gapDuration)
+    return Column(f"unnest(spark_session_window({_timestamp(x.sql)}, {gap.sql}))", "session_window")
+
+
+def window_time(windowColumn):
+    """Spark's: a window's last moment, its end less a microsecond (`spark_window_time`)."""
+    x = _col(windowColumn)
+    return Column(f"spark_window_time({x.sql})", f"window_time({x._name})")
+
+
 def _walled(c):
     """A column read as its wall-clock time (`_wall`), under its own name."""
     x = _col(c)
@@ -1488,9 +1517,34 @@ def try_to_timestamp(c, fmt=None):
     return Column(sql, f"try_to_timestamp({x._name})")
 
 
-def try_to_number(c, fmt):
-    raise NotImplementedError("try_to_number(s, format): the number formats ($, commas, decimals) aren't here; "
-                              "write TRY_CAST(s AS DECIMAL(38, 0)) for plain digits")
+def _number_format(name, fn, col, format, shown=None):
+    """`to_number`, `try_to_number`, `to_char` and `to_varchar`: Spark's number formats (`$99.99`, `S9,999.00`, `MI`,
+    `PR`), as the node's `spark_*` rule both doors call. The format is a column, so a literal is `F.lit('$99.99')`, as
+    PySpark reads it. `to_char` of a timestamp writes its wall-clock time in the session's zone, which it is given."""
+    x, f = _col(col), _col(format)
+    z = _session_zone() if fn == "spark_to_char" else None
+    zone = "" if z is None else f", {_lit(z).sql}"
+    return Column(f"{fn}({x.sql}, {f.sql}{zone})", f"{shown or name}({x._name}, {f._name})")
+
+
+def to_number(col, format):
+    """The decimal that text reads as in `format`; an error where it doesn't."""
+    return _number_format("to_number", "spark_to_number", col, format)
+
+
+def try_to_number(col, format):
+    """The decimal that text reads as in `format`; NULL where it doesn't."""
+    return _number_format("try_to_number", "spark_try_to_number", col, format)
+
+
+def to_char(col, format):
+    """A number written in `format`, bytes as 'base64', 'hex' or 'utf-8', or a date or a timestamp as `date_format`."""
+    return _number_format("to_char", "spark_to_char", col, format)
+
+
+def to_varchar(col, format):
+    """`to_char`, by its other name (PySpark's column is named to_char too)."""
+    return _number_format("to_varchar", "spark_to_char", col, format, "to_char")
 
 
 def mask(col, upperChar=None, lowerChar=None, digitChar=None, otherChar=None):

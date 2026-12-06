@@ -116,11 +116,13 @@ cursors engine
 ddl engine
 defaults engine
 dialect_fns engine
+duck_types engine
 dialect_stmts engine
 diff engine
 redirect engine
 diff_steps engine
 divide engine
+duck_text engine
 eager engine
 engine engine
 expander engine
