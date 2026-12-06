@@ -46,7 +46,7 @@ calls it now:
 - **Refused:** key, partition, TTL and `order_by` columns can't be dropped; system columns can't
   be touched; a column a view names can't be dropped or retyped while that view stands
   (a view that doesn't name it doesn't stop it); a RENAME rewrites the plain views that name it as written (refused where it
-  can't tell: `rules::alter::column_renamed`; grants, foreign keys and scheduled tasks' or functions' SQL aren't carried yet), and a materialized view or task over the table
+  can't tell: `rules::alter::column_renamed`; grants follow it, their column lists and row filters: `users::columns_followed`; foreign keys and scheduled tasks' or functions' SQL aren't carried yet), and a materialized view or task over the table
   stops any of them (their options and state name columns their SQL doesn't); `ALTER TABLE … RENAME TO` says how to do it instead (`CREATE TABLE new AS SELECT * FROM
   old; DROP TABLE old`). A table's name is where its files, log rows, Delta and Iceberg copies
   and Kafka topic live, so renaming a table is a bigger change, left for later.

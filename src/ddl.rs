@@ -2572,6 +2572,7 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
 /// name) or any materialized view or task over the table (`column_readers`), a role a dropped column has, a type that doesn't widen.
 /// With `carry` (`alter_column`, at once), a RENAME also rewrites the plain views it can (`carried_views`), in the puts it
 /// returns with what changed; a transaction's kept RENAME doesn't (`carry` false), so it refuses while a view names the column.
+/// The grants on the column follow the same way (`users::columns_followed`): a DROP that a row filter reads refuses, always.
 pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, column: &str, change: Change, carry: bool) -> Result<Option<(Value, Vec<(String, Vec<u8>)>)>> {
     let system = system_column;
     let Some(stored) = m.stored(column).map(str::to_string) else {
@@ -2597,6 +2598,10 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
             ensure!(!to.is_empty(), "a column needs a name");
             ensure!(!system(&to), "{to} is a system column's name");
             ensure!(m.stored(&to).is_none(), crate::rules::alter::has_column(name, &to));
+            let (grant_puts, _, changed) = crate::users::columns_followed(lake, name, column, Some(to.as_str())).await?;
+            if !carry && changed {
+                return Err(crate::rules::alter::named_by_grants(name, column, false));
+            }
             m.rename_column(&stored, &to);
             for (_, condition) in &mut m.checks {
                 *condition = crate::rules::alter::check_renamed(condition, column, &to); // (its checks are in SQL's names: they follow it)
@@ -2607,6 +2612,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                     return Err(crate::rules::alter::used_by(name, &labels(&readers), false));
                 }
             }
+            puts.extend(grant_puts); // (its grants follow the rename: none in a transaction, which refused above)
             j!({"renamed": column, "to": to})
         }
         Change::Drop { .. } => {
@@ -2619,6 +2625,14 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
             };
             ensure!(role.is_empty(), crate::rules::alter::stays(name, column, role));
             ensure!(m.live().count() > 1 + usize::from(m.stored("_deleted").is_some()), crate::rules::alter::last_column(name, column));
+            let (grant_puts, refused, changed) = crate::users::columns_followed(lake, name, column, None).await?;
+            if !refused.is_empty() {
+                return Err(crate::rules::alter::filtered_by(name, column, &refused));
+            }
+            if !carry && changed {
+                return Err(crate::rules::alter::named_by_grants(name, column, true));
+            }
+            puts.extend(grant_puts); // (its grants lose the column, or go)
             m.cluster.retain(|c| *c != stored);
             m.merge.remove(&stored);
             crate::constraints::without_column(m, &stored); // (its UNIQUE and the facts naming it go with it, as in Postgres)

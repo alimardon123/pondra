@@ -2440,6 +2440,82 @@ mod tests {
         .await
     }
 
+    /// A RENAME or a DROP of a column carries the grants on it (`users::columns_followed`): a column list takes the new name,
+    /// a row filter reads it, a stale name in a list leaves, a DROP that a row filter reads refuses until it is revoked, and a
+    /// transaction's RENAME of a column a grant names refuses.
+    #[tokio::test]
+    async fn a_rename_and_a_drop_carry_the_grants_on_the_column() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let write = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await }
+            };
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
+                    anyhow::Ok(crate::statement::whole(ran).await?.rows)
+                }
+            };
+            let grants = |name: &'static str| {
+                let app = app.clone();
+                async move { app.lake.cat.get::<crate::users::User>(&crate::users::user_key(name)).await.unwrap().unwrap().grants }
+            };
+            let read = |sql: &'static str, name: &'static str| {
+                let app = app.clone();
+                async move {
+                    let p = crate::users::principal(&app.lake, name).await.unwrap();
+                    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                    let who = crate::routines::Who::signed(p.clone(), p.role, false);
+                    anyhow::Ok(crate::statement::whole(crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?).await?.rows)
+                }
+            };
+            for sql in ["CREATE TABLE t (id BIGINT, note VARCHAR, other BIGINT)", "INSERT INTO t VALUES (1, 'a', 10), (2, 'x', 20), (3, 'b', 30)",
+                        "CREATE TABLE u (note VARCHAR)", "CREATE SCHEMA s", "CREATE TABLE s.t (note VARCHAR)",
+                        "CREATE ROLE r", "CREATE ROLE r2", "CREATE ROLE r3", "CREATE ROLE r5", "CREATE ROLE ru", "CREATE ROLE rw", "CREATE ROLE rs",
+                        "GRANT SELECT (id, note) ON t TO r", "GRANT SELECT (note) ON t TO r3", "GRANT SELECT (id, remark) ON t TO r5",
+                        "GRANT SELECT, UPDATE ON t TO r2 WHERE note <> 'x'", "GRANT SELECT (note) ON u TO ru", "GRANT SELECT ON t TO rw",
+                        "GRANT SELECT (note) ON s.t TO rs"] {
+                write(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let (u_before, rw_before, rs_before) = (grants("ru").await, grants("rw").await, grants("rs").await);
+            write("ALTER TABLE t RENAME COLUMN note TO remark").await.unwrap();
+            let cols = |g: Vec<crate::users::Grant>| g.into_iter().map(|g| g.columns).collect::<Vec<_>>();
+            assert_eq!(cols(grants("r").await), [vec!["id", "remark"]]);
+            assert_eq!(cols(grants("r3").await), [vec!["remark"]]);
+            assert_eq!(cols(grants("r5").await), [vec!["id"]]);
+            let r2 = grants("r2").await;
+            assert!(r2.iter().all(|g| g.rows.as_deref() == Some("remark <> 'x'")) && r2.len() == 2, "{r2:?}");
+            assert_eq!(grants("ru").await, u_before);
+            assert_eq!(grants("rw").await, rw_before);
+            write("ALTER TABLE s.t RENAME COLUMN note TO remark").await.unwrap();
+            assert_eq!(grants("rs").await.iter().map(|g| g.columns.clone()).collect::<Vec<_>>(), [vec!["remark"]]);
+            assert_ne!(grants("rs").await, rs_before);
+            assert_eq!(read("SELECT remark FROM t", "r").await.unwrap().iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+            assert_eq!(read("SELECT * FROM t", "r2").await.unwrap().iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+            // (a transaction keeps no grant's change: a rename of a column a grant names refuses, one no grant names goes)
+            let e = run("BEGIN; ALTER TABLE t RENAME COLUMN id TO id2; COMMIT").await.expect_err("r names id");
+            assert_eq!(crate::codes::of(&e), "0A000");
+            let _ = run("ROLLBACK").await;
+            run("BEGIN; ALTER TABLE t RENAME COLUMN other TO extra; COMMIT").await.unwrap();
+            // (a DROP that a row filter reads refuses, naming both of r2's filters, until they are revoked)
+            let e = write("ALTER TABLE t DROP COLUMN remark").await.expect_err("r2's filters read it");
+            assert_eq!(crate::codes::of(&e), "2BP01");
+            assert!(format!("{e:#}").contains("the row filter of SELECT granted to r2") && format!("{e:#}").contains("the row filter of UPDATE granted to r2"), "{e:#}");
+            run("REVOKE SELECT, UPDATE ON t FROM r2 WHERE remark <> 'x'").await.unwrap();
+            write("ALTER TABLE t DROP COLUMN remark").await.unwrap();
+            assert_eq!(cols(grants("r").await), [vec!["id"]]);
+            assert!(grants("r3").await.is_empty());
+            assert_eq!(cols(grants("r5").await), [vec!["id"]]);
+            marks.abort();
+        })
+        .await
+    }
+
     /// `EXPLAIN DROP … CASCADE` (M13b) says the drops the DROP would make, deepest first and the object last, and drops none of
     /// them: a table read by a view read by a materialized view gives three rows, all still there after. A streaming task that
     /// reads the table refuses it as the DROP does; a schema's CASCADE is 0A000; a role that can't see the view gets 42501 and

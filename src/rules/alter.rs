@@ -60,8 +60,25 @@ pub fn used_by(table: &str, readers: &[String], drop: bool) -> anyhow::Error {
         [one] => format!("{table} is used by {one}, which names its columns: drop it first"),
         _ => format!("{table} is used by {}, which name its columns: drop them first", readers.join(", ")),
     };
-    crate::codes::coded(if drop { "2BP01" } else { "0A000" }, words)
+    coded_for(drop, words)
 }
+
+/// A DROP of a column that the row filters of grants read (`labels`: `users::columns_followed`'s), refused: revoke them first.
+pub fn filtered_by(table: &str, column: &str, labels: &[String]) -> anyhow::Error {
+    let them = if labels.len() == 1 { "it" } else { "them" };
+    coded_for(true, format!("{column} of {table} is read by {}: revoke {them} first", labels.join(", ")))
+}
+
+/// A RENAME or DROP of a column that grants name, in a transaction (which keeps none of the grants' changes): outside one.
+pub fn named_by_grants(table: &str, column: &str, drop: bool) -> anyhow::Error {
+    coded_for(drop, format!("{column} of {table} is named by grants on it: alter it outside a transaction"))
+}
+
+/// The refusal's code for a DROP (2BP01) or a RENAME (0A000).
+fn coded_for(drop: bool, words: String) -> anyhow::Error { crate::codes::coded(if drop { "2BP01" } else { "0A000" }, words) }
+
+/// A name as an identifier, as users type it: bare when it is (`remark`), quoted otherwise (the name as it is, whatever its case).
+fn ident_for(name: &str) -> ast::Ident { if crate::objects::ident(name) == name { ast::Ident::new(name) } else { ast::Ident::with_quote('"', name) } }
 
 /// The column `from` named `to` wherever `node` (a CHECK's condition, a whole CREATE TABLE) names it in an expression: a
 /// CHECK's condition, and a key's or a UNIQUE's columns, which sqlparser holds as expressions. A column's own definition
@@ -74,7 +91,7 @@ pub fn rename_column_in<V: ast::VisitMut>(node: &mut V, from: &str, to: &str) {
             _ => None,
         };
         if let Some(i) = named.filter(|i| ident(i) == from) {
-            *i = ast::Ident::with_quote('"', to); // (quoted: the name as it is, whatever its case or words)
+            *i = ident_for(to);
         }
         ControlFlow::<()>::Continue(())
     });
@@ -484,8 +501,7 @@ pub fn excluding(sql: &str, extra: &[String]) -> Option<String> {
                         Some(ast::ExcludeSelectItem::Multiple(n)) => n,
                         None => vec![],
                     };
-                    let quoted = |c: &String| if crate::objects::ident(c) == *c { ast::Ident::new(c) } else { ast::Ident::with_quote('"', c) };
-                    out.extend(extra.iter().map(|c| ast::ObjectName::from(vec![quoted(c)])));
+                    out.extend(extra.iter().map(|c| ast::ObjectName::from(vec![ident_for(c)])));
                     o.opt_exclude = Some(ast::ExcludeSelectItem::Multiple(out));
                     *changed = true;
                 }
@@ -655,8 +671,9 @@ mod tests {
 
     #[test]
     fn a_check_follows_its_columns_rename_and_goes_with_its_drop() {
-        assert_eq!(check_renamed("n > 0", "n", "m"), "\"m\" > 0");
+        assert_eq!(check_renamed("n > 0", "n", "m"), "m > 0");
         assert_eq!(check_renamed("t.n > 0 AND nn < 2", "n", "Big One"), "t.\"Big One\" > 0 AND nn < 2");
+        assert_eq!(check_renamed("n <> 'x'", "n", "remark"), "remark <> 'x'");
         assert_eq!(check_renamed("\"N\" > 0", "n", "m"), "\"N\" > 0"); // (a quoted N is another column)
         assert_eq!(check_renamed("not sql (", "n", "m"), "not sql (");
         assert!(check_reads("n > 0 AND m < 3", "m"));
