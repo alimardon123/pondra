@@ -186,6 +186,7 @@ multiply engine
 once engine
 one_row engine
 oom engine
+checked engine
 optimize engine
 or_ranges engine
 page_records engine

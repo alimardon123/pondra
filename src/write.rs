@@ -2253,6 +2253,11 @@ pub(crate) fn filtered_there(table: &str) -> anyhow::Error {
 /// there, for its producer's mark (`log::mark_name`); `placed`: the order its rows were put by, which that leader checks
 /// (`log::placed_for`).
 pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta, batch: RecordBatch, src: Src, placed: Option<u64>) -> Result<crate::log::Ack> {
+    // (its entry there now, each batch: a table whose rows its leader checks under its lock (`log::routed`) is refused by
+    // name, as a flush from here would commit around that check and its joined views would miss the rows: 12-06 audit H3)
+    if other.cat.meta(&table_key(table)).await?.is_some_and(|m| crate::log::routed(&m)) {
+        return Err(crate::codes::coded("0A000", format!("{table} is another database's table with an enforced UNIQUE or GROUP BY views that join it: its rows are checked by its leader, which a row door here doesn't reach yet: write them with INSERT")));
+    }
     let mark = (!src.producer.is_empty()).then(|| producer_key(&crate::log::mark_name(&src, meta)));
     let (ack, _) = tokio::sync::oneshot::channel();
     let append = Append { table: table.into(), src, batch, ack, placed };

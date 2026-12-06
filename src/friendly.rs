@@ -70,7 +70,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "sign", "strlen", "even", "isinf", "isfinite", "prefix", "suffix", "unicode", "ord", "dayofmonth", "weekofyear", "yearweek", "century", "decade", "millennium", "julian",
         "to_years", "to_months", "to_weeks", "to_days", "to_hours", "to_minutes", "to_seconds", "to_milliseconds", "to_microseconds", "to_decades", "to_centuries", "to_millennia", "epoch_us",
         "epoch_ns", "geomean", "geometric_mean", "list_sort", "array_sort", "to_base64", "base64", "from_base64", "monthname", "date_part",
-        "list_select", "array_select", "list_where", "array_where", "list_grade_up", "array_grade_up", "grade_up",
+        "list_select", "array_select", "list_where", "array_where", "list_grade_up", "array_grade_up", "grade_up", "json_group_structure",
     ];
     forms.extend(tables);
     vec![
@@ -192,7 +192,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|try_strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|datesub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|list_last|list_string_agg|dayofweek|dayofyear|days_in_month|make_timestamptz|current_localtime(?:stamp)?|get_current_time(?:stamp)?|transaction_timestamp|ago|add|subtract|multiply|fdiv|fmod|from_hex|generate_subscripts|regexp_split_to_table|map_contains_(?:value|entry)|sign|strlen|even|isinf|isfinite|prefix|suffix|unicode|ord|dayofmonth|weekofyear|yearweek|century|decade|millennium|julian|to_years|to_months|to_weeks|to_days|to_hours|to_minutes|to_seconds|to_milliseconds|to_microseconds|to_decades|to_centuries|to_millennia|epoch_us|epoch_ns|geomean|geometric_mean|list_sort|array_sort|to_base64|base64|from_base64|monthname|date_part|unnest|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|editdist3|alias|list_unique|array_unique|list_reverse_sort|array_reverse_sort|like_escape|not_like_escape|ilike_escape|not_ilike_escape|constant_or_null|to_varchar|div0|dayname|n_unique|list_select|array_select|list_where|array_where|list_grade_up|array_grade_up|grade_up|grouping_id|xor|try|weighted_avg|wavg|argmax|argmin|arg_max_null|arg_min_null|arg_max_nulls_last|arg_min_nulls_last|listagg|count_star|arbitrary|sum_no_overflow)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|string_split|str_split|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|try_strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|datesub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|list_last|list_string_agg|dayofweek|dayofyear|days_in_month|make_timestamptz|current_localtime(?:stamp)?|get_current_time(?:stamp)?|transaction_timestamp|ago|add|subtract|multiply|fdiv|fmod|from_hex|generate_subscripts|regexp_split_to_table|map_contains_(?:value|entry)|sign|strlen|even|isinf|isfinite|prefix|suffix|unicode|ord|dayofmonth|weekofyear|yearweek|century|decade|millennium|julian|to_years|to_months|to_weeks|to_days|to_hours|to_minutes|to_seconds|to_milliseconds|to_microseconds|to_decades|to_centuries|to_millennia|epoch_us|epoch_ns|geomean|geometric_mean|list_sort|array_sort|to_base64|base64|from_base64|monthname|date_part|unnest|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|editdist3|alias|list_unique|array_unique|list_reverse_sort|array_reverse_sort|like_escape|not_like_escape|ilike_escape|not_ilike_escape|constant_or_null|to_varchar|div0|dayname|n_unique|list_select|array_select|list_where|array_where|list_grade_up|array_grade_up|grade_up|grouping_id|xor|try|weighted_avg|wavg|argmax|argmin|arg_max_null|arg_min_null|arg_max_nulls_last|arg_min_nulls_last|listagg|count_star|arbitrary|sum_no_overflow|json_group_structure)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -1510,7 +1510,7 @@ fn sql_type(t: &datafusion::arrow::datatypes::DataType) -> String {
         D::List(f) | D::LargeList(f) | D::ListView(f) => format!("{}[]", sql_type(f.data_type())),
         D::FixedSizeList(f, n) => format!("{}[{n}]", sql_type(f.data_type())),
         D::Struct(fs) => {
-            let field = |n: &str| match n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+            let field = |n: &str| match crate::text::plain(n) {
                 true => n.to_string(),
                 false => name(n),
             };
@@ -2051,6 +2051,26 @@ fn typed_literal(e: &mut Expr) -> Result<Option<String>> {
     }
 }
 
+/// What a number written with an exponent reads as where DataFusion's decimal can't hold it or add to it: past 76 digits
+/// (its scale, `1e-77`, or its whole number, `1e308`), the double its text is, as DuckDB reads it; a whole number past 38
+/// digits (`1e40`), its digits, the DECIMAL(41, 0) they read as, as Postgres's numeric (DataFusion's DECIMAL(1, -40) can't
+/// take `1e40 + 1`). None for one a decimal holds as written (`1e15`, `2.5e3`, `1e-76`).
+fn past_decimal(n: &str) -> Result<Option<String>> {
+    let Some((mant, exp)) = n.split_once(['e', 'E']) else { return Ok(None) };
+    let Ok(exp) = exp.parse::<i64>() else { return Ok(None) };
+    let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
+    let digits = format!("{int}{frac}").trim_start_matches('0').len().max(1) as i64;
+    let scale = frac.len() as i64 - exp;
+    let whole = digits - scale.min(0);
+    Ok(if digits.max(scale).max(whole) > 76 {
+        Some(format!("CAST('{n}' AS DOUBLE)"))
+    } else if scale < 0 && whole > 38 {
+        plain_decimal(n)?
+    } else {
+        None
+    })
+}
+
 /// A number written with an exponent, as plain digits (`1E-7` is `0.0000001`, `-2.5e3` is `-2500`):
 /// the digits move, no float, so it is exact. None when `s` isn't such a number. Past 10,000 digits
 /// of shift it is refused (22003), as Postgres's own limit is far beyond what this would write out.
@@ -2155,8 +2175,23 @@ async fn methods<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statemen
         return Ok(());
     }
     let (routines, lake) = (host.routines().await?, host.name());
-    dot_calls(stmts, &|f| crate::text::local_in(&lake, &crate::text::object(&f.name)).is_some_and(|n| routines.own.contains_key(&n) || routines.lake.contains_key(&n)));
+    let here = made_here(stmts, &lake);
+    dot_calls(stmts, &|f| crate::text::local_in(&lake, &crate::text::object(&f.name)).is_some_and(|n| here.contains(&n) || routines.own.contains_key(&n) || routines.lake.contains_key(&n)));
     Ok(())
+}
+
+/// The functions and macros a request makes, by their names in `lake` (`s.f`): a call of one after them is its own, not a
+/// dot call (`CREATE FUNCTION s.f …; SELECT s.f(1)`, 12-06 audit L13).
+fn made_here(stmts: &[Statement], lake: &str) -> BTreeSet<String> {
+    stmts
+        .iter()
+        .filter_map(|s| match s {
+            Statement::CreateFunction(f) => Some(&f.name),
+            Statement::CreateMacro { name, .. } => Some(name),
+            _ => None,
+        })
+        .filter_map(|n| crate::text::local_in(lake, &crate::text::object(n)))
+        .collect()
 }
 
 /// A stored view's or function's text, kept as it was written: it is rewritten where it is read.
@@ -2658,6 +2693,14 @@ fn expression(e: &mut Expr) -> Result<()> {
     if let Expr::BinaryOp { op: op @ BinaryOperator::DuckIntegerDivide, .. } = e {
         *op = BinaryOperator::Divide;
         return Ok(());
+    }
+    // (a number no decimal holds, `1e308` or `1e-200`, is the float its text is, as DuckDB reads it: DataFusion refuses it;
+    // `1e40` its digits)
+    if let Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) = e {
+        if let Some(text) = past_decimal(n)? {
+            *e = expr(&text)?;
+            return Ok(());
+        }
     }
     if let Some(text) = typed_literal(e)? {
         *e = grouped(expr(&text)?); // (a literal in Postgres's spelling, as the expression DataFusion reads)
@@ -4172,6 +4215,11 @@ mod tests {
         assert_eq!(read("SELECT pg_catalog.upper(y), pondra.cut(1), SAFE.divide(1, 0) FROM u", &none), "SELECT pg_catalog.upper(y), pondra.cut(1), SAFE.divide(1, 0) FROM u");
         // (a stored view's text is kept: it is read again where it is read)
         assert_eq!(read("CREATE VIEW v AS SELECT y.upper() FROM u", &none), "CREATE VIEW v AS SELECT y.upper() FROM u");
+        // (a function or macro the same request makes first is its own: 12-06 audit L13)
+        let macros = Parser::parse_sql(&datafusion::sql::sqlparser::dialect::DuckDbDialect {}, "CREATE MACRO s.f(x) AS x + 1; SELECT s.f(1)").expect("parses");
+        assert_eq!(made_here(&macros, "lake"), BTreeSet::from([crate::text::local_in("lake", "s.f").unwrap()]));
+        let functions = Parser::parse_sql(&GenericDialect {}, "CREATE FUNCTION s.g(x INT) RETURNS INT AS 'SELECT x'; SELECT s.f(1)").expect("parses");
+        assert_eq!(made_here(&functions, "lake"), BTreeSet::from([crate::text::local_in("lake", "s.g").unwrap()]));
         assert!(wants_methods("SELECT y.upper() FROM u") && wants_methods("SELECT 'abc' . length()") && !wants_methods("SELECT u.y, 1.5 FROM u"));
         assert!(!wants_methods("SELECT * FROM pondra.diff('a', 'b')") && !wants_methods("SELECT PG_CATALOG.upper(y) FROM u") && wants_methods("SELECT pondra.x.upper() FROM u"));
     }
@@ -4678,6 +4726,17 @@ mod tests {
         assert_eq!(plain_decimal("-2.5e3").unwrap().as_deref(), Some("-2500"));
         assert_eq!(plain_decimal("0001e2").unwrap().as_deref(), Some("100"));
         assert_eq!(plain_decimal("12.5").unwrap(), None);
+        // (past 76 digits: a float; a whole number past 38 digits: its digits; `1e-76`, `1e38` a decimal still, as `1e15` is)
+        let past = |n: &str| past_decimal(n).unwrap();
+        for n in ["1e308", "1.5E-200", "1e129", "1e-77", "1e76"] {
+            assert_eq!(past(n), Some(format!("CAST('{n}' AS DOUBLE)")), "{n}");
+        }
+        assert_eq!(past("1e40").as_deref(), Some(format!("1{}", "0".repeat(40)).as_str()));
+        assert_eq!(past("2.5e74").map(|t| t.len()), Some(75));
+        assert_eq!(past("0e50").as_deref(), Some("0"));
+        for n in ["1e37", "1e-76", "1e15", "12.5", "0.5e2", "2.5e3"] {
+            assert_eq!(past(n), None, "{n}");
+        }
         // (a bytea literal in either of Postgres's forms is its X'…': `\xff00`, and the escape form's `a\\b`, whose
         // `\\` is one backslash; a refusal is Postgres's own code and message, and the gate looks at the word)
         let bytea = |sql: &str| typed_literal(&mut expr(sql).unwrap()).unwrap();
