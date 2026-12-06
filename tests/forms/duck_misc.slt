@@ -121,6 +121,12 @@ SELECT CASE WHEN false THEN error('x') ELSE 1 END
 statement error P0001
 SELECT error('boom')
 
+# (DuckDB 2.0: a NULL message is a NULL, no error)
+query T
+SELECT error(NULL) IS NULL
+----
+true
+
 query I rowsort
 SELECT generate_subscripts([4, 5, 6], 1)
 ----
