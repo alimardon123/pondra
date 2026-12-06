@@ -208,8 +208,10 @@ impl VisitorMut for Found {
                 if let Some(mut with) = q.with.take() {
                     if let Some(own) = to.with.take() {
                         let named = |w: &ast::With| w.cte_tables.iter().map(|c| c.alias.name.value.to_lowercase()).collect::<Vec<_>>();
-                        if named(&own).iter().any(|n| named(&with).contains(n)) {
-                            q.with = Some(with); // (a name both define: the query stays in its FROM, as before)
+                        // (a name both define, or a WITH RECURSIVE on one side only, which would change how the other's names
+                        // resolve: the query stays in its FROM, as before)
+                        if own.recursive != with.recursive || named(&own).iter().any(|n| named(&with).contains(n)) {
+                            q.with = Some(with);
                             return ControlFlow::Continue(());
                         }
                         with.recursive |= own.recursive;
@@ -306,6 +308,11 @@ mod tests {
             "WITH d AS (SELECT 1 AS a), e AS (SELECT a FROM d) SELECT a FROM e ORDER BY a");
         assert_eq!(inline("WITH d AS (SELECT 1 AS a) SELECT * FROM spark_sql('WITH d AS (SELECT 2 AS a) SELECT a FROM d')").unwrap(),
             "WITH d AS (SELECT 1 AS a) SELECT * FROM (WITH d AS (SELECT 2 AS a) SELECT a FROM d) AS spark_sql");
+        // (a WITH RECURSIVE on one side only is not merged: in one it would make a CTE that names its own table a self-reference)
+        assert_eq!(inline("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM spark_sql('WITH x AS (SELECT 1 AS a) SELECT * FROM x')").unwrap(),
+            "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM (WITH x AS (SELECT 1 AS a) SELECT * FROM x) AS spark_sql");
+        assert_eq!(inline("WITH d AS (SELECT 1 AS a) SELECT * FROM spark_sql('WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r')").unwrap(),
+            "WITH d AS (SELECT 1 AS a) SELECT * FROM (WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT spark_add(n, 1) AS \"n + 1\" FROM r WHERE n < 3) SELECT n FROM r) AS spark_sql");
         assert_eq!(inline("SELECT a FROM spark_sql('SELECT a FROM t') s WHERE a > 1").unwrap(), "SELECT a FROM (SELECT a FROM t) s WHERE a > 1");
         assert_eq!(inline("SELECT a FROM SPARK_SQL('SELECT \"x\" AS a')").unwrap(), "SELECT a FROM (SELECT 'x' AS a) AS spark_sql");
         assert_eq!(inline("SELECT 'spark_sql' AS a").unwrap(), "SELECT 'spark_sql' AS a");
