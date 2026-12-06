@@ -26,9 +26,11 @@ ALTER SHARE acme ADD TABLE orders;
 CHECKPOINT;   -- (the rows to files now, not at the next tiering round)
 ```
 
-A share holds tables and materialized views. Adding a table publishes it as Delta from then on
-(the files stay where they are). New rows reach the recipient with the next tiering round (every 10
-seconds by default), as they reach every Delta reader.
+A share holds tables and materialized views. The recipient reads a table as Delta, made from the
+catalog when they ask, with nothing written (the files stay where they are). A table shared `WITH
+HISTORY`, or a keyed table, publishes Delta from then on, as its older versions live only in that
+log. New rows reach the recipient once they are in files: at the next tiering round (every 10 seconds
+by default), or now with `CHECKPOINT`.
 
 ## Make a recipient and send the profile
 

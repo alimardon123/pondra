@@ -1545,10 +1545,73 @@ pub(crate) fn keeps(name: &str, meta: &TableMeta, purge: bool) -> bool { meta.re
 pub const PREFIXES: &[crate::records::Prefix] = &[
     crate::records::Prefix { prefix: "dt/", owner: "ddl", holds: "a dropped table, kept while it can be undropped (dt/name/at)" },
     crate::records::Prefix { prefix: FOLDER_USES, owner: "ddl", holds: "a folder a table uses: its own, a clone's share, a dropped one's kept (fu/folder/entry)" },
+    crate::records::Prefix { prefix: DEPENDS, owner: "ddl", holds: "an object another reads, and who reads it (dep/name/entry)" },
 ];
 
 /// Where the folders tables use are recorded: `fu/{folder}/{entry}`, the entry `t/{name}` or `dt/{name}/{at}`.
 pub(crate) const FOLDER_USES: &str = "fu/";
+
+/// Who reads each object: `dep/{to}/{from}`, `to` a name the entry `from` (`q/shop.v`, `v/daily`, `k/feed`) reads, escaped as
+/// `folder_part`; `dep/%/{from}` for SQL that won't parse. The value says how (`reads`, `source`, `target`, `unparsed`).
+pub(crate) const DEPENDS: &str = "dep/";
+
+/// Who reads what, kept with the entries by the catalog (`CatalogHook`): `readers` is one scan of a name's records.
+pub fn depends_hook() -> crate::store::CatalogHook {
+    crate::store::CatalogHook { name: "depends", reads: &["q/", "v/", "k/"], records: DEPENDS, derive: depends_records }
+}
+
+/// What an entry reads, and how: its names (a view's or stored view's tables by `spmd::tables`, as `stored_name` keeps them;
+/// a materialized view's source and a task's source and target as written), and its SQL when it won't parse. None for an
+/// entry that isn't a view or task, or won't decode. (The plan's per-kind `Reads` section comes with the kinds, in M13a-2:
+/// this match on the prefix is where it goes.)
+fn read_by(entry: &str, value: &[u8]) -> Option<(Vec<(String, &'static str)>, Option<String>)> {
+    if entry.starts_with("k/") {
+        let t: crate::tasks::Task = serde_json::from_slice(value).ok()?;
+        return Some((vec![(t.source, "source"), (t.target, "target")], None));
+    }
+    let (sql, source) = if entry.starts_with("v/") {
+        let v: crate::views::View = serde_json::from_slice(value).ok()?;
+        (v.sql, Some(v.source))
+    } else if entry.starts_with("q/") {
+        let q: StoredView = serde_json::from_slice(value).ok()?;
+        (q.sql, None)
+    } else {
+        return None;
+    };
+    let mut names: Vec<(String, &'static str)> = source.map(|s| (s, "source")).into_iter().collect();
+    match crate::spmd::tables(&sql) {
+        Some(tables) => {
+            names.extend(tables.iter().filter_map(|t| stored_name(t)).map(|t| (t, "reads")));
+            Some((names, None))
+        }
+        None => Some((names, Some(sql))),
+    }
+}
+
+/// A table name a query reads, as the records keep it: one or two parts as `local_in` makes them (`public.t` is `t`), three
+/// as they are (`lake.s.t`), four or more never.
+fn stored_name(name: &str) -> Option<String> {
+    if name.matches('.').count() == 2 { Some(name.to_string()) } else { local_in("", name) }
+}
+
+/// The stored names that table `local` is read by in lake `lake`: its own, and its name with the lake's (`t` and
+/// `memory.public.t`, `s.t` and `memory.s.t`).
+fn spellings(lake: &str, local: &str) -> Vec<String> {
+    let (s, t) = split(local);
+    vec![local.to_string(), format!("{lake}.{s}.{t}")]
+}
+
+/// `entry`'s records (`dep/`): one per name it reads (the first how kept for one it reads twice), and `dep/%/` when its SQL
+/// won't parse.
+fn depends_records(entry: &str, value: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let Some((names, unparsed)) = read_by(entry, value) else { return vec![] };
+    let mut uses: Vec<(String, &str)> = names.into_iter().map(|(n, how)| (format!("{DEPENDS}{}/{entry}", folder_part(&n)), how)).collect();
+    if unparsed.is_some() {
+        uses.push((format!("{DEPENDS}%/{entry}"), "unparsed")); // (not `folder_part`ed: a bare `%` is no name's)
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    uses.into_iter().filter(|(key, _)| seen.insert(key.clone())).map(|(key, how)| (key, json(&how))).collect()
+}
 
 /// The folders each table entry uses (redesign step 5, piece 10c), kept with the entries by the catalog
 /// (`store::CatalogHook`): a live table's own folder and its shares, and a dropped one's kept to be undropped (its own, its
@@ -2035,25 +2098,52 @@ pub async fn publishes_alone(lake: &Lake, name: &str, folder: &str, except: &[&s
     Ok(())
 }
 
-/// What reads or writes table `name` by its columns: views, stored views, tasks.
+/// What reads or writes table `name` by its columns: views, stored views, tasks. From the records (`depends_hook`) where the
+/// catalog keeps them, else by a scan of every entry (`readers_scanned`).
 pub(crate) async fn readers(lake: &Lake, name: &str) -> Result<Vec<String>> {
-    let mut out: Vec<String> = vec![];
-    for (k, v) in lake.cat.scan::<crate::views::View>("v/", "v0").await? {
-        if v.source == name || reads(lake, &v.sql, name) {
-            out.push(format!("materialized view {}", &k[2..]));
+    if !lake.cat.records_kept() {
+        return readers_scanned(lake, name).await;
+    }
+    let me = lake_name(lake);
+    debug_assert!(local_in(&me, name).as_deref() == Some(name), "{name} is a table of this lake");
+    let mut from = std::collections::BTreeSet::new();
+    for spelling in spellings(&me, name) {
+        let (start, end) = (format!("{DEPENDS}{}/", folder_part(&spelling)), format!("{DEPENDS}{}0", folder_part(&spelling)));
+        from.extend(lake.cat.scan::<String>(&start, &end).await?.into_iter().map(|(k, _)| k[start.len()..].to_string()));
+    }
+    for (k, _) in lake.cat.scan::<String>("dep/%/", "dep/%0").await? {
+        let entry = &k["dep/%/".len()..];
+        if let Some(raw) = lake.cat.get_raw(entry).await? {
+            if read_by(entry, &raw).and_then(|(_, sql)| sql).is_some_and(|sql| mentions(&sql, name)) {
+                from.insert(entry.to_string());
+            }
         }
     }
-    for (k, v) in lake.cat.scan::<StoredView>("q/", "q0").await? {
-        if reads(lake, &v.sql, name) {
-            out.push(format!("view {}", &k[2..]));
+    Ok(labels(&from))
+}
+
+/// `readers` by a scan of every view, stored view and task (a lake the catalog keeps no records of: a guest's, `pondra sql`).
+pub(crate) async fn readers_scanned(lake: &Lake, name: &str) -> Result<Vec<String>> {
+    let spelled = spellings(&lake_name(lake), name);
+    let mut from = std::collections::BTreeSet::new();
+    for prefix in ["v/", "q/", "k/"] {
+        for (k, raw) in lake.cat.scan_raw(prefix, &format!("{}0", &prefix[..1])).await? {
+            let Some((names, sql)) = read_by(&k, &raw) else { continue };
+            if names.iter().any(|(n, _)| spelled.contains(n)) || sql.is_some_and(|sql| mentions(&sql, name)) {
+                from.insert(k);
+            }
         }
     }
-    for (k, t) in lake.cat.scan::<crate::tasks::Task>("k/", "k0").await? {
-        if t.source == name || t.target == name {
-            out.push(format!("task {}", &k[2..]));
-        }
+    Ok(labels(&from))
+}
+
+/// The entries' labels as `readers` gives them: every materialized view, then every view, then every task, each by name.
+fn labels(from: &std::collections::BTreeSet<String>) -> Vec<String> {
+    let mut out = vec![];
+    for (prefix, what) in [("v/", "materialized view"), ("q/", "view"), ("k/", "task")] {
+        out.extend(from.range(prefix.to_string()..).take_while(|k| k.starts_with(prefix)).map(|k| format!("{what} {}", &k[2..])));
     }
-    Ok(out)
+    out
 }
 
 /// Why a column that isn't held as `t` (uuid, json or jsonb) can't become one: its rows were never
@@ -2820,6 +2910,40 @@ fn reads(lake: &Lake, sql: &str, t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `depends_records` keys each name a view or task reads (as `stored_name` keeps it), a source and a target as written, and
+    /// `dep/%/` for SQL that won't parse (or reads no table); an entry that won't decode gives none.
+    #[test]
+    fn depends_records_say_who_reads_what() {
+        let keys = |entry: &str, v: Value| -> Vec<(String, String)> {
+            let mut out: Vec<(String, String)> = depends_records(entry, v.to_string().as_bytes()).into_iter().map(|(k, v)| (k, String::from_utf8(v).unwrap())).collect();
+            out.sort();
+            out
+        };
+        let rec = |k: &str, how: &str| (k.to_string(), format!("\"{how}\""));
+        assert_eq!(keys("q/shop.v", j!({"sql": "SELECT * FROM orders o JOIN public.users u ON 1 = 1 JOIN lake.s.items i ON 1 = 1"})), [rec("dep/lake.s.items/q/shop.v", "reads"), rec("dep/orders/q/shop.v", "reads"), rec("dep/users/q/shop.v", "reads")]);
+        assert_eq!(keys("v/daily", j!({"source": "events", "sql": "SELECT * FROM events JOIN dim ON 1 = 1"})), [rec("dep/dim/v/daily", "reads"), rec("dep/events/v/daily", "source")]);
+        assert_eq!(keys("k/feed", j!({"source": "t_in", "target": "feed_out", "sql": "SELECT * FROM t_in"})), [rec("dep/feed_out/k/feed", "target"), rec("dep/t_in/k/feed", "source")]);
+        assert_eq!(keys("q/bad", j!({"sql": "SELEC nope FROM"})), [rec("dep/%/q/bad", "unparsed")]);
+        assert_eq!(keys("q/one", j!({"sql": "SELECT 1"})), [rec("dep/%/q/one", "unparsed")]);
+        assert_eq!(keys("q/twice", j!({"sql": "SELECT * FROM t JOIN t ON 1 = 1"})), [rec("dep/t/q/twice", "reads")]);
+        assert!(keys("t/orders", j!({"folder": "x"})).is_empty(), "a table reads nothing");
+        assert!(keys("q/none", j!({"nope": 1})).is_empty(), "an entry that won't decode");
+    }
+
+    /// `spellings(L, local)` holds exactly the stored names that `local_in` maps back to `local`.
+    #[test]
+    fn spellings_are_the_stored_names_of_a_local_table() {
+        assert_eq!(spellings("L", "t"), ["t", "L.public.t"]);
+        assert_eq!(spellings("L", "s.t"), ["s.t", "L.s.t"]);
+        for local in ["t", "s.t"] {
+            let spelled = spellings("L", local);
+            for n in ["t", "public.t", "L.public.t", "s.t", "L.s.t", "other.public.t", "a.b.c.d"] {
+                let maps = local_in("L", n).as_deref() == Some(local);
+                assert_eq!(maps, stored_name(n).is_some_and(|s| spelled.contains(&s)), "{n} for {local}");
+            }
+        }
+    }
 
     /// A dropped table's record every release since 0.22 wrote (`store::tests::keep_old_entries`, its `dt/` entries) reads as
     /// one, as it did; the entries it holds read as before in `store::tests::old_entries_read_as_before`.

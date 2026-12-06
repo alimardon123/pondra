@@ -206,3 +206,48 @@ NULL 3
 
 statement error 0A000 TRY_CAST
 SELECT TRY(1 + 1) AS a
+
+# DuckDB's dot call: the function with what stands before its dot as its first argument
+query TIT
+SELECT name.upper() AS a, 'abc'.length() AS b, name.concat('!').upper().lower() AS c FROM sp
+----
+A 3 a!
+
+# DuckDB's ASOF JOIN … USING (k, t): the keys' equalities and t's >=, each USING column once, the left side's
+statement ok
+CREATE TABLE au_tr (sym TEXT, ts INT, n INT)
+
+statement ok
+INSERT INTO au_tr VALUES ('a', 5, 1), ('a', 9, 2), ('b', 4, 3)
+
+statement ok
+CREATE TABLE au_pr (sym TEXT, ts INT, p INT)
+
+statement ok
+INSERT INTO au_pr VALUES ('a', 1, 10), ('a', 6, 11), ('b', 5, 20)
+
+query TIII rowsort
+SELECT * FROM au_tr ASOF JOIN au_pr USING (sym, ts)
+----
+a 5 1 10
+a 9 2 11
+
+query TIIII rowsort
+SELECT sym, ts, n, p, au_pr.ts AS pts FROM au_tr ASOF LEFT JOIN au_pr USING (sym, ts)
+----
+a 5 1 10 1
+a 9 2 11 6
+b 4 3 NULL NULL
+
+# DuckDB's LIMIT 25%: refused by name, with the form that keeps a share
+statement error 0A000 QUALIFY
+SELECT * FROM sp LIMIT 25%
+
+# DuckDB's #n: the FROM's n-th column, named as it is
+query ITI
+SELECT #1, #3, #2 + 1 AS n FROM sp WHERE #1 = 1
+----
+1 a 11
+
+statement error 42703 #9
+SELECT #9 FROM sp

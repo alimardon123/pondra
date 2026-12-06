@@ -416,7 +416,7 @@ mod tests {
     fn a_tree_pass_runs_where_its_looks_find_something() {
         let passes = crate::passes::get();
         let mask = |names: &[&str]| passes.wants_mask(names).expect("Wants passes");
-        let (friendly, types, diff) = (mask(&["friendly.forms", "friendly.marked", "friendly.aliases"]), mask(&["text.names_a_type"]), mask(&["diff.diffs"]));
+        let (friendly, types, diff) = (mask(&["friendly.forms", "friendly.marked", "friendly.aliases", "friendly.methods"]), mask(&["text.names_a_type"]), mask(&["diff.diffs"]));
         // (DuckDB's max_by and ORDER BY ALL: friendly's, and no type, string or diff for the others)
         let mut w = passes.wants("SELECT g, max_by(s, id) AS last FROM t WHERE id > 3 GROUP BY g ORDER BY ALL");
         assert!(w.any().unwrap());
@@ -427,6 +427,11 @@ mod tests {
         assert!(w.any().unwrap() && w.any_of(types).unwrap() && !w.any_of(friendly).unwrap());
         let mut w = passes.wants("SELECT * FROM pondra.diff('a', 'b')");
         assert!(w.any().unwrap() && w.any_of(diff).unwrap() && !w.any_of(friendly).unwrap());
+        // (DuckDB's dot call: friendly's; a qualified column alone is no call)
+        let mut w = passes.wants("SELECT y.upper() FROM u");
+        assert!(w.any().unwrap() && w.any_of(friendly).unwrap());
+        let mut w = passes.wants("SELECT u.y FROM u JOIN w ON u.id = w.id");
+        assert!(!w.any().unwrap());
         // (a plain query: none)
         let mut w = passes.wants("SELECT g, count(*) FROM t GROUP BY g");
         assert!(!w.any().unwrap() && !w.any_of(friendly | types | diff).unwrap());

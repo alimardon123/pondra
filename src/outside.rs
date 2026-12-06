@@ -23,7 +23,13 @@ pub struct View {
     /// catalog entry to commit returned (None: nothing changed since the last). `named`: an engine's own commit that names
     /// the version's id (ADR-028).
     pub publish: for<'a> fn(&'a Lake, &'a str, &'a TableMeta, Option<&'a Named<'a>>, u64) -> BoxFuture<'a, Result<Option<(String, Vec<u8>)>>>,
+    /// The format's objects a table not published in it still has in use (Iceberg's served from the record, `d-…`), which
+    /// the daily sweep keeps (`tier::sweep`); an error keeps all of them that day.
+    pub in_use: for<'a> fn(&'a Lake, &'a str, &'a TableMeta) -> BoxFuture<'a, Result<Vec<String>>>,
 }
+
+/// A format whose objects are all its published versions': none in use otherwise (`View::in_use`).
+pub fn none_in_use<'a>(_: &'a Lake, _: &'a str, _: &'a TableMeta) -> BoxFuture<'a, Result<Vec<String>>> { Box::pin(async { Ok(vec![]) }) }
 
 /// Another engine's commit whose version is being published (ADR-028): its id in the format (Iceberg's snapshot id), and
 /// its summary's own keys (`pondra.job`, say), so the engine finds it.
@@ -122,10 +128,10 @@ mod tests {
         assert_eq!(named("iceberg").map(|v| v.folder), Some("metadata"));
         assert_eq!(named("delta").map(|v| v.folder), Some("_delta_log"));
         assert!(named("hudi").is_none());
-        static A: View = View { name: "x", folder: "x_log", carries: |_| true, waits: |_| false, publish: none };
-        static B: View = View { name: "x", folder: "y_log", carries: |_| true, waits: |_| false, publish: none };
-        static C: View = View { name: "X", folder: "z_log", carries: |_| true, waits: |_| false, publish: none };
-        static D: View = View { name: "y", folder: "x_log", carries: |_| true, waits: |_| false, publish: none };
+        static A: View = View { name: "x", folder: "x_log", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use };
+        static B: View = View { name: "x", folder: "y_log", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use };
+        static C: View = View { name: "X", folder: "z_log", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use };
+        static D: View = View { name: "y", folder: "x_log", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use };
         let r = crate::registry::Registry::default();
         for (pair, why) in [([&A, &B], "no other format's"), ([&A, &D], "is its own"), ([&C, &D], "lower case")] {
             let mut v = Views::default();
