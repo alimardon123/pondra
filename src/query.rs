@@ -2243,7 +2243,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         use datafusion::catalog::SchemaProvider;
         let system = Arc::new(MemorySchemaProvider::new());
         let process = crate::node_metrics::sees_process(lake, scope).await; // (the process's samples in `pondra.metrics`: whoever runs the nodes')
-        for (name, table) in crate::runs::tables(lake, scope, &text).await?.into_iter().chain(crate::users::tables(lake, scope).await?).chain(crate::objects::tables(lake, &text, scope).await?).chain(crate::copy::tables(lake, &text, scope).await?).chain(crate::each_node::tables(&text, lake, process)?) {
+        for (name, table) in crate::runs::tables(lake, scope, &text).await?.into_iter().chain(crate::users::tables(lake, scope).await?).chain(crate::objects::tables(lake, &text, scope).await?).chain(crate::ddl::depends_tables(lake, &text, scope).await?).chain(crate::copy::tables(lake, &text, scope).await?).chain(crate::each_node::tables(&text, lake, process)?) {
             system.register_table(name.into(), table)?;
         }
         let runs = match lake.cat.meta(&crate::store::table_key(crate::runs::TABLE)).await? {
