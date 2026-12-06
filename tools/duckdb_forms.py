@@ -188,6 +188,13 @@ FORMS = {
     "GLOB operator": "SELECT y GLOB 'p*' AS a FROM u",
     "TABLESAMPLE 100 PERCENT": "SELECT count(*) AS n FROM t TABLESAMPLE 100%",
     "SHOW TABLES": "SHOW TABLES",  # (the current schema's names, after the forms above make theirs; a session's temp table is listed too on DuckDB)
+
+    "JSON functions, scalar (2.0)": "SELECT json('{ \"a\" :  1 }') AS a, json_valid('[1,') AS b, json_type('{\"a\": [1]}', '$.a') AS c, json_exists('{\"a\": null}', '$.a') AS d",
+    "JSON makers (2.0)": "SELECT json_object('a', 1, 'b', 'x') AS a, json_array(1, 'x', NULL, true) AS b, json_quote(1.5) AS c, array_to_json([1, 2]) AS d",
+    "JSON aggregates (2.0)": "SELECT json_group_object(y, id) AS a, json_group_array(id) AS b FROM u WHERE id < 2",
+    "JSON merges and normalize (2.0)": "SELECT json_merge_patch('{\"a\": 1, \"b\": 2}', '{\"b\": null, \"c\": 3}') AS a, json_deep_merge('{\"a\": {\"x\": 1}}', '{\"a\": {\"y\": 2}}') AS b, json_normalize('{\"b\": 1, \"a\": 2}') AS c",
+    "JSON set, insert, replace, remove (2.0)": "SELECT json_set('{\"a\": 1}', '$.b', '2') AS a, json_insert('{\"a\": [1, 2]}', '$.a[#]', '9') AS b, json_replace('{\"a\": 1}', '$.b', '2') AS c, json_remove('{\"a\": 1, \"b\": 2}', '$.a') AS d",
+    "JSON structure (2.0)": "SELECT json_structure('{\"a\": [1, 2.5], \"b\": \"x\"}') AS a",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
@@ -206,7 +213,6 @@ GAPS = {
     "window EXCLUDE CURRENT ROW": ("SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS v FROM t", "2027-01-15", "refused", "a window frame's EXCLUDE"),
     "UNION type": ("SELECT union_value(n := 1) AS u", "2027-01-15", "refused", "UNION types, union_value"),
     "WITH RECURSIVE USING KEY": ("WITH RECURSIVE r(n, v) USING KEY (n) AS (SELECT 1, 1 UNION SELECT n + 1, v * 2 FROM r WHERE n < 4) SELECT * FROM r", "2027-03-01", "refused", "after 1.0 (duckdb2/10)"),
-    "json_insert/replace/remove (2.0)": ("SELECT json_remove('{\"a\": 1, \"b\": 2}', '$.a') AS a", "2027-03-01", "refused", "after 1.0 (duckdb2/13)"),
     "SHOW a setting (2.0)": ("SHOW threads", "2027-03-01", "refused", "SHOW threads: DuckDB 2.0's settings by name"),
     "/ of two integers": ("SELECT 7 / 2 AS a, 7.0 / 2 AS b", "2027-06-01", "differs", "an integer divided by an integer is an integer, as in Postgres (3); DuckDB's / answers 3.5, its // the integer"),
     "concat_ws and printf/format": ("SELECT concat_ws('-', 'a', 'b') AS a, format('{}-{}', 1, 2) AS b, printf('%d!', 5) AS c", "2027-06-01", "differs", "format() is Postgres's (%s), DuckDB's is fmt's ({}): Postgres's kept"),
