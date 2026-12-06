@@ -2164,8 +2164,8 @@ mod tests {
     /// `pondra.depends` lists the edges `ddl::edges` gives, one row each, as a query reads them: a view, a materialized view, a
     /// streaming task, a macro, a view calling another macro, an index and a share over `t`. The rows are the same before the
     /// records are kept (a lake that keeps none derives them from its entries) and after. A user granted only SELECT on `t` sees
-    /// the rows whose reader she may read (no view or materialized view she isn't granted, no share), and the task's target,
-    /// a table she isn't granted (the task made it), is hidden from her too.
+    /// the rows whose reader they may read (no view or materialized view they aren't granted, no share), and the task's
+    /// target, a table they aren't granted (the task made it), is hidden from them too.
     #[tokio::test]
     async fn the_depends_table_says_what_the_records_say() {
         use crate::users::{Access, Grant, On};

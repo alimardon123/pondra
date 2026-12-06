@@ -2347,9 +2347,17 @@ pub async fn depends_tables(lake: &Lake, text: &str, scope: &crate::rights::Scop
         return Ok(vec![]);
     }
     let mut rows: Vec<[Option<String>; 5]> = vec![];
+    let mut kinds: std::collections::HashMap<(Option<String>, bool), Option<&'static str>> = std::collections::HashMap::new(); // (a name read by many: looked up once)
     for e in edges(lake).await? {
         let Some((reader_kind, reader)) = READER_LABELS.iter().copied().find(|(p, _)| e.entry.starts_with(*p)).map(|(p, what)| (what, &e.entry[p.len()..])) else { continue };
-        let kind = kind_of(lake, e.name.as_deref(), e.calls).await?;
+        let kind = match kinds.get(&(e.name.clone(), e.calls)) {
+            Some(k) => *k,
+            None => {
+                let k = kind_of(lake, e.name.as_deref(), e.calls).await?;
+                kinds.insert((e.name.clone(), e.calls), k);
+                k
+            }
+        };
         if !depends_seen(lake, scope, e.name.as_deref(), kind, reader, reader_kind) {
             continue;
         }
