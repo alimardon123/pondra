@@ -4054,8 +4054,9 @@ def refreshed():
     # When it moves (M17): AFTER a task, once it has ended well, never on a commit alone; at a cron schedule's tick; the words
     # given back by SHOW CREATE and pondra.flows; a task a view follows isn't dropped
     q("CREATE TABLE loaded (n BIGINT)")
-    q("CREATE TASK load_more SCHEDULE '1 day' AS INSERT INTO loaded VALUES (1)")
-    q("CREATE TASK moves_hour SCHEDULE '1 hour' AS INSERT INTO loaded VALUES (2)")  # (another schedule: a view can't follow both)
+    # (schedules that never tick in a run: a '1 hour' task inserted a row of its own when a run crossed the hour)
+    q("CREATE TASK load_more SCHEDULE 'cron 0 0 1 1 * UTC' AS INSERT INTO loaded VALUES (1)")
+    q("CREATE TASK moves_yearly SCHEDULE 'cron 0 0 2 1 * UTC' AS INSERT INTO loaded VALUES (2)")  # (another schedule: a view can't follow both)
     q("CREATE MATERIALIZED VIEW after_load WITH (refresh = 'full') AFTER load_more AS SELECT count(*) AS n FROM loaded")
     q("CREATE MATERIALIZED VIEW at_minute WITH (refresh = 'full') SCHEDULE 'cron * * * * * UTC' AS SELECT count(*) AS n FROM loaded")
     if 60 - time.time() % 60 < 12:
@@ -4074,9 +4075,9 @@ def refreshed():
         "no task": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r6 WITH (refresh = 'full') AFTER nobody AS SELECT count(*) AS n FROM orders")),
         "both": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r7 WITH (refresh = 'full') SCHEDULE '1 minute' AFTER load_more AS SELECT count(*) AS n FROM orders")),
         "never": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r8 WITH (refresh = 'full') SCHEDULE 'now and then' AS SELECT count(*) AS n FROM orders")),
-        "two schedules": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r9 WITH (refresh = 'full') AFTER load_more, moves_hour AS SELECT count(*) AS n FROM orders")),
+        "two schedules": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r9 WITH (refresh = 'full') AFTER load_more, moves_yearly AS SELECT count(*) AS n FROM orders")),
     }
-    q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP TASK load_more"); q("DROP TASK moves_hour")
+    q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP TASK load_more"); q("DROP TASK moves_yearly")
     # SUSPEND holds a view that runs its query again still, REFRESH still runs it, RESUME lets it move; one kept in each commit refused
     q("CREATE MATERIALIZED VIEW held WITH (refresh = 'full') AS SELECT count(*) AS n FROM loaded")
     q("ALTER MATERIALIZED VIEW held SUSPEND")
@@ -8332,8 +8333,9 @@ def every_table():
     is listed and loaded from its record, the load writing its version's manifests, list and metadata (named d-…, put if
     absent) and no version hint; PyIceberg planning on the server and on its own, and DuckDB through the catalog, read
     Pondra's rows, its deletes applied; a version since is another snapshot, and the earlier one a client loaded is still
-    read by its id; a keyed table is refused by name, and not listed; a commit through the catalog is refused naming
-    publish = 'iceberg'; a table nobody loads has no Iceberg object."""
+    read by its id; a load lists the table's history from the record's stamps, each version a snapshot numbered by its
+    commit, read again by its id or a time; a keyed table is refused by name, and not listed; a commit through the catalog
+    is refused naming publish = 'iceberg'; a table nobody loads has no Iceberg object."""
     import glob as g
     import pyarrow as pa
     from pyiceberg.catalog import load_catalog
@@ -8384,8 +8386,9 @@ def every_table():
     checks["DuckDB through the catalog (the leader's load, of the same objects) reads Pondra's rows"] = duck_n == want
     if not A.s3:
         names = meta("s")
+        listed_at = os.path.basename(ts.metadata.snapshot_by_id(first).manifest_list)
         checks["after the loads: the version's list and metadata, named for it, its manifests, no hint; nothing for a table nobody loaded"] = \
-            names.count(f"d-snap-{first}.avro") == 1 and f"d-{first}.metadata.json" in names and any(n.endswith("-m0.avro") for n in names) \
+            listed_at in names and listed_at.startswith("d-snap-") and os.path.basename(ts.metadata_location) in names and any(n.endswith("-m0.avro") for n in names) \
             and "version-hint.text" not in names and all(n.startswith("d-") for n in names) and meta("quiet") == []
     q("INSERT INTO s VALUES (1000, DATE '2024-02-09', 'later')")
     q("CHECKPOINT")
@@ -8396,6 +8399,16 @@ def every_table():
     checks["a version since: another snapshot; the earlier one still read by its id by the clients that loaded it, planning on the server and on their own"] = \
         later.metadata.current_snapshot_id != first and later.scan().to_arrow().num_rows == want + 1 \
         and ts.scan(snapshot_id=first).to_arrow().num_rows == want and tc.scan(snapshot_id=tc.metadata.current_snapshot_id).to_arrow().num_rows == want
+    # (its history, from the record's stamps: each version the snapshot its commit numbers, oldest first; the first read
+    # again by its id after a later load, planning on the server and on its own, and by a time)
+    again = own.load_table("default.s")
+    ids = [x.snapshot_id for x in later.metadata.snapshots]
+    at_first = later.metadata.snapshot_by_id(first)
+    checks["a load lists the table's history from its record: its versions, each a snapshot numbered by its commit, oldest first; the first read again by its id (planning on the server and on its own) and by its time"] = \
+        len(ids) >= 2 and ids == sorted(ids) and ids[-1] == later.metadata.current_snapshot_id and first in ids \
+        and later.scan(snapshot_id=first).to_arrow().num_rows == want and again.scan(snapshot_id=first).to_arrow().num_rows == want \
+        and at_first is not None and later.snapshot_as_of_timestamp(at_first.timestamp_ms) is not None \
+        and later.scan(snapshot_id=later.snapshot_as_of_timestamp(at_first.timestamp_ms).snapshot_id).to_arrow().num_rows == want
     keyed = _raises_text(lambda: server.load_table("default.kv"))
     checks["a keyed table refused by name"] = "keyed" in keyed
     write = _raises_text(lambda: later.append(pa.table({"id": pa.array([5000], pa.int64()), "day": pa.array([None], pa.date32()), "name": ["x"]})))
@@ -30201,6 +30214,48 @@ def sparksql():
                                                 [None] * 6, [None] * 6] \
         and xp["names"] == ["xpath(x, a/b/text())", "xpath_number(x, sum(a/b))"] and xp["spark.sql"] == [[["1", "2"], 3, 4464, 0.25, "a"]] \
         and "Invalid XML document" in xp["not XML"] and xp["Pondra's SQL"] == [{"i": 8}]
+    # (PySpark's frame methods: global temporary views every session on the connection reads as global_temp.name, df.stat,
+    # to(schema), transpose and sameSemantics; PySpark 4.0.1's answers)
+    def frames():
+        from pondra.spark.types import StructType
+        gv = spark.createDataFrame([("B", 3, 4.5), ("A", 1, 2.0), (None, 7, 8.0), ("A", 9, 9.0)], ["id", "v1", "v2"])
+        gv.createGlobalTempView("gpeople")
+        two = lambda f: [list(r) for r in f.collect()]
+        out = {
+            "global": two(spark.sql("SELECT * FROM global_temp.gpeople WHERE v1 > 2 ORDER BY v1")),
+            "another session": SparkSession(db).sql("SELECT count(*) AS n FROM GLOBAL_TEMP.GPeople").collect()[0][0],
+            "table": spark.table("global_temp.gpeople").count(),
+            "not a temp view": _raises_text(lambda: spark.table("gpeople").collect()),
+            "twice": _raises_text(lambda: gv.createGlobalTempView("gpeople")),
+            "dropped": [spark.catalog.dropGlobalTempView("gpeople"), spark.catalog.dropGlobalTempView("gpeople")],
+            "gone": _raises_text(lambda: spark.sql("SELECT * FROM global_temp.gpeople").collect()),
+        }
+        ij = spark.createDataFrame([("a", 1)], ["i", "j"])
+        from pondra.spark.types import StructField, StringType, IntegerType, LongType
+        to = ij.to(StructType([StructField("j", StringType()), StructField("k", IntegerType())]))
+        out["to"] = [to.columns, two(to)]
+        out["to J"] = two(ij.to(StructType([StructField("J", LongType())])))
+        out["to refused"] = _raises_text(lambda: ij.to(StructType([StructField("i", IntegerType())])))
+        out["transpose"] = [(t.columns, two(t)) for t in [spark.createDataFrame([(2, 1, 2), (1, 3, 4)], ["k", "a", "b"]).transpose(),
+                                                         gv.where("id IS NULL OR id = 'B'").transpose(F.col("id")),
+                                                         spark.createDataFrame([("b", 1), ("B", 2), ("a", 3), ("10", 4), ("9", 5)], ["id", "v"]).transpose("id")]]
+        out["transpose refused"] = _raises_text(lambda: spark.createDataFrame([("x", 1, "s")], ["k", "a", "b"]).transpose())
+        r = spark.range(3)
+        out["stat"] = r.withColumn("c", F.expr("id + 1")).stat.corr("id", "c")
+        out["same"] = [r.withColumn("c1", r.id * 2).sameSemantics(spark.range(3).withColumn("c0", F.col("id") * 2)),
+                       r.filter("id > 1").sameSemantics(spark.range(3).filter("id > 2")),
+                       spark.createDataFrame([(1,)], ["a"]).sameSemantics(spark.createDataFrame([(1,)], ["a"]))]
+        return out
+    got["frame methods"] = tried(frames)
+    fm = got["frame methods"]
+    checks["PySpark's global temporary views (global_temp.name, every session on the connection, dropGlobalTempView), df.stat, to(schema), transpose and sameSemantics answer as PySpark's"] = \
+        isinstance(fm, dict) and fm["global"] == [["B", 3, 4.5], [None, 7, 8.0], ["A", 9, 9.0]] and fm["another session"] == 4 and fm["table"] == 4 \
+        and "not found" in fm["not a temp view"] and "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS" in fm["twice"] and fm["dropped"] == [True, False] \
+        and "TABLE_OR_VIEW_NOT_FOUND" in fm["gone"] and fm["to"] == [["j", "k"], [["1", None]]] and fm["to J"] == [[1]] \
+        and "INVALID_COLUMN_OR_FIELD_DATA_TYPE" in fm["to refused"] \
+        and fm["transpose"] == [(["key", "1", "2"], [["a", 3, 1], ["b", 4, 2]]), (["key", "B"], [["v1", 3.0], ["v2", 4.5]]),
+                                (["key", "10", "9", "B", "a", "b"], [["v", 4, 5, 2, 3, 1]])] \
+        and "TRANSPOSE_NO_LEAST_COMMON_TYPE" in fm["transpose refused"] and fm["stat"] == 1.0 and fm["same"] == [True, False, False]
     # (Spark's number formats: to_number, try_to_number, to_char and to_varchar, F's and spark.sql's one rule each, the node's
     # spark_to_number, spark_try_to_number and spark_to_char; PySpark 4.0.1's answers)
     ns = spark.createDataFrame([("$78.12",), ("$5",), ("78.12",), (None,)], ["s"])
