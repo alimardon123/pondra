@@ -1704,7 +1704,12 @@ struct Task {
 
 /// The table's published state, or the one it is served by from its record (`derived`), or no such table.
 async fn published(lake: &Lake, table: &str) -> Result<Published, Refusal> {
-    let st: Option<Published> = lake.cat.get(&state_key(table, "iceberg")).await.map_err(failed)?;
+    // (one published from its record keeps no state: a state it kept before is read for its versions before, not as now)
+    let from_record = lake.table_meta_if(table).await.map_err(failed)?.is_some_and(|m| told(&m));
+    let st: Option<Published> = match from_record {
+        true => None,
+        false => lake.cat.get(&state_key(table, "iceberg")).await.map_err(failed)?,
+    };
     let no_table = || refused(404, "NoSuchTableException", format!("no table {table}"));
     match st.filter(|p| p.version > 0) {
         Some(st) => Ok(st),
@@ -2474,14 +2479,26 @@ pub(crate) fn requirements(meta: &Value, asked: &Value) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Does the table still stand as the writer read it (its uuid, and main's snapshot)?
+/// Does the table still stand as the writer read it (its uuid, and main's snapshot)? One published from its record
+/// (`told`) as a load serves it (`loaded`: it keeps no state), else as its state holds it.
 async fn check(lake: &Lake, c: &Commit) -> Result<()> {
-    let st: Published = lake.cat.get(&crate::delta::state_key(&c.table, "iceberg")).await?.unwrap_or_default();
-    anyhow::ensure!(c.uuid.as_ref().is_none_or(|u| *u == st.uuid), "{CONFLICT}: it is another table now (a new uuid)");
-    let main = st.snapshots.last().and_then(|(s, _)| s["snapshot-id"].as_i64());
+    let ids = |snapshots: &mut dyn Iterator<Item = &Value>| -> Vec<i64> { snapshots.filter_map(|s| s["snapshot-id"].as_i64()).collect() };
+    let (uuid, taken) = match lake.table_meta_if(&c.table).await?.is_some_and(|m| told(&m)) {
+        true => {
+            let out = loaded(lake, &c.table).await?;
+            let m = &out["metadata"];
+            (m["table-uuid"].as_str().unwrap_or_default().to_string(), ids(&mut m["snapshots"].as_array().into_iter().flatten()))
+        }
+        false => {
+            let st: Published = lake.cat.get(&crate::delta::state_key(&c.table, "iceberg")).await?.unwrap_or_default();
+            (st.uuid.clone(), ids(&mut st.snapshots.iter().map(|(s, _)| s)))
+        }
+    };
+    anyhow::ensure!(c.uuid.as_ref().is_none_or(|u| *u == uuid), "{CONFLICT}: it is another table now (a new uuid)");
+    let main = taken.last().copied(); // (the current snapshot, listed last)
     let snapshot = |s: Option<i64>| s.map_or("none".to_string(), |s| s.to_string());
     anyhow::ensure!(c.parent.is_none_or(|p| p == main), "{CONFLICT}: main's snapshot is {} now, not {}", snapshot(main), snapshot(c.parent.flatten()));
-    anyhow::ensure!(!st.snapshots.iter().any(|(s, _)| s["snapshot-id"].as_i64() == Some(c.snapshot)), "{CONFLICT}: snapshot id {} is taken", c.snapshot);
+    anyhow::ensure!(!taken.contains(&c.snapshot), "{CONFLICT}: snapshot id {} is taken", c.snapshot);
     Ok(())
 }
 
