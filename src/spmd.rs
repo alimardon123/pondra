@@ -2030,7 +2030,8 @@ fn by_key(plan: Arc<dyn ExecutionPlan>, parts: usize) -> Result<Arc<dyn Executio
         let left = if j.left().name() == "CoalescePartitionsExec" { j.left().children()[0] } else { j.left() };
         let hash = |side: &Arc<dyn ExecutionPlan>, keys| RepartitionExec::try_new(side.clone(), Partitioning::Hash(keys, parts)).map(|r| Arc::new(r) as Arc<dyn ExecutionPlan>);
         let sides = vec![hash(left, j.on().iter().map(|k| k.0.clone()).collect())?, hash(j.right(), j.on().iter().map(|k| k.1.clone()).collect())?];
-        Ok(Transformed::yes(j.builder().with_partition_mode(PartitionMode::Partitioned).with_new_children(sides)?.recompute_properties().reset_state().build_exec()?))
+        let joined = j.builder().with_partition_mode(PartitionMode::Partitioned).with_new_children(sides)?.recompute_properties().reset_state().build_exec()?;
+        Ok(Transformed::yes(crate::optimize::set_grouped(&joined)?.unwrap_or(joined))) // (a semi join's set, sent by key: grouped first)
     })?.data)
 }
 
@@ -2603,7 +2604,7 @@ fn hashed_by(plan: &Arc<dyn ExecutionPlan>) -> Option<Vec<usize>> {
 
 /// How many keys a build exchange's plan hashes at most, as far as its plan tells (`values`, over its key columns).
 fn keys(build: &Arc<dyn ExecutionPlan>) -> Option<usize> {
-    hashed_by(build)?.into_iter().try_fold(1usize, |n, i| Some(n.saturating_mul(values(build, i)?)))
+    hashed_by(build)?.into_iter().try_fold(1usize, |n, i| Some(n.saturating_mul(values(build, &[i])?)))
 }
 
 /// How many keys a probe exchange's plan hashes, by its columns' distinct values (the catalog's, as its shares report
@@ -2614,36 +2615,45 @@ fn distinct(probe: &Arc<dyn ExecutionPlan>) -> Option<usize> {
     Some(s.num_rows.get_value().map_or(n, |&r| n.min(r)))
 }
 
-/// The most values column `i` of `plan` can take: the fewest rows any operator expects on the way down to the column's
-/// table (a column takes no more values than the rows it comes in, and a join or a filter only drops values), and its
-/// distinct values where they are known. Items filtered to 1,020 rows and joined to inventory carry at most 1,020 item
-/// keys, however many rows the join is expected to make. The way stops at a table (`ShareExec`) and where it can't
-/// follow the column (a computed one, an aggregate, a union).
-fn values(plan: &Arc<dyn ExecutionPlan>, i: usize) -> Option<usize> {
+/// The most values columns `columns` of `plan` can take together: the fewest rows any operator expects on the way down to
+/// the columns' tables (columns take no more values than the rows they come in, and a join or a filter only drops values),
+/// and their distinct values where they are known. Items filtered to 1,020 rows and joined to inventory carry at most 1,020
+/// item keys, however many rows the join is expected to make; an item's brand, class and category, at most as many as
+/// there are items. Columns from both sides of a join take at most each side's values times the other's. The way stops at
+/// a table (`ShareExec`) and where it can't follow a column (a computed one, an aggregate, a union).
+pub(crate) fn values(plan: &Arc<dyn ExecutionPlan>, columns: &[usize]) -> Option<usize> {
     use datafusion::common::JoinSide;
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_plan::{filter::FilterExec, joins::{utils::build_join_schema, HashJoinExec}, projection::ProjectionExec};
     let s = stats(plan);
-    let here = [s.as_ref().and_then(|s| s.num_rows.get_value().copied()), s.as_ref().and_then(|s| s.column_statistics.get(i)?.distinct_count.get_value().copied())];
+    let here = [
+        s.as_ref().and_then(|s| s.num_rows.get_value().copied()),
+        s.as_ref().and_then(|s| columns.iter().try_fold(1usize, |n, &i| Some(n.saturating_mul(*s.column_statistics.get(i)?.distinct_count.get_value()?)))),
+    ];
     let below = if plan.downcast_ref::<ShareExec>().is_some() {
         None // (a table's rows and values as the catalog has them: what this node's own scan below says may differ from another's)
     } else if let Some(p) = plan.downcast_ref::<ProjectionExec>() {
-        p.expr().get(i).and_then(|e| e.expr.downcast_ref::<Column>()).and_then(|c| values(p.input(), c.index()))
+        let at: Option<Vec<usize>> = columns.iter().map(|&i| p.expr().get(i).and_then(|e| e.expr.downcast_ref::<Column>()).map(Column::index)).collect();
+        at.and_then(|at| values(p.input(), &at))
     } else if let Some(f) = plan.downcast_ref::<FilterExec>() {
-        f.projection().as_ref().map_or(Some(i), |p| p.get(i).copied()).and_then(|i| values(f.input(), i))
+        let at: Option<Vec<usize>> = columns.iter().map(|&i| f.projection().as_ref().map_or(Some(i), |p| p.get(i).copied())).collect();
+        at.and_then(|at| values(f.input(), &at))
     } else if let Some(j) = plan.downcast_ref::<HashJoinExec>() {
-        let i = j.projection.as_ref().map_or(Some(i), |p| p.get(i).copied());
         let (_, at) = build_join_schema(&j.left().schema(), &j.right().schema(), j.join_type());
-        match i.and_then(|i| at.get(i)) {
-            Some(c) if c.side == JoinSide::Left => values(j.left(), c.index),
-            Some(c) if c.side == JoinSide::Right => values(j.right(), c.index),
-            _ => None,
-        }
+        let sides: Option<Vec<_>> = columns.iter().map(|&i| j.projection.as_ref().map_or(Some(i), |p| p.get(i).copied()).and_then(|i| at.get(i))).collect();
+        sides.and_then(|sides| {
+            let of = |side: JoinSide| sides.iter().filter(|c| c.side == side).map(|c| c.index).collect::<Vec<_>>();
+            let (left, right) = (of(JoinSide::Left), of(JoinSide::Right));
+            if left.len() + right.len() < sides.len() {
+                return None; // (a mark)
+            }
+            [(j.left(), left), (j.right(), right)].iter().filter(|(_, c)| !c.is_empty()).try_fold(1usize, |n, (side, c)| Some(n.saturating_mul(values(side, c)?)))
+        })
     } else {
         // (an operator that passes its one input's columns on as they are: an exchange, a coalesce, a share)
         let names = |p: &Arc<dyn ExecutionPlan>| p.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
         match plan.children()[..] {
-            [child] if names(child) == names(plan) => values(child, i),
+            [child] if names(child) == names(plan) => values(child, columns),
             _ => None,
         }
     };
@@ -3652,6 +3662,19 @@ mod tests {
         }
         // (an inner join collected splits as it is, and stays)
         assert!(displayable(by_key(collected(JoinType::Inner), 4).unwrap().as_ref()).indent(false).to_string().contains("mode=CollectLeft"));
+        // (a semi join's looked-up side, 8 million rows of 100 keys, shuffled by key here: grouped by its keys before it
+        // is sent, as TPC-DS q14's INTERSECT, `optimize::set_grouped`)
+        use datafusion::common::{stats::Precision, ColumnStatistics};
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+        let few = ColumnStatistics { distinct_count: Precision::Inexact(100), ..Default::default() };
+        let set: Arc<dyn ExecutionPlan> = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), "catalog", 8_000_000, None, Some(vec![few])).unwrap());
+        let k = |p: &Arc<dyn ExecutionPlan>| Arc::new(Column::new_with_schema("k", &p.schema()).unwrap()) as Arc<dyn datafusion::physical_plan::PhysicalExpr>;
+        let set: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(set.clone(), Partitioning::Hash(vec![k(&set)], 4)).unwrap());
+        let left = keyed("store");
+        let on = vec![(k(&left), k(&set))];
+        let semi = Arc::new(HashJoinExec::try_new(Arc::new(CoalescePartitionsExec::new(left)), set, on, None, &JoinType::LeftSemi, None, PartitionMode::CollectLeft, NullEquality::NullEqualsNothing, false).unwrap());
+        let shuffled = displayable(by_key(semi, 4).unwrap().as_ref()).indent(false).to_string();
+        assert!(shuffled.contains("mode=Partitioned") && shuffled.contains("AggregateExec: mode=Partial, gby=[k@0 as k]"), "the set grouped before it is sent:\n{shuffled}");
     }
 
     /// A table every member reads whole reports each column's distinct values and range, as one node's scan of it does.
