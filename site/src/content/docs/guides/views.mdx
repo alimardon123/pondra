@@ -11,6 +11,11 @@ such as a median or a top N, catch up a moment after the commit: see
 [kept by key](#medians-and-distinct-counts-kept-by-key) and [run whole](#anything-else-run-whole).
 Use a view where you would otherwise run the same query again and again.
 
+Every form keeps a view the same way, since they all run the same core: a node on a server or in a cluster, a node in
+your program (`pondra.connect("lake")` in Python, `connect("lake")` in JavaScript, or a lake in memory), and a
+[page in the browser](/pondra/guides/browser/#a-page). A node in your program, or a kept page, keeps its views from the
+change after it is opened again.
+
 `EMIT FINAL` keeps each time window once it is over, instead of its running total: see
 [Windows and sessions](/pondra/guides/windows/).
 

@@ -13,7 +13,8 @@ Node, or by Bun for n (RUNNERS); o reads the library's symbols here, with nm.
 a. "pondra.connect() with no path: SQL, a frame, pandas in and out, a file here, a live query; no HTTP client
    loaded (http.client, urllib, ssl, email, inspect); its lake held in memory, with nothing written in the
    temporary folder or here, and a new open a new lake"
-b. "a lake opened, written, closed and opened again in this process: its rows"
+b. "a lake opened, written, closed and opened again in this process: its rows, and a materialized view kept on the change
+   after the open"
 c. "connect() while a node is open here: the same lake another connection to it (sessions apart, one closed and
    the other still answering), another lake and another memory lake a node each beside this process, a URL a
    connection; local() and open() warn that they go at 1.0"
@@ -202,11 +203,18 @@ def child_reopen():
         db = pondra.connect(lake)
         db.sql("CREATE TABLE r (id INT)")
         db.sql("INSERT INTO r VALUES (1), (2), (3), (4)")
+        # (a materialized view, kept on the change here as a node keeps it: an INSERT after the open is in it when acknowledged)
+        db.sql("CREATE TABLE sales (region TEXT, amount INT)")
+        db.sql("CREATE MATERIALIZED VIEW by_region AS SELECT region, count(*) AS n, sum(amount) AS total FROM sales GROUP BY region")
+        db.sql("INSERT INTO sales VALUES ('eu', 10), ('us', 5)")
         db.close()
         db = pondra.connect(lake)
         count = db.sql("SELECT count(*) AS n FROM r").rows()[0]["n"]
+        db.sql("INSERT INTO sales VALUES ('eu', 7)")
+        kept = db.sql("SELECT region, n, total FROM by_region ORDER BY region").rows()
+        refresh = db.sql("SELECT refresh FROM pondra.flows WHERE name = 'by_region'").rows()
         db.close()
-        return {"count": count}
+        return {"count": count, "kept": kept, "refresh": refresh}
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
@@ -492,6 +500,9 @@ def judge_sql(f):
 
 def judge_reopen(f):
     yield f["count"] == 4, f"written, closed, opened again: {f['count']} rows (4)"
+    want = [{"region": "eu", "n": 2, "total": 17}, {"region": "us", "n": 1, "total": 5}]
+    yield f["kept"] == want and f["refresh"] == [{"refresh": "incremental"}], \
+        f"a materialized view made before the close is kept on the change after the open: {f['kept']} ({want}), {f['refresh']}"
 
 
 def judge_quiet(f):
@@ -649,7 +660,7 @@ DIRECT = {"symbols": library_symbols}  # (checks read in this process, with no c
 CHECKS = [  # (child, label, judge)
     ("sql", "pondra.connect() with no path: SQL, a frame, pandas in and out, a file here, a live query; its lake in memory, nothing on disk", judge_sql),
     ("calls", "every call through the library, none over the port: a live query, a watch, a big answer; Ctrl-C stops a long query and its work", judge_calls),
-    ("reopen", "a lake opened, written, closed and opened again in this process: its rows", judge_reopen),
+    ("reopen", "a lake opened, written, closed and opened again in this process: its rows, and a materialized view kept on the change after the open", judge_reopen),
     ("second", "connect() while a node is open here: the same lake another connection, another lake (or memory) a node beside; local() and open() warn", judge_second),
     ("misspelt", "a misspelt setting is refused naming the nearest; settings= SETs the session's, one SET refuses refused", judge_misspelt),
     ("changed", "a setting changed on a later open is refused naming it", judge_changed),
