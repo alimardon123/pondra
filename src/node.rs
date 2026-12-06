@@ -2404,6 +2404,41 @@ mod tests {
         .await
     }
 
+    /// A view kept by key (its newest row, M10a) waits for every node to know format 18 (`format::KEYED`): a node from before
+    /// runs it as a plain rerun. A plain view doesn't wait; CREATE keeps whether a Top fits the view's run (`Rerun::top`).
+    #[tokio::test]
+    async fn a_keyed_view_waits_for_every_node_to_know_its_format() {
+        crate::auth::as_node(async {
+            let url = format!("memory://keyed-format-{}", uuid::Uuid::new_v4().simple());
+            let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = crate::node::start_app(lake.clone(), alone, None, &crate::node::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.map_err(|e| (crate::codes::of(&e), format!("{e:#}"))) }
+            };
+            run("CREATE TABLE t (id BIGINT, n BIGINT)").await.unwrap();
+            const KEYED_VIEW: &str = "CREATE MATERIALIZED VIEW newest (PRIMARY KEY (id)) AS SELECT id, n FROM t";
+            crate::format::as_if_a_node_knew(&lake, crate::format::KEYED - 1);
+            let (code, msg) = run(KEYED_VIEW).await.unwrap_err();
+            assert_eq!(code, "0A000", "{msg}");
+            assert!(msg.contains("format 18"), "{msg}");
+            run("CREATE MATERIALIZED VIEW whole WITH (refresh = 'full') AS SELECT count(*) AS n FROM t").await.unwrap_or_else(|e| panic!("a plain view: {e:?}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::KEYED, "and the lake stays where that node reads it");
+            crate::format::as_if_a_node_knew(&lake, crate::format::KEYED);
+            run(KEYED_VIEW).await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::KEYED, "every node knows the format: the view is kept by key");
+            run("CREATE MATERIALIZED VIEW by_sum (PRIMARY KEY (id)) AS SELECT id, sum(n) AS s FROM t GROUP BY id").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+            for (name, fits) in [("newest", true), ("by_sum", false), ("whole", false)] {
+                let view = lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert_eq!(view.rerun.unwrap().top, Some(fits), "{name}: whether a Top fits its run, as CREATE found it");
+            }
+        })
+        .await
+    }
+
     /// 12-01 audit M8: a table's, a view's or a schema's own meaning is kept on its catalog entry, which a node from before
     /// drops when it writes the entry again, so it waits for every node to know format 12; a column's meaning does not.
     #[tokio::test]
