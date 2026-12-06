@@ -762,7 +762,8 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                     Stmt::Create(c)
                 }
                 Some(other) if expect.is_empty() => other, // (ALTER TABLE … ADD CHECK (…) ON VIOLATION FAIL: a plain CHECK)
-                other => other.unwrap_or_else(|| Stmt::Invalid("CREATE TABLE t (…, EXPECT (…), CHECK (…) ON VIOLATION DROP ROW)".into())),
+                Some(refused @ (Stmt::Invalid(_) | Stmt::Refused(..))) => refused,
+                _ => Stmt::Invalid("a table's EXPECT (…) and CHECK (…) ON VIOLATION DROP ROW are written in its CREATE TABLE t (…) list, or added by ALTER TABLE t ADD".into()), // (never dropped unread)
             });
         }
         Ok(Some(Listed::Add { table, rule })) => {
