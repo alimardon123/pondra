@@ -210,12 +210,12 @@ south 26
 query TR
 SELECT CAST(date_trunc('month', day) AS VARCHAR) AS m, MEASURE(revenue) FROM daily GROUP BY 1
 ----
-2026-01-01T00:00:00 127
+2026-01-01 00:00:00 127
 
 query TR
 SELECT CAST(date_trunc('month', day) AS VARCHAR) AS m, MEASURE(revenue) FROM daily_v GROUP BY 1
 ----
-2026-01-01T00:00:00 127
+2026-01-01 00:00:00 127
 
 # A plain aggregate beside a measure is worked out over the base rows: north has 3 of them, south 2.
 query TRI rowsort

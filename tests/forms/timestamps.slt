@@ -5,22 +5,22 @@
 query T
 SELECT CAST(CAST('9999-12-31 23:59:59' AS TIMESTAMP) AS VARCHAR)
 ----
-9999-12-31T23:59:59
+9999-12-31 23:59:59
 
 query T
 SELECT CAST(TIMESTAMP '1500-01-01 12:00:00' AS VARCHAR)
 ----
-1500-01-01T12:00:00
+1500-01-01 12:00:00
 
 query T
 SELECT CAST('9999-12-31'::timestamp AS VARCHAR)
 ----
-9999-12-31T00:00:00
+9999-12-31 00:00:00
 
 query T
 SELECT CAST(CAST(DATE '2900-01-01' AS TIMESTAMP) AS VARCHAR)
 ----
-2900-01-01T00:00:00
+2900-01-01 00:00:00
 
 # The same type as a table's column; a precision written is kept
 query TTTT
@@ -46,3 +46,66 @@ SELECT count(*) FROM versions WHERE valid_to > now()
 
 statement ok
 DROP TABLE versions
+
+# A timestamp or a time cast to text, as DuckDB 2.0 writes it (checked 12-06): a space, the fraction's digits only,
+# a zone's offset short. One record per form.
+
+query T
+SELECT CAST(TIMESTAMP '2024-01-02 03:04:05' AS VARCHAR)
+----
+2024-01-02 03:04:05
+
+query T
+SELECT CAST(TIMESTAMP '2024-01-02 03:04:05.5' AS VARCHAR)
+----
+2024-01-02 03:04:05.5
+
+query T
+SELECT CAST(TIMESTAMP '2024-01-02 03:04:05.123456' AS VARCHAR)
+----
+2024-01-02 03:04:05.123456
+
+query T
+SELECT CAST(CAST('2024-01-02 03:04:05.123456789' AS TIMESTAMP(9)) AS VARCHAR)
+----
+2024-01-02 03:04:05.123456789
+
+query T
+SELECT CAST(arrow_cast(TIMESTAMP '2024-01-02 03:04:05.120', 'Timestamp(Millisecond, None)') AS VARCHAR)
+----
+2024-01-02 03:04:05.12
+
+query T
+SELECT CAST(TIME '03:04:05.5' AS VARCHAR)
+----
+03:04:05.5
+
+query T
+SELECT CAST(CAST('2024-01-02 03:04:05.5+00' AS TIMESTAMPTZ) AS VARCHAR)
+----
+2024-01-02 03:04:05.5+00
+
+query T
+SELECT CAST(arrow_cast(TIMESTAMP '2024-01-02 03:04:05.5', 'Timestamp(Microsecond, Some("+05:30"))') AS VARCHAR)
+----
+2024-01-02 08:34:05.5+05:30
+
+query T
+SELECT TRY_CAST(TIMESTAMP '2024-01-02 03:04:05.5' AS VARCHAR)
+----
+2024-01-02 03:04:05.5
+
+query T
+SELECT CAST(CAST(NULL AS TIMESTAMP) AS VARCHAR)
+----
+NULL
+
+query T
+SELECT CAST(DATE '2024-01-02' AS VARCHAR)
+----
+2024-01-02
+
+query T
+SELECT [CAST('2024-01-02 03:04:05+00' AS TIMESTAMPTZ)]::text
+----
+['2024-01-02 03:04:05+00']

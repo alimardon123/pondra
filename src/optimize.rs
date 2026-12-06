@@ -146,6 +146,7 @@ pub fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     rules.insert(0, Arc::new(crate::type_names::SqlNames)); // (first of all: DESCRIBE's rows and information_schema's types by their SQL names)
     let at = rules.iter().position(|r| r.name() == "type_coercion").map_or(0, |i| i.saturating_sub(1)); // (before Quotients, which is just before type coercion)
     rules.insert(at, Arc::new(crate::column_types::sql::Casts)); // (before type coercion: a cast to INET, a string beside one in IN or BETWEEN)
+    rules.insert(at, Arc::new(crate::casts::StampCasts)); // (before type coercion: a timestamp cast to text is written as DuckDB writes it, the casts a query writes only)
     rules.push(Arc::new(crate::casts::Rounds)); // (after type coercion: the casts it adds round too)
     rules.push(Arc::new(Runnable)); // (after type coercion: a function's simplifier reads its arguments' types)
     rules.push(Arc::new(FoldedCasts)); // (after type coercion, whose casts it folds)
@@ -267,7 +268,7 @@ impl datafusion::common::tree_node::TreeNodeRewriter for Folding {
 
 /// Whether the analyzer's rules may answer `e`, an expression over `schema`, otherwise than planning it alone does
 /// (`create_physical_expr`, which coerces types as the analyzer's type coercion does): a cast (`casts::Rounds` rounds one to
-/// an integer), a float or a decimal among its columns and literals (`FloatsWin`, `WholeLiterals`, `divide::Quotients`), or anything whose type
+/// an integer, `casts::StampCasts` writes a timestamp's text), a float or a decimal among its columns and literals (`FloatsWin`, `WholeLiterals`, `divide::Quotients`), or anything whose type
 /// comes from elsewhere (a function, a parameter, a subquery). An expression of none of these, `n + 1` over an integer or
 /// `excluded.v` over text, skips the analyzer (`rules::fit::evaluate_in`). A rule that rewrites anything else says so here.
 pub fn analyzed_alone(e: &Expr, schema: &DFSchema) -> bool {
