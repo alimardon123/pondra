@@ -692,13 +692,14 @@ fn type_named(t: &str) -> Option<DataType> {
 /// A number rounded half to even, as a whole number (None where it isn't finite).
 fn rounded(f: f64) -> Option<i128> { f.is_finite().then(|| f.round_ties_even() as i128) }
 
-/// `v` as a whole number, as DuckDB casts it: a number is itself (a fraction rounds), a text parses (a space around it is
-/// trimmed), a boolean is 1 or 0. None for anything else.
+/// `v` as a whole number, as DuckDB casts it: a number is itself (a fraction rounds half to even), a text parses (a space
+/// around it trimmed, a fraction rounding half away from zero: "2.5" is 3, 2.5 is 2), a boolean is 1 or 0. None for
+/// anything else.
 fn whole(v: &Value) -> Option<i128> {
     match v {
         Value::Bool(b) => Some(i128::from(*b)),
         Value::Number(n) => n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from)).or_else(|| rounded(n.as_f64()?)),
-        Value::String(s) => s.trim().parse().ok().or_else(|| rounded(s.trim().parse().ok()?)),
+        Value::String(s) => s.trim().parse().ok().or_else(|| s.trim().parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| f.round() as i128)),
         _ => None,
     }
 }
@@ -716,14 +717,15 @@ fn real(v: &Value) -> Option<f64> {
     }
 }
 
-/// `v` as a truth: a boolean, a number (not 0), or the text `true` or `false` in any case.
+/// `v` as a truth: a boolean, a number (not 0), or a text DuckDB casts (`true`, `t`, `yes`, `y`, `1` and their false ones,
+/// in any case).
 fn truth(v: &Value) -> Option<bool> {
     match v {
         Value::Bool(b) => Some(*b),
         Value::Number(_) => real(v).map(|x| x != 0.0),
         Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "true" => Some(true),
-            "false" => Some(false),
+            "true" | "t" | "yes" | "y" | "1" => Some(true),
+            "false" | "f" | "no" | "n" | "0" => Some(false),
             _ => None,
         },
         _ => None,
@@ -919,6 +921,8 @@ mod tests {
         assert_eq!(row("SELECT from_json('{\"b\":1}', '{\"a\":\"INTEGER\",\"b\":\"INTEGER\"}'), from_json('{\"a\":1}', '{\"a\":\"INTEGER\",\"zz\":\"INTEGER\"}')").await.unwrap(), ok(&["{a: , b: 1}", "{a: 1, zz: }"]));
         assert_eq!(row("SELECT from_json('{\"a\":\"x\",\"c\":1.5}', '{\"a\":\"INTEGER\",\"c\":\"INTEGER\"}'), from_json(NULL, '{\"a\":\"INTEGER\"}')").await.unwrap(), ok(&["{a: , c: 2}", "NULL"]));
         assert_eq!(row("SELECT from_json('{\"a\":{\"x\":[1,2]}}', '{\"a\":\"JSON\"}'), from_json('{\"a\":\"2024-01-02\"}', '{\"a\":\"DATE\"}')").await.unwrap(), ok(&["{a: {\"x\":[1,2]}}", "{a: 2024-01-02}"]));
+        // (DuckDB 2.0: a number's fraction rounds half to even, a text's half away from zero; a boolean's texts as its cast's)
+        assert_eq!(row("SELECT from_json('{\"a\":2.5,\"b\":-2.5,\"c\":\"2.5\",\"d\":true,\"e\":\" 7 \"}', '{\"a\":\"INTEGER\",\"b\":\"INTEGER\",\"c\":\"INTEGER\",\"d\":\"INTEGER\",\"e\":\"INTEGER\"}'), from_json('{\"a\":\"y\",\"b\":\"no\",\"c\":\"on\"}', '{\"a\":\"BOOLEAN\",\"b\":\"BOOLEAN\",\"c\":\"BOOLEAN\"}')").await.unwrap(), ok(&["{a: 2, b: -2, c: 3, d: 1, e: 7}", "{a: true, b: false, c: }"]));
     }
 
     #[tokio::test]
