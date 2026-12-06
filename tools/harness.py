@@ -4054,8 +4054,9 @@ def refreshed():
     # When it moves (M17): AFTER a task, once it has ended well, never on a commit alone; at a cron schedule's tick; the words
     # given back by SHOW CREATE and pondra.flows; a task a view follows isn't dropped
     q("CREATE TABLE loaded (n BIGINT)")
-    q("CREATE TASK load_more SCHEDULE '1 day' AS INSERT INTO loaded VALUES (1)")
-    q("CREATE TASK moves_hour SCHEDULE '1 hour' AS INSERT INTO loaded VALUES (2)")  # (another schedule: a view can't follow both)
+    # (schedules that never tick in a run: a '1 hour' task inserted a row of its own when a run crossed the hour)
+    q("CREATE TASK load_more SCHEDULE 'cron 0 0 1 1 * UTC' AS INSERT INTO loaded VALUES (1)")
+    q("CREATE TASK moves_yearly SCHEDULE 'cron 0 0 2 1 * UTC' AS INSERT INTO loaded VALUES (2)")  # (another schedule: a view can't follow both)
     q("CREATE MATERIALIZED VIEW after_load WITH (refresh = 'full') AFTER load_more AS SELECT count(*) AS n FROM loaded")
     q("CREATE MATERIALIZED VIEW at_minute WITH (refresh = 'full') SCHEDULE 'cron * * * * * UTC' AS SELECT count(*) AS n FROM loaded")
     if 60 - time.time() % 60 < 12:
@@ -4074,9 +4075,9 @@ def refreshed():
         "no task": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r6 WITH (refresh = 'full') AFTER nobody AS SELECT count(*) AS n FROM orders")),
         "both": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r7 WITH (refresh = 'full') SCHEDULE '1 minute' AFTER load_more AS SELECT count(*) AS n FROM orders")),
         "never": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r8 WITH (refresh = 'full') SCHEDULE 'now and then' AS SELECT count(*) AS n FROM orders")),
-        "two schedules": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r9 WITH (refresh = 'full') AFTER load_more, moves_hour AS SELECT count(*) AS n FROM orders")),
+        "two schedules": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r9 WITH (refresh = 'full') AFTER load_more, moves_yearly AS SELECT count(*) AS n FROM orders")),
     }
-    q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP TASK load_more"); q("DROP TASK moves_hour")
+    q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP TASK load_more"); q("DROP TASK moves_yearly")
     # SUSPEND holds a view that runs its query again still, REFRESH still runs it, RESUME lets it move; one kept in each commit refused
     q("CREATE MATERIALIZED VIEW held WITH (refresh = 'full') AS SELECT count(*) AS n FROM loaded")
     q("ALTER MATERIALIZED VIEW held SUSPEND")
@@ -29709,20 +29710,22 @@ def sparksql():
         "aggregate": people.orderBy("d").select(F.max("id").alias("m")).collect()[0]["m"],
     })
     # (Spark's date fields: F's and spark.sql's are the node's spark_<name>, one definition, of a date's text or a timestamp's;
-    # Pondra's own SQL keeps the names free)
+    # Pondra's own SQL has DuckDB's, a BIGINT of a date: `duck_dates`; its dayofweek counts Sunday as 0)
     fields = ["year", "quarter", "month", "day", "dayofmonth", "dayofyear", "weekofyear", "dayofweek", "dayname"]
     dated = spark.createDataFrame([("2015-04-08", "2015-04-08 13:08:15")], ["dt", "ts"])
     got["date fields"] = tried(lambda: {
         "F": [list(r) for r in dated.select(*[getattr(F, f)(c) for c in ("dt", "ts") for f in fields]).collect()],
         "names": dated.select(F.quarter("dt"), F.dayname("ts")).columns,
         "spark.sql": [list(r) for r in spark.sql("SELECT " + ", ".join(f"{f}('2015-04-08') AS a{i}" for i, f in enumerate(fields))).collect()],
-        "Pondra's SQL": _raises_text(lambda: q("SELECT quarter(DATE '2015-04-08') AS q")),
+        "Pondra's SQL": tried(lambda: q("SELECT quarter(DATE '2015-04-08') AS q, arrow_typeof(quarter(DATE '2015-04-08')) AS t")),
+        "Pondra's dayofweek": tried(lambda: q("SELECT dayofweek(DATE '2015-04-08') AS a, dayofyear(DATE '2015-04-08') AS b")),
     })
     info["expressions"] = {k: got[k] for k in ("selectExpr", "expr", "column /", "keywords", "case only", "order kept", "date fields")}
     each = [2015, 2, 4, 8, 8, 98, 15, 4, "Wed"]
-    checks["Spark's date fields (year, quarter, month, day, dayofmonth, dayofyear, weekofyear, dayofweek, dayname): F's and spark.sql's, of a date's text and a timestamp's, are Spark's; Pondra's SQL has none of the names"] = \
+    checks["Spark's date fields (year, quarter, month, day, dayofmonth, dayofyear, weekofyear, dayofweek, dayname): F's and spark.sql's, of a date's text and a timestamp's, are Spark's; Pondra's SQL has DuckDB's (dayofweek: Sunday 0, so 2015-04-08 is 3)"] = \
         isinstance(got["date fields"], dict) and got["date fields"]["F"] == [each + each] and got["date fields"]["spark.sql"] == [each] \
-        and got["date fields"]["names"] == ["quarter(dt)", "dayname(ts)"] and "quarter" in got["date fields"]["Pondra's SQL"]
+        and got["date fields"]["names"] == ["quarter(dt)", "dayname(ts)"] and got["date fields"]["Pondra's SQL"] == [{"q": 2, "t": "Int64"}] \
+        and got["date fields"]["Pondra's dayofweek"] == [{"a": 3, "b": 98}]
     # (Spark's mask, to_binary, try_to_binary, try_element_at and string_agg_distinct: F's and spark.sql's are the node's
     # spark_<name>, Spark's answers (PySpark's docstring examples); Pondra's own SQL has no plain mask)
     def hexes(row):
@@ -30199,6 +30202,48 @@ def sparksql():
                                                 [None] * 6, [None] * 6] \
         and xp["names"] == ["xpath(x, a/b/text())", "xpath_number(x, sum(a/b))"] and xp["spark.sql"] == [[["1", "2"], 3, 4464, 0.25, "a"]] \
         and "Invalid XML document" in xp["not XML"] and xp["Pondra's SQL"] == [{"i": 8}]
+    # (PySpark's frame methods: global temporary views every session on the connection reads as global_temp.name, df.stat,
+    # to(schema), transpose and sameSemantics; PySpark 4.0.1's answers)
+    def frames():
+        from pondra.spark.types import StructType
+        gv = spark.createDataFrame([("B", 3, 4.5), ("A", 1, 2.0), (None, 7, 8.0), ("A", 9, 9.0)], ["id", "v1", "v2"])
+        gv.createGlobalTempView("gpeople")
+        two = lambda f: [list(r) for r in f.collect()]
+        out = {
+            "global": two(spark.sql("SELECT * FROM global_temp.gpeople WHERE v1 > 2 ORDER BY v1")),
+            "another session": SparkSession(db).sql("SELECT count(*) AS n FROM GLOBAL_TEMP.GPeople").collect()[0][0],
+            "table": spark.table("global_temp.gpeople").count(),
+            "not a temp view": _raises_text(lambda: spark.table("gpeople").collect()),
+            "twice": _raises_text(lambda: gv.createGlobalTempView("gpeople")),
+            "dropped": [spark.catalog.dropGlobalTempView("gpeople"), spark.catalog.dropGlobalTempView("gpeople")],
+            "gone": _raises_text(lambda: spark.sql("SELECT * FROM global_temp.gpeople").collect()),
+        }
+        ij = spark.createDataFrame([("a", 1)], ["i", "j"])
+        from pondra.spark.types import StructField, StringType, IntegerType, LongType
+        to = ij.to(StructType([StructField("j", StringType()), StructField("k", IntegerType())]))
+        out["to"] = [to.columns, two(to)]
+        out["to J"] = two(ij.to(StructType([StructField("J", LongType())])))
+        out["to refused"] = _raises_text(lambda: ij.to(StructType([StructField("i", IntegerType())])))
+        out["transpose"] = [(t.columns, two(t)) for t in [spark.createDataFrame([(2, 1, 2), (1, 3, 4)], ["k", "a", "b"]).transpose(),
+                                                         gv.where("id IS NULL OR id = 'B'").transpose(F.col("id")),
+                                                         spark.createDataFrame([("b", 1), ("B", 2), ("a", 3), ("10", 4), ("9", 5)], ["id", "v"]).transpose("id")]]
+        out["transpose refused"] = _raises_text(lambda: spark.createDataFrame([("x", 1, "s")], ["k", "a", "b"]).transpose())
+        r = spark.range(3)
+        out["stat"] = r.withColumn("c", F.expr("id + 1")).stat.corr("id", "c")
+        out["same"] = [r.withColumn("c1", r.id * 2).sameSemantics(spark.range(3).withColumn("c0", F.col("id") * 2)),
+                       r.filter("id > 1").sameSemantics(spark.range(3).filter("id > 2")),
+                       spark.createDataFrame([(1,)], ["a"]).sameSemantics(spark.createDataFrame([(1,)], ["a"]))]
+        return out
+    got["frame methods"] = tried(frames)
+    fm = got["frame methods"]
+    checks["PySpark's global temporary views (global_temp.name, every session on the connection, dropGlobalTempView), df.stat, to(schema), transpose and sameSemantics answer as PySpark's"] = \
+        isinstance(fm, dict) and fm["global"] == [["B", 3, 4.5], [None, 7, 8.0], ["A", 9, 9.0]] and fm["another session"] == 4 and fm["table"] == 4 \
+        and "not found" in fm["not a temp view"] and "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS" in fm["twice"] and fm["dropped"] == [True, False] \
+        and "TABLE_OR_VIEW_NOT_FOUND" in fm["gone"] and fm["to"] == [["j", "k"], [["1", None]]] and fm["to J"] == [[1]] \
+        and "INVALID_COLUMN_OR_FIELD_DATA_TYPE" in fm["to refused"] \
+        and fm["transpose"] == [(["key", "1", "2"], [["a", 3, 1], ["b", 4, 2]]), (["key", "B"], [["v1", 3.0], ["v2", 4.5]]),
+                                (["key", "10", "9", "B", "a", "b"], [["v", 4, 5, 2, 3, 1]])] \
+        and "TRANSPOSE_NO_LEAST_COMMON_TYPE" in fm["transpose refused"] and fm["stat"] == 1.0 and fm["same"] == [True, False, False]
     # (Spark's number formats: to_number, try_to_number, to_char and to_varchar, F's and spark.sql's one rule each, the node's
     # spark_to_number, spark_try_to_number and spark_to_char; PySpark 4.0.1's answers)
     ns = spark.createDataFrame([("$78.12",), ("$5",), ("78.12",), (None,)], ["s"])
@@ -30409,6 +30454,54 @@ def sparksql():
         and sz["from_unixtime"] == ["2015-04-08 00:00:00"] and sz["unix_timestamp"] == [1428476400] \
         and sz["make_timestamp"] == ["2014-12-27 21:30:45.887000", "2014-12-28 06:30:45.887000"] \
         and sz["a date cast"] == ["2015-07-22", "2021-03-14", "2021-11-07"]
+    # (Spark's time windows, one Rust rule each door calls: F.window and Spark SQL's window(…) are spark_windows, a row per
+    # window a time falls in; groupBy(F.session_window) and GROUP BY session_window(…) merge each group's sessions,
+    # spark_sessions; window_time is the end less a microsecond. Every answer is PySpark 4.0.1's)
+    def time_windows():
+        import datetime
+        T = datetime.datetime
+        span = lambda w: (str(w[0]), str(w[1]))
+        ev = spark.createDataFrame([(T(2016, 3, 11, 9, 0, 7), 1, "a"), (T(2016, 3, 11, 9, 0, 12), 2, "a"), (T(2016, 3, 11, 9, 0, 17), 3, "a"),
+                                    (T(2016, 3, 11, 9, 0, 22, 1), 4, "a"), (None, 5, "a"), (T(1969, 12, 31, 23, 59, 58), 6, "b")], ["dt", "v", "k"])
+        grouped = lambda df: (df.columns, sorted((tuple(span(x) if isinstance(x, Row) else x for x in r)) for r in df.collect()))
+        tumbling = ev.groupBy(F.window("dt", "5 seconds")).agg(F.sum("v"))
+        sql_rows = lambda t: [tuple(span(x) if isinstance(x, Row) else str(x) if isinstance(x, datetime.datetime) else x for x in r) for r in spark.sql(t).collect()]
+        one = "FROM VALUES (timestamp'2016-03-11 09:00:07') t(ts)"
+        return {
+            "tumbling": grouped(tumbling),
+            "sliding": grouped(ev.groupBy(F.window("dt", "10 seconds", "5 seconds", "2 seconds")).agg(F.sum("v")))[1],
+            "select": sorted((r[0], span(r[1])) for r in ev.select("v", F.window("dt", "10 seconds", "5 seconds").alias("w")).collect()),
+            "sessions": grouped(ev.groupBy("k", F.session_window("dt", "5 seconds")).agg(F.sum("v")))[1],
+            "gap per row": grouped(ev.groupBy(F.session_window("dt", F.when(F.col("v") == 2, "10 seconds").otherwise("5 seconds"))).agg(F.sum("v")))[1],
+            "window_time": [(span(r[0]), str(r[2])) for r in sorted(tumbling.select("*", F.window_time("window")).collect(), key=lambda r: r[0][0])][:2],
+            "sql window": sql_rows("SELECT a, window.start, window.end, count(*) as cnt FROM VALUES ('A1', '2021-01-01 00:00:00'), ('A1', '2021-01-01 00:04:30'), "
+                                   "('A1', '2021-01-01 00:06:00'), ('A2', '2021-01-01 00:01:00') AS tab(a, b) GROUP by a, window(b, '5 minutes') ORDER BY a, start"),
+            "sql sessions": sql_rows("SELECT a, session_window.start, session_window.end, count(*) as cnt FROM VALUES ('A1', '2021-01-01 00:00:00'), ('A1', '2021-01-01 00:04:30'), "
+                                     "('A1', '2021-01-01 00:10:00'), ('A2', '2021-01-01 00:01:00'), ('A2', '2021-01-01 00:04:30') AS tab(a, b) GROUP by a, "
+                                     "session_window(b, CASE WHEN a = 'A1' THEN '5 minutes' WHEN a = 'A2' THEN '1 minute' ELSE '10 minutes' END) ORDER BY a, start"),
+            "sql sliding": sql_rows(f"SELECT window(ts, '10 seconds', '5 seconds') {one}") + sql_rows(f"SELECT window(ts, '90 minutes', '1 hour', '-10 minutes') {one}"),
+            "sql window_time": sql_rows(f"SELECT window_time(w) AS e FROM (SELECT window(ts, '5 seconds') AS w {one})"),
+            "refused": [tried(lambda: spark.sql(f"SELECT window(ts, '{w}', '{s}') {one}").collect()) for w, s in (("1 month", "1 month"), ("5 seconds", "10 seconds"))]
+                       + [tried(lambda: ev.groupBy(F.window("dt", "5 seconds"), F.session_window("dt", "5 seconds")).count())],
+        }
+    got["time windows"] = tried(time_windows)
+    tw = got["time windows"]
+    a, m, d = "2016-03-11 09:00:", "1969-12-31 23:59:", "1970-01-01 00:00:"
+    checks["Spark's time windows answer as PySpark's, both doors one rule: F.window and window(…) a row per window (tumbling, sliding, a start; a time before 1970 too; a NULL time none), groupBy session_window merges each group's sessions (a gap per row too), window_time the end less a microsecond; a month, a slide past its window and two windows refused"] = \
+        isinstance(tw, dict) and tw["tumbling"] == (["window", "sum(v)"], [((m + "55", "1970-01-01 00:00:00"), 6), ((a + "05", a + "10"), 1), ((a + "10", a + "15"), 2), ((a + "15", a + "20"), 3), ((a + "20", a + "25"), 4)]) \
+        and tw["sliding"] == [((m + "52", d + "02"), 6), ((m + "57", d + "07"), 6), ((a + "02", a + "12"), 1), ((a + "07", a + "17"), 3), ((a + "12", a + "22"), 5), ((a + "17", a + "27"), 7), ((a + "22", a + "32"), 4)] \
+        and tw["select"] == [(1, (a + "00", a + "10")), (1, (a + "05", a + "15")), (2, (a + "05", a + "15")), (2, (a + "10", a + "20")), (3, (a + "10", a + "20")), (3, (a + "15", a + "25")),
+                             (4, (a + "15", a + "25")), (4, (a + "20", a + "30")), (6, (m + "50", "1970-01-01 00:00:00")), (6, (m + "55", d + "05"))] \
+        and tw["sessions"] == [("a", (a + "07", a + "22"), 6), ("a", (a + "22.000001", a + "27.000001"), 4), ("b", (m + "58", d + "03"), 6)] \
+        and tw["gap per row"] == [((m + "58", d + "03"), 6), ((a + "07", a + "22"), 6), ((a + "22.000001", a + "27.000001"), 4)] \
+        and tw["window_time"] == [((m + "55", "1970-01-01 00:00:00"), m + "59.999999"), ((a + "05", a + "10"), a + "09.999999")] \
+        and tw["sql window"] == [("A1", "2021-01-01 00:00:00", "2021-01-01 00:05:00", 2), ("A1", "2021-01-01 00:05:00", "2021-01-01 00:10:00", 1), ("A2", "2021-01-01 00:00:00", "2021-01-01 00:05:00", 1)] \
+        and tw["sql sessions"] == [("A1", "2021-01-01 00:00:00", "2021-01-01 00:09:30", 2), ("A1", "2021-01-01 00:10:00", "2021-01-01 00:15:00", 1),
+                                   ("A2", "2021-01-01 00:01:00", "2021-01-01 00:02:00", 1), ("A2", "2021-01-01 00:04:30", "2021-01-01 00:05:30", 1)] \
+        and tw["sql sliding"] == [((a + "05", a + "15"),), ((a + "00", a + "10"),), (("2016-03-11 08:50:00", "2016-03-11 10:20:00"),), (("2016-03-11 07:50:00", "2016-03-11 09:20:00"),)] \
+        and tw["sql window_time"] == [(a + "09.999999",)] \
+        and "Intervals greater than a month is not supported (1 month)." in str(tw["refused"][0]) and "must be <= the `window_duration`" in str(tw["refused"][1]) \
+        and "Multiple time/session window expressions" in str(tw["refused"][2])
     checks["date_trunc of an instant in the autumn overlap (01:30:15 PDT, then PST) to the hour, minute and day keeps the instant's own offset, in F and in Spark SQL, as Spark 4.0.1's does (12-04 audit L7)"] = \
         isinstance(sz, dict) and sz["overlap"] == [[1730620800, 1730622600, 1730617200], [1730624400, 1730626200, 1730617200]] \
         and sz["overlap sql"] == [[1730620800, 1730622600], [1730624400, 1730626200]]

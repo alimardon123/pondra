@@ -1,0 +1,82 @@
+# DuckDB's date parts (duck_dates.rs), each answered as DuckDB 2.0 answers it: BIGINT, NULL in and NULL out, the
+# sub-second parts counting their seconds, and a part DuckDB refuses for a type refused by name.
+query II
+SELECT year(DATE '2021-01-01'), year(INTERVAL '14 months')
+----
+2021 1
+
+query II
+SELECT month(TIMESTAMP '2021-08-03 11:59:44'), month(INTERVAL '14 months')
+----
+8 2
+
+query II
+SELECT day(DATE '2021-01-01'), day(INTERVAL '40 days')
+----
+1 40
+
+query II
+SELECT quarter(DATE '2021-08-03'), quarter(INTERVAL '14 months')
+----
+3 1
+
+query II
+SELECT week(DATE '2021-01-01'), week(TIMESTAMP '2021-08-03 11:59:44')
+----
+53 31
+
+query II
+SELECT isoyear(DATE '2021-01-01'), isoyear(DATE '2020-12-31')
+----
+2020 2020
+
+query II
+SELECT millisecond(TIMESTAMP '2021-08-03 11:59:44.123456'), millisecond(INTERVAL '1.5 seconds')
+----
+44123 1500
+
+query II
+SELECT microsecond(TIMESTAMP '2021-08-03 11:59:44.123456'), microsecond(INTERVAL '1.5 seconds')
+----
+44123456 1500000
+
+query II
+SELECT nanosecond(TIMESTAMP '2021-08-03 11:59:44.123456'), nanosecond(INTERVAL '1.5 seconds')
+----
+44123456000 1500000000
+
+query II
+SELECT era(DATE '2021-01-01'), era(DATE '0001-01-01' - INTERVAL 1 DAY)
+----
+1 0
+
+query I
+SELECT year(NULL)
+----
+NULL
+
+query T
+SELECT make_timestamp_ms(1732117793000)
+----
+2024-11-20T15:49:53
+
+query T
+SELECT make_timestamp_ns(1732117793000000000)
+----
+2024-11-20T15:49:53
+
+query II
+SELECT year(to_quarters(5)), month(to_quarters(5))
+----
+1 3
+
+query III
+SELECT timezone(TIMESTAMP '2021-08-03 11:59:44'), timezone_hour(TIMESTAMP '2021-08-03 11:59:44'), timezone_minute(TIMESTAMP '2021-08-03 11:59:44')
+----
+0 0 0
+
+statement error year takes
+SELECT year(TIME '10:00:00')
+
+statement error week takes
+SELECT week(INTERVAL '14 months')

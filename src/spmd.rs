@@ -1558,6 +1558,22 @@ async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(la
     outs.into_iter().map(|o| o.expect("every cell answered")).collect()
 }
 
+/// The joins of `region` whose build keys filter their probe side's scans on every node (`join_filters`): both sides
+/// shuffled by key, or the build side a table every node reads whole and keeps its own keys of (`Exchange::own`), whose
+/// keys every node then hashes all of. TPC-DS q10's customers of a few counties, read whole, filtered nothing: every
+/// node shuffled its 380 thousand store sales of four months to meet 4,700 of them (12-06, SF10 on 3 nodes: 4.1 MB
+/// sent, 0.7 MB filtered by their keys).
+fn filters(region: &Arc<dyn ExecutionPlan>, exchanges: &[Exchange]) -> Vec<crate::join_filters::Join> {
+    let keyed = |p: &Arc<dyn ExecutionPlan>| exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, p)).map(|k| (k, hashed(p)));
+    let own = |k: usize| exchanges[k].own;
+    crate::join_filters::joins(region, &keyed, &own)
+        .into_iter()
+        // (an own build's keys only where its probe would wait for them, `worth_waiting`: a whole table's keys, as TPC-DS
+        // q05's stores, pass every probe row, and filtering by them as they came made it 6% slower: 12-06, GCP, 3 nodes)
+        .filter(|j| !own(j.build) || worth_waiting(&exchanges[j.build].plan, &exchanges[j.probe].plan))
+        .collect()
+}
+
 /// A streamed job's steps `0..=n` in runs (`at_once`), each run at once once the runs before it have answered. A join's
 /// step (`skew::adapt`) runs after the run that answered its sides' steps; a join's probe side runs no earlier than its
 /// build side, which tells it its keys (`waits`, `built`); any other step runs with the latest of the steps it reads
@@ -1904,7 +1920,7 @@ impl Job {
         let (id, key, in_store) = s.shuffle.as_ref().map(|sh| (sh.id.clone(), sh.key(), sh.in_store)).expect("a shuffle");
         let which = |p: &Arc<dyn ExecutionPlan>| exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, p)).map(|k| (k, hashed(p) && !exchanges[k].own));
         let joins = crate::skew::joins(&region, &which, exchanges.len());
-        let filters = crate::join_filters::joins(&region, &which);
+        let filters = filters(&region, &exchanges);
         let runs = segments(&step_reads(&exchanges, &subqueries), &joins, &filters);
         // (each probe side's scans get its join's filter as `true`, made the merged one once the build side is in)
         let probes = filters.iter().filter_map(|f| match exchanges[f.probe].plan.output_partitioning() {
@@ -3823,5 +3839,56 @@ mod tests {
         assert_eq!(mode(side(10_000, true), side(30_000, false), 3)?, PartitionMode::CollectLeft, "read whole on every node: nothing sent");
         assert_eq!(mode(side(10_000, false), side(30_000, false), 0)?, PartitionMode::CollectLeft, "not spread that way: left alone");
         Ok(())
+    }
+
+    /// A semi join's build side read whole on every node, each keeping its own keys (`Exchange::own`), filters the scans
+    /// of its shuffled probe side by its keys, as a shuffled build side does (`filters`), where they drop much of it
+    /// (`worth_waiting`): every node hashes all of them. A whole table's keys pass every probe row, and filter nothing;
+    /// a probe side read whole sends nothing, and keeps no filter.
+    #[test]
+    fn a_build_side_read_whole_filters_its_shuffled_probe_side() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{JoinType, NullEquality};
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{lit, BinaryExpr};
+        use datafusion::physical_plan::{empty::EmptyExec, expressions::Column, filter::FilterExec, joins::{HashJoinExec, PartitionMode}, repartition::RepartitionExec};
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let k = || Arc::new(Column::new_with_schema("k", &schema).unwrap()) as Arc<dyn datafusion::physical_plan::PhysicalExpr>;
+        let rows = || Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)) as Arc<dyn ExecutionPlan>;
+        let hashed = |p: Arc<dyn ExecutionPlan>| Arc::new(RepartitionExec::try_new(p, Partitioning::Hash(vec![k()], 4)).unwrap()) as Arc<dyn ExecutionPlan>;
+        // (half a million customers, every node reads them whole, keys 0 to 499,999; the 10 of a few counties)
+        let customers = |few: bool| {
+            let mut all = ShareExec::of(rows(), "customer", 500_000, true);
+            let mut stats = datafusion::common::Statistics::new_unknown(&schema);
+            stats.num_rows = datafusion::common::stats::Precision::Inexact(500_000);
+            stats.column_statistics[0] = datafusion::common::ColumnStatistics::new_unknown()
+                .with_min_value(datafusion::common::stats::Precision::Exact(datafusion::common::ScalarValue::Int64(Some(0))))
+                .with_max_value(datafusion::common::stats::Precision::Exact(datafusion::common::ScalarValue::Int64(Some(499_999))))
+                .with_distinct_count(datafusion::common::stats::Precision::Inexact(500_000));
+            all.stats = Arc::new(stats);
+            let all = Arc::new(all) as Arc<dyn ExecutionPlan>;
+            hashed(match few {
+                true => Arc::new(FilterExec::try_new(Arc::new(BinaryExpr::new(k(), Operator::Lt, lit(10i64))), all).unwrap()),
+                false => all,
+            })
+        };
+        let sales = || hashed(Arc::new(ShareExec::new(rows(), "store_sales", 4_000_000, None, None).unwrap()));
+        let semi = |how: JoinType, left: &Arc<dyn ExecutionPlan>, right: &Arc<dyn ExecutionPlan>| -> Arc<dyn ExecutionPlan> {
+            let on = vec![(k(), k())];
+            Arc::new(HashJoinExec::try_new(left.clone(), right.clone(), on, None, &how, None, PartitionMode::Partitioned, NullEquality::NullEqualsNothing, false).unwrap())
+        };
+        for (how, few, customers_build, filtered) in [(JoinType::LeftSemi, true, true, true), (JoinType::LeftSemi, false, true, false), (JoinType::RightSemi, true, false, false)] {
+            let (customers, sales) = (customers(few), sales());
+            let join = if customers_build { semi(how, &customers, &sales) } else { semi(how, &sales, &customers) };
+            let mut exchanges = vec![];
+            assert_eq!(spread(&join, &mut exchanges), Some(Spread::Keyed), "{how}");
+            let at = |p: &Arc<dyn ExecutionPlan>| exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, p)).unwrap();
+            assert!(exchanges[at(&customers)].own && !exchanges[at(&sales)].own, "{how}: the customers stay on every node, each its own");
+            let want = match filtered {
+                true => vec![crate::join_filters::Join { build: at(&customers), probe: at(&sales) }], // (the sales sent to meet them)
+                false => vec![], // (every customer's keys pass every sale; or the customers stay: nothing to drop before it is sent)
+            };
+            assert_eq!(filters(&join, &exchanges), want, "{how}, a few customers {few}");
+        }
     }
 }
