@@ -56,6 +56,7 @@ pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, now: u64) -> 
             _ => {}
         }
     }
+    changed |= old.is_some_and(|o| o.list() != new.list()); // (its columns changed: a version of its own, as Delta's metadata commit)
     let was: HashSet<&str> = old.map(|o| o.garbage.iter().map(|(p, _)| p.as_str()).collect()).unwrap_or_default();
     let newly: HashSet<String> = new.garbage.iter().filter(|(p, _)| !was.contains(p.as_str())).map(|(p, _)| p.clone()).collect();
     for r in new.replaced.iter_mut().filter(|r| r.gone == 0 && newly.contains(&r.path)) {
@@ -110,17 +111,24 @@ pub fn held_at(f: &DataFile, c: u64) -> bool { f.since <= c && (f.gone == 0 || c
 
 /// File `f` as it was at commit `c`: without the deletes added to it after (`DataFile::deletes_added`).
 pub fn as_of(f: &DataFile, c: u64) -> Cow<'_, DataFile> {
-    match f.deletes_added.iter().find(|(at, ..)| *at > c) {
-        None => Cow::Borrowed(f),
-        Some(&(_, n, deleted)) => {
-            let mut then = f.clone();
-            then.deletes.truncate(n as usize);
-            then.deleted = deleted;
-            then.deletes_added.retain(|(at, ..)| *at <= c);
-            Cow::Owned(then)
-        }
+    match f.deletes_added.iter().any(|(at, ..)| *at > c) {
+        false => Cow::Borrowed(f),
+        true => Cow::Owned(rewound(f.clone(), c)),
     }
 }
+
+/// `as_of` of a file owned: a sealed one, read from its manifest.
+pub fn rewound(mut f: DataFile, c: u64) -> DataFile {
+    if let Some(&(_, n, deleted)) = f.deletes_added.iter().find(|(at, ..)| *at > c) {
+        f.deletes.truncate(n as usize);
+        f.deleted = deleted;
+        f.deletes_added.retain(|(at, ..)| *at <= c);
+    }
+    f
+}
+
+/// Table `m`'s newest version told: the last commit that changed its files or columns (None: its record isn't stamped yet).
+pub fn newest(m: &TableMeta) -> Option<u64> { (m.stamped > 0).then(|| m.moments.last().map_or(m.at, |(c, _)| *c)) }
 
 /// The files of table `m`'s record that were in it at commit `c`, each as it was then (`as_of`): inline ones and let-go
 /// ones (`replaced`; one let go before the lake stamped isn't, it went before `stamped`). Its sealed files are its
@@ -200,6 +208,13 @@ mod tests {
         assert!(files_at(&m, 7).is_none());
         assert_eq!(paths_at(&m, 8), ["c", "old"]);
         assert_eq!(m.moments.iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![8, 9, 11]);
+        assert_eq!(newest(&m), Some(11));
+        // (a column added: a version of its own, its files the same)
+        let before = m.clone();
+        m.add_column("n", "Int64", None, None);
+        stamp(Some(&before), &mut m, 13, 13_000);
+        assert_eq!((newest(&m), m.at), (Some(13), 13));
+        assert_eq!(paths_at(&m, 13), paths_at(&m, 11));
     }
 
     /// A file back from a manifest (`manifest::unseal`) whose write adds deletes to it: they are told from that write, as a

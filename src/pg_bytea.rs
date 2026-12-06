@@ -313,8 +313,9 @@ pub fn register(ctx: &SessionContext) {
     }
     // Postgres's `length` takes a bytea and counts its bytes; over text it is DataFusion's count of characters. It is
     // registered after the loop and under no alias, so `length` is this one, while `character_length` and
-    // `char_length` stay DataFusion's, since Postgres has no `character_length(bytea)`.
-    ctx.register_udf(or_bytes_as(datafusion::functions::unicode::character_length(), Over::Octets, "length"));
+    // `char_length` stay DataFusion's, since Postgres has no `character_length(bytea)`. Over a list it counts the list's
+    // items, as DuckDB's does (`duck_lists`).
+    ctx.register_udf(crate::duck_lists::or_items(or_bytes_as(datafusion::functions::unicode::character_length(), Over::Octets, "length")));
     let pure = |n: usize| Signature::any(n, Volatility::Immutable);
     for f in [
         function("get_byte", pure(2), |_| DataType::Int32, get_byte),
