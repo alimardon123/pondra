@@ -443,6 +443,12 @@ fn renamed_part(at: &crate::text::Offsets<'_>, parts: &[ast::Ident], m: &Move) -
     Some((a, b, format!("{}.{}", crate::objects::ident(schema), crate::objects::ident(table))))
 }
 
+/// A RENAME of `name` (a table, or a view) that a view or a materialized view or streaming task reads by name in a way the rename
+/// can't rewrite (`labels`: the readers): refused, 0A000.
+pub fn renamed_by_views(name: &str, labels: &[String]) -> anyhow::Error {
+    crate::codes::coded("0A000", format!("{} reads {name} by name in a way the rename can't rewrite: change or drop it first", labels.join(", ")))
+}
+
 /// The column `column` of an expression that is it bare: `c`, or `q.c` whose qualifier doesn't name it (`c.f` is a field).
 fn bare_column<'e>(e: &'e ast::Expr, column: &str) -> Option<&'e ast::Ident> {
     match e {

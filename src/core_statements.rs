@@ -241,7 +241,7 @@ fn rename_view(w: &mut Words) -> Result<Stmt> {
         w.expect_all(&["rename", "to"])?;
         let to = w.name()?;
         w.done()?;
-        Ok(Stmt::Ddl(vec![Ddl::RenameTable { name, to }]))
+        Ok(Stmt::Ddl(vec![Ddl::RenameTable { name, to, stays: false }]))
     })
 }
 

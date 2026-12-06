@@ -879,7 +879,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetNotNull }] => alter(&a, c, Change::NotNull(true)),
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::DropNotNull }] => alter(&a, c, Change::NotNull(false)),
             [ast::AlterTableOperation::RenameTable { table_name: ast::RenameTableNameKind::As(to) | ast::RenameTableNameKind::To(to) }] => {
-                Stmt::Ddl(vec![Ddl::RenameTable { name: object(&a.name), to: object(to) }])
+                Stmt::Ddl(vec![Ddl::RenameTable { name: object(&a.name), to: object(to), stays: false }])
             }
             [ast::AlterTableOperation::SwapWith { table_name }] => Stmt::Ddl(vec![Ddl::Swap { name: object(&a.name), with: object(table_name) }]),
             // Snowflake's and Databricks' `ALTER TABLE t CLUSTER BY (a, b)`: `SET (cluster_by = 'a, b')`.
@@ -2386,6 +2386,18 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
         None => crate::txn::branch_at_once(&stmt, &by.scope)?,
     };
     if let Some(note) = note {
+        // (a rename at once in a transaction keeps its readers and grants on its name: `ddl::rename`'s `stays`)
+        let stmt = match stmt {
+            Stmt::Ddl(mut ds) => {
+                for d in &mut ds {
+                    if let crate::ddl::Ddl::RenameTable { stays, .. } = d {
+                        *stays = true;
+                    }
+                }
+                Stmt::Ddl(ds)
+            }
+            s => s,
+        };
         let out = Box::pin(crate::txn::at_once(run_listed(app, stmt, job, files, by))).await?;
         if out["exists"] != true && out["unchanged"] != true {
             crate::routines::heard(crate::answer::Notice::notice(note)); // (IF NOT EXISTS left the table as it was: nothing ran)
