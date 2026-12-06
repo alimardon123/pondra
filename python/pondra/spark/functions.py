@@ -1895,6 +1895,11 @@ def array_intersect(col1, col2):
     return Column(f"spark_array_intersect({x.sql}, {y.sql})", f"array_intersect({x._name}, {y._name})")
 
 
+def instr(s, substr):
+    """The 1-based place of `substr` in `s` (0 if none), an INT as PySpark's: the node's `strpos` (its `instr` is a BIGINT)."""
+    return _f("instr", s, substr, sql="strpos", lits=(1,))
+
+
 def flatten(col):
     """The elements of the arrays in an array. NULL where the array is NULL or holds a NULL array (the node drops the NULL)."""
     x = _col(col)
@@ -2251,7 +2256,7 @@ _SHOWN = {"shuffle": 1}
 # The arguments PySpark's signature takes as a literal (`str`, or `Any`), by their place in the call: a string there is
 # its text (`trunc(d, 'year')`, `lpad(s, 6, '#')`), where a column's name is the default.
 _LITS = {"array_join": (1, 2), "collate": (1,), "date_format": (1,), "format_string": (0,),
-         "instr": (1,), "lpad": (2,), "rpad": (2,), "substring_index": (1,), "translate": (1, 2)}
+         "lpad": (2,), "rpad": (2,), "substring_index": (1,), "translate": (1, 2)}
 # The arguments of the node's functions of a timestamp that read its wall-clock time (`_wall`), by their place.
 _WALLS = {"date_format": (0,), "date_part": (1,), "datepart": (1,), "extract": (1,), "unix_date": (0,)}
 
