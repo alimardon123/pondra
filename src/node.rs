@@ -1841,6 +1841,9 @@ mod tests {
             run("CREATE VIEW ab AS SELECT a.id, a.v, b.w FROM a JOIN s.b AS b ON a.id = b.id").await;
             run("INSERT INTO a VALUES (1, 10), (2, 20)").await;
             run("INSERT INTO s.b VALUES (1, 100), (2, 200)").await;
+            for sql in ["CREATE TABLE gone (x BIGINT)", "CREATE TABLE moved (x BIGINT)", "CREATE TABLE swapped (x BIGINT)", "CREATE TABLE rep (x BIGINT)", "INSERT INTO rep VALUES (7)"] {
+                run(sql).await;
+            }
             let (v, ms) = (lake.visible(), crate::log::now_ms());
             tokio::time::sleep(std::time::Duration::from_millis(3)).await;
             run("UPDATE a SET v = 11 WHERE id = 1").await;
@@ -1856,9 +1859,21 @@ mod tests {
                 let beside = format!("SELECT n.id, n.v AS now, t.v AS then FROM a AS n JOIN {db}.a AS t ON n.id = t.id ORDER BY n.id");
                 assert!(rows(beside).await.contains("| 1  | 11  | 10   |"), "{db}: beside the table as it is");
                 let e = query(format!("SELECT * FROM {db}.later")).await.unwrap_err();
-                assert!(format!("{e:#}").contains("later"), "{db}: a table made after isn't there: {e:#}");
+                assert_eq!(crate::codes::of(&e), "22023", "{db}: a table made after isn't there: {e:#}");
             }
             assert_ne!(rows("SELECT * FROM a ORDER BY id".into()).await, rows("SELECT * FROM nov1.a ORDER BY id".into()).await, "the rows moved");
+            // (after the moment: one dropped, one renamed, one rebuilt by rename-and-swap; one replaced in place, which reads its old rows)
+            for sql in ["DROP TABLE gone", "ALTER TABLE moved RENAME TO moved2", "ALTER TABLE swapped RENAME TO swapped_old", "CREATE TABLE swapped (x BIGINT)", "CREATE OR REPLACE TABLE rep (x BIGINT)"] {
+                run(sql).await;
+            }
+            for db in ["nov1", "back"] {
+                for gone in ["gone", "moved", "swapped"] {
+                    let e = query(format!("SELECT * FROM {db}.{gone}")).await.unwrap_err();
+                    assert_eq!(crate::codes::of(&e), "22023", "{db}.{gone}: {e:#}");
+                    assert!(format!("{e:#}").contains("isn't read at a moment"), "{db}.{gone}: {e:#}");
+                }
+                assert_eq!(rows(format!("SELECT * FROM {db}.rep")).await, rows(format!("SELECT * FROM rep AT (VERSION => {v})")).await, "{db}: replaced in place, its old rows");
+            }
             for sql in ["INSERT INTO nov1.a VALUES (9, 9)", "UPDATE nov1.a SET v = 0", "DELETE FROM nov1.s.b", "CREATE TABLE nov1.c (x INT)", "DROP TABLE nov1.a", "ALTER TABLE nov1.a ADD COLUMN x INT"] {
                 let e = said(sql.into()).await.expect_err(sql);
                 assert_eq!(crate::codes::of(&e), "25006", "{sql}: {e:#}");
@@ -1876,6 +1891,33 @@ mod tests {
             assert_eq!(rows("SELECT * FROM back.a ORDER BY id".into()).await, rows(format!("SELECT * FROM a AT (VERSION => {v}) ORDER BY id")).await, "the other stays");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// 12-05 L3: a moment keeps its database's URL (`attach_at.rs`): `shop` detached, another attached as `shop`, and `nov1`
+    /// (which stood at the first) is refused by name (22023) rather than read from the other.
+    #[tokio::test]
+    async fn a_moment_refuses_another_database_under_its_name() {
+        use crate::auth::Principal;
+        crate::auth::as_node(async {
+            let ((app, marks), (shop, shop_marks), (other, other_marks)) = (lake_app().await, lake_app().await, lake_app().await);
+            let node = Principal::node();
+            for (db, sql) in [(&shop, "CREATE TABLE t (x BIGINT)"), (&shop, "INSERT INTO t VALUES (1)"), (&other, "CREATE TABLE t (x BIGINT)")] {
+                crate::write::on_node(db, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            app.lake.attach("shop", shop.lake.clone()).unwrap();
+            let v = shop.lake.visible();
+            let sql = format!("ATTACH shop AS nov1 AT (VERSION => {v})");
+            crate::write::on_node(&app, crate::write::parse(&sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            app.lake.attached.write().unwrap().retain(|(n, _)| n != "shop"); // (DETACH shop: an attached-at-start one is only let go of this way)
+            app.lake.attach("shop", other.lake.clone()).unwrap();
+            let e = app.query("SELECT * FROM nov1.t", Some("0"), &node.scope).await.expect_err("another database under the name");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains("DETACH nov1"), "{e:#}");
+            marks.abort();
+            shop_marks.abort();
+            other_marks.abort();
         })
         .await
     }
