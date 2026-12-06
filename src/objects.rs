@@ -1134,6 +1134,12 @@ pub async fn follow(lake: &Lake, out: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Does `table`'s new entry in `entries` (a transaction's COMMIT's, `followers`) lack the stored column `column`? What names a
+/// column it dropped goes with it: an index on it (`index::followed`), a comment or meaning of it (`followed`).
+pub(crate) fn lacks(entries: &[(String, Arc<TableMeta>)], table: &str, column: &str) -> bool {
+    entries.iter().find(|(n, _)| n == table).is_some_and(|(_, m)| !m.live().any(|(s, _, _)| s == column))
+}
+
 /// Comments (and `ab/`'s meanings) as a commit that drops and renames relations, and writes tables' new entries, leaves them
 /// (a transaction's COMMIT, from `ddl::followers`): on a relation `moves` renames, under its new name, its columns' too; on
 /// one it drops (`None`), gone, its columns' too; on a column the table's new entry in `entries` doesn't have (by stored
@@ -1152,7 +1158,7 @@ pub(crate) async fn followed(lake: &Lake, moves: &[(&str, Option<&str>)], entrie
                     gone.push(k);
                 }
                 None => {
-                    let dropped = rest.strip_prefix("column/").and_then(|tc| tc.rsplit_once('/')).is_some_and(|(t, c)| crate::ddl::lacks(entries, t, c));
+                    let dropped = rest.strip_prefix("column/").and_then(|tc| tc.rsplit_once('/')).is_some_and(|(t, c)| lacks(entries, t, c));
                     if dropped {
                         gone.push(k);
                     }

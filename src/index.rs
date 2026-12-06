@@ -423,7 +423,7 @@ pub(crate) async fn followed(lake: &Lake, moves: &[(&str, Option<&str>)], entrie
             }
             None => {}
         }
-        if i.columns().iter().any(|c| crate::ddl::lacks(entries, &i.table, c)) {
+        if i.columns().iter().any(|c| crate::objects::lacks(entries, &i.table, c)) {
             put.retain(|(p, _)| *p != k);
             gone.push(k);
         }

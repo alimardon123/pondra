@@ -2018,12 +2018,6 @@ pub(crate) async fn followers(lake: &Lake, moves: &[(&str, Option<&str>)], entri
     Ok((puts, gone))
 }
 
-/// Does `table`'s new entry in `entries` (a transaction's COMMIT's, `followers`) lack the stored column `column`? What names a
-/// column it dropped goes with it: an index on it (`index::followed`), a comment or meaning of it (`objects::followed`).
-pub(crate) fn lacks(entries: &[(String, Arc<TableMeta>)], table: &str, column: &str) -> bool {
-    entries.iter().find(|(n, _)| n == table).is_some_and(|(_, m)| !m.live().any(|(s, _, _)| s == column))
-}
-
 /// A table's entries under another name (`rename`, `replace`): its entry and its `$deleted` entry move, each with the folder it
 /// has (`TableMeta::folder`), and so do its published states (`x/`, `i/`). `change` sets what the new name's entries take. The
 /// names left behind are returned as deletes; a caller that puts a key over one of them keeps only the put.
