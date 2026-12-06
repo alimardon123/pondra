@@ -14569,20 +14569,22 @@ def agent_branch():
             info["branch_went"] = went
             checks["bot's Postgres session, its branch dropped under it, is refused 3D000 saying its branch isn't attached, not read in main"] = \
                 went is not None and went[0] == "3D000" and "isn't attached here" in went[1]
-            exp = as_(boss, "ALTER ROLE agent WRITES TO BRANCH EXPIRING '3 seconds'")
+            exp = as_(boss, "ALTER ROLE agent WRITES TO BRANCH EXPIRING '10 seconds'")
             ins13 = as_(bot, "INSERT INTO t VALUES (8)")
             on13 = xs(bot)
-            # (kept from its last use, 12-05 audit M2: read each 2 s, past twice its 3 s, it keeps its 8)
+            # (kept from its last use, 12-05 audit M2: read each 3 s for 15 s, past its 10 s, it keeps its 8. A sign-in renews
+            # it once half its span is gone, so each read finds 4 s left at least: 3 s read each 2 s left 1, which a loaded
+            # runner's slow read went past, 12-06 #1312)
             kept13 = []
-            for _ in range(3):
-                time.sleep(2)
+            for _ in range(5):
+                time.sleep(3)
                 kept13.append(xs(bot))
             gone = until(lambda: "bot_agent" in branches(), False, 30)
             fresh = xs(bot)
             back = "bot_agent" in branches()
             info["expiring"] = {"alter": exp, "insert": ins13, "on_branch": on13, "kept": kept13, "gone": gone is False, "fresh": fresh, "listed_again": back}
-            checks["EXPIRING '3 seconds': bot's INSERT of 8 lands on its branch, which reads {1, 8}"] = not str(ins13).startswith("ERROR") and on13 == [1, 8]
-            checks["EXPIRING counts from its last use: bot's reads each 2 s for 6 s keep its branch, each reading {1, 8}"] = kept13 == [[1, 8]] * 3
+            checks["EXPIRING '10 seconds': bot's INSERT of 8 lands on its branch, which reads {1, 8}"] = not str(ins13).startswith("ERROR") and on13 == [1, 8]
+            checks["EXPIRING counts from its last use: bot's reads each 3 s for 15 s keep its branch, each reading {1, 8}"] = kept13 == [[1, 8]] * 5
             checks["EXPIRING: bot_agent is no longer listed by pondra.databases within 30 s of expiring"] = gone is False
             checks["EXPIRING: bot's next SELECT reads a fresh branch of main, {1}, and bot_agent is listed again"] = fresh == [1] and back
         except Exception as e:
