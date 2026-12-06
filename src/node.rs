@@ -2440,6 +2440,65 @@ mod tests {
         .await
     }
 
+    /// A table's rename carries the plain views that read it and the grants on it (`ddl::carried_readers`, `users::tables_renamed`),
+    /// and a view's rename carries the views of it. A transaction's dbt swap keeps its readers on the name it takes (`ddl::staying`),
+    /// and so does a rename run at once in one. A view the rename can't rewrite refuses, naming it.
+    #[tokio::test]
+    async fn a_rename_carries_the_plain_views_that_read_the_table() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let write = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await }
+            };
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
+                    anyhow::Ok(crate::statement::whole(ran).await?.rows)
+                }
+            };
+            write("CREATE TABLE t (id BIGINT)").await.unwrap();
+            write("INSERT INTO t VALUES (1)").await.unwrap();
+            run("CREATE VIEW v AS SELECT t.id FROM t").await.unwrap();
+            run("CREATE VIEW vv AS SELECT * FROM v").await.unwrap();
+            run("CREATE ROLE r").await.unwrap();
+            run("GRANT SELECT ON t TO r").await.unwrap();
+            write("ALTER TABLE t RENAME TO u").await.unwrap();
+            assert!(texts(run("SHOW CREATE VIEW v").await.unwrap()).join("\n").contains("FROM u"));
+            assert_eq!(texts(run("SELECT id FROM v").await.unwrap()), ["1"]);
+            assert_eq!(texts(run("SELECT on_name FROM pondra.grants WHERE grantee = 'r'").await.unwrap()), ["u"], "r's grant is on u");
+            assert_eq!(texts(run("SELECT name FROM pondra.depends WHERE reader = 'v'").await.unwrap()), ["u"], "v reads u");
+            run("ALTER VIEW v RENAME TO w").await.unwrap();
+            assert!(texts(run("SHOW CREATE VIEW vv").await.unwrap()).join("\n").contains("FROM w"));
+            assert_eq!(texts(run("SELECT id FROM vv").await.unwrap()), ["1"]);
+            // (dbt's table swap: the view of u reads the new rows, and the grant stays on u)
+            run("CREATE TABLE u_tmp (id BIGINT)").await.unwrap();
+            run("INSERT INTO u_tmp VALUES (2)").await.unwrap();
+            run("BEGIN; ALTER TABLE u RENAME TO u_bak; ALTER TABLE u_tmp RENAME TO u; GRANT SELECT ON u TO r; COMMIT").await.unwrap();
+            assert_eq!(texts(run("SELECT id FROM w").await.unwrap()), ["2"]);
+            assert_eq!(texts(run("SELECT id FROM vv").await.unwrap()), ["2"]);
+            let grants = texts(run("SELECT on_name FROM pondra.grants WHERE grantee = 'r'").await.unwrap());
+            assert!(!grants.is_empty() && grants.iter().all(|g| g == "u"), "{grants:?}");
+            run("DROP TABLE u_bak CASCADE").await.unwrap();
+            assert_eq!(texts(run("SELECT id FROM vv").await.unwrap()), ["2"]);
+            // (dbt's view swap, the same way)
+            run("BEGIN; CREATE VIEW w_tmp AS SELECT id FROM u; ALTER VIEW w RENAME TO w_bak; ALTER VIEW w_tmp RENAME TO w; COMMIT").await.unwrap();
+            run("DROP VIEW w_bak CASCADE").await.unwrap();
+            assert_eq!(texts(run("SELECT id FROM vv").await.unwrap()), ["2"]);
+            // (a view whose alias is the new name can't be carried: the rename refuses, naming it)
+            run("CREATE VIEW y AS SELECT id FROM u AS z").await.unwrap();
+            let e = write("ALTER TABLE u RENAME TO z").await.expect_err("a view the rename can't rewrite refuses");
+            assert_eq!(crate::codes::of(&e), "0A000");
+            assert!(format!("{e:#}").contains("view y"), "{e:#}");
+            marks.abort();
+        })
+        .await
+    }
+
     /// A view and a materialized view replace each other in place (M15): a reader of the name reads the new object, its
     /// comment, column label, key fact and grant stay, an index on a materialized view goes when it is a view, and what
     /// can't be kept refuses (a follower, a question, a name taken without OR REPLACE), a failed replace puts the view back.
