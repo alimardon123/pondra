@@ -1147,7 +1147,7 @@ pub fn compact(b: RecordBatch) -> RecordBatch {
 pub fn type_name(t: &DataType) -> String { fixed_name(t, false) }
 
 /// A type by its SQL name: the one name every door prints for it (an answer's header, `DESCRIBE`, `SHOW COLUMNS`,
-/// `information_schema.columns`: `type_names.rs`), and one `CAST` takes, but a map's (no cast makes one).
+/// `information_schema.columns`: `type_names.rs`), and one `CAST` takes.
 /// Storage's detail goes (a string's view, a dictionary's keys, a list's width in bits); what changes values stays (a
 /// decimal's precision and scale, a timestamp's unit and zone).
 pub fn sql_name(d: &DataType) -> String {
