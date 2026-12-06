@@ -300,6 +300,9 @@ fn arithmetic(e: &Expr) -> bool {
 
 /// `e` as the call that refuses, where it is a constant's arithmetic of whole numbers past its type; None otherwise.
 fn overflowed(e: &Expr, schema: &DFSchema) -> Option<Expr> {
+    if !arithmetic(e) {
+        return None; // (every expression of a plan that has one comes here: a `/` of two constants is no overflow)
+    }
     let t = e.get_type(schema).ok()?;
     let (lo, hi) = bounds(&t)?;
     let value = |x: &Expr| -> Option<i128> {
@@ -667,6 +670,8 @@ mod tests {
             ("SELECT k, sum(x) FROM (VALUES (1, 9223372036854775807), (1, 1), (1, -5)) v(k, x) GROUP BY k".to_string(), "1,9223372036854775803"),
             ("SELECT max(s) FROM (SELECT sum(x) OVER () AS s FROM (VALUES (9223372036854775807), (1), (-5)) v(x))".to_string(), "9223372036854775803"),
             ("SELECT x * 10 > CAST('1e308' AS DOUBLE) FROM (VALUES (CAST('1e308' AS DOUBLE))) v(x)".to_string(), "true"),
+            // (a constant's division beside a constant's sum: BigQuery's DATETIME_DIFF(…, DAY) of two literals)
+            ("SELECT (CAST(48297600000000 AS BIGINT) - 0) / 86400000000".to_string(), "559"),
             ("SELECT sum(p * (1 - d)) FROM (VALUES (CAST(10.50 AS DECIMAL(15, 2)), CAST(0.10 AS DECIMAL(15, 2)))) v(p, d)".to_string(), "9.4500"),
         ] {
             match rows(&ctx, &sql).await {
