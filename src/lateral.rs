@@ -5,6 +5,10 @@
 //! into one plan: each row of the left side is passed through the function's rows made from it.
 //! `functions` writes the FROM items DataFusion can't plan with a column in them (`generate_series(1,
 //! t.n)` takes literals only) as the LATERAL subqueries it can.
+//!
+//! A LATERAL of one row computed from the left row (`CROSS JOIN LATERAL (SELECT t.n * 10 AS v) r`, Postgres's way to name
+//! a computed column once) runs the same way, as a projection of each left row. DuckDB reads a subquery in a FROM that
+//! reads an earlier item of it as LATERAL without the word (`FROM t, (SELECT t.n * 10 AS v) r`): `implicit`.
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{not_impl_err, plan_err, Column, DFSchema, DataFusionError, NullHandling, Result, ScalarValue, UnnestOptions};
@@ -101,8 +105,9 @@ fn stray_outer(plan: &LogicalPlan) -> Result<()> {
     Err(DataFusionError::External(Box::new(crate::codes::Coded("0A000", message))))
 }
 
-/// Whether a join is a lateral over a function's rows that this rule rewrites. A LEFT one that one
-/// pass can't pad (Postgres keeps each left row with NULLs when its list is empty) is refused by name.
+/// Whether a join is a lateral over a function's rows, or a lateral of one row computed from the left row's columns,
+/// that this rule rewrites. A LEFT one that one pass can't pad (Postgres keeps each left row with NULLs when its list is
+/// empty or its row filtered out) is refused by name.
 fn takes(j: &Join) -> Result<bool> {
     let mut chain = vec![];
     let subquery = match j.right.as_ref() {
@@ -126,15 +131,29 @@ fn takes(j: &Join) -> Result<bool> {
             Ok(TreeNodeRecursion::Continue)
         })?;
     }
-    let unnests = chain.iter().any(|p| matches!(p, LogicalPlan::Unnest(_)));
-    if !unnests || nested || outer.is_empty() || outer.iter().any(|c| left.index_of_column(c).is_err()) {
+    if nested || outer.is_empty() || outer.iter().any(|c| left.index_of_column(c).is_err()) {
         return Ok(false);
+    }
+    if !chain.iter().any(|p| matches!(p, LogicalPlan::Unnest(_))) {
+        // (one row made from each left row, `LATERAL (SELECT t.n * 10 AS v)`: DataFusion decorrelates one that reads the
+        // left side only in its WHERE, as before, and can't run one that computes from it, which this rule runs as a
+        // projection of each left row. A LEFT one keeps each left row only when nothing filters its one row: ON true, no WHERE)
+        if !chain.iter().any(|p| matches!(p, LogicalPlan::Projection(p) if p.expr.iter().any(reads_outer))) {
+            return Ok(false);
+        }
+        if j.join_type == JoinType::Left && !(padded(j) && !chain.iter().any(|p| matches!(p, LogicalPlan::Filter(_)))) {
+            return not_impl_err!("LEFT JOIN LATERAL over {} with a WHERE or an ON condition is not supported yet: join it ON true, and write the condition in its SELECT, CASE WHEN … THEN … END", name_of(&j.right));
+        }
+        return Ok(true);
     }
     if j.join_type == JoinType::Left && !(padded(j) && one_unnest(&chain)) {
         return not_impl_err!("LEFT JOIN LATERAL over {} is not supported yet: it takes ON true, and one unnest or set function whose columns are its own, or read from them by a field, a JSON operator or a cast", name_of(&j.right));
     }
     Ok(true)
 }
+
+/// Whether an expression reads a column of the outer query.
+fn reads_outer(e: &Expr) -> bool { e.exists(|e| Ok(matches!(e, Expr::OuterReferenceColumn(..)))).unwrap_or(false) }
 
 /// The nodes of a function's rows, top first: wrappers, projections, unnests and filters, down to the
 /// one row they start from. False for anything else (a scan, a join, an aggregate, a limit).
@@ -307,9 +326,23 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
     struct Functions {
         changed: bool,
         failed: Option<anyhow::Error>,
+        /// The FROM items' names of the selects this one is inside, outermost first.
+        enclosing: Vec<Vec<String>>,
+        implicit: bool,
     }
     impl VisitorMut for Functions {
         type Break = ();
+
+        fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
+            self.implicit |= implicit(s, &self.enclosing);
+            self.enclosing.push(s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).flat_map(names).collect());
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_select(&mut self, _: &mut ast::Select) -> ControlFlow<()> {
+            self.enclosing.pop();
+            ControlFlow::Continue(())
+        }
 
         fn pre_visit_table_factor(&mut self, f: &mut ast::TableFactor) -> ControlFlow<()> {
             match written(f) {
@@ -326,12 +359,104 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
             }
         }
     }
-    let mut f = Functions { changed: false, failed: None };
+    let mut f = Functions { changed: false, failed: None, enclosing: vec![], implicit: false };
     let _ = crate::walk::visit_mut(stmt, &mut f);
-    match f.failed {
-        Some(e) => Err(e),
-        None => Ok(f.changed),
+    if let Some(e) = f.failed {
+        return Err(e);
     }
+    if f.implicit {
+        crate::lateral_join::rewrite(stmt)?; // (a top N per group written without the word: a join, as with it)
+    }
+    Ok(f.changed || f.implicit)
+}
+
+/// The front's look for DuckDB's implicit LATERAL: a subquery in a FROM after another item, `, (SELECT` or `JOIN (SELECT`.
+pub(crate) fn implicit_pass() -> crate::passes::Pass {
+    crate::passes::Pass { name: "lateral.implicit", order: 81, words: vec![], marks: vec![&[",", "(", "select"], &["join", "(", "select"]], run: crate::passes::Run::Wants(after_an_item) }
+}
+
+fn after_an_item(sql: &str) -> bool {
+    static AFTER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)(?:,|\bjoin)\s*\(\s*select\b").expect("a regex"));
+    AFTER.is_match(sql)
+}
+
+/// DuckDB's implicit LATERAL: a subquery in a FROM that reads an earlier item of that FROM by its name (`FROM t, (SELECT
+/// t.n * 10 AS v) r`), which Postgres refuses unless it is written LATERAL, is one. Only a name that no select it is inside
+/// (`enclosing`) has and the subquery doesn't make: Postgres reads such a name as the enclosing select's (a subquery that
+/// isn't LATERAL doesn't see its FROM's other items), and so does Pondra. A subquery with no FROM reads an earlier item's
+/// column by its bare name too (`(SELECT n * 10 AS v)`), in a select inside no other, where nothing else could have it.
+/// Whether any was.
+fn implicit(s: &mut ast::Select, enclosing: &[Vec<String>]) -> bool {
+    let mut earlier: Vec<String> = vec![];
+    let mut changed = false;
+    for t in &mut s.from {
+        for f in std::iter::once(&mut t.relation).chain(t.joins.iter_mut().map(|j| &mut j.relation)) {
+            if let ast::TableFactor::Derived { lateral: lateral @ false, subquery, .. } = f {
+                let reads = |q: &String| earlier.contains(q) && !enclosing.iter().flatten().any(|n| n == q);
+                if !earlier.is_empty() && (free_names(subquery).iter().any(reads) || (enclosing.is_empty() && bare(subquery))) {
+                    *lateral = true;
+                    changed = true;
+                }
+            }
+            earlier.extend(names(f));
+        }
+    }
+    changed
+}
+
+/// The names a FROM item gives its columns: its alias, else its table's name; a join in parentheses, each of its items'.
+fn names(f: &ast::TableFactor) -> Vec<String> {
+    use ast::TableFactor as F;
+    match f {
+        F::NestedJoin { table_with_joins: t, alias: None } => std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)).flat_map(names).collect(),
+        F::Table { alias: None, name, .. } => last(name).map(|n| crate::text::ident(&n)).into_iter().collect(),
+        F::Table { alias: Some(a), .. } | F::Derived { alias: Some(a), .. } | F::Function { alias: Some(a), .. } | F::UNNEST { alias: Some(a), .. } | F::NestedJoin { alias: Some(a), .. } => vec![crate::text::ident(&a.name)],
+        _ => vec![],
+    }
+}
+
+/// The qualifiers a query reads columns by (`t` of `t.n`) that it doesn't name itself, in a FROM or a WITH of its own.
+fn free_names(q: &ast::Query) -> Vec<String> {
+    struct Names {
+        read: Vec<String>,
+        made: Vec<String>,
+    }
+    impl Visitor for Names {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<()> {
+            self.made.extend(q.with.iter().flat_map(|w| &w.cte_tables).map(|c| crate::text::ident(&c.alias.name)));
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_table_factor(&mut self, f: &ast::TableFactor) -> ControlFlow<()> {
+            self.made.extend(names(f));
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, e: &ast::Expr) -> ControlFlow<()> {
+            if let ast::Expr::CompoundIdentifier(parts) = e {
+                if let [first, _, ..] = parts.as_slice() {
+                    self.read.push(crate::text::ident(first));
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut n = Names { read: vec![], made: vec![] };
+    let _ = crate::walk::visit(q, &mut n);
+    n.read.retain(|r| !n.made.contains(r));
+    n.read
+}
+
+/// Whether a query is a SELECT with no FROM that reads a column by a bare name, outside a subquery of its own.
+fn bare(q: &ast::Query) -> bool {
+    let ast::SetExpr::Select(s) = q.body.as_ref() else { return false };
+    let items = s.projection.iter().filter_map(|i| match i {
+        ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+        _ => None,
+    });
+    s.from.is_empty() && items.chain(&s.selection).any(reads_column)
 }
 
 /// A FROM item that calls one of the set functions, as written.
@@ -570,6 +695,59 @@ mod tests {
             let words = crate::codes::words(&err);
             assert_eq!(crate::codes::of(&err), "0A000", "{sql}");
             assert!(words.contains("t.xs") && words.contains("aren't taken yet"), "{sql}: {words}");
+        }
+    }
+
+    /// One row computed from each left row, with the word or without it (DuckDB's), its columns by a bare name too: a
+    /// projection of each left row, under its WHERE and the join's ON; chained; a LEFT one ON true keeps each row.
+    #[tokio::test]
+    async fn a_row_computed_from_the_left_row_is_a_projection_of_it() {
+        let ctx = session().await.expect("a session");
+        let tens = rows(&["1,20", "2,10", "3,30"]);
+        for sql in [
+            "SELECT t.id, r.v FROM t CROSS JOIN LATERAL (SELECT t.n * 10 AS v) r",
+            "SELECT t.id, r.v FROM t, (SELECT t.n * 10 AS v) r",
+            "SELECT id, v FROM t, (SELECT n * 10 AS v) r",
+            "SELECT t.id, r.v FROM t LEFT JOIN LATERAL (SELECT t.n * 10 AS v) r ON true",
+        ] {
+            assert_eq!(run(&ctx, sql).await.expect(sql), tens, "{sql}");
+        }
+        let got = run(&ctx, "SELECT t.id, r.v FROM t JOIN LATERAL (SELECT t.n + 1 AS v WHERE t.id <> 3) r ON r.v > 2").await.expect("WHERE and ON");
+        assert_eq!(got, rows(&["1,3"]));
+        let got = run(&ctx, "SELECT t.id, s.w FROM t, LATERAL (SELECT t.n * 10 AS v) r, LATERAL (SELECT r.v + t.id AS w) s").await.expect("chained");
+        assert_eq!(got, rows(&["1,21", "2,12", "3,33"]));
+        // (one that reads the left row only in its WHERE stays DataFusion's, as before)
+        let got = run(&ctx, "SELECT t.id, r.one FROM t CROSS JOIN LATERAL (SELECT 1 AS one WHERE t.n > 1) r").await.expect("DataFusion's");
+        assert_eq!(got, rows(&["1,1", "3,1"]));
+        let text = run(&ctx, "SELECT t.id, r.v FROM t LEFT JOIN LATERAL (SELECT t.n AS v WHERE t.n > 1) r ON true").await.expect_err("a LEFT one filtered").to_string();
+        assert!(text.contains("LEFT JOIN LATERAL") && text.contains("not supported"), "{text}");
+    }
+
+    /// DuckDB's LATERAL without the word: a FROM's subquery reading an earlier item by a name no enclosing select has.
+    #[test]
+    fn an_earlier_item_read_by_its_name_makes_a_lateral() {
+        let marked = |sql: &str| {
+            let mut stmt = Parser::parse_sql(&GenericDialect {}, sql).expect("parses").pop().expect("one");
+            functions(&mut stmt).expect(sql);
+            stmt.to_string().contains("LATERAL")
+        };
+        for sql in [
+            "SELECT * FROM t, (SELECT t.n AS v) r",
+            "SELECT * FROM t JOIN (SELECT n * 2 AS v) r ON true",
+            "SELECT * FROM t, u, (SELECT u.id + t.n AS v) r",
+            "SELECT * FROM t, (SELECT x.n FROM t AS x WHERE x.n = t.n) r",
+        ] {
+            assert!(marked(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM t, (SELECT 1 AS v) r",
+            "SELECT * FROM t, (SELECT o.n FROM o) r",
+            "SELECT * FROM (SELECT t.n AS v) r, t",
+            // (a name the enclosing select has is its, as Postgres reads it; a bare name inside another select may be its too)
+            "SELECT (SELECT r.v FROM u, (SELECT t.n AS v) r) FROM t",
+            "SELECT (SELECT r.v FROM u, (SELECT n AS v) r) FROM t",
+        ] {
+            assert!(!marked(sql), "{sql}");
         }
     }
 
