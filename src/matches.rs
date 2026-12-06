@@ -936,7 +936,7 @@ mod tests {
         assert!(e.contains("not by key, run whole or on a schedule"), "{e}");
         let e = refused(Options { lag_secs: Some(60), ..options() }, TICKER).await;
         assert!(e.contains("not by key, run whole or on a schedule"), "{e}");
-        let expect = crate::views::Expect { name: "p".into(), check: "price > 0".into(), on: crate::views::OnViolation::Keep };
+        let expect = crate::views::Expect { name: "p".into(), check: "price > 0".into(), on: crate::views::OnViolation::Keep, id: String::new() };
         let e = refused(Options { expect: vec![expect], ..options() }, TICKER).await;
         assert!(e.contains("put checks on a view of the rows before it"), "{e}");
         let history = crate::views::History { key: vec!["symbol".into()], sequence_by: "ts".into(), deletes: false };

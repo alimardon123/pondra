@@ -939,6 +939,10 @@ pub struct TableMeta {
     /// which every row written must not make false (`defaults.rs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<(String, String)>,
+    /// A table's checks that don't fail a write (step 9, Q1; M19): `EXPECT (…)` (kept, counted) and `CHECK (…) ON
+    /// VIOLATION DROP ROW` (left out, kept in `pondra$rejects`). Its CHECKs that must hold stay in `checks`, as Postgres's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expect: Vec<crate::table_record::Expect>,
     /// UNIQUE, and PRIMARY KEY and FOREIGN KEY said NOT ENFORCED, by stored column names
     /// (`constraints.rs`, ADR-057): an enforced UNIQUE has every write checked on the leader.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1427,9 +1431,11 @@ impl TableMeta {
                 .map(|c| (c.name.clone(), c.columns.iter().map(|s| self.name_of(s).to_string()).collect()))
                 .collect(),
             checks: self.checks.clone(),
+            expect: self.expect.clone(),
             mapped: self.mapped(),
             order: self.sql_order(),
             planned: Default::default(),
+            planned_expect: Default::default(),
         })
     }
 

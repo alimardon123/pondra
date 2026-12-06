@@ -23,14 +23,14 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
-pub use crate::table_record::{Column, Planned, Table};
+pub use crate::table_record::{Column, Expect, OnViolation, Planned, Table};
 
 impl Planned {
     /// The plans of `checks` (in this order) for `schema`, made in `base` at the first call. None for a CHECK planned at each
     /// write (`fit::breaking`): one whose plan wouldn't hold for later rows (`fit::plan`), one that doesn't plan (its write
     /// says why), and every one in a session other than the one they were made in.
-    fn of(&self, base: &SessionContext, schema: &SchemaRef, checks: &[&(String, String)]) -> Vec<Option<Arc<dyn PhysicalExpr>>> {
-        let made = self.0.get_or_init(|| (base.session_id(), checks.iter().map(|(_, c)| fit::plan(base, schema, c).ok().filter(|p| p.1).map(|p| p.0)).collect()));
+    fn of(&self, base: &SessionContext, schema: &SchemaRef, checks: &[&str]) -> Vec<Option<Arc<dyn PhysicalExpr>>> {
+        let made = self.0.get_or_init(|| (base.session_id(), checks.iter().map(|c| fit::plan(base, schema, c).ok().filter(|p| p.1).map(|p| p.0)).collect()));
         match made.0 == base.session_id() && made.1.len() == checks.len() {
             true => made.1.clone(),
             false => vec![None; checks.len()],
@@ -55,7 +55,7 @@ impl Table {
     pub fn fills(&self) -> bool { self.columns.iter().any(|c| c.default.is_some()) }
 
     /// Does a write's rows meet a rule of this table: NOT NULL, a CHECK, an enum or a held type? Otherwise `checked` has nothing to do.
-    pub fn ruled(&self) -> bool { !self.checks.is_empty() || self.columns.iter().any(|c| c.not_null || c.held.is_some() || c.labels.is_some()) }
+    pub fn ruled(&self) -> bool { !self.checks.is_empty() || !self.expect.is_empty() || self.columns.iter().any(|c| c.not_null || c.held.is_some() || c.labels.is_some()) }
 
     /// The columns a loading door's rows left out, for `shape`: none when no column has a DEFAULT (`fills`), else each column
     /// with a DEFAULT that `given` doesn't name (by SQL's name).
@@ -116,11 +116,15 @@ pub enum How {
 pub struct Shaped {
     rows: RecordBatch,
     table: Arc<Table>,
+    expected: Expected,
 }
 
 impl Shaped {
     /// The rows, as the table holds them.
     pub fn rows(&self) -> &RecordBatch { &self.rows }
+
+    /// What the table's checks that keep or leave out a row found in them (`expected`), to commit with them.
+    pub fn expected(&self) -> &Expected { &self.expected }
 
     /// The rows, taken out of the `Shaped`.
     pub fn into_rows(self) -> RecordBatch { self.rows }
@@ -202,7 +206,7 @@ pub fn checks(t: &Table, name: &str, rows: &RecordBatch, sql_names: bool, base: 
             }
         };
         let all = fit::conform(&named, &t.schema)?;
-        let plans = t.planned.of(base, &t.schema, &ordered);
+        let plans = t.planned.of(base, &t.schema, &ordered.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>());
         for ((check, condition), planned) in ordered.into_iter().zip(plans) {
             let bad = match planned {
                 Some(p) => fit::refused(&p, &all, condition)?,
@@ -239,6 +243,72 @@ pub fn checked(t: &Table, name: &str, rows: RecordBatch, sql_names: bool, base: 
     let rows = typed::as_held(t, rows, sql_names)?;
     checks(t, name, &rows, sql_names, base)?;
     Ok(rows)
+}
+
+/// What a write's checks that keep or leave out a row found (`expected`): plain data, no storage, so the rules run alike in
+/// every form. The caller that knows the write's producer makes it the rows `pondra$expectations` and `pondra$rejects`
+/// keep (`views::checked_rows`), which commit with the write's rows.
+#[derive(Clone, Default, Debug)]
+pub struct Expected {
+    /// Each check some row broke, with how many rows did, in the checks' order.
+    pub counts: Vec<(Expect, i64)>,
+    /// The rows the checks left out (`OnViolation::Drop`), each with the first check, in order, that left it out.
+    pub dropped: Option<(RecordBatch, Vec<Expect>)>,
+}
+
+impl Expected {
+    /// Did no row break a check?
+    pub fn is_empty(&self) -> bool { self.counts.is_empty() }
+}
+
+/// `rows` through `rules`, in their order (a table's `expect`, a view's): a row a `Drop` check breaks leaves the batch, and
+/// each check some row breaks is counted (a `Keep` check only counts). A `Fail` check refuses the write (23514), unless
+/// `filling` (a view's rows that were there when it was made: left out and kept instead). A row breaks a check when its
+/// condition is false (NULL passes, as with a CHECK); a row marked `_deleted` breaks none, as `checks` has it. `planned`:
+/// the checks' plans over `schema`, made once (a table's `planned_expect`); None plans each one now (a view's).
+pub fn expected(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, base: &SessionContext, planned: Option<(&Planned, &SchemaRef)>) -> Result<(RecordBatch, Expected)> {
+    let mut found = Expected::default();
+    if rules.is_empty() || rows.num_rows() == 0 {
+        return Ok((rows, found));
+    }
+    let deleted = rows.column_by_name("_deleted").and_then(|d| d.as_boolean_opt().cloned());
+    let marker = |i: usize| deleted.as_ref().is_some_and(|d| d.is_valid(i) && d.value(i));
+    let plans = match planned {
+        Some((p, schema)) => Some((p.of(base, schema, &rules.iter().map(|e| e.check.as_str()).collect::<Vec<_>>()), fit::conform(&rows, schema)?)),
+        None => None,
+    };
+    let n = rows.num_rows();
+    let (mut keep, mut why) = (vec![true; n], vec![None::<usize>; n]);
+    for (r, e) in rules.iter().enumerate() {
+        let bad = match &plans {
+            Some((plans, all)) => match &plans[r] {
+                Some(p) => fit::refused(p, all, &e.check)?,
+                None => fit::breaking(base, all, &e.check)?,
+            },
+            None => fit::breaking(base, &rows, &e.check)?,
+        };
+        let broke: Vec<usize> = (0..n).filter(|&i| bad.value(i) && !marker(i)).collect();
+        if broke.is_empty() {
+            continue;
+        }
+        if e.on == OnViolation::Fail && !filling {
+            return Err(anyhow::Error::new(crate::codes::Violation(format!("new row for relation \"{name}\" violates check constraint \"{}\": CHECK ({})", e.name, e.check), "23514")));
+        }
+        if e.on != OnViolation::Keep {
+            for &i in &broke {
+                if keep[i] {
+                    (keep[i], why[i]) = (false, Some(r));
+                }
+            }
+        }
+        found.counts.push((e.clone(), broke.len() as i64));
+    }
+    if keep.iter().all(|k| *k) {
+        return Ok((rows, found));
+    }
+    let left: BooleanArray = keep.iter().map(|k| Some(!k)).collect();
+    found.dropped = Some((datafusion::arrow::compute::filter_record_batch(&rows, &left)?, why.iter().flatten().map(|&r| rules[r].clone()).collect()));
+    Ok((datafusion::arrow::compute::filter_record_batch(&rows, &keep.into())?, found))
 }
 
 /// A write's rows, shaped for the table they go into, in the order every door runs them (§3 of the design, steps 1 to 8):
@@ -280,10 +350,11 @@ pub async fn shape<H: Host>(t: &Arc<Table>, name: &str, rows: Rows, how: How, ho
         Rows::Whole(batch) => batch,
     };
     let rows = checked(t, name, rows, true, host.base())?;
+    let (rows, expected) = expected(&t.expect, name, rows, false, host.base(), Some((&t.planned_expect, &t.schema)))?;
     if matches!(how, How::Insert) && t.key_checked {
         keys::once(name, &t.key, &rows)?;
     }
-    Ok(Shaped { rows, table: t.clone() })
+    Ok(Shaped { rows, table: t.clone(), expected })
 }
 
 /// A keyed table's change as `Shaped` rows: `rows`, which `shape` made for `t` (a change's new rows, `How::Change`), and `gone`,
@@ -300,7 +371,7 @@ pub(crate) fn with_markers(t: &Arc<Table>, rows: Vec<RecordBatch>, gone: Vec<Rec
     }
     let Some(s) = all.first().map(|b| b.schema()) else { bail!("a change with no rows") };
     let conformed = all.iter().map(|b| fit::conform(b, &s)).collect::<Result<Vec<_>>>()?;
-    Ok(Shaped { rows: datafusion::arrow::compute::concat_batches(&s, &conformed)?, table: t.clone() })
+    Ok(Shaped { rows: datafusion::arrow::compute::concat_batches(&s, &conformed)?, table: t.clone(), expected: Expected::default() })
 }
 
 #[cfg(test)]
@@ -327,8 +398,10 @@ mod tests {
             key_checked: !key.is_empty(),
             unique: vec![],
             checks: checks.iter().map(|(n, c)| (n.to_string(), c.to_string())).collect(),
+            expect: vec![],
             mapped: false,
             planned: Default::default(),
+            planned_expect: Default::default(),
         }
     }
 
@@ -383,6 +456,42 @@ mod tests {
     /// The values of the Int64 column `name` of `b`.
     fn column_ints(b: &RecordBatch, name: &str) -> Vec<Option<i64>> {
         b.column_by_name(name).unwrap().as_any().downcast_ref::<Int64Array>().unwrap().iter().collect()
+    }
+
+    /// A check of `name` over `check`, doing `on`.
+    fn rule(name: &str, check: &str, on: OnViolation) -> Expect { Expect { name: name.into(), check: check.into(), on, id: format!("id-{name}") } }
+
+    /// Step 9 Q1: a table's EXPECT keeps its row and counts it, a CHECK … ON VIOLATION DROP ROW leaves it out (each row with the
+    /// first check that did), NULL passes, a delete marker breaks none, and a write no row of which breaks one finds nothing.
+    #[tokio::test]
+    async fn a_tables_checks_keep_count_and_drop_rows_as_a_views_do() {
+        let mut t = keyed();
+        t.expect = vec![rule("small", "v < 100", OnViolation::Keep), rule("positive", "v > 0", OnViolation::Drop), rule("odd", "id % 2 = 1", OnViolation::Drop)];
+        let t = Arc::new(t);
+        let rows = batch(vec![("id", ints(&[Some(1), Some(2), Some(3), Some(5), Some(7)])), ("v", ints(&[Some(500), Some(5), Some(-1), None, Some(-2)])), ("_deleted", bools(&[false, false, false, false, true]))]);
+        let out = shape(&t, "s.t", Rows::Whole(rows), How::Change, &host()).await.unwrap();
+        assert_eq!(column_ints(out.rows(), "id"), vec![Some(1), Some(5), Some(7)], "2 is even, 3 not positive; NULL passes, and a marker breaks nothing");
+        let found = out.expected();
+        let counts: Vec<(&str, i64)> = found.counts.iter().map(|(e, n)| (e.name.as_str(), *n)).collect();
+        assert_eq!(counts, [("small", 1), ("positive", 1), ("odd", 1)]);
+        let (dropped, why) = found.dropped.as_ref().expect("rows left out");
+        assert_eq!(column_ints(dropped, "id"), vec![Some(2), Some(3)]);
+        assert_eq!(why.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["odd", "positive"], "each row with the first check that left it out");
+        let clean = batch(vec![("id", ints(&[Some(9)])), ("v", ints(&[Some(1)])), ("_deleted", bools(&[false]))]);
+        let out = shape(&t, "s.t", Rows::Whole(clean), How::Change, &host()).await.unwrap();
+        assert!(out.expected().is_empty() && out.expected().dropped.is_none());
+    }
+
+    /// A view's FAIL check refuses the write as a CHECK does (23514), unless the rows are the view's filling: dropped then.
+    #[test]
+    fn a_fail_check_refuses_unless_filling() {
+        let rows = batch(vec![("v", ints(&[Some(1), Some(-1)]))]);
+        let rules = [rule("positive", "v > 0", OnViolation::Fail)];
+        let err = expected(&rules, "s.v", rows.clone(), false, &SessionContext::new(), None).err().expect("refused");
+        assert_eq!(crate::codes::of(&err), "23514");
+        let (kept, found) = expected(&rules, "s.v", rows, true, &SessionContext::new(), None).unwrap();
+        assert_eq!(column_ints(&kept, "v"), vec![Some(1)]);
+        assert_eq!(found.counts.len(), 1);
     }
 
     #[test]
