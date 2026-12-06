@@ -977,6 +977,39 @@ async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, analyze: bo
     Ok(None)
 }
 
+/// Tell each member of `nodes` but this one (`mine`) to open its part of a shuffle (`slices`, by member) now
+/// (`open_early`), aside: none is waited for, and a member that couldn't plan its part early plans it as its first step
+/// comes, as it would have.
+fn open_early_everywhere(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice]) {
+    for (n, s) in nodes.iter().zip(slices).enumerate().filter(|&(i, _)| i != mine).map(|(_, p)| p) {
+        let (node, host, s) = (lake.node.clone(), n.clone(), s.clone());
+        let _ = lake.node.tasks.aside(crate::auth::caller(), async move { tokio::time::timeout(OPENS_WITHIN, ask::<_, ()>(&node, &host, "shuffle/open", &s)).await });
+    }
+}
+
+/// How long a coordinator's word to open a shuffle early waits for its member's answer (`open_early_everywhere`).
+const OPENS_WITHIN: Duration = Duration::from_secs(60);
+
+/// `POST /cluster/shuffle/open`: shuffle part `s`'s job opened here now, none of its steps run, as its coordinator plans
+/// its own part (`spread_once`): this node plans its part meanwhile, not once its first step comes. A step that comes
+/// while it plans waits for it under the job's lock (`step`) and finds it open; a shuffle given up on is not opened.
+pub async fn open_early(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<()> {
+    let sh = s.shuffle.as_ref().context("a shuffle's part")?;
+    let key = sh.key();
+    let lock = opening(lake, &key)?;
+    let _one = lock.lock().await;
+    let open = held(lake, |held| {
+        ensure!(!held.dropped.contains_key(&sh.id), "shuffle abandoned");
+        Ok(held.jobs.contains_key(&key))
+    })?;
+    let opened = match open {
+        Ok(false) => Job::open(lake, s, scope).await.map(|_| ()),
+        other => other.map(|_| ()),
+    };
+    held(lake, |held| held.opening.remove(&key))?;
+    opened
+}
+
 /// Forget shuffle `id` here, and tell members `others` to forget it: the nodes that kept its buckets let them go now. Its
 /// run's end calls it (`Ends`). They are told aside, each given `GONE_AFTER`: a member frozen holds up neither the run's
 /// error nor its run again (12-01 audit M4), and forgets the shuffle by itself once it goes stale (`gc`).
@@ -1089,13 +1122,29 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
         let sliced: Vec<&str> = slices[mine].parts.iter().map(|p| p.table.as_str()).collect();
         let whole = whole(lake, tables, &sliced, scope).await?;
         slices.iter_mut().for_each(|s| s.whole = whole.clone());
-        if let Some(job) = Job::open(lake, &slices[mine], scope).await? {
+        // The members plan their parts while this node plans its own, not once their first step comes (`open_early`): a
+        // plan is on the way of every spread query, 20 to 120 ms of CPU for TPC-DS's at SF10 (local, 12-06). Not where its
+        // query has run both ways and stays here (`guard::settled`), nor for a write's, nor one stepped.
+        let early = write.is_none() && !lake.node.pieces_in_store && !lake.node.shuffles_stepped && crate::guard::settled(lake, sql) != Some(false);
+        let others = || nodes.iter().enumerate().filter(|&(i, _)| i != mine).map(|(_, n)| n);
+        if early {
+            open_early_everywhere(lake, nodes, mine, &slices);
+        }
+        let opened = Job::open(lake, &slices[mine], scope).await;
+        if early && !matches!(opened, Ok(Some(_))) {
+            let_go(lake, others(), &id); // (the members' jobs of it, opened early, go now)
+        }
+        if let Some(job) = opened? {
+            let give_up = || match early {
+                true => let_go(lake, others(), &id),
+                false => forget(lake, &job.id),
+            };
             if write.is_some() && !writable(&job) {
-                forget(lake, &job.id);
+                give_up();
                 return Ok(refused("its plan does more on its coordinator than gather what its members wrote"));
             }
             if guard.is_some_and(|(link, read)| !job.pays(lake, sql, link, read, nodes.len(), write.is_some())) {
-                forget(lake, &job.id);
+                give_up();
                 return Ok(refused("it wouldn't pay"));
             }
             crate::chosen::note(|| format!("shuffled {how:?}{}", scheme.as_ref().map(|s| format!(", by ranges of {:?}", s.columns)).unwrap_or_default()));
@@ -3590,6 +3639,44 @@ mod tests {
         assert!(apart(&e), "it says the members planned the query apart: {e:#}");
         let took = tokio::time::timeout(Duration::from_secs(5), pieces::kept_when(&job, n + 2, 0)).await.expect("a take of the step's pieces ends at once");
         assert!(took.is_err_and(|e| apart(&e)), "with the step's error");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A member opens its part of a shuffle on its coordinator's early word (`open_early`), planned while the coordinator
+    /// plans its own, and runs none of its steps: its first step finds that job open and runs it, planned once. A shuffle
+    /// given up on before the word comes is not opened.
+    #[tokio::test]
+    async fn a_member_opens_its_part_early_and_its_first_step_finds_it_open() -> Result<()> {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        let dir = std::env::temp_dir().join(format!("pondra-early-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("data/t"))?;
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+        let path = "data/t/a.parquet";
+        let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(dir.join(path))?, schema.clone(), None)?;
+        w.write(&RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(0..1000))])?)?;
+        w.close()?;
+        let lake = Lake::open(dir.to_str().expect("a path"), true, false, NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"]]}"#).await?;
+        let file = DataFile { path: path.into(), rows: 1000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
+        let scope = crate::rights::Scope::everything();
+        let shuffle = |id: String| Shuffle { id, nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: false, hosts: vec![], stands_in: false, write: None };
+        let slice = |sh: &Shuffle| Slice { sql: "SELECT k % 7 AS g, count(*) AS n FROM t GROUP BY k % 7".into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: Some(sh.clone()), id: sh.id.clone(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false };
+        let sh = shuffle(uuid::Uuid::new_v4().to_string());
+        open_early(&lake, &slice(&sh), &scope).await?;
+        let early = held(&lake, |h| h.jobs.get(&sh.key()).cloned())?.context("its job opened early")?;
+        assert!(early.steps.borrow().put.is_empty(), "no step of it ran");
+        // (its steps come at once, as its coordinator chose once it had planned its own part)
+        let first = Shuffle { streamed: true, ..sh.clone() };
+        step(&lake, &slice(&first), &first, &scope).await?;
+        let ran = held(&lake, |h| h.jobs.get(&sh.key()).cloned())?.context("still open")?;
+        assert!(Arc::ptr_eq(&early, &ran), "its first step ran the job opened early");
+        assert!(ran.steps.borrow().put.get(&0).is_some_and(Result::is_ok), "and put its pieces");
+        let gone = shuffle(uuid::Uuid::new_v4().to_string());
+        forget(&lake, &gone.id);
+        assert!(open_early(&lake, &slice(&gone), &scope).await.is_err(), "a shuffle given up on says so");
+        assert!(held(&lake, |h| h.jobs.get(&gone.key()).is_none())?, "and isn't opened");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
