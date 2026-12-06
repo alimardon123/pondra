@@ -1,7 +1,8 @@
 //! DuckDB's JSON functions under their names: `json`, `json_valid`, `json_type`, `json_exists`, the makers `json_object`,
 //! `json_array`, `json_quote` and `array_to_json`, the aggregates `json_group_array` and `json_group_object`, the changes
 //! `json_merge_patch`, `json_deep_merge`, `json_normalize`, `json_pretty`, `json_set`, `json_insert`, `json_replace` and
-//! `json_remove`, `json_structure`, and `from_json` and `json_transform`, which read a document as a structure's types.
+//! `json_remove`, `json_structure`, and `from_json` and `json_transform`, which read a document as a structure's types
+//! (their `_strict` forms refuse what the others answer NULL for; `json_group_structure` is `dialect_fns`' rewrite).
 //! The text is DuckDB's: compact, a key in the order it has, a NULL in gives a NULL out (`json_array` and
 //! `json_group_array` keep a NULL as `null`). A document is read and refused as `pg_json` reads it; a value is written
 //! as DuckDB writes it (`column`). Numbers are serde_json's, so a double of very large or very small size is written in
@@ -54,8 +55,8 @@ pub fn register(ctx: &SessionContext) {
     for f in functions {
         ctx.register_udf(f);
     }
-    for name in ["from_json", "json_transform"] {
-        ctx.register_udf(ScalarUDF::new_from_impl(Transform { name, signature: two() }));
+    for (name, strict) in [("from_json", false), ("json_transform", false), ("from_json_strict", true), ("json_transform_strict", true)] {
+        ctx.register_udf(ScalarUDF::new_from_impl(Transform { name, strict, signature: two() }));
     }
     ctx.register_udaf(AggregateUDF::new_from_impl(Group { object: false, signature: one() }));
     ctx.register_udaf(AggregateUDF::new_from_impl(Group { object: true, signature: two() }));
@@ -621,10 +622,12 @@ impl Accumulator for Gathered {
 }
 
 /// `from_json(j, structure)` and `json_transform(j, structure)`, one impl under both names: each document read as the types
-/// its structure names, which is a text literal read at plan time.
+/// its structure names, which is a text literal read at plan time. Their `_strict` forms refuse a document that lacks a
+/// key or holds a value that won't cast, where the others answer NULL.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Transform {
     name: &'static str,
+    strict: bool,
     signature: Signature,
 }
 
@@ -645,7 +648,7 @@ impl ScalarUDFImpl for Transform {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let docs = args.args[0].to_array(args.number_rows)?;
-        Ok(ColumnarValue::Array(transform(&docs, args.return_field.as_ref())?))
+        Ok(ColumnarValue::Array(transform(&docs, args.return_field.as_ref(), self.strict.then_some(self.name))?))
     }
 }
 
@@ -784,32 +787,44 @@ fn leaf(v: &Value, f: &Field) -> Option<ScalarValue> {
 
 /// `v` as a value of `f`'s type: NULL where `v` is NULL; a STRUCT of its members, each by its key (a value that isn't an
 /// object gives a STRUCT of NULLs); a LIST of its items (NULL where it isn't an array); else the leaf, NULL where it won't go.
-fn scalar_of(v: &Value, f: &Field) -> Result<ScalarValue> {
+/// When `strict` (the `_strict` function's name), each of those NULLs is a refusal instead: a key the document lacks or a
+/// shape that isn't the structure's (22023), a value that won't cast (22P02).
+fn scalar_of(v: &Value, f: &Field, strict: Option<&str>) -> Result<ScalarValue> {
     let null = Value::Null;
+    let wrong = |what: &str| match strict {
+        Some(func) => Err(refuse("22023", format!("{func}: expected {what}, got {}", text(v)))),
+        None => ScalarValue::try_from(f.data_type()),
+    };
     match (f.data_type(), v) {
         (_, Value::Null) => ScalarValue::try_from(f.data_type()),
+        (DataType::Struct(_), _) if !v.is_object() && strict.is_some() => wrong("an object"),
         (DataType::Struct(fields), _) => {
             let mut row = ScalarStructBuilder::new();
             for child in fields.iter() {
-                let x = v.as_object().and_then(|m| m.get(child.name())).unwrap_or(&null);
-                row = row.with_scalar(child.clone(), scalar_of(x, child)?);
+                let x = match (v.as_object().and_then(|m| m.get(child.name())), strict) {
+                    (Some(x), _) => x,
+                    (None, Some(func)) => return Err(refuse("22023", format!("{func}: {} has no key \"{}\"", text(v), child.name()))),
+                    (None, None) => &null,
+                };
+                row = row.with_scalar(child.clone(), scalar_of(x, child, strict)?);
             }
             row.build()
         }
         (DataType::List(item), Value::Array(xs)) => {
-            let items = xs.iter().map(|x| scalar_of(x, item)).collect::<Result<Vec<_>>>()?;
+            let items = xs.iter().map(|x| scalar_of(x, item, strict)).collect::<Result<Vec<_>>>()?;
             Ok(ScalarValue::List(ScalarValue::new_list_nullable(&items, item.data_type())))
         }
-        (DataType::List(_), _) => ScalarValue::try_from(f.data_type()),
-        _ => match leaf(v, f) {
-            Some(s) => Ok(s),
-            None => ScalarValue::try_from(f.data_type()),
+        (DataType::List(_), _) => wrong("an array"),
+        _ => match (leaf(v, f), strict) {
+            (Some(s), _) if !s.is_null() => Ok(s),
+            (_, Some(func)) => Err(refuse("22P02", format!("{func}: {} doesn't cast to {}", text(v), crate::answer::sql_name(f.data_type())))),
+            (_, None) => ScalarValue::try_from(f.data_type()),
         },
     }
 }
 
-/// A column of documents as `f`'s type, a row each (NULL where a document is NULL).
-fn transform(docs: &ArrayRef, f: &Field) -> Result<ArrayRef> {
+/// A column of documents as `f`'s type, a row each (NULL where a document is NULL); `strict` as `scalar_of` takes it.
+fn transform(docs: &ArrayRef, f: &Field, strict: Option<&str>) -> Result<ArrayRef> {
     if docs.is_empty() {
         return Ok(new_empty_array(f.data_type()));
     }
@@ -817,7 +832,7 @@ fn transform(docs: &ArrayRef, f: &Field) -> Result<ArrayRef> {
         .into_iter()
         .map(|d| -> Result<ScalarValue> {
             match d {
-                Some(s) => scalar_of(&read(&s)?, f),
+                Some(s) => scalar_of(&read(&s)?, f, strict),
                 None => ScalarValue::try_from(f.data_type()),
             }
         })
@@ -923,6 +938,31 @@ mod tests {
         assert_eq!(row("SELECT from_json('{\"a\":{\"x\":[1,2]}}', '{\"a\":\"JSON\"}'), from_json('{\"a\":\"2024-01-02\"}', '{\"a\":\"DATE\"}')").await.unwrap(), ok(&["{a: {\"x\":[1,2]}}", "{a: 2024-01-02}"]));
         // (DuckDB 2.0: a number's fraction rounds half to even, a text's half away from zero; a boolean's texts as its cast's)
         assert_eq!(row("SELECT from_json('{\"a\":2.5,\"b\":-2.5,\"c\":\"2.5\",\"d\":true,\"e\":\" 7 \"}', '{\"a\":\"INTEGER\",\"b\":\"INTEGER\",\"c\":\"INTEGER\",\"d\":\"INTEGER\",\"e\":\"INTEGER\"}'), from_json('{\"a\":\"y\",\"b\":\"no\",\"c\":\"on\"}', '{\"a\":\"BOOLEAN\",\"b\":\"BOOLEAN\",\"c\":\"BOOLEAN\"}')").await.unwrap(), ok(&["{a: 2, b: -2, c: 3, d: 1, e: 7}", "{a: true, b: false, c: }"]));
+    }
+
+    #[tokio::test]
+    async fn json_transform_strict_refuses_what_the_other_answers_null_for() {
+        let ok = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // (DuckDB 2.0: NULLs, a key the structure lacks and a number's fraction as from_json's; a key the document lacks, a
+        // value that won't cast and a shape that isn't the structure's each refused, where from_json answers NULL)
+        assert_eq!(row("SELECT from_json_strict('{\"a\":1.5,\"c\":2,\"b\":null}', '{\"a\":\"INTEGER\",\"b\":\"VARCHAR\"}'), json_transform_strict('[1,\"2\",null]', '[\"BIGINT\"]'), from_json_strict(NULL, '\"DATE\"')").await.unwrap(), ok(&["{a: 2, b: }", "[1, 2, ]", "NULL"]));
+        let ctx = SessionContext::new();
+        register(&ctx);
+        for (sql, code, words) in [
+            ("SELECT json_transform_strict('{\"a\":1}', '{\"a\":\"INTEGER\",\"b\":\"VARCHAR\"}')", "22023", "no key \"b\""),
+            ("SELECT from_json_strict('{\"a\":\"x\"}', '{\"a\":\"INTEGER\"}')", "22P02", "\"x\" doesn't cast to INT"),
+            ("SELECT from_json_strict('{\"a\":300}', '{\"a\":\"TINYINT\"}')", "22P02", "300 doesn't cast to TINYINT"),
+            ("SELECT from_json_strict('5', '{\"a\":\"INTEGER\"}')", "22023", "expected an object, got 5"),
+            ("SELECT from_json_strict('{\"a\":5}', '{\"a\":[\"INTEGER\"]}')", "22023", "expected an array, got 5"),
+            ("SELECT from_json_strict('5', '\"DATE\"')", "22P02", "5 doesn't cast to DATE"),
+        ] {
+            let e = match ctx.sql(sql).await {
+                Err(e) => e,
+                Ok(df) => df.collect().await.err().expect(sql),
+            };
+            assert!(e.to_string().contains(words), "{sql}: {e}");
+            assert_eq!(crate::codes::of(&anyhow::Error::new(e)), code, "{sql}");
+        }
     }
 
     #[tokio::test]

@@ -208,6 +208,7 @@ FORMS = {
     "JSON set, insert, replace, remove (2.0)": "SELECT json_set('{\"a\": 1}', '$.b', '2') AS a, json_insert('{\"a\": [1, 2]}', '$.a[#]', '9') AS b, json_replace('{\"a\": 1}', '$.b', '2') AS c, json_remove('{\"a\": 1, \"b\": 2}', '$.a') AS d",
     "JSON structure (2.0)": "SELECT json_structure('{\"a\": [1, 2.5], \"b\": \"x\"}') AS a",
     "JSON transform (2.0)": "SELECT from_json('{\"a\": 1, \"b\": \"x\"}', '{\"a\": \"INTEGER\", \"b\": \"VARCHAR\"}') AS a, json_transform('[1, \"3\", null]', '[\"BIGINT\"]') AS b, from_json('{\"d\": \"2024-01-02\"}', '{\"d\": \"DATE\"}') AS c",
+    "JSON strict transform and group structure (2.0)": "SELECT from_json_strict('{\"a\": 1, \"c\": 2}', '{\"a\": \"INTEGER\"}') AS a, json_transform_strict('[1, \"3\"]', '[\"BIGINT\"]') AS b, (SELECT json_group_structure(x) FROM (VALUES (1), (2)) v(x)) AS c",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or

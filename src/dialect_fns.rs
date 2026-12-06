@@ -275,6 +275,8 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             }
         }
         ("list_count", 1) => count_of(a[0]),
+        // (DuckDB's json_group_structure(x), its macro: the structure of the group's values, as one JSON array's item)
+        ("json_group_structure", 1) => format!("(json_structure(json_group_array({})) -> 0)", a[0]),
         // (DuckDB's list_select(list, indices): the list's items at the indices, a NULL where an index is outside the list
         // (0, or a negative one, which `[i]` would count from the end) and NULL where the list is NULL; a NULL index is NULL)
         ("list_select" | "array_select", 2) => format!("CASE WHEN ({0}) IS NULL THEN NULL ELSE array_transform({1}, __i -> CASE WHEN __i BETWEEN 1 AND cardinality({0}) THEN array_element({0}, __i) END) END", a[0], a[1]),
