@@ -27,6 +27,24 @@ pub use crate::table_record::Finish;
 /// The table every finished view's answers are read from.
 pub const PARTIAL: &str = "__partial";
 
+/// A materialized view's parts in a query, `"parts:<view>"` (M8c): its merged partial rows, not finished (`query::parts_table`).
+pub const PARTS: &str = "parts:";
+
+/// Whether a query reads a view's parts (`PARTS`): those are the lake's own rows, read where it runs (`app::here_only_for`).
+pub fn reads_parts(sql: &str) -> bool { sql.contains("\"parts:") }
+
+/// How a merge table's partial rows of a column add up, by its merge kind (`TableMeta::merge`): `col` is the column as the SQL
+/// names it, `t` its Arrow type. One rule for a read of the table (`query::latest_sql`) and a measure read over its parts (M8c).
+pub fn merged(kind: &str, col: &str, t: &str) -> String {
+    match kind {
+        "count" => format!("sum({col})"), // (partial counts add up)
+        // (a DECIMAL's partial sums add up in the type the table keeps: DataFusion's sum of them is ten digits wider,
+        // so a view's sum would take its type, and its average its places, from how many files it has)
+        "sum" if t.starts_with("Decimal") => format!("arrow_cast(sum({col}), '{t}')"),
+        f => format!("{f}({col})"),
+    }
+}
+
 /// The aggregates a view keeps as rows arrive, as the error names them.
 const KEPT: &str = "count, sum, avg, min, max, stddev, variance, bool_and and bool_or";
 

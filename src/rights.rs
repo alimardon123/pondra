@@ -586,9 +586,6 @@ impl Scope {
     /// reads the rows it changes: never a key's row read without planning (`txn::point_change`, `upsert_point`).
     pub fn filtered(&self, table: &str) -> bool { Privilege::TABLE.iter().any(|p| self.rows(p, table).is_some()) }
 
-    /// Does any of its grants filter rows? (A materialized view's rows then don't answer for its base's measures: M8b.)
-    pub fn filters_rows(&self) -> bool { self.access.as_ref().is_some_and(|a| a.filters().next().is_some()) }
-
     fn granted_rows(&self, privilege: &Privilege, table: &str, named: bool) -> Option<String> {
         let filters = self.access.as_ref()?.rows(privilege, table, named)?;
         let reader = self.asker.as_ref().map(|a| a.name.as_str());
