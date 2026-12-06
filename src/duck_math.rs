@@ -510,8 +510,8 @@ impl ScalarUDFImpl for NormalizedInterval {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ret = self.return_type(&[])?;
-        per_row(&args, &[DataType::Interval(IntervalUnit::MonthDayNano)], &ret, 1, |v| {
+        let ret = DataType::Interval(IntervalUnit::MonthDayNano);
+        per_row(&args, &[ret.clone()], &ret, 1, |v| {
             let ScalarValue::IntervalMonthDayNano(Some(i)) = &v[0] else { return ScalarValue::try_from(&ret) };
             let day = 86_400_000_000_000i64;
             let days = i64::from(i.days) + i.nanoseconds.div_euclid(day);

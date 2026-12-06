@@ -18,10 +18,11 @@ SELECT ceiling(1.2) = ceil(1.2)
 ----
 true
 
+# (a DOUBLE as the forms runner writes it: 0 for DuckDB's 0.0, Infinity for its inf, 12 digits)
 query T
 SELECT lgamma(2)
 ----
-0.0
+0
 
 query T
 SELECT round(gamma(5.5), 6)
@@ -31,12 +32,12 @@ SELECT round(gamma(5.5), 6)
 query T
 SELECT gamma(0)
 ----
-inf
+Infinity
 
 query T
-SELECT nextafter(1.0::DOUBLE, 2.0::DOUBLE)
+SELECT nextafter(1.0::DOUBLE, 2.0::DOUBLE) - 1.0 = 2.220446049250313e-16
 ----
-1.0000000000000002
+true
 
 query T
 SELECT signbit(-1.5)
