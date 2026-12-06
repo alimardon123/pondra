@@ -309,10 +309,11 @@ pub async fn list(lake: &Lake, scope: &Scope) -> Result<Vec<Object>> {
         all.retain(|o| o.kind != "secret");
     }
     // (nor what an agent's branch holds: a superuser reads it from here to review it, `users::across`, but it is the node's,
-    // made again at the agent's next sign-in, as `databases` leaves the branch itself out)
+    // made again at the agent's next sign-in, as `databases` leaves the branch itself out. Its agent's own is listed to it,
+    // where its sessions start and its writes land: 12-06 audit L9)
     let (attached, mut agents): (Vec<(String, Arc<Lake>)>, Vec<String>) = (lake.attached.read().unwrap().clone(), vec![]);
     for (name, _) in attached {
-        if agent_branch(bases_of(lake, &name).await.as_ref()) {
+        if scope.branch() != Some(name.as_str()) && agent_branch(bases_of(lake, &name).await.as_ref()) {
             agents.push(name);
         }
     }
