@@ -2970,13 +2970,18 @@ def clients():
     py_refused = [_raises_text(lambda m=m: admin.at(**m)) for m in ({"version": "x"}, {"version": 2.5}, {"offset": -1})]
     js_index = "file://" + os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "js", "index.js"))
     js_code = "import { atQuery } from " + json.dumps(js_index) + "; const out = []; " \
-        "for (const m of [{ offset: 30 }, { version: 5 }, { version: 'x' }, { version: 2.5 }, { offset: -1 }]) { try { out.push(atQuery('SELECT 1', m).split('AT (')[1]); } catch (e) { out.push('refused: ' + e.message); } } " \
+        "for (const m of [{ offset: 30 }, { version: 5 }, { offset: 1e21 }, { version: 9007199254740993n }, { version: 'x' }, { version: 2.5 }, { offset: -1 }]) { try { out.push(atQuery('SELECT 1', m).split('AT (')[1]); } catch (e) { out.push('refused: ' + e.message); } } " \
         "console.log(JSON.stringify(out));"
     ran = subprocess.run(["node", "--input-type=module", "-e", js_code], capture_output=True, text=True, timeout=60) if shutil.which("node") else None
     js_said = json.loads(ran.stdout.strip().splitlines()[-1]) if ran and ran.returncode == 0 and ran.stdout.strip() else None
     checks["db.at: an offset is written as seconds back, and a version that is no whole number or an offset below 0 is refused, in Python and in JS (12-05 audit M10)"] = \
         all("version is a whole number" in t for t in py_refused[:2]) and "offset is seconds back" in py_refused[2] \
-        and bool(js_said) and js_said[:2] == ["OFFSET => -30) AS q", "VERSION => 5) AS q"] and all(t.startswith("refused: at(): ") for t in js_said[2:])
+        and bool(js_said) and js_said[:2] == ["OFFSET => -30) AS q", "VERSION => 5) AS q"] and all(t.startswith("refused: at(): ") for t in js_said[4:])
+    # (in digits however big: never `1e+21`, nor a version past 2^53 rounded, 12-06 audit L3)
+    from pondra.client import _at_clause
+    checks["db.at: a huge offset and a version past 2^53 are written in their digits, in Python and in JS (12-06 audit L3)"] = \
+        bool(js_said) and js_said[2:4] == ["OFFSET => -1000000000000000000000) AS q", "VERSION => 9007199254740993) AS q"] \
+        and [_at_clause(offset=1e21), _at_clause(version=9007199254740993), _at_clause(version="9007199254740993")] == ["OFFSET => -1000000000000000000000", "VERSION => 9007199254740993", "VERSION => 9007199254740993"]
     if not checks["db.at: an offset is written as seconds back, and a version that is no whole number or an offset below 0 is refused, in Python and in JS (12-05 audit M10)"]:
         print("db.at:", back, py_refused, js_said, ran and ran.stderr[-300:])
     a.kill(); b.kill()
@@ -9472,6 +9477,22 @@ def across():
         theirs == twin == [{"id": 1, "v": "a!"}, {"id": 2, "v": "B"}, {"id": 3, "v": "C"}, {"id": 5, "v": "e"}, {"id": 6, "v": "f"}]
     again = q(steps[0].format(t="b.t", fix="", src="", drop=""), h=h, job="across-0")
     checks["a retried job applies once"] = again.get("duplicate") is True and sql(A.port + 2, "SELECT v FROM t WHERE id = 1") == [{"v": "a!"}]
+    # POST /insert names its table as SQL does (12-06): another lake's (b.t) is written there, through its leader, its job once;
+    # public.src is this lake's src; a schema this lake doesn't have is refused. Each was a table made here under the name as
+    # sent before (b.t's hid that lake's t from SQL here)
+    ins = lambda name, body, job: call(A.port + 1, "POST", f"/insert/{name}?job={job}", body.encode(), headers={"x-pondra-owner": owner})
+    there = [ins("b.t", "SELECT 7 AS id, 'g' AS v", "across-insert-1"), ins("b.t", "SELECT 7 AS id, 'g' AS v", "across-insert-1")]
+    stray = lambda schema: q(f"SELECT count(*) AS n FROM pondra.tables WHERE lake <> 'b' AND schema = '{schema}'", A.port) == [{"n": 0}]
+    checks["POST /insert/b.t from a follower writes that lake's t, its job once, and makes no table here"] = \
+        sql(A.port + 2, "SELECT count(*) AS n FROM t WHERE id = 7") == [{"n": 1}] and there[1].get("duplicate") is True and stray("b")
+    ins("public.src", "SELECT 9 AS id, 'z' AS v", "across-insert-2")
+    checks["POST /insert/public.src writes src: no second table"] = q("SELECT count(*) AS n FROM src", A.port) == [{"n": 3}] \
+        and q("SELECT count(*) AS n FROM pondra.tables WHERE name = 'src' AND lake <> 'b'", A.port) == [{"n": 1}]
+    try:
+        nosuch = ins("nosuch.v", "SELECT 1 AS id", "across-insert-3")
+    except RuntimeError as e:
+        nosuch = str(e)
+    checks["POST /insert/nosuch.v is refused, naming the schema, and makes no table"] = "no schema nosuch" in str(nosuch) and stray("nosuch")
     b.kill()
     idle = call(A.port + 1, "POST", "/sql", b"UPDATE b.t SET v = 'idle' WHERE id = 6", timeout=180, headers={"x-pondra-owner": owner})  # (once its leader's lease lapses)
     seen = until(lambda: q("SELECT v FROM b.t WHERE id = 6", A.port), [{"v": "idle"}], 30)  # (another node: once it reads that lake's catalog again)
@@ -9480,7 +9501,7 @@ def across():
     ok = all(checks.values())
     print(json.dumps({"across": checks, "ok": ok}, indent=1))
     if not ok:
-        print(outs, theirs, twin, again, idle)
+        print(outs, theirs, twin, again, idle, there, nosuch)
         sys.exit(1)
     return f"across: changes to an attached lake from any node: all {len(checks)} checks pass"
 
@@ -14421,13 +14442,14 @@ def agent_branch():
         except Exception as e:
             info["exceptions"].append(f"to main by name: {e}"[:300])
 
-        # 8: the row doors write its branch too (step 6 piece 6d-2): HTTP /append, Flight DoPut and COPY FROM STDIN place `t` by
+        # 8: the row doors write its branch too (step 6 piece 6d-2): HTTP /append and /insert, Flight DoPut and COPY FROM STDIN place `t` by
         # its path, as SQL does, and the rows go to its branch's leader; Kafka's topics are this database's, so a produce is refused
         try:
             before = xs(bot)
             s8, b8 = raw(bot, '{"x": 30}\n', path="/append/t?producer=bot&seq=1")
             k8 = produce({"x": 40})
             d8 = put_t(bot)
+            i8 = raw(bot, "SELECT 80 AS x", path="/insert/t?job=bot-insert-1")
             copy8 = "accepted"
             pc = None
             try:
@@ -14453,18 +14475,29 @@ def agent_branch():
             except psycopg.Error as e:
                 tx8 = f"{e.sqlstate} {e}"
             after = xs(bot)
-            info["row_doors"] = {"append": [s8, b8[:300]], "kafka": k8, "doput": d8[:300], "copy": copy8[:300], "in_txn": [tx8[:300], notes8], "branch": [before, after]}
+            info["row_doors"] = {"append": [s8, b8[:300]], "kafka": k8, "doput": d8[:300], "insert": [i8[0], i8[1][:300]], "copy": copy8[:300], "in_txn": [tx8[:300], notes8], "branch": [before, after]}
             checks["as bot in a transaction, COPY t FROM STDIN and INSERT INTO t VALUES (70) each run at once, with a notice that ROLLBACK won't undo it"] = \
                 tx8 == "accepted" and sum("ran at once" in n and "ROLLBACK won't undo it" in n for n in notes8) == 2
             checks["POST /append/t as bot answers 200: its row goes to its branch"] = s8 == 200
             checks["a Kafka produce to topic t as bot (SASL PLAIN) is refused, not acked: a topic is this database's table"] = k8 != "ok"
             checks["a Flight DoPut into t as bot answers ok: its row goes to its branch"] = d8 == "ok"
             checks["COPY t FROM STDIN as bot over Postgres (autocommit) is taken: its row goes to its branch"] = copy8 == "accepted"
-            checks["its branch's t gains 30 (/append), 40 (DoPut), 50 (COPY), 60 and 70 (in the transaction ROLLBACK ended), once each, and nothing from Kafka"] = \
-                isinstance(before, list) and isinstance(after, list) and sorted(after) == sorted(before + [30, 40, 50, 60, 70])
+            checks["POST /insert/t as bot answers 200: its row goes to its branch (12-06 audit L8)"] = i8[0] == 200
+            checks["its branch's t gains 30 (/append), 40 (DoPut), 50 (COPY), 60 and 70 (in the transaction ROLLBACK ended), 80 (/insert), once each, and nothing from Kafka"] = \
+                isinstance(before, list) and isinstance(after, list) and sorted(after) == sorted(before + [30, 40, 50, 60, 70, 80])
             checks["after the row doors, main's t still reads {1}"] = xs(boss) == [1]
         except Exception as e:
             info["exceptions"].append(f"row doors: {e}"[:300])
+
+        # 8b (12-06 audit L9): its own branch is listed to it, and its names are its branch's there, as SQL places them; a
+        # superuser's stay this database's, the branch left out
+        try:
+            d8b = {who: as_(auth, "SELECT DISTINCT lake FROM pondra.describe('t')") for who, auth in (("bot", bot), ("boss", boss))}
+            info["describe_t"] = d8b
+            checks["as bot, pondra.describe('t') describes its branch's t (bot_agent), as SQL reads t there; a superuser's is this database's"] = \
+                d8b["bot"] == [{"lake": "bot_agent"}] and isinstance(d8b["boss"], list) and len(d8b["boss"]) == 1 and d8b["boss"] != d8b["bot"]
+        except Exception as e:
+            info["exceptions"].append(f"describe: {e}"[:300])
 
         # 9-10: a table bot holds no grant on is unseen; READ ONLY beside WRITES TO BRANCH wins
         try:
@@ -14543,20 +14576,22 @@ def agent_branch():
             info["branch_went"] = went
             checks["bot's Postgres session, its branch dropped under it, is refused 3D000 saying its branch isn't attached, not read in main"] = \
                 went is not None and went[0] == "3D000" and "isn't attached here" in went[1]
-            exp = as_(boss, "ALTER ROLE agent WRITES TO BRANCH EXPIRING '3 seconds'")
+            exp = as_(boss, "ALTER ROLE agent WRITES TO BRANCH EXPIRING '10 seconds'")
             ins13 = as_(bot, "INSERT INTO t VALUES (8)")
             on13 = xs(bot)
-            # (kept from its last use, 12-05 audit M2: read each 2 s, past twice its 3 s, it keeps its 8)
+            # (kept from its last use, 12-05 audit M2: read each 3 s for 15 s, past its 10 s, it keeps its 8. A sign-in renews
+            # it once half its span is gone, so each read finds 4 s left at least: 3 s read each 2 s left 1, which a loaded
+            # runner's slow read went past, 12-06 #1312)
             kept13 = []
-            for _ in range(3):
-                time.sleep(2)
+            for _ in range(5):
+                time.sleep(3)
                 kept13.append(xs(bot))
             gone = until(lambda: "bot_agent" in branches(), False, 30)
             fresh = xs(bot)
             back = "bot_agent" in branches()
             info["expiring"] = {"alter": exp, "insert": ins13, "on_branch": on13, "kept": kept13, "gone": gone is False, "fresh": fresh, "listed_again": back}
-            checks["EXPIRING '3 seconds': bot's INSERT of 8 lands on its branch, which reads {1, 8}"] = not str(ins13).startswith("ERROR") and on13 == [1, 8]
-            checks["EXPIRING counts from its last use: bot's reads each 2 s for 6 s keep its branch, each reading {1, 8}"] = kept13 == [[1, 8]] * 3
+            checks["EXPIRING '10 seconds': bot's INSERT of 8 lands on its branch, which reads {1, 8}"] = not str(ins13).startswith("ERROR") and on13 == [1, 8]
+            checks["EXPIRING counts from its last use: bot's reads each 3 s for 15 s keep its branch, each reading {1, 8}"] = kept13 == [[1, 8]] * 5
             checks["EXPIRING: bot_agent is no longer listed by pondra.databases within 30 s of expiring"] = gone is False
             checks["EXPIRING: bot's next SELECT reads a fresh branch of main, {1}, and bot_agent is listed again"] = fresh == [1] and back
         except Exception as e:
@@ -18755,10 +18790,11 @@ def begin():
     except pondra.PondraError as e:
         py_at = e.position
     stood_info = [places, py_at]
-    checks["…and where a syntax or planning error stood (x-pondra-position, PondraError.position), in the text as sent"] = places == {
+    want_at = {
         "SELEC 1": "1", "SELECT 1 FORM accounts": "15", "SELECT 1;\nSELECT 2 3": "20", "SELECT (1": "10", "SELECT nope FROM accounts": "8",
         "FROM accounts SELECT nope": "22", "SELECT 1/0": None, "SELECT 1;\nSELECT nope FROM accounts": "18", "-- é\nSELECT 1; SELECT nope FROM accounts": "23",
-        "BEGIN; SELECT nope FROM accounts; COMMIT": "15", "SELECT 1; FROM accounts SELECT nope": "32", "DO LANGUAGE sql $$ SELECT nope FROM accounts $$": None} and py_at == 15
+        "BEGIN; SELECT nope FROM accounts; COMMIT": "15", "SELECT 1; FROM accounts SELECT nope": "32", "DO LANGUAGE sql $$ SELECT nope FROM accounts $$": None}
+    checks["…and where a syntax or planning error stood (x-pondra-position, PondraError.position), in the text as sent"] = places == want_at and py_at == 15
     # …and where the door or the front changed the statement only as a tree, at the place its own name stands: a view read
     # (the expander puts its query in), a session's search path (the door writes `public.accounts`), and a script's
     # statement in that session; where a text pass changed the text first (`AT (VERSION => …)`), nowhere (E1)
@@ -18776,6 +18812,26 @@ def begin():
     stood_info.append(trees)
     checks["…and where the door or the front changed it only as a tree (a view, a search path), at its name; a text pass, nowhere"] = trees == {
         "view": "8", "path": "8", "path script": "18", "path table": "15", "text pass": None}
+    # …and at the Postgres port, as Postgres's P (psycopg's diag.statement_position, psql's caret): the same spots, a
+    # statement's counted from the start of the query it came in (the port splits a script itself); none for a query
+    # with values bound in (the extended protocol's, which the port still writes into its text: E1)
+    def pg_stood(stmt, setup=None, values=None):
+        with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake", autocommit=True) as c:
+            if setup:
+                c.execute(setup)
+            try:
+                c.execute(stmt, values)
+            except psycopg.Error as e:
+                return None if e.diag.statement_position is None else str(e.diag.statement_position)
+        return "no error"
+    pg_places = {s: pg_stood(s) for s in places}
+    pg_trees = {"view": pg_stood("SELECT nope FROM e1_accounts"), "path": pg_stood("SELECT nope FROM accounts", "SET search_path = public"),
+                "path script": pg_stood("SELECT 1; SELECT nope FROM accounts", "SET search_path = public"),
+                "text pass": pg_stood("SELECT nope FROM accounts AT (VERSION => 1)"), "bound": pg_stood("SELECT nope FROM accounts WHERE id = %s", values=(7,))}
+    caret = subprocess.run(["psql", f"host=127.0.0.1 port={pga} user=u dbname=lake", "-X", "-c", "SELECT 1; SELECT nope FROM accounts"], capture_output=True, text=True, timeout=60)
+    stood_info.append({"pg": pg_places, "pg trees": pg_trees, "psql": caret.stderr[-300:]})
+    checks["…and at the Postgres port, as Postgres's P: psycopg's statement_position, psql's LINE and caret, a script's from its start"] = pg_places == want_at and pg_trees == {"view": "8", "path": "8", "path script": "18", "text pass": None, "bound": None} and \
+        "LINE 1: SELECT 1; SELECT nope FROM accounts\n" + " " * 25 + "^" in caret.stderr
     with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
         status = [c.info.transaction_status.name]
         c.execute("SELECT 1")
@@ -23427,9 +23483,9 @@ def vectors():
 
 
 def remembered():
-    """The Postgres port answers a repeated query as HTTP does (`App::remembers`): the same text at the same
-    catalog version, from any connection, runs once (`pondra_queries_total`), and a commit makes the next one
-    run again with the new rows. Never what may answer otherwise: a transaction's reads (its own writes), now(),
+    """The Postgres port answers a repeated query as HTTP does (`App::remembers`): the same text, while nothing it reads
+    has changed, from any connection, runs once (`pondra_queries_total`), and a commit to a table it reads makes the next
+    one run again with the new rows. Never what may answer otherwise: a transaction's reads (its own writes), now(),
     random(), a temporary table, a session with a DataFusion setting. A user granted some tables has its answers
     remembered under what it may read: it is told a table another user's remembered answer read isn't there (it holds
     no privilege on it), a user granted fewer columns is refused, a REVOKE is another key; and its key lookups are answered of the columns it may
@@ -23471,6 +23527,15 @@ def remembered():
     before = ran()
     after = b.execute(Q).fetchall()
     checks["after a commit the next ask runs again, with the new row, as HTTP answers it"] = ran() - before == 1 and after[0][0] == 335 and q(Q) == [{"n": 335, "s": after[0][1]}]
+
+    # 2a. A commit to another table keeps the answer: nothing it reads has changed, so nothing runs (sqlp1205/R1).
+    q("CREATE TABLE r_u (id BIGINT)")
+    q("INSERT INTO r_u VALUES (1)")
+    time.sleep(0.3)  # (the audit log's line, 50 ms after the DDL: a commit no read sees)
+    before = ran()
+    kept = [c.execute(Q).fetchall() for c in (a, b)]
+    info["a commit to another table: runs"] = ran() - before
+    checks["a commit to another table keeps the answer: no run, the same answer as before it"] = ran() - before == 0 and kept == [after, after]
 
     # 2b. One results cache for every door: an answer HTTP's Arrow kept is the port's, and the port's is HTTP's Arrow's.
     Q2, Q3 = "SELECT count(*) AS n FROM r_t WHERE id % 3 = 2", "SELECT count(*) AS n FROM r_t WHERE id % 3 = 0"

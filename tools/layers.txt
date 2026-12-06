@@ -131,6 +131,7 @@ duck_names engine
 redirect engine
 diff_steps engine
 divide engine
+duck_scalars engine
 duck_text engine
 eager engine
 engine engine
@@ -170,6 +171,8 @@ kept engine
 refusals engine
 lateral engine
 lateral_join engine
+tried engine
+list_reduce engine
 late_rows engine
 layout engine
 learned engine
@@ -233,6 +236,7 @@ top engine
 txn engine
 types engine
 undrop engine
+unnest_deep engine
 users engine
 vars engine
 versions engine

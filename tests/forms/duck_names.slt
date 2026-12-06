@@ -1,7 +1,7 @@
 # DuckDB's scalar names that Pondra has under others or not at all (duck_names.rs, and dialect_fns.rs's rewrites), each
 # record DuckDB 2.0's answer for the call, on every form. Timestamps are CAST to VARCHAR, as timestamps.slt's are.
 
-# list_unique and array_unique count the distinct values that aren't NULL (a BIGINT); a NULL list is NULL
+# list_unique and array_unique count the distinct values that aren't NULL (a UBIGINT, as DuckDB's); a NULL list is NULL
 query II
 SELECT list_unique([1, 1, NULL, -3, 1, 5]), array_unique([1, 1, 2])
 ----
@@ -189,3 +189,13 @@ SELECT equi_width_bins(10, 0, 3, true)
 
 statement error 22023
 SELECT equi_width_bins(0, 10, 2000000, false)
+
+# equi_width_bins of DATEs (a list of DATEs) and TIMESTAMPs: even bins in whole microseconds; DuckDB's nice rounding of
+# moments is refused by name
+query BBBB
+SELECT equi_width_bins(TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-02', 2, false)[1] = TIMESTAMP '2024-01-01 12:00:00', equi_width_bins(TIMESTAMP '2024-01-01 00:00:07', TIMESTAMP '2024-01-03 05:00:00', 3, false)[1] = TIMESTAMP '2024-01-01 17:40:04.666666', equi_width_bins(DATE '2024-01-01', DATE '2024-03-02', 4, false)[1] = DATE '2024-01-16', equi_width_bins(DATE '2024-01-01', DATE '2024-03-02', 4, false)[4] = DATE '2024-03-02'
+----
+true true true true
+
+statement error 0A000 rounds the bounds
+SELECT equi_width_bins(DATE '2024-01-01', DATE '2024-03-02', 4, true)

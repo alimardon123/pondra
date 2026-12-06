@@ -24,7 +24,7 @@ pub struct How<'a> {
     pub after: Option<u64>,      // read-your-writes: first wait until this node has seen segment `after` (from an ack)
     pub stale: Option<Duration>, // accept a cached result up to this old (see `Results`)
     pub read: Option<bool>,      // phase 1: Some(whether the door's own language read changed the text: the Postgres door reads its session's); None: `run_in` reads it (H2)
-    pub placed: bool,            // its names placed by the session's search path already, or no path to place them by (the Postgres door's: `point_first` may look it up without asking, Q4)
+    pub placed: bool,            // its names placed by the session's search path already, or no path to place them by (the Postgres door's: `point_first` and `point_in_txn` may look it up without asking, Q4)
 }
 
 impl How<'_> {
@@ -50,10 +50,10 @@ pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'
 
 /// A statement a door answers, answered once its writes are in the bucket when its session asked for durable acks (`SET
 /// ack = 'durable'`), not once the nodes the node's `--ack` counts hold them: a write, a prepared one at its EXECUTE, one
-/// in a transaction at its COMMIT (`durably`). Every door calls it where it answers a statement: `run` (HTTP, MCP,
-/// Flight's statements) and the Postgres door's every statement; its COPY and Flight's EndTransaction call `durably`.
+/// in a transaction at its COMMIT (`durably`). `run` calls it for every door's statement (HTTP's, MCP's, Flight's, the
+/// Postgres door's: 3c-2); the Postgres door's COPY and Flight's EndTransaction call `durably`.
 /// (12-02 audit H4: the Postgres door answered its writes, COMMIT and COPY without it, so two nodes lost could lose one.)
-pub(crate) async fn acked(app: &App, sql: &str) -> Result<()> {
+async fn acked(app: &App, sql: &str) -> Result<()> {
     if crate::set::durable() && (is_write(sql) || crate::set::executed(sql).is_some_and(|run| is_write(&run))) {
         durably(app).await?;
     }
@@ -165,7 +165,7 @@ async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, 
 }
 
 /// One statement sent alone (`single_statement`), run as the script runner would run it but without it, its front
-/// expanded once (`front_of`): a transaction's word as it was sent, from its first word (`routines::one`); a plain read through the plain
+/// expanded once (`front_of`): a transaction's word as it was sent, from its first word (`routines::one`); in a transaction, a key lookup ahead of the front (`point_in_txn`); a plain read through the plain
 /// path, outside a transaction audited as sent with its remembered answer (`query`), in one as the transaction takes a
 /// statement (`routines::guarded`): a locking read's rows (`txn::locked_read`), else `query` (a transaction's reads
 /// run here: `App::here_only_for`); any other statement as a script's statement is, under its text as sent
@@ -178,6 +178,12 @@ async fn one_statement(app: &App, sql: &str, how: &How<'_>, who: &Who, takes: Ta
         crate::dialect_stmts::refused(sql)?; // (as `routines::script` refuses another database's statement)
         let answer = routines::one_boxed(app, crate::text::first_word(&sent), who.clone(), job()).await?;
         return Ok(Some(Ran::Script(answer.whole().await?)));
+    }
+    // (S1: a key lookup in a transaction, ahead of the front; its words tested first, so no other statement makes its future)
+    if may_point_in_txn(app, &sent, how, takes) {
+        if let Some(answer) = point_in_txn(app, &sent, how, who, takes).await? {
+            return Ok(Some(Ran::Plain(answer)));
+        }
     }
     let Some(one) = front_of(app, &sent, &who.scope).await? else { return Ok(None) };
     let plain = plain_statement(&one.text);
@@ -394,11 +400,20 @@ pub(crate) fn single_statement(sql: &str) -> Option<String> {
     (crate::vars::change(sql).is_none() && !crate::script::is(sql)).then(|| one.clone())
 }
 
+/// Does `one` begin with INSERT, UPDATE, DELETE or MERGE (past a comment)? It writes rows, so it is no plain read:
+/// `plain_statement` says so before `write::parse`, which `routines::one_of` asks once more (one `Stmt` built a write,
+/// S2). The first word only, nothing allocated.
+fn writes_rows(one: &str) -> bool {
+    let word = crate::text::first_word(one).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
+    ["insert", "update", "delete", "merge"].iter().any(|w| word.eq_ignore_ascii_case(w))
+}
+
 /// The second half, on the statement once its `$name`s and functions are expanded: none of a checkpoint, a procedure's
-/// CALL, a write, transaction control, a setting, a cursor's statement or several statements. Such a statement is answered from a read, and a
-/// `pondra sql` process leaves it to a guest that reads (`node::Guest::Reads`).
+/// CALL, a write (a write of rows by its first word: `writes_rows`), transaction control, a setting, a cursor's statement
+/// or several statements. Such a statement is answered from a read, and a `pondra sql` process leaves it to a guest that
+/// reads (`node::Guest::Reads`).
 pub(crate) fn plain_statement(one: &str) -> bool {
-    !crate::write::checkpoint(one) && !routines::runs_procedure(one) && crate::write::parse(one).is_none() && !routines::several(one) && crate::text::control(one).is_none() && !crate::set::is(one) && crate::with_writes::of(one).is_none() && crate::cursors::of(one).is_none()
+    !writes_rows(one) && !crate::write::checkpoint(one) && !routines::runs_procedure(one) && crate::write::parse(one).is_none() && !routines::several(one) && crate::text::control(one).is_none() && !crate::set::is(one) && crate::with_writes::of(one).is_none() && crate::cursors::of(one).is_none()
 }
 
 /// Does `sql` only read, as `pondra sql` asks it: one plain statement (`single_statement`, `plain_statement`), or an
@@ -411,8 +426,7 @@ pub(crate) fn reads_only(sql: &str) -> bool {
 /// A key lookup sent as SQL (`serve::Point`), answered ahead of the front, a plan and a script: its parameters bound from
 /// the request (a prepared point plan, worked out once for its text whatever values it is sent with), audited as sent.
 /// Only where nothing the front writes in could change what it reads, and its door takes JSON or the Postgres door's rows (`takes_point`): no search path of the
-/// session's (`path.rs`) unless its door placed the text's names by it, or found none, already (`How::placed`: the Postgres door's, Q4), no temporary table, no client's tables or frames, no transaction (in one, `routines::one` asks
-/// `lookup`). A text the front makes a lookup still is one, after it (`query`). L2's numbers, 12-02: a lookup sent with
+/// session's (`path.rs`) unless its door placed the text's names by it, or found none, already (`How::placed`: the Postgres door's, Q4), no temporary table, no client's tables or frames, no transaction (in one: `point_in_txn`, inside the transaction's guard). A text the front makes a lookup still is one, after it (`query`). L2's numbers, 12-02: a lookup sent with
 /// its key as a parameter took the script's path (2.9 ms to 5.6 at p50, 16 while writes landed), one sent as a literal
 /// the front's (3.4 ms where `/lookup` took 2.9).
 async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>, placed: bool) -> Result<Option<crate::answer::Answer>> {
@@ -423,9 +437,7 @@ async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>, plac
     let Some(l) = lookup(&app.lake, sent, &req.params, &who.scope).await? else { return Ok(None) };
     crate::query::mark("a key lookup");
     let Some(row) = audit::statement(app, who.by.as_ref(), sent, l.row(&app.lake)).await? else { return Ok(None) };
-    crate::chosen::note(|| "a key lookup".into());
-    crate::metrics::add(&app.lake.node.metrics.begun, 1); // (the foreground the pacer watches: `pace::slice`)
-    Ok(Some(point_answer(takes, row)?))
+    Ok(Some(pointed(app, takes, row, "a key lookup")?))
 }
 
 /// A key lookup's row as `takes` takes an answer (phase 0): written as JSON, or for the Postgres door (`KeptRows`) the
@@ -437,8 +449,46 @@ fn point_answer(takes: Takes<'_>, row: RecordBatch) -> Result<crate::answer::Ans
     })
 }
 
+/// A key lookup's row, answered (phase 0): noted as the plan chosen (`why`), counted as the foreground the pacer watches
+/// (`pace::slice`), as `takes` takes it (`point_answer`). `point_first`, `point_in_txn` and `query` answer one so.
+fn pointed(app: &App, takes: Takes<'_>, row: RecordBatch, why: &'static str) -> Result<crate::answer::Answer> {
+    crate::chosen::note(|| why.into());
+    crate::metrics::add(&app.lake.node.metrics.begun, 1);
+    point_answer(takes, row)
+}
+
+/// Might `sent` be a key lookup in a transaction (`point_in_txn`)? Its words only, before any future is made: a SELECT
+/// (`serve::point` reads no other; `lookup` gates a transaction for any text), no `$name` (the front binds it), a door that
+/// takes a point, a transaction open, its names placed or no path to place them by.
+fn may_point_in_txn(app: &App, sent: &str, how: &How<'_>, takes: Takes<'_>) -> bool {
+    let text = sent.trim_start();
+    text.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")) && !text.contains('$') && takes.takes_point() && crate::txn::open() && (how.placed || crate::path::current(&app.lake).is_none())
+}
+
+/// A key lookup in a transaction (phase 0, ADR-036 §6), as `point_first` is one outside: ahead of the front, the classes
+/// and a plan, its row as the transaction has it (`lookup`: its own write, else its snapshot's), taken as the transaction
+/// takes a statement (`routines::guarded`: gated, busy, audited as sent, a failure fails it). Its row changed since the
+/// snapshot: planned as the plain path plans it. None: no key lookup (`one_statement` goes on).
+async fn point_in_txn(app: &App, sent: &str, how: &How<'_>, who: &Who, takes: Takes<'_>) -> Result<Option<Option<crate::answer::Answer>>> {
+    let Some(l) = lookup(&app.lake, sent, &HashMap::new(), &who.scope).await? else { return Ok(None) };
+    crate::query::mark("a key lookup");
+    // (the row and its fallback in one guard: HTTP has no audit around this, so two would log twice. Boxed where made, as
+    // each of the guard's layers holds the future it takes: inline, it made `one_statement`'s future 14 KB, not 7)
+    let read = routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), sent, Box::pin(async {
+        match l.row(&app.lake).await? {
+            Some(row) => Ok(Some(pointed(app, takes, row, "a key lookup")?)),
+            // (its row changed since the snapshot: planned as the plain path plans it; boxed, as rare and large)
+            None => Box::pin(async {
+                let one = front_of(app, sent, &who.scope).await?.unwrap_or_else(|| crate::front::Expanded::of_text(sent.to_string()));
+                query(app, &one, how, who.files, &who.scope, takes).await
+            }).await,
+        }
+    }));
+    Ok(Some(read.await?))
+}
+
 /// Phase 0 (ADR-036 §6): `sql` as a key lookup, answered with no planning, the same at every door and for every caller
-/// (`point_first`, `query`, `routines::one`, the Postgres door): recognized here, read by `Lookup::row`. In a transaction,
+/// (`point_first`, `point_in_txn`, `query`, `routines::one`): recognized here, read by `Lookup::row`. In a transaction,
 /// the row as it has it (`txn::lookup_row`; a failed one's statements are SQL's, which refuses them); outside one, the lake's
 /// newest, its key's parameters from `params` (`Point::key_by`). Of what `scope` may read (`serve::point`). None: SQL
 /// answers it. `sql`'s names are as the session's search path places them: a caller that hasn't placed them asks only
@@ -565,17 +615,15 @@ pub(crate) fn refused(sql: &str) -> Option<anyhow::Error> {
     })
 }
 
-/// Step 2's inside, on a statement already expanded (`run` makes it, inside `audit::statement`; the Postgres door's query,
-/// inside its own: `pg::caught`): the key lookup, the remembered answer or the run, on the front's `Expanded` (its text is
-/// the key and what is audited).
+/// Step 2's inside, on a statement already expanded (`run` makes it, inside `audit::statement`, or in a transaction inside
+/// `routines::guarded`; the Postgres door's COPY TO, inside `pg::Backend::guarded`): the key lookup, the remembered answer
+/// or the run, on the front's `Expanded` (its text is the key and what is audited).
 pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'_>, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let one = front.text.as_str();
     if takes.takes_point() && !crate::temp::mentioned(one) {
         if let Some(l) = lookup(&app.lake, one, &HashMap::new(), scope).await? {
             if let Some(row) = l.row(&app.lake).await? {
-                crate::chosen::note(|| "a key lookup, as the front wrote it".into());
-                crate::metrics::add(&app.lake.node.metrics.begun, 1); // (the foreground the pacer watches: `pace::slice`)
-                return Ok(Some(point_answer(takes, row)?)); // a key lookup: no planning (phase 0)
+                return Ok(Some(pointed(app, takes, row, "a key lookup, as the front wrote it")?)); // a key lookup: no planning (phase 0)
             }
         }
     }
@@ -814,11 +862,11 @@ mod tests {
     }
 
     /// Only `run` starts SQL from its start (step 8): a script's and a statement's way in (`routines::script`,
-    /// `routines::one`) are run's own, a script's statements' (script.rs) and Postgres's until its door moves onto `run`
-    /// (step 10). A new door or a runner inside the node calls `run`, or `run_rows`.
+    /// `routines::one`) are run's own and a script's statements' (script.rs); the Postgres door's are `run`'s since step 10
+    /// (3c-2). A new door or a runner inside the node calls `run`, or `run_rows`.
     #[test]
     fn only_run_starts_sql() {
-        let allowed = ["statement.rs", "routines.rs", "script.rs", "pg.rs"];
+        let allowed = ["statement.rs", "routines.rs", "script.rs"];
         let starts = regex::Regex::new(r"routines::(?:script|one)\s*\(").unwrap();
         let (mut found, mut dirs) = (vec![], vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))]);
         while let Some(dir) = dirs.pop() {
@@ -947,5 +995,23 @@ mod tests {
             assert!(!super::plain_statement(sql) && !super::is_write(sql), "{sql}");
         }
         assert!(super::plain_statement("SELECT 1") && !super::is_write("SELECT 1"));
+    }
+
+    /// A write of rows is no plain read by its first word, before anything parses it (S2: `one_of` parses it once); a
+    /// read, and a word that only starts like one, stay as they were.
+    #[test]
+    fn a_write_of_rows_is_no_plain_query_unparsed() {
+        for sql in ["UPDATE pgbench_accounts SET abalance = abalance + 1 WHERE aid = 7", "/* c */ insert into t values (1)", "DELETE FROM t WHERE a = 1",
+                    "MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE", "update t set a = 1"] {
+            crate::context::sync_scope(|| {
+                assert!(!super::plain_statement(sql), "{sql}");
+                assert!(crate::context::already(sql).is_none(), "{sql}: parsed to be classed");
+            });
+            assert!(super::is_write(sql) && !super::reads_only(sql), "{sql}");
+        }
+        assert!(super::plain_statement("SELECT abalance FROM pgbench_accounts WHERE aid = 7"));
+        for sql in ["WITH m AS (DELETE FROM t RETURNING *) SELECT * FROM m", "SELECT updated FROM t", "insertion", ""] {
+            assert!(!super::writes_rows(sql), "{sql}");
+        }
     }
 }

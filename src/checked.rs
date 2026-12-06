@@ -398,8 +398,8 @@ impl ScalarUDFImpl for Overflowed {
 }
 
 /// `sum`, a sum (DataFusion's, or `fsum`'s, which adds DOUBLEs as DataFusion's adds the rest), named `name`, with a
-/// BIGINT's sum checked: past its range it refuses (22003) in `words`, where DataFusion's wraps round. A DOUBLE's, a
-/// DECIMAL's, an interval's and `sum(DISTINCT …)` are `sum`'s own.
+/// BIGINT's sum checked, `sum(DISTINCT …)`'s too: past its range it refuses (22003) in `words`, where DataFusion's wraps
+/// round. A DOUBLE's, a DECIMAL's and an interval's are `sum`'s own.
 pub fn sum(name: &'static str, words: &'static str, sum: AggregateUDF) -> AggregateUDF {
     AggregateUDF::new_from_impl(CheckedSum { name, words, sum })
 }
@@ -415,6 +415,11 @@ impl CheckedSum {
     /// Whether a sum of this type is checked here: a BIGINT's (each signed integer is summed as one).
     fn checked(args: &AccumulatorArgs) -> bool {
         !args.is_distinct && args.return_field.data_type() == &DataType::Int64
+    }
+    /// Whether a `sum(DISTINCT …)` is checked here (`Distinct`): a BIGINT's. A lone one is planned as a sum over a GROUP
+    /// BY (`Total`); this is one beside another DISTINCT, or in a window's frame. (Its state is DataFusion's: the values.)
+    fn distinct(args: &AccumulatorArgs) -> bool {
+        args.is_distinct && args.return_field.data_type() == &DataType::Int64
     }
 }
 
@@ -440,6 +445,7 @@ impl AggregateUDFImpl for CheckedSum {
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         match Self::checked(&args) {
             true => Ok(Box::new(Total { words: self.words, ..Default::default() })),
+            false if Self::distinct(&args) => Ok(Box::new(Distinct { words: self.words, ..Default::default() })),
             false => self.sum.inner().accumulator(args),
         }
     }
@@ -455,6 +461,7 @@ impl AggregateUDFImpl for CheckedSum {
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         match Self::checked(&args) {
             true => Ok(Box::new(Total { words: self.words, ..Default::default() })),
+            false if Self::distinct(&args) => Ok(Box::new(Distinct { words: self.words, ..Default::default() })),
             false => self.sum.inner().create_sliding_accumulator(args),
         }
     }
@@ -547,6 +554,62 @@ impl Accumulator for Total {
     }
     fn size(&self) -> usize {
         size_of::<Self>()
+    }
+}
+
+/// A `sum(DISTINCT …)` of BIGINTs (one, or a window's frame): each distinct value with how many rows hold it, so a row
+/// leaving the frame takes its value out only with its last, and their sum in 128 bits as `Total`'s.
+#[derive(Debug, Default)]
+struct Distinct {
+    words: &'static str,
+    held: std::collections::HashMap<i64, usize>,
+    sum: i128,
+}
+
+impl Accumulator for Distinct {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for x in values[0].as_primitive::<Int64Type>().iter().flatten() {
+            let n = self.held.entry(x).or_default();
+            if *n == 0 {
+                self.sum += i128::from(x);
+            }
+            *n += 1;
+        }
+        Ok(())
+    }
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        for values in states[0].as_list::<i32>().iter().flatten() {
+            self.update_batch(&[values])?; // (another part's distinct values: a row each)
+        }
+        Ok(())
+    }
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for x in values[0].as_primitive::<Int64Type>().iter().flatten() {
+            if let std::collections::hash_map::Entry::Occupied(mut n) = self.held.entry(x) {
+                *n.get_mut() -= 1;
+                if *n.get() == 0 {
+                    n.remove();
+                    self.sum -= i128::from(x);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        let values: Vec<ScalarValue> = self.held.keys().map(|x| ScalarValue::Int64(Some(*x))).collect();
+        Ok(vec![ScalarValue::List(ScalarValue::new_list(&values, &DataType::Int64, true))])
+    }
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        match self.held.is_empty() {
+            true => Ok(ScalarValue::Int64(None)),
+            false => Ok(ScalarValue::Int64(Some(i64::try_from(self.sum).map_err(|_| over(self.words))?))),
+        }
+    }
+    fn size(&self) -> usize {
+        size_of::<Self>() + self.held.capacity() * size_of::<(i64, usize)>()
     }
 }
 
@@ -651,6 +714,9 @@ mod tests {
             format!("SELECT a.k FROM {one} AS a(x, i, k) JOIN {one} AS b(x, i, k) ON a.x + a.k = b.x"),
             "SELECT sum(x) FROM (VALUES (9223372036854775807), (1)) v(x)".to_string(),
             "SELECT k, sum(x) FROM (VALUES (1, 9223372036854775807), (1, 1), (2, 5)) v(k, x) GROUP BY k".to_string(),
+            // (`sum(DISTINCT …)` beside another DISTINCT, and in a window's frame: DataFusion's distinct sum wrapped round)
+            "SELECT sum(DISTINCT x), count(DISTINCT k) FROM (VALUES (9223372036854775807, 1), (1, 2), (1, 3)) v(x, k)".to_string(),
+            "SELECT sum(DISTINCT x) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (9223372036854775807, 1), (1, 2)) v(x, k)".to_string(),
             "SELECT 9223372036854775807 + 1".to_string(),
             "SELECT CAST(2147483647 AS INT) * CAST(2 AS INT)".to_string(),
             "SELECT -(-9223372036854775807 - 1)".to_string(),
@@ -665,6 +731,7 @@ mod tests {
             (format!("SELECT x - 1, i - 1, k * 3 FROM {big}"), "9223372036854775806,2147483646,3"),
             ("SELECT CASE WHEN k > 1 THEN 9223372036854775807 + 1 ELSE 0 END FROM (VALUES (1)) v(k)".to_string(), "0"),
             ("SELECT 1 + 2, sum(x), sum(x + 1) FROM (VALUES (1), (2)) v(x)".to_string(), "3,3,5"),
+            ("SELECT sum(DISTINCT x), count(DISTINCT k) FROM (VALUES (1, 1), (1, 2), (2, 2)) v(x, k)".to_string(), "3,2"),
             // (a sum past BIGINT's range on its way that ends in it answers, in any order: only the answer is checked)
             ("SELECT sum(x) FROM (VALUES (9223372036854775807), (1), (-5)) v(x)".to_string(), "9223372036854775803"),
             ("SELECT k, sum(x) FROM (VALUES (1, 9223372036854775807), (1, 1), (1, -5)) v(k, x) GROUP BY k".to_string(), "1,9223372036854775803"),

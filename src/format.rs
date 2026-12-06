@@ -52,7 +52,9 @@ use std::time::Duration;
 /// which a node from before would combine as rows (`RESETS`).
 /// 17: each file's commits in its table's record (`DataFile::since`, `gone`, `TableMeta::at`: step 14b-3), which a node
 /// from before drops when it writes the entry again, so a version of the table told from them would be wrong (`STAMPS`).
-pub const FORMAT: u32 = 17;
+/// 18: a materialized view kept by key, each key's newest row (`Rerun::newest`, M10a), or its versions (`Rerun::versions`,
+/// scd 0 and 2, M10b), which a node from before runs as a plain rerun, diffing the closed versions away (`KEYED`).
+pub const FORMAT: u32 = 18;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -116,6 +118,10 @@ pub const RESETS: u32 = 16;
 /// it writes an entry again. A lake moves to it by itself, as to `BOUNDS`: once every node knows it, or as a lake this build
 /// makes or a form alone opens (`first`); every entry is stamped from its next write on (`Catalog::write`).
 pub const STAMPS: u32 = 17;
+
+/// A materialized view kept by key, each key's newest row (`Rerun::newest`, M10a), or its versions (`Rerun::versions`, scd 0
+/// and 2, M10b), which a node from before runs as a plain rerun, diffing the closed versions away; moves only by `require`.
+pub const KEYED: u32 = 18;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it

@@ -1,5 +1,5 @@
 //! Spark's `sum`, as `spark_sum` (Spark SQL's `sum` and F's `sum` call it): `checked::sum` in Spark's words, a BIGINT sum
-//! past its range raising 22003 as Spark 4's does with ANSI mode on (12-04 audit M5).
+//! past its range raising 22003 as Spark 4's does with ANSI mode on (12-04 audit M5), a `DISTINCT` one's too (12-06 L5).
 
 /// The name Spark's `sum` is called by here.
 pub(super) const NAME: &str = "spark_sum";
