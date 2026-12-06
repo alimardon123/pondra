@@ -29696,20 +29696,20 @@ def sparksql():
         "aggregate": people.orderBy("d").select(F.max("id").alias("m")).collect()[0]["m"],
     })
     # (Spark's date fields: F's and spark.sql's are the node's spark_<name>, one definition, of a date's text or a timestamp's;
-    # Pondra's own SQL keeps the names free)
+    # Pondra's own SQL has DuckDB's, a BIGINT of a date: `duck_dates`)
     fields = ["year", "quarter", "month", "day", "dayofmonth", "dayofyear", "weekofyear", "dayofweek", "dayname"]
     dated = spark.createDataFrame([("2015-04-08", "2015-04-08 13:08:15")], ["dt", "ts"])
     got["date fields"] = tried(lambda: {
         "F": [list(r) for r in dated.select(*[getattr(F, f)(c) for c in ("dt", "ts") for f in fields]).collect()],
         "names": dated.select(F.quarter("dt"), F.dayname("ts")).columns,
         "spark.sql": [list(r) for r in spark.sql("SELECT " + ", ".join(f"{f}('2015-04-08') AS a{i}" for i, f in enumerate(fields))).collect()],
-        "Pondra's SQL": _raises_text(lambda: q("SELECT quarter(DATE '2015-04-08') AS q")),
+        "Pondra's SQL": tried(lambda: q("SELECT quarter(DATE '2015-04-08') AS q, arrow_typeof(quarter(DATE '2015-04-08')) AS t")),
     })
     info["expressions"] = {k: got[k] for k in ("selectExpr", "expr", "column /", "keywords", "case only", "order kept", "date fields")}
     each = [2015, 2, 4, 8, 8, 98, 15, 4, "Wed"]
-    checks["Spark's date fields (year, quarter, month, day, dayofmonth, dayofyear, weekofyear, dayofweek, dayname): F's and spark.sql's, of a date's text and a timestamp's, are Spark's; Pondra's SQL has none of the names"] = \
+    checks["Spark's date fields (year, quarter, month, day, dayofmonth, dayofyear, weekofyear, dayofweek, dayname): F's and spark.sql's, of a date's text and a timestamp's, are Spark's; Pondra's SQL has DuckDB's"] = \
         isinstance(got["date fields"], dict) and got["date fields"]["F"] == [each + each] and got["date fields"]["spark.sql"] == [each] \
-        and got["date fields"]["names"] == ["quarter(dt)", "dayname(ts)"] and "quarter" in got["date fields"]["Pondra's SQL"]
+        and got["date fields"]["names"] == ["quarter(dt)", "dayname(ts)"] and got["date fields"]["Pondra's SQL"] == [{"q": 2, "t": "Int64"}]
     # (Spark's mask, to_binary, try_to_binary, try_element_at and string_agg_distinct: F's and spark.sql's are the node's
     # spark_<name>, Spark's answers (PySpark's docstring examples); Pondra's own SQL has no plain mask)
     def hexes(row):
