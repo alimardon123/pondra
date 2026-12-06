@@ -310,7 +310,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (DuckDB's json_group_structure(x), its macro: the structure of the group's values, as one JSON array's item)
         ("json_group_structure", 1) => format!("(json_structure(json_group_array({})) -> 0)", a[0]),
         // (DuckDB's distinct values of a list that aren't NULL, a BIGINT; its values sorted descending, NULLs last)
-        ("list_unique" | "array_unique", 1) => format!("CAST(cardinality(array_filter(array_distinct({}), __v -> __v IS NOT NULL)) AS BIGINT)", a[0]),
+        ("list_unique" | "array_unique", 1) => format!("CAST(cardinality(array_filter(array_distinct({}), __v -> __v IS NOT NULL)) AS BIGINT UNSIGNED)", a[0]), // (a UBIGINT, as DuckDB's)
         ("list_reverse_sort" | "array_reverse_sort", 1) => format!("array_sort({}, 'DESC', 'NULLS LAST')", a[0]),
         // (DuckDB's LIKE, ILIKE and their negations with an escape character: `s LIKE p ESCAPE e`. DataFusion's LIKE
         // escapes with a backslash only, so a literal pattern's own escape is written as one, its backslashes doubled)
@@ -416,6 +416,72 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("parse_date", 2) => format!("to_date({}, {})", a[1], a[0]),
         ("parse_timestamp" | "parse_datetime", 2) => format!("to_timestamp({}, {})", a[1], a[0]),
         ("grouping_id", n) if n >= 1 => grouping_id(&list(a)),
+        // (DuckDB's functions as Pondra's own texts, each checked against DuckDB 2.0: NULL in gives NULL out)
+        ("sign", 1) => format!("CAST(CASE WHEN isnan(CAST({0} AS DOUBLE)) THEN 0 ELSE signum({0}) END AS TINYINT)", a[0]), // (NaN's sign is 0, as DuckDB's)
+        ("strlen", 1) => format!("CAST(octet_length({}) AS BIGINT)", a[0]), // (bytes, as DuckDB counts them, a BIGINT as its answer)
+        ("even", 1) => format!("CASE WHEN CAST({0} AS DOUBLE) >= 0 THEN ceil(CAST({0} AS DOUBLE) / 2) * 2 ELSE floor(CAST({0} AS DOUBLE) / 2) * 2 END", a[0]),
+        // (Arrow orders NaN above infinity, so a NaN is neither: `<` is false for it, as DuckDB's isfinite says)
+        ("isinf", 1) => format!("(abs(CAST({} AS DOUBLE)) = CAST('inf' AS DOUBLE))", a[0]),
+        ("isfinite", 1) => format!("(abs(CAST({} AS DOUBLE)) < CAST('inf' AS DOUBLE))", a[0]),
+        ("prefix", 2) => format!("starts_with({}, {})", a[0], a[1]),
+        ("suffix", 2) => format!("ends_with({}, {})", a[0], a[1]),
+        // (a code point, and -1 for the empty text, as DuckDB's unicode gives it)
+        ("unicode" | "ord", 1) => format!("CAST(CASE WHEN {0} = '' THEN -1 ELSE ascii({0}) END AS INTEGER)", a[0]),
+        ("dayofmonth", 1) => format!("CAST(date_part('day', {}) AS BIGINT)", a[0]),
+        ("weekofyear", 1) => format!("CAST(date_part('week', {}) AS BIGINT)", a[0]),
+        // (the ISO year and week as one number: 2027-01-01 is week 53 of 2026, 202653)
+        ("yearweek", 1) => format!("CAST(date_part('isoyear', {0}) * 100 + date_part('week', {0}) AS BIGINT)", a[0]),
+        ("century" | "decade" | "millennium", 1) => {
+            let y = format!("CAST(date_part('year', {}) AS BIGINT)", a[0]);
+            match name {
+                "century" => format!("(({y} - 1) / 100 + 1)"),
+                "decade" => format!("({y} / 10)"),
+                _ => format!("(({y} - 1) / 1000 + 1)"),
+            }
+        }
+        // (the Julian day with the day's fraction, as DuckDB keeps it for a moment with a time: 2440588.25 at 06:00 on 1970-01-01)
+        ("julian", 1) => format!("(CAST({} AS DOUBLE) / 86400000000 + 2440588)", micros(&format!("CAST({} AS TIMESTAMP)", a[0]))),
+        // (a number of units as an interval; a fraction is taken where Pondra's intervals take one, which DuckDB's years, months, weeks and days refuse;
+        // the number read as a DOUBLE, as interval_mul reads it, so a NULL is a NULL interval; past what an interval holds is refused, 22008)
+        ("to_years" | "to_months" | "to_weeks" | "to_days" | "to_hours" | "to_minutes" | "to_seconds" | "to_milliseconds" | "to_microseconds" | "to_decades" | "to_centuries" | "to_millennia", 1) => {
+            let unit = match name {
+                "to_years" => "1 year",
+                "to_months" => "1 month",
+                "to_weeks" => "1 week",
+                "to_days" => "1 day",
+                "to_hours" => "1 hour",
+                "to_minutes" => "1 minute",
+                "to_seconds" => "1 second",
+                "to_milliseconds" => "1 millisecond",
+                "to_microseconds" => "1 microsecond",
+                "to_decades" => "10 years",
+                "to_centuries" => "100 years",
+                _ => "1000 years",
+            };
+            format!("(CAST({} AS DOUBLE) * INTERVAL '{unit}')", a[0])
+        }
+        ("epoch_us", 1) => micros(&a[0].to_string()),
+        ("epoch_ns", 1) => format!("({} * 1000)", micros(&a[0].to_string())),
+        ("geomean" | "geometric_mean", 1) => format!("exp(avg(ln({})))", a[0]),
+        // (DuckDB's lists sort their NULLs last by default; a third argument of list_sort is left as written)
+        ("list_sort" | "array_sort", 1) => format!("array_sort({}, 'ASC', 'NULLS LAST')", a[0]),
+        ("list_sort" | "array_sort", 2) => format!("array_sort({}, {}, 'NULLS LAST')", a[0], a[1]),
+        ("list_reverse_sort" | "array_reverse_sort", 2) => format!("array_sort({}, 'DESC', {})", a[0], a[1]),
+        ("to_base64" | "base64", 1) => format!("encode({}, 'base64')", a[0]),
+        ("from_base64", 1) => format!("decode({}, 'base64')", a[0]),
+        ("monthname", 1) => format!("to_char({}, '%B')", a[0]),
+        // (DuckDB's date_part of a list of part names: a struct with one field per part; any other date_part is Pondra's own)
+        ("date_part", 2) => {
+            let Expr::Array(arr) = a[0] else { return Ok(None) };
+            let parts: Option<Vec<&str>> = arr.elem.iter().map(|p| string(p)).collect();
+            match parts {
+                Some(parts) if !parts.is_empty() => {
+                    let fields: Vec<String> = parts.iter().map(|p| format!("{}, CAST(date_part({}, {}) AS BIGINT)", quote(p), quote(p), a[1])).collect();
+                    format!("named_struct({})", fields.join(", "))
+                }
+                _ => return Ok(None),
+            }
+        }
         _ => return Ok(None),
     }))
 }
@@ -674,6 +740,10 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     crate::quantiles::register(ctx);
     crate::duck_aggs::register(ctx);
     crate::duck_names::register(ctx);
+    crate::tried::register(ctx); // pondra_try(NULL, __tried -> (x)): DuckDB's TRY(x), NULL where x fails
+    crate::unnest_deep::register(ctx);
+    crate::list_reduce::register(ctx); // list_reduce(l, (acc, x) -> …): a list folded by a lambda of two
+    crate::duck_scalars::register(ctx);
     crate::duck_lists::register(ctx);
     crate::duck_misc::register(ctx);
     crate::duck_list_aggs::register(ctx); // list_median(l), list_var_pop(l)…: each list aggregate, the session's own, one answer per row
@@ -1556,6 +1626,45 @@ mod tests {
         let rewrite = "(sum(CASE WHEN x IS NOT NULL AND w IS NOT NULL THEN CAST(x AS DOUBLE) * CAST(w AS DOUBLE) END) / sum(CASE WHEN x IS NOT NULL AND w IS NOT NULL THEN CAST(w AS DOUBLE) END))";
         assert_eq!(said("weighted_avg(x, w)").unwrap(), rewrite);
         assert_eq!(said("wavg(x, w)").unwrap(), rewrite);
+    }
+
+    /// DuckDB's functions that are other functions' text: one call of each, written as Pondra's own names write it.
+    #[test]
+    fn duckdbs_names_written_as_pondras() {
+        let us = |x: &str| format!("(CAST(date_part('epoch', date_trunc('minute', {x})) AS BIGINT) * 1000000 + CAST(date_part('microsecond', {x}) AS BIGINT))");
+        assert_eq!(said("sign(x)").unwrap(), "CAST(CASE WHEN isnan(CAST(x AS DOUBLE)) THEN 0 ELSE signum(x) END AS TINYINT)");
+        assert_eq!(said("strlen(s)").unwrap(), "CAST(octet_length(s) AS BIGINT)");
+        assert_eq!(said("even(x)").unwrap(), "CASE WHEN CAST(x AS DOUBLE) >= 0 THEN ceil(CAST(x AS DOUBLE) / 2) * 2 ELSE floor(CAST(x AS DOUBLE) / 2) * 2 END");
+        assert_eq!(said("isinf(x)").unwrap(), "(abs(CAST(x AS DOUBLE)) = CAST('inf' AS DOUBLE))");
+        assert_eq!(said("isfinite(x)").unwrap(), "(abs(CAST(x AS DOUBLE)) < CAST('inf' AS DOUBLE))");
+        assert_eq!(said("prefix(s, 'a')").unwrap(), "starts_with(s, 'a')");
+        assert_eq!(said("suffix(s, 'c')").unwrap(), "ends_with(s, 'c')");
+        assert_eq!(said("unicode(s)").unwrap(), "CAST(CASE WHEN s = '' THEN -1 ELSE ascii(s) END AS INTEGER)");
+        assert_eq!(said("ord(s)").unwrap(), "CAST(CASE WHEN s = '' THEN -1 ELSE ascii(s) END AS INTEGER)");
+        assert_eq!(said("dayofmonth(d)").unwrap(), "CAST(date_part('day', d) AS BIGINT)");
+        assert_eq!(said("weekofyear(d)").unwrap(), "CAST(date_part('week', d) AS BIGINT)");
+        assert_eq!(said("yearweek(d)").unwrap(), "CAST(date_part('isoyear', d) * 100 + date_part('week', d) AS BIGINT)");
+        assert_eq!(said("century(d)").unwrap(), "((CAST(date_part('year', d) AS BIGINT) - 1) / 100 + 1)");
+        assert_eq!(said("decade(d)").unwrap(), "(CAST(date_part('year', d) AS BIGINT) / 10)");
+        assert_eq!(said("millennium(d)").unwrap(), "((CAST(date_part('year', d) AS BIGINT) - 1) / 1000 + 1)");
+        assert_eq!(said("julian(d)").unwrap(), format!("(CAST({} AS DOUBLE) / 86400000000 + 2440588)", us("CAST(d AS TIMESTAMP)")));
+        assert_eq!(said("to_days(3)").unwrap(), "(CAST(3 AS DOUBLE) * INTERVAL '1 day')");
+        assert_eq!(said("to_centuries(2)").unwrap(), "(CAST(2 AS DOUBLE) * INTERVAL '100 years')");
+        assert_eq!(said("epoch_us(ts)").unwrap(), us("ts"));
+        assert_eq!(said("epoch_ns(ts)").unwrap(), format!("({} * 1000)", us("ts")));
+        assert_eq!(said("geomean(x)").unwrap(), "exp(avg(ln(x)))");
+        assert_eq!(said("geometric_mean(x)").unwrap(), "exp(avg(ln(x)))");
+        assert_eq!(said("list_sort(l)").unwrap(), "array_sort(l, 'ASC', 'NULLS LAST')");
+        assert_eq!(said("array_sort(l, 'DESC')").unwrap(), "array_sort(l, 'DESC', 'NULLS LAST')");
+        assert_eq!(said("list_sort(l, 'ASC', 'NULLS FIRST')"), None); // (three arguments: left as written)
+        assert_eq!(said("list_reverse_sort(l)").unwrap(), "array_sort(l, 'DESC', 'NULLS LAST')");
+        assert_eq!(said("list_reverse_sort(l, 'NULLS FIRST')").unwrap(), "array_sort(l, 'DESC', 'NULLS FIRST')");
+        assert_eq!(said("to_base64(b)").unwrap(), "encode(b, 'base64')");
+        assert_eq!(said("base64(b)").unwrap(), "encode(b, 'base64')");
+        assert_eq!(said("from_base64(s)").unwrap(), "decode(s, 'base64')");
+        assert_eq!(said("monthname(d)").unwrap(), "to_char(d, '%B')");
+        assert_eq!(said("date_part(['year', 'month'], d)").unwrap(), "named_struct('year', CAST(date_part('year', d) AS BIGINT), 'month', CAST(date_part('month', d) AS BIGINT))");
+        assert_eq!(said("date_part('year', d)"), None); // (Pondra's own)
     }
 
     /// DuckDB's skewness, kurtosis, kurtosis_pop and entropy, as DuckDB 2.0 answers them.
