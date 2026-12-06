@@ -1,5 +1,5 @@
 //! DuckDB's math, path and uuid functions that Pondra's session names otherwise or doesn't have: the other names of `ceil`,
-//! `lcm` and `gcd`; `lgamma`, `gamma`, `nextafter`, `signbit`, `round_even` (`roundbankers`); `unbin`, `md5_number_lower`,
+//! `lcm` and `gcd`; `lgamma`, `gamma`, `nextafter`, `signbit`, `round_even` (`roundbankers`); `md5_number_lower`,
 //! `md5_number_upper`, `regexp_escape`, `parse_formatted_bytes`; `path_join` and the `parse_path` family; `uuid_extract_version`
 //! and `uuid_extract_timestamp`; `normalized_interval`.
 use datafusion::arrow::array::{new_empty_array, ArrayRef};
@@ -23,7 +23,6 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(ScalarUDF::new_from_impl(NextAfter(Signature::numeric(2, Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(SignBit(Signature::numeric(1, Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(RoundEven(Signature::any(2, Volatility::Immutable))).with_aliases(["roundbankers"]));
-    ctx.register_udf(ScalarUDF::new_from_impl(Unbin(Signature::string(1, Volatility::Immutable))));
     for upper in [false, true] {
         ctx.register_udf(ScalarUDF::new_from_impl(Md5Number { upper, signature: Signature::string(1, Volatility::Immutable) }));
     }
@@ -208,27 +207,6 @@ fn round_float(x: f64, n: i64) -> f64 {
         let q = 10f64.powi(n.unsigned_abs().min(400) as i32);
         let r = (x / q).round_ties_even();
         if q.is_finite() { r * q } else { r * 0.0 }
-    }
-}
-
-/// `unbin(s)`: the bytes a text of 0s and 1s spells, its bits read in bytes from the right (the left one padded with 0s).
-/// A digit other than 0 or 1 is refused.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct Unbin(Signature);
-
-impl ScalarUDFImpl for Unbin {
-    fn name(&self) -> &str { "unbin" }
-    fn signature(&self) -> &Signature { &self.0 }
-    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Binary) }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        per_row(&args, &[DataType::Utf8], &DataType::Binary, 1, |v| {
-            let s = text(v, 0);
-            if !s.bytes().all(|b| b == b'0' || b == b'1') {
-                return Err(refused("22023", "unbin takes 0s and 1s"));
-            }
-            let bits = format!("{s:0>width$}", width = s.len().div_ceil(8) * 8);
-            Ok(ScalarValue::Binary(Some(bits.as_bytes().chunks(8).map(|c| c.iter().fold(0u8, |acc, b| acc << 1 | (b - b'0'))).collect())))
-        })
     }
 }
 
@@ -552,8 +530,8 @@ mod tests {
     #[tokio::test]
     async fn the_bits_the_digests_and_the_escapes() {
         assert_eq!(row("SELECT encode(unbin('0110'), 'hex'), encode(unbin('100000000'), 'hex'), unbin(NULL)").await.unwrap(), ok(&["06", "0100", "NULL"]));
-        let bad = row("SELECT unbin('012')").await.unwrap_err();
-        assert!(bad.contains("unbin takes 0s and 1s"), "{bad}");
+        let bad = row("SELECT unbin('012')").await.unwrap_err(); // (from_binary's other name, `duck_misc`)
+        assert!(bad.contains("'2' is not a binary digit"), "{bad}");
         assert_eq!(row("SELECT md5_number_lower('abc'), md5_number_upper('abc'), md5_number_lower('')").await.unwrap(), ok(&["8250560606382298838", "12704604231530709392", "9098107892288553193"]));
         assert_eq!(row("SELECT regexp_escape('https://duckdb.org'), regexp_escape('a_b é.')").await.unwrap(), ok(&["https\\:\\/\\/duckdb\\.org", "a_b\\ é\\."]));
     }
