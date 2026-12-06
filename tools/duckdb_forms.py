@@ -32,7 +32,7 @@ FORMS = {
     "TRY(expr)": "SELECT TRY(CAST('x' AS INTEGER)) AS a, TRY('7'::INTEGER) AS b",
     "struct to VARCHAR": "SELECT {'a': 1}::VARCHAR AS a, s::VARCHAR AS b FROM t ORDER BY id LIMIT 2",
     "a list with NULL, a map, to VARCHAR": "SELECT [1, NULL]::VARCHAR AS a, ['a,b', '', 'c']::VARCHAR AS b, MAP {'k': [1]}::VARCHAR AS c",
-    "TRY around another expression": "SELECT TRY(CAST(2147483647 AS INTEGER) + CAST(1 AS INTEGER)) AS a, TRY(1 + 1) AS b",
+    "TRY around another expression": "SELECT s, TRY(CAST(s AS INTEGER) + 1) AS a, TRY(1 + 1) AS b FROM (VALUES ('x'), ('2')) v(s) ORDER BY s",
     "TRY per row": "SELECT id, TRY(10 // (id - 2)) AS a FROM t ORDER BY id LIMIT 4",
 
     "list_transform with index": "SELECT list_transform([7, 8], (x, i) -> x + i) AS a",
