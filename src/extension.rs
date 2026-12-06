@@ -1849,6 +1849,13 @@ mod tests {
         assert!(std::fs::read_dir(out.join("parted"))?.count() == 2, "a folder a value");
         let got = run(&lake, true, &format!("SELECT sum(id) AS s FROM read_csvw('{}', delim => ';') WHERE odd = 1", o("parted/"))).await?;
         assert_eq!(int(&got, 0), 4, "its own options, by value");
+        // (past MOST_OPEN, two in tests, the rows of a partition go to files beside its first: all 600,000 read back)
+        copy(format!("SELECT n, label, n % 3 AS third FROM '{}'", lf("big.csvw")), o("thirds/"), &[("format", "csvw"), ("partition_by", "third")]).await?;
+        assert!(std::fs::read_dir(out.join("thirds"))?.count() == 3, "a folder a value");
+        let files = std::fs::read_dir(out.join("thirds"))?.map(|d| Ok::<_, std::io::Error>(std::fs::read_dir(d?.path())?.count())).sum::<std::io::Result<usize>>()?;
+        assert!(files > 3, "more files than values: {files}");
+        let got = run(&lake, true, &format!("SELECT count(*) AS n, sum(n) AS s FROM read_csvw('{}')", o("thirds/"))).await?;
+        assert_eq!((int(&got, 0), int(&got, 1)), (600_000, 599_999 * 600_000 / 2), "every row, in the files beside");
         let e = copy("SELECT 1 AS a".into(), o("x.csvw"), &[("delimiter", ";")]).await.unwrap_err();
         assert!(format!("{e:#}").contains("delimiter isn't csvw's option (delim, header"), "{e:#}");
         let e = copy("SELECT 1 AS a".into(), o("x.csvw.gz"), &[]).await.unwrap_err();
