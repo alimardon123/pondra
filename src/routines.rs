@@ -944,7 +944,7 @@ async fn one_or_locked(app: &App, sql: &str, who: Who, job: Option<String>) -> R
 
 /// A statement that runs code (a CALL, a script's block, START CALL, EXECUTE TASK) is a CALL to its caller, whatever its
 /// body's last statement was.
-fn called(answer: Answer) -> Answer { answer.kinded(crate::answer::Kind::new("CALL"), None) }
+pub(crate) fn called(answer: Answer) -> Answer { answer.kinded(crate::answer::Kind::new("CALL"), None) }
 
 pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
     if let Some(cmd) = crate::cursors::of(sql) {
@@ -1133,7 +1133,7 @@ async fn cascade_steps(lake: &Lake, sql: &str) -> Result<Option<Vec<(String, Opt
 /// of each gives: `drop cascades to view v1`.
 async fn views_reading(lake: &Lake, name: &str, depth: usize, out: &mut Vec<(String, Option<String>)>) -> Result<()> {
     ensure!(depth < 16, "{name}: views that read views that read it, 16 deep: drop them by hand");
-    for r in crate::ddl::readers(lake, name).await? {
+    for r in crate::ddl::refusing_readers(lake, name).await? {
         let (kind, view) = match (r.strip_prefix("materialized view "), r.strip_prefix("view ")) {
             (Some(v), _) => ("MATERIALIZED VIEW", v),
             (None, Some(v)) => ("VIEW", v),
