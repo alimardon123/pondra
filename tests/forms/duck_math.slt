@@ -79,7 +79,7 @@ SELECT encode(unbin('0110'), 'hex')
 ----
 06
 
-statement error unbin takes 0s and 1s
+statement error is not a binary digit
 SELECT unbin('012')
 
 query T

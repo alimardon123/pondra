@@ -515,6 +515,7 @@ SELECT weighted_avg(x, g) FROM qd
 
 statement error 22003 percentile_disc's percentile is a number from 0 to 1
 SELECT percentile_disc(1.5) WITHIN GROUP (ORDER BY x) FROM qd
+
 # DuckDB's list_select, list_where, list_grade_up, typeof, strip_accents and nfc_normalize (D1). A NULL item shows as
 # nothing in a list's text, so it is tested as an item (`array_element(…, n) IS NULL`).
 query T
