@@ -284,13 +284,8 @@ pub fn column_renamed(sql: &str, is: &dyn Fn(&str) -> bool, from: &str, to: &str
         return None;
     }
     let at = crate::text::Offsets::of(sql);
-    let mut edits = rename.edits.into_iter().map(|(span, with)| at.range(span).map(|(a, b)| (a, b, with))).collect::<Option<Vec<_>>>()?;
-    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
-    let mut out = sql.to_string();
-    for (a, b, with) in edits {
-        out.replace_range(a..b, &with);
-    }
-    Some(out)
+    let edits = rename.edits.into_iter().map(|(span, with)| at.range(span).map(|(a, b)| (a, b, with))).collect::<Option<Vec<_>>>()?;
+    crate::text::spliced(sql, edits)
 }
 
 /// The column `column` of an expression that is it bare: `c`, or `q.c` whose qualifier doesn't name it (`c.f` is a field).

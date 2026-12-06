@@ -839,6 +839,19 @@ pub(crate) fn in_name(text: &str, i: usize) -> bool {
     before[run.len()..].contains(|c: char| !c.is_ascii_digit())
 }
 
+/// `sql` with each edit `(start, end, with)` (byte ranges) made, applied from the end; None when two overlap.
+pub fn spliced(sql: &str, mut edits: Vec<(usize, usize, String)>) -> Option<String> {
+    edits.sort_by_key(|e| e.0);
+    if edits.windows(2).any(|w| w[0].1 > w[1].0) {
+        return None;
+    }
+    let mut out = sql.to_string();
+    for (a, b, with) in edits.into_iter().rev() {
+        out.replace_range(a..b, &with);
+    }
+    Some(out)
+}
+
 /// Bytes for the places sqlparser gives tokens and nodes: lines from 1, columns from 1 counted in characters.
 pub(crate) struct Offsets<'a> {
     pub(crate) sql: &'a str,
