@@ -538,6 +538,35 @@ fn written_before(e: PgWireError, rows: u64) -> PgWireError {
 /// caller, said as to one who may not see code.
 fn plain(e: anyhow::Error) -> PgWireError { worded(e, false) }
 
+/// `e` with where it stood in the text the client sent, as `position` says from the spot it has (Postgres's `P`: from 1,
+/// in characters; psql draws its `LINE 1:` and caret from it, E1). None leaves it at no spot.
+fn positioned(e: PgWireError, position: impl FnOnce(Option<usize>) -> Option<usize>) -> PgWireError {
+    match e {
+        PgWireError::UserError(mut info) => {
+            info.position = position(info.position.as_deref().and_then(|p| p.parse().ok())).map(|p| p.to_string());
+            PgWireError::UserError(info)
+        }
+        e => e,
+    }
+}
+
+/// Where the `i`th of `statements` (`routines::split`'s of `query`) stands in `query`: the characters before it. None where
+/// its text isn't the query's there, so a spot in it is no place in the query. On an error's way out only.
+fn stands(query: &str, statements: &[String], i: usize) -> Option<usize> {
+    let mut from = 0;
+    for (j, s) in statements.iter().map(|s| s.trim()).enumerate() {
+        let at = from + query[from..].find(s)?;
+        if !query[from..at].chars().all(|c| c.is_whitespace() || c == ';') {
+            return None; // (something between it and the one before: a comment the split dropped)
+        }
+        if j == i {
+            return Some(query[..at].chars().count());
+        }
+        from = at + s.len();
+    }
+    None
+}
+
 impl Backend {
     /// This connection's session, with its node's sessions (the scope its statements run in: `temp::SESSION`).
     fn named(&self) -> Option<crate::temp::Named> { crate::temp::named(&self.app.lake, Some(self.session.clone())) }
@@ -627,11 +656,18 @@ impl Backend {
         let by = self.who();
         let role = by.role;
         let who = crate::routines::Who::signed(by, role, false); // (planned for its sign-in)
-        // (`read: Some(true)`: the door's text is never the client's as sent, so no spot is said in it, E1)
-        let how = crate::statement::How { read: Some(true), placed, ..crate::statement::How::NONE };
+        // (a spot is said in the door's text where it is the statement as it came here, cut at most at its end (`pg_said`
+        // drops a last `;`): no search path placed it and no catalog rewrite changed it. Its caller says it in the text the
+        // client sent, `positioned`. E1)
+        let as_sent = sql.starts_with(text.as_str());
+        let how = crate::statement::How { read: Some(!as_sent), placed, ..crate::statement::How::NONE };
         let req = crate::routines::Request { sql: text, ..Default::default() };
         let run = crate::statement::run(&self.app, req, how, who, crate::answer::Takes::KeptRows);
-        match Box::pin(crate::pg_catalog::speaking_as(user, rewritten, run)).await.map_err(&err)? {
+        let spotted = |e: anyhow::Error| {
+            let at = crate::codes::at(&e).filter(|_| as_sent);
+            positioned(err(e), |_| at)
+        };
+        match Box::pin(crate::pg_catalog::speaking_as(user, rewritten, run)).await.map_err(spotted)? {
             Some(answer) => self.response(answer.whole().await.map_err(&err)?, sql, user, format).await,
             None => Ok(Response::EmptyQuery), // (its rows went to `told` as its plan made them, typed there: only the statement's end is left)
         }
@@ -2034,13 +2070,15 @@ impl SimpleQueryHandler for Backend {
         // (pgwire writes the answers once all the statements have run: so only a lone statement's answer comes as its plan
         // makes it, written here; each of several is collected, as before answers streamed)
         let streams = statements.len() == 1;
-        for q in statements.iter().map(|q| q.trim()) {
+        for (i, q) in statements.iter().map(|q| q.trim()).enumerate() {
             let one = Box::pin(async {
-                let q = &self.in_language(self.language(), q)?; // (each read in the language the session has when it comes to it: a SET language before it counts)
-                PgWireResult::Ok(match Copy::of(q) {
-                    Some(Ok(c)) if !c.to => crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, &user, c))).await?,
-                    _ => self.told(client, &user, q, &Format::UnifiedText, streams).await?,
-                })
+                let read = &self.in_language(self.language(), q)?; // (each read in the language the session has when it comes to it: a SET language before it counts)
+                let out = match Copy::of(read) {
+                    Some(Ok(c)) if !c.to => crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, &user, c))).await,
+                    _ => self.told(client, &user, read, &Format::UnifiedText, streams).await,
+                };
+                // (a spot in the statement, said in the query as sent; none in a text another language's read made: E1)
+                out.map_err(|e| positioned(e, |at| Some(at? + stands(query, &statements, i).filter(|_| read == q)?)))
             });
             match crate::context::scope(one).await? {
                 // (each statement in a context of its own)
@@ -2202,7 +2240,9 @@ impl ExtendedQueryHandler for Backend {
             let inferred = crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, self.types(statement, false))).await;
             self.told(client, &user, &bind(portal, inferred)?, &portal.result_column_format, true).await
         });
-        let out = crate::context::carried(statement.found.context.clone(), run).await?;
+        // (its values are bound into its text, which its Parse read in the session's language: a spot in that text is no
+        // place in the Parse's, until Bind hands values to the run (step 10 piece 5), E1)
+        let out = crate::context::carried(statement.found.context.clone(), run).await.map_err(|e| positioned(e, |_| None))?;
         let ended = self.ended.lock().unwrap().take(); // (a portal's: pgwire writes its rows, and what came after them is the run log's)
         match statement.answered(&out, &portal.result_column_format) {
             Ok(()) => match out {
@@ -2892,5 +2932,25 @@ mod tests {
         assert!(insert.contains("'ann'") && rewritten, "{insert}");
         let (cast, rewritten) = said("SELECT 't'::regclass");
         assert!(cast.contains("pondra_regclass('t')") && rewritten, "{cast}");
+    }
+
+    /// Where each of a query's statements stands in it (`stands`), so a spot in one is said in the query as Postgres's
+    /// `P` counts (E1): the characters before it, a comment that leads it its own, a multi-byte one counted once; none
+    /// past one whose text isn't the query's there.
+    #[test]
+    fn a_statements_spot_is_said_in_the_query_it_came_in() {
+        let query = "-- \u{e9}\nSELECT 1;  SELECT nope FROM t;\n\tSELECT 2";
+        let statements = crate::routines::split(query);
+        assert_eq!((0..3).map(|i| stands(query, &statements, i)).collect::<Vec<_>>(), [Some(0), Some(16), Some(37)]);
+        assert_eq!(stands("SELECT 1; SELECT 2", &["SELECT 1".into(), "SELECT 3".into()], 1), None);
+        let at = |e: PgWireError| match e {
+            PgWireError::UserError(info) => info.position,
+            e => panic!("{e}"),
+        };
+        let error = || positioned(plain(anyhow::anyhow!("no column nope")), |_| Some(8));
+        assert_eq!(at(error()), Some("8".to_string()));
+        assert_eq!(at(positioned(error(), |p| Some(p? + 16))), Some("24".to_string()));
+        assert_eq!(at(positioned(error(), |_| None)), None);
+        assert_eq!(at(positioned(plain(anyhow::anyhow!("no spot")), |p| Some(p? + 16))), None);
     }
 }

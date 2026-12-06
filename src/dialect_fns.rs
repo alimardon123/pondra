@@ -21,7 +21,7 @@ use crate::friendly::{part_word, quote, string_of as string}; // (`string`: a st
 use crate::refusals::{Named, RefusedName};
 use anyhow::Result;
 use std::sync::LazyLock;
-use datafusion::sql::sqlparser::ast::{Expr, ValueWithSpan};
+use datafusion::sql::sqlparser::ast::{Expr, Value, ValueWithSpan};
 
 /// Other databases' functions Pondra doesn't have, each refused by name with what to write (`{}` the name). `call`
 /// refuses each, `friendly`'s look (its `forms` pass) looks for them, and the refusals section lists them
@@ -169,10 +169,10 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("array_intersect", 2) => format!("list_intersect({}, {})", a[0], a[1]), // (DuckDB's: no NULL items; `duck_lists`, where array_intersect stays Spark's)
         ("dayofyear", 1) => format!("CAST(date_part('doy', {}) AS BIGINT)", a[0]),
         ("days_in_month", 1) => format!("CAST(date_part('day', date_trunc('month', {0}) + INTERVAL '1 month' - INTERVAL '1 day') AS BIGINT)", a[0]),
-        ("make_timestamptz", 6) => format!("CAST({} AS TIMESTAMP WITH TIME ZONE)", call("make_timestamp", &a[..6])?.unwrap_or_default()),
+        ("make_timestamptz", 6) => format!("CAST({} AS TIMESTAMP(6) WITH TIME ZONE)", call("make_timestamp", &a[..6])?.unwrap_or_default()),
         ("make_timestamptz", 7) => format!("({} AT TIME ZONE {})", call("make_timestamp", &a[..6])?.unwrap_or_default(), a[6]),
         ("current_localtime" | "get_current_time", 0) => "current_time()".into(),
-        ("current_localtimestamp", 0) => "CAST(now() AS TIMESTAMP)".into(),
+        ("current_localtimestamp", 0) => "CAST(now() AS TIMESTAMP(6))".into(),
         ("get_current_timestamp" | "transaction_timestamp", 0) => "now()".into(),
         ("ago", 1) => format!("(now() - CAST({} AS INTERVAL))", a[0]),
         ("add", 2) => format!("({} + {})", a[0], a[1]),
@@ -217,8 +217,13 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("isnull", 2) => format!("coalesce({}, {})", a[0], a[1]),
         ("charindex", 2) => format!("strpos({}, {})", a[1], a[0]),
         ("try_convert", 2) => format!("TRY_CAST({} AS {})", a[1], a[0]), // (a literal's: `TRY_CONVERT(INT, x)` is `friendly`'s refusal)
-        ("getdate" | "sysdatetime", 0) => "CAST(now() AS TIMESTAMP)".into(),
+        ("getdate" | "sysdatetime", 0) => "CAST(now() AS TIMESTAMP(6))".into(),
         ("eomonth", 1) => format!("CAST(date_trunc('month', {}) + INTERVAL '1 month' - INTERVAL '1 day' AS DATE)", a[0]),
+        // (a literal NULL part is a NULL answer, typed as DuckDB types it: date_part's a DOUBLE, date_trunc's a TIMESTAMP, the
+        // differences' a BIGINT; a NULL part that is a column is DuckDB's, not taken here)
+        ("date_part" | "datepart", 2) if is_null(a[0]) => "CAST(NULL AS DOUBLE)".into(),
+        ("date_trunc" | "datetrunc", 2) if is_null(a[0]) => "CAST(NULL AS TIMESTAMP(6))".into(),
+        ("date_diff" | "datediff" | "date_sub" | "datesub", 3) if is_null(a[0]) => "CAST(NULL AS BIGINT)".into(),
         // (SQL Server's, the part a bare word; `datepart('month', d)` is Pondra's own)
         ("datepart", 2) => match word(a[0]).as_deref() {
             None => return Ok(None),
@@ -289,8 +294,10 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             format!("regexp_like({}, {whole}{})", a[0], a.get(2).map(|f| format!(", {f}")).unwrap_or_default())
         }
         ("make_timestamp", 1) => format!("to_timestamp_micros({})", a[0]),
+        // (DuckDB's make_timestamptz(n): n microseconds after 1970-01-01 UTC, as a TIMESTAMPTZ; the same moment as make_timestamp's)
+        ("make_timestamptz", 1) => format!("CAST(to_timestamp_micros({}) AS TIMESTAMP(6) WITH TIME ZONE)", a[0]),
         ("make_timestamp", 6) => format!(
-            "(CAST(make_date({}, {}, {}) AS TIMESTAMP) + CAST({} AS BIGINT) * INTERVAL '1 hour' + CAST({} AS BIGINT) * INTERVAL '1 minute' + CAST(round(CAST({} AS DOUBLE) * 1000000) AS BIGINT) * INTERVAL '1 microsecond')",
+            "(CAST(make_date({}, {}, {}) AS TIMESTAMP(6)) + CAST({} AS BIGINT) * INTERVAL '1 hour' + CAST({} AS BIGINT) * INTERVAL '1 minute' + CAST(round(CAST({} AS DOUBLE) * 1000000) AS BIGINT) * INTERVAL '1 microsecond')",
             a[0], a[1], a[2], a[3], a[4], a[5]
         ),
         // (DuckDB's time_bucket(width, ts [, origin or offset]): date_bin from DuckDB's origin, a Monday (2000-01-03) for a
@@ -309,13 +316,19 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                 Some(o) => o.to_string(),
             };
             match dated(a[1]) {
-                true => format!("CAST(date_bin({}, CAST({} AS TIMESTAMP), {origin}) AS DATE)", a[0], a[1]),
+                true => format!("CAST(date_bin({}, CAST({} AS TIMESTAMP(6)), {origin}) AS DATE)", a[0], a[1]),
                 false => format!("date_bin({}, {}, {origin})", a[0], a[1]),
             }
         }
         // (DuckDB's list_aggregate(list, 'name' [, value]): the list function of that aggregate's)
-        ("list_aggregate" | "list_aggr" | "array_aggregate" | "array_aggr", 2 | 3) => {
-            let Some(agg) = string(a[1]) else { return Err(crate::codes::coded("0A000", format!("{name}(list, name): the aggregate's name is a literal, such as 'sum'"))) };
+        ("list_aggregate" | "list_aggr" | "array_aggregate" | "array_aggr" | "aggregate", 2 | 3) => {
+            let Some(agg) = string(a[1]) else {
+                // (Spark's aggregate(array, zero, merge) is another function: left as it was written)
+                if name == "aggregate" {
+                    return Ok(None);
+                }
+                return Err(crate::codes::coded("0A000", format!("{name}(list, name): the aggregate's name is a literal, such as 'sum'")));
+            };
             let l = a[0];
             match (agg.to_lowercase().as_str(), a.len()) {
                 ("sum", 2) => format!("array_sum({l})"),
@@ -363,7 +376,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // smaller parts count the time between; months, quarters and years count whole months, `whole_months`)
         ("datesub" | "date_sub", 3) => {
             let Some(p) = part_word(a[0], name)? else { return Ok(None) };
-            let (x, y) = (format!("CAST({} AS TIMESTAMP)", a[1]), format!("CAST({} AS TIMESTAMP)", a[2]));
+            let (x, y) = (format!("CAST({} AS TIMESTAMP(6))", a[1]), format!("CAST({} AS TIMESTAMP(6))", a[2]));
             let months = format!("CASE WHEN {y} >= {x} THEN {} ELSE -{} END", whole_months(&x, &y), whole_months(&y, &x));
             let span = |unit: i64| format!("(({} - {}) / {unit})", micros(&y), micros(&x));
             match p {
@@ -404,7 +417,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             };
             grade_up(a[0], desc, nulls_first)
         }
-        ("age", 1) => format!("age(CAST(current_date AS TIMESTAMP), {})", a[0]), // (Postgres's: from today's midnight)
+        ("age", 1) => format!("age(CAST(current_date AS TIMESTAMP(6)), {})", a[0]), // (Postgres's: from today's midnight)
         ("date", 1) => format!("CAST({} AS DATE)", a[0]),
         ("date", 3) => format!("make_date({}, {}, {})", a[0], a[1], a[2]),
         // (BigQuery's order, the part a word after the value; `date_trunc('month', d)` is Pondra's own)
@@ -455,7 +468,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (the ISO year and week as one number: 2027-01-01 is week 53 of 2026, 202653)
         ("yearweek", 1) => format!("CAST(date_part('isoyear', {0}) * 100 + date_part('week', {0}) AS BIGINT)", a[0]),
         // (the Julian day with the day's fraction, as DuckDB keeps it for a moment with a time: 2440588.25 at 06:00 on 1970-01-01)
-        ("julian", 1) => format!("(CAST({} AS DOUBLE) / 86400000000 + 2440588)", micros(&format!("CAST({} AS TIMESTAMP)", a[0]))),
+        ("julian", 1) => format!("(CAST({} AS DOUBLE) / 86400000000 + 2440588)", micros(&format!("CAST({} AS TIMESTAMP(6))", a[0]))),
         // (a number of units as an interval; a fraction is taken where Pondra's intervals take one, which DuckDB's years, months, weeks and days refuse;
         // the number read as a DOUBLE, as interval_mul reads it, so a NULL is a NULL interval; past what an interval holds is refused, 22008)
         ("to_years" | "to_months" | "to_weeks" | "to_days" | "to_hours" | "to_minutes" | "to_seconds" | "to_milliseconds" | "to_microseconds" | "to_decades" | "to_centuries" | "to_millennia", 1) => {
@@ -554,6 +567,9 @@ fn word(e: &Expr) -> Option<String> {
         _ => None,
     }
 }
+
+/// The literal NULL, written in the call (a column that holds NULL is not).
+fn is_null(e: &Expr) -> bool { matches!(e, Expr::Value(ValueWithSpan { value: Value::Null, .. })) }
 
 /// Is `e` text written in any of SQL's ways (`'…'`, `E'…'`, `$$…$$`, `N'…'`)?
 fn texts(e: &Expr) -> bool { matches!(e, Expr::Value(ValueWithSpan { value: v, .. }) if v.clone().into_string().is_some()) }
@@ -1779,7 +1795,18 @@ mod tests {
         assert_eq!(said("dayofmonth(d)").unwrap(), "CAST(date_part('day', d) AS BIGINT)");
         assert_eq!(said("weekofyear(d)").unwrap(), "CAST(date_part('week', d) AS BIGINT)");
         assert_eq!(said("yearweek(d)").unwrap(), "CAST(date_part('isoyear', d) * 100 + date_part('week', d) AS BIGINT)");
-        assert_eq!(said("julian(d)").unwrap(), format!("(CAST({} AS DOUBLE) / 86400000000 + 2440588)", us("CAST(d AS TIMESTAMP)")));
+        assert_eq!(said("julian(d)").unwrap(), format!("(CAST({} AS DOUBLE) / 86400000000 + 2440588)", us("CAST(d AS TIMESTAMP(6))")));
+        // (the moments are microseconds, TIMESTAMP(6), as DuckDB's; a literal NULL part is a NULL of the type DuckDB gives it)
+        assert_eq!(said("current_localtimestamp()").unwrap(), "CAST(now() AS TIMESTAMP(6))");
+        assert_eq!(said("getdate()").unwrap(), "CAST(now() AS TIMESTAMP(6))");
+        assert_eq!(said("age(d)").unwrap(), "age(CAST(current_date AS TIMESTAMP(6)), d)");
+        assert_eq!(said("make_timestamptz(n)").unwrap(), "CAST(to_timestamp_micros(n) AS TIMESTAMP(6) WITH TIME ZONE)");
+        assert_eq!(said("aggregate(l, 0, (acc, x) -> acc + x)"), None); // (Spark's: left as written)
+        assert_eq!(said("aggregate(l, 'max')").unwrap(), "array_max(l)");
+        assert_eq!(said("date_part(NULL, d)").unwrap(), "CAST(NULL AS DOUBLE)");
+        assert_eq!(said("date_trunc(NULL, d)").unwrap(), "CAST(NULL AS TIMESTAMP(6))");
+        assert_eq!(said("date_diff(NULL, a, b)").unwrap(), "CAST(NULL AS BIGINT)");
+        assert_eq!(said("date_part('year', d)"), None); // (Pondra's own)
         assert_eq!(said("to_days(3)").unwrap(), "(CAST(3 AS DOUBLE) * INTERVAL '1 day')");
         assert_eq!(said("to_centuries(2)").unwrap(), "(CAST(2 AS DOUBLE) * INTERVAL '100 years')");
         assert_eq!(said("geomean(x)").unwrap(), "exp(avg(ln(x)))");

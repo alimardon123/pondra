@@ -57,10 +57,10 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "pivot", "unpivot", "rename", "apply", "list_apply", "array_apply", "columns", "filter", "list", "split", "lateral", "strftime", "strptime", "epoch", "regexp_extract", "datediff",
         "date_diff", "dateadd", "date_add", "date_sub", "timestampadd", "timeadd", "group_concat", "array_agg", "iff", "iif", "zeroifnull", "decode", "array_construct", "array_size",
         "object_construct", "isnull", "charindex", "convert", "try_convert", "getdate", "sysdatetime", "eomonth", "datepart", "curdate", "unix_timestamp", "unix_seconds", "timestamp_seconds",
-        "str_to_date", "date_format", "timestampdiff", "countif", "date", "date_trunc", "timestamp_trunc", "datetime_trunc", "timestamp_diff", "datetime_diff", "format_date", "format_timestamp",
+        "str_to_date", "date_format", "timestampdiff", "countif", "date", "date_trunc", "datetrunc", "timestamp_trunc", "datetime_trunc", "timestamp_diff", "datetime_diff", "format_date", "format_timestamp",
         "format_datetime", "parse_date", "parse_timestamp", "parse_datetime", "transform", "format", "top", "int64", "float64", "number", "byteint", "within", "safe", "materialized",
         "timestamp_ntz", "timestamp", "timestamptz", "time", "vector", "max", "min", "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "count_if", "isodow",
-        "regexp_full_match", "make_timestamp", "semi", "anti", "generate_series", "range", "mode", "time_bucket", "list_aggregate", "list_aggr", "array_aggregate",
+        "regexp_full_match", "make_timestamp", "semi", "anti", "generate_series", "range", "mode", "time_bucket", "list_aggregate", "list_aggr", "aggregate", "array_aggregate",
         "array_aggr", "list_count", "list_min", "list_avg", "list_product", "list_last", "list_string_agg", "fsum", "sumkahan", "kahan_sum", "favg", "age", "struct_insert", "struct_update", "grouping_id",
         "len", "lcase", "ucase", "mid", "locate", "replicate", "square", "truncate", "newid", "generate_uuid", "uuid_string", "startswith", "endswith", "rlike", "editdistance", "editdist3", "to_varchar", "div0", "dayname", "n_unique", "xor", "try", "weighted_avg", "wavg",
         "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last", "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow",
@@ -192,7 +192,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|try_strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|datesub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|list_last|list_string_agg|dayofweek|dayofyear|days_in_month|make_timestamptz|current_localtime(?:stamp)?|get_current_time(?:stamp)?|transaction_timestamp|ago|add|subtract|multiply|fdiv|fmod|from_hex|generate_subscripts|regexp_split_to_table|map_contains_(?:value|entry)|hive_partition_component|sign|strlen|even|prefix|suffix|unicode|ord|dayofmonth|weekofyear|yearweek|julian|to_years|to_months|to_weeks|to_days|to_hours|to_minutes|to_seconds|to_milliseconds|to_microseconds|to_decades|to_centuries|to_millennia|geomean|geometric_mean|list_sort|array_sort|to_base64|base64|from_base64|monthname|date_part|unnest|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|editdist3|alias|list_unique|array_unique|list_reverse_sort|array_reverse_sort|like_escape|not_like_escape|ilike_escape|not_ilike_escape|constant_or_null|to_varchar|div0|dayname|n_unique|list_select|array_select|list_where|array_where|list_grade_up|array_grade_up|grade_up|weekday|array_intersect|bin|encode|grouping_id|xor|try|weighted_avg|wavg|argmax|argmin|arg_max_null|arg_min_null|arg_max_nulls_last|arg_min_nulls_last|listagg|count_star|arbitrary|sum_no_overflow|json_group_structure)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|try_strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|datesub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|aggregate|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|list_last|list_string_agg|dayofweek|dayofyear|days_in_month|make_timestamptz|current_localtime(?:stamp)?|get_current_time(?:stamp)?|transaction_timestamp|ago|add|subtract|multiply|fdiv|fmod|from_hex|generate_subscripts|regexp_split_to_table|map_contains_(?:value|entry)|hive_partition_component|sign|strlen|even|prefix|suffix|unicode|ord|dayofmonth|weekofyear|yearweek|julian|to_years|to_months|to_weeks|to_days|to_hours|to_minutes|to_seconds|to_milliseconds|to_microseconds|to_decades|to_centuries|to_millennia|geomean|geometric_mean|list_sort|array_sort|to_base64|base64|from_base64|monthname|date_part|unnest|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|datetrunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|editdist3|alias|list_unique|array_unique|list_reverse_sort|array_reverse_sort|like_escape|not_like_escape|ilike_escape|not_ilike_escape|constant_or_null|to_varchar|div0|dayname|n_unique|list_select|array_select|list_where|array_where|list_grade_up|array_grade_up|grade_up|weekday|array_intersect|bin|encode|grouping_id|xor|try|weighted_avg|wavg|argmax|argmin|arg_max_null|arg_min_null|arg_max_nulls_last|arg_min_nulls_last|listagg|count_star|arbitrary|sum_no_overflow|json_group_structure)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -2614,10 +2614,27 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         }
         // (a literal format is read by `duck_strptime` (`try_strptime`: NULL where the text doesn't match), which fills the parts
         // a format leaves out; a format that is a column is Postgres's to_timestamp, and try_strptime's must be a literal)
-        ("strptime" | "try_strptime", 2) => match string_of(a[1]) {
-            Some(f) => format!("{}({}, {})", if name == "strptime" { "duck_strptime" } else { name }, a[0], quote(&strftime_codes(f, DuckDb, name)?)),
-            None if name == "strptime" => format!("to_timestamp({}, {})", a[0], a[1]),
-            None => return Err(crate::codes::coded("0A000", "try_strptime(s, format): the format is a literal, as DuckDB's codes are read")),
+        // (a list of literal formats, DuckDB's: the first that fits, in order. Each is read as the one-format form reads it;
+        // strptime's last one errors where none fits, as DuckDB's does, and the others and try_strptime's are NULL there)
+        ("strptime" | "try_strptime", 2) => match (string_of(a[1]), literal_texts(a[1])) {
+            (Some(f), _) => format!("{}({}, {})", if name == "strptime" { "duck_strptime" } else { name }, a[0], quote(&strftime_codes(f, DuckDb, name)?)),
+            (None, Some(fs)) if !fs.is_empty() => {
+                let last = fs.len() - 1;
+                let mut tries = Vec::new();
+                for (i, f) in fs.iter().enumerate() {
+                    let codes = quote(&strftime_codes(f, DuckDb, name)?);
+                    tries.push(match name == "strptime" && i == last {
+                        true => format!("duck_strptime({}, {codes})", a[0]),
+                        false => format!("try_strptime({}, {codes})", a[0]),
+                    });
+                }
+                match tries.len() {
+                    1 => tries.remove(0),
+                    _ => format!("coalesce({})", tries.join(", ")),
+                }
+            }
+            _ if name == "strptime" => format!("to_timestamp({}, {})", a[0], a[1]),
+            _ => return Err(crate::codes::coded("0A000", "try_strptime(s, format): the format is a literal, as DuckDB's codes are read")),
         },
         ("epoch", 1) => format!("date_part('epoch', {})", a[0]),
         ("regexp_extract", 2..=4) => {
@@ -4606,7 +4623,20 @@ mod tests {
         assert_eq!(call("favg(x)").unwrap(), "avg(CAST(x AS DOUBLE))");
         assert_eq!(call("list_min(l)").unwrap(), "array_min(l)");
         assert_eq!(call("time_bucket(INTERVAL '1 week', ts)").unwrap(), "date_bin(INTERVAL '1 week', ts, TIMESTAMP '2000-01-03 00:00:00')");
-        assert_eq!(call("time_bucket(INTERVAL '1 month', DATE '2026-03-17')").unwrap(), "CAST(date_bin(INTERVAL '1 month', CAST(DATE '2026-03-17' AS TIMESTAMP), TIMESTAMP '2000-01-01 00:00:00') AS DATE)");
+        assert_eq!(call("time_bucket(INTERVAL '1 month', DATE '2026-03-17')").unwrap(), "CAST(date_bin(INTERVAL '1 month', CAST(DATE '2026-03-17' AS TIMESTAMP(6)), TIMESTAMP '2000-01-01 00:00:00') AS DATE)");
+        assert_eq!(call("make_timestamptz(1710032523000000)").unwrap(), "CAST(to_timestamp_micros(1710032523000000) AS TIMESTAMP(6) WITH TIME ZONE)");
+        assert!(call("make_timestamp(2024, 1, 1, 0, 0, 0)").unwrap().starts_with("(CAST(make_date(2024, 1, 1) AS TIMESTAMP(6)) + "));
+        assert_eq!(call("strptime(s, ['%d/%m/%Y', '%Y-%m-%d'])").unwrap(), "coalesce(try_strptime(s, '%d/%m/%Y'), duck_strptime(s, '%Y-%m-%d'))");
+        assert_eq!(call("try_strptime(s, ['%d/%m/%Y', '%Y-%m-%d'])").unwrap(), "coalesce(try_strptime(s, '%d/%m/%Y'), try_strptime(s, '%Y-%m-%d'))");
+        assert_eq!(call("strptime(s, ['%Y-%m-%d'])").unwrap(), "duck_strptime(s, '%Y-%m-%d')");
+        assert_eq!(call("strptime(s, col)").unwrap(), "to_timestamp(s, col)"); // (a column of formats is Postgres's, as before)
+        assert_eq!(call("aggregate(l, 'sum')").unwrap(), "array_sum(l)");
+        assert_eq!(call("date_part(NULL, d)").unwrap(), "CAST(NULL AS DOUBLE)");
+        assert_eq!(call("datepart(NULL, d)").unwrap(), "CAST(NULL AS DOUBLE)");
+        assert_eq!(call("date_trunc(NULL, d)").unwrap(), "CAST(NULL AS TIMESTAMP(6))");
+        assert_eq!(call("datetrunc(NULL, d)").unwrap(), "CAST(NULL AS TIMESTAMP(6))");
+        assert_eq!(call("datediff(NULL, a, b)").unwrap(), "CAST(NULL AS BIGINT)");
+        assert_eq!(call("date_sub(NULL, a, b)").unwrap(), "CAST(NULL AS BIGINT)");
         assert_eq!(call("list_aggregate(l, 'max')").unwrap(), "array_max(l)");
         assert_eq!(call("list_aggregate(l, 'median')").unwrap(), "list_median(l)");
         assert_eq!(call("list_last(l)").unwrap(), "array_element(l, -1)");
