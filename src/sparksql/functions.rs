@@ -1387,6 +1387,11 @@ mod tests {
         let z = "'America/Los_Angeles'";
         let (ts, s) = written(format!("VALUES (spark_stored('2024-01-01 10:00:00', {z}), spark_stored('2024-01-01 10:00:00', {z})), (spark_stored(NULL, {z}), spark_stored(NULL, {z}))")).await?;
         assert_eq!((ts, s), (vec![Some(utc("2024-01-01 18:00:00")), None], vec![Some("2024-01-01 10:00:00".to_string()), None]), "(text in the zone; a text column keeps it)");
+        let cols = ["ts".to_string(), "s".to_string()];
+        let mixed = format!("VALUES (spark_stored('2024-01-01 10:00:00', {z}), spark_stored('a', {z})), (spark_stored(DEFAULT, {z}), spark_stored(DEFAULT, {z}))");
+        let built = crate::rules::rows::rows_for("t", &cols, &cols, &mixed, &|c| (c == "s").then(|| "('b')".to_string()), &crate::rights::Scope::everything())?;
+        let (ts, s) = written(built).await?;
+        assert_eq!((ts, s), (vec![Some(utc("2024-01-01 18:00:00")), None], vec![Some("a".to_string()), Some("b".to_string())]), "(a DEFAULT among a column's values: its default, or NULL, in their mark: 12-06 audit M3)");
         let (ts, _) = written(format!("SELECT __pondra_q.c0 AS ts, __pondra_q.c1 AS s FROM (SELECT spark_stored(d, {z}), spark_stored(s, {z}) FROM (VALUES (DATE '2024-01-02', 'x')) AS v(d, s)) AS __pondra_q(c0, c1)")).await?;
         assert_eq!(ts, vec![Some(utc("2024-01-02 08:00:00"))], "(a date: the zone's midnight, through rows_for's query)");
         let (ts, _) = written(format!("VALUES (spark_stored('2024-01-01 10:00:00+02:00', {z}), 'x')")).await?;

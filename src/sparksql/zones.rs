@@ -527,8 +527,8 @@ fn read_in_zone(e: Expr, schema: &datafusion::common::DFSchema) -> Result<datafu
 /// assignment is LEGACY; ANSI's refuses text, which Pondra's write casts, as Postgres's does, now in the zone) and as the
 /// statement's comparisons read it (`compared`). The column's type picks, so a value for a column of another type is as it was:
 /// - an INSERT's and a MERGE's INSERT's values, each marked with the zone (`spark_stored`), which the write reads
-///   (`casts::zoned`): each of a VALUES row's (but in a column some row says DEFAULT for: DataFusion's VALUES takes one mark
-///   a column), each of a SELECT's items, or `SELECT spark_stored(COLUMNS(*), zone) FROM (query)` around any other query
+///   (`casts::zoned`): each of a VALUES row's (a DEFAULT among them too, `stored_values`; not a column every row says
+///   DEFAULT for), each of a SELECT's items, or `SELECT spark_stored(COLUMNS(*), zone) FROM (query)` around any other query
 ///   (`*`, a UNION);
 /// - an UPDATE's and a MERGE's SET: `spark_compared(value, column, zone)`, as a comparison with the column reads the value.
 pub(super) fn written(s: &mut ast::Statement, z: &str) -> anyhow::Result<()> {
@@ -608,12 +608,14 @@ fn stored_query(q: &mut ast::Query, z: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Each value of a VALUES marked (`written`), but a column's where some row says DEFAULT.
+/// Each value of a VALUES marked (`written`), a DEFAULT among a column's values too: the write puts the column's default
+/// inside its mark (`rules::rows::rows_for`), so the column's rows share the one mark DataFusion's VALUES takes a column, and
+/// its default is read as its other values are (12-06 audit M3), as Spark reads a column's default in the session that
+/// writes it. A column every row says DEFAULT for is the table's own, left as it is (an identity's rules read it so).
 fn stored_values(v: &mut ast::Values, z: &str) -> anyhow::Result<()> {
-    let default = |e: &ast::Expr| matches!(e, ast::Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("default"));
     let width = v.rows.iter().map(|r| r.len()).max().unwrap_or(0);
     for at in 0..width {
-        if v.rows.iter().any(|r| r.get(at).is_some_and(default)) {
+        if v.rows.iter().all(|r| r.get(at).is_none_or(default)) {
             continue;
         }
         for r in v.rows.iter_mut() {
@@ -625,10 +627,14 @@ fn stored_values(v: &mut ast::Values, z: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A SET's value as a comparison with its column reads it (`spark_compared`), the column in `target` where it is a name alone.
+/// The word DEFAULT: a column's default, where a write gives it (a quoted `"default"` is a column's name).
+fn default(e: &ast::Expr) -> bool { matches!(e, ast::Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("default")) }
+
+/// A SET's value as a comparison with its column reads it (`spark_compared`), the column in `target` where it is a name alone;
+/// `SET c = DEFAULT` is the column's own default, left as it is.
 fn set_compared(a: &mut ast::Assignment, target: &[ast::Ident], z: &str) -> anyhow::Result<()> {
     let ast::AssignmentTarget::ColumnName(column) = &a.target else { return Ok(()) };
-    if !maybe_text(&a.value) {
+    if !maybe_text(&a.value) || default(&a.value) {
         return Ok(());
     }
     let mut parts: Vec<ast::Ident> = column.0.iter().filter_map(|p| p.as_ident().cloned()).collect();
