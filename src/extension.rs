@@ -811,6 +811,10 @@ mod call {
             }
         }
 
+        /// The most groups one call of an aggregate's finish is given: a call's memory and time are an instance's (256 MB, 30 s),
+        /// so many groups are finished a slice at a time (audit 12-06 M8).
+        const FINISH_GROUPS: usize = 65_536;
+
         /// The groups' states. A group's latest is a row of one of `chunks`, at `at[g]` (chunk, row): a call's answers become a
         /// new chunk and the groups it touched point into it, so a batch costs what it touches, not what the groups hold. Chunk
         /// 0 is a row of NULLs, a new group's state. When the chunks hold more than twice the groups they are made one again.
@@ -924,7 +928,14 @@ mod call {
                 if n == 0 {
                     return Ok(datafusion::arrow::array::new_empty_array(&self.function.returns));
                 }
-                Ok(self.call(Fold::Finish, &self.columns(&self.at[..n])?, &[], &UInt32Array::from(Vec::<u32>::new()))?.remove(0))
+                let slices = self.at[..n].chunks(FINISH_GROUPS).map(|at| {
+                    Ok(self.call(Fold::Finish, &self.columns(at)?, &[], &UInt32Array::from(Vec::<u32>::new()))?.remove(0))
+                });
+                let answers: Vec<ArrayRef> = slices.collect::<datafusion::error::Result<_>>()?;
+                if answers.len() == 1 {
+                    return Ok(answers[0].clone());
+                }
+                Ok(datafusion::arrow::compute::concat(&answers.iter().map(|a| a.as_ref()).collect::<Vec<_>>())?)
             }
 
             /// How many groups `emit_to` lets go of.
@@ -969,9 +980,11 @@ mod call {
                 self.let_go(n);
                 Ok(out)
             }
+            /// The states held, and the kept instance's memory, so the memory pool sees both.
             fn size(&self) -> usize {
                 let held: usize = self.chunks.iter().flatten().map(|c| c.get_array_memory_size()).sum();
-                held + self.at.capacity() * size_of::<(usize, usize)>() + self.place.capacity() * size_of::<u32>()
+                let instance = self.kept.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |f| f.bytes());
+                held + instance + self.at.capacity() * size_of::<(usize, usize)>() + self.place.capacity() * size_of::<u32>()
             }
         }
 
@@ -1836,6 +1849,13 @@ mod tests {
         assert!(std::fs::read_dir(out.join("parted"))?.count() == 2, "a folder a value");
         let got = run(&lake, true, &format!("SELECT sum(id) AS s FROM read_csvw('{}', delim => ';') WHERE odd = 1", o("parted/"))).await?;
         assert_eq!(int(&got, 0), 4, "its own options, by value");
+        // (past MOST_OPEN, two in tests, the rows of a partition go to files beside its first: all 600,000 read back)
+        copy(format!("SELECT n, label, n % 3 AS third FROM '{}'", lf("big.csvw")), o("thirds/"), &[("format", "csvw"), ("partition_by", "third")]).await?;
+        assert!(std::fs::read_dir(out.join("thirds"))?.count() == 3, "a folder a value");
+        let files = std::fs::read_dir(out.join("thirds"))?.map(|d| Ok::<_, std::io::Error>(std::fs::read_dir(d?.path())?.count())).sum::<std::io::Result<usize>>()?;
+        assert!(files > 3, "more files than values: {files}");
+        let got = run(&lake, true, &format!("SELECT count(*) AS n, sum(n) AS s FROM read_csvw('{}')", o("thirds/"))).await?;
+        assert_eq!((int(&got, 0), int(&got, 1)), (600_000, 599_999 * 600_000 / 2), "every row, in the files beside");
         let e = copy("SELECT 1 AS a".into(), o("x.csvw"), &[("delimiter", ";")]).await.unwrap_err();
         assert!(format!("{e:#}").contains("delimiter isn't csvw's option (delim, header"), "{e:#}");
         let e = copy("SELECT 1 AS a".into(), o("x.csvw.gz"), &[]).await.unwrap_err();
@@ -1846,6 +1866,33 @@ mod tests {
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&out);
+        Ok(())
+    }
+
+    /// An aggregate over 140,000 groups (more than two slices of its finish) answers each group as the built-in one does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_aggregate_finishes_many_groups_a_slice_at_a_time() -> Result<()> {
+        /// One statement as `pondra sql` runs it (`cli.rs`), for a caller that is the program that started the node or not.
+        async fn run(lake: &Lake, owner: bool, sql: &str) -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
+            let node = &crate::auth::Principal::node().scope;
+            crate::ext::scope(owner, async { // (the whole statement, its front's rewrites too, as a door scopes it: `statement::sql`)
+                let expanded = crate::routines::expand(lake, sql, node).await?;
+                let planned = crate::sys::planned(&expanded)?;
+                anyhow::Ok(crate::engine::with_files(crate::query::session_for(lake, &expanded, "", None, node).await?).sql(&planned).await?.collect().await?)
+            })
+            .await
+        }
+        const FOLDS: &[u8] = include_bytes!("../tests/fixtures/extensions/folds-0.1.wasm");
+        let dir = std::env::temp_dir().join(format!("pondra-aggregates-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        std::env::set_var("PONDRA_ALLOW_UNSIGNED_EXTENSIONS", "true");
+        let record = keep(&lake, "folds", "/data/folds-0.1.wasm", None, FOLDS.to_vec(), "").await?;
+        install(&lake, "folds", record).await?;
+        let int = |b: &[datafusion::arrow::record_batch::RecordBatch], c: usize| datafusion::arrow::compute::cast(b[0].column(c), &datafusion::arrow::datatypes::DataType::Int64).unwrap().as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap().value(0);
+        let got = run(&lake, false, "SELECT count(*) AS n, sum(CASE WHEN abs(a - b) < 1e-9 THEN 1 ELSE 0 END) AS same FROM (SELECT g, geo_mean(x) AS a, exp(avg(ln(x))) AS b FROM (SELECT v % 140000 AS g, CAST(v % 7 + 1 AS DOUBLE) AS x FROM range(280000) AS t(v)) AS r GROUP BY g) AS d").await?;
+        assert_eq!((int(&got, 0), int(&got, 1)), (140_000, 140_000), "every group's geo_mean is the built-in one's");
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }
