@@ -278,9 +278,24 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (DuckDB's distinct values of a list that aren't NULL, a BIGINT; its values sorted descending, NULLs last)
         ("list_unique" | "array_unique", 1) => format!("CAST(cardinality(array_filter(array_distinct({}), __v -> __v IS NOT NULL)) AS BIGINT)", a[0]),
         ("list_reverse_sort" | "array_reverse_sort", 1) => format!("array_sort({}, 'DESC', 'NULLS LAST')", a[0]),
-        // (DuckDB's LIKE, ILIKE and their negations with an escape character: `s LIKE p ESCAPE e`)
+        // (DuckDB's LIKE, ILIKE and their negations with an escape character: `s LIKE p ESCAPE e`. DataFusion's LIKE
+        // escapes with a backslash only, so a literal pattern's own escape is written as one, its backslashes doubled)
         ("like_escape" | "not_like_escape" | "ilike_escape" | "not_ilike_escape", 3) => {
-            format!("({} {} {} ESCAPE {})", a[0], name.trim_end_matches("_escape").replace('_', " ").to_uppercase(), a[1], a[2])
+            let op = name.trim_end_matches("_escape").replace('_', " ").to_uppercase();
+            match (string(a[1]), string(a[2]).filter(|e| e.chars().count() == 1)) {
+                (Some(p), Some(e)) => {
+                    let (e, mut out, mut chars) = (e.chars().next().unwrap_or('\\'), String::new(), p.chars());
+                    while let Some(c) = chars.next() {
+                        match c {
+                            c if c == e => out.extend(std::iter::once('\\').chain(chars.next())),
+                            '\\' => out.push_str("\\\\"),
+                            c => out.push(c),
+                        }
+                    }
+                    format!("({} {op} {})", a[0], quote(&out))
+                }
+                _ => format!("({} {op} {} ESCAPE {})", a[0], a[1], a[2]),
+            }
         }
         // (NULL where any of the b's is NULL, else a)
         ("constant_or_null", n) if n >= 2 => format!("CASE WHEN {} THEN NULL ELSE {} END", a[1..].iter().map(|b| format!("{b} IS NULL")).collect::<Vec<_>>().join(" OR "), a[0]),
