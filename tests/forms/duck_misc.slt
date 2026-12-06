@@ -152,27 +152,27 @@ SELECT map_extract(map_concat(MAP {'a': 1}, MAP {'a': 2, 'c': 3}), 'a')
 ----
 [2]
 
-query B
+query BBB
 SELECT map_contains_entry(MAP {'a': 1}, 'a', 1), map_contains_entry(MAP {'a': 1}, 'a', 2), map_contains_entry(MAP {'a': 1}, 'b', 1)
 ----
 true false false
 
-query B
+query BBB
 SELECT map_contains_entry(MAP {'a': NULL}, 'a', NULL), map_contains_entry(MAP {'a': 1}, 'a', NULL), map_contains_entry(MAP {'a': 1}, NULL, 1)
 ----
 true false false
 
-query B
+query BB
 SELECT map_contains_value(MAP {'a': 1}, 1), map_contains_value(MAP {'a': 1}, 2)
 ----
 true false
 
-query B
+query BBBB
 SELECT bar(5, 0, 10, 10) = '█████     ', bar(3.3, 0, 10, 10) = '███▎      ', bar(-1, 0, 10, 10) = '          ', bar(11, 0, 10, 10) = '██████████'
 ----
 true true true true
 
-query B
+query BIB
 SELECT bar(7.3, 0, 10, 20) = '██████████████▌     ', length(bar(5, 0, 10)), bar(2.4, 0, 10, 2.5) = '▌ '
 ----
 true 80 true

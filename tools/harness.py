@@ -29717,7 +29717,7 @@ def sparksql():
         "names": dated.select(F.quarter("dt"), F.dayname("ts")).columns,
         "spark.sql": [list(r) for r in spark.sql("SELECT " + ", ".join(f"{f}('2015-04-08') AS a{i}" for i, f in enumerate(fields))).collect()],
         "Pondra's SQL": _raises_text(lambda: q("SELECT quarter(DATE '2015-04-08') AS q")),
-        "Pondra's dayofweek": mcp_dicts(q("SELECT dayofweek(DATE '2015-04-08') AS a, dayofyear(DATE '2015-04-08') AS b"))["rows"],
+        "Pondra's dayofweek": tried(lambda: q("SELECT dayofweek(DATE '2015-04-08') AS a, dayofyear(DATE '2015-04-08') AS b")),
     })
     info["expressions"] = {k: got[k] for k in ("selectExpr", "expr", "column /", "keywords", "case only", "order kept", "date fields")}
     each = [2015, 2, 4, 8, 8, 98, 15, 4, "Wed"]
