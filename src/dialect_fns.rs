@@ -908,6 +908,33 @@ mod duck {
     /// DuckDB's (`after_match` true) cuts there.
     pub(super) fn pieces<'a>(re: &regex::Regex, s: &'a str, after_match: bool) -> Vec<&'a str> {
         let (mut out, mut from, mut after) = (Vec::new(), 0, None);
+        if after_match {
+            // (DuckDB's, as its search loop cuts: an empty match where a search starts takes one character as a piece, any
+            // other match cuts before it, and the text's end is one more piece only right after such a cut, or for an
+            // empty text; 41 cases checked against DuckDB 2.0, 12-06)
+            let (mut at, mut cut) = (0, true);
+            while at < s.len() {
+                match re.find_at(s, at) {
+                    None => {
+                        out.push(&s[at..]);
+                        (at, cut) = (s.len(), false);
+                    }
+                    Some(m) if m.is_empty() && m.start() == at => {
+                        let next = at + s[at..].chars().next().map_or(1, char::len_utf8);
+                        out.push(&s[at..next]);
+                        (at, cut) = (next, false);
+                    }
+                    Some(m) => {
+                        out.push(&s[at..m.start()]);
+                        (at, cut) = (m.end(), true);
+                    }
+                }
+            }
+            if cut {
+                out.push(&s[at..]);
+            }
+            return out;
+        }
         for m in re.find_iter(s) {
             if m.is_empty() && (m.start() == 0 || m.start() == s.len() || (!after_match && after == Some(m.start()))) {
                 continue;
@@ -1605,6 +1632,13 @@ mod tests {
         assert_eq!(cut("abc", "x*"), "a|b|c");
         assert_eq!(cut(",a,", ","), "|a|");
         assert_eq!(cut("", ","), "");
+        assert_eq!(cut("a1b22c", "[0-9]*"), "a||b||c"); // (DuckDB 2.0's, checked 12-06)
+        assert_eq!(cut("aXXb", "X"), "a||b");
+        assert_eq!(cut("a ", " *"), "a||");
+        assert_eq!(cut(" ab ", r"\b"), " |a|b| ");
+        assert_eq!(cut("ab cd", r"\b"), "a|b| |c|d|");
+        assert_eq!(cut("abc", "$"), "abc|");
+        assert_eq!(cut("éa", ""), "é|a");
     }
 
     #[test]
