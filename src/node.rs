@@ -2123,11 +2123,12 @@ mod tests {
     }
 
     /// The records of who reads what (`ddl::depends_hook`) say what a scan of every view, stored view and task says
-    /// (`ddl::readers_scanned`), after each statement that makes, moves, replaces or drops a reader. (Here, with the node: a
-    /// task made as its server makes one, `tasks::create`.)
+    /// (`ddl::readers_scanned`), after each statement that makes, moves, replaces or drops a reader; and every `dep/` record,
+    /// `dep/%task/` and `dep/%fn/` and `writes` too, is what a scan of the entries derives (`ddl::records_under`). (Here, with
+    /// the node: a task made as its server makes one, `tasks::create`.)
     #[tokio::test]
     async fn the_dependency_records_say_what_a_scan_says() {
-        use crate::ddl::{lake_name, readers, readers_scanned, refusing_readers};
+        use crate::ddl::{lake_name, readers, readers_scanned, records_under, refusing_readers, DEPENDS};
         use serde_json::json as j;
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
@@ -2141,6 +2142,10 @@ mod tests {
                         let got = readers(&lake, name).await.unwrap();
                         assert_eq!(got, readers_scanned(&lake, name).await.unwrap(), "{step}: what reads {name}");
                     }
+                    let (mut kept, mut scanned) = (records_under(&lake, &[DEPENDS.into()], true).await.unwrap(), records_under(&lake, &[DEPENDS.into()], false).await.unwrap());
+                    kept.sort();
+                    scanned.sort();
+                    assert_eq!(kept, scanned, "{step}: every record, as a scan derives it");
                 }
             };
             let run = |sql: String| {
@@ -2198,6 +2203,13 @@ mod tests {
             run("DROP TABLE plain".into()).await; // (accepted with an index, a function and a share reading it, as before)
             run("CREATE MACRO m_call(a) AS (a + 1)".into()).await;
             run("CREATE VIEW calls_m AS SELECT m_call(1) AS y".into()).await;
+            for (step, sql) in [
+                ("a task after a task", "CREATE TASK tail AFTER nightly AS SELECT 1"),
+                ("a materialized view after a task", "CREATE MATERIALIZED VIEW mv_after WITH (refresh = 'full') AFTER nightly AS SELECT x, count(*) AS n FROM t GROUP BY x"),
+            ] {
+                run(sql.to_string()).await;
+                says(step).await;
+            }
             let refused = crate::write::on_node(&app, crate::write::parse("DROP MACRO m_call").unwrap(), None, &node).await.unwrap_err(); // (a view calling it refuses the drop: 2BP01)
             assert_eq!(crate::codes::of(&refused), "2BP01", "{refused:#}");
             marks.abort();
@@ -2259,7 +2271,10 @@ mod tests {
                 assert_eq!(refused("DROP VIEW v").await, ("2BP01", "v is read by view w: DROP VIEW v CASCADE drops them too, or drop them first".into()), "keep {keep}");
                 assert_eq!(refused("DROP MATERIALIZED VIEW mv").await, ("2BP01", "mv is followed by view pv: DROP MATERIALIZED VIEW mv CASCADE drops them too, or drop them first".into()), "keep {keep}");
                 assert_eq!(refused("DROP FUNCTION m").await, ("2BP01", "m is called by view c: DROP FUNCTION m CASCADE drops them too, or drop them first".into()), "keep {keep}");
-                assert_eq!(refused("DROP TASK x").await, ("2BP01", "task y runs after x: drop y first, or make it again without it".into()), "keep {keep}");
+                assert_eq!(refused("DROP TASK x").await, ("2BP01", "x is waited for by task y: drop them first".into()), "keep {keep}");
+            make("CREATE MATERIALIZED VIEW mv_x WITH (refresh = 'full') AFTER x AS SELECT x, count(*) AS n FROM t GROUP BY x").await;
+            assert_eq!(refused("DROP TASK x").await, ("2BP01", "x is waited for by materialized view mv_x, task y: drop them first".into()), "keep {keep}: a materialized view after it too");
+            make("DROP MATERIALIZED VIEW mv_x").await;
                 // (a replace is not a DROP: each object is made again with its readers left as they are)
                 make("CREATE OR REPLACE VIEW v AS SELECT * FROM t WHERE true").await;
                 make("CREATE OR REPLACE MACRO m(a) AS (a + 2)").await;
@@ -2323,17 +2338,15 @@ mod tests {
             run("CREATE INDEX ix_t ON t (x)").await;
             run("CREATE SHARE s").await;
             run("ALTER SHARE s ADD TABLE t").await;
-            // (SQL that reads no table is `unparsed` too, as a view or macro that reads none: `m_call` and `calls_m`)
+            // (a macro or view that names no relation (`m_call`, `calls_m`) reads none: only the function it calls)
             let all = [
                 (Some("t"), Some("table"), "m", "function", "reads"),
-                (None, None, "m_call", "function", "unparsed"),
                 (Some("t"), Some("table"), "ix_t", "index", "indexes"),
                 (Some("t"), Some("table"), "mv", "materialized view", "source"),
                 (Some("t"), Some("table"), "s", "share", "shares"),
                 (Some("t"), Some("table"), "feed", "task", "source"),
                 (Some("feed_out"), Some("table"), "feed", "task", "target"), // (a streaming task makes its target)
                 (Some("m_call"), Some("function"), "calls_m", "view", "calls"),
-                (None, None, "calls_m", "view", "unparsed"),
                 (Some("t"), Some("table"), "v", "view", "reads"),
             ];
             let want: Vec<Vec<Option<String>>> = all.into_iter().map(row).collect();
@@ -2352,7 +2365,7 @@ mod tests {
             assert!(lake.cat.records_kept());
             assert_eq!(ask("records", node.scope.clone()).await, want, "a lake that keeps its records: the same rows");
             let ann = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None }])));
-            assert_eq!(ask("ann", ann).await, [all[0], all[1], all[2], all[5]].into_iter().map(row).collect::<Vec<_>>(), "SELECT on t: the macro's read and call, the index on t and the task's source, no view or materialized view, no share, no target she isn't granted");
+            assert_eq!(ask("ann", ann).await, [all[0], all[1], all[4]].into_iter().map(row).collect::<Vec<_>>(), "SELECT on t: the macro's read, the index on t and the task's source, no view or materialized view, no share, no target she isn't granted");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })

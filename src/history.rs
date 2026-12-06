@@ -63,13 +63,10 @@ struct Wrote {
 
 impl Wrote {
     fn of(stmt: Option<&crate::write::Stmt>) -> Wrote {
-        use crate::write::Stmt;
-        let table = match stmt {
-            Some(s @ (Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Create(_) | Stmt::Define(..) | Stmt::Update(..)
-                | Stmt::Delete(..) | Stmt::Merge(_))) => Some(s.table()),
-            _ => None,
+        let (table, pure) = match stmt.and_then(|s| s.wrote()) {
+            Some((table, pure)) => (Some(table), pure),
+            None => (None, false),
         };
-        let pure = matches!(stmt, Some(Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Create(_) | Stmt::Define(..))); // (its target isn't read)
         Wrote { table, pure }
     }
 }
@@ -563,37 +560,8 @@ fn touched(app: &App, lines: &[Line], prints: &[Option<(String, String)>]) -> [A
     [Arc::new(reads.finish()), Arc::new(writes.finish())]
 }
 
-/// Every relation one statement names, anywhere in it, once each, CTE names left out (as
-/// `spmd::tables`, for any statement).
-fn relations(sql: &str) -> Option<Vec<String>> {
-    use datafusion::sql::sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
-    use std::ops::ControlFlow;
-    #[derive(Default)]
-    struct Names {
-        tables: Vec<String>,
-        ctes: std::collections::HashSet<String>,
-    }
-    fn name(i: &Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() } }
-    impl Visitor for Names {
-        type Break = ();
-        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
-            self.ctes.extend(q.with.iter().flat_map(|w| &w.cte_tables).map(|c| name(&c.alias.name)));
-            ControlFlow::Continue(())
-        }
-        fn pre_visit_relation(&mut self, r: &ObjectName) -> ControlFlow<()> {
-            let parts: Option<Vec<String>> = r.0.iter().map(|p| p.as_ident().map(name)).collect();
-            self.tables.extend(parts.map(|p| p.join(".")));
-            ControlFlow::Continue(())
-        }
-    }
-    let stmts = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
-    let [stmt] = &stmts[..] else { return None };
-    let mut names = Names::default();
-    let _ = crate::walk::visit(stmt, &mut names);
-    let mut seen = std::collections::HashSet::new();
-    let tables: Vec<String> = names.tables.into_iter().filter(|t| !names.ctes.contains(t) && seen.insert(t.clone())).collect();
-    (!tables.is_empty()).then_some(tables)
-}
+/// Every relation one statement names (`spmd::relations`), none for a query that names none: the relations it has, if any.
+fn relations(sql: &str) -> Option<Vec<String>> { crate::spmd::relations(sql).filter(|t| !t.is_empty()) }
 
 /// A node's writer for a table of its own (the history, the audit log): what came in `every`,
 /// appended exactly once (one producer, a seq a batch), the table made the first time.
