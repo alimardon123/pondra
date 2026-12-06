@@ -1764,10 +1764,10 @@ struct Pending {
     seq: u64,
     job: String,
     ended: bool,
-    held: crate::audit::Held,             // (the statement, written as it ends: when it is dropped, with the connection too)
-    _busy: crate::node_state::Busy,        // (the drain waits for it)
-    kept: Option<String>,      // (the open transaction that keeps its rows: `txn::copy_kept`)
-    kept_bytes: usize,         // (… and how much of them it keeps: `txn::copied`)
+    held: crate::audit::Held,       // (the statement, written as it ends: when it is dropped, with the connection too)
+    _busy: crate::node_state::Busy, // (the drain waits for it)
+    kept: Option<String>,           // (the open transaction that keeps its rows: `txn::copy_kept`)
+    kept_bytes: usize,              // (… and how much of them it keeps: `txn::copied`)
 }
 
 /// A COPY FROM's writer: a table this session's transaction made (`txn::made_in`) as the transaction has it, which nobody
