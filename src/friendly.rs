@@ -2635,7 +2635,7 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             // (a NULL pattern is a NULL answer, as a NULL text is)
             let (pattern, given) = match string_of(a[1]) {
                 Some(p) => (quote(&format!("({p})")), format!("({}) IS NOT NULL", a[0])), // (the whole match is the first group: the pattern's own come after)
-                None => (format!("concat('(', {}, ')')", a[1]), format!("({}) IS NOT NULL AND ({}) IS NOT NULL", a[0], a[1])),
+                None => (format!("('(' || {} || ')')", a[1]), format!("({}) IS NOT NULL AND ({}) IS NOT NULL", a[0], a[1])), // (`||`, as concat would read a NULL as '')
             };
             let flags = flags.map(|f| format!(", {f}")).unwrap_or_default();
             let at = |g: usize| format!("coalesce(regexp_match({s}, {pattern}{flags})[{g}], CASE WHEN {given} THEN '' END)", s = a[0]);
@@ -4416,7 +4416,7 @@ mod tests {
         assert_eq!(call("epoch(ts)").unwrap(), "date_part('epoch', ts)");
         assert_eq!(call("split(tags, ',')").unwrap(), "string_split(tags, ',')");
         assert_eq!(call("regexp_extract(email, '@(.+)$', 1)").unwrap(), "coalesce(regexp_match(email, '(@(.+)$)')[2], CASE WHEN (email) IS NOT NULL THEN '' END)");
-        assert_eq!(call("regexp_extract(email, p)").unwrap(), "coalesce(regexp_match(email, concat('(', p, ')'))[1], CASE WHEN (email) IS NOT NULL AND (p) IS NOT NULL THEN '' END)");
+        assert_eq!(call("regexp_extract(email, p)").unwrap(), "coalesce(regexp_match(email, ('(' || p || ')'))[1], CASE WHEN (email) IS NOT NULL AND (p) IS NOT NULL THEN '' END)");
         // (DuckDB's options in the third place, and its names of groups for a struct)
         assert_eq!(call("regexp_extract(s, '[a-z]', 'i')").unwrap(), "coalesce(regexp_match(s, '([a-z])', 'i')[1], CASE WHEN (s) IS NOT NULL THEN '' END)");
         let named = call("regexp_extract(s, '(\\d+)-(\\d+)', ['y', 'm'], 'i')").unwrap();
