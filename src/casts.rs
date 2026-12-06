@@ -1143,7 +1143,7 @@ mod tests {
             ("SELECT CAST(TIME '03:04:05.5' AS VARCHAR)", "03:04:05.5"),
             ("SELECT CAST(CAST('2024-01-02 03:04:05.5+00' AS TIMESTAMPTZ) AS VARCHAR)", "2024-01-02 03:04:05.5+00"),
             ("SELECT CAST(arrow_cast(CAST('2024-01-02 03:04:05.5+00' AS TIMESTAMPTZ), 'Timestamp(Microsecond, Some(\"+05:30\"))') AS VARCHAR)", "2024-01-02 08:34:05.5+05:30"), // (the instant at +00, written at +05:30)
-            ("SELECT CAST(arrow_cast(TIMESTAMP '2024-01-02 03:04:05.5', 'Timestamp(Microsecond, Some(\"America/New_York\"))') AS VARCHAR)", "2024-01-01 22:04:05.5-05"),
+            ("SELECT CAST(arrow_cast(CAST('2024-01-02 03:04:05.5+00' AS TIMESTAMPTZ), 'Timestamp(Microsecond, Some(\"America/New_York\"))') AS VARCHAR)", "2024-01-01 22:04:05.5-05"), // (the instant at +00, written in New York: a named zone's offset)
             ("SELECT TRY_CAST(TIMESTAMP '2024-01-02 03:04:05.5' AS VARCHAR)", "2024-01-02 03:04:05.5"),
             ("SELECT CAST(CAST(NULL AS TIMESTAMP) AS VARCHAR)", "NULL"),
             ("SELECT CAST(DATE '2024-01-02' AS VARCHAR)", "2024-01-02"),
