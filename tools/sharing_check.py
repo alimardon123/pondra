@@ -151,9 +151,13 @@ def sharing_check(bin, work, port, s3):
     now = rows("SELECT id, region, total FROM sales.orders")
     after = delta_sharing.load_as_pandas(f"{path}#acme.sales.orders")
     st_parquet, _, said = door(port, "POST", "/shares/acme/schemas/sales/tables/orders/query", token, {})
-    st_delta, hd, _ = door(port, "POST", "/shares/acme/schemas/sales/tables/orders/query", token, {}, {"delta-sharing-capabilities": "responseformat=delta"})
-    checks["rows deleted and updated: read through deletion vectors (Delta's form) == the provider's rows; a client of Parquet's form alone refused, never given deleted rows"] = \
-        frame(after[["id", "region", "total"]]) == now and len(now) == 2700 and st_parquet == 400 and "deleted rows" in said \
+    st_delta, hd, delta_said = door(port, "POST", "/shares/acme/schemas/sales/tables/orders/query", token, {}, {"delta-sharing-capabilities": "responseformat=delta"})
+    # (served from the record, a version needs Delta's reader only while a file of it has rows deleted by position: once the
+    # tier rounds rewrite those files without them, a client of Parquet's form reads it, and is never given deleted rows)
+    vectors = '"deletionVector"' in delta_said
+    checks["rows deleted and updated: read through deletion vectors (Delta's form) == the provider's rows; a client of Parquet's form alone refused while a file has deleted rows, never given them"] = \
+        frame(after[["id", "region", "total"]]) == now and len(now) == 2700 \
+        and (st_parquet == 400 and "deleted rows" in said if vectors else frame(delta_sharing.load_as_pandas(f"{path}#acme.sales.orders", use_delta_format=False)[["id", "region", "total"]]) == now) \
         and st_delta == 200 and "responseformat=delta" in hd.get("delta-sharing-capabilities", "")
     old = delta_sharing.load_as_pandas(f"{path}#acme.sales.orders", version=v0)
     then = delta_sharing.load_as_pandas(f"{path}#acme.sales.orders", timestamp=ts0)
