@@ -411,7 +411,16 @@ pub async fn publish(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&
 }
 
 /// `publish`, its version's list and metadata written by it, or (`on_load`) when a client loads the version (`asked`).
+/// A table whose versions its record tells (`told`) is published from it, as the REST catalog serves it
+/// (`folder`): no state of its own is kept. A keyed one, whose versions are published merged, and one on a record not
+/// yet stamped keep theirs (`Published`, `i/`).
 async fn publish_as(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&Named<'_>>, at: u64, on_load: bool) -> Result<Option<(String, Vec<u8>)>> {
+    if told(meta) {
+        if !on_load {
+            folder(lake, table, meta).await?;
+        }
+        return Ok(None); // (asked: written when a client first loads it, `served`)
+    }
     let Some(fields) = fields(meta) else { return Ok(None) }; // a type Iceberg can't carry
     let Some(parts) = crate::delta::publishable(lake, meta).await? else { return Ok(None) };
     let cols = columns(meta);
@@ -586,6 +595,51 @@ async fn publish_as(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&N
     Ok(Some((key, json(&st))))
 }
 
+/// Is table `meta` published from its record (step 14e-3b)? One the REST catalog serves so (`unserved` names nothing) once
+/// the record tells its versions (`stamps::newest`: lake format 17).
+fn told(meta: &TableMeta) -> bool { unserved(meta).is_none() && crate::stamps::newest(meta).is_some() }
+
+/// Table `meta`'s current version, from its record (`derive`, with its history), as its folder's `v{c}.metadata.json`
+/// (`c` its commit) and the version hint naming it, for readers that read a table by its path. Its metadata log names the
+/// files of the versions it still lists that the folder holds, the one before it (by the hint) last; those of versions it
+/// no longer lists go. Written once: a hint at or past `c` says it is there.
+async fn folder(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()> {
+    let Some((_, out)) = derive(lake, table, meta, true, true).await? else { return Ok(()) };
+    let mut metadata = out["metadata"].clone();
+    let from = let_go(meta); // (the versions whose files stay while the file does)
+    if let Some(list) = metadata["snapshots"].as_array_mut() {
+        list.retain(|s| s["sequence-number"].as_u64().is_some_and(|n| n >= from));
+    }
+    let ids: Vec<Value> = metadata["snapshots"].as_array().into_iter().flatten().map(|s| s["snapshot-id"].clone()).collect();
+    if let Some(log) = metadata["snapshot-log"].as_array_mut() {
+        log.retain(|e| ids.contains(&e["snapshot-id"]));
+    }
+    let c = metadata["last-sequence-number"].as_u64().context("a version's sequence number")?;
+    let dir = metadata_dir(meta.folder(table));
+    let (hint, file) = (format!("{dir}/version-hint.text"), |v: u64| format!("{dir}/v{v}.metadata.json"));
+    let before = lake.object(&hint).await.ok().and_then(|b| std::str::from_utf8(&b).ok().and_then(|t| t.trim().parse::<u64>().ok()));
+    if before.is_some_and(|b| b >= c) {
+        return Ok(());
+    }
+    // (the earlier files: the one before's log and itself, each by its version, `v{n}`)
+    let mut earlier: Vec<Value> = vec![];
+    if let Some(b) = before {
+        let then: Value = lake.object(&file(b)).await.ok().and_then(|x| serde_json::from_slice(&x).ok()).unwrap_or_default();
+        earlier.extend(then["metadata-log"].as_array().cloned().unwrap_or_default());
+        earlier.push(json!({"metadata-file": lake.full(&file(b)), "timestamp-ms": then["last-updated-ms"]}));
+    }
+    let listed: std::collections::BTreeSet<u64> = metadata["snapshots"].as_array().into_iter().flatten().filter_map(|s| s["sequence-number"].as_u64()).collect();
+    let version = |e: &Value| e["metadata-file"].as_str().and_then(|f| f.rsplit('/').next()).and_then(|n| n.strip_prefix('v')?.strip_suffix(".metadata.json")?.parse::<u64>().ok());
+    let (kept, gone): (Vec<Value>, Vec<Value>) = earlier.into_iter().partition(|e| version(e).is_some_and(|v| listed.contains(&v)));
+    metadata["metadata-log"] = json!(kept);
+    put_once(lake, &file(c), metadata.to_string().into_bytes()).await?;
+    lake.store.put(&Path::from(hint), c.to_string().into_bytes().into()).await?; // (only a hint)
+    for f in gone.iter().filter_map(|e| e["metadata-file"].as_str().and_then(|f| inside(lake, f))).filter(|f| f.starts_with(&format!("{dir}/v"))) {
+        lake.delete(&f).await;
+    }
+    Ok(())
+}
+
 /// The Iceberg manifests version `k` (a sequence number) listed, from the state alone: those named now that were written
 /// by then, and those let go of since (`dropped`), in their paths' order.
 fn named_at(st: &Published, k: u64) -> Vec<&Avro> {
@@ -656,15 +710,19 @@ fn listed_from(snapshots: &[(Value, String)], from: u64) -> &[(Value, String)] {
 /// The metadata folder of a table's folder under `data/` (where its versions, snapshot lists and version hint are).
 fn metadata_dir(folder: &str) -> String { format!("data/{folder}/metadata") }
 
-/// `CREATE OR REPLACE TABLE` continues a table's Iceberg state under the new table, whose files are in the same folder: the
-/// same uuid and version, with its history let go as `forget` lets it go (the old schema's snapshots must not be read with the
-/// new one). Returns the state's bytes to record, and the objects of the snapshots let go (their metadata and manifest lists),
-/// which the caller deletes once the new version is written.
-pub fn reset(state: &[u8], folder: &str) -> Result<(Vec<u8>, Vec<String>)> {
+/// `CREATE OR REPLACE TABLE` continues a table's Iceberg state under the new table, whose files are in the same folder. A
+/// table with a state (`state`: keyed, or published before its record told its versions) keeps the same uuid and version,
+/// with its history let go as `forget` lets it go (the old schema's snapshots must not be read with the new one); one
+/// published from its record (`old`) keeps its id alone (`kept_id`). Returns the state's bytes to record (None: nothing to
+/// keep), and the objects of the snapshots let go (their metadata and manifest lists), which the caller deletes once the new
+/// version is written.
+pub fn reset(lake: &Lake, table: &str, state: Option<&[u8]>, old: Option<&TableMeta>, folder: &str) -> Result<Option<(Vec<u8>, Vec<String>)>> {
+    let Some(state) = state else {
+        return Ok(old.filter(|m| m.publish.iter().any(|f| f == "iceberg")).map(|m| (kept_id(lake, table, m), vec![])));
+    };
     let mut st: Published = serde_json::from_slice(state)?;
-    let dir = metadata_dir(folder);
-    let objects = snapshot_objects(&dir, &forget(&mut st));
-    Ok((json(&st), objects))
+    let objects = snapshot_objects(&metadata_dir(folder), &forget(&mut st));
+    Ok(Some((json(&st), objects)))
 }
 
 /// The objects of snapshots let go: each one's metadata version and manifest list.
@@ -1008,6 +1066,10 @@ pub fn list_schema() -> String {
 
 /// A table's current version, as the catalog answers it (`metadata-location`, `metadata`).
 pub(crate) async fn loaded(lake: &Lake, table: &str) -> Result<Value> {
+    if let Some(meta) = lake.table_meta_if(table).await?.filter(|m| told(m)) {
+        anyhow::ensure!(meta.publish.iter().any(|f| f == "iceberg"), "not published"); // (another engine commits to a published table)
+        return Ok(derive(lake, table, &meta, true, true).await?.context("not published")?.1);
+    }
     Ok(current(lake, table).await?.1)
 }
 
@@ -1055,7 +1117,7 @@ fn built(lake: &Lake, table: &str, meta: &TableMeta, st: &Published) -> Option<V
 /// look up the snapshot they started from in it: one let go of would fail the try. A table served from its record lists the
 /// versions before its current one only when the client loads them all (`history`: not `snapshots=refs`).
 pub(crate) async fn served(lake: &Lake, table: &str, retain_ms: u64, history: bool) -> Result<Value> {
-    if !is_published(lake, table).await? {
+    if !is_published(lake, table).await? || lake.table_meta_if(table).await?.is_some_and(|m| told(&m)) {
         return Ok(derived(lake, table, true, history).await?.context("no such table")?.1);
     }
     let (st, mut out) = current(lake, table).await?;
@@ -1121,8 +1183,10 @@ fn reaching_back(snapshots: &[(Value, String)], from: u64, now: u64, retain_ms: 
 
 // ---------------------------------------------------------------- every table served (redesign step 14d-4)
 
-/// Has the table an Iceberg version published (`publish = 'iceberg'`)? Else the REST catalog serves it from its record
-/// (`derived`), and takes no commit to it.
+/// Has the table an Iceberg version published with a state of its own (`i/`): a keyed table, whose versions are published
+/// merged, one published before its record told its versions, or on a record not stamped yet? One published from its
+/// record (`told`) is served as one not published is (`derived`), and takes another engine's commit when it publishes
+/// Iceberg (`loaded`).
 pub(crate) async fn is_published(lake: &Lake, table: &str) -> Result<bool> {
     Ok(lake.cat.get::<Published>(&state_key(table, "iceberg")).await?.is_some_and(|p| p.version > 0))
 }
@@ -1191,7 +1255,7 @@ async fn derived(lake: &Lake, table: &str, load: bool, history: bool) -> Result<
 /// it its stamps tell: those the daily sweep keeps of its `d-` objects (`tier::sweep`, through `VIEW.in_use`). None for a
 /// table not served so.
 async fn derived_objects(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Vec<String>> {
-    if unserved(meta).is_some() || is_published(lake, table).await? {
+    if unserved(meta).is_some() || (!told(meta) && is_published(lake, table).await?) {
         return Ok(vec![]);
     }
     let Some((st, _)) = derive(lake, table, meta, false, true).await? else { return Ok(vec![]) };
@@ -1207,7 +1271,10 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool, history
     let (Some(fields), Some(parts)) = (fields(meta), publishable(lake, meta).await?) else { return Ok(None) }; // (`unserved` refuses either)
     let (folder, layout) = (meta.folder(table), Layout::of(meta));
     let (dir, here, shape) = (metadata_dir(folder), lake.full(&format!("data/{folder}")), shape_of(&fields, &layout, meta));
-    let uuid = crate::table_formats::outside_id(&lake.url, table, meta.made, "iceberg");
+    // (a table published before its record told its versions: the state it kept then, `before_record`; or the id alone a
+    // CREATE OR REPLACE TABLE kept, `kept_id`)
+    let before: Option<Published> = lake.cat.get(&state_key(table, "iceberg")).await?.filter(|p: &Published| !p.moved(&here));
+    let uuid = uuid_of(lake, table, meta, before.as_ref());
     let schema = schema_of(fields, &layout);
     let framed = frame(lake, folder, &uuid, &schema, &layout, meta);
     // (what the version holds: where, its shape and frame, its files, and the commit that made it once the record is stamped)
@@ -1216,8 +1283,9 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool, history
     let history = history && told.is_some(); // (before the record is stamped, no version before the current is told)
     let (shape_s, framed_s) = (shape.to_string(), framed.to_string());
     let print = {
-        let c = told.map(|c| c.to_string()).unwrap_or_default();
-        let held: Vec<u8> = [here.as_bytes(), shape_s.as_bytes(), framed_s.as_bytes(), inline.as_bytes(), c.as_bytes()].into_iter().chain(parts.manifests.iter().map(|m| m.path.as_bytes())).flat_map(|b| [b, b"\0"].concat()).collect();
+        let c = told.map(|c| format!("{c}/{}", meta.stamped)).unwrap_or_default(); // (and from where: the history it tells)
+        let b = before.as_ref().map(|b| b.version.to_string()).unwrap_or_default();
+        let held: Vec<u8> = [here.as_bytes(), shape_s.as_bytes(), framed_s.as_bytes(), inline.as_bytes(), c.as_bytes(), b.as_bytes()].into_iter().chain(parts.manifests.iter().map(|m| m.path.as_bytes())).flat_map(|b| [b, b"\0"].concat()).collect();
         (i64::from_be_bytes(crate::manifest::named_by(&held)[..8].try_into().expect("8 bytes")) & i64::MAX).max(1)
     };
     let kept = lake.state::<Served>()?;
@@ -1276,9 +1344,17 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool, history
         (true, Some(c)) => mk.history(meta, &mut st, &sealed, c, &kept).await?,
         _ => vec![],
     };
-    if let Some((before, _)) = st.snapshots.last() {
+    let earlier = match (history, &before) {
+        (true, Some(b)) if b.version > 0 => before_record(b, meta),
+        _ => vec![],
+    };
+    if let (Some((last, _)), Some((first, _))) = (earlier.last(), st.snapshots.first_mut()) {
+        first["parent-snapshot-id"] = last["snapshot-id"].clone();
+    }
+    st.snapshots.splice(0..0, earlier.iter().cloned());
+    if let Some((parent, _)) = st.snapshots.last() {
         let mut s = snapshot.clone();
-        s["parent-snapshot-id"] = before["snapshot-id"].clone();
+        s["parent-snapshot-id"] = parent["snapshot-id"].clone();
         st.snapshots.push((s, list));
     } else {
         st.snapshots.push((snapshot, list));
@@ -1296,10 +1372,49 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool, history
     st.objects.extend(avros.chain(lists).chain([format!("{dir}/d-{print}.metadata.json"), path.clone()]));
     st.frame = Some(framed);
     let out = json!({"metadata-location": lake.full(&path), "metadata": metadata, "config": {}});
+    if let (Some(b), true, false) = (&before, write, earlier.is_empty()) {
+        written(lake, b, &earlier, &out).await?; // (their lists, where a client's load wrote them: `asked`)
+    }
     let both = Arc::new((st, out));
     kept.tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(table.to_string(), (print, write, history, both.clone()));
     Ok(Some((*both).clone()))
 }
+
+/// The id (`table-uuid`) table `meta`'s versions carry: the one its kept state names (`before`: published before its record
+/// told its versions, or kept by a CREATE OR REPLACE TABLE, `kept_id`), that of the job of another engine's staged create
+/// that made it (`MADE`), else the one worked out from where it is (`table_formats::outside_id`).
+fn uuid_of(lake: &Lake, table: &str, meta: &TableMeta, before: Option<&Published>) -> String {
+    match before {
+        Some(b) if !b.uuid.is_empty() => b.uuid.clone(),
+        _ => meta.made_by.as_deref().and_then(|j| j.strip_prefix(MADE)).map_or_else(|| crate::table_formats::outside_id(&lake.url, table, meta.made, "iceberg"), String::from),
+    }
+}
+
+/// What CREATE OR REPLACE TABLE keeps of a table published from its record (`old`, `reset`), which has no state: its id
+/// alone, so the new table's versions carry it as Iceberg's REPLACE keeps it (no version published: `is_published` says no).
+fn kept_id(lake: &Lake, table: &str, old: &TableMeta) -> Vec<u8> { json(&Published { uuid: uuid_of(lake, table, old, None), ..Default::default() }) }
+
+/// The snapshots a table published before its record told its versions listed (`before`, its `i/` state) that came before
+/// the record's first (`TableMeta::stamped`), oldest first: listed before the record's, so a reader that started from one
+/// still finds it, while every file they name is surely there. That is while the record tells its first version
+/// (`stamps::files_at`) and that version let no file go: theirs are then files it holds. (Only those its metadata listed:
+/// `listed_from`, after the last version that let a file go.)
+fn before_record(before: &Published, meta: &TableMeta) -> Vec<(Value, String)> {
+    let c0 = meta.stamped;
+    let safe = crate::stamps::files_at(meta, c0).is_some() && !meta.took.contains(&c0) && !meta.moved.contains(&c0);
+    let ours = |s: &Value| s["summary"][OURS].as_str().and_then(|v| v.parse::<u64>().ok()).or_else(|| s["summary"][OURS].as_u64());
+    let first = |s: &Value| ours(s).is_some_and(|v| v < c0) && s["sequence-number"].as_u64().is_some_and(|n| n < c0); // (numbered below the record's)
+    match safe {
+        true => listed_from(&before.snapshots, before.listed_from).iter().filter(|(s, _)| first(s)).cloned().collect(),
+        false => vec![],
+    }
+}
+
+/// The first version a table's folder metadata lists (`folder`): the last that let a file go, whose files are kept only
+/// until the lake's retention runs out (its record's `replaced`), while the file stays until the next version; those before
+/// name them (I1, the 11-09 review: the history listed is one it can serve, as `listed_from`). 0: none let go. A load lists
+/// every version its record tells, whose records go with their files (`stamps::told_from`).
+fn let_go(meta: &TableMeta) -> u64 { meta.replaced.iter().map(|f| f.gone).max().unwrap_or(0) }
 
 /// A load's metadata as a client that asks for refs alone (`snapshots=refs`) takes it: the snapshot `main` names, as
 /// Iceberg's REST catalogs answer it; its metadata file still lists them all.
@@ -1589,7 +1704,12 @@ struct Task {
 
 /// The table's published state, or the one it is served by from its record (`derived`), or no such table.
 async fn published(lake: &Lake, table: &str) -> Result<Published, Refusal> {
-    let st: Option<Published> = lake.cat.get(&state_key(table, "iceberg")).await.map_err(failed)?;
+    // (one published from its record keeps no state: a state it kept before is read for its versions before, not as now)
+    let from_record = lake.table_meta_if(table).await.map_err(failed)?.is_some_and(|m| told(&m));
+    let st: Option<Published> = match from_record {
+        true => None,
+        false => lake.cat.get(&state_key(table, "iceberg")).await.map_err(failed)?,
+    };
     let no_table = || refused(404, "NoSuchTableException", format!("no table {table}"));
     match st.filter(|p| p.version > 0) {
         Some(st) => Ok(st),
@@ -2359,14 +2479,26 @@ pub(crate) fn requirements(meta: &Value, asked: &Value) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Does the table still stand as the writer read it (its uuid, and main's snapshot)?
+/// Does the table still stand as the writer read it (its uuid, and main's snapshot)? One published from its record
+/// (`told`) as a load serves it (`loaded`: it keeps no state), else as its state holds it.
 async fn check(lake: &Lake, c: &Commit) -> Result<()> {
-    let st: Published = lake.cat.get(&crate::delta::state_key(&c.table, "iceberg")).await?.unwrap_or_default();
-    anyhow::ensure!(c.uuid.as_ref().is_none_or(|u| *u == st.uuid), "{CONFLICT}: it is another table now (a new uuid)");
-    let main = st.snapshots.last().and_then(|(s, _)| s["snapshot-id"].as_i64());
+    let ids = |snapshots: &mut dyn Iterator<Item = &Value>| -> Vec<i64> { snapshots.filter_map(|s| s["snapshot-id"].as_i64()).collect() };
+    let (uuid, taken) = match lake.table_meta_if(&c.table).await?.is_some_and(|m| told(&m)) {
+        true => {
+            let out = loaded(lake, &c.table).await?;
+            let m = &out["metadata"];
+            (m["table-uuid"].as_str().unwrap_or_default().to_string(), ids(&mut m["snapshots"].as_array().into_iter().flatten()))
+        }
+        false => {
+            let st: Published = lake.cat.get(&crate::delta::state_key(&c.table, "iceberg")).await?.unwrap_or_default();
+            (st.uuid.clone(), ids(&mut st.snapshots.iter().map(|(s, _)| s)))
+        }
+    };
+    anyhow::ensure!(c.uuid.as_ref().is_none_or(|u| *u == uuid), "{CONFLICT}: it is another table now (a new uuid)");
+    let main = taken.last().copied(); // (the current snapshot, listed last)
     let snapshot = |s: Option<i64>| s.map_or("none".to_string(), |s| s.to_string());
     anyhow::ensure!(c.parent.is_none_or(|p| p == main), "{CONFLICT}: main's snapshot is {} now, not {}", snapshot(main), snapshot(c.parent.flatten()));
-    anyhow::ensure!(!st.snapshots.iter().any(|(s, _)| s["snapshot-id"].as_i64() == Some(c.snapshot)), "{CONFLICT}: snapshot id {} is taken", c.snapshot);
+    anyhow::ensure!(!taken.contains(&c.snapshot), "{CONFLICT}: snapshot id {} is taken", c.snapshot);
     Ok(())
 }
 
@@ -2887,6 +3019,77 @@ mod tests {
         let kept = derived_objects(&lake, "t", &meta).await.unwrap();
         assert!(st.snapshots.iter().all(|(_, l)| kept.contains(l)), "every list");
         assert!(kept.iter().any(|o| o.ends_with(".metadata.json")));
+    }
+
+    /// A table that publishes Iceberg on a stamped record is published from it (step 14e-3b), keeping no state: a round
+    /// writes its version's metadata, its history in it, as `v{c}.metadata.json` (`c` its commit) and the version hint, and
+    /// the REST catalog serves the same snapshots; another engine's commit loads it. One published before the record told its
+    /// versions keeps its id and lists the snapshots its state listed before the record's first (`before_record`); a
+    /// metadata file of a version no longer listed goes. A CREATE OR REPLACE TABLE keeps a table's id (`kept_id`).
+    #[tokio::test]
+    async fn a_table_published_from_its_record_keeps_no_state() {
+        let lake = Lake::open(&format!("memory://published-record-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped)
+        let file = |n: usize| DataFile { path: format!("data/t/data/f{n}.parquet"), rows: 3, bytes: 100, ord: n as u64, ..Default::default() };
+        let commit = async |name: &str, meta: &TableMeta| -> TableMeta {
+            lake.cat.commit(vec![(table_key(name), json(meta))], &[]).await.unwrap();
+            (*lake.table_meta_if(name).await.unwrap().unwrap()).clone()
+        };
+        let mut meta = TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+        meta.publish = vec!["iceberg".into()];
+        meta.files = vec![file(0)];
+        let mut meta = commit("t", &meta).await;
+        let c1 = crate::stamps::newest(&meta).unwrap();
+        assert!(told(&meta) && meta.stamped > 1, "told from its record: {}", meta.stamped);
+        // (published before its record told its versions: one snapshot of its state, and its metadata files)
+        let dir = "data/t/metadata";
+        let legacy = "00000000-0000-4000-8000-000000000007";
+        let snapshot = json!({"snapshot-id": 7, "sequence-number": 1, "timestamp-ms": 1, "manifest-list": lake.full(&format!("{dir}/snap-1-x.avro")), "schema-id": 0, "summary": {"operation": "append", OURS: "0"}});
+        let before = Published { uuid: legacy.into(), version: 1, snapshots: vec![(snapshot, format!("{dir}/snap-1-x.avro"))], ..Default::default() };
+        lake.cat.commit(vec![(state_key("t", "iceberg"), json(&before))], &[]).await.unwrap();
+        lake.put(&format!("{dir}/v0.metadata.json"), b"{}".to_vec()).await.unwrap();
+        let v1 = json!({"last-updated-ms": 5, "metadata-log": [{"metadata-file": lake.full(&format!("{dir}/v0.metadata.json")), "timestamp-ms": 1}]});
+        lake.put(&format!("{dir}/v1.metadata.json"), v1.to_string().into_bytes()).await.unwrap();
+        lake.put(&format!("{dir}/version-hint.text"), b"1".to_vec()).await.unwrap();
+        // (a round: no state; its version's file and hint)
+        assert!(publish(&lake, "t", &meta, None, meta.at).await.unwrap().is_none(), "no state to record");
+        let text = async |path: &str| String::from_utf8(lake.object(path).await.unwrap().to_vec()).unwrap();
+        assert_eq!(text(&format!("{dir}/version-hint.text")).await, c1.to_string());
+        let file_of = |c: u64| format!("{dir}/v{c}.metadata.json");
+        let first: Value = serde_json::from_str(&text(&file_of(c1)).await).unwrap();
+        let ids = |m: &Value| m["snapshots"].as_array().unwrap().iter().map(|s| s["snapshot-id"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(ids(&first), [7, c1], "the snapshot its state listed first, then the record's");
+        assert_eq!(first["snapshots"][1]["parent-snapshot-id"], json!(7));
+        assert_eq!((first["table-uuid"].as_str(), first["last-sequence-number"].as_u64()), (Some(legacy), Some(c1)), "its id kept");
+        let logged = |m: &Value| m["metadata-log"].as_array().unwrap().iter().map(|e| e["metadata-file"].as_str().unwrap().rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(logged(&first), ["v1.metadata.json"], "the files of versions it lists");
+        assert!(lake.object(&format!("{dir}/v0.metadata.json")).await.is_err(), "one of a version it doesn't list, gone");
+        assert_eq!(lake.cat.get::<Published>(&state_key("t", "iceberg")).await.unwrap().unwrap().version, 1, "its state as it was");
+        // (the REST catalog's answer: the same snapshots; an engine's commit loads it)
+        let served_now = served(&lake, "t", 0, true).await.unwrap();
+        assert_eq!(served_now["metadata"]["snapshots"], first["snapshots"]);
+        assert_eq!(loaded(&lake, "t").await.unwrap()["metadata"]["current-snapshot-id"].as_u64(), Some(c1));
+        // (a second version: its file names the first's)
+        meta.files.push(file(1));
+        meta.rows_at = meta.at;
+        let meta = commit("t", &meta).await;
+        let c2 = crate::stamps::newest(&meta).unwrap();
+        assert!(publish(&lake, "t", &meta, None, meta.at).await.unwrap().is_none());
+        assert_eq!(text(&format!("{dir}/version-hint.text")).await, c2.to_string());
+        let second: Value = serde_json::from_str(&text(&file_of(c2)).await).unwrap();
+        assert_eq!(ids(&second), [7, c1, c2]);
+        assert_eq!(logged(&second), ["v1.metadata.json".to_string(), format!("v{c1}.metadata.json")]);
+        assert!(publish(&lake, "t", &meta, None, meta.at).await.unwrap().is_none() && lake.object(&file_of(c2)).await.is_ok(), "a round again: the same");
+        // (a table that doesn't publish Iceberg takes no engine's commit; a replace keeps a table's id)
+        let mut plain = TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+        plain.files = vec![file(9)];
+        let plain = commit("p", &plain).await;
+        assert!(loaded(&lake, "p").await.is_err());
+        let kept: Published = serde_json::from_slice(&kept_id(&lake, "t2", &plain)).unwrap();
+        assert_eq!((kept.uuid.as_str(), kept.version), (uuid_of(&lake, "t2", &plain, None).as_str(), 0));
+        lake.cat.commit(vec![(state_key("p", "iceberg"), json(&kept))], &[]).await.unwrap();
+        assert!(!is_published(&lake, "p").await.unwrap(), "an id alone: not published");
+        assert_eq!(served(&lake, "p", 0, false).await.unwrap()["metadata"]["table-uuid"].as_str(), Some(kept.uuid.as_str()), "the id it kept");
     }
 
     /// A scan's filter prunes files only by what a file's range decides the same way for Iceberg as for SQL: an AND's

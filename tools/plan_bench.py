@@ -191,10 +191,10 @@ def main():
         record(port, [fake(total)])
         total += 1
         # (no load while waiting, whose CPU would count, and which would write an asked version's list: its round's last object)
-        if unpublished:  # (a commit writes nothing: the server's plan, which writes nothing, says it is in)
+        if unpublished or A.iceberg_files == "asked":  # (a commit writes nothing: the server's plan, which writes nothing, says it is in)
             wait_planned(port, total, 300)
         else:
-            wait_written(lake, had, 300, "-m0.avro" if A.iceberg_files == "asked" else ".metadata.json")
+            wait_written(lake, had, 300, ".metadata.json")
     after, cpu1 = metadata_objects(lake), cpu_ms(node.p.pid)
     new = {f: s for f, s in after.items() if f not in before}  # (written: objects whose names are new; publishing also deletes old ones)
     per_version = {"written_objects": round(len(new) / 10, 2), "written_bytes": round(sum(new.values()) / 10),

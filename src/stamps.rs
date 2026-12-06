@@ -194,6 +194,15 @@ pub fn rewound(mut f: DataFile, c: u64) -> DataFile {
     f
 }
 
+/// Table `m`'s versions told from commit `c` on, when that is later than they were: a version before can't be told whole,
+/// the records of files it held let go (`tier::expire`, with the files; `stamp` does the same at the table's next commit).
+pub fn told_from(m: &mut TableMeta, c: u64) {
+    if m.stamped > 0 && c > m.stamped {
+        m.stamped = c;
+        m.moments.retain(|(x, _)| *x >= c);
+    }
+}
+
 /// Table `m`'s newest version told: the last commit that changed its files or columns (None: its record isn't stamped yet).
 pub fn newest(m: &TableMeta) -> Option<u64> { (m.stamped > 0).then(|| m.moments.last().map_or(m.at, |(c, _)| *c)) }
 
@@ -270,6 +279,9 @@ mod tests {
         let before = m.clone();
         m.garbage.retain(|(p, _)| p == "old");
         m.replaced.retain(|f| f.path == "old");
+        let mut expired = m.clone(); // (as `tier::expire` leaves it, before the table's next commit)
+        told_from(&mut expired, 8);
+        assert!(expired.stamped == 8 && files_at(&expired, 7).is_none() && expired.moments.iter().all(|(c, _)| *c >= 8), "told from 8 at once");
         stamp(Some(&before), &mut m, 12, 12_000);
         assert_eq!(m.stamped, 8, "told from the last let-go record's commit on");
         assert!(files_at(&m, 7).is_none());
