@@ -160,6 +160,7 @@ mod lifted;
 mod type_names;
 mod one_row;
 mod set_all;
+mod checked;
 mod optimize;
 mod or_ranges;
 mod in_turn;
