@@ -31,6 +31,7 @@ mod round;
 mod rules;
 mod sums;
 mod text;
+mod timewindows;
 mod xpath;
 mod xml;
 mod zones;
@@ -223,6 +224,13 @@ impl VisitorMut for Turn<'_> {
                 }
                 ControlFlow::<()>::Continue(())
             });
+        }
+        let mut windowed = vec![];
+        if let Err(e) = selects(&mut q.body, &mut |s| time_windows(s, &mut windowed)) {
+            return ControlFlow::Break(e);
+        }
+        if let Some(order) = &mut q.order_by {
+            windowed.iter().for_each(|name| quote_window(order, name)); // (`ORDER BY window.start`: the window column's field)
         }
         widen_values(&mut q.body);
         if let Err(e) = selects(&mut q.body, &mut generators) {
@@ -692,6 +700,117 @@ fn generators(s: &mut ast::Select) -> Result<()> {
     Ok(())
 }
 
+/// Spark's time windows in a select (`timewindows`): `window(time, width[, slide[, start]])` or `session_window(time, gap)`,
+/// called in its list or its GROUP BY, is a column of the FROM's, `window` or `session_window`, a row's window. The FROM is
+/// a select of its rows with that column: `(SELECT t.*, unnest(spark_windows(…)) AS "window" FROM t WHERE …) AS t`, a row
+/// for each window a time falls in; or, grouped by a session window, `spark_sessions(…) OVER (PARTITION BY the other keys)`,
+/// the sessions of each group merged, and the rows without one left out. Each call is then that column, and `window.start`
+/// its field, named `start` as Spark names it. The WHERE goes in with the FROM, so a session is of the rows it keeps. One
+/// window a select, as Spark's (two would cross their rows), and not over a join, as LATERAL VIEW isn't. `windowed` gets
+/// the column's name, for the query's ORDER BY.
+fn time_windows(s: &mut ast::Select, windowed: &mut Vec<String>) -> Result<()> {
+    let kind = |e: &Expr| match e {
+        Expr::Function(f) if f.name.0.len() == 1 && f.over.is_none() && matches!(&f.args, FunctionArguments::List(_)) => {
+            Some(crate::text::object(&f.name)).filter(|n| n == "window" || n == "session_window")
+        }
+        _ => None,
+    };
+    let mut calls: Vec<Expr> = vec![];
+    {
+        let mut find = |e: &Expr| {
+            if kind(e).is_some() && !calls.contains(e) {
+                calls.push(e.clone());
+            }
+            ControlFlow::<()>::Continue(())
+        };
+        let _ = crate::walk::visit_expressions(&s.projection, &mut find);
+        let _ = crate::walk::visit_expressions(&s.group_by, &mut find);
+    }
+    let call = match &calls[..] {
+        [] => return Ok(()),
+        [call] => call.clone(),
+        _ => bail!(crate::codes::coded("0A000", "Multiple time/session window expressions would result in a cartesian product of rows, therefore they are currently not supported.")),
+    };
+    let name = kind(&call).expect("a time window");
+    let Expr::Function(f) = &call else { unreachable!("a call") };
+    let FunctionArguments::List(l) = &f.args else { unreachable!("a call's list") };
+    let args = l.args.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
+    ensure!(s.from.len() == 1 && s.from[0].joins.is_empty(), "{name}(…) over a join or none: join in a subquery, then {name} over it");
+    let grouped = matches!(&s.group_by, ast::GroupByExpr::Expressions(by, _) if by.contains(&call));
+    let made = match name.as_str() {
+        "window" => format!("unnest(spark_windows({args}))"),
+        _ if grouped => {
+            let ast::GroupByExpr::Expressions(by, _) = &s.group_by else { unreachable!("grouped") };
+            let others = by.iter().filter(|e| **e != call).map(Expr::to_string).collect::<Vec<_>>();
+            let partition = if others.is_empty() { String::new() } else { format!("PARTITION BY {}", others.join(", ")) };
+            format!("spark_sessions({args}) OVER ({partition})")
+        }
+        _ => format!("unnest(spark_session_window({args}))"),
+    };
+    let rel = &mut s.from[0].relation;
+    let alias = match rel {
+        TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } => Some(a.name.clone()),
+        TableFactor::Table { name, alias: None, .. } => name.0.last().and_then(|p| p.as_ident()).cloned(),
+        _ => None,
+    };
+    let all = alias.as_ref().map_or("*".to_string(), |a| format!("{a}.*"));
+    let mut inner = *Parser::new(&SparkSqlDialect {}).try_with_sql(&format!("SELECT {all}, {made} AS w FROM t"))?.parse_query()?;
+    let column = ast::Ident::with_quote('"', &name);
+    if let SetExpr::Select(sel) = inner.body.as_mut() {
+        sel.from[0].relation = rel.clone();
+        sel.selection = s.selection.take();
+        if let Some(SelectItem::ExprWithAlias { alias, .. }) = sel.projection.last_mut() {
+            *alias = column.clone();
+        }
+    }
+    *rel = TableFactor::Derived { lateral: false, subquery: Box::new(inner), alias: alias.map(|name| ast::TableAlias { explicit: true, name, columns: vec![], at: None }), sample: None };
+    if name == "session_window" && grouped {
+        s.selection = Some(Expr::IsNotNull(Box::new(Expr::Identifier(column.clone())))); // (the rows without a session)
+    }
+    let swap = |e: &mut Expr| {
+        if *e == call {
+            *e = Expr::Identifier(column.clone());
+        }
+        ControlFlow::<()>::Continue(())
+    };
+    let _ = crate::walk::visit_expressions_mut(&mut s.projection, swap);
+    let _ = crate::walk::visit_expressions_mut(&mut s.group_by, swap);
+    if let Some(h) = &mut s.having {
+        let _ = crate::walk::visit_expressions_mut(h, swap);
+    }
+    for item in s.projection.iter_mut() {
+        if let SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) = item {
+            if let [w, field] = &parts[..] {
+                if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(&name) {
+                    *item = SelectItem::ExprWithAlias { alias: ast::Ident::with_quote('"', &field.value), expr: Expr::CompoundIdentifier(parts.clone()) }; // (Spark names it its field)
+                }
+            }
+        }
+    }
+    quote_window(&mut s.projection, &name);
+    if let Some(h) = &mut s.having {
+        quote_window(h, &name);
+    }
+    windowed.push(name);
+    Ok(())
+}
+
+/// The window column's name quoted where `node` names it (`window`, `window.start`), so it reads as the column's however
+/// it prints.
+fn quote_window<N: ast::VisitMut>(node: &mut N, name: &str) {
+    let _ = crate::walk::visit_expressions_mut(node, |e| {
+        let first = match e {
+            Expr::Identifier(w) => Some(w),
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 => parts.first_mut(),
+            _ => None,
+        };
+        if let Some(w) = first.filter(|w| w.quote_style.is_none() && w.value.eq_ignore_ascii_case(name)) {
+            *w = ast::Ident::with_quote('"', name);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
 /// `posexplode(a)`'s two columns, each named and written: the position from 0, and the value; none for a NULL or empty array.
 fn posexplode_of(a: &str) -> Vec<(String, String)> {
     vec![("pos".into(), format!("unnest(range(0, cardinality({a})))")), ("col".into(), format!("unnest({a})"))]
@@ -852,6 +971,29 @@ mod tests {
         let hex = super::statements(r"SELECT X'\'' AS b").unwrap_err(); // (Spark's \' read into a hex literal: its quote would print past its end)
         assert_eq!((crate::codes::of(&hex), q("SELECT X'0aFF' AS b")), ("42601", "SELECT X'0aFF' AS b".to_string()));
         assert_eq!(q("INSERT INTO t SELECT a DIV 2 AS h FROM s WHERE b = \"x\""), "INSERT INTO t SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) AS h FROM s WHERE b = 'x'"); // (a statement's queries are turned too)
+    }
+
+    /// Spark's time windows (`time_windows`): the call a column of the FROM's, its rows a row per window (`spark_windows`)
+    /// or, grouped by a session window, each row's merged session by the other keys (`spark_sessions`), the WHERE inside;
+    /// `window.start` named `start`, as Spark names it. Two windows, or one over a join, are refused.
+    #[test]
+    fn time_windows_are_columns() {
+        let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        assert_eq!(q("SELECT a, window.start, window.end, count(*) AS cnt FROM VALUES ('A1', '2021-01-01 00:00:00') AS tab(a, b) GROUP BY a, window(b, '5 minutes') ORDER BY a, start"),
+            concat!(r#"SELECT a, "window".start AS "start", "window".end AS "end", count(*) AS cnt FROM (SELECT tab.*, unnest(spark_windows(b, '5 minutes')) AS "window" "#,
+                r#"FROM (VALUES ('A1', '2021-01-01 00:00:00')) AS tab (a, b)) AS tab GROUP BY a, "window" ORDER BY a, start"#));
+        assert_eq!(q("SELECT a, session_window.start AS s, count(*) AS cnt FROM t GROUP BY a, session_window(b, '5 minutes')"),
+            concat!(r#"SELECT a, "session_window".start AS s, count(*) AS cnt FROM (SELECT t.*, spark_sessions(b, '5 minutes') OVER (PARTITION BY a) AS "session_window" FROM t) AS t "#,
+                r#"WHERE "session_window" IS NOT NULL GROUP BY a, "session_window""#));
+        assert_eq!(q("SELECT v, window(ts, '10 seconds', '5 seconds') AS w FROM t WHERE v > 1"),
+            r#"SELECT v, "window" AS w FROM (SELECT t.*, unnest(spark_windows(ts, '10 seconds', '5 seconds')) AS "window" FROM t WHERE v > 1) AS t"#);
+        assert_eq!(q("SELECT window, count(*) AS n FROM t GROUP BY window(ts, '5 seconds') ORDER BY window.start"),
+            r#"SELECT "window", count(*) AS n FROM (SELECT t.*, unnest(spark_windows(ts, '5 seconds')) AS "window" FROM t) AS t GROUP BY "window" ORDER BY "window".start"#);
+        assert_eq!(q("SELECT session_window(ts, '5 seconds') FROM t"), r#"SELECT "session_window" FROM (SELECT t.*, unnest(spark_session_window(ts, '5 seconds')) AS "session_window" FROM t) AS t"#);
+        assert_eq!(q("SELECT window_time(window) AS e FROM s"), "SELECT spark_window_time(window) AS e FROM s");
+        let two = super::statements("SELECT window(ts, '5 seconds'), window(ts, '10 seconds') FROM t").unwrap_err();
+        assert_eq!((crate::codes::of(&two), two.to_string().starts_with("Multiple time/session window expressions")), ("0A000", true));
+        assert!(super::statements("SELECT count(*) FROM a JOIN b ON a.k = b.k GROUP BY window(a.ts, '5 seconds')").unwrap_err().to_string().contains("join in a subquery"));
     }
 
     /// In a session's time zone (`statements_in`, `spark_sql('…', zone)`), Spark SQL reads text, parts and fields as F's
