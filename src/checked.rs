@@ -26,6 +26,7 @@ use datafusion::logical_expr::statistics::Distribution;
 use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr_common::datum::apply;
 use datafusion::physical_expr::expressions::BinaryExpr;
+use datafusion::physical_expr::window::{PlainAggregateWindowExpr, StandardWindowExpr};
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, PhysicalGroupBy};
@@ -230,15 +231,30 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
     Ok(if any { Transformed::yes(new) } else { Transformed::no(p) })
 }
 
-/// A window's functions with their arguments, partitions and orders checked (one DataFusion can't rebuild left as it is).
+/// A window's functions with their arguments, partitions and orders checked. DataFusion rebuilds a sliding aggregate's
+/// (`with_new_expressions`, its FILTER kept); a plain aggregate's is made again from its parts where it has no FILTER (which
+/// DataFusion doesn't show: its Debug text says), and another function's with its own arguments (`lag(x + 1)`'s `x + 1`
+/// wraps, as an aggregate's does under a FILTER).
 fn windows(ws: &[Arc<dyn WindowExpr>], any: &mut bool) -> Result<Vec<Arc<dyn WindowExpr>>> {
     ws.iter()
         .map(|w| {
             let mut here = false;
             let parts = w.all_expressions();
-            let (args, by, order) = (all(&parts.args, &mut here)?, all(&parts.partition_by_exprs, &mut here)?, all(&parts.order_by_exprs, &mut here)?);
+            let (args, by, sorts) = (all(&parts.args, &mut here)?, all(&parts.partition_by_exprs, &mut here)?, all(&parts.order_by_exprs, &mut here)?);
+            let order: Vec<PhysicalSortExpr> = sorts.iter().zip(w.order_by()).map(|(e, s)| PhysicalSortExpr { expr: Arc::clone(e), options: s.options }).collect();
+            let frame = Arc::clone(w.get_window_frame());
+            let new: Option<Arc<dyn WindowExpr>> = if let Some(p) = w.as_any().downcast_ref::<PlainAggregateWindowExpr>() {
+                let a = p.get_aggregate_expr();
+                let a_sorts = all(a.order_bys().iter().map(|s| &s.expr), &mut here)?;
+                let unfiltered = format!("{p:?}").ends_with("filter: None }");
+                a.with_new_expressions(args, a_sorts).filter(|_| unfiltered).map(|a| Arc::new(PlainAggregateWindowExpr::new(Arc::new(a), &by, &order, frame, None)) as _)
+            } else if let Some(s) = w.as_any().downcast_ref::<StandardWindowExpr>() {
+                Some(Arc::new(StandardWindowExpr::new(Arc::clone(s.get_standard_func_expr()), &by, &order, frame)))
+            } else {
+                w.with_new_expressions(args, by, sorts)
+            };
             *any |= here;
-            Ok(here.then(|| w.with_new_expressions(args, by, order)).flatten().unwrap_or_else(|| Arc::clone(w)))
+            Ok(new.filter(|_| here).unwrap_or_else(|| Arc::clone(w)))
         })
         .collect()
 }
@@ -624,6 +640,9 @@ mod tests {
             format!("SELECT k + x, count(*) FROM {big} GROUP BY k + x"),
             format!("SELECT sum(x + k) FROM {big}"),
             format!("SELECT sum(x + k) OVER (ORDER BY k) FROM {big}"),
+            format!("SELECT sum(x + k) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM {big}"),
+            format!("SELECT row_number() OVER (PARTITION BY x + k) FROM {big}"),
+            format!("SELECT max(k) OVER (ORDER BY x * 2) FROM {big}"),
             format!("SELECT a.k FROM {big} AS a JOIN {big} AS b ON a.x + a.k = b.x"),
             "SELECT sum(x) FROM (VALUES (9223372036854775807), (1)) v(x)".to_string(),
             "SELECT k, sum(x) FROM (VALUES (1, 9223372036854775807), (1, 1), (2, 5)) v(k, x) GROUP BY k".to_string(),
@@ -647,6 +666,9 @@ mod tests {
         ] {
             assert_eq!(rows(&ctx, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")), vec![want.to_string()], "{sql}");
         }
+        // (a window aggregate's FILTER is kept: one with arithmetic in it is left as DataFusion planned it)
+        let sql = "SELECT sum(x + 1) FILTER (WHERE x > 1) OVER (ORDER BY x) FROM (VALUES (1), (2), (3)) v(x)";
+        assert_eq!(rows(&ctx, sql).await.unwrap(), ["NULL", "3", "7"]);
         // (a BIGINT's column against a column, a constant either side, and a NULL: each row's own answer)
         let sql = "SELECT x + k, x - 1, 5 * k, x * NULL FROM (VALUES (1, NULL), (NULL, 2), (-9223372036854775807, 4)) v(x, k)";
         assert_eq!(rows(&ctx, sql).await.unwrap(), ["NULL,0,NULL,NULL", "NULL,NULL,10,NULL", "-9223372036854775803,-9223372036854775808,20,NULL"]);
