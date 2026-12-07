@@ -361,6 +361,8 @@ FORMS = {
     "|| of two values neither of them text": "SELECT TRUE || FALSE AS a, 1 || 2 AS b, DATE '2024-01-01' || 7 AS c, 1.5 || NULL AS d, CAST(2.5 AS DOUBLE) || TRUE AS e",
     "a DOUBLE's edges: inf and NaN, not an error": "SELECT sqrt(CAST(-1 AS DOUBLE)) AS a, ln(CAST(0 AS DOUBLE)) AS b, CAST(1 AS DOUBLE) / 0 AS c, power(-8, 1.0 / 3) AS d",
     "interval comparisons by span": "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS a, INTERVAL '1 day' < INTERVAL '25 hours' AS b, INTERVAL '1 month' = INTERVAL '30 days' AS c, INTERVAL '1 month' > INTERVAL '29 days' AS d, INTERVAL '24 hours' BETWEEN INTERVAL '1 day' AND INTERVAL '2 days' AS e, INTERVAL '1 day' IN (INTERVAL '24 hours') AS f, INTERVAL '1 day' IS NOT DISTINCT FROM INTERVAL '24 hours' AS g, INTERVAL '1 day' <> INTERVAL '24 hours' AS h",
+    "a float beside a DECIMAL in a list, a map or VALUES is the float": "SELECT CAST([CAST(0.1 AS DOUBLE), 1.5] AS VARCHAR) AS a, typeof([1.5, CAST(0.1 AS REAL)]) AS b, CAST(MAP {'a': CAST(0.1 AS DOUBLE), 'b': 1.5} AS VARCHAR) AS c, CAST(list_concat([CAST(0.1 AS DOUBLE)], [1.5]) AS VARCHAR) AS d, (SELECT CAST(min(x) AS VARCHAR) FROM (VALUES (CAST(0.1 AS DOUBLE)), (1.5)) v(x)) AS e",
+    "a REAL stays a REAL beside a DECIMAL in coalesce, CASE and UNION": "SELECT typeof(coalesce(CAST(0.1 AS REAL), 1.5)) AS a, CAST(CASE WHEN true THEN CAST(0.1 AS REAL) ELSE 1.5 END AS VARCHAR) AS b, (SELECT typeof(x) FROM (SELECT CAST(0.1 AS REAL) AS x UNION ALL SELECT 1.5) LIMIT 1) AS c",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
@@ -399,4 +401,5 @@ GAPS = {
     "substring from before the first character": ("SELECT substring('abcdef', -1, 3) AS a", "2027-06-01", "differs", "a start before 1 counts the positions before the text, as Postgres counts them ('a'); DuckDB counts a negative start from the end ('f')"),
     "split_part of field 0": ("SELECT split_part('a,b,c', ',', 0) AS a", "2027-06-01", "refused", "field 0 is refused (22023), as Postgres refuses it; DuckDB answers ''"),
     "intervals group by their fields": ("SELECT count(DISTINCT i) AS a FROM (VALUES (INTERVAL '1 day'), (INTERVAL '24 hours')) v(i)", "2027-03-01", "differs", "GROUP BY, DISTINCT, min, max, a join's keys and a window's ORDER BY take '1 day' and '24 hours' as two intervals; comparisons and ORDER BY compare spans (a month 30 days, a day 24 hours), as Postgres and DuckDB do everywhere"),
+    "a REAL compared with a DECIMAL compares DOUBLEs": ("SELECT CAST(0.1 AS REAL) = 0.1 AS a", "2027-06-01", "differs", "a REAL meeting a DECIMAL in a comparison or arithmetic is read as a DOUBLE, as Postgres reads it (false); DuckDB compares FLOATs (true)"),
 }

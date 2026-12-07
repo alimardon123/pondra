@@ -589,9 +589,12 @@ fn at_scale(e: &Expr, schema: &DFSchema) -> Option<Expr> {
 /// 9.99` compares doubles. DataFusion made both a DECIMAL(30, 15) instead, which cast every row of
 /// the column (TPC-H q6 compares a DOUBLE with three decimals) and failed on any value of 10^15 or
 /// more ("too large to store in a Decimal128 of precision 30"). Done before DataFusion's type
-/// coercion, which then finds both sides alike: comparisons and arithmetic, BETWEEN, IN lists,
-/// CASE's branches, COALESCE and its kind, a join's keys and a UNION's columns. (An INSERT's VALUES
-/// take their columns' types: `write::rows`.)
+/// coercion, which then finds both sides alike: comparisons and arithmetic, BETWEEN, IN lists and a
+/// join's keys as doubles. Where the values become one column or one list, its type is the widest
+/// float among them, so a REAL stays a REAL, as in both (`as_floats`): CASE's branches, COALESCE and
+/// its kind, a UNION's columns, a VALUES list's columns, a list's items (`[x, 1.5]`, `make_array`,
+/// `MAP {…}`'s values) and `list_concat`'s lists. (An INSERT's VALUES take their columns' types:
+/// `write::rows`.)
 #[derive(Debug)]
 struct FloatsWin;
 
@@ -601,13 +604,14 @@ impl AnalyzerRule for FloatsWin {
     }
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
-        plan.transform_up_with_subqueries(|plan| {
+        plans_up(plan, &mut |plan| {
             if !may_float(&plan) {
                 return Ok(Transformed::no(plan)); // (most steps of most queries: no float can meet anything there)
             }
             let plan = match plan {
                 LogicalPlan::Union(u) => union_floats(u)?,
                 LogicalPlan::Join(j) => join_floats(j)?,
+                LogicalPlan::Values(v) => values_floats(v)?,
                 plan => Transformed::no(plan),
             };
             plan.transform_data(|plan| {
@@ -616,14 +620,13 @@ impl AnalyzerRule for FloatsWin {
                     schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?);
                 }
                 let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan); // (a column keeps the name its expression gave it)
-                let t = plan.map_expressions(|e| {
+                let t = exprs_mapped(plan, &mut |e| {
                     let name = names.save(&e);
-                    Ok(e.transform_up(|e| expr_floats(e, &schema))?.update_data(|e| name.restore(e)))
+                    Ok(expr_up(e, &mut |e| expr_floats(e, &schema))?.update_data(|e| name.restore(e)))
                 })?;
                 if t.transformed { t.map_data(settled) } else { Ok(t) } // (a node above reads the types its columns have now)
             })
         })
-        .data()
     }
 }
 
@@ -642,21 +645,14 @@ fn may_float(plan: &LogicalPlan) -> bool {
     if scanned || plan.inputs().into_iter().any(|p| floats(p.schema())) {
         return true;
     }
-    let mut may = false;
-    let _ = plan.apply_expressions(|e| {
-        e.apply(|e| {
-            may = match e {
-                Expr::Literal(v, _) => v.data_type().is_floating(),
-                Expr::Cast(c) => c.field.data_type().is_floating(),
-                Expr::TryCast(c) => c.field.data_type().is_floating(),
-                Expr::ScalarVariable(f, _) => f.data_type().is_floating(),
-                Expr::ScalarFunction(_) | Expr::AggregateFunction(_) | Expr::WindowFunction(_) | Expr::ScalarSubquery(_) | Expr::Placeholder(_) | Expr::OuterReferenceColumn(..) | Expr::Unnest(_) => true,
-                _ => false,
-            };
-            Ok(if may { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-        })
-    });
-    may
+    any_expr(plan, &mut |e| match e {
+        Expr::Literal(v, _) => v.data_type().is_floating(),
+        Expr::Cast(c) => c.field.data_type().is_floating(),
+        Expr::TryCast(c) => c.field.data_type().is_floating(),
+        Expr::ScalarVariable(f, _) => f.data_type().is_floating(),
+        Expr::ScalarFunction(_) | Expr::AggregateFunction(_) | Expr::WindowFunction(_) | Expr::ScalarSubquery(_) | Expr::Placeholder(_) | Expr::OuterReferenceColumn(..) | Expr::Unnest(_) => true,
+        _ => false,
+    })
 }
 
 /// `e` with its operands as doubles where a float meets a decimal among them.
@@ -670,19 +666,21 @@ fn expr_floats(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         Expr::InList(i) => as_doubles(std::iter::once(&mut *i.expr).chain(i.list.iter_mut()).collect(), schema),
         Expr::Case(c) => {
             let results = c.when_then_expr.iter_mut().map(|(_, t)| &mut **t).chain(c.else_expr.as_deref_mut());
-            let mut changed = as_doubles(results.collect(), schema);
+            let mut changed = as_floats(results.collect(), schema);
             if let Some(base) = c.expr.as_deref_mut() {
                 changed |= as_doubles(std::iter::once(base).chain(c.when_then_expr.iter_mut().map(|(w, _)| &mut **w)).collect(), schema);
             }
             changed
         }
-        Expr::ScalarFunction(f) if matches!(f.name(), "coalesce" | "nullif" | "greatest" | "least" | "nvl" | "ifnull") => as_doubles(f.args.iter_mut().collect(), schema),
+        Expr::ScalarFunction(f) if matches!(f.name(), "greatest" | "least") => as_doubles(f.args.iter_mut().collect(), schema),
+        Expr::ScalarFunction(f) if matches!(f.name(), "coalesce" | "nullif" | "nvl" | "ifnull" | "make_array" | "array_concat") => as_floats(f.args.iter_mut().collect(), schema),
         _ => false,
     };
     Ok(if changed { Transformed::yes(e) } else { Transformed::no(e) })
 }
 
-/// The decimals among `es` cast to DOUBLE when a float is among them too (whether any changed).
+/// The decimals among `es` cast to DOUBLE when a float is among them too (whether any changed): a comparison's sides,
+/// arithmetic's, greatest's and least's.
 fn as_doubles(es: Vec<&mut Expr>, schema: &DFSchema) -> bool {
     let types: Vec<Option<DataType>> = es.iter().map(|e| (**e).get_type(schema).ok()).collect();
     if !types.iter().flatten().any(DataType::is_floating) || !types.iter().flatten().any(DataType::is_decimal) {
@@ -694,6 +692,82 @@ fn as_doubles(es: Vec<&mut Expr>, schema: &DFSchema) -> bool {
         }
     }
     true
+}
+
+/// Values that become one column or one list: each cast to the type they unite as, with the widest float among them in
+/// place of a DECIMAL that a float meets there, at any depth of a list (`floated`): `[CAST(0.1 AS DOUBLE), 1.5]` is a
+/// list of DOUBLEs and `coalesce(CAST(0.1 AS REAL), 1.5)` a REAL, as in Postgres and DuckDB. Whether any changed.
+fn as_floats(es: Vec<&mut Expr>, schema: &DFSchema) -> bool {
+    let Some(types) = es.iter().map(|e| (**e).get_type(schema).ok()).collect::<Option<Vec<DataType>>>() else { return false };
+    let Some(united) = datafusion::logical_expr::type_coercion::binary::type_union_resolution(&types) else { return false };
+    let wanted = floated(&united, &types.iter().collect::<Vec<_>>());
+    if wanted == united {
+        return false;
+    }
+    let casts = es.iter().zip(&types).map(|(e, t)| match *t != wanted && !t.is_null() {
+        true => (**e).clone().cast_to(&wanted, schema).map(Some),
+        false => Ok(None),
+    }).collect::<Result<Vec<_>>>();
+    let Ok(casts) = casts else { return false }; // (a value that can't be read as the float: type coercion says so)
+    for (e, c) in es.into_iter().zip(casts) {
+        if let Some(c) = c {
+            *e = c;
+        }
+    }
+    true
+}
+
+/// `united`, the type `types` unite as, with each DECIMAL where a float is among `types` (or among their lists' items, at
+/// the same depth) the widest of those floats.
+fn floated(united: &DataType, types: &[&DataType]) -> DataType {
+    let items = || types.iter().filter_map(|t| match t {
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => Some(f.data_type()),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let list = |f: &Arc<Field>| Arc::new(f.as_ref().clone().with_data_type(floated(f.data_type(), &items())));
+    match united {
+        t if t.is_decimal() => types.iter().filter(|t| t.is_floating()).max_by_key(|t| t.primitive_width()).map_or_else(|| t.clone(), |f| (*f).clone()),
+        DataType::List(f) => DataType::List(list(f)),
+        DataType::LargeList(f) => DataType::LargeList(list(f)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(list(f), *n),
+        t => t.clone(),
+    }
+}
+
+/// A VALUES list whose column has a float in one row and a DECIMAL in another: the column is the widest float (`floated`),
+/// as in Postgres and DuckDB. DataFusion typed it a DECIMAL and cast each row to it; a row is read through that cast.
+fn values_floats(v: Values) -> Result<Transformed<LogicalPlan>> {
+    let width = v.schema.fields().len();
+    let empty = DFSchema::empty();
+    let column = |j: usize| v.schema.field(j).data_type().clone();
+    let bare = |e: &Expr, t: &DataType| -> Option<DataType> {
+        let e = match e {
+            Expr::Cast(c) if c.field.data_type() == t => c.expr.as_ref(),
+            e => e,
+        };
+        e.get_type(&empty).ok()
+    };
+    let wanted: Vec<Option<DataType>> = (0..width).map(|j| {
+        let t = column(j);
+        let types = v.values.iter().map(|row| bare(&row[j], &t)).collect::<Option<Vec<_>>>()?;
+        let w = floated(&t, &types.iter().collect::<Vec<_>>());
+        (w != t).then_some(w)
+    }).collect();
+    if wanted.iter().all(Option::is_none) {
+        return Ok(Transformed::no(LogicalPlan::Values(v)));
+    }
+    let values = v.values.into_iter().map(|row| row.into_iter().enumerate().map(|(j, e)| match &wanted[j] {
+        Some(w) => {
+            let t = v.schema.field(j).data_type();
+            let e = match e {
+                Expr::Cast(c) if c.field.data_type() == t => *c.expr,
+                e => e,
+            };
+            e.cast_to(w, &empty)
+        }
+        None => Ok(e),
+    }).collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?;
+    Ok(Transformed::yes(settled(LogicalPlan::Values(Values { schema: v.schema.clone(), values }))?))
 }
 
 /// A join's keys as doubles where a float meets a decimal.
@@ -713,25 +787,31 @@ fn join_floats(mut j: Join) -> Result<Transformed<LogicalPlan>> {
     Ok(Transformed::new_transformed(LogicalPlan::Join(j), changed))
 }
 
-/// A UNION's columns as doubles where one input has a float and another a decimal there: the
-/// inputs with the decimal read it as a double.
+/// A UNION's columns as floats where one input has a float and another a decimal there: the
+/// inputs with the decimal read it as the widest of those floats (a REAL stays a REAL, as in both).
 fn union_floats(u: datafusion::logical_expr::Union) -> Result<Transformed<LogicalPlan>> {
     let width = u.schema.fields().len();
-    let mixed: Vec<bool> = (0..width).map(|i| {
+    let mixed: Vec<Option<DataType>> = (0..width).map(|i| {
         let types = || u.inputs.iter().map(|p| p.schema().field(i).data_type());
-        types().any(DataType::is_floating) && types().any(DataType::is_decimal)
+        match types().any(DataType::is_decimal) {
+            true => types().filter(|t| t.is_floating()).max_by_key(|t| t.primitive_width()).cloned(),
+            false => None,
+        }
     }).collect();
-    if !mixed.contains(&true) {
+    if mixed.iter().all(Option::is_none) {
         return Ok(Transformed::no(LogicalPlan::Union(u)));
     }
     let inputs = u.inputs.into_iter().map(|p| {
-        let wanted = |i: usize| mixed[i] && p.schema().field(i).data_type().is_decimal();
-        if !(0..width).any(wanted) {
+        let wanted = |i: usize| mixed[i].as_ref().filter(|_| p.schema().field(i).data_type().is_decimal());
+        if !(0..width).any(|i| wanted(i).is_some()) {
             return Ok(p);
         }
         let columns = p.schema().iter().enumerate().map(|(i, (q, f))| {
             let c = Expr::Column(Column::new(q.cloned(), f.name()));
-            if wanted(i) { Ok(c.cast_to(&DataType::Float64, p.schema())?.alias_qualified(q.cloned(), f.name())) } else { Ok(c) }
+            match wanted(i) {
+                Some(t) => Ok(c.cast_to(t, p.schema())?.alias_qualified(q.cloned(), f.name())),
+                None => Ok(c),
+            }
         }).collect::<Result<Vec<_>>>()?;
         Ok(Arc::new(LogicalPlan::Projection(Projection::try_new(columns, p)?)))
     }).collect::<Result<Vec<_>>>()?;
