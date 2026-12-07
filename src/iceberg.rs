@@ -17,7 +17,7 @@ use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use object_store::{path::Path, ObjectStoreExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use crate::ledger::ByteLru;
 use futures::TryStreamExt;
@@ -1307,24 +1307,18 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool, history
         }
         return Ok(Some((st, out)));
     }
-    let mk = Making { lake, dir: dir.clone(), here: here.clone(), shape: shape_s, schema, layout, cols: columns(meta), write, named: meta.named.clone() };
+    let there: HashSet<String> = match write {
+        true => futures::TryStreamExt::try_collect::<Vec<_>>(lake.store.list(Some(&object_store::path::Path::from(dir.as_str())))).await?.into_iter().map(|o| o.location.to_string()).collect(),
+        false => HashSet::new(),
+    };
+    let mk = Making { lake, dir: dir.clone(), here: here.clone(), shape: shape_s, schema, layout, cols: columns(meta), write, named: meta.named.clone(), there };
     let mut st = Published { uuid, version: 1, shape, location: here.clone(), rows: (meta.rows_at, meta.purged()), derived: true, ..Default::default() };
     let mut sealed = vec![];
-    for m in &parts.manifests {
-        let name = format!("{}\0{here}\0{shape}", m.path);
-        let known = kept.manifests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&name).filter(|(w, _)| *w || !write).map(|(_, a)| a.clone());
-        let files = match (&known, history) {
-            (Some(_), false) => None,
-            _ => Some(crate::manifest::files(lake, m).await?),
-        };
-        let avros = match (known, &files) {
-            (Some(a), _) => a,
-            (None, files) => {
-                let a = Arc::new(mk.avros(m.path.as_bytes(), files.as_deref().unwrap_or_default()).await?);
-                kept.manifests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(name, (write, a.clone()));
-                a
-            }
-        };
+    // (each manifest of ours read and made Iceberg's side by side, as a plan reads them: one after another, a load of a table
+    // of 100 manifests on S3-compatible storage took 12 s)
+    let loads: Vec<_> = parts.manifests.iter().map(|m| made_of(&mk, &kept, m, format!("{}\0{here}\0{shape}", m.path), history)).collect();
+    let made: Vec<_> = futures::TryStreamExt::try_collect(futures::StreamExt::buffered(futures::stream::iter(loads), 32)).await?;
+    for (m, files, avros) in made {
         if let Some(files) = files.filter(|_| history) {
             sealed.push((m, files)); // (its files, which the versions before take theirs from)
         }
@@ -1387,6 +1381,26 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool, history
     let both = Arc::new((st, out));
     kept.tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(table.to_string(), (print, write, history, both.clone()));
     Ok(Some((*both).clone()))
+}
+
+/// Manifest `m` of ours as Iceberg's (`Making::avros`), kept on this node by `name` (its place and shape) once made, and
+/// its files where the load lists its history (`history`) or the manifest is new here.
+async fn made_of<'a>(mk: &Making<'_>, kept: &Served, m: &'a crate::manifest::Manifest, name: String, history: bool) -> Result<(&'a crate::manifest::Manifest, Option<Vec<DataFile>>, Arc<Vec<Avro>>)> {
+    let write = mk.write;
+    let known = kept.manifests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&name).filter(|(w, _)| *w || !write).map(|(_, a)| a.clone());
+    let files = match (&known, history) {
+        (Some(_), false) => None,
+        _ => Some(crate::manifest::files(mk.lake, m).await?),
+    };
+    let avros = match (known, &files) {
+        (Some(a), _) => a,
+        (None, files) => {
+            let a = Arc::new(mk.avros(m.path.as_bytes(), files.as_deref().unwrap_or_default()).await?);
+            kept.manifests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(name, (write, a.clone()));
+            a
+        }
+    };
+    Ok((m, files, avros))
 }
 
 /// The id (`table-uuid`) table `meta`'s versions carry: the one its kept state names (`before`: published before its record
@@ -1475,11 +1489,15 @@ struct Making<'a> {
     write: bool,
     /// The versions another engine's commit named (`TableMeta::named`): their snapshot ids.
     named: Vec<crate::stamps::Name>,
+    /// The objects in `dir` when the version was made, listed once where its objects are written: one there is what this
+    /// would write (`derived_name`), so it isn't written again (each a request: a load after a restart wrote ~230 objects
+    /// that were there, seconds on S3-compatible storage).
+    there: HashSet<String>,
 }
 
 impl Making<'_> {
     async fn put(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
-        match self.write {
+        match self.write && !self.there.contains(path) {
             true => put_once(self.lake, path, bytes).await,
             false => Ok(()),
         }

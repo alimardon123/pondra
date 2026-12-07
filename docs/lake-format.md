@@ -204,10 +204,16 @@ The same on local disk and on object storage:
 - **Iceberg scans planned on the server** (step 14c): a client that plans on the server is answered from the
   catalog's record of the table's files, pruned by its filter, in pages of 10,000; each node keeps the files of
   the versions it planned, a version its stamps tell read from the record alone (no Iceberg object made or read for
-  it). Measured with 100,000 files and 1,000 versions (`tools/plan_bench.py`, 12-06, the table published from its
-  record): the whole plan, 11 pages, in 0.50 s warm and 0.92 s on a restarted node, where PyIceberg 0.12 reading
-  the written manifests itself takes 2.07 s; a filtered plan (5 files) in 2.0 ms. PyIceberg planning on the server
-  takes 2.3 s end to end, most of it its own parsing of the 101,010 tasks.
+  it). Measured with 100,000 files and 1,000 versions (`tools/plan_bench.py --iceberg-files unpublished`, 12-07,
+  the table served from its record, local disk): the whole plan, 11 pages, in 0.57 s warm and 0.85 s on a
+  restarted node, where PyIceberg 0.12 reading the manifests itself takes 1.88 s; a filtered plan (5 files) in
+  2.8 ms. Our own planner on the same table (`EXPLAIN SELECT *`) takes 1.5 s warm and 1.7 s cold. PyIceberg
+  planning on the server takes 2.3 s end to end, most of it its own parsing of the 101,000 tasks. A commit writes
+  nothing (0 objects a version). A client that plans itself (DuckDB, Spark, Trino) loads the table: the first load
+  of a version writes its manifest lists, manifests and metadata once (226 objects, 14.9 MB here), in 0.78 s; a
+  load after a restart finds them there and writes none, in 0.63 s; a warm one takes 2 ms. On S3-compatible storage
+  with R2's latency (`tools/sim_r2.py`, 100 versions), plans take 0.49 s warm and 1.13 s cold, filtered 2.5 ms; a
+  first load 5.8 s, one after a restart 1.0 s.
 
 **Deleted rows are positions** (round 28, ADR-029 §4). A file's record lists the Iceberg
 position-delete files that name it (`deletes`: Parquet files of `file_path` and `pos`, Pondra's own
