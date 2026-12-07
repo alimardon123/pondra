@@ -44,6 +44,17 @@ fn wanted(sql: &str) -> bool {
     wants_forms(sql) || wants_marked(sql) || wants_aliases(sql) || wants_methods(sql)
 }
 
+/// The calls this module writes out (`name(…)`) beside `dialect_fns::NAMES`, each a form the front's passes name and a
+/// trigger of `wants_forms`: one list for both, so neither misses one (12-07 audit M8).
+const CALLS: &[&str] = &[
+    "columns", "filter", "list", "split", "lateral", "strftime", "strptime", "try_strptime", "epoch",
+    "regexp_extract", "dateadd", "date_add", "timestampadd", "timeadd", "group_concat", "array_agg", "convert",
+    "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "mode", "list_min",
+    "list_avg", "list_product", "unnest", "fsum", "sumkahan", "kahan_sum", "favg", "struct_insert", "struct_update",
+    "transform", "len", "alias", "try", "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last",
+    "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow",
+];
+
 /// Postgres's bytea-only functions (`pg_bytea`), whose string literal reads as a bytea: a look's and a trigger's.
 const TAKES_BYTEA: &[&str] = crate::pg_bytea::TAKES_BYTEA;
 
@@ -52,26 +63,16 @@ const TAKES_BYTEA: &[&str] = crate::pg_bytea::TAKES_BYTEA;
 pub(crate) fn passes() -> Vec<crate::passes::Pass> {
     use crate::passes::{Hook, Parse, Pass, Run};
     let tables = DUCKDB_TYPES.iter().map(|(n, _)| *n).chain(OTHER_TYPES.iter().map(|t| t.name)).chain(crate::dialect_fns::OURS.iter().map(|f| f.name)).chain(TAKES_BYTEA.iter().copied());
+    // (the words that aren't calls; the calls are `CALLS` and `dialect_fns::NAMES`)
     let mut forms = vec![
-        "fetch", "all", "max_by", "min_by", "arg_max", "arg_min", "json", "jsonb", "json_value", "get_json_object", "tablesample", "sample", "pondra_sample", "pondra_limit_percent", "unnest",
-        "pivot", "unpivot", "rename", "apply", "list_apply", "array_apply", "columns", "filter", "list", "split", "lateral", "strftime", "strptime", "epoch", "regexp_extract", "datediff",
-        "date_diff", "dateadd", "date_add", "date_sub", "timestampadd", "timeadd", "group_concat", "array_agg", "iff", "iif", "zeroifnull", "decode", "array_construct", "array_size",
-        "object_construct", "isnull", "charindex", "convert", "try_convert", "getdate", "sysdatetime", "eomonth", "datepart", "curdate", "unix_timestamp", "unix_seconds", "timestamp_seconds",
-        "str_to_date", "date_format", "timestampdiff", "countif", "date", "date_trunc", "datetrunc", "timestamp_trunc", "datetime_trunc", "timestamp_diff", "datetime_diff", "format_date", "format_timestamp",
-        "format_datetime", "parse_date", "parse_timestamp", "parse_datetime", "transform", "format", "top", "int64", "float64", "number", "byteint", "within", "safe", "materialized",
-        "timestamp_ntz", "timestamp", "timestamptz", "time", "vector", "interval", "max", "min", "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "count_if", "isodow",
-        "regexp_full_match", "make_timestamp", "semi", "anti", "generate_series", "range", "mode", "time_bucket", "list_aggregate", "list_aggr", "aggregate", "array_aggregate",
-        "array_aggr", "list_count", "list_min", "list_avg", "list_product", "list_last", "list_string_agg", "fsum", "sumkahan", "kahan_sum", "favg", "age", "struct_insert", "struct_update", "grouping_id",
-        "len", "lcase", "ucase", "mid", "locate", "replicate", "square", "truncate", "newid", "generate_uuid", "uuid_string", "startswith", "endswith", "rlike", "editdistance", "editdist3", "to_varchar", "div0", "dayname", "n_unique", "xor", "try", "weighted_avg", "wavg",
-        "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last", "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow",
-        "alias", "list_unique", "array_unique", "list_reverse_sort", "weekday", "array_intersect",
-        "array_reverse_sort", "like_escape", "not_like_escape", "ilike_escape", "not_ilike_escape", "constant_or_null", "datesub", "try_strptime",
-        "dayofweek", "dayofyear", "days_in_month", "make_timestamptz", "current_localtime", "current_localtimestamp", "get_current_time", "get_current_timestamp", "transaction_timestamp", "ago", "add", "subtract", "multiply", "fdiv", "fmod", "from_hex", "generate_subscripts", "regexp_split_to_table", "map_contains_value", "map_contains_entry",
-        "hive_partition_component", "strlen", "even", "prefix", "suffix", "unicode", "ord", "dayofmonth", "weekofyear", "yearweek", "julian",
-        "to_years", "to_months", "to_weeks", "to_days", "to_hours", "to_minutes", "to_seconds", "to_milliseconds", "to_microseconds", "to_decades", "to_centuries", "to_millennia",
-        "geomean", "geometric_mean", "list_sort", "array_sort", "to_base64", "base64", "from_base64", "monthname", "date_part",
-        "list_select", "array_select", "list_where", "array_where", "list_grade_up", "array_grade_up", "grade_up", "json_group_structure", "bin", "encode",
+        "fetch", "all", "max_by", "min_by", "arg_max", "arg_min", "json", "jsonb", "json_value", "get_json_object",
+        "tablesample", "sample", "pondra_sample", "pondra_limit_percent", "pivot", "unpivot", "rename", "apply",
+        "list_apply", "array_apply", "top", "int64", "float64", "number", "byteint", "within", "safe",
+        "materialized", "timestamp_ntz", "timestamp", "timestamptz", "time", "vector", "interval", "max", "min",
+        "semi", "anti", "generate_series", "range",
     ];
+    forms.extend(CALLS);
+    forms.extend(crate::dialect_fns::NAMES);
     forms.extend(tables);
     vec![
         // (a digit group's trigger: a digit and `_` in a row, as every group has, `1_000`, `1.000_5`; a radix's, `0x`, `0o`, `0b`)
@@ -192,7 +193,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|try_strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|datesub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|aggregate|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|list_last|list_string_agg|dayofweek|dayofyear|days_in_month|make_timestamptz|current_localtime(?:stamp)?|get_current_time(?:stamp)?|transaction_timestamp|ago|add|subtract|multiply|fdiv|fmod|from_hex|generate_subscripts|regexp_split_to_table|map_contains_(?:value|entry)|hive_partition_component|strlen|even|prefix|suffix|unicode|ord|dayofmonth|weekofyear|yearweek|julian|to_years|to_months|to_weeks|to_days|to_hours|to_minutes|to_seconds|to_milliseconds|to_microseconds|to_decades|to_centuries|to_millennia|geomean|geometric_mean|list_sort|array_sort|to_base64|base64|from_base64|monthname|date_part|unnest|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|datetrunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|editdist3|alias|list_unique|array_unique|list_reverse_sort|array_reverse_sort|like_escape|not_like_escape|ilike_escape|not_ilike_escape|constant_or_null|to_varchar|div0|dayname|n_unique|list_select|array_select|list_where|array_where|list_grade_up|array_grade_up|grade_up|weekday|array_intersect|bin|encode|grouping_id|xor|try|weighted_avg|wavg|argmax|argmin|arg_max_null|arg_min_null|arg_max_nulls_last|arg_min_nulls_last|listagg|count_star|arbitrary|sum_no_overflow|json_group_structure)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
+        Regex::new(&format!(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:{calls})\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#, calls = [CALLS, crate::dialect_fns::NAMES].concat().join("|"))).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
