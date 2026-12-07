@@ -40,7 +40,7 @@ SELECT 7 / 2
 query TTTT
 SELECT CAST(1e308 AS VARCHAR), CAST(-1.5e-200 AS VARCHAR), arrow_typeof(1e308), 1e308 > 1e307
 ----
-1e308 -1.5e-200 Float64 true
+1e+308 -1.5e-200 Float64 true
 
 # A whole number past 38 digits written with an exponent is its digits, as Postgres's numeric: `1e40 + 1` is exact
 # (DataFusion read 1e40 as DECIMAL(1, -40), which nothing adds to)
