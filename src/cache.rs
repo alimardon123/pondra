@@ -257,7 +257,7 @@ fn keep_outside(key: String, entry: Entry) {
 pub struct CachedStore {
     inner: Arc<dyn object_store::ObjectStore>,
     cache: Mutex<ByteLru<String, Entry>>, // objects' ranges, at most `max_bytes` of them
-    disk: Option<(Arc<Disk>, String)>, // the SSD tier, and the lake's prefix in the bucket
+    tiers: std::sync::RwLock<Vec<(String, Arc<Disk>)>>, // each lake's SSD tier, by its prefix as `lakes` keeps it: its own, and a base's (`add_lake`)
     lakes: std::sync::RwLock<Vec<String>>, // the prefix of each lake read through it (`a/b/`, or `` at the bucket's root)
     id: String, // (this store, in the keys of `OUTSIDE`)
     blocks: Arc<tokio::sync::Semaphore>, // the blocks (and pieces) in flight from it at once (`side_by_side`)
@@ -297,14 +297,14 @@ impl Charged for CachedStore {
 impl CachedStore {
     pub fn new(inner: Arc<dyn object_store::ObjectStore>, max_bytes: usize, disk: Option<(Arc<Disk>, String)>, prefix: &str) -> Self {
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let this = Self { inner, cache: Mutex::new(ByteLru::new(max_bytes)), disk, lakes: Default::default(), id, blocks: Arc::new(tokio::sync::Semaphore::new(BLOCKS_A_STORE)), flights: Default::default(), seen: Mutex::new(ByteLru::new(SEEN_BYTES)) };
-        this.add_lake(prefix);
+        let this = Self { inner, cache: Mutex::new(ByteLru::new(max_bytes)), tiers: Default::default(), lakes: Default::default(), id, blocks: Arc::new(tokio::sync::Semaphore::new(BLOCKS_A_STORE)), flights: Default::default(), seen: Mutex::new(ByteLru::new(SEEN_BYTES)) };
+        this.add_lake(prefix, disk.map(|(d, _)| d)); // (the prefix in `disk` is the lake's own, as `prefix`)
         this
     }
 
     /// A store of files outside any lake (a bucket `CREATE SECRET` covers, a web server).
     pub fn files(inner: Arc<dyn object_store::ObjectStore>) -> Self {
-        Self { inner, cache: Mutex::new(ByteLru::new(0)), disk: None, lakes: Default::default(), id: uuid::Uuid::new_v4().simple().to_string(), blocks: Arc::new(tokio::sync::Semaphore::new(BLOCKS_A_STORE)), flights: Default::default(), seen: Mutex::new(ByteLru::new(SEEN_BYTES)) }
+        Self { inner, cache: Mutex::new(ByteLru::new(0)), tiers: Default::default(), lakes: Default::default(), id: uuid::Uuid::new_v4().simple().to_string(), blocks: Arc::new(tokio::sync::Semaphore::new(BLOCKS_A_STORE)), flights: Default::default(), seen: Mutex::new(ByteLru::new(SEEN_BYTES)) }
     }
 
     /// The bytes of objects' ranges held in memory now (at most `max_bytes`).
@@ -420,10 +420,23 @@ impl CachedStore {
             .await
     }
 
-    /// Another lake in this bucket (attached): its files are cached too.
-    pub fn add_lake(&self, prefix: &str) {
+    /// Another lake in this bucket (attached, or a branch's base): its files are cached too, on its own SSD tier when it has one.
+    pub fn add_lake(&self, prefix: &str, tier: Option<Arc<Disk>>) {
         let p = prefix.trim_matches('/');
-        self.lakes.write().unwrap().push(if p.is_empty() { String::new() } else { format!("{p}/") });
+        let p = if p.is_empty() { String::new() } else { format!("{p}/") };
+        if let Some(disk) = tier {
+            self.tiers.write().unwrap().push((p.clone(), disk));
+        }
+        self.lakes.write().unwrap().push(p);
+    }
+
+    /// The SSD tier a lake file is kept on, and its key there (its path in its lake): the tier of the lake whose prefix
+    /// it is under, the longest (a lake at the bucket's root is `` and under every other).
+    fn tier_of(&self, location: &Path) -> Option<(Arc<Disk>, String)> {
+        let loc: &str = location.as_ref();
+        let tiers = self.tiers.read().unwrap();
+        let (p, disk) = tiers.iter().filter(|(p, _)| loc.starts_with(p.as_str())).max_by_key(|(p, _)| p.len())?;
+        Some((disk.clone(), loc[p.len()..].trim_start_matches('/').to_string()))
     }
 
     /// Is this object in a lake (`sub`: in that part of it)? A lake's files (`data/`) are written
@@ -442,8 +455,7 @@ impl CachedStore {
 
     /// Serve from the SSD tier if the object is there.
     async fn on_disk(&self, location: &Path, options: &GetOptions) -> Option<Entry> {
-        let (disk, prefix) = self.disk.as_ref()?;
-        let key = location.as_ref().strip_prefix(prefix.as_str())?.trim_start_matches('/').to_string();
+        let (disk, key) = self.tier_of(location)?;
         let (file, size) = disk.get(&key)?;
         let range = match options.range.clone() {
             Some(GetRange::Bounded(r)) => r.start..r.end.min(size),
@@ -460,8 +472,7 @@ impl CachedStore {
     /// within a quarter of the tier (`SHARE`), past that the file is read through and remembered in `seen`, and the next
     /// read by ANOTHER statement keeps it, whatever that statement's share. Work with no statement (the node's own) fetches as before.
     fn admit(&self, location: &Path, size: u64) {
-        let Some((disk, prefix)) = self.disk.as_ref() else { return };
-        let Some(key) = location.as_ref().strip_prefix(prefix.as_str()).map(|k| k.trim_start_matches('/').to_string()) else { return };
+        let Some((disk, key)) = self.tier_of(location) else { return };
         let Some(statement) = crate::requests::current() else {
             disk.fetch_later(key); // (the node's own work: as before)
             return;
@@ -851,5 +862,51 @@ mod tests {
         .await;
         assert_eq!((m.counts().bucket, m.counts().memory), (FILE, FILE));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A base's files go on the base's own SSD tier (`add_lake`'s), a lake's on its own, and a lake with no tier on neither.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_base_s_files_are_kept_on_its_own_tier() {
+        use crate::requests::{counting, Requests};
+        use object_store::ObjectStoreExt as _;
+        async fn read(store: &CachedStore, path: &str) -> Bytes {
+            use object_store_df::ObjectStoreExt as _;
+            store.get_range(&Path::from(path), 0..FILE).await.unwrap()
+        }
+        let inner = Arc::new(object_store::memory::InMemory::new());
+        for (path, byte) in [("lk/data/t/y.parquet", 3u8), ("base/data/t/x.parquet", 2), ("plain/data/t/z.parquet", 4)] {
+            inner.put(&object_store::path::Path::from(path), vec![byte; FILE as usize].into()).await.unwrap();
+        }
+        let own_dir = std::env::temp_dir().join(format!("pondra-own-{}", uuid::Uuid::new_v4().simple()));
+        let base_dir = std::env::temp_dir().join(format!("pondra-base-{}", uuid::Uuid::new_v4().simple()));
+        let own_store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::prefix::PrefixStore::new(inner.clone(), "lk"));
+        let base_store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::prefix::PrefixStore::new(inner.clone(), "base"));
+        let own = Disk::open(own_dir.clone(), Some(40_000), own_store, crate::node_state::NodeState::unhosted()).unwrap();
+        let base_tier = Disk::open(base_dir.clone(), Some(40_000), base_store, crate::node_state::NodeState::unhosted()).unwrap();
+        let store = CachedStore::new(inner.clone(), 0, Some((own.clone(), "lk".into())), "lk"); // (no memory: the tiers answer)
+        store.add_lake("base", Some(base_tier.clone()));
+        store.add_lake("plain", None);
+
+        // The base's file, read with no statement: its tier takes it, and the lake's tier does not.
+        assert_eq!(&read(&store, "base/data/t/x.parquet").await[..], &vec![2u8; FILE as usize][..], "the base's bytes");
+        assert!(on_tier(&base_tier, "data/t/x.parquet").await, "a base's file is kept on the base's own tier");
+        assert!(own.get("data/t/x.parquet").is_none(), "not on the lake's tier");
+
+        // The lake's own file: on its tier, not the base's.
+        read(&store, "lk/data/t/y.parquet").await;
+        assert!(on_tier(&own, "data/t/y.parquet").await, "a lake's file is kept on its own tier");
+        assert!(base_tier.get("data/t/y.parquet").is_none(), "not on the base's tier");
+
+        // A second read of the base's file is answered by its tier, not the bucket.
+        let r = Requests::within_current();
+        let again = counting(r.clone(), read(&store, "base/data/t/x.parquet")).await;
+        assert_eq!(again.len(), FILE as usize);
+        assert_eq!((r.counts().ssd, r.counts().bucket), (FILE, 0), "the second read is the base's tier's");
+
+        // A lake with no tier: its bytes are right, and no tier keeps them.
+        assert_eq!(&read(&store, "plain/data/t/z.parquet").await[..], &vec![4u8; FILE as usize][..], "the plain lake's bytes");
+        assert!(own.get("data/t/z.parquet").is_none() && base_tier.get("data/t/z.parquet").is_none(), "a lake with no tier keeps none");
+        std::fs::remove_dir_all(&own_dir).unwrap();
+        std::fs::remove_dir_all(&base_dir).unwrap();
     }
 }
