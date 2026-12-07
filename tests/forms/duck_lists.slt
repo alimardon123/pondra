@@ -61,6 +61,19 @@ SELECT repeat([1, 2], 2)::text, cardinality(repeat([1, 2], -1)), octet_length(re
 ----
 [1, 2, 1, 2] 0 4 abab
 
+# a repeat whose answer would pass 1 GB is refused before it is built (54000), and an empty list's is empty however many
+# times (12-07 audit H2)
+statement error 54000
+SELECT repeat(CAST(X'00' AS BLOB), 100000000000)
+
+statement error 54000
+SELECT repeat([1, 2], 9000000000000000000)
+
+query I
+SELECT cardinality(repeat(CAST([] AS INT[]), 9000000000000000000))
+----
+0
+
 # to_hex of text and bytes is uppercase hex of their bytes; bin of text is its bytes' bits
 query TTT
 SELECT to_hex('é'), to_hex(X'0a61'), bin('é')

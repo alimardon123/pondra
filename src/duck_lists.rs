@@ -235,27 +235,41 @@ impl Lists {
         let out: BooleanArray = (0..n).map(|i| if l.is_null(i) || x.is_null(i) { None } else { res.is_valid(i).then(|| res.value(i)) }).collect();
         Ok(Arc::new(out))
     }
-    /// The list (or the bytes) given `k` times for each row, empty for a count of 0 or less, NULL where either is NULL.
+    /// The list (or the bytes) given `k` times for each row, empty for a count of 0 or less, NULL where either is NULL. What
+    /// all the rows' answers would take is worked out first and refused past `MOST` (54000), before anything is built: one
+    /// call builds it, which the memory watch can't stop (12-07 audit H2).
     fn repeated(&self, args: &[ColumnarValue], n: usize, t: &DataType) -> Result<ArrayRef> {
         let [a, k] = args else { return exec_err!("{} takes a value and a count", self.name) };
         let (a, k) = (a.to_array(n)?, cast(&k.to_array(n)?, &DataType::Int64)?);
         let k = k.as_primitive::<Int64Type>();
-        let times = |i: usize| k.is_valid(i).then(|| k.value(i).max(0) as usize);
+        let times = |i: usize| k.is_valid(i).then(|| k.value(i).max(0) as u64);
+        let mut total = 0u64; // (bytes, or for a list its items' bytes, all the rows' answers would take)
+        let mut take = |size: usize, m: u64| -> Result<()> {
+            total = (size as u64).checked_mul(m).and_then(|b| total.checked_add(b)).filter(|&b| b <= MOST).ok_or_else(|| too_large(&self.name))?;
+            Ok(())
+        };
         if let DataType::Binary = t {
             let a = a.as_binary::<i32>();
-            let out: BinaryArray = (0..n).map(|i| match (a.is_valid(i), times(i)) { (true, Some(m)) => Some(a.value(i).repeat(m)), _ => None }).collect();
+            for i in (0..n).filter(|&i| a.is_valid(i)) {
+                take(a.value(i).len(), times(i).unwrap_or(0))?;
+            }
+            let out: BinaryArray = (0..n).map(|i| match (a.is_valid(i), times(i)) { (true, Some(m)) => Some(a.value(i).repeat(m as usize)), _ => None }).collect();
             return Ok(Arc::new(out));
         }
         let l = cast(&a, &DataType::List(item(t).expect("a list")))?;
         let l = l.as_list::<i32>();
         let data = l.values().to_data();
+        let each = data.get_slice_memory_size().map_or(16, |b| b / data.len().max(1)).max(1); // (an item's bytes, about)
+        for i in (0..n).filter(|&i| l.is_valid(i)) {
+            take(l.value_length(i) as usize * each, times(i).unwrap_or(0))?;
+        }
         let mut out = MutableArrayData::new(vec![&data], true, 0);
         let mut offsets = vec![0i32];
         let mut valid = Vec::with_capacity(n);
         for i in 0..n {
             let (s, e) = (l.value_offsets()[i] as usize, l.value_offsets()[i + 1] as usize);
             let m = if l.is_valid(i) { times(i) } else { None };
-            for _ in 0..m.unwrap_or(0) {
+            for _ in 0..m.filter(|_| e > s).unwrap_or(0) {
                 out.extend(0, s, e);
             }
             offsets.push(out.len() as i32);
@@ -264,6 +278,14 @@ impl Lists {
         let field = item(t).expect("a list");
         Ok(Arc::new(ListArray::try_new(field, OffsetBuffer::new(offsets.into()), make_array(out.freeze()), Some(NullBuffer::from(valid)))?))
     }
+}
+
+/// The most a `repeat` of a list or bytes may build in one call, all its rows' answers together: 1 GB, Postgres's limit
+/// for one value. Its list offsets are 32 bits, which this keeps it well under.
+const MOST: u64 = 1 << 30;
+
+fn too_large(name: &str) -> datafusion::error::DataFusionError {
+    crate::codes::for_datafusion(crate::codes::coded("54000", format!("{name}: the answer would take more than 1 GB (Postgres's limit for one value): repeat fewer times, or fewer rows at once")))
 }
 
 /// `text`'s n-th character for each row, counted from 1 (a negative n from the end, -1 the last): '' where n is 0 or past
