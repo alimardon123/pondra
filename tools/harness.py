@@ -794,6 +794,7 @@ def loads():
     checks["10c. PATTERN = '…' is refused, saying a glob in the path"] = "a glob in the path" in refused(f"COPY INTO orders FROM '{d}/in/' PATTERN = '*.csv'")
     run("CREATE VIEW vw AS SELECT * FROM orders")
     checks["10d. a view as the target is refused"] = "a view" in refused(f"COPY INTO vw FROM '{d}/in/' (FORMAT csv, HEADER true)")
+    run("DROP VIEW vw")  # (else it follows orders' rename below, and DROP TABLE orders2 would refuse: vw reads it)
     run("CREATE TABLE kt (id BIGINT PRIMARY KEY, amount BIGINT)")
     checks["10e. a keyed table is refused: INSERT INTO … SELECT … upserts each run"] = "upserts each run" in refused(f"COPY INTO kt FROM '{d}/in/' (FORMAT csv, HEADER true)")
 
@@ -12163,10 +12164,11 @@ def renames():
     """ALTER TABLE | VIEW … RENAME TO (ADR-030), on two nodes: rows still in the log stay the
     table's; its files stay in the folder it keeps, and its Delta and Iceberg copies stay there
     for other engines (PyIceberg through the catalog by its new name); the follower reads it by
-    its new name; a stored view reads by name, so it reads whatever takes the name next (dbt's
-    rename-and-replace); a new table under the old name gets a folder of its own. Refused by
-    name: a name that is taken, a table a materialized view or a task follows, a materialized
-    view."""
+    its new name; a stored view reads the table by name, and a rename carries it, so a view that
+    reads the old name reads the table under its new one, unless a transaction's rename-and-replace
+    takes the name (dbt's: the view reads the new table under the old name); a new table under the
+    old name gets a folder of its own. Refused by name: a name that is taken, a table a
+    materialized view or a task follows, a materialized view."""
     import deltalake
     from pyiceberg.catalog import load_catalog
     lake = new_lake()
@@ -12178,12 +12180,11 @@ def renames():
     q("CHECKPOINT")
     q("INSERT INTO events VALUES (3, 'c')")  # (in the log only)
     q("CREATE VIEW recent AS SELECT * FROM events WHERE id > 1")
-    renamed = q("ALTER TABLE events RENAME TO events_old")
+    # (dbt's rename-and-replace in one transaction: the view of the name reads the new table under it)
+    renamed = q("BEGIN; ALTER TABLE events RENAME TO events_old; CREATE TABLE events (id BIGINT, v VARCHAR) WITH (publish = 'delta'); INSERT INTO events VALUES (10, 'z'); COMMIT")
     checks = {"rows in the log before the rename are the renamed table's": q("SELECT count(*) AS n FROM events_old") == [{"n": 3}],
-              "the follower reads it by its new name, and the old one is gone": until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM events_old")), [{"n": 3}], 15) == [{"n": 3}]
-                  and bool(_raises_text(lambda: sql(A.port + 1, "SELECT * FROM events")))}
-    q("CREATE TABLE events (id BIGINT, v VARCHAR) WITH (publish = 'delta')")
-    q("INSERT INTO events VALUES (10, 'z')")
+              "the follower reads it by its new name, and the old name is the new table": until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM events_old")), [{"n": 3}], 15) == [{"n": 3}]
+                  and until(lambda: _try(lambda: sql(A.port + 1, "SELECT id FROM events")), [{"id": 10}], 15) == [{"id": 10}]}
     checks["a view reads by name: the new table under the old name (dbt's rename-and-replace)"] = q("SELECT id FROM recent") == [{"id": 10}]
     q("CHECKPOINT")
     if not A.s3:
@@ -23956,9 +23957,9 @@ def extensions():
         print(f"extensions: a query beside {len(spun)} runaway ones answered in {took:.2f} s; they all ended in {time.time() - started:.1f} s", file=sys.stderr)
         # E5: a part may use the node's log and the clock, and nothing else this Pondra doesn't offer
         fixtures = os.path.dirname(fixture)
-        e = refused(f"INSTALL later FROM '{fixtures}/needs-secret.wasm'")
+        e = refused(f"INSTALL later FROM '{fixtures}/needs-later.wasm'")
         checks["a file that needs a capability this Pondra doesn't offer is refused at INSTALL, naming it and the import (0A000)"] = \
-            "0A000" in e and "later (needs-secret.wasm) needs pondra:secret/secret@1.0.0, which Pondra " in e and " doesn't offer" in e
+            "0A000" in e and "later (needs-later.wasm) needs pondra:http/http@2.0.0, which Pondra " in e and " doesn't offer" in e
         # Step 15-4: a part that reaches hosts (`pondra:http`) is installed only when its INSTALL grants each it names, and its
         # requests reach only the hosts granted, over HTTPS, at public addresses (none of these asks leaves this machine)
         e = refused(f"INSTALL fetched FROM '{fixtures}/fetched-0.1.wasm'")
@@ -23994,6 +23995,24 @@ def extensions():
         q("SET tuned.times = DEFAULT", headers=one)
         checks["RESET, and SET … = DEFAULT, give a setting its default back"] = greet() == "HELLO ADA"
         q("UNINSTALL tuned")
+        # Step 15-4: the lake's secrets an extension reads (tests/extensions/keyed, with the kit), lent by name at INSTALL and read
+        # as the lake keeps them when a query is planned, by any caller (its value goes to the extension, not to the caller)
+        e = refused(f"INSTALL keyed FROM '{fixtures}/keyed-0.1.wasm'")
+        checks["a part that reads a secret is refused at INSTALL until it is lent, naming the WITH to write (42501)"] = \
+            "42501" in e and "keyed (keyed-0.1.wasm) reads the secret maps_key" in e and "WITH (secrets = 'maps_key')" in e
+        q("CREATE SECRET maps_key (TYPE generic, TOKEN 'abc')")
+        q(f"INSTALL keyed FROM '{fixtures}/keyed-0.1.wasm' WITH (secrets = 'maps_key')")
+        token = lambda i=0, headers=None: (q("SELECT key_field('token') AS t", i, headers=headers) or [{}])[0].get("t")
+        checks["SHOW EXTENSIONS says the secrets an extension was lent, and its calls read them on every node, whoever calls"] = \
+            {r["name"]: r for r in q("SHOW EXTENSIONS")}.get("keyed", {}).get("secrets") == "maps_key" and \
+            [token(i) for i in range(3)] == ["abc"] * 3 and token(1, reader) == "abc"
+        q("CREATE OR REPLACE SECRET maps_key (TYPE generic, TOKEN 'xyz')")
+        checks["a secret made again is what the next query's calls read"] = until(token, "xyz", 15) == "xyz"
+        other = (q("SELECT lent('other') AS l") or [{}])[0].get("l") or ""
+        checks["an extension reads only the secrets its INSTALL lent it"] = other.startswith("keyed isn't lent the secret other")
+        q("DROP SECRET maps_key")
+        checks["a dropped secret is read by no call: it says why"] = "the lake has no secret maps_key now" in refused("SELECT key_field('token')")
+        q("UNINSTALL keyed")
         # Step 15-5, its gate: an extension built outside the node (tests/extensions/widgets) adds a kind of object and
         # statements. Any node reads its statements; the leader keeps its objects once their definition fits the kind's
         # schema; the SQL it answers with runs as its caller.
@@ -24002,8 +24021,8 @@ def extensions():
         checks["an installed extension's kind is in pondra.kinds, with its statements, on every node"] = \
             until(kinds, [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}], 15) == [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}]
         listed = q("SELECT statement, extension, \"right\" FROM pondra.statements WHERE extension = 'widgets' ORDER BY 1", 2)
-        checks["its statements are in pondra.statements, each an admin's"] = \
-            [(r["statement"], r["right"]) for r in listed] == [("CREATE WIDGET", "admin"), ("DROP WIDGET", "admin"), ("LOG WIDGET", "admin")]
+        checks["its statements are in pondra.statements, each needing what it names (run as its caller)"] = \
+            [(r["statement"], r["right"]) for r in listed] == [("CREATE WIDGET", "what it names"), ("DROP WIDGET", "what it names"), ("LOG WIDGET", "what it names")]
         made, e = q("CREATE WIDGET w1 SIZE 3 COLOR red", 1), refused("CREATE WIDGET w2 SIZE big", 2)
         checks["CREATE WIDGET keeps a widget, asked of any node; one whose definition doesn't fit the kind's schema is refused (22023)"] = \
             "w1" in json.dumps(made) and "22023" in e and "widget w2: size: not an integer" in e
@@ -24015,7 +24034,10 @@ def extensions():
         checks["an extension's statement may answer with SQL, run as its caller"] = until(names, [{"name": "w0"}, {"name": "w1"}], 15) == [{"name": "w0"}, {"name": "w1"}]
         checks["an extension's statement answered with two writes, under one job (?job=), makes both, and sent again neither (12-05 audit H4)"] = \
             len(logged) == 2 and names() == [{"name": "w0"}, {"name": "w1"}]
-        checks["a reader may not run an extension's statement (42501)"] = "42501" in refused("CREATE WIDGET w3 SIZE 1", 1, headers=reader)
+        # (step 15-3: an extension's statement runs as its caller, so a reader's does what a reader may and no more)
+        kept, wrote = refused("CREATE WIDGET w3 SIZE 1", 1, headers=reader), refused("LOG WIDGET w3", 1, headers=reader)
+        checks["a reader's extension statement has a reader's rights: it keeps no object of the kind, and its SQL writes nothing (42501)"] = \
+            "42501" in kept and "42501" in wrote and names() == [{"name": "w0"}, {"name": "w1"}]
         checks["an extension's statement runs on its own, not inside BEGIN … COMMIT (0A000)"] = "0A000" in refused("BEGIN; CREATE WIDGET w4 SIZE 1; COMMIT")
         e = refused("UNINSTALL widgets")
         checks["UNINSTALL is refused while its kinds have objects, naming them (2BP01)"] = "2BP01" in e and "widget w1" in e
@@ -27772,9 +27794,9 @@ def table_checks():
     leaves the row out and keeps it in pondra.rejects, naming the check, why, and the run that brought it; `EXPECT (…)` keeps
     the row and counts it. Both are counted in pondra.checks, committed with the rows: an INSERT over HTTP and Postgres, a
     COPY, an /append, Flight's DoPut, Kafka, a bulk INSERT … SELECT (its files), a transaction's COMMIT (a ROLLBACK's rows
-    are counted nowhere). Checks given no name are named as Postgres names them, and SHOW CREATE TABLE gives them back. An
-    ALTER adds one, saying in a notice how many rows already there break it, and drops one. A reader of part of the table
-    sees no counts and no rejects. And what they cost: a COPY of 1,000,000 rows into a table with one EXPECT and one DROP
+    are counted nowhere) and a streaming task's run. Checks given no name are named as Postgres names them, and SHOW
+    CREATE TABLE gives them back. An ALTER adds one, saying in a notice how many rows already there break it, and drops
+    one. A reader of part of the table sees no counts and no rejects. And what they cost: a COPY of 1,000,000 rows into a table with one EXPECT and one DROP
     ROW, against one without."""
     import base64, psycopg, pyarrow as pa, pyarrow.flight as fl, confluent_kafka as ck
     lake = new_lake()
@@ -27910,6 +27932,19 @@ def table_checks():
     checks["…a name taken is refused (42710); DROP CONSTRAINT of DROP ROW: a row it would leave out is written; dropped again, 42704"] = \
         info["taken"] == "42710" and info["drop"] is None and info["missing"] == "42704" and q("SELECT amount FROM t WHERE id = 1502") == [{"amount": -1}] \
         and [r["rule"] for r in after] == ["small", "t_amount_check", "t_amount_expect"]
+    # A streaming task's rows meet its target's checks as a door's do (step 9: pipelines too): DROP ROW leaves one out into
+    # pondra.rejects, EXPECT counts one, and a whole-table rule's totals follow its rows
+    q("CREATE TABLE task_src (id BIGINT, amount BIGINT, customer VARCHAR)")
+    q("CREATE TABLE task_out (id BIGINT, amount BIGINT, customer VARCHAR, CONSTRAINT has_customer CHECK (customer IS NOT NULL) ON VIOLATION DROP ROW, CONSTRAINT big EXPECT (amount < 10000), CONSTRAINT balanced EXPECT (sum(amount) >= 0))")
+    info["task_made"] = call(port, "POST", "/tasks/feed_out", json.dumps({"source": "task_src", "target": "task_out", "sql": "SELECT id, amount, customer FROM task_src"}).encode())
+    q("INSERT INTO task_src VALUES (1, 50, 'a'), (2, 20000, 'b'), (3, 70, NULL), (4, -30000, 'c')")
+    info["task_rows"] = until(lambda: q("SELECT id FROM task_out ORDER BY id"), [{"id": 1}, {"id": 2}, {"id": 4}], 30)
+    info["task_checks"] = q("SELECT rule, on_violation, failed_rows, holds FROM pondra.checks WHERE object = 'task_out' ORDER BY rule")
+    info["task_rejects"] = q("SELECT rule, row, run FROM pondra.rejects WHERE object = 'task_out'")
+    checks["a streaming task's rows meet its target's checks as a door's do: DROP ROW leaves one out into pondra.rejects, EXPECT counts one, a whole-table rule's totals follow (step 9: pipelines too)"] = \
+        info["task_rows"] == [{"id": 1}, {"id": 2}, {"id": 4}] \
+        and [(r["rule"], r["on_violation"], r.get("failed_rows"), r.get("holds")) for r in info["task_checks"]] == [("balanced", "keep", None, False), ("big", "keep", 1, None), ("has_customer", "drop", 1, None)] \
+        and [(r["rule"], json.loads(r["row"])["id"], r["run"]) for r in info["task_rejects"]] == [("has_customer", 3, "task:feed_out")]
     # (rights: a reader of the whole table sees the counts and the rows left out; a reader of part of it, neither)
     basic = lambda u, p: "Basic " + base64.b64encode(f"{u}:{p}".encode()).decode()
     boss, ann, bob = basic("boss", "boss-password-1"), basic("ann", "ann-password-1"), basic("bob", "bob-password-1")

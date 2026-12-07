@@ -1,0 +1,105 @@
+# AT TIME ZONE and timezone(zone, x), as Postgres answers them (zones.rs): a zoned timestamp is its wall clock in the zone
+query T
+SELECT CAST(TIMESTAMPTZ '2024-03-10 12:00:00+00' AT TIME ZONE 'America/New_York' AS VARCHAR)
+----
+2024-03-10 08:00:00
+
+query T
+SELECT CAST(TIMESTAMPTZ '2024-03-10 06:00:00+00' AT TIME ZONE 'America/New_York' AS VARCHAR)
+----
+2024-03-10 01:00:00
+
+query T
+SELECT CAST(TIMESTAMPTZ '2024-03-10 12:00:00+00' AT TIME ZONE 'Europe/Berlin' AS VARCHAR)
+----
+2024-03-10 13:00:00
+
+# a plain timestamp is the instant at which its zone's clock reads it, shown in the session's zone (UTC here)
+query T
+SELECT CAST(TIMESTAMP '2024-03-10 12:00:00' AT TIME ZONE 'America/New_York' AS VARCHAR)
+----
+2024-03-10 16:00:00+00
+
+# the spring gap: the offset in force before the change
+query T
+SELECT CAST(TIMESTAMP '2024-03-10 02:30:00' AT TIME ZONE 'America/New_York' AS VARCHAR)
+----
+2024-03-10 07:30:00+00
+
+# the autumn repeat: the later instant
+query T
+SELECT CAST(TIMESTAMP '2024-11-03 01:30:00' AT TIME ZONE 'America/New_York' AS VARCHAR)
+----
+2024-11-03 06:30:00+00
+
+# a date is midnight in the session's zone (UTC) first: 2024-03-09 19:00 in New York
+query T
+SELECT CAST(DATE '2024-03-10' AT TIME ZONE 'America/New_York' AS VARCHAR)
+----
+2024-03-09 19:00:00
+
+# an untyped text is read as a zoned timestamp
+query T
+SELECT CAST('2024-03-10 12:00:00+00' AT TIME ZONE 'America/New_York' AS VARCHAR)
+----
+2024-03-10 08:00:00
+
+# an INTERVAL zone is a fixed offset, east positive
+query T
+SELECT CAST(TIMESTAMPTZ '2024-01-01 12:00:00+00' AT TIME ZONE INTERVAL '-08:00' AS VARCHAR)
+----
+2024-01-01 04:00:00
+
+# the zone may be a column: one zone per row
+query T
+SELECT CAST(ts AT TIME ZONE z AS VARCHAR) FROM (VALUES (TIMESTAMPTZ '2024-03-10 12:00:00+00', 'America/New_York'), (TIMESTAMPTZ '2024-03-10 12:00:00+00', 'Europe/Berlin')) v(ts, z) ORDER BY z
+----
+2024-03-10 08:00:00
+2024-03-10 13:00:00
+
+# timezone(zone, x) is the same as x AT TIME ZONE zone
+query T
+SELECT CAST(timezone('America/New_York', TIMESTAMPTZ '2024-03-10 12:00:00+00') AS VARCHAR)
+----
+2024-03-10 08:00:00
+
+query T
+SELECT CAST(timezone('America/New_York', TIMESTAMP '2024-03-10 12:00:00') AS VARCHAR)
+----
+2024-03-10 16:00:00+00
+
+# the type: a zoned timestamp gives a plain one, a plain one a zoned one
+query T
+SELECT typeof(TIMESTAMPTZ '2024-03-10 12:00:00+00' AT TIME ZONE 'UTC')
+----
+TIMESTAMP
+
+query T
+SELECT typeof(TIMESTAMP '2024-03-10 12:00:00' AT TIME ZONE 'UTC')
+----
+TIMESTAMP WITH TIME ZONE
+
+# NULL x or NULL zone is NULL
+query B
+SELECT (CAST(NULL AS TIMESTAMPTZ) AT TIME ZONE 'UTC') IS NULL AND (TIMESTAMPTZ '2024-03-10 12:00:00+00' AT TIME ZONE CAST(NULL AS VARCHAR)) IS NULL
+----
+true
+
+# a cast of a zoned timestamp to a plain TIMESTAMP is the session zone's clock
+statement ok
+SET TIME ZONE 'America/New_York'
+
+query T
+SELECT CAST(CAST(TIMESTAMPTZ '2024-03-10 12:00:00+00' AS TIMESTAMP) AS VARCHAR)
+----
+2024-03-10 08:00:00
+
+statement ok
+SET TIME ZONE 'UTC'
+
+# a zone it does not know, and an offset written out, are refused (22023)
+statement error 22023
+SELECT TIMESTAMP '2024-03-10 12:00:00' AT TIME ZONE 'Mars/Base'
+
+statement error 22023
+SELECT TIMESTAMP '2024-03-10 12:00:00' AT TIME ZONE '+05:00'
