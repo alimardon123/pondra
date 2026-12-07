@@ -361,6 +361,9 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     let (moved, mut gone) = move_entry(lake, staged, name, stamp).await?;
     puts.extend(moved);
     gone.extend([table_key(name), table_key(&old_deleted)]); // (the old's, where the moved ones don't go over them)
+    if let (false, Some(m)) = (kept, &old) {
+        gone.extend(crate::rules::whole::tables_of(&m.expect)); // (its whole-table rules' totals: set aside, expiry takes them)
+    }
     if let (Some(_), Some(m)) = (rewrite, &old) {
         // (a column's comment is kept by its stored name, `objects::comment_key`: a renamed column's goes under its name in SQL,
         // which a rewrite's column is stored under)

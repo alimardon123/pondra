@@ -88,3 +88,22 @@ query TT
 SELECT [TIMESTAMP '2024-01-02 03:04:05']::text, named_struct('a', TIMESTAMP '2024-01-02 03:04:05.5')::text
 ----
 ['2024-01-02 03:04:05'] {'a': '2024-01-02 03:04:05.5'}
+
+# A column's text cast to a bytea is read as a literal's is: Postgres's hex form and escape form, and DuckDB's \xHH
+# escapes where Postgres refuses the text ('\xAA\xBB', 'a\xAAb'); where both read it ('\xAABB') Postgres's answer (12-07)
+query T
+SELECT encode(CAST(x AS BYTEA), 'hex') FROM (VALUES ('\x00ff'), ('\xAA\xBB'), ('a\xAAb'), ('a\\b'), ('\xAABB')) v(x) ORDER BY 1
+----
+00ff
+615c62
+61aa62
+aabb
+aabb
+
+query IB
+SELECT octet_length('\xAA\xBB'::BLOB), TRY_CAST(x AS BLOB) IS NULL FROM (VALUES ('\xZZ')) v(x)
+----
+2 true
+
+statement error 22023 invalid hexadecimal digit: "Z"
+SELECT CAST(x AS BYTEA) FROM (VALUES ('\xZZ')) v(x)

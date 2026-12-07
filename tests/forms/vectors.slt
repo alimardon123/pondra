@@ -64,3 +64,21 @@ INSERT INTO emb VALUES (4, '[1,2', NULL, NULL)
 
 statement ok
 DROP TABLE emb
+
+# DuckDB's names give DuckDB's answers (12-07): a FLOAT for two FLOAT vectors and a DOUBLE where either is one, NaN for a
+# cosine of a vector of zeros and NULL for two empty ones. Ours (cosine_similarity, l2_distance …) stay a DOUBLE, NULL
+# for a vector of zeros.
+query TTT
+SELECT typeof(list_cosine_similarity([1, 0]::FLOAT[], [1, 1]::FLOAT[])), typeof(array_distance([1, 2]::FLOAT[2], [4, 6]::DOUBLE[2])), typeof(cosine_similarity([1, 0]::FLOAT[], [1, 1]::FLOAT[]))
+----
+FLOAT DOUBLE DOUBLE
+
+query RRRR
+SELECT array_distance([1, 2]::FLOAT[2], [4, 6]::FLOAT[2]), list_inner_product([1, 2]::FLOAT[], [3, 4]::FLOAT[]), list_negative_inner_product([1, 2]::FLOAT[], [3, 4]::FLOAT[]), list_cosine_distance([1, 2, 3]::DOUBLE[], [1, 2, 3]::DOUBLE[])
+----
+5 11 -11 0
+
+query RBB
+SELECT list_cosine_similarity([0.0, 0.0], [1.0, 2.0]), cosine_similarity([0.0, 0.0], [1.0, 2.0]) IS NULL, list_cosine_similarity([]::DOUBLE[], []::DOUBLE[]) IS NULL
+----
+NaN true true

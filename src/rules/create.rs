@@ -974,10 +974,25 @@ pub fn listed(sql: &str) -> Result<Option<Listed>> {
 /// (`rules::not_a_row_rule`) and plan over `columns`; the ones that keep or leave out a row (`expect`) are Keep or Drop, named
 /// apart from every other constraint (42710), and each given an id where it has none (`pondra$expectations`' `id`: a check
 /// dropped and added again counts from 0).
-pub fn rules_of(table: &str, columns: &[(String, String)], checks: &[(String, String)], constraints: &[Constraint], expect: &mut [crate::rules::Expect]) -> Result<()> {
+pub fn rules_of(table: &str, columns: &[(String, String)], checks: &[(String, String)], constraints: &[Constraint], expect: &mut [crate::rules::Expect], keyed: bool) -> Result<()> {
     use crate::rules::OnViolation;
     let empty = datafusion::arrow::record_batch::RecordBatch::new_empty(crate::answer::schema(columns)?);
-    let conditions = checks.iter().map(|(n, c)| (n, c)).chain(expect.iter().map(|e| (&e.name, &e.check)));
+    // (an EXPECT over aggregates is a whole-table rule: its totals planned over the table's columns, refused as `whole` says)
+    let base = crate::defaults::base();
+    let mut row_rules = vec![];
+    for e in expect.iter() {
+        match (e.on, crate::rules::whole::of(&e.check, base).with_context(|| format!("CONSTRAINT {}", e.name))?) {
+            (OnViolation::Keep, Some(w)) => {
+                if keyed {
+                    // (a key's new row replaces its old one, which no running total takes back yet)
+                    return Err(crate::codes::coded("0A000", format!("CONSTRAINT {} EXPECT ({}): a whole-table rule keeps running totals, which a keyed table's replaced rows would leave wrong: put it on a table without a PRIMARY KEY", e.name, e.check)));
+                }
+                crate::rules::whole::Partials::plan(base, &empty.schema(), &w).with_context(|| format!("CONSTRAINT {} EXPECT ({})", e.name, e.check))?;
+            }
+            _ => row_rules.push((&e.name, &e.check)),
+        }
+    }
+    let conditions = checks.iter().map(|(n, c)| (n, c)).chain(row_rules);
     for (n, c) in conditions {
         if let Some(e) = crate::rules::not_a_row_rule(c) {
             return Err(e.context(format!("CONSTRAINT {n}")));
@@ -1289,14 +1304,20 @@ mod tests {
         let rule = |name: &str, check: &str, on: OnViolation, id: &str| Expect { name: name.into(), check: check.into(), on, id: id.into() };
         let checks = vec![("t_a_check".to_string(), "a > 0".to_string())];
         let mut expect = vec![rule("t_a_expect", "a < 10", OnViolation::Keep, ""), rule("t_b_check", "b <> 'x'", OnViolation::Drop, "kept"), rule("again", "a <> 5", OnViolation::Keep, "kept")];
-        rules_of("t", &columns, &checks, &[], &mut expect).unwrap();
+        rules_of("t", &columns, &checks, &[], &mut expect, false).unwrap();
         assert!(!expect[0].id.is_empty() && expect[1].id == "kept" && expect[2].id != "kept" && expect[0].id != expect[2].id, "{expect:?}");
-        let refused = |checks: &[(String, String)], mut expect: Vec<Expect>| rules_of("t", &columns, checks, &[], &mut expect).map(|_| ()).unwrap_err();
+        let refused = |checks: &[(String, String)], mut expect: Vec<Expect>| rules_of("t", &columns, checks, &[], &mut expect, false).map(|_| ()).unwrap_err();
         let e = refused(&checks, vec![rule("t_a_check", "a < 10", OnViolation::Keep, "")]);
         assert_eq!(crate::codes::of(&e), "42710", "{e:#}");
         assert!(format!("{e:#}").contains(r#"constraint "t_a_check" for relation "t" already exists"#), "{e:#}");
         assert!(format!("{:#}", refused(&[], vec![rule("f", "a > 0", OnViolation::Fail, "")])).contains("one of the table's checks"));
-        assert_eq!(crate::codes::of(&refused(&[], vec![rule("s", "sum(a) > 0", OnViolation::Keep, "")])), "42803");
+        rules_of("t", &columns, &checks, &[], &mut [rule("s", "sum(a) > 0", OnViolation::Keep, "")], false).expect("an EXPECT over aggregates is a whole-table rule");
+        let keyed = rules_of("t", &columns, &checks, &[], &mut [rule("s", "sum(a) > 0", OnViolation::Keep, "")], true).unwrap_err();
+        assert_eq!(crate::codes::of(&keyed), "0A000", "{keyed:#}");
+        assert_eq!(crate::codes::of(&refused(&[], vec![rule("s", "sum(a) > 0", OnViolation::Drop, "")])), "42803", "a whole table's rows aren't left out");
+        assert_eq!(crate::codes::of(&refused(&[("c".into(), "sum(a) > 0".into())], vec![])), "42803", "nor does a CHECK hold of them");
+        assert_eq!(crate::codes::of(&refused(&[], vec![rule("s", "sum(a) > a", OnViolation::Keep, "")])), "42803", "a column outside an aggregate");
+        assert_eq!(crate::codes::of(&refused(&[], vec![rule("s", "count(DISTINCT a) > 0", OnViolation::Keep, "")])), "0A000", "no running total");
         assert_eq!(crate::codes::of(&refused(&[("c".into(), "a IN (SELECT 1)".into())], vec![])), "0A000", "a plain CHECK too");
         assert!(refused(&[], vec![rule("n", "nope > 0", OnViolation::Drop, "")]).to_string().contains("CONSTRAINT n"), "a column it hasn't");
     }

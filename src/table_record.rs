@@ -34,8 +34,8 @@ pub struct Table {
     /// `checks` planned for `schema` once, at the first write a CHECK looks at (`checks`), not parsed and planned again at
     /// every write: three CHECKs cost a one-row INSERT 0.3 ms that way, and 0.6 ms in a transaction, whose COMMIT checks again.
     pub planned: Planned,
-    /// `expect`'s conditions planned the same way, in its order.
-    pub planned_expect: Planned,
+    /// `expect`'s conditions planned the same way: its row rules', in its order, and its whole-table rules' partial totals.
+    pub planned_expect: PlannedRules,
 }
 
 /// `Table::planned`: the session the plans were made in (`SessionContext::session_id`), and each CHECK's plan in the order
@@ -54,6 +54,31 @@ impl PartialEq for Planned {
 
 impl std::fmt::Debug for Planned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Planned") }
+}
+
+/// `Table::planned_expect`: its row rules' plans (`Planned`), and what its whole-table rules add up, planned once
+/// (`rules::whole::planned`). Neither is part of what makes two tables equal.
+#[derive(Default, Clone, PartialEq, Debug)]
+pub struct PlannedRules {
+    pub rows: Planned,
+    pub whole: Memo,
+}
+
+/// A plan the rules make once and keep with the table, as `rules` alone knows it (the catalog's floor can't name its type).
+/// A clone starts without it.
+#[derive(Default)]
+pub struct Memo(pub(crate) std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>);
+
+impl Clone for Memo {
+    fn clone(&self) -> Self { Memo::default() }
+}
+
+impl PartialEq for Memo {
+    fn eq(&self, _: &Self) -> bool { true }
+}
+
+impl std::fmt::Debug for Memo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Memo") }
 }
 
 /// One column as the rules see it.

@@ -281,6 +281,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
         }
         other => other,
     };
+    let mut gone = vec![]; // (hidden tables the change lets go)
     let out = match change {
         Change::Add(c, if_not_exists) => {
             if if_not_exists && taken(&m, &c.name) {
@@ -339,7 +340,9 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             let before = m.constraints.len() + m.checks.len() + m.expect.len();
             m.constraints.retain(|c| c.name != name);
             m.checks.retain(|(c, _)| *c != name);
+            let had = m.expect.clone();
             m.expect.retain(|e| e.name != name); // (its counts stay under its id: added again, it counts from 0)
+            gone = crate::rules::whole::gone(&had, &m.expect); // (a whole-table rule's running totals go with it)
             if m.constraints.len() + m.checks.len() + m.expect.len() == before {
                 if !if_exists {
                     return Err(crate::codes::coded("42704", format!("constraint \"{name}\" of relation \"{table}\" does not exist")));
@@ -349,7 +352,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             serde_json::json!({"table": table, "constraint": name, "dropped": true})
         }
     };
-    lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await?;
+    lake.cat.commit(vec![(key, crate::store::json(&m))], &gone).await?;
     Ok(out)
 }
 
@@ -382,10 +385,19 @@ pub async fn named_here(lake: &Lake, d: &mut crate::ddl::Ddl) -> Result<()> {
 async fn added_rule(lake: &Lake, table: &str, mut m: TableMeta, mut e: crate::rules::Expect) -> Result<serde_json::Value> {
     let columns: Vec<(String, String)> = m.logical().columns().map(|(c, t)| (c.to_string(), t.to_string())).collect();
     e.id = String::new(); // (its own, new: added again under its name, it counts from 0)
-    crate::rules::create::rules_of(table, &columns, &m.checks, &m.constraints, std::slice::from_mut(&mut e))?;
-    crate::format::require(lake, crate::format::RULES, "a table's EXPECT or ON VIOLATION DROP ROW checks").await?;
-    let mut puts = crate::views::checked_tables(lake, std::slice::from_ref(&e), m.retention_secs).await?;
-    let out = serde_json::json!({"table": table, "constraint": e.name, "breaking": format!("({}) IS FALSE", e.check)});
+    crate::rules::create::rules_of(table, &columns, &m.checks, &m.constraints, std::slice::from_mut(&mut e), !m.key.is_empty())?;
+    crate::format::require(lake, crate::rules::whole::format(std::slice::from_ref(&e)), "a table's EXPECT or ON VIOLATION DROP ROW checks").await?;
+    // (a whole-table rule's totals start at the rows there, read with no write to the table in flight: held to the commit)
+    let closed = match crate::rules::whole::is_whole(&e) {
+        true => Some(crate::locks::close(lake, &[table.to_string()]).await?),
+        false => None,
+    };
+    let mut puts = crate::views::checked_tables(lake, std::slice::from_ref(&e), m.retention_secs, None).await?;
+    puts.extend(crate::views::rule_table(lake, &e, &m.to_rules()?.schema, Some(table)).await?);
+    let out = match closed.is_some() {
+        true => serde_json::json!({"table": table, "constraint": e.name, "holding": format!("({}) IS NOT FALSE", e.check)}), // (a whole-table rule: does it hold)
+        false => serde_json::json!({"table": table, "constraint": e.name, "breaking": format!("({}) IS FALSE", e.check)}),
+    };
     m.expect.push(e);
     puts.push((crate::store::table_key(table), crate::store::json(&m)));
     lake.cat.commit(puts, &[]).await?;
