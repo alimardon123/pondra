@@ -23856,7 +23856,8 @@ def extensions():
     hash, are refused. An installed extension adds a kind of object and statements (step 15-5's gate): listed on every node,
     its objects kept once they fit the kind's schema, its SQL run as the caller, an admin's, not inside a transaction, and
     its UNINSTALL refused while its objects remain. A part that reaches hosts is installed only when its INSTALL grants each
-    (step 15-4), and its requests reach only those, over HTTPS, at public addresses."""
+    (step 15-4), and its requests reach only those, over HTTPS, at public addresses; a session sets a part's settings under
+    its name, and its calls read them."""
     fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tests/fixtures/extensions/words-0.1.wasm")
     lake, owner_key = new_lake(), uuid.uuid4().hex
     cache = tempfile.mkdtemp(prefix="pondra-ext-cache-")
@@ -23936,6 +23937,28 @@ def extensions():
             "https:// only" in said("http://example.com/") and "isn't a public address" in said(f"https://127.0.0.1:{A.port}/stats") and \
             all(said("https://example.org/", i).startswith(f"error: not granted: fetched may reach example.com, 127.0.0.1:{A.port}, not example.org") for i in range(3))
         q("UNINSTALL fetched")
+        # Step 15-4: an extension's settings (tests/extensions/tuned, with the kit), declared by its describe(), set by a session
+        # under the extension's name and checked against their types, read by its calls as the session set them (its queries
+        # then run on its node), and listed by SHOW ALL with the session's values
+        q(f"INSTALL tuned FROM '{fixtures}/tuned-0.1.wasm'")
+        one = {**signed, "x-pondra-session": "harness-tuned"}
+        greet = lambda i=0, headers=one: (q("SELECT greet('Ada') AS g", i, headers=headers) or [{}])[0].get("g")
+        default = greet()
+        for statement in ["SET tuned.greeting = 'hi'", "SET tuned.times = 2", "SET tuned.loud = on"]:
+            q(statement, headers=one)
+        checks["a session sets an extension's settings under its name and its calls read them; elsewhere they are the defaults"] = \
+            default == "hello Ada" and greet() == "HI HI ADA" and greet(1, signed) == "hello Ada"
+        wrong, unknown = refused("SET tuned.times = 'often'", headers=one), refused("SET tuned.volume = 11", headers=one)
+        checks["a setting's value of another type is refused (22023), and a name the extension doesn't declare (42704)"] = \
+            "22023" in wrong and 'invalid value for parameter "tuned.times"' in wrong and "42704" in unknown and "tuned.greeting, tuned.times" in unknown
+        rows = {r["name"]: r for r in q("SELECT name, value, default_value FROM pondra.settings WHERE name LIKE 'tuned.%'", headers=one)}
+        checks["SHOW ALL lists an extension's settings with the session's values, and SHOW names one"] = \
+            rows.get("tuned.greeting", {}).get("value") == "hi" and rows.get("tuned.ratio", {}).get("default_value") is None and \
+            q("SHOW tuned.greeting", headers=one) == [{"tuned.greeting": "hi"}] and "unrecognized configuration parameter" in refused("SHOW tuned.volume", headers=one)
+        q("RESET tuned.greeting", headers=one)
+        q("SET tuned.times = DEFAULT", headers=one)
+        checks["RESET, and SET … = DEFAULT, give a setting its default back"] = greet() == "HELLO ADA"
+        q("UNINSTALL tuned")
         # Step 15-5, its gate: an extension built outside the node (tests/extensions/widgets) adds a kind of object and
         # statements. Any node reads its statements; the leader keeps its objects once their definition fits the kind's
         # schema; the SQL it answers with runs as its caller.

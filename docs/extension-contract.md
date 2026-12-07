@@ -14,14 +14,14 @@ removes or changes one of these fails.
   `next` and `close`, in `extension-with-statements` `statement`, in `extension-with-aggregates` `update`, `merge`
   and `finish`, and in `extension-with-file-formats` `infer`, `read-open`, `read-chunk`, `read-close`, `write-open`,
   `write-batch` and `write-finish`. A later world adds exports and keeps these.
-- **Each import at `@1`:** `pondra:log/log@1.0.0`, `pondra:clock/clock@1.0.0` and `pondra:http/http@1.0.0` today;
-  `request`, `secret`, `files` and `settings` as step 15 adds them (`wit/deps/`).
+- **Each import at `@1`:** `pondra:log/log@1.0.0`, `pondra:clock/clock@1.0.0`, `pondra:http/http@1.0.0` and
+  `pondra:settings/settings@1.0.0` today; `request`, `secret` and `files` as step 15 adds them (`wit/deps/`).
 - **`describe()`'s JSON:** `name`, `version`, each function's `name`, `arguments`, `returns`, `volatile` and `columns`
   (each `name` and `type`), a type written as Arrow's `DataType` displays it; each aggregate's `name`, `arguments`,
   `returns` and `state` (the types of the columns a group's state is kept in); each kind's `name`, `about` and `schema`
   (a JSON Schema of an object, of which a host reads `type`, `properties`, `required`, `items` and `enum`); each
-  statement's `words` and `about`; each file format's `name`, `suffixes`, `options` and `about`; and `network`, the hosts
-  a part that imports `http` reaches. The JSON only grows, and a host passes over fields it doesn't know, so an extension
+  statement's `words` and `about`; each file format's `name`, `suffixes`, `options` and `about`; `network`, the hosts
+  a part that imports `http` reaches; and each setting's `name`, `type`, `default` and `about`. The JSON only grows, and a host passes over fields it doesn't know, so an extension
   may say more than the host it runs on reads.
 - **How a request is sent** (`http@1`): `fetch` takes a method, an `https://` URL, headers and a body, and answers the
   status, headers and whole body, or why there was none (`not-granted`, `refused`, `timed-out`, `too-big`, `failed`). It
@@ -31,6 +31,13 @@ removes or changes one of these fails.
   `authorization`, `cookie` and `proxy-authorization` don't go on to another host. It has what is left of its call's time
   (`PONDRA_EXTENSION_SECS`), less a tenth the call keeps to answer without it (`timed-out`), and its body at most the
   bytes left of its call's memory (`PONDRA_EXTENSION_MB`, `too-big`). Every function of a part that imports it is volatile.
+- **How a setting is read** (`settings@1`): `describe()` declares each, a lower-case word of type `text`, `int`, `float`
+  or `bool` with a default of its type or none. A session sets one under the extension's name, `SET h3.resolution = 9`,
+  checked against its type as it is set (22023; a name not declared is 42704), and `RESET` or `DEFAULT` unsets it. `get`
+  answers what the caller's session set, else the default, as text (`true` or `false` for a `bool`), and none for a name
+  not declared. A query's calls read its session's values as it was planned, so every call of one query reads the same,
+  and a query of a session that set one runs on its node. `SHOW ALL` (`pondra.settings`) lists each, by
+  `<extension>.<name>`.
 - **How an aggregate is called:** the host keeps each group's state, a row of the `state` columns, NULL in every column
   for a new group, and the extension keeps nothing between calls. `update(name, states, rows)` is given the states of the
   groups a batch touches (numbered 0 to n-1) and the batch's rows, a column per argument and a last `UInt32` column naming

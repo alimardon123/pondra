@@ -2,7 +2,8 @@
 //! component model, calling the world in `wit/extension.wit`. A part is compiled once per Wasmtime release and kept on disk
 //! by its SHA-256 (`compiled`), and each call runs in a store of its own, so no call sees another's memory and a part holds
 //! nothing between batches. A part imports only the capabilities this Pondra offers (`OFFERED`: the node's log and the
-//! clock, E5, and requests to the hosts its grants name, step 15-4: `http`); one that imports any other is refused by the
+//! clock, E5, and requests to the hosts its grants name and its own settings, step 15-4: `http`, `settings`); one that
+//! imports any other is refused by the
 //! import's name when it is loaded (ADR-075 §3). Arguments and answers cross as Arrow IPC.
 use crate::codes::coded;
 use anyhow::{bail, Context, Result};
@@ -29,6 +30,7 @@ mod tables {
         "pondra:log/log": super::pondra::log::log,
         "pondra:clock/clock": super::pondra::clock::clock,
         "pondra:http/http": super::pondra::http::http,
+        "pondra:settings/settings": super::pondra::settings::settings,
     } });
 }
 
@@ -38,6 +40,7 @@ mod with_statements {
         "pondra:log/log": super::pondra::log::log,
         "pondra:clock/clock": super::pondra::clock::clock,
         "pondra:http/http": super::pondra::http::http,
+        "pondra:settings/settings": super::pondra::settings::settings,
     } });
 }
 
@@ -48,6 +51,7 @@ mod with_aggregates {
         "pondra:log/log": super::pondra::log::log,
         "pondra:clock/clock": super::pondra::clock::clock,
         "pondra:http/http": super::pondra::http::http,
+        "pondra:settings/settings": super::pondra::settings::settings,
     } });
 }
 
@@ -58,12 +62,13 @@ mod with_formats {
         "pondra:log/log": super::pondra::log::log,
         "pondra:clock/clock": super::pondra::clock::clock,
         "pondra:http/http": super::pondra::http::http,
+        "pondra:settings/settings": super::pondra::settings::settings,
     } });
 }
 
 /// The capabilities this Pondra offers an extension's part, each a package versioned on its own (`wit/deps`). A part that
 /// imports any other is refused by its name (`load`); an import's `@2`, if one comes, is offered beside its `@1`.
-pub const OFFERED: [&str; 3] = ["pondra:log/log@1.0.0", "pondra:clock/clock@1.0.0", HTTP];
+pub const OFFERED: [&str; 4] = ["pondra:log/log@1.0.0", "pondra:clock/clock@1.0.0", HTTP, SETTINGS];
 
 /// The clock and requests: every function of a part that imports either is volatile, whatever its `describe()` says
 /// (ADR-075 §2), so a spread query never takes two nodes' times, or two answers of a server's, as one.
@@ -72,6 +77,10 @@ const VOLATILE: [&str; 2] = ["pondra:clock/clock@1.0.0", HTTP];
 /// Requests (step 15-4): a part that imports it names the hosts it reaches (`describe()`'s `network`), which its INSTALL
 /// grants (`Loaded::network`).
 const HTTP: &str = "pondra:http/http@1.0.0";
+
+/// Its own settings (step 15-4): a part that imports it declares them (`describe()`'s `settings`), which a session sets
+/// under the extension's name (`SET h3.resolution = 9`) and its calls read (`Loaded::set`).
+const SETTINGS: &str = "pondra:settings/settings@1.0.0";
 
 /// `OFFERED` in words: `a, b and c`.
 fn offered() -> String {
@@ -120,6 +129,10 @@ pub struct Loaded {
     pub formats: Vec<crate::ext_names::FormatAdded>,
     pub asks: Vec<String>,
     pub network: Arc<[String]>,
+    pub settings: Vec<crate::extension::SettingAdded>,
+    /// Its settings' values its calls read (`pondra:settings`): each its default as loaded, what a session set over it
+    /// (`set`).
+    values: Arc<[(String, String)]>,
     pre: ExtensionPre<Held>,
     tables: Option<tables::ExtensionWithTablesPre<Held>>,
     said: Option<with_statements::ExtensionWithStatementsPre<Held>>,
@@ -184,6 +197,7 @@ struct Held {
     lines: u32,
     network: Arc<[String]>,
     until: crate::clock::Instant,
+    values: Arc<[(String, String)]>,
 }
 
 impl pondra::log::log::Host for Held {
@@ -213,6 +227,10 @@ impl pondra::http::http::Host for Held {
         let room = self.max_bytes.saturating_sub(self.memory);
         http::fetch(request, http::Reach { who: self.who.clone(), network: self.network.clone(), until: self.until, room })
     }
+}
+
+impl pondra::settings::settings::Host for Held {
+    fn get(&mut self, name: String) -> Option<String> { self.values.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()) }
 }
 
 impl Drop for Held {
@@ -267,10 +285,12 @@ impl wasmtime::ResourceLimiter for Held {
     fn tables(&self) -> usize { 64 }
 }
 
-/// A store for one call of `who`'s part: nothing kept from another, its limits set, its requests reaching `network`.
-fn store(limits: Limits, who: &str, network: &Arc<[String]>) -> Store<Held> {
+/// A store for one call of `who`'s part: nothing kept from another, its limits set, its requests reaching `network`, its
+/// settings read as `values`.
+fn store(limits: Limits, who: &str, network: &Arc<[String]>, values: &Arc<[(String, String)]>) -> Store<Held> {
     let until = crate::clock::now() + std::time::Duration::from_secs_f64(limits.secs);
-    let mut store = Store::new(engine(), Held { max_bytes: limits.mb << 20, memory: 0, full: false, who: who.to_string(), lines: 0, network: network.clone(), until });
+    let held = Held { max_bytes: limits.mb << 20, memory: 0, full: false, who: who.to_string(), lines: 0, network: network.clone(), until, values: values.clone() };
+    let mut store = Store::new(engine(), held);
     store.limiter(|held| held);
     store.set_epoch_deadline(ticks(limits.secs));
     store
@@ -342,18 +362,22 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
     let instance_pre = linker.instantiate_pre(&component)?;
     let pre = ExtensionPre::new(instance_pre.clone())?;
     let limits = Limits::now();
-    let mut store = store(limits, "(loading)", &Arc::from([]));
+    let mut store = store(limits, "(loading)", &Arc::from([]), &Arc::from([]));
     let said = match pre.instantiate(&mut store).and_then(|i| i.call_describe(&mut store)) {
         Ok(said) => said,
         Err(e) => return Err(stopped(&store, limits, "the extension", "describe()", e)),
     };
-    let Said { name, version, mut functions, kinds, statements, formats, asks } = described(&said)?;
+    let Said { name, version, mut functions, kinds, statements, formats, asks, settings } = described(&said)?;
     if imports.iter().any(|i| VOLATILE.contains(&i.as_str())) {
         functions.iter_mut().for_each(|f| f.volatile = true);
     }
     if !asks.is_empty() && !imports.iter().any(|i| i == HTTP) {
         return Err(coded("22023", format!("{name}'s describe() names hosts it reaches (\"network\": {}), but it doesn't import {HTTP}", asks.join(", "))));
     }
+    if let Some(first) = settings.first().filter(|_| !imports.iter().any(|i| i == SETTINGS)) {
+        return Err(coded("22023", format!("{name}'s describe() declares settings ({}.{} …), but it doesn't import {SETTINGS}", name, first.name)));
+    }
+    let values = settings.iter().filter_map(|s| Some((s.name.clone(), s.default.clone()?))).collect();
     let tables = match functions.iter().filter(|f| f.is_table()).map(|f| f.name.as_str()).collect::<Vec<_>>() {
         none if none.is_empty() => None,
         named => Some(tables::ExtensionWithTablesPre::new(instance_pre.clone()).map_err(|e| {
@@ -378,7 +402,7 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
             coded("22023", format!("{name}'s describe() names file formats ({}), but it doesn't export infer, read-open, read-chunk, read-close, write-open, write-batch and write-finish: {e:#}", named.join(", ")))
         })?),
     };
-    Ok(Loaded { name, version, functions, kinds, statements, formats, asks, network: Arc::from([]), pre, tables, said, folds, files })
+    Ok(Loaded { name, version, functions, kinds, statements, formats, asks, network: Arc::from([]), settings, values, pre, tables, said, folds, files })
 }
 
 /// What `describe()` says.
@@ -390,12 +414,13 @@ struct Said {
     statements: Vec<crate::extension::StatementAdded>,
     formats: Vec<crate::ext_names::FormatAdded>,
     asks: Vec<String>,
+    settings: Vec<crate::extension::SettingAdded>,
 }
 
 /// `describe()`'s JSON: the name, version and functions, each type Arrow's as written (`Int64`, `Utf8`), and the kinds of
 /// object, statements (none before 15-5) and file formats (none before 15-6) it adds. Fields a host doesn't know are passed
 /// over, as the world says. tools/surface.py reads the fields from this function's `v[…]`, `f[…]`, `c[…]`, `a[…]`, `k[…]`,
-/// `s[…]` and `d[…]`: keep those names.
+/// `s[…]`, `d[…]` and `e[…]`: keep those names.
 fn described(json: &str) -> Result<Said> {
     let v: serde_json::Value = serde_json::from_str(json).context("describe() isn't JSON")?;
     let text = |v: &serde_json::Value, k: &str| v[k].as_str().map(str::to_string).with_context(|| format!("describe() has no \"{k}\""));
@@ -462,12 +487,41 @@ fn described(json: &str) -> Result<Said> {
         }
         asks.push(host);
     }
-    Ok(Said { name: text(&v, "name")?, version: text(&v, "version")?, functions, kinds, statements, formats, asks })
+    // (its own settings, each a lower-case word of one of the types a setting takes, its default of that type: step 15-4)
+    let mut settings: Vec<crate::extension::SettingAdded> = vec![];
+    for e in v["settings"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let name = text(e, "name")?;
+        let kind = e["type"].as_str().unwrap_or("text").to_string();
+        if !crate::ext_names::word_ok(&name) || settings.iter().any(|s| s.name == name) {
+            return Err(coded("22023", format!("describe() declares a setting {name:?}: a setting's name is a lower-case word of letters, digits and _, each once")));
+        }
+        if !crate::extension::SETTING_TYPES.contains(&kind.as_str()) {
+            return Err(coded("22023", format!("describe()'s setting {name} is of type {kind:?}: a setting is one of {}", crate::extension::SETTING_TYPES.join(", "))));
+        }
+        let mut setting = crate::extension::SettingAdded { name, kind, default: None, about: e["about"].as_str().unwrap_or_default().to_string() };
+        let default = match &e["default"] {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(d) => Some(d.clone()),
+            d => Some(d.to_string()), // (a number or a bool written as JSON's own)
+        };
+        let default = default.map(|d| setting.taken("", &d).map_err(|_| coded("22023", format!("describe()'s setting {} has the default {d:?}, which isn't of its type, {}", setting.name, setting.kind))));
+        setting.default = default.transpose()?;
+        settings.push(setting);
+    }
+    Ok(Said { name: text(&v, "name")?, version: text(&v, "version")?, functions, kinds, statements, formats, asks, settings })
 }
 
 impl Loaded {
     /// This part, its calls' requests reaching `network`: the hosts a lake's record of it grants (`extension::part`).
     pub fn granted(&self, network: &[String]) -> Loaded { Loaded { network: Arc::from(network), ..self.clone() } }
+
+    /// This part, its calls reading the settings a session `set` (by their own names, `SET` having taken each) over their
+    /// defaults (`extension::functions`). A name it doesn't declare is passed over.
+    pub fn set(&self, set: &[(String, String)]) -> Loaded {
+        let value = |s: &crate::extension::SettingAdded| set.iter().find(|(n, _)| *n == s.name).map(|(_, v)| v.clone()).or_else(|| s.default.clone());
+        let values = self.settings.iter().filter_map(|s| Some((s.name.clone(), value(s)?))).collect();
+        Loaded { values, ..self.clone() }
+    }
 
     /// Calls `function` over `columns`, one per argument, cast to the types `describe()` gave: its one column of answers, as
     /// many as the rows. The function's own error, a trap or an answer of the wrong type or length fails the call with its
@@ -478,7 +532,7 @@ impl Loaded {
     pub fn call_with(&self, function: &str, columns: &[ArrayRef], rows: usize, limits: Limits) -> Result<ArrayRef> {
         let f = self.functions.iter().find(|f| f.name == function && !f.is_aggregate()).with_context(|| format!("{} has no function {function}", self.name))?;
         let batch = arguments(f, columns, rows)?;
-        let mut store = store(limits, &self.name, &self.network);
+        let mut store = store(limits, &self.name, &self.network, &self.values);
         let out = match self.pre.instantiate(&mut store).and_then(|i| i.call_call(&mut store, function, &batch)) {
             Ok(out) => out,
             Err(e) => return Err(stopped(&store, limits, &self.name, function, e)),
@@ -551,7 +605,7 @@ impl Loaded {
         let mut on = match kept.take() {
             Some(on) if on.limits.mb == limits.mb && on.limits.secs == limits.secs => on,
             _ => {
-                let mut store = store(limits, &self.name, &self.network);
+                let mut store = store(limits, &self.name, &self.network, &self.values);
                 match pre.instantiate(&mut store) {
                     Ok(instance) => Folding { store, instance, limits },
                     Err(e) => return Err(stopped(&store, limits, &self.name, function, e)),
@@ -587,7 +641,7 @@ impl Loaded {
     /// error is the statement's refusal in its words (38000); a trap or a runaway fails as a function's call does.
     pub fn statement(&self, words: &str, text: &str, limits: Limits) -> Result<serde_json::Value> {
         let pre = self.said.as_ref().filter(|_| self.statements.iter().any(|s| s.words.join(" ") == words)).with_context(|| format!("{} has no statement {words}", self.name))?;
-        let mut store = store(limits, &self.name, &self.network);
+        let mut store = store(limits, &self.name, &self.network, &self.values);
         let out = match pre.instantiate(&mut store).and_then(|i| i.call_statement(&mut store, words, text)) {
             Ok(out) => out,
             Err(e) => return Err(stopped(&store, limits, &self.name, words, e)),
@@ -602,7 +656,7 @@ impl Loaded {
     pub fn rows(&self, function: &str, values: &[ArrayRef], limits: Limits) -> Result<Rows> {
         let f = self.functions.iter().find(|f| f.name == function && f.is_table()).with_context(|| format!("{} has no table function {function}", self.name))?;
         let pre = self.tables.as_ref().with_context(|| format!("{} has no table function {function}", self.name))?;
-        let (bytes, mut store) = (arguments(f, values, 1)?, store(limits, &self.name, &self.network));
+        let (bytes, mut store) = (arguments(f, values, 1)?, store(limits, &self.name, &self.network, &self.values));
         let opened = pre.instantiate(&mut store).and_then(|i| Ok((i.call_open(&mut store, function, &bytes)?, i)));
         let (handle, instance) = match opened {
             Ok((handle, instance)) => (handle.map_err(|said| coded("38000", format!("{}'s {function}: {said}", self.name)))?, instance),
@@ -628,7 +682,7 @@ impl Loaded {
     /// extension's own error is 38000 in its words, and columns Pondra can't read fail the call.
     pub fn infer(&self, format: &str, head: &[u8], options: &str, limits: Limits) -> Result<Schema> {
         let pre = self.format(format)?;
-        let mut store = store(limits, &self.name, &self.network);
+        let mut store = store(limits, &self.name, &self.network, &self.values);
         let out = match pre.instantiate(&mut store).and_then(|i| i.call_infer(&mut store, format, head, options)) {
             Ok(out) => out,
             Err(e) => return Err(stopped(&store, limits, &self.name, format, e)),
@@ -652,7 +706,7 @@ impl Loaded {
     /// `limits`: its memory for the whole file, its time for each piece.
     pub fn read(&self, format: &str, schema: Arc<Schema>, options: &str, limits: Limits) -> Result<Reading> {
         let pre = self.format(format)?;
-        let mut store = store(limits, &self.name, &self.network);
+        let mut store = store(limits, &self.name, &self.network, &self.values);
         let opened = pre.instantiate(&mut store).and_then(|i| Ok((i.call_read_open(&mut store, format, &columns_json(&schema), options)?, i)));
         let (handle, instance) = match opened {
             Ok((handle, instance)) => (handle.map_err(|said| coded("38000", format!("{}'s {format}: {said}", self.name)))?, instance),
@@ -666,7 +720,7 @@ impl Loaded {
     /// within `limits` as a read is.
     pub fn write(&self, format: &str, schema: Arc<Schema>, options: &str, limits: Limits) -> Result<Writing> {
         let pre = self.format(format)?;
-        let mut store = store(limits, &self.name, &self.network);
+        let mut store = store(limits, &self.name, &self.network, &self.values);
         let opened = pre.instantiate(&mut store).and_then(|i| Ok((i.call_write_open(&mut store, format, &columns_json(&schema), options)?, i)));
         let (handle, instance) = match opened {
             Ok((handle, instance)) => (handle.map_err(|said| coded("38000", format!("{}'s {format}: {said}", self.name)))?, instance),
@@ -932,7 +986,7 @@ mod tests {
     #[test]
     fn tables_grow_in_the_calls_bytes() {
         use wasmtime::ResourceLimiter;
-        let mut held = Held { max_bytes: 4 << 20, memory: 0, full: false, who: "t".into(), lines: 0, network: Arc::from([]), until: crate::clock::now() };
+        let mut held = Held { max_bytes: 4 << 20, memory: 0, full: false, who: "t".into(), lines: 0, network: Arc::from([]), until: crate::clock::now(), values: Arc::from([]) };
         assert!(held.memory_growing(0, 1 << 20, None).unwrap());
         assert!(held.table_growing(0, 1 << 18, None).unwrap(), "2 MB of elements beside 1 MB of memory");
         assert_eq!(held.memory, (1 << 20) + (1 << 18) * size_of::<usize>());
@@ -995,7 +1049,37 @@ mod tests {
         assert_eq!(lines[100], "extension clocked: 50 more lines not written (a call writes at most 100)");
         assert!(!words().functions[0].volatile, "a part without the clock keeps describe()'s word");
         let e = load(NEEDS_SECRET, "needs-secret-test").unwrap_err();
-        assert_eq!((crate::codes::of(&e), e.to_string().as_str()), ("0A000", format!("needs pondra:secret/secret@1.0.0, which Pondra {} doesn't offer (it offers pondra:log/log@1.0.0, pondra:clock/clock@1.0.0 and pondra:http/http@1.0.0)", env!("CARGO_PKG_VERSION")).as_str()));
+        assert_eq!((crate::codes::of(&e), e.to_string().as_str()), ("0A000", format!("needs pondra:secret/secret@1.0.0, which Pondra {} doesn't offer (it offers pondra:log/log@1.0.0, pondra:clock/clock@1.0.0, pondra:http/http@1.0.0 and pondra:settings/settings@1.0.0)", env!("CARGO_PKG_VERSION")).as_str()));
+    }
+
+    /// `tests/extensions/tuned`, built by tools/extension_fixture.sh: settings (`pondra:settings`, step 15-4).
+    const TUNED: &[u8] = include_bytes!("../tests/fixtures/extensions/tuned-0.1.wasm");
+
+    /// An extension's settings (step 15-4): `describe()` declares each with its type and default, which its calls read until
+    /// a session sets one (`Loaded::set`, the session's values `SET` took); a name it doesn't declare reads none, and so does a
+    /// setting with no default its session didn't set. A `describe()` whose settings aren't well formed is refused.
+    #[test]
+    fn a_part_reads_its_settings_as_its_session_set_them() {
+        use datafusion::arrow::array::AsArray;
+        let t = load(TUNED, "tuned-test").unwrap();
+        let declared: Vec<_> = t.settings.iter().map(|s| (s.name.as_str(), s.kind.as_str(), s.default.as_deref())).collect();
+        assert_eq!(declared, [("greeting", "text", Some("hello")), ("times", "int", Some("1")), ("loud", "bool", Some("false")), ("ratio", "float", None)]);
+        assert!(t.functions.iter().all(|f| !f.volatile), "settings leave a function as describe() says: every call of a query reads the same");
+        let say = |part: &Loaded, f: &str, arg: &str| part.call(f, &[Arc::new(StringArray::from(vec![arg])) as ArrayRef], 1).unwrap().as_string::<i32>().iter().next().flatten().map(str::to_string);
+        assert_eq!(say(&t, "greet", "Ada").as_deref(), Some("hello Ada"), "its defaults");
+        assert_eq!((say(&t, "told", "ratio"), say(&t, "told", "volume")), (None, None), "no default, and no such setting");
+        let set: Vec<(String, String)> = [("greeting", "hi"), ("times", "2"), ("loud", "true"), ("ratio", "0.5"), ("volume", "11")].map(|(n, v)| (n.to_string(), v.to_string())).into();
+        let s = t.set(&set);
+        assert_eq!(say(&s, "greet", "Ada").as_deref(), Some("HI HI ADA"), "as its session set them");
+        assert_eq!((say(&s, "told", "ratio").as_deref(), say(&s, "told", "volume")), (Some("0.5"), None), "a name it doesn't declare is passed over");
+        assert_eq!(say(&t.set(&[("times".into(), "3".into())]), "greet", "Ada").as_deref(), Some("hello hello hello Ada"), "one set, the rest their defaults");
+        assert_eq!(say(&t, "greet", "Ada").as_deref(), Some("hello Ada"), "the part as loaded keeps its defaults");
+        let bad = |settings: &str| described(&format!(r#"{{"name": "x", "version": "1", "settings": [{settings}]}}"#)).err().map(|e| (crate::codes::of(&e), e.to_string()));
+        assert_eq!(bad(r#"{"name": "Loud"}"#).unwrap().0, "22023", "a name is a lower-case word");
+        assert_eq!(bad(r#"{"name": "a"}, {"name": "a"}"#).unwrap().0, "22023", "each once");
+        assert_eq!(bad(r#"{"name": "a", "type": "date"}"#), Some(("22023", r#"describe()'s setting a is of type "date": a setting is one of text, int, float, bool"#.to_string())));
+        assert_eq!(bad(r#"{"name": "a", "type": "int", "default": "many"}"#), Some(("22023", r#"describe()'s setting a has the default "many", which isn't of its type, int"#.to_string())));
+        assert_eq!(bad(r#"{"name": "a", "type": "int", "default": 7}, {"name": "b", "type": "bool", "default": true}"#), None, "a default may be JSON's number or bool");
     }
 
     /// `tests/extensions/fetched`, built by tools/extension_fixture.sh: requests (`pondra:http`, step 15-4).
