@@ -2223,10 +2223,15 @@ def insert_spread():
     """An INSERT … SELECT or CREATE TABLE AS on three nodes is written by every node from its own
     share (`spmd::insert`), recorded in one commit: the rows the query gives, row ids unique, one
     version; a retried job writes nothing; a query whose rows don't split as they are (a GROUP BY)
-    is written by one node."""
+    is written by one node where shuffling it wouldn't pay.
+
+    Node 0 sees a slow network (PONDRA_LINK, as `guard`'s slow node): on this machine's own links the
+    guard's guess said shuffling the GROUP BY pays in some runs and not in others (its rate from a
+    few cold queries: ~15 ms guessed, 3.5 ms here, 15 ms spread). A share that splits as it is never
+    asks the guard (`spmd::writers`)."""
     lake = new_lake()
     ports = [A.port + 1 + i for i in range(3)]
-    nodes = [Node(lake, p, env={"PONDRA_SPREAD_MB": "0"} if i == 0 else {}).start() for i, p in enumerate(ports)]
+    nodes = [Node(lake, p, env={"PONDRA_SPREAD_MB": "0", "PONDRA_LINK": "40,60"} if i == 0 else {}).start() for i, p in enumerate(ports)]
     while len(call(ports[0], "GET", "/stats").get("nodes", ())) < 3:
         time.sleep(0.1)
     q = lambda s, job=None: call(ports[0], "POST", "/sql" + (f"?job={job}" if job else ""), s.encode(), timeout=600)
