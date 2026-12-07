@@ -264,6 +264,7 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `substring('abcdef', -1, 3)` | `'a'`: the positions before the text count | `'f'`: from the end | `'a'`, Postgres's |
 | `split_part(s, ',', 0)` | refused | `''` | refused (`22023`), Postgres's |
 | `x SIMILAR TO 'a%'` | the whole text against SQL's pattern (`%`, `_`, `.` literal) | a regular expression | Postgres's |
+| `upper('straße')` | `'STRAßE'`: `ß` has no capital of its own | `'STRAẞE'`, the capital `ẞ` | Postgres's. Each letter maps on its own in all three (`lower('İ')` is `'i'`); Spark SQL's door keeps Java's `'STRASSE'` |
 | `CAST('on' AS BOOLEAN)`, `CAST(' true ' AS BOOLEAN)` | true | refused | true, Postgres's |
 | `TRUE \|\| FALSE`, `1 \|\| 2` | refused | `'truefalse'`, `'12'` | DuckDB's: each side's text, joined |
 | `x / 0.0`, `ln(0.0)`, `sqrt(-1.0)`, `power(-8, 1.0 / 3)` of `DOUBLE`s | refused | `inf`, `-inf`, `NaN` | DuckDB's. A whole number or a `DECIMAL` over zero is refused (`22012`), as Postgres refuses it: DuckDB's `/` of them is a `DOUBLE`'s |
