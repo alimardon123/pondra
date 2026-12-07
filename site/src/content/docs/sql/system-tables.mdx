@@ -540,7 +540,9 @@ Databricks' `SHOW TABLES DROPPED`, `SHOW VOLUMES …` and `UNDROP … WITH ID`, 
 | `error` | why its runs keep failing: the last error, once two runs in a row failed; null while they work |
 | `definition` | its query |
 
-`pondra.checks` has a row per check of each view and table: `object` (the view or table), `rule` (the check's name),
+`pondra.checks` is the scoreboard of every rule, a `CHECK`'s and an `EXPECT`'s alike: one row per rule of each table
+and view, with how many rows broke it. `pondra.rejects` (below) keeps the rows themselves that a `DROP ROW` took out.
+Its columns: `object` (the view or table), `rule` (the check's name),
 `condition`, `on_violation` (`keep` for an `EXPECT`, `drop` or `fail` for a `CHECK`), `failed_rows`, the
 rows that broke it, counted in the commits that wrote the rows, and `holds`: whether a whole-table rule
 (`EXPECT (sum(amount) >= 0)`, a condition over the table's or the view's aggregates) holds now, from the running totals
