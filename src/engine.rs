@@ -518,12 +518,19 @@ impl ExprPlanner for Substrings {
         let place = |k: Expr| when(k.clone().lt(lit(0)), character_length(s.clone()) + k.clone() + lit(1)).otherwise(k);
         let (from, to) = match access {
             GetFieldAccess::ListIndex { key } => (place(*key.clone()), place(*key)),
+            // (a step is a list's: DuckDB refuses it on a string too)
+            GetFieldAccess::ListRange { stride, .. } if *stride != lit(1i64) => {
+                return Err(crate::codes::for_datafusion(crate::codes::coded("0A000", "a string's slice takes no step, as in DuckDB: slice its characters, string_to_array(s, NULL)[from:to:step], and join them with array_to_string(…, '')")))
+            }
             GetFieldAccess::ListRange { start, stop, .. } => (place(*start), place(*stop)),
             GetFieldAccess::NamedStructField { .. } => unreachable!(),
         };
-        let from = datafusion::functions::core::expr_fn::greatest(vec![from?, lit(1)]);
-        let count = datafusion::functions::core::expr_fn::greatest(vec![to? - from.clone() + lit(1), lit(0)]);
-        Ok(PlannerResult::Planned(substr().call(vec![s, from, count])))
+        let (from, to) = (from?, to?);
+        // (a NULL end is a NULL, as DuckDB's: greatest() would pass over it)
+        let null = from.clone().is_null().or(to.clone().is_null());
+        let from_one = datafusion::functions::core::expr_fn::greatest(vec![from, lit(1)]);
+        let count = datafusion::functions::core::expr_fn::greatest(vec![to - from_one.clone() + lit(1), lit(0)]);
+        Ok(PlannerResult::Planned(when(null, lit(datafusion::common::ScalarValue::Null)).otherwise(substr().call(vec![s, from_one, count]))?))
     }
 }
 
