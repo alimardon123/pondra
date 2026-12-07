@@ -516,7 +516,7 @@ def round(c, scale=0):  # noqa: A001
     x = _col(c)
     scale = int(scale) if isinstance(scale, float) else scale
     s = _lit(scale) if isinstance(scale, int) else _arg(scale)
-    return Column(f"round({x.sql}, {s.sql})", f"round({x._name}, {_name_of(scale)})")
+    return Column(f"spark_round({x.sql}, {s.sql})", f"round({x._name}, {_name_of(scale)})")  # (Spark's: a DECIMAL to fewer places is its type, `round::RoundDecimal`)
 
 
 def sqrt(c):

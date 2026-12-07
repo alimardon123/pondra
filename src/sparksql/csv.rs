@@ -284,6 +284,61 @@ impl ScalarUDFImpl for SparkToCsv {
     }
 }
 
+/// Spark's `CAST(x AS STRING)` as `spark_cast_text`: a struct, an array or a map as Spark's cast writes it (`texts`, the writer
+/// `to_csv` uses: `{1, a}`, `[1, null]`, `{k -> v}`, a timestamp as `2015-08-26 00:00:00`). Any other type is a plain cast to
+/// text: `simplify` hands it back as one, so only a nested value is written here.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SparkCastText {
+    signature: Signature,
+}
+
+impl SparkCastText {
+    pub(super) fn new() -> Self {
+        SparkCastText { signature: Signature::any(1, datafusion::logical_expr::Volatility::Immutable) }
+    }
+}
+
+/// Whether a type is one Spark's cast writes as text of its own (`SparkCastText`): a struct, an array or a map that
+/// `unwritable` takes.
+fn nested_text(t: &DataType) -> bool {
+    matches!(t, DataType::Struct(_) | DataType::List(_) | DataType::Map(..)) && unwritable(t).is_none()
+}
+
+impl ScalarUDFImpl for SparkCastText {
+    fn name(&self) -> &str {
+        "spark_cast_text"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        Ok(types.to_vec())
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+    fn simplify(&self, args: Vec<datafusion::logical_expr::Expr>, info: &datafusion::logical_expr::simplify::SimplifyContext) -> Result<datafusion::logical_expr::simplify::ExprSimplifyResult> {
+        use datafusion::logical_expr::simplify::ExprSimplifyResult;
+        let plain = args.len() == 1 && info.get_data_type(&args[0]).is_ok_and(|t| !nested_text(&t));
+        if !plain {
+            return Ok(ExprSimplifyResult::Original(args));
+        }
+        let x = args.into_iter().next().map(|x| datafusion::logical_expr::cast(x, DataType::Utf8));
+        Ok(ExprSimplifyResult::Simplified(x.expect("one argument, checked above")))
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let n = args.number_rows;
+        let x = args.args[0].to_array(n)?;
+        if !nested_text(x.data_type()) {
+            return Ok(ColumnarValue::Array(datafusion::arrow::compute::cast(&x, &DataType::Utf8)?));
+        }
+        let o = Options { pattern: Some("yyyy-MM-dd HH:mm:ss".into()), ..Options::default() }; // (a timestamp inside, as Spark's cast writes it)
+        let shown = texts(&x, &o)?;
+        let out: StringArray = (0..n).map(|r| shown(r)).collect();
+        Ok(ColumnarValue::Array(Arc::new(out)))
+    }
+}
+
 /// A line's fields as Spark's reader cuts them: at the separator, outside quotes; `\"` and `""` in a quoted field are a
 /// quote. A field that is empty (not quoted) or is the `nullValue` is None. The options' white space flags trim each
 /// field first (both off by default, for reading).
@@ -557,6 +612,23 @@ mod tests {
 
     fn opts(pairs: &[(&str, &str)]) -> Options {
         Options::of(&pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>()).unwrap()
+    }
+
+    /// Spark's cast of a struct, an array or a map to text writes its values as `to_csv` does (`{2015-08-26 00:00:00}`,
+    /// `[1, null, 3]`, `{a -> 1}`); a number is the text it was, and a text as it is.
+    #[tokio::test]
+    async fn a_cast_of_a_nested_value_to_text_is_spark_s() {
+        let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
+        for (sql, want) in [
+            ("SELECT spark_cast_text(named_struct('time', TIMESTAMP '2015-08-26 00:00:00'))", "{2015-08-26 00:00:00}"),
+            ("SELECT spark_cast_text(make_array(1, NULL, 3))", "[1, null, 3]"),
+            ("SELECT spark_cast_text(map(make_array('a'), make_array(1)))", "{a -> 1}"),
+            ("SELECT spark_cast_text(CAST(1 AS INT))", "1"),
+            ("SELECT spark_cast_text('x')", "x"),
+        ] {
+            let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(), want, "{sql}");
+        }
     }
 
     #[test]

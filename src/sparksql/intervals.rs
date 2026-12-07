@@ -172,6 +172,15 @@ impl ScalarUDFImpl for IntervalAware {
         if interval {
             return Ok(ExprSimplifyResult::Original(args));
         }
+        // (a timestamp's or a time's SECOND is its seconds with their microseconds, a DECIMAL(8,6): DataFusion's microseconds
+        // within the minute, over a million)
+        if let (Op::Field, [Expr::Literal(ScalarValue::Utf8(Some(part)), _), date]) = (self.op, &args[..]) {
+            if Part::named(part).is_ok_and(|p| p == Part::Second) {
+                let micros = datafusion::logical_expr::expr::ScalarFunction::new_udf(datafusion::functions::datetime::date_part(), vec![datafusion::logical_expr::lit("microsecond"), date.clone()]);
+                let seconds = datafusion::logical_expr::cast(Expr::ScalarFunction(micros), DataType::Float64) / datafusion::logical_expr::lit(1_000_000.0_f64);
+                return Ok(ExprSimplifyResult::Simplified(datafusion::logical_expr::cast(seconds, DataType::Decimal128(8, 6))));
+            }
+        }
         match &self.inner {
             Some(inner) => inner.simplify(args, info),
             None => Ok(ExprSimplifyResult::Original(args)),
@@ -316,6 +325,16 @@ mod tests {
         assert_eq!(text_of(&ctx, "SELECT spark_sign(-3)").await.unwrap(), "-1.0");
         assert_eq!(text_of(&ctx, "SELECT spark_sign(0)").await.unwrap(), "0.0");
         assert_eq!(text_of(&ctx, "SELECT spark_abs(-3)").await.unwrap(), "3");
+    }
+
+    /// A timestamp's SECONDS are its seconds with their microseconds, a DECIMAL(8,6) (`1.000001`, Spark's answer); its other
+    /// fields stay whole.
+    #[tokio::test]
+    async fn a_timestamp_s_seconds_have_their_microseconds() {
+        let ctx = super::super::functions::add(SessionContext::new());
+        assert_eq!(text_of(&ctx, "SELECT spark_date_part('SECONDS', TIMESTAMP '2019-10-01 00:00:01.000001')").await.unwrap(), "1.000001");
+        assert_eq!(text_of(&ctx, "SELECT spark_date_part('second', TIMESTAMP '2019-10-01 00:01:59.5')").await.unwrap(), "59.500000");
+        assert_eq!(text_of(&ctx, "SELECT spark_date_part('MINUTE', TIMESTAMP '2019-10-01 00:01:59.5')").await.unwrap(), "1");
     }
 
     /// `div` of intervals (Spark's): two year-month ones divide their months, two day-time ones their spans, toward zero; a
