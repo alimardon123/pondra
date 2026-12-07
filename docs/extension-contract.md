@@ -82,6 +82,8 @@ extension that uses it gets a notice at `INSTALL` and in `SHOW EXTENSIONS`. It i
 - A call runs with its caller's rights, narrowed to the extension's grants. Nothing an extension does reaches past
   either.
 - SQL or a request it makes (`request@1`) enters the statement pipeline as its caller, as if the caller had sent it.
+- A statement it adds runs as its caller: its `sql` answer has the caller's rights, and a `put` or `drop` needs the
+  caller's right to define the lake's objects (an admin's).
 - A job it starts runs as the job's owner, whose rights are checked again each time it runs.
 - `http@1` reaches only the hosts its grants name, through the same check that keeps the doors off private addresses.
 - Grants are given once, at `INSTALL … WITH (network = '…', secrets = '…', files = '…')`. An extension that asks for
@@ -89,6 +91,6 @@ extension that uses it gets a notice at `INSTALL` and in `SHOW EXTENSIONS`. It i
 
 `http@1` and its grant are built (step 15-4): `INSTALL maps FROM '…' WITH (network = 'api.maps.example')` keeps the hosts
 in the extension's record, a part whose `describe()` names a host the `WITH` doesn't grant is refused at INSTALL (42501,
-with the `WITH` to write), and `SHOW EXTENSIONS` shows each one's `network`. The rest are step 15's to build (pieces 15-3
-and 15-4): until they are, an installed extension's calls carry no caller's rights, and `secrets` and `files` aren't
-grants an INSTALL takes.
+with the `WITH` to write), and `SHOW EXTENSIONS` shows each one's `network`. Statements run as their caller (step 15-3).
+The rest are step 15's to build (pieces 15-3 and 15-4): until they are, an installed extension's functions carry no
+caller's rights, and `secrets` and `files` aren't grants an INSTALL takes.

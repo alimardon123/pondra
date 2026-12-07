@@ -1458,8 +1458,8 @@ mod asked {
     }
 
     /// The statement `sql` is, if a lake's installed extension adds it (`statements::Installs::ask`): the entry whose words
-    /// begin it, the longest where two do. Run on its own, by an admin (until 15-3's grants): the extension's part is asked
-    /// what it means (`Loaded::statement`), and its answer carried out as the caller (`answered`).
+    /// begin it, the longest where two do. Run on its own, by any caller (step 15-3): the extension's part is asked what it
+    /// means (`Loaded::statement`), and its answer carried out as the caller, with the caller's rights (`answered`).
     pub(super) fn ask<'a>(app: &'a crate::app::App, sql: &'a str, who: &'a crate::routines::Who, job: Option<String>) -> futures::future::BoxFuture<'a, Result<Option<crate::answer::Answer>>> {
         Box::pin(async move {
             let installed = listed(&app.lake).await?;
@@ -1467,9 +1467,6 @@ mod asked {
             let words = s.words.join(" ");
             if crate::txn::open() {
                 return Err(coded("0A000", format!("{words} is the extension {name}'s, and runs on its own: not inside BEGIN … COMMIT")));
-            }
-            if who.role < crate::auth::Role::Admin {
-                return Err(coded("42501", format!("{words} is the extension {name}'s: an admin runs it")));
             }
             if who.depth >= 16 {
                 return Err(coded("54001", format!("{words}: statements an extension answered with, 16 deep (a loop?)")));
@@ -1485,7 +1482,8 @@ mod asked {
 /// What an extension's statement answered, carried out as its caller: `{"sql": […]}` run in order through
 /// `routines::one`, one deeper, the last one's answer given, each under a job of its own (`{job}:{i}`, as a script's
 /// statements are: one job for all of them answered every write after the first a duplicate, 12-05 audit H4); `{"put": …}` or `{"drop": …}` of an object of one of its kinds,
-/// sent to the leader (`keep_object`). Anything else is refused in the extension's name (38000).
+/// sent to the leader (`keep_object`) once the caller may define the lake (an admin's right, as CREATE VIEW's: 42501). Anything
+/// else is refused in the extension's name (38000).
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]
 async fn answered(app: &crate::app::App, name: &str, r: &Installed, words: &str, sql: &str, answer: serde_json::Value, who: &crate::routines::Who, job: Option<String>) -> Result<crate::answer::Answer> {
@@ -1511,6 +1509,8 @@ async fn answered(app: &crate::app::App, name: &str, r: &Installed, words: &str,
     if !valid(object) {
         return Err(wrong(&format!("an object named {object:?}: a name is lower-case letters, digits, _ and -")));
     }
+    // (keeping or dropping an object defines the lake, as CREATE VIEW does: the caller's right, step 15-3)
+    crate::rights::may(&who.asker(), crate::rights::Action::Define, crate::rights::Object::Lake)?;
     let tree = serde_json::json!({"extension": name, "kind": kind, "name": object, "definition": if put { of["definition"].clone() } else { serde_json::Value::Null }, "text": sql, "by": who.name()});
     let stmt = crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Entry { words: crate::statements::INSTALLED.to_string(), object: format!("xo/{name}/{kind}/{object}"), tree }]);
     let said = crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?;
@@ -1635,7 +1635,7 @@ fn statement_rows(lake: &dyn std::any::Any) -> Vec<serde_json::Value> {
         for s in &r.statements {
             let words: Vec<&str> = s.words.iter().map(String::as_str).collect();
             let shadowed = crate::statements::taken_by(&words).map(|by| format!("shadowed: {} has a statement that begins so, read first", if by == crate::statements::CORE { "Pondra" } else { by }));
-            out.push(serde_json::json!({"statement": s.words.join(" "), "extension": name, "about": s.about, "right": "admin", "needs": [], "refused": shadowed, "example": null, "code": null}));
+            out.push(serde_json::json!({"statement": s.words.join(" "), "extension": name, "about": s.about, "right": "what it names", "needs": [], "refused": shadowed, "example": null, "code": null}));
         }
     }
     out
