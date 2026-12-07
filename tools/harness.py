@@ -9548,7 +9548,10 @@ def hot_under_line():
     kind `free`). On 12-01 it held none over 4 runs (resident 148-163 MB), and 769-782 MB over 2 runs of a build without the
     purge (resident 910-912 MB), which jemalloc's own decay gives back over ten seconds. Before the watch went on purging
     for a second after the stopped request left (`oom::SETTLE`), 2 of 3 runs held 606 MB (resident 769 MB): its tasks' last
-    drops freed it after the watch's last look, and the node, idle, didn't look again for 2 s.
+    drops freed it after the watch's last look, and the node, idle, didn't look again for 2 s. And before a stop started
+    those purges itself (12-06), 16 of 308 CI runs held 273-634 MB: the stopped query's tasks had all ended before the
+    watch's next look, which read the node under its line on the pages they freed, so nothing kept it purging (traced on
+    CI: 815 MB of free pages, then the watch idle for 30 s).
     The peak was held to 1.1 × the line (1,126 MB) until 12-01, which runner timing pushed over: past a stop the node grows
     on by what the stopped query's step already in its poll builds, which no stop can cut short. `array_agg`'s steps here
     run 50-400 ms a poll (traced 12-01), and wherever in them the watch stopped it the peak landed up to 112 MB past the
