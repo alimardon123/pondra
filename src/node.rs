@@ -1056,6 +1056,63 @@ mod tests {
         .await;
     }
 
+    /// Live screens asking the same text under the same grants share one run a commit (review pick fapp1207/L1): 50 asking
+    /// at once, one runs and the rest are given its bytes; asked again before a commit, none runs; after a commit to what it
+    /// reads, one. Each reader whose grants filter its rows runs once, and that reader's screens share its run (another
+    /// sign-in of it too); a text that moves with the clock runs for each screen.
+    #[cfg(feature = "doors")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_screens_asking_alike_share_one_run() {
+        use futures::TryStreamExt;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let answer = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None }).await;
+                    let _: Vec<bytes::Bytes> = answer.unwrap_or_else(|e| panic!("{sql}: {e:#}")).expect("an answer").encoded().try_collect().await.unwrap();
+                }
+            };
+            for sql in ["CREATE TABLE m (region TEXT, v BIGINT)", "INSERT INTO m VALUES ('eu', 1), ('us', 2)", "CREATE USER ann PASSWORD 'ann-password-1'", "CREATE USER bob PASSWORD 'bob-password-1'",
+                "CREATE USER cy PASSWORD 'cy-password-1'", "GRANT SELECT ON m TO ann WHERE region = 'eu'", "GRANT SELECT ON m TO bob WHERE region = 'us'", "GRANT SELECT ON m TO cy WHERE region = 'eu'"] {
+                run(sql).await;
+            }
+            // (n screens asking at once: their rows, and how many ran rather than being given a run's answer)
+            let screens = |sql: &'static str, scope: crate::rights::Scope, n: usize| {
+                let app = &app;
+                async move {
+                    let all = futures::future::join_all((0..n).map(|_| crate::chosen::recorded(crate::live::answer(app, sql, &scope)))).await;
+                    let ran = all.iter().filter(|(_, chosen)| !chosen.iter().any(|c| c.starts_with("remembered"))).count();
+                    let rows: Vec<bytes::Bytes> = all.into_iter().map(|(a, _)| a.unwrap_or_else(|e| panic!("{sql}: {e:#}")).0).collect();
+                    // (a text that moves with the clock answers each screen at its own moment)
+                    assert!(sql.contains("now()") || rows.windows(2).all(|w| w[0] == w[1]), "{sql}: every screen the same rows");
+                    (String::from_utf8_lossy(&rows[0]).into_owned(), ran)
+                }
+            };
+            const M: &str = "SELECT region, sum(v) AS v FROM m GROUP BY region ORDER BY region";
+            let whole = node.scope.clone();
+            let (rows, ran) = screens(M, whole.clone(), 50).await;
+            assert!(ran == 1 && rows.contains("\"us\""), "50 screens at once: one run ({ran}), {rows}");
+            assert_eq!(screens(M, whole.clone(), 50).await.1, 0, "asked again before a commit: no run");
+            run("INSERT INTO m VALUES ('eu', 5)").await;
+            let (rows, ran) = screens(M, whole.clone(), 50).await;
+            assert!(ran == 1 && rows.contains("6"), "after a commit to what it reads: one run ({ran}), {rows}");
+            let user = |name: &'static str| { let lake = app.lake.clone(); async move { crate::users::principal(&lake, name).await.unwrap().scope } };
+            let (ann, bob, cy) = (user("ann").await, user("bob").await, user("cy").await);
+            let (eu, ran) = screens(M, ann, 20).await;
+            assert!(ran == 1 && eu.contains("\"eu\"") && !eu.contains("\"us\""), "a reader whose grants filter its rows: its own run ({ran}), {eu}");
+            let (us, ran) = screens(M, bob, 20).await;
+            assert!(ran == 1 && us.contains("\"us\"") && !us.contains("\"eu\""), "another filter: another run ({ran}), {us}");
+            assert_eq!(screens(M, cy, 20).await, (eu.clone(), 1), "a reader whose grants are ann's: the same rows, a run of its own (a key holds its names)");
+            assert_eq!(screens(M, user("ann").await, 20).await, (eu, 0), "ann signed in again: ann's run");
+            assert_eq!(screens("SELECT count(*) AS n, now() AS at FROM m", whole, 5).await.1, 5, "a text that moves with the clock: a run each");
+        })
+        .await;
+    }
+
     /// What `reading` says a run read (sqlp1205/R1): the tables its statements read where they say them all, and None
     /// where they don't (a listing, the system's lists, `information_schema`, an unknown name, a table function, a table
     /// that ages out, a function the engine doesn't have, a SQL function of the lake's users): such an answer is kept by
