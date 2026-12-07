@@ -780,14 +780,22 @@ fn decided(table: &str, meta: &TableMeta, rules: &crate::rules::Table, old: Vec<
         kept.push(rows);
         found.add(f)?;
     }
-    Ok((kept_back(meta, old, &found)?, kept, found))
+    Ok((kept_back(meta, rules, old, &mut found)?, kept, found))
 }
 
 /// A change's old rows (`old`), less those whose new version its checks left out (`found`'s dropped rows): such a row's change
 /// is dropped, never the row, so it is neither replaced nor marked deleted. An old row is paired with a left-out new version by
 /// `_row_id` (an UPDATE's, a MERGE's matched row: the new version keeps it), and in a keyed table by key too (an upsert's new
-/// row for a key a row holds, which has no id yet).
-pub(crate) fn kept_back(meta: &TableMeta, old: Vec<RecordBatch>, found: &Expected) -> Result<Vec<RecordBatch>> {
+/// row for a key a row holds, which has no id yet). The rows taken back take theirs back from `rules`' whole-table rules'
+/// totals too, in `found` (`rules::Table::taken`).
+pub(crate) fn kept_back(meta: &TableMeta, rules: &crate::rules::Table, old: Vec<RecordBatch>, found: &mut Expected) -> Result<Vec<RecordBatch>> {
+    let old = left(meta, old, found)?;
+    rules.taken(&old, crate::defaults::base(), found)?;
+    Ok(old)
+}
+
+/// `kept_back`'s old rows, less those whose new version `found` left out.
+fn left(meta: &TableMeta, old: Vec<RecordBatch>, found: &Expected) -> Result<Vec<RecordBatch>> {
     let Some((dropped, _)) = found.dropped.as_ref().filter(|(d, _)| d.num_rows() > 0) else { return Ok(old) };
     let by_id = dropped.column_by_name(ROW_ID).is_some_and(|c| c.null_count() < c.len());
     let key: Vec<String> = meta.key.iter().map(|c| meta.name_of(c).to_string()).collect(); // (the rows' SQL names)

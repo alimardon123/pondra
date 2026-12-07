@@ -236,7 +236,7 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
         }
         crate::rules::create::identity_types(&columns, &identity)?;
         crate::defaults::definition(&columns, &defaults, &checks).await?; // (a DEFAULT, a CHECK: as a temporary table's are)
-        crate::rules::create::rules_of(name, &columns, &checks, &constraints, &mut expect)?; // (its checks that keep or leave out a row: the one place they are checked)
+        crate::rules::create::rules_of(name, &columns, &checks, &constraints, &mut expect, !key.is_empty())?; // (its checks that keep or leave out a row: the one place they are checked)
         Ok((retention, columns, ttl, file_format))
     }
     .await
@@ -250,7 +250,7 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
         crate::format::require(lake, crate::format::FORMATS, "a table's files in another format than Parquet").await?;
     }
     if !expect.is_empty() {
-        crate::format::require(lake, crate::format::RULES, "a table's EXPECT or ON VIOLATION DROP ROW checks").await?; // (an older node would write past them)
+        crate::format::require(lake, crate::rules::whole::format(&expect), "a table's EXPECT or ON VIOLATION DROP ROW checks").await?; // (an older node would write past them)
     }
     let there = match dropped {
         true => None,
@@ -408,7 +408,7 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
         return Ok(Def::Later(name.clone(), Box::new(meta), out)); // (written with its files: `in_one_commit`)
     }
     if fresh {
-        puts.extend(crate::views::checked_tables(lake, &meta.expect, meta.retention_secs).await?); // (where its checks' findings go: made with it)
+        puts.extend(crate::views::checked_tables(lake, &meta.expect, meta.retention_secs, Some(&meta.to_rules()?.schema)).await?); // (where its checks' findings go: made with it)
     }
     puts.push((table_key(name), json(&meta)));
     lake.cat.commit(puts, &[]).await?;
@@ -1142,7 +1142,7 @@ async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &cr
     let d = crate::rules::create::declared(c)?;
     if !d.expect.is_empty() && !c.temporary {
         // (asked here too: a leader from before would take the definition without them, and its writes past them)
-        crate::format::require(from, crate::format::RULES, "a table's EXPECT or ON VIOLATION DROP ROW checks").await?;
+        crate::format::require(from, crate::rules::whole::format(&d.expect), "a table's EXPECT or ON VIOLATION DROP ROW checks").await?;
     }
     if d.keyed() && !columns.iter().any(|(c, _)| c == "_deleted") {
         columns.push(("_deleted".into(), "Boolean".into())); // (so DELETE works; writes leave it out)
@@ -1820,7 +1820,7 @@ impl Sink {
             kept.rows.push(b);
             kept.why.extend(why);
         }
-        kept.counts.add(crate::rules::Expected { counts: e.counts, dropped: None })
+        kept.counts.add(crate::rules::Expected { counts: e.counts, dropped: None, wholes: e.wholes })
     }
 
     /// What every batch found, with the ids of the checks the rows went through (`applied`).
@@ -3261,11 +3261,21 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
 /// it, said in a notice to a caller who reads the whole table, counted here, outside the lake's lock. They stay; the table's
 /// checks count the rows written from now on (`pondra.checks`).
 async fn breaking(lake: &Lake, out: &mut Value, scope: &crate::rights::Scope) -> Result<()> {
-    let (Some(cond), Some(table)) = (out["breaking"].as_str(), out["table"].as_str()) else { return Ok(()) };
+    let Some(table) = out["table"].as_str() else { return Ok(()) };
     let (table, constraint) = (table.to_string(), out["constraint"].as_str().unwrap_or_default().to_string());
     if !(scope.whole() || scope.reads_all(&table)) {
         return Ok(());
     }
+    if let Some(holds) = out["holding"].as_str() {
+        // (a whole-table rule: whether the rows already there hold it)
+        let sql = format!("SELECT {holds} AS h FROM {}", sql_name(&table));
+        let found = crate::engine::sql(&crate::constraints::every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await?;
+        if found.first().and_then(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::BooleanArray>().map(|a| a.value(0))) == Some(false) {
+            out["notice"] = j!(format!("constraint \"{constraint}\" of relation \"{table}\" doesn't hold for the rows already there; pondra.checks says when it does"));
+        }
+        return Ok(());
+    }
+    let Some(cond) = out["breaking"].as_str() else { return Ok(()) };
     let sql = format!("SELECT count(*) AS n FROM {} WHERE {cond}", sql_name(&table));
     let found = crate::engine::sql(&crate::constraints::every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await?;
     let n = found.first().and_then(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().map(|a| a.value(0))).unwrap_or(0);

@@ -1,0 +1,12 @@
+package pondra:settings@1.0.0;
+
+/// An extension's own settings (ADR-075 §4a, step 15-4): `describe()` declares each, `"settings": [{"name": "resolution",
+/// "type": "int", "default": "7", "about": "…"}]`, and a session sets one under the extension's name, `SET h3.resolution =
+/// 9`, checked against its type as it is set. A query's calls read the values its session had as it was planned, so every
+/// call of one query sees the same.
+interface settings {
+  /// The setting `name` (one `describe()` declares, without the extension's name): what the caller's session set, else its
+  /// default; none for a name `describe()` doesn't declare, or one with no default its session didn't set. A value is text
+  /// as `SET` took it: an `int` is digits, a `float` a number as Rust reads `f64`, a `bool` is `true` or `false`.
+  get: func(name: string) -> option<string>;
+}

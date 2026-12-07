@@ -2373,7 +2373,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                 Some(meta) => ctx.read_table(table_view(lake, &ctx, crate::views::EXPECTED, &meta, false, upto, scope).await?)?.collect().await?,
                 None => vec![],
             };
-            for (name, table) in crate::views::system(lake, counts, scope).await? {
+            for (name, table) in crate::views::system(lake, counts, upto, scope).await? {
                 system.register_table(name.into(), table)?;
             }
         }
