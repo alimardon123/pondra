@@ -1249,6 +1249,7 @@ async fn rename_kept(lake: &Lake, name: &str, to: &str) -> Result<Option<Value>>
     crate::ddl::unclaimed(lake, &to).await?;
     if meta.is_some() {
         crate::ddl::renamable(lake, &name).await?; // (met again at COMMIT, `write_changes`)
+        crate::ddl::renamed_alone(lake, &name).await?;
     }
     with_txn(|t| match (t.kept.renamed.iter().position(|r| r.to == name), meta) {
         (Some(i), _) if t.kept.renamed[i].from == to => drop(t.kept.renamed.remove(i)),
@@ -3335,6 +3336,7 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
         }
         crate::ddl::unclaimed(lake, &r.to).await?;
         crate::ddl::renamable(lake, &r.from).await?;
+        crate::ddl::renamed_alone(lake, &r.from).await?;
         held.push(crate::ddl::still(lake, &[r.from.clone(), crate::sys::deleted(&r.from)]).await?);
     }
     let (moved, moved_gone) = match c.renamed.is_empty() {

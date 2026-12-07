@@ -5104,6 +5104,83 @@ mod tests {
         .await
     }
 
+    /// A parent's renames carry its links (`moved`, `column_changed`'s RENAME, `replace`): a column's or the table's new name is the
+    /// one its links name, the links still count their rows after both, a CREATE OR REPLACE keeps the links its key columns
+    /// still have, and a self-reference follows its own renames.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parents_renames_carry_its_links() {
+        use crate::ddl::{records_under, DEPENDS};
+        let refer = |m: &crate::store::TableMeta, c: &str| m.constraints.iter().find(|x| x.name == c).and_then(|x| x.references.clone());
+        crate::auth::as_node(async {
+            for keep in [false, true] {
+                let (app, marks) = lake_app().await;
+                let lake = app.lake.clone();
+                let node = crate::auth::Principal::node();
+                let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+                let query = |sql: &'static str| {
+                    let (app, node) = (app.clone(), node.clone());
+                    async move {
+                        let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                        let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                        let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
+                        anyhow::Ok(crate::statement::whole(ran).await?.rows)
+                    }
+                };
+                if keep {
+                    lake.cat.keep_records().await.unwrap();
+                }
+                run("CREATE TABLE customers (id BIGINT PRIMARY KEY, code INT UNIQUE NOT ENFORCED, name TEXT)").await.unwrap();
+                run("INSERT INTO customers VALUES (1, 5, 'x')").await.unwrap();
+                run("CREATE TABLE orders (a BIGINT, customer BIGINT REFERENCES customers NOT ENFORCED, code INT REFERENCES customers (code) NOT ENFORCED)").await.unwrap();
+                run("CREATE TABLE emp (a BIGINT, id BIGINT PRIMARY KEY, boss BIGINT REFERENCES emp NOT ENFORCED)").await.unwrap();
+
+                run("ALTER TABLE customers RENAME COLUMN code TO ref").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let orders = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("orders")).await.unwrap().unwrap();
+                assert_eq!(refer(&orders, "orders_code_fkey"), Some(("customers".to_string(), vec!["ref".to_string()])), "keep {keep}: the link names the new column");
+
+                run("ALTER TABLE customers RENAME TO clients").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let orders = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("orders")).await.unwrap().unwrap();
+                assert_eq!(refer(&orders, "orders_code_fkey").map(|r| r.0), Some("clients".to_string()), "keep {keep}");
+                assert_eq!(refer(&orders, "orders_customer_fkey").map(|r| r.0), Some("clients".to_string()), "keep {keep}");
+                let said = query("SELECT name, kind, reader, reader_kind, how FROM pondra.depends WHERE how = 'references' ORDER BY reader").await.unwrap();
+                assert_eq!(texts(said), ["clients table orders table references"], "keep {keep}");
+                if keep {
+                    let (mut kept, mut scanned) = (records_under(&lake, &[DEPENDS.into()], true).await.unwrap(), records_under(&lake, &[DEPENDS.into()], false).await.unwrap());
+                    kept.sort();
+                    scanned.sort();
+                    assert_eq!(kept, scanned, "keep {keep}: the records a scan derives");
+                }
+
+                run("INSERT INTO orders VALUES (1, 1, 5), (2, 1, 9), (3, 2, 5)").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let counts = query("SELECT rule, failed_rows FROM pondra.checks WHERE rule LIKE 'orders_%' ORDER BY rule").await.unwrap();
+                assert_eq!(texts(counts), ["orders_code_fkey 1", "orders_customer_fkey 1"], "keep {keep}: still checked after both renames");
+
+                let e = run("DROP TABLE clients").await.unwrap_err();
+                assert_eq!(crate::codes::of(&e), "2BP01", "keep {keep}: {e:#}");
+                assert!(format!("{e:#}").starts_with("clients is referenced by constraint"), "keep {keep}: {e:#}");
+
+                let e = run("CREATE OR REPLACE TABLE clients (id BIGINT PRIMARY KEY)").await.unwrap_err();
+                assert_eq!(crate::codes::of(&e), "2BP01", "keep {keep}: {e:#}");
+                assert!(format!("{e:#}").contains("orders_code_fkey"), "keep {keep}: {e:#}");
+                run("CREATE OR REPLACE TABLE clients (id BIGINT PRIMARY KEY, ref INT UNIQUE NOT ENFORCED)").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let orders = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("orders")).await.unwrap().unwrap();
+                assert_eq!(refer(&orders, "orders_code_fkey"), Some(("clients".to_string(), vec!["ref".to_string()])), "keep {keep}: the replace keeps it");
+                assert_eq!(refer(&orders, "orders_customer_fkey"), Some(("clients".to_string(), vec!["id".to_string()])), "keep {keep}");
+
+                run("ALTER TABLE emp RENAME COLUMN id TO emp_id").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                run("ALTER TABLE emp RENAME TO staff").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let staff = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("staff")).await.unwrap().unwrap();
+                assert_eq!(refer(&staff, "emp_boss_fkey"), Some(("staff".to_string(), vec!["emp_id".to_string()])), "keep {keep}: a self-reference follows its renames");
+                run("INSERT INTO staff VALUES (1, 1, NULL), (2, 2, 1), (3, 3, 9)").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let counts = query("SELECT rule, failed_rows FROM pondra.checks WHERE rule LIKE 'emp_%' ORDER BY rule").await.unwrap();
+                assert_eq!(texts(counts), ["emp_boss_fkey 1"], "keep {keep}");
+                run("DROP TABLE staff").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                marks.abort();
+            }
+        })
+        .await
+    }
+
     /// A parent in a transaction (`txn::kept_ddl`, `write_changes`): a DROP of it while its child is there is refused by name, and
     /// dropping both in one transaction goes through at COMMIT.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5120,6 +5197,11 @@ mod tests {
             };
             make("CREATE TABLE customers (id BIGINT PRIMARY KEY)").await;
             make("CREATE TABLE orders (a BIGINT, customer BIGINT REFERENCES customers NOT ENFORCED)").await;
+            in_session(&app, "t", "BEGIN").await.unwrap();
+            let e = in_session(&app, "t", "ALTER TABLE customers RENAME TO clients").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").ends_with("customers is referenced by constraint orders_customer_fkey on table orders: rename it outside a transaction, where the constraint follows it"), "{e:#}");
+            in_session(&app, "t", "ROLLBACK").await.unwrap();
             in_session(&app, "t", "BEGIN").await.unwrap();
             let e = in_session(&app, "t", "DROP TABLE customers").await.unwrap_err();
             assert_eq!(crate::codes::of(&e), "2BP01", "{e:#}");

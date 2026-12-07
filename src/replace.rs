@@ -11,7 +11,7 @@
 //!   reads the old rows as `t`;
 //! - a staged table a node left behind is let go once older than `PONDRA_STAGED_SECS` (`drop_stale_staged`).
 
-use crate::ddl::{drop_table, keeps, left_shares, mark, move_entry, no_followers, publishes_alone, query_key, set_aside, still, table_only, StoredView};
+use crate::ddl::{drop_table, keeps, left_shares, links_kept, mark, move_entry, no_followers, publishes_alone, query_key, set_aside, still, table_only, StoredView};
 use crate::store::{table_key, Lake, TableMeta};
 use crate::write::{create_spec, made_by_job, undo_made, Stmt};
 use anyhow::{ensure, Result};
@@ -313,6 +313,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     let old_del = lake.cat.get::<TableMeta>(&table_key(&old_deleted)).await?;
     let new_del = lake.cat.get::<TableMeta>(&table_key(&staged_deleted)).await?;
     let new = lake.cat.get::<TableMeta>(&table_key(staged)).await?.ok_or_else(|| anyhow::anyhow!("no table {staged}"))?;
+    links_kept(lake, name, old.as_ref(), &new).await?;
     if let Some(r) = rewrite {
         // (after `still`: what was on its way into the table is in, and what comes now waits for this commit)
         let changed = match &old {

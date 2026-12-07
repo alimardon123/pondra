@@ -2038,24 +2038,61 @@ pub(crate) async fn renamable(lake: &Lake, name: &str) -> Result<()> {
     no_followers(lake, name, "they follow it by name").await
 }
 
+/// A transaction's RENAME of `name` is refused while a link names it: its COMMIT may write that child's entry too, and two puts
+/// of one key in one commit lose one. (Outside a transaction `moved` makes the links follow.)
+pub(crate) async fn renamed_alone(lake: &Lake, name: &str) -> Result<()> {
+    let keys: std::collections::BTreeSet<String> = linked(lake, name).await?.iter().map(|child| table_key(child)).collect();
+    let readers = labelled(lake, &[name.to_string()], &[], &keys).await?;
+    ensure!(readers.is_empty(), crate::codes::coded("0A000", format!("{name} is referenced by {}: rename it outside a transaction, where the constraint follows it", readers.join(", "))));
+    Ok(())
+}
+
 /// Tables' renames (`from`, `to`) as one commit's puts and deletes, at once (`rename`) and at a transaction's COMMIT
 /// (`txn::write_changes`): each one's entries (`move_entry`), and each share changed once, for them and for the tables the
 /// commit drops (`dropped`); a share hands a renamed table out under the name it had. Their rows are in files and their
 /// appends held (`still`) first. Each moved entry takes the log's end now as its `tiered` mark, as a clone's does: a table
 /// reads its log rows after its mark, by name, and the log before the end may hold rows another table wrote under its new
 /// name, already in that one's files (the name's owner before a swap by three renames, `a → t, b → a, t → b`, or a dropped
-/// table's).
+/// table's). The links of each renamed table's children follow it too (`follow`), in the same commit.
 pub(crate) async fn moved(lake: &Lake, renames: &[(&str, &str)], dropped: &[&str]) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
     let (mut puts, mut gone) = (vec![], vec![]);
     let at = lake.visible();
     for (from, to) in renames {
-        let (p, g) = move_entry(lake, from, to, |m| m.tiered = m.tiered.max(at)).await?;
+        let (p, g) = move_entry(lake, from, to, |m| {
+            m.tiered = m.tiered.max(at);
+            follow(m, renames);
+        })
+        .await?;
         puts.extend(p);
         gone.extend(g);
+    }
+    // (a child whose links name a renamed table, and that this commit neither renames nor drops, is read once and followed)
+    let mut read = std::collections::BTreeSet::new();
+    for (from, _) in renames {
+        for child in linked(lake, from).await? {
+            if renames.iter().any(|(f, _)| *f == child) || dropped.contains(&child.as_str()) || !read.insert(child.clone()) {
+                continue;
+            }
+            if let Some(mut m) = lake.cat.get::<TableMeta>(&table_key(&child)).await? {
+                follow(&mut m, renames);
+                puts.push((table_key(&child), json(&m)));
+            }
+        }
     }
     let moves: Vec<(&str, Option<&str>)> = dropped.iter().map(|d| (*d, None)).chain(renames.iter().map(|(f, t)| (*f, Some(*t)))).collect();
     puts.extend(crate::shares::tables_moved(lake, &moves).await?.0);
     Ok((puts, gone))
+}
+
+/// `m`'s links follow renames: each one whose parent is a renamed table (`renames`: from, to) names its `to`.
+fn follow(m: &mut TableMeta, renames: &[(&str, &str)]) {
+    for c in m.constraints.iter_mut().filter(|c| c.is_link()) {
+        if let Some((parent, _)) = c.references.as_mut() {
+            if let Some((_, to)) = renames.iter().find(|(from, _)| *from == parent.as_str()) {
+                *parent = to.to_string();
+            }
+        }
+    }
 }
 
 /// What follows the tables a commit drops (`moves`' `None`) and renames (`Some(to)`), and the tables whose new entries it
@@ -2458,6 +2495,23 @@ async fn reader_keys(lake: &Lake, name: &str) -> Result<std::collections::BTreeS
     reader_keys_in(lake, name, lake.cat.records_kept()).await
 }
 
+/// The tables whose links name `name` (the `t/` keys of `reader_keys`).
+async fn linked(lake: &Lake, name: &str) -> Result<Vec<String>> {
+    Ok(reader_keys(lake, name).await?.iter().filter_map(|k| k.strip_prefix("t/")).map(str::to_string).collect())
+}
+
+/// `m`'s links to table `parent` that key `column` key `to` now: a RENAME of `parent`'s column (`carried_links`, and a
+/// self-reference in its own entry).
+fn rename_link_key(m: &mut TableMeta, parent: &str, column: &str, to: &str) {
+    for c in m.constraints.iter_mut().filter(|c| c.is_link()) {
+        if let Some((_, keys)) = c.references.as_mut().filter(|(p, _)| p == parent) {
+            for k in keys.iter_mut().filter(|k| k.as_str() == column) {
+                *k = to.to_string();
+            }
+        }
+    }
+}
+
 /// `readers` by a scan of every entry (a lake the catalog keeps no records of: `pondra sql`): the answer its records must give
 /// (`node::tests::the_dependency_records_say_what_a_scan_says`).
 #[cfg(test)]
@@ -2723,13 +2777,15 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                 return Err(crate::rules::alter::named_by_grants(name, column, false));
             }
             m.rename_column(&stored, &to);
+            rename_link_key(m, name, column, &to); // (its own links to its own column, a self-reference, follow it in a transaction too)
             for condition in m.checks.iter_mut().map(|(_, c)| c).chain(m.expect.iter_mut().map(|e| &mut e.check)) {
                 *condition = crate::rules::alter::check_renamed(condition, column, &to); // (its checks are in SQL's names: they follow it)
             }
             if carry {
                 puts = carried_views(lake, name, m, column, &to, &mut readers).await?;
+                puts.extend(carried_links(lake, name, column, &to, &mut readers).await?);
                 if !readers.is_empty() {
-                    return Err(crate::rules::alter::used_by(name, &labelled(lake, &[name.to_string()], &columns, &readers).await?, false));
+                    return Err(crate::rules::alter::used_by(name, &labelled(lake, &[name.to_string()], &[column, to.as_str()], &readers).await?, false));
                 }
             }
             puts.extend(grant_puts); // (its grants follow the rename: none in a transaction, which refused above)
@@ -2838,6 +2894,39 @@ async fn carried_views(lake: &Lake, name: &str, m: &TableMeta, column: &str, to:
         readers.remove(&key);
     }
     Ok(puts)
+}
+
+/// The tables among `readers` (`t/` keys) whose links to `name` key `column`: each takes `to` in them (`rename_link_key`), as the
+/// puts that rewrite them. They leave `readers`, as the views `carried_views` carries do.
+async fn carried_links(lake: &Lake, name: &str, column: &str, to: &str, readers: &mut std::collections::BTreeSet<String>) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut puts = vec![];
+    for key in readers.clone() {
+        if !key.starts_with("t/") {
+            continue;
+        }
+        let Some(mut m) = lake.cat.get::<TableMeta>(&key).await? else { continue };
+        rename_link_key(&mut m, name, column, to);
+        puts.push((key.clone(), json(&m)));
+        readers.remove(&key);
+    }
+    Ok(puts)
+}
+
+/// A CREATE OR REPLACE of `name` refuses for a column `old` has and `new` hasn't that a link to `name` keys, as a DROP COLUMN
+/// does (2BP01). Its other links follow the table by name (`replace`).
+pub(crate) async fn links_kept(lake: &Lake, name: &str, old: Option<&TableMeta>, new: &TableMeta) -> Result<()> {
+    let Some(old) = old else { return Ok(()) };
+    let now: Vec<String> = new.logical_columns().into_iter().map(|(n, _)| n).collect();
+    let gone: Vec<String> = old.logical_columns().into_iter().map(|(n, _)| n).filter(|n| !now.contains(n)).collect();
+    if gone.is_empty() {
+        return Ok(()); // (no column: `labelled` would name every link to `name`)
+    }
+    let columns: Vec<&str> = gone.iter().map(String::as_str).collect();
+    let keys: std::collections::BTreeSet<String> = column_reader_keys(lake, name, &columns).await?.into_iter().filter(|k| k.starts_with("t/")).collect();
+    if !keys.is_empty() {
+        return Err(crate::rules::alter::used_by(name, &labelled(lake, &[name.to_string()], &columns, &keys).await?, true));
+    }
+    Ok(())
 }
 
 /// The table of table `name`'s replaced rows (`sys::deleted`), if it has one, with `m`'s columns (`follow_columns`): its put,
