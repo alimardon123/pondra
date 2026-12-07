@@ -472,14 +472,14 @@ Where the environment is:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `ENV`, `--env NAME`, `-e` | `PONDRA_ENV`, else the git branch's database (on `main`, name one) | an environment in pondra.toml, or a branch's database |
+| `ENV`, `--env NAME`, `-e` | `PONDRA_ENV`, else the git branch's database (on `main`, name one); with `--url` or `--lake` and no git branch, `local` | an environment in pondra.toml, or a branch's database |
 | `--url URL` | `[env.NAME] url`, else its server + `/db/NAME` | the node to talk to |
 | `--lake LAKE` | `[env.NAME] lake` | start a node for this lake instead |
 | `--token TOKEN` | `PONDRA_TOKEN`, else `pondra login`'s | a token for it: one that may apply, or a reader's to plan |
 | `--project DIR` | `.` | the project's folder |
 
 An environment's server is its own `server`, a branch's is `[env.dev]`'s, and otherwise the
-project's. A database name is the environment's or branch's name as SQL takes it: lower-cased,
+project's. A branch of a database that `url` puts on another server is made on the branch's server, where that database is attached. A database name is the environment's or branch's name as SQL takes it: lower-cased,
 every character that is not an ASCII letter or digit, or `_`, becomes `_`, and a leading digit gets
 a `_` in front. So `PR-123` is `pr_123`, `feature/x` is `feature_x` and `2026-plan` is `_2026_plan`.
 An apply sends `[env.NAME]`'s values (`[env.dev]`'s for a branch), the git commit, and `[secrets]`'
