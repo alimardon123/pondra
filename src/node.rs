@@ -1092,7 +1092,7 @@ mod tests {
             const PEEK: &str = "PEEK WIDGETS SELECT region, v FROM m ORDER BY region";
             assert_eq!(given(run(PEEK.into(), node.clone()).await.unwrap()), 2, "the node's own: every row");
             let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
-            assert_eq!(given(run(PEEK.into(), ann).await.unwrap()), 1, "ann's: the rows her grant's filter leaves");
+            assert_eq!(given(run(PEEK.into(), ann).await.unwrap()), 1, "ann's: the rows its grant's filter leaves");
             let e = run("PEEK WIDGETS INSERT INTO m VALUES ('asia', 9)".into(), node.clone()).await.unwrap_err();
             assert!(e.contains("a statement's query reads"), "a write is refused: {e}");
             assert_eq!(run("SELECT count(*) AS n FROM m".into(), node.clone()).await.unwrap()[0]["n"], 2, "and nothing written");

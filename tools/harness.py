@@ -24062,8 +24062,9 @@ def extensions():
         # schema; the SQL it answers with runs as its caller.
         q(f"INSTALL widgets FROM '{fixtures}/widgets-0.1.wasm'")
         kinds = lambda: q("SELECT kind, statements FROM pondra.kinds WHERE kind = 'widget'", 1)
+        # (a kind's statements are those that name it: PEEK WIDGETS asks a query, it keeps no widget)
         checks["an installed extension's kind is in pondra.kinds, with its statements, on every node"] = \
-            until(kinds, [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET, PEEK WIDGETS"}], 15) == [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET, PEEK WIDGETS"}]
+            until(kinds, [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}], 15) == [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}]
         listed = q("SELECT statement, extension, \"right\" FROM pondra.statements WHERE extension = 'widgets' ORDER BY 1", 2)
         checks["its statements are in pondra.statements, each needing what it names (run as its caller)"] = \
             [(r["statement"], r["right"]) for r in listed] == [("CREATE WIDGET", "what it names"), ("DROP WIDGET", "what it names"), ("LOG WIDGET", "what it names"), ("PEEK WIDGETS", "what it names")]
