@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """What a follow costs the node: idle memory and CPU with N followers open, and CPU and wall time per commit while they follow.
 
-  PONDRA_BIN=/path/to/pondra python3 tools/follow_bench.py [--port 28611] [--followers 0,1,100,1000] [--json out.json]
+  PONDRA_BIN=/path/to/pondra python3 tools/follow_bench.py [--port 28611] [--followers 0,1,100,1000] [--door watch|live] [--json out.json]
 
 For each N a fresh node (a fresh lake, so the RSS is not left over from the last N) serves one table. N followers open
 GET /watch/followed (the door `harness.py`'s follows use: NDJSON, one line per row as it commits, from the commit after the
 request). Each follower is a thread that counts its lines. Measured: idle RSS and CPU over 5 s with nothing written; then
 20 one-row INSERTs (/sql), the node's CPU and wall time over them and until every follower has all 20 rows.
+
+`--door live` opens live screens instead (review pick fapp1207/L1): N `GET /live` of one aggregate over the table, every
+screen the same text under the same sign-in, so they share one run a commit. A screen is done once its last line counts
+every row; a busy table is asked at most every `every_ms` (10 here), so a screen may skip a commit's line for the next.
 """
-import argparse, http.client, json, os, resource, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import argparse, http.client, json, os, resource, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.parse
 
 BIN = os.environ.get("PONDRA_BIN", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../target/release/pondra"))
 TICK = os.sysconf("SC_CLK_TCK")
 TABLE, COMMITS, IDLE_SECS = "followed", 20, 5
+SEEDED = 3  # (rows the table has before the commits)
+LIVE = f"SELECT count(*) AS n, sum(id) AS s FROM {TABLE}"
 
 
 def call(port, method, path, body=b"", timeout=30):
@@ -43,23 +49,28 @@ def rss_mb(pid):
 
 
 class Follower(threading.Thread):
-    """One GET /watch/followed: `ready` once the answer's headers are in (the follow has started), `rows` the NDJSON lines since."""
+    """One GET /watch/followed: `ready` once the answer's headers are in (the follow has started), `rows` the NDJSON lines since.
+    A live screen (`live`): one GET /live of `LIVE`, `rows` the commits its last answer counts."""
 
-    def __init__(self, port):
+    def __init__(self, port, live=False):
         super().__init__(daemon=True)
-        self.port, self.conn, self.rows, self.error = port, None, 0, None
+        self.port, self.conn, self.rows, self.error, self.live = port, None, 0, None, live
         self.ready = threading.Event()
 
     def run(self):
+        path = "/live?every_ms=10&sql=" + urllib.parse.quote(LIVE) if self.live else f"/watch/{TABLE}"
         try:
             self.conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=None)  # (a follow idles as long as it likes)
-            self.conn.request("GET", f"/watch/{TABLE}")
+            self.conn.request("GET", path)
             r = self.conn.getresponse()
             if r.status != 200:
-                raise RuntimeError(f"/watch/{TABLE}: {r.status} {r.read()[:200]!r}")
+                raise RuntimeError(f"{path}: {r.status} {r.read()[:200]!r}")
             self.ready.set()
-            while r.readline():
-                self.rows += 1
+            while line := r.readline():
+                if not self.live:
+                    self.rows += 1
+                elif line.strip():  # (a bare line now and then says the screen is still there)
+                    self.rows = json.loads(line)["rows"][0]["n"] - SEEDED
         except Exception as e:  # (a closed follow ends here: its error is only a report when it was not closed by us)
             self.error = self.error or repr(e)
         finally:
@@ -101,9 +112,9 @@ def stop_node(p, secs=120):
             p.wait()
 
 
-def measure(port, pid, followers):
+def measure(port, pid, followers, live=False):
     """One N: the node (`pid`) is up with `followers` open. Returns the figures for it."""
-    fs = [Follower(port) for _ in range(followers)]
+    fs = [Follower(port, live) for _ in range(followers)]
     for f in fs:
         f.start()
     for f in fs:
@@ -147,6 +158,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--port", type=int, default=28611)
     ap.add_argument("--followers", default="0,1,100,1000", help="comma-separated follower counts")
+    ap.add_argument("--door", choices=["watch", "live"], default="watch", help="followers of the table (/watch) or live screens of one aggregate over it (/live)")
     ap.add_argument("--json", help="also write the results to this file")
     a = ap.parse_args()
     if a.port >= 32768:
@@ -166,9 +178,9 @@ def main():
             print(f"followers={n}: starting a node", file=sys.stderr)
             NODE[:] = [start_node(a.port, lake)]
             call(a.port, "POST", f"/tables/{TABLE}", json.dumps([["id", "Int64"], ["s", "Utf8"]]).encode())
-            for i in range(3):
+            for i in range(SEEDED):
                 call(a.port, "POST", "/sql", f"INSERT INTO {TABLE} VALUES ({i}, 'seed')".encode())
-            results.append(measure(a.port, NODE[0].pid, n))
+            results.append(measure(a.port, NODE[0].pid, n, a.door == "live"))
             stop_node(NODE[0])
             NODE.clear()
     except KeyboardInterrupt:
@@ -182,7 +194,7 @@ def main():
     for r in results:  # (the CPU one follower adds to a commit, over the commit with none: the per-follower cost of a commit)
         if base is not None and r["followers"]:
             r["marginal_cpu_us_per_commit_per_follower"] = round((r["cpu_ms_per_commit"] - base) * 1000 / r["followers"], 1)
-    out = {"binary": BIN, "commits": COMMITS, "idle_secs": IDLE_SECS, "cpu_resolution_ms": 1000 / TICK, "results": results}
+    out = {"binary": BIN, "door": a.door, "commits": COMMITS, "idle_secs": IDLE_SECS, "cpu_resolution_ms": 1000 / TICK, "results": results}
     text = json.dumps(out, indent=2)
     print(text)
     if a.json:
