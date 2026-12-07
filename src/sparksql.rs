@@ -413,8 +413,10 @@ impl VisitorMut for Turn<'_> {
                 if let ControlFlow::Break(_) = crate::walk::visit_mut(&mut now, &mut Turn { names, zone, as_written: 0 }) {
                     continue; // (said when the walk reaches it)
                 }
-                // (a column of the same text as before, and named as it is written, keeps DataFusion's own name; else it is aliased)
-                if (now.to_string() == was && named == was) || matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                // (a column of the same text as before, named as it is written and holding no literal, keeps DataFusion's own name,
+                // which is that text; else it is aliased: DataFusion names a literal by its type, `Int64(0)`)
+                let literal = ast::visit_expressions(&*e, |x| if matches!(x, Expr::Value(_)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
+                if (now.to_string() == was && named == was && !literal) || matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
                     continue;
                 }
                 let name = match &*e {
@@ -953,7 +955,8 @@ fn interval(e: &Expr) -> Result<Option<Expr>> {
 
 /// The name Spark gives a column that is an expression: its printed form as Spark prints it, where sqlparser's differs. A
 /// string is its text, a decimal its digits without leading zeros, an interval's number quoted (`INTERVAL '2' MONTH`);
-/// `make_dt_interval` and `make_interval` have the parts left out as 0 (`make_dt_interval(2, 0, 0, 0.000000)`), and
+/// `make_dt_interval`, `make_interval`, `try_make_interval` and `make_ym_interval` have the parts left out as 0
+/// (`make_dt_interval(2, 0, 0, 0.000000)`), and
 /// `from_csv` and `from_xml` are named by their text alone (`from_csv(26/08/2015)`).
 fn spark_name(e: &Expr) -> String {
     let mut named = e.clone();
@@ -988,13 +991,14 @@ fn spark_name(e: &Expr) -> String {
                 if matches!(name.as_str(), "from_csv" | "from_xml") {
                     l.args.truncate(1);
                 }
-                let parts = match name.as_str() {
-                    "make_dt_interval" => 4,
-                    "make_interval" => 7,
-                    _ => 0,
+                let (parts, seconds) = match name.as_str() {
+                    "make_dt_interval" => (4, true),
+                    "make_interval" | "try_make_interval" => (7, true),
+                    "make_ym_interval" => (2, false),
+                    _ => (0, false),
                 };
                 for k in l.args.len()..parts {
-                    let zero = if k + 1 == parts { "0.000000" } else { "0" }; // (the last part is the seconds)
+                    let zero = if seconds && k + 1 == parts { "0.000000" } else { "0" }; // (the last part is the seconds, where it is)
                     l.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(ast::Ident::new(zero)))));
                 }
             }

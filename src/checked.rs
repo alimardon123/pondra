@@ -492,10 +492,8 @@ impl ScalarUDFImpl for Overflowed {
 /// `sum`, a sum (DataFusion's, or `fsum`'s, which adds DOUBLEs as DataFusion's adds the rest), named `name`, with a
 /// BIGINT's and a UBIGINT's sum checked, `sum(DISTINCT …)`'s too: past its range it refuses (22003) in `words` (a
 /// UBIGINT's in its own), where DataFusion's wraps round. A DOUBLE's, a DECIMAL's and an interval's are `sum`'s own.
-/// `nulls`: what a column of the NULL type is summed as (Spark's sum: a DOUBLE, so its sum is a DOUBLE NULL); None
-/// refuses it, as DataFusion's does.
-pub fn sum(name: &'static str, words: &'static str, sum: AggregateUDF, nulls: Option<DataType>) -> AggregateUDF {
-    AggregateUDF::new_from_impl(CheckedSum { name, words, sum, nulls })
+pub fn sum(name: &'static str, words: &'static str, sum: AggregateUDF) -> AggregateUDF {
+    AggregateUDF::new_from_impl(CheckedSum { name, words, sum })
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -503,7 +501,6 @@ struct CheckedSum {
     name: &'static str,
     words: &'static str,
     sum: AggregateUDF,
-    nulls: Option<DataType>,
 }
 
 impl CheckedSum {
@@ -526,10 +523,7 @@ impl AggregateUDFImpl for CheckedSum {
         self.sum.inner().signature()
     }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        match (types, &self.nulls) {
-            ([DataType::Null], Some(t)) => self.sum.inner().coerce_types(std::slice::from_ref(t)),
-            _ => self.sum.inner().coerce_types(types),
-        }
+        self.sum.inner().coerce_types(types)
     }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
         self.sum.inner().return_type(types)

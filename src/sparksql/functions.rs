@@ -45,7 +45,7 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
             ctx.register_udf(ScalarUDF::new_from_impl(super::round::CeilFloor::new(name, up, Arc::new(ScalarUDF::clone(inner))))); // (with a scale too: `round::CeilFloor`, one argument as before)
         }
     }
-    for name in ["spark_factorial", "space"] {
+    for name in ["spark_factorial", "space", "add_months", "date_add", "date_sub"] {
         if let Some(inner) = more.scalar.iter().chain(&more.shared).find(|f| f.name() == name) {
             ctx.register_udf(ScalarUDF::new_from_impl(IntArg { inner: Arc::new(ScalarUDF::clone(inner)), signature: Signature::user_defined(Volatility::Immutable) }));
         }
@@ -253,8 +253,9 @@ impl ScalarUDFImpl for Renamed {
     }
 }
 
-/// Spark's `factorial` and `space`, which take an INT: an integer of any width given them is cast to it (`factorial(5)`'s
-/// BIGINT literal, `space(2)`'s), as Spark casts its argument. `inner` is the function as it was, which runs as it is.
+/// Spark's `factorial`, `space`, `add_months`, `date_add` and `date_sub`, which take an INT: an integer of any width given
+/// them is cast to it (`factorial(5)`'s BIGINT literal, `add_months(d, 1)`'s), as Spark casts it; the rest as they are.
+/// `inner` is the function as it was, which runs as it is.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct IntArg {
     inner: Arc<ScalarUDF>,
@@ -269,8 +270,7 @@ impl ScalarUDFImpl for IntArg {
         &self.signature
     }
     fn coerce_types(&self, types: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
-        let types = types.iter().map(|t| if t.is_integer() { DataType::Int32 } else { t.clone() }).collect::<Vec<_>>();
-        self.inner.coerce_types(&types)
+        Ok(types.iter().map(|t| if t.is_integer() { DataType::Int32 } else { t.clone() }).collect())
     }
     fn return_type(&self, types: &[DataType]) -> datafusion::common::Result<DataType> {
         self.inner.return_type(types)

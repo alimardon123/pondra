@@ -384,7 +384,7 @@ mod tests {
         fits("SELECT spark_rint(12.3456) FROM t", "rint(CAST(12.3456 AS DOUBLE))");
         fits("SELECT spark_timestamp_seconds(1230219000.123) FROM t", "to_timestamp_micros(CAST((1230219000.123) * 1000000 AS BIGINT))");
         fits("SELECT spark_array_prepend(a, 'd') FROM t", "array_prepend('d', a)");
-        fits("SELECT spark_make_ym_interval(-1, 1) FROM t", "make_interval(-1, 1, 0, 0, 0, 0, 0)");
+        fits("SELECT spark_make_ym_interval(-1, 1) FROM t", "make_interval((-1), 1, 0, 0, 0, 0, 0)");
         fits("SELECT spark_try_make_interval(100, null, 3) FROM t", "make_interval(100, NULL, 3, 0, 0, 0, 0)");
         fits("SELECT spark_split('oneAtwoBthreeC', '[ABC]', 2) FROM t", "ELSE array_append(array_slice(");
         fits("SELECT spark_split('oneAtwoBthreeC', '[ABC]', -1) FROM t", "WHEN -1 <= 0 OR ");
