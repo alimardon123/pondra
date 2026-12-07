@@ -1042,6 +1042,20 @@ pub struct TableMeta {
 
 
 impl TableMeta {
+    /// Does a definition (`spec`, as `write::create_spec` writes it) declare the checks this table has: the ones that fail a write by
+    /// their conditions (a check given no name is named as Postgres names it, which tables made before named `{table}_check`),
+    /// the ones that keep or leave out a row by condition and what they do.
+    pub fn same_checks(&self, spec: &serde_json::Value) -> bool {
+        let checks: Vec<(String, String)> = serde_json::from_value(spec["checks"].clone()).unwrap_or_default();
+        let expect: Vec<crate::table_record::Expect> = serde_json::from_value(spec["expect"].clone()).unwrap_or_default();
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        let rules = |e: &[crate::table_record::Expect]| sorted(e.iter().map(|e| format!("{} {}", e.on.word(), e.check)).collect());
+        sorted(checks.into_iter().map(|(_, c)| c).collect()) == sorted(self.checks.iter().map(|(_, c)| c.clone()).collect()) && rules(&expect) == rules(&self.expect)
+    }
+
     /// The changes whose old rows are out of the table's files: reads skip their `{t}$deleted` rows.
     pub fn purged(&self) -> u64 { self.purges.last().map_or(0, |p| p.0) }
     /// The log's last commit before the table was made: a segment at or below it that holds rows under this name holds
@@ -3465,8 +3479,12 @@ pub struct Catalog {
 
 /// Which commit last changed each table, its entry (`t/…`) or its rows (the log's segments), and the last that changed
 /// anything else a read may see (`rest`): what a remembered answer or a point plan is kept by (`Catalog::seen`,
-/// sqlp1205/R1). Tables written since the node started only (one never written since reads as 0); it never shrinks, a
-/// replaced table's staged name (`$new-…`) adding one entry each time.
+/// sqlp1205/R1). Tables written since the node started only (one never written since reads as 0). A staged table's name
+/// (`sys::staged`: a replace's, or a transaction's CREATE TABLE … AS) is forgotten once a commit deletes its entry and puts
+/// none back (`forget`, `staged_gone`): a staged name is never in a kept answer, so no answer compares its number, and it
+/// is the part that would otherwise grow without end. A user's table is never forgotten: a missing name reads as 0 (the
+/// number of a table not written since the node started), so forgetting `t` could make a kept `SELECT … FROM t` hold again
+/// after `t` is dropped and made anew, where now its later commit makes the answer stale.
 #[derive(Default)]
 struct Touched {
     rest: u64,
@@ -3496,6 +3514,20 @@ impl Touched {
 
     /// Notes commits up to `id` as ones that may have changed anything (ones that never arrived, a snapshot read whole).
     fn all(&mut self, id: u64) { self.rest = self.rest.max(id); }
+
+    /// Forgets the staged tables `names` (`staged_gone`): a later read of one counts as never written.
+    fn forget(&mut self, names: Vec<String>) {
+        for n in names {
+            self.tables.remove(&n);
+        }
+    }
+}
+
+/// The staged tables (`sys::staged_for`) commit `d` deletes and puts none back: a replace's old one, or a transaction's
+/// staged table once it is renamed to its name (`Touched::forget`).
+fn staged_gone(d: &Delta) -> Vec<String> {
+    let put = |n: &str| d.puts.iter().any(|(k, _)| k.strip_prefix("t/") == Some(n));
+    d.deletes.iter().filter_map(|k| k.strip_prefix("t/")).filter(|n| crate::text::staged_for(n).is_some() && !put(n)).map(str::to_string).collect()
 }
 
 /// Which part of a table a kept answer or plan reads: its rows (the log's segments), or only its entry (`t/…`).
@@ -4023,7 +4055,11 @@ impl Catalog {
         self.streamed.fetch_max(d.id, Relaxed);
         // (every commit, quiet or not: a marked one may put a table's entry, which `quiet` lets pass, and `seen` keeps by it)
         let quiet = quiet(d);
-        self.touched.lock().unwrap().note(d.id, tables, quiet);
+        {
+            let mut touched = self.touched.lock().unwrap(); // (`tables` is None for a commit with other keys too: a replace's; the staged names go either way)
+            touched.note(d.id, tables, quiet);
+            touched.forget(staged_gone(d));
+        }
         if !quiet {
             self.loud.fetch_max(d.id, Relaxed);
         }
@@ -4727,7 +4763,7 @@ impl Catalog {
         let mut id = self.order.lock().await;
         let mut t1 = self.stage("order", t0);
         if format >= crate::format::STAMPS {
-            self.stamped(&mut puts, *id).await?;
+            self.stamped(&mut puts, *id, format >= crate::format::TOLD).await?;
             t1 = self.stage("stamps", t1);
         }
         if self.kept.load(Relaxed) {
@@ -4754,7 +4790,7 @@ impl Catalog {
     /// This write's table entries stamped with its commit `c` (`stamps::stamp`), in the write order: each entry's old value
     /// is the memtable's, a write still in flight included, so it is the one this write replaces. An entry written as it was
     /// stays as it was. The new entry, parsed here, is kept as the next read's parse (`parsed`).
-    async fn stamped(&self, puts: &mut [(String, Bytes)], c: u64) -> Result<()> {
+    async fn stamped(&self, puts: &mut [(String, Bytes)], c: u64, told: bool) -> Result<()> {
         let now = crate::log::now_ms();
         // (the log's last commit as of this write: the segment it commits, if it commits one, else the last before)
         let next = puts.iter().find(|(k, _)| k == "n").and_then(|(_, v)| serde_json::from_slice::<u64>(v).ok()).unwrap_or_else(|| self.last_n.load(Relaxed));
@@ -4766,7 +4802,7 @@ impl Catalog {
             }
             let Ok(mut new) = serde_json::from_slice::<TableMeta>(value) else { continue }; // (not an entry this build reads: as it came)
             let old = old.and_then(|raw| self.parsed(key, &raw).ok());
-            crate::stamps::stamp(old.as_deref(), &mut new, c, n, now);
+            crate::stamps::stamp(old.as_deref(), &mut new, c, n, now, told);
             *value = Bytes::from(json(&new));
             self.metas.lock().unwrap().put(key, value, &Arc::new(new));
         }
@@ -5377,6 +5413,24 @@ pub(crate) mod tests {
         assert!(!quiet_with(&[("d/3", "x"), ("s/3", &user), (&expiring, "1"), ("n", "4"), ("c", "9")], &[]), "a table's rows keep the commit loud");
         assert!(!quiet_with(&[("d/3", "x"), ("s/3", &user), ("c", "9")], &["p/sql:auto-y"]), "a table's rows keep the commit loud, with a mark gone");
         assert!(!quiet_with(&[(&expiring, "1"), (&marker, "\"Done\""), ("n", "4"), ("c", "9")], &[]), "expiries alone are as loud as nothing: unmarked numbers are loud");
+    }
+
+    /// `Touched::forget` and `staged_gone`: a staged table a commit deletes and puts none back is forgotten, and a user's
+    /// table, a staged one put back, or a name never noted, is kept or ignored as it was.
+    #[test]
+    fn a_deleted_staged_table_is_forgotten() {
+        let d = |puts: &[&str], deletes: &[&str]| Delta { id: 9, puts: puts.iter().map(|k| (k.to_string(), Bytes::from("{}"))).collect(), deletes: deletes.iter().map(|k| k.to_string()).collect() };
+        let mut t = Touched::default();
+        t.note(1, Some(BTreeMap::from([("a".to_string(), true), ("b".to_string(), true), ("c$new-0123abcd".to_string(), true), ("e$new-0123abcd".to_string(), true)])), false);
+        assert_eq!(staged_gone(&d(&["t/c$new-0123abcd"], &["t/c$new-0123abcd"])), Vec::<String>::new(), "put back: kept");
+        assert_eq!(staged_gone(&d(&["t/a"], &["t/e$new-0123abcd"])), vec!["e$new-0123abcd".to_string()], "a staged table renamed in: its old name goes");
+        assert_eq!(staged_gone(&d(&[], &["t/a", "t/b"])), Vec::<String>::new(), "a user's dropped table is not forgotten");
+        t.forget(staged_gone(&d(&[], &["t/a", "t/b", "t/c$new-0123abcd"])));
+        assert!(!t.tables.contains_key("c$new-0123abcd"), "the staged table is forgotten");
+        assert!(t.tables.contains_key("a") && t.tables.contains_key("b"), "the user's tables stay");
+        assert!(t.tables.contains_key("e$new-0123abcd"), "a staged name no commit deleted stays");
+        t.note(10, Some(BTreeMap::from([("c$new-0123abcd".to_string(), true)])), false);
+        assert_eq!(t.tables.get("c$new-0123abcd"), Some(&(10, 10)), "a name made again is noted from its new commit");
     }
 
     /// Which tables a commit changed, and whether their entries (`tables_changed`): a segment names its tables' rows, a `t/`

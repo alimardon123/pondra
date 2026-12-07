@@ -142,6 +142,7 @@ async fn stored_parts(l: &Lake, o: &Object, partial: Option<&HashSet<String>>, s
         out.push(part(o, if link { "link" } else { "key" }, c.name.clone(), None, None, Some(c.def(&ident))));
     }
     out.extend(d.checks.iter().map(|(n, cond)| part(o, "check", n.clone(), None, None, Some(format!("CHECK ({cond})")))));
+    out.extend(d.expect.iter().map(|e| part(o, "check", e.name.clone(), None, None, Some(expect_sql(e))))); // (a table's that keep or leave out a row)
     if o.kind == "materialized view" {
         out.extend(expectations(l, &local).await?.iter().map(|e| part(o, "check", e.name.clone(), None, None, Some(expect_sql(e)))));
     }

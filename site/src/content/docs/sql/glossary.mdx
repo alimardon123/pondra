@@ -53,7 +53,7 @@ Generated from `pondra.kinds` (`src/objects.rs`): don't edit it here; `python3 t
 
 ## Parts
 
-**check**, inside a table, materialized view: CHECK: a condition every row must hold (its write fails, or a view's ON VIOLATION DROP ROW leaves the row out); a view's EXPECT: one its rows should hold (kept and counted). Other products call it constraint, expectation, data quality check, assertion.
+**check**, inside a table, materialized view: CHECK: a condition every row must hold (its write fails, or with ON VIOLATION DROP ROW the row is left out, kept in pondra.rejects); EXPECT: one its rows should hold (kept and counted in pondra.checks). Other products call it constraint, expectation, data quality check, assertion.
 
 **column**, inside a table, view, materialized view, external table: a named, typed field of every row. Other products call it field, attribute.
 
