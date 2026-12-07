@@ -56,6 +56,9 @@ pub struct Split {
     pub ordered: bool,
     /// It keeps an average or a variance as its query's own state (`split`'s `parts`).
     pub parts: bool,
+    /// What the partial table adds up, after its keys: each column's aggregate call, its name and its merge kind
+    /// (`merged`'s), in the partial query's order.
+    pub columns: Vec<(String, String, &'static str)>,
     finish: ast::Query,
 }
 
@@ -175,8 +178,9 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
     (fs.projection, fs.selection, fs.qualify, fs.named_window) = (out, having, qualify, s.named_window.clone());
     (finish.order_by, finish.limit_clause, finish.fetch) = (order_by, q.limit_clause.clone(), q.fetch.clone());
     let ordered = q.order_by.is_some() || q.limit_clause.is_some() || q.fetch.is_some();
+    let columns = parts.columns.iter().map(|(call, n, kind)| (call.to_string(), n.clone(), *kind)).collect();
     let parts = parts.columns.iter().any(|(_, _, kind)| [crate::fvar::MEAN_PARTS, crate::fvar::VAR_PARTS].contains(kind));
-    Ok(Some(Split { partial: partial.to_string(), ordered, parts, finish }))
+    Ok(Some(Split { partial: partial.to_string(), ordered, parts, columns, finish }))
 }
 
 /// Whether `e` calls an aggregate or a window function: a DISTINCT over it is not a GROUP BY of what it selects.

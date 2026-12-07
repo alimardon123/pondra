@@ -57,7 +57,7 @@ pub async fn ready(app: &crate::app::App, user: &str, expiring: Option<u64>) -> 
             l.url.clone() // (kept where it is)
         }
         // (in a folder of this base's own: two databases in one folder each make their own, beside this lake)
-        None => crate::ddl::full(&crate::ddl::beside(&app.lake.url, &format!("{here}_{name}")))?,
+        None => place(&app.lake, &here, &name).await?,
     };
     let expires_ms = span.map(|s| now.saturating_add(s));
     let agent = Agent { user: user.into(), expires_ms };
@@ -76,6 +76,26 @@ pub async fn ready(app: &crate::app::App, user: &str, expiring: Option<u64>) -> 
         return Err(refused(&name, user, &here)); // (an existing folder there, attached by IF NOT EXISTS)
     }
     Ok(again(expires_ms, span))
+}
+
+/// The folder a new branch of `name` is made in, beside `lake` (`here` is its name): `{here}_{name}`, or the first of
+/// `{here}_{name}_2`, `{here}_{name}_3`… that holds no kept lake. Deterministic, so two sign-ins at once, or a follower
+/// that hasn't attached the fresh branch yet, pick the same folder, and the second CREATE … IF NOT EXISTS re-attaches it
+/// (a time-stamped name would make two branches and an orphan pin). The fresh branch must never let a kept one go
+/// (`ddl::let_go`, which `branch::create` calls): UNDROP DATABASE finds the kept one by its attachment record, which names
+/// its folder (`ddl::undrop_database`).
+async fn place(lake: &Lake, here: &str, name: &str) -> Result<String> {
+    for k in 1..=1000 {
+        let folder = match k {
+            1 => format!("{here}_{name}"),
+            _ => format!("{here}_{name}_{k}"),
+        };
+        let dir = crate::ddl::full(&crate::ddl::beside(&lake.url, &folder))?;
+        if crate::undrop::lake_kept(&dir, Some(&lake.node.reaches)).await?.is_none() {
+            return Ok(dir);
+        }
+    }
+    bail!("no folder for {name} beside {here}: {here}_{name} and {here}_{name}_2 to {here}_{name}_1000 all hold a kept lake (UNDROP DATABASE or let go)")
 }
 
 /// Is a branch whose mark says it goes at `expires_ms` due its renewal at a sign-in now? Once half of EXPIRING's `span` is
@@ -116,8 +136,9 @@ pub async fn keep(lake: &Lake, name: &str, a: &Agent) -> Result<()> {
 }
 
 /// Leader, each `branch::renew_every()` (hourly; node.rs): the agent branches of this lake attached here whose expiry (`kept`) has
-/// passed are dropped with their files (PURGE: a kept copy would hold this lake's files through its pin, and the next
-/// sign-in's CLONE takes its folder anyway); the next sign-in makes a fresh one (`ready`). How many went.
+/// passed are dropped. One with no writes of its own is dropped with its files (PURGE: a kept copy would hold this lake's
+/// files through its pin for nothing, and the next sign-in makes a fresh one, `ready`). One with writes is kept
+/// `ddl::KEEP_MS` for UNDROP DATABASE, so its writes come back. How many went.
 pub async fn expire(app: &crate::app::App) -> Result<usize> {
     let attached = app.lake.attached.read().unwrap().clone();
     let now = crate::log::now_ms();
@@ -135,15 +156,43 @@ pub async fn expire(app: &crate::app::App) -> Result<usize> {
             continue;
         }
         let user = a.user;
-        match Box::pin(crate::write::ddl_now(app, Ddl::DropDatabase { name: name.clone(), if_exists: true, purge: true })).await {
+        // (as the lake is now, not as this node last saw it: a write made just now counts)
+        let work = match Lake::open(&l.url, false, false, app.lake.node.clone()).await {
+            Ok(fresh) => crate::branch::own_writes(&fresh).await,
+            Err(e) => Err(e),
+        }
+        .unwrap_or_else(|e| {
+            eprintln!("agent branch {name} not checked for writes, kept: {e:#}");
+            true
+        });
+        // (a sign-in renewed it, or an UNDROP put it back, since the check above)
+        if !kept(&app.lake, &name, &l).await.ok().flatten().and_then(|a| a.expires_ms).is_some_and(|t| t <= crate::log::now_ms()) {
+            continue;
+        }
+        match Box::pin(crate::write::ddl_now(app, Ddl::DropDatabase { name: name.clone(), if_exists: true, purge: !work })).await {
+            Ok(out) if work => {
+                let until = out["kept_until"].as_u64().map(|t| format!(" until {}", crate::undrop::when(t))).unwrap_or_default();
+                eprintln!("{name}, {user}'s agent branch, expired holding writes of its own: dropped and kept{until}; UNDROP DATABASE {name} brings it back (if {user} signed in since, its fresh {name} goes first: DROP DATABASE {name} PURGE)");
+                dropped += 1;
+            }
             Ok(_) => {
-                eprintln!("{name}, {user}'s agent branch, expired: dropped with its files; the next sign-in makes a fresh one");
+                eprintln!("{name}, {user}'s agent branch, expired with no writes of its own: dropped with its files; the next sign-in makes a fresh one");
                 dropped += 1;
             }
             Err(e) => eprintln!("agent branch {name} not dropped: {e:#}"),
         }
     }
     Ok(dropped)
+}
+
+/// `UNDROP DATABASE name` brought back a database attached here as `name` (`ddl::undrop_database`): if it is an agent's
+/// branch of `lake`, its mark is set to no expiry, through `keep`. `expire` (hourly) would otherwise drop it again at once,
+/// as its old mark's time has passed; the agent's next sign-in renews it as usual.
+pub async fn undropped(lake: &Lake, name: &str) -> Result<()> {
+    let attached = lake.attached.read().unwrap().iter().find(|(n, _)| n == name).map(|(_, l)| l.clone());
+    let Some(l) = attached else { return Ok(()) };
+    let Some(a) = agent(&l, &lake.url).await? else { return Ok(()) };
+    keep(lake, name, &Agent { user: a.user, expires_ms: None }).await
 }
 
 /// A database named as a user's agent branch is that user's, made by the node alone: a CREATE DATABASE, ATTACH (… AT too:

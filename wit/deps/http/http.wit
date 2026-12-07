@@ -1,0 +1,41 @@
+package pondra:http@1.0.0;
+
+/// Requests over HTTPS, for an extension (ADR-075 §2, step 15-4): only to the hosts its grants name (`INSTALL … WITH
+/// (network = 'host, …')`), only at addresses of the public internet, and within its call's time and memory. Every function
+/// of a part that imports it is volatile, as the clock makes them: two nodes, or two calls, may get two answers.
+interface http {
+  /// A request: its method (`GET`, `POST`, …), an `https://` URL whose host a grant names, its headers (not `host`,
+  /// `content-length`, `transfer-encoding` or `connection`, which Pondra writes) and its body, empty for none.
+  record request {
+    method: string,
+    url: string,
+    headers: list<tuple<string, string>>,
+    body: list<u8>,
+  }
+
+  /// The answer: its status, its headers and its whole body. A redirect is followed when it leads to a host a grant names,
+  /// ten at most; one that leads elsewhere is the answer, as it came.
+  record response {
+    status: u16,
+    headers: list<tuple<string, string>>,
+    body: list<u8>,
+  }
+
+  /// Why a request got no answer.
+  variant error {
+    /// Its host isn't one the extension's grants name: the words say the `WITH (network = '…')` that would grant it.
+    not-granted(string),
+    /// Not a request Pondra sends: a URL that isn't `https://`, a host that isn't a public address, a method or a header it
+    /// doesn't take. The words say which.
+    refused(string),
+    /// The call's time ran out before the whole answer came.
+    timed-out,
+    /// The answer's body is bigger than the call's memory has room for: the bytes it had room for.
+    too-big(u64),
+    /// The connection or the exchange failed: the words say how.
+    failed(string),
+  }
+
+  /// Sends `request` and waits for its whole answer.
+  fetch: func(request: request) -> result<response, error>;
+}
