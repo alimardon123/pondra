@@ -191,8 +191,6 @@ pub fn of(check: &str, base: &SessionContext) -> Result<Option<Whole>> {
 pub struct Partials {
     aggs: Vec<(Arc<AggregateFunctionExpr>, Option<Arc<dyn PhysicalExpr>>, &'static str)>,
     schema: SchemaRef,
-    /// Does the rule keep a min or a max?
-    pub picks: bool,
 }
 
 impl Partials {
@@ -210,7 +208,7 @@ impl Partials {
         let mut fields = vec![Field::new(KEY, DataType::Boolean, false)];
         for (call, name, kind) in &w.split.columns {
             let expr = simplifier.coerce(base.parse_sql_expr(call, &schema)?, &schema)?;
-            let Expr::AggregateFunction(f) = expr else { bail!("{call} is not an aggregate") };
+            let Expr::AggregateFunction(f) = expr.unalias() else { bail!("{call} is not an aggregate") }; // (count(*) comes named)
             let changing = |e: &Expr| e.exists(|e| Ok(matches!(e, Expr::ScalarFunction(s) if s.func.signature().volatility != Volatility::Immutable)));
             if f.params.args.iter().chain(f.params.filter.as_deref()).map(changing).collect::<datafusion::error::Result<Vec<bool>>>()?.into_iter().any(|c| c) {
                 return Err(crate::codes::coded("0A000", format!("{call}: a value that changes as time goes (now(), random()) can't be inside a running total; compare the aggregate with it instead, as in max(placed_at) > now() - INTERVAL '1 hour'")));
@@ -223,11 +221,8 @@ impl Partials {
             aggs.push((Arc::new(built), filter, *kind));
         }
         fields.push(Field::new(TAKEN, DataType::Int64, false));
-        Ok(Partials { aggs, schema: Arc::new(Schema::new(fields)), picks: w.picks })
+        Ok(Partials { aggs, schema: Arc::new(Schema::new(fields)) })
     }
-
-    /// The partial row's schema: as the rule's hidden table keeps its columns.
-    pub fn schema(&self) -> &SchemaRef { &self.schema }
 
     /// Each partial column's merge kind (`finish::merged`), by name: the hidden table's `merge`.
     pub fn merges(&self) -> impl Iterator<Item = (String, &'static str)> + '_ {
@@ -332,14 +327,13 @@ pub fn combined(rows: &RecordBatch) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(rows.schema(), columns)?)
 }
 
-/// Each of `rules`' plan as a whole-table rule (None: a row's rule), for rows of `schema`: kept with the table (`memo`,
-/// made once in `base`'s session), else made now (a view's rules, which have no memo yet).
-pub(crate) fn planned(rules: &[Expect], base: &SessionContext, schema: &SchemaRef, memo: Option<&crate::table_record::Memo>) -> Result<Arc<Vec<Option<Arc<Partials>>>>> {
+/// Each of `rules`' plan as a whole-table rule (None: a row's rule), for rows of `schema`: kept with the table (`memo`),
+/// made once in `base`'s session.
+pub(crate) fn planned(rules: &[Expect], base: &SessionContext, schema: &SchemaRef, memo: &crate::table_record::Memo) -> Result<Arc<Vec<Option<Arc<Partials>>>>> {
     type Made = (String, std::result::Result<Arc<Vec<Option<Arc<Partials>>>>, String>);
     let make = || -> Result<Arc<Vec<Option<Arc<Partials>>>>> {
         Ok(Arc::new(rules.iter().map(|e| of(&e.check, base)?.map(|w| Partials::plan(base, schema, &w).map(Arc::new)).transpose()).collect::<Result<Vec<_>>>()?))
     };
-    let Some(memo) = memo else { return make() };
     let kept = memo.0.get_or_init(|| Arc::new((base.session_id(), make().map_err(|e| format!("{e:#}"))) as Made));
     match kept.downcast_ref::<Made>() {
         Some((session, Ok(p))) if *session == base.session_id() && p.len() == rules.len() => Ok(p.clone()),

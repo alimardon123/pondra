@@ -3368,7 +3368,7 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
 /// (`whole::TAKEN`), the rule over the table itself, a read, never a commit (an empty table's aggregates as SQL gives them).
 async fn whole_holds(lake: &Lake, table: &str, e: &Expect, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<bool>> {
     use crate::rules::whole;
-    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::array::{Array, AsArray};
     let first = |b: &[RecordBatch], c: &str| b.iter().find(|b| b.num_rows() > 0).and_then(|b| b.column_by_name(c).cloned());
     let name = whole::table(&e.id);
     let Some(meta) = lake.cat.meta(&table_key(&name)).await? else { return Ok(None) };
@@ -3379,8 +3379,12 @@ async fn whole_holds(lake: &Lake, table: &str, e: &Expect, upto: Option<u64>, sc
     if let Some(h) = first(&kept, whole::HOLDS).filter(|_| !picks || taken == 0) {
         return Ok(h.as_boolean_opt().filter(|h| h.is_valid(0)).map(|h| h.value(0)));
     }
-    let sql = format!("SELECT (({}) IS NOT FALSE) AS {} FROM {}", e.check, whole::HOLDS, crate::write::sql_name(table));
-    let got = crate::engine::sql(&crate::query::session_for(lake, &sql, "", upto, scope).await?, &sql).await?.collect().await?;
+    // (the table under the name its rule's partial query reads, its columns as SQL names them: no session of the query's own,
+    // whose planning reads pondra.checks)
+    let Some(rows) = lake.cat.meta(&table_key(table)).await? else { return Ok(None) };
+    ctx.register_table(whole::SOURCE, crate::query::named(&ctx, crate::query::table_view(lake, &ctx, table, &rows, false, upto, scope).await?, &rows, false)?)?;
+    let sql = format!("SELECT (({}) IS NOT FALSE) AS {} FROM {}", e.check, whole::HOLDS, whole::SOURCE);
+    let got = crate::engine::sql(&ctx, &sql).await?.collect().await?;
     Ok(first(&got, whole::HOLDS).and_then(|h| h.as_boolean_opt().filter(|h| h.is_valid(0)).map(|h| h.value(0))))
 }
 

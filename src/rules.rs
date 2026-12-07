@@ -71,7 +71,7 @@ impl Table {
         if !self.expect.iter().any(|e| e.on == OnViolation::Keep) || old.iter().all(|b| b.num_rows() == 0) {
             return Ok(());
         }
-        let plans = whole::planned(&self.expect, base, &self.schema, Some(&self.planned_expect.whole))?;
+        let plans = whole::planned(&self.expect, base, &self.schema, &self.planned_expect.whole)?;
         for b in old.iter().filter(|b| b.num_rows() > 0) {
             whole::add(found, &self.expect, &plans, &fit::conform(b, &self.schema)?, true)?;
         }
@@ -449,8 +449,8 @@ pub fn expected(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, 
     }
     // (a whole-table rule adds the rows it keeps to its totals, after the row rules: `whole`)
     let wholes = match planned {
-        Some((p, schema)) => whole::planned(rules, base, schema, Some(&p.whole))?,
-        None => whole::planned(rules, base, &rows.schema(), None)?,
+        Some((p, schema)) => whole::planned(rules, base, schema, &p.whole)?,
+        None => Arc::new(vec![None; rules.len()]), // (a view's rules: rules of its rows, step 9 Q1b-3 its whole ones)
     };
     let row_rules: Vec<usize> = (0..rules.len()).filter(|&r| wholes[r].is_none()).collect();
     // (a delete marker breaks no check, as `checks` has it; a NULL marker is none)
@@ -976,6 +976,6 @@ mod tests {
         assert_eq!(code("id IN (SELECT id FROM t)").as_deref(), Some("0A000"));
         assert_eq!(code("EXISTS (SELECT 1)").as_deref(), Some("0A000"));
         assert_eq!(code("amount > 0 AND lower(code) <> 'x'"), None);
-        assert!(crate::codes::words(&not_a_row_rule("count(*) > 1").expect("refused")).contains("step 9 Q1b"));
+        assert!(crate::codes::words(&not_a_row_rule("count(*) > 1").expect("refused")).contains("goes in EXPECT"));
     }
 }
