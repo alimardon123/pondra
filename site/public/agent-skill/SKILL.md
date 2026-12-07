@@ -201,14 +201,13 @@ Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW
 | `ALTER CONNECTION` | changes a connection: ALTER CONNECTION [IF EXISTS] name SET (option = value, …) \| RESET (option, …) \| RENAME TO new_name |
 | `ALTER DATABASE` | a branch refreshed from its base, a lake in memory moved to a folder, a database's protection |
 | `ALTER INDEX` | renames an index |
-| `ALTER MATERIALIZED VIEW IF EXISTS … RENAME` | a view's new name: a materialized view keeps its own |
+| `ALTER MATERIALIZED VIEW IF EXISTS … RENAME`, `ALTER MATERIALIZED VIEW … RENAME` | renames a materialized view: its rows, state and readers go with it |
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … AFTER`, `ALTER MATERIALIZED VIEW … ALTER … AFTER`, `ALTER VIEW … ALTER COLUMN … AFTER`, `ALTER VIEW … ALTER … AFTER` | puts a view's column after another |
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … FIRST`, `ALTER MATERIALIZED VIEW … ALTER … FIRST`, `ALTER VIEW … ALTER COLUMN … FIRST`, `ALTER VIEW … ALTER … FIRST` | puts a view's column first in SQL's order |
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … RESET (`, `ALTER MATERIALIZED VIEW … ALTER … RESET (` | takes keys of what a materialized view's column means off |
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … SET (`, `ALTER MATERIALIZED VIEW … ALTER … SET (` | what a materialized view's column means: its label, synonyms, format, unit and instructions (semantic layer) |
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … SET TAG`, `ALTER MATERIALIZED VIEW … ALTER COLUMN … SET TAGS`, `ALTER MATERIALIZED VIEW … ALTER COLUMN … UNSET`, `ALTER MATERIALIZED VIEW … ALTER … SET TAG`, `ALTER MATERIALIZED VIEW … ALTER … SET TAGS`, `ALTER MATERIALIZED VIEW … ALTER … UNSET`, `ALTER MATERIALIZED VIEW … SET TAG`, `ALTER MATERIALIZED VIEW … SET TAGS`, `ALTER MATERIALIZED VIEW … UNSET` | tags a materialized view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too) |
 | `ALTER MATERIALIZED VIEW … DETACH` | a materialized view's rows stop following, and stay as a table of its name |
-| `ALTER MATERIALIZED VIEW … RENAME` | a view's new name: a materialized view keeps its own (DROP it, and CREATE it under the new one) |
 | `ALTER MATERIALIZED VIEW … RESET (` | takes keys of what a materialized view means off, or its lateness or idle |
 | `ALTER MATERIALIZED VIEW … RESUME` | a suspended view moves again |
 | `ALTER MATERIALIZED VIEW … SET (` | what a materialized view means (its label, synonyms, instructions and hierarchy: semantic layer), or how it is kept (lateness, idle) |
