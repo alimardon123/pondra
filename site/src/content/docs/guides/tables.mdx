@@ -394,7 +394,8 @@ SELECT count(*) AS n FROM journeys;
   way the rename can't rewrite (an alias named as the new name). Drop or change those first.
 
 `ALTER VIEW old_name RENAME TO new_name` renames a stored view, and takes the same `WITH (binding = …)`.
-A materialized view isn't renamed: drop it and create it again under the new name.
+`ALTER MATERIALIZED VIEW old_name RENAME TO new_name` renames a materialized view in place, as
+[Views](/pondra/guides/views/) says.
 
 ## Views
 
