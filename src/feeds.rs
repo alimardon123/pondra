@@ -39,6 +39,11 @@ pub const KEPT: crate::objects::KeptView = crate::objects::KeptView {
     },
 };
 
+/// The keys of a view's feed offsets (`p/feed:{view}:{p}`), those another feed left too: a clone's copy, or a dropped table's.
+pub(crate) async fn offsets(lake: &Lake, view: &str) -> Result<Vec<String>> {
+    Ok(lake.cat.scan_raw(&producer_key(&format!("feed:{view}:")), &producer_key(&format!("feed:{view};"))).await?.into_keys().collect())
+}
+
 /// Leader: make the view's table and its feed (`CREATE MATERIALIZED VIEW` over a topic).
 pub async fn create(lake: &Lake, name: &str, sql: &str, topic: &str, options: &std::collections::BTreeMap<String, String>) -> Result<()> {
     ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_none(), "table {name} already exists");
@@ -50,12 +55,15 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, topic: &str, options: &s
         ensure!(had == feed, "view {name} already exists, with other SQL or options");
         return Ok(());
     }
+    let offsets = offsets(lake, name).await?; // (left by another feed of this name: the new one starts over)
     // Its columns: the query planned over the topic's (no records needed).
     let schema = crate::answer::schema(&crate::kafka_client::columns())?;
     let (ctx, plan) = over(lake, &feed, datafusion::arrow::record_batch::RecordBatch::new_empty(schema)).await?;
     let columns: Vec<(String, String)> = crate::query::run_schema(&ctx, plan.logical_plan())?.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect(); // (the types as the query runs)
     let meta = { let mut entry = TableMeta::with_columns(columns); entry.publish = crate::store::default_publish(); entry.ids = true; entry.tiered = lake.visible(); entry };
-    lake.cat.commit(vec![(table_key(name), json(&meta)), (feed_key(name), json(&feed))], &[]).await
+    lake.cat.commit(vec![(table_key(name), json(&meta)), (feed_key(name), json(&feed))], &offsets).await?;
+    crate::log::forget_producers(lake, offsets.into_iter().map(|k| k[2..].to_string())); // (the log forgets the old seqs, or the new feed's first append is refused)
+    Ok(())
 }
 
 /// Every node: run this node's shards of every feed, starting and stopping them as feeds come
@@ -189,4 +197,40 @@ async fn over(lake: &Lake, feed: &Feed, batch: datafusion::arrow::record_batch::
     ctx.register_batch(HERE, batch)?;
     let df = crate::engine::sql(&ctx, &sql).await?;
     Ok((ctx, df))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A feed's offsets are its own: a view made over a topic takes the offsets another feed left under its name, and a
+    /// dropped feed leaves none.
+    #[tokio::test]
+    async fn a_new_feed_starts_without_the_offsets_another_left() {
+        crate::auth::as_node(async {
+            let lake = Lake::open(&format!("memory://feeds-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+            // (the topic by its table's name, as the front names it before the catalog sees the statement)
+            let topic = crate::ext_names::name(&crate::ext_names::Spec { urls: vec!["kafka://127.0.0.1:9/clicks".into()], format: "kafka".into(), options: Default::default() });
+            let run = |sql: String| {
+                let (lake, topic) = (lake.clone(), topic.clone());
+                async move {
+                    let named = sql.replace("'kafka://127.0.0.1:9/clicks'", &format!("\"{topic}\""));
+                    let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse(&named) else { panic!("{sql}") };
+                    for d in ds {
+                        crate::ddl::apply(&lake, d, &crate::auth::Principal::node()).await.unwrap();
+                    }
+                }
+            };
+            // (a clone's copy: prod's offsets for `clicks` and `clicks_b`, where no feed of `clicks` is yet)
+            lake.cat.commit(vec![(producer_key("feed:clicks:0"), json(&42u64)), (producer_key("feed:clicks_b:0"), json(&7u64))], &[]).await.unwrap();
+            run("CREATE MATERIALIZED VIEW clicks AS SELECT key, value FROM 'kafka://127.0.0.1:9/clicks'".into()).await;
+            assert!(lake.cat.get::<u64>(&producer_key("feed:clicks:0")).await.unwrap().is_none(), "the offset another feed left is cleared");
+            assert_eq!(lake.cat.get::<u64>(&producer_key("feed:clicks_b:0")).await.unwrap(), Some(7), "another view's offset stays");
+            lake.cat.commit(vec![(producer_key("feed:clicks:1"), json(&5u64))], &[]).await.unwrap();
+            assert_eq!(offsets(&lake, "clicks").await.unwrap(), [producer_key("feed:clicks:1")]);
+            run("DROP MATERIALIZED VIEW clicks".into()).await;
+            assert!(offsets(&lake, "clicks").await.unwrap().is_empty(), "a dropped feed leaves no offsets");
+        })
+        .await;
+    }
 }

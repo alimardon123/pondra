@@ -32281,7 +32281,7 @@ def tasks():
     from a follower; WHEN false skips a task and what follows it still runs; retries with the same
     job (what a try wrote lands once), refused while a run is under way; a timeout, on_failure and
     nothing after a failure; ALTER TASK SUSPEND and RESUME; a run's values worked out once at its claim (a scheduled
-    run's, and a retry's); EXECUTE TASK runs a suspended follower too, a scheduled run doesn't; refusals (a loop, two
+    run's, and a retry's); EXECUTE TASK runs a suspended task it names, never a suspended follower, and a scheduled run neither; refusals (a loop, two
     schedules, a missing task, DROP of a followed one, a schedule too long to count or that never comes); a graph through a leader failover, each write once."""
     lake = new_lake()
     py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python")
@@ -32437,11 +32437,15 @@ console.log("done"); await db.close();"""
     checks["a retry, and EXECUTE TASK with no values: every try of the follower sees the first task's $t, as it was claimed"] = (
         status("rnext") == "ok" and len(first_said) == 1 and len(tries_said) >= 2 and "try 1 failed" in notes.get("rnext", "")
         and all(v == first_said[0] for v in tries_said))
-    # F2: EXECUTE TASK runs the whole graph, a suspended follower too (as on a branch).
+    # F2: EXECUTE TASK runs the task it names, suspended or not; a suspended follower of a run waits until it is named.
     q("CREATE TASK sroot SCHEDULE '1 hour' AS SELECT 1")
     q("CREATE TASK snext AFTER sroot AS INSERT INTO glog VALUES ('snext', 0, NULL)")
     q("ALTER TASK snext SUSPEND")
     q("EXECUTE TASK sroot")
+    until(lambda: status("sroot"), "ok", 30)
+    time.sleep(3)
+    got["snext after sroot"] = status("snext")
+    q("EXECUTE TASK snext")
     until(lambda: status("snext"), "ok", 30)
     # A scheduled run doesn't run a suspended follower. s1 is made suspended and s2 after it, suspended, and s1 is
     # resumed last: no tick of s1 comes before s2 is suspended.
@@ -32455,8 +32459,8 @@ console.log("done"); await db.close();"""
     got["suspended follower"] = {"snext": q("SELECT count(*) AS n FROM glog WHERE task = 'snext'")[0]["n"],
                                  "s2 runs": q("SELECT count(*) AS n FROM sbeat WHERE task = 's2'")[0]["n"], "s2 status": status("s2")}
     q("ALTER TASK s1 SUSPEND")
-    checks["EXECUTE TASK runs its whole graph, a suspended follower too (once); a scheduled run doesn't run a suspended follower"] = (
-        status("snext") == "ok" and got["suspended follower"]["snext"] == 1 and got["suspended follower"]["s2 runs"] == 0
+    checks["EXECUTE TASK runs a suspended task it names, never a suspended follower; a scheduled run neither"] = (
+        got["snext after sroot"] is None and status("snext") == "ok" and got["suspended follower"]["snext"] == 1 and got["suspended follower"]["s2 runs"] == 0
         and got["suspended follower"]["s2 status"] is None)
     # Refusals.
     got["refused"] = refused = {
