@@ -2,8 +2,8 @@
 //! component model, calling the world in `wit/extension.wit`. A part is compiled once per Wasmtime release and kept on disk
 //! by its SHA-256 (`compiled`), and each call runs in a store of its own, so no call sees another's memory and a part holds
 //! nothing between batches. A part imports only the capabilities this Pondra offers (`OFFERED`: the node's log and the
-//! clock, E5); one that imports any other is refused by the import's name when it is loaded (ADR-075 §3). Arguments and
-//! answers cross as Arrow IPC.
+//! clock, E5, and requests to the hosts its grants name, step 15-4: `http`); one that imports any other is refused by the
+//! import's name when it is loaded (ADR-075 §3). Arguments and answers cross as Arrow IPC.
 use crate::codes::coded;
 use anyhow::{bail, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef};
@@ -20,11 +20,15 @@ wasmtime::component::bindgen!({ path: "wit", world: "extension" });
 /// An extension's file format as DataFusion reads and writes files (step 15-6).
 pub(crate) mod format;
 
+/// An extension's requests to the hosts its grants name (`pondra:http`, step 15-4).
+pub(crate) mod http;
+
 /// The world of an extension with table functions too (`open`, `next`, `close`): asked for only when `describe()` names one.
 mod tables {
     wasmtime::component::bindgen!({ path: "wit", world: "extension-with-tables", with: {
         "pondra:log/log": super::pondra::log::log,
         "pondra:clock/clock": super::pondra::clock::clock,
+        "pondra:http/http": super::pondra::http::http,
     } });
 }
 
@@ -33,6 +37,7 @@ mod with_statements {
     wasmtime::component::bindgen!({ path: "wit", world: "extension-with-statements", with: {
         "pondra:log/log": super::pondra::log::log,
         "pondra:clock/clock": super::pondra::clock::clock,
+        "pondra:http/http": super::pondra::http::http,
     } });
 }
 
@@ -42,6 +47,7 @@ mod with_aggregates {
     wasmtime::component::bindgen!({ path: "wit", world: "extension-with-aggregates", with: {
         "pondra:log/log": super::pondra::log::log,
         "pondra:clock/clock": super::pondra::clock::clock,
+        "pondra:http/http": super::pondra::http::http,
     } });
 }
 
@@ -51,16 +57,30 @@ mod with_formats {
     wasmtime::component::bindgen!({ path: "wit", world: "extension-with-file-formats", with: {
         "pondra:log/log": super::pondra::log::log,
         "pondra:clock/clock": super::pondra::clock::clock,
+        "pondra:http/http": super::pondra::http::http,
     } });
 }
 
 /// The capabilities this Pondra offers an extension's part, each a package versioned on its own (`wit/deps`). A part that
 /// imports any other is refused by its name (`load`); an import's `@2`, if one comes, is offered beside its `@1`.
-pub const OFFERED: [&str; 2] = ["pondra:log/log@1.0.0", "pondra:clock/clock@1.0.0"];
+pub const OFFERED: [&str; 3] = ["pondra:log/log@1.0.0", "pondra:clock/clock@1.0.0", HTTP];
 
-/// The clock: every function of a part that imports it is volatile, whatever its `describe()` says (ADR-075 §2), so a
-/// spread query never takes two nodes' times as one answer.
-const CLOCK: &str = "pondra:clock/clock@1.0.0";
+/// The clock and requests: every function of a part that imports either is volatile, whatever its `describe()` says
+/// (ADR-075 §2), so a spread query never takes two nodes' times, or two answers of a server's, as one.
+const VOLATILE: [&str; 2] = ["pondra:clock/clock@1.0.0", HTTP];
+
+/// Requests (step 15-4): a part that imports it names the hosts it reaches (`describe()`'s `network`), which its INSTALL
+/// grants (`Loaded::network`).
+const HTTP: &str = "pondra:http/http@1.0.0";
+
+/// `OFFERED` in words: `a, b and c`.
+fn offered() -> String {
+    match OFFERED.split_last() {
+        Some((last, [])) => last.to_string(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
 
 /// The lines a call may write to the node's log (`pondra:log`); past them it writes one line saying how many more it had.
 const LINES: u32 = 100;
@@ -88,7 +108,9 @@ impl Function {
 
 /// An extension's WebAssembly part, compiled and ready to call: its name and version, its functions, and the kinds of object,
 /// statements and file formats it adds (`describe()`'s `kinds`, `statements` and `file_formats`, kept in its record:
-/// `extension::Installed`).
+/// `extension::Installed`); the hosts it asks to reach (`describe()`'s `network`), and those its record grants it
+/// (`granted`), which its calls' requests may reach (none as loaded: a lake's record grants them).
+#[derive(Clone)]
 pub struct Loaded {
     pub name: String,
     pub version: String,
@@ -96,6 +118,8 @@ pub struct Loaded {
     pub kinds: Vec<crate::extension::KindAdded>,
     pub statements: Vec<crate::extension::StatementAdded>,
     pub formats: Vec<crate::ext_names::FormatAdded>,
+    pub asks: Vec<String>,
+    pub network: Arc<[String]>,
     pre: ExtensionPre<Held>,
     tables: Option<tables::ExtensionWithTablesPre<Held>>,
     said: Option<with_statements::ExtensionWithStatementsPre<Held>>,
@@ -149,8 +173,8 @@ impl Limits {
     pub fn now() -> Self { Limits { mb: crate::env::value::<usize>("PONDRA_EXTENSION_MB"), secs: crate::env::secs("PONDRA_EXTENSION_SECS").as_secs_f64() } }
 }
 
-/// What a call's store holds: its memory's limit and whether the call reached it, and for its log lines the extension's name
-/// and how many it wrote.
+/// What a call's store holds: its memory's limit and whether the call reached it, for its log lines the extension's name
+/// and how many it wrote, and for its requests the hosts its grants name and when its time ends.
 struct Held {
     max_bytes: usize,
     /// The bytes of every linear memory the call's part has grown, and of its tables' elements, together.
@@ -158,6 +182,8 @@ struct Held {
     full: bool,
     who: String,
     lines: u32,
+    network: Arc<[String]>,
+    until: crate::clock::Instant,
 }
 
 impl pondra::log::log::Host for Held {
@@ -180,6 +206,13 @@ impl pondra::log::log::Host for Held {
 
 impl pondra::clock::clock::Host for Held {
     fn now(&mut self) -> i64 { crate::log::now_us() as i64 } // (the node's clock, in microseconds since 1970)
+}
+
+impl pondra::http::http::Host for Held {
+    fn fetch(&mut self, request: pondra::http::http::Request) -> Result<pondra::http::http::Response, pondra::http::http::Error> {
+        let room = self.max_bytes.saturating_sub(self.memory);
+        http::fetch(request, http::Reach { who: self.who.clone(), network: self.network.clone(), until: self.until, room })
+    }
 }
 
 impl Drop for Held {
@@ -234,9 +267,10 @@ impl wasmtime::ResourceLimiter for Held {
     fn tables(&self) -> usize { 64 }
 }
 
-/// A store for one call of `who`'s part: nothing kept from another, its limits set.
-fn store(limits: Limits, who: &str) -> Store<Held> {
-    let mut store = Store::new(engine(), Held { max_bytes: limits.mb << 20, memory: 0, full: false, who: who.to_string(), lines: 0 });
+/// A store for one call of `who`'s part: nothing kept from another, its limits set, its requests reaching `network`.
+fn store(limits: Limits, who: &str, network: &Arc<[String]>) -> Store<Held> {
+    let until = crate::clock::now() + std::time::Duration::from_secs_f64(limits.secs);
+    let mut store = Store::new(engine(), Held { max_bytes: limits.mb << 20, memory: 0, full: false, who: who.to_string(), lines: 0, network: network.clone(), until });
     store.limiter(|held| held);
     store.set_epoch_deadline(ticks(limits.secs));
     store
@@ -295,27 +329,30 @@ fn compiled(bytes: &[u8], sha256: &str) -> Result<Component> {
 
 /// Loads a part from its bytes: compiled (or read from the cache), linked against what this Pondra offers (`OFFERED`), and
 /// asked what it has. A part that imports anything else is refused by the import's name and this Pondra's version (`needs
-/// pondra:http/http@1.0.0, which Pondra 1.2.0 doesn't offer …`, 0A000: the caller names the extension); one whose `describe()` can't be read is
+/// pondra:secret/secret@1.0.0, which Pondra 1.2.0 doesn't offer …`, 0A000: the caller names the extension); one whose `describe()` can't be read is
 /// refused saying why. Every function of a part that imports the clock is volatile.
 pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
     let component = compiled(bytes, sha256)?;
     let imports: Vec<String> = component.component_type().imports(engine()).map(|(import, _)| import.to_string()).collect();
     if let Some(missing) = imports.iter().find(|i| !OFFERED.contains(&i.as_str())) {
-        return Err(coded("0A000", format!("needs {missing}, which Pondra {} doesn't offer (it offers {})", env!("CARGO_PKG_VERSION"), OFFERED.join(" and "))));
+        return Err(coded("0A000", format!("needs {missing}, which Pondra {} doesn't offer (it offers {})", env!("CARGO_PKG_VERSION"), offered())));
     }
     let mut linker: Linker<Held> = Linker::new(engine());
     Extension::add_to_linker::<Held, wasmtime::component::HasSelf<Held>>(&mut linker, |held| held)?;
     let instance_pre = linker.instantiate_pre(&component)?;
     let pre = ExtensionPre::new(instance_pre.clone())?;
     let limits = Limits::now();
-    let mut store = store(limits, "(loading)");
+    let mut store = store(limits, "(loading)", &Arc::from([]));
     let said = match pre.instantiate(&mut store).and_then(|i| i.call_describe(&mut store)) {
         Ok(said) => said,
         Err(e) => return Err(stopped(&store, limits, "the extension", "describe()", e)),
     };
-    let Said { name, version, mut functions, kinds, statements, formats } = described(&said)?;
-    if imports.iter().any(|i| i == CLOCK) {
+    let Said { name, version, mut functions, kinds, statements, formats, asks } = described(&said)?;
+    if imports.iter().any(|i| VOLATILE.contains(&i.as_str())) {
         functions.iter_mut().for_each(|f| f.volatile = true);
+    }
+    if !asks.is_empty() && !imports.iter().any(|i| i == HTTP) {
+        return Err(coded("22023", format!("{name}'s describe() names hosts it reaches (\"network\": {}), but it doesn't import {HTTP}", asks.join(", "))));
     }
     let tables = match functions.iter().filter(|f| f.is_table()).map(|f| f.name.as_str()).collect::<Vec<_>>() {
         none if none.is_empty() => None,
@@ -341,7 +378,7 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
             coded("22023", format!("{name}'s describe() names file formats ({}), but it doesn't export infer, read-open, read-chunk, read-close, write-open, write-batch and write-finish: {e:#}", named.join(", ")))
         })?),
     };
-    Ok(Loaded { name, version, functions, kinds, statements, formats, pre, tables, said, folds, files })
+    Ok(Loaded { name, version, functions, kinds, statements, formats, asks, network: Arc::from([]), pre, tables, said, folds, files })
 }
 
 /// What `describe()` says.
@@ -352,6 +389,7 @@ struct Said {
     kinds: Vec<crate::extension::KindAdded>,
     statements: Vec<crate::extension::StatementAdded>,
     formats: Vec<crate::ext_names::FormatAdded>,
+    asks: Vec<String>,
 }
 
 /// `describe()`'s JSON: the name, version and functions, each type Arrow's as written (`Int64`, `Utf8`), and the kinds of
@@ -415,10 +453,22 @@ fn described(json: &str) -> Result<Said> {
         }
         formats.push(crate::ext_names::FormatAdded { name, suffixes, options, about: d["about"].as_str().unwrap_or_default().to_string() });
     }
-    Ok(Said { name: text(&v, "name")?, version: text(&v, "version")?, functions, kinds, statements, formats })
+    // (the hosts its requests reach, which its INSTALL must grant: step 15-4)
+    let mut asks = vec![];
+    for h in v["network"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let host = h.as_str().map(str::to_ascii_lowercase).unwrap_or_default();
+        if !crate::extension::host_ok(&host) {
+            return Err(coded("22023", format!("describe()'s \"network\" names {h}: a host is a name or an address, with :port when it isn't HTTPS's own")));
+        }
+        asks.push(host);
+    }
+    Ok(Said { name: text(&v, "name")?, version: text(&v, "version")?, functions, kinds, statements, formats, asks })
 }
 
 impl Loaded {
+    /// This part, its calls' requests reaching `network`: the hosts a lake's record of it grants (`extension::part`).
+    pub fn granted(&self, network: &[String]) -> Loaded { Loaded { network: Arc::from(network), ..self.clone() } }
+
     /// Calls `function` over `columns`, one per argument, cast to the types `describe()` gave: its one column of answers, as
     /// many as the rows. The function's own error, a trap or an answer of the wrong type or length fails the call with its
     /// words.
@@ -428,7 +478,7 @@ impl Loaded {
     pub fn call_with(&self, function: &str, columns: &[ArrayRef], rows: usize, limits: Limits) -> Result<ArrayRef> {
         let f = self.functions.iter().find(|f| f.name == function && !f.is_aggregate()).with_context(|| format!("{} has no function {function}", self.name))?;
         let batch = arguments(f, columns, rows)?;
-        let mut store = store(limits, &self.name);
+        let mut store = store(limits, &self.name, &self.network);
         let out = match self.pre.instantiate(&mut store).and_then(|i| i.call_call(&mut store, function, &batch)) {
             Ok(out) => out,
             Err(e) => return Err(stopped(&store, limits, &self.name, function, e)),
@@ -501,7 +551,7 @@ impl Loaded {
         let mut on = match kept.take() {
             Some(on) if on.limits.mb == limits.mb && on.limits.secs == limits.secs => on,
             _ => {
-                let mut store = store(limits, &self.name);
+                let mut store = store(limits, &self.name, &self.network);
                 match pre.instantiate(&mut store) {
                     Ok(instance) => Folding { store, instance, limits },
                     Err(e) => return Err(stopped(&store, limits, &self.name, function, e)),
@@ -537,7 +587,7 @@ impl Loaded {
     /// error is the statement's refusal in its words (38000); a trap or a runaway fails as a function's call does.
     pub fn statement(&self, words: &str, text: &str, limits: Limits) -> Result<serde_json::Value> {
         let pre = self.said.as_ref().filter(|_| self.statements.iter().any(|s| s.words.join(" ") == words)).with_context(|| format!("{} has no statement {words}", self.name))?;
-        let mut store = store(limits, &self.name);
+        let mut store = store(limits, &self.name, &self.network);
         let out = match pre.instantiate(&mut store).and_then(|i| i.call_statement(&mut store, words, text)) {
             Ok(out) => out,
             Err(e) => return Err(stopped(&store, limits, &self.name, words, e)),
@@ -552,7 +602,7 @@ impl Loaded {
     pub fn rows(&self, function: &str, values: &[ArrayRef], limits: Limits) -> Result<Rows> {
         let f = self.functions.iter().find(|f| f.name == function && f.is_table()).with_context(|| format!("{} has no table function {function}", self.name))?;
         let pre = self.tables.as_ref().with_context(|| format!("{} has no table function {function}", self.name))?;
-        let (bytes, mut store) = (arguments(f, values, 1)?, store(limits, &self.name));
+        let (bytes, mut store) = (arguments(f, values, 1)?, store(limits, &self.name, &self.network));
         let opened = pre.instantiate(&mut store).and_then(|i| Ok((i.call_open(&mut store, function, &bytes)?, i)));
         let (handle, instance) = match opened {
             Ok((handle, instance)) => (handle.map_err(|said| coded("38000", format!("{}'s {function}: {said}", self.name)))?, instance),
@@ -578,7 +628,7 @@ impl Loaded {
     /// extension's own error is 38000 in its words, and columns Pondra can't read fail the call.
     pub fn infer(&self, format: &str, head: &[u8], options: &str, limits: Limits) -> Result<Schema> {
         let pre = self.format(format)?;
-        let mut store = store(limits, &self.name);
+        let mut store = store(limits, &self.name, &self.network);
         let out = match pre.instantiate(&mut store).and_then(|i| i.call_infer(&mut store, format, head, options)) {
             Ok(out) => out,
             Err(e) => return Err(stopped(&store, limits, &self.name, format, e)),
@@ -602,7 +652,7 @@ impl Loaded {
     /// `limits`: its memory for the whole file, its time for each piece.
     pub fn read(&self, format: &str, schema: Arc<Schema>, options: &str, limits: Limits) -> Result<Reading> {
         let pre = self.format(format)?;
-        let mut store = store(limits, &self.name);
+        let mut store = store(limits, &self.name, &self.network);
         let opened = pre.instantiate(&mut store).and_then(|i| Ok((i.call_read_open(&mut store, format, &columns_json(&schema), options)?, i)));
         let (handle, instance) = match opened {
             Ok((handle, instance)) => (handle.map_err(|said| coded("38000", format!("{}'s {format}: {said}", self.name)))?, instance),
@@ -616,7 +666,7 @@ impl Loaded {
     /// within `limits` as a read is.
     pub fn write(&self, format: &str, schema: Arc<Schema>, options: &str, limits: Limits) -> Result<Writing> {
         let pre = self.format(format)?;
-        let mut store = store(limits, &self.name);
+        let mut store = store(limits, &self.name, &self.network);
         let opened = pre.instantiate(&mut store).and_then(|i| Ok((i.call_write_open(&mut store, format, &columns_json(&schema), options)?, i)));
         let (handle, instance) = match opened {
             Ok((handle, instance)) => (handle.map_err(|said| coded("38000", format!("{}'s {format}: {said}", self.name)))?, instance),
@@ -882,7 +932,7 @@ mod tests {
     #[test]
     fn tables_grow_in_the_calls_bytes() {
         use wasmtime::ResourceLimiter;
-        let mut held = Held { max_bytes: 4 << 20, memory: 0, full: false, who: "t".into(), lines: 0 };
+        let mut held = Held { max_bytes: 4 << 20, memory: 0, full: false, who: "t".into(), lines: 0, network: Arc::from([]), until: crate::clock::now() };
         assert!(held.memory_growing(0, 1 << 20, None).unwrap());
         assert!(held.table_growing(0, 1 << 18, None).unwrap(), "2 MB of elements beside 1 MB of memory");
         assert_eq!(held.memory, (1 << 20) + (1 << 18) * size_of::<usize>());
@@ -916,8 +966,9 @@ mod tests {
     /// `tests/extensions/clocked`, built by tools/extension_fixture.sh: the capabilities 1.0 offers, the clock and the log.
     const CLOCKED: &[u8] = include_bytes!("../tests/fixtures/extensions/clocked-0.1.wasm");
 
-    /// `tests/extensions/needs-http.wat`: a part that needs a capability 1.0 doesn't offer, as one built for a later Pondra may.
-    const NEEDS_HTTP: &[u8] = include_bytes!("../tests/fixtures/extensions/needs-http.wasm");
+    /// `tests/extensions/needs-secret.wat`: a part that needs a capability this Pondra doesn't offer, as one built for a later
+    /// Pondra may.
+    const NEEDS_SECRET: &[u8] = include_bytes!("../tests/fixtures/extensions/needs-secret.wasm");
 
     fn said() -> Vec<String> { SAID.with(|s| std::mem::take(&mut *s.borrow_mut())) }
 
@@ -943,8 +994,103 @@ mod tests {
         assert_eq!((lines.len(), lines[99].as_str()), (101, "extension clocked: debug: line 99"));
         assert_eq!(lines[100], "extension clocked: 50 more lines not written (a call writes at most 100)");
         assert!(!words().functions[0].volatile, "a part without the clock keeps describe()'s word");
-        let e = load(NEEDS_HTTP, "needs-http-test").unwrap_err();
-        assert_eq!((crate::codes::of(&e), e.to_string().as_str()), ("0A000", format!("needs pondra:http/http@1.0.0, which Pondra {} doesn't offer (it offers pondra:log/log@1.0.0 and pondra:clock/clock@1.0.0)", env!("CARGO_PKG_VERSION")).as_str()));
+        let e = load(NEEDS_SECRET, "needs-secret-test").unwrap_err();
+        assert_eq!((crate::codes::of(&e), e.to_string().as_str()), ("0A000", format!("needs pondra:secret/secret@1.0.0, which Pondra {} doesn't offer (it offers pondra:log/log@1.0.0, pondra:clock/clock@1.0.0 and pondra:http/http@1.0.0)", env!("CARGO_PKG_VERSION")).as_str()));
+    }
+
+    /// `tests/extensions/fetched`, built by tools/extension_fixture.sh: requests (`pondra:http`, step 15-4).
+    const FETCHED: &[u8] = include_bytes!("../tests/fixtures/extensions/fetched-0.1.wasm");
+
+    /// A server on this machine for `fetched`'s requests, each answered by its path: `/hello` says hi, `/away` is sent on to
+    /// `/hello`, `/elsewhere` to the same server by another name, `/big` says it has a gigabyte, `/slow` answers after 3 s,
+    /// and `/echo` says the request's method, its `x-said` header and its body. Its port.
+    fn server() -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let (mut got, mut b) = (Vec::new(), [0u8; 4096]);
+                    let end = loop {
+                        match s.read(&mut b) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => got.extend_from_slice(&b[..n]),
+                        }
+                        if let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+                    let header = |name: &str| head.lines().find_map(|l| l.strip_prefix(&format!("{name}: ")).map(str::to_string)).unwrap_or_default();
+                    let length: usize = header("content-length").parse().unwrap_or(0);
+                    while got.len() < end + length {
+                        match s.read(&mut b) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => got.extend_from_slice(&b[..n]),
+                        }
+                    }
+                    let (method, path) = head.split_once(' ').map(|(m, rest)| (m.to_uppercase(), rest.split(' ').next().unwrap_or("").to_string())).unwrap_or_default();
+                    let (status, extra, body) = match path.as_str() {
+                        "/hello" => ("200 OK", String::new(), "hi".to_string()),
+                        "/away" => ("302 Found", "location: /hello\r\n".to_string(), String::new()),
+                        "/elsewhere" => ("302 Found", format!("location: http://localhost:{port}/hello\r\n"), String::new()),
+                        "/big" => {
+                            let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000000000\r\n\r\n");
+                            return;
+                        }
+                        "/slow" => {
+                            std::thread::sleep(std::time::Duration::from_secs(3));
+                            ("200 OK", String::new(), "late".to_string())
+                        }
+                        "/echo" => ("200 OK", String::new(), format!("{method} {} {}", header("x-said"), String::from_utf8_lossy(&got[end..]))),
+                        _ => ("404 Not Found", String::new(), String::new()),
+                    };
+                    let _ = write!(s, "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n{extra}\r\n{body}", body.len());
+                });
+            }
+        });
+        port
+    }
+
+    /// An extension's requests (step 15-4): a part that imports `http` names the hosts it reaches, and its functions are
+    /// volatile. As loaded it reaches no host; granted one, it reaches that host alone, a redirect there followed (a POST's
+    /// as a GET) and one elsewhere answered as it came; an answer bigger than its memory, or later than its time, isn't one.
+    /// A build sends only HTTPS, and only to public addresses (here, in a test, a server on this machine over plain HTTP).
+    #[test]
+    fn requests_reach_only_the_hosts_granted_within_the_calls_limits() {
+        use datafusion::arrow::array::AsArray;
+        let port = server();
+        let f = load(FETCHED, "fetched-test").unwrap();
+        assert!(f.functions.iter().all(|f| f.volatile), "requests make each volatile: {:?}", f.functions);
+        assert_eq!(f.asks, ["example.com"], "the hosts its describe() names");
+        let at = format!("127.0.0.1:{port}");
+        let g = f.granted(std::slice::from_ref(&at));
+        let ask = |part: &Loaded, function: &str, args: &[&str], limits: Limits| -> Result<String> {
+            let columns: Vec<ArrayRef> = args.iter().map(|a| Arc::new(StringArray::from(vec![*a])) as ArrayRef).collect();
+            Ok(part.call_with(function, &columns, 1, limits)?.as_string::<i32>().value(0).to_string())
+        };
+        let get = |part: &Loaded, url: &str| ask(part, "fetched", &[url], Limits::now()).unwrap();
+        let url = |path: &str| format!("http://{at}{path}");
+        http::LOOPBACK.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(get(&g, &url("/hello")), "200 hi");
+        assert_eq!(get(&g, &url("/away")), "200 hi", "a redirect to a granted host is followed");
+        assert_eq!(get(&g, &url("/elsewhere")), "302 ", "one to a host no grant names is the answer, as it came");
+        assert_eq!(ask(&g, "posted", &[&url("/echo"), "the body"], Limits::now()).unwrap(), "200 POST posted the body");
+        assert_eq!(ask(&g, "posted", &[&url("/away"), "the body"], Limits::now()).unwrap(), "200 hi", "a POST sent on by a 302 goes on as a GET");
+        let big = get(&g, &url("/big"));
+        let room: u64 = big.strip_prefix("error: too big: ").and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{big}"));
+        assert!((200 << 20..=256 << 20).contains(&room), "a gigabyte is past its memory's room, about 256 MB: {big}");
+        let late = ask(&g, "fetched", &[&url("/slow")], Limits { mb: 256, secs: 1.0 }).unwrap();
+        assert_eq!(late, "error: timed out", "a request has what is left of its call's time, less a tenth the call keeps to answer without it");
+        assert_eq!(get(&f, &url("/hello")), format!("error: not granted: fetched may reach no host, not {at}: an admin grants it with INSTALL fetched FROM '…' WITH (network = '{at}')"));
+        http::LOOPBACK.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(get(&g, &url("/hello")), format!("error: refused: http://{at}/hello: an extension's requests are https:// only"));
+        let private = get(&g, &format!("https://{at}/hello"));
+        assert!(private.starts_with("error: refused: ") && private.contains("isn't a public address"), "{private}");
+        let other = f.granted(&["example.com".to_string()]);
+        assert!(get(&other, "https://example.org/").starts_with("error: not granted: fetched may reach example.com, not example.org"));
+        assert!(get(&other, "https://example.com:8443/").contains("not example.com:8443"), "a port that isn't HTTPS's own is granted on its own");
     }
 
     /// `extensions/hello`, written with the kit (`extensions/kit`, E4): its functions over plain Rust values.

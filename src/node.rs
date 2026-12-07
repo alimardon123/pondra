@@ -2648,6 +2648,90 @@ mod tests {
         .await
     }
 
+    /// A view and a materialized view replace each other in place (M15): a reader of the name reads the new object, its
+    /// comment, column label, key fact and grant stay, an index on a materialized view goes when it is a view, and what
+    /// can't be kept refuses (a follower, a question, a name taken without OR REPLACE), a failed replace puts the view back.
+    #[tokio::test]
+    async fn a_view_and_a_materialized_view_replace_each_other_in_place() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let write = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await }
+            };
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
+                    anyhow::Ok(crate::statement::whole(ran).await?.rows)
+                }
+            };
+            let is_view = |app: &crate::app::App| {
+                let lake = app.lake.clone();
+                async move { lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key("v")).await.unwrap().is_some() }
+            };
+            let is_mv = |app: &crate::app::App| {
+                let lake = app.lake.clone();
+                async move { lake.cat.get::<crate::views::View>(&crate::views::view_key("v")).await.unwrap().is_some() }
+            };
+            write("CREATE TABLE t (id BIGINT, n BIGINT)").await.unwrap();
+            write("INSERT INTO t VALUES (1, 10), (2, 20)").await.unwrap();
+            write("CREATE ROLE r").await.unwrap();
+            run("CREATE VIEW v AS SELECT id, n FROM t").await.unwrap();
+            run("COMMENT ON VIEW v IS 'the view'").await.unwrap();
+            run("ALTER VIEW v ALTER COLUMN n SET (label = 'Count')").await.unwrap();
+            run("ALTER VIEW v ADD CONSTRAINT v_pkey PRIMARY KEY (id) NOT ENFORCED").await.unwrap();
+            run("GRANT SELECT ON v TO r").await.unwrap();
+            run("CREATE VIEW w AS SELECT * FROM v").await.unwrap();
+
+            // (a query that doesn't plan: the view is put back)
+            assert!(run("CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT nope FROM t").await.is_err());
+            assert!(is_view(&app).await && !is_mv(&app).await, "refused: still the view");
+
+            run("CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT id, n FROM t").await.unwrap();
+            assert!(is_mv(&app).await && !is_view(&app).await);
+            assert_eq!(texts(run("SELECT n FROM w ORDER BY id").await.unwrap()), ["10", "20"]);
+            assert!(app.lake.cat.get::<String>(&crate::objects::comment_key("relation", "v")).await.unwrap().is_some_and(|c| c == "the view"));
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("v")).await.unwrap().unwrap();
+            assert!(meta.output_about("n").is_some_and(|a| a.get("label") == Some(&serde_json::json!("Count"))), "its column's label");
+            assert!(crate::facts::key_facts_in(&app.lake, "v").await.unwrap().is_some_and(|f| !f.is_empty()), "its key fact");
+            assert_eq!(texts(run("SELECT on_name FROM pondra.grants WHERE grantee = 'r'").await.unwrap()), ["v"], "r's grant on it");
+
+            // (a materialized view made from v's name follows it: its replace refuses, and v stays)
+            run("CREATE MATERIALIZED VIEW m2 AS SELECT * FROM v").await.unwrap();
+            let e = run("CREATE OR REPLACE VIEW v AS SELECT id, n FROM t").await.expect_err("a follower refuses the replace");
+            assert_eq!(crate::codes::of(&e), "2BP01");
+            assert!(format!("{e:#}").contains("m2"), "{e:#}");
+            assert!(is_mv(&app).await, "still the materialized view");
+            run("DROP MATERIALIZED VIEW m2").await.unwrap();
+
+            // (an index on the materialized view goes when it is a view again)
+            run("CREATE INDEX v_id ON v (id)").await.unwrap();
+            run("CREATE OR REPLACE VIEW v AS SELECT id, n FROM t").await.unwrap();
+            assert!(is_view(&app).await && !is_mv(&app).await);
+            assert_eq!(texts(run("SELECT n FROM w ORDER BY id").await.unwrap()), ["10", "20"]);
+            assert!(app.lake.cat.get::<String>(&crate::objects::comment_key("relation", "v")).await.unwrap().is_some_and(|c| c == "the view"));
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("v")).await.unwrap();
+            assert!(meta.is_none(), "a view has no table's entry");
+            assert!(app.lake.cat.get::<serde_json::Value>(&crate::index::key("v_id")).await.unwrap().is_none(), "the index is gone");
+            assert_eq!(texts(run("SELECT on_name FROM pondra.grants WHERE grantee = 'r'").await.unwrap()), ["v"], "r's grant still there");
+
+            // (a name taken by a view refuses a plain MATERIALIZED VIEW, and a question refuses the replace to one)
+            let e = run("CREATE MATERIALIZED VIEW v AS SELECT id, n FROM t").await.expect_err("taken by a view");
+            assert_eq!(crate::codes::of(&e), "42P07");
+            run("CREATE VIEW vq AS SELECT id, n, sum(n) AS MEASURE total FROM t").await.unwrap();
+            run("ALTER VIEW vq ADD QUESTION how_many 'How many?' AS SELECT MEASURE(total) FROM vq").await.unwrap();
+            let e = run("CREATE OR REPLACE MATERIALIZED VIEW vq AS SELECT id, n FROM t").await.expect_err("a question only a view keeps");
+            assert_eq!(crate::codes::of(&e), "0A000");
+            assert!(format!("{e:#}").contains("only a view keeps"), "{e:#}");
+            marks.abort();
+        })
+        .await
+    }
+
     /// A RENAME or a DROP of a column carries the grants on it (`users::columns_followed`): a column list takes the new name,
     /// a row filter reads it, a stale name in a list leaves, a DROP that a row filter reads refuses until it is revoked, and a
     /// transaction's RENAME of a column a grant names refuses.

@@ -19,6 +19,10 @@ pub enum Policy {
     /// public addresses only, each name checked as it resolves and each redirect as it comes, and never a proxy, which
     /// would resolve the names itself past that check (audit 10-30 M8).
     Public,
+    /// A host an installed extension's grant names (`pondra:http`, step 15-4): public addresses only and never a proxy, as
+    /// `Public`'s, and every redirect handed back unfollowed, for the call to follow only to a host its grants name too
+    /// (`wasm::http`).
+    Granted,
     /// A child or the node on this machine: plain HTTP, no proxy (it couldn't reach this machine) and no outside
     /// certificates (a minimal image has none).
     Local,
@@ -138,13 +142,14 @@ pub fn timeout(req: reqwest::RequestBuilder, limit: std::time::Duration) -> reqw
 #[derive(Default)]
 pub struct Clients {
     public: OnceLock<reqwest::Client>,
+    granted: OnceLock<reqwest::Client>,
     local: OnceLock<reqwest::Client>,
     endpoint: OnceLock<reqwest::Client>,
     origin: OnceLock<reqwest::Client>,
 }
 
 impl Clients {
-    pub const fn new() -> Clients { Clients { public: OnceLock::new(), local: OnceLock::new(), endpoint: OnceLock::new(), origin: OnceLock::new() } }
+    pub const fn new() -> Clients { Clients { public: OnceLock::new(), granted: OnceLock::new(), local: OnceLock::new(), endpoint: OnceLock::new(), origin: OnceLock::new() } }
 }
 
 impl Net for Clients {
@@ -153,6 +158,10 @@ impl Net for Clients {
         let made = |b: reqwest::ClientBuilder| b.build().expect("an HTTP client");
         match policy {
             Policy::Public => self.public.get_or_init(|| made(guarded(reqwest::Client::builder()))),
+            Policy::Granted => self.granted.get_or_init(|| {
+                let agent = concat!("pondra/", env!("CARGO_PKG_VERSION"), " (an extension's request)");
+                made(guarded(reqwest::Client::builder()).redirect(reqwest::redirect::Policy::none()).https_only(true).user_agent(agent))
+            }),
             Policy::Local => self.local.get_or_init(|| made(reqwest::Client::builder().no_proxy().tls_certs_only([]))),
             Policy::Endpoint { origin_only: true } => self.origin.get_or_init(|| made(reqwest::Client::builder().redirect(same_origin()))),
             Policy::Endpoint { origin_only: false } | Policy::Cluster => self.endpoint.get_or_init(|| reqwest::Client::builder().build().unwrap_or_default()),
