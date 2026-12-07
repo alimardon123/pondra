@@ -78,11 +78,6 @@ async fn worked<T: Send + 'static>(busy: crate::node_state::Busy, depth: usize, 
     impl Drop for Stop {
         fn drop(&mut self) {
             let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-            if crate::env::is_set("PONDRA_TMP_WATCHLOG") {
-                if let Some(r) = running.get(&self.0) {
-                    eprintln!("TMPSTOP t={} drop id={} stopped={} holders={} rss={}", crate::oom::tmp_t(), self.0, r.stopped, r.holders(), crate::machine::process().resident().unwrap_or(0) >> 20);
-                }
-            }
             match running.get_mut(&self.0) {
                 // (stopped, its tasks end at their next poll, and until then they may still grow the node: their
                 // last polls took the node over its line again after the stop, and the watch stopped the cheap
@@ -159,13 +154,6 @@ pub(crate) fn running() -> bool {
 /// blocking closure runs to its end). Only the watch's loop calls it, at each look.
 pub(crate) fn stopping() -> bool {
     let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-    if crate::env::is_set("PONDRA_TMP_WATCHLOG") {
-        for (id, r) in running.iter() {
-            if r.left.is_some() && !(r.spawned() && r.left.is_some_and(|at| at.elapsed() < crate::oom::HOLD)) {
-                eprintln!("TMPLEFT t={} id={id} holders={} rss={}", crate::oom::tmp_t(), r.holders(), crate::machine::process().resident().unwrap_or(0) >> 20);
-            }
-        }
-    }
     running.retain(|_, r| r.left.is_none_or(|at| r.spawned() && at.elapsed() < crate::oom::HOLD));
     running.values().any(|r| r.stopped)
 }

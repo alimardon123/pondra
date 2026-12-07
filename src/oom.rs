@@ -36,11 +36,41 @@ pub(crate) const PAGE_OOM: &str = "out of memory: the page was nearly out of mem
 /// would be for memory the first one already let go. Once under the line, nothing holds.
 pub(crate) const HOLD: Duration = Duration::from_secs(10);
 
-/// How long the watch goes on handing freed pages back (`purge`) after a stopped request last wound down: its tasks'
-/// last drops free its memory after it has left (`panics::stopping`), and those pages would stay resident for seconds,
-/// which the next query would be stopped for. (A stopped `array_agg` left 606 MB of them with the node idle, 0.5 s on:
-/// harness `hot`, 12-01.)
+/// How long the watch goes on handing freed pages back (`purge`) after a stop, and after a stopped request last wound
+/// down: its tasks' last drops free its memory after it has left (`panics::stopping`), and those pages would stay
+/// resident for seconds, which the next query would be stopped for. (A stopped `array_agg` left 606 MB of them with the
+/// node idle, 0.5 s on: harness `hot`, 12-01.)
 const SETTLE: Duration = Duration::from_secs(1);
+
+/// The watch's stops, between its looks: when it last stopped a query, and since when it hands freed pages back.
+#[derive(Clone, Copy, Default)]
+struct Stops {
+    /// When the last stop was made: it holds the watch while the node stays over its line (`pending`).
+    last: Option<Instant>,
+    /// The last stop, or the last look that found a stopped request still winding down: the watch purges for [`SETTLE`]
+    /// after it.
+    wound: Option<Instant>,
+}
+
+impl Stops {
+    /// A query stopped now. Its memory starts going back now, so the purges start now too: its tasks may all end
+    /// before the next look finds it winding down. (Harness `hot` on CI, 12-06: they ended within 21 ms, freeing 815 MB
+    /// the node still held; it read 982 MB, under its 1 GB line, so nothing held the watch or kept it purging, and it
+    /// went idle for 30 s with those pages. 16 of 308 runs held 273-634 MB of them half a second after the answer.)
+    fn stopped(&mut self, now: Instant) {
+        self.last = Some(now);
+        self.wound = Some(now);
+    }
+
+    /// Does the watch hand freed pages back at a look now, `winding` when a stopped request is still winding down
+    /// (`panics::stopping`): while one is, and for [`SETTLE`] after it last was or after the last stop.
+    fn settling(&mut self, winding: bool, now: Instant) -> bool {
+        if winding {
+            self.wound = Some(now);
+        }
+        self.wound.is_some_and(|at| now.duration_since(at) < SETTLE)
+    }
+}
 
 /// How long a request must have run to be stopped: one that has only just started did not grow the
 /// memory the watch sees, and its own cost is still arriving. (A second let `array_agg` of 30M values
@@ -221,12 +251,6 @@ pub(crate) fn trace() {
     let _ = datafusion::common::runtime::set_join_set_tracer(&TRACER);
 }
 
-/// TEMP: ms since the process's first call (the watch's start).
-pub(crate) fn tmp_t() -> u128 {
-    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    T0.get_or_init(Instant::now).elapsed().as_millis()
-}
-
 /// The watch's loop (`start`).
 fn watch() {
     let Some(trim) = trim_line() else { return };
@@ -236,12 +260,8 @@ fn watch() {
     let line = line(); // (None when it is off: the watch then only gives the caches back)
     WATCH.watching.store(true, Relaxed);
     crate::spawns::alone(async move {
-        let mut last_stop = None; // when the last stop was made: it holds the watch (`pending`)
+        let mut stops = Stops::default();
         let mut said = false; // the line for this stretch over the line, said once
-        let mut wound = None; // when a stopped request was last seen winding down: the watch purges for SETTLE after it
-        let tmp_on = crate::env::is_set("PONDRA_TMP_WATCHLOG");
-        let _ = tmp_t();
-        let mut tmp_stop: Option<Instant> = None;
         loop {
             let mut settling = false; // (a stop this watch made still holds, or its request is still ending)
             let resident = crate::machine::process().resident().unwrap_or(0);
@@ -267,15 +287,8 @@ fn watch() {
             if let Some(line) = line {
                 // (a request stopped and not gone yet is still letting its memory go: no other is stopped for that memory)
                 let winding = crate::panics::stopping();
-                if winding {
-                    wound = Some(now);
-                }
-                let after = wound.is_some_and(|at| now.duration_since(at) < SETTLE); // (winding, or just done)
-                let tmp_log = tmp_on && (winding || after || last_stop.is_some() || tmp_stop.is_some_and(|at| at.elapsed() < Duration::from_secs(3)));
-                let tmp_free = || crate::metrics::allocator().into_iter().find(|(k, _)| *k == "free").map_or(0, |(_, v)| v >> 20);
-                let (tmp_before, tmp_felt, tmp_pending) = if tmp_log { (tmp_free(), felt, pending(last_stop, felt, line, now)) } else { (0, 0, false) };
-                let tmp_purge_at = Instant::now();
-                if pending(last_stop, felt, line, now) || after {
+                let after = stops.settling(winding, now); // (winding, or just stopped or done)
+                if pending(stops.last, felt, line, now) || after {
                     // A stopped query's memory goes back to the allocator as its tasks drop, and from there to the system
                     // over ten seconds: handed back now, the node is under its line again before the next query comes
                     // (stopped median, then string_agg at once: killed with the stop's memory still resident, B50 10-31).
@@ -284,31 +297,25 @@ fn watch() {
                     WATCH.seen.store(felt, Relaxed);
                     crate::panics::note(felt);
                 }
-                if tmp_log {
-                    eprintln!("TMPWATCH t={} winding={winding} after={after} pending={tmp_pending} running={} rss={}->{} free={}->{} purge_us={} wound_ago={:?}",
-                        tmp_t(), crate::panics::running(), tmp_felt >> 20, felt >> 20, tmp_before, tmp_free(), tmp_purge_at.elapsed().as_micros(), wound.map(|w: Instant| now.duration_since(w).as_millis()));
-                }
                 if felt < line {
                     said = false;
                     // (under the line, the stop's memory has gone: a query that passes it now grew it, and is stopped,
                     // though the stop was under ten seconds ago; held, the next heavy query was killed, B50 10-31)
-                    last_stop = None;
+                    stops.last = None;
                 }
-                if due(last_stop, felt, line, now) {
+                if due(stops.last, felt, line, now) {
                     let mb = |bytes: usize| bytes >> 20;
                     if let Some(first) = crate::panics::stop_one(now, line / 10) {
                         let again = if first { "'s first try (it runs again frugally)" } else { "" };
                         eprintln!("stopped a query{again}: the node held {} MB, its line {} MB (PONDRA_MEMORY_MAX_GB)", mb(felt), mb(line));
-                        if tmp_on { eprintln!("TMPSTOPPED t={}", tmp_t()); }
-                        tmp_stop = Some(now);
-                        last_stop = Some(now);
+                        stops.stopped(now);
                     } else if !winding && !std::mem::replace(&mut said, true) {
                         // (nothing to stop yet: a request old enough that grew the node is stopped at a later look,
                         // so no hold starts here; the line is said once per stretch over the line)
                         eprintln!("the node holds {} MB, past its line {} MB, and no query grew it", mb(felt), mb(line));
                     }
                 }
-                settling = after || last_stop.is_some();
+                settling = after || stops.last.is_some();
             }
             // The wait: as often as the trim and the stop need while a request runs (a plain sleep, since a wake on every
             // request would look on every statement); otherwise until a request starts, a lake opens, the hot columns
@@ -317,12 +324,9 @@ fn watch() {
             // catalog's blocks are never empty, and keep what they hold: counted, an idle node looked every 2 s.)
             match line {
                 // (and for SETTLE after a stopped request leaves, though none runs: its last frees are purged)
-                Some(line) if crate::panics::running() || wound.is_some_and(|at| at.elapsed() < SETTLE) => tokio::time::sleep(every(felt, trim, line, settling)).await,
+                Some(line) if crate::panics::running() || stops.wound.is_some_and(|at| at.elapsed() < SETTLE) => tokio::time::sleep(every(felt, trim, line, settling)).await,
                 _ => {
                     let timer = if crate::store::ledgers().iter().any(|l| l.givable()) { Duration::from_secs(2) } else { Duration::from_secs(30) };
-                    if tmp_on && tmp_stop.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
-                        eprintln!("TMPIDLE t={} timer={:?} free={}", tmp_t(), timer, crate::metrics::allocator().into_iter().find(|(k, _)| *k == "free").map_or(0, |(_, v)| v >> 20));
-                    }
                     WATCH.idle.store(true, Relaxed);
                     let _ = tokio::time::timeout(timer, WATCH.wake.notified()).await;
                     WATCH.idle.store(false, Relaxed);
@@ -729,6 +733,25 @@ mod tests {
         assert!(!pending(None, LINE, LINE, now));
         assert!(!due(Some(half_a_second_ago), LINE, LINE, now), "held: not again");
         assert!(due(Some(ten_and_a_half_ago), LINE, LINE, now), "held past ten seconds: again");
+    }
+
+    /// A stop starts the watch's purges itself: a stopped query whose tasks all end before the next look, leaving the node
+    /// under its line on the pages they freed, has those pages handed back at that look (harness `hot` on CI, 12-06: the
+    /// watch read 982 MB, 815 MB of it freed, and went idle). They go on for a second after the stop, and for a second
+    /// after a look last finds a stopped request still winding down.
+    #[test]
+    fn a_stop_hands_its_freed_pages_back_though_its_query_ends_before_the_next_look() {
+        let stop = at(100);
+        let mut stops = Stops::default();
+        assert!(!stops.settling(false, stop), "no stop yet: nothing to hand back");
+        stops.stopped(stop);
+        let next = stop + Duration::from_millis(21);
+        assert!(!pending(stops.last, 982 * MB, LINE, next), "under the line, no stop holds the watch");
+        assert!(stops.settling(false, next), "and the stop's freed pages are handed back, though nothing is winding down");
+        assert!(!stops.settling(false, stop + Duration::from_millis(1_010)), "a second on, the purges end");
+        assert!(stops.settling(true, stop + Duration::from_millis(1_500)), "a stopped request still winding down");
+        assert!(stops.settling(false, stop + Duration::from_millis(2_400)), "a second after it was last seen winding down");
+        assert!(!stops.settling(false, stop + Duration::from_millis(2_600)));
     }
 
     #[test]
