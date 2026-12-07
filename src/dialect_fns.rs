@@ -456,7 +456,6 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("parse_timestamp" | "parse_datetime", 2) => format!("to_timestamp({}, {})", a[1], a[0]),
         ("grouping_id", n) if n >= 1 => grouping_id(&list(a)),
         // (DuckDB's functions as Pondra's own texts, each checked against DuckDB 2.0: NULL in gives NULL out)
-        ("sign", 1) => format!("CAST(CASE WHEN isnan(CAST({0} AS DOUBLE)) THEN 0 ELSE signum({0}) END AS TINYINT)", a[0]), // (NaN's sign is 0, as DuckDB's)
         ("strlen", 1) => format!("CAST(octet_length({}) AS BIGINT)", a[0]), // (bytes, as DuckDB counts them, a BIGINT as its answer)
         ("even", 1) => format!("CASE WHEN CAST({0} AS DOUBLE) >= 0 THEN ceil(CAST({0} AS DOUBLE) / 2) * 2 ELSE floor(CAST({0} AS DOUBLE) / 2) * 2 END", a[0]),
         ("prefix", 2) => format!("starts_with({}, {})", a[0], a[1]),
@@ -1788,7 +1787,7 @@ mod tests {
     #[test]
     fn duckdbs_names_written_as_pondras() {
         let us = |x: &str| format!("(CAST(date_part('epoch', date_trunc('minute', {x})) AS BIGINT) * 1000000 + CAST(date_part('microsecond', {x}) AS BIGINT))");
-        assert_eq!(said("sign(x)").unwrap(), "CAST(CASE WHEN isnan(CAST(x AS DOUBLE)) THEN 0 ELSE signum(x) END AS TINYINT)");
+        assert_eq!(said("sign(x)"), None, "sign is its own function, Postgres's (duck_math)");
         assert_eq!(said("strlen(s)").unwrap(), "CAST(octet_length(s) AS BIGINT)");
         assert_eq!(said("even(x)").unwrap(), "CASE WHEN CAST(x AS DOUBLE) >= 0 THEN ceil(CAST(x AS DOUBLE) / 2) * 2 ELSE floor(CAST(x AS DOUBLE) / 2) * 2 END");
         assert_eq!(said("prefix(s, 'a')").unwrap(), "starts_with(s, 'a')");

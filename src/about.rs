@@ -809,6 +809,19 @@ pub fn hidden(about: &std::collections::BTreeMap<String, About>) -> Vec<String> 
     about.iter().filter(|(_, a)| hides.iter().any(|h| a.get(*h) == Some(&Value::Bool(true)))).map(|(c, _)| c.clone()).collect()
 }
 
+/// What a view means, as a materialized view takes it (`part`: its own, or a column's): the keys said of a view or a measure
+/// only go, as `apply` refuses them on a table (42809).
+pub fn kept_by(mut about: About, part: Part) -> About {
+    about.retain(|k, _| keys().iter().find(|x| x.name == k.as_str()).is_none_or(|x| x.on.contains(&part)));
+    about
+}
+
+/// Refused (0A000) to replace a view with a materialized view while the view keeps what only a view keeps (`what`: questions,
+/// or hidden columns): `fix` says how to take it off.
+pub fn only_a_view_keeps(name: &str, what: &str, fix: &str) -> anyhow::Error {
+    crate::codes::coded("0A000", format!("{name} has {what}, which only a view keeps: {fix}"))
+}
+
 /// A stored view's text as its reads plan it (`query::stored_views`): its hidden columns (`hidden`) left out.
 pub fn without_hidden(about: &std::collections::BTreeMap<String, About>, sql: String) -> String {
     let hidden = hidden(about);
