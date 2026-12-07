@@ -30343,6 +30343,11 @@ def sparksql():
             "dropped": [spark.catalog.dropGlobalTempView("gpeople"), spark.catalog.dropGlobalTempView("gpeople")],
             "gone": _raises_text(lambda: spark.sql("SELECT * FROM global_temp.gpeople").collect()),
         }
+        # (two views whose names differ only in a mark are two, read in one query: 12-07 audit L3)
+        spark.createDataFrame([(1,)], ["x"]).createGlobalTempView("a_b")
+        spark.createDataFrame([(2,)], ["y"]).createGlobalTempView("a-b")
+        out["marks"] = two(spark.sql("SELECT a.x, b.y FROM global_temp.a_b AS a, global_temp.`a-b` AS b"))
+        out["marks dropped"] = [spark.catalog.dropGlobalTempView("a_b"), spark.catalog.dropGlobalTempView("a-b")]
         ij = spark.createDataFrame([("a", 1)], ["i", "j"])
         from pondra.spark.types import StructField, StringType, IntegerType, LongType
         to = ij.to(StructType([StructField("j", StringType()), StructField("k", IntegerType())]))
@@ -30361,10 +30366,11 @@ def sparksql():
         return out
     got["frame methods"] = tried(frames)
     fm = got["frame methods"]
-    checks["PySpark's global temporary views (global_temp.name, every session on the connection, dropGlobalTempView), df.stat, to(schema), transpose and sameSemantics answer as PySpark's"] = \
+    checks["PySpark's global temporary views (global_temp.name, every session on the connection, dropGlobalTempView; two whose names differ only in a mark are two, 12-07 audit L3), df.stat, to(schema), transpose and sameSemantics answer as PySpark's"] = \
         isinstance(fm, dict) and fm["global"] == [["B", 3, 4.5], [None, 7, 8.0], ["A", 9, 9.0]] and fm["another session"] == 4 and fm["table"] == 4 \
         and "not found" in fm["not a temp view"] and "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS" in fm["twice"] and fm["dropped"] == [True, False] \
-        and "TABLE_OR_VIEW_NOT_FOUND" in fm["gone"] and fm["to"] == [["j", "k"], [["1", None]]] and fm["to J"] == [[1]] \
+        and "TABLE_OR_VIEW_NOT_FOUND" in fm["gone"] and fm["marks"] == [[1, 2]] and fm["marks dropped"] == [True, True] \
+        and fm["to"] == [["j", "k"], [["1", None]]] and fm["to J"] == [[1]] \
         and "INVALID_COLUMN_OR_FIELD_DATA_TYPE" in fm["to refused"] \
         and fm["transpose"] == [(["key", "1", "2"], [["a", 3, 1], ["b", 4, 2]]), (["key", "B"], [["v1", 3.0], ["v2", 4.5]]),
                                 (["key", "10", "9", "B", "a", "b"], [["v", 4, 5, 2, 3, 1]])] \
@@ -30531,6 +30537,16 @@ def sparksql():
                     "SELECT id FROM zone_texts WHERE ts IN (SELECT d FROM zone_src) ORDER BY id",
                     "SELECT id FROM zone_texts WHERE ts = (SELECT max(s) FROM zone_src) ORDER BY id")]
                 + [sorted(r[0] for r in spark.table("zone_texts").join(spark.table("zone_src").select("d"), F.col("ts") == F.col("d")).select("id").collect())],
+                # (and wherever the types cast a date or text to a TIMESTAMP, not only a comparison: 12-07 audit H4)
+                "typed": [str(spark.sql(q).collect()[0][0]) for q in (
+                    "SELECT coalesce(CAST(NULL AS TIMESTAMP), DATE '2024-01-01') AS x",
+                    "SELECT coalesce(CAST(NULL AS TIMESTAMP), d) AS x FROM zone_src",
+                    "SELECT count(*) AS n FROM zone_texts t JOIN zone_src s ON t.ts IS NOT DISTINCT FROM s.s",
+                    "SELECT CASE WHEN id > 0 THEN d ELSE CAST(NULL AS TIMESTAMP) END AS x FROM zone_src",
+                    "SELECT greatest(d, TIMESTAMP '2000-01-01 00:00:00') AS x FROM zone_src",
+                    "SELECT min(x) AS x FROM (SELECT ts AS x FROM zone_texts WHERE id = 4 UNION ALL SELECT d FROM zone_src)",
+                    "SELECT count(*) AS n FROM zone_texts t JOIN zone_src s ON t.ts IS NOT DISTINCT FROM s.d")]
+                + [spark.table("zone_texts").where("id = 4").select("ts").union(spark.table("zone_src").select("d")).distinct().count()],
                 "epoch": [r[0] for r in ts.select(F.unix_seconds("ts")).collect()],
                 "rows": [str(r[0]) for r in ts.collect()],
                 "fields": [[r[0], r[1], r[2], str(r[3])] for r in ts.select(F.hour("ts"), F.dayofmonth("ts"), F.date_format("ts", "yyyy-MM-dd HH:mm"), F.to_date("ts")).collect()],
@@ -30663,6 +30679,9 @@ def sparksql():
         and sz["found by its text"] == [4, 5, 6]
     checks["a TIMESTAMP column joined with the DATE or text column it was written from in the session's zone, IN that column's rows, compared with a query's value of it, or joined by F's operator, finds its rows: both sides read in the zone, as Spark's (12-06 audit H2)"] = \
         isinstance(sz, dict) and sz["joined"] == [[4, 5], [3], [4, 5], [3], [4, 5]]
+    checks["in the session's time zone every cast the types make of a date or text to a TIMESTAMP reads it there, as Spark's: coalesce, CASE, greatest, a UNION's column (spark.sql's and a DataFrame's) and IS NOT DISTINCT FROM (12-07 audit H4)"] = \
+        isinstance(sz, dict) and sz["typed"] == ["2024-01-01 00:00:00", "2024-01-03 00:00:00", "1", "2024-01-03 00:00:00",
+                                                 "2024-01-03 00:00:00", "2024-01-03 00:00:00", "2", 1]
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"sparksql": checks, "ok": ok, "info": info}, indent=1, default=str))
