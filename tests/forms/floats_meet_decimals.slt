@@ -69,3 +69,9 @@ query TT
 SELECT CAST(0.1 AS REAL) = 0.1, CAST(0.1 AS DOUBLE) = 0.1
 ----
 false true
+
+# a DECIMAL the query casts a float to is that DECIMAL: no float is in the column
+query T
+SELECT arrow_typeof(x) FROM (VALUES (CAST(1e27 AS DECIMAL(38, 10))), (CAST(5 AS DECIMAL(38, 10)))) v(x) LIMIT 1
+----
+Decimal128(38, 10)

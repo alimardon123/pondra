@@ -750,6 +750,11 @@ fn values_floats(v: Values) -> Result<Transformed<LogicalPlan>> {
     let wanted: Vec<Option<DataType>> = (0..width).map(|j| {
         let t = column(j);
         let types = v.values.iter().map(|row| bare(&row[j], &t)).collect::<Option<Vec<_>>>()?;
+        // (a cast to the column's type is the builder's only where the types under the casts unite as the column, as the
+        // builder unites them; else one is the query's own, `CAST(1e27 AS DECIMAL(38, 10))`, and its row the DECIMAL it is)
+        let mut known = types.iter().filter(|t| !t.is_null()).cloned();
+        let first = known.next()?;
+        known.try_fold(first, |u, k| datafusion::logical_expr::type_coercion::binary::type_union_resolution(&[u, k])).filter(|u| *u == t)?;
         let w = floated(&t, &types.iter().collect::<Vec<_>>());
         (w != t).then_some(w)
     }).collect();
