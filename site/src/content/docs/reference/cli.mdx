@@ -6,7 +6,7 @@ description: Every pondra command and option, with its default. Covers the shell
 import { Aside } from '@astrojs/starlight/components';
 
 `pondra` is one binary. On its own it opens a SQL shell on a lake. `pondra serve` runs a node on a
-lake, or serves a folder of lakes as databases, `pondra service` keeps a node running on the machine
+lake, or serves a folder of lakes as databases, `pondra server` keeps a node running on the machine
 at boot, `pondra sql` and `pondra run` run SQL, `pondra workspace` keeps the lake's files in a folder
 of yours, `pondra plan` and `pondra apply` make a database match a project of files, and `pondra
 catalog` prints what the lake's catalog holds.
@@ -15,7 +15,7 @@ catalog` prints what the lake's catalog holds.
 |---|---|
 | `pondra [LAKE]` | a SQL shell on a lake (`./lake` if you name none) |
 | `pondra serve [PATH]` | run a node on a lake, or serve every lake in a folder as a database |
-| `pondra service install\|status\|uninstall` | keep a node running on this machine, at boot and after a stop ([deploy](/pondra/guides/deploy/#as-a-service-on-one-machine)) |
+| `pondra server install\|status\|uninstall` | keep a node running on this machine, at boot and after a stop ([deploy](/pondra/guides/deploy/#as-a-service-on-one-machine)) |
 | `pondra sql [--lake LAKE] "SQL"` | run one statement against the lake, or with none in memory, with no server |
 | `pondra measures --dir LAKE VIEW MEASURE…` | a view's measures by name, with `--by`, `--where`, `--order` and `--limit`; prints the query it writes first |
 | `pondra token --dir LAKE` | make a token for a user of the lake (`pondra` unless `--user` names another) and print it, once, with no node or token needed |
@@ -485,18 +485,18 @@ a `_` in front. So `PR-123` is `pr_123`, `feature/x` is `feature_x` and `2026-pl
 An apply sends `[env.NAME]`'s values (`[env.dev]`'s for a branch), the git commit, and `[secrets]`'
 values from this machine's environment.
 
-## pondra service
+## pondra server
 
-`pondra service` keeps a node running on this machine: it starts at boot, starts again when it
+`pondra server` keeps a node running on this machine: it starts at boot, starts again when it
 stops, and stops cleanly. The system's own manager runs it: systemd on Linux, launchd on macOS, and
 Windows's service manager on Windows. The [deploy guide](/pondra/guides/deploy/#as-a-service-on-one-machine)
-shows the steps.
+shows the steps. `pondra service` still works as another name for it.
 
 | Command | Does |
 |---|---|
-| `pondra service install [--name NAME] [serve options]` | install the node and start it. The options are `pondra serve`'s, and the lake is `./lake` in the folder you run it from unless you name one. `--name` (default `pondra`) goes before the serve options. Installing again with the same name changes them |
-| `pondra service status [--name NAME]` | whether it runs, the `pondra serve` command it runs, the node's role, and where its logs are |
-| `pondra service uninstall [--name NAME]` | stop it and remove it. The lake and its logs stay |
+| `pondra server install [--name NAME] [serve options]` | install the node and start it. The options are `pondra serve`'s, and the lake is `./lake` in the folder you run it from unless you name one. `--name` (default `pondra`) goes before the serve options. Installing again with the same name changes them |
+| `pondra server status [--name NAME]` | whether it runs, the `pondra serve` command it runs, the node's role, and where its logs are |
+| `pondra server uninstall [--name NAME]` | stop it and remove it. The lake and its logs stay |
 
 `install` saves the options, and the variables that start with `PONDRA_`, `AWS_`, `AZURE_` or
 `GOOGLE_` (except `PONDRA_OWNER_KEY` and `PONDRA_SUPERVISED`), in the service's settings file. That
@@ -505,15 +505,15 @@ otherwise, and `%ProgramData%\pondra\services\NAME.json` on Windows. On Linux an
 service's user can read it. So set tokens and keys in your terminal before `install`.
 
 ```bash norun
-sudo pondra service install --lake /srv/lake --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
-pondra service status
-sudo pondra service uninstall
+sudo pondra server install --lake /srv/lake --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
+pondra server status
+sudo pondra server uninstall
 ```
 
 On a machine with no service of that name, `status` says so:
 
 ```text
-Error: no service named pondra here (`pondra service install --name pondra …` makes it)
+Error: no service named pondra here (`pondra server install --name pondra …` makes it)
 ```
 
 ## python -m pondra

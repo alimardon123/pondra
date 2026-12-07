@@ -2,7 +2,7 @@ name: deploy
 
 # A tag's release, deployed and distributed (ADR-041). First every way is tried as a user would,
 # from the packages the build workflow made for that commit (deploy-check.yml: the image, compose,
-# the chart, `pondra service`, the package managers' files, signing). Then it publishes, once the
+# the chart, `pondra server`, the package managers' files, signing). Then it publishes, once the
 # repository says so (Settings -> Secrets and variables -> Actions): with the variable
 # PUBLISH_IMAGE `true`, the image (both architectures, its provenance and SBOM, signed with
 # GitHub's identity) and the chart to GitHub's container registry; with PUBLISH_PACKAGES `true`,

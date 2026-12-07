@@ -15205,7 +15205,7 @@ def sealed():
 def safety():
     """Safe to share, the rest of it (round 29, ADR-035 §5): a panic in a request is answered as an
     error, the node kept up (HTTP, Postgres, a query's own tasks); TLS on every door (HTTPS,
-    Postgres's sslmode, Kafka's SSL, Flight's grpc+tls), plain connections only from this machine (under
+    Postgres's sslmode, Kafka's SSL, Flight's grpc+tls), a renewed certificate shown with no restart, plain connections only from this machine (under
     PONDRA_TLS=optional from anywhere, carrying a token, never a password: HTTP Basic, POST /login, Kafka),
     nodes calling each other over HTTPS, the nodes' key only with the authority's certificate
     (mutual TLS); the audit log (what's written by default, values hidden, refusals at every door,
@@ -15263,6 +15263,27 @@ def safety():
     }
     checks["HTTPS answers; plain HTTP only from this machine, refused from another saying why"] = said["https"] == (200, '[{"x":1}]') and said["plain here"] == (200, '[{"x":1}]') \
         and (not away or (said["https away"] == (200, '[{"x":1}]') and said["plain away"][0] == 403 and "takes TLS" in said["plain away"][1]))
+
+    # A renewal: a new certificate and key written over the old files are shown from the next handshake, with no restart.
+    # Files that aren't a certificate leave the one shown before, and the node keeps answering.
+    def shown():
+        with socket.create_connection(("127.0.0.1", P), timeout=10) as s, ssl.create_default_context(cafile=ca).wrap_socket(s, server_hostname="127.0.0.1") as t:
+            return t.getpeercert(binary_form=True)
+    before = shown()
+    renewed_key, renewed_csr, renewed = [os.path.join(here, n) for n in ("renewed.key", "renewed.csr", "renewed.pem")]
+    sh("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", renewed_key, "-out", renewed_csr, "-subj", "/CN=pondra node")
+    sh("openssl", "x509", "-req", "-in", renewed_csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial", "-out", renewed, "-days", "2", "-extfile", ext)
+    shutil.copy(renewed_key, key)
+    shutil.copy(renewed, crt)
+    time.sleep(1.2)  # (the files are looked at once a second at most)
+    after = shown()
+    open(crt, "w").write("not a certificate\n")
+    time.sleep(1.2)
+    torn = shown()
+    shutil.copy(renewed, crt)
+    info["renewal"] = {"changed": before != after, "torn kept the renewed": torn == after}
+    checks["a renewed certificate is shown without a restart; files torn mid-write leave the one shown before"] = \
+        before != after and after == ssl.PEM_cert_to_DER_cert(open(renewed).read()) and torn == after and http_(P, "/sql", b"SELECT 1 AS x", secure=True) == (200, '[{"x":1}]')
 
     # A browser page the user visits is kept off an open node by `auth::cross_site` at the guard
     # (its own test block is below, in `users`). Here we only check the settings endpoint's own

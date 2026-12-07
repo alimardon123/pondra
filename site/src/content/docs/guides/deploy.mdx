@@ -14,7 +14,7 @@ where you run it:
 | One machine with Docker | [the container image](#a-container-image) |
 | One machine, as a three-node cluster | [Compose](#a-cluster-with-compose) |
 | Kubernetes | [the Helm chart](#kubernetes-with-helm) |
-| A server, a VM or a workstation | [`pondra service`](#as-a-service-on-one-machine) |
+| A server, a VM or a workstation | [`pondra server`](#as-a-service-on-one-machine) |
 | A laptop with a package manager | [Homebrew, winget and Scoop](#homebrew-winget-and-scoop) (not published yet) |
 
 <Aside type="caution">
@@ -426,17 +426,17 @@ yourself when you mean to.
 
 ## As a service on one machine
 
-`pondra service` makes the machine keep a node running: it starts at boot, starts again if it stops, and
+`pondra server` makes the machine keep a node running: it starts at boot, starts again if it stops, and
 is stopped cleanly. It uses the system's own manager, systemd, launchd or Windows's service manager,
 so there is nothing else to install.
 
 ```bash norun
-pondra service install [--name NAME] [serve options…]
-pondra service status [--name NAME]
-pondra service uninstall [--name NAME]
+pondra server install [--name NAME] [serve options…]
+pondra server status [--name NAME]
+pondra server uninstall [--name NAME]
 ```
 
-- **The options after `install` are `pondra serve`'s.** `pondra service install --help` lists them. A
+- **The options after `install` are `pondra serve`'s.** `pondra server install --help` lists them. A
   mistake is said when you install, not in a log at boot.
 - **`--name`** is the service's name (`pondra` by default: letters, digits, `-` and `_`). Several nodes
   on one machine need a name each, and their own ports and lakes.
@@ -457,8 +457,8 @@ pondra service uninstall [--name NAME]
 <Tabs syncKey="os">
   <TabItem label="Linux">
     ```bash norun
-    sudo pondra service install --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
-    pondra service status
+    sudo pondra server install --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
+    pondra server status
     ```
 
     With `sudo` it is a system service, `/etc/systemd/system/pondra.service`, started at boot and run as
@@ -474,8 +474,8 @@ pondra service uninstall [--name NAME]
   </TabItem>
   <TabItem label="macOS">
     ```bash norun
-    sudo pondra service install --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
-    pondra service status
+    sudo pondra server install --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
+    pondra server status
     ```
 
     With `sudo` it is a launchd daemon, `/Library/LaunchDaemons/pondra.plist`, started at boot and run as
@@ -491,8 +491,8 @@ pondra service uninstall [--name NAME]
 
     ```powershell norun
     $env:PONDRA_ADMIN_TOKEN = "…"
-    pondra service install --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
-    pondra service status
+    pondra server install --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
+    pondra server status
     ```
 
     It is a Windows service named `pondra` (shown as "Pondra (pondra)" in Services), started
@@ -511,7 +511,7 @@ On Linux and macOS, `sudo` has a `PATH` and an environment of its own. If it can
 
 ```bash norun
 export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=us-east-1
-sudo -E pondra service install --name edge --lake s3://my-bucket/lake --addr 10.0.0.1:8080
+sudo -E pondra server install --name edge --lake s3://my-bucket/lake --addr 10.0.0.1:8080
 ```
 
 ## Linux's network after a pause
@@ -535,7 +535,7 @@ allow it (`--allowed-unsafe-sysctls`).
 <Aside type="caution">
 The Homebrew formula, the winget manifests and the Scoop manifest are prepared but **not published
 yet**. They come with a later release. Until then, install with the
-[installers, pip or npm](/pondra/start/install/), and use `pondra service` to keep a node running.
+[installers, pip or npm](/pondra/start/install/), and use `pondra server` to keep a node running.
 </Aside>
 
 When they are out, they put the `pondra` program on your machine, and nothing more:
@@ -596,7 +596,7 @@ A lake with a task on a schedule keeps its leader up, since tasks run only while
 says so once in its log. Suspend the task (`ALTER TASK … SUSPEND`) and run it from the platform's own
 scheduler with `pondra sql --dir LAKE "EXECUTE TASK name"`, or keep a node running.
 
-Don't give `--idle-exit` to a node that `pondra service`, Compose or the chart runs: they start a node
+Don't give `--idle-exit` to a node that `pondra server`, Compose or the chart runs: they start a node
 that stops again at once. A [folder of lakes](/pondra/guides/server/) refuses it, because each
 database's node already stops once idle (`PONDRA_DATABASE_IDLE_SECS`). The same setting is
 `PONDRA_IDLE_EXIT_SECS` in the environment.

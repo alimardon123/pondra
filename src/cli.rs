@@ -136,7 +136,8 @@ pub(crate) enum Cmd {
         python: Option<String>,
     },
     /// Keep a node running on this machine: started at boot and again if it stops (systemd,
-    /// launchd or Windows's service manager). `pondra service install --lake s3://bucket/lake`.
+    /// launchd or Windows's service manager). `pondra server install --lake s3://bucket/lake`.
+    #[command(name = "server", alias = "service")]
     Service {
         #[command(subcommand)]
         cmd: service::Command,
@@ -311,7 +312,7 @@ pub(crate) fn command() -> clap::Command {
     })
 }
 
-/// `args` parsed as `run` parses its command line (`pondra service install` checks a service's options with it).
+/// `args` parsed as `run` parses its command line (`pondra server install` checks a service's options with it).
 pub(crate) fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Cli, clap::Error> {
     let m = command().try_get_matches_from(args)?;
     <Cli as clap::FromArgMatches>::from_arg_matches(&m).map_err(|e| e.format(&mut command()))
@@ -435,7 +436,7 @@ pub fn main() {
     if ::log::set_logger(&ERROR_LINES).is_ok() {
         ::log::set_max_level(::log::LevelFilter::Error);
     }
-    if std::env::args().nth(1).as_deref() == Some("service") && std::env::args().nth(2).as_deref() == Some("run") {
+    if matches!(std::env::args().nth(1).as_deref(), Some("server" | "service")) && std::env::args().nth(2).as_deref() == Some("run") {
         service::run_from_manager(); // (what a service manager starts: becomes the node)
     }
     // The work runs on threads with Linux's main stack, 8 MB: Windows gives its main thread 1 MB,

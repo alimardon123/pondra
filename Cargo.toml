@@ -148,7 +148,7 @@ tikv-jemalloc-sys = { version = "0.7", optional = true } # (jemalloc's own calls
 mimalloc = { version = "0.1", default-features = false, features = ["local_dynamic_tls"], optional = true } # (the program's allocator but on Linux: `main.rs`; its features as the library's, `capi/`, so one build makes both)
 
 [target.'cfg(windows)'.dependencies]
-windows-service = { version = "0.8", optional = true } # (`pondra service` on Windows: the service manager's dispatcher; its windows-sys is already built for tokio)
+windows-service = { version = "0.8", optional = true } # (`pondra server` on Windows: the service manager's dispatcher; its windows-sys is already built for tokio)
 
 # (the native tests build a page's crypto bodies, `crypto.rs`, to compare them with the node's: the same crates a page has)
 [dev-dependencies]

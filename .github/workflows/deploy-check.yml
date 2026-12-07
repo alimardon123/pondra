@@ -3,7 +3,7 @@ name: deploy check
 # Pondra deployed and distributed the ways ADR-041 gives, each tried as a user would, from the very
 # packages the build workflow made for this commit (nothing is compiled here): the container image
 # (amd64 and arm64, and the one with Python), the compose cluster, the Helm chart on Kubernetes
-# (kind), `pondra service` on Linux, macOS and Windows (tools/deploy_check.py), Homebrew's formula,
+# (kind), `pondra server` on Linux, macOS and Windows (tools/deploy_check.py), Homebrew's formula,
 # Scoop's and winget's manifests (tools/distribute.py), and signing with a certificate made for the
 # run (tools/sign.py).
 #
@@ -65,7 +65,7 @@ jobs:
           python3 tools/deploy_check.py chart helm
 
   service:
-    name: pondra service (${{ matrix.platform }})
+    name: pondra server (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
