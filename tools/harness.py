@@ -27988,6 +27988,14 @@ def whole_rules():
     info["clone"] = (cloned, of("t"), of("t2"), truth())
     checks["CREATE TABLE … CLONE: the clone's whole-table rules keep totals of its own, from the rows it starts with"] = \
         cloned.get("balanced") is True and of("t2").get("balanced") is False and of("t").get("balanced") is truth()["balanced"] is True
+    # (a REAL or DOUBLE sum's rounding: once a row is taken back, its rule is worked out from the table, as a min's is)
+    q("CREATE TABLE fl (x DOUBLE, CONSTRAINT under EXPECT (sum(x) <= 0.2))")
+    q("INSERT INTO fl VALUES (0.1), (0.2)")
+    before_f = of("fl").get("under")
+    q("DELETE FROM fl WHERE x < 0.15")
+    info["float"] = (before_f, of("fl"))
+    checks["a DOUBLE sum with a row taken back holds as a fresh sum says (0.1 + 0.2, less 0.1, is 0.2: not 0.20000000000000004)"] = \
+        before_f is False and of("fl").get("under") is True
     q("CREATE OR REPLACE TABLE t2 (id BIGINT, amount BIGINT, CONSTRAINT balanced EXPECT (sum(amount) >= 0))")
     q("INSERT INTO t2 VALUES (1, 5)")
     info["replaced"] = of("t2")
