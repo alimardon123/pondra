@@ -12162,10 +12162,11 @@ def renames():
     its new name; a stored view reads the table by name, and a rename carries it, so a view that
     reads the old name reads the table under its new one, unless a transaction's rename-and-replace
     takes the name (dbt's: the view reads the new table under the old name); a new table under the
-    old name gets a folder of its own. Refused by name: a name that is taken, a table a
-    task follows, or a table a materialized view would keep on its name ('name'). A materialized view is renamed in place (its rows
-    and its place in the flow stay), and a table a materialized view follows is renamed with it (the view is carried), with rows still
-    going in through the follower."""
+    old name gets a folder of its own. Refused by name: a name that is taken, or a table a materialized view or a streaming
+    task would keep on its name ('name'). A materialized view is renamed in place (its rows and its place in the flow stay), and a
+    table a materialized view follows is renamed with it (the view is carried), with rows still going in through the follower.
+    A streaming task whose source or target is the table is carried (it reads and writes the new name from the rename on), and
+    refused 55006 "in a moment" while it hasn't read the table's newest rows (the test retries it)."""
     import deltalake
     from pyiceberg.catalog import load_catalog
     lake = new_lake()
@@ -12227,11 +12228,23 @@ def renames():
         and bool(_raises_text(lambda: q("SELECT * FROM per_v")))
     # (a table a materialized view follows is renamed while rows go in through the follower: per_v2 is carried by the rename, and
     # it counts each row once, on both nodes, the same as the renamed table does)
+    # (a streaming task over events, made before it moves: the rename carries it, and its target counts each row once, on both nodes.
+    # A task that hasn't read events' newest rows refuses the rename "in a moment": the rename is retried)
+    call(A.port, "POST", "/tasks/ev_copy", json.dumps({"source": "events", "target": "ev_mirror", "sql": "SELECT id, v FROM events"}).encode())
+    def rename_in_a_moment():
+        for _ in range(20):
+            try:
+                return q("ALTER TABLE events RENAME TO events2")
+            except Exception as e:
+                if "in a moment" not in str(e):
+                    raise
+                time.sleep(0.2)
+        return q("ALTER TABLE events RENAME TO events2")
     stop = threading.Event()
     writer = threading.Thread(target=writes, daemon=True)
     writer.start()
     time.sleep(0.5)
-    q("ALTER TABLE events RENAME TO events2")
+    rename_in_a_moment()
     time.sleep(0.5)
     stop.set()
     writer.join(30)
@@ -12241,6 +12254,9 @@ def renames():
         and until(lambda: _try(lambda: sql(A.port + 1, "SELECT sum(n) AS n FROM per_v2")), total, 30) == total \
         and until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM events2")), total, 30) == total \
         and bool(_raises_text(lambda: q("SELECT * FROM events")))
+    checks["a streaming task over the renamed table is carried: its target counts each row once, on both nodes"] = \
+        until(lambda: _try(lambda: q("SELECT count(*) AS n FROM ev_mirror")), total, 30) == total \
+        and until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM ev_mirror")), total, 30) == total
     a.kill(); b.kill()
     ok = all(checks.values())
     print(json.dumps({"renames": checks, "ok": ok}, indent=1))

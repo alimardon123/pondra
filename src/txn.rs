@@ -3355,7 +3355,7 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
         crate::ddl::renamable(lake, &r.from).await?;
         held.push(crate::ddl::still(lake, &[r.from.clone(), crate::sys::deleted(&r.from)]).await?);
     }
-    let (moved, moved_gone, _) = match c.renamed.is_empty() {
+    let (moved, moved_gone, _, _) = match c.renamed.is_empty() {
         true => Default::default(),
         false => {
             let renames: Vec<(&str, &str)> = c.renamed.iter().map(|r| (r.from.as_str(), r.to.as_str())).collect();

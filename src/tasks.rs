@@ -41,6 +41,14 @@ pub struct Task {
 
 fn one() -> u32 { 1 }
 
+impl Task {
+    /// The task with its source and target through `name_of`, and its `sql` through `edit` (None: None), for a RENAME of the
+    /// tables it names (`ddl::carried_readers`). Its key, shards and columns are columns, and stay as they are.
+    pub(crate) fn tables_renamed(&self, edit: &dyn Fn(&str) -> Option<String>, name_of: &dyn Fn(&str) -> String) -> Option<Task> {
+        Some(Task { source: name_of(&self.source), target: name_of(&self.target), sql: edit(&self.sql)?, ..self.clone() })
+    }
+}
+
 pub fn task_key(name: &str) -> String { format!("k/{name}") }
 
 /// The streaming tasks' records in the catalog (`records`).
@@ -82,6 +90,20 @@ impl crate::lake_state::LakeState for Kept {
     fn make() -> Self {
         Kept::default()
     }
+}
+
+/// Whether a streaming task named `name` has read every row of its source up to `at` (the log's end a RENAME of the source
+/// takes), for each shard: no log segment from its mark (or the source's making, `begins`, as `tail` starts) up to `at` holds
+/// rows of the source. Such a task's marks move to `at` when the source is renamed, and it reads the new name from there.
+pub(crate) async fn caught_up(lake: &Lake, name: &str, task: &Task, at: u64) -> Result<bool> {
+    let begins = lake.cat.meta(&table_key(&task.source)).await?.map_or(0, |m| m.begins());
+    for producer in producers(name, task) {
+        let done: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
+        if crate::pins::behind(lake, done.max(begins), at, |s| s.rows_of(&task.source) > 0).await? != at {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Run this node's shards of every task over whatever arrived since each shard's last run.
@@ -165,7 +187,9 @@ pub async fn exists(lake: &Lake, name: &str) -> Result<bool> { Ok(lake.cat.get::
 pub async fn drop_task(lake: &Lake, name: &str) -> Result<()> {
     let Some(task) = lake.cat.get::<Task>(&task_key(name)).await? else { return Ok(()) };
     let gone: Vec<String> = std::iter::once(task_key(name)).chain(producers(name, &task).iter().map(|p| producer_key(p))).collect();
-    lake.cat.commit(vec![], &gone).await
+    lake.cat.commit(vec![], &gone).await?;
+    crate::log::forget_producers(lake, producers(name, &task)); // (the sequencer's memory of their marks goes with them)
+    Ok(())
 }
 
 /// The rows whose `col` hashes to `shard` (fixed seed: every node agrees).
@@ -175,4 +199,23 @@ fn shard_rows(b: &RecordBatch, col: &str, shard: u32, shards: u32) -> Result<Rec
     create_hashes([array], &RandomState::with_seed(42), &mut hashes)?;
     let keep: BooleanArray = hashes.iter().map(|h| Some(h % shards as u64 == shard as u64)).collect();
     Ok(filter_record_batch(b, &keep)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_task_renamed_moves_its_source_target_and_sql_and_keeps_the_rest() {
+        let t = Task {
+            source: "ev".into(), target: "ev_out".into(), sql: "SELECT * FROM ev".into(), key: vec!["id".into()], shards: 2,
+            shard_by: Some("id".into()), columns: Some(vec!["id".into(), "n".into()]),
+        };
+        let names = |n: &str| match n { "ev" => "ev2".to_string(), "ev_out" => "ev_out2".to_string(), other => other.to_string() };
+        let r = t.tables_renamed(&|s| Some(s.replace("FROM ev", "FROM ev2")), &names).expect("renamed");
+        assert_eq!((r.source.as_str(), r.target.as_str(), r.sql.as_str()), ("ev2", "ev_out2", "SELECT * FROM ev2"));
+        assert!(r.key == t.key && r.shards == 2 && r.shard_by == t.shard_by && r.columns == t.columns);
+        assert!(t.tables_renamed(&|_| None, &names).is_none(), "a sql that can't be edited refuses the task");
+        assert_eq!(t.source, "ev", "the task it came from is not changed");
+    }
 }
