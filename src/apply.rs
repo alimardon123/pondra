@@ -1681,7 +1681,7 @@ mod tests {
         // a branch of that one still binds dev
         let inner = Identity::of_clone(Some(dev), "add_discounts", "", 0);
         assert!(bind("sales_copy", Some(&inner), Some("dev"), "", 0).unwrap().is_some());
-        assert!(Identity::of_clone(None, "dev", "", 0).not.is_empty());
+        assert_eq!(Identity::of_clone(None, "dev", "", 0).not, Vec::<String>::new(), "a base named dev adds nothing");
     }
 
     #[tokio::test]
