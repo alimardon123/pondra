@@ -1,0 +1,14 @@
+package pondra:files@1.0.0;
+
+/// Files an extension reads by URL (ADR-075 §4a, step 15-4): only under a prefix its INSTALL grants, `WITH (files =
+/// 's3://maps/, @tiles/')`, and only a file the call's caller may read, as the caller's own `read_parquet` would: both
+/// must hold. A URL is a bucket's or a web server's (`s3://`, `gs://`, `az://`, `https://`, …) or a connection's (`@name/…`),
+/// never a path on the node's own disk. A read is a byte range, within its call's time and memory.
+interface files {
+  /// The file's size in bytes, or why it can't be read.
+  size: func(url: string) -> result<u64, string>;
+
+  /// `length` bytes of the file from `offset`, fewer at its end, or why they can't be read: at most what is left of the
+  /// call's memory.
+  read: func(url: string, offset: u64, length: u64) -> result<list<u8>, string>;
+}
