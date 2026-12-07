@@ -98,12 +98,18 @@ pub async fn run_all(lake: &Lake, members: &dyn Members, log: &Log) -> Result<()
             if rows.iter().all(|b| b.num_rows() == 0) {
                 continue; // nothing new for this task: no run, no commit
             }
-            let batch = target_rows(lake, &task, &run(lake, &task, s as u32, rows).await?).await?;
+            let rows = run(lake, &task, s as u32, rows).await?;
+            let meta = lake.table_meta(&task.target).await?; // (read once: its columns for the rows, its rules for their checks)
+            let batch = target_rows(&meta, &task, &rows)?;
             if let Ok(kept) = lake.state::<Kept>() {
                 kept.shard_runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let src = Src { producer, seq: hwm, prev: Some(done), door: false }; // output + progress, if progress is still `done`
-            runs.push(log.append(task.target.clone(), src, batch));
+            let target = task.target.clone();
+            runs.push(async move {
+                let shaped = shape(lake, &meta, &target, batch, &src.producer).await?;
+                log.queue_shaped(target, src, shaped).await?.await
+            }); // (output, its checks' findings and progress in one commit; a run whose rows a check refuses fails alone, as before)
         }
     }
     for ack in futures::future::join_all(runs).await {
@@ -123,8 +129,7 @@ async fn run(lake: &Lake, task: &Task, shard: u32, mut rows: Vec<RecordBatch>) -
 
 /// A run's rows as its target's: by position, in SQL's order (`TableMeta::sql_columns`), then in the order the target's
 /// columns are stored, which the log keeps.
-async fn target_rows(lake: &Lake, task: &Task, rows: &RecordBatch) -> Result<RecordBatch> {
-    let meta = lake.cat.get::<TableMeta>(&table_key(&task.target)).await?.context("no target table")?;
+fn target_rows(meta: &TableMeta, task: &Task, rows: &RecordBatch) -> Result<RecordBatch> {
     if let Some(names) = &task.columns {
         // (the columns it filled before the target's moved, written out: by name, the rest NULL)
         let types: std::collections::HashMap<String, String> = meta.sql_columns().into_iter().collect();
@@ -137,6 +142,16 @@ async fn target_rows(lake: &Lake, task: &Task, rows: &RecordBatch) -> Result<Rec
         false => Ok(batch),
         true => crate::rules::fit::conform(&batch, &schema(&meta.logical_columns())?), // (by name)
     }
+}
+
+/// A run's rows shaped for its target as a loading door's are (`rules::shape`, `How::Load`: a keyed target's rows are upserts,
+/// as a door's), with the rows its EXPECT and DROP ROW checks' findings make (`views::table_checked`), which commit with them:
+/// a pipeline's rows meet the same rules as every door's (step 9).
+async fn shape(lake: &Lake, meta: &std::sync::Arc<TableMeta>, target: &str, batch: RecordBatch, producer: &str) -> Result<crate::rules::Shaped> {
+    let rows = crate::rules::Rows::Named(batch, crate::rules::LeftOut::None); // (the target's columns already: `target_rows`)
+    let shaped = crate::rules::shape(&meta.rules()?, target, rows, crate::rules::How::Load, &crate::defaults::Node::new(lake)).await?;
+    let found = crate::views::table_checked(meta, target, producer, shaped.expected())?;
+    Ok(shaped.with_derived(found))
 }
 
 /// Register a task (leader only): its SQL must plan, and the target table is created from the

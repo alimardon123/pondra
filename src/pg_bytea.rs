@@ -15,7 +15,9 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
-use datafusion::logical_expr::{ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::common::tree_node::Transformed;
+use datafusion::common::DFSchema;
+use datafusion::logical_expr::{Cast, ColumnarValue, Documentation, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TryCast, Volatility};
 use datafusion::prelude::SessionContext;
 use std::sync::{Arc, LazyLock};
 
@@ -32,12 +34,39 @@ impl std::fmt::Display for Bad {
 
 impl std::error::Error for Bad {}
 
-/// A bytea from Postgres's text for it: the hex form `\x…` or the escape form. Refused as Postgres refuses it.
+/// A bytea from Postgres's text for it: the hex form `\x…` or the escape form. Where Postgres refuses the text and
+/// DuckDB reads it (`'\xAA\xBB'`, `'a\xAAb'`: each `\xHH` a byte), it is DuckDB's bytes; refused as Postgres refuses it
+/// where neither reads it. Where both read it, it is Postgres's: `'\xAABB'` is two bytes, where DuckDB's are four.
 pub fn parse(text: &str) -> Result<Vec<u8>, Bad> {
     match text.strip_prefix("\\x") {
         Some(hex) => unhex(hex),
         None => unescape(text),
     }
+    .or_else(|e| duck(text).ok_or(e))
+}
+
+/// DuckDB 2.0's text for a BLOB: each `\xHH` (a lower-case x, two hex digits of either case) one byte, every other
+/// character an ASCII byte as it is. None where DuckDB refuses it: any other backslash, or a character past ASCII.
+fn duck(text: &str) -> Option<Vec<u8>> {
+    let b = text.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut at = 0;
+    while at < b.len() {
+        match b[at] {
+            b'\\' => {
+                let hex = |i: usize| b.get(i).and_then(|c| char::from(*c).to_digit(16));
+                (b.get(at + 1) == Some(&b'x')).then_some(())?;
+                out.push((hex(at + 2)? * 16 + hex(at + 3)?) as u8);
+                at += 4;
+            }
+            c if c.is_ascii() => {
+                out.push(c);
+                at += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// The escape form alone, as `decode(…, 'escape')` reads it (no hex form: `\x` is a backslash before x, refused).
@@ -297,10 +326,61 @@ pub fn strpos() -> Arc<ScalarUDF> {
     STRPOS.clone()
 }
 
+/// `pondra_bytea_text(x)` and `pondra_try_bytea_text(x)`: each text as `parse` reads it, what a cast of text to a bytea
+/// a query writes is (`read`); the TRY_CAST's is NULL where `parse` refuses it. Arrow's cast took the text's own bytes,
+/// the six of `\x00ff`.
+static BYTEA_TEXT: LazyLock<[Arc<ScalarUDF>; 2]> = LazyLock::new(|| {
+    let one = || Signature::any(1, Volatility::Immutable);
+    [
+        Arc::new(function("pondra_bytea_text", one(), |_| DataType::Binary, |a, _| bytea_texts(&a[0], false))),
+        Arc::new(function("pondra_try_bytea_text", one(), |_| DataType::Binary, |a, _| bytea_texts(&a[0], true))),
+    ]
+});
+
+/// Each text of `a` read as `parse` reads it: refused as `parse` refuses it, or NULL there when `lenient`.
+fn bytea_texts(a: &ArrayRef, lenient: bool) -> DfResult<ArrayRef> {
+    let texts = cast(a, &DataType::Utf8)?;
+    let answers = texts.as_string::<i32>().iter().map(|t| match t.map(parse) {
+        Some(Err(e)) if !lenient => Err(as_refusal(e)),
+        Some(Ok(bytes)) => Ok(Some(bytes)),
+        _ => Ok(None),
+    });
+    Ok(binaries(answers.collect::<DfResult<Vec<_>>>()?))
+}
+
+/// Whether `e` is a cast (or TRY_CAST) to a bytea.
+pub(crate) fn to_bytes(e: &Expr) -> bool {
+    matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if matches!(field.data_type(), DataType::Binary | DataType::LargeBinary | DataType::BinaryView))
+}
+
+/// A cast (or TRY_CAST) of a text to a bytea as a cast of its `pondra_bytea_text`, so a column's text is read as a
+/// literal's is (`friendly`), Postgres's form and DuckDB's where Postgres refuses it. In `casts::TextCasts`' walk (the
+/// postgres extension's `casts::CastReader`), before type coercion: a cast coercion adds (a text given to a function of
+/// bytes) keeps the text's own bytes, as DuckDB's do there.
+pub(crate) fn read(e: Expr, schema: &DFSchema) -> DfResult<Transformed<Expr>> {
+    let value = match &e {
+        Expr::Cast(c) if to_bytes(&e) => c.expr.as_ref(),
+        Expr::TryCast(c) if to_bytes(&e) => c.expr.as_ref(),
+        _ => return Ok(Transformed::no(e)),
+    };
+    if !value.get_type(schema).is_ok_and(|t| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)) {
+        return Ok(Transformed::no(e));
+    }
+    let [strict, lenient] = &*BYTEA_TEXT;
+    Ok(Transformed::yes(match e {
+        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(Box::new(strict.call(vec![*c.expr])), c.field)),
+        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(Box::new(lenient.call(vec![*c.expr])), c.field)),
+        e => e,
+    }))
+}
+
 /// The functions this module adds to every session: DataFusion's text functions, over bytea too, and Postgres's bytea
 /// functions that DataFusion doesn't have. `pg_functions::register` calls it.
 pub fn register(ctx: &SessionContext) {
     ctx.register_udf(strpos().as_ref().clone());
+    for f in BYTEA_TEXT.iter() {
+        ctx.register_udf(f.as_ref().clone());
+    }
     // `byte_length` is `octet_length`: a binary's bytes, and a text's as DataFusion counts them (UTF-8 bytes).
     ctx.register_udf(or_bytes(datafusion::functions::string::octet_length(), Over::Octets).with_aliases(["byte_length"]));
     for (inner, over) in [
@@ -669,12 +749,24 @@ mod tests {
     fn postgres_16_reads_both_forms_as_it_does() {
         assert_eq!(text(&parse(r"\x 01 ff").unwrap()), r"\x01ff");
         assert_eq!(text(&parse("\\x01\n02\t03\r\n04").unwrap()), r"\x01020304");
-        assert_eq!(refused(r"\x01 f f"), ("22023", "invalid hexadecimal digit: \" \"".to_string()));
+        assert_eq!(refused(r"\x0 1"), ("22023", "invalid hexadecimal digit: \" \"".to_string()));
         assert_eq!(text(&parse(r"a\\b\001\377").unwrap()), r"\x615c6201ff");
         assert_eq!(text(&parse("é").unwrap()), r"\xc3a9");
         assert_eq!(text(&parse(r"ab\\c\101").unwrap()), r"\x61625c6341");
         assert_eq!(text(&parse("ff00").unwrap()), r"\x66663030");
         assert_eq!(text(&parse(r"\x").unwrap()), r"\x");
+    }
+
+    /// Text Postgres refuses and DuckDB reads is DuckDB's bytes; text both read is Postgres's.
+    #[test]
+    fn duckdb_reads_what_postgres_refuses() {
+        assert_eq!(text(&parse(r"\xAA\xBB").unwrap()), r"\xaabb");
+        assert_eq!(text(&parse(r"a\xAab").unwrap()), r"\x61aa62");
+        assert_eq!(text(&parse(r"\x01 f f").unwrap()), r"\x0120662066");
+        assert_eq!(text(&parse(r"\xAABB").unwrap()), r"\xaabb");
+        assert_eq!(refused(r"\XAA"), ("22P02", "invalid input syntax for type bytea".to_string()));
+        assert_eq!(refused(r"\xAA\xA"), ("22023", "invalid hexadecimal digit: \"\\\"".to_string()));
+        assert_eq!(refused("é\\xAA"), ("22P02", "invalid input syntax for type bytea".to_string()));
     }
 
     #[test]
