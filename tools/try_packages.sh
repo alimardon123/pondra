@@ -48,6 +48,7 @@ else
   fi
   grep -q "not installed" "$try/refused.err" && [ ! -e "$try/refused/pondra" ] || { echo "install.sh didn't refuse the wrong SHA-256 as it should:" >&2; cat "$try/refused.err" >&2; exit 1; }
   sum="$( (sha256sum "$root/dist/pondra-$platform.tar.gz" 2>/dev/null || shasum -a 256 "$root/dist/pondra-$platform.tar.gz") | cut -d' ' -f1)"
+  mkdir -p "$try/hashed-home"  # (its own home: the PATH line it adds isn't the one checked below)
   PONDRA_SHA256="$sum" SHELL=/bin/bash HOME="$try/hashed-home" PONDRA_INSTALL="$try/hashed" PONDRA_ARCHIVE="$root/dist/pondra-$platform.tar.gz" sh "$root/install.sh" > /dev/null
   [ -x "$try/hashed/pondra" ] || { echo "install.sh didn't install the archive of the SHA-256 given" >&2; exit 1; }
   # a SHA256SUMS list carried in with the archive (a closed network's mirror): a wrong line refused, the right one installed
