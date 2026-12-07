@@ -323,6 +323,8 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::records::Rights>().add(crate::users::RIGHTS);
         #[cfg(feature = "lake")]
         r.section_mut::<crate::records::Rights>().add(crate::about::RIGHTS);
+        #[cfg(feature = "lake")]
+        r.section_mut::<crate::records::Rights>().add(crate::protect::RIGHTS);
         #[cfg(feature = "lake")] // (who still reads a lake's old files: `pins`)
         for p in [crate::branch::readers(), crate::tasks::readers(), crate::rerun::readers(), crate::readings::readers()] {
             r.section_mut::<crate::pins::Pins>().add(p);

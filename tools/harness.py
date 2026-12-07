@@ -13327,6 +13327,26 @@ def row_filters():
     checks["a filter is read in its own dialect, not its reader's: in a MySQL session its quoted name is still a column (11-20 audit H2)"] = \
         said["mysql"] == [(1,)]
     c.close()
+    # A filter names its reader's roles (R1): `current_roles()`, direct and inherited, so one grant serves every group. On an
+    # open connection a role granted or taken away moves the reader's rows at its next statement, at Postgres and HTTP alike
+    for q in ["CREATE TABLE docs (id BIGINT, groups VARCHAR[])",
+              "INSERT INTO docs VALUES (1, ARRAY['finance']), (2, ARRAY['hr']), (3, ARRAY['finance', 'hr']), (4, ARRAY['ops'])",
+              "CREATE ROLE finance", "CREATE ROLE hr", "CREATE ROLE ops", "GRANT ops TO finance", "GRANT finance TO ann",
+              "GRANT SELECT ON docs TO staff WHERE array_has_any(groups, current_roles())"]:
+        r = as_(boss, q)
+        assert "ERROR" not in str(r), (q, r)
+    roles = {}
+    with pg("ann", "ann-password-1") as rc:
+        seen = lambda: (pg_said(rc, "SELECT id FROM docs ORDER BY id"), ids(as_(ann, "SELECT id FROM docs ORDER BY id")))
+        roles["first"] = seen()
+        as_(boss, "GRANT hr TO ann")
+        roles["granted"] = seen()
+        as_(boss, "REVOKE finance FROM ann")
+        roles["revoked"] = seen()
+    roles["bob"] = ids(as_(bob, "SELECT id FROM docs ORDER BY id"))
+    pair = lambda want: ([(i,) for i in want], want)
+    checks["a filter's current_roles() is the reader's roles, inherited too; a role granted or revoked moves its rows at the next statement, at Postgres and HTTP (R1)"] = \
+        roles["first"] == pair([1, 3, 4]) and roles["granted"] == pair([1, 2, 3, 4]) and roles["revoked"] == pair([2, 3]) and roles["bob"] == []
     # A writer a filter holds changes the rows it reads only: a one-key UPDATE of a key it can't read changes nothing (it
     # would be read without planning, so without the filter: `txn::point_change`)
     for q in ["CREATE TABLE k (id BIGINT PRIMARY KEY, region VARCHAR, v BIGINT)", "INSERT INTO k VALUES (1, 'eu', 0), (2, 'us', 0)",
@@ -13489,7 +13509,7 @@ def row_filters():
     checks["under a search path a grant's table is the path's, and its current_user is whoever reads, not whoever grants"] = \
         placed["bob"] == [2] and placed["grants"] == [{"on_name": "crm.orders", "rows": "owner = current_user"}]
     b.close()
-    info = {"said": said, "pg": [before, widened, narrowed, counted], "objects": counts, "keyed": keyed, "wrote": wrote, "inserted": inserted, "refused": refused, "pathed": pathed, "placed": placed}
+    info = {"said": said, "pg": [before, widened, narrowed, counted], "objects": counts, "keyed": keyed, "wrote": wrote, "inserted": inserted, "refused": refused, "pathed": pathed, "placed": placed, "roles": roles}
     a.kill()
     ok = all(v is True for v in checks.values())
     print(json.dumps({"row_filters": checks, "ok": ok, "info": info}, indent=1, default=str))
@@ -15412,6 +15432,23 @@ def safety():
         and not has(statement="SELECT id FROM t") and "ana-password-1" not in text and "very-secret-value" not in text and "boss-password-1" not in text \
         and all(r["from"] and r["from"].startswith("127.0.0.1:") for r in rows if r["door"] == "http")
     checks["...a superuser's only"] = "permission denied: pondra.audit" in q(ana, "SELECT * FROM pondra.audit")
+    # A protected database writes its row writes to the audit log whatever PONDRA_AUDIT's classes (T15): an INSERT and rows
+    # through /append; once its protection is lifted, neither.
+    db = (q(boss, "SELECT current_database() AS d") or [{}])[0].get("d")
+    q(boss, f"ALTER DATABASE {db} SET (protected = true)")
+    q(boss, "INSERT INTO t VALUES (2, '4242')")
+    appended = call(P + 5, "POST", "/append/t", b'{"id": 3, "card": "x"}\n', headers={"Authorization": boss})
+    q(boss, f"ALTER DATABASE {db} SET (protected = false)")
+    q(boss, "INSERT INTO t VALUES (4, 'y')")
+    wlog = lambda: [r["statement"] for r in q(boss, "SELECT statement FROM pondra.audit WHERE class = 'write' ORDER BY at") or []]
+    for _ in range(40):
+        if len(wlog()) >= 2:
+            break
+        time.sleep(0.25)
+    time.sleep(0.5)  # (a line for the last INSERT would come by now)
+    info["protected writes"] = {"appended": appended, "lines": wlog()}
+    checks["a protected database writes its row writes (an INSERT, rows through /append), and once lifted, none"] = \
+        wlog() == ["INSERT INTO t VALUES (2, '4242')", "INSERT INTO t (rows through /append)"]
     q(boss, "ALTER USER ana MAX_QUERIES 1 STATEMENT_TIMEOUT '2 seconds'")
     listed = q(boss, "SELECT max_queries, statement_timeout FROM pondra.users WHERE name = 'ana'")
     slow = "SELECT sum(v) AS s FROM generate_series(1, 4000000000) g(v)"
@@ -27566,7 +27603,7 @@ def connections():
     (ATTACH shop AS sales), read where the connection says, and kept while a database is attached over it."""
     import base64
     lake, drop, later = new_lake(), new_lake(), new_lake()
-    kind = "s3" if A.s3 else "folder"  # (a folder's for a lake in a folder; in a bucket, the node's own credentials, lent)
+    kind = "s3" if A.s3 else "folder"  # (a folder's for a lake in a folder; in a bucket, the node's own credentials, lent by a secret that says so)
     key = uuid.uuid4().hex
     node = Node(lake, A.port, admin_token="adm", env={"PONDRA_OWNER_KEY": key}).start()
     def as_(auth, q, more=None):
@@ -27577,7 +27614,11 @@ def connections():
     adm = lambda q: as_("Bearer adm", q)
     own = lambda q: as_("Bearer adm", q, {"x-pondra-owner": key})  # (another engine's tables in a folder here are the node's owner's to read, as ATTACH's are)
     checks = {}
-    made = adm(f"CREATE CONNECTION drop TYPE {kind} WITH (url = '{drop}')")
+    lent = ""
+    if kind == "s3":  # (a connection with no secret reads anonymously: T2)
+        adm(f"CREATE SECRET drop_key (TYPE s3, PROVIDER credential_chain, SCOPE '{'/'.join(drop.split('/')[:3])}')")
+        lent = ", secret = drop_key"
+    made = adm(f"CREATE CONNECTION drop TYPE {kind} WITH (url = '{drop}'{lent})")
     wrote = [adm("COPY (SELECT 1 AS id, 'a' AS name UNION ALL SELECT 2, 'b') TO '@drop/out/rows.parquet'"),
              adm("COPY (SELECT 3 AS id, 'c' AS name) TO '@drop/in.csv' (FORMAT csv, HEADER true)")]
     read = adm("SELECT id, name FROM '@drop/out/rows.parquet' ORDER BY id")

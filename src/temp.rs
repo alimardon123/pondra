@@ -486,7 +486,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
         }
         Stmt::TempSecret(name, params, replace, quiet) => {
             let s = session.context("a temporary secret is a session's: a Postgres connection's, or the Python or JavaScript client's (over HTTP, send x-pondra-session: <id>, 8 to 128 letters, digits, - or _)")?;
-            let secret = crate::ext::temporary(name, params.clone(), by)?;
+            let secret = crate::ext::temporary(&app.lake, name, params.clone(), by).await?;
             let kept = with(&s, true, |x| {
                 if *quiet && x.secrets.contains_key(name) {
                     return Ok(false); // (IF NOT EXISTS)
