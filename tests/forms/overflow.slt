@@ -33,3 +33,49 @@ query I
 SELECT sum(b - 9223372036854775806) FROM o
 ----
 -9223372036854775804
+
+# Every place an expression is worked out outside a query's plan checks it too (12-07 audit H1): a keyed UPDATE by its key
+# and an upsert's SET (worked out from the key's row), a CHECK; and beside them a column's negation and lag's argument.
+statement ok
+CREATE TABLE ok (id BIGINT PRIMARY KEY, n BIGINT)
+
+statement ok
+INSERT INTO ok VALUES (1, 9223372036854775807), (2, -9223372036854775807 - 1)
+
+statement error 22003
+UPDATE ok SET n = n + 1 WHERE id = 1
+
+statement error 22003
+INSERT INTO ok VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET n = ok.n * 2
+
+statement error 22003
+SELECT -n FROM ok
+
+statement error 22003
+SELECT lag(n + 1) OVER (ORDER BY id) FROM ok
+
+query II
+SELECT id, n FROM ok ORDER BY id
+----
+1 9223372036854775807
+2 -9223372036854775808
+
+query II
+SELECT -id, lag(id + 1) OVER (ORDER BY id) FROM ok ORDER BY id
+----
+-1 NULL
+-2 2
+
+statement ok
+CREATE TABLE ock (a BIGINT, CHECK (a * 2 < 100))
+
+statement error 22003
+INSERT INTO ock VALUES (9223372036854775807)
+
+statement ok
+INSERT INTO ock VALUES (49)
+
+query I
+SELECT a FROM ock
+----
+49

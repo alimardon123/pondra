@@ -73,7 +73,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), copy_stopped: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer };
         Some((Arc::new(Pg(backend, Arc::new(startup), self.cancel.clone())), session))
     }
@@ -130,6 +130,7 @@ struct Backend {
     again: std::sync::Mutex<Option<Again>>,                // (how that sign-in is checked again: `signed`)
     named: std::sync::Mutex<Option<String>>,               // (the principal's name, when a token signed it in: `user_of`)
     copy: std::sync::Mutex<Option<Pending>>,               // (its COPY FROM STDIN under way: the connection's own, so its bytes end with it)
+    copy_stopped: std::sync::Mutex<Option<PgWireError>>,   // (its COPY stopped at its timeout: told at the client's next COPY message, `stop_copy_at`)
     me: std::sync::Weak<Backend>,                          // (a statement runs on the queries' runtime: `told`)
     parsed: std::sync::Mutex<std::collections::HashSet<String>>, // (the names its Parses gave, which pgwire's store can't list: `forgotten`)
     forget: std::sync::Mutex<Option<Forget>>,              // (what the statement just run dropped of them: `forgets`)
@@ -1002,7 +1003,11 @@ impl Backend {
         held.told_unseen(unseen);
         let (copy, n, kept) = begun.inspect_err(|e| held.end(Some(said(e))))?;
         let busy = self.app.lake.node.drain.carried(); // (this call's own `busy` is held: `on_query`, `on_execute`)
+        let left = held.left();
         *self.copy.lock().unwrap() = Some(Pending { copy, data: vec![], ends: Default::default(), rows: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, held, _busy: busy, kept, kept_bytes: 0 });
+        if let Some(left) = left {
+            self.app.lake.node.tasks.spawn_as(crate::auth::Door, stop_copy_at(self.me.clone(), left)); // (its timeout, while its client is quiet)
+        }
         Ok(Response::CopyIn(CopyResponse::new(0, n, stream::empty())))
     }
 
@@ -1772,6 +1777,22 @@ struct Pending {
     kept_bytes: usize,              // (… and how much of them it keeps: `txn::copied`)
 }
 
+/// A COPY FROM STDIN at its timeout while its client is quiet: stopped here as `on_copy_data` stops one that goes on late
+/// (its user's turn and the node's drain let go, written failed), and told at the client's next COPY message
+/// (`copy_stopped`). It wakes once, at the timeout: a COPY gone by then is left alone, one whose chunk is loading is
+/// stopped as the load ends (`on_copy_data`), and whichever COPY is in the slot is stopped only past its own timeout.
+async fn stop_copy_at(me: std::sync::Weak<Backend>, left: std::time::Duration) {
+    tokio::time::sleep(left).await;
+    let Some(me) = me.upgrade() else { return };
+    let mut copy = me.copy.lock().unwrap();
+    let Some(Err(e)) = copy.as_ref().map(|p| p.held.due::<PgWireError>()) else { return };
+    let mut p = copy.take().expect("there");
+    p.held.end(Some(said(&e)));
+    let e = written_before(e, p.rows);
+    me.copy_failed(&p, &e);
+    *me.copy_stopped.lock().unwrap() = Some(e); // (under `copy`'s lock: a COPY message that finds no COPY finds this)
+}
+
 /// A COPY FROM's writer: a table this session's transaction made (`txn::made_in`) as the transaction has it, which nobody
 /// else's sees yet; another as the lake has it.
 async fn copy_writer(app: &crate::app::App, who: Option<crate::auth::Principal>, table: &str, deletes: bool) -> Result<crate::writer::Writer, crate::writer::Refused> {
@@ -1801,7 +1822,7 @@ impl CopyHandler for Backend {
     {
         let mut p = {
             let mut copy = self.copy.lock().unwrap();
-            let Some(p) = copy.as_mut() else { return Err(self.err()(anyhow::anyhow!("COPY data without a COPY"))) };
+            let Some(p) = copy.as_mut() else { return Err(self.copy_stopped.lock().unwrap().take().unwrap_or_else(|| self.err()(anyhow::anyhow!("COPY data without a COPY")))) }; // (stopped at its timeout: `stop_copy_at`)
             if let Err(e) = p.held.due() {
                 p.held.end(Some(said(&e))); // (past its timeout: stopped as it next goes on, its chunks before it kept, `load`)
                 let p = copy.take().expect("there");
@@ -1824,7 +1845,7 @@ impl CopyHandler for Backend {
             copy.take().expect("there")
         };
         // (a chunk refused ends the COPY: pgwire answers it, and drops what the client still sends, so its bytes go too)
-        if let Err(e) = self.load(&mut p, false).await {
+        if let Err(e) = self.load(&mut p, false).await.and_then(|()| p.held.due()) {
             let e = written_before(e, p.rows);
             p.held.end(Some(said(&e)));
             self.copy_failed(&p, &e);
@@ -1840,7 +1861,7 @@ impl CopyHandler for Backend {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let Some(mut p) = self.copy.lock().unwrap().take() else { return Err(self.err()(anyhow::anyhow!("COPY done without a COPY"))) };
+        let Some(mut p) = self.copy.lock().unwrap().take() else { return Err(self.copy_stopped.lock().unwrap().take().unwrap_or_else(|| self.err()(anyhow::anyhow!("COPY done without a COPY")))) };
         let loaded = match p.held.due() {
             Ok(()) => self.load(&mut p, true).await,
             Err(e) => Err(e), // (past its timeout: what came since its last chunk isn't loaded)
@@ -1871,6 +1892,7 @@ impl CopyHandler for Backend {
             p.held.end(Some(said(&e)));
             self.copy_failed(&p, &e);
         }
+        self.copy_stopped.lock().unwrap().take(); // (the client gave it up: its own 57014 stands)
         e
     }
 }

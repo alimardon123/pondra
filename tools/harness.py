@@ -9962,7 +9962,8 @@ def history():
             and str(h.get("session", "")).endswith("tab-0001") and h.get("ms") is not None and h.get("plan") is None and len(http) == 1
         checks["Postgres: its door, its rows"] = [(r["door"], r["outcome"], r["rows"]) for r in pgr] == [("postgres", "ok", 3)]
         # A COPY FROM STDIN is a statement (step 10 piece 6, `audit::Held`): its row as it ends; past its statement_timeout,
-        # stopped as its rows come (57014), as Postgres stops one, and written failed
+        # stopped at it (57014), as Postgres stops one, even while its client sends nothing (`pg::stop_copy_at`), and written failed
+        idle = []
         with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as pg:
             with pg.cursor().copy("COPY t FROM STDIN") as cp:
                 cp.write_row((-1, "copied"))
@@ -9971,15 +9972,17 @@ def history():
                 with pg.cursor().copy("COPY t (k) FROM STDIN") as cp:
                     cp.write_row((-2,))
                     time.sleep(1.5)
+                    idle = until("COPY t (k) FROM STDIN")  # (its history row while it idles: stopped at its timeout)
                     cp.write_row((-3,))
                 timed = None
             except psycopg.Error as e:
                 timed = e.sqlstate
         copied, timed_out = until("COPY t FROM STDIN"), until("COPY t (k) FROM STDIN")
-        seen.update(copied=copied, timed_out=timed_out, timed=timed)
-        checks["a COPY FROM STDIN is a statement: its row (postgres, write, ok); past its statement_timeout stopped (57014), written failed"] = \
+        seen.update(copied=copied, timed_out=timed_out, timed=timed, idle=idle)
+        checks["a COPY FROM STDIN is a statement: its row (postgres, write, ok); past its statement_timeout stopped at it (57014), even while its client sends nothing, and written failed"] = \
             [(r["door"], r["class"], r["outcome"]) for r in copied] == [("postgres", "write", "ok")] and timed == "57014" \
-            and [(r["outcome"], "statement timeout" in (r["error"] or "")) for r in timed_out] == [("failed", True)] and q("SELECT count(*) AS n FROM t WHERE k < 0")[0]["n"] == 1
+            and [(r["outcome"], "statement timeout" in (r["error"] or "")) for r in timed_out] == [("failed", True)] \
+            and [(r["outcome"], "statement timeout" in (r["error"] or "")) for r in idle] == [("failed", True)] and q("SELECT count(*) AS n FROM t WHERE k < 0")[0]["n"] == 1
         checks["a failed statement: failed, with its error"] = [(r["outcome"], "nope" in (r["error"] or "")) for r in failed] == [("failed", True)]
         try:  # (a client that stops waiting: its statement is dropped on the node, and kept as stopped)
             urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{A.port}/sql", b"SELECT sum(value) AS s FROM range(0, 4000000000) -- h-stopped", method="POST"), timeout=0.5)
@@ -29725,6 +29728,15 @@ def sparksql():
         got["postgres"] = [pg.execute("SELECT 7 / 2 AS h").fetchall()]  # (Pondra's SQL: a whole number's `/` is one)
         pg.execute("SET language = 'spark'")
         got["postgres"] += [pg.execute('SELECT 7 / 2 AS h, "x" AS s').fetchall(), pg.execute("SELECT %s / 2 AS h", (7,)).fetchall(), pg.execute("SHOW language").fetchall()]
+        # A function made in the Spark session keeps Spark's `/` (its body stored translated, as a view's is); a procedure's
+        # BEGIN … END is refused in it (0A000), naming Spark SQL.
+        pg.execute("CREATE FUNCTION spark_half(x INT) RETURNS DOUBLE RETURN x / 2")
+        try:
+            pg.execute("CREATE PROCEDURE spark_block() AS BEGIN INSERT INTO spark_ints VALUES (1); END")
+            block = "made"
+        except psycopg.Error as e:
+            block = f"{e.sqlstate} {e}"
+        got["bodies"] = [block, q("SELECT spark_half(7) AS h"), "spark_divide" in str(q("SHOW CREATE FUNCTION spark_half"))]
         # A pooler resets a connection before it hands it to another client (RESET ALL, or PgBouncer's DISCARD ALL): the
         # next client's statements read as Pondra's SQL again. DISCARD ALL waits for a transaction to end, as Postgres's.
         reset = []
@@ -29799,6 +29811,8 @@ def sparksql():
         got["pooled"][:2] == [("RESET ALL", [("pondra",)], [(3,)]), ("DISCARD ALL", [("pondra",)], [(3,)])] and str(got["pooled"][2]).startswith("25001 ")
     checks["in a Spark session Pondra's own statements read as written, and an INSERT's cast into an INT column rounds, as Pondra's table casts"] = \
         got["own"][1] == [{"n": 1}] and got["own"][3] == [{"a": 3}]
+    checks["a function made in a Spark session: 7 / 2 is 3.5 through Pondra's door, its body SHOW CREATEs as spark_divide; a procedure's BEGIN … END is refused (0A000, Spark SQL)"] = \
+        got["bodies"][1] == [{"h": 3.5}] and got["bodies"][2] and got["bodies"][0].startswith("0A000 ") and "Spark SQL" in got["bodies"][0]
     checks["SET language = 'spark' is the dialect's setting, SHOW language says which, SET language TO pondra and RESET give Pondra's SQL back"] = \
         got["language"] == [[{"language": "spark"}], [{"a": 2}], [{"language": "spark"}], [{"language": "pondra"}], [{"a": 3}], [{"language": "pondra"}], [{"language": "pondra"}]]
     checks["a cast to an integer cuts the fraction toward zero in Spark's dialect (spark_sql, a session's SET, the frames' cast; 2.7 is 2, -2.7 is -2), and rounds in Pondra's SQL (3, -3)"] = \
