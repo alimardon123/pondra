@@ -1718,7 +1718,9 @@ def tiering():
             sql(A.port, "UPDATE spans SET i = i + INTERVAL '1 day' WHERE k = 2")
         call(A.port, "POST", "/tier", timeout=600)
     untiered = call(A.port, "GET", "/stats")["untiered_rows"]
-    want = [{"k": r, "i": f"{r} mons {-r + (r == 2)} days {r}.000000001 secs", "l": [f"{r} hours", None]} for r in range(1, rounds + 1)]
+    # (an interval's text as Postgres writes it: 12 months are `1 year`, the time `+hh:mm:ss.f`)
+    year_mons = lambda r: " ".join(p for p in [f"{r // 12} year{'s' * (r // 12 != 1)}" * (r >= 12), f"{r % 12} mon{'s' * (r % 12 != 1)}" * (r % 12 != 0)] if p)
+    want = [{"k": r, "i": f"{year_mons(r)} {-r + (r == 2)} days +00:00:{r:02d}.000000001", "l": [f"{r} hours", None]} for r in range(1, rounds + 1)]
     spans = sql(A.port, "SELECT k, CAST(i AS VARCHAR) AS i, l FROM spans ORDER BY k") == want
     out = subprocess.run([BIN, "catalog", "--dir", lake, "t/"], capture_output=True, text=True).stdout
     files = {l.split(" ", 1)[0][2:]: len(json.loads(l.split(" ", 1)[1])["files"]) for l in out.splitlines()}
@@ -9967,7 +9969,8 @@ def history():
             and str(h.get("session", "")).endswith("tab-0001") and h.get("ms") is not None and h.get("plan") is None and len(http) == 1
         checks["Postgres: its door, its rows"] = [(r["door"], r["outcome"], r["rows"]) for r in pgr] == [("postgres", "ok", 3)]
         # A COPY FROM STDIN is a statement (step 10 piece 6, `audit::Held`): its row as it ends; past its statement_timeout,
-        # stopped as its rows come (57014), as Postgres stops one, and written failed
+        # stopped at it (57014), as Postgres stops one, even while its client sends nothing (`pg::stop_copy_at`), and written failed
+        idle = []
         with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as pg:
             with pg.cursor().copy("COPY t FROM STDIN") as cp:
                 cp.write_row((-1, "copied"))
@@ -9976,15 +9979,17 @@ def history():
                 with pg.cursor().copy("COPY t (k) FROM STDIN") as cp:
                     cp.write_row((-2,))
                     time.sleep(1.5)
+                    idle = until("COPY t (k) FROM STDIN")  # (its history row while it idles: stopped at its timeout)
                     cp.write_row((-3,))
                 timed = None
             except psycopg.Error as e:
                 timed = e.sqlstate
         copied, timed_out = until("COPY t FROM STDIN"), until("COPY t (k) FROM STDIN")
-        seen.update(copied=copied, timed_out=timed_out, timed=timed)
-        checks["a COPY FROM STDIN is a statement: its row (postgres, write, ok); past its statement_timeout stopped (57014), written failed"] = \
+        seen.update(copied=copied, timed_out=timed_out, timed=timed, idle=idle)
+        checks["a COPY FROM STDIN is a statement: its row (postgres, write, ok); past its statement_timeout stopped at it (57014), even while its client sends nothing, and written failed"] = \
             [(r["door"], r["class"], r["outcome"]) for r in copied] == [("postgres", "write", "ok")] and timed == "57014" \
-            and [(r["outcome"], "statement timeout" in (r["error"] or "")) for r in timed_out] == [("failed", True)] and q("SELECT count(*) AS n FROM t WHERE k < 0")[0]["n"] == 1
+            and [(r["outcome"], "statement timeout" in (r["error"] or "")) for r in timed_out] == [("failed", True)] \
+            and [(r["outcome"], "statement timeout" in (r["error"] or "")) for r in idle] == [("failed", True)] and q("SELECT count(*) AS n FROM t WHERE k < 0")[0]["n"] == 1
         checks["a failed statement: failed, with its error"] = [(r["outcome"], "nope" in (r["error"] or "")) for r in failed] == [("failed", True)]
         try:  # (a client that stops waiting: its statement is dropped on the node, and kept as stopped)
             urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{A.port}/sql", b"SELECT sum(value) AS s FROM range(0, 4000000000) -- h-stopped", method="POST"), timeout=0.5)
@@ -22267,11 +22272,12 @@ def ddlgaps():
         flowed == 2 and dropped.get("dropped") is True and stopped == 2 and quiet.get("dropped") is False and plain_again[0] != 200 and "no task mirror" in plain_again[2]
     info["objects_task_rows"] = [r for r in q("SELECT name FROM pondra.objects") if r.get("name") == "mirror"]
 
-    # A zone of one hour digit (`-0`, `+5`) is read as its hours, as UTC (Arrow reads only two digits)
+    # A zone of one hour digit (`-0`, `+5`) is read as its hours (Arrow reads only two digits). A TIMESTAMP keeps the
+    # wall clock its text writes, the zone dropped, as Postgres reads it; a TIMESTAMPTZ is that instant (12-07)
     zones = q("SELECT TIMESTAMP '2020-01-01 00:00:00-0' AS a, TIMESTAMP '2020-01-01 00:00:00+5' AS b, TIMESTAMPTZ '2020-01-01 00:00:00+5' AS c")[0]
     info["zones"] = zones
-    checks["TIMESTAMP '…-0' and '…+5': read as UTC and +05:00 (TIMESTAMPTZ too)"] = \
-        zones == {"a": "2020-01-01T00:00:00", "b": "2019-12-31T19:00:00", "c": "2019-12-31T19:00:00Z"}
+    checks["TIMESTAMP '…-0' and '…+5': their wall clock, the zone dropped; TIMESTAMPTZ '…+5' is +05:00"] = \
+        zones == {"a": "2020-01-01T00:00:00", "b": "2020-01-01T00:00:00", "c": "2019-12-31T19:00:00Z"}
 
     # DROP TABLE t CASCADE drops the views that read it, deepest first, then t; RESTRICT names them
     q("CREATE TABLE base_t (id INT, v INT)")
@@ -30127,6 +30133,15 @@ def sparksql():
         got["postgres"] = [pg.execute("SELECT 7 / 2 AS h").fetchall()]  # (Pondra's SQL: a whole number's `/` is one)
         pg.execute("SET language = 'spark'")
         got["postgres"] += [pg.execute('SELECT 7 / 2 AS h, "x" AS s').fetchall(), pg.execute("SELECT %s / 2 AS h", (7,)).fetchall(), pg.execute("SHOW language").fetchall()]
+        # A function made in the Spark session keeps Spark's `/` (its body stored translated, as a view's is); a procedure's
+        # BEGIN … END is refused in it (0A000), naming Spark SQL.
+        pg.execute("CREATE FUNCTION spark_half(x INT) RETURNS DOUBLE RETURN x / 2")
+        try:
+            pg.execute("CREATE PROCEDURE spark_block() AS BEGIN INSERT INTO spark_ints VALUES (1); END")
+            block = "made"
+        except psycopg.Error as e:
+            block = f"{e.sqlstate} {e}"
+        got["bodies"] = [block, q("SELECT spark_half(7) AS h"), "spark_divide" in str(q("SHOW CREATE FUNCTION spark_half"))]
         # A pooler resets a connection before it hands it to another client (RESET ALL, or PgBouncer's DISCARD ALL): the
         # next client's statements read as Pondra's SQL again. DISCARD ALL waits for a transaction to end, as Postgres's.
         reset = []
@@ -30201,6 +30216,8 @@ def sparksql():
         got["pooled"][:2] == [("RESET ALL", [("pondra",)], [(3,)]), ("DISCARD ALL", [("pondra",)], [(3,)])] and str(got["pooled"][2]).startswith("25001 ")
     checks["in a Spark session Pondra's own statements read as written, and an INSERT's cast into an INT column rounds, as Pondra's table casts"] = \
         got["own"][1] == [{"n": 1}] and got["own"][3] == [{"a": 3}]
+    checks["a function made in a Spark session: 7 / 2 is 3.5 through Pondra's door, its body SHOW CREATEs as spark_divide; a procedure's BEGIN … END is refused (0A000, Spark SQL)"] = \
+        got["bodies"][1] == [{"h": 3.5}] and got["bodies"][2] and got["bodies"][0].startswith("0A000 ") and "Spark SQL" in got["bodies"][0]
     checks["SET language = 'spark' is the dialect's setting, SHOW language says which, SET language TO pondra and RESET give Pondra's SQL back"] = \
         got["language"] == [[{"language": "spark"}], [{"a": 2}], [{"language": "spark"}], [{"language": "pondra"}], [{"a": 3}], [{"language": "pondra"}], [{"language": "pondra"}]]
     checks["a cast to an integer cuts the fraction toward zero in Spark's dialect (spark_sql, a session's SET, the frames' cast; 2.7 is 2, -2.7 is -2), and rounds in Pondra's SQL (3, -3)"] = \

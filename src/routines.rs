@@ -506,6 +506,157 @@ pub fn makes_code(sql: &str) -> bool {
     HEAD.is_match(crate::text::first_word(sql))
 }
 
+/// A token of a statement's tail: its kind, its bytes in the statement, and whether it stands outside any parens.
+type Tok = (Token, usize, usize, bool);
+
+fn is_word(t: Option<&Tok>, w: &str) -> bool { matches!(t, Some((Token::Word(x), ..)) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w)) }
+
+/// The part of `sql` that `span` holds, trimmed of its spaces: None when it is blank.
+fn inside(sql: &str, span: std::ops::Range<usize>, expression: bool, quoted: bool) -> Option<crate::statement::Carried> {
+    let raw = &sql[span.clone()];
+    let start = span.start + (raw.len() - raw.trim_start().len());
+    let end = span.end - (raw.len() - raw.trim_end().len());
+    (start < end).then(|| crate::statement::Carried { span: start..end, expression, quoted })
+}
+
+/// The tokens `from..to` as a part, less a `;` at their end: None when there are none.
+fn part(toks: &[Tok], from: usize, to: usize, expression: bool) -> Option<crate::statement::Carried> {
+    let mut to = to.min(toks.len());
+    while to > from && matches!(toks[to - 1].0, Token::SemiColon) {
+        to -= 1;
+    }
+    (from < to).then(|| crate::statement::Carried { span: toks[from].1..toks[to - 1].2, expression, quoted: false })
+}
+
+/// Whether one of `routine()`'s options starts at the top-level token `i`: LANGUAGE, RETURNS, IMMUTABLE, STABLE, VOLATILE,
+/// STRICT or LEAKPROOF (each followed by the end, `;` or another option), NOT LEAKPROOF, CALLED ON, SECURITY, PARALLEL,
+/// COST or ROWS with a value, or WITH (. So a parameter named `cost` stays in an expression.
+fn option_at(toks: &[Tok], i: usize) -> bool {
+    let t = |j: usize| toks.get(j).map(|t| &t.0);
+    let end = |j: usize| j >= toks.len() || matches!(t(j), Some(Token::SemiColon)) || option_at(toks, j);
+    if is_word(toks.get(i), "language") {
+        return matches!(t(i + 1), Some(Token::Word(_) | Token::SingleQuotedString(_)));
+    }
+    if is_word(toks.get(i), "returns") {
+        return true;
+    }
+    if ["immutable", "stable", "volatile", "strict", "leakproof"].iter().any(|w| is_word(toks.get(i), w)) {
+        return end(i + 1);
+    }
+    if is_word(toks.get(i), "not") {
+        return is_word(toks.get(i + 1), "leakproof");
+    }
+    if is_word(toks.get(i), "called") {
+        return is_word(toks.get(i + 1), "on");
+    }
+    if is_word(toks.get(i), "security") || is_word(toks.get(i), "parallel") {
+        return matches!(t(i + 1), Some(Token::Word(_)));
+    }
+    if is_word(toks.get(i), "cost") || is_word(toks.get(i), "rows") {
+        return matches!(t(i + 1), Some(Token::Number(..)));
+    }
+    is_word(toks.get(i), "with") && matches!(t(i + 1), Some(Token::LParen))
+}
+
+/// Where an expression that starts at `from` ends: its first top-level option, `;`, or the end. Its first token is its own.
+fn expression_end(toks: &[Tok], from: usize) -> usize {
+    (from + 1..toks.len()).find(|&j| toks[j].3 && (option_at(toks, j) || matches!(toks[j].0, Token::SemiColon))).unwrap_or(toks.len())
+}
+
+/// A function's or a procedure's body, from its first top-level `RETURN` or `AS`: the token it ends before, and the part.
+/// `AS '…'` and `AS $$…$$` are the text inside the quotes, as statements when a function's is a query (`is_query`) and
+/// always a procedure's; `AS TABLE …` and a procedure's `AS …` are the rest, as statements; a function's `AS …` and
+/// `RETURN …` are an expression.
+fn routine_body(sql: &str, toks: &[Tok], procedure: bool) -> Option<(usize, usize, crate::statement::Carried)> {
+    let k = (0..toks.len()).find(|&i| toks[i].3 && (is_word(toks.get(i), "as") || (!procedure && is_word(toks.get(i), "return"))))?;
+    let (from, len) = (k + 1, toks.len());
+    if is_word(toks.get(k), "return") {
+        let to = expression_end(toks, from);
+        return Some((from, to, part(toks, from, to, true)?));
+    }
+    let (a, b) = (toks.get(from)?.1, toks.get(from)?.2);
+    match &toks.get(from)?.0 {
+        Token::DollarQuotedString(d) => {
+            let open = d.tag.as_ref().map_or(2, |g| g.len() + 2);
+            let statements = procedure || is_query(&d.value);
+            Some((from, from + 1, inside(sql, a + open..b - open, !statements, false)?))
+        }
+        Token::SingleQuotedString(s) => {
+            let statements = procedure || is_query(s);
+            Some((from, from + 1, inside(sql, a + 1..b - 1, !statements, true)?))
+        }
+        _ if is_word(toks.get(from), "table") => Some((from, len, part(toks, from + 1, len, false)?)),
+        _ if procedure => Some((from, len, part(toks, from, len, false)?)),
+        _ => {
+            let to = expression_end(toks, from);
+            Some((from, to, part(toks, from, to, true)?))
+        }
+    }
+}
+
+/// What of a `CREATE [OR REPLACE] [TEMP] FUNCTION | PROCEDURE | TASK` statement is SQL in the session's language
+/// (`statement::carried`): a function's or a procedure's body, or a task's WHEN condition and its statement. None: a body
+/// that can't be placed. `Some(vec![])`: none to read, as a body in another LANGUAGE (Python). Its parts are in order.
+pub(crate) fn carried(sql: &str) -> Option<Vec<crate::statement::Carried>> {
+    let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql).ok()?;
+    if !p.parse_keyword(Keyword::CREATE) {
+        return None;
+    }
+    let _ = p.parse_keywords(&[Keyword::OR, Keyword::REPLACE]);
+    let temporary = p.parse_one_of_keywords(&[Keyword::TEMP, Keyword::TEMPORARY]).is_some();
+    let what = p.parse_one_of_keywords(&[Keyword::FUNCTION, Keyword::PROCEDURE, Keyword::TASK])?;
+    if temporary && what != Keyword::FUNCTION {
+        return None;
+    }
+    let _ = p.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+    p.parse_object_name(false).ok()?;
+    if what != Keyword::TASK {
+        params(&mut p).ok()?;
+    }
+    let mut toks: Vec<Tok> = vec![];
+    let mut depth = 0usize;
+    loop {
+        let t = p.next_token();
+        if matches!(t.token, Token::EOF) {
+            break;
+        }
+        let (from, to) = (crate::runs::offset(sql, t.span.start), crate::runs::offset(sql, t.span.end));
+        let top = depth == 0;
+        match t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        toks.push((t.token, from, to, top));
+    }
+    if what == Keyword::TASK {
+        let as_at = (0..toks.len()).find(|&i| toks[i].3 && is_word(toks.get(i), "as"))?;
+        let mut out = vec![];
+        if let Some(when) = (0..as_at).find(|&i| toks[i].3 && is_word(toks.get(i), "when")) {
+            let end = (when + 1..as_at).find(|&j| toks[j].3 && is_word(toks.get(j), "with") && matches!(toks.get(j + 1), Some((Token::LParen, ..)))).unwrap_or(as_at);
+            out.push(part(&toks, when + 1, end, true)?);
+        }
+        out.push(part(&toks, as_at + 1, toks.len(), false)?);
+        return Some(out);
+    }
+    let body = routine_body(sql, &toks, what == Keyword::PROCEDURE);
+    // (a LANGUAGE other than SQL, before the body or after it, is the body's own: nothing here to read)
+    let inside_body = |i: usize| body.as_ref().is_some_and(|(a, b, _)| (*a..*b).contains(&i));
+    for i in 0..toks.len() {
+        if toks[i].3 && !inside_body(i) && is_word(toks.get(i), "language") {
+            let name = match toks.get(i + 1).map(|t| &t.0) {
+                Some(Token::Word(w)) => w.value.to_lowercase(),
+                Some(Token::SingleQuotedString(s)) => s.to_lowercase(),
+                _ => continue,
+            };
+            if name != "sql" {
+                return Some(vec![]);
+            }
+        }
+    }
+    body.map(|(_, _, c)| vec![c])
+}
+
 /// `$name` → the value given for it; every `$name` needs one. `getvariable('name')` (DuckDB's) is
 /// its value too, NULL if there is none.
 pub fn bind(sql: &str, params: &HashMap<String, Value>) -> Result<String> { bind_as(sql, params, true) }
