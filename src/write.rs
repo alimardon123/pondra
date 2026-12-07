@@ -673,6 +673,11 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     if let Some(s) = crate::extension::write(sql) {
         return Some(s); // (INSTALL name FROM a file or URL, and UNINSTALL: `extension.rs`)
     }
+    if head == "alter" {
+        if let Some(s) = crate::ddl::with_tail(sql) {
+            return Some(s); // (ALTER TABLE | VIEW … RENAME TO … WITH (binding = …): `ddl::with_tail`, before the words below)
+        }
+    }
     if let Some(s) = crate::statements::matched(sql) {
         // (a statement by its words, the registry's statements section: an extension's, and the families of the core's PR 8
         // has moved, `core_statements.rs`; one its reader says is DataFusion's own, for DataFusion's planner)
@@ -879,7 +884,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetNotNull }] => alter(&a, c, Change::NotNull(true)),
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::DropNotNull }] => alter(&a, c, Change::NotNull(false)),
             [ast::AlterTableOperation::RenameTable { table_name: ast::RenameTableNameKind::As(to) | ast::RenameTableNameKind::To(to) }] => {
-                Stmt::Ddl(vec![Ddl::RenameTable { name: object(&a.name), to: object(to), stays: false }])
+                Stmt::Ddl(vec![Ddl::RenameTable { name: object(&a.name), to: object(to), stays: false, binding: None }])
             }
             [ast::AlterTableOperation::SwapWith { table_name }] => Stmt::Ddl(vec![Ddl::Swap { name: object(&a.name), with: object(table_name) }]),
             // Snowflake's and Databricks' `ALTER TABLE t CLUSTER BY (a, b)`: `SET (cluster_by = 'a, b')`.

@@ -377,7 +377,7 @@ pub enum Ddl {
     Apply { claim: bool, after: u64, record: Vec<u8> }, // an apply's entry: its claim, its record, a migration done (`apply::keep`, ADR-047 §4)
     DropDatabase { name: String, if_exists: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] purge: bool }, // a folder of databases' (`dbserver.rs`): its node stopped, its folder kept to be undropped (`undrop::LAKE_MARK`), or deleted with PURGE (ADR-030)
     AlterColumn { table: String, column: String, change: Change }, // ALTER TABLE … RENAME/DROP/ALTER COLUMN (ADR-022)
-    RenameTable { name: String, to: String, #[serde(default, skip_serializing_if = "std::ops::Not::not")] stays: bool }, // ALTER TABLE | VIEW … RENAME TO (ADR-030); `stays`: its readers and grants stay on the name (`readers_follow`)
+    RenameTable { name: String, to: String, #[serde(default, skip_serializing_if = "std::ops::Not::not")] stays: bool, #[serde(default, skip_serializing_if = "Option::is_none")] binding: Option<Binding> }, // ALTER TABLE | VIEW … RENAME TO (ADR-030); `stays`: its readers and grants stay on the name; `binding`: the RENAME's `WITH (binding = …)` (`readers_follow`)
     Swap { name: String, with: String }, // ALTER TABLE … SWAP WITH … (write-audit-publish)
     // CREATE OR REPLACE TABLE: the staged table takes name's place in one commit (`replace::replace`, audit M3); a rewrite's
     // (ALTER TABLE … ADD PRIMARY KEY) says what it read, so a change since refuses it (`replace::Rewrite`)
@@ -538,7 +538,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::CreateExternal { name, sql, replace, if_not_exists } => Ddl::CreateExternal { name: here(name), sql, replace, if_not_exists },
         Ddl::CreateMaterialized { name, sql, options, text } => Ddl::CreateMaterialized { name: here(name), sql, options, text },
         Ddl::DropView { name, if_exists } => Ddl::DropView { name: here(name), if_exists },
-        Ddl::RenameTable { name, to, stays } => Ddl::RenameTable { name: here(name), to, stays },
+        Ddl::RenameTable { name, to, stays, binding } => Ddl::RenameTable { name: here(name), to, stays, binding },
         Ddl::Swap { name, with } => Ddl::Swap { name: here(name), with: here(with) },
         Ddl::ReplaceTable { name, staged, rewrite } => Ddl::ReplaceTable { name: here(name), staged: here(staged), rewrite },
         Ddl::CreateRoutine { name, routine, replace } => Ddl::CreateRoutine { name: here(name), routine, replace },
@@ -864,7 +864,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             Ok(dropped)
         }
         Ddl::AlterColumn { table, column, change } => alter_column(lake, &table, &column, change).await,
-        Ddl::RenameTable { name, to, stays } => rename(lake, &name, &to, stays).await,
+        Ddl::RenameTable { name, to, stays, binding } => rename(lake, &name, &to, stays, binding).await,
         Ddl::Swap { name, with } => swap(lake, &name, &with).await,
         Ddl::ReplaceTable { name, staged, rewrite } => crate::replace::replace(lake, &name, &staged, rewrite.as_ref()).await,
         Ddl::CreateRoutine { name, routine, replace } => crate::routines::create(lake, &name, routine, replace).await,
@@ -1975,15 +1975,16 @@ async fn to_files(lake: &Lake, tables: &[String]) -> Result<()> {
 /// materialized view or a task follows the table. The plain views and the grants that name it follow
 /// the rename (`carried_readers`, `tables_renamed`), except where `stays` (`readers_follow`); a share
 /// hands out the renamed table, under the name it had there.
-async fn rename(lake: &Lake, name: &str, to: &str, stays: bool) -> Result<Value> {
+async fn rename(lake: &Lake, name: &str, to: &str, stays: bool, binding: Option<Binding>) -> Result<Value> {
     let (name, to) = rename_names(lake, name, to).await?;
     ensure!(!taken(lake, &to).await?, "{to} exists already");
     unclaimed(lake, &to).await?;
     let staying: Vec<&str> = if stays { vec![name.as_str()] } else { vec![] };
+    let said: Vec<(&str, Binding)> = binding.map(|b| (name.as_str(), b)).into_iter().collect();
     let renames = [(name.as_str(), to.as_str())];
     if let Some(v) = lake.cat.get::<StoredView>(&query_key(&name)).await? {
         made_from(lake, &name, "rename").await?;
-        let (mut puts, readers) = carried_readers(lake, &renames, &[], &staying).await?;
+        let (mut puts, readers) = carried_readers(lake, &renames, &said, &staying).await?;
         puts.push((query_key(&to), json(&v)));
         lake.cat.commit(puts, &[query_key(&name)]).await?;
         let mut out = j!({"view": name, "renamed": to});
@@ -1997,7 +1998,7 @@ async fn rename(lake: &Lake, name: &str, to: &str, stays: bool) -> Result<Value>
     // versions (`{name}$deleted`) too, or they would show again. Appends wait meanwhile, then go to
     // whatever has the name, or are refused if nothing does.
     let _held = still(lake, &[name.clone(), crate::sys::deleted(&name)]).await?;
-    let (puts, gone, readers) = moved(lake, &renames, &[], &[], &staying).await?;
+    let (puts, gone, readers) = moved(lake, &renames, &[], &said, &staying).await?;
     lake.cat.commit(puts, &gone).await?;
     let mut out = j!({"table": name, "renamed": to});
     if !readers.is_empty() {
@@ -2763,6 +2764,31 @@ pub static BINDING: crate::about::Key = crate::about::Key {
     on: &[crate::about::Part::View],
     later: None,
 };
+
+/// `ALTER TABLE t RENAME TO u WITH (binding = 'object' | 'name')` and `ALTER VIEW v RENAME TO w WITH (…)` (`readers_follow`): the
+/// RENAME's own setting, kept on its `Ddl::RenameTable`. Anything else in the WITH, or the option on another statement, is 42601.
+pub(crate) fn with_tail(sql: &str) -> Option<crate::write::Stmt> {
+    use crate::write::Stmt;
+    static TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*(ALTER\s+(?:TABLE|VIEW)\b[^']*?)\s+WITH\s*\((.*)\)\s*;?\s*$").expect("a regex"));
+    static SAID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*binding\s*=\s*'([^']*)'\s*$").expect("a regex"));
+    let c = TAIL.captures(sql)?;
+    let Some(word) = SAID.captures(&c[2]) else {
+        return Some(Stmt::Refused("42601", "WITH takes binding = 'object' or 'name' on a RENAME TO (ALTER TABLE t RENAME TO u WITH (binding = 'name'))".into()));
+    };
+    let binding = match Binding::parse(&word[1]) {
+        Ok(b) => b,
+        Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
+    };
+    match crate::write::parse(&c[1]) {
+        Some(Stmt::Ddl(mut d)) if d.len() == 1 && matches!(d[0], Ddl::RenameTable { .. }) => {
+            if let Ddl::RenameTable { binding: b, .. } = &mut d[0] {
+                *b = Some(binding);
+            }
+            Some(Stmt::Ddl(d))
+        }
+        _ => Some(Stmt::Refused("42601", "binding is an option of ALTER TABLE | VIEW … RENAME TO only: WITH (binding = 'object' | 'name')".into())),
+    }
+}
 
 /// Do a rename's readers (plain views) and grants follow it? The first setting given decides, the most specific first: the
 /// reader's own (`reader`), the RENAME statement's (`statement`), the database's default (`database`); with none, a rename
@@ -3609,6 +3635,27 @@ mod tests {
         assert!(f(Some(O), Some(N), Some(N), true), "the reader's own beats the statement and the database");
         assert!(f(Some(O), None, None, true), "the reader's own replaces the rule");
         assert!(!f(Some(N), None, None, false), "the reader's own replaces the rule");
+    }
+
+    /// The RENAME's `WITH (binding = …)`: its setting is kept on the RENAME; a word that isn't one is 22023, and another option, or
+    /// the option on another statement, is 42601 naming binding.
+    #[test]
+    fn a_rename_says_its_binding_in_a_with() {
+        let rename = |sql: &str| match crate::write::parse(sql).unwrap() {
+            crate::write::Stmt::Ddl(d) => match &d[..] {
+                [Ddl::RenameTable { binding, .. }] => Ok(*binding),
+                _ => panic!("{sql}: not a rename"),
+            },
+            crate::write::Stmt::Refused(c, e) => Err((c, e)),
+            _ => panic!("{sql}: not a rename or a refusal"),
+        };
+        assert_eq!(rename("ALTER TABLE t RENAME TO u WITH (binding = 'name');"), Ok(Some(Binding::Name)));
+        assert_eq!(rename("ALTER VIEW v RENAME TO w WITH (binding = 'object')"), Ok(Some(Binding::Object)));
+        assert_eq!(rename("ALTER TABLE t RENAME TO u"), Ok(None));
+        assert_eq!(rename("ALTER TABLE t RENAME TO u WITH (binding = 'maybe')").unwrap_err().0, "22023");
+        let (code, said) = rename("ALTER TABLE x RENAME TO y WITH (other = 1)").unwrap_err();
+        assert_eq!((code, said.contains("binding")), ("42601", true));
+        assert_eq!(rename("ALTER TABLE x ADD COLUMN c INT WITH (binding = 'name')").unwrap_err().0, "42601");
     }
 
     /// A setting is the word `object` or `name`; another word is 22023 naming the two, and an about's `binding` key reads so.
