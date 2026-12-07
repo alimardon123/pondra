@@ -13327,6 +13327,26 @@ def row_filters():
     checks["a filter is read in its own dialect, not its reader's: in a MySQL session its quoted name is still a column (11-20 audit H2)"] = \
         said["mysql"] == [(1,)]
     c.close()
+    # A filter names its reader's roles (R1): `current_roles()`, direct and inherited, so one grant serves every group. On an
+    # open connection a role granted or taken away moves the reader's rows at its next statement, at Postgres and HTTP alike
+    for q in ["CREATE TABLE docs (id BIGINT, groups VARCHAR[])",
+              "INSERT INTO docs VALUES (1, ARRAY['finance']), (2, ARRAY['hr']), (3, ARRAY['finance', 'hr']), (4, ARRAY['ops'])",
+              "CREATE ROLE finance", "CREATE ROLE hr", "CREATE ROLE ops", "GRANT ops TO finance", "GRANT finance TO ann",
+              "GRANT SELECT ON docs TO staff WHERE array_has_any(groups, current_roles())"]:
+        r = as_(boss, q)
+        assert "ERROR" not in str(r), (q, r)
+    roles = {}
+    with pg("ann", "ann-password-1") as rc:
+        seen = lambda: (pg_said(rc, "SELECT id FROM docs ORDER BY id"), ids(as_(ann, "SELECT id FROM docs ORDER BY id")))
+        roles["first"] = seen()
+        as_(boss, "GRANT hr TO ann")
+        roles["granted"] = seen()
+        as_(boss, "REVOKE finance FROM ann")
+        roles["revoked"] = seen()
+    roles["bob"] = ids(as_(bob, "SELECT id FROM docs ORDER BY id"))
+    pair = lambda want: ([(i,) for i in want], want)
+    checks["a filter's current_roles() is the reader's roles, inherited too; a role granted or revoked moves its rows at the next statement, at Postgres and HTTP (R1)"] = \
+        roles["first"] == pair([1, 3, 4]) and roles["granted"] == pair([1, 2, 3, 4]) and roles["revoked"] == pair([2, 3]) and roles["bob"] == []
     # A writer a filter holds changes the rows it reads only: a one-key UPDATE of a key it can't read changes nothing (it
     # would be read without planning, so without the filter: `txn::point_change`)
     for q in ["CREATE TABLE k (id BIGINT PRIMARY KEY, region VARCHAR, v BIGINT)", "INSERT INTO k VALUES (1, 'eu', 0), (2, 'us', 0)",
@@ -13489,7 +13509,7 @@ def row_filters():
     checks["under a search path a grant's table is the path's, and its current_user is whoever reads, not whoever grants"] = \
         placed["bob"] == [2] and placed["grants"] == [{"on_name": "crm.orders", "rows": "owner = current_user"}]
     b.close()
-    info = {"said": said, "pg": [before, widened, narrowed, counted], "objects": counts, "keyed": keyed, "wrote": wrote, "inserted": inserted, "refused": refused, "pathed": pathed, "placed": placed}
+    info = {"said": said, "pg": [before, widened, narrowed, counted], "objects": counts, "keyed": keyed, "wrote": wrote, "inserted": inserted, "refused": refused, "pathed": pathed, "placed": placed, "roles": roles}
     a.kill()
     ok = all(v is True for v in checks.values())
     print(json.dumps({"row_filters": checks, "ok": ok, "info": info}, indent=1, default=str))
@@ -15433,6 +15453,23 @@ def safety():
         and not has(statement="SELECT id FROM t") and "ana-password-1" not in text and "very-secret-value" not in text and "boss-password-1" not in text \
         and all(r["from"] and r["from"].startswith("127.0.0.1:") for r in rows if r["door"] == "http")
     checks["...a superuser's only"] = "permission denied: pondra.audit" in q(ana, "SELECT * FROM pondra.audit")
+    # A protected database writes its row writes to the audit log whatever PONDRA_AUDIT's classes (T15): an INSERT and rows
+    # through /append; once its protection is lifted, neither.
+    db = (q(boss, "SELECT current_database() AS d") or [{}])[0].get("d")
+    q(boss, f"ALTER DATABASE {db} SET (protected = true)")
+    q(boss, "INSERT INTO t VALUES (2, '4242')")
+    appended = call(P + 5, "POST", "/append/t", b'{"id": 3, "card": "x"}\n', headers={"Authorization": boss})
+    q(boss, f"ALTER DATABASE {db} SET (protected = false)")
+    q(boss, "INSERT INTO t VALUES (4, 'y')")
+    wlog = lambda: [r["statement"] for r in q(boss, "SELECT statement FROM pondra.audit WHERE class = 'write' ORDER BY at") or []]
+    for _ in range(40):
+        if len(wlog()) >= 2:
+            break
+        time.sleep(0.25)
+    time.sleep(0.5)  # (a line for the last INSERT would come by now)
+    info["protected writes"] = {"appended": appended, "lines": wlog()}
+    checks["a protected database writes its row writes (an INSERT, rows through /append), and once lifted, none"] = \
+        wlog() == ["INSERT INTO t VALUES (2, '4242')", "INSERT INTO t (rows through /append)"]
     q(boss, "ALTER USER ana MAX_QUERIES 1 STATEMENT_TIMEOUT '2 seconds'")
     listed = q(boss, "SELECT max_queries, statement_timeout FROM pondra.users WHERE name = 'ana'")
     slow = "SELECT sum(v) AS s FROM generate_series(1, 4000000000) g(v)"
@@ -23914,7 +23951,8 @@ def extensions():
     its objects kept once they fit the kind's schema, its SQL run as the caller, an admin's, not inside a transaction, and
     its UNINSTALL refused while its objects remain. A part that reaches hosts is installed only when its INSTALL grants each
     (step 15-4), and its requests reach only those, over HTTPS, at public addresses; a session sets a part's settings under
-    its name, and its calls read them."""
+    its name, and its calls read them; the secrets its INSTALL lends it are read as the lake keeps them, by any caller; and
+    it reads files only under the places its INSTALL grants, and of those only what its caller may read."""
     fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tests/fixtures/extensions/words-0.1.wasm")
     lake, owner_key = new_lake(), uuid.uuid4().hex
     cache = tempfile.mkdtemp(prefix="pondra-ext-cache-")
@@ -24034,6 +24072,48 @@ def extensions():
         q("DROP SECRET maps_key")
         checks["a dropped secret is read by no call: it says why"] = "the lake has no secret maps_key now" in refused("SELECT key_field('token')")
         q("UNINSTALL keyed")
+        # Step 15-4: the files an extension reads (tests/extensions/peeked, with the kit): only under a place its INSTALL grants,
+        # and of those only what its caller may read (a secret covering the URL that the caller may use), through that secret
+        import boto3
+        s3p, said = A.port + 77, tempfile.TemporaryFile()
+        sim = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sim_r2.py"), "--port", str(s3p), "--zero"], stdout=subprocess.DEVNULL, stderr=said)
+        atexit.register(sim.kill)
+        s3 = boto3.client("s3", endpoint_url=f"http://127.0.0.1:{s3p}", region_name="us-east-1", aws_access_key_id="k", aws_secret_access_key="s")
+        for _ in range(600):  # (a first import of moto on a fresh machine takes a while)
+            if sim.poll() is not None:
+                said.seek(0)
+                raise RuntimeError(f"the S3 simulator (sim_r2.py) stopped: {said.read().decode(errors='replace')[-2000:]} (pip install -r tools/requirements.txt: moto[server])")
+            try:
+                s3.create_bucket(Bucket="peek")
+                break
+            except Exception:
+                time.sleep(0.1)
+        s3.put_object(Bucket="peek", Key="open/a.txt", Body=b"hello from a bucket")
+        s3.put_object(Bucket="peek", Key="shut/b.txt", Body=b"not for it")
+        e = refused(f"INSTALL peeked FROM '{fixtures}/peeked-0.1.wasm'")
+        checks["a part that reads files is refused at INSTALL until their place is granted, naming the WITH to write (42501)"] = \
+            "42501" in e and "peeked (peeked-0.1.wasm) reads files under s3://peek/open/" in e and "WITH (files = 's3://peek/open/')" in e
+        q(f"INSTALL peeked FROM '{fixtures}/peeked-0.1.wasm' WITH (files = 's3://peek/open/, s3://nosecret/')")
+        peek = lambda url, i=0, headers=None: (q(f"SELECT peek('{url}') AS p", i, headers=headers) or [{}])[0].get("p") or ""
+        uncovered = peek("s3://peek/open/a.txt")
+        q(f"CREATE SECRET peek_s3 (TYPE s3, KEY_ID 'k', SECRET 's', ENDPOINT 'http://127.0.0.1:{s3p}', SCOPE 's3://peek')")
+        checks["SHOW EXTENSIONS says the places an extension may read files under"] = \
+            {r["name"]: r for r in q("SHOW EXTENSIONS")}.get("peeked", {}).get("files") == "s3://peek/open/, s3://nosecret/"
+        checks["an extension reads a file under its place through the secret covering it, on every node and for an admin"] = \
+            "no secret covers s3://peek/open/a.txt" in uncovered and \
+            [until(lambda i=i: peek("s3://peek/open/a.txt", i), "hello from a bucket", 15) for i in range(3)] == ["hello from a bucket"] * 3 and \
+            peek("s3://peek/open/a.txt", 1, admin) == "hello from a bucket" and \
+            (q("SELECT sized('s3://peek/open/a.txt') AS n, peek_at('s3://peek/open/a.txt', 6, 4) AS p") or [{}])[0] == {"n": 19, "p": "from"}
+        # (a user with no use of the secret: a token of the node's own, as `reader`, reads as the node does)
+        q("CREATE USER filer PASSWORD 'filer-password-1'")
+        filer = {"authorization": "Bearer " + q("CREATE TOKEN files FOR USER filer")["token"]}
+        checks["it reads no file outside the places granted, nor one its caller may not read (a user with no use of the secret)"] = \
+            peek("s3://peek/shut/b.txt").startswith("not granted: peeked may read files under s3://peek/open/, s3://nosecret/, not s3://peek/shut/b.txt") and \
+            "no secret covers s3://nosecret/a.txt" in peek("s3://nosecret/a.txt") and "no secret covers s3://peek/open/a.txt" in peek("s3://peek/open/a.txt", 0, filer) and \
+            "38000" in (e := refused("SELECT sized('s3://peek/shut/b.txt')")) and "not granted" in e
+        q("DROP SECRET peek_s3")
+        q("UNINSTALL peeked")
+        sim.kill()
         # Step 15-5, its gate: an extension built outside the node (tests/extensions/widgets) adds a kind of object and
         # statements. Any node reads its statements; the leader keeps its objects once their definition fits the kind's
         # schema; the SQL it answers with runs as its caller.
@@ -27532,7 +27612,7 @@ def connections():
     (ATTACH shop AS sales), read where the connection says, and kept while a database is attached over it."""
     import base64
     lake, drop, later = new_lake(), new_lake(), new_lake()
-    kind = "s3" if A.s3 else "folder"  # (a folder's for a lake in a folder; in a bucket, the node's own credentials, lent)
+    kind = "s3" if A.s3 else "folder"  # (a folder's for a lake in a folder; in a bucket, the node's own credentials, lent by a secret that says so)
     key = uuid.uuid4().hex
     node = Node(lake, A.port, admin_token="adm", env={"PONDRA_OWNER_KEY": key}).start()
     def as_(auth, q, more=None):
@@ -27543,7 +27623,11 @@ def connections():
     adm = lambda q: as_("Bearer adm", q)
     own = lambda q: as_("Bearer adm", q, {"x-pondra-owner": key})  # (another engine's tables in a folder here are the node's owner's to read, as ATTACH's are)
     checks = {}
-    made = adm(f"CREATE CONNECTION drop TYPE {kind} WITH (url = '{drop}')")
+    lent = ""
+    if kind == "s3":  # (a connection with no secret reads anonymously: T2)
+        adm(f"CREATE SECRET drop_key (TYPE s3, PROVIDER credential_chain, SCOPE '{'/'.join(drop.split('/')[:3])}')")
+        lent = ", secret = drop_key"
+    made = adm(f"CREATE CONNECTION drop TYPE {kind} WITH (url = '{drop}'{lent})")
     wrote = [adm("COPY (SELECT 1 AS id, 'a' AS name UNION ALL SELECT 2, 'b') TO '@drop/out/rows.parquet'"),
              adm("COPY (SELECT 3 AS id, 'c' AS name) TO '@drop/in.csv' (FORMAT csv, HEADER true)")]
     read = adm("SELECT id, name FROM '@drop/out/rows.parquet' ORDER BY id")

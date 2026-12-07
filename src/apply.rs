@@ -29,6 +29,7 @@ use crate::objects::{ident, materialized_sql, name_sql as quoted, routine_sql, s
 use crate::answer::Answer;
 use crate::routines::Who;
 use crate::app::App;
+use crate::branch::{Identity, BRANCH_ENV, IDENTITY}; // (what a database is: `branch` keeps it, as a clone makes it)
 use crate::store::{json, Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::tokenizer::Token;
@@ -54,7 +55,26 @@ pub const PREFIXES: &[crate::records::Prefix] = &[
     crate::records::Prefix { prefix: "dp/", owner: "apply", holds: "each apply of a project, by number (record_key)" },
     crate::records::Prefix { prefix: "dm/", owner: "apply", holds: "the migrations a project has run (migration_key)" },
     crate::records::Prefix { prefix: LOCK, owner: "apply", holds: "the apply under way, and when it last said it was alive" },
+    crate::records::Prefix { prefix: IDENTITY, owner: "apply", holds: "which environment the database is, and the ones it may never be" },
 ];
+
+/// The one rule for a database's environment: `asked` (the env an apply names) is bound by the first apply, and
+/// refused for another. `Ok(None)`: nothing to bind. Pure: `ask` checks it, `keep` binds it under the lock.
+fn bind(db: &str, have: Option<&Identity>, asked: Option<&str>, by: &str, now: u64) -> Result<Option<Identity>> {
+    let Some(asked) = asked else { return Ok(None) };
+    if let Some(env) = have.and_then(|h| h.env.as_deref()) {
+        if env.eq_ignore_ascii_case(asked) {
+            return Ok(None);
+        }
+        return Err(crate::codes::coded("42501", format!("permission denied: {db} is {env}'s database (its first apply named it), so an apply here can't name env => '{asked}': apply {asked} to its own database")));
+    }
+    if have.is_some_and(|h| h.not.iter().any(|n| n.eq_ignore_ascii_case(asked))) {
+        return Err(crate::codes::coded("42501", format!("permission denied: {db} was cloned from {asked}'s database, so it is never {asked}: apply it as its own environment (a branch's is {BRANCH_ENV}), and {asked} to its own database")));
+    }
+    let id = have.map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), |h| h.id.clone());
+    let not = have.map(|h| h.not.clone()).unwrap_or_default();
+    Ok(Some(Identity { id, env: Some(asked.to_string()), not, at_ms: now, by: by.into() }))
+}
 
 /// What is asked of a project: `POST /plan`, `/apply`, `/test`, `/status` and `/capture` (`CALL plan`, `CALL
 /// apply`, `CALL status`; capture writes files, so only the command line and `POST /capture` ask it).
@@ -116,6 +136,30 @@ struct Attach {
     url: String,
     #[serde(default, rename = "type")]
     kind: Option<String>,
+    #[serde(default)]
+    read_only: bool, // ATTACH's READ_ONLY
+    #[serde(default)]
+    endpoint: Option<String>, // ATTACH's ENDPOINT (TYPE iceberg's)
+}
+
+/// The ATTACH that makes an environment's attachment: its url, then the options it sets (as ATTACH takes them).
+fn attach_sql(name: &str, a: &Attach) -> String {
+    let mut opts: Vec<String> = vec![];
+    if let Some(t) = &a.kind {
+        opts.push(format!("TYPE {t}"));
+    }
+    if a.read_only {
+        opts.push("READ_ONLY".into());
+    }
+    if let Some(e) = &a.endpoint {
+        opts.push(format!("ENDPOINT '{}'", e.replace('\'', "''")));
+    }
+    let head = format!("ATTACH '{}' AS {}", a.url.replace('\'', "''"), quoted(name));
+    if opts.is_empty() {
+        head
+    } else {
+        format!("{head} ({})", opts.join(", "))
+    }
 }
 
 /// What an apply makes: an object of the registry's (`objects::all_kinds`: its word and its order), or what
@@ -237,6 +281,11 @@ pub(crate) fn project(ask: &Ask) -> Result<Project> {
     };
     ensure!(!toml.project.name.is_empty(), "pondra.toml says the project's name: [project] name = \"sales\" (pondra init writes one)");
     ensure!(toml.project.name.chars().all(|c| c.is_alphanumeric() || "_-".contains(c)), "a project's name is letters, digits, _ and -");
+    if let Some(e) = ask.env.as_ref().filter(|e| !toml.env.contains_key(*e)) {
+        // (the CLI sends only a declared name: `project::section`)
+        let list = if toml.env.is_empty() { "none".to_string() } else { toml.env.keys().cloned().collect::<Vec<_>>().join(", ") };
+        return Err(crate::codes::coded("22023", format!("env '{e}' isn't in pondra.toml, which declares {list}: name one of them, or add [env.{e}]")));
+    }
     let env = match &ask.env {
         Some(e) => toml.env.get(e),
         None => None,
@@ -244,10 +293,7 @@ pub(crate) fn project(ask: &Ask) -> Result<Project> {
     let values: HashMap<String, Value> = env.map(|e| e.values.iter().map(|(k, v)| Ok((k.clone(), serde_json::to_value(v)?))).collect::<Result<_>>()).transpose()?.unwrap_or_default();
     let mut objects = vec![];
     for (name, a) in env.map(|e| e.attach.clone()).unwrap_or_default() {
-        let sql = match &a.kind {
-            Some(t) => format!("ATTACH '{}' AS {} (TYPE {t})", a.url.replace('\'', "''"), quoted(&name)),
-            None => format!("ATTACH '{}' AS {}", a.url.replace('\'', "''"), quoted(&name)),
-        };
+        let sql = attach_sql(&name, &a);
         objects.push(Declared { kind: Kind::Attach, name: name.clone(), print: fingerprint(&sql, &values, &ask.secrets), sql, file: "pondra.toml".into() });
     }
     let mut seen: HashMap<String, String> = HashMap::new();
@@ -723,6 +769,8 @@ pub async fn declared(lake: &Lake) -> Result<BTreeMap<String, String>> {
 
 /// The plan for `p` here, as the database is now.
 pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, scope: &crate::rights::Scope) -> Result<Plan> {
+    // (the secrets the database holds: its `e/` keys, not `ext::list`, which adds the session's own)
+    let here: std::collections::BTreeSet<String> = lake.cat.scan_raw("e/", "e0").await?.into_keys().map(|k| k[2..].to_string()).collect();
     let all = records(lake).await?;
     let after = all.last().map_or(0, |r| r.n);
     // What each project's last finished apply left declared, and who owns what.
@@ -747,7 +795,8 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             // (grants, secrets and attachments aren't read back: compared with what the last apply made)
             match (d.kind.word(), mine.get(&k)) {
                 ("grant", Some(_)) => continue,
-                ("attach" | "secret", Some((was, _))) if *was == d.print => continue,
+                ("attach", Some((was, _))) if *was == d.print => continue,
+                ("secret", Some((was, _))) if *was == d.print && here.contains(&d.name) => continue,
                 ("attach", Some(_)) => {
                     steps.push(step("~", "replaced", vec![d.kind.drop(&d.name), d.sql.clone()]));
                     continue;
@@ -852,6 +901,9 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
         let Some(kind) = Kind::of(word) else { continue };
         if !matches!(word, "grant" | "attach" | "secret") && !now.contains_key(k) {
             continue; // (dropped outside an apply already: a DROP of it would fail)
+        }
+        if word == "secret" && !here.contains(name) {
+            continue; // (not in the database's secrets: a DROP SECRET of it would fail)
         }
         gone.push(match prune {
             true => Step { mark: "-", change: "drop", kind: word.into(), name: name.into(), what: "dropped: no longer in the project".into(), drift: false, sql: vec![kind.drop(name)] },
@@ -1102,6 +1154,8 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
     if verb == Verb::Apply {
         authorize(app, who.clone(), applier).await?;
     }
+    // (checked, not bound: the apply that binds it is `keep`'s, under the lock)
+    bind(&crate::ddl::lake_name(&app.lake), app.lake.cat.get::<Identity>(IDENTITY).await?.as_ref(), ask.env.as_deref(), "", 0)?;
     if verb == Verb::Status {
         return crate::status::status(app, &ask, who).await;
     }
@@ -1114,7 +1168,7 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
         let ok = tests.iter().all(|t| t["ok"] == true);
         return Ok(j!({"tests": tests, "ok": ok}));
     }
-    let branch = app.lake.cat.get_raw(crate::branch::BASES).await?.is_some();
+    let branch = crate::branch::is_clone(&app.lake).await?;
     let plan = plan(&app.lake, &p, ask.prune, branch, &who.scope).await?;
     if verb == Verb::Plan {
         return Ok(j!({"plan": plan, "project": p.name, "ok": plan.refused.is_empty()}));
@@ -1241,7 +1295,7 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
         record.steps.push(j!({"mark": m.mark, "kind": m.kind, "name": m.name, "what": what}));
     }
     if !once.is_empty() {
-        let branch = app.lake.cat.get_raw(crate::branch::BASES).await?.is_some();
+        let branch = crate::branch::is_clone(&app.lake).await?;
         let again = plan_again(&app.lake, p, plan, branch, &who.scope).await?;
         ensure!(again.refused.is_empty(), "after the migrations, the plan refuses: {}", again.refused.join("; "));
         steps = again.steps;
@@ -1359,6 +1413,9 @@ pub async fn keep(lake: &Lake, claim: bool, after: u64, record: &[u8]) -> Result
     }
     ensure!(newest == after, "apply {newest} ran since that plan: plan again");
     let mut puts = vec![];
+    if let Some(id) = bind(&crate::ddl::lake_name(lake), lake.cat.get::<Identity>(IDENTITY).await?.as_ref(), r.env.as_deref(), &r.who, now)? {
+        puts.push((IDENTITY.into(), json(&id)));
+    }
     for mut old in all.into_iter().filter(|r| r.status == "running") {
         old.status = "stopped".into(); // (its node went before it ended: what it did is done)
         puts.push((record_key(old.n), json(&old)));
@@ -1505,6 +1562,22 @@ mod tests {
     }
 
     #[test]
+    fn an_attach_takes_read_only_and_endpoint() {
+        let plain = Attach { url: "s3://b/erp".into(), kind: None, read_only: false, endpoint: None };
+        assert_eq!(attach_sql("erp", &plain), "ATTACH 's3://b/erp' AS erp"); // (unchanged form)
+        let ro = Attach { kind: Some("delta".into()), read_only: true, ..plain.clone() };
+        assert_eq!(attach_sql("erp", &ro), "ATTACH 's3://b/erp' AS erp (TYPE delta, READ_ONLY)");
+        let ice = Attach { url: "s3://b/erp".into(), kind: Some("iceberg".into()), read_only: false, endpoint: Some("https://c/it's".into()) };
+        assert_eq!(attach_sql("erp", &ice), "ATTACH 's3://b/erp' AS erp (TYPE iceberg, ENDPOINT 'https://c/it''s')");
+        // (a project's pondra.toml sets them: the attach it declares ends with the option)
+        let files = BTreeMap::from([("pondra.toml".to_string(), "[project]\nname = \"s\"\n[env.prod.attach.erp]\nurl = \"s3://b/erp\"\nread_only = true\n".to_string())]);
+        let p = project(&Ask { files, env: Some("prod".into()), ..Default::default() }).unwrap();
+        let attaches: Vec<&Declared> = p.objects.iter().filter(|d| matches!(d.kind, Kind::Attach)).collect();
+        assert_eq!(attaches.len(), 1);
+        assert!(attaches[0].sql.ends_with("(READ_ONLY)"), "{}", attaches[0].sql);
+    }
+
+    #[test]
     fn fingerprints() {
         let none = (HashMap::new(), BTreeMap::new());
         let f = |s: &str| fingerprint(s, &none.0, &none.1);
@@ -1596,6 +1669,50 @@ mod tests {
             let gone = vec![step("table", "t"), step("view", "pv"), step("materialized view", "mv"), step("view", "w")];
             let order: Vec<String> = readers_first(&lake, gone).await.unwrap().into_iter().map(|s| s.name).collect();
             assert_eq!(order, ["w", "pv", "mv", "t"], "each after what reads it");
+        })
+        .await
+    }
+
+    #[test]
+    fn what_a_database_is_binds_once() {
+        let bound = bind("sales", None, Some("prod"), "ann", 1).unwrap().unwrap();
+        assert!(bind("sales", Some(&bound), Some("prod"), "", 0).unwrap().is_none());
+        assert!(bind("sales", Some(&bound), Some("PROD"), "", 0).unwrap().is_none());
+        assert_eq!(crate::codes::of(&bind("sales", Some(&bound), Some("dev"), "", 0).err().expect("refused")), "42501");
+        assert!(bind("sales", Some(&bound), None, "", 0).unwrap().is_none());
+        // a clone never takes its base's environment, and is never its base's name; `dev` is a branch's own
+        let clone = Identity::of_clone(Some(bound.clone()), "prod", "", 0);
+        assert!(clone.not.iter().any(|n| n == "prod") && clone.env.is_none() && clone.id != bound.id);
+        assert_eq!(crate::codes::of(&bind("sales_copy", Some(&clone), Some("prod"), "", 0).err().expect("refused")), "42501");
+        let dev = bind("sales_copy", Some(&clone), Some("dev"), "", 0).unwrap().unwrap();
+        // a branch of that one still binds dev
+        let inner = Identity::of_clone(Some(dev), "add_discounts", "", 0);
+        assert!(bind("sales_copy", Some(&inner), Some("dev"), "", 0).unwrap().is_some());
+        assert_eq!(Identity::of_clone(None, "dev", "", 0).not, Vec::<String>::new(), "a base named dev adds nothing");
+    }
+
+    #[tokio::test]
+    async fn a_missing_secret_is_made_though_the_record_has_it() {
+        crate::auth::as_node(async {
+            let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+            let scope = crate::rights::Scope::everything();
+            let toml = ("pondra.toml".to_string(), "[project]\nname = \"sales\"\n".to_string());
+            let secret = ("objects/s.sql".to_string(), "CREATE SECRET shop_login (TYPE s3, KEY_ID 'i', SECRET 's')".to_string());
+            let p = project(&Ask { files: [toml.clone(), secret].into(), ..Default::default() }).unwrap();
+            let empty = project(&Ask { files: [toml].into(), ..Default::default() }).unwrap();
+            let print = p.objects[0].print.clone();
+            let record = Record { project: "sales".into(), status: "ok".into(), objects: BTreeMap::from([("secret shop_login".to_string(), (print.clone(), print))]), ..Default::default() };
+            lake.cat.commit(vec![(record_key(1), json(&record))], &[]).await.unwrap();
+            let made = |pl: &Plan| pl.steps.iter().any(|s| s.name == "shop_login" && s.mark == "+");
+            let dropped = |pl: &Plan| pl.steps.iter().any(|s| s.name == "shop_login" && s.mark == "-");
+            // the record has it, the database doesn't: made again; and a prune has nothing to drop (no DROP SECRET of it)
+            assert!(made(&plan(&lake, &p, false, false, &scope).await.unwrap()), "a declared secret the database lacks is made");
+            assert!(!dropped(&plan(&lake, &empty, true, false, &scope).await.unwrap()));
+            // the database has it: no step, and a prune drops it
+            lake.cat.commit(vec![(crate::ext::secret_key("shop_login"), json(&j!({})))], &[]).await.unwrap();
+            let there = plan(&lake, &p, false, false, &scope).await.unwrap();
+            assert!(!made(&there) && !dropped(&there));
+            assert!(dropped(&plan(&lake, &empty, true, false, &scope).await.unwrap()));
         })
         .await
     }

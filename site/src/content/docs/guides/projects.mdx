@@ -44,7 +44,7 @@ pondra apply --url http://127.0.0.1:8080
 
 ```text
 a project in shop: pondra.toml, objects/, migrations/, seeds/, tests/, .gitignore
-dev: apply 1
+local: apply 1
   + schema     sales                 made
   + table      sales.orders          made
   + view       sales.big             made
@@ -108,6 +108,8 @@ crm_token = "env:CRM_TOKEN"          # $crm_token, from the applying machine's e
 - `clone` names the database a branch or `[env.test]` is made from. It is made the first time a command
   needs it, with no data copied.
 - `values` are what `$name` stands for in the statements of that environment.
+- `attach.NAME` (as above) attaches an outside lake or catalog. `read_only = true` attaches it read-only, and
+  `endpoint` names an Iceberg catalog's endpoint, as ATTACH's options do.
 - `protected` is covered under [Protected production](#protected-production).
 - `[secrets]` takes a value from the applying machine's environment. It is never written to a database
   or a file.
@@ -127,7 +129,7 @@ pondra plan --url http://127.0.0.1:8080
 ```
 
 ```text
-dev: after apply 1
+local: after apply 1
   ~ table      sales.orders  ADD COLUMN channel VARCHAR
   ~ view       sales.big     replaced
 ```
@@ -147,7 +149,7 @@ pondra apply --url http://127.0.0.1:8080
 ```
 
 ```text
-dev: apply 2
+local: apply 2
   ~ table      sales.orders  ADD COLUMN channel VARCHAR
   ~ view       sales.big     replaced
   ✓ tests      1 passed
@@ -167,6 +169,8 @@ A project kept in the workspace applies from SQL too. `CALL plan('shop', env => 
 as rows (`mark`, `change`, `kind`, `name`, `what`), where `change` is one of `create`, `alter`,
 `replace`, `rebuild`, `migrate`, `record` (a migration a new database is marked as having run), `seed`,
 `drop`, `keep` or `refuse`. `CALL apply('shop', env => 'prod', test => true)` applies it.
+
+A database keeps the environment its first apply names (`env`, or `dev` for a branch): an apply naming another is refused (42501), and so is one naming an environment pondra.toml doesn't declare (22023). A clone never takes its base's environment, except `dev`; a restored database takes the one its first apply names.
 
 ## What an apply changes
 
@@ -208,7 +212,7 @@ pondra status --url http://127.0.0.1:8080
 ```
 
 ```text
-dev: after apply 2
+local: after apply 2
 Changed outside an apply (pondra capture NAME writes it into the files, pondra apply puts it back):
   ~ table      sales.orders   columns changed outside an apply: added note
 Untracked (pondra capture NAME):
@@ -230,11 +234,11 @@ pondra status --url http://127.0.0.1:8080
 ```
 
 ```text
-dev: captured into the files
+local: captured into the files
   wrote objects/sales.sql
   wrote objects/sales/scratch.sql
   git diff shows the change; commit it, and pondra apply makes it everywhere else
-dev: after apply 2
+local: after apply 2
   nothing differs: the database is the files
 ```
 
@@ -260,7 +264,7 @@ find exported -type f | sort
 ```
 
 ```text
-dev: 5 files in exported
+local: 5 files in exported
 exported/objects/sales/big.sql
 exported/objects/sales/orders.sql
 exported/objects/sales/scratch.sql
@@ -340,17 +344,29 @@ applies `main` to test; and prod is applied once someone approves the `prod` env
 It also protects prod in pondra.toml, makes the users CI signs in as with fresh tokens, and stores
 them in GitHub through `gh`. Without `gh` it prints them once. Running it again rotates the tokens.
 
-- `ci` may clone prod, for the pull requests' databases. Its token is the repository's one secret.
-- `ci_test` may clone prod, and makes test, which it then owns.
+- `ci` may clone the database your branches start from (`[env.dev] clone`, prod when none is named), for
+  the pull requests' databases. Its token is the repository's one secret.
+- `ci_test` may clone test's `clone`, and makes test, which it then owns. If you protect test too
+  (`protected = true`), it gets APPLY on test.
 - `ci_prod` may only apply to prod.
 
 A pull request's job runs the workflow file from the pull request's own branch, with the repository's
 secrets. So test's and prod's tokens are secrets of GitHub environments named `test` and `prod`, which
-take jobs from `main` only. Prod's environment also waits for your approval. A pull request can then
-reach only `ci`'s token, and with it neither test nor prod.
+take jobs from `main` only. Prod's environment also waits for an approval: yours, or a team's with
+`--approvers org/team`. Once more than one person can push, whoever started the job can't approve it.
+A pull request can then reach only `ci`'s token, and with it neither test nor prod.
 
 ```bash norun
 pondra ci init
 ```
+
+`ci init` asks GitHub what the repository's plan offers before it changes anything. A private
+repository has environments on GitHub Pro, Team and Enterprise, and required reviewers on Enterprise
+only. Whatever the plan doesn't offer is named, and a token it couldn't store is printed once, for you
+to keep where only `main`'s jobs read it.
+
+On another host (GitLab, Forgejo, Gitea, or none), `ci init --host none` writes no workflow file. It
+makes the same users and prints their tokens and the commands each job runs, for your CI to run. It
+chooses this by itself when the `origin` remote is not on GitHub.
 
 Branches on a team are in [Branches and environments](/pondra/guides/environments/#branches-and-environments-on-a-team).

@@ -2552,8 +2552,35 @@ impl std::fmt::Display for Local {
 #[async_trait::async_trait]
 impl ObjectStore for Local {
     async fn put_opts(&self, at: &Path, body: object_store::PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
+        /// Processes sharing a folder (nodes on one NFS, EFS or Filestore share, the chart's `sharedStorage`) take their
+        /// turns through a lock on this file in its root (`flock`, which an NFS client takes on the server): any node saves
+        /// a user's file with `if_match` (`Lake::replace`), and two saves through two nodes both passed the check (T13,
+        /// 12-05). Its name ends `#0`, the form of object_store's own files in flight, which a folder's listing leaves out.
+        const TURNS: &str = ".pondra-updates#0";
+        /// This process's turn among the processes that share the folder, held until the file is dropped. None where the
+        /// file system takes no locks (an NFS share mounted `nolock`): said once, and one process's turns (`UPDATES`) are
+        /// all there is, as before.
+        async fn turn(at: std::path::PathBuf) -> Option<std::fs::File> {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            let file = at.clone();
+            let locked = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+                let f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&file)?;
+                f.lock()?;
+                Ok(f)
+            })
+            .await;
+            match locked {
+                Ok(Ok(f)) => Some(f),
+                Ok(Err(e)) => {
+                    SAID.call_once(|| eprintln!("no lock on {} ({e}): only one process may write this folder", at.display()));
+                    None
+                }
+                Err(_) => None,
+            }
+        }
         let PutMode::Update(version) = &opts.mode else { return self.0.put_opts(at, body, opts).await };
         let _turn = UPDATES.lock().await;
+        let _shared = turn(self.0.path_to_filesystem(&Path::from("_"))?.with_file_name(TURNS)).await; // (the other processes')
         let refused = |why: String| object_store::Error::Precondition { path: at.to_string(), source: why.into() };
         let current = match self.0.head(at).await {
             Ok(meta) => meta.e_tag,
@@ -5730,6 +5757,34 @@ pub(crate) mod tests {
         assert!(refused(if a.is_err() { a } else { b }), "the other is a precondition");
         store.put_opts(&at, bytes(b"9"), PutOptions::default()).await?;
         assert_eq!(store.get(&at).await?.bytes().await?, Bytes::from_static(b"9"), "an overwrite is as it was");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// Processes sharing a folder take turns at its conditional updates (T13): while another holds the folder's turn
+    /// (`TURNS` in `Local::put_opts`; here a second open of its file, which `flock` tells apart as it tells another
+    /// process's), an update waits and changes nothing, and goes through once that turn ends. The turns' file isn't in
+    /// the folder's listing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_folders_update_waits_for_another_processs_turn() -> Result<()> {
+        use futures::TryStreamExt;
+        let dir = std::env::temp_dir().join(format!("pondra-turns-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let store: Store = Arc::new(Local(LocalFileSystem::new_with_prefix(&dir)?));
+        let at = Path::from("files/a.sql");
+        let first = store.put_opts(&at, object_store::PutPayload::from_static(b"1"), PutOptions::default()).await?.e_tag.expect("an e-tag");
+        let other = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join(".pondra-updates#0"))?;
+        other.lock()?;
+        let update = PutOptions { mode: PutMode::Update(object_store::UpdateVersion { e_tag: Some(first), version: None }), ..Default::default() };
+        let (s, a) = (store.clone(), at.clone());
+        let mut pending = tokio::spawn(async move { s.put_opts(&a, object_store::PutPayload::from_static(b"2"), update).await });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(300), &mut pending).await.is_err(), "the update waits for the other process's turn");
+        assert_eq!(store.get(&at).await?.bytes().await?, Bytes::from_static(b"1"), "and has changed nothing meanwhile");
+        other.unlock()?;
+        pending.await??;
+        assert_eq!(store.get(&at).await?.bytes().await?, Bytes::from_static(b"2"), "the update went through once that turn ended");
+        let listed: Vec<String> = store.list(None).map_ok(|m| m.location.to_string()).try_collect().await?;
+        assert_eq!(listed, vec!["files/a.sql".to_string()], "the turns' file isn't listed");
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

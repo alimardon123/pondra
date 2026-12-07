@@ -206,8 +206,9 @@ written (an `INSERT` into that table then runs on the leader, as a change does).
 gets from a topic or a bulk load don't change the groups already kept. One that matches no row answers `0`, and a `MERGE` that
 only inserts is followed as an `INSERT`. `DROP MATERIALIZED VIEW name` first, or change a copy of the table.
 A view that runs its query again follows any change. To change a view's query,
-`CREATE OR REPLACE MATERIALIZED VIEW` makes it again from the rows already there. A materialized
-view may follow another, in the same commit: see [Flows](/pondra/guides/flows/).
+`CREATE OR REPLACE MATERIALIZED VIEW` makes it again from the rows already there. Its new query is
+tried first, as `EXPLAIN` tries it: one that can't be kept (a typo too) is refused, and the view stays
+as it was. A materialized view may follow another, in the same commit: see [Flows](/pondra/guides/flows/).
 </Aside>
 
 ### See how it would be kept

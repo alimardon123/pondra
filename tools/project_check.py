@@ -49,16 +49,30 @@ def put(root, rel, text):
 
 
 FAKE_GH = """#!@PYTHON@
-# A stand-in for the GitHub CLI: it logs its arguments and its standard input, and answers the two calls
-# `pondra ci init` reads from it (the repository's name and the user's id).
+# A stand-in for the GitHub CLI: it logs its arguments and its standard input, and answers what `pondra ci init`
+# reads from it: the repository's name; what it is (FAKE_GH_REPO: private or not, its owner's kind and login) and its
+# plan (FAKE_GH_PLAN); the user's id; team acme/release's id; how many can push (FAKE_GH_WRITERS); the branch policies.
 import json, os, sys
 payload = sys.stdin.read()
 with open(os.environ["FAKE_GH_LOG"], "a") as log:
     log.write(json.dumps({"args": sys.argv[1:], "stdin": payload}) + "\\n")
-if sys.argv[1:3] == ["repo", "view"]:
+args, plan = sys.argv[1:], os.environ.get("FAKE_GH_PLAN", "enterprise")
+if args[:2] == ["repo", "view"]:
     print("acme/sales")
-elif sys.argv[1:] == ["api", "user", "-q", ".id"]:
+elif args == ["api", "user", "-q", ".id"]:
     print(42)
+elif args[:2] == ["api", "user"]:
+    print("acme " + plan)
+elif args[:2] == ["api", "repos/acme/sales"]:
+    print(os.environ.get("FAKE_GH_REPO", "false Organization acme"))
+elif args[:2] == ["api", "orgs/acme"]:
+    print(plan)
+elif args[:2] == ["api", "orgs/acme/teams/release"]:
+    print(7)
+elif len(args) > 1 and args[0] == "api" and args[1].startswith("orgs/"):
+    sys.exit("gh: Not Found (HTTP 404)")
+elif len(args) > 1 and args[0] == "api" and args[1].startswith("repos/acme/sales/collaborators"):
+    print(os.environ.get("FAKE_GH_WRITERS", "1"))
 elif len(sys.argv) == 5 and sys.argv[1] == "api" and sys.argv[2].endswith("/deployment-branch-policies"):
     # (the policies POSTed to this environment before: ci init names main once)
     told = [json.loads(line) for line in open(os.environ["FAKE_GH_LOG"])]
@@ -310,7 +324,7 @@ def project_check(bin, work, port, checks):
     # A second project in the database: its first apply is new to it, so its seed loads (another project's applies
     # made it look old before), and a materialized view over a topic is one there (it was a table to the plan, and
     # made again, refused, at every apply), so applied again it has nothing to change.
-    events = {"pondra.toml": '[project]\nname = "events"\n', "seeds/001-kinds.sql": "INSERT INTO events.kinds VALUES ('click'), ('view');\n",
+    events = {"pondra.toml": '[project]\nname = "events"\n\n[env.prod]\n', "seeds/001-kinds.sql": "INSERT INTO events.kinds VALUES ('click'), ('view');\n",
               "objects/events.sql": "CREATE SCHEMA events;\nCREATE TABLE events.kinds (k VARCHAR);\n"
               "CREATE MATERIALIZED VIEW events.clicks AS SELECT key, value FROM 'kafka://127.0.0.1:9/clicks';\n"}
     try:
@@ -668,6 +682,66 @@ def project_check(bin, work, port, checks):
         no_gh.count("PONDRA_DEV_TOKEN=") == 1 and "• add these to GitHub (shown once):" in no_gh and "Settings → Environments → test, → prod" in no_gh \
         and "limited to the main branch" in no_gh and len(gh_calls()) == calls_before and whoami(printed.get("PONDRA_DEV_TOKEN", "")) == "ci" \
         and whoami(printed.get("PONDRA_TEST_TOKEN", "")) == "ci_test" and whoami(printed.get("PONDRA_PROD_TOKEN", "")) == "ci_prod"
+
+    # What GitHub offers is asked before anything changes (T8). Each run below sets the stand-in's answers in env.
+    def ci_run(*args, ok=True, **fake):
+        before, kept = len(gh_calls()), {k: env.get(k) for k in fake}
+        env.update(fake)
+        try:
+            out = pondra("ci", "init", *args, ok=ok)
+        finally:
+            for k, v in kept.items():
+                env.pop(k) if v is None else env.update({k: v})
+        return out, gh_calls()[before:]
+
+    def env_puts(calls):
+        return {c["args"][3].rsplit("/", 1)[1]: json.loads(c["stdin"]) for c in calls if c["args"][:3] == ["api", "-X", "PUT"]}
+
+    # A private repository on GitHub Free has no environments: nothing goes where a pull request's job could read it;
+    # test's and prod's tokens are printed once, not made and lost, and they work.
+    free, calls = ci_run(FAKE_GH_REPO="true User acme", FAKE_GH_PLAN="free")
+    unplaced = dict(re.findall(r"(PONDRA_\w+_TOKEN)=(pt_\S+)", free))
+    checks["pondra ci init, a private repository on GitHub Free: no environment or environment secret set, test's and prod's tokens printed once and working, the dev token stored, said why"] = \
+        env_puts(calls) == {} and not any("--env" in c["args"] for c in calls) and sorted(unplaced) == ["PONDRA_PROD_TOKEN", "PONDRA_TEST_TOKEN"] \
+        and "• not set up in GitHub: environments: GitHub Free keeps them for public repositories" in free \
+        and any(c["args"] == ["secret", "set", "PONDRA_DEV_TOKEN"] for c in calls) \
+        and whoami(unplaced.get("PONDRA_TEST_TOKEN", "")) == "ci_test" and whoami(unplaced.get("PONDRA_PROD_TOKEN", "")) == "ci_prod"
+
+    # Team (private): environments for main alone, but no required reviewers to set: prod's goes without, said so.
+    team_plan, calls = ci_run(FAKE_GH_REPO="true Organization acme", FAKE_GH_PLAN="team")
+    checks["pondra ci init, a private repository on GitHub Team: test and prod for main alone, prod without required reviewers (not offered), said so"] = \
+        env_puts(calls) == {"test": {"deployment_branch_policy": main_only}, "prod": {"deployment_branch_policy": main_only}} \
+        and "• not set up in GitHub: prod's required reviewers: GitHub Team keeps them" in team_plan \
+        and given("secret", "set", "PONDRA_PROD_TOKEN", "--env", "prod").startswith("pt_")
+
+    # --approvers names a team (T11); with two who can push, whoever started prod's job can't approve it.
+    _, calls = ci_run("--approvers", "acme/release", FAKE_GH_WRITERS="2")
+    checks["pondra ci init --approvers acme/release, two who can push: prod reviewed by the team (id 7), not by whoever started its job"] = \
+        env_puts(calls).get("prod") == {"deployment_branch_policy": main_only, "reviewers": [{"type": "Team", "id": 7}], "prevent_self_review": True}
+
+    # A team gh can't see is refused before anything changes: the tokens from before still work, none is set.
+    dev_before = given("secret", "set", "PONDRA_DEV_TOKEN")
+    nobody, calls = ci_run("--approvers", "acme/nobody", ok=False)
+    checks["pondra ci init --approvers acme/nobody: refused before anything changes (no token rotated or set)"] = \
+        "--approvers acme/nobody" in nobody and not any(c["args"][:2] == ["secret", "set"] for c in calls) and whoami(dev_before) == "ci"
+
+    # Another host (T10): no GitHub file or call; the jobs and the secrets in the host's own words, and the tokens work.
+    other, calls = ci_run("--host", "none")
+    printed = dict(re.findall(r"(PONDRA_\w+_TOKEN)=(pt_\S+)", other))
+    checks["pondra ci init --host none: gh not called, no CI file written and its jobs said, the secrets printed once and working"] = \
+        calls == [] and "• no CI file written (not GitHub)" in other and "• store these as your CI's secrets (shown once):" in other \
+        and "add these to GitHub" not in other and whoami(printed.get("PONDRA_DEV_TOKEN", "")) == "ci" \
+        and whoami(printed.get("PONDRA_TEST_TOKEN", "")) == "ci_test" and whoami(printed.get("PONDRA_PROD_TOKEN", "")) == "ci_prod"
+
+    # A protected stage besides prod (E6): its CI user is given APPLY on it, as ci_prod is on prod.
+    toml_now = open(os.path.join(proj, "pondra.toml")).read()
+    write("pondra.toml", toml_now.replace('[env.test]\nclone = "prod"\n', '[env.test]\nclone = "prod"\nprotected = true\n'))
+    ci_run()
+    on_test = [(g, p.upper(), k, n) for g, p, k, n in rows("test", "SELECT grantee, privilege, on_kind, on_name FROM pondra.grants")]
+    on_prod = [(g, p.upper(), k, n) for g, p, k, n in rows("prod", "SELECT grantee, privilege, on_kind, on_name FROM pondra.grants")]
+    checks["pondra ci init, test protected: ci_test given APPLY on test (test's own grants), as ci_prod on prod"] = \
+        ("ci_test", "APPLY", "database", "test") in on_test and ("ci_prod", "APPLY", "database", "prod") in on_prod
+    write("pondra.toml", toml_now)
 
     # Signed in with no URL: the project's server, which answers at its database prod (its root has two databases).
     login_out = pondra("login", "--token", root_token)

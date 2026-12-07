@@ -155,6 +155,13 @@ pub enum Ci {
         /// Write the workflow again when it differs from ours (yours is kept otherwise).
         #[arg(long)]
         force: bool,
+        /// Where the repository is hosted: `github`, or `none` for any other (the tokens are printed for your CI,
+        /// no workflow file is written). Default: GitHub unless the `origin` remote names another host.
+        #[arg(long)]
+        host: Option<String>,
+        /// Who approves prod's job in GitHub: a team, `org/team` (default: you).
+        #[arg(long)]
+        approvers: Option<String>,
     },
 }
 
@@ -218,7 +225,7 @@ pub(crate) struct Env {
     #[serde(default, alias = "base")]
     clone: Option<String>, // made from this database when it isn't there (and by --fresh)
     #[serde(default)]
-    protected: bool, // its objects change only by an apply: `pondra apply --watch` never applies here
+    pub(crate) protected: bool, // its objects change only by an apply: `pondra apply --watch` never applies here
 }
 
 pub(crate) fn read_toml(dir: &Path) -> Result<Toml> {
@@ -229,7 +236,7 @@ pub(crate) fn read_toml(dir: &Path) -> Result<Toml> {
 }
 
 /// A database's name as SQL takes it: `pr-123` and `feature/x` become `pr_123` and `feature_x`.
-fn database(name: &str) -> String {
+pub(crate) fn database(name: &str) -> String {
     let n: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
     if n.starts_with(|c: char| c.is_ascii_digit()) { format!("_{n}") } else { n }
 }
@@ -277,7 +284,7 @@ fn section_of<'a>(toml: &'a Toml, env: &str) -> Option<&'a Env> {
 
 /// The database `env` is made from when it isn't there: its `clone`; a branch's is [env.dev]'s clone,
 /// else prod. None for a database of its own (prod), which an apply makes empty on its server.
-fn clone_of(toml: &Toml, env: &str) -> Option<String> {
+pub(crate) fn clone_of(toml: &Toml, env: &str) -> Option<String> {
     let src = match is_branch(toml, env) {
         true => toml.env.get("dev").and_then(|e| e.clone.clone()).unwrap_or_else(|| "prod".into()),
         false => toml.env.get(env)?.clone.clone()?,
@@ -311,27 +318,30 @@ fn unwatched(toml: &Toml, env: &str) -> bool {
     matches!(env, "prod" | "main" | "master") || toml.env.get(env).is_some_and(|e| e.protected)
 }
 
-/// The environment meant: `--env` or the positional, `PONDRA_ENV`, else the git branch's database. With a
-/// `--url` or `--lake` it is pondra.toml's first environment (or dev).
+/// The environment meant: `--env` or the positional, `PONDRA_ENV`, else the git branch's database (refused on
+/// main); with no git branch, `local` when `--url` or `--lake` says where, else pondra.toml's one environment.
 fn env_of(at: &Where, toml: &Toml, dir: &Path) -> Result<String> {
     if let Some(e) = at.env.clone().or_else(|| crate::env::get("PONDRA_ENV")) {
         return Ok(e);
     }
-    if at.url.is_some() || at.lake.is_some() {
-        return Ok(toml.env.keys().next().cloned().unwrap_or_else(|| "dev".into()));
-    }
     match git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).as_deref() {
-        Some(b @ ("main" | "master")) => bail!("on {b}: name the environment (pondra apply test, pondra apply prod), or start a branch: pondra branch NAME"),
+        Some(b @ ("main" | "master")) => bail!("on {b}: name the environment (pondra apply test, pondra apply prod; pondra.toml declares {}), or start a branch: pondra branch NAME", declared_envs(toml)),
         Some(b) if b != "HEAD" => Ok(database(b)),
+        _ if at.url.is_some() || at.lake.is_some() => Ok(LOCAL.to_string()), // (no git, or a detached HEAD)
         _ => only_env(toml),
     }
+}
+
+/// pondra.toml's environment names, joined, for a message: `dev, prod`, or `none`.
+fn declared_envs(toml: &Toml) -> String {
+    if toml.env.is_empty() { "none".to_string() } else { toml.env.keys().cloned().collect::<Vec<_>>().join(", ") }
 }
 
 /// pondra.toml's one environment, when it declares exactly one.
 fn only_env(toml: &Toml) -> Result<String> {
     match &toml.env.keys().collect::<Vec<_>>()[..] {
         [one] => Ok(one.to_string()),
-        _ => bail!("which environment? pondra apply prod (or PONDRA_ENV)"),
+        _ => bail!("which environment? pondra apply prod (or PONDRA_ENV); pondra.toml declares {}", declared_envs(toml)),
     }
 }
 
@@ -450,8 +460,13 @@ pub(crate) async fn maker(at: &Where, toml: &Toml, env: &str, src: &str) -> Resu
 /// env's server, when src is on another (where src is attached, ADR-058). None on one server, or at an
 /// address the user gave.
 fn across(at: &Where, toml: &Toml, env: &str, src: &str) -> Option<String> {
-    let typed = at.url.is_some() || at.lake.is_some();
-    server_of(toml, env).filter(|s| !typed && server_of(toml, src).as_deref() != Some(s.as_str()))
+    if at.url.is_some() || at.lake.is_some() {
+        return None;
+    }
+    let here = server_of(toml, env)?;
+    let there = address(at, toml, src).or_else(|| server_of(toml, src)); // (a lake: its server_of, as before)
+    let on_here = there.is_some_and(|a| a == here || a.starts_with(&format!("{here}/")));
+    (!on_here).then_some(here)
 }
 
 /// `CREATE DATABASE IF NOT EXISTS env CLONE src`, sent to the node that makes it (`fresh`: dropped first).
@@ -792,7 +807,7 @@ fn secrets(toml: &Toml) -> Result<BTreeMap<String, String>> {
 
 /// pondra.toml's environment whose values a database takes: its own, else `[env.dev]`'s (a branch).
 fn section(toml: &Toml, env: &str) -> Option<String> {
-    if toml.env.contains_key(env) { Some(env.to_string()) } else { toml.env.contains_key("dev").then(|| "dev".to_string()) }
+    if toml.env.contains_key(env) { Some(env.to_string()) } else { toml.env.contains_key(crate::branch::BRANCH_ENV).then(|| crate::branch::BRANCH_ENV.to_string()) }
 }
 
 fn steps_text(steps: &[Value]) -> String {
@@ -848,9 +863,10 @@ async fn run(cmd: Command) -> Result<(String, bool)> {
         Command::Test { target, at } => tests(&at.with(target)).await,
         Command::Export { dir, at } => export(dir.as_deref().unwrap_or("."), &at).await.map(|s| (s, true)),
         Command::Diff { target, at, against } => diff(&at.with(target), against).await,
-        Command::Ci { cmd: Ci::Init { project, force } } => {
+        Command::Ci { cmd: Ci::Init { project, force, host, approvers } } => {
             let at = Where { env: None, project, url: None, lake: None, token: None, owner: None };
-            crate::ci::init(&at, force).await.map(|()| (String::new(), true)) // (its lines are printed as each step is done)
+            let opts = crate::ci::Opts { force, host, approvers };
+            crate::ci::init(&at, &opts).await.map(|()| (String::new(), true)) // (its lines are printed as each step is done)
         }
     }
 }
@@ -1442,5 +1458,35 @@ mod tests {
         // (prod is given by its own url, so it is not on a's server: only test is)
         assert_eq!(sign_in_dbs(&t, "https://a"), vec!["test"]);
         assert_eq!(sign_in_dbs(&t, "https://zz"), vec!["prod"]);
+    }
+
+    #[test]
+    fn a_url_named_base_is_cloned_on_the_branchs_server() {
+        let at = |url: Option<&str>| Where { env: None, project: "proj".into(), url: url.map(String::from), lake: None, token: None, owner: None };
+        let t = parse("[project]\nserver = \"https://dev.acme.com\"\n\n[env.prod]\nurl = \"https://prod.acme.com/db/prod\"\n");
+        assert_eq!(across(&at(None), &t, "add-discounts", "prod").as_deref(), Some("https://dev.acme.com"));
+        let same = parse("[project]\nserver = \"https://dev.acme.com\"\n\n[env.prod]\nurl = \"https://dev.acme.com/db/prod\"\n");
+        assert_eq!(across(&at(None), &same, "add-discounts", "prod"), None);
+        assert_eq!(across(&at(Some("http://127.0.0.1:9")), &t, "add-discounts", "prod"), None);
+        let one = parse("[project]\nserver = \"https://pondra.acme.com/\"\n\n[env.prod]\nprotected = true\n\n[env.test]\nclone = \"prod\"\n");
+        assert_eq!(across(&at(None), &one, "test", "prod"), None);
+    }
+
+    #[test]
+    fn the_environment_with_a_url_is_the_checked_out_branchs() {
+        let at = |url: Option<&str>| Where { env: None, project: "proj".into(), url: url.map(String::from), lake: None, token: None, owner: None };
+        let t = parse("[env.prod]\n\n[env.dev]\n");
+        let dir = std::env::temp_dir().join(format!("pondra-env-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        if git(&dir, &["rev-parse", "--git-dir"]).is_none() {
+            assert_eq!(env_of(&at(Some("https://x.acme.com/db/prod")), &t, &dir).unwrap(), "local");
+        }
+        git_do(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        git_do(&dir, &["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "x"]).unwrap();
+        let on_main = env_of(&at(Some("https://x.acme.com/db/prod")), &t, &dir).unwrap_err().to_string();
+        assert!(on_main.contains("pondra apply prod") && on_main.contains("declares dev, prod"), "{on_main}");
+        git_do(&dir, &["switch", "-q", "-c", "add-discounts"]).unwrap();
+        assert_eq!(env_of(&at(Some("https://x.acme.com/db/prod")), &t, &dir).unwrap(), "add_discounts");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
