@@ -1679,18 +1679,12 @@ fn sql_of(entry: &str, value: &[u8]) -> Option<String> {
     }
 }
 
-/// The engine's own functions (DataFusion's, and the tiers' that `engine::session` adds): a view calling one of them has no
-/// `calls` edge to keep. Built once, as `defaults::BASE` is.
-static BUILT_IN: std::sync::LazyLock<std::collections::HashSet<String>> = std::sync::LazyLock::new(|| {
-    let state = crate::engine::session(datafusion::prelude::SessionConfig::new(), Arc::new(Default::default())).state();
-    state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys()).chain(state.table_functions().keys()).cloned().collect()
-});
-
 /// The user functions an entry's SQL calls (`Mentioned::functions`: each by the last part of its name, lower-cased), but the
-/// engine's own (`BUILT_IN`). A view, stored view, materialized view or task (`j/`, `k/`) with SQL.
+/// engine's own (`engine::own_functions`: a view calling one of them has no `calls` edge to keep). A view, stored view,
+/// materialized view or task (`j/`, `k/`) with SQL.
 fn calls_of(entry: &str, value: &[u8]) -> Vec<String> {
     let Some(sql) = sql_of(entry, value) else { return vec![] };
-    crate::mentioned::Mentioned::of_text(&sql, true).map(|m| m.functions.into_iter().filter(|f| !BUILT_IN.contains(f)).collect()).unwrap_or_default()
+    crate::mentioned::Mentioned::of_text(&sql, true).map(|m| m.functions.into_iter().filter(|f| !crate::engine::own_functions().contains(f)).collect()).unwrap_or_default()
 }
 
 /// A table name a query reads, as the records keep it: one or two parts as `local_in` makes them (`public.t` is `t`), three
@@ -2237,6 +2231,11 @@ pub(crate) async fn refusing_readers(lake: &Lake, name: &str) -> Result<Vec<Stri
 /// counts), and every materialized view and streaming task (their options and kept state name source and target columns
 /// their SQL doesn't: a session's time, a stream join's time, a task's target filled by position, `shard_by`).
 pub(crate) async fn column_readers(lake: &Lake, name: &str, columns: &[&str]) -> Result<Vec<String>> {
+    Ok(labels(&column_reader_keys(lake, name, columns).await?))
+}
+
+/// The keys `column_readers` names (`REFUSING` entries), so that a RENAME can carry some of them (`carried_views`).
+pub(crate) async fn column_reader_keys(lake: &Lake, name: &str, columns: &[&str]) -> Result<std::collections::BTreeSet<String>> {
     let mut kept = std::collections::BTreeSet::new();
     for key in refusing_keys(lake, name).await? {
         let reads = match key.starts_with("q/") {
@@ -2250,7 +2249,7 @@ pub(crate) async fn column_readers(lake: &Lake, name: &str, columns: &[&str]) ->
             kept.insert(key);
         }
     }
-    Ok(labels(&kept))
+    Ok(kept)
 }
 
 /// The views, materialized views and streaming tasks that call user function `local` (labels, as `refusing_readers`). `calls_of`
@@ -2462,15 +2461,15 @@ pub(crate) async fn edges(lake: &Lake) -> Result<Vec<Edge>> {
     Ok(keys.into_iter().filter_map(|(key, how)| split_depends_key(&key).map(|(name, space, entry)| Edge { name, space, entry, how })).collect())
 }
 
-/// What `name` (a stored name, as `edges` has it) is in this lake, for `pondra.depends`' `kind`: the first of a table, view,
-/// materialized view and function (a relation), a user function (a function a SQL text calls), or a task with a record under its
+/// What `name` (a stored name, as `edges` has it) is in this lake, for `pondra.depends`' `kind`: the first of a materialized
+/// view, table, view and function (a relation), a user function (a function a SQL text calls), or a task with a record under its
 /// local name, else none. A function a SQL text calls is one only where its `r/` record is.
 async fn kind_of(lake: &Lake, name: Option<&str>, space: Space) -> Result<Option<&'static str>> {
     let Some(local) = name.and_then(|n| local_in(&lake_name(lake), n)) else { return Ok(None) };
     let kinds: &[(&str, &'static str)] = match space {
         Space::Function => &[("r/", "function")],
         Space::Task => &[("j/", "task")],
-        Space::Relation => &[("t/", "table"), ("q/", "view"), ("v/", "materialized view"), ("r/", "function")],
+        Space::Relation => &[("v/", "materialized view"), ("t/", "table"), ("q/", "view"), ("r/", "function")], // (an MV has a `t/` entry too)
     };
     for &(prefix, kind) in kinds {
         if lake.cat.get_raw(&format!("{prefix}{local}")).await?.is_some() {
@@ -2581,8 +2580,9 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
     if let Change::Place(place) = change {
         return place_column(lake, &name, m, column, &place).await;
     }
-    let Some(what) = column_changed(lake, &name, &mut m, column, change).await? else { return Ok(j!({"table": name, "unchanged": true})) };
+    let Some((what, carried)) = column_changed(lake, &name, &mut m, column, change, true).await? else { return Ok(j!({"table": name, "unchanged": true})) };
     let mut puts = vec![(table_key(&name), json(&m))];
+    puts.extend(carried);
     puts.extend(deleted_follows(lake, &name, &m).await?);
     lake.cat.commit(puts, &[]).await?;
     if !m.publish.is_empty() {
@@ -2598,7 +2598,10 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
 /// (`TableMeta::columns`); `names` says what SQL calls it, `dropped` that nothing reads it again. A type only widens (what every
 /// file holds still reads as it). Refused as at once: a column there or not, a view that names the column (or a RENAME's new
 /// name) or any materialized view or task over the table (`column_readers`), a role a dropped column has, a type that doesn't widen.
-pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, column: &str, change: Change) -> Result<Option<Value>> {
+/// With `carry` (`alter_column`, at once), a RENAME also rewrites the plain views it can (`carried_views`), in the puts it
+/// returns with what changed; a transaction's kept RENAME doesn't (`carry` false), so it refuses while a view names the column.
+/// The grants on the column follow the same way (`users::columns_followed`): a DROP that a row filter reads refuses, always.
+pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, column: &str, change: Change, carry: bool) -> Result<Option<(Value, Vec<(String, Vec<u8>)>)>> {
     let system = system_column;
     let Some(stored) = m.stored(column).map(str::to_string) else {
         ensure!(matches!(change, Change::Drop { if_exists: true }), crate::rules::alter::no_column(name, column));
@@ -2609,10 +2612,12 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
     if let Change::Rename(to) = &change {
         columns.push(to);
     }
-    let readers = column_readers(lake, name, &columns).await?;
-    if !readers.is_empty() {
-        return Err(crate::rules::alter::used_by(name, &readers, matches!(change, Change::Drop { .. })));
+    let mut readers = column_reader_keys(lake, name, &columns).await?;
+    let carries = carry && matches!(change, Change::Rename(_)); // (the rename refuses for the views it can't carry, after it)
+    if !carries && !readers.is_empty() {
+        return Err(crate::rules::alter::used_by(name, &labels(&readers), matches!(change, Change::Drop { .. })));
     }
+    let mut puts = vec![];
     // (its own: the edits below take the entry; a spec before it too, `TableMeta::specs`, whose files are read, and published,
     // by its columns)
     let partition: Vec<String> = m.partition.iter().chain(m.specs.values()).filter_map(|p| crate::partition::Spec::parse(p).ok()).flat_map(|s| s.columns().into_iter().map(str::to_string).collect::<Vec<_>>()).collect();
@@ -2621,10 +2626,21 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
             ensure!(!to.is_empty(), "a column needs a name");
             ensure!(!system(&to), "{to} is a system column's name");
             ensure!(m.stored(&to).is_none(), crate::rules::alter::has_column(name, &to));
+            let (grant_puts, _, changed) = crate::users::columns_followed(lake, name, column, Some(to.as_str())).await?;
+            if !carry && changed {
+                return Err(crate::rules::alter::named_by_grants(name, column, false));
+            }
             m.rename_column(&stored, &to);
             for condition in m.checks.iter_mut().map(|(_, c)| c).chain(m.expect.iter_mut().map(|e| &mut e.check)) {
                 *condition = crate::rules::alter::check_renamed(condition, column, &to); // (its checks are in SQL's names: they follow it)
             }
+            if carry {
+                puts = carried_views(lake, name, m, column, &to, &mut readers).await?;
+                if !readers.is_empty() {
+                    return Err(crate::rules::alter::used_by(name, &labels(&readers), false));
+                }
+            }
+            puts.extend(grant_puts); // (its grants follow the rename: none in a transaction, which refused above)
             j!({"renamed": column, "to": to})
         }
         Change::Drop { .. } => {
@@ -2637,6 +2653,14 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
             };
             ensure!(role.is_empty(), crate::rules::alter::stays(name, column, role));
             ensure!(m.live().count() > 1 + usize::from(m.stored("_deleted").is_some()), crate::rules::alter::last_column(name, column));
+            let (grant_puts, refused, changed) = crate::users::columns_followed(lake, name, column, None).await?;
+            if !refused.is_empty() {
+                return Err(crate::rules::alter::filtered_by(name, column, &refused));
+            }
+            if !carry && changed {
+                return Err(crate::rules::alter::named_by_grants(name, column, true));
+            }
+            puts.extend(grant_puts); // (its grants lose the column, or go)
             m.cluster.retain(|c| *c != stored);
             m.merge.remove(&stored);
             crate::constraints::without_column(m, &stored); // (its UNIQUE and the facts naming it go with it, as in Postgres)
@@ -2686,7 +2710,38 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
         }
         Change::Default(_) | Change::NotNull(_) | Change::Place(_) => unreachable!("defaults::alter and place_column take them"),
     };
-    Ok(Some(what))
+    Ok(Some((what, puts)))
+}
+
+/// The views among `readers` (`column_reader_keys`) that a RENAME of `column` to `to` carries, as the puts that rewrite them;
+/// they leave `readers`, and the rest stay there and refuse. A plain view is carried when `column_renamed` rewrites its query
+/// (kept as written, comments too: `reprint` makes its `sql`) and it plans to the outputs it had, as `m` (renamed) now lists
+/// its columns: each one a SELECT of the table reads so. A materialized view made from it refuses, as a new query would.
+async fn carried_views(lake: &Lake, name: &str, m: &TableMeta, column: &str, to: &str, readers: &mut std::collections::BTreeSet<String>) -> Result<Vec<(String, Vec<u8>)>> {
+    let is = |n: &str| local(lake, n).as_deref() == Some(name);
+    let over = vec![(name.to_string(), m.star())];
+    let mut puts = vec![];
+    for key in readers.clone() {
+        let Some(view) = key.strip_prefix("q/") else { continue };
+        let Some(v) = lake.cat.get::<StoredView>(&key).await? else { continue };
+        if v.external {
+            continue;
+        }
+        let Some(edited) = crate::rules::alter::column_renamed(&v.sql, &is, column, to) else { continue };
+        let Some(sql) = crate::authored::reprint(&edited) else { continue };
+        let authored = match crate::authored::Authored::of(&v.authored, &v.sql).and_then(|text| crate::rules::alter::column_renamed(text, &is, column, to)) {
+            Some(text) if proved_as_node(lake, &text, &sql, false).await => Some(crate::authored::Authored { text, of: sql.clone() }),
+            _ => None,
+        };
+        if sql != v.sql {
+            made_from(lake, view, "rename").await?;
+        }
+        let (was, now) = (outputs_over(lake, &v.sql, &[]).await?, outputs_over(lake, &sql, &over).await);
+        ensure!(now.is_ok_and(|now| now == was), crate::codes::coded("0A000", format!("{column} can't be renamed to {to}: {view}'s query would plan to other columns")));
+        puts.push((key.clone(), json(&StoredView { sql, authored, ..v })));
+        readers.remove(&key);
+    }
+    Ok(puts)
 }
 
 /// The table of table `name`'s replaced rows (`sys::deleted`), if it has one, with `m`'s columns (`follow_columns`): its put,
@@ -2813,12 +2868,17 @@ async fn place_view_column(lake: &Lake, name: &str, column: &str, place: &Place)
     Ok(out)
 }
 
+/// Whether `text` reads as the view's query `now` (`authored::proved`), as the node's own scope proves it.
+async fn proved_as_node(lake: &Lake, text: &str, now: &str, materialized: bool) -> bool {
+    crate::authored::proved(lake, text, now, materialized, &crate::auth::Principal::node().scope).await
+}
+
 /// A view's query as written (`authored.rs`) with its columns moved as its query's were, proved again over the moved
 /// query `now`; and what to tell when it couldn't be (its query is then shown as it reads).
 async fn authored_moved(lake: &Lake, was: &Option<crate::authored::Authored>, query: &str, order: &[usize], now: &str, materialized: bool) -> (Option<crate::authored::Authored>, Option<&'static str>) {
     let Some(text) = crate::authored::Authored::of(was, query) else { return (None, None) };
     match crate::authored::moved(text, order) {
-        Some(t) if crate::authored::proved(lake, &t, now, materialized, &crate::auth::Principal::node().scope).await => (Some(crate::authored::Authored { text: t, of: now.to_string() }), None),
+        Some(t) if proved_as_node(lake, &t, now, materialized).await => (Some(crate::authored::Authored { text: t, of: now.to_string() }), None),
         _ => (None, Some(crate::authored::UNMOVED)),
     }
 }
@@ -3447,7 +3507,7 @@ mod tests {
         lake.cat.commit(vec![(crate::objects::comment_key("relation", "t"), json(&"old t")), (crate::objects::comment_key("relation", "r"), json(&"r"))], &[]).await?;
         // (d's entry as the commit leaves it: its column b dropped on a copy, which writes nothing)
         let mut d = lake.cat.get::<TableMeta>(&table_key("d")).await?.expect("d is made");
-        column_changed(&lake, "d", &mut d, "b", Change::Drop { if_exists: false }).await?;
+        column_changed(&lake, "d", &mut d, "b", Change::Drop { if_exists: false }, false).await?;
         let entries = vec![("d".to_string(), Arc::new(d))];
         let moves: Vec<(&str, Option<&str>)> = vec![("t", None), ("r", Some("r2")), ("a", Some("b")), ("b", Some("a"))];
         let (puts, gone) = followers(&lake, &moves, &entries).await?;

@@ -32,3 +32,16 @@ dep_t table dep_load task reads
 dep_out table dep_load task writes
 dep_t table dep_up task reads
 dep_t table dep_v view reads
+
+# A materialized view is named as one, as a reader and as what a view reads (it has a table's entry too).
+statement ok
+CREATE MATERIALIZED VIEW dep_m AS SELECT x FROM dep_t
+
+statement ok
+CREATE VIEW dep_mv AS SELECT * FROM dep_m
+
+query TTTT
+SELECT name, kind, reader, reader_kind FROM pondra.depends WHERE reader IN ('dep_m', 'dep_mv') ORDER BY reader
+----
+dep_t table dep_m materialized view
+dep_m materialized view dep_mv view

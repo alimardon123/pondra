@@ -56,7 +56,9 @@ use std::time::Duration;
 /// scd 0 and 2, M10b), which a node from before runs as a plain rerun, diffing the closed versions away (`KEYED`).
 /// 19: a table's checks that keep (EXPECT) or leave out (ON VIOLATION DROP ROW) a row (`TableMeta::expect`, step 9 Q1a),
 /// which a node from before writes past, and whose findings an older leader would refuse forever (`RULES`).
-pub const FORMAT: u32 = 19;
+/// 20: how each version changed its table and whose it is, in its record (`TableMeta::moved`, `took`, `named`, `logged`:
+/// step 14e-3), which a node from before drops when it writes the entry again (`TOLD`, 12-07 audit M3).
+pub const FORMAT: u32 = 20;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -129,6 +131,15 @@ pub const KEYED: u32 = 18;
 /// node from before would write past, and the counts and rows their writes commit with, which an older leader can't place;
 /// moves only by `require`, as its first such check is made.
 pub const RULES: u32 = 19;
+
+/// The format whose tables' records say how each version changed the table and whose it is (`stamps::stamp`): a compaction
+/// (`TableMeta::moved`, Iceberg's `replace`, Delta's `dataChange: false`), rows taken out (`took`), another engine's own id
+/// for the version it made (`named`) and the version's place in the log (`logged`), from which Iceberg and Delta readers
+/// are served (step 14e-3; the `i/` and `x/` state before it is read no more). A node from before drops them when it writes
+/// an entry again, so an incremental reader would take a compaction's rewritten rows for new ones and an engine wouldn't
+/// find the snapshot it made (12-07 audit M3). A lake moves to it by itself, as to `STAMPS`, and only then are they
+/// written: below it each version reads as an append or an overwrite, numbered by its commit.
+pub const TOLD: u32 = 20;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
@@ -384,10 +395,16 @@ pub fn raise(lake: Arc<Lake>, members: Arc<dyn Members>) {
 /// before the lists).
 fn first() -> u32 { if known() >= LISTS { by_itself(known()) } else { BASE } }
 
-/// The newest format a lake moves to by itself once every node knows `ready` (at least `LISTS`): `STAMPS` once they know
-/// it, else `BOUNDS` at most. The formats between move only by `require`, when something needs one, unless `STAMPS` takes
-/// the lake past them: then every node knows them too.
-fn by_itself(ready: u32) -> u32 { if ready >= STAMPS { STAMPS } else { ready.min(BOUNDS) } }
+/// The newest format a lake moves to by itself once every node knows `ready` (at least `LISTS`): `TOLD` once they know it,
+/// `STAMPS` once they know that, else `BOUNDS` at most. The formats between move only by `require`, when something needs
+/// one, unless `STAMPS` or `TOLD` takes the lake past them: then every node knows them too.
+fn by_itself(ready: u32) -> u32 {
+    match ready {
+        r if r >= TOLD => TOLD,
+        r if r >= STAMPS => STAMPS,
+        r => r.min(BOUNDS),
+    }
+}
 
 /// A form that leads its lake alone, with no leader's loop (`pondra sql`, a program's node): a lake in memory, or one this
 /// process made in a local folder, moves to where a lake this build makes starts (`first`) as it opens, in one small commit.
@@ -469,7 +486,7 @@ mod tests {
         assert_eq!((fixed(&new).await?, fixed(&old).await?), (true, false), "FLOAT[3] keeps its size in the lake made here at once");
         alone(&new).await?;
         alone(&old).await?;
-        assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (STAMPS, 5), "the lake made here moves on, the other stays");
+        assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (TOLD, 5), "the lake made here moves on, the other stays");
         for (lake, d) in [(new, here), (old, before)] {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(d);
