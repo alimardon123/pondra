@@ -12,6 +12,8 @@ snapshot. Measured, each the median of 5 runs in ms unless noted:
 - server_plan_cold: the server's plan (`POST .../plan`, body {}) on a node restarted from the same lake, with every
   `plan-tasks` page fetched too (5 restarts); server_plan_warm: the same again on the running node;
 - server_plan_filtered: a plan with `id < 5000`; server_plan_after_commit: one file more, then one plan (single run);
+- native_plan_cold / native_plan_warm / native_plan_filtered: our own planner on the same table (`EXPLAIN SELECT *`, and
+  with `WHERE id < 5000`), cold on a restarted node (5 restarts), for a side-by-side with the server's plan;
 - pyiceberg_server / pyiceberg_client: `load_table().scan().plan_files()` with server planning and with the client's own,
   wall time including load_table;
 - node RSS before and after the plans, and the objects and bytes one published version writes under data/big/metadata/
@@ -40,6 +42,7 @@ COLUMNS = [["id", "Int64"], ["k", "Int64"]]
 JSON = {"content-type": "application/json"}
 PLAN, TASKS = f"/v1/namespaces/default/tables/{TABLE}/plan", f"/v1/namespaces/default/tables/{TABLE}/tasks"
 FILTER = {"filter": {"type": "lt", "term": "id", "value": 5000}}
+NATIVE = f"EXPLAIN SELECT * FROM {TABLE}"  # (our own planner: the same scan planned, nothing run)
 
 
 def fake(i):  # file i covers ids [i*1000, i*1000+999], with the statistics a finished INSERT records
@@ -233,8 +236,19 @@ def main():
         cold_files = plan_all(port, {})
         cold.append((time.time() - s) * 1000)
     cold_ms = round(statistics.median(cold), 1)
+    native_cold = []
+    for _ in range(5):
+        node.stop()
+        node = Node(lake, port, tier_secs=0.5, env=env).start()
+        s = time.time()
+        sql(port, NATIVE)
+        native_cold.append((time.time() - s) * 1000)
+    native_cold_ms = round(statistics.median(native_cold), 1)
     warm_ms, warm_files = median_ms(lambda: plan_all(port, {}))
     filtered_ms, filtered_files = median_ms(lambda: plan_all(port, FILTER))
+    # (our own planner on the same table: EXPLAIN plans the scan, its files from the same record, and runs nothing)
+    native_warm_ms, _ = median_ms(lambda: sql(port, NATIVE))
+    native_filtered_ms, _ = median_ms(lambda: sql(port, NATIVE + " WHERE id < 5000"))
     pyi_server_ms, pyi_server_files = median_ms(lambda: pyiceberg_plan(server))
     pyi_client_ms, pyi_client_files = median_ms(lambda: pyiceberg_plan(client))
 
@@ -253,6 +267,7 @@ def main():
         "server_plan_warm_ms": warm_ms, "server_plan_warm_tasks": warm_files,
         "server_plan_filtered_ms": filtered_ms, "server_plan_filtered_tasks": filtered_files,
         "server_plan_after_commit_ms": after_ms, "server_plan_after_commit_tasks": after_files, "server_plan_after_commit_runs": 1,
+        "native_plan_cold_ms": native_cold_ms, "native_plan_warm_ms": native_warm_ms, "native_plan_filtered_ms": native_filtered_ms,
         "pyiceberg_server_ms": pyi_server_ms, "pyiceberg_server_files": pyi_server_files,
         "pyiceberg_client_ms": pyi_client_ms, "pyiceberg_client_files": pyi_client_files,
         "node_rss_kb_before_plans": rss_before, "node_rss_kb_after_plans": rss_after,

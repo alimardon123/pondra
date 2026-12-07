@@ -1576,12 +1576,17 @@ impl Making<'_> {
         }
         let mut then = Published { derived: true, ..Default::default() };
         for (m, files) in sealed {
-            let held: Vec<DataFile> = files.iter().filter(|f| held_at(f, c)).map(|f| as_of(f, c).into_owned()).collect();
-            let whole = held.len() == files.len() && files.iter().all(|f| f.deletes_added.iter().all(|(at, ..)| *at <= c));
+            // (a manifest as it is now, every file held then with no delete since: the current version's; else its files as
+            // they were then, copied only for such a manifest: a table of 100,000 files and 200 versions copied every file
+            // for every version, 18 s a load)
+            let whole = files.iter().all(|f| held_at(f, c) && f.deletes_added.iter().all(|(at, ..)| *at <= c));
             let avros = match whole {
                 true => st.manifests.get(&m.path).into_iter().chain(st.more.get(&m.path).into_iter().flatten()).cloned().collect(),
-                false if held.is_empty() => vec![],
-                false => self.avros(format!("{}\0{c}", m.path).as_bytes(), &held).await?,
+                false if !files.iter().any(|f| held_at(f, c)) => vec![],
+                false => {
+                    let held: Vec<DataFile> = files.iter().filter(|f| held_at(f, c)).map(|f| as_of(f, c).into_owned()).collect();
+                    self.avros(format!("{}\0{c}", m.path).as_bytes(), &held).await?
+                }
             };
             then.more.insert(m.path.clone(), avros);
         }
