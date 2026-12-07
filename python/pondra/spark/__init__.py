@@ -785,13 +785,19 @@ def _global_view(con, name):
 
 
 def _global_temp(con, query, names):
-    """A query with each `global_temp.name` it reads a `{global_temp_name}` the global view is given as (into `names`)."""
+    """A query with each `global_temp.name` it reads a `{global_temp_<n>}` the global view is given as (into `names`): one
+    for each view, numbered, so two names alike but for their marks (`a-b`, `a_b`) are two views (12-07 audit L3)."""
+    keys = {}
     def put(m):
         if m.group(1):
             return m.group(1)
-        key = "global_temp_" + re.sub(r"\W", "_", m.group(2).strip("`").lower())
-        names[key] = _global_view(con, m.group(2))
-        return "{" + key + "}"
+        name = m.group(2)
+        view = (name[1:-1] if _ticked(name) else name).lower()
+        if view not in keys:
+            key = next(k for k in (f"global_temp_{i}" for i in itertools.count()) if k not in names)
+            keys[view] = key
+            names[key] = _global_view(con, name)
+        return "{" + keys[view] + "}"
     return _GLOBAL_REF.sub(put, query)
 
 
@@ -1849,19 +1855,21 @@ class DataFrame:
     def _shown(self):
         """The frame as its rows leave it: in a session zone that isn't UTC, each TIMESTAMP column as its wall-clock time
         there (`spark_wall`), as Spark shows and collects them; a timestamp inside a struct, an array or a map is walled in
-        that zone too."""
+        that zone too. The step names the zone (`WHERE spark_zoned(TRUE, zone)`), so every cast the node's types make of a
+        date or text to a TIMESTAMP in the frame's queries reads in it, as Spark's do (`coalesce`, `CASE`, a UNION's
+        column, `IS NOT DISTINCT FROM`: src/sparksql/zones.rs, `Zoned`; 12-07 audit H4)."""
         from . import functions as F
         frame, zone = self._settled(), F._session_zone()
         if zone is None:
             return frame
         fields = list(frame.schema)
         names = [f.name for f in fields]
-        if not any(_holds_timestamp(f.type) for f in fields) or len(set(names)) != len(names):
-            return frame
+        if len(set(names)) != len(names):
+            return frame  # (a step can't read two columns of one name: the queries' own marks name the zone)
         z = _literal(zone)
         cols = ", ".join(f"spark_wall({_quote(f.name)}, {z}) AS {_quote(f.name)}" if _holds_timestamp(f.type) else _quote(f.name)
-                         for f in fields)
-        return frame._step(lambda r: f"SELECT {cols} FROM {r}", frame._kept())
+                         for f in fields) if any(_holds_timestamp(f.type) for f in fields) else "*"
+        return frame._step(lambda r: f"SELECT {cols} FROM {r} WHERE spark_zoned(TRUE, {z})", frame._kept())
 
     def toPandas(self):
         return self.toArrow().to_pandas()

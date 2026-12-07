@@ -18,12 +18,18 @@
 //! A scalar subquery that reads no outer row is DataFusion's, as before, wherever it is: it runs once. So is one in a
 //! join's ON, and one that compares the outer row by other than `=` (`c.day < p.day`), which DataFusion can't join
 //! anywhere.
+//!
+//! A window aggregate's FILTER and arguments, where they work out arithmetic, are worked out under the window the same
+//! way (12-07 audit H1): DataFusion's window evaluates them itself, `+`, `-` and `*` wrapping round past a whole number's
+//! range, and keeps a FILTER where `checked` can't reach it. In the projection under it they refuse (22003), as a
+//! query's own columns do: `sum(x) FILTER (WHERE x * 2 > 10) OVER ()`.
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, Result};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::{Aggregate, Projection, Sort, Window};
-use datafusion::logical_expr::{Expr, LogicalPlan, SortExpr};
+use datafusion::logical_expr::expr::WindowFunction;
+use datafusion::logical_expr::{Case, Expr, LogicalPlan, Operator, SortExpr, WindowFunctionDefinition};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use std::sync::Arc;
 
@@ -49,16 +55,44 @@ impl AnalyzerRule for Lifted {
             if !lifts(&plan)? {
                 return Ok(Transformed::no(plan));
             }
-            let (scalar_only, mut lifted) = (matches!(plan, LogicalPlan::Aggregate(_)), vec![]);
+            let (scalar_only, window, mut lifted) = (matches!(plan, LogicalPlan::Aggregate(_)), matches!(plan, LogicalPlan::Window(_)), vec![]);
             let mut lift = |e: Expr| -> Result<Expr> {
-                e.transform_up(|e| {
+                // (from the top down: a window aggregate's argument or FILTER goes under it whole, any subquery in it too)
+                e.transform_down(|e| {
+                    let column = |n: &mut usize| {
+                        *n += 1;
+                        format!("__pondra_lifted_{}", *n - 1)
+                    };
+                    let e = match e {
+                        // (an argument is worked out for the rows the FILTER keeps only, as Postgres works it out: `sum(x * 2)
+                        // FILTER (WHERE x < 10)` refuses no row it leaves out)
+                        Expr::WindowFunction(mut f) if window && reckoned(&f) => {
+                            let mut under = |e: Expr| match plain(&e) {
+                                true => e,
+                                false => {
+                                    let name = column(&mut n);
+                                    lifted.push(e.alias(&name));
+                                    Expr::Column(Column::from_name(name))
+                                }
+                            };
+                            if let Some(when) = f.params.filter.take().map(|w| *w) {
+                                let only = |a: Expr| match plain(&a) {
+                                    true => a,
+                                    false => Expr::Case(Case { expr: None, when_then_expr: vec![(Box::new(when.clone()), Box::new(a))], else_expr: None }),
+                                };
+                                f.params.args = std::mem::take(&mut f.params.args).into_iter().map(only).map(&mut under).collect();
+                                f.params.filter = Some(Box::new(under(when)));
+                            }
+                            return Ok(Transformed::new(Expr::WindowFunction(f), true, TreeNodeRecursion::Jump));
+                        }
+                        e => e,
+                    };
                     if !correlated(&e, scalar_only) {
                         return Ok(Transformed::no(e));
                     }
-                    let column = format!("__pondra_lifted_{n}");
-                    n += 1;
-                    lifted.push(e.alias(&column));
-                    Ok(Transformed::yes(Expr::Column(Column::from_name(column))))
+                    let name = column(&mut n);
+                    lifted.push(e.alias(&name));
+                    Ok(Transformed::yes(Expr::Column(Column::from_name(name))))
                 })
                 .data()
             };
@@ -95,6 +129,7 @@ impl AnalyzerRule for Lifted {
 fn lifts(plan: &LogicalPlan) -> Result<bool> {
     let (exprs, scalar_only) = match plan {
         LogicalPlan::Aggregate(a) if !a.group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_))) => (a.group_expr.iter().chain(&a.aggr_expr).collect::<Vec<_>>(), true),
+        LogicalPlan::Window(w) if w.window_expr.iter().any(|e| e.exists(|e| Ok(matches!(e, Expr::WindowFunction(f) if reckoned(f)))).unwrap_or(false)) => return Ok(true),
         LogicalPlan::Window(w) => (w.window_expr.iter().collect(), false),
         LogicalPlan::Sort(s) => (s.expr.iter().map(|o| &o.expr).collect(), false),
         _ => return Ok(false),
@@ -116,6 +151,19 @@ fn correlated(e: &Expr, scalar_only: bool) -> bool {
         _ => false,
     }
 }
+
+/// Is `f` a window aggregate with a FILTER whose FILTER or an argument works out arithmetic (`+`, `-`, `*`, `/`, `%`, a
+/// minus sign), which `checked` can't check in the window: `Lifted` works them out under it.
+fn reckoned(f: &WindowFunction) -> bool {
+    let arithmetic = |e: &Expr| {
+        e.exists(|e| Ok(matches!(e, Expr::Negative(_)) || matches!(e, Expr::BinaryExpr(b) if matches!(b.op, Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Divide | Operator::Modulo))))
+            .unwrap_or(false)
+    };
+    matches!(f.fun, WindowFunctionDefinition::AggregateUDF(_)) && f.params.filter.as_deref().is_some_and(|w| arithmetic(w) || f.params.args.iter().any(arithmetic))
+}
+
+/// An expression a window reads as it is: a column or a constant.
+fn plain(e: &Expr) -> bool { matches!(e, Expr::Column(_) | Expr::Literal(..)) }
 
 /// What the node reads, with each lifted subquery as a column after its own: a projection of every column of `input`.
 fn below(input: &Arc<LogicalPlan>, lifted: Vec<Expr>) -> Result<Arc<LogicalPlan>> {
@@ -209,5 +257,27 @@ mod tests {
         assert_eq!(rows(&ctx, "SELECT sum((SELECT max(c.price) FROM c)) AS s FROM p").await, want(&["99"]));
         assert_eq!(rows(&ctx, "SELECT sum(p.price) AS s FROM p HAVING sum(p.price) > (SELECT max(price) FROM c)").await, want(&["60"]));
         assert_eq!(rows(&ctx, &format!("SELECT p.id, {CHANGED} AS v FROM p ORDER BY 1")).await, want(&["1,11", "2,", "3,33"]));
+    }
+
+    /// A window aggregate's FILTER and arguments are checked as a projection's are (12-07 audit H1): past BIGINT's range
+    /// they refuse (22003) where the window wrapped round, an argument for the rows the FILTER keeps only, as Postgres
+    /// (checked 12-07); answers in range and the columns' names are as before.
+    #[tokio::test]
+    async fn a_window_aggregates_filter_and_arguments_are_checked() {
+        let ctx = session().await;
+        let big = "(VALUES (CAST(9223372036854775807 AS BIGINT)), (CAST(3 AS BIGINT))) v(x)";
+        for sql in [format!("SELECT sum(x) FILTER (WHERE x * 2 > 10) OVER () AS s FROM {big}"), "SELECT count(*) FILTER (WHERE -x < 0) OVER () AS n FROM (VALUES (CAST(-9223372036854775808 AS BIGINT))) v(x)".to_string()] {
+            let e = async { ctx.sql(&sql).await?.collect().await }.await.expect_err(&sql);
+            assert_eq!(crate::codes::of(&anyhow::Error::from(e)), "22003", "{sql}");
+        }
+        assert_eq!(rows(&ctx, &format!("SELECT sum(x * 2) FILTER (WHERE x < 10) OVER () AS s FROM {big}")).await, want(&["6", "6"]));
+        let three = "(VALUES (1), (2), (3)) v(x)";
+        assert_eq!(rows(&ctx, &format!("SELECT x, sum(x + 1) FILTER (WHERE x > 1) OVER (ORDER BY x) AS s FROM {three} ORDER BY x")).await, want(&["1,", "2,3", "3,7"]));
+        assert_eq!(rows(&ctx, &format!("SELECT x, sum(x) FILTER (WHERE x - 1 > 0) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM {three} ORDER BY x")).await, want(&["1,", "2,2", "3,5"]));
+        let sql = format!("SELECT x, sum(x + 1) FILTER (WHERE x > 1) OVER (ORDER BY x) FROM {three}");
+        let df = ctx.sql(&sql).await.unwrap();
+        let planned = df.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
+        let ran = df.collect().await.unwrap().first().map(|b| b.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>()).unwrap_or_default();
+        assert!(planned == ran && ran.len() == 2 && ran.iter().all(|n| !n.contains("__pondra")), "{sql}: planned {planned:?}, ran as {ran:?}");
     }
 }
