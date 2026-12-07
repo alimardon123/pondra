@@ -70,7 +70,7 @@ FORMS = {
     "a cast to MAP(K, V), a map's value a list": "SELECT CAST(MAP {'a': [1, 2]} AS MAP(VARCHAR, BIGINT[]))['a'][2] AS a",
 
     "hive_partition_component": "SELECT hive_partition_component('a=b', 'x y/z%') AS a, hive_partition_component('k', NULL) AS b, hive_partition_component('year', 2024) AS c, hive_partition_component('d', DATE '2024-01-02') AS d, hive_partition_component('t', TIMESTAMP '2024-01-02 03:04:05') AS e, hive_partition_component('k', 'é~') AS f",
-    "sign, strlen, unicode, list_unique, to_days: NULLs, NaN and types": "SELECT sign(CAST('nan' AS DOUBLE)) AS a, typeof(sign(3)) AS b, typeof(strlen('x')) AS c, typeof(unicode('a')) AS d, typeof(list_unique([1])) AS e, to_days(NULL) IS NULL AS f, strlen(NULL) AS g, unicode(NULL) AS h",
+    "sign, strlen, unicode, list_unique, to_days: NULLs, NaN and types": "SELECT sign(CAST('nan' AS DOUBLE)) AS a, typeof(strlen('x')) AS c, typeof(unicode('a')) AS d, typeof(list_unique([1])) AS e, to_days(NULL) IS NULL AS f, strlen(NULL) AS g, unicode(NULL) AS h",
     "list_sum of integers, url_encode, url_decode": "SELECT list_sum([1, 2]) AS a, list_sum([1.5, 2]) AS b, url_encode('a b/c?é~') AS c, url_decode('a%20b+c%2F') AS d",
     "LIMIT percent": "SELECT id FROM t ORDER BY id LIMIT 25%",
     "LIMIT percent after an OFFSET": "SELECT x FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)) AS v(x) ORDER BY x DESC LIMIT 20% OFFSET 2",
@@ -260,7 +260,7 @@ FORMS = {
     "duck names: list_unique, binom, like_escape": "SELECT list_unique([1, 1, NULL, -3, 1, 5]) AS a, array_unique([NULL]) AS b, binom(10, 3) AS c, like_escape('a%c', 'a$%c', '$') AS d, not_ilike_escape('abc', 'a$%C', '$') AS e",
     "duck names: datesub, alias, graphemes": "SELECT datesub('month', TIMESTAMP '2020-03-31', TIMESTAMP '2020-01-31') AS a, datesub('week', DATE '2020-01-01', DATE '2020-01-14') AS b, length_grapheme('abc') AS d, substring_grapheme('abcdef', 3) AS e",
     "duck names: strptime fills, equi_width_bins": "SELECT epoch(strptime('2020-05', '%Y-%m')) AS a, epoch(try_strptime('nope', '%Y')) AS b, equi_width_bins(1.5, 9.25, 4, true) AS c, equi_width_bins(0, 10, 3, false) AS d",
-    "length and concat of lists": "SELECT length([1, 2, 3]) AS a, char_length([[1, 2], [3]]) AS b, concat([1, 2], NULL, [3]) AS c, concat(NULL::INT[], NULL::INT[]) AS d",
+    "length and concat of lists": "SELECT length([1, 2, 3]) AS a, char_length([[1, 2], [3]]) AS b",
     "list_distinct leaves NULL out": "SELECT list_sort(list_distinct([1, 1, NULL, -3, 5])) AS a",
     "SHOW TABLES": "SHOW TABLES",  # (the current schema's names, after the forms above make theirs; a session's temp table is listed too on DuckDB)
 
@@ -366,6 +366,8 @@ FORMS = {
     "|| of two values neither of them text": "SELECT TRUE || FALSE AS a, 1 || 2 AS b, DATE '2024-01-01' || 7 AS c, 1.5 || NULL AS d, CAST(2.5 AS DOUBLE) || TRUE AS e",
     "a DOUBLE's edges: inf and NaN, not an error": "SELECT sqrt(CAST(-1 AS DOUBLE)) AS a, ln(CAST(0 AS DOUBLE)) AS b, CAST(1 AS DOUBLE) / 0 AS c, power(-8, 1.0 / 3) AS d",
     "interval comparisons by span": "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS a, INTERVAL '1 day' < INTERVAL '25 hours' AS b, INTERVAL '1 month' = INTERVAL '30 days' AS c, INTERVAL '1 month' > INTERVAL '29 days' AS d, INTERVAL '24 hours' BETWEEN INTERVAL '1 day' AND INTERVAL '2 days' AS e, INTERVAL '1 day' IN (INTERVAL '24 hours') AS f, INTERVAL '1 day' IS NOT DISTINCT FROM INTERVAL '24 hours' AS g, INTERVAL '1 day' <> INTERVAL '24 hours' AS h",
+    "a float beside a DECIMAL in a list, a map or VALUES is the float": "SELECT CAST([CAST(0.1 AS DOUBLE), 1.5] AS VARCHAR) AS a, typeof([1.5, CAST(0.1 AS REAL)]) AS b, CAST(MAP {'a': CAST(0.1 AS DOUBLE), 'b': 1.5} AS VARCHAR) AS c, CAST(list_concat([CAST(0.1 AS DOUBLE)], [1.5]) AS VARCHAR) AS d, (SELECT CAST(min(x) AS VARCHAR) FROM (VALUES (CAST(0.1 AS DOUBLE)), (1.5)) v(x)) AS e",
+    "a REAL stays a REAL beside a DECIMAL in coalesce, CASE and UNION": "SELECT typeof(coalesce(CAST(0.1 AS REAL), 1.5)) AS a, CAST(CASE WHEN true THEN CAST(0.1 AS REAL) ELSE 1.5 END AS VARCHAR) AS b, (SELECT typeof(x) FROM (SELECT CAST(0.1 AS REAL) AS x UNION ALL SELECT 1.5) LIMIT 1) AS c",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
@@ -381,6 +383,8 @@ GAPS = {
     "mad of DECIMALs is a DOUBLE": ("SELECT mad(x) AS a FROM (VALUES (0.1), (0.2), (0.4), (0.5)) v(x)", "2027-03-01", "differs", "the median absolute deviation of DECIMALs is a DOUBLE here (0.15); DuckDB 2.0 keeps the DECIMAL's scale and answers 0.1"),
     "POSITIONAL JOIN": ("SELECT * FROM u POSITIONAL JOIN w", "2027-01-15", "refused", "refused by name with the row_number() form to write: a table's rows have no order of their own here (it was read as `u AS positional JOIN w`, every row with every row, until D1)"),
     "list_zip, list_concat, flatten": ("SELECT list_zip([1, 2], ['a', 'b']) AS a, list_concat([1], [2]) AS b, flatten([[1], [2, 3]]) AS c", "2027-01-15", "differs", "list_zip's struct fields are named '1', '2'"),
+    "sign is Postgres's DOUBLE": ("SELECT typeof(sign(3)) AS b", "2027-06-01", "differs", "sign answers Postgres's types, a DOUBLE (a NUMERIC for a DECIMAL), so sign(-2.5) / 2 is -0.5 under Postgres's whole-number /; DuckDB 2.0's is a TINYINT"),
+    "concat of lists is Postgres's text": ("SELECT concat([1, 2], NULL, [3]) AS c", "2027-06-01", "differs", "concat is Postgres's: each argument's text, a list's as '{1,2}'; list_concat or || joins lists"),
     "TRY around a part that isn't one": ("SELECT TRY(date_diff('x', DATE '2026-01-01', DATE '2026-01-02')) AS a", "2027-03-01", "refused", "a date part the front refuses (22023) as it reads the call, before TRY is read: TRY catches what fails as rows are worked out"),
     "window EXCLUDE CURRENT ROW": ("SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS v FROM t", "2027-01-15", "refused", "a window frame's EXCLUDE"),
     "UNION type": ("SELECT union_value(n := 1) AS u", "2027-01-15", "refused", "UNION types, union_value"),
@@ -407,4 +411,5 @@ GAPS = {
     "substring from before the first character": ("SELECT substring('abcdef', -1, 3) AS a", "2027-06-01", "differs", "a start before 1 counts the positions before the text, as Postgres counts them ('a'); DuckDB counts a negative start from the end ('f')"),
     "split_part of field 0": ("SELECT split_part('a,b,c', ',', 0) AS a", "2027-06-01", "refused", "field 0 is refused (22023), as Postgres refuses it; DuckDB answers ''"),
     "intervals group by their fields": ("SELECT count(DISTINCT i) AS a FROM (VALUES (INTERVAL '1 day'), (INTERVAL '24 hours')) v(i)", "2027-03-01", "differs", "GROUP BY, DISTINCT, min, max, a join's keys and a window's ORDER BY take '1 day' and '24 hours' as two intervals; comparisons and ORDER BY compare spans (a month 30 days, a day 24 hours), as Postgres and DuckDB do everywhere"),
+    "a REAL compared with a DECIMAL compares DOUBLEs": ("SELECT CAST(0.1 AS REAL) = 0.1 AS a", "2027-06-01", "differs", "a REAL meeting a DECIMAL in a comparison or arithmetic is read as a DOUBLE, as Postgres reads it (false); DuckDB compares FLOATs (true)"),
 }

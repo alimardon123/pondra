@@ -2400,7 +2400,7 @@ mod tests {
     /// A DROP that something still reads or calls is refused (2BP01): a view a view reads, a materialized view a plain view
     /// reads, a function a view calls, a task that runs AFTER a task. A replace lets them go; CASCADE takes the readers with the
     /// object, through `statement::run` (which takes CASCADE apart in `routines::steps`); a schema's DROP CASCADE takes its own
-    /// objects with no refusal. Run on a lake that keeps no records, and on one whose records are kept.
+    /// objects and the views outside that read them (`a_schema_cascade…`). Run on a lake that keeps no records, and on one whose records are kept.
     #[tokio::test]
     async fn a_drop_a_reader_is_left_by_is_refused_and_cascade_takes_it() {
         crate::auth::as_node(async {
@@ -2479,9 +2479,81 @@ mod tests {
         .await
     }
 
+    /// `DROP SCHEMA s CASCADE` (M2) drops the views and materialized views outside `s` that read its objects, deepest first, then
+    /// the schema with its objects. A streaming task outside that reads one refuses the DROP (2BP01) before anything is dropped,
+    /// through the statement and through the DROP's own arm. EXPLAIN lists the drops in that order. UNDROP brings them back.
+    #[tokio::test]
+    async fn a_schema_cascade_drops_the_views_outside_it_and_a_task_refuses_it() {
+        crate::auth::as_node(async {
+            for keep in [false, true] {
+                let (app, marks) = lake_app().await;
+                let lake = app.lake.clone();
+                let node = crate::auth::Principal::node();
+                let make = |sql: &'static str| {
+                    let (app, node) = (app.clone(), node.clone());
+                    async move {
+                        let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                        crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    }
+                };
+                // (through `statement::run`, as a door runs it: CASCADE is taken apart there; EXPLAIN's rows are returned)
+                let run = |sql: &'static str| {
+                    let (app, node) = (app.clone(), node.clone());
+                    async move {
+                        let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                        let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                        let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
+                        anyhow::Ok(crate::statement::whole(ran).await?.rows)
+                    }
+                };
+                if keep {
+                    lake.cat.keep_records().await.unwrap();
+                }
+                make("CREATE SCHEMA s").await;
+                make("CREATE TABLE s.t (x BIGINT)").await;
+                make("CREATE VIEW s.v AS SELECT * FROM s.t").await;
+                make("CREATE MACRO s.f(a) AS (a + 1)").await;
+                make("CREATE VIEW w AS SELECT * FROM s.v").await; // (public.w reads s.v)
+                make("CREATE VIEW x AS SELECT s.f(1) AS y").await; // (public.x calls s.f)
+                make("CREATE MATERIALIZED VIEW m AS SELECT x, count(*) AS n FROM s.t GROUP BY x").await; // (public.m over s.t)
+                crate::tasks::create(&lake, "feed", &serde_json::from_value(serde_json::json!({"source": "s.t", "target": "feed_out", "sql": "SELECT * FROM s.t"})).unwrap(), &node.scope).await.unwrap();
+                // (a streaming task outside reads s.t: DROP SCHEMA refuses, through the statement and the arm, and nothing goes)
+                let e = run("DROP SCHEMA s CASCADE").await.expect_err("refused: a task reads s.t");
+                assert!(crate::codes::of(&e) == "2BP01" && format!("{e:#}").contains("task feed"), "keep {keep}: {e:#}");
+                let e = crate::write::on_node(&app, crate::write::parse("DROP SCHEMA s CASCADE").unwrap(), None, &node).await.expect_err("the DROP's own arm refuses too");
+                assert!(crate::codes::of(&e) == "2BP01" && format!("{e:#}").contains("schema s is read by") && format!("{e:#}").contains("task feed"), "keep {keep}: {e:#}");
+                let e = run("EXPLAIN DROP SCHEMA s CASCADE").await.expect_err("EXPLAIN refuses as the DROP does");
+                assert_eq!(crate::codes::of(&e), "2BP01", "keep {keep}: {e:#}");
+                for sql in ["SELECT * FROM s.v", "SELECT * FROM w", "SELECT * FROM x", "SELECT * FROM m"] {
+                    run(sql).await.unwrap_or_else(|e| panic!("keep {keep}: {sql} is still there: {e:#}"));
+                }
+                run("DROP TASK feed").await.unwrap();
+                // (the plan: the views outside that read s, deepest first, then the schema's own DROP, last)
+                let said: Vec<String> = run("EXPLAIN DROP SCHEMA s CASCADE").await.expect("EXPLAIN DROP SCHEMA s CASCADE")
+                    .iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| datafusion::arrow::util::display::array_value_to_string(b.column(c), r).unwrap()).collect::<Vec<_>>().join(" "))).collect();
+                assert_eq!(said, ["drop DROP MATERIALIZED VIEW \"m\"", "drop DROP VIEW \"w\"", "drop DROP VIEW \"x\"", "drop DROP SCHEMA s CASCADE"], "keep {keep}");
+                run("DROP SCHEMA s CASCADE").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                for sql in ["SELECT * FROM w", "SELECT * FROM x", "SELECT * FROM m", "SELECT * FROM s.v"] {
+                    assert!(run(sql).await.is_err(), "keep {keep}: {sql} is gone with the schema");
+                }
+                // (UNDROP SCHEMA brings s's objects back, and UNDROP VIEW brings w and x back with them)
+                run("UNDROP SCHEMA s").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                run("UNDROP VIEW w").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                run("UNDROP VIEW x").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                for sql in ["SELECT * FROM s.t", "SELECT * FROM s.v", "SELECT * FROM w", "SELECT * FROM x"] {
+                    run(sql).await.unwrap_or_else(|e| panic!("keep {keep}: {sql} after UNDROP: {e:#}"));
+                }
+                marks.abort();
+                crate::memory_lake::forget_memory(&lake.url);
+            }
+        })
+        .await
+    }
+
     /// An ALTER of a column (DROP, RENAME, TYPE) is refused only by a view that names it (`rules::alter::reads_column`, read as
     /// `column_readers`), or by a materialized view or task over the table, whatever it names: a view that doesn't name the
     /// column doesn't stop it (Postgres's rule for a view's column), and a RENAME's new name counts as a column it reads.
+    /// A RENAME carries the plain views it can instead (`a_rename_carries_the_plain_views_that_name_the_column`).
     #[tokio::test]
     async fn an_alter_of_a_column_is_refused_only_by_a_view_that_names_it() {
         crate::auth::as_node(async {
@@ -2500,23 +2572,24 @@ mod tests {
             run("CREATE VIEW v AS SELECT id FROM t").await.unwrap();
             run("ALTER TABLE t DROP COLUMN note").await.unwrap(); // (v reads no column but id: it goes ahead)
             run("CREATE VIEW w AS SELECT id, other FROM t").await.unwrap();
-            let (c, said) = refused("ALTER TABLE t RENAME COLUMN other TO o2").await;
-            assert_eq!(c, "0A000", "{said}");
-            assert!(said.contains("t is used by view w,") && !said.contains("view v"), "{said}");
-            run("DROP VIEW w").await.unwrap();
             run("CREATE TABLE u (id BIGINT, o2 VARCHAR)").await.unwrap();
-            run("CREATE VIEW j AS SELECT t.id, u.o2 FROM t JOIN u ON t.id = u.id").await.unwrap();
+            run("CREATE VIEW j AS SELECT t.id, other, u.o2 FROM t JOIN u ON t.id = u.id").await.unwrap();
             let (c, said) = refused("ALTER TABLE t RENAME COLUMN other TO o2").await;
             assert_eq!(c, "0A000", "{said}");
-            assert!(said.contains("t is used by view j,"), "a new name the view reads: {said}");
+            assert!(said.contains("t is used by view j,") && !said.contains("view w"), "w is carried, j is not: {said}");
             run("DROP VIEW j").await.unwrap();
+            run("ALTER TABLE t RENAME COLUMN other TO o2").await.unwrap(); // (w is carried: it reads o2 as other)
+            let (c, said) = refused("ALTER TABLE t DROP COLUMN o2").await;
+            assert_eq!(c, "2BP01", "{said}");
+            assert!(said.contains("t is used by view w,"), "{said}");
+            run("DROP VIEW w").await.unwrap();
             run("CREATE VIEW s AS SELECT * FROM t").await.unwrap();
-            let (c, said) = refused("ALTER TABLE t DROP COLUMN other").await;
+            let (c, said) = refused("ALTER TABLE t DROP COLUMN o2").await;
             assert_eq!(c, "2BP01", "{said}");
             assert!(said.contains("t is used by view s,") && !said.contains("view v"), "{said}");
             run("DROP VIEW s").await.unwrap();
             run("CREATE MATERIALIZED VIEW m AS SELECT id FROM t").await.unwrap();
-            let (c, said) = refused("ALTER TABLE t DROP COLUMN other").await;
+            let (c, said) = refused("ALTER TABLE t DROP COLUMN o2").await;
             assert_eq!(c, "2BP01", "{said}");
             assert!(said.contains("materialized view m"), "{said}");
             marks.abort();
@@ -2524,19 +2597,140 @@ mod tests {
         .await
     }
 
+    /// A statement's rows as text, in their order (a row's cells joined by spaces).
+    fn texts(batches: Vec<datafusion::arrow::array::RecordBatch>) -> Vec<String> {
+        use datafusion::arrow::util::display::array_value_to_string;
+        batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| array_value_to_string(b.column(c), r).unwrap()).collect::<Vec<_>>().join(" "))).collect()
+    }
+
+    /// A RENAME COLUMN carries the plain views that name the column (`rules::alter::column_renamed`): a view that names it
+    /// plainly reads the new name, keeping its own column names and comments (SHOW CREATE). A view the rename can't tell (a
+    /// join naming it unqualified) refuses, and so does a rename kept in a transaction, which carries nothing.
+    #[tokio::test]
+    async fn a_rename_carries_the_plain_views_that_name_the_column() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let write = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await }
+            };
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
+                    anyhow::Ok(crate::statement::whole(ran).await?.rows)
+                }
+            };
+            write("CREATE TABLE t (id BIGINT, note VARCHAR)").await.unwrap();
+            write("INSERT INTO t VALUES (1, 'a')").await.unwrap();
+            run("CREATE VIEW v AS SELECT id, note FROM t -- notes").await.unwrap();
+            write("ALTER TABLE t RENAME COLUMN note TO remark").await.unwrap();
+            assert_eq!(texts(run("SELECT note FROM v").await.unwrap()), ["a"]);
+            let shown = texts(run("SHOW CREATE VIEW v").await.unwrap()).join("\n");
+            assert!(shown.contains("remark AS note") && shown.contains("-- notes"), "{shown}");
+            write("CREATE TABLE u (id BIGINT)").await.unwrap();
+            run("CREATE VIEW w2 AS SELECT t.id, remark FROM t JOIN u ON t.id = u.id").await.unwrap();
+            let e = write("ALTER TABLE t RENAME COLUMN remark TO note2").await.expect_err("a join naming it unqualified refuses");
+            assert_eq!(crate::codes::of(&e), "0A000");
+            assert!(format!("{e:#}").contains("view w2"), "{e:#}");
+            run("DROP VIEW w2").await.unwrap();
+            let e = run("BEGIN; ALTER TABLE t RENAME COLUMN remark TO note2; COMMIT").await.expect_err("a rename kept in a transaction carries nothing");
+            assert_eq!(crate::codes::of(&e), "0A000");
+            let _ = run("ROLLBACK").await;
+            write("ALTER TABLE t RENAME COLUMN remark TO note2").await.unwrap();
+            assert!(texts(run("SHOW CREATE VIEW v").await.unwrap()).join("\n").contains("note2 AS note"));
+            assert_eq!(texts(run("SELECT note FROM v").await.unwrap()), ["a"]);
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A RENAME or a DROP of a column carries the grants on it (`users::columns_followed`): a column list takes the new name,
+    /// a row filter reads it, a stale name in a list leaves, a DROP that a row filter reads refuses until it is revoked, and a
+    /// transaction's RENAME of a column a grant names refuses.
+    #[tokio::test]
+    async fn a_rename_and_a_drop_carry_the_grants_on_the_column() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let write = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await }
+            };
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
+                    anyhow::Ok(crate::statement::whole(ran).await?.rows)
+                }
+            };
+            let grants = |name: &'static str| {
+                let app = app.clone();
+                async move { app.lake.cat.get::<crate::users::User>(&crate::users::user_key(name)).await.unwrap().unwrap().grants }
+            };
+            let read = |sql: &'static str, name: &'static str| {
+                let app = app.clone();
+                async move {
+                    let p = crate::users::principal(&app.lake, name).await.unwrap();
+                    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                    let who = crate::routines::Who::signed(p.clone(), p.role, false);
+                    anyhow::Ok(crate::statement::whole(crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?).await?.rows)
+                }
+            };
+            for sql in ["CREATE TABLE t (id BIGINT, note VARCHAR, other BIGINT)", "INSERT INTO t VALUES (1, 'a', 10), (2, 'x', 20), (3, 'b', 30)",
+                        "CREATE TABLE u (note VARCHAR)", "CREATE SCHEMA s", "CREATE TABLE s.t (note VARCHAR)",
+                        "CREATE ROLE r", "CREATE ROLE r2", "CREATE ROLE r3", "CREATE ROLE r5", "CREATE ROLE ru", "CREATE ROLE rw", "CREATE ROLE rs",
+                        "GRANT SELECT (id, note) ON t TO r", "GRANT SELECT (note) ON t TO r3", "GRANT SELECT (id, remark) ON t TO r5",
+                        "GRANT SELECT, UPDATE ON t TO r2 WHERE note <> 'x'", "GRANT SELECT (note) ON u TO ru", "GRANT SELECT ON t TO rw",
+                        "GRANT SELECT (note) ON s.t TO rs"] {
+                write(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let (u_before, rw_before, rs_before) = (grants("ru").await, grants("rw").await, grants("rs").await);
+            write("ALTER TABLE t RENAME COLUMN note TO remark").await.unwrap();
+            let cols = |g: Vec<crate::users::Grant>| g.into_iter().map(|g| g.columns).collect::<Vec<_>>();
+            assert_eq!(cols(grants("r").await), [vec!["id", "remark"]]);
+            assert_eq!(cols(grants("r3").await), [vec!["remark"]]);
+            assert_eq!(cols(grants("r5").await), [vec!["id"]]);
+            let r2 = grants("r2").await;
+            assert!(r2.iter().all(|g| g.rows.as_deref() == Some("remark <> 'x'")) && r2.len() == 2, "{r2:?}");
+            assert_eq!(grants("ru").await, u_before);
+            assert_eq!(grants("rw").await, rw_before);
+            write("ALTER TABLE s.t RENAME COLUMN note TO remark").await.unwrap();
+            assert_eq!(grants("rs").await.iter().map(|g| g.columns.clone()).collect::<Vec<_>>(), [vec!["remark"]]);
+            assert_ne!(grants("rs").await, rs_before);
+            assert_eq!(read("SELECT remark FROM t", "r").await.unwrap().iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+            assert_eq!(read("SELECT * FROM t", "r2").await.unwrap().iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+            // (a transaction keeps no grant's change: a rename of a column a grant names refuses, one no grant names goes)
+            let e = run("BEGIN; ALTER TABLE t RENAME COLUMN id TO id2; COMMIT").await.expect_err("r names id");
+            assert_eq!(crate::codes::of(&e), "0A000");
+            let _ = run("ROLLBACK").await;
+            run("BEGIN; ALTER TABLE t RENAME COLUMN other TO extra; COMMIT").await.unwrap();
+            // (a DROP that a row filter reads refuses, naming both of r2's filters, until they are revoked)
+            let e = write("ALTER TABLE t DROP COLUMN remark").await.expect_err("r2's filters read it");
+            assert_eq!(crate::codes::of(&e), "2BP01");
+            assert!(format!("{e:#}").contains("the row filter of SELECT granted to r2") && format!("{e:#}").contains("the row filter of UPDATE granted to r2"), "{e:#}");
+            run("REVOKE SELECT, UPDATE ON t FROM r2 WHERE remark <> 'x'").await.unwrap();
+            write("ALTER TABLE t DROP COLUMN remark").await.unwrap();
+            assert_eq!(cols(grants("r").await), [vec!["id"]]);
+            assert!(grants("r3").await.is_empty());
+            assert_eq!(cols(grants("r5").await), [vec!["id"]]);
+            marks.abort();
+        })
+        .await
+    }
+
     /// `EXPLAIN DROP … CASCADE` (M13b) says the drops the DROP would make, deepest first and the object last, and drops none of
     /// them: a table read by a view read by a materialized view gives three rows, all still there after. A streaming task that
-    /// reads the table refuses it as the DROP does; a schema's CASCADE is 0A000; a role that can't see the view gets 42501 and
+    /// reads the table refuses it as the DROP does; a schema's CASCADE lists its drops too (`a_schema_cascade…`); a role that can't see the view gets 42501 and
     /// no name of it.
     #[tokio::test]
     async fn explain_drop_cascade_says_what_it_would_drop_and_drops_nothing() {
         use crate::users::{Access, Grant, On};
-        use datafusion::arrow::array::RecordBatch;
-        use datafusion::arrow::util::display::array_value_to_string;
-        // (the rows as text, in their order)
-        fn texts(batches: Vec<RecordBatch>) -> Vec<String> {
-            batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| array_value_to_string(b.column(c), r).unwrap()).collect::<Vec<_>>().join(" "))).collect()
-        }
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
@@ -2564,8 +2758,8 @@ mod tests {
             let (explained, dropped) = (run("EXPLAIN DROP TABLE t CASCADE").await.expect_err("refused"), run("DROP TABLE t CASCADE").await.expect_err("refused"));
             assert_eq!((crate::codes::of(&explained), format!("{explained:#}")), (crate::codes::of(&dropped), format!("{dropped:#}")));
             run("DROP TASK feed").await.unwrap();
-            // (a schema's CASCADE is not taken apart: 0A000, as the DROP's own form says)
-            assert_eq!(crate::codes::of(&run("EXPLAIN DROP SCHEMA s CASCADE").await.expect_err("0A000")), "0A000");
+            // (a schema with nothing outside to drop: its one drop is the row, as the DROP takes it; `a_schema_cascade…` lists more)
+            assert_eq!(texts(run("EXPLAIN DROP SCHEMA s CASCADE").await.expect("EXPLAIN DROP SCHEMA s CASCADE")), ["drop DROP SCHEMA s CASCADE"]);
             // (a role granted SELECT on t only sees the table, not the views over it: 42501, naming neither view)
             let ann = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None }])));
             let e = crate::routines::explained_drop(&lake, "EXPLAIN DROP TABLE t CASCADE", &ann).await.expect_err("a view it can't see");
@@ -4455,7 +4649,7 @@ mod tests {
             let (lake, scope) = (&app.lake, &crate::auth::Principal::node().scope);
             let spec = j!({"columns": [["a", "Int64"], ["b", "Utf8"]], "expect": [{"name": "small", "check": "a < 100", "on": "keep"}, {"name": "positive", "check": "a > 0", "on": "drop"}]});
             crate::write::create_table(lake, "t", &spec.to_string()).await.unwrap();
-            assert_eq!(crate::format::of(&lake.cat).await.unwrap().format, crate::format::RULES, "the lake moved to the format that knows them");
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::RULES, "the lake is at a format that knows them (a new one starts past it, at `TOLD`)");
             let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
             assert!(meta.expect.iter().all(|e| !e.id.is_empty()) && meta.expect[0].id != meta.expect[1].id, "{:?}", meta.expect);
             in_session(&app, "s", "INSERT INTO t VALUES (-1, 'x'), (5, 'y'), (500, 'z')").await.unwrap();
@@ -4472,9 +4666,9 @@ mod tests {
             in_session(&app, "s", "ALTER TABLE t RENAME COLUMN a TO amount").await.unwrap();
             let rules = |m: crate::store::TableMeta| m.expect.iter().map(|e| format!("{} {}", e.name, e.check)).collect::<Vec<_>>();
             let meta = || async { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap() };
-            assert_eq!(rules(meta().await), [r#"small "amount" < 100"#, r#"positive "amount" > 0"#], "renamed with its column (quoted: the name as it is)");
+            assert_eq!(rules(meta().await), ["small amount < 100", "positive amount > 0"], "renamed with its column (bare: as users type it)");
             in_session(&app, "s", "ALTER TABLE t DROP CONSTRAINT small").await.unwrap();
-            assert_eq!(rules(meta().await), [r#"positive "amount" > 0"#]);
+            assert_eq!(rules(meta().await), ["positive amount > 0"]);
             in_session(&app, "s", "ALTER TABLE t DROP COLUMN amount").await.unwrap();
             assert!(rules(meta().await).is_empty(), "the check reading it went with it");
             marks.abort();

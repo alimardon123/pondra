@@ -5,13 +5,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, BooleanArray, Float64Array, ListArray, MapArray, StructArray, UInt64Array};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float64Array, ListArray, MapArray, StructArray, UInt64Array};
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
-use datafusion::arrow::compute::{cast, concat, filter};
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Float64Type, UInt64Type};
 use datafusion::common::{plan_err, DataFusionError, Result, ScalarValue};
 use datafusion::functions_aggregate::approx_percentile_cont::ApproxPercentileAccumulator;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
+use datafusion::logical_expr::utils::format_state_name;
 use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Signature, Volatility};
 use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_expr_common::physical_expr::PhysicalExpr;
@@ -40,54 +41,25 @@ fn literal(expr: &Arc<dyn PhysicalExpr>, what: &str) -> Result<ScalarValue> {
     }
 }
 
-/// The values an accumulator keeps, NULLs left out: its state is one List of them, as quantiles.rs keeps its values.
-#[derive(Debug)]
-struct Kept {
-    ty: DataType,
-    values: Vec<ArrayRef>,
-}
-
-impl Kept {
-    fn update(&mut self, x: &ArrayRef) -> Result<()> {
-        let keep: BooleanArray = (0..x.len()).map(|i| Some(x.is_valid(i))).collect();
-        self.values.push(filter(x, &keep)?);
-        Ok(())
-    }
-
-    fn merge(&mut self, states: &[ArrayRef]) {
-        let lists = states[0].as_list::<i32>();
-        self.values.extend((0..lists.len()).filter(|&r| lists.is_valid(r)).map(|r| lists.value(r)));
-    }
-
-    /// Every kept value in one array (the type's empty one for none).
-    fn joined(&self) -> Result<ArrayRef> {
-        if self.values.is_empty() {
-            return Ok(new_empty_array(&self.ty));
-        }
-        let refs: Vec<&dyn Array> = self.values.iter().map(|a| a.as_ref()).collect();
-        Ok(concat(&refs)?)
-    }
-
-    fn state(&self) -> Result<Vec<ScalarValue>> {
-        let all = self.joined()?;
-        let offsets = OffsetBuffer::new(ScalarBuffer::from(vec![0, all.len() as i32]));
-        let list = ListArray::new(Arc::new(Field::new_list_field(self.ty.clone(), true)), offsets, all, None);
-        Ok(vec![ScalarValue::List(Arc::new(list))])
-    }
-
-    fn size(&self) -> usize {
-        self.values.iter().map(|a| a.get_array_memory_size()).sum()
-    }
-}
-
-/// The one state field of kept values of `ty`.
-fn kept_field(name: &str, ty: DataType) -> Vec<FieldRef> {
-    vec![Arc::new(Field::new(format!("{name}[values]"), DataType::List(Arc::new(Field::new_list_field(ty, true))), true))]
+/// The six state fields of a t-digest, as DataFusion's `approx_percentile_cont` gives them (`TDigest::to_scalar_state`): the
+/// digest's max size, sum, count, max and min, and its centroids' (mean, weight) pairs.
+fn digest_fields(name: &str) -> Vec<FieldRef> {
+    let centroids = DataType::List(Arc::new(Field::new_list_field(DataType::Float64, true)));
+    vec![
+        Arc::new(Field::new(format_state_name(name, "max_size"), DataType::UInt64, false)),
+        Arc::new(Field::new(format_state_name(name, "sum"), DataType::Float64, false)),
+        Arc::new(Field::new(format_state_name(name, "count"), DataType::Float64, false)),
+        Arc::new(Field::new(format_state_name(name, "max"), DataType::Float64, false)),
+        Arc::new(Field::new(format_state_name(name, "min"), DataType::Float64, false)),
+        Arc::new(Field::new(format_state_name(name, "centroids"), centroids, false)),
+    ]
 }
 
 /// `approx_quantile(x, p)`: DuckDB's approximate quantile of x's type, from DataFusion's t-digest (`approx_percentile_cont`).
 /// DuckDB rounds an integer's answer to the nearest, half to even (`1..4` at 0.5 is 2, the digest's 2.5), and a DATE's is its
 /// day. A list of percentiles answers a list. Numbers and DATEs (42883 for others); `p` a literal from 0 to 1 (22003 otherwise).
+/// The state is one t-digest of at most `DIGEST` centroids, kept as the values arrive (its size bounded, whatever the rows) and
+/// merged across parts; each percentile is read from it at the end.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ApproxQuantile(Signature);
 
@@ -120,27 +92,32 @@ impl AggregateUDFImpl for ApproxQuantile {
                 _ => return Err(refuse("22003", "approx_quantile's percentile is a number from 0 to 1: not a literal number")),
             },
         };
-        let mut percentiles = vec![];
+        let mut checked = vec![];
         for p in ps {
             match p {
-                Some(p) if (0.0..=1.0).contains(&p) => percentiles.push(p),
+                Some(p) if (0.0..=1.0).contains(&p) => checked.push(p),
                 Some(p) => return Err(refuse("22003", format!("approx_quantile's percentile is a number from 0 to 1: not {p}"))),
                 None => return Err(refuse("22003", "approx_quantile's percentile is a number from 0 to 1: not NULL")),
             }
         }
-        Ok(Box::new(Approx { kept: Kept { ty: DataType::Float64, values: vec![] }, percentiles, list, ty, out: args.return_field.data_type().clone() }))
+        let digest = ApproxPercentileAccumulator::new_with_max_size(checked.first().copied().unwrap_or(0.5), DataType::Float64, DIGEST);
+        Ok(Box::new(Approx { digest, ps: checked, list, ty, out: args.return_field.data_type().clone() }))
     }
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
-        Ok(kept_field(args.name, DataType::Float64))
+        Ok(digest_fields(args.name))
     }
 }
 
-/// `approx_quantile`'s accumulator: the values as Float64 (a DATE's day), kept until the end, where each percentile is
-/// DataFusion's t-digest over them. `ty` is x's type (the answer's), `out` the return type.
+/// The centroids `approx_quantile`'s digest keeps: DataFusion's default 100 drifts 2% off the median of 1 to 100000 over many
+/// parts (DuckDB answers it exactly); 1000 stays within 0.1%, at most 16 KB a group.
+const DIGEST: usize = 1000;
+
+/// `approx_quantile`'s accumulator: one t-digest fed the values (as Float64: a DATE's day), whose state is the state; each of
+/// `ps` is read from a copy of it at the end. `ty` is x's type (the answer's), `out` the return type.
 #[derive(Debug)]
 struct Approx {
-    kept: Kept,
-    percentiles: Vec<f64>,
+    digest: ApproxPercentileAccumulator,
+    ps: Vec<f64>,
     list: bool,
     ty: DataType,
     out: DataType,
@@ -150,24 +127,29 @@ impl Accumulator for Approx {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let x = if values[0].data_type() == &DataType::Date32 { cast(&values[0], &DataType::Int32)? } else { values[0].clone() };
         let x = cast(&x, &DataType::Float64)?;
-        self.kept.update(&x)
+        self.digest.update_batch(std::slice::from_ref(&x))
     }
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-        Ok(self.kept.merge(states))
+        self.digest.merge_batch(states)
     }
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        self.kept.state()
+        self.digest.state()
     }
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let all = self.kept.joined()?;
-        if all.is_empty() {
-            return ScalarValue::try_from(&self.out);
-        }
-        let mut answers = Vec::with_capacity(self.percentiles.len());
-        for &p in &self.percentiles {
-            let mut digest = ApproxPercentileAccumulator::new(p, DataType::Float64);
-            digest.update_batch(std::slice::from_ref(&all))?;
-            let q = match digest.evaluate()? {
+        let state = match self.ps.len() {
+            0 | 1 => vec![],
+            _ => self.digest.state()?.iter().map(|s| s.to_array()).collect::<Result<Vec<_>>>()?,
+        };
+        let mut answers = Vec::with_capacity(self.ps.len());
+        for (i, &p) in self.ps.iter().enumerate() {
+            let q = if i == 0 {
+                self.digest.evaluate()?
+            } else {
+                let mut copy = ApproxPercentileAccumulator::new_with_max_size(p, DataType::Float64, DIGEST);
+                copy.merge_batch(&state)?;
+                copy.evaluate()?
+            };
+            let q = match q {
                 ScalarValue::Float64(Some(q)) => q,
                 _ => return ScalarValue::try_from(&self.out),
             };
@@ -184,14 +166,14 @@ impl Accumulator for Approx {
         }
     }
     fn size(&self) -> usize {
-        size_of::<Self>() + self.kept.size()
+        size_of::<Self>() + self.digest.size() - size_of::<ApproxPercentileAccumulator>() + self.ps.capacity() * size_of::<f64>()
     }
 }
 
-/// `approx_top_k(x, k)`: the k values seen most often, the most frequent first, as a list of x's type. The count is exact,
-/// so an approximate answer agrees with DuckDB's sketch where that is exact (up to three distinct values); ties come in the
-/// order of their last appearance, the earliest first. NULLs are left out, and no value at all is NULL. `k` a literal from 1
-/// (22023 otherwise).
+/// `approx_top_k(x, k)`: the k values seen most often, the most frequent first, as a list of x's type. The counts are Metwally's
+/// space-saving sketch over at most max(64, 4k) values, so the answer is exact while there are no more distinct values than that
+/// (and the k most frequent of up to three distinct values agree with DuckDB's sketch); ties come in the order of their last
+/// appearance, the earliest first. NULLs are left out, and no value at all is NULL. `k` a literal from 1 (22023 otherwise).
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ApproxTopK(Signature);
 
@@ -212,49 +194,121 @@ impl AggregateUDFImpl for ApproxTopK {
             _ => return Err(refuse("22023", "approx_top_k's k is a whole number from 1")),
         };
         let ty = args.expr_fields[0].data_type().clone();
-        Ok(Box::new(TopK { k, kept: Kept { ty, values: vec![] }, out: args.return_field.data_type().clone() }))
+        let cap = k.saturating_mul(4).max(64);
+        Ok(Box::new(TopK { k, cap, seen: 0, table: HashMap::new(), ty, out: args.return_field.data_type().clone() }))
     }
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
-        Ok(kept_field(args.name, args.input_fields[0].data_type().clone()))
+        let ty = args.input_fields[0].data_type().clone();
+        let list = |name: &str, item: DataType| Arc::new(Field::new(format!("{}[{name}]", args.name), DataType::List(Arc::new(Field::new_list_field(item, true))), true));
+        Ok(vec![list("values", ty), list("counts", DataType::UInt64), list("errors", DataType::UInt64)])
     }
 }
 
-/// `approx_top_k`'s accumulator: the values kept, `k`, and the answer's type for an empty input.
+/// One value's entry in `approx_top_k`'s table: its count, the most it may be over by (the count of the value it replaced), and
+/// `last`, the running number of its last appearance (the tie order).
+#[derive(Debug, Clone, Copy)]
+struct Counter {
+    count: u64,
+    error: u64,
+    last: u64,
+}
+
+/// `approx_top_k`'s accumulator: a space-saving table of at most `cap` values, `k`, `seen` (the non-NULL values so far: the row
+/// number each entry's `last` takes), x's type `ty`, and the answer's type `out` for an empty input.
 #[derive(Debug)]
 struct TopK {
     k: usize,
-    kept: Kept,
+    cap: usize,
+    seen: u64,
+    table: HashMap<ScalarValue, Counter>,
+    ty: DataType,
     out: DataType,
+}
+
+impl TopK {
+    /// Counts one more `v`: a value not in a full table takes the place of the smallest count (the oldest on a tie), and
+    /// inherits that count as its error.
+    fn offer(&mut self, v: ScalarValue) {
+        self.seen += 1;
+        let last = self.seen;
+        if let Some(c) = self.table.get_mut(&v) {
+            c.count += 1;
+            c.last = last;
+        } else if self.table.len() < self.cap {
+            self.table.insert(v, Counter { count: 1, error: 0, last });
+        } else if let Some((evicted, old)) = self.table.iter().min_by_key(|(_, c)| (c.count, c.last)).map(|(e, c)| (e.clone(), *c)) {
+            self.table.remove(&evicted);
+            self.table.insert(v, Counter { count: old.count + 1, error: old.count, last });
+        }
+    }
+
+    /// Keeps the `cap` entries with the largest counts (the earliest last appearance first on a tie), once the table is past cap.
+    fn trim(&mut self) {
+        if self.table.len() <= self.cap {
+            return;
+        }
+        let mut all: Vec<(ScalarValue, Counter)> = self.table.drain().collect();
+        all.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(a.1.last.cmp(&b.1.last)));
+        all.truncate(self.cap);
+        self.table = all.into_iter().collect();
+    }
 }
 
 impl Accumulator for TopK {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        self.kept.update(&values[0])
+        let x = &values[0];
+        for i in (0..x.len()).filter(|&i| x.is_valid(i)) {
+            self.offer(ScalarValue::try_from_array(x, i)?);
+        }
+        Ok(())
     }
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-        Ok(self.kept.merge(states))
+        let (values, counts, errors) = (states[0].as_list::<i32>(), states[1].as_list::<i32>(), states[2].as_list::<i32>());
+        for row in (0..values.len()).filter(|&r| values.is_valid(r)) {
+            let (vs, cs, es) = (values.value(row), counts.value(row), errors.value(row));
+            let (cs, es) = (cs.as_primitive::<UInt64Type>(), es.as_primitive::<UInt64Type>());
+            for i in 0..vs.len() {
+                self.seen += 1;
+                let incoming = Counter { count: cs.value(i), error: es.value(i), last: self.seen };
+                let v = ScalarValue::try_from_array(&vs, i)?;
+                self.table
+                    .entry(v)
+                    .and_modify(|c| {
+                        c.count += incoming.count;
+                        c.error += incoming.error;
+                        c.last = incoming.last;
+                    })
+                    .or_insert(incoming);
+            }
+            self.trim();
+        }
+        Ok(())
     }
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        self.kept.state()
+        let mut entries: Vec<(&ScalarValue, Counter)> = self.table.iter().map(|(v, c)| (v, *c)).collect();
+        entries.sort_by_key(|(_, c)| c.last);
+        let values: Vec<ScalarValue> = entries.iter().map(|(v, _)| (*v).clone()).collect();
+        let counts: Vec<ScalarValue> = entries.iter().map(|(_, c)| ScalarValue::UInt64(Some(c.count))).collect();
+        let errors: Vec<ScalarValue> = entries.iter().map(|(_, c)| ScalarValue::UInt64(Some(c.error))).collect();
+        Ok(vec![
+            ScalarValue::List(ScalarValue::new_list_nullable(&values, &self.ty)),
+            ScalarValue::List(ScalarValue::new_list_nullable(&counts, &DataType::UInt64)),
+            ScalarValue::List(ScalarValue::new_list_nullable(&errors, &DataType::UInt64)),
+        ])
     }
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let all = self.kept.joined()?;
-        if all.is_empty() {
+        if self.table.is_empty() {
             return ScalarValue::try_from(&self.out);
         }
-        // Each value's count, and its last place (the tie order).
-        let mut seen: HashMap<ScalarValue, (u64, usize)> = HashMap::new();
-        for i in 0..all.len() {
-            let slot = seen.entry(ScalarValue::try_from_array(&all, i)?).or_insert((0, i));
-            *slot = (slot.0 + 1, i);
-        }
-        let mut ranked: Vec<(u64, usize, ScalarValue)> = seen.into_iter().map(|(v, (n, last))| (n, last, v)).collect();
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let top: Vec<ScalarValue> = ranked.into_iter().take(self.k).map(|(_, _, v)| v).collect();
-        Ok(ScalarValue::List(ScalarValue::new_list_nullable(&top, &self.kept.ty)))
+        // The most frequent first; ties by the last appearance, the earliest first.
+        let mut ranked: Vec<(&ScalarValue, Counter)> = self.table.iter().map(|(v, c)| (v, *c)).collect();
+        ranked.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(a.1.last.cmp(&b.1.last)));
+        let top: Vec<ScalarValue> = ranked.into_iter().take(self.k).map(|(v, _)| v.clone()).collect();
+        Ok(ScalarValue::List(ScalarValue::new_list_nullable(&top, &self.ty)))
     }
     fn size(&self) -> usize {
-        size_of::<Self>() + self.kept.size()
+        // The table's allocation, and each value's heap (its inline size is in the allocation).
+        size_of::<Self>() + self.table.capacity() * size_of::<(ScalarValue, Counter)>() + self.table.keys().map(|v| v.size() - size_of::<ScalarValue>()).sum::<usize>()
     }
 }
 
@@ -587,6 +641,8 @@ mod tests {
     use super::*;
     use datafusion::execution::runtime_env::RuntimeEnv;
     use datafusion::prelude::SessionConfig;
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::datatypes::Int64Type;
 
     /// The values of `sql`'s first column, one per row, as DataFusion gives them.
     async fn answers(sql: &str) -> Vec<ScalarValue> {
@@ -673,6 +729,73 @@ mod tests {
         let e = refusal("SELECT approx_top_k(x, 0) FROM (VALUES (1)) AS t(x)").await;
         assert!(format!("{e:#}").contains("approx_top_k's k is a whole number from 1"), "{e:#}");
         assert_eq!(crate::codes::of(&e), "22023");
+    }
+
+    /// Feeds `from`'s state into `into`, as a partial aggregate ships it.
+    fn merge_state(into: &mut dyn Accumulator, from: &mut dyn Accumulator) {
+        let arrays: Vec<ArrayRef> = from.state().unwrap().iter().map(|s| s.to_array().unwrap()).collect();
+        into.merge_batch(&arrays).unwrap();
+    }
+
+    /// `approx_quantile` over 100000 rows is within 1% of the true quantiles (its digest is bounded, not the rows).
+    #[tokio::test]
+    async fn approx_quantile_is_within_one_percent_over_many_rows() {
+        let ints_of = |s: &ScalarValue| match s {
+            ScalarValue::List(l) => l.value(0).as_primitive::<Int64Type>().values().to_vec(),
+            other => panic!("not a list: {other}"),
+        };
+        let median = answers("SELECT approx_quantile(x, 0.5) FROM range(1, 100001) AS t(x)").await;
+        let ScalarValue::Int64(Some(m)) = median[0] else { panic!("{:?}", median[0]) };
+        assert!((m - 50000).abs() <= 500, "median {m}");
+        let tails = answers("SELECT approx_quantile(x, [0.1, 0.9]) FROM range(1, 100001) AS t(x)").await;
+        let got = ints_of(&tails[0]);
+        assert!((got[0] - 10000).abs() <= 100 && (got[1] - 90000).abs() <= 900, "{got:?}");
+    }
+
+    /// `approx_top_k` over 100000 rows, where value v is seen 1000 * (10 - v) times, names the three heaviest: 0, 1 and 2.
+    #[tokio::test]
+    async fn approx_top_k_finds_the_heaviest_values_over_many_rows() {
+        let sql = "SELECT approx_top_k(x, 3) FROM (SELECT i % 10 AS x FROM range(100000) AS t(i) WHERE (i / 10) % 10 < 10 - i % 10) AS u";
+        assert_eq!(answers(sql).await, vec![ints(&[0, 1, 2])]);
+    }
+
+    /// Both accumulators stay under 64 KB after 100000 distinct values (the digest and the table are bounded).
+    #[test]
+    fn approx_accumulators_stay_bounded_in_size() {
+        let xs: ArrayRef = Arc::new(Int64Array::from_iter_values(0..100_000));
+        let mut quantile = Approx { digest: ApproxPercentileAccumulator::new_with_max_size(0.5, DataType::Float64, DIGEST), ps: vec![0.5], list: false, ty: DataType::Int64, out: DataType::Int64 };
+        quantile.update_batch(std::slice::from_ref(&xs)).unwrap();
+        assert!(quantile.size() < 64 * 1024, "approx_quantile is {} bytes", quantile.size());
+        let mut top = TopK { k: 3, cap: 64, seen: 0, table: HashMap::new(), ty: DataType::Int64, out: DataType::Int64 };
+        top.update_batch(std::slice::from_ref(&xs)).unwrap();
+        assert!(top.size() < 64 * 1024, "approx_top_k is {} bytes", top.size());
+    }
+
+    /// Two accumulators fed halves, one's state merged into the other, answer what one fed everything does (fewer than cap values).
+    #[test]
+    fn approx_top_k_merged_halves_answer_as_one_pass() {
+        let col = |xs: &[i64]| -> ArrayRef { Arc::new(Int64Array::from(xs.to_vec())) };
+        let fresh = || TopK { k: 3, cap: 64, seen: 0, table: HashMap::new(), ty: DataType::Int64, out: DataType::Int64 };
+        let (mut a, mut b, mut all) = (fresh(), fresh(), fresh());
+        a.update_batch(&[col(&[1, 2, 3, 1])]).unwrap();
+        b.update_batch(&[col(&[1, 2, 1, 3, 2])]).unwrap();
+        all.update_batch(&[col(&[1, 2, 3, 1, 1, 2, 1, 3, 2])]).unwrap();
+        merge_state(&mut a, &mut b);
+        assert_eq!(a.evaluate().unwrap(), ints(&[1, 2, 3]));
+        assert_eq!(all.evaluate().unwrap(), ints(&[1, 2, 3]));
+    }
+
+    /// The same for `approx_quantile`: the merged digest answers what one digest fed everything does.
+    #[test]
+    fn approx_quantile_merged_halves_answer_as_one_pass() {
+        let col = |xs: &[i64]| -> ArrayRef { Arc::new(Int64Array::from(xs.to_vec())) };
+        let fresh = || Approx { digest: ApproxPercentileAccumulator::new_with_max_size(0.5, DataType::Float64, DIGEST), ps: vec![0.5], list: false, ty: DataType::Int64, out: DataType::Int64 };
+        let (mut a, mut b, mut all) = (fresh(), fresh(), fresh());
+        a.update_batch(&[col(&[1, 2, 3, 4])]).unwrap();
+        b.update_batch(&[col(&[5, 6, 7, 8])]).unwrap();
+        all.update_batch(&[col(&[1, 2, 3, 4, 5, 6, 7, 8])]).unwrap();
+        merge_state(&mut a, &mut b);
+        assert_eq!(a.evaluate().unwrap(), all.evaluate().unwrap());
     }
 
     /// DuckDB's `histogram_exact(x, [0, 1, 2])` over 1, 2, 2, 5, NULL: the counts 0, 1, 2 and 1 for the value in no bin, keyed by

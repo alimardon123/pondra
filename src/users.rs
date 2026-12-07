@@ -181,6 +181,13 @@ pub struct Grant {
 impl Grant {
     /// CLONE and APPLY are the database's own (`ON DATABASE`, ADR-058), not every table's.
     pub fn of_database(&self) -> bool { matches!(self.privilege, Privilege::Clone | Privilege::Apply) }
+
+    /// The columns `gone` leave this grant's list (SELECT on some columns; a grant of the whole table has none, so not
+    /// this). False when no column is left: the grant goes.
+    pub(crate) fn without_columns(&mut self, gone: &[String]) -> bool {
+        self.columns.retain(|c| !gone.contains(c));
+        !self.columns.is_empty()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -684,10 +691,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                     u.grants.retain_mut(|x| match x.privilege == *p && x.on == on && (rows.is_none() || x.rows == rows) {
                         false => true,
                         true if columns.is_empty() || x.columns.is_empty() => !columns.is_empty(),
-                        true => {
-                            x.columns.retain(|c| !columns.contains(c));
-                            !x.columns.is_empty()
-                        }
+                        true => x.without_columns(&columns),
                     });
                 }
                 puts.push(put(n, &u));
@@ -788,6 +792,59 @@ const EXPOSED: &str = "the lake's own keys are in the clear in its bucket: whoev
 /// Are the lake's own keys in the clear where users sign in? Then whoever can read the bucket can
 /// sign in as anyone (`EXPOSED`).
 async fn exposed(lake: &Lake) -> bool { any(lake).await && kept(lake).await == "clear" && !crate::ext::shared_master() }
+
+/// The grants on `table` (as the catalog names it) that a RENAME of `column` to `to`, or a DROP of it (`to` None), changes,
+/// as the puts of the principals holding them (`u/` records, roles, `public` and SSO principals alike), the labels of the
+/// grants that refuse a DROP (a row filter that reads `column`), and whether any grant changes. A RENAME moves `column` in
+/// the column lists and in the row filters; a `to` that a list still names leaves it first, so a grantee never inherits
+/// the old column under the new name. Nothing refuses a RENAME.
+pub(crate) async fn columns_followed(lake: &Lake, table: &str, column: &str, to: Option<&str>) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>, bool)> {
+    let on = On::Table(table.to_string());
+    let (mut puts, mut refused, mut any) = (vec![], vec![], false);
+    for (key, mut u) in lake.cat.scan::<User>("u/", "u0").await? {
+        let before = u.grants.clone();
+        let mut grants = vec![];
+        for mut g in std::mem::take(&mut u.grants) {
+            if g.on != on {
+                grants.push(g);
+                continue;
+            }
+            match to {
+                Some(to) => {
+                    if !g.columns.is_empty() {
+                        if !g.without_columns(&[to.to_string()]) {
+                            continue;
+                        }
+                        for c in &mut g.columns {
+                            if *c == column {
+                                *c = to.to_string();
+                            }
+                        }
+                    }
+                    if let Some(rows) = g.rows.as_ref().filter(|r| crate::rules::alter::check_reads(r, column)) {
+                        let renamed = crate::rules::alter::check_renamed(rows, column, to);
+                        g.rows = Some(crate::row_filter::kept(&renamed)?);
+                    }
+                }
+                None => {
+                    if g.rows.as_deref().is_some_and(|r| crate::rules::alter::check_reads(r, column)) {
+                        refused.push(format!("the row filter of {} granted to {}", g.privilege, &key[2..]));
+                    }
+                    if !g.columns.is_empty() && !g.without_columns(&[column.to_string()]) {
+                        continue;
+                    }
+                }
+            }
+            grants.push(g);
+        }
+        u.grants = grants;
+        if u.grants != before {
+            any = true;
+            puts.push((key, json(&u)));
+        }
+    }
+    Ok((puts, refused, any))
+}
 
 /// Whom a grant goes to: a user, a role, or `public` (every user: made when first granted to).
 async fn grantee(lake: &Lake, name: &str) -> Result<User> {

@@ -153,11 +153,7 @@ pub fn staged(table: &str, job: &str) -> String { format!("{table}$new-{}", &cra
 /// (`ddl::renamable`), and it is given a folder of its own (`write::table_def`), not the live table's a replace's takes.
 pub fn staged_in_txn(name: &str, made_by: Option<&str>) -> bool { staged_for(name).is_some() && made_by.is_some_and(|m| m.starts_with("txn:")) }
 
-/// The table a staged name (`staged`) is for, if the name is one.
-pub fn staged_for(name: &str) -> Option<&str> {
-    let (table, h) = name.rsplit_once("$new-")?;
-    (h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit())).then_some(table)
-}
+pub use crate::text::staged_for; // (the table a staged name is for: `text.rs`, where the catalog reads it too)
 
 /// Is a staged table left behind (a node died between its define and its replace) and old enough to
 /// let go? `made_ms` is when it was made; a replace takes seconds, so `secs` (PONDRA_STAGED_SECS) is

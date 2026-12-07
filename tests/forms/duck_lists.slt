@@ -1,22 +1,24 @@
-# A list given to length, char_length, character_length or concat answers as DuckDB's does: its number of items, and the
-# lists joined (they read the list as its text: `length([1, 2, 3])` was 9). list_distinct leaves NULL out, as DuckDB's.
+# A list given to length, char_length or character_length answers as DuckDB's does: its number of items. A list given to
+# concat answers Postgres's text (its array text, `{1,2}`, beside the other arguments' text). list_distinct leaves NULL out, as DuckDB's.
 query IIIIT
 SELECT length([1, 2, 3]), char_length([[1, 2], [3]]), character_length([]::INT[]), length('héllo'), length(NULL::INT[]) IS NULL
 ----
 3 2 0 5 true
 
 query T
-SELECT concat([1, 2, 3], NULL, [4, 5, 6])::text
+SELECT concat([1, 2], NULL, [3])::text
 ----
-[1, 2, 3, 4, 5, 6]
+{1,2}{3}
 
 query TT
 SELECT concat(NULL::INT[], NULL::INT[])::text, concat('a', NULL, 'b')
 ----
-[] ab
+(empty) ab
 
-statement error concat joins lists of one type
-SELECT concat([1], 'a')
+query T
+SELECT concat([1], 'a')::text
+----
+{1}a
 
 query T
 SELECT list_sort(list_distinct([1, 1, NULL, -3, 1, 5]))::text
@@ -58,6 +60,19 @@ query TIIT
 SELECT repeat([1, 2], 2)::text, cardinality(repeat([1, 2], -1)), octet_length(repeat(X'0102', 2)), repeat('ab', 2)
 ----
 [1, 2, 1, 2] 0 4 abab
+
+# a repeat whose answer would pass 1 GB is refused before it is built (54000), and an empty list's is empty however many
+# times (12-07 audit H2)
+statement error 54000
+SELECT repeat(CAST(X'00' AS BLOB), 100000000000)
+
+statement error 54000
+SELECT repeat([1, 2], 9000000000000000000)
+
+query I
+SELECT cardinality(repeat(CAST([] AS INT[]), 9000000000000000000))
+----
+0
 
 # to_hex of text and bytes is uppercase hex of their bytes; bin of text is its bytes' bits
 query TTT
