@@ -8530,6 +8530,13 @@ def adopted():
     until(lambda: _try(lambda: cat.load_table("default.strict")) is not None, True, 30)
     nulls = _raises_text(lambda: cat.load_table("default.strict").append(pa.table({"id": pa.array([2, None], pa.int64()), "v": ["b", "c"]})))
     checks["a NULL in a NOT NULL column refused by name, from the file's footer"] = "NOT NULL" in nulls and q("SELECT count(*) AS n FROM strict") == [{"n": 1}]
+    q("CREATE TABLE checked (id BIGINT, v BIGINT CHECK (v > 0)) WITH (publish = 'iceberg')")
+    q("INSERT INTO checked VALUES (1, 5)")
+    until(lambda: _try(lambda: cat.load_table("default.checked")) is not None, True, 30)
+    broke = _raises_text(lambda: cat.load_table("default.checked").append(pa.table({"id": pa.array([2, 3], pa.int64()), "v": pa.array([7, -1], pa.int64())})))
+    held = _raises_text(lambda: cat.load_table("default.checked").append(pa.table({"id": pa.array([4], pa.int64()), "v": pa.array([9], pa.int64())})))
+    checks["a row that breaks a CHECK refused by name (the files copied through the table's checks, never taken as written); rows that hold it land"] = \
+        "check constraint" in broke and held == "" and q("SELECT id FROM checked ORDER BY id") == [{"id": 1}, {"id": 4}]
     cat.rename_table("default.small", "default.smaller")
     renamed = q("SELECT count(*) AS n FROM smaller")
     cat.drop_table("default.smaller")
