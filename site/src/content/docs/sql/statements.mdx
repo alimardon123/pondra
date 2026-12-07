@@ -672,6 +672,10 @@ one script's (statements sent together over HTTP).
   one Pondra does another way (`SET client_encoding = 'LATIN1'`: text is UTF-8 here). `SET name TO DEFAULT` is as
   if unset. A node's own setting is refused by its name (`SET memory_gb = 4`) and by another engine's
   (`memory_limit`, `max_memory`, `temp_directory`), saying how a node is given it (`55P02`).
+- An installed extension's settings are named by the extension's name and their own (`SET h3.resolution = 9`), each
+  checked against the type the extension declares (`22023`); a name it doesn't declare is refused (`42704`), naming
+  those it does. Its calls read them as the session set them, its queries then run on the session's node, and `SHOW ALL`
+  lists them.
 - Any other name without a dot is Postgres's (`extra_float_digits`, `application_name`, …): kept,
   and shown by `SHOW`, since clients set many as they connect.
 - `ack = 'durable'` answers each of the session's writes once it is in the bucket, where its nodes acknowledge a
@@ -1036,7 +1040,9 @@ past it) and `PONDRA_EXTENSION_SECS` for a batch (`57014`); the function's own e
 the node goes on. Beyond its arguments, a part may use only what Pondra offers it, each capability
 versioned on its own: the node's log (`pondra:log/log@1.0.0`, its lines carrying the extension's name,
 at most 100 a call), the time (`pondra:clock/clock@1.0.0`, which makes every one of its functions
-volatile), and requests (`pondra:http/http@1.0.0`, volatile too). A part that sends requests names the
+volatile), requests (`pondra:http/http@1.0.0`, volatile too), and its own settings
+(`pondra:settings/settings@1.0.0`, which a session sets as `SET name.setting = …`: [above](#settings-and-prepared-statements)).
+A part that sends requests names the
 hosts it reaches, and is installed only when `WITH (network = '…')` grants each of them: without it the
 refusal (`42501`) says the `WITH` to write, as `fetched (fetched-0.1.wasm) reaches example.com: grant it as
 you install it, INSTALL fetched FROM '…' WITH (network = 'example.com')`. `SHOW EXTENSIONS` shows each
