@@ -11,6 +11,8 @@
 //! - **Mutual TLS between nodes**: with `PONDRA_TLS_CA`, a node shows its certificate when it calls
 //!   another, and a request signed with the nodes' key is taken only over a connection whose
 //!   certificate that authority signed (`server::guard`). Clients may show one too; none is asked.
+//! - **A renewed certificate is shown without a restart**: the doors read the certificate and its key
+//!   again when either file changes (`Shown`), as a renewal that writes new files over the old leaves them.
 //! - **Behind your own proxy** (`PONDRA_TRUSTED_PROXIES`): a request from one of its addresses is
 //!   counted by the client it names in `X-Forwarded-For` (`Peer::client`), so one client's failed
 //!   sign-ins don't lock a user out for everyone behind it.
@@ -23,7 +25,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::rustls::{self, pki_types::pem::PemObject, pki_types::CertificateDer, pki_types::PrivateKeyDer, ServerConfig};
 
-/// The doors' TLS settings, read once (`init`).
+/// The doors' TLS settings, read once (`init`); the certificate they show is read again when it changes (`Shown`).
 struct Tls {
     http: tokio_rustls::TlsAcceptor,
     flight: tokio_rustls::TlsAcceptor,
@@ -62,9 +64,8 @@ fn load() -> Result<Option<Tls>> {
     };
     let read = |p: &str| std::fs::read(p).with_context(|| format!("reading {p}"));
     let (pem, key_pem, ca) = (read(&cert)?, read(&key)?, crate::env::get("PONDRA_TLS_CA").map(|p| read(&p)).transpose()?);
-    let certs = CertificateDer::pem_slice_iter(&pem).collect::<Result<Vec<_>, _>>().with_context(|| format!("{cert}: not a PEM certificate"))?;
-    anyhow::ensure!(!certs.is_empty(), "{cert} holds no certificate");
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let shown = Arc::new(Shown::read(cert.clone(), key.clone(), provider.clone())?);
     let config = |alpn: &[&[u8]]| -> Result<tokio_rustls::TlsAcceptor> {
         let builder = ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?;
         let builder = match &ca {
@@ -77,14 +78,72 @@ fn load() -> Result<Option<Tls>> {
             }
             None => builder.with_no_client_auth(),
         };
-        let key = PrivateKeyDer::from_pem_slice(&key_pem).with_context(|| format!("{key}: not a PEM private key"))?;
-        let mut c = builder.with_single_cert(certs.clone(), key)?;
+        let mut c = builder.with_cert_resolver(shown.clone());
         c.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
         Ok(tokio_rustls::TlsAcceptor::from(Arc::new(c)))
     };
     let optional = crate::env::get("PONDRA_TLS").is_some_and(|v| v == "optional");
     let tls = Tls { http: config(&[b"h2", b"http/1.1"])?, flight: config(&[b"h2"])?, other: config(&[])?, pem: pem.clone(), ca, key: key_pem, optional };
     Ok(Some(tls))
+}
+
+/// The certificate and key the doors show: read at start, and read again on a handshake when either file has changed
+/// (looked at once a second at most), so a renewal needs no restart. Files that don't read as a certificate and its key
+/// leave the one shown before, and say why once.
+#[derive(Debug)]
+struct Shown {
+    cert: String,
+    key: String,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    now: std::sync::RwLock<(Arc<rustls::sign::CertifiedKey>, Stamp, std::time::Instant)>, // (shown, its files' stamp, looked at)
+}
+
+type Stamp = [Option<(std::time::SystemTime, u64)>; 2]; // (each file's modified time and length)
+
+impl Shown {
+    fn read(cert: String, key: String, provider: Arc<rustls::crypto::CryptoProvider>) -> Result<Self> {
+        let stamp = Self::stamp(&cert, &key);
+        let first = Arc::new(Self::certified(&cert, &key, &provider)?);
+        Ok(Self { cert, key, provider, now: std::sync::RwLock::new((first, stamp, std::time::Instant::now())) })
+    }
+
+    fn stamp(cert: &str, key: &str) -> Stamp { [cert, key].map(|p| std::fs::metadata(p).ok().map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()))) }
+
+    fn certified(cert: &str, key: &str, provider: &rustls::crypto::CryptoProvider) -> Result<rustls::sign::CertifiedKey> {
+        let read = |p: &str| std::fs::read(p).with_context(|| format!("reading {p}"));
+        let certs = CertificateDer::pem_slice_iter(&read(cert)?).collect::<Result<Vec<_>, _>>().with_context(|| format!("{cert}: not a PEM certificate"))?;
+        anyhow::ensure!(!certs.is_empty(), "{cert} holds no certificate");
+        let der = PrivateKeyDer::from_pem_slice(&read(key)?).with_context(|| format!("{key}: not a PEM private key"))?;
+        rustls::sign::CertifiedKey::from_der(certs, der, provider).with_context(|| format!("{cert} and {key}"))
+    }
+
+    /// The one to show now: the files' again when they changed since they were last read.
+    fn current(&self) -> Arc<rustls::sign::CertifiedKey> {
+        let (shown, stamp, looked) = self.now.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if looked.elapsed() < std::time::Duration::from_secs(1) {
+            return shown;
+        }
+        let now = Self::stamp(&self.cert, &self.key);
+        let next = match now == stamp {
+            true => shown,
+            false => match Self::certified(&self.cert, &self.key, &self.provider) {
+                Ok(k) => {
+                    eprintln!("TLS: {} read again", self.cert);
+                    Arc::new(k)
+                }
+                Err(e) => {
+                    eprintln!("TLS: {e:#}; the certificate read before is shown until the files are whole");
+                    shown
+                }
+            },
+        };
+        *self.now.write().unwrap_or_else(|e| e.into_inner()) = (next.clone(), now, std::time::Instant::now());
+        next
+    }
+}
+
+impl rustls::server::ResolvesServerCert for Shown {
+    fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> { Some(self.current()) }
 }
 
 /// The client nodes call each other with, trusting the lake's certificate and showing it (mTLS).
