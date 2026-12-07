@@ -230,6 +230,7 @@ connections catalog
 string_agg engine
 sys engine
 signin engine
+similar_to engine
 tasks engine
 temp engine
 tier engine

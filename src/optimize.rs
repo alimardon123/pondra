@@ -158,12 +158,15 @@ pub fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     rules.insert(0, Arc::new(crate::type_names::SqlNames)); // (first of all: DESCRIBE's rows and information_schema's types by their SQL names)
     let at = rules.iter().position(|r| r.name() == "type_coercion").map_or(0, |i| i.saturating_sub(1)); // (before Quotients, which is just before type coercion)
     rules.insert(at, Arc::new(crate::column_types::sql::Casts)); // (before type coercion: a cast to INET, a string beside one in IN or BETWEEN)
-    rules.insert(at, Arc::new(crate::casts::TextCasts)); // (before type coercion: a timestamp cast to text is written as DuckDB writes it, the casts a query writes only)
+    rules.insert(at, Arc::new(crate::similar_to::SimilarTo)); // (before type coercion, which types regexp_like's text and pattern as any text)
+    rules.insert(at, Arc::new(crate::casts::TextCasts)); // (before type coercion: a timestamp's, a float's or an interval's text is written as DuckDB and Postgres write it, the casts a query writes only)
     let at = rules.iter().position(|r| r.name() == "type_coercion").map_or(rules.len(), |i| i + 1);
     for rule in crate::registry::get().section::<Analyzers>().0.iter().rev() {
         rules.insert(at, rule.clone()); // (just after type coercion, in the order they were added: what reads the casts it makes)
     }
     rules.push(Arc::new(crate::casts::Rounds)); // (after type coercion: the casts it adds round too)
+    rules.push(Arc::new(crate::intervals::IntervalSpans)); // (after type coercion: both sides of an interval comparison are one interval type)
+    rules.push(Arc::new(crate::zeros_in::ZeroSorts)); // (after type coercion: a float sort key's -0.0 is 0.0)
     rules.push(Arc::new(Runnable)); // (after type coercion: a function's simplifier reads its arguments' types)
     rules.push(Arc::new(FoldedCasts)); // (after type coercion, whose casts it folds)
     rules
@@ -375,6 +378,43 @@ impl AnalyzerRule for WholeLiterals {
         })
         .data()
     }
+}
+
+/// A rule's step over plan nodes, as the shared walks below take it.
+pub(crate) type PlanStep<'a> = dyn FnMut(LogicalPlan) -> Result<Transformed<LogicalPlan>> + 'a;
+/// A rule's step over expressions, as the shared walks below take it.
+pub(crate) type ExprStep<'a> = dyn FnMut(Expr) -> Result<Transformed<Expr>> + 'a;
+
+/// `plan` rewritten bottom-up by `f`, each subquery's plan too. This and the walks below are built once for every rule
+/// that calls them: a rule that hands DataFusion's walk its own closure builds the whole generic walk again (three
+/// analyzer rules that did cost the page's module 311 KB, 12-06).
+pub(crate) fn plans_up(plan: LogicalPlan, f: &mut PlanStep) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(f).data()
+}
+
+/// Each of `plan`'s own expressions (not its inputs') given to `f`.
+pub(crate) fn exprs_mapped(plan: LogicalPlan, f: &mut ExprStep) -> Result<Transformed<LogicalPlan>> {
+    plan.map_expressions(f)
+}
+
+/// `e` rewritten bottom-up by `f`.
+pub(crate) fn expr_up(e: Expr, f: &mut ExprStep) -> Result<Transformed<Expr>> {
+    e.transform_up(f)
+}
+
+/// Whether `f` holds for `e` or any expression inside it.
+pub(crate) fn any_in(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    e.exists(|e| Ok(f(e))).unwrap_or(false)
+}
+
+/// Whether `f` holds for any of `plan`'s own expressions (not its inputs') or any expression inside one.
+pub(crate) fn any_expr(plan: &LogicalPlan, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    let mut any = false;
+    let _ = plan.apply_expressions(|e| {
+        any = any_in(e, f);
+        Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    });
+    any
 }
 
 /// A plan node once its expressions changed, with the schema they now give. DataFusion keeps a VALUES node's schema as
