@@ -2968,7 +2968,7 @@ impl Lake {
         crate::naming::check(name)?;
         anyhow::ensure!(*name != crate::naming::lake_name(self), "this lake is called {name} already: attach the other under another name");
         match (bucket_url(&other.url), &self.cached) {
-            (Some(bucket), Some(ours)) if bucket_url(&self.url).as_ref() == Some(&bucket) => ours.add_lake(other.url[bucket.len()..].trim_start_matches('/'), None), // (one bucket: our reader, its files cached too; attached lakes have no tier here)
+            (Some(bucket), Some(ours)) if bucket_url(&self.url).as_ref() == Some(&bucket) => ours.add_lake(other.url[bucket.len()..].trim_start_matches('/'), other.disk.clone()), // (one bucket: our reader, its files cached too, on its own SSD tier)
             (Some(bucket), _) => {
                 let url = url::Url::parse(&bucket)?;
                 self.rt.register_object_store(&url, other.rt.object_store(datafusion::execution::object_store::ObjectStoreUrl::parse(&bucket)?)?);
