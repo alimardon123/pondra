@@ -171,3 +171,19 @@ DECIMAL(4,1) -2.75
 
 statement error must be a constant expression
 SELECT trunc(CAST(2.75 AS DECIMAL(4,2)), n) FROM (VALUES (1)) v(n)
+
+# array_slice and list_slice of a string: its characters, as its subscript slices them (DuckDB's, 12-07); a step is
+# refused, as DuckDB refuses it
+query TTTB
+SELECT array_slice('DuckDB', 3, 4), array_slice('DuckDB', 0, -3), list_slice('héllo', 2, 3), list_slice('DuckDB', 2, NULL) IS NULL
+----
+ck Duck él true
+
+# a NULL end, or a NULL place, is a NULL (DuckDB's)
+query BBB
+SELECT list_slice('DuckDB', NULL, 3) IS NULL, 'DuckDB'[2:NULL] IS NULL, 'DuckDB'[NULL] IS NULL
+----
+true true true
+
+statement error 0A000 a string's slice takes no step
+SELECT array_slice('DuckDB', 1, 5, 2)

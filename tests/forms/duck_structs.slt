@@ -116,3 +116,10 @@ query T
 SELECT array_cross_product([1, 2, 3], [2, 3, 4])
 ----
 [-1.0, 2.0, -1.0]
+
+# list_zip and array_zip read a NULL list as an empty one, and a last BOOLEAN as truncate: true cuts each row to its
+# shortest list (DuckDB's, 12-07)
+query IIIIT
+SELECT len(list_zip([1, 2], [3, 4, 5], true)), len(list_zip([1, 2], [3, 4, 5], false)), len(list_zip([1, 2], NULL)), len(array_zip(NULL::INT[], NULL::INT[])), list_zip([1, 2], [3, 4, 5], true)
+----
+2 3 2 0 [{1: 1, 2: 3}, {1: 2, 2: 4}]
