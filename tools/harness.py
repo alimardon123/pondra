@@ -13327,6 +13327,26 @@ def row_filters():
     checks["a filter is read in its own dialect, not its reader's: in a MySQL session its quoted name is still a column (11-20 audit H2)"] = \
         said["mysql"] == [(1,)]
     c.close()
+    # A filter names its reader's roles (R1): `current_roles()`, direct and inherited, so one grant serves every group. On an
+    # open connection a role granted or taken away moves the reader's rows at its next statement, at Postgres and HTTP alike
+    for q in ["CREATE TABLE docs (id BIGINT, groups VARCHAR[])",
+              "INSERT INTO docs VALUES (1, ARRAY['finance']), (2, ARRAY['hr']), (3, ARRAY['finance', 'hr']), (4, ARRAY['ops'])",
+              "CREATE ROLE finance", "CREATE ROLE hr", "CREATE ROLE ops", "GRANT ops TO finance", "GRANT finance TO ann",
+              "GRANT SELECT ON docs TO staff WHERE array_has_any(groups, current_roles())"]:
+        r = as_(boss, q)
+        assert "ERROR" not in str(r), (q, r)
+    roles = {}
+    with pg("ann", "ann-password-1") as rc:
+        seen = lambda: (pg_said(rc, "SELECT id FROM docs ORDER BY id"), ids(as_(ann, "SELECT id FROM docs ORDER BY id")))
+        roles["first"] = seen()
+        as_(boss, "GRANT hr TO ann")
+        roles["granted"] = seen()
+        as_(boss, "REVOKE finance FROM ann")
+        roles["revoked"] = seen()
+    roles["bob"] = ids(as_(bob, "SELECT id FROM docs ORDER BY id"))
+    pair = lambda want: ([(i,) for i in want], want)
+    checks["a filter's current_roles() is the reader's roles, inherited too; a role granted or revoked moves its rows at the next statement, at Postgres and HTTP (R1)"] = \
+        roles["first"] == pair([1, 3, 4]) and roles["granted"] == pair([1, 2, 3, 4]) and roles["revoked"] == pair([2, 3]) and roles["bob"] == []
     # A writer a filter holds changes the rows it reads only: a one-key UPDATE of a key it can't read changes nothing (it
     # would be read without planning, so without the filter: `txn::point_change`)
     for q in ["CREATE TABLE k (id BIGINT PRIMARY KEY, region VARCHAR, v BIGINT)", "INSERT INTO k VALUES (1, 'eu', 0), (2, 'us', 0)",
@@ -13489,7 +13509,7 @@ def row_filters():
     checks["under a search path a grant's table is the path's, and its current_user is whoever reads, not whoever grants"] = \
         placed["bob"] == [2] and placed["grants"] == [{"on_name": "crm.orders", "rows": "owner = current_user"}]
     b.close()
-    info = {"said": said, "pg": [before, widened, narrowed, counted], "objects": counts, "keyed": keyed, "wrote": wrote, "inserted": inserted, "refused": refused, "pathed": pathed, "placed": placed}
+    info = {"said": said, "pg": [before, widened, narrowed, counted], "objects": counts, "keyed": keyed, "wrote": wrote, "inserted": inserted, "refused": refused, "pathed": pathed, "placed": placed, "roles": roles}
     a.kill()
     ok = all(v is True for v in checks.values())
     print(json.dumps({"row_filters": checks, "ok": ok, "info": info}, indent=1, default=str))
