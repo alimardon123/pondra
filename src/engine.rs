@@ -297,6 +297,8 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
                   crate::runs::PREFIXES, crate::tasks::PREFIXES, crate::users::PREFIXES, crate::views::PREFIXES, crate::about::PREFIXES] {
             r.section_mut::<crate::records::Prefixes>().add(p);
         }
+        #[cfg(feature = "lake")] // (a view's `binding`: what a rename of what it reads does, `ddl::readers_follow`)
+        r.section_mut::<crate::about::Keys>().add(&crate::ddl::BINDING);
         #[cfg(feature = "lake")]
         r.section_mut::<crate::records::Rights>().add(crate::users::RIGHTS);
         #[cfg(feature = "lake")]

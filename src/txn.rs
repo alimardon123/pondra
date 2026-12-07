@@ -3295,7 +3295,7 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
             let renames: Vec<(&str, &str)> = c.renamed.iter().map(|r| (r.from.as_str(), r.to.as_str())).collect();
             let made: Vec<&str> = c.made.iter().map(|(n, _)| n.as_str()).collect();
             let staying = crate::ddl::staying(&renames, &made);
-            crate::ddl::moved(lake, &renames, &drops.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), &staying).await?
+            crate::ddl::moved(lake, &renames, &drops.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), &[], &staying).await?
         }
     };
     // The tables it made (step 10, T1): made again here, under the lake's lock, from their definitions, and written in the
