@@ -1688,6 +1688,107 @@ pub struct Files {
     /// An INSERT without a column list: the order its node put the values by (`log::placed_for`), which `record` checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     placed: Option<u64>,
+    /// What the table's checks that keep or leave out a row did with its rows (`shaped_stream`), committed with its files.
+    #[serde(default, skip_serializing_if = "Checked::is_empty")]
+    checked: Checked,
+}
+
+/// The rows a bulk write wrote into the table's folder (`write_rows_as`): their columns, stored names and types; their files;
+/// and what the table's checks that keep or leave out a row did with them, which the leader commits with the files.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Written {
+    pub columns: Vec<(String, String)>,
+    pub files: Vec<DataFile>,
+    #[serde(default, skip_serializing_if = "Checked::is_empty")]
+    pub checked: Checked,
+}
+
+/// What a bulk write's checks that keep or leave out a row did (`shaped_stream`): the ids of the checks its rows went through
+/// (every one the table had as they were written, so the leader can tell they still are its checks: `Files::commits`), and what
+/// they found. Plain data, so a member's share sends it to its coordinator, and a node to its leader.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Checked {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    applied: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    found: Option<crate::rules::Found>,
+}
+
+impl Checked {
+    fn is_empty(&self) -> bool { self.applied.is_empty() && self.found.is_none() }
+
+    /// The checks of several shares of one write (`spmd::gathered`): each share went through the same checks (else refused, as
+    /// shares with different columns are), and what they found together.
+    pub fn joined(all: Vec<Checked>) -> Result<Checked> {
+        let mut all = all.into_iter();
+        let Some(first) = all.next() else { return Ok(Checked::default()) };
+        let mut found = first.found.as_ref().map(|f| f.expected()).transpose()?.unwrap_or_default();
+        let mut bytes = found.dropped.as_ref().map_or(0, |(b, _)| b.get_array_memory_size());
+        for c in all {
+            ensure!(c.applied == first.applied, "nodes wrote with different checks: the table's changed while they wrote; run it again");
+            if let Some(f) = c.found {
+                let more = f.expected()?;
+                bytes += more.dropped.as_ref().map_or(0, |(b, _)| b.get_array_memory_size());
+                kept_out(bytes)?;
+                found.add(more)?;
+            }
+        }
+        Ok(Checked { found: (!found.is_empty()).then(|| crate::rules::Found::of(found)).transpose()?, applied: first.applied })
+    }
+}
+
+/// The most rows left out by a table's checks one bulk write keeps (`Sink`), as their bytes: a write past it is refused, as a
+/// staged file past 64 MB is, so they never take more memory than that on their way to their commit.
+const KEPT_OUT_BYTES: usize = 64 << 20;
+
+fn kept_out(bytes: usize) -> Result<()> {
+    match bytes > KEPT_OUT_BYTES {
+        true => Err(crate::codes::coded("54000", "a bulk write keeps 64 MB of the rows its table's checks leave out: write the rows in parts, or fix them")),
+        false => Ok(()),
+    }
+}
+
+/// What a bulk write's batches found, summed as each is shaped (`shaped_stream`), for one try of it: `frugally`'s second try
+/// makes its own, so it starts again.
+#[derive(Default)]
+struct Sink(std::sync::Mutex<Kept>);
+
+/// `Sink`'s findings so far: each check's count (`counts`), and the rows left out (`rows`, up to `KEPT_OUT_BYTES` of them),
+/// each with the check that left it out (`why`).
+#[derive(Default)]
+struct Kept {
+    counts: crate::rules::Expected,
+    rows: Vec<RecordBatch>,
+    why: Vec<crate::rules::Expect>,
+    bytes: usize,
+}
+
+impl Sink {
+    /// A batch's findings: counts summed by check, its rows left out kept for the end.
+    fn add(&self, e: crate::rules::Expected) -> Result<()> {
+        if e.is_empty() {
+            return Ok(());
+        }
+        let mut kept = self.0.lock().unwrap();
+        if let Some((b, why)) = e.dropped {
+            kept.bytes += b.get_array_memory_size();
+            kept_out(kept.bytes)?;
+            kept.rows.push(b);
+            kept.why.extend(why);
+        }
+        kept.counts.add(crate::rules::Expected { counts: e.counts, dropped: None })
+    }
+
+    /// What every batch found, with the ids of the checks the rows went through (`applied`).
+    fn checked(&self, applied: Vec<String>) -> Result<Checked> {
+        let Kept { mut counts, rows, why, .. } = std::mem::take(&mut *self.0.lock().unwrap());
+        if let Some(first) = rows.first() {
+            let schema = first.schema();
+            let rows = rows.iter().map(|b| crate::rules::fit::conform(b, &schema)).collect::<Result<Vec<_>>>()?;
+            counts.dropped = Some((concat_batches(&schema, &rows)?, why));
+        }
+        Ok(Checked { applied, found: (!counts.is_empty()).then(|| crate::rules::Found::of(counts)).transpose()? })
+    }
 }
 
 impl Files {
@@ -1697,9 +1798,21 @@ impl Files {
     /// Where its files are.
     pub fn paths(&self) -> Vec<String> { self.files.iter().map(|f| f.path.clone()).collect() }
 
+    /// What its rows' checks found, as the rows of `pondra$expectations` and `pondra$rejects` that commit with its files, in one
+    /// commit (`adopt::FileCommit::also`), made as a row write's are (`views::table_checked`, the job its run). Refused (40001)
+    /// when `meta`, the table now, has other checks than the ones its rows went through: one added, dropped or made again while
+    /// they were written.
+    pub(crate) fn findings(&self, meta: &TableMeta) -> Result<Vec<(String, RecordBatch)>> {
+        if !self.checked.applied.iter().eq(meta.expect.iter().map(|e| &e.id)) {
+            return Err(crate::codes::coded("40001", format!("could not serialize the INSERT into {}: its checks changed while its rows were written. Run it again", self.table)));
+        }
+        let found = self.checked.found.as_ref().map(|f| f.expected()).transpose()?.unwrap_or_default();
+        crate::views::table_checked(meta, &self.table, &format!("job:{}", self.job), &found)
+    }
+
     /// The files an INSERT wrote without rows (`keep_load`: a Parquet file's copy), as `write_rows` would have given them.
     pub(crate) fn new(table: &str, job: &str, columns: Vec<(String, String)>, files: Vec<DataFile>) -> Self {
-        Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table) }
+        Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table), checked: Checked::default() }
     }
 }
 
@@ -1717,7 +1830,7 @@ pub async fn write_files_as(lake: &Lake, ctx: &SessionContext, table: &str, meta
         return Ok(None);
     }
     // (out of memory, once more frugally: the first try's files are never recorded, and the orphan sweep takes them)
-    let (columns, files) = crate::query::frugally(&lake.node, ctx, |ctx| {
+    let Written { columns, files, checked } = crate::query::frugally(&lake.node, ctx, |ctx| {
         let meta = meta.clone();
         async move {
             in_order(&ctx);
@@ -1728,7 +1841,7 @@ pub async fn write_files_as(lake: &Lake, ctx: &SessionContext, table: &str, meta
             }
         }
     }).await?;
-    Ok(Some(Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table) }))
+    Ok(Some(Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table), checked }))
 }
 
 /// Whether the leader has recorded this INSERT's files already.
@@ -1749,13 +1862,13 @@ pub fn in_order(ctx: &SessionContext) { ctx.state_ref().write().config_mut().opt
 /// (`rules::shape`, `shaped_stream`): the columns the query leaves out at the end take their DEFAULT, the values it gives
 /// are cast to their columns' types as INSERT casts them, and the table's held forms, NOT NULLs and CHECKs meet each row
 /// under SQL's names. So a bulk INSERT, COPY INTO and a member's share refuse what INSERT refuses, in its words.
-pub async fn write_rows(lake: &Lake, ctx: &SessionContext, table: &str, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> Result<(Vec<(String, String)>, Vec<DataFile>)> {
+pub async fn write_rows(lake: &Lake, ctx: &SessionContext, table: &str, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> Result<Written> {
     let meta = lake.cat.meta(&table_key(table)).await?; // (as parsed once a version: `rules` is the memo)
     write_rows_as(lake, ctx, table, meta, df, stamp).await
 }
 
 /// `write_rows` into the table as `meta` has it: the lake's entry, or a CREATE TABLE … AS's not written yet (`in_one_commit`).
-pub async fn write_rows_as(lake: &Lake, ctx: &SessionContext, table: &str, meta: Option<Arc<TableMeta>>, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> Result<(Vec<(String, String)>, Vec<DataFile>)> {
+pub async fn write_rows_as(lake: &Lake, ctx: &SessionContext, table: &str, meta: Option<Arc<TableMeta>>, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> Result<Written> {
     use datafusion::arrow::datatypes::DataType;
     use datafusion::prelude::{cast as cast_to, Expr};
     let given = df.schema().columns(); // (the table's first columns, by position: the others are left out)
@@ -1784,8 +1897,9 @@ pub async fn write_rows_as(lake: &Lake, ctx: &SessionContext, table: &str, meta:
     };
     let (partition, spec, key) = meta.as_ref().map(|m| (m.partition.clone(), m.spec, m.key.clone())).unwrap_or_default(); // (a keyed table's: a view's filling written by every node, `views::spread`)
     let next = Arc::new(std::sync::atomic::AtomicU64::new(0)); // (the streams share one block of ids)
+    let sink = Arc::new(Sink::default()); // (this try's: a second makes its own)
     let streams = df.execute_stream_partitioned().await?.into_iter().map(|rows| match &rules {
-        Some((t, names)) => shaped_stream(lake.arc(), t.clone(), table, names.clone(), at, rows),
+        Some((t, names)) => shaped_stream(lake.arc(), t.clone(), table, names.clone(), at, rows, sink.clone()),
         None => refusals(rows),
     }).map(|rows| match stamp {
         Some(reserved) => crate::sys::stamp_stream(rows, next.clone(), reserved),
@@ -1794,14 +1908,16 @@ pub async fn write_rows_as(lake: &Lake, ctx: &SessionContext, table: &str, meta:
     // (files of up to 4M rows, as a merge writes them: `maintain` leaves them alone)
     let mut files = crate::tier::write_streams_as(lake, table, meta.as_deref(), streams.collect::<Result<Vec<_>>>()?, 4_000_000, &key, partition.as_deref()).await?; // (the entry given)
     files.iter_mut().for_each(|f| f.spec = spec); // (split by the spec read with the table: `TableMeta::spec_of`)
-    Ok((columns, files))
+    let applied = rules.as_ref().map(|(t, _)| t.expect.iter().map(|e| e.id.clone()).collect()).unwrap_or_default();
+    Ok(Written { columns, files, checked: sink.checked(applied)? })
 }
 
 /// A bulk write's rows, each batch shaped for `t` (`rules::shape`) as rows whose columns are `names`, the table's first ones
 /// (the others left out, so those with a DEFAULT take it, worked out with `now()` at `at`), then put under the stored names
 /// the files hold (ADR-022). A value the query's reader refuses as its column's type (`read_csv`'s `types`) gets the words a
 /// cast's refusal gets (`refusals`).
-fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, names: Arc<[String]>, at: Option<chrono::DateTime<chrono::Utc>>, rows: datafusion::execution::SendableRecordBatchStream) -> datafusion::execution::SendableRecordBatchStream {
+/// What the table's checks that keep or leave out a row find goes into `sink`, for the write's commit.
+fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, names: Arc<[String]>, at: Option<chrono::DateTime<chrono::Utc>>, rows: datafusion::execution::SendableRecordBatchStream, sink: Arc<Sink>) -> datafusion::execution::SendableRecordBatchStream {
     use futures::StreamExt;
     let stored: Vec<_> = t.schema.fields().iter().map(|f| match t.column(f.name()) {
         Some(c) => Arc::new(f.as_ref().clone().with_name(&c.stored)), // (by lookup, each at once: `b` stored as `a` while `a` is `a~2`)
@@ -1810,12 +1926,12 @@ fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, name
     let out = Arc::new(datafusion::arrow::datatypes::Schema::new(stored));
     let (schema, table) = (out.clone(), table.to_string());
     let shaped = refusals(rows).then(move |b| {
-        let (lake, t, table, names, out) = (lake.clone(), t.clone(), table.clone(), names.clone(), out.clone());
+        let (lake, t, table, names, out, sink) = (lake.clone(), t.clone(), table.clone(), names.clone(), out.clone(), sink.clone());
         async move {
             let rows = crate::rules::Rows::Named(b?, t.left_out(&names));
             let shaped = crate::rules::shape(&t, &table, rows, crate::rules::How::Load, &crate::defaults::Node::at(&lake, at)).await.map_err(refused)?;
             let (rows, found) = shaped.into_parts();
-            found.unreached(&table).map_err(refused)?; // (a bulk write's findings: step 9 Q1a-2)
+            sink.add(found).map_err(refused)?;
             Ok(RecordBatch::try_new(out, rows.columns().to_vec())?)
         }
     });
@@ -1881,7 +1997,8 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
     }
     ensure!(f.placed.is_none_or(|placed| meta.places(placed)), crate::log::moved(&f.table)); // (a move the node hadn't seen: `log::placed_for`)
     let rows: u64 = f.files.iter().map(|f| f.rows).sum();
-    let commit = crate::adopt::FileCommit { table: f.table.clone(), job: f.job.clone(), added: f.files, new: Some(new), ..Default::default() };
+    let also = f.findings(&meta)?;
+    let commit = crate::adopt::FileCommit { table: f.table.clone(), job: f.job.clone(), added: f.files, new: Some(new), also, ..Default::default() };
     Ok(match crate::adopt::file(lake, seq, &[commit]).await? {
         Some(_) => j!({"rows": rows}),
         None => j!({"duplicate": true}),
@@ -2819,7 +2936,7 @@ async fn everywhere(app: &crate::app::App, table: &str, query: &str, job: &str, 
         return Ok(Some(None));
     }
     match crate::spmd::insert(&app.lake, &crate::spmd::Over::of(&*app.members), app.members.me(), &query, table, stamp.map(|r| (r, to)), None, scope).await {
-        Ok(Some((columns, files))) => Ok(Some(Some(Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table) }))),
+        Ok(Some(Written { columns, files, checked })) => Ok(Some(Some(Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table), checked }))),
         Ok(None) => Ok(None),
         Err(e) => {
             eprintln!("INSERT into {table} across the nodes failed, writing it from here: {e:#}");
