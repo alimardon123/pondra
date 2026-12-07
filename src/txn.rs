@@ -517,6 +517,9 @@ pub struct Renamed {
     pub from: String,
     pub to: String,
     pub read: Read,
+    /// The setting its RENAME said (`WITH (binding = …)`): its readers and grants follow by it (`ddl::readers_follow`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<crate::ddl::Binding>,
     /// `from` is the table a CREATE TABLE of this transaction made, under a hidden name (step 10, T8, T10: `made_as`): its COMMIT
     /// makes `to` (42P07 if another session made it meanwhile), and its end drops it otherwise (`Staged`).
     #[serde(default)]
@@ -1003,8 +1006,8 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
             index_kept(lake, c.clone()).await
         }
         Stmt::Ddl(ds) if matches!(&ds[..], [crate::ddl::Ddl::RenameTable { .. }]) => {
-            let [crate::ddl::Ddl::RenameTable { name, to, .. }] = &ds[..] else { return Ok(None) };
-            rename_kept(lake, name, to).await
+            let [crate::ddl::Ddl::RenameTable { name, to, binding, .. }] = &ds[..] else { return Ok(None) };
+            rename_kept(lake, name, to, *binding).await
         }
         Stmt::Ddl(ds) => {
             // (an ALTER of one table's columns, of the kinds kept: `DROP COLUMN a, b` is two of them)
@@ -1212,7 +1215,7 @@ async fn named_if_written(app: &crate::app::App, name: &str) -> Result<()> {
 /// as the transaction sees the lake (`ddl::renamable`), and again at COMMIT (`write_changes`). A table it renamed is renamed on
 /// (`a → b → c` keeps `a → c`; back to its own name, no rename). None: one that runs at once, as before: a view's, an attached
 /// lake's, a table it wrote, made or altered, and none at all (the RENAME's own refusal).
-async fn rename_kept(lake: &Lake, name: &str, to: &str) -> Result<Option<Value>> {
+async fn rename_kept(lake: &Lake, name: &str, to: &str, binding: Option<crate::ddl::Binding>) -> Result<Option<Value>> {
     let (other, name) = crate::ddl::resolve(lake, name).await?;
     if other.is_some() {
         return Ok(None);
@@ -1253,8 +1256,12 @@ async fn rename_kept(lake: &Lake, name: &str, to: &str) -> Result<Option<Value>>
     }
     with_txn(|t| match (t.kept.renamed.iter().position(|r| r.to == name), meta) {
         (Some(i), _) if t.kept.renamed[i].from == to => drop(t.kept.renamed.remove(i)),
-        (Some(i), _) => t.kept.renamed[i].to = to.clone(),
-        (None, Some(meta)) => t.kept.renamed.push(Renamed { from: name.clone(), to: to.clone(), read: Read::of(&name, &meta), made: false, meta }),
+        (Some(i), _) => {
+            let r = &mut t.kept.renamed[i];
+            r.to = to.clone();
+            r.binding = binding.or(r.binding); // (a chained RENAME keeps the setting it has unless it says one)
+        }
+        (None, Some(meta)) => t.kept.renamed.push(Renamed { from: name.clone(), to: to.clone(), read: Read::of(&name, &meta), made: false, meta, binding }),
         (None, None) => {}
     })
     .context(NO_SESSION)?;
@@ -1292,7 +1299,7 @@ async fn made_as(app: &crate::app::App, c: &datafusion::sql::sqlparser::ast::Cre
     let mut out = made.map_err(|e| crate::replace::named(e, &staged, &name))?;
     crate::write::seen_there(lake, Some(table_key(&staged))).await; // (a follower reads it before what follows)
     let meta = lake.cat.meta(&table_key(&staged)).await?.with_context(|| format!("{name}: its table is gone"))?;
-    with_txn(|t| t.kept.renamed.push(Renamed { from: staged.clone(), to: name.clone(), read: Read::of(&staged, &meta), made: true, meta })).context(NO_SESSION)?;
+    with_txn(|t| t.kept.renamed.push(Renamed { from: staged.clone(), to: name.clone(), read: Read::of(&staged, &meta), made: true, meta, binding: None })).context(NO_SESSION)?;
     if let Some(t) = out.get_mut("table") {
         *t = Value::from(name); // (its answer names the table the statement named)
     }
@@ -1925,7 +1932,7 @@ pub async fn made_at_once(app: &crate::app::App, making: &[String]) -> Result<Op
             true => format!("{}__{}", r.to, with_txn(|t| t.id[..8].to_string()).context(NO_SESSION)?),
             false => r.to.clone(),
         };
-        Box::pin(at_once(crate::write::ddl_now(app, crate::ddl::Ddl::RenameTable { name: r.from.clone(), to: to.clone(), stays: staying.contains(&r.from) }))).await?;
+        Box::pin(at_once(crate::write::ddl_now(app, crate::ddl::Ddl::RenameTable { name: r.from.clone(), to: to.clone(), stays: staying.contains(&r.from), binding: r.binding }))).await?;
         crate::write::seen_there(&app.lake, Some(table_key(&to))).await; // (a follower reads it renamed before what follows)
         match swap {
             true => renamed.push((was, Renamed { from: to, ..r })),
@@ -3354,7 +3361,8 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
             let renames: Vec<(&str, &str)> = c.renamed.iter().map(|r| (r.from.as_str(), r.to.as_str())).collect();
             let made: Vec<&str> = c.made.iter().map(|(n, _)| n.as_str()).collect();
             let staying = crate::ddl::staying(&renames, &made);
-            crate::ddl::moved(lake, &renames, &drops.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), &staying).await?
+            let said: Vec<(&str, crate::ddl::Binding)> = c.renamed.iter().filter_map(|r| r.binding.map(|b| (r.from.as_str(), b))).collect();
+            crate::ddl::moved(lake, &renames, &drops.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), &said, &staying).await?
         }
     };
     // The tables it made (step 10, T1): made again here, under the lake's lock, from their definitions, and written in the

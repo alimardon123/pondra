@@ -262,12 +262,13 @@ pub(crate) fn of_kind(r: &crate::registry::Registry, sql: &str) -> Option<Stmt> 
     let kind = kinds.into_iter().find(|k| w.begins(&k.split(' ').collect::<Vec<_>>()))?;
     kind.split(' ').for_each(|_| _ = w.next());
     let name = w.name().ok()?;
-    let keys = r.find::<Keys>().map(|k| k.all()).unwrap_or_default();
-    if !meaning(&w, keys) {
+    // (a key only a view says is no other object's meaning: `ALTER DATABASE d SET (binding = …)` is the database's own, as `protected` is)
+    let keys: Vec<&Key> = r.find::<Keys>().map(|k| k.all()).unwrap_or_default().iter().copied().filter(|k| k.on.iter().any(|p| *p != Part::View)).collect();
+    if !meaning(&w, &keys) {
         return None;
     }
     let c = Change { on: On::Other, kind: Some(kind.to_string()), name, ..Default::default() };
-    Some(match body(&mut w, keys, c) {
+    Some(match body(&mut w, &keys, c) {
         Ok(c) => Stmt::Ddl(vec![crate::ddl::Ddl::About(c)]),
         Err(e) if e.chain().any(|c| c.is::<crate::codes::Coded>()) => Stmt::of_error(&e, format!("{e:#}")),
         Err(e) => Stmt::Refused("42601", format!("{e:#}")), // (words it doesn't take: a syntax error, never the server's)

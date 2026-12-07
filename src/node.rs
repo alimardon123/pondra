@@ -2707,6 +2707,129 @@ mod tests {
         .await
     }
 
+    /// A RENAME's readers follow by the most specific setting given: a reader's own `binding` (ALTER VIEW … SET), the RENAME's
+    /// (`WITH (binding = …)`), the database's (ALTER DATABASE … SET), else the built-in rule (`ddl::readers_follow`). A rename
+    /// kept in a transaction, and a dbt swap in one, go by the same rule.
+    #[tokio::test]
+    async fn a_rename_says_whether_its_readers_follow() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let here = crate::ddl::lake_name(&app.lake);
+            let run = |sql: &str| {
+                let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
+                    anyhow::Ok(crate::statement::whole(ran).await?.rows)
+                }
+            };
+            // (what a query or SHOW CREATE gives as text, and a refusal's SQLSTATE)
+            let text = |sql: &str| {
+                let f = run(sql);
+                async move { texts(f.await.unwrap()).join("\n") }
+            };
+            let refused = |sql: &str| {
+                let f = run(sql);
+                async move { crate::codes::of(&f.await.expect_err("a refusal")) }
+            };
+            for sql in [
+                "CREATE TABLE t (id BIGINT)", "INSERT INTO t VALUES (1)", "CREATE VIEW a AS SELECT t.id FROM t",
+                "CREATE VIEW b AS SELECT t.id FROM t", "CREATE VIEW d AS SELECT t.id FROM t", "ALTER VIEW b SET (binding = 'name')",
+                "CREATE ROLE r", "GRANT SELECT ON t TO r",
+            ] {
+                run(sql).await.unwrap();
+            }
+            // (the built-in rule: a plain rename moves a view and a grant; b's own 'name' holds it on t)
+            // (a view that names a missing table can't be read, so each name a stay leaves is made again)
+            run("ALTER TABLE t RENAME TO t2").await.unwrap();
+            run("CREATE TABLE t (id BIGINT)").await.unwrap();
+            run("INSERT INTO t VALUES (5)").await.unwrap();
+            assert!(text("SHOW CREATE VIEW a").await.contains("FROM t2"));
+            assert!(text("SHOW CREATE VIEW d").await.contains("FROM t2"));
+            assert_eq!(text("SELECT id FROM a").await, "1", "a reads t2, the renamed table");
+            let b = text("SHOW CREATE VIEW b").await;
+            assert!(b.contains("FROM t") && !b.contains("t2"), "{b}");
+            assert_eq!(text("SELECT id FROM b").await, "5", "b still reads t");
+            assert_eq!(text("SELECT on_name FROM pondra.grants WHERE grantee = 'r'").await, "t2");
+            // (the RENAME's own setting beats the built-in rule: a and d stay on t2, and the grant with them)
+            run("ALTER TABLE t2 RENAME TO t3 WITH (binding = 'name')").await.unwrap();
+            run("CREATE TABLE t2 (id BIGINT)").await.unwrap();
+            run("INSERT INTO t2 VALUES (6)").await.unwrap();
+            assert!(text("SHOW CREATE VIEW a").await.contains("FROM t2"));
+            assert!(text("SHOW CREATE VIEW d").await.contains("FROM t2"));
+            assert_eq!(text("SELECT id FROM a").await, "6", "a stays on the name, and reads what takes it");
+            assert_eq!(text("SELECT on_name FROM pondra.grants WHERE grantee = 'r'").await, "t2");
+            // (a reader's own setting beats the RENAME's: e stays on x; a view's RENAME takes its setting too)
+            for sql in [
+                "CREATE TABLE x (id BIGINT)", "CREATE VIEW e AS SELECT x.id FROM x", "ALTER VIEW e SET (binding = 'name')",
+                "ALTER TABLE x RENAME TO x2 WITH (binding = 'object')", "ALTER VIEW b RENAME TO b2 WITH (binding = 'name')",
+            ] {
+                run(sql).await.unwrap();
+            }
+            run("CREATE TABLE x (id BIGINT)").await.unwrap();
+            let e = text("SHOW CREATE VIEW e").await;
+            assert!(e.contains("FROM x") && !e.contains("x2"), "{e}");
+            // (the database's default: an unset view stays on a plain rename; the RENAME's 'object' makes it follow; a view's own
+            // 'object' follows too; RESET takes the default away)
+            run(&format!("ALTER DATABASE {here} SET (binding = 'name')")).await.unwrap();
+            for sql in ["CREATE TABLE p (id BIGINT)", "CREATE VIEW f AS SELECT p.id FROM p", "ALTER TABLE p RENAME TO p2"] {
+                run(sql).await.unwrap();
+            }
+            run("CREATE TABLE p (id BIGINT)").await.unwrap();
+            let f = text("SHOW CREATE VIEW f").await;
+            assert!(f.contains("FROM p") && !f.contains("p2"), "{f}");
+            for sql in [
+                "CREATE TABLE q (id BIGINT)", "CREATE VIEW h AS SELECT q.id FROM q", "ALTER TABLE q RENAME TO q2 WITH (binding = 'object')",
+                "CREATE TABLE s (id BIGINT)", "CREATE VIEW k AS SELECT s.id FROM s", "ALTER VIEW k SET (binding = 'object')",
+                "ALTER TABLE s RENAME TO s2",
+            ] {
+                run(sql).await.unwrap();
+            }
+            assert!(text("SHOW CREATE VIEW h").await.contains("FROM q2"));
+            assert!(text("SHOW CREATE VIEW k").await.contains("FROM s2"));
+            run(&format!("ALTER DATABASE {here} RESET (binding)")).await.unwrap();
+            for sql in ["CREATE TABLE m (id BIGINT)", "CREATE VIEW n AS SELECT m.id FROM m", "ALTER TABLE m RENAME TO m2"] {
+                run(sql).await.unwrap();
+            }
+            assert!(text("SHOW CREATE VIEW n").await.contains("FROM m2"));
+            // (the words and the codes refused: a RENAME's other option, a bad word, and the database's bad word)
+            assert_eq!(refused("ALTER TABLE x2 RENAME TO y WITH (other = 1)").await, "42601");
+            assert_eq!(refused("ALTER TABLE x2 RENAME TO y WITH (binding = 'maybe')").await, "22023");
+            assert_eq!(refused(&format!("ALTER DATABASE {here} SET (binding = 'maybe')")).await, "22023");
+            // (a rename kept in a transaction: the statement's 'name' keeps an unset view; a view's rename at once, 'object', moves its reader)
+            for sql in [
+                "CREATE TABLE k1 (id BIGINT)", "CREATE VIEW vk AS SELECT k1.id FROM k1",
+                "BEGIN; ALTER TABLE k1 RENAME TO k2 WITH (binding = 'name'); COMMIT",
+                "CREATE VIEW vw AS SELECT k2.id FROM k2", "CREATE VIEW vr AS SELECT id FROM vw",
+                "BEGIN; ALTER VIEW vw RENAME TO vw2 WITH (binding = 'object'); COMMIT",
+            ] {
+                run(sql).await.unwrap();
+            }
+            run("CREATE TABLE k1 (id BIGINT)").await.unwrap();
+            assert!(text("SHOW CREATE VIEW vk").await.contains("FROM k1"));
+            assert!(text("SHOW CREATE VIEW vr").await.contains("FROM vw2"));
+            // (dbt's swap in one transaction: a view set 'object' follows the table to its backup; an unset one stays on the
+            // name, which reads the new table, and survives the backup's drop)
+            for sql in [
+                "CREATE TABLE dm (id BIGINT)", "INSERT INTO dm VALUES (1)", "CREATE TABLE dm_new (id BIGINT)", "INSERT INTO dm_new VALUES (2)",
+                "CREATE VIEW dv AS SELECT dm.id FROM dm", "CREATE VIEW du AS SELECT dm.id FROM dm", "ALTER VIEW dv SET (binding = 'object')",
+                "BEGIN; ALTER TABLE dm RENAME TO dm_bak; ALTER TABLE dm_new RENAME TO dm; COMMIT",
+            ] {
+                run(sql).await.unwrap();
+            }
+            assert!(text("SHOW CREATE VIEW dv").await.contains("FROM dm_bak"));
+            let du = text("SHOW CREATE VIEW du").await;
+            assert!(du.contains("FROM dm") && !du.contains("dm_bak"), "{du}");
+            assert_eq!(text("SELECT id FROM du").await, "2");
+            run("DROP TABLE dm_bak CASCADE").await.unwrap();
+            assert_eq!(text("SELECT id FROM du").await, "2");
+            marks.abort();
+        })
+        .await
+    }
+
     /// A view and a materialized view replace each other in place (M15): a reader of the name reads the new object, its
     /// comment, column label, key fact and grant stay, an index on a materialized view goes when it is a view, and what
     /// can't be kept refuses (a follower, a question, a name taken without OR REPLACE), a failed replace puts the view back.
