@@ -16,15 +16,17 @@
 //! ```
 //!
 //! Built for `wasm32-unknown-unknown` and made a component with `wasm-tools component new`, it imports nothing but what
-//! it uses of Pondra's capabilities (`log`, `clock`): no files, no network, no WASI.
+//! it uses of Pondra's capabilities (`log`, `clock`, `http`): no files, no sockets, no WASI.
 //!
 //! - **Types come from the signature:** an argument or an answer is `i64`, `i32`, `f64`, `bool` or `String` (Arrow's
 //!   `Int64`, `Int32`, `Float64`, `Boolean`, `Utf8`), or an `Option` of one. A NULL argument gives NULL without calling a
 //!   function whose argument isn't an `Option`, as SQL's functions do; `None` answers NULL.
 //! - **An error fails the query, in your words:** answer `Result<T, String>`.
 //! - **A table function** gives an iterator of tuples, one value per column, named by `table`'s list.
-//! - **Deterministic unless you say so:** `volatile()` marks the function before it; one that reads the clock is
-//!   volatile whatever it says.
+//! - **Deterministic unless you say so:** `volatile()` marks the function before it; one of an extension that reads the
+//!   clock or sends requests is volatile whatever it says.
+//! - **Requests** (`get`, `fetch`) go over HTTPS to the hosts you name with `network`, once the admin grants them:
+//!   `INSTALL name FROM '…' WITH (network = 'api.example.com')`.
 extern crate self as pondra_extension;
 
 use arrow_array::{cast::AsArray, types, Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray};
@@ -55,6 +57,15 @@ pub fn log(message: &str) { bindings::pondra::log::log::write(bindings::pondra::
 
 /// The time: microseconds since 1970-01-01 UTC. A function that calls it is volatile.
 pub fn now_micros() -> i64 { bindings::pondra::clock::clock::now() }
+
+pub use bindings::pondra::http::http::{Error as HttpError, Request, Response};
+
+/// Sends `request` over HTTPS and waits for its whole answer: only to a host the extension names (`Extension::network`)
+/// and its INSTALL grants, within the call's time and memory. A function of an extension that sends requests is volatile.
+pub fn fetch(request: &Request) -> Result<Response, HttpError> { bindings::pondra::http::http::fetch(request) }
+
+/// `GET url`, as `fetch` sends it.
+pub fn get(url: &str) -> Result<Response, HttpError> { fetch(&Request { method: "GET".into(), url: url.into(), headers: vec![], body: vec![] }) }
 
 /// A value an argument or an answer can be: its Arrow type, read from a column's row and written to a column.
 pub trait Value: Sized + 'static {
@@ -290,16 +301,24 @@ struct Function {
     open: Option<Open>,
 }
 
-/// What an extension has: its name, its version, and its functions.
+/// What an extension has: its name, its version, its functions, and the hosts its requests reach.
 pub struct Extension {
     name: String,
     version: String,
     functions: Vec<Function>,
+    network: Vec<String>,
 }
 
 impl Extension {
     /// An extension of this name and version, with no functions yet.
-    pub fn new(name: &str, version: &str) -> Self { Extension { name: name.into(), version: version.into(), functions: vec![] } }
+    pub fn new(name: &str, version: &str) -> Self { Extension { name: name.into(), version: version.into(), functions: vec![], network: vec![] } }
+
+    /// The hosts its requests reach (`api.example.com`, with `:port` when it isn't 443): it is installed only when its
+    /// INSTALL grants each, `WITH (network = 'api.example.com')`.
+    pub fn network<const N: usize>(mut self, hosts: [&str; N]) -> Self {
+        self.network.extend(hosts.iter().map(|h| h.to_string()));
+        self
+    }
 
     /// A scalar function: SQL calls `name(…)` with one argument per closure parameter, each row once.
     pub fn scalar<M>(mut self, name: &str, f: impl Scalar<M>) -> Self {
@@ -338,7 +357,8 @@ impl Extension {
             };
             format!("{{\"name\": {}, \"arguments\": [{arguments}], {shape}, \"volatile\": {}}}", text(&f.name), f.volatile)
         }).collect();
-        format!("{{\"name\": {}, \"version\": {}, \"functions\": [{}]}}", text(&self.name), text(&self.version), functions.join(", "))
+        let network = self.network.iter().map(|h| text(h)).collect::<Vec<_>>().join(", ");
+        format!("{{\"name\": {}, \"version\": {}, \"network\": [{network}], \"functions\": [{}]}}", text(&self.name), text(&self.version), functions.join(", "))
     }
 }
 

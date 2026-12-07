@@ -66,6 +66,7 @@ pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, substrings()); // (SUBSTRING of bytes too)
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::intervals::planner()); // (n * INTERVAL '37 seconds')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(NullConcat)); // (NULL || NULL)
+    state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::duck_dates::extracts()); // (extract(second FROM x) with its fraction)
     let mut ctx = SessionContext::new_with_state(state.build());
     for set in &crate::registry::get().section::<Functions>().0 {
         if let Tier::Process(add) = set.tier {
@@ -73,6 +74,19 @@ pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
         }
     }
     ctx
+}
+
+/// The functions a process's own engine has (lower-cased, as `Mentioned::functions` gives a call's name): the names of
+/// `session`'s state, which has every function set of the process tier in the registry (`Tier::Process`) and no lake's
+/// or a node's tiers (`files()`, `secrets()`, Python, Flight, extensions). A statement that calls only these reads no
+/// lake's rows beyond its tables (`Reads`); a view calling one of them has no `calls` edge to keep (`ddl::calls_of`).
+/// Built once, as `defaults::BASE` is: the one list both read.
+pub(crate) fn own_functions() -> &'static std::collections::HashSet<String> {
+    static OWN: std::sync::LazyLock<std::collections::HashSet<String>> = std::sync::LazyLock::new(|| {
+        let state = session(SessionConfig::new(), Arc::new(RuntimeEnv::default())).state();
+        state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys()).chain(state.table_functions().keys()).map(|n| n.to_lowercase()).collect()
+    });
+    &OWN
 }
 
 /// The registry's functions section (designs/redesign/redesign.md §6): the sets of functions sessions have, each added by

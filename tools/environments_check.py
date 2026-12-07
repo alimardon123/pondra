@@ -213,12 +213,15 @@ def environments_check(bin, work, port, root):
     q("INSERT INTO k VALUES (1, 'one'), (2, 'two'), (3, 'three')")
     q("CREATE TABLE kv (id BIGINT PRIMARY KEY, v VARCHAR)")
     q("INSERT INTO kv VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    q("CREATE TABLE ledger (id BIGINT, amount BIGINT, CONSTRAINT balanced EXPECT (sum(amount) >= 0))")  # (a whole-table rule)
+    q("INSERT INTO ledger VALUES (1, 10), (2, -4)")
     q("CREATE MATERIALIZED VIEW sales.totals AS SELECT id % 2 AS odd, count(*) AS n, sum(amount) AS s FROM sales.orders GROUP BY id % 2")
     prod.post("/tier")
     q("UPDATE sales.orders SET amount = -1 WHERE id <= 10")
     q("DELETE FROM sales.orders WHERE id BETWEEN 11 AND 20")
     q("INSERT INTO sales.orders VALUES (2001, 7.0), (2002, 8.0)")  # (in the log when branched)
     q("UPDATE k SET v = 'TWO' WHERE id = 2")
+    q("INSERT INTO ledger VALUES (3, 1)")  # (in the log when branched)
     q("CREATE TASK nightly SCHEDULE '1 hour' AS INSERT INTO k VALUES (99, 'task')")
     q("CREATE SECRET s3_prod (TYPE s3, KEY_ID 'id', SECRET 'secret', SCOPE 's3://prod-bucket/')")
     q("CREATE SHARE acme")
@@ -286,6 +289,11 @@ def environments_check(bin, work, port, root):
         sorted(changed) == sorted(list(model) + [5001]) and all(changed[i][3] == 0 for i in range(21, 26)) \
         and rows(prod, every) == before and rows(dev, "SELECT sum(n) FROM sales.totals") == [(len(changed),)] \
         and len(parquet(prod_dir)) == files_before and len(parquet(dev_dir)) > 0
+    balanced = lambda n: rows(n, "SELECT rule, holds FROM pondra.checks WHERE object = 'ledger' ORDER BY rule")
+    took_rules = balanced(dev)
+    dev.q("INSERT INTO ledger VALUES (4, -100)")
+    checks["a table's whole-table rule comes with it, its running totals as prod's: dev's writes move dev's alone"] = \
+        took_rules == [("balanced", True)] and balanced(dev) == [("balanced", False)] and balanced(prod) == [("balanced", True)]
     diff = until(lambda: (lambda d: d if d == [("delete", 5), ("insert", 1), ("update_postimage", 5), ("update_preimage", 5)] else None)(
         rows(prod, "SELECT _change_type, count(*) FROM pondra.diff('sales.orders', 'dev.sales.orders') GROUP BY 1 ORDER BY 1")))
     checks["pondra.diff('sales.orders', 'dev.sales.orders'): one inserted, five changed, five deleted"] = diff is not None \
@@ -332,6 +340,11 @@ def environments_check(bin, work, port, root):
     now_rows, now_totals, now_kv, own_k = rows(prod, every), rows(prod, totals_sql), rows(prod, kv), rows(dev, keyed)
     q("ALTER DATABASE dev REFRESH sales.orders")  # (from prod: dev's leader does it)
     dev.q("ALTER DATABASE dev REFRESH kv")        # (from dev itself)
+    dev.q("ALTER TABLE ledger ADD CONSTRAINT few EXPECT (count(*) < 100)")  # (a rule of dev's own: REFRESH takes it away)
+    q("INSERT INTO ledger VALUES (5, 2)")
+    dev.q("ALTER DATABASE dev REFRESH ledger")
+    checks["REFRESH of a table with a whole-table rule: its rules and their totals as prod has them now, dev's own taken away"] = \
+        balanced(dev) == [("balanced", True)] == balanced(prod) and rows(dev, "SELECT sum(amount) FROM ledger") == [(9,)]
     checks["ALTER DATABASE dev REFRESH t: t and its view as prod has them now (ids, versions, the log tail); other tables as they were"] = \
         rows(dev, every) == now_rows and rows(dev, totals_sql) == now_totals and rows(dev, kv) == now_kv and rows(dev, keyed) == own_k
     dev.q("INSERT OR REPLACE INTO kv VALUES (1, 'after')")  # (an upsert: what dev writes after is newer)
@@ -390,10 +403,10 @@ def environments_check(bin, work, port, root):
     # DROP DATABASE … PURGE lets go: prod's replaced files go once nothing pins them.
     for name in ["dev2", "dev", "sales_only", "fixtures"]:
         q(f"DROP DATABASE {name} PURGE")
-    held = len(parquet(prod_dir))
+    held = set(parquet(prod_dir))
 
-    def let_go():
-        return not keys(dev_dir) and rows(prod, "SELECT name, branches FROM pondra.databases") == [("prod", 0)] and len(parquet(prod_dir)) < held
+    def let_go():  # (files the branches held are gone: a count would take the new files tiering writes for them)
+        return not keys(dev_dir) and rows(prod, "SELECT name, branches FROM pondra.databases") == [("prod", 0)] and not held <= set(parquet(prod_dir))
     # (a tiering round after each retention period, until they go: three were too few on a busy
     # runner now and then, PR #77's CI)
     for _ in range(8):

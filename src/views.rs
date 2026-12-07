@@ -1103,7 +1103,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
             puts.push((table_key(t), json(&m)));
         }
     }
-    puts.extend(checked_tables(lake, &expect, meta.retention_secs).await?);
+    puts.extend(checked_tables(lake, &expect, meta.retention_secs, None).await?); // (a view's whole-table rules: step 9 Q1b-3)
     if let Some(e) = &mut emit {
         let is_time = meta.columns().any(|(c, t)| *c == e.window && t.starts_with("Timestamp"));
         ensure!(meta.key.contains(&e.window) && is_time, "emit: the window column must be a GROUP BY timestamp (date_bin(…) AS {})", e.window);
@@ -1222,8 +1222,9 @@ async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionContext, sql: &
 /// `pondra$expectations`: what each view's expectations failed, and its late rows (`once::late`).
 /// The entries a commit that makes an object with `expect` puts too, where they aren't yet: `pondra$expectations`, which
 /// counts the rows that broke them, and `pondra$rejects` (with `secs` of retention at least), which keeps the rows a check
-/// left out (`rejects::made`). A view's and a table's alike.
-pub(crate) async fn checked_tables(lake: &Lake, expect: &[Expect], secs: Option<u64>) -> Result<Vec<(String, Vec<u8>)>> {
+/// left out (`rejects::made`). A view's and a table's alike; a table's (`rows`, its rows' schema) whole-table rules' hidden
+/// tables too, which its writes add their running totals to (`rules::whole::kept_in`).
+pub(crate) async fn checked_tables(lake: &Lake, expect: &[Expect], secs: Option<u64>, rows: Option<&datafusion::arrow::datatypes::SchemaRef>) -> Result<Vec<(String, Vec<u8>)>> {
     let mut puts = vec![];
     if !expect.is_empty() && lake.cat.get::<TableMeta>(&table_key(EXPECTED)).await?.is_none() {
         puts.push((table_key(EXPECTED), json(&expected_table(lake))));
@@ -1231,7 +1232,32 @@ pub(crate) async fn checked_tables(lake: &Lake, expect: &[Expect], secs: Option<
     if expect.iter().any(|e| e.on != OnViolation::Keep) {
         puts.extend(crate::rejects::made(lake, secs).await?); // (the rows they drop are kept there)
     }
+    if let Some(rows) = rows {
+        for e in expect {
+            puts.extend(rule_table(lake, e, rows, None).await?);
+        }
+    }
     Ok(puts)
+}
+
+/// A whole-table rule's hidden table (`rules::whole::kept_in`), for a table of rows `rows`; None for a rule over its rows.
+/// With `from`, the table it is added to, its totals start at the rows that table has now (a file of their partial row),
+/// which the caller reads with no write to it in flight (`locks::close`).
+pub(crate) async fn rule_table(lake: &Lake, e: &Expect, rows: &datafusion::arrow::datatypes::SchemaRef, from: Option<&str>) -> Result<Option<(String, Vec<u8>)>> {
+    use crate::rules::whole;
+    let base = crate::defaults::base();
+    let Some(w) = (e.on == OnViolation::Keep).then(|| whole::of(&e.check, base)).transpose()?.flatten() else { return Ok(None) };
+    let p = whole::Partials::plan(base, rows, &w)?;
+    let name = whole::table(&e.id);
+    let mut meta = whole::kept_in(&w, &p, lake.visible())?;
+    if let Some(from) = from {
+        let sql = format!("WITH {} AS (SELECT * FROM {}) {}", whole::SOURCE, crate::write::sql_name(from), w.split.partial);
+        let totals = crate::engine::sql(&crate::constraints::every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await?;
+        if let Some(t) = totals.iter().find(|b| b.num_rows() > 0) {
+            meta.files.extend(crate::tier::write_file(lake, &name, &[p.started(t)?], &meta.key).await?); // (none for an empty table)
+        }
+    }
+    Ok(Some((table_key(&name), json(&meta))))
 }
 
 pub(crate) fn expected_table(lake: &Lake) -> TableMeta {
@@ -1297,8 +1323,8 @@ fn expected(view: &str, v: &View, rows: RecordBatch, filling: bool, run: &str) -
 /// `run`, the write that brought them.
 pub(crate) fn checked_rows(object: &str, id_of: &dyn Fn(&Expect) -> String, shown: &str, owner: &str, run: &str, found: &crate::rules::Expected) -> Result<(Option<RecordBatch>, Option<RecordBatch>)> {
     use datafusion::arrow::array::{Int64Array, StringArray};
-    if found.is_empty() {
-        return Ok((None, None));
+    if found.counts.is_empty() {
+        return Ok((None, None)); // (no row broke one: a whole-table rule's totals alone, `table_checked`)
     }
     let text = |f: &dyn Fn(&(Expect, i64)) -> String| std::sync::Arc::new(found.counts.iter().map(f).map(Some).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef;
     let counts = RecordBatch::try_from_iter(vec![
@@ -1321,10 +1347,11 @@ pub(crate) fn checked_rows(object: &str, id_of: &dyn Fn(&Expect) -> String, show
 
 /// A table's checks' findings (`rules::Expected`) as the rows that commit with its write (`log::Append::also`): the counts
 /// under its name and each check's own id, the rows left out under its name and its id (`TableMeta::marks`), from
-/// `producer`'s write.
+/// `producer`'s write; and each whole-table rule's partial row, to its hidden table (`rules::whole::table`).
 pub(crate) fn table_checked(meta: &TableMeta, table: &str, producer: &str, found: &crate::rules::Expected) -> Result<Vec<(String, RecordBatch)>> {
     let (counts, rejected) = checked_rows(table, &|e| e.id.clone(), table, meta.marks.as_deref().unwrap_or_default(), crate::rejects::run(producer), found)?;
-    Ok(counts.map(|c| (EXPECTED.to_string(), c)).into_iter().chain(rejected.map(|r| (crate::rejects::TABLE.to_string(), r))).collect())
+    let wholes = found.wholes.iter().map(|(e, row)| (crate::rules::whole::table(&e.id), row.clone()));
+    Ok(counts.map(|c| (EXPECTED.to_string(), c)).into_iter().chain(rejected.map(|r| (crate::rejects::TABLE.to_string(), r))).chain(wholes).collect())
 }
 
 /// A session view: the SQL runs over each closed session's rows, grouped by session too, so its
@@ -2538,7 +2565,7 @@ impl crate::log::Owes for Inline {
         self.by_source.get(table).map_or(&[], |v| v.as_slice())
     }
     fn derives(&self, table: &str) -> bool {
-        self.tables.contains(table)
+        self.tables.contains(table) || table.starts_with(crate::rules::whole::PREFIX) // (a whole-table rule's totals come with its table's appends too)
     }
     fn joins(&self, table: &str) -> Option<(&str, &[String])> {
         self.joins.get(table).map(|(s, j)| (s.as_str(), j.as_slice()))
@@ -3247,7 +3274,7 @@ fn span(rows: &[RecordBatch], c: &str, within_secs: u64) -> Option<(i64, i64)> {
 /// in a row failed; NULL while they work) and `pondra.checks` (a row per check of each view: its object, rule,
 /// condition, on_violation and the rows that broke it: `counts`, the rows of `pondra$expectations`; `object`, so a
 /// table's checks can be listed there too). What a user may read only.
-pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, scope: &crate::rights::Scope) -> Result<Vec<(&'static str, std::sync::Arc<dyn datafusion::catalog::TableProvider>)>> {
+pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Vec<(&'static str, std::sync::Arc<dyn datafusion::catalog::TableProvider>)>> {
     use datafusion::arrow::array::{Array, AsArray, Int64Array, StringArray};
     use datafusion::datasource::MemTable;
     let mut views = in_order(lake.cat.scan::<View>("v/", "v0").await?);
@@ -3305,25 +3332,63 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, scope: &crate::rights
     ])?;
     // (a check's row: its object, the check, and the rows that broke it, None to a caller who may not count them)
     let count = |id: &str, x: &Expect| failed.get(&(id.to_string(), x.name.clone())).copied().unwrap_or(0);
-    let mut all: Vec<(String, Expect, Option<i64>)> = views.iter().flat_map(|(n, v)| v.expect.iter().map(move |x| (n, v, x))).map(|(n, v, x)| (n.to_string(), x.clone(), counted(n, v).then(|| count(&v.fill.as_ref().map_or(String::new(), |f| f.id.clone()), x)))).collect();
+    // (a check's row, last: does a whole-table rule hold, None for a check of rows or to a caller who may not read them all)
+    type Row = (String, Expect, Option<i64>, Option<bool>);
+    let mut all: Vec<Row> = views.iter().flat_map(|(n, v)| v.expect.iter().map(move |x| (n, v, x))).map(|(n, v, x)| (n.to_string(), x.clone(), counted(n, v).then(|| count(&v.fill.as_ref().map_or(String::new(), |f| f.id.clone()), x)), None)).collect();
     // (a table's checks: those that must hold, which no row written breaks, then those that keep or leave out a row, each
-    // counted under its own id)
+    // counted under its own id, and its whole-table rules, which count no rows but hold or not)
     let tables = lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().filter(|(_, m)| !m.expect.is_empty() || !m.checks.is_empty());
     for (n, m) in tables.map(|(k, m)| (k.trim_start_matches("t/").to_string(), m)).filter(|(n, _)| !crate::sys::hidden(n) && scope.sees(crate::rights::Object::Table(n))) {
         let counts = scope.whole() || scope.reads_all(&n);
         let must = m.checks.iter().map(|(name, check)| (Expect { name: name.clone(), check: check.clone(), on: OnViolation::Fail, id: String::new() }, 0));
-        all.extend(must.chain(m.expect.iter().map(|x| (x.clone(), count(&x.id, x)))).map(|(x, c)| (n.clone(), x, counts.then_some(c))));
+        for (x, c) in must.chain(m.expect.iter().map(|x| (x.clone(), count(&x.id, x)))) {
+            let whole = crate::rules::whole::is_whole(&x);
+            let holds = match whole && counts {
+                true => whole_holds(lake, &n, &x, upto, scope).await?,
+                false => None,
+            };
+            all.push((n.clone(), x, (counts && !whole).then_some(c), holds));
+        }
     }
-    let e = |f: &dyn Fn(&(String, Expect, Option<i64>)) -> String| std::sync::Arc::new(all.iter().map(|x| Some(f(x))).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef;
+    let e = |f: &dyn Fn(&Row) -> String| std::sync::Arc::new(all.iter().map(|x| Some(f(x))).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef;
     let checks = RecordBatch::try_from_iter(vec![
-        ("object", e(&|(n, _, _)| n.clone())),
-        ("rule", e(&|(_, x, _)| x.name.clone())),
-        ("condition", std::sync::Arc::new(all.iter().map(|(_, x, _)| code_for_caller(scope, || x.check.clone())).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef),
-        ("on_violation", e(&|(_, x, _)| x.on.word().to_string())),
-        ("failed_rows", std::sync::Arc::new(all.iter().map(|(_, _, n)| *n).collect::<Int64Array>())),
+        ("object", e(&|(n, ..)| n.clone())),
+        ("rule", e(&|(_, x, ..)| x.name.clone())),
+        ("condition", std::sync::Arc::new(all.iter().map(|(_, x, ..)| code_for_caller(scope, || x.check.clone())).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef),
+        ("on_violation", e(&|(_, x, ..)| x.on.word().to_string())),
+        ("failed_rows", std::sync::Arc::new(all.iter().map(|(_, _, n, _)| *n).collect::<Int64Array>())),
+        ("holds", std::sync::Arc::new(all.iter().map(|(.., h)| *h).collect::<datafusion::arrow::array::BooleanArray>())),
     ])?;
     let mem = |b: RecordBatch| -> Result<std::sync::Arc<dyn datafusion::catalog::TableProvider>> { Ok(std::sync::Arc::new(MemTable::try_new(b.schema(), vec![vec![b]])?)) };
     Ok(vec![("flows", mem(flows)?), ("checks", mem(checks)?)])
+}
+
+/// Does `table`'s whole-table rule `e` hold as of `upto`, for `pondra.checks`: its hidden table's finish (`holds`) over the
+/// totals its commits kept; or, with none yet (an empty table) or once a change took back rows a min or a max kept
+/// (`whole::TAKEN`), the rule over the table itself, a read, never a commit (an empty table's aggregates as SQL gives them).
+async fn whole_holds(lake: &Lake, table: &str, e: &Expect, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<bool>> {
+    use crate::rules::whole;
+    use datafusion::arrow::array::{Array, AsArray};
+    let first = |b: &[RecordBatch], c: &str| b.iter().find(|b| b.num_rows() > 0).and_then(|b| b.column_by_name(c).cloned());
+    let name = whole::table(&e.id);
+    let Some(meta) = lake.cat.meta(&table_key(&name)).await? else { return Ok(None) };
+    let ctx = lake.session();
+    let kept = ctx.read_table(crate::query::table_view(lake, &ctx, &name, &meta, false, upto, scope).await?)?.collect().await?;
+    // (a min or a max can't be taken back, nor a REAL or DOUBLE sum exactly (its rounding): once a row was, the rule is worked
+    // out from the table)
+    let floats = meta.columns().any(|(c, t)| c.starts_with("__sum") && t.starts_with("Float"));
+    let picks = floats || whole::of(&e.check, crate::defaults::base())?.is_some_and(|w| w.picks);
+    let taken = first(&kept, whole::TAKEN).and_then(|c| datafusion::arrow::compute::cast(&c, &datafusion::arrow::datatypes::DataType::Int64).ok()).map_or(0, |c| c.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(0));
+    if let Some(h) = first(&kept, whole::HOLDS).filter(|_| !picks || taken == 0) {
+        return Ok(h.as_boolean_opt().filter(|h| h.is_valid(0)).map(|h| h.value(0)));
+    }
+    // (the table under the name its rule's partial query reads, its columns as SQL names them: no session of the query's own,
+    // whose planning reads pondra.checks)
+    let Some(rows) = lake.cat.meta(&table_key(table)).await? else { return Ok(None) };
+    ctx.register_table(whole::SOURCE, crate::query::named(&ctx, crate::query::table_view(lake, &ctx, table, &rows, false, upto, scope).await?, &rows, false)?)?;
+    let sql = format!("SELECT (({}) IS NOT FALSE) AS {} FROM {}", e.check, whole::HOLDS, whole::SOURCE);
+    let got = crate::engine::sql(&ctx, &sql).await?.collect().await?;
+    Ok(first(&got, whole::HOLDS).and_then(|h| h.as_boolean_opt().filter(|h| h.is_valid(0)).map(|h| h.value(0))))
 }
 
 #[cfg(test)]
