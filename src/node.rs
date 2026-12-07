@@ -2400,7 +2400,7 @@ mod tests {
     /// A DROP that something still reads or calls is refused (2BP01): a view a view reads, a materialized view a plain view
     /// reads, a function a view calls, a task that runs AFTER a task. A replace lets them go; CASCADE takes the readers with the
     /// object, through `statement::run` (which takes CASCADE apart in `routines::steps`); a schema's DROP CASCADE takes its own
-    /// objects with no refusal. Run on a lake that keeps no records, and on one whose records are kept.
+    /// objects and the views outside that read them (`a_schema_cascade…`). Run on a lake that keeps no records, and on one whose records are kept.
     #[tokio::test]
     async fn a_drop_a_reader_is_left_by_is_refused_and_cascade_takes_it() {
         crate::auth::as_node(async {
@@ -2472,6 +2472,77 @@ mod tests {
                 through("DROP FUNCTION m CASCADE").await;
                 assert!(crate::ddl::refusing_readers(&lake, "t").await.unwrap().is_empty(), "keep {keep}: no view or task reads t any more");
                 assert!(crate::ddl::callers(&lake, "m").await.unwrap().is_empty());
+                marks.abort();
+                crate::memory_lake::forget_memory(&lake.url);
+            }
+        })
+        .await
+    }
+
+    /// `DROP SCHEMA s CASCADE` (M2) drops the views and materialized views outside `s` that read its objects, deepest first, then
+    /// the schema with its objects. A streaming task outside that reads one refuses the DROP (2BP01) before anything is dropped,
+    /// through the statement and through the DROP's own arm. EXPLAIN lists the drops in that order. UNDROP brings them back.
+    #[tokio::test]
+    async fn a_schema_cascade_drops_the_views_outside_it_and_a_task_refuses_it() {
+        crate::auth::as_node(async {
+            for keep in [false, true] {
+                let (app, marks) = lake_app().await;
+                let lake = app.lake.clone();
+                let node = crate::auth::Principal::node();
+                let make = |sql: &'static str| {
+                    let (app, node) = (app.clone(), node.clone());
+                    async move {
+                        let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                        crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    }
+                };
+                // (through `statement::run`, as a door runs it: CASCADE is taken apart there; EXPLAIN's rows are returned)
+                let run = |sql: &'static str| {
+                    let (app, node) = (app.clone(), node.clone());
+                    async move {
+                        let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                        let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                        let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
+                        anyhow::Ok(crate::statement::whole(ran).await?.rows)
+                    }
+                };
+                if keep {
+                    lake.cat.keep_records().await.unwrap();
+                }
+                make("CREATE SCHEMA s").await;
+                make("CREATE TABLE s.t (x BIGINT)").await;
+                make("CREATE VIEW s.v AS SELECT * FROM s.t").await;
+                make("CREATE MACRO s.f(a) AS (a + 1)").await;
+                make("CREATE VIEW w AS SELECT * FROM s.v").await; // (public.w reads s.v)
+                make("CREATE VIEW x AS SELECT s.f(1) AS y").await; // (public.x calls s.f)
+                make("CREATE MATERIALIZED VIEW m AS SELECT x, count(*) AS n FROM s.t GROUP BY x").await; // (public.m over s.t)
+                crate::tasks::create(&lake, "feed", &serde_json::from_value(serde_json::json!({"source": "s.t", "target": "feed_out", "sql": "SELECT * FROM s.t"})).unwrap(), &node.scope).await.unwrap();
+                // (a streaming task outside reads s.t: DROP SCHEMA refuses, through the statement and the arm, and nothing goes)
+                let e = run("DROP SCHEMA s CASCADE").await.expect_err("refused: a task reads s.t");
+                assert!(crate::codes::of(&e) == "2BP01" && format!("{e:#}").contains("task feed"), "keep {keep}: {e:#}");
+                let e = crate::write::on_node(&app, crate::write::parse("DROP SCHEMA s CASCADE").unwrap(), None, &node).await.expect_err("the DROP's own arm refuses too");
+                assert!(crate::codes::of(&e) == "2BP01" && format!("{e:#}").contains("schema s is read by") && format!("{e:#}").contains("task feed"), "keep {keep}: {e:#}");
+                let e = run("EXPLAIN DROP SCHEMA s CASCADE").await.expect_err("EXPLAIN refuses as the DROP does");
+                assert_eq!(crate::codes::of(&e), "2BP01", "keep {keep}: {e:#}");
+                for sql in ["SELECT * FROM s.v", "SELECT * FROM w", "SELECT * FROM x", "SELECT * FROM m"] {
+                    run(sql).await.unwrap_or_else(|e| panic!("keep {keep}: {sql} is still there: {e:#}"));
+                }
+                run("DROP TASK feed").await.unwrap();
+                // (the plan: the views outside that read s, deepest first, then the schema's own DROP, last)
+                let said: Vec<String> = run("EXPLAIN DROP SCHEMA s CASCADE").await.expect("EXPLAIN DROP SCHEMA s CASCADE")
+                    .iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| datafusion::arrow::util::display::array_value_to_string(b.column(c), r).unwrap()).collect::<Vec<_>>().join(" "))).collect();
+                assert_eq!(said, ["drop DROP MATERIALIZED VIEW \"m\"", "drop DROP VIEW \"w\"", "drop DROP VIEW \"x\"", "drop DROP SCHEMA s CASCADE"], "keep {keep}");
+                run("DROP SCHEMA s CASCADE").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                for sql in ["SELECT * FROM w", "SELECT * FROM x", "SELECT * FROM m", "SELECT * FROM s.v"] {
+                    assert!(run(sql).await.is_err(), "keep {keep}: {sql} is gone with the schema");
+                }
+                // (UNDROP SCHEMA brings s's objects back, and UNDROP VIEW brings w and x back with them)
+                run("UNDROP SCHEMA s").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                run("UNDROP VIEW w").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                run("UNDROP VIEW x").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                for sql in ["SELECT * FROM s.t", "SELECT * FROM s.v", "SELECT * FROM w", "SELECT * FROM x"] {
+                    run(sql).await.unwrap_or_else(|e| panic!("keep {keep}: {sql} after UNDROP: {e:#}"));
+                }
                 marks.abort();
                 crate::memory_lake::forget_memory(&lake.url);
             }
@@ -2921,7 +2992,7 @@ mod tests {
 
     /// `EXPLAIN DROP … CASCADE` (M13b) says the drops the DROP would make, deepest first and the object last, and drops none of
     /// them: a table read by a view read by a materialized view gives three rows, all still there after. A streaming task that
-    /// reads the table refuses it as the DROP does; a schema's CASCADE is 0A000; a role that can't see the view gets 42501 and
+    /// reads the table refuses it as the DROP does; a schema's CASCADE lists its drops too (`a_schema_cascade…`); a role that can't see the view gets 42501 and
     /// no name of it.
     #[tokio::test]
     async fn explain_drop_cascade_says_what_it_would_drop_and_drops_nothing() {
@@ -2953,8 +3024,8 @@ mod tests {
             let (explained, dropped) = (run("EXPLAIN DROP TABLE t CASCADE").await.expect_err("refused"), run("DROP TABLE t CASCADE").await.expect_err("refused"));
             assert_eq!((crate::codes::of(&explained), format!("{explained:#}")), (crate::codes::of(&dropped), format!("{dropped:#}")));
             run("DROP TASK feed").await.unwrap();
-            // (a schema's CASCADE is not taken apart: 0A000, as the DROP's own form says)
-            assert_eq!(crate::codes::of(&run("EXPLAIN DROP SCHEMA s CASCADE").await.expect_err("0A000")), "0A000");
+            // (a schema with nothing outside to drop: its one drop is the row, as the DROP takes it; `a_schema_cascade…` lists more)
+            assert_eq!(texts(run("EXPLAIN DROP SCHEMA s CASCADE").await.expect("EXPLAIN DROP SCHEMA s CASCADE")), ["drop DROP SCHEMA s CASCADE"]);
             // (a role granted SELECT on t only sees the table, not the views over it: 42501, naming neither view)
             let ann = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None }])));
             let e = crate::routines::explained_drop(&lake, "EXPLAIN DROP TABLE t CASCADE", &ann).await.expect_err("a view it can't see");
@@ -4827,6 +4898,79 @@ mod tests {
             left.sort_by_key(|r| r["a"].as_i64());
             assert_eq!(left, vec![j!({"a": -2}), j!({"a": -1}), j!({"a": 0})], "the rows left out");
             assert_eq!(left_out_runs(&app).await, ["bulk-1", "bulk-1", "bulk-1"], "every reject names its write's run");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A table made with checks that keep or leave out a row (a definition that has them, as a project file's or another
+    /// door's spec): the lake moves to the format that knows them, the tables their findings go to are made with it, each check
+    /// gets its own id; its writes meet them; `pondra.checks` and SHOW CREATE TABLE show them; RENAME COLUMN rewrites them,
+    /// DROP COLUMN and DROP CONSTRAINT take them away, and their names are taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_made_with_such_checks_keeps_shows_and_changes_them() {
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (lake, scope) = (&app.lake, &crate::auth::Principal::node().scope);
+            let spec = j!({"columns": [["a", "Int64"], ["b", "Utf8"]], "expect": [{"name": "small", "check": "a < 100", "on": "keep"}, {"name": "positive", "check": "a > 0", "on": "drop"}]});
+            crate::write::create_table(lake, "t", &spec.to_string()).await.unwrap();
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::RULES, "the lake is at a format that knows them (a new one starts past it, at `TOLD`)");
+            let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+            assert!(meta.expect.iter().all(|e| !e.id.is_empty()) && meta.expect[0].id != meta.expect[1].id, "{:?}", meta.expect);
+            in_session(&app, "s", "INSERT INTO t VALUES (-1, 'x'), (5, 'y'), (500, 'z')").await.unwrap();
+            let (rows, counts, _) = findings(&app, "t").await;
+            assert_eq!(rows, j!([{"a": 5}, {"a": 500}]));
+            assert_eq!(counts, j!([{"expectation": "positive", "n": 1}, {"expectation": "small", "n": 1}]));
+            let json = |b: Vec<datafusion::arrow::array::RecordBatch>| serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&b).unwrap()).unwrap();
+            let shown = json(app.query("SELECT object, rule, on_violation, failed_rows FROM pondra.checks ORDER BY rule", None, scope).await.unwrap());
+            assert_eq!(shown, j!([{"object": "t", "rule": "positive", "on_violation": "drop", "failed_rows": 1}, {"object": "t", "rule": "small", "on_violation": "keep", "failed_rows": 1}]));
+            let made = format!("{}", json(app.query_front(&crate::routines::expand_front(lake, "SHOW CREATE TABLE t", scope).await.unwrap(), &[], Some("0"), scope).await.unwrap()));
+            assert!(made.contains("CONSTRAINT small EXPECT (a < 100)") && made.contains("CONSTRAINT positive CHECK (a > 0) ON VIOLATION DROP ROW"), "{made}");
+            let e = in_session(&app, "s", "ALTER TABLE t ADD CONSTRAINT small CHECK (a < 1000)").await.expect_err("its name is taken");
+            assert!(format!("{e:#}").contains("already exists"), "{e:#}");
+            in_session(&app, "s", "ALTER TABLE t RENAME COLUMN a TO amount").await.unwrap();
+            let rules = |m: crate::store::TableMeta| m.expect.iter().map(|e| format!("{} {}", e.name, e.check)).collect::<Vec<_>>();
+            let meta = || async { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap() };
+            assert_eq!(rules(meta().await), ["small amount < 100", "positive amount > 0"], "renamed with its column (bare: as users type it)");
+            in_session(&app, "s", "ALTER TABLE t DROP CONSTRAINT small").await.unwrap();
+            assert_eq!(rules(meta().await), ["positive amount > 0"]);
+            in_session(&app, "s", "ALTER TABLE t DROP COLUMN amount").await.unwrap();
+            assert!(rules(meta().await).is_empty(), "the check reading it went with it");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A table's checks from their words, through a door's statements: CREATE TABLE with a CHECK, a DROP ROW and an
+    /// EXPECT; its writes meet them; ALTER TABLE … ADD … EXPECT keeps the rows there; a plain ADD CHECK given no name is
+    /// numbered past the names taken (it was refused as "already exists" the second time); a taken name is 42710.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tables_checks_from_their_words_hold_keep_and_count() {
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            in_session(&app, "s", "CREATE TABLE t (a BIGINT CHECK (a <> 13), CHECK (a > 0) ON VIOLATION DROP ROW, EXPECT (a < 100))").await.unwrap();
+            let e = in_session(&app, "s", "INSERT INTO t VALUES (13)").await.expect_err("a CHECK must hold");
+            assert!(format!("{e:#}").contains("violates check constraint \"t_a_check\""), "{e:#}");
+            in_session(&app, "s", "INSERT INTO t VALUES (-1), (5), (500)").await.unwrap();
+            let (rows, counts, _) = findings(&app, "t").await;
+            assert_eq!(rows, j!([{"a": 5}, {"a": 500}]));
+            assert_eq!(counts, j!([{"expectation": "t_a_check1", "n": 1}, {"expectation": "t_a_expect", "n": 1}]));
+            in_session(&app, "s", "ALTER TABLE t ADD CONSTRAINT big EXPECT (a < 50)").await.unwrap(); // (500 stays)
+            in_session(&app, "s", "ALTER TABLE t ADD CHECK (a <> 7)").await.unwrap();
+            in_session(&app, "s", "ALTER TABLE t ADD CHECK (a <> 8)").await.unwrap();
+            let e = in_session(&app, "s", "ALTER TABLE t ADD CONSTRAINT big CHECK (a > 1) ON VIOLATION DROP ROW").await.expect_err("taken");
+            assert!(format!("{e:#}").contains("already exists"), "{e:#}");
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+            assert_eq!(meta.checks.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["t_a_check", "t_a_check2", "t_a_check3"]);
+            assert_eq!(meta.expect.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["t_a_check1", "t_a_expect", "big"]);
+            assert_eq!((findings(&app, "t").await.0), j!([{"a": 5}, {"a": 500}]), "the rows there stay");
+            in_session(&app, "s", "INSERT INTO t VALUES (60)").await.unwrap();
+            let (_, counts, _) = findings(&app, "t").await;
+            assert_eq!(counts, j!([{"expectation": "big", "n": 1}, {"expectation": "t_a_check1", "n": 1}, {"expectation": "t_a_expect", "n": 1}]));
+            let e = in_session(&app, "s", "CREATE TEMP TABLE tt (a INT, EXPECT (a > 0))").await.expect_err("a temporary table's");
+            assert!(format!("{e:#}").contains("temporary table"), "{e:#}");
             marks.abort();
         })
         .await
