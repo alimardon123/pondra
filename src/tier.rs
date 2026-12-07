@@ -1459,6 +1459,7 @@ pub async fn expire_with(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opti
     let dropped = lake.cat.scan::<Kept>("dt/", "dt0").await?;
     let expired = |d: &Kept| now >= d.at_ms + d.keep_ms && pins.is_none_or(|p| d.at_ms < p.0);
     deletes.extend(dropped.iter().filter(|(_, d)| expired(d)).map(|(k, _)| k.clone()));
+    deletes.extend(dropped.iter().filter(|(_, d)| expired(d)).flat_map(|(_, d)| crate::rules::whole::tables_of(&d.meta.expect))); // (its whole-table rules' totals)
     deletes.extend(crate::undrop::expired(lake, now).await?); // (dropped definitions: no files, so no branch holds them)
     // The loads of a folder let go (copy.rs) with its last table: one no live table or kept drop uses. (Every table's
     // entry, for the folders in use: only when a kept drop expired.)

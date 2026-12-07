@@ -400,7 +400,7 @@ pub enum Ddl {
         connection: Option<String>, // (`ATTACH shop`: a connection's tables, its url, type and options read from it)
     }, // another engine's tables (`ext.rs`)
     DropSecret { name: String, if_exists: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] purge: bool }, // (PURGE: not kept, and the copies earlier drops kept go too)
-    FetchExtension { name: String, from: String, version: Option<String> }, // INSTALL name FROM 'file or URL': the node that got it reads the file, then sends the record (`extension.rs`)
+    FetchExtension { name: String, from: String, version: Option<String>, #[serde(default, skip_serializing_if = "Vec::is_empty")] network: Vec<String> }, // INSTALL name FROM 'file or URL' [WITH (network = '…')]: the node that got it reads the file, then sends the record (`extension.rs`)
     InstallExtension { name: String, record: crate::extension::Installed }, // the record of an extension, kept by the leader (ADR-075 §6: `extension.rs`)
     UninstallExtension { name: String, if_exists: bool }, // UNINSTALL name: the leader drops its record (`extension.rs`)
     CreateTask { name: String, task: crate::runs::Task, replace: bool }, // CREATE TASK … SCHEDULE … AS … (ADR-027: `runs.rs`)
@@ -837,8 +837,13 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             let by = crate::auth::name();
             let dropped = match (lake.node.settings.get("PONDRA_SERVER_URL").map(str::to_string), &bases, &target) {
                 (Some(server), ..) => {
+                    // (the server names a database by its folder: a branch's is `{here}_{name}`, not `name`)
+                    let folder = target.as_ref().map_or(name.clone(), |t| lake_name(t));
                     let query = format!("if_exists={if_exists}&purge={purge}&by={}", url::form_urlencoded::byte_serialize(by.as_bytes()).collect::<String>());
-                    databases_call(&lake.node, &server, true, format!("/databases/{name}?{query}")).await?
+                    let answer = databases_call(&lake.node, &server, true, format!("/databases/{folder}?{query}")).await?;
+                    // (asked by its folder, a database the server doesn't have is one it didn't drop: nothing below is touched then)
+                    ensure!(target.is_none() || answer["dropped"].as_bool() == Some(true), "{name} is attached here, but the server didn't drop its folder {folder}: nothing changed");
+                    answer
                 }
                 (None, Some(_), Some(t)) if purge => {
                     delete_lake(&t.url, Some(&lake.node.reaches)).await?; // (its own objects alone: its bases' files are theirs)
@@ -1007,22 +1012,34 @@ async fn databases_call(node: &crate::node_state::NodeState, server: &str, delet
 }
 
 /// `UNDROP DATABASE name` (an admin's): the database dropped under `name` beside this one, back as it was, and attached
-/// here again. On a server it asks the server (`dbserver::undrop_db`), whose folder holds them.
+/// here again. On a server it asks the server (`dbserver::undrop_db`), whose folder holds them. Refused, 42710, while a
+/// database is attached here as `name` (before the mark comes off, so the folder is still kept if it is refused).
 async fn undrop_database(lake: &Lake, name: &str, by: &crate::auth::Principal) -> Result<Value> {
     ensure!(by.scope.whole(), crate::codes::coded("42501", format!("permission denied: UNDROP DATABASE {name} needs an admin")));
     database_name(name)?;
-    let dir = match lake.node.settings.get("PONDRA_SERVER_URL").map(str::to_string) {
+    // (where its attachment, kept with it, says; else beside this one, where a branch is made)
+    let kept = crate::undrop::newest(lake, "database", name).await?;
+    let at = kept.and_then(|k| k.records.into_iter().find(|(k, _)| *k == attachment_key(name)).and_then(|(_, a)| a["dir"].as_str().map(String::from)));
+    let server = lake.node.settings.get("PONDRA_SERVER_URL").map(str::to_string);
+    let taken = lake.attached.read().unwrap().iter().any(|(n, _)| n == name) || lake.cat.get::<Attachment>(&attachment_key(name)).await?.is_some();
+    let dir = match &server {
         Some(server) => {
-            let answer = databases_call(&lake.node, &server, false, format!("/databases/{name}/undrop")).await?;
+            // (the server names it by its folder, which the kept attachment names; a server refuses a taken name itself
+            // when it can't see one here, so one attached here is refused)
+            let folder = at.as_deref().and_then(|d| d.trim_end_matches('/').rsplit('/').next()).unwrap_or(name).to_string();
+            if taken {
+                return Err(taken_name(name));
+            }
+            let answer = databases_call(&lake.node, server, false, format!("/databases/{folder}/undrop")).await?;
             full(answer["dir"].as_str().context("the server's answer names no folder")?)?
         }
         None => {
-            // (where its attachment, kept with it, says; else beside this one, where a branch is made)
-            let kept = crate::undrop::newest(lake, "database", name).await?;
-            let at = kept.and_then(|k| k.records.into_iter().find(|(k, _)| *k == attachment_key(name)).and_then(|(_, a)| a["dir"].as_str().map(String::from)));
             let dir = full(&at.unwrap_or_else(|| beside(&lake.url, name)))?;
             if crate::undrop::lake_kept(&dir, Some(&lake.node.reaches)).await?.is_none() {
                 return Err(crate::codes::coded("3D000", format!("no dropped database {name} is kept beside this one (pondra.dropped lists those that are)")));
+            }
+            if taken {
+                return Err(taken_name(name));
             }
             crate::undrop::unkeep_lake(&dir, Some(&lake.node.reaches)).await?;
             dir
@@ -1037,7 +1054,14 @@ async fn undrop_database(lake: &Lake, name: &str, by: &crate::auth::Principal) -
     if !lake.attached.read().unwrap().iter().any(|(n, _)| n == name) {
         attach(lake, name, &dir, follow, false).await?;
     }
+    crate::agent::undropped(lake, name).await?; // (an agent's branch brought back: `expire` leaves it until its next sign-in)
     Ok(j!({"database": name, "undropped": true, "dir": dir}))
+}
+
+/// The refusal for UNDROP DATABASE `name` while a database of that name is attached here (its fresh one, or one made
+/// since the drop): DROP it with PURGE first, as the one dropped without PURGE is what UNDROP brings back.
+fn taken_name(name: &str) -> anyhow::Error {
+    crate::codes::coded("42710", format!("database {name} exists: DROP DATABASE {name} PURGE first (dropped without PURGE, that one is what UNDROP brings back), then UNDROP DATABASE {name}"))
 }
 
 /// Delete a lake no process leads (a dropped database's time up, or a branch half made): its folder, or every object
@@ -1507,7 +1531,10 @@ pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: b
     let meta = lake.cat.get::<TableMeta>(&table_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table {name}"))?; // (its rows in files now: the entry as it is)
     let (puts, from, _) = set_aside(lake, name, &meta, kept).await?;
     let copies = Copies::of(lake, name, meta.folder(name), &meta.publish).await?; // (their states go in this commit)
-    let gone: Vec<String> = [table_key(name), table_key(&deleted)].into_iter().chain(copies.keys()).collect(); // (and its replaced rows)
+    let mut gone: Vec<String> = [table_key(name), table_key(&deleted)].into_iter().chain(copies.keys()).collect(); // (and its replaced rows)
+    if !kept {
+        gone.extend(crate::rules::whole::tables_of(&meta.expect)); // (its whole-table rules' totals; kept with it otherwise, `tier::expire`)
+    }
     Ok(Dropping { name: name.to_string(), puts, gone, copies, meta, kept, from, _held })
 }
 
@@ -1942,6 +1969,13 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
         m.marks = Some(crate::log::new_marks()); // (its producers start over: `log::mark_name`)
         if source == from {
             m.past_from = (!crate::tier::upsert(&m)).then_some((at, now)); // (a keyed one's past begins at its first round: `tier::keeps_past`)
+            // (its checks are its own: counted under ids of their own, its whole-table rules' totals from the rows it starts with,
+            // which are t's now, none coming)
+            m.expect.iter_mut().for_each(|e| e.id = uuid::Uuid::new_v4().to_string());
+            let rows = m.to_rules()?.schema;
+            for e in &m.expect {
+                puts.extend(crate::views::rule_table(lake, e, &rows, Some(&from)).await?);
+            }
         }
         puts.push((table_key(&target), json(&m)));
     }
@@ -2727,11 +2761,12 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
     if let Change::Place(place) = change {
         return place_column(lake, &name, m, column, &place).await;
     }
+    let had = m.expect.clone();
     let Some((what, carried)) = column_changed(lake, &name, &mut m, column, change, true).await? else { return Ok(j!({"table": name, "unchanged": true})) };
     let mut puts = vec![(table_key(&name), json(&m))];
     puts.extend(carried);
     puts.extend(deleted_follows(lake, &name, &m).await?);
-    lake.cat.commit(puts, &[]).await?;
+    lake.cat.commit(puts, &crate::rules::whole::gone(&had, &m.expect)).await?; // (a dropped column's whole-table rules' totals go with them)
     if !m.publish.is_empty() {
         crate::delta::publish_all(lake).await?; // (other engines see the new names at once: they write by them)
     }
@@ -2851,6 +2886,10 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                     return Err(crate::codes::coded("42804", format!("{column} is {shown}: a column's type can only widen (a smaller integer to a bigger one, FLOAT to DOUBLE, a DECIMAL to more digits), which every file already written still reads as")));
                 }
                 ensure!(old == new || !partition.contains(&stored), "{column} is {name}'s partition_by column: its type stays");
+                if let Some(e) = m.expect.iter().find(|e| old != new && crate::rules::alter::check_reads(&e.check, column) && crate::rules::whole::is_whole(e)) {
+                    // (its totals' types are the column's: the rows written so far summed as it was)
+                    return Err(crate::codes::coded("0A000", format!("{column} is read by whole-table rule {}, whose running totals keep its type: drop the rule, change the type, then add it again", e.name)));
+                }
                 m.retype_column(&stored, crate::answer::type_name(&new));
                 j!({"column": column, "type": m.col(&stored).map(|c| c.dtype.as_str())})
             }
@@ -3852,6 +3891,7 @@ async fn drop_view(lake: &Lake, name: &str, if_exists: bool, removal: Removal) -
             copies.push(published);
         }
     }
+    gone.extend(crate::rules::whole::tables_of(&view.expect)); // (its whole-table rules' totals: made again, it works them out again)
     let (mut unshared, from) = crate::shares::tables_moved(lake, &[(tables[0].as_str(), None), (tables[1].as_str(), None)]).await?;
     unshared.extend(crate::views::unlooked(lake, name, &view).await?); // (the tables it joins: plain appends again, unless another joins them)
     // (kept as the statement that makes it again: its rows are worked out from its sources, as they are when it comes back)
@@ -3894,6 +3934,7 @@ async fn detach_view(lake: &Lake, name: &str) -> Result<Value> {
     if view.matches.is_some() {
         gone.extend(crate::matches::tables(name).iter().map(|t| table_key(t))); // (a MATCH_RECOGNIZE's held and resume rows: its table stays)
     }
+    gone.extend(crate::rules::whole::tables_of(&view.expect)); // (its checks go with the view: its table keeps none)
     lake.cat.commit(crate::views::unlooked(lake, name, &view).await?, &gone).await?;
     crate::log::forget_producers(lake, producers);
     crate::views::forget(lake);

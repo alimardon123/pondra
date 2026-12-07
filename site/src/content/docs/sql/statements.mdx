@@ -124,7 +124,7 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `max_by(x, y)`, `arg_max`, `min_by`, `arg_min`, `list(x)`, `string_split(s, ',')`, `split(s, ',')` | DuckDB's names (`max_by` leaves out rows whose `x` or `y` is NULL; Spark SQL's `max_by` keeps a NULL `x`, as Spark does) |
 | `argmax(x, y)`, `argmin`, `arg_max_null(x, y)`, `arg_max_nulls_last(x, y[, n])` (and the `min`'s), `count_star()`, `arbitrary(x)`, `sum_no_overflow(x)`, `group_concat(x, sep)`, `listagg(x[, sep])` | DuckDB's names: `arg_max_null` keeps a NULL `x`, `arg_max_nulls_last` a NULL `y` too, sorted last; `count(*)`, `first`, `sum`, `string_agg(x, sep)` (`,` when none is given) |
 | `year(d)`, `month(d)`, `day(d)`, `quarter(d)`, `week(d)`, `isoyear(d)`, `millisecond(t)`, `microsecond(t)`, `nanosecond(t)`, `era(d)`, `timezone(t)`, `timezone_hour(t)`, `timezone_minute(t)` | DuckDB's date parts, each a BIGINT |
-| `struct_extract(s, 'k')`, `struct_extract_at(s, i)`, `struct_keys(s)`, `struct_values(s)`, `struct_concat(s, t)`, `struct_update(s, k := v)`, `struct_contains(s, v)` (`struct_has`), `struct_position(s, v)` (`struct_indexof`), `map_contains(m, k)`, `map_extract_value(m, k)`, `array_value(…)`, `array_zip(a, b)`, `list_negative_inner_product(a, b)`, `array_cross_product(a, b)` | DuckDB's: a field by name or 1-based position (a name the struct lacks is refused), its names, its values as fields named '1', '2', … (a tuple here), two structs' fields in one (a name in both refused), a field replaced or added, the first field equal to `v` (NULL when none); a map's key or its value (NULL when absent); `make_array` and `list_zip` under DuckDB's names; the negated dot product (its other names too); the cross product of two 3-element lists |
+| `struct_extract(s, 'k')`, `struct_extract_at(s, i)`, `struct_keys(s)`, `struct_values(s)`, `struct_concat(s, t)`, `struct_update(s, k := v)`, `struct_contains(s, v)` (`struct_has`), `struct_position(s, v)` (`struct_indexof`), `map_contains(m, k)`, `map_extract_value(m, k)`, `array_value(…)`, `array_zip(a, b[, truncate])`, `array_cross_product(a, b)` | DuckDB's: a field by name or 1-based position (a name the struct lacks is refused), its names, its values as fields named '1', '2', … (a tuple here), two structs' fields in one (a name in both refused), a field replaced or added, the first field equal to `v` (NULL when none); a map's key or its value (NULL when absent); `make_array` under DuckDB's name; `list_zip`'s rows, where a NULL list zips as an empty one and `truncate` true cuts each row to its shortest list; the cross product of two 3-element lists |
 | `~x`, `a # b` | bitwise NOT, in x's own type (Postgres's and DuckDB's), and Postgres's bitwise XOR (DuckDB's `xor(a, b)`); `^` is a power, as in Postgres |
 | `strftime(ts, '%Y-%m')`, `strptime(s, '%d/%m/%Y')`, `epoch(ts)`, `regexp_extract(s, '@(.+)$', 1)` | DuckDB's dates and patterns: `regexp_extract` gives the group's text (the whole match without a group number), and `''` when nothing matches. `regexp_extract(s, p, ['y', 'm'])` is a struct of the groups by those names, and a text in the third place is the options (`'i'`, the whole match). A format takes DuckDB's codes (`%f` microseconds, `%g` milliseconds, `%n` nanoseconds; SQLite's `strftime('%f', ts)` is seconds with milliseconds), and a code DuckDB hasn't, such as `%F`, is refused (`22023`) |
 | `ceiling(x)`, `least_common_multiple(a, b)`, `greatest_common_divisor(a, b)`, `lgamma(x)`, `gamma(x)`, `nextafter(x, y)`, `signbit(x)`, `round_even(x, n)`, `roundbankers(x, n)`, `unbin(s)`, `md5_number_lower(s)`, `md5_number_upper(s)`, `regexp_escape(s)`, `parse_formatted_bytes(s)`, `path_join(…)`, `parse_path(p[, sep])`, `parse_dirname(p[, sep])`, `parse_dirpath(p[, sep])`, `parse_filename(p[, trim[, sep]])`, `uuid_extract_version(u)`, `uuid_extract_timestamp(u)`, `normalized_interval(i)` | DuckDB's names and answers: `ceiling`, `least_common_multiple` and `greatest_common_divisor` are `ceil`, `lcm` and `gcd` under other names. `round_even` takes a half to the even neighbour (a DECIMAL keeps its type, at most `n` places; a FLOAT stays one). `md5_number_*` are the halves of an md5 as UBIGINTs (`md5_number` is a 128-bit number, which Pondra has no type for). Paths are cut at `/` (`system`, `forward_slash`), `\` (`backslash`), or either (`both_slash`, the default); `path_join` drops `.` and `..` as DuckDB does. `uuid_extract_timestamp` takes a version 7 only, and `uuid_extract_version` answers a letter digit as DuckDB does (49 for `a`). `parse_formatted_bytes` reads a memory limit's sizes (`16 KiB`, `1.5 GB`) |
@@ -443,7 +443,7 @@ is not found by that rename (only its source and target are), so it breaks after
 name is taken, for a materialized view or a streaming task that would stay on the
 name (`WITH (binding = 'name')`, or a rename inside a transaction), and for a materialized view still being filled. A view kept by
 key that hadn't run the table's last changes works every key out again on its next run, once, as the rename moves
-those changes under the new name (until every node knows format 21, a rename of such a view is refused). Writers needn't pause: their
+those changes under the new name (until every node knows format 22, a rename of such a view is refused). Writers needn't pause: their
 appends wait a moment while the name moves (for `SWAP WITH`, a kept `DROP` and `CLONE` too), and rows
 sent to the old name afterwards (over HTTP, Kafka or Flight) are refused with `no table t`.
 
@@ -680,6 +680,10 @@ one script's (statements sent together over HTTP).
   one Pondra does another way (`SET client_encoding = 'LATIN1'`: text is UTF-8 here). `SET name TO DEFAULT` is as
   if unset. A node's own setting is refused by its name (`SET memory_gb = 4`) and by another engine's
   (`memory_limit`, `max_memory`, `temp_directory`), saying how a node is given it (`55P02`).
+- An installed extension's settings are named by the extension's name and their own (`SET h3.resolution = 9`), each
+  checked against the type the extension declares (`22023`); a name it doesn't declare is refused (`42704`), naming
+  those it does. Its calls read them as the session set them, its queries then run on the session's node, and `SHOW ALL`
+  lists them.
 - Any other name without a dot is Postgres's (`extra_float_digits`, `application_name`, …): kept,
   and shown by `SHOW`, since clients set many as they connect.
 - `ack = 'durable'` answers each of the session's writes once it is in the bucket, where its nodes acknowledge a
@@ -1019,7 +1023,7 @@ SELECT taxed(100) AS t;
 | Make a secret | `CREATE [OR REPLACE] [PERSISTENT] SECRET [IF NOT EXISTS] name (TYPE s3 \| r2 \| gcs \| azure \| http \| iceberg \| kafka \| pondra \| git \| generic, KEY value, …, SCOPE 'url')`; `TYPE pondra, TOKEN '…', SCOPE 'https://…'` is how a lake attached `READ_ONLY` asks its own server's leader to pin a branch; `TYPE git, TOKEN '…', SCOPE 'https://github.com/acme'` is a person's token for [Git folders](/pondra/guides/git/), sent only to the repositories its `SCOPE` covers and never used to read files |
 | A session's own | `CREATE [OR REPLACE] TEMPORARY SECRET [IF NOT EXISTS] name (…)`, or `CREATE [OR REPLACE] TEMP SECRET`: in the node's memory for this session only, used before the lake's |
 | Drop a secret | `DROP [PERSISTENT \| TEMPORARY] SECRET [IF EXISTS] name [PURGE]`: kept sealed for 7 days for `UNDROP SECRET name`; `PURGE` keeps nothing and lets go of the copies earlier drops of the name kept, for a key that leaked |
-| Install an extension | `[FORCE] INSTALL name FROM 'path or URL' [VERSION 'v']`: a WebAssembly component, kept in the lake by its SHA-256; `VERSION` must be the one the file says |
+| Install an extension | `[FORCE] INSTALL name FROM 'path or URL' [VERSION 'v'] [WITH (network = 'host, …')]`: a WebAssembly component, kept in the lake by its SHA-256; `VERSION` must be the one the file says; `network` grants the hosts its requests reach |
 | List and drop extensions | `SHOW EXTENSIONS [LIKE 'pattern']` (or `SELECT * FROM extensions()`), `UNINSTALL [IF EXISTS] name` |
 
 `COPY table TO …` is short for `COPY (SELECT * FROM table) TO …`. A URL needs a secret whose `SCOPE`
@@ -1044,9 +1048,17 @@ sandbox of its own that reaches nothing outside it, within `PONDRA_EXTENSION_MB`
 past it) and `PONDRA_EXTENSION_SECS` for a batch (`57014`); the function's own error is `38000`, and
 the node goes on. Beyond its arguments, a part may use only what Pondra offers it, each capability
 versioned on its own: the node's log (`pondra:log/log@1.0.0`, its lines carrying the extension's name,
-at most 100 a call) and the time (`pondra:clock/clock@1.0.0`, which makes every one of its functions
-volatile). A file that needs any other, as one built for a later Pondra may, is refused at `INSTALL`
-naming it (`0A000`: `words (words-0.2.wasm) needs pondra:http/http@1.0.0, which this Pondra doesn't
+at most 100 a call), the time (`pondra:clock/clock@1.0.0`, which makes every one of its functions
+volatile), requests (`pondra:http/http@1.0.0`, volatile too), and its own settings
+(`pondra:settings/settings@1.0.0`, which a session sets as `SET name.setting = …`: [above](#settings-and-prepared-statements)).
+A part that sends requests names the
+hosts it reaches, and is installed only when `WITH (network = '…')` grants each of them: without it the
+refusal (`42501`) says the `WITH` to write, as `fetched (fetched-0.1.wasm) reaches example.com: grant it as
+you install it, INSTALL fetched FROM '…' WITH (network = 'example.com')`. `SHOW EXTENSIONS` shows each
+one's grant. Its requests go over HTTPS only, to a host its grant names (with the port, unless it is
+443), at an address of the public internet, each name checked as it resolves, within its call's time and
+memory; a redirect is followed only to a granted host. A file that needs any other, as one built for a later Pondra may, is refused at `INSTALL`
+naming it (`0A000`: `words (words-0.2.wasm) needs pondra:secret/secret@1.0.0, which this Pondra doesn't
 offer …`); a later 1.x keeps offering these, so a file built for this one keeps loading.
 
 ## Connections
@@ -1318,7 +1330,7 @@ follow this table, as the node lists them.
 | `ALTER TABLE t RENAME TO u` when `u` is taken | refused, with the name in the way |
 | `ALTER [MATERIALIZED] VIEW m RENAME TO n` or `ALTER TABLE t RENAME TO u` while a streaming task or a materialized view that follows it would stay on its name (`binding = 'name'`, or a rename inside a transaction), or a materialized view is still being filled | refused, naming the followers (drop them, or wait for the fill) |
 | `ALTER TABLE t RENAME TO u` while a streaming task whose source is `t` hasn't read `t`'s newest rows within a second | refused (`55006`), naming the task: `t is followed by task copy, still reading its newest rows: rename it again in a moment` |
-| the same rename, while a view kept by key has changes still to run, on a lake or a cluster with a node from before format 21 | refused, `0A000`, until every node knows format 21: a node from before would run the view by key and lose those changes (`REFRESH MATERIALIZED VIEW` it first, or wait for the upgrade) |
+| the same rename, while a view kept by key has changes still to run, on a lake or a cluster with a node from before format 22 | refused, `0A000`, until every node knows format 22: a node from before would run the view by key and lose those changes (`REFRESH MATERIALIZED VIEW` it first, or wait for the upgrade) |
 | `ALTER TABLE t ADD COLUMN c … NOT NULL` or `… DEFAULT` | refused; no file is rewritten, so add the column, then `UPDATE` it |
 | a `NOT NULL` column given no value, or a `DEFAULT` that doesn't cast | refused, naming the column |
 | a value that doesn't cast to its column's type (`'abc'` into a `BIGINT`) | refused, naming the value; never stored as `NULL` |

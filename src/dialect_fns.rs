@@ -108,6 +108,33 @@ const fn ours(name: &'static str, says: &'static str) -> RefusedName {
     RefusedName { kind: Named::Function, name, says, code: "42883", extension: "engine" }
 }
 
+/// The names `call` writes out, in the order its arms take them: each a trigger of the front's rewrite (`friendly`), which
+/// reads this list, so a name `call` takes is never missed by the look that decides whether it runs (12-07 audit M8).
+/// `every_name_call_takes_is_listed` checks the two agree.
+pub const NAMES: &[&str] = &[
+    "iff", "iif", "lcase", "ucase", "mid", "locate", "replicate", "square", "truncate", "newid", "generate_uuid",
+    "uuid_string", "startswith", "endswith", "rlike", "editdistance", "editdist3", "to_varchar", "div0", "dayname",
+    "n_unique", "weighted_avg", "wavg", "xor", "zeroifnull", "dayofweek", "weekday", "array_intersect", "dayofyear",
+    "days_in_month", "make_timestamptz", "current_localtime", "get_current_time", "current_localtimestamp",
+    "get_current_timestamp", "transaction_timestamp", "ago", "add", "subtract", "multiply", "fdiv", "fmod",
+    "hive_partition_component", "from_hex", "bin", "encode", "decode", "generate_subscripts",
+    "regexp_split_to_table", "map_contains_value", "map_contains_entry", "array_construct", "array_size",
+    "object_construct", "isnull", "charindex", "try_convert", "getdate", "sysdatetime", "eomonth", "date_part",
+    "datepart", "date_trunc", "datetrunc", "date_diff", "datediff", "date_sub", "datesub", "curdate",
+    "unix_timestamp", "unix_seconds", "timestamp_seconds", "str_to_date", "date_format", "format", "timestampdiff",
+    "countif", "count_if", "isodow", "regexp_full_match", "make_timestamp", "time_bucket", "list_aggregate",
+    "list_aggr", "array_aggregate", "array_aggr", "aggregate", "list_count", "json_group_structure", "list_unique",
+    "array_unique", "list_reverse_sort", "array_reverse_sort", "like_escape", "not_like_escape", "ilike_escape",
+    "not_ilike_escape", "constant_or_null", "array_slice", "list_slice", "list_last", "list_string_agg",
+    "list_select", "array_select", "list_where", "array_where", "list_grade_up", "array_grade_up", "grade_up", "age",
+    "date", "timestamp_trunc", "datetime_trunc", "timestamp_diff", "datetime_diff", "format_date",
+    "format_timestamp", "format_datetime", "parse_date", "parse_timestamp", "parse_datetime", "grouping_id",
+    "strlen", "even", "prefix", "suffix", "unicode", "ord", "dayofmonth", "weekofyear", "yearweek", "julian",
+    "to_years", "to_months", "to_weeks", "to_days", "to_hours", "to_minutes", "to_seconds", "to_milliseconds",
+    "to_microseconds", "to_decades", "to_centuries", "to_millennia", "geomean", "geometric_mean", "list_sort",
+    "array_sort", "to_base64", "base64", "from_base64", "monthname",
+];
+
 /// The text `name(args)` is, or None: not one of these, or not with these arguments.
 pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
     // (a plain call of any arity: the name is refused, with what to write)
@@ -392,6 +419,10 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                 _ => span(1),
             }
         }
+        // (DuckDB's array_slice and list_slice take a string too, a slice of its characters, as its subscript does: the call
+        // is the subscript, `x[from:to]`, which plans either, engine.rs's `Substrings`)
+        ("array_slice" | "list_slice", 3) => format!("({})[{}:{}]", a[0], a[1], a[2]),
+        ("array_slice" | "list_slice", 4) => format!("({})[{}:{}:{}]", a[0], a[1], a[2], a[3]),
         // (DuckDB's list_last, which takes the last item as it is, NULL or not, and list_string_agg, which takes no separator)
         ("list_last", 1) => format!("array_element({}, -1)", a[0]),
         ("list_string_agg", 1) => joined(a[0], "','"),
@@ -1731,6 +1762,8 @@ mod tests {
     #[test]
     fn duckdbs_list_functions_written_as_pondras() {
         assert_eq!(said("list_select(l, i)").unwrap(), "CASE WHEN (l) IS NULL THEN NULL ELSE array_transform(i, __i -> CASE WHEN __i BETWEEN 1 AND cardinality(l) THEN array_element(l, __i) END) END");
+        assert_eq!(said("array_slice('DuckDB', 0, -3)").unwrap(), "('DuckDB')[0:-3]");
+        assert_eq!(said("list_slice(l, 1, 5, 2)").unwrap(), "(l)[1:5:2]");
         assert_eq!(said("list_where(l, m)").unwrap(), "CASE WHEN (l) IS NULL OR (m) IS NULL THEN NULL ELSE array_transform(array_filter(arrays_zip(l, m), __p -> __p['2']), __p -> __p['1']) END");
         assert_eq!(said("list_grade_up(l)").unwrap(), "array_transform(array_sort(arrays_zip(array_transform(l, __v -> __v IS NULL), l, range(1, CAST(cardinality(l) AS BIGINT) + 1)), 'ASC'), __s -> __s['3'])");
         assert_eq!(said("grade_up(l, 'desc', 'nulls first')").unwrap(), "array_transform(array_sort(arrays_zip(array_transform(l, __v -> __v IS NULL), l, array_transform(range(1, CAST(cardinality(l) AS BIGINT) + 1), __i -> -__i)), 'DESC'), __s -> -__s['3'])");
@@ -1781,6 +1814,22 @@ mod tests {
         let rewrite = "(sum(CASE WHEN x IS NOT NULL AND w IS NOT NULL THEN CAST(x AS DOUBLE) * CAST(w AS DOUBLE) END) / sum(CASE WHEN x IS NOT NULL AND w IS NOT NULL THEN CAST(w AS DOUBLE) END))";
         assert_eq!(said("weighted_avg(x, w)").unwrap(), rewrite);
         assert_eq!(said("wavg(x, w)").unwrap(), rewrite);
+    }
+
+    /// `NAMES` is every name an arm of `call` takes, and no other (an arm is a line `("name" | …, arity)` at the match's depth).
+    #[test]
+    fn every_name_call_takes_is_listed() {
+        let src = include_str!("dialect_fns.rs");
+        let start = src.find("pub fn call(name: &str").unwrap();
+        let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
+        let arm = regex::Regex::new(r#"(?m)^        \(((?:"[a-z_0-9]+"\s*\|\s*)*"[a-z_0-9]+")\s*,"#).unwrap();
+        let word = regex::Regex::new(r#""([a-z_0-9]+)""#).unwrap();
+        let mut taken: Vec<&str> = arm.captures_iter(body).flat_map(|c| word.captures_iter(c.get(1).unwrap().as_str()).map(|w| w.get(1).unwrap().as_str()).collect::<Vec<_>>()).collect();
+        taken.sort_unstable();
+        taken.dedup();
+        let mut listed = NAMES.to_vec();
+        listed.sort_unstable();
+        assert_eq!(taken, listed, "dialect_fns::NAMES and call's arms differ");
     }
 
     /// DuckDB's functions that are other functions' text: one call of each, written as Pondra's own names write it.

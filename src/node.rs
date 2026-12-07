@@ -2992,7 +2992,7 @@ mod tests {
     /// Refused, naming them: a view that would stay
     /// on the name (`binding = 'name'`, the database's default, a rename in a transaction). One kept by key with changes it hasn't
     /// run, and a view of versions, are carried, marked so their next run works every key out (`Rerun::renamed`), and a node from
-    /// before that doesn't know the mark refuses the rename (format 21). A view behind only on a table that keeps its name is not
+    /// before that doesn't know the mark refuses the rename (format 22). A view behind only on a table that keeps its name is not
     /// marked. A swap is still refused.
     #[tokio::test]
     async fn a_table_rename_carries_its_materialized_views() {
@@ -3097,7 +3097,7 @@ mod tests {
             crate::format::as_if_a_node_knew(&lake, crate::format::RENAMED - 1);
             let e = run_sql(&app, &node, "ALTER TABLE src_rk RENAME TO src_rk2").await.expect_err("a node from before the mark can't run src_rkm");
             assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
-            assert!(format!("{e:#}").contains("format 21"), "{e:#}");
+            assert!(format!("{e:#}").contains("format 22"), "{e:#}");
             crate::format::as_if_a_node_knew(&lake, crate::format::RENAMED);
             run_sql(&app, &node, "ALTER TABLE src_rk RENAME TO src_rk2").await.expect("src_rkm is carried, not refused");
             assert!(renamed_mark(&app, "src_rkm").await, "src_rkm has changes it hasn't run: the rename marks it");

@@ -500,6 +500,33 @@ impl Settings {
     }
 }
 
+/// What checks a setting of one of a lake's installed extensions as a session sets it (`SET h3.resolution = 9`, step 15-4),
+/// which the frozen registry can't hold: a lake's extensions are its own records, and one process serves several lakes.
+/// The extension host gives it (`extension::EXT_HOST`); a build without one has none, and such a name is refused as any
+/// name with a dot no setting has (`set.rs`).
+#[derive(Default)]
+pub struct Installed(Option<Check>);
+
+/// The value of setting `n` (`<extension>.<name>`) as the lake's installed extension of that name keeps it, or why it is
+/// refused; None when the lake has no installed extension of that name. The lake comes as `Any`, since this floor names no
+/// lake: the host knows its type.
+pub type Check = for<'a> fn(&'a (dyn std::any::Any + Send + Sync), &'a str, &'a str) -> futures::future::BoxFuture<'a, Option<anyhow::Result<String>>>;
+
+impl crate::registry::Section for Installed {
+    const NAME: &'static str = "installed extensions' settings";
+}
+
+impl Installed {
+    /// The host's check: one host of installed extensions in a build.
+    pub fn set(&mut self, check: Check) {
+        assert!(self.0.is_none(), "two hosts of installed extensions");
+        self.0 = Some(check);
+    }
+
+    /// The build's check, if it has a host of installed extensions.
+    pub fn check(r: &crate::registry::Registry) -> Option<Check> { r.find::<Installed>().and_then(|i| i.0) }
+}
+
 /// The node's own settings, as an extension: first in `crate::built_in`, so every other extension's come after. It lists
 /// them all as `pondra.settings`.
 pub static SETTINGS: crate::registry::BuiltIn = crate::registry::BuiltIn {

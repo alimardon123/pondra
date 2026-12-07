@@ -70,16 +70,22 @@ pub fn register(ctx: &SessionContext) {
         let f = Ai { embed, signature: Signature::one_of(vec![TypeSignature::String(1), TypeSignature::String(2)], Volatility::Volatile) };
         ctx.register_udf(AsyncScalarUDF::new(Arc::new(f)).into_scalar_udf());
     }
-    // One function per meaning, under every name people know it by (invariant 126): ours, DuckDB's,
-    // DataFusion's and pgvector's. DataFusion's own were a second, slower code for three of them.
-    let metrics: [(&'static str, Metric, &[&'static str]); 4] = [
-        ("cosine_similarity", Metric::Cosine, &["array_cosine_similarity", "list_cosine_similarity"]),
-        ("cosine_distance", Metric::CosineDistance, &["array_cosine_distance", "list_cosine_distance"]),
-        ("l2_distance", Metric::L2, &["array_distance", "list_distance"]),
-        ("dot_product", Metric::Dot, &["inner_product", "array_inner_product", "list_inner_product", "array_dot_product", "list_dot_product"]),
+    // One function per meaning (invariant 126), in two forms: ours and pgvector's (a DOUBLE, NULL for a vector
+    // with no length), and DuckDB's names with DuckDB's answers (a FLOAT for two FLOAT vectors, NaN for a vector with
+    // no length, NULL for two empty ones). DataFusion's own were a second, slower code for three of them.
+    let metrics: [(&'static str, Metric, bool, &[&'static str]); 9] = [
+        ("cosine_similarity", Metric::Cosine, false, &[]),
+        ("cosine_distance", Metric::CosineDistance, false, &[]),
+        ("l2_distance", Metric::L2, false, &[]),
+        ("dot_product", Metric::Dot, false, &["inner_product"]),
+        ("array_cosine_similarity", Metric::Cosine, true, &["list_cosine_similarity"]),
+        ("array_cosine_distance", Metric::CosineDistance, true, &["list_cosine_distance"]),
+        ("array_distance", Metric::L2, true, &["list_distance"]),
+        ("array_inner_product", Metric::Dot, true, &["list_inner_product", "array_dot_product", "list_dot_product"]),
+        ("array_negative_inner_product", Metric::NegDot, true, &["list_negative_inner_product", "array_negative_dot_product", "list_negative_dot_product"]),
     ];
-    for (name, metric, aliases) in metrics {
-        let f = Distance { name, metric, signature: Signature::user_defined(Volatility::Immutable) };
+    for (name, metric, duck, aliases) in metrics {
+        let f = Distance { name, metric, duck, signature: Signature::user_defined(Volatility::Immutable) };
         ctx.register_udf(ScalarUDF::new_from_impl(f).with_aliases(aliases.iter().copied()));
     }
 }
@@ -293,6 +299,8 @@ enum Metric {
     CosineDistance,
     L2,
     Dot,
+    /// The dot product negated (DuckDB's, an ascending ORDER BY's nearest first).
+    NegDot,
 }
 
 /// Cosine similarity or distance, Euclidean distance or dot product of two vectors, row by row (null
@@ -301,16 +309,25 @@ enum Metric {
 struct Distance {
     name: &'static str,
     metric: Metric,
+    /// DuckDB's form: its type, and its answers where a vector has no length.
+    duck: bool,
     signature: Signature,
 }
 
 impl ScalarUDFImpl for Distance {
     fn name(&self) -> &str { self.name }
     fn signature(&self) -> &Signature { &self.signature }
-    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Float64) }
+    /// A DOUBLE; DuckDB's form answers in its vectors' float type.
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        match types.first() {
+            Some(DataType::List(f)) if self.duck => Ok(f.data_type().clone()),
+            _ => Ok(DataType::Float64),
+        }
+    }
 
     /// Both sides become lists of one float type: `FLOAT` if either is (a query's vector, a list of
-    /// doubles, is cast once rather than every row of the column), else `DOUBLE`.
+    /// doubles, is cast once rather than every row of the column), else `DOUBLE`. DuckDB's form is a `DOUBLE`
+    /// where either side is one, as DuckDB binds it.
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
         let item = |t: &DataType| match t {
             DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => Some(f.data_type().clone()),
@@ -321,7 +338,8 @@ impl ScalarUDFImpl for Distance {
         let ok = |t: &DataType| t.is_numeric() || t.is_null();
         match items {
             [Some(x), Some(y)] if ok(&x) && ok(&y) => {
-                let of = if [&x, &y].contains(&&DataType::Float32) || [&x, &y].iter().all(|t| t.is_null()) { DataType::Float32 } else { DataType::Float64 };
+                let double = self.duck && [&x, &y].contains(&&DataType::Float64);
+                let of = if !double && [&x, &y].contains(&&DataType::Float32) || [&x, &y].iter().all(|t| t.is_null()) { DataType::Float32 } else { DataType::Float64 };
                 Ok(vec![vector(of.clone()), vector(of)])
             }
             _ => plan_err!("{}(a, b) takes two vectors (lists of numbers), not {a} and {b}", self.name),
@@ -335,13 +353,14 @@ impl ScalarUDFImpl for Distance {
             ColumnarValue::Scalar(s) => Ok((s.to_array_of_size(1)?, true)),
         }).collect::<Result<Vec<_>>>()?;
         let rows = if both { 1 } else { args.number_rows };
-        let out = match sides[0].0.data_type() {
-            DataType::List(f) if f.data_type() == &DataType::Float32 => over::<Float32Type>(self.name, &sides, rows, self.metric)?,
-            _ => over::<Float64Type>(self.name, &sides, rows, self.metric)?,
+        let (out, floats): (ArrayRef, bool) = match sides[0].0.data_type() {
+            DataType::List(f) if f.data_type() == &DataType::Float32 => (Arc::new(over::<Float32Type>(self.name, &sides, rows, self.metric, self.duck)?) as ArrayRef, true),
+            _ => (Arc::new(over::<Float64Type>(self.name, &sides, rows, self.metric, self.duck)?) as ArrayRef, false),
         };
+        let out = if self.duck && floats { datafusion::arrow::compute::cast(&out, &DataType::Float32)? } else { out };
         Ok(match both {
             true => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
-            false => ColumnarValue::Array(Arc::new(out)),
+            false => ColumnarValue::Array(out),
         })
     }
 }
@@ -349,8 +368,9 @@ impl ScalarUDFImpl for Distance {
 /// The metric for each row, straight from the lists' values (no copy of a vector); a side that is
 /// one vector for every row (a literal, a parameter) has its length worked out once. Vectors of
 /// two lengths are an error, as in DuckDB, pgvector and DataFusion: a NULL would hide the bug. A
-/// cosine of a vector with no length is NULL (it has no direction).
-fn over<T: ArrowPrimitiveType>(name: &str, sides: &[(ArrayRef, bool)], rows: usize, metric: Metric) -> Result<Float64Array>
+/// cosine of a vector with no length is NULL (it has no direction). DuckDB's (`duck`) is NaN there (0 / 0), NULL for two
+/// empty vectors, and its cosine is `x·y / √(|x|²|y|²)` kept within ±1, so a vector's with itself is 1 exactly.
+fn over<T: ArrowPrimitiveType>(name: &str, sides: &[(ArrayRef, bool)], rows: usize, metric: Metric, duck: bool) -> Result<Float64Array>
 where
     T::Native: Into<f64>,
 {
@@ -363,8 +383,8 @@ where
         let holes = values[s].nulls().is_some_and(|n| n.slice(from, to - from).null_count() > 0);
         (lists[s].is_valid(i) && !holes).then(|| &values[s].values()[from..to])
     };
-    let norm = |v: &[T::Native]| sum(v, v, |a, b| a * b).sqrt();
-    let once = [0, 1].map(|s| sides[s].1.then(|| vector(s, 0).map(norm)).flatten());
+    let squares = |v: &[T::Native]| sum(v, v, |a, b| a * b);
+    let once = [0, 1].map(|s| sides[s].1.then(|| vector(s, 0).map(squares)).flatten());
     let mut out = Float64Builder::with_capacity(rows);
     for i in 0..rows {
         let (Some(x), Some(y)) = (vector(0, i), vector(1, i)) else {
@@ -375,13 +395,19 @@ where
             return exec_err!("{name}: vectors of {} and {} numbers", x.len(), y.len());
         }
         let cosine = || {
-            match once[0].unwrap_or_else(|| norm(x)) * once[1].unwrap_or_else(|| norm(y)) {
-                0.0 => None,
-                n => Some(sum(x, y, |a, b| a * b) / n),
+            let [sx, sy] = [once[0].unwrap_or_else(|| squares(x)), once[1].unwrap_or_else(|| squares(y))];
+            match duck {
+                true if x.is_empty() => None,
+                true => Some((sum(x, y, |a, b| a * b) / (sx * sy).sqrt()).clamp(-1.0, 1.0)),
+                false => match sx.sqrt() * sy.sqrt() {
+                    0.0 => None,
+                    n => Some(sum(x, y, |a, b| a * b) / n),
+                },
             }
         };
         out.append_option(match metric {
             Metric::Dot => Some(sum(x, y, |a, b| a * b)),
+            Metric::NegDot => Some(-sum(x, y, |a, b| a * b)),
             Metric::L2 => Some(sum(x, y, |a, b| (a - b) * (a - b)).sqrt()),
             Metric::Cosine => cosine(),
             Metric::CosineDistance => cosine().map(|c| 1.0 - c),
