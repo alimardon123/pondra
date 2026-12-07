@@ -1070,21 +1070,26 @@ async fn steps(app: &App, sql: &str, who: Who) -> Result<Option<Vec<(String, Opt
     };
     let Some(parts) = parts else { return Ok(None) };
     for (part, _) in &parts {
-        match crate::write::parse(part) {
-            Some(Stmt::Invalid(why)) => bail!("{why}"),
-            Some(Stmt::Refused(code, why)) => return Err(crate::codes::coded(code, why)),
-            Some(stmt) => {
-                crate::rights::may_run(who.role, &stmt)?;
-                if let Stmt::Ddl(ds) = &stmt {
-                    for d in ds {
-                        crate::protect::check_ddl(&app.lake, d).await?;
-                    }
-                }
+        let stmt = one_part(part)?;
+        crate::rights::may_run(who.role, &stmt)?;
+        if let Stmt::Ddl(ds) = &stmt {
+            for d in ds {
+                crate::protect::check_ddl(&app.lake, d).await?;
             }
-            None => bail!("{part}: not taken as one statement: write it alone"),
         }
     }
     Ok(Some(parts))
+}
+
+/// One part of a statement taken apart (`steps`, `explained_drop`) as the statement it is: `write::parse`'s answer, with
+/// the code a refusal or a bad statement carries.
+fn one_part(part: &str) -> Result<Stmt> {
+    match crate::write::parse(part) {
+        Some(Stmt::Invalid(why)) => Err(crate::codes::coded("42601", why)),
+        Some(Stmt::Refused(code, why)) => Err(crate::codes::coded(code, why)),
+        Some(stmt) => Ok(stmt),
+        None => bail!("{part}: not taken as one statement: write it alone"),
+    }
 }
 
 /// The statement's first word, past leading comments (`text::first_word` gives the rest of the text).
@@ -1167,6 +1172,44 @@ async fn cascade_steps(lake: &Lake, sql: &str) -> Result<Option<Vec<(String, Opt
     let ifx = if if_exists { "IF EXISTS " } else { "" };
     out.push((format!("{drop} {ifx}{name}"), None));
     Ok(Some(out))
+}
+
+/// `EXPLAIN DROP … CASCADE` (M13b): the drops it would make, in their order (`cascade_steps`: the readers, deepest first,
+/// then the object), as EXPLAIN's two columns, `plan_type` "drop" and `plan` the statement (`explain_view::said`). It
+/// drops nothing. None for any other text (EXPLAIN ANALYZE DROP too: it would run it).
+pub async fn explained_drop(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option<String>> {
+    if !crate::explain::asked(sql) {
+        return Ok(None);
+    }
+    let rest = crate::text::first_word(&crate::text::first_word(sql)[7..]).trim_end().trim_end_matches(';').trim_end(); // (past EXPLAIN)
+    if !(verb(rest).eq_ignore_ascii_case("drop") && several(rest)) {
+        return Ok(None);
+    }
+    let Some(parts) = cascade_steps(lake, rest).await? else {
+        return Err(crate::codes::coded("0A000", "EXPLAIN DROP … CASCADE takes one table, view, materialized view or function of this lake"));
+    };
+    let (mut rows, mut object, mut hidden) = (vec![], String::new(), false);
+    for (part, _) in &parts {
+        if let Stmt::Ddl(ds) = one_part(part)? {
+            for d in &ds {
+                let (name, seen) = match d {
+                    Ddl::DropTable { name, .. } | Ddl::DropView { name, .. } => (name, match crate::ddl::local(lake, name) {
+                        Some(local) => scope.sees(crate::rights::Object::Table(&local)), // (each view's name, and the object's)
+                        None => scope.sees_named(name),
+                    }),
+                    Ddl::DropRoutine { name, .. } => (name, true), // (a function's is seen by anyone, as `depends_seen` says)
+                    _ => continue,
+                };
+                hidden |= !seen;
+                object = name.clone(); // (the object is the last part)
+            }
+        }
+        rows.push(("drop".to_string(), part.clone()));
+    }
+    if hidden {
+        return Err(crate::codes::coded("42501", format!("{object}: EXPLAIN DROP lists objects this role can't see")));
+    }
+    Ok(Some(crate::explain_view::said(&rows)))
 }
 
 /// The views that read or call `name` (`readers`: its labels, as `refusing_readers` or `callers` gives them), deepest first
