@@ -26,3 +26,22 @@ CREATE TABLE cm (a INT CONSTRAINT zz CHECK (a > 0), b INT CONSTRAINT aa CHECK (b
 
 statement error 23514 violates check constraint "aa"
 INSERT INTO cm VALUES (-1, -1)
+
+# A CHECK answers as a SELECT of its condition does (12-07 audit H3): SIMILAR TO matches the whole text, as Postgres's, and
+# a text cast to a number reads '0x1F' as 31.
+statement ok
+CREATE TABLE cs (code TEXT CHECK (code SIMILAR TO 'A%'), c TEXT CHECK (CAST(c AS INT) > 0))
+
+statement ok
+INSERT INTO cs VALUES ('AB', '0x1F')
+
+statement error 23514
+INSERT INTO cs VALUES ('xA%', '1')
+
+statement error 23514
+INSERT INTO cs VALUES ('AB', '-0x1F')
+
+query TT
+SELECT code, c FROM cs
+----
+AB 0x1F

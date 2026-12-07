@@ -37,7 +37,7 @@ sys.path.insert(0, HERE)
 import harness, slt_check
 
 FORMS = ("server", "cluster", "inprocess", "memory", "page")
-FIRST = 19  # the lake format a new lake starts at in every form: its versions told, with the formats before (`format::TOLD`)
+FIRST = 20  # the lake format a new lake starts at in every form: its versions told, with the formats before (`format::TOLD`)
 SQLSTATE = re.compile(r"^[0-9A-Z]{5}$")
 # DataFusion's own words for what it lacks: a refusal in them isn't yet one the form names (ADR-072 §6)
 DATAFUSION = re.compile(r"This feature is not implemented|not supported|Unsupported|SQL error|syntax error: |Schema error|Error during planning|Inconsistent data length|Placeholder")  # (`syntax error: …`: the parser's own words, `codes::parser_said`)
@@ -210,7 +210,7 @@ def run_file(name, form, path, refusal):
 
 
 def new_lake_format(name, form):
-    """A new lake starts at format 19 (its versions told) in every form that answers /stats, as a server's does:
+    """A new lake starts at format 20 (its versions told) in every form that answers /stats, as a server's does:
     the failure, or None. (A page answers no /stats; it makes its lake as a node does, `format::raise`.)"""
     form.open()
     try:

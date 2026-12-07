@@ -85,7 +85,7 @@ Turning a format off deletes its metadata, so nobody reads a stale copy.
 | `files/` | whatever was put there (notebooks, SQL and Python files, data files, images, PDFs, models) | anyone | the one part that changes in place: a file is replaced only by its version (`If-Match`), never blind, so it is never cached (ADR-034) |
 | `data/<table>/_manifests/` | zstd JSON: manifests (a list of `DataFile`s) and manifest lists (each manifest's path, files, rows, bytes, column ranges) | Pondra | immutable; a replaced list and merged manifests go to the table's garbage, deleted after `--retain-secs` |
 | `data/<table>/_delta_log/` | Delta Lake protocol 1/2: JSON commits, Parquet checkpoints; each commit's `commitInfo` carries `pondra`: the version of ours it published (`c`), the Delta table id, the table's `made`, its schema's hash, its protocol, whether it has deletion vectors (the next commit is worked out from it and the table's record) | Delta readers | append-only; `_last_checkpoint` rewritten; last 100 versions kept |
-| `data/<table>/metadata/` | Iceberg v2: metadata JSON, Avro manifest lists and manifests — one manifest per Pondra manifest, written once and named by every later snapshot. Built from the catalog's record (step 14e, lake format 17): a version's number (`v<c>`) is the commit that made it, its sequence number and its snapshot id too, unless another engine's commit named it (then its snapshot id is that engine's, kept in the record from lake format 19, as is how each version changed the table: a compaction is `replace`); its lists, manifests and the metadata a REST load reads are named `d-…` for what they hold and put once. With `PONDRA_ICEBERG_FILES=asked`, nothing is written until a client of the REST catalog loads the version. A keyed table's versions, and those a table published before lake format 17, are numbered from 1 by its `i/` state (`snap-<N>-<uuid>.avro`, `<uuid>-m0.avro`) | Iceberg readers | append-only; `version-hint.text` rewritten; last 100 snapshots kept. An outside writer's own manifest list and manifests land here too, and go with the table's replaced files after `--retain-secs` |
+| `data/<table>/metadata/` | Iceberg v2: metadata JSON, Avro manifest lists and manifests — one manifest per Pondra manifest, written once and named by every later snapshot. Built from the catalog's record (step 14e, lake format 17): a version's number (`v<c>`) is the commit that made it, its sequence number and its snapshot id too, unless another engine's commit named it (then its snapshot id is that engine's, kept in the record from lake format 20, as is how each version changed the table: a compaction is `replace`); its lists, manifests and the metadata a REST load reads are named `d-…` for what they hold and put once. With `PONDRA_ICEBERG_FILES=asked`, nothing is written until a client of the REST catalog loads the version. A keyed table's versions, and those a table published before lake format 17, are numbered from 1 by its `i/` state (`snap-<N>-<uuid>.avro`, `<uuid>-m0.avro`) | Iceberg readers | append-only; `version-hint.text` rewritten; last 100 snapshots kept. An outside writer's own manifest list and manifests land here too, and go with the table's replaced files after `--retain-secs` |
 | `data/<table>/data/` | Parquet: an outside writer's files for its append (Iceberg's default data folder), recorded as the table's where they are (a table entry's file with `lineage`: its first row id, the commit that recorded it and its time, which give its rows' system columns: ADR-029) | the writer, then the table's readers | as the table's own files: replaced by merges, deleted after `--retain-secs`. Copied and deleted instead when views or tasks follow the table or it has a renamed or dropped column; a commit that never came, after a day (orphans) |
 
 Not in the lake, on each node:
@@ -204,10 +204,16 @@ The same on local disk and on object storage:
 - **Iceberg scans planned on the server** (step 14c): a client that plans on the server is answered from the
   catalog's record of the table's files, pruned by its filter, in pages of 10,000; each node keeps the files of
   the versions it planned, a version its stamps tell read from the record alone (no Iceberg object made or read for
-  it). Measured with 100,000 files and 1,000 versions (`tools/plan_bench.py`, 12-06, the table published from its
-  record): the whole plan, 11 pages, in 0.50 s warm and 0.92 s on a restarted node, where PyIceberg 0.12 reading
-  the written manifests itself takes 2.07 s; a filtered plan (5 files) in 2.0 ms. PyIceberg planning on the server
-  takes 2.3 s end to end, most of it its own parsing of the 101,010 tasks.
+  it). Measured with 100,000 files and 1,000 versions (`tools/plan_bench.py --iceberg-files unpublished`, 12-07,
+  the table served from its record, local disk): the whole plan, 11 pages, in 0.57 s warm and 0.85 s on a
+  restarted node, where PyIceberg 0.12 reading the manifests itself takes 1.88 s; a filtered plan (5 files) in
+  2.8 ms. Our own planner on the same table (`EXPLAIN SELECT *`) takes 1.5 s warm and 1.7 s cold. PyIceberg
+  planning on the server takes 2.3 s end to end, most of it its own parsing of the 101,000 tasks. A commit writes
+  nothing (0 objects a version). A client that plans itself (DuckDB, Spark, Trino) loads the table: the first load
+  of a version writes its manifest lists, manifests and metadata once (226 objects, 14.9 MB here), in 0.78 s; a
+  load after a restart finds them there and writes none, in 0.63 s; a warm one takes 2 ms. On S3-compatible storage
+  with R2's latency (`tools/sim_r2.py`, 100 versions), plans take 0.49 s warm and 1.13 s cold, filtered 2.5 ms; a
+  first load 5.8 s, one after a restart 1.0 s.
 
 **Deleted rows are positions** (round 28, ADR-029 §4). A file's record lists the Iceberg
 position-delete files that name it (`deletes`: Parquet files of `file_path` and `pos`, Pondra's own

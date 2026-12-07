@@ -54,9 +54,11 @@ use std::time::Duration;
 /// from before drops when it writes the entry again, so a version of the table told from them would be wrong (`STAMPS`).
 /// 18: a materialized view kept by key, each key's newest row (`Rerun::newest`, M10a), or its versions (`Rerun::versions`,
 /// scd 0 and 2, M10b), which a node from before runs as a plain rerun, diffing the closed versions away (`KEYED`).
-/// 19: how each version changed its table and whose it is, in its record (`TableMeta::moved`, `took`, `named`, `logged`:
+/// 19: a table's checks that keep (EXPECT) or leave out (ON VIOLATION DROP ROW) a row (`TableMeta::expect`, step 9 Q1a),
+/// which a node from before writes past, and whose findings an older leader would refuse forever (`RULES`).
+/// 20: how each version changed its table and whose it is, in its record (`TableMeta::moved`, `took`, `named`, `logged`:
 /// step 14e-3), which a node from before drops when it writes the entry again (`TOLD`, 12-07 audit M3).
-pub const FORMAT: u32 = 19;
+pub const FORMAT: u32 = 20;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -125,6 +127,11 @@ pub const STAMPS: u32 = 17;
 /// and 2, M10b), which a node from before runs as a plain rerun, diffing the closed versions away; moves only by `require`.
 pub const KEYED: u32 = 18;
 
+/// A table's checks that keep (EXPECT) or leave out (ON VIOLATION DROP ROW) a row (`TableMeta::expect`, step 9 Q1a), which a
+/// node from before would write past, and the counts and rows their writes commit with, which an older leader can't place;
+/// moves only by `require`, as its first such check is made.
+pub const RULES: u32 = 19;
+
 /// The format whose tables' records say how each version changed the table and whose it is (`stamps::stamp`): a compaction
 /// (`TableMeta::moved`, Iceberg's `replace`, Delta's `dataChange: false`), rows taken out (`took`), another engine's own id
 /// for the version it made (`named`) and the version's place in the log (`logged`), from which Iceberg and Delta readers
@@ -132,7 +139,7 @@ pub const KEYED: u32 = 18;
 /// an entry again, so an incremental reader would take a compaction's rewritten rows for new ones and an engine wouldn't
 /// find the snapshot it made (12-07 audit M3). A lake moves to it by itself, as to `STAMPS`, and only then are they
 /// written: below it each version reads as an append or an overwrite, numbered by its commit.
-pub const TOLD: u32 = 19;
+pub const TOLD: u32 = 20;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
