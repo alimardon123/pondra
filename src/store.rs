@@ -1042,6 +1042,20 @@ pub struct TableMeta {
 
 
 impl TableMeta {
+    /// Does a definition (`spec`, as `write::create_spec` writes it) declare the checks this table has: the ones that fail a write by
+    /// their conditions (a check given no name is named as Postgres names it, which tables made before named `{table}_check`),
+    /// the ones that keep or leave out a row by condition and what they do.
+    pub fn same_checks(&self, spec: &serde_json::Value) -> bool {
+        let checks: Vec<(String, String)> = serde_json::from_value(spec["checks"].clone()).unwrap_or_default();
+        let expect: Vec<crate::table_record::Expect> = serde_json::from_value(spec["expect"].clone()).unwrap_or_default();
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        let rules = |e: &[crate::table_record::Expect]| sorted(e.iter().map(|e| format!("{} {}", e.on.word(), e.check)).collect());
+        sorted(checks.into_iter().map(|(_, c)| c).collect()) == sorted(self.checks.iter().map(|(_, c)| c.clone()).collect()) && rules(&expect) == rules(&self.expect)
+    }
+
     /// The changes whose old rows are out of the table's files: reads skip their `{t}$deleted` rows.
     pub fn purged(&self) -> u64 { self.purges.last().map_or(0, |p| p.0) }
     /// The log's last commit before the table was made: a segment at or below it that holds rows under this name holds
