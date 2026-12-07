@@ -162,6 +162,9 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `SUMMARIZE t`, `SUMMARIZE SELECT …` | a row per column: its type, min and max, distinct values about, mean, spread, quartiles, count and NULLs |
 | `FROM t USING SAMPLE 10%` (or `n ROWS`), `FROM t TABLESAMPLE 10%`, `FROM t TABLESAMPLE (10)` (or `(n ROWS)`) | a sample: each row kept on its own, or `n` of them |
 | `1_000_000`, `s ^@ 'ab'`, `x IN [1, 2]`, `s GLOB 'p*'` | DuckDB's: a number with its digits grouped, `starts_with(s, 'ab')`, whether the list holds x (NULL for a NULL x), and a glob (`*` any run, `?` one character, `[…]` a class, `[!…]` not one of them; case counts) |
+| `0x1F`, `0o17`, `0b101`, `0xFF_FF`, `CAST('0x1F' AS INT)` | Postgres 16's: a whole number in hexadecimal, octal or binary (31, 15, 5, 65535). A text cast to an integer reads them, and `'1_000'`, too; `X'1F'` is still bytes |
+| `div(7.5, 2)` | Postgres's: the whole quotient, cut toward zero, as a `NUMERIC` (3); a `DOUBLE` is refused, `trunc(a / b)` says it |
+| `upper('straße')`, `lower('ΑΣ')`, `initcap(s)` | each letter mapped on its own, as Postgres maps it: `STRAßE`, `ασ` (a letter never becomes two; DuckDB's `upper` writes `ẞ`). Spark SQL's door keeps Java's, `STRASSE` |
 | `EXPLAIN SELECT …`, `EXPLAIN ANALYZE SELECT …` | the estimated plan, each step with the rows it expects (`expected_rows`), and whether it would spread over the nodes; run, the actual plan: each step's rows (`output_rows`) and time beside what it expected, and, run on one node, a `Bucket requests` row: the requests it made of the lake's bucket (reads, lists, writes, deletes) |
 | `DESCRIBE t`, `SHOW TABLES`, `SHOW ALL TABLES`, `SHOW COLUMNS FROM t` | what the lake holds: SHOW TABLES the current schema's tables and views and the session's temporary ones, SHOW ALL TABLES every schema's with their columns |
 | `SHOW VIEWS`, `SHOW MATERIALIZED VIEWS [LIKE 'p%']`, `SELECT … FROM pondra.tables` | each table and view with its kind (see [system tables](/pondra/sql/system-tables/#tables-and-views)) |
@@ -261,6 +264,7 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `substring('abcdef', -1, 3)` | `'a'`: the positions before the text count | `'f'`: from the end | `'a'`, Postgres's |
 | `split_part(s, ',', 0)` | refused | `''` | refused (`22023`), Postgres's |
 | `x SIMILAR TO 'a%'` | the whole text against SQL's pattern (`%`, `_`, `.` literal) | a regular expression | Postgres's |
+| `upper('straße')` | `'STRAßE'`: `ß` has no capital of its own | `'STRAẞE'`, the capital `ẞ` | Postgres's. Each letter maps on its own in all three (`lower('İ')` is `'i'`); Spark SQL's door keeps Java's `'STRASSE'` |
 | `CAST('on' AS BOOLEAN)`, `CAST(' true ' AS BOOLEAN)` | true | refused | true, Postgres's |
 | `TRUE \|\| FALSE`, `1 \|\| 2` | refused | `'truefalse'`, `'12'` | DuckDB's: each side's text, joined |
 | `x / 0.0`, `ln(0.0)`, `sqrt(-1.0)`, `power(-8, 1.0 / 3)` of `DOUBLE`s | refused | `inf`, `-inf`, `NaN` | DuckDB's. A whole number or a `DECIMAL` over zero is refused (`22012`), as Postgres refuses it: DuckDB's `/` of them is a `DOUBLE`'s |
