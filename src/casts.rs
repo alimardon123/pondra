@@ -27,7 +27,7 @@
 use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveArray, StringArray, StringBuilder};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
-use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Float32Type, Float64Type};
+use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Float32Type, Float64Type, TimeUnit};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
@@ -853,12 +853,14 @@ impl AnalyzerRule for TextCasts {
         "pondra_text_casts"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        // (a session in UTC keeps Arrow's cast: a zoned timestamp's clock is UTC's already; another zone's is `zones`' clock)
+        let wall = (!crate::zones::is_utc(config.execution.time_zone.as_deref())).then(|| crate::zones::udf(config));
         plan.transform_up_with_subqueries(|plan| {
             // (most plans cast nothing to text: their inputs' schemas aren't merged for nothing)
             let mut any = false;
             plan.apply_expressions(|e| {
-                any = e.exists(|e| Ok(to_text(e) || self.0.iter().any(|r| (r.takes)(e))))?;
+                any = e.exists(|e| Ok(to_text(e) || (wall.is_some() && to_local(e)) || self.0.iter().any(|r| (r.takes)(e))))?;
                 Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
             })?;
             if !any {
@@ -868,12 +870,40 @@ impl AnalyzerRule for TextCasts {
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
             plan.map_expressions(|e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| self.0.iter().try_fold(leafed(e, &schema)?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))?;
+                let e = e.transform_up(|e| {
+                    let e = match &wall {
+                        Some(w) => wall_cast(e, &schema, w)?,
+                        None => Transformed::no(e),
+                    };
+                    self.0.iter().try_fold(e.transform_data(|e| leafed(e, &schema))?, |e, r| e.transform_data(|e| (r.read)(e, &schema)))
+                })?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })
         .data()
     }
+}
+
+/// A cast of a zoned timestamp to a plain TIMESTAMP as a cast of `pondra_at_time_zone(x)` (`zones::udf` for the session's zone):
+/// the wall clock in the session's zone, as Postgres gives it. A cast to microseconds needs no cast after the function.
+fn wall_cast(e: Expr, schema: &DFSchema, wall: &ScalarUDF) -> Result<Transformed<Expr>> {
+    let plain = match &e {
+        Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => match field.data_type() {
+            DataType::Timestamp(unit, None) if expr.get_type(schema).is_ok_and(|t| matches!(t, DataType::Timestamp(_, Some(_)))) => Some((expr.as_ref().clone(), *unit)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some((value, unit)) = plain else { return Ok(Transformed::no(e)) };
+    let clock = wall.call(vec![value]);
+    if unit == TimeUnit::Microsecond {
+        return Ok(Transformed::yes(clock));
+    }
+    Ok(Transformed::yes(match e {
+        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(Box::new(clock), c.field)),
+        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(Box::new(clock), c.field)),
+        e => e,
+    }))
 }
 
 /// A cast to text of a timestamp, a time, a float or an interval as a cast of its `pondra_leaf_text`.
