@@ -800,9 +800,9 @@ pub async fn functions(lake: &Lake, ctx: &datafusion::prelude::SessionContext, c
             true => part,
             false => Arc::new(part.set(&set)),
         };
-        // (its file reads are its caller's: the query runs on this node alone, `routines::pinned`, whose request's scope
-        // this is; a node running another's share of a query reads as itself, and never calls these)
-        let part = call::Caller::of(lake, part, r, crate::rights::scope());
+        // (its file reads are its caller's: the query runs on this node alone, `routines::pinned`, in a session whose scope is
+        // its caller's, `Scope::onto`; a node running another's share of a query reads as itself, and never calls these)
+        let part = call::Caller::of(lake, part, r, crate::rights::Scope::of_session(ctx.state_ref().read().config()));
         for f in &part.functions {
             if f.is_table() {
                 ctx.register_udtf(&f.name, Arc::new(TableCall { part: part.clone(), function: f.clone() }));
