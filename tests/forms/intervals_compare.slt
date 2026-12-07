@@ -1,0 +1,29 @@
+# Interval comparisons by span (intervals.rs's IntervalSpans), each answered as Postgres 16 answers it (DuckDB agrees): a month
+# is 30 days and a day is 24 hours, so '1 day' = '24 hours' and '1 month' = '30 days'. Each comparison form compares spans.
+
+query BBBBBBBBBBBB
+SELECT INTERVAL '1 day' = INTERVAL '24 hours', INTERVAL '1 day' < INTERVAL '25 hours', INTERVAL '1 month' = INTERVAL '30 days', INTERVAL '1 month' > INTERVAL '29 days', INTERVAL '24 hours' BETWEEN INTERVAL '1 day' AND INTERVAL '2 days', INTERVAL '1 day' IN (INTERVAL '24 hours'), INTERVAL '1 day' IS NOT DISTINCT FROM INTERVAL '24 hours', INTERVAL '1 day' <> INTERVAL '24 hours', INTERVAL '1 day' <= INTERVAL '24 hours', INTERVAL '1 day' >= INTERVAL '25 hours', INTERVAL '1 day' IS DISTINCT FROM INTERVAL '24 hours', INTERVAL '29 days' < INTERVAL '1 month'
+----
+true true true true true true true false true false false true
+
+# ORDER BY sorts by span: '24 hours' (1 day), '1 day 1 hour', '29 days', '1 month' (30 days), '31 days', then NULL last
+query T
+SELECT l FROM (VALUES (INTERVAL '1 month', 'a'), (INTERVAL '29 days', 'b'), (INTERVAL '31 days', 'c'), (INTERVAL '24 hours', 'd'), (INTERVAL '1 day 1 hour', 'e'), (CAST(NULL AS INTERVAL), 'f')) v(i, l) ORDER BY i ASC NULLS LAST
+----
+d
+e
+b
+a
+c
+f
+
+# The same keys descending, NULL first
+query T
+SELECT l FROM (VALUES (INTERVAL '1 month', 'a'), (INTERVAL '29 days', 'b'), (INTERVAL '31 days', 'c'), (INTERVAL '24 hours', 'd'), (INTERVAL '1 day 1 hour', 'e'), (CAST(NULL AS INTERVAL), 'f')) v(i, l) ORDER BY i DESC NULLS FIRST
+----
+f
+c
+a
+b
+e
+d
