@@ -104,6 +104,14 @@ CALL git_checkout('sales', branch => 'discounts');
 A switch to a branch that exists is refused while the folder has changes not committed, and names the
 files.
 
+A branch comes with its own database, as [`pondra branch`](/pondra/guides/environments/#branches-and-environments-on-a-team) makes one: when the
+folder is a project's (it holds a `pondra.toml`), the checkout of `discounts` first runs `CREATE DATABASE IF
+NOT EXISTS discounts CLONE prod`, as you, so your rights decide. The database is made from `[env.dev]`'s
+`clone`, else `prod`, with no file copied, and the answer names it (`"database": "discounts"`). A branch's name
+becomes a database's the same way: `feature/x` is `feature_x`. Git's main line, `prod` and the environments
+`pondra.toml` declares get no database: an apply changes theirs. A database that can't be made (no such
+`clone`, or no right to clone it) refuses the checkout, and nothing moves.
+
 ## Pull requests
 
 `git_pull_request` opens a pull request from the folder's branch into the repository's default branch. Name
@@ -117,7 +125,8 @@ CALL git_pull_request('sales', title => 'Discounts by channel');
 
 - `git_status` reads a folder, so any reader may call it.
 - `git_checkout`, `git_commit`, `git_pull` and `git_pull_request` write the workspace's files, so they need
-  a write token (or a user with the right to write).
+  a write token (or a user with the right to write). A branch's database is made with the caller's own
+  rights, as their `CREATE DATABASE … CLONE` would be.
 - A token goes only to a repository its `SCOPE` covers, over https (or to this machine), and only for those
   with `USAGE` on the secret. It is never used to read files. Any of these procedures takes
   `secret => 'name'` when more than one secret covers a repository.
