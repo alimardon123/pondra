@@ -8,6 +8,7 @@
 //! A list, a struct or a map cast to text is written as DuckDB writes it (`nested_text`): `[1, NULL]`, `{'a': 1, 'b': x}`,
 //! `{k=1}`. Arrow writes a list's NULL as nothing, and refuses a struct and a map. A map's literal key in `m[k]` is cast to
 //! the map's key type (`keyed`), as DuckDB reads `m[1]` of a `MAP(INT, …)`.
+//! A text cast to an integer reads `0x1F`, `0o17`, `0b101` and `1_000` as Postgres reads them (`radix::read`).
 //!
 //! A timestamp or a time cast to text is written as DuckDB 2.0 writes it (`stamp_text`, `pondra_stamp_text`): a space between
 //! its date and its time (`2024-01-02 03:04:05`), a fraction with only its digits (`.5`, where Arrow writes `.500`), and a
@@ -668,7 +669,7 @@ impl AnalyzerRule for Rounds {
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
             plan.map_expressions(|e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema)))?;
+                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema)))?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })
