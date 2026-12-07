@@ -1,5 +1,6 @@
 # pondra.depends: one row per edge the records keep, as a query reads it (`ddl::edges`, node.rs's
-# the_depends_table_says_what_the_records_say): a view and an index over t, and the kind and reader kind each names.
+# the_depends_table_says_what_the_records_say): a view and an index over t, a task that runs AFTER a task, and a task whose
+# INSERT … SELECT reads one table and writes another (`writes`), and the kind and reader kind each names.
 statement ok
 CREATE TABLE dep_t (x BIGINT)
 
@@ -9,8 +10,25 @@ CREATE VIEW dep_v AS SELECT * FROM dep_t
 statement ok
 CREATE INDEX dep_ix ON dep_t (x)
 
+statement ok
+CREATE TABLE dep_out (x BIGINT)
+
+statement ok
+CREATE TASK dep_up SCHEDULE '1 hour' AS SELECT count(*) FROM dep_t
+
+statement ok
+CREATE TASK dep_down AFTER dep_up AS SELECT count(*) FROM dep_t
+
+statement ok
+CREATE TASK dep_load SCHEDULE '1 hour' AS INSERT INTO dep_out SELECT x FROM dep_t
+
 query TTTTT
 SELECT name, kind, reader, reader_kind, how FROM pondra.depends ORDER BY reader_kind, reader, how
 ----
 dep_t table dep_ix index indexes
+dep_up task dep_down task after
+dep_t table dep_down task reads
+dep_t table dep_load task reads
+dep_out table dep_load task writes
+dep_t table dep_up task reads
 dep_t table dep_v view reads

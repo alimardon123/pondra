@@ -1,0 +1,31 @@
+# EXPLAIN DROP … CASCADE (M13b): the drops the DROP would make, deepest first and the object last, and none made. A table a
+# view reads, read by a materialized view (the names quoted as the DROP's own text quotes them); a schema's CASCADE is not
+# taken apart, so 0A000 (routines.rs, explained_drop).
+statement ok
+CREATE TABLE ed_t (x BIGINT)
+
+statement ok
+CREATE VIEW ed_pv AS SELECT * FROM ed_t
+
+statement ok
+CREATE MATERIALIZED VIEW ed_mv AS SELECT x, count(*) AS n FROM ed_pv GROUP BY x
+
+query TT
+EXPLAIN DROP TABLE ed_t CASCADE
+----
+drop DROP MATERIALIZED VIEW "ed_mv"
+drop DROP VIEW "ed_pv"
+drop DROP TABLE ed_t
+
+query I
+SELECT count(*) FROM ed_t
+----
+0
+
+query I
+SELECT count(*) FROM ed_pv
+----
+0
+
+statement error 0A000
+EXPLAIN DROP SCHEMA ed_s CASCADE

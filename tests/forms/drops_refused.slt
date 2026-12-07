@@ -37,7 +37,7 @@ DROP MATERIALIZED VIEW dr_mv
 statement error 2BP01 dr_m is called by view dr_c
 DROP FUNCTION dr_m
 
-statement error 2BP01 task dr_y runs after dr_x
+statement error 2BP01 dr_x is waited for by task dr_y: drop them first
 DROP TASK dr_x
 
 statement error 2BP01 dr_t is read by materialized view dr_mv, view dr_v

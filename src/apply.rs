@@ -1024,7 +1024,7 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
     }
     let names = |v: &mut dyn Iterator<Item = &String>| v.cloned().collect::<Vec<_>>().join(", ");
     // (ALTER TABLE … RENAME, DROP and ALTER COLUMN are refused while views read the table: a
-    // migration drops them first, and the apply makes them again after it)
+    // migration drops them first, and the apply makes them again after it; a widening only while a view names its column)
     let readers = crate::ddl::refusing_readers(lake, &d.name).await?;
     let first = if readers.is_empty() { String::new() } else { format!(", after dropping what reads it ({}): the apply makes them again", readers.join(", ")) };
     ensure!(declared.len() >= have.len() && have.iter().zip(&declared).all(|((a, _), (b, ..))| a == b),
@@ -1035,7 +1035,9 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
         if old != new {
             let widens = crate::ddl::widens(&crate::answer::dtype(old)?, &crate::answer::dtype(new)?);
             ensure!(widens, "{c} is {} here and {written} in the project: a type only widens in place; a migration can copy it into a new column", sql_type(old));
-            ensure!(readers.is_empty(), "{c} widens to {written}: a migration's (ALTER TABLE {} ALTER COLUMN {} TYPE {written}{first})", quoted(&d.name), ident(c));
+            let held = crate::ddl::column_readers(lake, &d.name, &[c.as_str()]).await?;
+            let held_by = if held.is_empty() { String::new() } else { format!(", after dropping what reads it ({}): the apply makes them again", held.join(", ")) };
+            ensure!(held.is_empty(), "{c} widens to {written}: a migration's (ALTER TABLE {} ALTER COLUMN {} TYPE {written}{held_by})", quoted(&d.name), ident(c));
             sql.push(format!("ALTER TABLE {} ALTER COLUMN {} TYPE {written}", quoted(&d.name), ident(c)));
         }
     }
