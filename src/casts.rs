@@ -820,10 +820,33 @@ fn plan_schema(plan: &LogicalPlan) -> Result<DFSchema> {
     Ok(schema)
 }
 
-/// A timestamp, a time, a float or an interval cast to text as `pondra_leaf_text` (`leaf_texts`). It runs before type coercion, so only the casts
-/// a query writes are rewritten: a cast coercion adds (`'x' || ts`) is left as Arrow writes it.
+/// A cast an extension reads its own way in `TextCasts`' walk: whether a cast is one it reads, and the cast as it reads it
+/// (`pg_bytea`: a text cast to a bytea, Postgres's form or DuckDB's).
+#[derive(Clone, Copy)]
+pub struct CastReader {
+    pub takes: fn(&Expr) -> bool,
+    pub read: fn(Expr, &DFSchema) -> Result<Transformed<Expr>>,
+}
+
+impl std::fmt::Debug for CastReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CastReader")
+    }
+}
+
+/// The cast readers extensions add (the registry's section), each run in `TextCasts`' walk.
+#[derive(Default)]
+pub struct CastReaders(pub Vec<CastReader>);
+
+impl crate::registry::Section for CastReaders {
+    const NAME: &'static str = "cast readers";
+}
+
+/// A timestamp, a time, a float or an interval cast to text as `pondra_leaf_text` (`leaf_texts`), and the casts the
+/// extensions' readers take as they read them. It runs before type coercion, so only the casts a query writes are
+/// rewritten: a cast coercion adds (`'x' || ts`) is left as Arrow writes it.
 #[derive(Debug)]
-pub struct TextCasts;
+pub struct TextCasts(pub Vec<CastReader>);
 
 impl AnalyzerRule for TextCasts {
     fn name(&self) -> &str {
@@ -835,7 +858,7 @@ impl AnalyzerRule for TextCasts {
             // (most plans cast nothing to text: their inputs' schemas aren't merged for nothing)
             let mut any = false;
             plan.apply_expressions(|e| {
-                any = e.exists(|e| Ok(to_text(e) || crate::pg_bytea::to_bytes(e)))?;
+                any = e.exists(|e| Ok(to_text(e) || self.0.iter().any(|r| (r.takes)(e))))?;
                 Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
             })?;
             if !any {
@@ -845,7 +868,7 @@ impl AnalyzerRule for TextCasts {
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
             plan.map_expressions(|e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| leafed(e, &schema)?.transform_data(|e| crate::pg_bytea::read(e, &schema)))?;
+                let e = e.transform_up(|e| self.0.iter().try_fold(leafed(e, &schema)?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })

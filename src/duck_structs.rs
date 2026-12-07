@@ -34,6 +34,10 @@ pub fn register(ctx: &SessionContext) {
     let make = ctx.udf("make_array").expect("DataFusion's make_array");
     ctx.register_udf((*make).clone().with_aliases(["array_value"]));
     ctx.register_udf(ScalarUDF::new_from_impl(ListZip(variadic())).with_aliases(["array_zip"]));
+    // (DataFusion's arrays_zip, whose alias list_zip is ListZip's now, under its own name alone: a session rebuilt from this one
+    // registers each function under its aliases again, in no set order, and would give list_zip back to it)
+    let zip = ctx.udf("arrays_zip").expect("DataFusion's arrays_zip");
+    ctx.register_udf(crate::duck_lists::alone(zip, "arrays_zip"));
 }
 
 fn refused(code: &'static str, why: String) -> DataFusionError { crate::codes::for_datafusion(crate::codes::coded(code, why)) }

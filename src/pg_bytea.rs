@@ -354,9 +354,9 @@ pub(crate) fn to_bytes(e: &Expr) -> bool {
 }
 
 /// A cast (or TRY_CAST) of a text to a bytea as a cast of its `pondra_bytea_text`, so a column's text is read as a
-/// literal's is (`friendly`), Postgres's form and DuckDB's where Postgres refuses it. In `casts::StampCasts`'s walk,
-/// before type coercion: a cast coercion adds (a text given to a function of bytes) keeps the text's own bytes, as
-/// DuckDB's do there.
+/// literal's is (`friendly`), Postgres's form and DuckDB's where Postgres refuses it. In `casts::TextCasts`' walk (the
+/// postgres extension's `casts::CastReader`), before type coercion: a cast coercion adds (a text given to a function of
+/// bytes) keeps the text's own bytes, as DuckDB's do there.
 pub(crate) fn read(e: Expr, schema: &DFSchema) -> DfResult<Transformed<Expr>> {
     let value = match &e {
         Expr::Cast(c) if to_bytes(&e) => c.expr.as_ref(),
