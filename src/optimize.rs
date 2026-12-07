@@ -110,6 +110,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     if ordered {
         rules.insert(at, Arc::new(OuterLast)); // (the inner joins it gathers are the order's to choose)
     }
+    rules.insert(at, Arc::new(NullsDropped)); // (first: the joins it makes inner are the order's too)
     let grouped = rules.iter().position(|r| r.name() == "group_only_joined").map_or(rules.len(), |i| i + 1);
     rules.insert(grouped, Arc::new(crate::eager::Eager)); // (after the join order: it groups the big table first)
     let marked = rules.iter().position(|r| r.name() == "decorrelate_predicate_subquery").map_or(0, |i| i + 1);
@@ -157,11 +158,15 @@ pub fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     rules.insert(0, Arc::new(crate::type_names::SqlNames)); // (first of all: DESCRIBE's rows and information_schema's types by their SQL names)
     let at = rules.iter().position(|r| r.name() == "type_coercion").map_or(0, |i| i.saturating_sub(1)); // (before Quotients, which is just before type coercion)
     rules.insert(at, Arc::new(crate::column_types::sql::Casts)); // (before type coercion: a cast to INET, a string beside one in IN or BETWEEN)
+    rules.insert(at, Arc::new(crate::similar_to::SimilarTo)); // (before type coercion, which types regexp_like's text and pattern as any text)
+    rules.insert(at, Arc::new(crate::casts::StampCasts)); // (before type coercion: a timestamp cast to text is written as DuckDB writes it, the casts a query writes only)
     let at = rules.iter().position(|r| r.name() == "type_coercion").map_or(rules.len(), |i| i + 1);
     for rule in crate::registry::get().section::<Analyzers>().0.iter().rev() {
         rules.insert(at, rule.clone()); // (just after type coercion, in the order they were added: what reads the casts it makes)
     }
     rules.push(Arc::new(crate::casts::Rounds)); // (after type coercion: the casts it adds round too)
+    rules.push(Arc::new(crate::intervals::IntervalSpans)); // (after type coercion: both sides of an interval comparison are one interval type)
+    rules.push(Arc::new(crate::zeros_in::ZeroSorts)); // (after type coercion: a float sort key's -0.0 is 0.0)
     rules.push(Arc::new(Runnable)); // (after type coercion: a function's simplifier reads its arguments' types)
     rules.push(Arc::new(FoldedCasts)); // (after type coercion, whose casts it folds)
     rules
@@ -282,7 +287,7 @@ impl datafusion::common::tree_node::TreeNodeRewriter for Folding {
 
 /// Whether the analyzer's rules may answer `e`, an expression over `schema`, otherwise than planning it alone does
 /// (`create_physical_expr`, which coerces types as the analyzer's type coercion does): a cast (`casts::Rounds` rounds one to
-/// an integer), a float or a decimal among its columns and literals (`FloatsWin`, `WholeLiterals`, `divide::Quotients`), or anything whose type
+/// an integer, `casts::StampCasts` writes a timestamp's text), a float or a decimal among its columns and literals (`FloatsWin`, `WholeLiterals`, `divide::Quotients`), or anything whose type
 /// comes from elsewhere (a function, a parameter, a subquery). An expression of none of these, `n + 1` over an integer or
 /// `excluded.v` over text, skips the analyzer (`rules::fit::evaluate_in`). A rule that rewrites anything else says so here.
 pub fn analyzed_alone(e: &Expr, schema: &DFSchema) -> bool {
@@ -373,6 +378,43 @@ impl AnalyzerRule for WholeLiterals {
         })
         .data()
     }
+}
+
+/// A rule's step over plan nodes, as the shared walks below take it.
+pub(crate) type PlanStep<'a> = dyn FnMut(LogicalPlan) -> Result<Transformed<LogicalPlan>> + 'a;
+/// A rule's step over expressions, as the shared walks below take it.
+pub(crate) type ExprStep<'a> = dyn FnMut(Expr) -> Result<Transformed<Expr>> + 'a;
+
+/// `plan` rewritten bottom-up by `f`, each subquery's plan too. This and the walks below are built once for every rule
+/// that calls them: a rule that hands DataFusion's walk its own closure builds the whole generic walk again (three
+/// analyzer rules that did cost the page's module 311 KB, 12-06).
+pub(crate) fn plans_up(plan: LogicalPlan, f: &mut PlanStep) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(f).data()
+}
+
+/// Each of `plan`'s own expressions (not its inputs') given to `f`.
+pub(crate) fn exprs_mapped(plan: LogicalPlan, f: &mut ExprStep) -> Result<Transformed<LogicalPlan>> {
+    plan.map_expressions(f)
+}
+
+/// `e` rewritten bottom-up by `f`.
+pub(crate) fn expr_up(e: Expr, f: &mut ExprStep) -> Result<Transformed<Expr>> {
+    e.transform_up(f)
+}
+
+/// Whether `f` holds for `e` or any expression inside it.
+pub(crate) fn any_in(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    e.exists(|e| Ok(f(e))).unwrap_or(false)
+}
+
+/// Whether `f` holds for any of `plan`'s own expressions (not its inputs') or any expression inside one.
+pub(crate) fn any_expr(plan: &LogicalPlan, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    let mut any = false;
+    let _ = plan.apply_expressions(|e| {
+        any = any_in(e, f);
+        Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    });
+    any
 }
 
 /// A plan node once its expressions changed, with the schema they now give. DataFusion keeps a VALUES node's schema as
@@ -2267,6 +2309,89 @@ impl OptimizerRule for OuterLast {
     }
 }
 
+/// An outer join made inner where a join above it, on a column of its padded side, drops the rows
+/// it pads with NULLs anyway. DataFusion's own rule sees only a WHERE that stays a filter right
+/// above the join. TPC-DS q93's `store_sales LEFT JOIN store_returns …, reason WHERE sr_reason_sk =
+/// r_reason_sk` is a join's key once planned, and stayed outer (one node 0.84 s; inner, 0.33 s);
+/// q05's `web_returns LEFT JOIN web_sales` meets `web_site` on `ws_web_site_sk` through a UNION ALL
+/// and a subquery, and three nodes shuffled its 7.2 M web sales (125 MB) to find the few returned
+/// (inner, 1 MB). No filter is added: DataFusion's `filter_null_join_keys` makes the same joins
+/// inner by an `IS NOT NULL` on every join key, and made q22 5.6 and q04 2.8 times slower (12-06).
+#[derive(Debug)]
+struct NullsDropped;
+
+impl OptimizerRule for NullsDropped {
+    fn name(&self) -> &str {
+        "nulls_dropped"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        None // (from the top: what drops a NULL above says which joins below it make inner)
+    }
+
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        dropped(plan, &HashSet::new())
+    }
+}
+
+/// `plan` with each outer join whose padded side has a column in `nulls` (a column whose NULLs
+/// something above drops: an inner join's key) made inner, or one-sided where only one side's are.
+/// What drops a row above drops every row made of it, through the nodes that make each row of one
+/// row below them (a projection's columns, a filter, a subquery's names, a UNION ALL's inputs, an
+/// inner join's sides, an outer join's kept side) — never through one that counts, ranks, groups
+/// or cuts rows (a LIMIT, or a sort's that keeps its first rows: without the padded rows, others
+/// would take their places).
+fn dropped(plan: LogicalPlan, nulls: &HashSet<Column>) -> Result<Transformed<LogicalPlan>> {
+    let of = |schema: &DFSchema| nulls.iter().filter(|c| schema.has_column(c)).cloned().collect::<HashSet<_>>();
+    let by_place = |out: &DFSchema, input: &DFSchema| out.columns().into_iter().zip(input.columns()).filter(|(o, _)| nulls.contains(o)).map(|(_, i)| i).collect::<HashSet<_>>();
+    let mut join_type = None;
+    let below: Vec<HashSet<Column>> = match &plan {
+        LogicalPlan::Join(j) => {
+            let (mut left, mut right) = (of(j.left.schema()), of(j.right.schema()));
+            let now = match crate::asof::marked(j) {
+                true => j.join_type, // (an as-of join's padded rows are its answer: `asof::KeepOuter`)
+                false => datafusion::optimizer::eliminate_outer_join::eliminate_outer(j.join_type, !left.is_empty(), !right.is_empty()),
+            };
+            join_type = Some(now).filter(|&t| t != j.join_type);
+            if now == JoinType::Inner && j.null_equality == NullEquality::NullEqualsNothing {
+                for (l, r) in &j.on {
+                    left.extend(l.try_as_col().cloned());
+                    right.extend(r.try_as_col().cloned());
+                }
+            }
+            match now {
+                JoinType::Inner => vec![left, right],
+                JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => vec![left, HashSet::new()],
+                JoinType::Right | JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => vec![HashSet::new(), right],
+                JoinType::Full => vec![],
+            }
+        }
+        LogicalPlan::Projection(p) => {
+            let picked = p.schema.columns().into_iter().zip(&p.expr).filter(|(c, _)| nulls.contains(c));
+            vec![picked.filter_map(|(_, e)| e.clone().unalias().try_as_col().cloned()).collect()]
+        }
+        LogicalPlan::SubqueryAlias(a) => vec![by_place(&a.schema, a.input.schema())],
+        LogicalPlan::Union(u) => u.inputs.iter().map(|i| by_place(&u.schema, i.schema())).collect(),
+        LogicalPlan::Filter(_) => vec![nulls.clone()],
+        LogicalPlan::Sort(s) if s.fetch.is_none() => vec![nulls.clone()],
+        _ => vec![],
+    };
+    let mut below = below.into_iter();
+    let plan = plan.map_children(|c| dropped(c, &below.next().unwrap_or_default()))?;
+    match join_type {
+        // (its schema as it was, its padded side's columns still nullable, as DataFusion's own rule leaves it)
+        Some(t) => plan.transform_data(|p| match p {
+            LogicalPlan::Join(j) => Ok(Transformed::yes(LogicalPlan::Join(Join { join_type: t, ..j }))),
+            p => Ok(Transformed::no(p)),
+        }),
+        None => Ok(plan),
+    }
+}
+
 /// `plan`'s inner joins with every LEFT JOIN among their inputs lifted above the ones that read
 /// none of its padded side, its columns in another order; `plan` itself when there is none. (An
 /// as-of join stays where it is: its plan has a shape of its own.)
@@ -3172,6 +3297,35 @@ mod tests {
             }
         }
         text
+    }
+
+    /// An outer join is inner where a join above it, through a UNION ALL and a subquery, meets a column of its padded
+    /// side (TPC-DS q05's returns LEFT JOIN sales, then the sales' site): the answer is the same, and the plan has no
+    /// LEFT JOIN. A LIMIT between them keeps it: without the padded rows, others would take their places.
+    #[tokio::test]
+    async fn an_outer_join_whose_padded_rows_a_join_above_drops_is_inner() {
+        let tables = ["CREATE TABLE sales (item INT, ord INT, site INT, amt INT) AS VALUES (1, 1, 10, 5), (2, 2, 20, 6), (3, 3, NULL, 7)",
+            "CREATE TABLE returns (item INT, ord INT, ret INT) AS VALUES (1, 1, 100), (9, 9, 200), (3, 3, 300)",
+            "CREATE TABLE site (sk INT, name VARCHAR) AS VALUES (10, 'a'), (20, 'b')"];
+        let (with, without) = (session(), session_without(Some("nulls_dropped")));
+        for ctx in [&with, &without] {
+            for t in tables {
+                ctx.sql(t).await.unwrap().collect().await.unwrap();
+            }
+        }
+        let q05 = "SELECT name, sum(amt) AS amt, sum(ret) AS ret FROM (SELECT site AS s, amt, 0 AS ret FROM sales \
+            UNION ALL SELECT site AS s, 0 AS amt, ret FROM returns LEFT JOIN sales ON returns.item = sales.item AND returns.ord = sales.ord) x, site \
+            WHERE s = sk GROUP BY name ORDER BY name";
+        let cut = "SELECT name, ret FROM (SELECT site AS s, ret FROM returns LEFT JOIN sales ON returns.item = sales.item AND returns.ord = sales.ord \
+            ORDER BY ret DESC LIMIT 2) x, site WHERE s = sk ORDER BY name";
+        let rows = |r: &[[&str; 3]]| r.iter().map(|r| r.iter().map(|v| Some(v.to_string())).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(answer(&with, q05).await.1, rows(&[["a", "5", "100"], ["b", "6", "0"]]));
+        assert_eq!(answer(&with, q05).await, answer(&without, q05).await);
+        assert!(!plan_of(&with, q05).await.contains("Left Join"), "{}", plan_of(&with, q05).await);
+        assert!(plan_of(&without, q05).await.contains("Left Join"), "DataFusion's own rules keep it outer");
+        let rows_of = |ctx: &datafusion::prelude::SessionContext| { let ctx = ctx.clone(); async move { ctx.sql(cut).await.unwrap().collect().await.unwrap().iter().map(|b| b.num_rows()).sum::<usize>() } };
+        assert_eq!(rows_of(&with).await, 0, "the two greatest returns have no sale, so no site");
+        assert!(plan_of(&with, cut).await.contains("Left Join"), "{}", plan_of(&with, cut).await);
     }
 
     /// A DECIMAL `x * 0` and `x % 1` of a column that can't be NULL (`DecimalIdentities`): the product is the zero of its

@@ -11,7 +11,9 @@
       this build writes on: a producer's last batch sent again is a duplicate, old rows are
       changed, tiered and merged, and the lake is killed and opened again. What it then answers
       must equal a lake this build made the same way from the start; other engines read the
-      published tables' new versions; every row id is still unique.
+      published tables' new versions; every row id is still unique. Other engines read the published
+      table's last versions by id (Delta versions, Iceberg snapshot ids) before the upgrade and after
+      it: the same rows, and new versions continue the ids.
 
   upgrade_check.py drain [--s3]
       A node told to stop drains (`drain.rs`); a leader stopped under load hands over sooner than
@@ -617,6 +619,43 @@ def outside_reads(lake):
     return got
 
 
+def versions_read(lake, last=3):
+    """The published table's newest `last` versions as other engines read them by id: {"delta": {version: rows},
+    "iceberg": {snapshot_id: rows}}, each rows `canonical` of (id, v); an engine whose package isn't installed is None."""
+    uri, meta = os.path.join(lake, "data", "pub"), os.path.join(lake, "data", "pub", "metadata")
+    got = {"delta": None, "iceberg": None, "iceberg_current": None}
+    try:
+        import deltalake, pyarrow as pa
+        logs = os.path.join(uri, "_delta_log")
+        numbers = sorted(int(f[:20]) for f in os.listdir(logs) if re.match(r"^\d{20}\.json$", f))
+        got["delta"] = {}
+        for k in numbers[-last:]:
+            t = deltalake.DeltaTable(uri, version=k)
+            got["delta"][k] = canonical(pa.table(deltalake.QueryBuilder().register("t", t).execute("SELECT id, v FROM t").read_all()).to_pylist())
+    except ImportError:
+        pass
+    except Exception as e:
+        got["delta"] = f"error: {e}"[:300]
+    try:
+        from pyiceberg.table import StaticTable
+        newest = open(os.path.join(meta, "version-hint.text")).read().strip()
+        t = StaticTable.from_metadata(os.path.join(meta, f"v{newest}.metadata.json"))
+        got["iceberg_current"] = t.metadata.current_snapshot_id
+        got["iceberg"] = {}
+        for s in t.metadata.snapshots[-last:]:  # (oldest first)
+            got["iceberg"][s.snapshot_id] = canonical(t.scan(snapshot_id=s.snapshot_id, selected_fields=("id", "v")).to_arrow().to_pylist())
+    except ImportError:
+        pass
+    except Exception as e:
+        got["iceberg"] = f"error: {e}"[:300]
+    return got
+
+
+def stable_keys(versions):
+    """`versions_read`'s answer with its version and snapshot keys as strings, for the JSON."""
+    return {k: ({str(i): rows for i, rows in x.items()} if isinstance(x, dict) else x) for k, x in versions.items()}
+
+
 # ---------------------------------------------------------------- one release's lake
 
 def lake_check(v, old_bin, new_bin, work, port):
@@ -633,6 +672,7 @@ def lake_check(v, old_bin, new_bin, work, port):
     n = Node(old_bin, lake, port, work).start()
     settle(n, v)
     old, ids = ask(n, v)
+    before = versions_read(lake)
     n.stop("kill")
     shutil.copytree(lake, lake + "-as-released")  # (to look at when a check fails)
     # This build, only reading it (no node: `pondra sql`), then serving it.
@@ -651,6 +691,14 @@ def lake_check(v, old_bin, new_bin, work, port):
     info["answered differently once opened"] = diff
     looked = {"opened": lookups(n)}
     checks["opened by this build: every answer as the release gave it (rows, their ids and versions, the catalog, users, files)"] = not diff
+    opened_versions = versions_read(lake, last=10)
+    kept = lambda e: before[e] is None or (isinstance(before[e], dict) and isinstance(opened_versions[e], dict)
+                                          and all(k in opened_versions[e] and opened_versions[e][k] == rows for k, rows in before[e].items()))
+    checks["other engines read the release's versions by id after the upgrade (Delta version, Iceberg snapshot id): the same rows"] = all(kept(e) for e in ("delta", "iceberg"))
+    if not checks["other engines read the release's versions by id after the upgrade (Delta version, Iceberg snapshot id): the same rows"]:
+        info["versions by id"] = {"before": stable_keys(before), "opened": stable_keys(opened_versions)}
+    else:
+        info["versions by id"] = {k: (len(x) if isinstance(x, dict) else x) for k, x in before.items()}
     # This build writes on: everything it does to its own lakes.
     again = carry_on(n, v)
     checks["a producer's last batch sent again after the upgrade is a duplicate"] = again.get("duplicate") is True
@@ -672,6 +720,16 @@ def lake_check(v, old_bin, new_bin, work, port):
     mine = canonical([{"id": r["id"], "v": r["v"]} for r in n.q("SELECT id, v FROM pub")])
     info["other engines"] = {k: ("not installed" if got is None else got == mine) for k, got in outside.items()}
     checks["other engines read the published table's new versions (delta-rs, PyIceberg)"] = all(got is None or got == mine for got in outside.values())
+    later = versions_read(lake, last=1)
+    went_on = {
+        "delta": before["delta"] is None or (isinstance(before["delta"], dict) and isinstance(later["delta"], dict)
+                                             and max(later["delta"], default=-1) > max(before["delta"], default=-1)),
+        "iceberg": before["iceberg"] is None or (isinstance(before["iceberg"], dict) and isinstance(later["iceberg"], dict)
+                                                 and later["iceberg_current"] not in before["iceberg"] and later["iceberg_current"] != before["iceberg_current"]),
+    }
+    checks["…and its new versions continue the ids: Delta's numbers after the release's, an Iceberg snapshot id the release didn't use"] = all(went_on.values())
+    if not checks["…and its new versions continue the ids: Delta's numbers after the release's, an Iceberg snapshot id the release didn't use"]:
+        info["versions by id after the writes"] = {"before": stable_keys(before), "later": stable_keys(later)}
     n.stop()
     # The same, made by this build from the start.
     r = Node(new_bin, ref, port + 1, work).start()

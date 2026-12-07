@@ -94,6 +94,12 @@ SELECT 'pq' GLOB 'p*', 'pq' GLOB 'P*', 'a*' GLOB 'a\*', 'ab' GLOB 'a\*', 'abc' G
 ----
 true false true false true
 
+# A class reads &, ~ and a nested [ as characters, as DuckDB 2.0 does (12-06 audit L16)
+query BBBB
+SELECT '&' GLOB '[a&&b]', 'x' GLOB '[a&&b]', 'b' GLOB '[a~~b]', '[' GLOB '[a[]'
+----
+true false true true
+
 statement ok
 CREATE TABLE tsp (x INT)
 
@@ -201,6 +207,17 @@ SELECT COLUMNS(c -> length(c) <> 3) FROM sp
 
 statement error 0A000 reads md5
 SELECT COLUMNS(c -> md5(c) = 'x') FROM sp
+
+# a lambda's SIMILAR TO matches the whole name, as DuckDB 2.0 answers it: 'id' takes id, not idx (12-06 audit M2)
+query I
+SELECT COLUMNS(c -> c SIMILAR TO 'id') FROM sp
+----
+1
+
+query IT
+SELECT COLUMNS(c -> c SIMILAR TO 'id|name') FROM sp
+----
+1 a
 
 query TI
 SELECT CAST(TRY(CAST('x' AS INTEGER)) AS VARCHAR) AS a, TRY(CAST('3' AS INTEGER)) AS b
@@ -444,6 +461,13 @@ a%20b%2Fc%3F%C3%A9~ a b+c/
 
 statement error 22021 aren't UTF-8
 SELECT url_decode('%C3')
+
+# DuckDB's hive_partition_component: the name and the value escaped as url_encode does, a NULL value Hive's default
+# partition, a timestamp in its text (a space, not Arrow's T): each answer is DuckDB 2.0's
+query TTTT
+SELECT hive_partition_component('a=b', 'x y/z%') AS a, hive_partition_component('k', NULL) AS b, hive_partition_component('year', 2024) AS c, hive_partition_component('t', TIMESTAMP '2024-01-02 03:04:05') AS d
+----
+a%3Db=x%20y%2Fz%25 k=__HIVE_DEFAULT_PARTITION__ year=2024 t=2024-01-02%2003%3A04%3A05
 
 # Postgres's percentile_disc, DuckDB's quantile_disc, mad and weighted_avg (D1), over the grouped rows (1,1),(1,5),(1,9),(2,4)
 statement ok
@@ -729,6 +753,15 @@ SELECT regexp_extract_all('abc', 'a', 1)
 statement error 22023 Unrecognized Regex option e
 SELECT regexp_extract_all('abc', 'a', 0, 'e')
 
+# DuckDB 2.0's options: s lets . take a newline; m, n and p change nothing; g is regexp_replace's (12-06 audit L15)
+query III
+SELECT len(regexp_extract_all('a' || chr(10) || 'b', 'a.b', 0, 's')), len(regexp_extract_all('a' || chr(10) || 'b', 'a.b', 0, 'm')), len(regexp_extract_all('a' || chr(10) || 'b', 'a.b', 0, 'p'))
+----
+1 0 0
+
+statement error 22023 Option 'g' (global replace) is only valid for regexp_replace
+SELECT regexp_extract_all('abc', 'a', 0, 'g')
+
 query RR
 SELECT round(jaro_similarity('martha', 'marhta'), 6), round(jaro_winkler_similarity('martha', 'marhta'), 6)
 ----
@@ -787,6 +820,12 @@ query TTTT
 SELECT formatreadabledecimalsize(-1500), formatreadabledecimalsize(1000000000000), formatreadabledecimalsize(9223372036854775807), format_bytes(NULL)
 ----
 -1.5 kB 1.0 TB 9223.3 PB NULL
+
+# the tenth floors, from the KiB count: DuckDB 2.0's answers (12-06 audit L15)
+query TTT
+SELECT format_bytes(1258292), format_bytes(1572863), format_bytes(2097151)
+----
+1.1 MiB 1.4 MiB 1.9 MiB
 
 query TTTTT
 SELECT to_base(10, 2), to_base(255, 16), to_base(5, 2, 8), to_base(0, 36), to_base(35, 36)
@@ -878,6 +917,42 @@ SELECT #1, #3, #2 + 1 AS n FROM sp WHERE #1 = 1
 statement error 42703 #9
 SELECT #9 FROM sp
 
+# DuckDB's strftime: a format with no code is its text, where to_char would read it as a Postgres template; an empty
+# format refused, as DuckDB refuses it
+query TTBT
+SELECT strftime(DATE '2024-03-10', 'day'), strftime(TIMESTAMP '2024-03-10 01:02:03', 'Mon %d'), strftime(CAST(NULL AS DATE), 'abc') IS NULL, strftime(DATE '2024-03-10', 'YYYY-%m')
+----
+day Mon 10 true YYYY-03
+
+statement error 22023 the format is empty
+SELECT strftime(DATE '2024-03-10', '')
+
+# DuckDB's regexp_extract and regexp_full_match: a NULL pattern is a NULL answer
+query BBBBT
+SELECT regexp_extract('abc', CAST(NULL AS VARCHAR)) IS NULL, regexp_full_match('abc', CAST(NULL AS VARCHAR)) IS NULL, regexp_full_match('abc', 'a.c'), regexp_full_match('abc', 'A.C', 'i'), regexp_extract('abc', 'b')
+----
+true true true true b
+
+# DuckDB's weekday: 0 is Sunday, as its dayofweek
+query II
+SELECT weekday(DATE '2024-03-10'), weekday(TIMESTAMP '2024-03-11 05:00:00')
+----
+0 1
+
+# DuckDB's alias(x) AS name, the whole of a select's item, is the name; inside another call, x's own
+query TT
+SELECT alias(x) AS n, upper(alias(x)) AS u FROM (VALUES (1)) v(x)
+----
+n X
+
+# DuckDB's string_split (split, str_split): each character for '', the whole text for a NULL separator; its
+# string_split_regex cuts right after a match too, and keeps the whole text for a NULL pattern (Postgres's
+# regexp_split_to_array answers NULL)
+query ITIIIITB
+SELECT cardinality(string_split('a,b', '')), string_split('a,b', '')[2], cardinality(split('', ',')), cardinality(str_split(',a,', ',')), cardinality(string_split('abc', NULL)), cardinality(string_split_regex('a  b', ' *')), str_split_regex('abc', NULL)[1], regexp_split_to_array('abc', NULL) IS NULL
+----
+3 , 1 3 1 3 abc true
+
 # DuckDB's unnest of a STRUCT: its fields as columns named by them (a, b), an alias of the item left out
 statement ok
 CREATE TABLE ust AS SELECT 1 AS id, {'a': 1, 'b': 'x'} AS s
@@ -891,3 +966,86 @@ query II
 SELECT unnest({'a': 1, 'b': 2})
 ----
 1 2
+
+# DuckDB's #n in GROUP BY is the FROM's column, as in the list; in ORDER BY it is the list's item, as ORDER BY n (12-06 audit L12)
+statement ok
+CREATE TABLE np_t (k INT, s TEXT)
+
+statement ok
+INSERT INTO np_t VALUES (1, 'x'), (2, 'y'), (1, 'z')
+
+query II
+SELECT #1, count(*) FROM np_t GROUP BY #1 ORDER BY #1
+----
+1 2
+2 1
+
+query IT
+SELECT k, s FROM np_t ORDER BY #2 DESC, #1
+----
+1 z
+2 y
+1 x
+
+query TI
+SELECT #2, count(*) FROM np_t GROUP BY #2 ORDER BY #1
+----
+x 1
+y 1
+z 1
+
+# x SIMILAR TO p is Postgres's: the whole text matches, % and _ are SQL's wildcards, . is literal, the rest a regular expression
+query B
+SELECT 'ab' SIMILAR TO 'a'
+----
+false
+
+query B
+SELECT 'ab' SIMILAR TO 'a%'
+----
+true
+
+query B
+SELECT 'a.c' SIMILAR TO 'a.c'
+----
+true
+
+query B
+SELECT 'abc' SIMILAR TO 'a.c'
+----
+false
+
+query B
+SELECT 'b' SIMILAR TO 'a|b'
+----
+true
+
+query B
+SELECT 'ab' NOT SIMILAR TO 'a_'
+----
+false
+
+query B
+SELECT 'a' SIMILAR TO 'a\%'
+----
+false
+
+query B
+SELECT 'a%' SIMILAR TO 'a\%'
+----
+true
+
+query B
+SELECT 'a%' SIMILAR TO 'a#%' ESCAPE '#'
+----
+true
+
+query B
+SELECT 'ax' SIMILAR TO 'a#%' ESCAPE '#'
+----
+false
+
+query B
+SELECT 'x' SIMILAR TO CAST(NULL AS TEXT)
+----
+NULL

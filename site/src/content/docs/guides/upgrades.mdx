@@ -346,6 +346,8 @@ can't read. Until something moves it, the release before still opens it.
 | 3 | 0.80 | a lake's own keys sealed by a master key every node shares (`PONDRA_SECRET_KEY`, `PONDRA_KMS_COMMAND`, or the admin token when neither is set): from the first write in a lake the release makes, otherwise by its leader once every node knows format 3 |
 | 4 | 0.80 | a grant on another database (`GRANT … ON DATABASE`, `GRANT CLONE ON DATABASE`), which a node of 0.33 can't read: made only once every node knows format 4 |
 | 5 | 0.80 | an identity provider (`CREATE IDENTITY PROVIDER`), which an older node would ignore: made only once every node knows format 5 |
+| 6 to 16 | the next release | 6 to 8 (a table's files with their column ranges, typed) by themselves once every node knows them; 9 to 16 by what first needs each; all of them with 17 |
+| 17 | the next release | **every lake, by itself**, seconds after every node knows format 17: each table's record tells which files each of its versions held. It takes the lake past 6 to 16 as well, so a release before it refuses the lake from then on: keep a copy of the lake before you upgrade if you may want to go back |
 
 An older release refuses a newer lake by name, before it reads anything. The message has this shape,
 with the lake, its format and the release that wrote it filled in:
