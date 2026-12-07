@@ -114,7 +114,7 @@ upper('a')
 query T
 SELECT CAST(try_strptime('Wed, 1 January 1992 - 08:38:40 PM', '%a, %-d %B %Y - %I:%M:%S %p') AS VARCHAR)
 ----
-1992-01-01T20:38:40
+1992-01-01 20:38:40
 
 query T
 SELECT CAST(try_strptime('nope', '%Y') AS VARCHAR)
@@ -125,13 +125,13 @@ NULL
 query TTT
 SELECT CAST(strptime('2020', '%Y') AS VARCHAR), CAST(strptime('2020-05', '%Y-%m') AS VARCHAR), CAST(strptime('10:30', '%H:%M') AS VARCHAR)
 ----
-2020-01-01T00:00:00 2020-05-01T00:00:00 1900-01-01T10:30:00
+2020-01-01 00:00:00 2020-05-01 00:00:00 1900-01-01 10:30:00
 
 # a two-digit year and a day of the year name their own year and date: nothing filled
 query TT
 SELECT CAST(strptime('20-05-01', '%y-%m-%d') AS VARCHAR), CAST(strptime('2020-100', '%Y-%j') AS VARCHAR)
 ----
-2020-05-01T00:00:00 2020-04-09T00:00:00
+2020-05-01 00:00:00 2020-04-09 00:00:00
 
 query I
 SELECT length_grapheme('🤦🏼‍♂️🤦🏽‍♀️')
