@@ -350,8 +350,11 @@ print(ann.sql("SELECT id FROM regional ORDER BY id").rows())
 [{'id': 2}]
 ```
 
-- The condition reads its own row only: the table's columns, literals, immutable functions, and `current_user`
-  (or `current_role`, `session_user`), which is whoever reads. No subquery, aggregate, window, parameter or function
+- The condition reads its own row only: the table's columns, literals, immutable functions, `current_user`
+  (or `current_role`, `session_user`), which is whoever reads, and `current_roles()`, the reader's roles, direct
+  and inherited, as an array of their names. One grant then serves every group:
+  `GRANT SELECT ON docs TO staff WHERE array_has_any(groups, current_roles())`, or `'finance' = ANY(current_roles())`
+  for one; a role granted or taken away counts at the reader's next statement. No subquery, aggregate, window, parameter or function
   that may answer otherwise each time (`random()`, `now()`). It is checked when it is granted, and kept as written
   again from its parse (`pondra.grants` shows it, in the `rows` column).
 - It is a table's: on a view, a schema or every table it is refused. `GRANT ALL ON t TO r WHERE condition` gives
