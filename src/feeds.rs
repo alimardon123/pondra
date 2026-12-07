@@ -39,11 +39,6 @@ pub const KEPT: crate::objects::KeptView = crate::objects::KeptView {
     },
 };
 
-/// The keys of a view's feed offsets (`p/feed:{view}:{p}`), those another feed left too: a clone's copy, or a dropped table's.
-pub(crate) async fn offsets(lake: &Lake, view: &str) -> Result<Vec<String>> {
-    Ok(lake.cat.scan_raw(&producer_key(&format!("feed:{view}:")), &producer_key(&format!("feed:{view};"))).await?.into_keys().collect())
-}
-
 /// Leader: make the view's table and its feed (`CREATE MATERIALIZED VIEW` over a topic).
 pub async fn create(lake: &Lake, name: &str, sql: &str, topic: &str, options: &std::collections::BTreeMap<String, String>) -> Result<()> {
     ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_none(), "table {name} already exists");
@@ -55,7 +50,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, topic: &str, options: &s
         ensure!(had == feed, "view {name} already exists, with other SQL or options");
         return Ok(());
     }
-    let offsets = offsets(lake, name).await?; // (left by another feed of this name: the new one starts over)
+    let offsets = crate::ddl::feed_offsets(lake, name).await?; // (left by another feed of this name: the new one starts over)
     // Its columns: the query planned over the topic's (no records needed).
     let schema = crate::answer::schema(&crate::kafka_client::columns())?;
     let (ctx, plan) = over(lake, &feed, datafusion::arrow::record_batch::RecordBatch::new_empty(schema)).await?;
@@ -227,9 +222,9 @@ mod tests {
             assert!(lake.cat.get::<u64>(&producer_key("feed:clicks:0")).await.unwrap().is_none(), "the offset another feed left is cleared");
             assert_eq!(lake.cat.get::<u64>(&producer_key("feed:clicks_b:0")).await.unwrap(), Some(7), "another view's offset stays");
             lake.cat.commit(vec![(producer_key("feed:clicks:1"), json(&5u64))], &[]).await.unwrap();
-            assert_eq!(offsets(&lake, "clicks").await.unwrap(), [producer_key("feed:clicks:1")]);
+            assert_eq!(crate::ddl::feed_offsets(&lake, "clicks").await.unwrap(), [producer_key("feed:clicks:1")]);
             run("DROP MATERIALIZED VIEW clicks".into()).await;
-            assert!(offsets(&lake, "clicks").await.unwrap().is_empty(), "a dropped feed leaves no offsets");
+            assert!(crate::ddl::feed_offsets(&lake, "clicks").await.unwrap().is_empty(), "a dropped feed leaves no offsets");
         })
         .await;
     }
