@@ -4526,7 +4526,7 @@ mod tests {
             let (lake, scope) = (&app.lake, &crate::auth::Principal::node().scope);
             let spec = j!({"columns": [["a", "Int64"], ["b", "Utf8"]], "expect": [{"name": "small", "check": "a < 100", "on": "keep"}, {"name": "positive", "check": "a > 0", "on": "drop"}]});
             crate::write::create_table(lake, "t", &spec.to_string()).await.unwrap();
-            assert_eq!(crate::format::of(&lake.cat).await.unwrap().format, crate::format::RULES, "the lake moved to the format that knows them");
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::RULES, "the lake is at a format that knows them (a new one starts past it, at `TOLD`)");
             let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
             assert!(meta.expect.iter().all(|e| !e.id.is_empty()) && meta.expect[0].id != meta.expect[1].id, "{:?}", meta.expect);
             in_session(&app, "s", "INSERT INTO t VALUES (-1, 'x'), (5, 'y'), (500, 'z')").await.unwrap();
