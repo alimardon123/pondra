@@ -450,7 +450,9 @@ pub fn expected(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, 
     // (a whole-table rule adds the rows it keeps to its totals, after the row rules: `whole`)
     let wholes = match planned {
         Some((p, schema)) => whole::planned(rules, base, schema, &p.whole)?,
-        None => Arc::new(vec![None; rules.len()]), // (a view's rules: rules of its rows, step 9 Q1b-3 its whole ones)
+        // (a view's rules, planned for these rows: of them only its whole-table rules have ids, `views::create`)
+        None if rules.iter().any(|e| !e.id.is_empty()) => whole::planned(rules, base, &rows.schema(), &Default::default())?,
+        None => Arc::new(vec![None; rules.len()]),
     };
     let row_rules: Vec<usize> = (0..rules.len()).filter(|&r| wholes[r].is_none()).collect();
     // (a delete marker breaks no check, as `checks` has it; a NULL marker is none)

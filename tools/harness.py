@@ -28004,11 +28004,68 @@ def whole_rules():
     info["refused"] = refused
     checks["refused in Postgres's codes: a keyed table's (0A000), an aggregate in a CHECK (42803), a column outside an aggregate (42803), count(DISTINCT) (0A000), a type change of a column one reads (0A000)"] = \
         refused == {"keyed": "0A000", "CHECK": "42803", "outside": "42803", "DISTINCT": "0A000", "type": "0A000"}
+    # Step 9 Q1b-3: a materialized view's whole-table rules, kept as its rows come and go: a row view (its filling brings the
+    # rows there; a row its CHECK leaves out counts for nothing) and a row view over a join (a write to the joined table
+    # takes rows out of it and puts them back). After every step each rule holds as the same condition over the view says,
+    # rules that flip on any drift among them (a parity, a count).
+    q("CREATE TABLE src (id BIGINT, amount BIGINT, region VARCHAR)")
+    q("CREATE TABLE regions (region VARCHAR, open BOOLEAN)")
+    q("INSERT INTO regions VALUES ('n', true), ('s', true)")
+    q("INSERT INTO src VALUES (1, 5, 'n'), (2, -3, 's'), (3, 40, 'n')")
+    view_rules = {"vr": {"bal": "sum(amount) >= 0", "odd": "sum(amount) % 2 = 0", "top": "max(amount) < 100", "n": "count(*) < 6"},
+                  "vj": {"bal": "sum(amount) >= 0", "odd": "sum(amount) % 2 = 0", "n": "count(*) < 6"}}
+    rules_sql = lambda v: ", ".join(f"CONSTRAINT {r} EXPECT ({c})" for r, c in view_rules[v].items())
+    made = [q(f"CREATE MATERIALIZED VIEW vr ({rules_sql('vr')}, CONSTRAINT pos CHECK (amount > -100) ON VIOLATION DROP ROW) AS SELECT id, amount FROM src WHERE id > 0"),
+            q(f"CREATE MATERIALIZED VIEW vj ({rules_sql('vj')}) AS SELECT s.id, s.amount FROM src s JOIN regions r ON s.region = r.region WHERE r.open")]
+    info["views_made"] = made
+    def view_state(v):
+        got = q(f"SELECT rule, holds FROM pondra.checks WHERE object = '{v}' AND rule <> 'pos' ORDER BY rule")
+        return {r["rule"]: r.get("holds") for r in got} if isinstance(got, list) else got
+    def view_truth(v):
+        got = q("SELECT " + ", ".join(f"({c}) IS NOT FALSE AS {r}" for r, c in view_rules[v].items()) + f" FROM {v}")
+        return got[0] if isinstance(got, list) else got
+    seen = info["views"] = {}
+    def view_step(label):
+        seen[label] = {v: (view_state(v), view_truth(v)) for v in view_rules}
+    view_step("made, filled from the rows there")
+    for label, stmt in (("INSERT", "INSERT INTO src VALUES (4, -60, 's'), (5, 7, 'n')"),
+                        ("an INSERT its CHECK leaves out of vr", "INSERT INTO src VALUES (6, -500, 'n')"),
+                        ("an UPDATE", "UPDATE src SET amount = amount + 1 WHERE id = 2"),
+                        ("a DELETE", "DELETE FROM src WHERE id = 4"),
+                        ("the joined table takes 's' out of vj", "UPDATE regions SET open = false WHERE region = 's'"),
+                        ("and puts it back", "UPDATE regions SET open = true WHERE region = 's'"),
+                        ("a max of 150", "INSERT INTO src VALUES (7, 150, 'n')"),
+                        ("it deleted", "DELETE FROM src WHERE id = 7"),
+                        ("a bulk INSERT … SELECT", "INSERT INTO src SELECT value, 1, 'n' FROM range(1000, 1003)")):
+        info.setdefault("view_writes", {})[label] = q(stmt)
+        view_step(label)
+    checks["a materialized view's whole-table rules (a row view, its CHECK leaving rows out, and a row view over a join) hold after its filling and every write after (INSERT, UPDATE, DELETE, a write to the joined table and back, a max deleted, a bulk INSERT … SELECT) as the same conditions over the view say"] = \
+        all(st == tr for step in seen.values() for st, tr in step.values()) and seen["a max of 150"]["vr"][0]["top"] is False \
+        and seen["INSERT"]["vr"][0]["bal"] is False and seen["the joined table takes 's' out of vj"]["vj"][1] != seen["INSERT"]["vj"][1]
+    with pg(pga) as ca:
+        view_refused = {
+            "GROUP BY": pg_err(ca, "CREATE MATERIALIZED VIEW vg (CONSTRAINT c EXPECT (count(*) < 5)) AS SELECT region, count(*) AS n FROM src GROUP BY region"),
+            "history": pg_err(ca, "CREATE MATERIALIZED VIEW vh (PRIMARY KEY (id), CONSTRAINT c EXPECT (count(*) < 5)) WITH (scd = 2, sequence_by = amount) AS SELECT id, amount FROM src"),
+            "CHECK": pg_err(ca, "CREATE MATERIALIZED VIEW vc (CONSTRAINT c CHECK (sum(amount) > 0) ON VIOLATION DROP ROW) AS SELECT id, amount FROM src"),
+        }
+    info["view_refused"] = view_refused
+    checks["refused for a view, in Postgres's codes: a GROUP BY view's (0A000), a history view's (0A000), an aggregate in a view's CHECK (42803)"] = \
+        view_refused == {"GROUP BY": "0A000", "history": "0A000", "CHECK": "42803"}
     before = state()
+    views_before = {v: view_state(v) for v in view_rules}
     a.kill(); b.kill()
     a = Node(lake, port, tier_secs=0.5, pg=f"127.0.0.1:{pga}", flight=f"127.0.0.1:{fport}", kafka=f"127.0.0.1:{kport}").start()
     b = Node(lake, port + 1, tier_secs=0.5, pg=f"127.0.0.1:{pgb}").start()
-    checks["killed and opened again: the same answers"] = until(state, before, 60) == before
+    checks["killed and opened again: the same answers"] = until(state, before, 60) == before \
+        and all(view_state(v) == views_before[v] == view_truth(v) for v in view_rules)
+    q("INSERT INTO src VALUES (8, -2000, 'n')")  # (vr's CHECK leaves it out; vj takes it)
+    after_restart = {v: (view_state(v), view_truth(v)) for v in view_rules}
+    q("DROP MATERIALIZED VIEW vj")
+    q("CREATE OR REPLACE MATERIALIZED VIEW vr (CONSTRAINT few EXPECT (count(*) < 3)) AS SELECT id, amount FROM src WHERE id < 3")
+    info["views_after"] = (after_restart, view_state("vr"), view_state("vj"))
+    checks["…and after it, a view's totals still follow its writes; DROP takes a view's rules away, and CREATE OR REPLACE starts the new view's from its own rows"] = \
+        all(st == tr for st, tr in after_restart.values()) and after_restart["vj"][0]["bal"] is False \
+        and view_state("vj") == {} and view_state("vr") == {"few": True}
     # (rights: as table_checks does)
     basic = lambda u, p: "Basic " + base64.b64encode(f"{u}:{p}".encode()).decode()
     boss, ann, bob = basic("boss", "boss-password-1"), basic("ann", "ann-password-1"), basic("bob", "bob-password-1")
