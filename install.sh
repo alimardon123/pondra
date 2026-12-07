@@ -6,7 +6,8 @@
 #
 # PONDRA_VERSION=0.22.1 for a given release; PONDRA_INSTALL=<folder> for another place;
 # PONDRA_ARCHIVE=<file or URL> for a build of your own (CI tries this script that way);
-# PONDRA_SHA256=<hex> to check an archive of your own.
+# PONDRA_SHA256=<hex> to check an archive of your own, or PONDRA_SUMS=<file or URL> to check it against a
+# SHA256SUMS list carried in with it (a closed network's mirror of a release).
 set -eu
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) p=linux-x64 ;;
@@ -32,10 +33,19 @@ case "$archive" in
   *) cp "$archive" "$tmp/p.tar.gz" ;;
 esac
 
-# The SHA-256 the archive must have: PONDRA_SHA256, or else the release's own line of its SHA256SUMS
-# (release.yml makes the file). An archive of your own, with no hash given, isn't checked.
+# The SHA-256 the archive must have: PONDRA_SHA256; or its line of PONDRA_SUMS, by the archive's file name; or
+# else the release's own line of its SHA256SUMS (release.yml makes the file). An archive of your own, with no hash
+# or list given, isn't checked.
 want=${PONDRA_SHA256:-}
-if [ -z "$want" ] && [ -z "${PONDRA_ARCHIVE:-}" ]; then
+if [ -z "$want" ] && [ -n "${PONDRA_SUMS:-}" ]; then
+  case "$PONDRA_SUMS" in
+    http*://*) fetch "$PONDRA_SUMS" "$tmp/sums" ;;
+    *) cp "$PONDRA_SUMS" "$tmp/sums" ;;
+  esac
+  name=${archive##*/}
+  want=$(awk -v f="$name" '$2 == f || $2 == "*" f {print $1; exit}' "$tmp/sums")
+  [ -n "$want" ] || { echo "pondra: $PONDRA_SUMS lists no $name: not installed" >&2; exit 1; }
+elif [ -z "$want" ] && [ -z "${PONDRA_ARCHIVE:-}" ]; then
   if fetch "$releases/$at/SHA256SUMS" "$tmp/sums" 2> /dev/null; then
     want=$(awk -v f="pondra-$p.tar.gz" '$2 == f {print $1}' "$tmp/sums")
     [ -n "$want" ] || { echo "pondra: SHA256SUMS lists no pondra-$p.tar.gz" >&2; exit 1; }

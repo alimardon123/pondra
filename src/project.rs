@@ -155,6 +155,13 @@ pub enum Ci {
         /// Write the workflow again when it differs from ours (yours is kept otherwise).
         #[arg(long)]
         force: bool,
+        /// Where the repository is hosted: `github`, or `none` for any other (the tokens are printed for your CI,
+        /// no workflow file is written). Default: GitHub unless the `origin` remote names another host.
+        #[arg(long)]
+        host: Option<String>,
+        /// Who approves prod's job in GitHub: a team, `org/team` (default: you).
+        #[arg(long)]
+        approvers: Option<String>,
     },
 }
 
@@ -218,7 +225,7 @@ pub(crate) struct Env {
     #[serde(default, alias = "base")]
     clone: Option<String>, // made from this database when it isn't there (and by --fresh)
     #[serde(default)]
-    protected: bool, // its objects change only by an apply: `pondra apply --watch` never applies here
+    pub(crate) protected: bool, // its objects change only by an apply: `pondra apply --watch` never applies here
 }
 
 pub(crate) fn read_toml(dir: &Path) -> Result<Toml> {
@@ -229,7 +236,7 @@ pub(crate) fn read_toml(dir: &Path) -> Result<Toml> {
 }
 
 /// A database's name as SQL takes it: `pr-123` and `feature/x` become `pr_123` and `feature_x`.
-fn database(name: &str) -> String {
+pub(crate) fn database(name: &str) -> String {
     let n: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
     if n.starts_with(|c: char| c.is_ascii_digit()) { format!("_{n}") } else { n }
 }
@@ -277,7 +284,7 @@ fn section_of<'a>(toml: &'a Toml, env: &str) -> Option<&'a Env> {
 
 /// The database `env` is made from when it isn't there: its `clone`; a branch's is [env.dev]'s clone,
 /// else prod. None for a database of its own (prod), which an apply makes empty on its server.
-fn clone_of(toml: &Toml, env: &str) -> Option<String> {
+pub(crate) fn clone_of(toml: &Toml, env: &str) -> Option<String> {
     let src = match is_branch(toml, env) {
         true => toml.env.get("dev").and_then(|e| e.clone.clone()).unwrap_or_else(|| "prod".into()),
         false => toml.env.get(env)?.clone.clone()?,
@@ -856,9 +863,10 @@ async fn run(cmd: Command) -> Result<(String, bool)> {
         Command::Test { target, at } => tests(&at.with(target)).await,
         Command::Export { dir, at } => export(dir.as_deref().unwrap_or("."), &at).await.map(|s| (s, true)),
         Command::Diff { target, at, against } => diff(&at.with(target), against).await,
-        Command::Ci { cmd: Ci::Init { project, force } } => {
+        Command::Ci { cmd: Ci::Init { project, force, host, approvers } } => {
             let at = Where { env: None, project, url: None, lake: None, token: None, owner: None };
-            crate::ci::init(&at, force).await.map(|()| (String::new(), true)) // (its lines are printed as each step is done)
+            let opts = crate::ci::Opts { force, host, approvers };
+            crate::ci::init(&at, &opts).await.map(|()| (String::new(), true)) // (its lines are printed as each step is done)
         }
     }
 }

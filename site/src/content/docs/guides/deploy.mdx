@@ -230,7 +230,11 @@ first, and the install's own notes print the exact commands for yours.
 |---|---|---|
 | nothing | a folder, `/data/lake`, on the node's own volume | 1 |
 | `lake` | a bucket: `s3://bucket/prefix`, `gs://bucket/prefix` or `az://container/prefix` | 3 |
-| `sharedStorage.existingClaim` | a folder on a ReadWriteMany claim (NFS, EFS, Filestore, Azure Files); each node mounts its `sharedStorage.subPath` (default `lake`) at `/data/lake` | 3 |
+| `sharedStorage.existingClaim` | a folder on a ReadWriteMany claim (NFS, EFS, Filestore, Azure Files) whose file system takes file locks (NFS 4, or NFS 3 with its lock service, not mounted `nolock`); each node mounts its `sharedStorage.subPath` (default `lake`) at `/data/lake` | 3 |
+
+On a shared folder, one node leads and writes the catalog; the others reach it as they would a bucket.
+The writes any node makes take turns through a lock on a file in the folder, so the share must take
+locks. A node on a share without them says so in its log, and only one node should write there.
 
 `replicas` sets the number of nodes that write and lead, and the chart refuses the combinations that
 can't work, saying why: several nodes with no shared lake, readers with no shared lake, a folder lake

@@ -340,17 +340,29 @@ applies `main` to test; and prod is applied once someone approves the `prod` env
 It also protects prod in pondra.toml, makes the users CI signs in as with fresh tokens, and stores
 them in GitHub through `gh`. Without `gh` it prints them once. Running it again rotates the tokens.
 
-- `ci` may clone prod, for the pull requests' databases. Its token is the repository's one secret.
-- `ci_test` may clone prod, and makes test, which it then owns.
+- `ci` may clone the database your branches start from (`[env.dev] clone`, prod when none is named), for
+  the pull requests' databases. Its token is the repository's one secret.
+- `ci_test` may clone test's `clone`, and makes test, which it then owns. If you protect test too
+  (`protected = true`), it gets APPLY on test.
 - `ci_prod` may only apply to prod.
 
 A pull request's job runs the workflow file from the pull request's own branch, with the repository's
 secrets. So test's and prod's tokens are secrets of GitHub environments named `test` and `prod`, which
-take jobs from `main` only. Prod's environment also waits for your approval. A pull request can then
-reach only `ci`'s token, and with it neither test nor prod.
+take jobs from `main` only. Prod's environment also waits for an approval: yours, or a team's with
+`--approvers org/team`. Once more than one person can push, whoever started the job can't approve it.
+A pull request can then reach only `ci`'s token, and with it neither test nor prod.
 
 ```bash norun
 pondra ci init
 ```
+
+`ci init` asks GitHub what the repository's plan offers before it changes anything. A private
+repository has environments on GitHub Pro, Team and Enterprise, and required reviewers on Enterprise
+only. Whatever the plan doesn't offer is named, and a token it couldn't store is printed once, for you
+to keep where only `main`'s jobs read it.
+
+On another host (GitLab, Forgejo, Gitea, or none), `ci init --host none` writes no workflow file. It
+makes the same users and prints their tokens and the commands each job runs, for your CI to run. It
+chooses this by itself when the `origin` remote is not on GitHub.
 
 Branches on a team are in [Branches and environments](/pondra/guides/environments/#branches-and-environments-on-a-team).

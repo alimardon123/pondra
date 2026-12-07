@@ -47,7 +47,18 @@ else
     echo "install.sh installed an archive whose SHA-256 was wrong" >&2; exit 1
   fi
   grep -q "not installed" "$try/refused.err" && [ ! -e "$try/refused/pondra" ] || { echo "install.sh didn't refuse the wrong SHA-256 as it should:" >&2; cat "$try/refused.err" >&2; exit 1; }
-  PONDRA_SHA256="$( (sha256sum "$root/dist/pondra-$platform.tar.gz" 2>/dev/null || shasum -a 256 "$root/dist/pondra-$platform.tar.gz") | cut -d' ' -f1)" SHELL=/bin/bash HOME="$try" PONDRA_INSTALL="$try/installed" PONDRA_ARCHIVE="$root/dist/pondra-$platform.tar.gz" sh "$root/install.sh"
+  sum="$( (sha256sum "$root/dist/pondra-$platform.tar.gz" 2>/dev/null || shasum -a 256 "$root/dist/pondra-$platform.tar.gz") | cut -d' ' -f1)"
+  mkdir -p "$try/hashed-home"  # (its own home: the PATH line it adds isn't the one checked below)
+  PONDRA_SHA256="$sum" SHELL=/bin/bash HOME="$try/hashed-home" PONDRA_INSTALL="$try/hashed" PONDRA_ARCHIVE="$root/dist/pondra-$platform.tar.gz" sh "$root/install.sh" > /dev/null
+  [ -x "$try/hashed/pondra" ] || { echo "install.sh didn't install the archive of the SHA-256 given" >&2; exit 1; }
+  # a SHA256SUMS list carried in with the archive (a closed network's mirror): a wrong line refused, the right one installed
+  printf '%s  pondra-%s.tar.gz\n' 0000000000000000000000000000000000000000000000000000000000000000 "$platform" > "$try/SHA256SUMS.wrong"
+  if PONDRA_SUMS="$try/SHA256SUMS.wrong" SHELL=/bin/bash HOME="$try" PONDRA_INSTALL="$try/refused" PONDRA_ARCHIVE="$root/dist/pondra-$platform.tar.gz" sh "$root/install.sh" 2> "$try/refused.err"; then
+    echo "install.sh installed an archive its SHA256SUMS list doesn't match" >&2; exit 1
+  fi
+  [ ! -e "$try/refused/pondra" ] || { echo "install.sh didn't refuse the archive its SHA256SUMS list doesn't match" >&2; exit 1; }
+  printf '%s  pondra-%s.tar.gz\n' "$sum" "$platform" > "$try/SHA256SUMS"
+  PONDRA_SUMS="$try/SHA256SUMS" SHELL=/bin/bash HOME="$try" PONDRA_INSTALL="$try/installed" PONDRA_ARCHIVE="$root/dist/pondra-$platform.tar.gz" sh "$root/install.sh"
   rc=$try/.bashrc; [ "$(uname -s)" != Darwin ] || rc=$try/.bash_profile
   found=$(env -i HOME="$try" PATH=/usr/bin:/bin bash -c ". '$rc' && command -v pondra && pondra --version")
   [ "$(echo "$found" | head -1)" = "$try/installed/pondra" ] || { echo "the installer left pondra off PATH: $found"; exit 1; }
