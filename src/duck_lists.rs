@@ -2,17 +2,21 @@
 //! `length(l)`, `char_length(l)` and `character_length(l)` count a list's items (`length([1, 2, 3])` was 9, the length
 //! of `[1, 2, 3]`), and `concat(l, …)` joins lists as `||` joins them (it joined their texts). Text, bytea and anything
 //! else stays the wrapped function's. And `list_distinct(l)` leaves NULL out, as DuckDB's does (`array_distinct` stays
-//! DataFusion's, which keeps one NULL, as Spark's does).
+//! DataFusion's, which keeps one NULL, as Spark's does). `list_has_all` and `list_has_any` (and their `array_` names) give
+//! NULL for a NULL list and pass over NULL items; `list_intersect` and `list_resize` do the same, and a NULL size is 0
+//! (`arrays_overlap` and `array_intersect` stay DataFusion's). Their positions and lengths are INTEGER and BIGINT,
+//! `array_extract` of a text is its n-th character, `contains` and `repeat` take lists (and `repeat` bytes), and `to_hex`
+//! of a text or bytes is its bytes as uppercase hex.
 //!
 //! A session built from another (`SessionStateBuilder::new_from_existing`) registers each function again under all its
 //! names, in no set order, so a function under a name another took from it would take it back in some sessions: here
 //! `array_distinct` is made again without its alias `list_distinct`, and `character_length` is made under each of its
 //! names, so none is left to DataFusion's (`pg_bytea` makes `length` again, Postgres's). A test checks that every name
 //! is one function's; `alone` makes a function again under one of its names only.
-use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayRef, AsArray, Int64Array, ListArray, MutableArrayData};
-use datafusion::arrow::buffer::OffsetBuffer;
+use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Int64Array, ListArray, MutableArrayData, StringArray};
+use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::{cast, filter, is_not_null};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
 use datafusion::common::{exec_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
@@ -30,10 +34,31 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     let distinct = datafusion::functions_nested::set_ops::array_distinct_udf();
     ctx.register_udf(named(distinct.clone(), Kind::Same, "array_distinct", vec![]));
     ctx.register_udf(named(distinct, Kind::NoNulls, "list_distinct", vec![]));
+    let has_all = datafusion::functions_nested::array_has::array_has_all_udf();
+    ctx.register_udf(named(has_all, Kind::HasAll, "array_has_all", vec!["list_has_all".into()]));
+    let has_any = datafusion::functions_nested::array_has::array_has_any_udf();
+    ctx.register_udf(named(has_any.clone(), Kind::HasAny, "array_has_any", vec!["list_has_any".into()]));
+    ctx.register_udf(alone(has_any, "arrays_overlap"));
+    let intersect = datafusion::functions_nested::set_ops::array_intersect_udf();
+    ctx.register_udf(named(intersect.clone(), Kind::Shared, "list_intersect", vec![]));
+    ctx.register_udf(alone(intersect, "array_intersect"));
+    ctx.register_udf(named(datafusion::functions_nested::resize::array_resize_udf(), Kind::Resized, "array_resize", vec!["list_resize".into()]));
+    ctx.register_udf(wrapped(datafusion::functions_nested::position::array_position_udf().as_ref().clone(), Kind::Int));
+    ctx.register_udf(wrapped(datafusion::functions_nested::length::array_length_udf().as_ref().clone(), Kind::Big));
+    ctx.register_udf(wrapped(datafusion::functions_nested::extract::array_element_udf().as_ref().clone(), Kind::Element));
+    ctx.register_udf(named(datafusion::functions::string::contains(), Kind::Contains, "contains", vec![]));
+    ctx.register_udf(wrapped(datafusion::functions::string::repeat().as_ref().clone(), Kind::Repeated));
+    ctx.register_udf(wrapped(datafusion::functions::string::to_hex().as_ref().clone(), Kind::Hex));
 }
 
 /// `inner` under `name` alone, answering as it does.
 pub fn alone(inner: Arc<ScalarUDF>, name: &str) -> ScalarUDF { named(inner, Kind::Same, name, vec![]) }
+
+/// `inner` under `name` and `aliases`, answering as it does (strpos under `position`, without `instr`).
+pub fn with_aliases(inner: Arc<ScalarUDF>, name: &str, aliases: Vec<String>) -> ScalarUDF { named(inner, Kind::Same, name, aliases) }
+
+/// `inner`'s answer as a BIGINT, under `name` alone (DuckDB's `instr`, over strpos).
+pub fn bigint(inner: Arc<ScalarUDF>, name: &str) -> ScalarUDF { named(inner, Kind::Big, name, vec![]) }
 
 /// `inner`, under its own names, counting a list's items where it is given one.
 pub fn or_items(inner: ScalarUDF) -> ScalarUDF { wrapped(inner, Kind::Items) }
@@ -58,6 +83,26 @@ enum Kind {
     NoNulls,
     /// `inner`'s answer.
     Same,
+    /// Whether the first list holds every item of the second, NULL where either list is NULL.
+    HasAll,
+    /// Whether the two lists share an item, NULL where either list is NULL; a NULL item never matches.
+    HasAny,
+    /// The items both lists hold, each once and without NULL items; NULL for a NULL first list, empty for a NULL second.
+    Shared,
+    /// The first list resized to the size given, a NULL size as 0.
+    Resized,
+    /// `inner`'s answer as an INTEGER (a list's item's position, from 1).
+    Int,
+    /// `inner`'s answer as a BIGINT (a list's length).
+    Big,
+    /// A text's n-th character, from 1 (-1 the last), '' at 0 or past its end; a list's item otherwise.
+    Element,
+    /// Whether the first list holds the item, NULL where the list or the item is NULL; a text's `inner`.
+    Contains,
+    /// The list (or the bytes) given n times, empty for n of 0 or less, NULL where either is NULL; a text's `inner`.
+    Repeated,
+    /// Each byte of a text (as UTF-8) or of bytes as two uppercase hex digits; a number's `inner`.
+    Hex,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -71,6 +116,14 @@ struct Lists {
 
 fn listed(t: &DataType) -> bool { matches!(t, DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) }
 
+fn texted(t: &DataType) -> bool { matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) }
+
+/// `udf`'s argument types for these types.
+fn coerced(udf: &ScalarUDF, types: &[DataType]) -> Result<Vec<DataType>> {
+    let fields: Vec<_> = types.iter().map(|t| Arc::new(Field::new("a", t.clone(), true))).collect();
+    Ok(fields_with_udf(&fields, udf)?.iter().map(|f| f.data_type().clone()).collect())
+}
+
 /// A list type's items' field, nullable.
 fn item(t: &DataType) -> Option<FieldRef> {
     match t {
@@ -79,9 +132,167 @@ fn item(t: &DataType) -> Option<FieldRef> {
     }
 }
 
+/// A list of integers' type, for an untyped NULL list.
+fn int_list() -> DataType { DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true))) }
+
 impl Lists {
     /// Whether this call is over lists, where this module answers rather than `inner`.
-    fn ours(&self, types: &[DataType]) -> bool { matches!(self.kind, Kind::Items | Kind::Joined) && types.iter().any(listed) }
+    fn ours(&self, types: &[DataType]) -> bool {
+        match self.kind {
+            Kind::Items | Kind::Joined => types.iter().any(listed),
+            Kind::HasAll | Kind::HasAny | Kind::Shared | Kind::Resized | Kind::Int | Kind::Big => true,
+            Kind::Element => types.first().is_some_and(texted),
+            Kind::Contains => types.first().is_some_and(listed),
+            Kind::Repeated => types.first().is_some_and(|t| listed(t) || matches!(t, DataType::Binary)),
+            Kind::Hex => types.first().is_some_and(|t| texted(t) || matches!(t, DataType::Binary)),
+            Kind::NoNulls | Kind::Same => false,
+        }
+    }
+    /// `inner`'s argument types for these types.
+    fn inner_types(&self, types: &[DataType]) -> Result<Vec<DataType>> { coerced(self.inner.as_ref(), types) }
+    /// The items' field of the one list type that the given (not NULL) lists all have, or the refusal.
+    fn one_list(&self, types: &[DataType]) -> Result<FieldRef> {
+        let given: Vec<DataType> = types.iter().filter(|t| !t.is_null()).cloned().collect();
+        let one = match given.iter().all(listed) {
+            true => type_union_resolution(&given).and_then(|t| item(&t)),
+            false => None,
+        };
+        one.ok_or_else(|| {
+            let written = given.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
+            refused("42804", format!("{} joins lists of one type, not {written}", self.name))
+        })
+    }
+    /// `inner`'s answer for each row's two lists, with the second's NULL items left out and NULL where either list is NULL.
+    fn has(&self, args: ScalarFunctionArgs) -> Result<ArrayRef> {
+        let n = args.number_rows;
+        let [a, b] = &args.args[..] else { return exec_err!("{} takes two lists", self.name) };
+        let (a, b) = (a.to_array(n)?, b.to_array(n)?);
+        if a.data_type().is_null() || b.data_type().is_null() {
+            return Ok(new_null_array(&DataType::Boolean, n));
+        }
+        let b = without_nulls(&b)?;
+        let fields = vec![Arc::new(Field::new("a", a.data_type().clone(), true)), Arc::new(Field::new("b", b.data_type().clone(), true))];
+        let inner_args = ScalarFunctionArgs { args: vec![ColumnarValue::Array(a.clone()), ColumnarValue::Array(b.clone())], arg_fields: fields, ..args };
+        let res = self.inner.invoke_with_args(inner_args)?.into_array(n)?;
+        let res = res.as_boolean();
+        let out: BooleanArray = (0..n).map(|i| if a.is_null(i) || b.is_null(i) { None } else { res.is_valid(i).then(|| res.value(i)) }).collect();
+        Ok(Arc::new(out))
+    }
+    /// The first list's items that the second also holds, each once, in the first's order, without NULL items; NULL where
+    /// the first list is NULL, and empty where only the second is.
+    fn shared(&self, args: ScalarFunctionArgs) -> Result<ArrayRef> {
+        let n = args.number_rows;
+        let [a, b] = &args.args[..] else { return exec_err!("{} takes two lists", self.name) };
+        let (a, b) = (without_nulls(&a.to_array(n)?)?, without_nulls(&b.to_array(n)?)?);
+        let fields = vec![Arc::new(Field::new("a", a.data_type().clone(), true)), Arc::new(Field::new("b", b.data_type().clone(), true))];
+        let inner_args = ScalarFunctionArgs { args: vec![ColumnarValue::Array(a.clone()), ColumnarValue::Array(b.clone())], arg_fields: fields, ..args };
+        let res = self.inner.invoke_with_args(inner_args)?.into_array(n)?;
+        let res = res.as_list::<i32>();
+        let data = res.values().to_data();
+        let mut out = MutableArrayData::new(vec![&data], true, 0);
+        let mut offsets = vec![0i32];
+        for i in 0..n {
+            if a.is_valid(i) && b.is_valid(i) {
+                out.extend(0, res.value_offsets()[i] as usize, res.value_offsets()[i + 1] as usize);
+            }
+            offsets.push(out.len() as i32);
+        }
+        let valid: Vec<bool> = (0..n).map(|i| a.is_valid(i)).collect();
+        let field = item(res.data_type()).expect("a list");
+        Ok(Arc::new(ListArray::try_new(field, OffsetBuffer::new(offsets.into()), make_array(out.freeze()), Some(NullBuffer::from(valid)))?))
+    }
+    /// `inner` with a NULL size replaced by 0, so each such list comes out empty.
+    fn resized(&self, args: ScalarFunctionArgs) -> Result<ArrayRef> {
+        let n = args.number_rows;
+        let mut args = args;
+        let Some(size) = args.args.get(1) else { return exec_err!("{} takes a list and a size", self.name) };
+        let size = cast(&size.to_array(n)?, &DataType::Int64)?;
+        let size = size.as_primitive::<Int64Type>();
+        let sizes: Int64Array = (0..n).map(|i| Some(if size.is_valid(i) { size.value(i) } else { 0 })).collect();
+        args.args[1] = ColumnarValue::Array(Arc::new(sizes));
+        self.inner.invoke_with_args(args)?.into_array(n)
+    }
+    /// `inner`'s answer as the type given (a position or a length, as DuckDB's INTEGER or BIGINT).
+    fn narrowed(&self, args: ScalarFunctionArgs, to: DataType) -> Result<ArrayRef> {
+        let n = args.number_rows;
+        Ok(cast(&self.inner.invoke_with_args(args)?.into_array(n)?, &to)?)
+    }
+    /// Whether the list holds the item, NULL where the list or the item is NULL (an untyped NULL one is NULL throughout).
+    fn contains(&self, args: ScalarFunctionArgs) -> Result<ArrayRef> {
+        let n = args.number_rows;
+        let [l, x] = &args.args[..] else { return exec_err!("{} takes a list and an item", self.name) };
+        let (l, x) = (l.to_array(n)?, x.to_array(n)?);
+        if l.data_type().is_null() || x.data_type().is_null() {
+            return Ok(new_null_array(&DataType::Boolean, n));
+        }
+        let fields = vec![Arc::new(Field::new("a", l.data_type().clone(), true)), Arc::new(Field::new("b", x.data_type().clone(), true))];
+        let has = datafusion::functions_nested::array_has::array_has_udf();
+        let inner_args = ScalarFunctionArgs { args: vec![ColumnarValue::Array(l.clone()), ColumnarValue::Array(x.clone())], arg_fields: fields, ..args };
+        let res = has.invoke_with_args(inner_args)?.into_array(n)?;
+        let res = res.as_boolean();
+        let out: BooleanArray = (0..n).map(|i| if l.is_null(i) || x.is_null(i) { None } else { res.is_valid(i).then(|| res.value(i)) }).collect();
+        Ok(Arc::new(out))
+    }
+    /// The list (or the bytes) given `k` times for each row, empty for a count of 0 or less, NULL where either is NULL.
+    fn repeated(&self, args: &[ColumnarValue], n: usize, t: &DataType) -> Result<ArrayRef> {
+        let [a, k] = args else { return exec_err!("{} takes a value and a count", self.name) };
+        let (a, k) = (a.to_array(n)?, cast(&k.to_array(n)?, &DataType::Int64)?);
+        let k = k.as_primitive::<Int64Type>();
+        let times = |i: usize| k.is_valid(i).then(|| k.value(i).max(0) as usize);
+        if let DataType::Binary = t {
+            let a = a.as_binary::<i32>();
+            let out: BinaryArray = (0..n).map(|i| match (a.is_valid(i), times(i)) { (true, Some(m)) => Some(a.value(i).repeat(m)), _ => None }).collect();
+            return Ok(Arc::new(out));
+        }
+        let l = cast(&a, &DataType::List(item(t).expect("a list")))?;
+        let l = l.as_list::<i32>();
+        let data = l.values().to_data();
+        let mut out = MutableArrayData::new(vec![&data], true, 0);
+        let mut offsets = vec![0i32];
+        let mut valid = Vec::with_capacity(n);
+        for i in 0..n {
+            let (s, e) = (l.value_offsets()[i] as usize, l.value_offsets()[i + 1] as usize);
+            let m = if l.is_valid(i) { times(i) } else { None };
+            for _ in 0..m.unwrap_or(0) {
+                out.extend(0, s, e);
+            }
+            offsets.push(out.len() as i32);
+            valid.push(m.is_some());
+        }
+        let field = item(t).expect("a list");
+        Ok(Arc::new(ListArray::try_new(field, OffsetBuffer::new(offsets.into()), make_array(out.freeze()), Some(NullBuffer::from(valid)))?))
+    }
+}
+
+/// `text`'s n-th character for each row, counted from 1 (a negative n from the end, -1 the last): '' where n is 0 or past
+/// the text's end, NULL where either is NULL.
+fn text_at(args: &[ColumnarValue], n: usize) -> Result<ArrayRef> {
+    let [s, k] = args else { return exec_err!("array_extract takes a text and a position") };
+    let (s, k) = (cast(&s.to_array(n)?, &DataType::Utf8)?, cast(&k.to_array(n)?, &DataType::Int64)?);
+    let (s, k) = (s.as_string::<i32>(), k.as_primitive::<Int64Type>());
+    let out: StringArray = (0..n)
+        .map(|i| {
+            if !(s.is_valid(i) && k.is_valid(i)) {
+                return None;
+            }
+            let text = s.value(i);
+            let at = match k.value(i) {
+                p if p > 0 => p - 1,
+                p if p < 0 => text.chars().count() as i64 + p,
+                _ => -1,
+            };
+            let ch = usize::try_from(at).ok().and_then(|at| text.chars().nth(at));
+            Some(ch.map(String::from).unwrap_or_default())
+        })
+        .collect();
+    Ok(Arc::new(out))
+}
+
+/// Each byte of `a` (a text's as UTF-8) as two uppercase hex digits, NULL where it is NULL.
+fn hex(a: &ArrayRef) -> Result<ArrayRef> {
+    let a = cast(a, &DataType::Binary)?;
+    let out: StringArray = a.as_binary::<i32>().iter().map(|b| b.map(|b| b.iter().map(|c| format!("{c:02X}")).collect::<String>())).collect();
+    Ok(Arc::new(out))
 }
 
 impl ScalarUDFImpl for Lists {
@@ -91,28 +302,59 @@ impl ScalarUDFImpl for Lists {
     fn documentation(&self) -> Option<&Documentation> { self.inner.documentation() }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
         if !self.ours(types) {
-            let fields: Vec<_> = types.iter().map(|t| Arc::new(Field::new("a", t.clone(), true))).collect();
-            return Ok(fields_with_udf(&fields, self.inner.as_ref())?.iter().map(|f| f.data_type().clone()).collect());
+            return self.inner_types(types);
         }
-        if self.kind == Kind::Items {
-            return Ok(types.to_vec());
+        match self.kind {
+            Kind::Items => Ok(types.to_vec()),
+            Kind::Int | Kind::Big => self.inner_types(types),
+            Kind::Element => Ok(vec![DataType::Utf8, DataType::Int64]),
+            Kind::Hex => Ok(vec![DataType::Binary]),
+            Kind::Contains => coerced(datafusion::functions_nested::array_has::array_has_udf().as_ref(), types),
+            Kind::Repeated => Ok(vec![match item(&types[0]) { Some(f) => DataType::List(f), None => types[0].clone() }, DataType::Int64]),
+            // (an untyped NULL list takes the other list's type, and two of them take a list of integers)
+            Kind::HasAll | Kind::HasAny => {
+                let [a, b] = types else { return Err(DataFusionError::Plan(format!("{} takes two lists", self.name))) };
+                let (a, b) = match (a.is_null(), b.is_null()) {
+                    (true, true) => (int_list(), int_list()),
+                    (true, false) => (b.clone(), b.clone()),
+                    (false, true) => (a.clone(), a.clone()),
+                    (false, false) => (a.clone(), b.clone()),
+                };
+                self.inner_types(&[a, b])
+            }
+            // (an untyped NULL list takes a list of integers, an untyped NULL size a BIGINT)
+            Kind::Resized => {
+                let mut types = types.to_vec();
+                if let Some(t) = types.first_mut().filter(|t| t.is_null()) {
+                    *t = int_list();
+                }
+                if let Some(t) = types.get_mut(1).filter(|t| t.is_null()) {
+                    *t = DataType::Int64;
+                }
+                self.inner_types(&types)
+            }
+            // (every list as one List type, NULLs too; text beside a list is refused, as DuckDB refuses it)
+            Kind::Shared => {
+                let one = match types.iter().all(|t| t.is_null()) {
+                    true => Arc::new(Field::new_list_field(DataType::Int64, true)),
+                    false => self.one_list(types)?,
+                };
+                Ok(vec![DataType::List(one); types.len()])
+            }
+            _ => Ok(vec![DataType::List(self.one_list(types)?); types.len()]),
         }
-        // (every list as one List type, NULLs too; text beside a list is refused, as DuckDB refuses it)
-        let given: Vec<DataType> = types.iter().filter(|t| !t.is_null()).cloned().collect();
-        let one = match given.iter().all(listed) {
-            true => type_union_resolution(&given).and_then(|t| item(&t)),
-            false => None,
-        };
-        let Some(one) = one else {
-            let written = given.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
-            return Err(refused("42804", format!("{} joins lists of one type, not {written}", self.name)));
-        };
-        Ok(vec![DataType::List(one); types.len()])
     }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
         match self.kind {
             Kind::Items if self.ours(types) => Ok(DataType::Int64),
             Kind::Joined if self.ours(types) => Ok(types[0].clone()),
+            Kind::Int => Ok(DataType::Int32),
+            Kind::Big => Ok(DataType::Int64),
+            Kind::Element if self.ours(types) => Ok(DataType::Utf8),
+            Kind::Hex if self.ours(types) => Ok(DataType::Utf8),
+            Kind::Repeated if self.ours(types) => Ok(types[0].clone()),
+            Kind::Contains | Kind::HasAll | Kind::HasAny => Ok(DataType::Boolean),
+            Kind::Shared | Kind::Resized => Ok(types[0].clone()),
             _ => self.inner.return_type(types),
         }
     }
@@ -136,6 +378,15 @@ impl ScalarUDFImpl for Lists {
         let one_row = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
         let out: ArrayRef = match self.kind {
             Kind::NoNulls => without_nulls(&self.inner.invoke_with_args(args)?.into_array(1)?)?,
+            Kind::HasAll | Kind::HasAny => self.has(args)?,
+            Kind::Shared => self.shared(args)?,
+            Kind::Resized => self.resized(args)?,
+            Kind::Int => self.narrowed(args, DataType::Int32)?,
+            Kind::Big => self.narrowed(args, DataType::Int64)?,
+            Kind::Element if self.ours(&types) => text_at(&args.args, args.number_rows)?,
+            Kind::Contains if self.ours(&types) => self.contains(args)?,
+            Kind::Repeated if self.ours(&types) => self.repeated(&args.args, args.number_rows, &types[0])?,
+            Kind::Hex if self.ours(&types) => hex(&args.args[0].to_array(args.number_rows)?)?,
             Kind::Items if self.ours(&types) => {
                 let [l] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
                 let l = l.to_array(args.number_rows)?;
@@ -227,6 +478,78 @@ mod tests {
         // (DuckDB 2.0's: [1, -3, 5] in some order, [] for [NULL], NULL for a NULL list; array_distinct keeps its NULL)
         let sql = "SELECT array_sort(list_distinct(make_array(1, 1, NULL, -3, 1, 5))), list_distinct(make_array(NULL, NULL)), list_distinct(CAST(NULL AS INT[])), cardinality(array_distinct(make_array(1, NULL)))";
         assert_eq!(row(sql).await.unwrap(), ok(&["[-3, 1, 5]", "[]", "NULL", "2"]));
+    }
+
+    #[tokio::test]
+    async fn list_has_all_is_null_for_a_null_list_and_passes_over_null_items() {
+        // (DuckDB 2.0's: NULL for a NULL list, typed or untyped; true for [1] over [1, NULL] and for an empty list)
+        let sql = "SELECT list_has_all(make_array(1, 2), NULL), list_has_all(CAST(NULL AS INT[]), make_array(1)), list_has_all(NULL, make_array(1)), list_has_all(make_array(1), make_array(1, NULL)), list_has_all(make_array(1, 2), CAST(make_array() AS INT[])), array_has_all(make_array(1), make_array(2))";
+        assert_eq!(row(sql).await.unwrap(), ok(&["NULL", "NULL", "NULL", "true", "true", "false"]));
+    }
+
+    #[tokio::test]
+    async fn list_has_any_is_null_for_a_null_list_and_never_matches_null_items() {
+        // (DuckDB 2.0's: NULL for a NULL list, typed or untyped; false when only NULL items would match; true for a shared item)
+        let sql = "SELECT list_has_any(NULL, make_array(1)), list_has_any(make_array(1), CAST(NULL AS INT[])), list_has_any(make_array(1, NULL), make_array(NULL)), list_has_any(make_array(1, NULL), make_array(2, NULL)), list_has_any(make_array(1, 2), make_array(2, NULL))";
+        assert_eq!(row(sql).await.unwrap(), ok(&["NULL", "NULL", "false", "false", "true"]));
+    }
+
+    #[tokio::test]
+    async fn list_intersect_is_empty_for_a_null_second_list_and_leaves_out_null_items() {
+        // (DuckDB 2.0's: NULL for a NULL first list, [] for a NULL second, [3, 2] with the NULL items left out)
+        let sql = "SELECT list_intersect(CAST(NULL AS INT[]), make_array(1)), list_intersect(NULL, NULL), list_intersect(make_array(3, 1, 2), NULL), list_intersect(make_array(3, 1, 2, 2, NULL), make_array(2, 2, NULL, 3))";
+        assert_eq!(row(sql).await.unwrap(), ok(&["NULL", "NULL", "[]", "[3, 2]"]));
+    }
+
+    #[tokio::test]
+    async fn list_resize_takes_a_null_size_as_zero() {
+        // (DuckDB 2.0's: [] for a NULL size, typed or untyped, NULL for a NULL list, [3, 1] for a size of 2)
+        let sql = "SELECT list_resize(make_array(3, 1, 2), NULL), list_resize(make_array(3, 1, 2), NULL, 9), list_resize(make_array(3, 1, 2), CAST(NULL AS INT), 9), list_resize(NULL, 2), list_resize(make_array(3, 1, 2), 2, 9), cardinality(list_resize(make_array(3, 1, 2), 5, NULL)), array_resize(make_array(3, 1, 2), NULL)";
+        assert_eq!(row(sql).await.unwrap(), ok(&["[]", "[]", "[]", "NULL", "[3, 1]", "5", "[]"]));
+    }
+
+    #[tokio::test]
+    async fn arrays_overlap_and_array_intersect_stay_datafusions() {
+        // (DataFusion's answers, as before: they do not error over NULL items; array_intersect keeps its NULL)
+        row("SELECT arrays_overlap(make_array(1, NULL), make_array(NULL))").await.unwrap();
+        let sql = "SELECT cardinality(array_intersect(make_array(1, NULL), make_array(NULL)))";
+        assert_eq!(row(sql).await.unwrap(), ok(&["1"]));
+    }
+
+    #[tokio::test]
+    async fn positions_and_lengths_are_integers() {
+        // (DuckDB 2.0's: 2 as an INTEGER, NULL where no item is or the list is NULL; a list's length a BIGINT)
+        let sql = "SELECT array_position(make_array(1, 2, 3), 2), arrow_typeof(array_position(make_array(1, 2, 3), 2)), array_position(make_array(1, 2, 3), 5), array_position(CAST(NULL AS INT[]), 2), list_indexof(make_array(1, 2), 1), arrow_typeof(array_length(make_array(1, 2, 3))), array_length(make_array(1, 2, 3), 1), array_length(CAST(NULL AS INT[]))";
+        assert_eq!(row(sql).await.unwrap(), ok(&["2", "Int32", "NULL", "NULL", "1", "Int64", "3", "NULL"]));
+    }
+
+    #[tokio::test]
+    async fn array_extract_of_text_is_its_character() {
+        // (DuckDB 2.0's: 'a', 'c' for -1, '' at 0 and past the end, 'é' for list_element('héllo', 2); a list's item as it was)
+        let sql = "SELECT array_extract('abc', 1), array_extract('abc', -1), array_extract('abc', 0), array_extract('abc', 5), list_element('héllo', 2), list_extract('héllo', -2), array_extract(make_array(1, 2, 3), -1), arrow_typeof(array_extract('abc', 1))";
+        assert_eq!(row(sql).await.unwrap(), ok(&["a", "c", "", "", "é", "l", "3", "Utf8"]));
+    }
+
+    #[tokio::test]
+    async fn contains_of_a_list_is_whether_it_holds_the_item() {
+        // (DuckDB 2.0's: false for a missing item, NULL for a NULL item or list, true past a NULL item; text as before)
+        let sql = "SELECT contains(make_array(1, 2), 3), contains(make_array(1, 2, NULL), CAST(NULL AS INT)), contains(make_array(1, NULL), 1), contains(CAST(make_array() AS INT[]), 1), contains(make_array(1, 2), CAST(NULL AS INT)), contains(CAST(NULL AS INT[]), 1), contains('abc', 'b')";
+        assert_eq!(row(sql).await.unwrap(), ok(&["false", "NULL", "true", "false", "NULL", "NULL", "true"]));
+    }
+
+    #[tokio::test]
+    async fn repeat_of_a_list_and_of_bytes() {
+        // (DuckDB 2.0's: [1, 2, 1, 2] for 2 times, [] for 0 or less, NULL for a NULL count; the bytes 2 times, a BLOB)
+        let sql = "SELECT cardinality(repeat(make_array(1, 2), 2)), cardinality(repeat(make_array(1, 2), 0)), cardinality(repeat(make_array(1, 2), -1)), repeat(CAST(NULL AS INT[]), 2) IS NULL, repeat(make_array(1, 2), CAST(NULL AS INT)) IS NULL, octet_length(repeat(X'0102', 2)), arrow_typeof(repeat(X'0102', 2)), repeat('ab', 2)";
+        assert_eq!(row(sql).await.unwrap(), ok(&["4", "0", "0", "true", "true", "4", "Binary", "abab"]));
+    }
+
+    #[tokio::test]
+    async fn to_hex_of_text_and_bytes_is_uppercase_hex() {
+        // (DuckDB 2.0's: C3A9 for 'é' (its UTF-8 bytes), 0A61 for the bytes, NULL for NULL; a number stays Postgres's ff,
+        // where DuckDB 2.0 writes FF)
+        let sql = "SELECT to_hex('é'), to_hex(X'0a61'), to_hex(255), to_hex(CAST(NULL AS VARCHAR))";
+        assert_eq!(row(sql).await.unwrap(), ok(&["C3A9", "0A61", "ff", "NULL"]));
     }
 
     #[test]

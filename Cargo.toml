@@ -51,7 +51,7 @@ required-features = ["server"] # (the program is a node's command line)
 [dependencies]
 parquet = { version = "59", default-features = false, features = ["snap", "zstd", "lz4"] }
 datafusion = { version = "55", default-features = false, features = ["parquet", "sql", "nested_expressions", "datetime_expressions", "string_expressions", "unicode_expressions", "regex_expressions", "crypto_expressions", "encoding_expressions"] }
-arrow-ipc = { version = "59", features = ["zstd"] }
+arrow-ipc = { version = "59", features = ["zstd", "lz4"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream"], optional = true }
 axum = { version = "0.8", optional = true }
 tower = { version = "0.5", default-features = false, features = ["util"], optional = true } # (a library's request handed to the router: `library.rs`; already built for axum)

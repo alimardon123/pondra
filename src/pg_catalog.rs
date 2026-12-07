@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 tokio::task_local! {
     /// A request that speaks Postgres (`POST /sql?catalog=postgres`: the DB-API and SQLAlchemy's dialect, in process too; and
-    /// the Postgres port's statements outside a transaction, `pg::Backend::piped`): its queries that read Postgres's catalog
+    /// the Postgres port's statements, `pg::Backend::piped`): its queries that read Postgres's catalog
     /// are answered as the port answers them, as its `Spoken` says.
     static POSTGRES: Spoken;
 }
