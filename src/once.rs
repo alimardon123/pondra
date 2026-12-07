@@ -390,7 +390,7 @@ async fn planned(lake: &Lake, source: &str, o: &Once) -> Result<Planned> {
     let e = ctx.parse_sql_expr(&o.bucket, &df).and_then(crate::optimize::whole_literals)?;
     use datafusion::common::tree_node::TreeNode as _;
     let volatile = e.exists(|x| Ok(matches!(x, datafusion::logical_expr::Expr::ScalarFunction(f) if f.func.signature().volatility == datafusion::logical_expr::Volatility::Volatile)))?;
-    let p = (ctx.create_physical_expr(e, &df)?, schema);
+    let p = (crate::checked::physical(&*ctx.state_ref().read(), e, &df)?, schema);
     if !volatile {
         buckets.0.lock().unwrap().insert(key, p.clone()); // (one that calls a volatile function may hold its lake, `nextval`: kept, the lake would keep itself)
     }

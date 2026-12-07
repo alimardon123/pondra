@@ -1058,8 +1058,7 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
     nn_want.dedup();
     let added: Vec<&str> = declared[have.len()..].iter().map(|(c, ..)| c.as_str()).collect();
     ensure!(nn_have == nn_want || nn_want.iter().all(|c| nn_have.contains(c) || added.contains(c)) && nn_have.iter().all(|c| nn_want.contains(c)), "its NOT NULL columns differ: a migration's (a new table, the rows moved)");
-    let checks: Vec<(String, String)> = serde_json::from_value(opts["checks"].clone()).unwrap_or_default();
-    ensure!(checks == m.checks, "its CHECKs differ: a migration's (a new table, the rows moved)");
+    ensure!(m.same_checks(&opts), "its CHECK and EXPECT constraints differ: ALTER TABLE … ADD | DROP CONSTRAINT in a migration");
     let defaults: BTreeMap<String, String> = serde_json::from_value(opts["defaults"].clone()).unwrap_or_default();
     let had = |c: &str| m.col(c).and_then(|c| c.default.as_ref());
     let kept = m.list().columns.iter().filter(|c| c.default.is_some()).all(|c| defaults.contains_key(c.stored_name()));

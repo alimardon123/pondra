@@ -548,6 +548,10 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
     let key: Vec<String> = serde_json::from_value(spec["key"].clone()).unwrap_or_default(); // (PRIMARY KEY: checked as rows come, `check_key`)
     ensure!(spec["merge"].as_object().is_none_or(|m| m.is_empty()), "{name}: a merge table is a lake table's (a temporary table keeps its rows as they come)");
     ensure!(spec["enums"].as_object().is_none_or(|e| e.is_empty()), "{name}: a temporary table's columns are plain types (an enum column is a lake table's)");
+    if spec["expect"].as_array().is_some_and(|e| !e.is_empty()) {
+        // (its writes don't carry what such checks find: nothing would count or keep their rows)
+        return Err(crate::codes::coded("0A000", format!("{name}: a temporary table's EXPECT and ON VIOLATION DROP ROW checks aren't taken yet (a lake table's are; CHECK (…) is)")));
+    }
     if spec["constraints"].as_array().is_some_and(|k| k.iter().any(|k| k["enforced"] == true)) {
         return Err(crate::codes::coded("0A000", format!("{name}: a temporary table keeps its rows as they come (UNIQUE is a lake table's; NOT ENFORCED keeps none)")));
     }
