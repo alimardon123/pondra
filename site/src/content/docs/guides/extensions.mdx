@@ -152,14 +152,15 @@ Extension::new("maps", "0.1")
 The admin grants those hosts as they install it, and an extension that names a host its `INSTALL`
 doesn't grant is refused, saying the `WITH` to write:
 
-```sql
+```sql norun
 INSTALL maps FROM '/path/maps-0.1.wasm' WITH (network = 'api.maps.example');
 SHOW EXTENSIONS;   -- its network column says api.maps.example
 ```
 
 A request reaches only a host its grant names (with the port, unless it is 443), only at an address
 of the public internet, each name checked as it resolves; a redirect is followed only to a granted host.
-It gets its call's time and memory: past them it answers `TimedOut` or `TooBig`, and a host no grant
+It has what is left of its call's time, less a tenth for the function to answer without it, and its
+call's memory: past them it answers `TimedOut` or `TooBig`, and a host no grant
 names `NotGranted`, with the `WITH` that would grant it. `fetch` sends any method, headers and body;
 `host`, `content-length`, `transfer-encoding` and `connection` are Pondra's to write. Every function
 of an extension that sends requests is volatile, since a server may answer two calls two ways.

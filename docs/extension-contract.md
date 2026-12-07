@@ -28,8 +28,9 @@ removes or changes one of these fails.
   reaches only a host its grants name, written as the URL has it with its port unless that is 443, and only at an address
   of the public internet, each name checked as it resolves. A redirect is followed, ten at most, only to a granted host;
   one elsewhere is the answer. `host`, `content-length`, `transfer-encoding` and `connection` are the host's to write, and
-  `authorization`, `cookie` and `proxy-authorization` don't go on to another host. Its time and its body's bytes are its
-  call's (`PONDRA_EXTENSION_SECS`, `PONDRA_EXTENSION_MB`). Every function of a part that imports it is volatile.
+  `authorization`, `cookie` and `proxy-authorization` don't go on to another host. It has what is left of its call's time
+  (`PONDRA_EXTENSION_SECS`), less a tenth the call keeps to answer without it (`timed-out`), and its body at most the
+  bytes left of its call's memory (`PONDRA_EXTENSION_MB`, `too-big`). Every function of a part that imports it is volatile.
 - **How an aggregate is called:** the host keeps each group's state, a row of the `state` columns, NULL in every column
   for a new group, and the extension keeps nothing between calls. `update(name, states, rows)` is given the states of the
   groups a batch touches (numbered 0 to n-1) and the batch's rows, a column per argument and a last `UInt32` column naming

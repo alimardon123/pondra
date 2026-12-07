@@ -1081,8 +1081,8 @@ mod tests {
         let big = get(&g, &url("/big"));
         let room: u64 = big.strip_prefix("error: too big: ").and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{big}"));
         assert!((200 << 20..=256 << 20).contains(&room), "a gigabyte is past its memory's room, about 256 MB: {big}");
-        let e = ask(&g, "fetched", &[&url("/slow")], Limits { mb: 256, secs: 1.0 }).unwrap_err();
-        assert_eq!(crate::codes::of(&e), "57014", "past its time: {e:#}");
+        let late = ask(&g, "fetched", &[&url("/slow")], Limits { mb: 256, secs: 1.0 }).unwrap();
+        assert_eq!(late, "error: timed out", "a request has what is left of its call's time, less a tenth the call keeps to answer without it");
         assert_eq!(get(&f, &url("/hello")), format!("error: not granted: fetched may reach no host, not {at}: an admin grants it with INSTALL fetched FROM '…' WITH (network = '{at}')"));
         http::LOOPBACK.store(false, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(get(&g, &url("/hello")), format!("error: refused: http://{at}/hello: an extension's requests are https:// only"));

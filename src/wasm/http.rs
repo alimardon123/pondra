@@ -61,7 +61,9 @@ async fn exchange(mut method: reqwest::Method, mut url: url::Url, mut headers: H
     let client = client();
     reached(&url, &reach)?;
     for hop in 0..=REDIRECTS {
-        let left = reach.until.saturating_duration_since(crate::clock::now());
+        // (what is left of the call's time, less a tenth the call keeps to answer without its request: `timed-out`, which
+        // the function sees, rather than a call stopped past its time)
+        let left = reach.until.saturating_duration_since(crate::clock::now()).mul_f64(0.9);
         if left.is_zero() {
             return Err(Error::TimedOut);
         }
