@@ -23968,8 +23968,8 @@ def extensions():
         checks["an installed extension's kind is in pondra.kinds, with its statements, on every node"] = \
             until(kinds, [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}], 15) == [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}]
         listed = q("SELECT statement, extension, \"right\" FROM pondra.statements WHERE extension = 'widgets' ORDER BY 1", 2)
-        checks["its statements are in pondra.statements, each an admin's"] = \
-            [(r["statement"], r["right"]) for r in listed] == [("CREATE WIDGET", "admin"), ("DROP WIDGET", "admin"), ("LOG WIDGET", "admin")]
+        checks["its statements are in pondra.statements, each needing what it names (run as its caller)"] = \
+            [(r["statement"], r["right"]) for r in listed] == [("CREATE WIDGET", "what it names"), ("DROP WIDGET", "what it names"), ("LOG WIDGET", "what it names")]
         made, e = q("CREATE WIDGET w1 SIZE 3 COLOR red", 1), refused("CREATE WIDGET w2 SIZE big", 2)
         checks["CREATE WIDGET keeps a widget, asked of any node; one whose definition doesn't fit the kind's schema is refused (22023)"] = \
             "w1" in json.dumps(made) and "22023" in e and "widget w2: size: not an integer" in e
@@ -23981,7 +23981,10 @@ def extensions():
         checks["an extension's statement may answer with SQL, run as its caller"] = until(names, [{"name": "w0"}, {"name": "w1"}], 15) == [{"name": "w0"}, {"name": "w1"}]
         checks["an extension's statement answered with two writes, under one job (?job=), makes both, and sent again neither (12-05 audit H4)"] = \
             len(logged) == 2 and names() == [{"name": "w0"}, {"name": "w1"}]
-        checks["a reader may not run an extension's statement (42501)"] = "42501" in refused("CREATE WIDGET w3 SIZE 1", 1, headers=reader)
+        # (step 15-3: an extension's statement runs as its caller, so a reader's does what a reader may and no more)
+        kept, wrote = refused("CREATE WIDGET w3 SIZE 1", 1, headers=reader), refused("LOG WIDGET w3", 1, headers=reader)
+        checks["a reader's extension statement has a reader's rights: it keeps no object of the kind, and its SQL writes nothing (42501)"] = \
+            "42501" in kept and "42501" in wrote and names() == [{"name": "w0"}, {"name": "w1"}]
         checks["an extension's statement runs on its own, not inside BEGIN … COMMIT (0A000)"] = "0A000" in refused("BEGIN; CREATE WIDGET w4 SIZE 1; COMMIT")
         e = refused("UNINSTALL widgets")
         checks["UNINSTALL is refused while its kinds have objects, naming them (2BP01)"] = "2BP01" in e and "widget w1" in e
