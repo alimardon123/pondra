@@ -507,8 +507,9 @@ def ask(n, v, ids=None):
                 except Failed:
                     ids[r] = False
         # (pondra.checks since 12-02, M19, and pondra.flows' count of them `checks`: asked under the old names an older node
-        # answers to)
-        now = {"expectations": "SELECT object AS view, rule AS expectation, condition, on_violation, failed_rows FROM pondra.checks",
+        # answers to; a table's checks too since step 9's Q1a-3, which the old name never listed: only its views')
+        now = {"expectations": "SELECT object AS view, rule AS expectation, condition, on_violation, failed_rows FROM pondra.checks"
+                               " WHERE object IN (SELECT name FROM pondra.flows)",
                "flows": "SELECT * EXCLUDE (checks), checks AS expectations FROM pondra.flows"}.get(name)
         if now:
             try:
