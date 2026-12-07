@@ -116,11 +116,18 @@ SELECT 1 UNION SELECT 'a'
 1
 a
 
-# DuckDB's answers where Postgres answers otherwise: whole seconds, a half away from zero, a DOUBLE's text with its `.0`
-query BB
-SELECT extract(second FROM TIMESTAMP '2024-01-01 00:00:01.5') = 1, date_part('second', TIMESTAMP '2024-01-01 00:00:01.5') = 1
+# The seconds with their fraction, as Postgres and Spark give them (his pick, 12-07); DuckDB's second(ts) stays whole
+query BBBB
+SELECT extract(second FROM TIMESTAMP '2024-01-01 00:00:01.5') = 1.5, date_part('second', TIMESTAMP '2024-01-01 00:00:01.5') = 1.5, extract(seconds FROM TIME '10:00:59.25') = 59.25, second(TIMESTAMP '2024-01-01 00:00:01.5') = 1
 ----
-true true
+true true true true
+
+query R
+SELECT extract(second FROM INTERVAL '1 minute 2.5 seconds')
+----
+2.5
+
+# DuckDB's answers where Postgres answers otherwise: a half away from zero, a DOUBLE's text with its `.0`
 
 query BBB
 SELECT round(CAST(2.5 AS DOUBLE)) = 3, round(CAST(-2.5 AS DOUBLE)) = -3, round(CAST(0.5 AS DOUBLE)) = 1
@@ -131,3 +138,14 @@ query T
 SELECT CAST(CAST(1.0 AS DOUBLE) AS VARCHAR)
 ----
 1.0
+
+# sign is Postgres's: a DOUBLE for a float or a whole number, a NUMERIC for one, 0 for NaN and -0.0 (12-07 audit M1)
+query BBBBB
+SELECT sign(-2.5) / 2 = -0.5, sign(CAST(-2 AS INT)) / 2 = -0.5, sign(CAST('nan' AS DOUBLE)) = 0, sign(CAST(-0.0 AS DOUBLE)) = 0, sign(CAST(7 AS BIGINT)) = 1
+----
+true true true true true
+
+query T
+SELECT arrow_typeof(sign(-3.70)) || ' ' || arrow_typeof(sign(3)) || ' ' || CAST(sign(-3.70) AS VARCHAR)
+----
+Decimal128(1, 0) Float64 -1
