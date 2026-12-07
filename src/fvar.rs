@@ -1035,7 +1035,7 @@ impl PartsOf {
                 Layout::Doubles => self.m.merge(&moments_at(self.of, columns, i)),
                 Layout::Wholes | Layout::Decimal(..) => {
                     self.n += n.value(i);
-                    self.s1 = self.s1.wrapping_add(exact(1, i)); // (wrapping, as `sum` and `avg`'s kept sum do)
+                    self.s1 = self.s1.wrapping_add(exact(1, i)); // (wholes of 32 bits or fewer, `is_whole`: 128 bits hold any sum of them and of their squares)
                     if self.layout == Layout::Wholes && self.of != Of::Mean {
                         self.s2 = self.s2.wrapping_add(exact(2, i));
                     }
