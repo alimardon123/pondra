@@ -132,7 +132,7 @@ pub const NAMES: &[&str] = &[
     "strlen", "even", "prefix", "suffix", "unicode", "ord", "dayofmonth", "weekofyear", "yearweek", "julian",
     "to_years", "to_months", "to_weeks", "to_days", "to_hours", "to_minutes", "to_seconds", "to_milliseconds",
     "to_microseconds", "to_decades", "to_centuries", "to_millennia", "geomean", "geometric_mean", "list_sort",
-    "array_sort", "to_base64", "base64", "from_base64", "monthname",
+    "array_sort", "to_base64", "base64", "from_base64", "monthname", "timezone",
 ];
 
 /// The text `name(args)` is, or None: not one of these, or not with these arguments.
@@ -197,7 +197,10 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("dayofyear", 1) => format!("CAST(date_part('doy', {}) AS BIGINT)", a[0]),
         ("days_in_month", 1) => format!("CAST(date_part('day', date_trunc('month', {0}) + INTERVAL '1 month' - INTERVAL '1 day') AS BIGINT)", a[0]),
         ("make_timestamptz", 6) => format!("CAST({} AS TIMESTAMP(6) WITH TIME ZONE)", call("make_timestamp", &a[..6])?.unwrap_or_default()),
-        ("make_timestamptz", 7) => format!("({} AT TIME ZONE {})", call("make_timestamp", &a[..6])?.unwrap_or_default(), a[6]),
+        // (`pondra_at_time_zone`, not `AT TIME ZONE`: the text a rewrite writes is not read again, and Postgres's answer is its)
+        ("make_timestamptz", 7) => format!("pondra_at_time_zone({}, {})", call("make_timestamp", &a[..6])?.unwrap_or_default(), a[6]),
+        // (DuckDB's timezone(zone, x) is Postgres's `x AT TIME ZONE zone`; its one-argument form is duck_dates')
+        ("timezone", 2) => format!("pondra_at_time_zone({}, {})", a[1], a[0]),
         ("current_localtime" | "get_current_time", 0) => "current_time()".into(),
         ("current_localtimestamp", 0) => "CAST(now() AS TIMESTAMP(6))".into(),
         ("get_current_timestamp" | "transaction_timestamp", 0) => "now()".into(),

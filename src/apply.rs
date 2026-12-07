@@ -116,6 +116,30 @@ struct Attach {
     url: String,
     #[serde(default, rename = "type")]
     kind: Option<String>,
+    #[serde(default)]
+    read_only: bool, // ATTACH's READ_ONLY
+    #[serde(default)]
+    endpoint: Option<String>, // ATTACH's ENDPOINT (TYPE iceberg's)
+}
+
+/// The ATTACH that makes an environment's attachment: its url, then the options it sets (as ATTACH takes them).
+fn attach_sql(name: &str, a: &Attach) -> String {
+    let mut opts: Vec<String> = vec![];
+    if let Some(t) = &a.kind {
+        opts.push(format!("TYPE {t}"));
+    }
+    if a.read_only {
+        opts.push("READ_ONLY".into());
+    }
+    if let Some(e) = &a.endpoint {
+        opts.push(format!("ENDPOINT '{}'", e.replace('\'', "''")));
+    }
+    let head = format!("ATTACH '{}' AS {}", a.url.replace('\'', "''"), quoted(name));
+    if opts.is_empty() {
+        head
+    } else {
+        format!("{head} ({})", opts.join(", "))
+    }
 }
 
 /// What an apply makes: an object of the registry's (`objects::all_kinds`: its word and its order), or what
@@ -244,10 +268,7 @@ pub(crate) fn project(ask: &Ask) -> Result<Project> {
     let values: HashMap<String, Value> = env.map(|e| e.values.iter().map(|(k, v)| Ok((k.clone(), serde_json::to_value(v)?))).collect::<Result<_>>()).transpose()?.unwrap_or_default();
     let mut objects = vec![];
     for (name, a) in env.map(|e| e.attach.clone()).unwrap_or_default() {
-        let sql = match &a.kind {
-            Some(t) => format!("ATTACH '{}' AS {} (TYPE {t})", a.url.replace('\'', "''"), quoted(&name)),
-            None => format!("ATTACH '{}' AS {}", a.url.replace('\'', "''"), quoted(&name)),
-        };
+        let sql = attach_sql(&name, &a);
         objects.push(Declared { kind: Kind::Attach, name: name.clone(), print: fingerprint(&sql, &values, &ask.secrets), sql, file: "pondra.toml".into() });
     }
     let mut seen: HashMap<String, String> = HashMap::new();
@@ -425,7 +446,7 @@ fn renames(sql: &str) -> Vec<(String, String)> {
     for stmt in crate::routines::split(sql) {
         let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse(&stmt) else { continue };
         for d in ds {
-            let crate::ddl::Ddl::RenameTable { name, to } = d else { continue };
+            let crate::ddl::Ddl::RenameTable { name, to, .. } = d else { continue };
             let (schema, table) = crate::text::split(&name);
             let to = match to.contains('.') {
                 true => {
@@ -1502,6 +1523,22 @@ mod tests {
         assert!(head("CREATE TABLE prod.sales.orders (id INT)").unwrap_err().to_string().contains("without their database"));
         assert!(matches!(head("CREATE TABLE function (id INT)"), Ok(Some((k, _))) if k.is("table")));
         assert!(head("-- only a comment").unwrap().is_none());
+    }
+
+    #[test]
+    fn an_attach_takes_read_only_and_endpoint() {
+        let plain = Attach { url: "s3://b/erp".into(), kind: None, read_only: false, endpoint: None };
+        assert_eq!(attach_sql("erp", &plain), "ATTACH 's3://b/erp' AS erp"); // (unchanged form)
+        let ro = Attach { kind: Some("delta".into()), read_only: true, ..plain.clone() };
+        assert_eq!(attach_sql("erp", &ro), "ATTACH 's3://b/erp' AS erp (TYPE delta, READ_ONLY)");
+        let ice = Attach { url: "s3://b/erp".into(), kind: Some("iceberg".into()), read_only: false, endpoint: Some("https://c/it's".into()) };
+        assert_eq!(attach_sql("erp", &ice), "ATTACH 's3://b/erp' AS erp (TYPE iceberg, ENDPOINT 'https://c/it''s')");
+        // (a project's pondra.toml sets them: the attach it declares ends with the option)
+        let files = BTreeMap::from([("pondra.toml".to_string(), "[project]\nname = \"s\"\n[env.prod.attach.erp]\nurl = \"s3://b/erp\"\nread_only = true\n".to_string())]);
+        let p = project(&Ask { files, env: Some("prod".into()), ..Default::default() }).unwrap();
+        let attaches: Vec<&Declared> = p.objects.iter().filter(|d| matches!(d.kind, Kind::Attach)).collect();
+        assert_eq!(attaches.len(), 1);
+        assert!(attaches[0].sql.ends_with("(READ_ONLY)"), "{}", attaches[0].sql);
     }
 
     #[test]
