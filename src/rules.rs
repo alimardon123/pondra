@@ -65,6 +65,19 @@ impl Table {
         expected(&self.expect, name, rows, false, base, Some((&self.planned_expect, &self.schema)))
     }
 
+    /// What a change's old rows (`old`, under SQL's names) take back from the totals of the table's whole-table rules
+    /// (`whole::Partials::taken`), added to `found`: committed with the change, as its new rows' are.
+    pub fn taken(&self, old: &[RecordBatch], base: &SessionContext, found: &mut Expected) -> Result<()> {
+        if !self.expect.iter().any(|e| e.on == OnViolation::Keep) || old.iter().all(|b| b.num_rows() == 0) {
+            return Ok(());
+        }
+        let plans = whole::planned(&self.expect, base, &self.schema, Some(&self.planned_expect.whole))?;
+        for b in old.iter().filter(|b| b.num_rows() > 0) {
+            whole::add(found, &self.expect, &plans, &fit::conform(b, &self.schema)?, true)?;
+        }
+        Ok(())
+    }
+
     /// The columns a loading door's rows left out, for `shape`: none when no column has a DEFAULT (`fills`), else each column
     /// with a DEFAULT that `given` doesn't name (by SQL's name).
     pub fn left_out(&self, given: &[String]) -> LeftOut {
@@ -493,7 +506,7 @@ pub fn expected(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, 
             Some((_, schema)) => fit::conform(&kept, schema)?, // (as its totals were planned: the table's columns)
             None => kept.clone(),
         };
-        whole::add(&mut found, rules, &wholes, &rows)?;
+        whole::add(&mut found, rules, &wholes, &rows, false)?;
     }
     Ok((kept, found))
 }

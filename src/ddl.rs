@@ -1485,7 +1485,10 @@ pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: b
     let meta = lake.cat.get::<TableMeta>(&table_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table {name}"))?; // (its rows in files now: the entry as it is)
     let (puts, from, _) = set_aside(lake, name, &meta, kept).await?;
     let copies = Copies::of(lake, name, meta.folder(name), &meta.publish).await?; // (their states go in this commit)
-    let gone: Vec<String> = [table_key(name), table_key(&deleted)].into_iter().chain(copies.keys()).collect(); // (and its replaced rows)
+    let mut gone: Vec<String> = [table_key(name), table_key(&deleted)].into_iter().chain(copies.keys()).collect(); // (and its replaced rows)
+    if !kept {
+        gone.extend(crate::rules::whole::tables_of(&meta.expect)); // (its whole-table rules' totals; kept with it otherwise, `tier::expire`)
+    }
     Ok(Dropping { name: name.to_string(), puts, gone, copies, meta, kept, from, _held })
 }
 
@@ -2444,10 +2447,11 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
     if let Change::Place(place) = change {
         return place_column(lake, &name, m, column, &place).await;
     }
+    let had = m.expect.clone();
     let Some(what) = column_changed(lake, &name, &mut m, column, change).await? else { return Ok(j!({"table": name, "unchanged": true})) };
     let mut puts = vec![(table_key(&name), json(&m))];
     puts.extend(deleted_follows(lake, &name, &m).await?);
-    lake.cat.commit(puts, &[]).await?;
+    lake.cat.commit(puts, &crate::rules::whole::gone(&had, &m.expect)).await?; // (a dropped column's whole-table rules' totals go with them)
     if !m.publish.is_empty() {
         crate::delta::publish_all(lake).await?; // (other engines see the new names at once: they write by them)
     }
@@ -2537,6 +2541,10 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                     return Err(crate::codes::coded("42804", format!("{column} is {shown}: a column's type can only widen (a smaller integer to a bigger one, FLOAT to DOUBLE, a DECIMAL to more digits), which every file already written still reads as")));
                 }
                 ensure!(old == new || !partition.contains(&stored), "{column} is {name}'s partition_by column: its type stays");
+                if let Some(e) = m.expect.iter().find(|e| old != new && crate::rules::alter::check_reads(&e.check, column) && crate::rules::whole::is_whole(e)) {
+                    // (its totals' types are the column's: the rows written so far summed as it was)
+                    return Err(crate::codes::coded("0A000", format!("{column} is read by whole-table rule {}, whose running totals keep its type: drop the rule, change the type, then add it again", e.name)));
+                }
                 m.retype_column(&stored, crate::answer::type_name(&new));
                 j!({"column": column, "type": m.col(&stored).map(|c| c.dtype.as_str())})
             }

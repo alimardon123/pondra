@@ -56,7 +56,9 @@ use std::time::Duration;
 /// scd 0 and 2, M10b), which a node from before runs as a plain rerun, diffing the closed versions away (`KEYED`).
 /// 19: a table's checks that keep (EXPECT) or leave out (ON VIOLATION DROP ROW) a row (`TableMeta::expect`, step 9 Q1a),
 /// which a node from before writes past, and whose findings an older leader would refuse forever (`RULES`).
-pub const FORMAT: u32 = 19;
+/// 20: a table's whole-table rules, each kept as running totals in a hidden table every write commits a row to (step 9 Q1b),
+/// which a node from before writes past (`WHOLE_RULES`).
+pub const FORMAT: u32 = 20;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -129,6 +131,11 @@ pub const KEYED: u32 = 18;
 /// node from before would write past, and the counts and rows their writes commit with, which an older leader can't place;
 /// moves only by `require`, as its first such check is made.
 pub const RULES: u32 = 19;
+
+/// A table's whole-table rules (`EXPECT (sum(amount) >= 0)`, step 9 Q1b), each kept as running totals in a hidden table
+/// (`rules::whole::table`) that every write of the table commits a row to, which a node from before would write past;
+/// moves only by `require`, as its first such rule is made.
+pub const WHOLE_RULES: u32 = 20;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it

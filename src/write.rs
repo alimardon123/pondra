@@ -236,7 +236,7 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
         }
         crate::rules::create::identity_types(&columns, &identity)?;
         crate::defaults::definition(&columns, &defaults, &checks).await?; // (a DEFAULT, a CHECK: as a temporary table's are)
-        crate::rules::create::rules_of(name, &columns, &checks, &constraints, &mut expect)?; // (its checks that keep or leave out a row: the one place they are checked)
+        crate::rules::create::rules_of(name, &columns, &checks, &constraints, &mut expect, !key.is_empty())?; // (its checks that keep or leave out a row: the one place they are checked)
         Ok((retention, columns, ttl, file_format))
     }
     .await
@@ -250,7 +250,7 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
         crate::format::require(lake, crate::format::FORMATS, "a table's files in another format than Parquet").await?;
     }
     if !expect.is_empty() {
-        crate::format::require(lake, crate::format::RULES, "a table's EXPECT or ON VIOLATION DROP ROW checks").await?; // (an older node would write past them)
+        crate::format::require(lake, crate::rules::whole::format(&expect), "a table's EXPECT or ON VIOLATION DROP ROW checks").await?; // (an older node would write past them)
     }
     let there = match dropped {
         true => None,
@@ -408,7 +408,7 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
         return Ok(Def::Later(name.clone(), Box::new(meta), out)); // (written with its files: `in_one_commit`)
     }
     if fresh {
-        puts.extend(crate::views::checked_tables(lake, &meta.expect, meta.retention_secs).await?); // (where its checks' findings go: made with it)
+        puts.extend(crate::views::checked_tables(lake, &meta.expect, meta.retention_secs, Some(&meta.to_rules()?.schema)).await?); // (where its checks' findings go: made with it)
     }
     puts.push((table_key(name), json(&meta)));
     lake.cat.commit(puts, &[]).await?;
@@ -1129,7 +1129,7 @@ async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &cr
     let d = crate::rules::create::declared(c)?;
     if !d.expect.is_empty() && !c.temporary {
         // (asked here too: a leader from before would take the definition without them, and its writes past them)
-        crate::format::require(from, crate::format::RULES, "a table's EXPECT or ON VIOLATION DROP ROW checks").await?;
+        crate::format::require(from, crate::rules::whole::format(&d.expect), "a table's EXPECT or ON VIOLATION DROP ROW checks").await?;
     }
     if d.keyed() && !columns.iter().any(|(c, _)| c == "_deleted") {
         columns.push(("_deleted".into(), "Boolean".into())); // (so DELETE works; writes leave it out)

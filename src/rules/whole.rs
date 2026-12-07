@@ -40,6 +40,58 @@ pub struct Whole {
     pub picks: bool,
 }
 
+impl Whole {
+    /// What its hidden table answers as it is read (`TableMeta::finish`): `KEY`, `HOLDS` (`now()` the read's) and `TAKEN`,
+    /// over the partial rows `p` adds up.
+    pub fn finish(&self, p: &Partials) -> Result<crate::table_record::Finish> {
+        let decimal = |c: &str| p.schema.field_with_name(c).is_ok_and(|f| matches!(f.data_type(), DataType::Decimal128(..) | DataType::Decimal256(..)));
+        let sql = self.split.finish(decimal, &[]);
+        let mut q = match Parser::parse_sql(&GenericDialect {}, &sql)?.pop() {
+            Some(ast::Statement::Query(q)) => q,
+            _ => bail!("a rule's finish is a query: {sql}"),
+        };
+        let ast::SetExpr::Select(s) = q.body.as_mut() else { bail!("a rule's finish is a SELECT: {sql}") };
+        s.projection.push(ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(ast::Ident::with_quote('"', TAKEN)))); // (a pick taken back: worked out from the table)
+        let columns = [(KEY, "Boolean"), (HOLDS, "Boolean"), (TAKEN, "Int64")].map(|(c, t)| (c.to_string(), t.to_string())).to_vec();
+        Ok(crate::table_record::Finish { sql: q.to_string(), columns, ..Default::default() })
+    }
+}
+
+/// The hidden table rule `id`'s partial rows add up in, as the commit that makes the rule makes it (`views::checked_tables`):
+/// keyed by `KEY`, so its rows merge into one as it is read, each partial column by its kind, then finished by `w`.
+pub fn kept_in(w: &Whole, p: &Partials, visible: u64) -> Result<crate::store::TableMeta> {
+    let columns = p.schema.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect();
+    let mut m = crate::store::TableMeta::with_columns(columns);
+    m.key = vec![KEY.to_string()];
+    m.merge = p.merges().map(|(c, kind)| (c, kind.to_string())).collect();
+    m.finish = Some(w.finish(p)?);
+    m.tiered = visible;
+    Ok(m)
+}
+
+/// Is `e` a whole-table rule (an EXPECT over the table's aggregates: `of`)?
+pub fn is_whole(e: &Expect) -> bool { e.on == super::OnViolation::Keep && matches!(of(&e.check, crate::defaults::base()), Ok(Some(_))) }
+
+/// The entries of `rules`' whole-table rules' hidden tables (`table`): deleted with the rules, or with a table that isn't
+/// kept to be undropped.
+pub fn tables_of(rules: &[Expect]) -> Vec<String> { rules.iter().filter(|e| is_whole(e)).map(|e| crate::store::table_key(&table(&e.id))).collect() }
+
+/// The entries of the hidden tables of `before`'s whole-table rules that `after` hasn't (by id): deleted in the commit that
+/// writes `after` (a DROP CONSTRAINT's, a DROP COLUMN's).
+pub fn gone(before: &[Expect], after: &[Expect]) -> Vec<String> {
+    let left: Vec<Expect> = before.iter().filter(|e| !after.iter().any(|a| a.id == e.id)).cloned().collect();
+    tables_of(&left)
+}
+
+/// The lake format `rules`, a table's checks that keep or leave out a row, need: `WHOLE_RULES` with a whole-table rule
+/// among them, else `RULES`.
+pub fn format(rules: &[Expect]) -> u32 {
+    match rules.iter().any(is_whole) {
+        true => crate::format::WHOLE_RULES,
+        false => crate::format::RULES,
+    }
+}
+
 /// The aggregates a rule's running total keeps, as a refusal names them.
 const KEPT: &str = "count, sum, avg, min, max, bool_and and bool_or";
 
@@ -205,6 +257,18 @@ impl Partials {
         Ok(RecordBatch::try_new(self.schema.clone(), columns)?)
     }
 
+    /// The partial row of the rows a table has as the rule is added to it, from what its partial query (`Whole::split`'s,
+    /// over the table) answered, `totals`: each column as this keeps it, none taken.
+    pub fn started(&self, totals: &RecordBatch) -> Result<RecordBatch> {
+        let mut columns: Vec<ArrayRef> = vec![Arc::new(BooleanArray::from(vec![true]))];
+        for f in &self.schema.fields()[1..=self.aggs.len()] {
+            let c = totals.column_by_name(f.name()).with_context(|| format!("a rule's partial query gave no {}", f.name()))?;
+            columns.push(datafusion::arrow::compute::cast(&c.slice(0, 1), f.data_type())?);
+        }
+        columns.push(Arc::new(Int64Array::from(vec![0])));
+        Ok(RecordBatch::try_new(self.schema.clone(), columns)?)
+    }
+
     /// The partial row that takes `rows` back (a change's old rows): their counts and sums negated, their mins and maxes
     /// none (a pick can't be taken back), and how many rows were taken (`TAKEN`).
     pub fn taken(&self, rows: &RecordBatch) -> Result<RecordBatch> {
@@ -285,8 +349,9 @@ pub(crate) fn planned(rules: &[Expect], base: &SessionContext, schema: &SchemaRe
 }
 
 /// `found`'s partial rows for `rules`' whole-table rules (`plans`, as `planned` made them) over `kept`, the rows a write
-/// keeps: a delete marker's row adds nothing (its key's old row is what it takes back).
-pub(crate) fn add(found: &mut Expected, rules: &[Expect], plans: &[Option<Arc<Partials>>], kept: &RecordBatch) -> Result<()> {
+/// keeps: a delete marker's row adds nothing (its key's old row is what it takes back). `back`: `kept` are a change's old
+/// rows, which take theirs back (`Partials::taken`).
+pub(crate) fn add(found: &mut Expected, rules: &[Expect], plans: &[Option<Arc<Partials>>], kept: &RecordBatch, back: bool) -> Result<()> {
     if plans.iter().all(Option::is_none) || kept.num_rows() == 0 {
         return Ok(());
     }
@@ -297,7 +362,7 @@ pub(crate) fn add(found: &mut Expected, rules: &[Expect], plans: &[Option<Arc<Pa
     let mut more = Expected::default();
     for (e, p) in rules.iter().zip(plans) {
         if let Some(p) = p {
-            more.wholes.push((e.clone(), p.of(&kept)?));
+            more.wholes.push((e.clone(), if back { p.taken(&kept)? } else { p.of(&kept)? }));
         }
     }
     found.add(more)
