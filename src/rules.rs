@@ -13,7 +13,7 @@ pub mod types;
 
 #[cfg(feature = "lake")]
 use crate::store::TableMeta;
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -56,6 +56,13 @@ impl Table {
 
     /// Does a write's rows meet a rule of this table: NOT NULL, a CHECK, an enum or a held type? Otherwise `checked` has nothing to do.
     pub fn ruled(&self) -> bool { !self.checks.is_empty() || !self.expect.is_empty() || self.columns.iter().any(|c| c.not_null || c.held.is_some() || c.labels.is_some()) }
+
+    /// `rows`, as the table holds them, through its checks that keep or leave out a row (`expected`, planned once): the rows
+    /// kept, and what the checks found. `shape` decides with it, and so does a change whose new rows were shaped as an
+    /// upsert's proposal (`How::Proposed`).
+    pub fn decide(&self, name: &str, rows: RecordBatch, base: &SessionContext) -> Result<(RecordBatch, Expected)> {
+        expected(&self.expect, name, rows, false, base, Some((&self.planned_expect, &self.schema)))
+    }
 
     /// The columns a loading door's rows left out, for `shape`: none when no column has a DEFAULT (`fills`), else each column
     /// with a DEFAULT that `given` doesn't name (by SQL's name).
@@ -103,12 +110,15 @@ pub fn absent_keys(meta: &TableMeta, lines: &[u8]) -> Result<std::collections::H
 /// What the rows are for, which says whether `shape` looks for a key given twice among them (step 8): a plain INSERT (`Insert`:
 /// it looks, when the table's key is checked); rows whose writer looks for that itself, later (`Load`: a loading door's, an
 /// INSERT whose key check comes after its row locks, R8, or after it asks whether its job is in, and a temporary table's INSERT,
-/// whose key is checked over all its rows, R6); or an UPDATE's or MERGE's new versions (`Change`).
+/// whose key is checked over all its rows, R6); or an UPDATE's or MERGE's new versions (`Change`); or an upsert's proposed
+/// rows (`Proposed`: as `Load`'s, but the checks that keep or leave out a row are decided on the rows the upsert writes, a new
+/// row or a new version, once: `change::decided`, `txn::change`).
 #[derive(Clone, Copy)]
 pub enum How {
     Insert,
     Load,
     Change,
+    Proposed,
 }
 
 /// Rows `shape` made, and the table they were made for: only `rules` makes one.
@@ -272,6 +282,24 @@ impl Expected {
     /// Did no row break a check?
     pub fn is_empty(&self) -> bool { self.counts.is_empty() }
 
+    /// These findings and `more`'s, as one write's: each check's counts summed, the rows left out together.
+    pub fn add(&mut self, more: Expected) -> Result<()> {
+        for (e, n) in more.counts {
+            match self.counts.iter_mut().find(|(x, _)| *x == e) {
+                Some((_, m)) => *m += n,
+                None => self.counts.push((e, n)),
+            }
+        }
+        self.dropped = match (self.dropped.take(), more.dropped) {
+            (Some((a, mut why)), Some((b, more_why))) => {
+                why.extend(more_why);
+                Some((datafusion::arrow::compute::concat_batches(&a.schema(), &[a.clone(), fit::conform(&b, &a.schema())?])?, why))
+            }
+            (a, b) => a.or(b),
+        };
+        Ok(())
+    }
+
     /// At a write whose commit doesn't take the findings yet (step 9 Q1a-2's paths): refused when there are any, so no count
     /// or row left out is lost. No table has such checks before Q1a-3 brings their words.
     pub fn unreached(&self, table: &str) -> Result<()> {
@@ -279,6 +307,51 @@ impl Expected {
             true => Ok(()),
             false => Err(crate::codes::coded("0A000", format!("{table}'s EXPECT and ON VIOLATION DROP ROW checks don't reach this way of writing yet"))),
         }
+    }
+}
+
+/// What a write's checks found (`Expected`), as it goes where its rows are committed: a transaction keeps it to its COMMIT,
+/// and a bulk write's node sends it with its files (`write::Checked`). Each check's count, and the rows left out as base64
+/// Arrow IPC, each with the place in `counts` of the check that left it out.
+#[cfg(feature = "lake")]
+#[derive(Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Found {
+    counts: Vec<(Expect, i64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dropped: Option<(String, Vec<u32>)>,
+}
+
+#[cfg(feature = "lake")]
+impl Found {
+    pub fn of(e: Expected) -> Result<Found> {
+        use base64::Engine;
+        let dropped = match e.dropped {
+            Some((rows, why)) => {
+                let at = why.iter().map(|w| e.counts.iter().position(|(c, _)| c == w).map(|i| i as u32).context("a row left out by a check not counted")).collect::<Result<Vec<_>>>()?;
+                // (a small one uncompressed: a ZSTD context costs more than a few rows' bytes save; `query::read_ipc` reads both)
+                let bytes = match rows.get_array_memory_size() < 1 << 20 {
+                    true => crate::answer::ipc(std::slice::from_ref(&rows))?,
+                    false => crate::log::encode_ipc(std::slice::from_ref(&rows))?,
+                };
+                Some((base64::engine::general_purpose::STANDARD.encode(bytes), at))
+            }
+            None => None,
+        };
+        Ok(Found { counts: e.counts, dropped })
+    }
+
+    pub fn expected(&self) -> Result<Expected> {
+        use base64::Engine;
+        let dropped = match &self.dropped {
+            Some((rows, at)) => {
+                let rows = crate::query::read_ipc(&base64::engine::general_purpose::STANDARD.decode(rows)?)?;
+                let schema = rows.first().map(|b| b.schema()).context("a write's rows left out")?;
+                let why = at.iter().map(|&i| self.counts.get(i as usize).map(|(e, _)| e.clone()).context("a row left out by a check not counted")).collect::<Result<Vec<_>>>()?;
+                Some((datafusion::arrow::compute::concat_batches(&schema, &rows)?, why))
+            }
+            None => None,
+        };
+        Ok(Expected { counts: self.counts.clone(), dropped })
     }
 }
 
@@ -378,7 +451,10 @@ pub async fn shape<H: Host>(t: &Arc<Table>, name: &str, rows: Rows, how: How, ho
         Rows::Whole(batch) => batch,
     };
     let rows = checked(t, name, rows, true, host.base())?;
-    let (rows, expected) = expected(&t.expect, name, rows, false, host.base(), Some((&t.planned_expect, &t.schema)))?;
+    let (rows, expected) = match how {
+        How::Proposed => (rows, Expected::default()),
+        _ => t.decide(name, rows, host.base())?,
+    };
     if matches!(how, How::Insert) && t.key_checked {
         keys::once(name, &t.key, &rows)?;
     }
@@ -391,15 +467,20 @@ pub async fn shape<H: Host>(t: &Arc<Table>, name: &str, rows: Rows, how: How, ho
 /// is exempt from it, though `checks` exempts markers from NOT NULL and CHECK: a row written before 6abfd77 keeps its jsonb
 /// text as it was written, so a marker can hold a form that `as_held` would change, or refuse. Only the markers' jsonb columns
 /// are rewritten; the new rows are as `shape` left them. Batches conform to the first one's schema, as `change::upserts` makes them.
+/// `expected`: what the change's checks found in its new rows (`txn::change`), which commit with it: with every new version
+/// left out and its old row kept (`change::kept_back`), the change has no rows, and is the table's columns, empty.
 #[cfg(feature = "lake")]
-pub(crate) fn with_markers(t: &Arc<Table>, rows: Vec<RecordBatch>, gone: Vec<RecordBatch>) -> Result<Shaped> {
+pub(crate) fn with_markers(t: &Arc<Table>, rows: Vec<RecordBatch>, gone: Vec<RecordBatch>, expected: Expected) -> Result<Shaped> {
     let mut all = rows;
     for g in gone {
         all.push(typed::as_held(t, g, true)?);
     }
-    let Some(s) = all.first().map(|b| b.schema()) else { bail!("a change with no rows") };
+    let Some(s) = all.first().map(|b| b.schema()) else {
+        ensure!(!expected.is_empty(), "a change with no rows");
+        return Ok(Shaped { rows: RecordBatch::new_empty(t.schema.clone()), table: t.clone(), expected, derived: vec![] });
+    };
     let conformed = all.iter().map(|b| fit::conform(b, &s)).collect::<Result<Vec<_>>>()?;
-    Ok(Shaped { rows: datafusion::arrow::compute::concat_batches(&s, &conformed)?, table: t.clone(), expected: Expected::default(), derived: vec![] })
+    Ok(Shaped { rows: datafusion::arrow::compute::concat_batches(&s, &conformed)?, table: t.clone(), expected, derived: vec![] })
 }
 
 #[cfg(test)]
@@ -752,7 +833,7 @@ mod tests {
         let rows = batch(vec![("id", ints(&[Some(1)])), ("j", texts(&[Some(r#"{"a": 1, "b": 2}"#)])), ("_deleted", bools(&[false]))]);
         // (a row written before 6abfd77: its jsonb text is not the form jsonb writes)
         let gone = batch(vec![("id", ints(&[Some(2)])), ("j", texts(&[Some(r#"{"b":2,"a":1}"#)])), ("_deleted", bools(&[true]))]);
-        let out = with_markers(&t, vec![rows], vec![gone]).unwrap();
+        let out = with_markers(&t, vec![rows], vec![gone], Expected::default()).unwrap();
         assert!(Arc::ptr_eq(out.table(), &t), "the rows are shaped for the table they went in with");
         assert_eq!(out.rows().num_rows(), 2);
         let j = out.rows().column_by_name("j").unwrap().as_string::<i32>();
@@ -767,7 +848,7 @@ mod tests {
         let j = Column { held: Some("jsonb".into()), ..plain("j") };
         let t = Arc::new(table(&["id"], vec![(plain("id"), DataType::Int64), (j, DataType::Utf8)], &[]));
         let gone = batch(vec![("id", ints(&[Some(2)])), ("j", texts(&[Some(r#"{"a":"#)])), ("_deleted", bools(&[true]))]);
-        let err = with_markers(&t, vec![], vec![gone]).err().expect("a marker's jsonb that is not JSON");
+        let err = with_markers(&t, vec![], vec![gone], Expected::default()).err().expect("a marker's jsonb that is not JSON");
         assert_eq!(crate::codes::of(&err), "22P02");
         assert!(crate::codes::words(&err).contains("(column j holds jsonb)"), "{}", crate::codes::words(&err));
     }
