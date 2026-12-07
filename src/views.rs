@@ -871,6 +871,24 @@ pub(crate) async fn followed(lake: &Lake, table: &str) -> Result<String> {
     Ok(source)
 }
 
+/// The Kafka topic a materialized view's query reads, when the view is that topic's feed (`feeds::create`): its one
+/// name outside the lake.
+pub(crate) fn topic(sql: &str) -> Option<String> {
+    match &crate::ext_names::names(sql)[..] {
+        [t] if crate::ext_names::spec(t).is_some_and(|s| s.format == "kafka") => Some(t.clone()),
+        _ => None,
+    }
+}
+
+/// What a materialized view's query can't be, before it is planned (CREATE, EXPLAIN CREATE and a replace's try,
+/// `explain_view::plans`): a call to nextval or setval, or a read of files outside the lake (a topic's feed is read
+/// before this, `feeds::create`).
+pub(crate) fn followable(sql: &str) -> Result<()> {
+    ensure!(!crate::seq::calls(sql), "a materialized view can't call nextval or setval: its rows are worked out again as its tables change, and would be numbered again (number the rows where they are written: an identity column, or DEFAULT nextval('s'))");
+    ensure!(crate::ext_names::names(sql).is_empty(), "a materialized view follows the rows its tables take in, and files outside the lake take none: read them into a table (CREATE TABLE … AS, INSERT … SELECT) and follow that, or make a stored view (CREATE VIEW)");
+    Ok(())
+}
+
 /// Register view `name` (leader only): its table gets the query's output columns; a GROUP BY
 /// query makes it a merge table keyed by the group columns.
 pub async fn create(lake: &Lake, name: &str, sql: &str, mut o: Options, scope: &crate::rights::Scope) -> Result<()> {

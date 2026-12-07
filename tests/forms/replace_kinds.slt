@@ -58,5 +58,34 @@ DROP VIEW rk_r
 statement ok
 DROP VIEW rk_v
 
+# CREATE OR REPLACE MATERIALIZED VIEW tries its query before the view it replaces goes: a typo, or a query that can't be
+# kept, is refused and leaves that view, its rows and its query as they were.
+statement ok
+CREATE MATERIALIZED VIEW rk_m AS SELECT id, n FROM rk_t
+
+statement error nope
+CREATE OR REPLACE MATERIALIZED VIEW rk_m AS SELECT nope FROM rk_t
+
+statement error nextval
+CREATE OR REPLACE MATERIALIZED VIEW rk_m AS SELECT id, nextval('rk_s') AS s FROM rk_t
+
+query II rowsort
+SELECT id, n FROM rk_m
+----
+1 10
+2 20
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW rk_m AS SELECT id FROM rk_t
+
+query I rowsort
+SELECT * FROM rk_m
+----
+1
+2
+
+statement ok
+DROP MATERIALIZED VIEW rk_m
+
 statement ok
 DROP TABLE rk_t
