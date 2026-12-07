@@ -150,11 +150,12 @@ SELECT CAST(INTERVAL '1 day -01:00:00' AS VARCHAR)
 ----
 1 day -01:00:00
 
-query T
-SELECT CAST(x AS INTERVAL) = INTERVAL '1 day 2 hours' FROM (VALUES ('1 day 02:00:00'), ('26:00:00')) v(x) ORDER BY 1
+# (26 hours is the span of 1 day 2 hours, so both are equal, as in Postgres; each keeps its own fields)
+query TT
+SELECT CAST(x AS INTERVAL) = INTERVAL '1 day 2 hours', CAST(CAST(x AS INTERVAL) AS VARCHAR) FROM (VALUES ('1 day 02:00:00'), ('26:00:00')) v(x) ORDER BY 2
 ----
-false
-true
+true 1 day 02:00:00
+true 26:00:00
 
 query T
 SELECT CAST(TIMESTAMP '2024-01-01 00:00:00' + CAST('1 day 02:00:00' AS INTERVAL) AS VARCHAR)
