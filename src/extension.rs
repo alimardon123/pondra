@@ -733,17 +733,11 @@ async fn part(lake: &Lake, name: &str, r: &Installed) -> Result<Arc<crate::wasm:
     if r.network.is_empty() && r.secrets.is_empty() {
         return Ok(part);
     }
-    // (its calls' requests reach what this lake's record grants, and read the secrets it lends, as the lake keeps them now)
-    Ok(Arc::new(part.granted(&r.network, lent(lake, &r.secrets).await?)))
-}
-
-/// The secrets a record lends its part's calls (`pondra:secret`, step 15-4), each by its name as the lake keeps it now: its
-/// fields and `type`, or why its calls can't read it. The lake's own secret alone, never a session's temporary one of that
-/// name, nor a key lent to a branch to read its base with (ADR-058).
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
-async fn lent(lake: &Lake, granted: &[String]) -> Result<Vec<crate::wasm::Lent>> {
-    let mut out = vec![];
-    for name in granted {
+    // (its calls' requests reach what this lake's record grants, and read the secrets it lends (`pondra:secret`, step 15-4),
+    // each by its name as the lake keeps it now: its fields and `type`, or why its calls can't read it. The lake's own secret
+    // alone, never a session's temporary one of that name, nor a key lent to a branch to read its base with, ADR-058)
+    let mut lent = Vec::with_capacity(r.secrets.len());
+    for name in &r.secrets {
         let fields = match lake.cat.get::<crate::ext::Secret>(&crate::ext::secret_key(name)).await? {
             Some(s) if !s.lent => crate::ext::reveal_secret(name, &s).map_err(|e| format!("{e:#}")).map(|mut v| {
                 v.entry("type".into()).or_insert(s.kind.clone());
@@ -751,9 +745,9 @@ async fn lent(lake: &Lake, granted: &[String]) -> Result<Vec<crate::wasm::Lent>>
             }),
             _ => Err(format!("the lake has no secret {name} now: an admin makes it, CREATE SECRET {name} (TYPE …)")),
         };
-        out.push((name.clone(), fields));
+        lent.push((name.clone(), fields));
     }
-    Ok(out)
+    Ok(Arc::new(part.granted(&r.network, lent)))
 }
 
 /// The functions of the lake's installed extensions a statement `calls` (the query and the views it reads: `mentioned.rs`), in
