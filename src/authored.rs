@@ -205,16 +205,7 @@ pub fn moved(text: &str, order: &[usize]) -> Option<String> {
     let toks = located(text)?;
     let mut m = Mover { at: crate::text::Offsets::of(text), toks, order, edits: vec![] };
     m.query(&q)?;
-    let mut edits = m.edits;
-    edits.sort_by_key(|e| e.0);
-    if edits.windows(2).any(|w| w[0].1 > w[1].0) {
-        return None;
-    }
-    let mut out = text.to_string();
-    for (from, to, with) in edits.into_iter().rev() {
-        out.replace_range(from..to, &with);
-    }
-    Some(out)
+    crate::text::spliced(text, m.edits)
 }
 
 struct Mover<'a> {

@@ -921,6 +921,7 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
     let named = |url: &str| all.iter().find(|(_, l)| l.url == url).map_or(url.to_string(), |(n, _)| n.clone());
     let mut rows = vec![];
     let mut lifts = vec![]; // (protected, lifted_at in µs, lifted_by), per row: a lifted protection shows until it is set again
+    let mut bindings = vec![]; // (the database's default setting for a rename's readers, if it has one)
     // (why this lake's last move out of memory failed, as it stayed in memory; NULL otherwise)
     let failed = lake.node.move_failed.get().cloned();
     for (name, l) in &all {
@@ -928,6 +929,7 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
         let branches = l.cat.scan::<Pin>("pn/", "pn0").await.map(|p| p.len()).unwrap_or(0);
         let owner = b.as_ref().and_then(|b| b.owner.clone());
         rows.push((name.clone(), l.url.clone(), b.as_ref().map(|b| named(&b.base)), b.map(|b| b.at_ms as i64 * 1000), branches as i64, owner));
+        bindings.push(l.cat.get::<crate::ddl::Binding>(crate::ddl::DEFAULT_KEY).await.ok().flatten().map(|b| b.word()));
         lifts.push(match crate::protect::of(l).await.ok().flatten() {
             Some(p) if p.protected => (true, None, None),
             Some(p) => (false, Some(p.at_ms as i64 * 1000), Some(p.by)),
@@ -945,6 +947,7 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
         ("protected", Arc::new(lifts.iter().map(|l| Some(l.0)).collect::<BooleanArray>()) as ArrayRef),
         ("lifted_at", Arc::new(lifts.iter().map(|l| l.1).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef),
         ("lifted_by", Arc::new(lifts.iter().map(|l| l.2.clone()).collect::<StringArray>()) as ArrayRef),
+        ("binding", Arc::new(bindings.into_iter().collect::<StringArray>()) as ArrayRef),
         // (row 0 is this lake, the only one a move out of memory is about)
         ("move_failed", Arc::new(std::iter::once(failed).chain(std::iter::repeat(None)).take(rows.len()).collect::<StringArray>()) as ArrayRef),
     ])?)
