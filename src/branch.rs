@@ -792,6 +792,9 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
         // (a release before it finds no key in a base, and can't renew its pin; and would let a statement use a lent key)
         crate::format::require(lake, crate::users::SEALED, "a branch's keys, sealed and lent").await?;
     }
+    // (the clone's own identity: its base's environment is one it may never be, and `z/` is never copied: `deny`)
+    let had: Option<crate::apply::Identity> = snap.get(crate::apply::IDENTITY).and_then(|v| serde_json::from_slice(v).ok());
+    puts.push((crate::apply::IDENTITY.into(), json(&crate::apply::Identity::of_clone(had, &crate::ddl::lake_name(&base), m.owner_name.as_deref().unwrap_or_default(), crate::log::now_ms()))));
     lake.cat.start_after(commit).await;
     lake.cat.commit(puts, &[]).await?;
     load(lake).await?;

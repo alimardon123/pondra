@@ -168,6 +168,8 @@ as rows (`mark`, `change`, `kind`, `name`, `what`), where `change` is one of `cr
 `replace`, `rebuild`, `migrate`, `record` (a migration a new database is marked as having run), `seed`,
 `drop`, `keep` or `refuse`. `CALL apply('shop', env => 'prod', test => true)` applies it.
 
+A database keeps the environment its first apply names (`env`, or `dev` for a branch): an apply naming another is refused (42501), and so is one naming an environment pondra.toml doesn't declare (22023). A clone never takes its base's environment, except `dev`; a restored database takes the one its first apply names.
+
 ## What an apply changes
 
 - **A table changes in place** only by columns added at the end, types widened and its options. A
