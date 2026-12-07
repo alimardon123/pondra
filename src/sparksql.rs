@@ -141,7 +141,7 @@ pub fn statements_in(text: &str, zone: &str) -> Result<Vec<ast::Statement>> {
 }
 
 fn turned(text: &str, zone: Option<&str>) -> Result<Vec<ast::Statement>> {
-    let mut stmts = crate::parsed::signed_all(Parser::parse_sql(&Spark, text).context("Spark SQL")?);
+    let mut stmts = crate::parsed::signed_all(Parser::parse_sql(&Spark, &raw_strings(text)).context("Spark SQL")?);
     let mut t = Turn { names: &spark_functions().names, zone, as_written: 0 };
     if let ControlFlow::Break(e) = crate::walk::visit_mut(&mut stmts, &mut t) {
         return Err(e);
@@ -154,11 +154,92 @@ fn turned(text: &str, zone: Option<&str>) -> Result<Vec<ast::Statement>> {
     Ok(stmts)
 }
 
+/// Spark's raw strings, `r'…'` and `r"…"` (no escapes: `r'\d'` is `\d`), written as ordinary strings that read back the same
+/// text (each backslash doubled, a quote in one a `\'`), since the dialect reads escapes only. Only where `r` starts a token,
+/// and not inside another string, a quoted name or a comment, which are copied as they are.
+fn raw_strings(text: &str) -> std::borrow::Cow<'_, str> {
+    if !["r'", "r\"", "R'", "R\""].iter().any(|r| text.contains(r)) {
+        return text.into(); // (none here: the text as it is)
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let starts = i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_');
+        if matches!(c, 'r' | 'R') && starts && matches!(chars.get(i + 1), Some('\'' | '"')) {
+            if let Some(len) = chars[i + 2..].iter().position(|&x| x == chars[i + 1]) {
+                out.push('\'');
+                for &x in &chars[i + 2..i + 2 + len] {
+                    match x {
+                        '\\' => out.push_str("\\\\"),
+                        '\'' => out.push_str("\\'"),
+                        x => out.push(x),
+                    }
+                }
+                out.push('\'');
+                i += len + 3;
+                continue;
+            }
+        }
+        let end = match (c, chars.get(i + 1)) {
+            ('\'' | '"' | '`', _) => quoted_end(&chars, i),
+            ('-', Some('-')) => chars[i..].iter().position(|&x| x == '\n').map_or(chars.len(), |p| i + p),
+            ('/', Some('*')) => comment_end(&chars, i),
+            _ => i + 1,
+        };
+        out.extend(&chars[i..end]);
+        i = end;
+    }
+    out.into()
+}
+
+/// The end of the quoted text that starts at `from`: a string, where a backslash takes the character after it, or a name in
+/// backticks, where it doesn't.
+fn quoted_end(chars: &[char], from: usize) -> usize {
+    let quote = chars[from];
+    let mut j = from + 1;
+    while j < chars.len() {
+        if chars[j] == '\\' && quote != '`' {
+            j += 2;
+            continue;
+        }
+        j += 1;
+        if chars[j - 1] == quote {
+            break;
+        }
+    }
+    j.min(chars.len())
+}
+
+/// The end of the block comment that starts at `from` (Spark's comments nest, as sqlparser's Spark reads them).
+fn comment_end(chars: &[char], from: usize) -> usize {
+    let (mut depth, mut j) = (0, from);
+    while j < chars.len() {
+        if chars[j..].starts_with(&['/', '*']) {
+            depth += 1;
+            j += 2;
+        } else if chars[j..].starts_with(&['*', '/']) {
+            depth -= 1;
+            j += 2;
+            if depth == 0 {
+                break;
+            }
+        } else {
+            j += 1;
+        }
+    }
+    j.min(chars.len())
+}
+
 /// Spark's grammar, as sqlparser's `SparkSqlDialect` reads it, with its strings as Spark reads them (its
 /// `unescapeSQLString`): a backslash takes the character after it (`'\\d'` is `\d`, `'it\'s'`, `'\n'` a new line), but
 /// `\%` and `\_` keep theirs, for LIKE. Printed as Pondra's SQL, whose strings take a backslash as it is, the text holds.
 #[derive(Debug)]
 struct Spark;
+
+/// The precedence of Spark's shifts (`<<`, `>>`, `>>>`): above `&` (23) and below `+` and `-` (30).
+const SHIFT: u8 = 25;
 
 impl Dialect for Spark {
     fn dialect(&self) -> std::any::TypeId { SparkSqlDialect.dialect() } // (Spark's, wherever sqlparser asks which grammar)
@@ -182,10 +263,74 @@ impl Dialect for Spark {
     fn supports_select_item_multi_column_alias(&self) -> bool { SparkSqlDialect.supports_select_item_multi_column_alias() }
     fn supports_cte_without_as(&self) -> bool { SparkSqlDialect.supports_cte_without_as() }
     fn supports_map_literal_with_angle_brackets(&self) -> bool { SparkSqlDialect.supports_map_literal_with_angle_brackets() }
-    /// Spark's `exists(array, x -> …)`, a function where SQL's `EXISTS` takes a query (`exists` is `rules::HIGHER`'s).
+    /// Spark's shifts are sqlparser's `<<` and `>>` (`turn` writes them as Spark's functions).
+    fn supports_bitwise_shift_operators(&self) -> bool { true }
+    /// Spark's shifts bind looser than `+` and `-`, and tighter than `&` and the comparisons: `SHIFT`.
+    fn get_next_precedence(&self, parser: &Parser) -> Option<std::result::Result<u8, datafusion::sql::sqlparser::parser::ParserError>> {
+        use datafusion::sql::sqlparser::tokenizer::Token;
+        matches!(parser.peek_token_ref().token, Token::ShiftLeft | Token::ShiftRight).then_some(Ok(SHIFT))
+    }
+    /// Spark's exists(array, x -> …), a function where SQL's `EXISTS` takes a query (`exists` is `rules::HIGHER`'s).
     fn parse_prefix(&self, parser: &mut Parser) -> Option<std::result::Result<Expr, datafusion::sql::sqlparser::parser::ParserError>> {
         use datafusion::sql::sqlparser::{keywords::Keyword, tokenizer::Token};
         let word = |n: usize, k: Keyword| matches!(&parser.peek_nth_token_ref(n).token, Token::Word(w) if w.keyword == k);
+        // (Spark's `X '1010'`, a space or none: the hex literal `X'1010'` where the text is hex digits; `x` alone stays a name)
+        let hex = match (&parser.peek_nth_token_ref(0).token, &parser.peek_nth_token_ref(1).token) {
+            (Token::Word(w), Token::SingleQuotedString(s)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("x") && s.chars().all(|c| c.is_ascii_hexdigit()) => Some(s.clone()),
+            _ => None,
+        };
+        if let Some(s) = hex {
+            parser.next_token();
+            parser.next_token();
+            return Some(Ok(Expr::Value(ast::Value::HexStringLiteral(s).with_empty_span())));
+        }
+        // (Spark's number suffixes, where the letters touch the number: `0.5d` is a DOUBLE, `1Y` a TINYINT)
+        if let Some(cast) = number_suffix(parser) {
+            parser.next_token();
+            parser.next_token();
+            return Some(Parser::new(&GenericDialect {}).try_with_sql(&cast).and_then(|mut p| p.parse_expr()));
+        }
+        // (Spark's `trim(BOTH FROM s)`, the spaces trimmed: sqlparser wants the characters to trim after the side, so the
+        // space is written out, `TRIM(BOTH ' ' FROM s)`, which Pondra's SQL reads back)
+        let side = [(Keyword::BOTH, ast::TrimWhereField::Both), (Keyword::LEADING, ast::TrimWhereField::Leading), (Keyword::TRAILING, ast::TrimWhereField::Trailing)]
+            .into_iter()
+            .find(|(k, _)| word(2, *k))
+            .map(|(_, side)| side);
+        if let (true, Some(side)) = (word(0, Keyword::TRIM) && parser.peek_nth_token_ref(1).token == Token::LParen && word(3, Keyword::FROM), side) {
+            for _ in 0..4 {
+                parser.next_token();
+            }
+            let from = match parser.parse_expr() {
+                Ok(from) => from,
+                Err(err) => return Some(Err(err)),
+            };
+            if let Err(err) = parser.expect_token(&Token::RParen) {
+                return Some(Err(err));
+            }
+            let space = Expr::Value(ast::Value::SingleQuotedString(" ".into()).with_empty_span());
+            return Some(Ok(Expr::Trim { expr: Box::new(from), trim_where: Some(side), trim_what: Some(Box::new(space)), trim_characters: None }));
+        }
+        // (Spark's `interval 5 days 3 hours 7 minutes`: two or more number-unit pairs, read as one interval of their text)
+        if word(0, Keyword::INTERVAL) {
+            let mut pairs: Vec<String> = vec![];
+            loop {
+                let (at, next) = (1 + 2 * pairs.len(), 2 + 2 * pairs.len());
+                let pair = match (&parser.peek_nth_token_ref(at).token, &parser.peek_nth_token_ref(next).token) {
+                    (Token::Number(n, false), Token::Word(u)) if interval_unit(&u.value) => Some(format!("{n} {}", u.value)),
+                    _ => None,
+                };
+                match pair {
+                    Some(pair) => pairs.push(pair),
+                    None => break,
+                }
+            }
+            if pairs.len() >= 2 {
+                for _ in 0..=2 * pairs.len() {
+                    parser.next_token();
+                }
+                return Some(Parser::new(&GenericDialect {}).try_with_sql(&format!("INTERVAL '{}'", pairs.join(" "))).and_then(|mut p| p.parse_expr()));
+            }
+        }
         let query = [Keyword::SELECT, Keyword::WITH, Keyword::VALUES].into_iter().any(|k| word(2, k)) || parser.peek_nth_token_ref(2).token == Token::LParen;
         if !word(0, Keyword::EXISTS) || parser.peek_nth_token_ref(1).token != Token::LParen || query {
             return None;
@@ -196,7 +341,15 @@ impl Dialect for Spark {
     /// Spark's `DIV`, which binds as `*` does: sqlparser's Spark reads all that follows it as its right side, `x DIV 2 > 0`
     /// as `x DIV (2 > 0)`.
     fn parse_infix(&self, parser: &mut Parser, expr: &Expr, _: u8) -> Option<std::result::Result<Expr, datafusion::sql::sqlparser::parser::ParserError>> {
-        use datafusion::sql::sqlparser::{dialect::Precedence, keywords::Keyword};
+        use datafusion::sql::sqlparser::{dialect::Precedence, keywords::Keyword, tokenizer::Token};
+        // (Spark's `>>>`, an unsigned shift right: sqlparser's `>>` then a `>` with no space between; `turn` names it as Spark does)
+        let (shift, gt) = (parser.peek_token_ref(), parser.peek_nth_token_ref(1));
+        if shift.token == Token::ShiftRight && gt.token == Token::Gt && shift.span.end == gt.span.start {
+            parser.next_token();
+            parser.next_token();
+            let right = parser.parse_subexpr(SHIFT);
+            return Some(right.map(|right| crate::text::function("shiftrightunsigned", vec![expr.clone(), right])));
+        }
         if !parser.parse_keyword(Keyword::DIV) {
             return None;
         }
@@ -255,16 +408,18 @@ impl VisitorMut for Turn<'_> {
                     continue; // (a generator: its columns are named as it is written out)
                 }
                 let was = e.to_string();
+                let named = spark_name(e); // (the column's name, as Spark prints it: sqlparser's print is not that for every form)
                 let mut now = e.clone();
                 if let ControlFlow::Break(_) = crate::walk::visit_mut(&mut now, &mut Turn { names, zone, as_written: 0 }) {
                     continue; // (said when the walk reaches it)
                 }
-                if now.to_string() == was || matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                // (a column of the same text as before, and named as it is written, keeps DataFusion's own name; else it is aliased)
+                if (now.to_string() == was && named == was) || matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
                     continue;
                 }
                 let name = match &*e {
-                    Expr::Value(v) => v.value.clone().into_string().unwrap_or(was), // (a literal: named its value, as Spark names it)
-                    _ => was,
+                    Expr::Value(v) => v.value.clone().into_string().unwrap_or(named), // (a literal: named its value, as Spark names it)
+                    _ => named,
                 };
                 // (the expression as written: the walk turns it once, as a named one; a zone's wrap isn't turned twice)
                 *item = SelectItem::ExprWithAlias { expr: e.clone(), alias: ast::Ident::with_quote('"', name) };
@@ -313,6 +468,12 @@ impl VisitorMut for Turn<'_> {
 
     /// Before its parts are turned, while they are Spark's words: the values Spark's array, map and if give one type.
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+        // (an interval's text before its minus is turned: `-'1-1'` is read here, as its sign)
+        match interval(e) {
+            Ok(Some(to)) => *e = to,
+            Ok(None) => {}
+            Err(err) => return ControlFlow::Break(err),
+        }
         let Expr::Function(f) = e else { return ControlFlow::Continue(()) };
         let name = crate::text::object(&f.name);
         let FunctionArguments::List(l) = &mut f.args else { return ControlFlow::Continue(()) };
@@ -402,6 +563,7 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
             match &v.value {
                 ast::Value::DoubleQuotedString(s) => v.value = ast::Value::SingleQuotedString(s.clone()), // ("text" is a string in Spark)
                 // (`1e3`: a DOUBLE in Spark, not a decimal; read from its text, as Pondra's decimal can't hold `1e300` or `1e-400`)
+                ast::Value::Number(n, true) => return Ok(Some(expr(&format!("CAST({n} AS BIGINT)"))?)), // (`1L`, a BIGINT)
                 ast::Value::Number(n, _) if n.contains(['e', 'E']) => return Ok(Some(expr(&format!("CAST('{n}' AS DOUBLE)"))?)),
                 // (Spark's strings take a \' that its X'…' reads too, and a quote in one would print past its end)
                 ast::Value::HexStringLiteral(s) if !s.chars().all(|c| c.is_ascii_hexdigit()) => {
@@ -430,6 +592,11 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
                 _ => "spark_multiply",
             };
             Some(crate::text::function(f, vec![bare(left), bare(right)]))
+        }
+        // (Spark's shifts are its functions, `shiftleft(a, b)` as written out: the name Spark's own map gives it)
+        Expr::BinaryOp { left, op: op @ (BinaryOperator::PGBitwiseShiftLeft | BinaryOperator::PGBitwiseShiftRight), right } => {
+            let f = if *op == BinaryOperator::PGBitwiseShiftLeft { "shiftleft" } else { "shiftright" };
+            Some(crate::text::function(&spark(f).unwrap_or_else(|| f.into()), vec![bare(left), bare(right)]))
         }
         Expr::UnaryOp { op: UnaryOperator::Minus, expr: x } if !number(x) => {
             Some(crate::text::function(&spark("negative").unwrap_or_else(|| "negative".into()), vec![bare(x)]))
@@ -677,6 +844,144 @@ fn cast_as(name: &str, x: &str) -> Option<String> {
 
 fn expr(sql: &str) -> Result<Expr> {
     Ok(Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_expr()?)
+}
+
+/// Spark's number suffixes where the letters touch the number (`SELECT 1 d` is the alias d): the cast the next token is
+/// as text, from the number and the suffix (`0.5d` is `CAST(0.5 AS DOUBLE)`, `1.5BD` a DECIMAL of its digits and places).
+fn number_suffix(parser: &Parser) -> Option<String> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    let (num, letters) = (parser.peek_nth_token_ref(0), parser.peek_nth_token_ref(1));
+    let (Token::Number(n, false), Token::Word(w)) = (&num.token, &letters.token) else { return None };
+    if w.quote_style.is_some() || num.span.end != letters.span.start {
+        return None;
+    }
+    let to = match w.value.to_ascii_lowercase().as_str() {
+        "d" => "DOUBLE".to_string(),
+        "f" => "FLOAT".to_string(),
+        "y" => "TINYINT".to_string(),
+        "s" => "SMALLINT".to_string(),
+        "l" => "BIGINT".to_string(),
+        "bd" => {
+            let places = n.split_once('.').map_or(0, |(_, f)| f.len());
+            let digits = n.replace('.', "");
+            let digits = digits.trim_start_matches('0');
+            format!("DECIMAL({}, {places})", digits.len().max(places).max(1))
+        }
+        _ => return None,
+    };
+    Some(format!("CAST({n} AS {to})"))
+}
+
+/// A unit of Spark's interval strings, singular or plural (`5 days`, `1 millisecond`).
+fn interval_unit(word: &str) -> bool {
+    matches!(word.to_ascii_lowercase().trim_end_matches('s'), "year" | "month" | "week" | "day" | "hour" | "minute" | "second" | "millisecond" | "microsecond")
+}
+
+/// Spark's interval literals with a range of units, which Pondra's SQL reads only as one unit: `'y-m' YEAR TO MONTH` is
+/// `INTERVAL 'y years m months'`, `'d h:m:s.f' DAY TO SECOND` is `INTERVAL 'd days h hours m minutes s.f seconds'`, and a
+/// sign before the text (`-'1-1'`) or in it negates every part. A single unit's negative (`INTERVAL -'100' YEAR`) is its
+/// text with the sign in it: the minus before the text is no value `sign` takes.
+fn interval(e: &Expr) -> Result<Option<Expr>> {
+    let Expr::Interval(i) = e else { return Ok(None) };
+    let (minus, text) = match &*i.value {
+        Expr::Value(v) => match &v.value {
+            ast::Value::SingleQuotedString(s) => (false, s.as_str()),
+            _ => return Ok(None),
+        },
+        Expr::UnaryOp { op: UnaryOperator::Minus, expr: x } => match &**x {
+            Expr::Value(v) => match &v.value {
+                ast::Value::SingleQuotedString(s) => (true, s.as_str()),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let negative = minus != text.starts_with('-');
+    let body = text.strip_prefix(['-', '+']).unwrap_or(text);
+    if i.last_field.is_none() {
+        if !negative {
+            return Ok(None);
+        }
+        let mut to = e.clone();
+        if let Expr::Interval(j) = &mut to {
+            j.value = Box::new(Expr::Value(ast::Value::SingleQuotedString(format!("-{body}")).with_empty_span()));
+        }
+        return Ok(Some(to));
+    }
+    let sign = if negative { "-" } else { "" };
+    let parts = match (&i.leading_field, &i.last_field) {
+        (Some(ast::DateTimeField::Year), Some(ast::DateTimeField::Month)) => body.split_once('-').map(|(y, m)| format!("{sign}{y} years {sign}{m} months")),
+        (Some(ast::DateTimeField::Day), Some(ast::DateTimeField::Second)) => body.split_once(' ').and_then(|(d, hms)| match hms.split(':').collect::<Vec<_>>().as_slice() {
+            [h, m, s] => Some(format!("{sign}{d} days {sign}{h} hours {sign}{m} minutes {sign}{s} seconds")),
+            _ => None,
+        }),
+        _ => None,
+    };
+    match parts {
+        Some(text) => Ok(Some(expr(&format!("INTERVAL '{text}'"))?)),
+        None => Ok(None),
+    }
+}
+
+/// The name Spark gives a column that is an expression: its printed form as Spark prints it, where sqlparser's differs. A
+/// string is its text, a decimal its digits without leading zeros, an interval's number quoted (`INTERVAL '2' MONTH`);
+/// `make_dt_interval` and `make_interval` have the parts left out as 0 (`make_dt_interval(2, 0, 0, 0.000000)`), and
+/// `from_csv` and `from_xml` are named by their text alone (`from_csv(26/08/2015)`).
+fn spark_name(e: &Expr) -> String {
+    let mut named = e.clone();
+    let _ = crate::walk::visit_expressions_mut(&mut named, |x| {
+        let bare = match &*x {
+            Expr::Value(v) => match &v.value {
+                ast::Value::SingleQuotedString(s) => Some(s.clone()),
+                ast::Value::Number(n, false) if n.contains('.') && !n.contains(['e', 'E']) => Some(decimal(n)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(text) = bare {
+            *x = Expr::Identifier(ast::Ident::new(text));
+        }
+        if let Expr::Interval(i) = x {
+            let text = match &*i.value {
+                Expr::Identifier(id) => Some(id.value.clone()),
+                Expr::Value(v) => match &v.value {
+                    ast::Value::Number(n, _) => Some(n.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(text) = text {
+                *i.value = Expr::Value(ast::Value::SingleQuotedString(text).with_empty_span());
+            }
+        }
+        if let Expr::Function(f) = x {
+            let name = crate::text::object(&f.name);
+            if let FunctionArguments::List(l) = &mut f.args {
+                if matches!(name.as_str(), "from_csv" | "from_xml") {
+                    l.args.truncate(1);
+                }
+                let parts = match name.as_str() {
+                    "make_dt_interval" => 4,
+                    "make_interval" => 7,
+                    _ => 0,
+                };
+                for k in l.args.len()..parts {
+                    let zero = if k + 1 == parts { "0.000000" } else { "0" }; // (the last part is the seconds)
+                    l.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(ast::Ident::new(zero)))));
+                }
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    named.to_string()
+}
+
+/// A decimal as Spark prints it: its whole part without leading zeros (`01.5` is `1.5`), its places as they are.
+fn decimal(n: &str) -> String {
+    let (whole, places) = n.split_at(n.find('.').unwrap_or(n.len()));
+    let whole = whole.trim_start_matches('0');
+    format!("{}{places}", if whole.is_empty() { "0" } else { whole })
 }
 
 /// Spark's integer types, the unsigned forms too (sqlparser reads them): what a cast to an integer names.
@@ -1011,6 +1316,95 @@ mod tests {
         let hex = super::statements(r"SELECT X'\'' AS b").unwrap_err(); // (Spark's \' read into a hex literal: its quote would print past its end)
         assert_eq!((crate::codes::of(&hex), q("SELECT X'0aFF' AS b")), ("42601", "SELECT X'0aFF' AS b".to_string()));
         assert_eq!(q("INSERT INTO t SELECT a DIV 2 AS h FROM s WHERE b = \"x\""), "INSERT INTO t SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) AS h FROM s WHERE b = 'x'"); // (a statement's queries are turned too)
+    }
+
+    /// Spark's shifts are its shift functions, looser than `+` and `-` and tighter than `&` and the comparisons (`1 + 2 << 1`
+    /// is 6). Each function's name is the one Spark's own map gives it, as written out.
+    #[test]
+    fn spark_shifts_are_functions() {
+        let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        let shifted = q("SELECT 2 << 1 AS a, 4 >> 1 AS b, 4 >>> 1 AS c FROM t");
+        assert!(shifted.contains("shiftleft(2, 1) AS a") && shifted.contains("shiftright(4, 1) AS b") && shifted.contains("shiftrightunsigned(4, 1) AS c"), "{shifted}");
+        assert!(q("SELECT 1 + 2 << 1 AS d FROM t").contains("shiftleft(spark_add(1, 2), 1) AS d"), "{}", q("SELECT 1 + 2 << 1 AS d FROM t"));
+        assert!(q("SELECT 1 << 2 = 4 AS e FROM t").contains("shiftleft(1, 2) = 4 AS e"), "{}", q("SELECT 1 << 2 = 4 AS e FROM t"));
+        assert!(q("SELECT 1 << 2 & 3 AS f FROM t").contains("shiftleft(1, 2) & 3 AS f"), "{}", q("SELECT 1 << 2 & 3 AS f FROM t"));
+    }
+
+    /// Spark's `X '1010'`, with a space, is the hex literal `X'1010'` (bytes), where the text is hex digits; `x` alone and a
+    /// name stay as they are.
+    #[test]
+    fn hex_literals_with_a_space() {
+        let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        let hex = q("SELECT bitmap_count(X '1010') AS n FROM VALUES (X '10'), (x '20') AS t(c)");
+        assert!(hex.contains("(X'1010') AS n") && hex.contains("(X'10'), (X'20')"), "{hex}");
+        assert_eq!(q("SELECT x FROM t"), "SELECT x FROM t");
+        assert_eq!(q("SELECT X'0a' AS h"), "SELECT X'0a' AS h");
+    }
+
+    /// Spark's number suffixes, where the letters touch the number, are casts (`0.5d` a DOUBLE, `1Y` a TINYINT, `1.5BD` a
+    /// DECIMAL); `SELECT 1 d` is the column d.
+    #[test]
+    fn number_suffixes_are_casts() {
+        let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        assert_eq!(q("SELECT 0.5d AS a, 1F AS b, 1.5BD AS c, 2D AS e FROM t"), "SELECT CAST(0.5 AS DOUBLE) AS a, CAST(1 AS FLOAT) AS b, CAST(1.5 AS DECIMAL(2,1)) AS c, CAST(2 AS DOUBLE) AS e FROM t");
+        assert_eq!(q("SELECT 1Y AS y, 1S AS s FROM t"), "SELECT CAST(pondra_truncate(1) AS TINYINT) AS y, CAST(pondra_truncate(1) AS SMALLINT) AS s FROM t");
+        assert_eq!(q("SELECT 1L AS l FROM t"), "SELECT CAST(1 AS BIGINT) AS l FROM t");
+        assert_eq!(q("SELECT 1 d, 1 AS e FROM t"), "SELECT 1 AS d, 1 AS e FROM t");
+    }
+
+    /// Spark's raw strings, `r'…'` and `r"…"`, have no escapes (`r'\d'` is `\d`); a string holding `r'` is as it is.
+    #[test]
+    fn raw_strings_have_no_escapes() {
+        let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        assert_eq!(q(r#"SELECT r'\d' AS d, R'(\d+)-(\d+)' AS e, r"it's" AS f FROM t"#), r#"SELECT '\d' AS d, '(\d+)-(\d+)' AS e, 'it''s' AS f FROM t"#);
+        assert_eq!(q(r#"SELECT s RLIKE r'(\d+)-(\d+)' AS m FROM t"#), r#"SELECT regexp_like(s, '(\d+)-(\d+)') AS m FROM t"#);
+        assert_eq!(q("SELECT 'a r' AS s, 'x' AS t FROM bar"), "SELECT 'a r' AS s, 'x' AS t FROM bar");
+        assert_eq!(q("SELECT 'it''s r' AS s FROM t"), "SELECT 'it''s r' AS s FROM t");
+    }
+
+    /// Spark's `trim(BOTH FROM s)`, `LEADING` and `TRAILING` too, trims the spaces: the space written out as the character.
+    #[test]
+    fn trim_without_a_character() {
+        let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        assert_eq!(q("SELECT trim(BOTH FROM '    SparkSQL   ') AS t FROM t"), "SELECT TRIM(BOTH ' ' FROM '    SparkSQL   ') AS t FROM t");
+        assert_eq!(q("SELECT trim(LEADING FROM s) AS l, trim(TRAILING FROM s) AS r FROM t"), "SELECT TRIM(LEADING ' ' FROM s) AS l, TRIM(TRAILING ' ' FROM s) AS r FROM t");
+    }
+
+    /// Spark's interval of several unquoted units (`interval 5 days 3 hours 7 minutes`) is one interval of its text; a single
+    /// pair (`interval 2 month`) stays as it reads.
+    #[test]
+    fn unit_pairs_are_one_interval() {
+        let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        assert_eq!(q("SELECT interval 5 days 3 hours 7 minutes AS d FROM t"), "SELECT INTERVAL '5 days 3 hours 7 minutes' AS d FROM t");
+        assert_eq!(q("SELECT interval 5 hours 30 seconds 1 milliseconds 1 microseconds AS i FROM t"), "SELECT INTERVAL '5 hours 30 seconds 1 milliseconds 1 microseconds' AS i FROM t");
+        assert_eq!(q("SELECT interval 2 month AS i FROM t"), "SELECT INTERVAL 2 MONTH AS i FROM t");
+    }
+
+    /// Spark's `'y-m' YEAR TO MONTH` and `'d h:m:s.f' DAY TO SECOND` are intervals of their parts (a sign negating each);
+    /// a negative single unit (`INTERVAL -'100' YEAR`) is its text with the sign.
+    #[test]
+    fn year_month_and_day_second_intervals() {
+        let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        assert_eq!(q("SELECT INTERVAL '2021-11' YEAR TO MONTH AS m FROM t"), "SELECT INTERVAL '2021 years 11 months' AS m FROM t");
+        assert_eq!(q("SELECT interval '0-1' year to month AS m FROM t"), "SELECT INTERVAL '0 years 1 months' AS m FROM t");
+        assert_eq!(q("SELECT INTERVAL -'1-1' YEAR TO MONTH AS m FROM t"), "SELECT INTERVAL '-1 years -1 months' AS m FROM t");
+        assert_eq!(q("SELECT INTERVAL '123 23:55:59.002001' DAY TO SECOND AS s FROM t"), "SELECT INTERVAL '123 days 23 hours 55 minutes 59.002001 seconds' AS s FROM t");
+        assert!(q("SELECT sign(INTERVAL -'100' YEAR) AS s FROM t").contains("(INTERVAL '-100' YEAR) AS s FROM t"), "{}", q("SELECT sign(INTERVAL -'100' YEAR) AS s FROM t"));
+    }
+
+    /// A column that is an expression is named as Spark names it, the alias the one a reference to it holds: a string as its
+    /// text, an interval's value quoted, `make_dt_interval` and `make_interval` with their parts left out, `from_csv` by its
+    /// text alone. A look-alike, a plain column, keeps its name.
+    #[test]
+    fn columns_are_named_as_spark_names_them() {
+        let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        let named = q("SELECT make_dt_interval(2), make_dt_interval(1, 12, 30, 01.001001), make_interval(100, null, 3), from_csv('26/08/2015', 'time Timestamp', map('timestampFormat', 'dd/MM/yyyy')) FROM t");
+        for name in ["make_dt_interval(2, 0, 0, 0.000000)", "make_dt_interval(1, 12, 30, 1.001001)", "make_interval(100, NULL, 3, 0, 0, 0, 0.000000)", "from_csv(26/08/2015)"] {
+            assert!(named.contains(&format!("AS \"{name}\"")), "{name}: {named}");
+        }
+        let added = q("SELECT try_add(interval 1 year, interval 2 year) FROM t");
+        assert!(added.contains("AS \"try_add(INTERVAL '1' YEAR, INTERVAL '2' YEAR)\""), "{added}");
+        assert_eq!(q("SELECT x FROM t"), "SELECT x FROM t");
     }
 
     /// Spark's time windows (`time_windows`): the call a column of the FROM's, its rows a row per window (`spark_windows`)
