@@ -2019,7 +2019,8 @@ async fn rename(lake: &Lake, name: &str, to: &str, stays: bool, binding: Option<
 /// The sequencer's side of a rename, after its commit and before its hold goes (`log::tables_renamed`, then `views::forget`, which
 /// makes the views it packs inline again under the names they have then).
 fn after_moved(lake: &Lake, renames: &[(&str, &str)]) {
-    crate::log::tables_renamed(lake, renames);
+    let deleted = crate::sys::deleted;
+    crate::log::tables_renamed(lake, renames.iter().flat_map(|(f, t)| [(f.to_string(), t.to_string()), (deleted(f), deleted(t))]));
     crate::views::forget(lake);
 }
 

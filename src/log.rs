@@ -923,14 +923,9 @@ pub fn heard(kept: &Kept) -> Box<dyn Fn(usize) + Send + Sync> {
 
 pub fn forget_producers(lake: &Lake, names: impl IntoIterator<Item = String>) { lake.log.forgotten.lock().unwrap().extend(names); }
 
-/// Tables renamed (`pairs`, and each one's `$deleted` table), as the sequencer's next commit sees them (`renamed`).
-pub fn tables_renamed(lake: &Lake, pairs: &[(&str, &str)]) {
-    let mut renamed = lake.log.renamed.lock().unwrap();
-    for (from, to) in pairs {
-        renamed.push((from.to_string(), to.to_string()));
-        renamed.push((crate::sys::deleted(from), crate::sys::deleted(to)));
-    }
-}
+/// Tables renamed (old, new: a table's `$deleted` comes as a pair of its own), as the sequencer's next commit sees them
+/// (`renamed`).
+pub fn tables_renamed(lake: &Lake, pairs: impl IntoIterator<Item = (String, String)>) { lake.log.renamed.lock().unwrap().extend(pairs); }
 
 /// The family of expiry keys: `g/{due, 20 digits}/{producer}` → the seq that mark stood at when its
 /// commit kept it. Due its window (`store::kept_ms`), the mark goes if its producer's seq is still that
