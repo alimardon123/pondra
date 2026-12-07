@@ -21954,7 +21954,8 @@ def constraints():
     enforced UNIQUE refuses a value twice (23505) from INSERT, INSERT … SELECT, UPDATE, MERGE, a keyed
     table's upserts, a transaction and `pondra sql`, on three nodes at once; NULLs are distinct; the
     doors that skip the leader's check refuse its table; NOT ENFORCED keeps a fact and checks nothing;
-    ALTER TABLE … ADD | DROP CONSTRAINT, DROP COLUMN, SHOW CREATE and the Postgres catalog."""
+    ALTER TABLE … ADD | DROP CONSTRAINT, DROP COLUMN, SHOW CREATE and the Postgres catalog. MATCH FULL (a key part NULL
+    refused, 23503; pg_get_constraintdef, confmatchtype and match_option say it)."""
     import psycopg, concurrent.futures as cf
     lake = new_lake()
     ports = [A.port + 1 + i for i in range(3)]
@@ -22055,6 +22056,15 @@ def constraints():
     q("CREATE TABLE orders (id INT PRIMARY KEY NOT ENFORCED, user_id INT REFERENCES users (id) NOT ENFORCED, code TEXT UNIQUE NOT ENFORCED)")
     q("INSERT INTO orders VALUES (1, 1, 'x'), (1, 99, 'x')")
     facts = rows("orders")
+    # MATCH FULL: a key part NULL breaks it, all NULL passes
+    q("CREATE TABLE spots (x INT, y INT, PRIMARY KEY (x, y) NOT ENFORCED)")
+    q("INSERT INTO spots VALUES (1, 1)")
+    q("CREATE TABLE marks (id INT, x INT, y INT, CONSTRAINT marks_spot_fkey FOREIGN KEY (x, y) REFERENCES spots (x, y) MATCH FULL NOT ENFORCED ON VIOLATION FAIL)")
+    q("INSERT INTO marks VALUES (1, 1, 1), (2, NULL, NULL)")
+    mixed = err("INSERT INTO marks VALUES (3, 1, NULL)")
+    info["full"] = [mixed, rows("marks")]
+    checks["MATCH FULL: a key part NULL refused (23503, Postgres's words); a held key and an all-NULL one taken"] = \
+        mixed[1] == "23503" and "MATCH FULL does not allow mixing of null and nonnull key values" in mixed[2] and [r[0] for r in rows("marks")] == [1, 2]
     no = [err(x) for x in ("CREATE TABLE bad1 (a INT REFERENCES users (id))", "CREATE TABLE bad2 (a INT, UNIQUE NULLS NOT DISTINCT (a))",
                            "CREATE TABLE bad3 (a INT UNIQUE DEFERRABLE)", "CREATE TABLE bad4 (a INT PRIMARY KEY, b INT, PRIMARY KEY (b) NOT ENFORCED)",
                            "CREATE TABLE bad6 (a INT, UNIQUE (b))", "CREATE TABLE bad7 (a INT PRIMARY KEY, b INT PRIMARY KEY)",
@@ -22121,13 +22131,18 @@ def constraints():
         pc = [list(r) for r in cur.fetchall()]
         cur.execute("SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'accounts' ORDER BY 1")
         ix = [list(r) for r in cur.fetchall()]
-        cur.execute("SELECT constraint_name, unique_constraint_name FROM information_schema.referential_constraints")
+        cur.execute("SELECT constraint_name, unique_constraint_name, match_option FROM information_schema.referential_constraints")
         rc = [list(r) for r in cur.fetchall()]
-    info["catalog"] = [tc, pc, ix, rc]
-    checks["information_schema and pg_catalog list them (enforced YES/NO, contype, pg_get_constraintdef, the UNIQUE's index)"] = \
+        cur.execute("SELECT conname, confmatchtype, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f' ORDER BY 1")
+        fk = [list(r) for r in cur.fetchall()]
+    info["catalog"] = [tc, pc, ix, rc, fk]
+    checks["information_schema and pg_catalog list them (enforced YES/NO, contype, pg_get_constraintdef, the UNIQUE's index, MATCH FULL in pg_get_constraintdef, confmatchtype, match_option)"] = \
         ["accounts", "one_handle", "UNIQUE", "YES"] in tc and ["orders", "orders_code_key", "UNIQUE", "NO"] in tc and ["orders", "orders_user_id_fkey", "FOREIGN KEY", "NO"] in tc and \
         ["orders_pkey", "p", "PRIMARY KEY (id) NOT ENFORCED"] in pc and ["orders_user_id_fkey", "f", "FOREIGN KEY (user_id) REFERENCES users(id) NOT ENFORCED"] in pc and \
-        ["one_handle", "CREATE UNIQUE INDEX one_handle ON public.accounts USING btree (handle)"] in ix and ["orders_user_id_fkey", "users_pkey"] in rc
+        ["one_handle", "CREATE UNIQUE INDEX one_handle ON public.accounts USING btree (handle)"] in ix and \
+        ["orders_user_id_fkey", "users_pkey", "NONE"] in rc and ["marks_spot_fkey", "spots_pkey", "FULL"] in rc and \
+        ["marks_spot_fkey", "f", "FOREIGN KEY (x, y) REFERENCES spots(x, y) MATCH FULL NOT ENFORCED"] in fk and \
+        ["orders_user_id_fkey", "s", "FOREIGN KEY (user_id) REFERENCES users(id) NOT ENFORCED"] in fk
     for n in nodes:
         n.kill()
     ok = all(checks.values())

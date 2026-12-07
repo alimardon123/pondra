@@ -1470,15 +1470,20 @@ impl TableMeta {
                     let named = c.named(&|s: &String| self.name_of(s).to_string());
                     let (parent, keys) = c.references.clone()?;
                     Some(crate::table_record::Link {
-                        rule: crate::table_record::Expect { name: c.name.clone(), check: named.clause(&crate::objects::ident), on: c.on?, id: c.id.clone() },
+                        rule: crate::table_record::Expect { name: c.name.clone(), check: self.clause_of(c), on: c.on?, id: c.id.clone() },
                         columns: named.columns.clone(),
                         parent,
                         keys,
+                        full: c.full,
                     })
                 })
                 .collect(),
         })
     }
+
+    /// One of its constraints' clause under SQL's names (`Constraint::clause`): a link's rule's `check` (`to_rules`), and a
+    /// FOREIGN KEY no write checks as `pondra.checks` lists it.
+    pub fn clause_of(&self, c: &crate::table_record::Constraint) -> String { c.named(&|s: &String| self.name_of(s).to_string()).clause(&crate::objects::ident) }
 
     /// The rules of this entry, made once per parse and kept beside it: `Catalog::parsed` hands out one `Arc` per
     /// entry's bytes, so a write takes them with no lookup. An owned or changed entry calls `to_rules` instead.
@@ -6317,7 +6322,7 @@ pub(crate) mod tests {
         let col = |c: &str, t: &str| (c.to_string(), t.to_string());
         let set = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<String, String>>();
         let id = |always: bool, seq: &str| Identity { always, declared: vec![], sequence: seq.into() };
-        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, id: String::new() };
+        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, id: String::new() };
         let mut t = TableMeta::made(Made {
             columns: vec![col("id", "Int64"), col("seq_no", "Int64"), col("c_code", "Utf8"), col("c_status", "Utf8"), col("owner", "Utf8"), col("total", "Int64"), col("doc", "Utf8"), col("gone", "Utf8"), col("_deleted", "Boolean")],
             names: set(&[("c_code", "code"), ("c_status", "status")]),
@@ -6340,11 +6345,13 @@ pub(crate) mod tests {
     #[test]
     fn a_constraint_link_round_trips() -> Result<()> {
         use crate::table_record::{Constraint, Kind, OnViolation};
-        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, id: id.into() };
+        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, id: id.into() };
         let linked = fk(Some(OnViolation::Drop), "fk_1");
         assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&linked)?)?, linked);
         let plain = serde_json::to_value(fk(None, ""))?;
-        assert!(plain.get("on").is_none() && plain.get("id").is_none(), "{plain}");
+        assert!(plain.get("on").is_none() && plain.get("id").is_none() && plain.get("full").is_none(), "{plain}");
+        let full = Constraint { full: true, ..linked.clone() };
+        assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&full)?)?, full);
 
         let mut m = with_rules();
         m.constraints.push(fk(None, ""));
@@ -6357,6 +6364,10 @@ pub(crate) mod tests {
         assert_eq!(link.rule.name, "orders_c_code_fkey");
         assert_eq!(link.rule.check, "FOREIGN KEY (code) REFERENCES customers(code)");
         assert_eq!((link.rule.on, link.rule.id.as_str()), (OnViolation::Drop, "fk_1"));
+        assert!(!link.full, "MATCH SIMPLE by default");
+        m.constraints.last_mut().expect("the linked FOREIGN KEY").full = true; // (after the two UNIQUEs of `with_rules`)
+        let t = m.to_rules()?;
+        assert!(t.links[0].full && t.links[0].rule.check.ends_with("REFERENCES customers(code) MATCH FULL"), "{}", t.links[0].rule.check);
         Ok(())
     }
 

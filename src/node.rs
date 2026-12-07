@@ -4795,6 +4795,61 @@ mod tests {
         .await
     }
 
+    /// Step 9 T4-2b: a MATCH FULL link breaks on a key part NULL (counted, or refused by its words), `pondra.checks` lists the
+    /// links and, as 'unchecked', a FOREIGN KEY made before links (not a materialized view's), and a link's rejects give its
+    /// clause as their reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn links_show_in_checks_and_rejects_and_an_old_key_is_unchecked() {
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let json = |b: Vec<datafusion::arrow::array::RecordBatch>| serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&b).unwrap()).unwrap();
+            run("CREATE TABLE customers (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO customers VALUES (1)").await.unwrap();
+            run("CREATE TABLE spots (x INT, y INT, PRIMARY KEY (x, y) NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO spots VALUES (1, 1)").await.unwrap();
+            run("CREATE TABLE orders (a BIGINT, customer BIGINT REFERENCES customers NOT ENFORCED ON VIOLATION DROP ROW, x INT, y INT, CONSTRAINT at_spot FOREIGN KEY (x, y) REFERENCES spots MATCH FULL NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO orders VALUES (1, 1, 1, 1), (2, 9, 1, 1), (3, 1, 1, NULL), (4, 1, NULL, NULL), (5, NULL, 7, 7)").await.unwrap();
+            let (rows, counts, _) = findings(&app, "orders").await;
+            assert_eq!(rows, j!([{"a": 1}, {"a": 3}, {"a": 4}, {"a": 5}]), "a key part NULL breaks at_spot, an all-NULL key passes; the row with no such customer is left out");
+            assert_eq!(counts, j!([{"expectation": "at_spot", "n": 2}, {"expectation": "orders_customer_fkey", "n": 1}]));
+
+            // (a FOREIGN KEY made before links: by hand, as an older release left it: no `on`, no id)
+            run("CREATE TABLE old (c BIGINT REFERENCES customers NOT ENFORCED)").await.unwrap();
+            let key = crate::store::table_key("old");
+            let mut old = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap();
+            old.constraints[0].on = None;
+            old.constraints[0].id = String::new();
+            app.lake.cat.commit(vec![(key, crate::store::json(&old))], &[]).await.unwrap();
+            run("INSERT INTO old VALUES (42)").await.unwrap();
+            run("CREATE MATERIALIZED VIEW mv (FOREIGN KEY (id) REFERENCES customers (id) NOT ENFORCED) AS SELECT id FROM customers").await.unwrap();
+
+            let shown = json(app.query("SELECT object, rule, condition, on_violation, failed_rows FROM pondra.checks WHERE object IN ('orders', 'old', 'mv') ORDER BY object, rule", None, &node.scope).await.unwrap());
+            let shown: Vec<serde_json::Value> = shown.as_array().unwrap().iter().map(|r| j!([r["object"], r["rule"], r["condition"], r["on_violation"], r.get("failed_rows").cloned().unwrap_or(serde_json::Value::Null)])).collect();
+            assert_eq!(
+                shown,
+                vec![
+                    j!(["old", "old_c_fkey", "FOREIGN KEY (c) REFERENCES customers(id)", "unchecked", null]),
+                    j!(["orders", "at_spot", "FOREIGN KEY (x, y) REFERENCES spots(x, y) MATCH FULL", "keep", 2]),
+                    j!(["orders", "orders_customer_fkey", "FOREIGN KEY (customer) REFERENCES customers(id)", "drop", 1]),
+                ],
+                "a materialized view's FOREIGN KEY is a fact, not listed"
+            );
+            let rejects = json(app.query("SELECT rule, reason FROM pondra.rejects WHERE object = 'orders'", None, &node.scope).await.unwrap());
+            assert_eq!(rejects, j!([{"rule": "orders_customer_fkey", "reason": "FOREIGN KEY (customer) REFERENCES customers(id)"}]), "a link's reject gives its clause");
+
+            run("ALTER TABLE orders ADD CONSTRAINT at_spot2 FOREIGN KEY (x, y) REFERENCES spots (x, y) MATCH FULL NOT ENFORCED ON VIOLATION FAIL").await.unwrap();
+            let e = run("INSERT INTO orders VALUES (6, 1, 1, NULL)").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            assert!(format!("{e:#}").contains("\"at_spot2\": MATCH FULL does not allow mixing of null and nonnull key values."), "{e:#}");
+            run("INSERT INTO orders VALUES (7, 1, NULL, NULL)").await.unwrap();
+            marks.abort();
+        })
+        .await
+    }
+
     /// A link's parent is found by the leader when its table is made: one that isn't there, isn't a table, has no key, has no
     /// such key or a key of another type is refused with Postgres's SQLSTATE, and nothing is kept for it. One that matches is
     /// taken (a self-reference too). An ALTER TABLE naming a missing parent leaves the table's constraints as they were.

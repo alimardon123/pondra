@@ -1,7 +1,8 @@
 //! A table's FOREIGN KEYs, checked on each write's rows (step 9 T4). A FOREIGN KEY is written NOT ENFORCED in the table's
 //! definition and checked here when a link is set (`TableMeta::to_rules` makes `Table::links` from the constraints that have
 //! `on`): a row whose key no parent row holds is counted, left out or refused, as its clause says; a row with a NULL in any
-//! key column passes (Postgres's MATCH SIMPLE); and each link reads its parent once per write, through `Host::held`. Nothing
+//! key column passes (MATCH SIMPLE, Postgres's default); a MATCH FULL link (`Link::full`) breaks on a row whose key is part
+//! NULL, without asking its parent, and passes only an all-NULL one; and each link reads its parent once per write, through `Host::held`. Nothing
 //! here names a lake module: rules are in every build, a page's too.
 use super::keys;
 use super::{Expected, Host, OnViolation, Table};
@@ -42,6 +43,8 @@ fn named(names: &[String], columns: Vec<ArrayRef>) -> Result<RecordBatch> {
 }
 
 /// Each of `t`'s FOREIGN KEY links over `rows`, in order, as a write's rows meet them. For each link:
+/// 0. with `full`, a live row whose key is part NULL is bad from the start, asked of no one: Fail refuses at once, in
+///    Postgres's MATCH FULL words.
 /// a. the candidates are the rows not marked `_deleted` (a NULL marker counts as not deleted) with every link column non-null;
 /// b. the candidates' link columns make the distinct tuples `values` (named by the link's keys), each candidate's tuple found;
 /// c. a self-reference (the parent is this table) takes its own batch first: a tuple a row of this batch holds is held here;
@@ -59,52 +62,61 @@ pub(crate) async fn check<H: Host>(t: &Table, name: &str, mut rows: RecordBatch,
         let deleted = |i: usize| gone.as_ref().is_some_and(|d| d.is_valid(i) && d.value(i));
         let key_columns = link.columns.iter().map(|c| rows.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect::<Result<Vec<ArrayRef>>>()?;
         let candidate: Vec<bool> = (0..n).map(|i| !deleted(i) && key_columns.iter().all(|c| c.is_valid(i))).collect();
+        // (MATCH FULL: a live row whose key is part NULL breaks the link, asked of no one; all NULL passes)
+        let mut bad: Vec<bool> = (0..n).map(|i| link.full && !deleted(i) && !candidate[i] && key_columns.iter().any(|c| c.is_valid(i))).collect();
+        if link.rule.on == OnViolation::Fail && bad.contains(&true) {
+            return Err(anyhow::Error::new(crate::codes::Violation(
+                format!("insert or update on table \"{name}\" violates foreign key constraint \"{}\": MATCH FULL does not allow mixing of null and nonnull key values.", link.rule.name),
+                "23503",
+            )));
+        }
         let cand_rows: Vec<usize> = (0..n).filter(|&i| candidate[i]).collect();
-        if cand_rows.is_empty() {
-            continue;
-        }
-        let asked = key_columns.iter().map(|c| filter(c.as_ref(), &BooleanArray::from(candidate.clone()))).collect::<Result<Vec<_>, _>>()?;
-        let (tuples, back) = distinct(asked.clone(), cand_rows.len())?;
-        let which: Vec<usize> = match &back {
-            Some((_, w)) => w.values().iter().map(|&x| x as usize).collect(),
-            None => (0..cand_rows.len()).collect(),
-        };
-        let values = named(&link.keys, tuples)?;
-        // (a self-reference: this batch's own rows, not deleted, hold their keys; a tuple one of them holds needs no probe)
-        let mut held = vec![false; values.num_rows()];
-        if link.parent == name {
-            let live = BooleanArray::from((0..n).map(|i| !deleted(i)).collect::<Vec<bool>>());
-            let own = filter_record_batch(&rows, &live)?;
-            held = keys::absent(&values, &own, &link.keys)?.iter().map(|a| a == Some(false)).collect();
-        }
-        let probe: Vec<usize> = (0..held.len()).filter(|&t| !held[t]).collect();
-        if !probe.is_empty() {
-            let to_probe = take_record_batch(&values, &UInt32Array::from(probe.iter().map(|&t| t as u32).collect::<Vec<_>>()))?;
-            let answer = host.held(&link.parent, &link.keys, to_probe).await?;
-            ensure!(answer.len() == probe.len(), "a reference to {} answered {} keys of {}", link.parent, answer.len(), probe.len());
-            for (j, &t) in probe.iter().enumerate() {
-                held[t] = answer.is_valid(j) && answer.value(j);
+        if !cand_rows.is_empty() {
+            let asked = key_columns.iter().map(|c| filter(c.as_ref(), &BooleanArray::from(candidate.clone()))).collect::<Result<Vec<_>, _>>()?;
+            let (tuples, back) = distinct(asked.clone(), cand_rows.len())?;
+            let which: Vec<usize> = match &back {
+                Some((_, w)) => w.values().iter().map(|&x| x as usize).collect(),
+                None => (0..cand_rows.len()).collect(),
+            };
+            let values = named(&link.keys, tuples)?;
+            // (a self-reference: this batch's own rows, not deleted, hold their keys; a tuple one of them holds needs no probe)
+            let mut held = vec![false; values.num_rows()];
+            if link.parent == name {
+                let live = BooleanArray::from((0..n).map(|i| !deleted(i)).collect::<Vec<bool>>());
+                let own = filter_record_batch(&rows, &live)?;
+                held = keys::absent(&values, &own, &link.keys)?.iter().map(|a| a == Some(false)).collect();
             }
-        }
-        let mut bad = vec![false; n];
-        let mut first = None;
-        for (j, &i) in cand_rows.iter().enumerate() {
-            if !held[which[j]] {
-                bad[i] = true;
-                first.get_or_insert(j);
+            let probe: Vec<usize> = (0..held.len()).filter(|&t| !held[t]).collect();
+            if !probe.is_empty() {
+                let to_probe = take_record_batch(&values, &UInt32Array::from(probe.iter().map(|&t| t as u32).collect::<Vec<_>>()))?;
+                let answer = host.held(&link.parent, &link.keys, to_probe).await?;
+                ensure!(answer.len() == probe.len(), "a reference to {} answered {} keys of {}", link.parent, answer.len(), probe.len());
+                for (j, &t) in probe.iter().enumerate() {
+                    held[t] = answer.is_valid(j) && answer.value(j);
+                }
             }
-        }
-        let Some(first) = first else { continue };
-        let broke = bad.iter().filter(|b| **b).count() as i64;
-        let rule = link.rule.clone();
-        match rule.on {
-            OnViolation::Fail => {
+            let mut first = None;
+            for (j, &i) in cand_rows.iter().enumerate() {
+                if !held[which[j]] {
+                    bad[i] = true;
+                    first.get_or_insert(j);
+                }
+            }
+            if let (Some(first), OnViolation::Fail) = (first, link.rule.on) {
                 return Err(anyhow::Error::new(crate::codes::Violation(
-                    format!("insert or update on table \"{name}\" violates foreign key constraint \"{}\": Key ({})=({}) is not present in table \"{}\"", rule.name, link.columns.join(", "), keys::shown(&asked, first), link.parent),
+                    format!("insert or update on table \"{name}\" violates foreign key constraint \"{}\": Key ({})=({}) is not present in table \"{}\"", link.rule.name, link.columns.join(", "), keys::shown(&asked, first), link.parent),
                     "23503",
                 )));
             }
-            OnViolation::Keep => found.add(Expected { counts: vec![(rule, broke)], dropped: None, wholes: vec![] })?,
+        }
+        let broke = bad.iter().filter(|b| **b).count() as i64;
+        if broke == 0 {
+            continue;
+        }
+        let rule = link.rule.clone();
+        match rule.on {
+            // (Fail has refused above)
+            OnViolation::Keep | OnViolation::Fail => found.add(Expected { counts: vec![(rule, broke)], dropped: None, wholes: vec![] })?,
             OnViolation::Drop => {
                 let kept = filter_record_batch(&rows, &BooleanArray::from(bad.iter().map(|b| !b).collect::<Vec<bool>>()))?;
                 let dropped = filter_record_batch(&rows, &BooleanArray::from(bad))?;

@@ -34,7 +34,8 @@ impl Constraint {
         format!("{}{}", self.clause(ident), if self.enforced { "" } else { " NOT ENFORCED" })
     }
 
-    /// The constraint's clause alone (its kind and columns, without NOT ENFORCED).
+    /// The constraint's clause alone (its kind and columns, without NOT ENFORCED): a FOREIGN KEY's parent named part by part
+    /// through `ident`, and MATCH FULL after its key list, as `pg_get_constraintdef` writes it.
     pub fn clause(&self, ident: &dyn Fn(&str) -> String) -> String {
         let list = |c: &[String]| c.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ");
         match self.kind {
@@ -42,7 +43,9 @@ impl Constraint {
             Kind::PrimaryKey => format!("PRIMARY KEY ({})", list(&self.columns)),
             Kind::ForeignKey => {
                 let (t, c) = self.references.clone().unwrap_or_default();
-                format!("FOREIGN KEY ({}) REFERENCES {t}{}", list(&self.columns), if c.is_empty() { String::new() } else { format!("({})", list(&c)) })
+                let parent = t.split('.').map(|p| ident(p)).collect::<Vec<_>>().join(".");
+                let keys = if c.is_empty() { String::new() } else { format!("({})", list(&c)) };
+                format!("FOREIGN KEY ({}) REFERENCES {parent}{keys}{}", list(&self.columns), if self.full { " MATCH FULL" } else { "" })
             }
         }
     }
@@ -106,7 +109,7 @@ fn unique(name: Option<String>, columns: Vec<String>, u: &ast::UniqueConstraint,
         return Err(crate::codes::coded("0A000", "UNIQUE NULLS NOT DISTINCT isn't taken yet: a UNIQUE column holds any number of NULLs, as by default"));
     }
     deferred(&u.characteristics)?;
-    Ok(Constraint { name: name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_"))), kind: Kind::Unique, columns, references: None, enforced: !informational(&u.characteristics), on: None, id: String::new() })
+    Ok(Constraint { name: name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_"))), kind: Kind::Unique, columns, references: None, enforced: !informational(&u.characteristics), on: None, full: false, id: String::new() })
 }
 
 /// A FOREIGN KEY as its statement says it. Said NOT ENFORCED, it is a link on a table (`links` Some: checked on each write,
@@ -129,15 +132,14 @@ fn foreign(name: Option<String>, columns: Vec<String>, f: &ast::ForeignKeyConstr
             return Err(coded("0A000", format!("ON {when} {a}: nothing cascades from a key Pondra doesn't enforce; write ON {when} NO ACTION, or leave it out")));
         }
     }
-    match f.match_kind {
-        Some(ast::ConstraintReferenceMatchKind::Partial) => return Err(coded("0A000", "MATCH PARTIAL not yet implemented")),
-        Some(ast::ConstraintReferenceMatchKind::Full) => return Err(coded("0A000", "MATCH FULL isn't taken yet: a FOREIGN KEY is MATCH SIMPLE (a row with a NULL in any of its columns passes)")),
-        _ => {}
+    if matches!(f.match_kind, Some(ast::ConstraintReferenceMatchKind::Partial)) {
+        return Err(coded("0A000", "MATCH PARTIAL not yet implemented"));
     }
+    let full = matches!(f.match_kind, Some(ast::ConstraintReferenceMatchKind::Full)); // (L6's rule 3)
     // (its ON VIOLATION by the name its text gives, before any default name is made: another FOREIGN KEY's can't take it, D2)
     let on = links.map(|l| said(name.as_deref(), l));
     let to = (crate::text::object(&f.foreign_table), f.referred_columns.iter().map(crate::text::ident).collect());
-    Ok(Constraint { on, ..fact(name, Kind::ForeignKey, columns, Some(to), table) })
+    Ok(Constraint { on, full, ..fact(name, Kind::ForeignKey, columns, Some(to), table) })
 }
 
 /// What the FOREIGN KEY named `name` (as its text names it) does with a row that breaks it: what its ON VIOLATION said
@@ -154,7 +156,7 @@ fn fact(name: Option<String>, kind: Kind, columns: Vec<String>, references: Opti
         Kind::PrimaryKey => format!("{table}_pkey"),
         _ => fk_name(table, &columns),
     });
-    Constraint { name, kind, columns, references, enforced: false, on: None, id: String::new() }
+    Constraint { name, kind, columns, references, enforced: false, on: None, full: false, id: String::new() }
 }
 
 fn deferred(c: &Option<ast::ConstraintCharacteristics>) -> Result<()> {
@@ -1315,7 +1317,7 @@ mod tests {
     }
 
     /// Statements the node refuses, each with the SQLSTATE and the words its refusal has.
-    const REFUSED: [(&str, &str, &str); 18] = [
+    const REFUSED: [(&str, &str, &str); 17] = [
         ("CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES s (x))", "0A000", "a FOREIGN KEY is taken NOT ENFORCED"),
         ("CREATE TABLE t (a INT GENERATED ALWAYS AS (a * 2) STORED)", "0A000", "generated columns come after 1.0"),
         ("CREATE TABLE t (a INT, UNIQUE (a) DEFERRABLE)", "0A000", "DEFERRABLE: a constraint is checked at each statement"),
@@ -1331,7 +1333,6 @@ mod tests {
         ("CREATE TABLE t (a INT REFERENCES s (x) ON DELETE CASCADE NOT ENFORCED)", "0A000", "ON DELETE CASCADE: nothing cascades"),
         ("CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES s (x) ON UPDATE SET NULL NOT ENFORCED)", "0A000", "ON UPDATE SET NULL: nothing cascades"),
         ("CREATE TABLE t (a INT REFERENCES s (x) MATCH PARTIAL NOT ENFORCED)", "0A000", "MATCH PARTIAL not yet implemented"),
-        ("CREATE TABLE t (a INT REFERENCES s (x) MATCH FULL NOT ENFORCED)", "0A000", "MATCH FULL isn't taken yet"),
         ("CREATE TABLE t (a INT REFERENCES s (x) NOT ENFORCED DEFERRABLE)", "0A000", "DEFERRABLE: a constraint is checked at each statement"),
         ("CREATE TABLE t (a INT UNIQUE INITIALLY DEFERRED)", "0A000", "INITIALLY DEFERRED: a constraint is checked at each statement"),
     ];
@@ -1625,7 +1626,7 @@ mod tests {
     #[test]
     fn a_links_clause_is_written_back_and_read_again() {
         use crate::rules::OnViolation::{Drop, Fail, Keep};
-        let link = |on| Constraint { name: "has_shop".into(), kind: Kind::ForeignKey, columns: vec!["shop".into()], references: Some(("shops".into(), vec!["id".into()])), enforced: false, on, id: "x".into() };
+        let link = |on| Constraint { name: "has_shop".into(), kind: Kind::ForeignKey, columns: vec!["shop".into()], references: Some(("shops".into(), vec!["id".into()])), enforced: false, on, full: false, id: "x".into() };
         let k = link(Some(Drop));
         assert_eq!(k.sql(&crate::objects::ident), "CONSTRAINT has_shop FOREIGN KEY (shop) REFERENCES shops(id) NOT ENFORCED ON VIOLATION DROP ROW");
         assert_eq!(k.def(&crate::objects::ident), "FOREIGN KEY (shop) REFERENCES shops(id) NOT ENFORCED");
@@ -1635,6 +1636,28 @@ mod tests {
             let read = declared(&create(&format!("CREATE TABLE t (shop INT, {written})"))).unwrap().constraints;
             assert_eq!(read, [Constraint { id: String::new(), on: on.or(Some(Keep)), ..k }], "{written}");
         }
+    }
+
+    /// MATCH FULL is taken: said, it is written back by `def` and `sql` (MATCH FULL after the key list, the parent quoted part
+    /// by part) and read again the same; MATCH SIMPLE and no MATCH are not full; an ALTER's MATCH FULL adds a full link.
+    #[test]
+    fn a_match_full_link_is_read_written_back_and_read_again() {
+        use crate::constraints::Change;
+        use crate::rules::OnViolation::Fail;
+        let said = declared(&create(r#"CREATE TABLE t (a INT, b INT, CONSTRAINT k FOREIGN KEY (a, b) REFERENCES s."Spots" (x, y) MATCH FULL NOT ENFORCED ON VIOLATION FAIL)"#)).unwrap().constraints;
+        let k = &said[0];
+        assert_eq!((k.full, k.on, k.references.clone()), (true, Some(Fail), Some(("s.Spots".to_string(), vec!["x".to_string(), "y".to_string()]))));
+        assert_eq!(k.def(&crate::objects::ident), r#"FOREIGN KEY (a, b) REFERENCES s."Spots"(x, y) MATCH FULL NOT ENFORCED"#);
+        let written = k.sql(&crate::objects::ident);
+        assert_eq!(written, r#"CONSTRAINT k FOREIGN KEY (a, b) REFERENCES s."Spots"(x, y) MATCH FULL NOT ENFORCED ON VIOLATION FAIL"#);
+        let read = declared(&create(&format!("CREATE TABLE t (a INT, b INT, {written})"))).unwrap().constraints;
+        assert_eq!(read, said, "{written}");
+        for tail in ["MATCH SIMPLE NOT ENFORCED", "NOT ENFORCED"] {
+            let plain = declared(&create(&format!("CREATE TABLE t (a INT, b INT, CONSTRAINT k FOREIGN KEY (a, b) REFERENCES p (x, y) {tail})"))).unwrap().constraints;
+            assert!(!plain[0].full && !plain[0].def(&crate::objects::ident).contains("MATCH"), "{tail}");
+        }
+        let (_, c) = change("ALTER TABLE t ADD CONSTRAINT k FOREIGN KEY (a, b) REFERENCES p (x, y) MATCH FULL NOT ENFORCED");
+        assert!(matches!(c, Change::Add(k, false) if k.full));
     }
 
     /// A page takes a bare NOT ENFORCED FOREIGN KEY as a fact and keeps no link, and refuses one that checks its writes (0A000).
