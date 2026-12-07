@@ -207,6 +207,10 @@ pub fn rebase_file(f: &mut crate::store::DataFile, id: &str) {
     }
 }
 
+/// Whether `lake` was made by CLONE (it has bases): a clone keeps only what signs in as itself, so it never holds the
+/// server's own cloud identity (`ext::not_in_clone`), and an apply in one plans as a branch's (`apply`).
+pub async fn is_clone(lake: &Lake) -> Result<bool> { Ok(lake.cat.get_raw(BASES).await?.is_some()) }
+
 /// Lake::open: the bases a branch reads, so its paths resolve (`Lake::full`, `Lake::object`). A base
 /// on another server is read with the bucket key its branch keeps (ADR-058), as the node's own work: the branch's maker
 /// was asked for it when the branch was made (`make`), and the lake is opened once for whoever asks next.

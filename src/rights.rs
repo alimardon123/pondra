@@ -40,10 +40,12 @@ pub enum Action {
 /// `objects::Kind::privileges`). A grant keeps it as its lower-case word, as grants always were (`word`, serde), and SQL
 /// shows it in upper case (`Display`).
 ///
-/// Room is kept for two more of the core's (the connections design, designs/etl-and-bi-tools.md §3.7, approved 12-02, built
-/// after 1.0): a secret's REVEAL beside its USAGE (USAGE lends it to a connection, REVEAL shows its value: C22), and a
-/// role's RUN AS (a pipeline or job works as that role: C26). Each comes as a variant here, so no kind may take their
-/// words as its own (`RESERVED`).
+/// Room is kept for more of the core's. From the connections design (designs/etl-and-bi-tools.md §3.7, approved 12-02,
+/// built after 1.0): a secret's REVEAL beside its USAGE (USAGE lends it to a connection, REVEAL shows its value: C22), and
+/// a role's RUN AS (a pipeline or job works as that role: C26). From the team workflow design
+/// (designs/team-workflow-design.md, approved 12-07, built after the redesign): a database's APPROVE apart from its APPLY
+/// (who approves a plan isn't who applies it: W1), and PLAN, a user who may only plan against it (X8). Each comes as a
+/// variant here, so no kind may take their words as its own (`RESERVED`).
 #[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub enum Privilege {
     Select,
@@ -60,8 +62,9 @@ impl Privilege {
     /// A table's privileges: what `ALL` gives on one, and those a filter on rows may hold.
     pub const TABLE: [Privilege; 4] = [Privilege::Select, Privilege::Insert, Privilege::Update, Privilege::Delete];
 
-    /// The words kept for the core's privileges to come (REVEAL on a secret, RUN AS on a role): no kind's own.
-    pub const RESERVED: [&'static str; 3] = ["reveal", "run", "run as"];
+    /// The words kept for the core's privileges to come (APPROVE and PLAN on a database, REVEAL on a secret, RUN AS on a
+    /// role): no kind's own.
+    pub const RESERVED: [&'static str; 5] = ["approve", "plan", "reveal", "run", "run as"];
 
     /// The privilege a word names, in any case: a core one, else an extension kind's own.
     pub fn of(word: &str) -> Privilege {

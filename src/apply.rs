@@ -1114,7 +1114,7 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
         let ok = tests.iter().all(|t| t["ok"] == true);
         return Ok(j!({"tests": tests, "ok": ok}));
     }
-    let branch = app.lake.cat.get_raw(crate::branch::BASES).await?.is_some();
+    let branch = crate::branch::is_clone(&app.lake).await?;
     let plan = plan(&app.lake, &p, ask.prune, branch, &who.scope).await?;
     if verb == Verb::Plan {
         return Ok(j!({"plan": plan, "project": p.name, "ok": plan.refused.is_empty()}));
@@ -1241,7 +1241,7 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
         record.steps.push(j!({"mark": m.mark, "kind": m.kind, "name": m.name, "what": what}));
     }
     if !once.is_empty() {
-        let branch = app.lake.cat.get_raw(crate::branch::BASES).await?.is_some();
+        let branch = crate::branch::is_clone(&app.lake).await?;
         let again = plan_again(&app.lake, p, plan, branch, &who.scope).await?;
         ensure!(again.refused.is_empty(), "after the migrations, the plan refuses: {}", again.refused.join("; "));
         steps = again.steps;
