@@ -525,9 +525,12 @@ impl ExprPlanner for Substrings {
             GetFieldAccess::ListRange { start, stop, .. } => (place(*start), place(*stop)),
             GetFieldAccess::NamedStructField { .. } => unreachable!(),
         };
-        let from = datafusion::functions::core::expr_fn::greatest(vec![from?, lit(1)]);
-        let count = datafusion::functions::core::expr_fn::greatest(vec![to? - from.clone() + lit(1), lit(0)]);
-        Ok(PlannerResult::Planned(substr().call(vec![s, from, count])))
+        let (from, to) = (from?, to?);
+        // (a NULL end is a NULL, as DuckDB's: greatest() would pass over it)
+        let null = from.clone().is_null().or(to.clone().is_null());
+        let from_one = datafusion::functions::core::expr_fn::greatest(vec![from, lit(1)]);
+        let count = datafusion::functions::core::expr_fn::greatest(vec![to - from_one.clone() + lit(1), lit(0)]);
+        Ok(PlannerResult::Planned(when(null, lit(datafusion::common::ScalarValue::Null)).otherwise(substr().call(vec![s, from_one, count]))?))
     }
 }
 
