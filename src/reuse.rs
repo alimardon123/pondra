@@ -3,7 +3,8 @@
 //! reads and groups its tables again. Where the copies are still alike once the filters are pushed down, the first use
 //! to run computes it and holds its rows, counted in the query's memory, and every use reads those (`ReuseExec`), as
 //! DuckDB and Postgres hold a CTE named twice. Uses the filters reach differently (TPC-DS q39's two months, q31's
-//! quarters, q4's sale types) aren't alike, and each keeps its own copy and its own filters. At SF10 in process: TPC-DS
+//! quarters, q4's sale types) aren't alike, and each keeps its own copy and its own filters. Uses alike only below a
+//! column one of them keeps (q27's `results`) share the part below it (`used_more`). At SF10 in process: TPC-DS
 //! 68.6 → 64.9 s (q14 3.75 → 2.01, q36 1.10 → 0.34, q47 1.81 → 0.67, q23 3.21 → 2.17), TPC-H q15 1.01 → 0.55.
 //!
 //! Only what does real work is held: a copy that groups, joins or windows, whose rows are a small part of what it reads
@@ -109,13 +110,14 @@ fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn Exec
     if seen.values().all(|&n| n < 2) {
         return Ok(plan);
     }
-    // From the top down, the widest alike subplans worth holding, one `Held` for the uses of each. (Each node it looks at
-    // is `plan`'s own: one it holds isn't looked into, and one it doesn't keeps its children.)
+    // From the top down, the widest alike subplans worth holding, one `Held` for the uses of each, unless a part of one is
+    // used more often (`used_more`). (Each node it looks at is `plan`'s own: one it holds isn't looked into, and one it
+    // doesn't keeps its children.)
     let mut held: HashMap<usize, Arc<Held>> = HashMap::new();
     let plan = plan
         .transform_down(|p| {
             let Some(k) = ids.of(&p) else { return Ok(Transformed::no(p)) };
-            if seen.get(&k).is_none_or(|&n| n < 2) || !worth(&p)? || !may(&p, &ids) {
+            if seen.get(&k).is_none_or(|&n| n < 2) || !worth(&p)? || !may(&p, &ids) || used_more(&p, seen[&k], &seen, &ids, may)? {
                 return Ok(Transformed::no(p));
             }
             let held = held.entry(k).or_default().clone();
@@ -176,6 +178,34 @@ fn apart(plan: &Arc<dyn ExecutionPlan>, ids: &Ids) -> HashSet<usize> {
         Ok(TreeNodeRecursion::Continue)
     });
     apart
+}
+
+/// Is a part of `p` used more often than `p` (`n` times), and held in its place: it does real work (`worth`), and what `p`
+/// adds reads no table bigger than the part gives (`small_beside`), so that running it again at each use costs less than
+/// running the part once more. TPC-DS q27's `results` is named three times; its first use keeps `s_state` from the stores
+/// it joins and the other two don't, so those two were held together and the first ran its own: `store_sales` joined to
+/// its dates and demographics twice on one node, three times spread. Held below the stores, where all three are alike,
+/// it runs once, and each use joins its 34 stores.
+fn used_more(p: &Arc<dyn ExecutionPlan>, n: usize, seen: &HashMap<usize, usize>, ids: &Ids, may: &dyn Fn(&Arc<dyn ExecutionPlan>, &Ids) -> bool) -> Result<bool> {
+    let mut more = false;
+    for part in p.children() {
+        part.apply(|d| {
+            more = ids.of(d).and_then(|k| seen.get(&k)).is_some_and(|&m| m > n) && worth(d)? && may(d, ids) && small_beside(p, d);
+            Ok(if more { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+        })?;
+        if more {
+            break;
+        }
+    }
+    Ok(more)
+}
+
+/// Does every table `p` reads beside its part `d` hold no more rows than `d` gives, as their statistics say?
+fn small_beside(p: &Arc<dyn ExecutionPlan>, d: &Arc<dyn ExecutionPlan>) -> bool {
+    let at = |t: &Arc<dyn ExecutionPlan>| Arc::as_ptr(t) as *const () as usize;
+    let under: HashSet<usize> = tables(d).iter().map(at).collect();
+    let beside: Vec<_> = tables(p).into_iter().filter(|t| !under.contains(&at(t))).collect();
+    beside.is_empty() || rows(d).is_some_and(|gives| beside.iter().all(|t| rows(t).is_some_and(|r| r <= gives)))
 }
 
 /// Each subplan of a plan as a number, by its node's address: alike subplans (`key`: the same lines, the same sources)
@@ -296,14 +326,16 @@ fn worth(p: &Arc<dyn ExecutionPlan>) -> Result<bool> {
 /// pages (274 K rows expected) were held on two of 3 nodes and not on the third, whose share was under 8 times that
 /// (2.0 M rows, against 2.2 and 2.9 M), the nodes planned the query apart, and it ran on one node (12-06, SF10).
 fn read(p: &Arc<dyn ExecutionPlan>) -> Option<usize> {
-    fn tables(p: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
-        match p.children() {
-            _ if matches!(p.name(), "ShareExec" | "WholeExec") => vec![p.clone()],
-            kids if kids.is_empty() => vec![p.clone()],
-            kids => kids.into_iter().flat_map(tables).collect(),
-        }
-    }
     tables(p).into_iter().map(|t| rows(&t)).try_fold(0usize, |most, n| n.map(|n| most.max(n)))
+}
+
+/// The tables `p` reads: its scans, or a spread query's tables shared out or read whole (`read`).
+fn tables(p: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
+    match p.children() {
+        _ if matches!(p.name(), "ShareExec" | "WholeExec") => vec![p.clone()],
+        kids if kids.is_empty() => vec![p.clone()],
+        kids => kids.into_iter().flat_map(tables).collect(),
+    }
 }
 
 /// Does `p` call what may answer otherwise at each run (11-09 audit H3): a function its signature says is volatile
@@ -739,6 +771,23 @@ mod tests {
         assert!(!plan.contains("ReuseExec"), "{plan}");
         assert_eq!(once, twice);
         assert_eq!(answer(&ctx, TWICE).await?.0, once, "a second run");
+        Ok(())
+    }
+
+    /// A CTE named three times, two of whose uses are alike above it (another CTE over it, named twice), runs once for all
+    /// three: held where they are alike, under the two alike above it, it ran for those two and again for the third
+    /// (TPC-DS q27's `results`, its uses alike under its stores' join).
+    #[tokio::test]
+    async fn a_part_used_more_often_is_held_for_every_use() -> Result<()> {
+        let sql = "WITH g AS (SELECT item, store, sum(amount) AS total FROM sales GROUP BY item, store), \
+                   top AS (SELECT item, max(total) AS m FROM g GROUP BY item) \
+                   SELECT 'g' AS t, count(*) AS n, sum(total) AS s FROM g \
+                   UNION ALL SELECT 'top', count(*), sum(m) FROM top UNION ALL SELECT 'top', min(m), max(m) FROM top ORDER BY 1, 2";
+        let (once, plan) = answer(&session(Arc::new(RuntimeEnv::default()), true).await?, sql).await?;
+        assert_eq!(plan.matches("ReuseExec: uses=3").count(), 3, "{plan}");
+        assert!(!plan.contains("ReuseExec: uses=2"), "{plan}");
+        let (plain, _) = answer(&session(Arc::new(RuntimeEnv::default()), false).await?, sql).await?;
+        assert_eq!(once, plain);
         Ok(())
     }
 
