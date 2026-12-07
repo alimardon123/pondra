@@ -313,6 +313,9 @@ impl VisitorMut for Turn<'_> {
 
     /// Before its parts are turned, while they are Spark's words: the values Spark's array, map and if give one type.
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Err(err) = zones::text_read(e) {
+            return ControlFlow::Break(err); // (a text literal where the call reads a date or a timestamp: Spark's cast of it)
+        }
         let Expr::Function(f) = e else { return ControlFlow::Continue(()) };
         let name = crate::text::object(&f.name);
         let FunctionArguments::List(l) = &mut f.args else { return ControlFlow::Continue(()) };
@@ -329,6 +332,13 @@ impl VisitorMut for Turn<'_> {
                 widen(values.into_iter().map(|(_, v)| v).collect());
             }
             ("if", 3) => widen(args.split_off(1)),
+            // (`assert_true(c)`: Spark's message names the condition as Spark prints it, a comparison in parentheses)
+            ("assert_true", 1) => {
+                let shown = if matches!(*args[0], Expr::BinaryOp { .. }) { format!("({})", args[0]) } else { args[0].to_string() };
+                drop(args);
+                let message = ast::Value::SingleQuotedString(format!("'{shown}' is not true!")).with_empty_span();
+                l.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(message))));
+            }
             _ => {}
         }
         ControlFlow::Continue(())
@@ -338,7 +348,8 @@ impl VisitorMut for Turn<'_> {
     /// (`zones::before`), and an answer of wall-clock time as its instant after (`zones::after`).
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
         let mut instant = None;
-        if let Some(z) = self.zone {
+        let zone = self.zone.or_else(|| zone_read(e, self.names).then_some("UTC")); // (Spark's examples run in UTC: a session with no zone reads these calls in it)
+        if let Some(z) = zone {
             match zones::before(e, z, self.as_written == 0) {
                 Ok(Some(to)) => {
                     *e = to;
@@ -360,6 +371,18 @@ impl VisitorMut for Turn<'_> {
             }
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// A call of one of the functions that read a timestamp's zone, which Spark's name map does not take: with no session
+/// zone given they read it in UTC, as Spark's examples do (`zones::before`).
+fn zone_read(e: &Expr, names: &HashMap<String, String>) -> bool {
+    match e {
+        Expr::Function(f) if f.name.0.len() == 1 => {
+            let name = crate::text::object(&f.name);
+            matches!(name.as_str(), "unix_timestamp" | "to_unix_timestamp" | "to_timestamp_ntz" | "to_timestamp_ltz" | "convert_timezone") && !names.contains_key(&name)
+        }
+        _ => false,
     }
 }
 
@@ -484,6 +507,9 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
         // (the parser reads `floor(x)` and `ceil(x)` as expressions of their own, not calls)
         Expr::Floor { expr: x, field: ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime) } => spark("floor").map(|f| expr(&format!("{f}({x})"))).transpose()?,
         Expr::Ceil { expr: x, field: ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime) } => spark("ceil").map(|f| expr(&format!("{f}({x})"))).transpose()?,
+        // (and with a scale, `ceil(3.1411, 3)`: Spark's function of two arguments, `round::CeilFloor`)
+        Expr::Floor { expr: x, field: ast::CeilFloorKind::Scale(n) } => spark("floor").map(|f| expr(&format!("{f}({x}, {n})"))).transpose()?,
+        Expr::Ceil { expr: x, field: ast::CeilFloorKind::Scale(n) } => spark("ceil").map(|f| expr(&format!("{f}({x}, {n})"))).transpose()?,
         Expr::Function(f) if f.name.0.len() == 1 => {
             let name = crate::text::object(&f.name);
             let args = match &f.args {
@@ -1034,6 +1060,31 @@ mod tests {
         let two = super::statements("SELECT window(ts, '5 seconds'), window(ts, '10 seconds') FROM t").unwrap_err();
         assert_eq!((crate::codes::of(&two), two.to_string().starts_with("Multiple time/session window expressions")), ("0A000", true));
         assert!(super::statements("SELECT count(*) FROM a JOIN b ON a.k = b.k GROUP BY window(a.ts, '5 seconds')").unwrap_err().to_string().contains("join in a subquery"));
+    }
+
+    /// `assert_true(c)`'s message names the condition as Spark does.
+    #[test]
+    fn assert_true_of_one_argument_names_its_condition() {
+        let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        assert!(q("SELECT assert_true(0 < 1) AS a").contains("spark_assert_true(0 < 1, '''(0 < 1)'' is not true!')"), "{}", q("SELECT assert_true(0 < 1) AS a"));
+    }
+
+    /// Text where Spark's function reads a date or a timestamp is Spark's cast of it, and `ceil`/`floor` take a scale.
+    #[test]
+    fn text_read_as_a_date_and_a_scaled_ceil() {
+        let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        let read = q("SELECT add_months('2016-08-31', 1) AS a, hour('2009-07-30 12:58:59') AS h, to_date('2016-08-31') AS d");
+        assert!(read.contains("CAST('2016-08-31' AS DATE), 1)") && read.contains("CAST('2009-07-30 12:58:59' AS TIMESTAMP)") && !read.contains("CAST('2016-08-31' AS DATE)) AS d"), "{read}");
+        let scaled = q("SELECT ceil(3.1411, 3) AS c, floor(3.1411, -3) AS f");
+        assert!(scaled.contains("ceil(3.1411, 3) AS c") && scaled.contains("floor(3.1411, -3) AS f"), "{scaled}");
+    }
+
+    #[test]
+    fn zone_reads_with_no_session_zone_are_utc() {
+        let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        // (Spark's examples run in UTC: these calls read their text in it, with no zone given)
+        assert_eq!(q("SELECT unix_timestamp('2016-04-08', 'yyyy-MM-dd') AS u, to_timestamp_ntz('2016-12-31 00:12:00') AS t"),
+            "SELECT unix_seconds(spark_timestamp('2016-04-08', 'UTC', 'yyyy-MM-dd')) AS u, spark_timestamp('2016-12-31 00:12:00', 'UTC') AS t");
     }
 
     /// In a session's time zone (`statements_in`, `spark_sql('…', zone)`), Spark SQL reads text, parts and fields as F's

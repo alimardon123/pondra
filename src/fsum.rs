@@ -26,7 +26,7 @@ use std::sync::Arc;
 /// Replaces `sum` in a session, a BIGINT's checked (`checked::sum`: DataFusion's wraps round).
 pub fn register(ctx: &SessionContext) {
     let words = "bigint out of range: a sum past a BIGINT (cast its values to DECIMAL(38, 0) to sum past it)";
-    ctx.register_udaf(crate::checked::sum("sum", words, AggregateUDF::from(ExactSum::default())));
+    ctx.register_udaf(crate::checked::sum("sum", words, AggregateUDF::from(ExactSum::default()), None));
 }
 
 /// Adds `v` to the sum `hi`, and what rounding took off it to `lo`. There is no branch: once `hi` is
