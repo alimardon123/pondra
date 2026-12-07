@@ -1065,7 +1065,7 @@ and `ATTACH shop AS sales` attaches the tables it holds. Only an admin makes, ch
 
 | Statement | Syntax |
 |---|---|
-| Make one | `CREATE [OR REPLACE] CONNECTION [IF NOT EXISTS] name TYPE t [WITH (option = value, …)]`. Files: `s3`, `gcs`, `azure` (`url` and an optional `secret`), `folder` (`url`, a folder on the node's machine) and `pondra` (another node's served store). Tables: `delta`, `iceberg`, `kafka` and `share`, which take `ATTACH`'s options for their type |
+| Make one | `CREATE [OR REPLACE] CONNECTION [IF NOT EXISTS] name TYPE t [WITH (option = value, …)]`. Files: `s3`, `gcs`, `azure` (`url` and an optional `secret`: with none, read anonymously, as a public bucket), `folder` (`url`, a folder on the node's machine) and `pondra` (another node's served store). Tables: `delta`, `iceberg`, `kafka` and `share`, which take `ATTACH`'s options for their type |
 | Change one | `ALTER CONNECTION [IF EXISTS] name SET (option = value, …)`, `ALTER CONNECTION [IF EXISTS] name RESET (option, …)`, or `ALTER CONNECTION [IF EXISTS] name RENAME TO new_name` |
 | Drop one | `DROP CONNECTION [IF EXISTS] name`: refused while a database is attached over it (`DETACH` it first) |
 | Describe | `SHOW CREATE CONNECTION name`, `COMMENT ON CONNECTION name IS '…'`, and `SELECT * FROM pondra.objects WHERE kind = 'connection'`, which show its secret by name, never by value |

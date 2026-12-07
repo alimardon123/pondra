@@ -15432,6 +15432,23 @@ def safety():
         and not has(statement="SELECT id FROM t") and "ana-password-1" not in text and "very-secret-value" not in text and "boss-password-1" not in text \
         and all(r["from"] and r["from"].startswith("127.0.0.1:") for r in rows if r["door"] == "http")
     checks["...a superuser's only"] = "permission denied: pondra.audit" in q(ana, "SELECT * FROM pondra.audit")
+    # A protected database writes its row writes to the audit log whatever PONDRA_AUDIT's classes (T15): an INSERT and rows
+    # through /append; once its protection is lifted, neither.
+    db = (q(boss, "SELECT current_database() AS d") or [{}])[0].get("d")
+    q(boss, f"ALTER DATABASE {db} SET (protected = true)")
+    q(boss, "INSERT INTO t VALUES (2, '4242')")
+    appended = call(P + 5, "POST", "/append/t", b'{"id": 3, "card": "x"}\n', headers={"Authorization": boss})
+    q(boss, f"ALTER DATABASE {db} SET (protected = false)")
+    q(boss, "INSERT INTO t VALUES (4, 'y')")
+    wlog = lambda: [r["statement"] for r in q(boss, "SELECT statement FROM pondra.audit WHERE class = 'write' ORDER BY at") or []]
+    for _ in range(40):
+        if len(wlog()) >= 2:
+            break
+        time.sleep(0.25)
+    time.sleep(0.5)  # (a line for the last INSERT would come by now)
+    info["protected writes"] = {"appended": appended, "lines": wlog()}
+    checks["a protected database writes its row writes (an INSERT, rows through /append), and once lifted, none"] = \
+        wlog() == ["INSERT INTO t VALUES (2, '4242')", "INSERT INTO t (rows through /append)"]
     q(boss, "ALTER USER ana MAX_QUERIES 1 STATEMENT_TIMEOUT '2 seconds'")
     listed = q(boss, "SELECT max_queries, statement_timeout FROM pondra.users WHERE name = 'ana'")
     slow = "SELECT sum(v) AS s FROM generate_series(1, 4000000000) g(v)"
@@ -27574,7 +27591,7 @@ def connections():
     (ATTACH shop AS sales), read where the connection says, and kept while a database is attached over it."""
     import base64
     lake, drop, later = new_lake(), new_lake(), new_lake()
-    kind = "s3" if A.s3 else "folder"  # (a folder's for a lake in a folder; in a bucket, the node's own credentials, lent)
+    kind = "s3" if A.s3 else "folder"  # (a folder's for a lake in a folder; in a bucket, the node's own credentials, lent by a secret that says so)
     key = uuid.uuid4().hex
     node = Node(lake, A.port, admin_token="adm", env={"PONDRA_OWNER_KEY": key}).start()
     def as_(auth, q, more=None):
@@ -27585,7 +27602,11 @@ def connections():
     adm = lambda q: as_("Bearer adm", q)
     own = lambda q: as_("Bearer adm", q, {"x-pondra-owner": key})  # (another engine's tables in a folder here are the node's owner's to read, as ATTACH's are)
     checks = {}
-    made = adm(f"CREATE CONNECTION drop TYPE {kind} WITH (url = '{drop}')")
+    lent = ""
+    if kind == "s3":  # (a connection with no secret reads anonymously: T2)
+        adm(f"CREATE SECRET drop_key (TYPE s3, PROVIDER credential_chain, SCOPE '{'/'.join(drop.split('/')[:3])}')")
+        lent = ", secret = drop_key"
+    made = adm(f"CREATE CONNECTION drop TYPE {kind} WITH (url = '{drop}'{lent})")
     wrote = [adm("COPY (SELECT 1 AS id, 'a' AS name UNION ALL SELECT 2, 'b') TO '@drop/out/rows.parquet'"),
              adm("COPY (SELECT 3 AS id, 'c' AS name) TO '@drop/in.csv' (FORMAT csv, HEADER true)")]
     read = adm("SELECT id, name FROM '@drop/out/rows.parquet' ORDER BY id")

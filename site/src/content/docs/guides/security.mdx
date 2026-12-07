@@ -423,6 +423,11 @@ resolves there. What lives on your own network is reached through an admin's `CR
 granted with `USAGE`. A secret's `SCOPE` covers a URL only whole or followed by a path: `s3://data` doesn't
 cover `s3://data-other`.
 
+The node's own cloud identity (its environment's keys, or the machine's role) is lent only by a secret that says
+so, `PROVIDER credential_chain`. A secret without keys, and a connection with no secret, read anonymously, as a
+public bucket is read. A database made by `CLONE` never holds that identity: a secret made in one, lasting or
+temporary, brings its own keys, even its maker's, who is its superuser.
+
 The master key is `PONDRA_SECRET_KEY`, and **every node of a cluster needs the same one**: a node
 with another key stops with `was sealed with another master key`. Without it a node makes a key for its
 machine at `~/.pondra/secret.key`, which is enough for nodes that share that file; nodes on one volume
@@ -577,7 +582,9 @@ secrets (`role`), every other change to what exists (`ddl`), every procedure cal
 cover. A refusal that names one of the lake's users is always written. One that names none of them,
 or no user at all, is written up to 60 a minute from one client (an IPv6 one's /64); past that a row
 says how many weren't, once the minute has ended. `PONDRA_AUDIT` chooses the classes, as pgaudit does: `role`, `ddl`, `function`, `write` (rows
-written), `read` (queries), `misc` (`SET`, `BEGIN`), `all` or `off`. Rows are kept 90 days
+written), `read` (queries), `misc` (`SET`, `BEGIN`), `all` or `off`. A protected database
+(`ALTER DATABASE … SET (protected = true)`) also keeps every row write, whatever the classes, unless the log is
+`off`: its rows change outside an apply, so each change is kept. Rows are kept 90 days
 (`PONDRA_AUDIT_DAYS`). A statement that makes a user, a token or a secret is kept with its quoted
 values as `'***'`:
 
