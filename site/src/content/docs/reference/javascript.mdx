@@ -405,6 +405,21 @@ null
 200
 ```
 
+## Plan and apply a project folder
+
+`await db.plan(folder, { env, prune })` shows what an apply of a project folder would change, and
+`await db.apply(folder, { env, test, prune })` applies it, as `pondra apply` does. The folder holds `pondra.toml`
+and the `.sql` files under `objects/`, and at the top of `migrations/`, `seeds/` and `tests/`. It is read from this
+machine, so this works in Node, Bun and Deno, not in a browser. `apply` plans first and throws, applying nothing,
+when the plan refuses something. `test: true` runs `tests/` after.
+
+```js
+const plan = await db.plan("sales", { env: "dev" });
+console.log(plan.plan.steps);                   // what an apply would do
+const done = await db.apply("sales", { env: "dev", test: true });
+console.log(done.ok, done.tests);
+```
+
 ## Close
 
 `await db.close()` takes no argument. It ends the connection's session, so its temporary tables

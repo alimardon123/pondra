@@ -549,6 +549,21 @@ except pondra.PondraError as e:
 42601 17
 ```
 
+## Plan and apply a project folder
+
+`con.plan(folder)` shows what an apply of a project folder would change, and `con.apply(folder)` applies it, as
+`pondra apply` does. The folder holds `pondra.toml` and the `.sql` files under `objects/`, and at the top of
+`migrations/`, `seeds/` and `tests/`. The client reads it here, takes the commit from git where there is one, and
+sends `[secrets]`' values from this machine's environment. `apply` plans first and raises, applying nothing, when
+the plan refuses something. `test=True` runs `tests/` after.
+
+```python
+plan = con.plan("sales", env="dev")
+print(plan["plan"]["steps"])                    # what an apply would do
+done = con.apply("sales", env="dev", test=True)
+print(done["ok"], done.get("tests"))
+```
+
 ## Close
 
 `db.close()` ends the connection's session, so its temporary tables and views go, and so do the

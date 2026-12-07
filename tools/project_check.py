@@ -20,6 +20,7 @@
   run where it was made, which the other database then runs (ADR-060 §7);
 - `pondra apply --watch --applies 2`: each save applied and tested; `--watch` on prod is refused;
 - `CALL plan(…)` and `CALL apply(…)` on a project kept in the workspace; `pondra.applies`;
+- the Python and JavaScript clients' `plan` and `apply` of a folder on this machine: the same files, the same plan;
 - `pondra switch NAME`: a branch that exists is checked out with its database made; one that doesn't is refused;
 - the developer's day: `pondra ci init`: the workflow, prod protected, ci and ci_prod made with their grants and
   fresh tokens, GitHub's secrets and prod environment set through gh (a stand-in that logs its calls), the tokens
@@ -29,7 +30,7 @@
 
 Prints the checks as JSON and exits 1 if one fails (the lakes and the project are then kept in --work).
 """
-import argparse, glob, json, os, re, shutil, subprocess, sys, tempfile, time, tomllib, urllib.request, urllib.error
+import argparse, glob, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, tomllib, urllib.request, urllib.error
 import yaml
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -46,6 +47,44 @@ def put(root, rel, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         f.write(text)
+
+
+def clients_checks(base, work, checks):
+    """`Pondra.plan`/`apply` (python/pondra) and `plan`/`apply` (js/index.js, under node) of one folder in prod."""
+    sys.path.insert(0, os.path.join(HERE, "..", "python"))
+    import pondra
+    folder = os.path.join(work, "clients")
+    put(folder, "pondra.toml", '[project]\nname = "clients"\n\n[secrets]\nclients_key = "env:CLIENTS_KEY"\n')
+    put(folder, "objects/clients.sql", "CREATE SCHEMA clients;\nCREATE TABLE clients.made (id BIGINT);\n")
+    put(folder, "seeds/001-made.sql", "INSERT INTO clients.made VALUES (1), (2);\n")
+    put(folder, "objects/.hidden/skipped.sql", "this is not SQL\n")  # (a dot name: not read)
+    os.environ["CLIENTS_KEY"] = "k"  # (a secret named in [secrets]: sent, never kept)
+    db = pondra.connect(f"{base}/db/prod")
+    planned = db.plan(folder)
+    applied = db.apply(folder)
+    n = db.sql("SELECT count(*) AS n FROM clients.made").rows()[0]["n"]
+    checks["Python: plan of a folder lists its steps and refuses nothing, apply makes them and loads the seed"] = \
+        any(s["name"] == "clients.made" for s in planned["plan"]["steps"]) and not planned["plan"]["refused"] and applied["ok"] is True and n == 2
+    try:
+        db.plan(os.path.join(work, "nowhere"))
+        checks["Python: a folder with no pondra.toml is refused by name"] = False
+    except ValueError as e:
+        checks["Python: a folder with no pondra.toml is refused by name"] = "holds no pondra.toml" in str(e)
+    put(folder, "objects/view.sql", "CREATE VIEW clients.two AS SELECT count(*) AS n FROM clients.made;\n")
+    script = (f"import {{ connect }} from {json.dumps(pathlib.Path(HERE, '..', 'js', 'index.js').resolve().as_uri())};\n"
+              f"const db = connect({json.dumps(base + '/db/prod')});\n"
+              f"const before = await db.plan({json.dumps(folder)});\n"
+              f"const applied = await db.apply({json.dumps(folder)});\n"
+              f"const again = await db.plan({json.dumps(folder)});\n"
+              f"console.log(JSON.stringify({{ before: before.plan, applied, again: again.plan }}));\n")
+    done = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, timeout=120)
+    said = json.loads(done.stdout.strip().splitlines()[-1]) if done.returncode == 0 else None
+    checks["JavaScript: plan of the same folder shows only the view added, apply makes it, then nothing to change"] = said is not None \
+        and [s["name"] for s in said["before"]["steps"]] == ["clients.two"] and said["applied"]["ok"] is True and not said["again"]["steps"] \
+        and db.sql("SELECT n FROM clients.two").rows() == [{"n": 2}]
+    if said is None or not checks["JavaScript: plan of the same folder shows only the view added, apply makes it, then nothing to change"]:
+        checks["(js)"] = said or done.stderr[-800:]
+    db.close()
 
 
 FAKE_GH = """#!@PYTHON@
@@ -527,6 +566,10 @@ def project_check(bin, work, port, checks):
     # (the folder keeps its stored name, files/.deploys/: a path the database has, not a word of the command)
     checks["each apply's files are kept, out of files()"] = call("GET", "/db/prod/files/.deploys/1/pondra.toml") is not None \
         and not any(".deploys" in r["path"] for r in q("prod", "SELECT path FROM files()"))
+
+    # The Python and JavaScript clients' plan and apply of a project folder on this machine, as `pondra apply` does:
+    # Python makes it, JavaScript finds nothing to change, then applies a view added to the folder.
+    clients_checks(base, work, checks)
 
     # pondra apply --watch: each save is applied and tested, on the git branch's database.
     subprocess.run(["git", "switch", "-q", "-c", "dev-loop"], cwd=proj, env=env, check=True)
