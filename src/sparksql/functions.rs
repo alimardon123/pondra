@@ -45,6 +45,7 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(TypeOf { signature: Signature::any(1, Volatility::Immutable) }));
     FIELDS.iter().for_each(|&(name, field)| ctx.register_udf(ScalarUDF::new_from_impl(DateField::new(name, field))));
     ctx.register_udf(ScalarUDF::new_from_impl(Mask::new()));
+    crate::letter_case::originals().into_iter().for_each(|f| ctx.register_udf(f)); // (Spark's upper, lower and initcap: Java's full mapping, `STRASSE`)
     // (Spark's array_intersect keeps a NULL both hold, as DataFusion's does; Pondra's SQL's is DuckDB's, `list_intersect`)
     ctx.register_udf(crate::duck_lists::alone(datafusion::functions_nested::set_ops::array_intersect_udf(), "spark_array_intersect"));
     [false, true].into_iter().for_each(|lenient| ctx.register_udf(ScalarUDF::new_from_impl(ToBinary::new(lenient))));
@@ -129,6 +130,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["bround", "mode", "format_number"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `round::SparkBround`, `round::SparkMode`, `round::SparkFormatNumber`)
     names.extend(["aes_encrypt", "aes_decrypt", "try_aes_decrypt"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `aes::SparkAes`)
     names.extend(["raise_error", "assert_true"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `raise::SparkRaise`)
+    names.extend([("upper", "spark_upper"), ("ucase", "spark_upper"), ("lower", "spark_lower"), ("lcase", "spark_lower"), ("initcap", "spark_initcap")].map(|(n, s)| (n.to_string(), s.to_string()))); // (and these: `letter_case::originals`)
     names.insert("sentences".into(), "spark_sentences".into()); // (and this: `sentences::SparkSentences`)
     names.insert("array_intersect".into(), "spark_array_intersect".into()); // (and this: DataFusion's, `add`)
     names.insert("instr".into(), "strpos".into()); // (and this: strpos, an INTEGER as Spark's is; DuckDB's `instr` is a BIGINT)
