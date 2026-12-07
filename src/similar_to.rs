@@ -7,7 +7,7 @@
 use datafusion::arrow::array::{ArrayRef, AsArray, StringArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::{exec_err, Result, ScalarValue};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{lit, ColumnarValue, Expr, Like, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
@@ -61,19 +61,15 @@ impl AnalyzerRule for SimilarTo {
     }
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
-        plan.transform_up_with_subqueries(|plan| {
-            let mut has = false;
-            plan.apply_expressions(|e| {
-                has = e.exists(|e| Ok(matches!(e, Expr::SimilarTo(_))))?;
-                Ok(if has { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })?;
-            if !has {
+        use crate::optimize::{any_expr, expr_up, exprs_mapped, plans_up};
+        plans_up(plan, &mut |plan| {
+            if !any_expr(&plan, &mut |e| matches!(e, Expr::SimilarTo(_))) {
                 return Ok(Transformed::no(plan)); // (nearly every step: no SIMILAR TO in it)
             }
             let names = NamePreserver::new(&plan); // (a column keeps the name its expression gave it)
-            let t = plan.map_expressions(|e| {
+            let t = exprs_mapped(plan, &mut |e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| match e {
+                let e = expr_up(e, &mut |e| match e {
                     Expr::SimilarTo(like) => Ok(Transformed::yes(rewritten(like))),
                     e => Ok(Transformed::no(e)),
                 })?;
@@ -81,7 +77,6 @@ impl AnalyzerRule for SimilarTo {
             })?;
             if t.transformed { t.map_data(crate::optimize::settled) } else { Ok(t) } // (a node above reads the types its columns have now)
         })
-        .data()
     }
 }
 

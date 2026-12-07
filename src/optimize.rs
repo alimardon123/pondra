@@ -379,6 +379,43 @@ impl AnalyzerRule for WholeLiterals {
     }
 }
 
+/// A rule's step over plan nodes, as the shared walks below take it.
+pub(crate) type PlanStep<'a> = dyn FnMut(LogicalPlan) -> Result<Transformed<LogicalPlan>> + 'a;
+/// A rule's step over expressions, as the shared walks below take it.
+pub(crate) type ExprStep<'a> = dyn FnMut(Expr) -> Result<Transformed<Expr>> + 'a;
+
+/// `plan` rewritten bottom-up by `f`, each subquery's plan too. This and the walks below are built once for every rule
+/// that calls them: a rule that hands DataFusion's walk its own closure builds the whole generic walk again (three
+/// analyzer rules that did cost the page's module 311 KB, 12-06).
+pub(crate) fn plans_up(plan: LogicalPlan, f: &mut PlanStep) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(f).data()
+}
+
+/// Each of `plan`'s own expressions (not its inputs') given to `f`.
+pub(crate) fn exprs_mapped(plan: LogicalPlan, f: &mut ExprStep) -> Result<Transformed<LogicalPlan>> {
+    plan.map_expressions(f)
+}
+
+/// `e` rewritten bottom-up by `f`.
+pub(crate) fn expr_up(e: Expr, f: &mut ExprStep) -> Result<Transformed<Expr>> {
+    e.transform_up(f)
+}
+
+/// Whether `f` holds for `e` or any expression inside it.
+pub(crate) fn any_in(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    e.exists(|e| Ok(f(e))).unwrap_or(false)
+}
+
+/// Whether `f` holds for any of `plan`'s own expressions (not its inputs') or any expression inside one.
+pub(crate) fn any_expr(plan: &LogicalPlan, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    let mut any = false;
+    let _ = plan.apply_expressions(|e| {
+        any = any_in(e, f);
+        Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    });
+    any
+}
+
 /// A plan node once its expressions changed, with the schema they now give. DataFusion keeps a VALUES node's schema as
 /// it was (`recompute_schema` says it isn't clear why), so a VALUES is typed again as DataFusion types one
 /// (`LogicalPlanBuilder::values`: the widest type of each column, the rows cast to it), under the names it had.

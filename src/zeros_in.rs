@@ -33,7 +33,7 @@ use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::datatypes::{DataType, Float32Type, Float64Type};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::{exec_err, DFSchema, Result, ScalarValue};
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::Transformed;
 use datafusion::logical_expr::expr::{Case, InList, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::Window;
@@ -63,8 +63,7 @@ impl OptimizerRule for ZerosIn {
 /// `e` as `ZerosIn` writes it, its columns' types those of `schema`: for an expression no plan holds, a MATCH_RECOGNIZE
 /// DEFINE that reads the match (`matcher::glue_expr`, 11-03 audit M1), after the simplifier as in a plan.
 pub(crate) fn alone(e: Expr, schema: &DFSchema) -> Result<Expr> {
-    use datafusion::common::tree_node::TreeNode;
-    Ok(e.transform_up(|e| Ok(match split(&e, schema) {
+    Ok(crate::optimize::expr_up(e, &mut |e| Ok(match split(&e, schema) {
         Some(new) => Transformed::yes(new),
         None => Transformed::no(e),
     }))?
@@ -135,7 +134,7 @@ impl AnalyzerRule for ZeroSorts {
     }
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
-        plan.transform_up_with_subqueries(|plan| match plan {
+        crate::optimize::plans_up(plan, &mut |plan| match plan {
             LogicalPlan::Sort(mut sort) => {
                 let mut changed = false;
                 for k in &mut sort.expr {
@@ -152,7 +151,7 @@ impl AnalyzerRule for ZeroSorts {
                 let mut changed = false;
                 let exprs = w.window_expr.iter().map(|e| {
                     let name = names.save(e);
-                    let t = e.clone().transform_up(|e| match e {
+                    let t = crate::optimize::expr_up(e.clone(), &mut |e| match e {
                         Expr::WindowFunction(mut f) => {
                             let mut any = false;
                             for p in &mut f.params.partition_by {
@@ -182,7 +181,6 @@ impl AnalyzerRule for ZeroSorts {
             }
             plan => Ok(Transformed::no(plan)),
         })
-        .data()
     }
 }
 

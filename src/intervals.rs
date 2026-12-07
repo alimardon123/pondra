@@ -8,7 +8,7 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Float6
 use datafusion::arrow::datatypes::{DataType, IntervalMonthDayNano, IntervalUnit};
 use datafusion::arrow::datatypes::TimeUnit;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
@@ -51,12 +51,11 @@ fn on_a_date(mut e: RawBinaryExpr, schema: &DFSchema, interval: &dyn Fn(&Expr) -
     let date = |x: &Expr| x.get_type(schema).is_ok_and(|t| matches!(t, DataType::Date32 | DataType::Date64));
     let time = |x: &Expr| {
         interval(x)
-            && x.exists(|y| Ok(match y {
+            && crate::optimize::any_in(x, &mut |y| match y {
                 Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(v)), _) => v.nanoseconds != 0,
                 Expr::Literal(ScalarValue::IntervalDayTime(Some(v)), _) => v.milliseconds != 0,
                 _ => false,
-            }))
-            .unwrap_or(false)
+            })
     };
     let at_midnight = |x: Expr| cast(x, DataType::Timestamp(TimeUnit::Microsecond, None)); // (microseconds, as DuckDB keeps them: every DATE has one, where nanoseconds end in 2262)
     match e.op {
@@ -143,7 +142,8 @@ impl AnalyzerRule for IntervalSpans {
     }
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
-        plan.transform_up_with_subqueries(|plan| {
+        use crate::optimize::{expr_up, exprs_mapped, plans_up};
+        plans_up(plan, &mut |plan| {
             if !may_interval(&plan) {
                 return Ok(Transformed::no(plan)); // (most steps of most queries: no interval can meet anything there)
             }
@@ -153,16 +153,15 @@ impl AnalyzerRule for IntervalSpans {
             }
             let sorted = matches!(plan, LogicalPlan::Sort(_));
             let names = NamePreserver::new(&plan); // (a comparison keeps the name it had; a sort key's name is no output's)
-            plan.map_expressions(|e| {
+            exprs_mapped(plan, &mut |e| {
                 let name = names.save(&e);
                 let key = sorted && interval(&e, &schema);
                 let e = if key { span_of(e) } else { e };
-                let t = e.transform_up(|e| spanned(e, &schema))?;
+                let t = expr_up(e, &mut |e| spanned(e, &schema))?;
                 let t = if key { Transformed::yes(t.data) } else { t };
                 Ok(t.update_data(|e| if sorted { e } else { name.restore(e) }))
             })
         })
-        .data()
     }
 }
 
@@ -211,21 +210,14 @@ fn may_interval(plan: &LogicalPlan) -> bool {
     if scanned || plan.inputs().into_iter().any(|p| intervals(p.schema())) {
         return true;
     }
-    let mut may = false;
-    let _ = plan.apply_expressions(|e| {
-        e.apply(|e| {
-            may = match e {
-                Expr::Literal(v, _) => matches!(v.data_type(), DataType::Interval(_)),
-                Expr::Cast(c) => matches!(c.field.data_type(), DataType::Interval(_)),
-                Expr::TryCast(c) => matches!(c.field.data_type(), DataType::Interval(_)),
-                Expr::ScalarVariable(f, _) => matches!(f.data_type(), DataType::Interval(_)),
-                Expr::ScalarFunction(_) | Expr::AggregateFunction(_) | Expr::WindowFunction(_) | Expr::ScalarSubquery(_) | Expr::Placeholder(_) | Expr::OuterReferenceColumn(..) | Expr::Unnest(_) => true,
-                _ => false,
-            };
-            Ok(if may { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-        })
-    });
-    may
+    crate::optimize::any_expr(plan, &mut |e| match e {
+        Expr::Literal(v, _) => matches!(v.data_type(), DataType::Interval(_)),
+        Expr::Cast(c) => matches!(c.field.data_type(), DataType::Interval(_)),
+        Expr::TryCast(c) => matches!(c.field.data_type(), DataType::Interval(_)),
+        Expr::ScalarVariable(f, _) => matches!(f.data_type(), DataType::Interval(_)),
+        Expr::ScalarFunction(_) | Expr::AggregateFunction(_) | Expr::WindowFunction(_) | Expr::ScalarSubquery(_) | Expr::Placeholder(_) | Expr::OuterReferenceColumn(..) | Expr::Unnest(_) => true,
+        _ => false,
+    })
 }
 
 #[cfg(test)]
