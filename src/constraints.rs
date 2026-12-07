@@ -341,7 +341,9 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             m.checks.retain(|(c, _)| *c != name);
             m.expect.retain(|e| e.name != name); // (its counts stay under its id: added again, it counts from 0)
             if m.constraints.len() + m.checks.len() + m.expect.len() == before {
-                ensure!(if_exists, "constraint \"{name}\" of relation \"{table}\" does not exist");
+                if !if_exists {
+                    return Err(crate::codes::coded("42704", format!("constraint \"{name}\" of relation \"{table}\" does not exist")));
+                }
                 return Ok(serde_json::json!({"table": table, "constraint": name, "exists": false}));
             }
             serde_json::json!({"table": table, "constraint": name, "dropped": true})

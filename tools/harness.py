@@ -27789,13 +27789,14 @@ def table_checks():
         info["notes"] = notes
         ca.execute("INSERT INTO t VALUES (1501, 60)")
         info["drop"] = pg_err(ca, "ALTER TABLE t DROP CONSTRAINT t_amount_check1")
+        info["missing"] = pg_err(ca, "ALTER TABLE t DROP CONSTRAINT t_amount_check1")
         ca.execute("INSERT INTO t VALUES (1502, -1)")
     after = q("SELECT rule, failed_rows FROM pondra.checks WHERE object = 't' ORDER BY rule")
     info["after"] = after
     checks["ALTER … ADD CONSTRAINT … EXPECT: a notice says how many rows already there break it; they stay, the rows written after are counted"] = \
         info["add"] is None and any(f"{n} rows already there break it" in m for m in notes) and {r["rule"]: r["failed_rows"] for r in after}.get("small") == 1
-    checks["…a name taken is refused (42710); DROP CONSTRAINT of DROP ROW: a row it would leave out is written"] = \
-        info["taken"] == "42710" and info["drop"] is None and q("SELECT amount FROM t WHERE id = 1502") == [{"amount": -1}] \
+    checks["…a name taken is refused (42710); DROP CONSTRAINT of DROP ROW: a row it would leave out is written; dropped again, 42704"] = \
+        info["taken"] == "42710" and info["drop"] is None and info["missing"] == "42704" and q("SELECT amount FROM t WHERE id = 1502") == [{"amount": -1}] \
         and [r["rule"] for r in after] == ["small", "t_amount_check", "t_amount_expect"]
     # (rights: a reader of the whole table sees the counts and the rows left out; a reader of part of it, neither)
     basic = lambda u, p: "Basic " + base64.b64encode(f"{u}:{p}".encode()).decode()
