@@ -488,7 +488,7 @@ async fn step(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &
             0 => RecordBatch::new_empty(crate::views::expected_table(lake).schema()?),
             n => crate::once::late_batch(view, &m.id, n)?,
         };
-        pending.push(Append { table: EXPECTED.into(), src: Src { producer: late_producer, seq: at, prev: Some(at0), door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None });
+        pending.push(Append { table: EXPECTED.into(), src: Src { producer: late_producer, seq: at, prev: Some(at0), door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, also: vec![] });
     }
 
     // The commit, under the lake's lock: this view still the one this run is for.
@@ -710,7 +710,7 @@ fn nonempty(b: RecordBatch) -> Vec<RecordBatch> {
 /// part (its producer's seq must move with the flush, as `rerun` sends them).
 fn flush_parts(parts: Vec<Append>, table: &str, meta: &TableMeta, producer: &str, seq: u64, prev: u64) -> Result<Vec<Append>> {
     let mut parts = match parts.is_empty() {
-        true => vec![Append { table: table.to_string(), src: Src { producer: String::new(), seq: 0, prev: None, door: false }, batch: RecordBatch::new_empty(meta.schema()?), ack: tokio::sync::oneshot::channel().0, placed: None }],
+        true => vec![Append { table: table.to_string(), src: Src { producer: String::new(), seq: 0, prev: None, door: false }, batch: RecordBatch::new_empty(meta.schema()?), ack: tokio::sync::oneshot::channel().0, placed: None, also: vec![] }],
         false => parts,
     };
     for a in &mut parts {
@@ -936,7 +936,7 @@ mod tests {
         assert!(e.contains("not by key, run whole or on a schedule"), "{e}");
         let e = refused(Options { lag_secs: Some(60), ..options() }, TICKER).await;
         assert!(e.contains("not by key, run whole or on a schedule"), "{e}");
-        let expect = crate::views::Expect { name: "p".into(), check: "price > 0".into(), on: crate::views::OnViolation::Keep };
+        let expect = crate::views::Expect { name: "p".into(), check: "price > 0".into(), on: crate::views::OnViolation::Keep, id: String::new() };
         let e = refused(Options { expect: vec![expect], ..options() }, TICKER).await;
         assert!(e.contains("put checks on a view of the rows before it"), "{e}");
         let history = crate::views::History { key: vec!["symbol".into()], sequence_by: "ts".into(), deletes: false };
