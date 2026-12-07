@@ -466,7 +466,7 @@ A project is a folder with `pondra.toml`, `objects/`, `migrations/`, `seeds/` an
 | `pondra branch` | the branches' databases: where each came from, when, who made it; `*` marks yours |
 | `pondra branch -d NAME` | drop its database (its maker or an admin), and its Git branch when git lets it go. `--delete NAME` is the same |
 | `pondra diff [ENV] [--against DB]` | the objects that differ and the rows of each table both have, as Markdown (against its clone's source, else prod) |
-| `pondra ci init [--project DIR] [--force]` | set CI up: `.github/workflows/pondra.yml`, prod protected, CI's users and tokens, GitHub's secrets and `prod` environment (through `gh`). `--force` writes the workflow again when it differs from ours; yours is kept otherwise |
+| `pondra ci init [--project DIR] [--force] [--host github\|none] [--approvers ORG/TEAM]` | set CI up: `.github/workflows/pondra.yml`, prod protected, CI's users and tokens, GitHub's secrets and `test` and `prod` environments (through `gh`), as far as the repository's plan offers them; a token GitHub didn't take is printed once. `--force` writes the workflow again when it differs from ours; yours is kept otherwise. `--host none` (the default when the `origin` remote is another host) writes no workflow and prints the tokens for your CI. `--approvers` makes a team prod's reviewer (default: you) |
 
 Where the environment is:
 

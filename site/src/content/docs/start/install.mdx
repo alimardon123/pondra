@@ -31,6 +31,15 @@ Three environment variables change what it does: `PONDRA_VERSION` (one release's
 the `v`, instead of the latest), `PONDRA_INSTALL` (another folder), and `PONDRA_ARCHIVE` (a file or URL of
 your own build).
 
+The script checks a release's archive against the release's `SHA256SUMS` before it installs it. An archive
+from `PONDRA_ARCHIVE` is checked when you give `PONDRA_SHA256` (its SHA-256) or `PONDRA_SUMS` (a file or
+URL of a `SHA256SUMS` list, matched by the archive's file name). On a network with no internet, carry a
+release's archive and its `SHA256SUMS` in together:
+
+```bash norun
+PONDRA_ARCHIVE=/mnt/mirror/pondra-linux-x64.tar.gz PONDRA_SUMS=/mnt/mirror/SHA256SUMS sh install.sh
+```
+
 ## Windows
 
 In PowerShell:
@@ -41,7 +50,7 @@ irm https://github.com/alimardon123/pondra/releases/latest/download/install.ps1 
 
 This puts `pondra.exe` in `%LOCALAPPDATA%\Programs\pondra` and adds that folder to your user `Path`,
 for this terminal and the ones you open next. `$env:PONDRA_VERSION`, `$env:PONDRA_INSTALL` and
-`$env:PONDRA_ARCHIVE` work as above.
+`$env:PONDRA_ARCHIVE`, `$env:PONDRA_SHA256` and `$env:PONDRA_SUMS` work as above.
 
 If you prefer Linux tools on Windows, install WSL2 (`wsl --install`) and use the Linux line above.
 
