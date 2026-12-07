@@ -2083,7 +2083,7 @@ pub fn refused<T>(why: impl std::fmt::Display) -> Option<T> {
 /// nothing moves, and a small table can meet a sliced one in an outer join by key. `whole`: an
 /// all-gather of `plan`'s own output, partition by partition (the other kinds exchange what is
 /// below them, standing in for an operator that moves rows). Both: `plan`'s own output, which every
-/// node has whole, kept by the first member alone (a union's branch beside spread ones).
+/// node has whole, worked out and kept by the first member alone (a union's branch beside spread ones).
 #[derive(Clone)]
 struct Exchange {
     plan: Arc<dyn ExecutionPlan>,
@@ -3060,12 +3060,13 @@ async fn exchange_step(lake: &Lake, job: &Arc<Job>, sh: &Shuffle, analyze: bool)
     let x = &job.exchanges[sh.step];
     let mut keys: Option<crate::join_filters::Sent> = None;
     let made = match x.plan.output_partitioning().clone() {
-        // (a copy every node has whole, a union's branch beside spread ones: the first member alone keeps its rows)
+        // (a copy every node has whole, a union's branch beside spread ones: the first member alone works it out and keeps its
+        // rows. The others leave it be: what it would read of the steps below stays where they put it, kept until the job
+        // ends, as every piece is, and nothing waits for it to be read. Every member drained it until the 12-07 audit's L5)
         _ if x.own && x.whole => {
-            let mine = drain(&top, stage_ctx(&job.ctx), &job.id, &format!("{tag}-own"), &job.node).await?;
             let mut made = vec![vec![]; sh.nodes.len()];
             if sh.me == 0 {
-                made[0] = mine;
+                made[0] = drain(&top, stage_ctx(&job.ctx), &job.id, &format!("{tag}-own"), &job.node).await?;
             }
             made
         }
