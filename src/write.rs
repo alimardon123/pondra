@@ -2416,9 +2416,25 @@ fn no_table(table: &str) -> anyhow::Error {
 }
 
 /// The refusal of a write to another database's table that a grant here filters the rows of: its rows are written there,
-/// where the filter isn't checked (SQL's, and a row door's: `writer::Writer::open`).
+/// where the filter isn't checked (SQL's, `unfiltered_there`, and a row door's: `writer::Writer::open`).
 pub(crate) fn filtered_there(table: &str) -> anyhow::Error {
     crate::codes::coded("0A000", format!("{table} is another database's: its rows are written there, so a filter on them in a grant here isn't checked: write them with a grant there"))
+}
+
+/// SQL's write whose rows a leader writes as the node does (another database's table, `there`, by its name here; or a change
+/// of this one's sent through the bucket, `by_inbox`): refused when a grant here filters the rows it asks for, since no filter
+/// is checked there. The privileges the statement asks; and SELECT's too for a change that leader carries out (`reads`: an
+/// UPDATE, DELETE or MERGE whose rows it reads there, every row, `change::for_leader`).
+fn unfiltered_there(stmt: &Stmt, name: &str, there: bool, reads: bool, scope: &crate::rights::Scope) -> Result<()> {
+    let read = (reads && matches!(stmt, Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_))).then_some(crate::rights::Privilege::Select);
+    let mut asked = crate::rights::asks(stmt).1.into_iter().filter_map(|a| a.privilege()).chain(read);
+    if !asked.any(|p| if there { scope.rows_named(&p, name) } else { scope.rows(&p, name) }.is_some()) {
+        return Ok(());
+    }
+    Err(match there {
+        true => filtered_there(name),
+        false => crate::codes::coded("0A000", format!("{name}'s rows are changed by the lake's leader, which this node reaches through the bucket only, and a filter on them in a grant isn't checked there: change them on a node that reaches the leader")),
+    })
 }
 
 /// A row door's batch into another database's table (an agent's branch: step 6 piece 6d-2), through that database's
@@ -2684,6 +2700,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
             return crate::change::FILES.scope(files, crate::change::run(lake, seq, &sql, &job, &by.scope)).await;
         }
         if let Some(o) = &other {
+            unfiltered_there(&stmt, &crate::auth::catalog_name(&stmt.table()), true, true, &by.scope)?; // (its leader reads the rows it changes as the node does)
             crate::users::across_write(&app.lake, o, &attached_as(&stmt), &local, &stmt, &by.scope).await?; // (that lake's own sign-in)
         }
         let target = other.clone().unwrap_or_else(|| lake.arc());
@@ -2699,11 +2716,8 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     // A table of an attached lake: the work runs here, that lake's leader records it.
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
     if let Some(other) = other {
-        if crate::rights::asks(&stmt).1.iter().filter_map(|a| a.privilege()).any(|p| by.scope.rows_named(&p, &crate::auth::catalog_name(&stmt.table())).is_some()) {
-            return Err(filtered_there(&stmt.table()));
-        }
         crate::users::across_write(&app.lake, &other, &attached_as(&stmt), &table, &stmt, &by.scope).await?; // (that lake's own sign-in)
-        let req = prepare(lake, &other, &table, &stmt, &job, files, &by.scope).await?;
+        let req = prepare(lake, &other, &table, Some(&crate::auth::catalog_name(&stmt.table())), &stmt, &job, files, &by.scope).await?;
         let mark = req.as_ref().and_then(|r| request_mark(r, &job));
         let out = deliver(&other.url, req, &job, false, &lake.node).await;
         if out.is_ok() {
@@ -3293,9 +3307,10 @@ async fn breaking(lake: &Lake, out: &mut Value, scope: &crate::rights::Scope) ->
 /// `run_listed`'s attached-lake path does, since this guest has no view that follows the leader.
 async fn through_bucket_one(lake: &Arc<Lake>, stmt: Stmt, statement_job: &str, files: bool, scope: &crate::rights::Scope) -> Result<Value> {
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
+    let named = other.is_some().then(|| crate::auth::catalog_name(&stmt.table())); // (another database's, as its grants here name it)
     let (stmt, target) = (stmt.on(table.clone()), other.unwrap_or_else(|| lake.clone())); // (a write to an attached lake goes to its leader)
     crate::dial::signed(&target).await;
-    let Some(req) = prepare(lake, &target, &table, &stmt, statement_job, files, scope).await? else {
+    let Some(req) = prepare(lake, &target, &table, named.as_deref(), &stmt, statement_job, files, scope).await? else {
         return Ok(j!({"duplicate": true})); // (a retry: the write it asks is recorded already)
     };
     let mark = request_mark(&req, statement_job);
@@ -3404,9 +3419,12 @@ async fn deliver(dir: &str, mut req: Option<Request>, job: &str, one_off: bool, 
 /// Do the work of a write here: the query runs over `query`'s tables (and attached lakes'), the
 /// result goes into `target`'s `table`. What its leader has to record (None: a retried job).
 /// `files`: the query may read local files (`FROM 'jan.parquet'`) — on the author's own machine.
-async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, stmt: &Stmt, job: &str, files: bool, scope: &crate::rights::Scope) -> Result<Option<Request>> {
+async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&str>, stmt: &Stmt, job: &str, files: bool, scope: &crate::rights::Scope) -> Result<Option<Request>> {
     if crate::backup::frozen(target) && !crate::backup::reads_only(stmt) {
         return Err(crate::backup::refused(Some(&target.url))); // (before a file is written into it: ADR-070)
+    }
+    if let Some(name) = named {
+        unfiltered_there(stmt, name, true, false, scope)?; // (another database's: its rows are written there)
     }
     let open = |ctx: SessionContext| if files { crate::engine::with_files(ctx) } else { ctx };
     match stmt {
@@ -3427,6 +3445,8 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, stmt: &Stmt, job
         false => changes_in(target, true, table, stmt, scope).await?,
     };
     if let Some(sql) = change {
+        let name = named.map_or_else(|| crate::auth::catalog_name(table), str::to_string);
+        unfiltered_there(stmt, &name, named.is_some(), true, scope)?; // (its leader reads the rows it changes as the node does)
         let (sql, sent) = crate::change::for_leader(query, target, &stmt.table(), table, &sql, files, scope).await?; // (files here: this machine's)
         return Ok(Some(Request::Change(sql, job.into(), sent)));
     }
