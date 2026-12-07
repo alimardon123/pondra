@@ -4836,6 +4836,7 @@ def scale():
         "shuffles (GROUP BY, joins, windows) = one node": all(same for same, *_ in shuffles.values()) and sum(sh for _, sh, *_ in shuffles.values()) >= 10,
         "outer, semi and anti joins, subqueries, CTEs and unions run across the nodes": sum(sp for _, _, sp, _ in list(shuffles.values())[14:23]) >= 9,
         "tables that share a key meet where they are, by its ranges": sum(r for *_, r in list(shuffles.values())[23:29]) >= 4,
+        "a union of groups shuffled and their total worked out whole runs across the nodes": shuffles["a union of groups and their total"][1] == 1,
         "Delta and Iceberg readers see sealed files": all(v == n_rows for v in theirs.values()),
     }
     # (step 5 I3-d: a published table's partition_by changes; its readers read the files of both specs, each under its own)
@@ -5753,6 +5754,8 @@ def shuffle_checks(port):
         # (a window over whole partitions is answered as a GROUP BY joined back, `frugal.rs`: spread as on one node)
         "window, whole partitions": "SELECT k, id, v - avg(v) OVER (PARTITION BY k) AS d, count(*) OVER (PARTITION BY k) AS c FROM a WHERE k < 4 ORDER BY k, id",
         "window, OVER () on every row": "SELECT max(v + c) AS m, count(*) AS n FROM (SELECT v, count(*) OVER () AS c FROM a)",
+        # (a rollup: groups shuffled by key beside their total, which every node works out whole and one keeps)
+        "a union of groups and their total": "SELECT k % 100 AS g, count(*) AS n FROM a GROUP BY k % 100 UNION ALL SELECT NULL, count(*) FROM a",
     }
     out = {}
     for name, s in queries.items():
