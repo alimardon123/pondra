@@ -573,10 +573,10 @@ impl<'a> Writer<'a> {
 /// A leaf's text as DuckDB 2.0 writes it inside a list, a struct or a map (12-06 audit L17): a timestamp with a space between
 /// its date and its time, and a time's or timestamp's fraction with only the digits it has (`.5`, not `.500`), as DuckDB
 /// writes `['2024-01-02 03:04:05.5']`. The quotes a colon brings come from `quotes_needed`, as they did. Other leaves are as
-/// Arrow writes them, but a float's exponent (`exponent`).
+/// Arrow writes them, but a float's exponent (`exponent`) and its `nan` (Arrow's `NaN`).
 fn leaf_text(a: &dyn Array, text: String) -> String {
     if matches!(a.data_type(), DataType::Float16 | DataType::Float32 | DataType::Float64) {
-        return exponent(text);
+        return if text == "NaN" { "nan".into() } else { exponent(text) };
     }
     let stamp = matches!(a.data_type(), DataType::Timestamp(..));
     if !stamp && !matches!(a.data_type(), DataType::Time32(_) | DataType::Time64(_)) {
@@ -643,14 +643,23 @@ fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
 }
 
 /// A timestamp's, a time's, a float's or an interval's text at the top level (`pondra_leaf_text`): `leaf`'s, with no quotes (those are for items
-/// inside a list). NULL stays NULL.
+/// inside a list), and a float's infinities and NaN as Postgres writes them (`Infinity`, `-Infinity`, `NaN`; DuckDB writes
+/// `inf`, `-inf` and `nan`, as a list's text here does). NULL stays NULL.
 pub fn leaf_texts(a: &ArrayRef) -> Result<ArrayRef> {
     let f = ArrayFormatter::try_new(a.as_ref(), &FormatOptions::default())?;
+    let float = matches!(a.data_type(), DataType::Float16 | DataType::Float32 | DataType::Float64);
     let mut out = StringBuilder::with_capacity(a.len(), a.len() * 24);
     for i in 0..a.len() {
-        match a.is_null(i) {
-            true => out.append_null(),
-            false => out.append_value(leaf(a.as_ref(), &f, i)?),
+        if a.is_null(i) {
+            out.append_null();
+            continue;
+        }
+        let text = leaf(a.as_ref(), &f, i)?;
+        match (float, text.as_str()) {
+            (true, "inf") => out.append_value("Infinity"),
+            (true, "-inf") => out.append_value("-Infinity"),
+            (true, "nan") => out.append_value("NaN"),
+            _ => out.append_value(text),
         }
     }
     Ok(Arc::new(out.finish()))

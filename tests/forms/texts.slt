@@ -31,6 +31,22 @@ SELECT CAST([CAST(1e20 AS DOUBLE), 1.5] AS VARCHAR)
 ----
 [1e+20, 1.5]
 
+# A float's infinities and NaN are Postgres's text (DuckDB writes inf, -inf and nan, as a list's text here does)
+query TTT
+SELECT CAST(CAST('inf' AS DOUBLE) AS VARCHAR), CAST(CAST('-inf' AS DOUBLE) AS VARCHAR), CAST(CAST('nan' AS DOUBLE) AS VARCHAR)
+----
+Infinity -Infinity NaN
+
+query T
+SELECT CAST(CAST('inf' AS REAL) AS VARCHAR)
+----
+Infinity
+
+query T
+SELECT CAST([CAST('inf' AS DOUBLE), CAST('nan' AS DOUBLE), 1e20] AS VARCHAR)
+----
+[inf, nan, 1e+20]
+
 # An interval's text is Postgres's (DuckDB writes `months` and `-1 day`; Arrow wrote `1 days 2 hours`)
 query T
 SELECT CAST(INTERVAL '1 day 2 hours' AS VARCHAR)

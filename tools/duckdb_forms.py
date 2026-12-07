@@ -394,4 +394,5 @@ GAPS = {
     "quantile_cont of a DECIMAL": ("SELECT quantile_cont(x, 0.5) AS q FROM t", "2027-06-01", "differs", "a DECIMAL's continuous quantile is a DOUBLE, as Postgres's percentile_cont gives (8.25); DuckDB's keeps the column's scale (8.2)"),
     "SUMMARIZE a query": ("SUMMARIZE SELECT id FROM u", "2027-06-01", "differs", "avg, std and the quartiles are numbers (exact); DuckDB's are text, its quartiles approximate"),
     "an interval's text is Postgres's": ("SELECT CAST(INTERVAL '1 year 2 months' AS VARCHAR) AS a, CAST(INTERVAL '-1 day' AS VARCHAR) AS b", "2027-06-01", "differs", "an interval is written as Postgres writes it, 1 year 2 mons and -1 days; DuckDB 2.0 writes months and -1 day"),
+    "a float's infinity and NaN are Postgres's text": ("SELECT CAST(CAST('inf' AS DOUBLE) AS VARCHAR) AS a, CAST(CAST('nan' AS DOUBLE) AS VARCHAR) AS b", "2027-06-01", "differs", "a float's infinity and NaN are written as Postgres writes them, Infinity and NaN; DuckDB 2.0 writes inf and nan"),
 }
