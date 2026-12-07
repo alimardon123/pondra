@@ -1087,7 +1087,8 @@ mod tests {
                     let all = futures::future::join_all((0..n).map(|_| crate::chosen::recorded(crate::live::answer(app, sql, &scope)))).await;
                     let ran = all.iter().filter(|(_, chosen)| !chosen.iter().any(|c| c.starts_with("remembered"))).count();
                     let rows: Vec<bytes::Bytes> = all.into_iter().map(|(a, _)| a.unwrap_or_else(|e| panic!("{sql}: {e:#}")).0).collect();
-                    assert!(rows.windows(2).all(|w| w[0] == w[1]), "{sql}: every screen the same rows");
+                    // (a text that moves with the clock answers each screen at its own moment)
+                    assert!(sql.contains("now()") || rows.windows(2).all(|w| w[0] == w[1]), "{sql}: every screen the same rows");
                     (String::from_utf8_lossy(&rows[0]).into_owned(), ran)
                 }
             };
