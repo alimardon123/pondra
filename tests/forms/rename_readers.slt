@@ -30,3 +30,63 @@ DROP VIEW rr_v
 
 statement ok
 DROP TABLE rr_t
+
+# A view's own 'name' keeps it on the name when the table is renamed and another takes the name; a RENAME's WITH (binding = 'name')
+# keeps an unset view there too.
+statement ok
+CREATE TABLE rr_s (id INT)
+
+statement ok
+INSERT INTO rr_s VALUES (7)
+
+statement ok
+CREATE VIEW rr_sv AS SELECT rr_s.id FROM rr_s
+
+statement ok
+ALTER VIEW rr_sv SET (binding = 'name')
+
+statement ok
+ALTER TABLE rr_s RENAME TO rr_s2
+
+statement ok
+CREATE TABLE rr_s (id INT)
+
+statement ok
+INSERT INTO rr_s VALUES (9)
+
+query I
+SELECT id FROM rr_sv
+----
+9
+
+statement ok
+CREATE VIEW rr_uv AS SELECT rr_s.id FROM rr_s
+
+statement ok
+ALTER TABLE rr_s RENAME TO rr_s4 WITH (binding = 'name')
+
+statement ok
+CREATE TABLE rr_s (id INT)
+
+statement ok
+INSERT INTO rr_s VALUES (11)
+
+query I
+SELECT id FROM rr_uv
+----
+11
+
+statement ok
+DROP VIEW rr_uv
+
+statement ok
+DROP VIEW rr_sv
+
+statement ok
+DROP TABLE rr_s
+
+statement ok
+DROP TABLE rr_s2
+
+statement ok
+DROP TABLE rr_s4

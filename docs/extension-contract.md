@@ -14,15 +14,18 @@ removes or changes one of these fails.
   `next` and `close`, in `extension-with-statements` `statement`, in `extension-with-aggregates` `update`, `merge`
   and `finish`, and in `extension-with-file-formats` `infer`, `read-open`, `read-chunk`, `read-close`, `write-open`,
   `write-batch` and `write-finish`. A later world adds exports and keeps these.
-- **Each import at `@1`:** `pondra:log/log@1.0.0`, `pondra:clock/clock@1.0.0`, `pondra:http/http@1.0.0` and
-  `pondra:settings/settings@1.0.0` today; `request`, `secret` and `files` as step 15 adds them (`wit/deps/`).
+- **Each import at `@1`:** `pondra:log/log@1.0.0`, `pondra:clock/clock@1.0.0`, `pondra:http/http@1.0.0`,
+  `pondra:settings/settings@1.0.0`, `pondra:secret/secret@1.0.0` and `pondra:files/files@1.0.0` today; `request` as step
+  15 adds it (`wit/deps/`).
 - **`describe()`'s JSON:** `name`, `version`, each function's `name`, `arguments`, `returns`, `volatile` and `columns`
   (each `name` and `type`), a type written as Arrow's `DataType` displays it; each aggregate's `name`, `arguments`,
   `returns` and `state` (the types of the columns a group's state is kept in); each kind's `name`, `about` and `schema`
   (a JSON Schema of an object, of which a host reads `type`, `properties`, `required`, `items` and `enum`); each
   statement's `words` and `about`; each file format's `name`, `suffixes`, `options` and `about`; `network`, the hosts
-  a part that imports `http` reaches; and each setting's `name`, `type`, `default` and `about`. The JSON only grows, and a host passes over fields it doesn't know, so an extension
-  may say more than the host it runs on reads.
+  a part that imports `http` reaches; `secrets`, the names of the lake's secrets a part that imports `secret` reads;
+  `files`, the places a part that imports `files` reads from; and
+  each setting's `name`, `type`, `default` and `about`. The JSON only grows, and a host passes over fields it doesn't
+  know, so an extension may say more than the host it runs on reads.
 - **How a request is sent** (`http@1`): `fetch` takes a method, an `https://` URL, headers and a body, and answers the
   status, headers and whole body, or why there was none (`not-granted`, `refused`, `timed-out`, `too-big`, `failed`). It
   reaches only a host its grants name, written as the URL has it with its port unless that is 443, and only at an address
@@ -38,6 +41,17 @@ removes or changes one of these fails.
   not declared. A query's calls read its session's values as it was planned, so every call of one query reads the same,
   and a query of a session that set one runs on its node. `SHOW ALL` (`pondra.settings`) lists each, by
   `<extension>.<name>`.
+- **How a secret is read** (`secret@1`): `value(name)` answers the fields of the lake's secret `name` (`key_id`,
+  `secret`, `token`, …, and `type`), each by its name, as the lake keeps it when the call's query is planned, for a secret
+  its INSTALL lends it (`WITH (secrets = '…')`), never a session's temporary one; or why not, as text: not lent, or gone.
+  A name is lower-case letters, digits, `_` and `-`.
+- **How a file is read** (`files@1`): `size(url)` and `read(url, offset, length)` (fewer bytes at its end) read a file
+  only under a place its INSTALL grants (`WITH (files = 's3://maps/, @tiles/')`: a URL prefix, whole or followed by a path,
+  no `.` or `..` after it) and only where the call's caller may read it, as their own `read_parquet` would (a secret that
+  covers it for them, or a connection granted to them): both must hold, or the answer says which didn't (`not granted: …`,
+  or the caller's refusal). Never a path on the node's own disk. A read has what is left of its call's time, less a tenth,
+  and at most the bytes left of its call's memory (`too big`). Every function of a part that imports it is volatile, and a
+  query that calls one runs on the node it was asked of, the one that knows its caller.
 - **How an aggregate is called:** the host keeps each group's state, a row of the `state` columns, NULL in every column
   for a new group, and the extension keeps nothing between calls. `update(name, states, rows)` is given the states of the
   groups a batch touches (numbered 0 to n-1) and the batch's rows, a column per argument and a last `UInt32` column naming
@@ -57,6 +71,25 @@ removes or changes one of these fails.
 Not part of the contract: anything in Rust (the registry's types, DataFusion's traits, the sections' code), the catalog's
 keys, and the `/cluster/*` routes. An extension never links Pondra's Rust, which is why no release asks for a rebuild.
 
+## What an app package will keep (named now, built after 1.0)
+
+An app built on Pondra (an editable sheet comes first) is an installed extension package and nothing else: a folder or a
+zip with `pondra-extension.toml` (ADR-075 §1) holding its schema and tasks, its routes, its pages, and its own role with
+its grants. 1.0 builds none of it: no page or route of a package is served, and no container runtime is started (`[app]`
+comes at 1.3, as ADR-075 has it). It names the parts here so that a 1.x adds them as additions, not a break:
+
+- **Its schema and tasks:** the objects of its `sql/*.sql`, made as it is installed and listed with the package as their
+  `origin`; `UNINSTALL` is refused while they hold data, as it is today while a kind of the extension's has objects.
+- **Its routes:** entries in the registry's routes section (redesign §5, "routes and listeners"): a path under
+  `/apps/<package>/`, the right it needs, and its handler, an export of a later world, run as the signed-in caller narrowed
+  to the package's grants. A package claims no path outside its own prefix.
+- **Its pages:** its static files and console modules (ADR-075 §5) served under `/apps/<package>/`, the console's origin,
+  with the viewer's session; every request a page makes goes to its node, as the console's do.
+- **Its own role and grants:** work no caller is there for (its tasks, its jobs) runs as a role of the package's own, made
+  as it is installed, with only the grants its manifest asks for. `INSTALL` shows them and refuses until they are written
+  in its `WITH`, as it does for `network`, `secrets` and `files` (ADR-075 §6, §10), and `SHOW EXTENSIONS` lists them. A
+  call made for a caller still runs as that caller (below): only the package's own work runs as its role.
+
 ## How versions move
 
 - **The rule:** a Pondra loads an extension when it offers every import the extension needs, and calls only the exports
@@ -65,7 +98,7 @@ keys, and the `/cluster/*` routes. An extension never links Pondra's Rust, which
   in `tests/fixtures/extensions/released/`, each built for an earlier Pondra and never rebuilt, are loaded and called by
   every build's tests.
 - **Forward, when nothing newer is needed:** an older Pondra loads a newer extension that imports only what it offers;
-  otherwise the refusal names the import it lacks and its own version (`needs pondra:secret/secret@1.0.0, which Pondra 1.2.0
+  otherwise the refusal names the import it lacks and its own version (`needs pondra:http/http@2.0.0, which Pondra 1.2.0
   doesn't offer …`).
 - **New powers are additions:** a new capability is a new import; a changed one is an `@2` beside its `@1`, which stays. A
   new kind of export (an aggregate, a file format) is a new export: a host that doesn't know it loads the rest.
@@ -86,11 +119,14 @@ extension that uses it gets a notice at `INSTALL` and in `SHOW EXTENSIONS`. It i
   caller's right to define the lake's objects (an admin's).
 - A job it starts runs as the job's owner, whose rights are checked again each time it runs.
 - `http@1` reaches only the hosts its grants name, through the same check that keeps the doors off private addresses.
+- `files@1` reads a file only under a place its grants name and only where its caller may read it: the two together.
 - Grants are given once, at `INSTALL … WITH (network = '…', secrets = '…', files = '…')`. An extension that asks for
   grants it wasn't given is refused, and the refusal lists the `WITH` to write.
 
-`http@1` and its grant are built (step 15-4): `INSTALL maps FROM '…' WITH (network = 'api.maps.example')` keeps the hosts
-in the extension's record, a part whose `describe()` names a host the `WITH` doesn't grant is refused at INSTALL (42501,
-with the `WITH` to write), and `SHOW EXTENSIONS` shows each one's `network`. Statements run as their caller (step 15-3).
-The rest are step 15's to build (pieces 15-3 and 15-4): until they are, an installed extension's functions carry no
-caller's rights, and `secrets` and `files` aren't grants an INSTALL takes.
+`http@1`, `secret@1`, `files@1` and their grants are built (step 15-4): `INSTALL maps FROM '…' WITH (network =
+'api.maps.example', secrets = 'maps_key', files = 's3://maps/')` keeps the hosts, the secrets' names and the places in the
+extension's record, a part whose `describe()` names a host, a secret or a place the `WITH` doesn't grant is refused at
+INSTALL (42501, with the `WITH` to write, every grant in it), and `SHOW EXTENSIONS` shows each one's `network`, `secrets`
+and `files`. A call reads a lent secret as the lake keeps it when its query is planned, never a session's temporary one,
+and its caller needs no right on it; it reads a file only as its caller may. Statements run as their caller (step 15-3).
+`request@1` is step 15's still to build.

@@ -317,6 +317,8 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
                   crate::runs::PREFIXES, crate::tasks::PREFIXES, crate::users::PREFIXES, crate::views::PREFIXES, crate::about::PREFIXES] {
             r.section_mut::<crate::records::Prefixes>().add(p);
         }
+        #[cfg(feature = "lake")] // (a view's `binding`: what a rename of what it reads does, `ddl::readers_follow`)
+        r.section_mut::<crate::about::Keys>().add(&crate::ddl::BINDING);
         #[cfg(feature = "lake")]
         r.section_mut::<crate::records::Rights>().add(crate::users::RIGHTS);
         #[cfg(feature = "lake")]
@@ -399,6 +401,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::finish::register(&ctx); // pondra_moments(x): what a view kept for a variance (made before format 7)
     crate::fvar::register_parts(&ctx); // pondra_mean_parts(x), pondra_var_parts(x): what a view keeps for an average and a variance
     crate::optimize::register_zoned(&ctx); // to_timestamp(column): in the zone its type says
+    crate::zones::register(&ctx); // pondra_at_time_zone(x, z): AT TIME ZONE and timezone(z, x), as Postgres answers
     // `pg_bytea` gives Postgres's bytea functions, `byte_length` among them (DataFusion's other byte functions, sha256
     // and md5, take BINARY as they are); substr is below.
     ctx.register_udf(substr().as_ref().clone());

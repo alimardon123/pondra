@@ -374,7 +374,16 @@ SELECT count(*) AS n FROM journeys;
 - A table published as Delta or Iceberg stays readable by other engines, under its new name in the
   Iceberg catalog.
 - A [stored view](#views) that reads the table follows the rename: it reads the table under its new
-  name, and its grants move with it. Scheduled tasks and functions that name the old name keep it.
+  name, and the grants on the table move with it. Three settings say otherwise, the most specific
+  first: the view's own, `ALTER VIEW v SET (binding = 'name')` (`'object'` makes it follow, and
+  `RESET (binding)` takes it away); the RENAME's, `ALTER TABLE t RENAME TO u WITH (binding = 'name')`;
+  and the database's default, `ALTER DATABASE d SET (binding = 'name')`, which `RESET (binding)` takes
+  away. With none of them, a view and a grant follow, unless the name is one another table takes in
+  the same transaction. A view's own setting doesn't move grants. Scheduled tasks and functions that
+  name the old name keep it.
+- `'object'` follows dbt's swap: after `BEGIN; ALTER TABLE t RENAME TO t_old; ALTER TABLE t_new RENAME
+  TO t; COMMIT`, a view set to `'object'` reads `t_old`, and `DROP TABLE t_old CASCADE` drops it. Leave
+  such a view unset, or `'name'`, to keep it on `t`.
 - To swap a table in, do it in one transaction: `BEGIN; ALTER TABLE t RENAME TO t_old; CREATE TABLE t …;
   COMMIT`. Inside it, a view of `t` keeps reading the name, so it reads the new table (or
   `ALTER TABLE a SWAP WITH b` exchanges two tables in one step).
@@ -382,8 +391,8 @@ SELECT count(*) AS n FROM journeys;
   task follows the table, and when a view reads the name in a way the rename can't rewrite (an alias
   named as the new name). Drop or change those first.
 
-`ALTER VIEW old_name RENAME TO new_name` renames a stored view. A materialized view isn't renamed:
-drop it and create it again under the new name.
+`ALTER VIEW old_name RENAME TO new_name` renames a stored view, and takes the same `WITH (binding = …)`.
+A materialized view isn't renamed: drop it and create it again under the new name.
 
 ## Views
 

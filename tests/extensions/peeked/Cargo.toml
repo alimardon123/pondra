@@ -1,0 +1,23 @@
+# A Pondra extension for the host's tests (`src/wasm.rs`, `src/extension.rs`, tools/harness.py): files, `pondra:files`
+# (step 15-4), written with the kit. Built to tests/fixtures/extensions/peeked-0.1.wasm by tools/extension_fixture.sh; a guest
+# of its own, outside the node's workspace.
+[package]
+name = "peeked"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pondra-extension = { path = "../../../extensions/kit" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[workspace]
