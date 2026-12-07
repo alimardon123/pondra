@@ -27893,9 +27893,11 @@ def whole_rules():
         must(kp.flush(30))  # (messages not delivered)
         if until(lambda: q(f"SELECT count(*) AS n FROM t WHERE id BETWEEN {r[0][0]} AND {r[-1][0]}"), [{"n": 2}], 30) != [{"n": 2}]:
             raise RuntimeError("the Kafka rows did not land")
-    state = lambda: q("SELECT rule, failed_rows, holds FROM pondra.checks WHERE object = 't' ORDER BY rule")
+    # (a NULL as None: an answer over HTTP leaves a NULL out)
+    norm = lambda rows: [{"rule": r["rule"], "failed_rows": r.get("failed_rows"), "holds": r.get("holds")} for r in rows] if isinstance(rows, list) else rows
+    state = lambda: norm(q("SELECT rule, failed_rows, holds FROM pondra.checks WHERE object = 't' ORDER BY rule"))
     truth = lambda: q("SELECT (sum(amount) >= 0) IS NOT FALSE AS balanced, (max(amount) < 100) IS NOT FALSE AS small FROM t")[0]
-    holds = lambda st: {r["rule"]: r["holds"] for r in st}
+    holds = lambda st: {r["rule"]: r.get("holds") for r in st} if isinstance(st, list) else {}
     agree = lambda st, tr: holds(st).get("balanced") == tr["balanced"] and holds(st).get("small") == tr["small"]
     rec = info["recorded"] = {}
     def record(key):
@@ -28001,15 +28003,15 @@ def whole_rules():
             return call(port, "POST", "/sql", s.encode(), headers={"Authorization": auth})
         except Exception as e:
             return f"ERROR {e}"
+    now = state()  # (before the first user: from then on a request signs in)
     q("CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER")
     for s in ["CREATE USER ann PASSWORD 'ann-password-1'", "CREATE USER bob PASSWORD 'bob-password-1'", "GRANT SELECT (id) ON t TO ann", "GRANT SELECT ON t TO bob"]:
         ask(boss, s)
-    now = state()
     seen_bob = ask(bob, "SELECT rule, failed_rows, holds FROM pondra.checks WHERE object = 't' ORDER BY rule")
     seen_ann = ask(ann, "SELECT rule, holds FROM pondra.checks WHERE object = 't' ORDER BY rule")
     info["seen"] = {"bob": seen_bob, "ann": seen_ann}
     checks["a reader of the whole table sees whether a whole-table rule holds; a reader of part of it, the rule but not that"] = \
-        seen_bob == now and seen_ann == [{"rule": r["rule"], "holds": None} for r in now]
+        norm(seen_bob) == now and isinstance(seen_ann, list) and [{"rule": r["rule"], "holds": r.get("holds")} for r in seen_ann] == [{"rule": r["rule"], "holds": None} for r in now]
     # (what they cost: COPY of 1,000,000 rows into a table with a whole-table rule against one without; best of two each)
     data = "".join(f"{i}\t{i % 1000000}\n" for i in range(1_000_000)).encode()
     took = {"plain": [], "whole": []}
@@ -28027,7 +28029,7 @@ def whole_rules():
     cost_holds = ask(boss, "SELECT holds FROM pondra.checks WHERE object = 'cost_whole'")
     cost_sum = ask(boss, "SELECT sum(v) AS s FROM cost_whole")
     checks["COPY of 1,000,000 rows with a whole-table rule: its totals are right (holds True, sum as the table's) and it takes at most 1.5 times the time without (and 1 s)"] = \
-        cost_holds == [{"holds": True}] and cost_sum == [{"s": sum(range(1_000_000))}] \
+        cost_holds == [{"holds": True}] and cost_sum == [{"s": 2 * sum(range(1_000_000))}] \
         and best["whole"] <= max(1.5 * best["plain"], best["plain"] + 1.0)
     a.kill(); b.kill()
     ok = all(checks.values())
