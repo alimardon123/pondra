@@ -14,14 +14,23 @@ removes or changes one of these fails.
   `next` and `close`, in `extension-with-statements` `statement`, in `extension-with-aggregates` `update`, `merge`
   and `finish`, and in `extension-with-file-formats` `infer`, `read-open`, `read-chunk`, `read-close`, `write-open`,
   `write-batch` and `write-finish`. A later world adds exports and keeps these.
-- **Each import at `@1`:** `pondra:log/log@1.0.0` and `pondra:clock/clock@1.0.0` today; `request`, `http`, `secret`,
-  `files` and `settings` as step 15 adds them (`wit/deps/`).
+- **Each import at `@1`:** `pondra:log/log@1.0.0`, `pondra:clock/clock@1.0.0` and `pondra:http/http@1.0.0` today;
+  `request`, `secret`, `files` and `settings` as step 15 adds them (`wit/deps/`).
 - **`describe()`'s JSON:** `name`, `version`, each function's `name`, `arguments`, `returns`, `volatile` and `columns`
   (each `name` and `type`), a type written as Arrow's `DataType` displays it; each aggregate's `name`, `arguments`,
   `returns` and `state` (the types of the columns a group's state is kept in); each kind's `name`, `about` and `schema`
   (a JSON Schema of an object, of which a host reads `type`, `properties`, `required`, `items` and `enum`); each
-  statement's `words` and `about`; and each file format's `name`, `suffixes`, `options` and `about`. The JSON only grows, and a host passes over fields it doesn't know, so an extension
+  statement's `words` and `about`; each file format's `name`, `suffixes`, `options` and `about`; and `network`, the hosts
+  a part that imports `http` reaches. The JSON only grows, and a host passes over fields it doesn't know, so an extension
   may say more than the host it runs on reads.
+- **How a request is sent** (`http@1`): `fetch` takes a method, an `https://` URL, headers and a body, and answers the
+  status, headers and whole body, or why there was none (`not-granted`, `refused`, `timed-out`, `too-big`, `failed`). It
+  reaches only a host its grants name, written as the URL has it with its port unless that is 443, and only at an address
+  of the public internet, each name checked as it resolves. A redirect is followed, ten at most, only to a granted host;
+  one elsewhere is the answer. `host`, `content-length`, `transfer-encoding` and `connection` are the host's to write, and
+  `authorization`, `cookie` and `proxy-authorization` don't go on to another host. It has what is left of its call's time
+  (`PONDRA_EXTENSION_SECS`), less a tenth the call keeps to answer without it (`timed-out`), and its body at most the
+  bytes left of its call's memory (`PONDRA_EXTENSION_MB`, `too-big`). Every function of a part that imports it is volatile.
 - **How an aggregate is called:** the host keeps each group's state, a row of the `state` columns, NULL in every column
   for a new group, and the extension keeps nothing between calls. `update(name, states, rows)` is given the states of the
   groups a batch touches (numbered 0 to n-1) and the batch's rows, a column per argument and a last `UInt32` column naming
@@ -49,7 +58,7 @@ keys, and the `/cluster/*` routes. An extension never links Pondra's Rust, which
   in `tests/fixtures/extensions/released/`, each built for an earlier Pondra and never rebuilt, are loaded and called by
   every build's tests.
 - **Forward, when nothing newer is needed:** an older Pondra loads a newer extension that imports only what it offers;
-  otherwise the refusal names the import it lacks and its own version (`needs pondra:http/http@1.0.0, which Pondra 1.2.0
+  otherwise the refusal names the import it lacks and its own version (`needs pondra:secret/secret@1.0.0, which Pondra 1.2.0
   doesn't offer …`).
 - **New powers are additions:** a new capability is a new import; a changed one is an `@2` beside its `@1`, which stays. A
   new kind of export (an aggregate, a file format) is a new export: a host that doesn't know it loads the rest.
@@ -71,5 +80,8 @@ extension that uses it gets a notice at `INSTALL` and in `SHOW EXTENSIONS`. It i
 - Grants are given once, at `INSTALL … WITH (network = '…', secrets = '…', files = '…')`. An extension that asks for
   grants it wasn't given is refused, and the refusal lists the `WITH` to write.
 
-These four are step 15's to build (pieces 15-3 and 15-4); until they are, an installed extension imports only the log
-and the clock, which reach nothing.
+`http@1` and its grant are built (step 15-4): `INSTALL maps FROM '…' WITH (network = 'api.maps.example')` keeps the hosts
+in the extension's record, a part whose `describe()` names a host the `WITH` doesn't grant is refused at INSTALL (42501,
+with the `WITH` to write), and `SHOW EXTENSIONS` shows each one's `network`. The rest are step 15's to build (pieces 15-3
+and 15-4): until they are, an installed extension's calls carry no caller's rights, and `secrets` and `files` aren't
+grants an INSTALL takes.
