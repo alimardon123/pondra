@@ -111,12 +111,12 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `FROM a ASOF [LEFT] JOIN b USING (k, ts)` | the same with `a.k = b.k AND a.ts >= b.ts`, the last column the time's; `*` and a name alone show each USING column once, `a`'s |
 | `PIVOT t ON col [IN (…)] USING agg(x) [GROUP BY …]`, `… FROM t PIVOT (agg(x) FOR col IN (…))` | a column per value of `col`; without `IN`, the values are found when it runs |
 | `UNPIVOT t ON a, b INTO NAME n VALUE v`, `… FROM t UNPIVOT [INCLUDE NULLS] (v FOR n IN (a, b))` | a row per column, NULLs left out unless included |
-| `COLUMNS('regex')`, `COLUMNS(*)`, `COLUMNS(['a', 'b'])`, `COLUMNS(c -> c LIKE 'i%')` | the columns it picks, each named after its column (`min(COLUMNS(*))`); in a `WHERE`, each one's condition, ANDed. A lambda's body reads the name `c` with `LIKE`, `ILIKE`, `SIMILAR TO`, comparisons, `IN`, `starts_with`, `ends_with`, `contains`, `regexp_matches`, `lower`, `upper`, `length`, `NOT`, `AND` and `OR`; anything else is refused by name (`0A000`) |
+| `COLUMNS('regex')`, `COLUMNS(*)`, `COLUMNS(['a', 'b'])`, `COLUMNS(c -> c LIKE 'i%')` | the columns it picks, each named after its column (`min(COLUMNS(*))`); in a `WHERE`, each one's condition, ANDed. A lambda's body reads the name `c` with `LIKE`, `ILIKE`, `SIMILAR TO` (each as a `WHERE` reads it, Postgres's: a backslash escapes, `SIMILAR TO 'a%'` is SQL's pattern of the whole name), comparisons, `IN`, `starts_with`, `ends_with`, `contains`, `regexp_matches`, `lower`, `upper`, `length`, `NOT`, `AND` and `OR`; anything else is refused by name (`0A000`) |
 | `TRY(CAST(x AS t))`, `TRY(x::t)`, `TRY(x)` | `TRY_CAST(x AS t)`: NULL where the cast fails. Around anything else, `x` with NULL in each row where working it out fails (a division by zero, a cast of a column that fails): a batch that fails is worked out again row by row |
 | `x.upper()`, `'abc'.length()`, `l.list_transform(v -> v + 1)` | DuckDB's dot call: `upper(x)`, the function with what stands before its dot first. A schema's own function (`s.f(x)`) is called as written |
 | `SELECT #1, #3 FROM t` | DuckDB's positions: the FROM's first and third columns, named as they are |
 | `LIMIT 25%`, `LIMIT 25 PERCENT` | the first `floor(n * 25 / 100)` of the query's n rows, in its order, past its `OFFSET` (as DuckDB); a share past 100% is refused (`22003`) |
-| `* LIKE 'id%'`, `* ILIKE 'ID%'`, `* NOT LIKE 'i%'`, `* SIMILAR TO '^i'` | the select's columns whose names match (DuckDB's, and Snowflake's `* ILIKE`): LIKE's over the whole name, SIMILAR TO's regular expression anywhere in it; none matching is an error |
+| `* LIKE 'id%'`, `* ILIKE 'ID%'`, `* NOT LIKE 'i%'`, `* SIMILAR TO '^i'` | the select's columns whose names match (DuckDB's, and Snowflake's `* ILIKE`): LIKE's over the whole name with no escape, SIMILAR TO's regular expression anywhere in it, as DuckDB reads this form (Postgres has none; a lambda's are Postgres's); none matching is an error |
 | `SELECT * RENAME (a AS b)`, `* EXCLUDE (…)`, `* REPLACE (… AS …)` | the columns `*` gives, renamed, left out or replaced |
 | `ORDER BY ALL [DESC]`, `GROUP BY ALL` | by every column of the answer, left to right; by every column not aggregated |
 | `FETCH FIRST n ROWS ONLY`, `OFFSET n ROWS FETCH NEXT m ROWS ONLY` | the standard's `LIMIT` |
@@ -133,7 +133,7 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `list_unique(l)`, `array_unique(l)`, `list_reverse_sort(l)`, `editdist3(a, b)`, `binom(n, k)`, `like_escape(s, p, e)` and its NOT and ILIKE forms, `constant_or_null(a, b, …)`, `datesub(part, a, b)`, `date_sub(part, a, b)`, `alias(x)`, `try_strptime(s, fmt)`, `length_grapheme(s)`, `left_grapheme(s, n)`, `right_grapheme(s, n)`, `substring_grapheme(s, start[, n])`, `equi_width_bins(min, max, n, nice)` | DuckDB's names: a list's distinct count and its sort, descending with NULLs last; the edit distance; n choose k (a BIGINT, refused past one); LIKE with an escape character; NULL where an argument is NULL; the whole parts from `a` to `b` (months, quarters and years whole, as DuckDB counts them); a column's name as text (`alias`); a `strptime` format that fills the parts it leaves out, and `try_strptime`'s NULL where the text doesn't match; graphemes, the characters a reader sees; the bins' upper bounds, with `nice` a round step |
 | `unnest(l, max_depth := 2)`, `unnest(l, recursive := true)` | a list of lists' items `n` levels down, or at its last level, a row each. `recursive` over a list of structs, whose fields DuckDB gives as columns, is refused by name (`0A000`): `max_depth := n` gives the structs, and `unnest(s)` a struct's fields |
 | `list_sum(l)` (`array_sum`), `url_encode(s)`, `url_decode(s)` | DuckDB's: a list of integers sums to a BIGINT, of decimals to a `DECIMAL(38, s)`, of floats to a DOUBLE (an integer sum past a BIGINT is refused, `22003`; DuckDB's is a HUGEINT); `%20` for a space, `+` kept as it is (Spark's door keeps Spark's, `+`) |
-| `sign`, `strlen`, `even`, `isinf`, `isfinite`, `prefix`, `suffix`, `unicode`, `ord`, `dayofmonth`, `weekofyear`, `yearweek`, `century`, `decade`, `millennium`, `julian`, `to_days` and the other `to_*` intervals, `epoch_us`, `epoch_ns`, `geomean`, `to_base64`, `base64`, `from_base64`, `monthname`, `date_part(['year', 'month'], d)` | DuckDB's answers, as Pondra's own texts. `list_sort(l)`, `array_sort(l)` and `list_reverse_sort(l)` sort their NULLs last, as DuckDB does (Pondra's own default put them first) |
+| `strlen`, `even`, `isinf`, `isfinite`, `prefix`, `suffix`, `unicode`, `ord`, `dayofmonth`, `weekofyear`, `yearweek`, `century`, `decade`, `millennium`, `julian`, `to_days` and the other `to_*` intervals, `epoch_us`, `epoch_ns`, `geomean`, `to_base64`, `base64`, `from_base64`, `monthname`, `date_part(['year', 'month'], d)` | DuckDB's answers, as Pondra's own texts. `list_sort(l)`, `array_sort(l)` and `list_reverse_sort(l)` sort their NULLs last, as DuckDB does (Pondra's own default put them first) |
 | `unnest(s)` of a struct, `s.*` | its fields as columns, named by them (`a`, `b`), as DuckDB names them; an alias on `unnest(s)` is left out, as DuckDB leaves it |
 | `length(l)`, `concat(l1, l2)`, `list_distinct(l)` | a list's number of items, the lists joined (a NULL one adds nothing), and its distinct items without NULL, as DuckDB answers them; text keeps Postgres's answers |
 | `list_median(l)`, `list_mode(l)`, `list_var_pop(l)`, `list_bit_and(l)`, `list_histogram(l)`, `list_string_agg(l)`, `list_last(l)`, `list_aggregate(l, 'median')` | the aggregate of a list's items, one answer per row (`list_<x>` for DuckDB's `x`: `approx_count_distinct`, `bit_and`, `bool_and`, `entropy`, `kurtosis`, `skewness`, `stddev_samp`, `var_pop` and the rest of DuckDB's); a NULL list is NULL, and NULL items are passed over. `list_string_agg(l)` joins with `,`; `list_last` takes the last item as it is |
@@ -256,7 +256,7 @@ A parameter goes with the request, in JSON. The Python and JavaScript clients do
 ### Where Postgres and DuckDB differ
 
 Some texts mean one thing in Postgres and another in DuckDB. Pondra gives one answer for each, whichever door the query
-comes through: Postgres's where both answer (but for the last three rows, DuckDB's), and the one that answers where the
+comes through: Postgres's where both answer (but for the last two rows, DuckDB's), and the one that answers where the
 other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` and `0.0` tie in a sort, a window's
 `PARTITION BY` and `GROUP BY`, as `=` makes them one in all three.
 
@@ -268,15 +268,19 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `substring('abcdef', -1, 3)` | `'a'`: the positions before the text count | `'f'`: from the end | `'a'`, Postgres's |
 | `split_part(s, ',', 0)` | refused | `''` | refused (`22023`), Postgres's |
 | `x SIMILAR TO 'a%'` | the whole text against SQL's pattern (`%`, `_`, `.` literal) | a regular expression | Postgres's |
+| `CAST(0.1 AS REAL) = 0.1` | false: compared as `DOUBLE`s | true: compared as `FLOAT`s | false, Postgres's. Where a `REAL` and a `DECIMAL` become one value (`coalesce`, `CASE`, `UNION`, a list, `VALUES`) it is a `REAL` in all three |
 | `CAST(INTERVAL '1 year 2 months' AS VARCHAR)`, `CAST(INTERVAL '-1 day' AS VARCHAR)` | `'1 year 2 mons'`, `'-1 days'` | `'1 year 2 months'`, `'-1 day'` | Postgres's |
 | `CAST(CAST('inf' AS DOUBLE) AS VARCHAR)`, of `'nan'` | `'Infinity'`, `'NaN'` | `'inf'`, `'nan'` | Postgres's; inside a list, whose text is DuckDB's, `[inf, nan]` |
 | `upper('straße')` | `'STRAßE'`: `ß` has no capital of its own | `'STRAẞE'`, the capital `ẞ` | Postgres's. Each letter maps on its own in all three (`lower('İ')` is `'i'`); Spark SQL's door keeps Java's `'STRASSE'` |
 | `CAST('on' AS BOOLEAN)`, `CAST(' true ' AS BOOLEAN)` | true | refused | true, Postgres's |
+| `sign(x)` | a `DOUBLE` (a `NUMERIC` for one) | a `TINYINT` | Postgres's: `sign(-2.5) / 2` is `-0.5`, where a `TINYINT` divided as a whole number gave `0` |
+| `concat(ARRAY[1, 2], NULL, ARRAY[3])` | `'{1,2}{3}'`: each argument's text | `[1, 2, 3]` | Postgres's; `list_concat` and `\|\|` join lists |
+| `json_object('{a,1,b,2}')`, `json_object(keys, values)` of two arrays | `{"a" : "1", "b" : "2"}` | refused | Postgres's; `json_object('a', 1)` is DuckDB's `{"a":1}` |
 | `TRUE \|\| FALSE`, `1 \|\| 2` | refused | `'truefalse'`, `'12'` | DuckDB's: each side's text, joined |
 | `x / 0.0`, `ln(0.0)`, `sqrt(-1.0)`, `power(-8, 1.0 / 3)` of `DOUBLE`s | refused | `inf`, `-inf`, `NaN` | DuckDB's. A whole number or a `DECIMAL` over zero is refused (`22012`), as Postgres refuses it: DuckDB's `/` of them is a `DOUBLE`'s |
 | `max(b)` of `BOOLEAN`s, `SELECT 1 UNION SELECT 'a'` | refused | `true`; `'1'`, `'a'` | DuckDB's |
 | `INTERVAL '1 day 1 day'` | refused | `2 days` | DuckDB's: a unit written twice adds up |
-| `extract(second FROM TIMESTAMP '… 00:00:01.5')` | `1.5` | `1` | `1`, DuckDB's (`second(ts)` too) |
+| `extract(second FROM TIMESTAMP '… 00:00:01.5')` | `1.5` | `1` | `1.5`, Postgres's and Spark's (`date_part('second', ts)` too); DuckDB's `second(ts)` is `1` |
 | `round(CAST(2.5 AS DOUBLE))` | `2`: a half to the even neighbour | `3`: a half away from zero | `3`, DuckDB's, as `round` of a `DECIMAL` is in all three; `round_even` takes a half to the even one |
 | `CAST(CAST(1 AS DOUBLE) AS VARCHAR)` | `'1'` | `'1.0'` | `'1.0'`, DuckDB's |
 
@@ -713,7 +717,7 @@ one script's (statements sent together over HTTP).
   - Pondra's own statements read as written in any language: `SET`, `SHOW`, `RESET`, `PREPARE`, `DISCARD`, transactions, cursors,
     `CHECKPOINT`, and the statements of their own words (`COPY`, `ATTACH`, `CREATE SEQUENCE`, `CREATE USER`, …).
   - A text Spark's grammar refuses is refused in its words (`42601`), DuckDB's forms (`FROM t SELECT …`) among them.
-  - A routine's or a task's body is Pondra's SQL, and runs as it is.
+  - A function's, procedure's or task's body written in it is kept as Pondra's SQL, as a view is; a body of several statements (BEGIN … END, IF, a loop) is refused (`0A000`): write it in Pondra's SQL.
   - The Postgres port's sessions read Pondra's SQL, whatever the node's language, until one sets its own: it is the
     SQL its clients' drivers write. A pooler's reset (`RESET ALL`, or PgBouncer's `DISCARD ALL`) gives it back, so
     the next client of a pooled connection reads Pondra's SQL.
@@ -827,7 +831,7 @@ A script's blocks, branches, loops, handlers and parallel statements are explain
 | Statement | Syntax |
 |---|---|
 | Create a schema | `CREATE SCHEMA [IF NOT EXISTS] s [AUTHORIZATION user]`: the `AUTHORIZATION` owner is accepted and not kept |
-| Drop a schema | `DROP SCHEMA [IF EXISTS] s [CASCADE]` |
+| Drop a schema | `DROP SCHEMA [IF EXISTS] s [CASCADE]`. CASCADE also drops the views and materialized views outside it that read it (deepest first); a streaming task outside it refuses it (`2BP01`) before anything is dropped |
 | Make a new lake | `CREATE DATABASE [IF NOT EXISTS] name [LOCATION 'dir']`: a lake beside this one, attached. On a [folder of lakes](/pondra/guides/server/) it makes a new served database, and `DROP DATABASE name` drops one, folder and all. A name starting with `_` is refused (42602): the server keeps those for its own folder, `_pondra` |
 | Branch a database | `CREATE DATABASE [IF NOT EXISTS] name [LOCATION 'dir'] CLONE base [WITH (schemas = (s, …))] [WITH NO DATA]`: a whole database as `base` is now, no data file copied ([branches](/pondra/guides/environments/)) |
 | Bring a branch's tables up to date | `ALTER DATABASE name REFRESH [t, …]`: those tables (a materialized view: the tables it reads; none named: every table the branch took from its base), and the views that follow them, as the base has them now, in one commit |
@@ -1343,8 +1347,8 @@ follow this table, as the node lists them.
 | `DROP MATERIALIZED VIEW m` while a view, materialized view or streaming task reads `m` | refused (`2BP01`), naming them: `m is followed by view pv: DROP MATERIALIZED VIEW m CASCADE drops them too, or drop them first`. A plain view over `m` counts, as a materialized view over it does. `CREATE OR REPLACE MATERIALIZED VIEW m` isn't refused |
 | `DROP FUNCTION f` while a view, materialized view or streaming task calls `f` | refused (`2BP01`): `f is called by view c: DROP FUNCTION f CASCADE drops them too, or drop them first`. `DROP MACRO f` is refused the same way, and takes no `CASCADE`: `DROP FUNCTION f CASCADE` does it. `CREATE OR REPLACE MACRO f` isn't refused. A call is matched by the function's last name part, so while another function has the same last part (`s.f` and `f`), the calls can't be told apart: no caller is named and the drop goes ahead |
 | `DROP TASK x` while a task runs `AFTER` `x`, or a materialized view runs `AFTER` it | refused (`2BP01`), naming the one that runs after it: `x is waited for by task y: drop them first` |
-| `DROP SCHEMA s CASCADE` | takes the schema's views, materialized views and functions together, with no refusal among them: views in a schema may read each other. A table in it is still refused while a view outside the schema reads it |
-| `EXPLAIN DROP TABLE t CASCADE` (or a view, materialized view or function) | lists the drops `DROP … CASCADE` would make, deepest first, the object last, as `plan_type` `drop` rows; drops nothing. Refused as the DROP is (`2BP01`, a task that reads `t`); `EXPLAIN DROP SCHEMA … CASCADE` is `0A000` |
+| `DROP SCHEMA s CASCADE` | takes the schema's views, materialized views and functions together, with no refusal among them: views in a schema may read each other. It also drops the views and materialized views outside it that read it, deepest first; a streaming task outside it refuses it (`2BP01`) before anything is dropped |
+| `EXPLAIN DROP TABLE t CASCADE` (or a view, materialized view or function) | lists the drops `DROP … CASCADE` would make, deepest first, the object last, as `plan_type` `drop` rows; drops nothing. Refused as the DROP is (`2BP01`, a task that reads `t`); `EXPLAIN DROP SCHEMA … CASCADE` lists its drops the same way |
 | a change to a table a window, session, join or min/max view follows | refused, with the view's name, because such a view cannot take a row back |
 | a `FOREIGN KEY` or `REFERENCES` without `NOT ENFORCED` | refused: a reference isn't checked yet |
 | `UNIQUE NULLS NOT DISTINCT` | a parser error: `Expected: ',' or ')' after column definition, found: NULLS` |

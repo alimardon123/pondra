@@ -182,3 +182,15 @@ query BIB
 SELECT bar(7.3, 0, 10, 20) = '██████████████▌     ', length(bar(5, 0, 10)), bar(2.4, 0, 10, 2.5) = '▌ '
 ----
 true 80 true
+
+# bar's width is 1 to 1000, a number, as in DuckDB (22003): its answer is built in one call (12-07 audit H2)
+query I
+SELECT length(bar(1, 0, 2, 1000))
+----
+1000
+
+statement error 22003 Max bar width must be <= 1000
+SELECT bar(1, 0, 2, 1e11)
+
+statement error 22003 Max bar width must not be NaN or infinity
+SELECT bar(1, 0, 2, CAST('inf' AS DOUBLE))

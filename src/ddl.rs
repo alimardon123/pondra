@@ -644,14 +644,15 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                 ensure!(if_exists, "no schema {name}");
                 return Ok(j!({"schema": name, "dropped": false}));
             }
-            let inside = |k: &str, p: usize| split(&k[p..]).0 == name && k[p..].contains('.');
-            let views: Vec<String> = lake.cat.scan::<Value>("v/", "v0").await?.into_iter().chain(lake.cat.scan::<Value>("q/", "q0").await?)
-                .filter(|(k, _)| inside(k, 2)).map(|(k, _)| k[2..].to_string()).collect();
-            let routines: Vec<String> = lake.cat.scan::<Value>("r/", "r0").await?.into_iter().filter(|(k, _)| inside(k, 2)).map(|(k, _)| k[2..].to_string()).collect();
-            let tables: Vec<String> = lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().filter(|(k, _)| inside(k, 2) && !crate::sys::hidden(k)).map(|(k, _)| k[2..].to_string()).collect();
+            let (views, routines, tables) = schema_objects(lake, &name).await?;
             if !cascade && !(views.is_empty() && tables.is_empty() && routines.is_empty()) {
                 // (dependent_objects_still_exist, as Postgres answers it: Iceberg REST's NamespaceNotEmptyException reads the code)
                 return Err(crate::codes::coded("2BP01", format!("schema {name} isn't empty ({}): drop them first, or DROP SCHEMA {name} CASCADE", [&views[..], &tables[..], &routines[..]].concat().join(", "))));
+            }
+            if cascade {
+                // (before the first drop: a reader outside the schema that DROP SCHEMA won't drop refuses it, and nothing goes)
+                let outside = read_from_outside(lake, &name).await?;
+                ensure!(outside.is_empty(), still_used(&format!("schema {name}"), "read", &outside, None));
             }
             // (each kept in its own record, and named in the schema's, so UNDROP SCHEMA brings them back with it)
             let (mut with, mut lost, mut keep_ms) = (vec![], vec![], KEEP_MS);
@@ -1711,18 +1712,12 @@ fn sql_of(entry: &str, value: &[u8]) -> Option<String> {
     }
 }
 
-/// The engine's own functions (DataFusion's, and the tiers' that `engine::session` adds): a view calling one of them has no
-/// `calls` edge to keep. Built once, as `defaults::BASE` is.
-static BUILT_IN: std::sync::LazyLock<std::collections::HashSet<String>> = std::sync::LazyLock::new(|| {
-    let state = crate::engine::session(datafusion::prelude::SessionConfig::new(), Arc::new(Default::default())).state();
-    state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys()).chain(state.table_functions().keys()).cloned().collect()
-});
-
 /// The user functions an entry's SQL calls (`Mentioned::functions`: each by the last part of its name, lower-cased), but the
-/// engine's own (`BUILT_IN`). A view, stored view, materialized view or task (`j/`, `k/`) with SQL.
+/// engine's own (`engine::own_functions`: a view calling one of them has no `calls` edge to keep). A view, stored view,
+/// materialized view or task (`j/`, `k/`) with SQL.
 fn calls_of(entry: &str, value: &[u8]) -> Vec<String> {
     let Some(sql) = sql_of(entry, value) else { return vec![] };
-    crate::mentioned::Mentioned::of_text(&sql, true).map(|m| m.functions.into_iter().filter(|f| !BUILT_IN.contains(f)).collect()).unwrap_or_default()
+    crate::mentioned::Mentioned::of_text(&sql, true).map(|m| m.functions.into_iter().filter(|f| !crate::engine::own_functions().contains(f)).collect()).unwrap_or_default()
 }
 
 /// A table name a query reads, as the records keep it: one or two parts as `local_in` makes them (`public.t` is `t`), three
@@ -2402,14 +2397,46 @@ pub(crate) async fn column_reader_keys(lake: &Lake, name: &str, columns: &[&str]
 /// function has the same last part, this names none (M14 can key calls by the resolved name). A lake that keeps no records
 /// reads each `REFUSING` entry instead.
 pub(crate) async fn callers(lake: &Lake, local: &str) -> Result<Vec<String>> {
+    Ok(labels(&caller_keys(lake, local).await?))
+}
+
+/// The entries `callers` names, by key.
+async fn caller_keys(lake: &Lake, local: &str) -> Result<std::collections::BTreeSet<String>> {
     let last = crate::text::split(local).1.to_lowercase();
     let other = crate::routines::listed(lake).await?.keys().any(|k| k != local && crate::text::split(k).1.to_lowercase() == last);
     if other {
-        return Ok(vec![]);
+        return Ok(Default::default());
     }
     let prefix = format!("{CALLS}{}/", folder_part(&last));
     let mut from: std::collections::BTreeSet<String> = records_under(lake, std::slice::from_ref(&prefix), lake.cat.records_kept()).await?.into_iter().map(|(k, _)| k[prefix.len()..].to_string()).collect();
     from.retain(|k| REFUSING.iter().any(|p| k.starts_with(p)));
+    Ok(from)
+}
+
+/// Schema `name`'s views and materialized views (`v/`, `q/`), routines (`r/`) and tables (`t/`), by name: what DROP SCHEMA drops.
+pub(crate) async fn schema_objects(lake: &Lake, name: &str) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
+    let inside = |k: &str, p: usize| split(&k[p..]).0 == name && k[p..].contains('.');
+    let views: Vec<String> = lake.cat.scan::<Value>("v/", "v0").await?.into_iter().chain(lake.cat.scan::<Value>("q/", "q0").await?)
+        .filter(|(k, _)| inside(k, 2)).map(|(k, _)| k[2..].to_string()).collect();
+    let routines: Vec<String> = lake.cat.scan::<Value>("r/", "r0").await?.into_iter().filter(|(k, _)| inside(k, 2)).map(|(k, _)| k[2..].to_string()).collect();
+    let tables: Vec<String> = lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().filter(|(k, _)| inside(k, 2) && !crate::sys::hidden(k)).map(|(k, _)| k[2..].to_string()).collect();
+    Ok((views, routines, tables))
+}
+
+/// The readers of schema `name`'s objects that DROP SCHEMA won't drop, as labels (`labels`): the `REFUSING` entries that read
+/// each view and table, and call each routine, less the views and materialized views DROP SCHEMA drops itself (`v/`, `q/` keys
+/// in the schema). A streaming task in the schema is not dropped by it, so one counts as outside. The DROP's own refusal and the
+/// CASCADE's plan (`routines::cascade_steps`) both read this.
+pub(crate) async fn read_from_outside(lake: &Lake, name: &str) -> Result<Vec<String>> {
+    let (views, routines, tables) = schema_objects(lake, name).await?;
+    let mut from = std::collections::BTreeSet::new();
+    for object in views.iter().chain(&tables) {
+        from.extend(refusing_keys(lake, object).await?);
+    }
+    for r in &routines {
+        from.extend(caller_keys(lake, r).await?);
+    }
+    from.retain(|k| !((k.starts_with("v/") || k.starts_with("q/")) && views.iter().any(|v| v == &k[2..])));
     Ok(labels(&from))
 }
 
@@ -2744,7 +2771,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                 return Err(crate::rules::alter::named_by_grants(name, column, false));
             }
             m.rename_column(&stored, &to);
-            for (_, condition) in &mut m.checks {
+            for condition in m.checks.iter_mut().map(|(_, c)| c).chain(m.expect.iter_mut().map(|e| &mut e.check)) {
                 *condition = crate::rules::alter::check_renamed(condition, column, &to); // (its checks are in SQL's names: they follow it)
             }
             if carry {
@@ -2778,6 +2805,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
             m.merge.remove(&stored);
             crate::constraints::without_column(m, &stored); // (its UNIQUE and the facts naming it go with it, as in Postgres)
             m.checks.retain(|(_, condition)| !crate::rules::alter::check_reads(condition, column)); // (and its checks)
+            m.expect.retain(|e| !crate::rules::alter::check_reads(&e.check, column));
             m.drop_column(&stored);
             j!({"dropped": column})
         }

@@ -113,12 +113,15 @@ fn to_integer(e: &Expr) -> Option<&Expr> {
     }
 }
 
-/// A cast (or `TRY_CAST`) of a text to an integer as a cast of its `pondra_whole_text`; anything else as it is. In
+/// A cast (or `TRY_CAST`) of a text to an integer as a cast of its `pondra_whole_text`; anything else, and Spark SQL's
+/// casts, as it is. In
 /// `casts::Rounds`'s walk, after type coercion, so the casts coercion adds (`int_column = '0x1F'`) read the text so too.
 pub(crate) fn read(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let Some(value) = to_integer(&e) else { return Ok(Transformed::no(e)) };
     let text = value.get_type(schema).is_ok_and(|t| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View));
-    let done = matches!(value, Expr::ScalarFunction(f) if f.func.name() == "pondra_whole_text");
+    // (`pondra_truncate` marks a cast Spark SQL wrote (`sparksql.rs`): Spark refuses `CAST('0x1F' AS INT)` and `'1_000'`,
+    // so its casts read the text as the cast does)
+    let done = matches!(value, Expr::ScalarFunction(f) if matches!(f.func.name(), "pondra_whole_text" | "pondra_truncate"));
     if !text || done {
         return Ok(Transformed::no(e));
     }
@@ -166,7 +169,8 @@ mod tests {
             let batches = ctx.sql(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
             assert_eq!(array_value_to_string(batches[0].column(0), 0).unwrap(), want, "{sql}");
         }
-        for sql in ["SELECT CAST('1__0' AS INT)", "SELECT CAST('_1' AS INT)", "SELECT CAST('0x' AS INT)"] {
+        // (Spark SQL's casts, `pondra_truncate` under them, read the text as Spark does: it refuses these)
+        for sql in ["SELECT CAST('1__0' AS INT)", "SELECT CAST('_1' AS INT)", "SELECT CAST('0x' AS INT)", "SELECT CAST(pondra_truncate('0x1F') AS INT)", "SELECT CAST(pondra_truncate('1_000') AS INT)"] {
             let refused = match ctx.sql(sql).await {
                 Ok(df) => df.collect().await.is_err(),
                 Err(_) => true,
