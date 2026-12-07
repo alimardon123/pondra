@@ -699,7 +699,7 @@ one script's (statements sent together over HTTP).
   - Pondra's own statements read as written in any language: `SET`, `SHOW`, `RESET`, `PREPARE`, `DISCARD`, transactions, cursors,
     `CHECKPOINT`, and the statements of their own words (`COPY`, `ATTACH`, `CREATE SEQUENCE`, `CREATE USER`, …).
   - A text Spark's grammar refuses is refused in its words (`42601`), DuckDB's forms (`FROM t SELECT …`) among them.
-  - A routine's or a task's body is Pondra's SQL, and runs as it is.
+  - A function's, procedure's or task's body written in it is kept as Pondra's SQL, as a view is; a body of several statements (BEGIN … END, IF, a loop) is refused (`0A000`): write it in Pondra's SQL.
   - The Postgres port's sessions read Pondra's SQL, whatever the node's language, until one sets its own: it is the
     SQL its clients' drivers write. A pooler's reset (`RESET ALL`, or PgBouncer's `DISCARD ALL`) gives it back, so
     the next client of a pooled connection reads Pondra's SQL.
