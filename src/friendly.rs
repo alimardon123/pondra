@@ -67,7 +67,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "alias", "list_unique", "array_unique", "list_reverse_sort", "weekday", "array_intersect",
         "array_reverse_sort", "like_escape", "not_like_escape", "ilike_escape", "not_ilike_escape", "constant_or_null", "datesub", "try_strptime",
         "dayofweek", "dayofyear", "days_in_month", "make_timestamptz", "current_localtime", "current_localtimestamp", "get_current_time", "get_current_timestamp", "transaction_timestamp", "ago", "add", "subtract", "multiply", "fdiv", "fmod", "from_hex", "generate_subscripts", "regexp_split_to_table", "map_contains_value", "map_contains_entry",
-        "hive_partition_component", "sign", "strlen", "even", "prefix", "suffix", "unicode", "ord", "dayofmonth", "weekofyear", "yearweek", "julian",
+        "hive_partition_component", "strlen", "even", "prefix", "suffix", "unicode", "ord", "dayofmonth", "weekofyear", "yearweek", "julian",
         "to_years", "to_months", "to_weeks", "to_days", "to_hours", "to_minutes", "to_seconds", "to_milliseconds", "to_microseconds", "to_decades", "to_centuries", "to_millennia",
         "geomean", "geometric_mean", "list_sort", "array_sort", "to_base64", "base64", "from_base64", "monthname", "date_part",
         "list_select", "array_select", "list_where", "array_where", "list_grade_up", "array_grade_up", "grade_up", "json_group_structure", "bin", "encode",
@@ -192,7 +192,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|try_strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|datesub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|aggregate|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|list_last|list_string_agg|dayofweek|dayofyear|days_in_month|make_timestamptz|current_localtime(?:stamp)?|get_current_time(?:stamp)?|transaction_timestamp|ago|add|subtract|multiply|fdiv|fmod|from_hex|generate_subscripts|regexp_split_to_table|map_contains_(?:value|entry)|hive_partition_component|sign|strlen|even|prefix|suffix|unicode|ord|dayofmonth|weekofyear|yearweek|julian|to_years|to_months|to_weeks|to_days|to_hours|to_minutes|to_seconds|to_milliseconds|to_microseconds|to_decades|to_centuries|to_millennia|geomean|geometric_mean|list_sort|array_sort|to_base64|base64|from_base64|monthname|date_part|unnest|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|datetrunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|editdist3|alias|list_unique|array_unique|list_reverse_sort|array_reverse_sort|like_escape|not_like_escape|ilike_escape|not_ilike_escape|constant_or_null|to_varchar|div0|dayname|n_unique|list_select|array_select|list_where|array_where|list_grade_up|array_grade_up|grade_up|weekday|array_intersect|bin|encode|grouping_id|xor|try|weighted_avg|wavg|argmax|argmin|arg_max_null|arg_min_null|arg_max_nulls_last|arg_min_nulls_last|listagg|count_star|arbitrary|sum_no_overflow|json_group_structure)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|try_strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|datesub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|aggregate|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|list_last|list_string_agg|dayofweek|dayofyear|days_in_month|make_timestamptz|current_localtime(?:stamp)?|get_current_time(?:stamp)?|transaction_timestamp|ago|add|subtract|multiply|fdiv|fmod|from_hex|generate_subscripts|regexp_split_to_table|map_contains_(?:value|entry)|hive_partition_component|strlen|even|prefix|suffix|unicode|ord|dayofmonth|weekofyear|yearweek|julian|to_years|to_months|to_weeks|to_days|to_hours|to_minutes|to_seconds|to_milliseconds|to_microseconds|to_decades|to_centuries|to_millennia|geomean|geometric_mean|list_sort|array_sort|to_base64|base64|from_base64|monthname|date_part|unnest|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|datetrunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|editdist3|alias|list_unique|array_unique|list_reverse_sort|array_reverse_sort|like_escape|not_like_escape|ilike_escape|not_ilike_escape|constant_or_null|to_varchar|div0|dayname|n_unique|list_select|array_select|list_where|array_where|list_grade_up|array_grade_up|grade_up|weekday|array_intersect|bin|encode|grouping_id|xor|try|weighted_avg|wavg|argmax|argmin|arg_max_null|arg_min_null|arg_max_nulls_last|arg_min_nulls_last|listagg|count_star|arbitrary|sum_no_overflow|json_group_structure)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -1277,10 +1277,13 @@ fn star_patterns(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
         if t.word(t.next(lit), Keyword::ESCAPE) {
             continue;
         }
+        // The star's patterns are DuckDB's, the only base with this form (Postgres refuses it): its SIMILAR TO a regular
+        // expression anywhere in the name (`* SIMILAR TO 'num'` takes num, number1 and acct_num_x, checked 12-06), its LIKE
+        // with no escape (`* LIKE 'a\_b'` takes the column named `a\_b`, checked 12-07). A lambda's are Postgres's, as a
+        // query's are (`name_holds`).
         let re = match how {
-            // (DuckDB 2.0.0 answers `* SIMILAR TO 'num'` over num, number1 and acct_num_x with all three, unanchored: checked 12-06)
             "similar" => format!("(?:{p})"),
-            _ => like_regex(p, how == "ilike"),
+            _ => like_regex(p, how == "ilike", None)?,
         };
         if Regex::new(&re).is_err() {
             return Err(crate::codes::coded("2201B", format!("* SIMILAR TO {}: not a regular expression", quote(p))));
@@ -1294,15 +1297,37 @@ fn star_patterns(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
     Ok(edits)
 }
 
-/// A LIKE pattern as an anchored regular expression: `%` any run, `_` one character, the rest as written; `ilike`
-/// without case.
-fn like_regex(p: &str, ilike: bool) -> String {
-    let body: String = p.chars().map(|c| match c {
-        '%' => ".*".to_string(),
-        '_' => ".".to_string(),
-        c => regex::escape(&c.to_string()),
-    }).collect();
-    format!("{}^(?s:{body})$", if ilike { "(?i)" } else { "" })
+/// A LIKE pattern as an anchored regular expression: `%` any run, `_` one character, the `escape` making the next character
+/// itself (Postgres's backslash unless ESCAPE gives another, `None` for DuckDB's star, which has none), the rest as written;
+/// `ilike` without case. The one LIKE reader of the star and the lambda (12-07 audit M6). A pattern ending in its escape is
+/// refused (22025), as Postgres refuses it.
+fn like_regex(p: &str, ilike: bool, escape: Option<char>) -> Result<String> {
+    let (mut body, mut chars) = (String::new(), p.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            c if Some(c) == escape => match chars.next() {
+                Some(next) => body.push_str(&regex::escape(&next.to_string())),
+                None => bail!(crate::codes::coded("22025", format!("LIKE pattern must not end with escape character: {}", quote(p)))),
+            },
+            '%' => body.push_str(".*"),
+            '_' => body.push('.'),
+            c => body.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    Ok(format!("{}^(?s:{body})$", if ilike { "(?i)" } else { "" }))
+}
+
+/// A LIKE's or a SIMILAR TO's ESCAPE in a lambda: Postgres's backslash when none is given, none for `''`, else its one
+/// character (22019 for a longer one, as Postgres says).
+fn escape_of(e: &Option<ValueWithSpan>) -> Result<Option<char>> {
+    let Some(v) = e else { return Ok(Some('\\')) };
+    let Value::SingleQuotedString(s) = &v.value else { bail!(crate::codes::coded("22019", format!("invalid escape string: {v}"))) };
+    let mut cs = s.chars();
+    match (cs.next(), cs.next()) {
+        (None, _) => Ok(None),
+        (Some(c), None) => Ok(Some(c)),
+        _ => bail!(crate::codes::coded("22019", format!("invalid escape string: {}", quote(s)))),
+    }
 }
 
 /// SQL Server's `TOP` where it is a name (`top.amount`, `) top ON true`, `AS top`, `SELECT top FROM t`): quoted, so the
@@ -3448,18 +3473,19 @@ fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
                     _ => ord.is_ge(),
                 })
             }
-            Expr::Like { negated, any: false, expr: x, pattern: p, escape_char: None } => match pattern(p)? {
-                Some(p) => matched(x, like_regex(&p, false), *negated)?,
+            // (LIKE, ILIKE and SIMILAR TO answer as a query's do, Postgres's, so a name passes the lambda where the same
+            // text passes a WHERE: the backslash escapes, and SIMILAR TO is SQL's pattern of the whole name, `similar_to`'s
+            // own reading, 12-07 audit M6; `* LIKE` and `* SIMILAR TO` are DuckDB's star's, above)
+            Expr::Like { negated, any: false, expr: x, pattern: p, escape_char: esc } => match pattern(p)? {
+                Some(p) => matched(x, like_regex(&p, false, escape_of(esc)?)?, *negated)?,
                 None => Held::Null,
             },
-            Expr::ILike { negated, any: false, expr: x, pattern: p, escape_char: None } => match pattern(p)? {
-                Some(p) => matched(x, like_regex(&p, true), *negated)?,
+            Expr::ILike { negated, any: false, expr: x, pattern: p, escape_char: esc } => match pattern(p)? {
+                Some(p) => matched(x, like_regex(&p, true, escape_of(esc)?)?, *negated)?,
                 None => Held::Null,
             },
-            // (SIMILAR TO must match the whole name in a lambda, as DuckDB 2.0 answers it: `c SIMILAR TO 'num'` takes `num` alone
-            // of num, number1, acct_num_x, 12-06 audit M2; `* SIMILAR TO` is the star's own, unanchored)
-            Expr::SimilarTo { negated, expr: x, pattern: p, escape_char: None } => match pattern(p)? {
-                Some(p) => matched(x, full_match(&p), *negated)?,
+            Expr::SimilarTo { negated, expr: x, pattern: p, escape_char: esc } => match pattern(p)? {
+                Some(p) => matched(x, crate::similar_to::similar_regex(&p, escape_of(esc)?).map_err(|why| crate::codes::coded("2201B", format!("COLUMNS(… -> …): {why}")))?, *negated)?,
                 None => Held::Null,
             },
             Expr::InList { expr: x, list, negated } => match ev(x)? {
@@ -3500,8 +3526,7 @@ fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
     }
 }
 
-/// A pattern that must match a whole name: the lambda's SIMILAR TO and its regexp_full_match both go through here, so they
-/// cannot drift apart (12-06 audit M2; DuckDB 2.0 anchors both).
+/// A regular expression that must match a whole name: the lambda's regexp_full_match (DuckDB's, anchored).
 fn full_match(p: &str) -> String {
     format!(r"\A(?:{p})\z")
 }
@@ -4289,6 +4314,11 @@ mod tests {
         // (a lambda's SIMILAR TO matches the whole name, as DuckDB 2.0 answers it: `'i'` takes none of these, 12-06 audit M2)
         assert_eq!(held("c -> c SIMILAR TO 'id|y'"), ["id", "y"]);
         assert_eq!(held("c -> c SIMILAR TO 'i'"), Vec::<&str>::new());
+        // (Postgres's SIMILAR TO and LIKE, as a WHERE reads them: `%` any text, a backslash escaping; 12-07 audit M6)
+        assert_eq!(held("c -> c SIMILAR TO 'i%'"), ["id", "idx"]);
+        assert_eq!(held("c -> c SIMILAR TO 'i.%'"), Vec::<&str>::new());
+        assert_eq!(held("c -> c LIKE 'id\\_'"), Vec::<&str>::new());
+        assert_eq!(held("c -> c LIKE 'i!d%' ESCAPE '!'"), ["id", "idx"]);
         assert_eq!(held("c -> regexp_full_match(c, 'i.*')"), ["id", "idx"]);
         assert_eq!(held("c -> starts_with(c, 'i') AND NOT ends_with(c, 'x')"), ["id"]);
         let (p, b) = body("c -> md5(c) = 'x'");

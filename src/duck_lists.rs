@@ -1,6 +1,7 @@
 //! DuckDB's answers where a list is given to a function Pondra's SQL had for text only, which read the list as its text:
 //! `length(l)`, `char_length(l)` and `character_length(l)` count a list's items (`length([1, 2, 3])` was 9, the length
-//! of `[1, 2, 3]`), and `concat(l, …)` joins lists as `||` joins them (it joined their texts). Text, bytea and anything
+//! of `[1, 2, 3]`), and `concat(l, …)` answers Postgres's text (`concat(ARRAY[1, 2], NULL, ARRAY[3])` is `{1,2}{3}`: each
+//! argument's text, a list's as its array text, NULLs left out). Text, bytea and anything
 //! else stays the wrapped function's. And `list_distinct(l)` leaves NULL out, as DuckDB's does (`array_distinct` stays
 //! DataFusion's, which keeps one NULL, as Spark's does). `list_has_all` and `list_has_any` (and their `array_` names) give
 //! NULL for a NULL list and pass over NULL items; `list_intersect` and `list_resize` do the same, and a NULL size is 0
@@ -77,7 +78,8 @@ fn named(inner: Arc<ScalarUDF>, kind: Kind, name: &str, aliases: Vec<String>) ->
 enum Kind {
     /// A list's number of items, a BIGINT.
     Items,
-    /// The lists joined, a NULL one as an empty one (DuckDB's `concat` is never NULL over lists).
+    /// Postgres's concat when a list is an argument: each argument's text joined in order, a list's as its array text
+    /// (`{1,2}`), a NULL argument left out; never NULL itself.
     Joined,
     /// `inner`'s answer without its NULL items.
     NoNulls,
@@ -305,7 +307,7 @@ impl ScalarUDFImpl for Lists {
             return self.inner_types(types);
         }
         match self.kind {
-            Kind::Items => Ok(types.to_vec()),
+            Kind::Items | Kind::Joined => Ok(types.to_vec()),
             Kind::Int | Kind::Big => self.inner_types(types),
             Kind::Element => Ok(vec![DataType::Utf8, DataType::Int64]),
             Kind::Hex => Ok(vec![DataType::Binary]),
@@ -347,7 +349,7 @@ impl ScalarUDFImpl for Lists {
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
         match self.kind {
             Kind::Items if self.ours(types) => Ok(DataType::Int64),
-            Kind::Joined if self.ours(types) => Ok(types[0].clone()),
+            Kind::Joined if self.ours(types) => Ok(DataType::Utf8),
             Kind::Int => Ok(DataType::Int32),
             Kind::Big => Ok(DataType::Int64),
             Kind::Element if self.ours(types) => Ok(DataType::Utf8),
@@ -394,7 +396,7 @@ impl ScalarUDFImpl for Lists {
                 let l = l.as_list::<i32>();
                 Arc::new((0..l.len()).map(|i| l.is_valid(i).then(|| l.value_length(i) as i64)).collect::<Int64Array>())
             }
-            Kind::Joined if self.ours(&types) => joined(&args.args, args.number_rows, &types[0])?,
+            Kind::Joined if self.ours(&types) => joined(&args.args, args.number_rows)?,
             _ => return self.inner.invoke_with_args(args),
         };
         Ok(match one_row {
@@ -404,23 +406,35 @@ impl ScalarUDFImpl for Lists {
     }
 }
 
-/// Each row's lists joined, in order; a NULL list adds nothing.
-fn joined(args: &[ColumnarValue], n: usize, to: &DataType) -> Result<ArrayRef> {
+/// Postgres's concat over a row's arguments, as text and joined in order, a NULL one left out. A list is its array text
+/// (`{1,2}`, by `array_out`), a boolean is `t` or `f` as Postgres writes one, and anything else is its text.
+fn joined(args: &[ColumnarValue], n: usize) -> Result<ArrayRef> {
     let arrays = args.iter().map(|a| a.to_array(n)).collect::<Result<Vec<_>>>()?;
-    let lists = arrays.iter().map(|a| if a.data_type().is_null() { Ok(new_null_array(to, n)) } else { cast(a, to) }).collect::<std::result::Result<Vec<_>, _>>()?;
-    let lists: Vec<&ListArray> = lists.iter().map(|l| l.as_list::<i32>()).collect();
-    let data: Vec<_> = lists.iter().map(|l| l.values().to_data()).collect();
-    let mut out = MutableArrayData::new(data.iter().collect(), true, 0);
-    let mut offsets = vec![0i32];
-    for row in 0..n {
-        for (k, l) in lists.iter().enumerate().filter(|(_, l)| l.is_valid(row)) {
-            let o = l.value_offsets();
-            out.extend(k, o[row] as usize, o[row + 1] as usize);
-        }
-        offsets.push(out.len() as i32);
-    }
-    let field = item(to).expect("a list");
-    Ok(Arc::new(ListArray::try_new(field, OffsetBuffer::new(offsets.into()), make_array(out.freeze()), None)?))
+    let texts = arrays
+        .iter()
+        .map(|a| match a.data_type() {
+            t if listed(t) => Ok(a.clone()),
+            DataType::Boolean => Ok(Arc::new(a.as_boolean().iter().map(|b| b.map(|b| if b { "t" } else { "f" })).collect::<StringArray>()) as ArrayRef),
+            _ => cast(a, &DataType::Utf8),
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let rows = (0..n)
+        .map(|row| -> Result<Option<String>> {
+            let mut out = String::new();
+            for (a, text) in arrays.iter().zip(&texts) {
+                if a.data_type().is_null() || a.is_null(row) {
+                    continue;
+                }
+                if listed(a.data_type()) {
+                    out.push_str(&array_out(&items_of(a, row))?);
+                } else {
+                    out.push_str(text.as_string::<i32>().value(row));
+                }
+            }
+            Ok(Some(out))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(StringArray::from(rows)))
 }
 
 /// A list array without its NULL items (a NULL list stays NULL).
@@ -439,8 +453,90 @@ fn without_nulls(a: &ArrayRef) -> Result<ArrayRef> {
 
 fn refused(code: &'static str, why: String) -> DataFusionError { crate::codes::for_datafusion(crate::codes::coded(code, why)) }
 
+// ---- Arrays out: a list value's text as Postgres's array_out writes it (`concat`, and `duck_json`'s `json_object`, read lists so) ----
+
+/// The items of row `row` of a list column (a List, LargeList or FixedSizeList), as an array of their values.
+pub(crate) fn items_of(list: &ArrayRef, row: usize) -> ArrayRef {
+    match list.data_type() {
+        DataType::LargeList(_) => list.as_list::<i64>().value(row),
+        DataType::FixedSizeList(..) => list.as_fixed_size_list().value(row),
+        _ => list.as_list::<i32>().value(row),
+    }
+}
+
+/// The Postgres text of one array value whose items are `items` (a list row's values), as array_out writes it:
+/// `{a,"b c",NULL}`. A nested list's text is its own, unquoted.
+pub(crate) fn array_out(items: &ArrayRef) -> datafusion::common::Result<String> {
+    let mut parts = Vec::with_capacity(items.len());
+    for i in 0..items.len() {
+        parts.push(array_item(items, i)?);
+    }
+    Ok(format!("{{{}}}", parts.join(",")))
+}
+
+/// Item `i` of an array as array_out writes it: NULL unquoted, a nested list's text unquoted, a boolean as `t` or `f`,
+/// anything else by its text (quoted when it needs it, see `quote_array_item`).
+fn array_item(items: &ArrayRef, i: usize) -> datafusion::common::Result<String> {
+    if items.data_type().is_null() || items.is_null(i) {
+        return Ok("NULL".to_string());
+    }
+    let text = match items.data_type() {
+        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => return array_out(&items_of(items, i)),
+        DataType::Boolean => (if items.as_boolean().value(i) { "t" } else { "f" }).to_string(),
+        _ => cast(&items.slice(i, 1), &DataType::Utf8)?.as_string::<i32>().value(0).to_string(),
+    };
+    Ok(quote_array_item(text))
+}
+
+/// An item's text as it sits in an array: as it is when a bare word reads back the same, else in double quotes with
+/// each `"` and `\` inside preceded by `\`. Bare is not empty, not NULL (any case), and holds no quote, backslash, brace,
+/// comma or ASCII whitespace (vertical tab too).
+fn quote_array_item(text: String) -> String {
+    let special = |c: char| matches!(c, '"' | '\\' | '{' | '}' | ',') || c.is_ascii_whitespace() || c == '\x0B';
+    if !text.is_empty() && !text.eq_ignore_ascii_case("NULL") && !text.chars().any(special) {
+        return text;
+    }
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        if matches!(c, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    use super::array_out;
+    use datafusion::arrow::array::{ArrayRef, BooleanArray, Float64Array, Int32Array, ListArray, StringArray};
+    use datafusion::arrow::buffer::OffsetBuffer;
+    use datafusion::arrow::datatypes::{Field, Int32Type};
+
+    #[test]
+    fn array_out_writes_items_as_postgres_does() {
+        // (psql: {"a b","","NULL","x\"y","p\\q",NULL,"c,d"}, {t,f}, {1.5}, {1,-2})
+        let strings: ArrayRef = Arc::new(StringArray::from(vec![Some("a b"), Some(""), Some("NULL"), Some("x\"y"), Some("p\\q"), None, Some("c,d")]));
+        assert_eq!(array_out(&strings).unwrap(), r#"{"a b","","NULL","x\"y","p\\q",NULL,"c,d"}"#);
+        let flags: ArrayRef = Arc::new(BooleanArray::from(vec![true, false]));
+        assert_eq!(array_out(&flags).unwrap(), "{t,f}");
+        let reals: ArrayRef = Arc::new(Float64Array::from(vec![1.5]));
+        assert_eq!(array_out(&reals).unwrap(), "{1.5}");
+        let ints: ArrayRef = Arc::new(Int32Array::from(vec![1, -2]));
+        assert_eq!(array_out(&ints).unwrap(), "{1,-2}");
+        let empty: ArrayRef = Arc::new(StringArray::from(Vec::<Option<&str>>::new()));
+        assert_eq!(array_out(&empty).unwrap(), "{}");
+    }
+
+    #[test]
+    fn array_out_writes_a_nested_list_unquoted() {
+        // (psql: {{1,2},{3,4}})
+        let inner = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1), Some(2)]), Some(vec![Some(3), Some(4)])]);
+        let outer = ListArray::new(Arc::new(Field::new_list_field(inner.data_type().clone(), true)), OffsetBuffer::from_lengths([2]), Arc::new(inner), None);
+        assert_eq!(array_out(&outer.value(0)).unwrap(), "{{1,2},{3,4}}");
+    }
+
     use datafusion::arrow::array::Array;
     use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::execution::runtime_env::RuntimeEnv;
@@ -465,12 +561,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concat_joins_lists_and_text_as_before() {
-        // (DuckDB 2.0's: [1, 2, 3, 4, 5, 6], [] for two NULL lists, [1.0, 2.5]; text as it was)
-        let sql = "SELECT concat(make_array(1, 2, 3), NULL, make_array(4, 5, 6)), concat(CAST(NULL AS INT[]), CAST(NULL AS INT[])), concat(make_array(1), make_array(2.5)), concat('a', NULL, 'b', 1)";
-        assert_eq!(row(sql).await.unwrap(), ok(&["[1, 2, 3, 4, 5, 6]", "[]", "[1.0, 2.5]", "ab1"]));
-        let mixed = row("SELECT concat(make_array(1), 'a')").await.unwrap_err();
-        assert!(mixed.contains("concat joins lists of one type"), "{mixed}");
+    async fn concat_of_a_list_is_postgres_text() {
+        // (psql: {1,2}{3}, '' for two NULL lists, {1}{2.5}, {1}a, a{1,2}3, t{1} for a boolean, ab1 for text only)
+        let sql = "SELECT concat(make_array(1, 2), NULL, make_array(3)), concat(CAST(NULL AS INT[]), CAST(NULL AS INT[])), concat(make_array(1), make_array(2.5)), concat(make_array(1), 'a'), concat('a', make_array(1, 2), 3), concat(true, make_array(1)), concat('a', NULL, 'b', 1)";
+        assert_eq!(row(sql).await.unwrap(), ok(&["{1,2}{3}", "", "{1}{2.5}", "{1}a", "a{1,2}3", "t{1}", "ab1"]));
     }
 
     #[tokio::test]
