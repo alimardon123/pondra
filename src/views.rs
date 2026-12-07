@@ -685,7 +685,7 @@ fn check_name(view: &str, check: &str, on: OnViolation, taken: &[Expect]) -> Str
 }
 
 /// A session view's bound: no session still open starts before this (µs).
-fn open_key(name: &str) -> String { format!("w/{name}") }
+pub(crate) fn open_key(name: &str) -> String { format!("w/{name}") }
 
 /// The views' own records beside their kind's `v/` (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "w/", owner: "views", holds: "a session view's bound: no open session starts before it (open_key)" }];

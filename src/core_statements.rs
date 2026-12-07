@@ -72,8 +72,8 @@ pub(crate) const fn refused(words: &'static [&'static str], says: &'static str) 
 static ENTRIES: &[Statement] = &[
     entry(&["ALTER", "VIEW", "*", "RENAME"], rename_view, "renames a view (dbt's ALTER VIEW v RENAME TO w)"),
     entry(&["ALTER", "VIEW", "IF", "EXISTS", "*", "RENAME"], rename_view, "renames a view"),
-    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RENAME"], rename_view, "a view's new name: a materialized view keeps its own (DROP it, and CREATE it under the new one)"),
-    entry(&["ALTER", "MATERIALIZED", "VIEW", "IF", "EXISTS", "*", "RENAME"], rename_view, "a view's new name: a materialized view keeps its own"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RENAME"], rename_view, "renames a materialized view: its rows, state and readers go with it"),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "IF", "EXISTS", "*", "RENAME"], rename_view, "renames a materialized view: its rows, state and readers go with it"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "DETACH"], detach, "a materialized view's rows stop following, and stay as a table of its name"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "SUSPEND"], suspend, "a view that runs its query again holds still, as a task does (M17)"),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RESUME"], suspend, "a suspended view moves again"),
