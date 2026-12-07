@@ -36,6 +36,21 @@ pub struct Table {
     pub planned: Planned,
     /// `expect`'s conditions planned the same way: its row rules', in its order, and its whole-table rules' partial totals.
     pub planned_expect: PlannedRules,
+    /// The FOREIGN KEYs checked on writes (`rules::links`).
+    pub links: Vec<Link>,
+}
+
+/// A FOREIGN KEY as a write's rules check it (`rules::links`): `rule` is what its counts and dropped rows go under (the
+/// constraint's name, `check` its clause, `on`, `id`); `columns` the child's, in SQL's names; `parent` the parent table's
+/// name in the lake (`schema.table`, or `table` in public: compared with the table's own name for a self-reference);
+/// `keys` the parent's columns, in its SQL names; `full`: MATCH FULL (`Constraint::full`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub rule: Expect,
+    pub columns: Vec<String>,
+    pub parent: String,
+    pub keys: Vec<String>,
+    pub full: bool,
 }
 
 /// `Table::planned`: the session the plans were made in (`SessionContext::session_id`), and each CHECK's plan in the order
@@ -109,8 +124,26 @@ pub struct Constraint {
     pub columns: Vec<String>, // stored names (SQL's in a table's spec and in `logical()`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub references: Option<(String, Vec<String>)>, // a foreign key's table and its columns, as written
+    /// A FOREIGN KEY said MATCH FULL: a row whose key is part NULL breaks it (a link's: `rules::links`), all NULL passes.
+    /// False: MATCH SIMPLE, Postgres's default (a NULL anywhere in the key passes).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enforced: bool,
+    /// A FOREIGN KEY checked on writes: Keep counts a row whose key no parent row holds, Drop leaves it out, Fail refuses
+    /// its write. Set where its words are read (`rules::create::constraints_of`: Keep unless ON VIOLATION says otherwise);
+    /// its parent found by the leader (`constraints::link_to`). None: a fact (a view's, or one made before links), never
+    /// checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<OnViolation>,
+    /// As `Expect::id`: a key dropped and added again counts from 0.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+}
+
+impl Constraint {
+    /// A link: a FOREIGN KEY checked on writes, with as many parent keys as columns (`TableMeta::links`).
+    pub fn is_link(&self) -> bool { self.kind == Kind::ForeignKey && self.on.is_some() && self.references.as_ref().is_some_and(|(_, k)| k.len() == self.columns.len()) }
 }
 
 /// Which constraint a `Constraint` is.

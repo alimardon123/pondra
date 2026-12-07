@@ -435,18 +435,24 @@ pub(crate) fn fingerprint(sql: &str, values: &HashMap<String, Value>, secrets: &
     crate::users::sha256(&text)
 }
 
-/// Each kind in its turn; views and materialized views after those they read (as written when
-/// they don't name each other).
+/// Each kind in its turn; tables after the tables they reference, and views and materialized views after those they read
+/// (as written when they don't name each other).
 fn ordered(mut all: Vec<Declared>) -> Vec<Declared> {
     all.sort_by_key(|d| d.kind.rank()); // (stable: as written within a kind)
-    let view = Kind::named("view").rank();
-    let (mut out, mut views): (Vec<Declared>, Vec<Declared>) = all.into_iter().partition(|d| d.kind.rank() != view);
-    let at = out.iter().position(|d| d.kind.rank() > view).unwrap_or(out.len());
+    after_what_it_mentions(after_what_it_mentions(all, "table"), "view")
+}
+
+/// The objects of kind `word` in their turn, each after those of its kind that it mentions (as written when they don't name
+/// each other), in the place that kind has among the others.
+fn after_what_it_mentions(all: Vec<Declared>, word: &str) -> Vec<Declared> {
+    let rank = Kind::named(word).rank();
+    let (mut out, mut group): (Vec<Declared>, Vec<Declared>) = all.into_iter().partition(|d| d.kind.rank() != rank);
+    let at = out.iter().position(|d| d.kind.rank() > rank).unwrap_or(out.len());
     let mut done: Vec<Declared> = vec![];
-    while !views.is_empty() {
-        let names: Vec<String> = views.iter().map(|v| v.name.clone()).collect();
-        let ready = views.iter().position(|v| !names.iter().any(|n| *n != v.name && mentions(&v.sql, n))).unwrap_or(0); // (a loop: as written)
-        done.push(views.remove(ready));
+    while !group.is_empty() {
+        let names: Vec<String> = group.iter().map(|v| v.name.clone()).collect();
+        let ready = group.iter().position(|v| !names.iter().any(|n| *n != v.name && mentions(&v.sql, n))).unwrap_or(0); // (a loop: as written)
+        done.push(group.remove(ready));
     }
     out.splice(at..at, done);
     out
@@ -1596,6 +1602,9 @@ mod tests {
         assert_eq!(all.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["s", "orders", "a", "b", "t"]);
         let all = ordered(vec![d("index", "by_day", ""), d("sequence", "n", ""), d("table", "orders", ""), d("type", "mood", "")]);
         assert_eq!(all.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["n", "mood", "orders", "by_day"]); // (a sequence or type before the tables that use it; an index after its table)
+        // (a table after the table its FOREIGN KEY references, written before it or not)
+        let all = ordered(vec![d("table", "orders", "CREATE TABLE orders (c INT REFERENCES customers NOT ENFORCED)"), d("table", "customers", "CREATE TABLE customers (id INT PRIMARY KEY)")]);
+        assert_eq!(all.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["customers", "orders"]);
         assert_eq!(revoke("GRANT SELECT ON TABLE t TO analyst"), "REVOKE SELECT ON TABLE t FROM analyst");
         assert_eq!(revoke("GRANT SELECT ON TABLE t TO analyst WHERE note = 'to do'"), "REVOKE SELECT ON TABLE t FROM analyst WHERE note = 'to do'", "that filter's grant only");
         assert_eq!(or_replace("CREATE VIEW v AS SELECT 1"), "CREATE OR REPLACE VIEW v AS SELECT 1");

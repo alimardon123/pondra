@@ -1,0 +1,7 @@
++110_000
+
+Room above main again, on the owner's go-ahead (12-07 21:41 UTC, "yes allow": +110 KB on #1396, and the same for later
+feature PRs that fit the wasm gate). Measured on CI at brotli 11 as web_check.mjs runs it: main's module at 1a414082
+(run 47901943630) is 10,810,857 B, 11,715 B under the line of 10,822,572. #1396 (step 9 T4, a table's FOREIGN KEY
+checked on writes) on that main (run 47916406835) is 10,838,412 B for 132,906 more wasm bytes (67,064,860 B), under the
+wasm line (67,194,098). +110,000 puts the line 121,715 B above main's module.
