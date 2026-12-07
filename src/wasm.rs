@@ -1156,7 +1156,7 @@ mod tests {
         assert_eq!(lines[100], "extension clocked: 50 more lines not written (a call writes at most 100)");
         assert!(!words().functions[0].volatile, "a part without the clock keeps describe()'s word");
         let e = load(NEEDS_LATER, "needs-later-test").unwrap_err();
-        assert_eq!((crate::codes::of(&e), e.to_string().as_str()), ("0A000", format!("needs pondra:http/http@2.0.0, which Pondra {} doesn't offer (it offers pondra:log/log@1.0.0, pondra:clock/clock@1.0.0, pondra:http/http@1.0.0, pondra:settings/settings@1.0.0 and pondra:secret/secret@1.0.0)", env!("CARGO_PKG_VERSION")).as_str()));
+        assert_eq!((crate::codes::of(&e), e.to_string().as_str()), ("0A000", format!("needs pondra:http/http@2.0.0, which Pondra {} doesn't offer (it offers pondra:log/log@1.0.0, pondra:clock/clock@1.0.0, pondra:http/http@1.0.0, pondra:settings/settings@1.0.0, pondra:secret/secret@1.0.0 and pondra:files/files@1.0.0)", env!("CARGO_PKG_VERSION")).as_str()));
     }
 
     /// `tests/extensions/tuned`, built by tools/extension_fixture.sh: settings (`pondra:settings`, step 15-4).
