@@ -521,7 +521,6 @@ bucket to its newest lakes.
 - Files run as jobs: a file's old versions aren't kept (the run log names the version that ran;
   keep the files in git), and a notebook's run doesn't write its outputs into a copy of it, as
   papermill does.
-- A folder of lakes (`pondra serve data`) is on the node's own disk, not in a bucket.
 - Kafka: one partition per topic, no transactions; offsets are positions in the log (increasing,
   not dense). Consumer groups live in the leader's memory (members rejoin after a failover).
 - An approximate vector index (see the plan in `docs/comparison-spark-flink-fluss.md`).
