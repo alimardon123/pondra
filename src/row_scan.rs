@@ -63,7 +63,7 @@ pub async fn scan(state: &dyn Session, inner: &Arc<dyn TableProvider>, table: &s
     let scan = inner.scan(state, Some(&read), &pushed, None).await?; // (the limit goes above the filter)
     let schema = scan.schema();
     let kept = want.iter().map(|&i| schema.index_of(all.field(i).name())).collect::<std::result::Result<Vec<_>, _>>()?;
-    let physical = crate::checked::checked(&state.create_physical_expr(filter, &DFSchema::try_from(schema.as_ref().clone())?)?)?.data;
+    let physical = crate::checked::physical(state, filter, &DFSchema::try_from(schema.as_ref().clone())?)?;
     Ok(Arc::new(GuardedExec::new(table.to_string(), rows.told.then(|| rows.sql.clone()), scan, physical, kept, limit)?))
 }
 

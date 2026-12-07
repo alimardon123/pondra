@@ -258,7 +258,7 @@ fn made(view: &str, facts: &[Constraint], change: &Change, columns: &[String], k
             }
             Ok(Some(facts.iter().filter(|f| f.name != *name).cloned().collect()))
         }
-        Change::AddCheck(name, _) => bail!("constraint \"{name}\" of relation \"{view}\": a materialized view's CHECK is written in its list (CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS …)"),
+        Change::AddCheck(name, _) | Change::AddRule(crate::rules::Expect { name, .. }) => bail!("constraint \"{name}\" of relation \"{view}\": a materialized view's CHECK is written in its list (CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS …)"),
     }
 }
 
@@ -292,7 +292,7 @@ pub async fn apply(lake: &Lake, view: &str, if_exists: bool, change: Change, sco
     }
     let name = match &change {
         Change::Add(c, _) => c.name.clone(),
-        Change::Drop { name, .. } | Change::AddCheck(name, _) => name.clone(),
+        Change::Drop { name, .. } | Change::AddCheck(name, _) | Change::AddRule(crate::rules::Expect { name, .. }) => name.clone(),
     };
     let dropped = matches!(change, Change::Drop { .. });
     let changed = if let Some(v) = lake.cat.get::<StoredView>(&query_key(view)).await? {

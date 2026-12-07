@@ -2027,6 +2027,44 @@ async fn a_cte_named_twice_runs_once_on_each_member_as_on_one_node() {
     }
 }
 
+/// A union of groups shuffled by key beside their total, which every node could work out whole from the gathered partial
+/// sums (a rollup, as TPC-DS q27 and q36 write by hand), is spread, and its total is worked out by the first member alone,
+/// which keeps its row (`Exchange`, own and whole): the others leave it be. (Every member worked it out and two threw it
+/// away: 12-07 audit L5.) The answer is one node's.
+#[tokio::test(start_paused = true)]
+async fn a_unions_total_every_node_has_whole_is_worked_out_by_the_first_member_alone() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE a (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO a SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "a").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        // (a sum, not a count: a count of a table's rows may be answered from its files' statistics, with nothing to work out)
+        let q = "SELECT k % 100 AS g, sum(v) AS n FROM a GROUP BY k % 100 UNION ALL SELECT NULL, sum(v) FROM a ORDER BY g NULLS FIRST";
+        let one = c.ask(0, "POST", "/sql?spread=0", q.as_bytes().to_vec()).await.unwrap();
+        let spread = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
+        assert_eq!((one.0, spread.0), (200, 200), "seed {seed}: {}", String::from_utf8_lossy(&spread.1));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread.1).unwrap(), serde_json::from_slice::<serde_json::Value>(&one.1).unwrap(), "seed {seed}");
+        let (status, answer) = c.ask(0, "POST", "/sql?spread=1", format!("EXPLAIN ANALYZE {q}").into_bytes()).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&answer));
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        let parts: Vec<(String, String)> = rows(&answer).iter().map(|r| (r["plan_type"].as_str().unwrap_or_default().to_string(), r["plan"].as_str().unwrap_or_default().to_string())).collect();
+        assert!(parts.iter().any(|(_, p)| p.contains("ExchangeExec")), "seed {seed}: a shuffled job: {parts:#?}");
+        // (the members whose part worked out the total: its final sum over no groups, with the one row it makes)
+        let total = |p: &str| p.lines().any(|l| l.contains("AggregateExec: mode=Final, gby=[]") && l.contains("output_rows=1,"));
+        let by: Vec<&str> = parts.iter().filter(|(t, p)| t.starts_with("step ") && total(p)).map(|(t, _)| t.as_str()).collect();
+        assert!(by.len() == 1 && by[0].ends_with("member 0"), "seed {seed}: the total worked out by the first member alone, not by {by:?}: {parts:#?}");
+    }
+}
+
 /// A rank over all rows of a table grouped by a shuffle (TPC-DS q49's `rank() OVER (ORDER BY …)` of each channel's items)
 /// spreads: every member is sent the grouped rows, ranks them alike, and the coordinator answers once, as one node does.
 /// So do aggregates over all rows side by side (q28, q88, q90): every member ends with the same answer, the coordinator's
