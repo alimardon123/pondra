@@ -24,6 +24,12 @@ SELECT mid('Sakila', -3), mid('Sakila', -5, 3), mid('Sakila', 0), mid('abc', -5)
 ----
 ila aki (empty) (empty)
 
+# MySQL's mid is NULL when any argument is NULL, not '' (12-06 audit M1)
+query TTT
+SELECT mid('Sakila', NULL), mid(NULL, -3), mid('abc', 1, NULL)
+----
+NULL NULL NULL
+
 query I
 SELECT locate('c', 'abcd')
 ----

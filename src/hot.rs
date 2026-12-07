@@ -71,7 +71,8 @@ struct State {
     used: usize,
     loading: usize,                  // what the decode running now holds, about: its footer's estimate (`load`)
     busy: HashSet<String>,           // files being loaded
-    once: std::collections::VecDeque<String>, // files a scan read once (the next read loads them)
+    once: std::collections::VecDeque<String>, // files a scan read once, oldest first (the next read loads them)
+    read_once: HashSet<String>,      // the same, to look one up: a plan of 100,000 cold files looks each up (`twice`)
     need: HashMap<String, usize>,    // files that didn't fit: the bytes they decode to, so no read decodes them again until that much is free
 }
 
@@ -258,14 +259,13 @@ impl Hot {
     }
 
     /// Decode `file`'s columns among `fields` that aren't here yet, in the background, if they
-    /// can fit (`deletes`: without its deleted rows). The decode waits for `gate` to open: the scan's
-    /// query is over then (`gated`). Returns whether a load was started.
-    fn load(self: &Arc<Self>, lake: Arc<Lake>, file: DataFile, fields: Vec<FieldRef>, deletes: bool, gate: LoadGate, cut: Option<Vec<(u64, u64)>>) -> bool {
+    /// can fit in `room` (`room_for`, read once a scan: it reads the process's memory from the OS) (`deletes`: without its
+    /// deleted rows). The decode waits for `gate` to open: the scan's query is over then (`gated`). Returns whether a load
+    /// was started.
+    #[allow(clippy::too_many_arguments)]
+    fn load(self: &Arc<Self>, lake: Arc<Lake>, file: DataFile, fields: Vec<FieldRef>, deletes: bool, gate: LoadGate, cut: Option<Vec<(u64, u64)>>, room: usize) -> bool {
         let read = cut.as_ref().map_or(file.bytes, |c| c.iter().map(|(from, to)| to - from).sum());
         let guess = (read as usize).max(1 << 20) * 3; // decoded LZ4 Parquet: roughly 3x (checked after)
-        // Queries come first: what they hold now is off the cache's budget, so a node under load
-        // keeps its memory for them (both are bounded by `--memory-gb`).
-        let room = self.room_for(&lake);
         let key = cut.as_deref().map_or_else(|| key(&file, deletes), |c| cut_key(&file, c));
         let memory = self.memory;
         let fields: Vec<FieldRef> = {
@@ -462,12 +462,14 @@ impl State {
     /// Has a scan read this file before? (The first read only notes it: data read once isn't worth
     /// decoding twice.)
     fn twice(&mut self, path: &str) -> bool {
-        if self.rows.contains_key(path) || self.once.contains(&path.to_string()) {
+        if self.rows.contains_key(path) || self.read_once.contains(path) {
             return true;
         }
         self.once.push_back(path.to_string());
+        self.read_once.insert(path.to_string());
         if self.once.len() > NEED {
-            self.once.pop_front();
+            let gone = self.once.pop_front().expect("more than NEED");
+            self.read_once.remove(&gone);
         }
         false
     }
@@ -887,8 +889,14 @@ impl TableProvider for HotFiles {
             plans.push(gated(df.select_columns(&names)?.create_physical_plan().await?, &holder)?);
         }
         drop(holder); // (its copies are in the plan's files: the loads wait for them; with no file to carry it, they start now)
+        // (queries come first: what they hold now is off the cache's budget, so a node under load keeps its memory for them,
+        // both bounded by `--memory-gb`; read once a scan, not once a file)
+        let room = match cold.is_empty() {
+            true => 0,
+            false => hot.room_for(&self.lake),
+        };
         for f in cold {
-            hot.load(self.lake.clone(), f.clone(), schema.fields().to_vec(), deletes, gate.clone(), cut(f).cloned()); // (in the background: the next read has the file)
+            hot.load(self.lake.clone(), f.clone(), schema.fields().to_vec(), deletes, gate.clone(), cut(f).cloned(), room); // (in the background: the next read has the file)
         }
         if !held.is_empty() {
             let source = HotSource::new(schema.clone(), held, state.config().target_partitions().max(1), self.known.clone(), self.lake.node.metrics.clone());
@@ -1482,6 +1490,20 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{AsArray, StringViewArray};
     use datafusion::arrow::datatypes::Int64Type;
+
+    /// A file a scan read once is loaded the next time it is read; past `NEED` files read once since, it is forgotten (read
+    /// once again). Each look is one lookup: a plan of 100,000 cold files took 14 s when each scanned the list.
+    #[test]
+    fn a_file_read_once_is_loaded_when_read_again_until_forgotten() {
+        let mut s = State::default();
+        assert!(!s.twice("a") && s.twice("a"), "read once, then again");
+        for i in 0..NEED {
+            assert!(!s.twice(&format!("f{i}")));
+        }
+        assert_eq!((s.once.len(), s.read_once.len()), (NEED, NEED));
+        assert!(!s.twice("a"), "forgotten past NEED files");
+        assert!(s.twice(&format!("f{}", NEED - 1)) && !s.read_once.contains("f0"), "the newest kept, the oldest gone");
+    }
 
     /// SmithDB review K1: a top-N reads a table's files newest first through a filter and a projection (DataFusion's own
     /// sort pushdown stops at the filter), each partition's files by their statistics' ranges of the key, so the first

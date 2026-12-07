@@ -1,7 +1,8 @@
 //! DuckDB's math, path and uuid functions that Pondra's session names otherwise or doesn't have: `ceil` (`ceiling`) and
-//! `floor` whole for a DECIMAL, the other names of `lcm` and `gcd`; `lgamma`, `gamma`, `nextafter`, `signbit`, `round_even` (`roundbankers`); `md5_number_lower`,
+//! `floor` whole for a DECIMAL, the other names of `lcm` and `gcd`; `lgamma`, `gamma`, `nextafter`, `signbit`, `bit_count`, `round_even` (`roundbankers`); `md5_number_lower`,
 //! `md5_number_upper`, `regexp_escape`, `parse_formatted_bytes`; `path_join` and the `parse_path` family; `uuid_extract_version`
-//! and `uuid_extract_timestamp`; `normalized_interval`.
+//! and `uuid_extract_timestamp`; `normalized_interval`. And `sqrt` of a negative number: NaN, as DuckDB and Spark answer it, and
+//! as `ln(0)` is -inf and `x / 0.0` inf (Postgres refuses all three; DataFusion refused this one alone).
 use datafusion::arrow::array::{new_empty_array, ArrayRef, AsArray};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, IntervalMonthDayNano, IntervalUnit, TimeUnit};
 use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
@@ -26,10 +27,18 @@ pub fn register(ctx: &SessionContext) {
             ctx.register_udf(ScalarUDF::new_from_impl(Whole { inner, up, signature, aliases }));
         }
     }
+    if let Ok(inner) = ctx.udf("trunc") {
+        let signature = Signature::user_defined(inner.signature().volatility);
+        ctx.register_udf(ScalarUDF::new_from_impl(Trunc { inner, signature }));
+    }
     ctx.register_udf(ScalarUDF::new_from_impl(Gamma { log: false, signature: Signature::numeric(1, Volatility::Immutable) }));
     ctx.register_udf(ScalarUDF::new_from_impl(Gamma { log: true, signature: Signature::numeric(1, Volatility::Immutable) }));
     ctx.register_udf(ScalarUDF::new_from_impl(NextAfter(Signature::user_defined(Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(SignBit(Signature::numeric(1, Volatility::Immutable))));
+    if let Ok(inner) = ctx.udf("sqrt") {
+        ctx.register_udf(ScalarUDF::new_from_impl(Sqrt { inner }));
+    }
+    ctx.register_udf(ScalarUDF::new_from_impl(BitCount(Signature::user_defined(Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(RoundEven(Signature::any(2, Volatility::Immutable))).with_aliases(["roundbankers"]));
     for upper in [false, true] {
         ctx.register_udf(ScalarUDF::new_from_impl(Md5Number { upper, signature: Signature::string(1, Volatility::Immutable) }));
@@ -177,6 +186,118 @@ impl ScalarUDFImpl for Whole {
     }
 }
 
+/// `sqrt(x)`: DataFusion's, a negative number's square root NaN (DuckDB's and Spark's answer) where DataFusion's refused it.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Sqrt {
+    inner: Arc<ScalarUDF>,
+}
+
+impl ScalarUDFImpl for Sqrt {
+    fn name(&self) -> &str { self.inner.name() }
+    fn signature(&self) -> &Signature { self.inner.signature() }
+    fn documentation(&self) -> Option<&datafusion::logical_expr::Documentation> { self.inner.documentation() }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
+    fn output_ordering(&self, inputs: &[datafusion::logical_expr::sort_properties::ExprProperties]) -> Result<datafusion::logical_expr::sort_properties::SortProperties> {
+        self.inner.output_ordering(inputs)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        use datafusion::arrow::array::Array;
+        use datafusion::arrow::datatypes::{Float32Type, Float64Type};
+        Ok(match &args.args[0] {
+            ColumnarValue::Scalar(ScalarValue::Float64(v)) => ColumnarValue::Scalar(ScalarValue::Float64(v.map(f64::sqrt))),
+            ColumnarValue::Scalar(ScalarValue::Float32(v)) => ColumnarValue::Scalar(ScalarValue::Float32(v.map(f32::sqrt))),
+            ColumnarValue::Array(a) if *a.data_type() == DataType::Float64 => ColumnarValue::Array(Arc::new(a.as_primitive::<Float64Type>().unary::<_, Float64Type>(f64::sqrt))),
+            ColumnarValue::Array(a) if *a.data_type() == DataType::Float32 => ColumnarValue::Array(Arc::new(a.as_primitive::<Float32Type>().unary::<_, Float32Type>(f32::sqrt))),
+            other => return exec_err!("sqrt of {}", other.data_type()),
+        })
+    }
+}
+
+/// `trunc(x)` and `trunc(x, n)` over a DECIMAL, as DuckDB's: the precision stays, the scale is `n` places (at most the
+/// DECIMAL's own, at least 0, so `trunc(2.5)` is a DECIMAL(4, 0) 2), and the value is cut to it toward zero; a negative `n` cuts
+/// whole digits (`trunc(125.75, -1)` is 120). `n` is a constant that isn't NULL, as DuckDB needs it. Any other number is DataFusion's.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Trunc {
+    inner: Arc<ScalarUDF>,
+    signature: Signature,
+}
+
+/// The places of `trunc` as a constant: a whole number, not NULL (DuckDB refuses the rest).
+fn places(v: &ScalarValue) -> Result<i64> {
+    if v.is_null() {
+        return plan_err!("The \"precision\" argument in function \"trunc\" must not be NULL");
+    }
+    if !v.data_type().is_integer() {
+        return plan_err!("trunc of a DECIMAL takes an integer precision, not {}", v.data_type());
+    }
+    match v.cast_to(&DataType::Int64)? {
+        ScalarValue::Int64(Some(n)) => Ok(n),
+        _ => plan_err!("trunc's precision is out of range"),
+    }
+}
+
+impl ScalarUDFImpl for Trunc {
+    fn name(&self) -> &str { self.inner.name() }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn documentation(&self) -> Option<&datafusion::logical_expr::Documentation> { self.inner.documentation() }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [DataType::Decimal128(..), ..] => Ok(types.to_vec()), // (a DECIMAL as it is, so `invoke_with_args` sees it)
+            _ => {
+                let fields: Vec<FieldRef> = types.iter().map(|t| Arc::new(Field::new("x", t.clone(), true))).collect();
+                Ok(fields_with_udf(&fields, self.inner.as_ref())?.iter().map(|f| f.data_type().clone()).collect())
+            }
+        }
+    }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        match types {
+            [DataType::Decimal128(p, s), ..] => Ok(DataType::Decimal128(*p, *s)),
+            _ => self.inner.return_type(types),
+        }
+    }
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        match args.arg_fields.first().map(|f| f.data_type().clone()) {
+            Some(DataType::Decimal128(p, s)) => {
+                let n = match args.scalar_arguments.get(1) {
+                    None => 0,
+                    Some(None) => return plan_err!("The \"precision\" argument in function \"trunc\" must be a constant expression"),
+                    Some(Some(v)) => places(v)?,
+                };
+                Ok(Arc::new(Field::new(self.name(), DataType::Decimal128(p, (n.max(0).min(s as i64)) as i8), true)))
+            }
+            _ => self.inner.return_field_from_args(args),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let (DataType::Decimal128(_, s), DataType::Decimal128(p, to)) = (args.args[0].data_type(), args.return_field.data_type().clone()) else {
+            return self.inner.invoke_with_args(args);
+        };
+        let n = match args.args.get(1) {
+            None => 0,
+            Some(ColumnarValue::Scalar(v)) => places(v)?,
+            Some(ColumnarValue::Array(_)) => return exec_err!("The \"precision\" argument in function \"trunc\" must be a constant expression"),
+        };
+        let cut = move |v: i128| -> i128 {
+            if n >= 0 {
+                return v / 10i128.pow((s - to) as u32); // (the digits past `to` places, cut toward zero)
+            }
+            // (a negative n: the whole digits cut, the last |n| of them, and 0 where |n| is past the digits)
+            let units = u32::try_from(n.unsigned_abs()).ok().and_then(|k| 10i128.checked_pow(k));
+            units.map_or(0, |u| (v / 10i128.pow(s as u32)) / u * u)
+        };
+        Ok(match &args.args[0] {
+            ColumnarValue::Scalar(v) => ColumnarValue::Scalar(match v {
+                ScalarValue::Decimal128(v, ..) => ScalarValue::Decimal128(v.map(cut), p, to),
+                _ => return exec_err!("{}: a DECIMAL that isn't one", self.name()),
+            }),
+            ColumnarValue::Array(a) => {
+                let out = a.as_primitive::<Decimal128Type>().unary::<_, Decimal128Type>(cut).with_precision_and_scale(p, to)?;
+                ColumnarValue::Array(Arc::new(out))
+            }
+        })
+    }
+}
+
 /// `signbit(x)`: whether the sign bit of `x` is set (a DECIMAL's zero is positive, as its digits are).
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct SignBit(Signature);
@@ -187,6 +308,46 @@ impl ScalarUDFImpl for SignBit {
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Boolean) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         per_row(&args, &[DataType::Float64], &DataType::Boolean, 1, |v| Ok(ScalarValue::Boolean(Some(float(&v[0]).is_sign_negative()))))
+    }
+}
+
+/// `bit_count(x)`: the bits set in an integer, counted in its own width, a TINYINT (DuckDB's: an INTEGER's -1 has 32; Spark's,
+/// an INT, is `spark_bit_count` in Spark SQL's door).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct BitCount(Signature);
+
+impl ScalarUDFImpl for BitCount {
+    fn name(&self) -> &str { "bit_count" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [t] if t.is_integer() => Ok(vec![t.clone()]),
+            [DataType::Null] => Ok(vec![DataType::Int32]),
+            [t] => plan_err!("bit_count takes an integer, not {t}"),
+            _ => plan_err!("bit_count takes one integer"),
+        }
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Int8) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        use datafusion::arrow::datatypes::{Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type, UInt64Type, UInt8Type};
+        let a = args.args[0].to_array(args.number_rows)?;
+        macro_rules! ones {
+            ($t:ty) => {
+                a.as_primitive::<$t>().unary::<_, Int8Type>(|v| v.count_ones() as i8)
+            };
+        }
+        let out = match a.data_type() {
+            DataType::Int8 => ones!(Int8Type),
+            DataType::Int16 => ones!(Int16Type),
+            DataType::Int32 => ones!(Int32Type),
+            DataType::Int64 => ones!(Int64Type),
+            DataType::UInt8 => ones!(UInt8Type),
+            DataType::UInt16 => ones!(UInt16Type),
+            DataType::UInt32 => ones!(UInt32Type),
+            DataType::UInt64 => ones!(UInt64Type),
+            t => return exec_err!("bit_count takes an integer, not {t}"),
+        };
+        Ok(ColumnarValue::Array(Arc::new(out)))
     }
 }
 
@@ -576,6 +737,20 @@ mod tests {
     }
 
     fn ok(s: &[&str]) -> Vec<String> { s.iter().map(|x| x.to_string()).collect() }
+
+    #[tokio::test]
+    async fn trunc_of_a_decimal_takes_its_scale_from_the_places() {
+        // (DuckDB 2.0: trunc(2.5 DECIMAL(4,1)) is 2 DECIMAL(4,0); trunc(2.75 DECIMAL(4,2), 1) is 2.7 DECIMAL(4,1); a negative
+        // places cuts whole digits, 125.75 DECIMAL(5,2) at -1 being 120 DECIMAL(5,0))
+        assert_eq!(row("SELECT trunc(CAST(2.5 AS DECIMAL(4,1))), arrow_typeof(trunc(CAST(2.5 AS DECIMAL(4,1))))").await.unwrap(), ok(&["2", "Decimal128(4, 0)"]));
+        assert_eq!(row("SELECT trunc(CAST(2.75 AS DECIMAL(4,2)), 1), arrow_typeof(trunc(CAST(2.75 AS DECIMAL(4,2)), 1))").await.unwrap(), ok(&["2.7", "Decimal128(4, 1)"]));
+        assert_eq!(row("SELECT trunc(CAST(2.75 AS DECIMAL(4,2)), 5), trunc(CAST(-2.75 AS DECIMAL(4,2)), 1), trunc(CAST(125.75 AS DECIMAL(5,2)), -1), trunc(CAST(125.75 AS DECIMAL(5,2)), -2)").await.unwrap(), ok(&["2.75", "-2.7", "120", "100"]));
+        assert_eq!(row("SELECT trunc(CAST(2.75 AS DECIMAL(4,2)), -1), arrow_typeof(trunc(CAST(2.75 AS DECIMAL(4,2)), -1)), trunc(CAST(NULL AS DECIMAL(4,2)), 1), arrow_typeof(trunc(CAST(NULL AS DECIMAL(4,2)), 1))").await.unwrap(), ok(&["0", "Decimal128(4, 0)", "NULL", "Decimal128(4, 1)"]));
+        assert_eq!(row("SELECT trunc(CAST(2.75 AS DECIMAL(4,2)), 0), trunc(CAST(999.99 AS DECIMAL(5,2)), 1)").await.unwrap(), ok(&["2", "999.9"]));
+        // (DuckDB refuses a NULL places, and one that isn't a constant)
+        assert!(row("SELECT trunc(CAST(2.75 AS DECIMAL(4,2)), CAST(NULL AS INTEGER))").await.is_err());
+        assert!(row("SELECT trunc(CAST(2.75 AS DECIMAL(4,2)), n) FROM (VALUES (1)) v(n)").await.is_err());
+    }
 
     #[tokio::test]
     async fn the_other_names_and_the_math() {
