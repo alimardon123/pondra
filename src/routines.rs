@@ -1065,7 +1065,8 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
 async fn steps(app: &App, sql: &str, who: Who) -> Result<Option<Vec<(String, Option<String>)>>> {
     let parts = match verb(sql) {
         v if v.eq_ignore_ascii_case("alter") => alter_steps(sql),
-        v if v.eq_ignore_ascii_case("drop") => cascade_steps(&app.lake, sql).await?,
+        // (a DROP SCHEMA … CASCADE with nothing outside to drop is one step, its own DROP: that one goes to `write::parse`, not here again)
+        v if v.eq_ignore_ascii_case("drop") => cascade_steps(&app.lake, sql).await?.filter(|p| p.len() > 1 || !schema_cascade(sql)),
         _ => None,
     };
     let Some(parts) = parts else { return Ok(None) };
@@ -1140,6 +1141,10 @@ fn alter_steps(sql: &str) -> Option<Vec<(String, Option<String>)>> {
 /// object itself. A task that reads or calls it can't be dropped by this statement, and says so before anything runs.
 async fn cascade_steps(lake: &Lake, sql: &str) -> Result<Option<Vec<(String, Option<String>)>>> {
     let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, sql) else { return Ok(None) };
+    if let [Statement::Drop { object_type: ast::ObjectType::Schema, if_exists, names, cascade: true, .. }] = &stmts[..] {
+        let [name] = &names[..] else { return Ok(None) };
+        return schema_steps(lake, name, *if_exists).await;
+    }
     // (the object as the statement names it, `IF EXISTS`, the DROP it ends with, and whether it is a function: its callers, not its readers)
     let (name, if_exists, drop, function) = match &stmts[..] {
         [Statement::Drop { object_type, if_exists, names, cascade: true, .. }] => {
@@ -1174,6 +1179,27 @@ async fn cascade_steps(lake: &Lake, sql: &str) -> Result<Option<Vec<(String, Opt
     Ok(Some(out))
 }
 
+/// `DROP SCHEMA s CASCADE` (M13b): the views and materialized views outside `s` that read its objects (`ddl::read_from_outside`),
+/// deepest first (`views_reading`), then the schema's own DROP, which takes its objects with no refusal. A reader that isn't a
+/// view (a streaming task) refuses it before anything runs. `public` isn't taken apart: its own DROP refuses it.
+async fn schema_steps(lake: &Lake, name: &ast::ObjectName, if_exists: bool) -> Result<Option<Vec<(String, Option<String>)>>> {
+    let s = crate::text::object(name);
+    if s == crate::text::PUBLIC {
+        return Ok(None);
+    }
+    let readers = crate::ddl::read_from_outside(lake, &s).await?;
+    let mut out = vec![];
+    views_reading(lake, &s, readers, "reads", 0, &mut out).await?;
+    let ifx = if if_exists { "IF EXISTS " } else { "" };
+    out.push((format!("DROP SCHEMA {ifx}{name} CASCADE"), None)); // (CASCADE stays: the plan ends in this statement, `steps`)
+    Ok(Some(out))
+}
+
+/// Whether `sql` is a DROP SCHEMA … CASCADE, the statement `schema_steps` ends its plan with (`steps`).
+fn schema_cascade(sql: &str) -> bool {
+    matches!(Parser::parse_sql(&GenericDialect {}, sql).as_deref(), Ok([Statement::Drop { object_type: ast::ObjectType::Schema, cascade: true, .. }]))
+}
+
 /// `EXPLAIN DROP … CASCADE` (M13b): the drops it would make, in their order (`cascade_steps`: the readers, deepest first,
 /// then the object), as EXPLAIN's two columns, `plan_type` "drop" and `plan` the statement (`explain_view::said`). It
 /// drops nothing. None for any other text (EXPLAIN ANALYZE DROP too: it would run it).
@@ -1186,7 +1212,7 @@ pub async fn explained_drop(lake: &Lake, sql: &str, scope: &Scope) -> Result<Opt
         return Ok(None);
     }
     let Some(parts) = cascade_steps(lake, rest).await? else {
-        return Err(crate::codes::coded("0A000", "EXPLAIN DROP … CASCADE takes one table, view, materialized view or function of this lake"));
+        return Err(crate::codes::coded("0A000", "EXPLAIN DROP … CASCADE takes one table, view, materialized view, function or schema of this lake"));
     };
     let (mut rows, mut object, mut hidden) = (vec![], String::new(), false);
     for (part, _) in &parts {
