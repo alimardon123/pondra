@@ -278,6 +278,9 @@ impl ScalarUDFImpl for IntArg {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> datafusion::common::Result<FieldRef> {
         self.inner.return_field_from_args(args)
     }
+    fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> datafusion::common::Result<ExprSimplifyResult> {
+        self.inner.simplify(args, info) // (`add_months` is written out as the date plus months there)
+    }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
         self.inner.invoke_with_args(args)
     }

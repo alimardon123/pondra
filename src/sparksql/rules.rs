@@ -387,7 +387,7 @@ mod tests {
         fits("SELECT spark_make_ym_interval(-1, 1) FROM t", "make_interval((-1), 1, 0, 0, 0, 0, 0)");
         fits("SELECT spark_try_make_interval(100, null, 3) FROM t", "make_interval(100, NULL, 3, 0, 0, 0, 0)");
         fits("SELECT spark_split('oneAtwoBthreeC', '[ABC]', 2) FROM t", "ELSE array_append(array_slice(");
-        fits("SELECT spark_split('oneAtwoBthreeC', '[ABC]', -1) FROM t", "WHEN -1 <= 0 OR ");
+        fits("SELECT spark_split('oneAtwoBthreeC', '[ABC]', -1) FROM t", "WHEN (-1) <= 0 OR ");
     }
 
     #[test]

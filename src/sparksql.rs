@@ -1316,7 +1316,7 @@ mod tests {
         assert_eq!(q("SELECT year(d) AS y, dayofweek(d) AS w, DayName(d) AS n FROM t"), "SELECT spark_year(d) AS y, spark_dayofweek(d) AS w, spark_dayname(d) AS n FROM t"); // (Spark's date fields)
         assert_eq!(q("SELECT mask(a) AS m, try_element_at(a, 1) AS e FROM t"), "SELECT spark_mask(a) AS m, spark_try_element_at(a, 1) AS e FROM t"); // (Spark's functions of DataFusion-less names)
         // (Spark's rules by its names, `rules.rs`; exists of an array is its function, of a query SQL's EXISTS; a struct's fields as Spark names them)
-        assert_eq!(q("SELECT count_if(a > 1) AS n, exists(b, x -> x > 1) AS e FROM t WHERE EXISTS (SELECT 1)"), "SELECT spark_count_if(a > 1) AS n, spark_exists(b, x -> x > 1) AS e FROM t WHERE EXISTS (SELECT 1)");
+        assert_eq!(q("SELECT count_if(a > 1) AS n, exists(b, x -> x > 1) AS e FROM t WHERE EXISTS (SELECT 1)"), "SELECT spark_count_if(a > 1) AS n, spark_exists(b, x -> x > 1) AS e FROM t WHERE EXISTS (SELECT 1 AS \"1\")");
         assert_eq!(q("SELECT struct(a, 1) AS s FROM t"), "SELECT named_struct('a', a, 'col2', 1) AS s FROM t");
         assert_eq!(q("SELECT struct(1 AS x, t.b) AS s FROM t"), "SELECT named_struct('x', 1, 'b', t.b) AS s FROM t");
         assert_eq!(super::statements(r"SELECT '\\d+' AS a, 'it\'s' AS b, 'a\_b' AS c").unwrap()[0].to_string(), r"SELECT '\d+' AS a, 'it''s' AS b, 'a\_b' AS c"); // (Spark's escapes read)
@@ -1528,7 +1528,7 @@ mod tests {
         // (a query's value, or IN its rows: its item and the other side marked, read once the query is typed, `Zoned`)
         assert_eq!(q("SELECT * FROM t WHERE ts >= (SELECT max(ts) FROM u) AND d IN (SELECT d AS e FROM u) AND n IN (SELECT * FROM u) AND 5 < (SELECT 4)"),
             format!("SELECT * FROM t WHERE spark_zoned(ts, {z}) >= (SELECT spark_zoned(max(ts), {z}) FROM u) AND spark_zoned(d, {z}) IN (SELECT spark_zoned(d, {z}) AS e FROM u) \
-                     AND n IN (SELECT * FROM u) AND 5 < (SELECT 4)"));
+                     AND n IN (SELECT * FROM u) AND 5 < (SELECT 4 AS \"4\")"));
         assert!(super::statements_in("SELECT 1", "Mars/Olympus").unwrap_err().to_string().contains("'Mars/Olympus' isn't a time zone"));
         assert_eq!(super::statements("SELECT year(ts) AS y FROM t").unwrap()[0].to_string(), "SELECT spark_year(ts) AS y FROM t"); // (no zone: as it was)
     }
