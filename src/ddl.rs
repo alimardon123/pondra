@@ -3768,7 +3768,7 @@ async fn drop_view(lake: &Lake, name: &str, if_exists: bool, removal: Removal) -
         if removal == Removal::User {
             ensure_unread(lake, name, "read", Some(format!("DROP VIEW {name} CASCADE"))).await?;
         }
-        let offsets: Vec<String> = lake.cat.scan::<u64>(&crate::store::producer_key(&format!("feed:{name}:")), &crate::store::producer_key(&format!("feed:{name};"))).await?.into_iter().map(|(k, _)| k).collect();
+        let offsets = feed_offsets(lake, name).await?;
         let gone: Vec<String> = [crate::feeds::feed_key(name), table_key(name)].into_iter().chain(offsets.iter().cloned()).collect();
         let (unshared, from) = crate::shares::tables_moved(lake, &[(name, None)]).await?;
         lake.cat.commit(unshared, &gone).await?;
@@ -3829,6 +3829,12 @@ async fn drop_view(lake: &Lake, name: &str, if_exists: bool, removal: Removal) -
     Ok((left_shares(j!({"view": shown, "dropped": true}), from), keep.then_some("materialized view")))
 }
 
+/// The keys of a view's feed offsets (`p/feed:{view}:{p}`), those another feed left too: a clone's copy, or a dropped
+/// table's (`drop_view`, `detach_view`, and `feeds::create`, which clears them for a new feed).
+pub(crate) async fn feed_offsets(lake: &Lake, view: &str) -> Result<Vec<String>> {
+    Ok(lake.cat.scan_raw(&crate::store::producer_key(&format!("feed:{view}:")), &crate::store::producer_key(&format!("feed:{view};"))).await?.into_keys().collect())
+}
+
 /// `ALTER MATERIALIZED VIEW v DETACH`: the view is gone and its table stays, a table like any
 /// other from now on (a GROUP BY view's: a merge table, its rows combining as they are read). What
 /// follows it keeps following its table. A view that keeps windows (its `_final` table) is refused:
@@ -3836,10 +3842,10 @@ async fn drop_view(lake: &Lake, name: &str, if_exists: bool, removal: Removal) -
 async fn detach_view(lake: &Lake, name: &str) -> Result<Value> {
     if lake.cat.get::<crate::feeds::Feed>(&crate::feeds::feed_key(name)).await?.is_some() {
         // (its offsets go with the feed: a shard's append in flight, made against them, is refused)
-        let offsets = lake.cat.scan::<u64>(&crate::store::producer_key(&format!("feed:{name}:")), &crate::store::producer_key(&format!("feed:{name};"))).await?;
-        let gone: Vec<String> = std::iter::once(crate::feeds::feed_key(name)).chain(offsets.iter().map(|(k, _)| k.clone())).collect();
+        let offsets = feed_offsets(lake, name).await?;
+        let gone: Vec<String> = std::iter::once(crate::feeds::feed_key(name)).chain(offsets.iter().cloned()).collect();
         lake.cat.commit(vec![], &gone).await?;
-        crate::log::forget_producers(lake, offsets.into_iter().map(|(k, _)| k[2..].to_string())); // (`p/…`: a feed made again starts over)
+        crate::log::forget_producers(lake, offsets.into_iter().map(|k| k[2..].to_string())); // (`p/…`: a feed made again starts over)
         return Ok(j!({"view": name, "detached": true, "table": name}));
     }
     ensure!(lake.cat.get::<crate::views::View>(&crate::views::view_key(&crate::once::open(name))).await?.is_none(),
