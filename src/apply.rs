@@ -29,6 +29,7 @@ use crate::objects::{ident, materialized_sql, name_sql as quoted, routine_sql, s
 use crate::answer::Answer;
 use crate::routines::Who;
 use crate::app::App;
+use crate::branch::{Identity, BRANCH_ENV, IDENTITY}; // (what a database is: `branch` keeps it, as a clone makes it)
 use crate::store::{json, Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::tokenizer::Token;
@@ -56,37 +57,6 @@ pub const PREFIXES: &[crate::records::Prefix] = &[
     crate::records::Prefix { prefix: LOCK, owner: "apply", holds: "the apply under way, and when it last said it was alive" },
     crate::records::Prefix { prefix: IDENTITY, owner: "apply", holds: "which environment the database is, and the ones it may never be" },
 ];
-
-/// The database's identity (`Identity`): bound by its first apply, never changed; a clone never copies it (`branch::make`).
-pub(crate) const IDENTITY: &str = "z/identity";
-/// The environment every branch sends (`project::section`): a branch's own database is `dev`'s.
-pub(crate) const BRANCH_ENV: &str = "dev";
-
-/// Which environment a database is, and the ones it may never be. Its id is random and made with the record.
-#[derive(Serialize, Deserialize, Clone, Default)]
-pub(crate) struct Identity {
-    id: String,
-    #[serde(default)]
-    env: Option<String>,
-    #[serde(default)]
-    not: Vec<String>,
-    at_ms: u64,
-    by: String,
-}
-
-impl Identity {
-    /// A clone's identity: a new id and no environment yet; it is never its base's environment or the base's name, except `dev`.
-    pub(crate) fn of_clone(base: Option<Identity>, base_name: &str, by: &str, now: u64) -> Identity {
-        let mut not = base.as_ref().map(|b| b.not.clone()).unwrap_or_default();
-        let base_env = base.as_ref().and_then(|b| b.env.clone());
-        for name in base_env.into_iter().chain(std::iter::once(base_name.to_string())) {
-            if !name.eq_ignore_ascii_case(BRANCH_ENV) && !not.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
-                not.push(name);
-            }
-        }
-        Identity { id: uuid::Uuid::new_v4().simple().to_string(), env: None, not, at_ms: now, by: by.into() }
-    }
-}
 
 /// The one rule for a database's environment: `asked` (the env an apply names) is bound by the first apply, and
 /// refused for another. `Ok(None)`: nothing to bind. Pure: `ask` checks it, `keep` binds it under the lock.

@@ -81,7 +81,7 @@ pub struct Take {
 /// a branch's bases and a backup's entry, an apply under way, the pins others hold in it, and what
 /// it published to Delta and Iceberg (a restored lake publishes anew).
 fn own(k: &str) -> bool {
-    matches!(k, "c" | "n" | "b" | "m" | "format" | "dl" | KEY | crate::records::LAKE_KEYS | crate::store::QUIET | crate::branch::BASES | crate::apply::IDENTITY)
+    matches!(k, "c" | "n" | "b" | "m" | "format" | "dl" | KEY | crate::records::LAKE_KEYS | crate::store::QUIET | crate::branch::BASES | crate::branch::IDENTITY)
         || ["pn/", "x/", "i/"].iter().any(|p| k.starts_with(p))
 }
 
