@@ -1093,7 +1093,9 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         Some(p) => crate::rerun::plain_joins(&p, Some(&source)),
         None => false,
     };
-    let looks_up = joined(lake, name, written, &source, &meta, plain && !partial && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids), rows).await?;
+    // (a row view's checks test the rows a change works out again too, as they test its new ones: `derive`'s `by_source`)
+    let lookups = emit.is_none() && keep.is_none() && meta.history.is_none() && (expect.is_empty() || rows);
+    let looks_up = joined(lake, name, written, &source, &meta, lookups && !partial && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids), rows).await?;
     if !looks_up.is_empty() {
         crate::format::require(lake, crate::format::RESETS, "a view that joins tables").await?;
         meta.resets = !rows;
