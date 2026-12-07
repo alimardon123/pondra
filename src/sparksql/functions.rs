@@ -79,6 +79,9 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkToCsv::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkFromCsv::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkSchemaOfCsv::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkFromJson::new())); // (`json`: Spark's JSON, as its functions of the text)
+    ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkToJson::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkSchemaOfJson::new()));
     super::dates::MAKE_TIMESTAMPS.iter().for_each(|&(name, strict, zoned)| { ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMakeTimestamp::new(name, strict, zoned))); });
     super::zones::ZONES.iter().for_each(|&(name, way)| ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkZone::new(name, way)))); // (spark_wall, spark_instant, spark_timestamp: the session's zone)
     ctx.register_udf(ScalarUDF::new_from_impl(super::timewindows::SparkWindows::new())); // (Spark's time windows: `timewindows`)
@@ -104,6 +107,7 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkEncode::new()));
     [false, true].into_iter().for_each(|lenient| { ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkValidateUtf8::new(lenient))); });
     ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkConv::new()));
+    [true, false].into_iter().for_each(|left| { ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkPad::new(left))); }); // (lpad and rpad of bytes; of text, DataFusion's)
     super::moments::MOMENTS.iter().for_each(|&(_, m)| ctx.register_udaf(super::moments::SparkMoment::udaf(m)));
     ctx.register_udaf(super::moments::SparkProduct::udaf());
     super::xpath::XPATHS.iter().for_each(|&(n, a)| { ctx.register_udf(ScalarUDF::new_from_impl(super::xpath::SparkXPath::new(n, a, cap))); });
@@ -151,7 +155,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.insert("sentences".into(), "spark_sentences".into()); // (and this: `sentences::SparkSentences`)
     names.insert("array_intersect".into(), "spark_array_intersect".into()); // (and this: DataFusion's, `add`)
     names.insert("instr".into(), "strpos".into()); // (and this: strpos, an INTEGER as Spark's is; DuckDB's `instr` is a BIGINT)
-    names.extend(["reverse", "decode", "encode", "validate_utf8", "try_validate_utf8", "conv"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`)
+    names.extend(["reverse", "decode", "encode", "validate_utf8", "try_validate_utf8", "conv", "lpad", "rpad"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`, `SparkPad`)
     names.extend(super::moments::MOMENTS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `moments::SparkMoment`)
     names.insert("product".into(), "spark_product".into()); // (and this: `moments::SparkProduct`)
     names.insert("percentile_disc".into(), "spark_percentile_disc".into()); // (and this: a DOUBLE of a number, `quantiles`)
@@ -159,6 +163,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(super::xpath::XPATHS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `xpath::SparkXPath`)
     names.extend(super::rules::names()); // (and Spark's functions that are Pondra's SQL around their arguments: `rules.rs`)
     names.extend(["from_xml", "schema_of_xml", "to_xml"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `xml`)
+    names.extend(["from_json", "to_json", "schema_of_json"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `json`)
     names.extend([("to_number", "spark_to_number"), ("try_to_number", "spark_try_to_number"), ("to_char", "spark_to_char"), ("to_varchar", "spark_to_char")].map(|(n, s)| (n.to_string(), s.to_string()))); // (and these: `numformat`)
     Spark {
         scalar: scalar.iter().map(|f| ScalarUDF::new_from_impl(Renamed { name: f.name().to_string(), inner: f.clone() })).collect(), // (as Spark 4 runs them: `Renamed`)
@@ -451,7 +456,7 @@ impl ScalarUDFImpl for Mask {
 /// Spark's `to_binary(str[, fmt])` as `spark_to_binary`, and `try_to_binary` as `spark_try_to_binary`: the bytes of a text
 /// read in `fmt`, which is 'hex' (the default: an odd number of digits has a 0 before the first, as Spark's `unhex`), 'utf-8'
 /// or 'utf8' (the text's own bytes), or 'base64', in any case. Malformed input is an error, or NULL in `try_`; an unknown
-/// format is an error in both, and a NULL text or format is NULL.
+/// format is an error too, or NULL in `try_`; a NULL text or format is NULL.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ToBinary {
     name: String,
@@ -504,6 +509,10 @@ impl ScalarUDFImpl for ToBinary {
             };
             let kind = raw.to_ascii_lowercase();
             if !matches!(kind.as_str(), "hex" | "utf-8" | "utf8" | "base64") {
+                if self.lenient {
+                    out.append_null(); // (try_to_binary: a format it doesn't know is NULL, as malformed text is)
+                    continue;
+                }
                 return datafusion::common::exec_err!("{short}: unknown format '{raw}'; it takes 'hex', 'utf-8' or 'base64'");
             }
             if text.is_null(r) {
@@ -1578,10 +1587,10 @@ mod tests {
         assert_eq!(bytes_of(&ctx, "SELECT spark_try_to_binary('malformed', NULL)").await.unwrap(), None);
         let malformed = bytes_of(&ctx, "SELECT spark_to_binary('malformed', 'hex')").await.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(malformed.contains("to_binary('malformed', 'hex'): 'malformed' is not valid hex"), "{malformed}");
-        for sql in ["SELECT spark_to_binary('abc', 'nope')", "SELECT spark_try_to_binary('abc', 'nope')"] {
-            let unknown = bytes_of(&ctx, sql).await.err().map(|e| e.to_string()).unwrap_or_default();
-            assert!(unknown.contains("unknown format 'nope'"), "{sql}: {unknown}");
-        }
+        let unknown = bytes_of(&ctx, "SELECT spark_to_binary('abc', 'nope')").await.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(unknown.contains("unknown format 'nope'"), "{unknown}");
+        // (try_to_binary: an unknown format is NULL, as Spark's answer is, `try_to_binary('abc', 'invalidFormat')`)
+        assert_eq!(bytes_of(&ctx, "SELECT spark_try_to_binary('abc', 'invalidFormat')").await.unwrap(), None);
 
         let array = "make_array('a', 'b', 'c')";
         let elements = [(format!("{array}, 1"), "a"), (format!("{array}, -1"), "c"), (format!("{array}, 4"), "NULL"),

@@ -11,7 +11,8 @@
 //!   `date_trunc` to the day or finer).
 //! - `spark_timestamp(x, zone[, pattern])`: Spark's `CAST(x AS TIMESTAMP)` and `to_timestamp(x[, pattern])` in `zone`:
 //!   a TIMESTAMP is the instant it is, a date or text as `spark_instant` reads it (text in Spark's `pattern`, Java's
-//!   letters, `yyyy-MM-dd`, where one is given), and a number its seconds since 1970.
+//!   letters, `yyyy-MM-dd`, where one is given), and a number its seconds since 1970. `spark_try_timestamp(x, zone, pattern)`
+//!   is the same as `try_to_timestamp(x, pattern)`: NULL where the text is no timestamp in the pattern.
 //!
 //! In a gap (the hour a spring skips) wall-clock time is read with the offset before it, so it moves past the gap, and
 //! in an overlap as the earlier instant, as Java's `ZonedDateTime.of` reads them.
@@ -37,7 +38,7 @@ pub(super) enum Way {
 }
 
 /// The three, by name.
-pub(super) const ZONES: [(&str, Way); 3] = [("spark_wall", Way::Wall), ("spark_instant", Way::Instant), ("spark_timestamp", Way::Cast)];
+pub(super) const ZONES: [(&str, Way); 4] = [("spark_wall", Way::Wall), ("spark_instant", Way::Instant), ("spark_timestamp", Way::Cast), ("spark_try_timestamp", Way::Cast)];
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkZone {
@@ -98,10 +99,22 @@ fn named(z: &str) -> String {
     }
 }
 
-/// A text as a TIMESTAMP read in `tz` where it names no zone or offset of its own (`from_xml` and `from_csv` under their
-/// `timeZone` option); None where it is no timestamp.
-pub(super) fn field_timestamp(text: &str, tz: &Tz) -> Option<ScalarValue> {
-    text_instant(text, tz, None).ok().map(|us| ScalarValue::TimestampMicrosecond(Some(us), None))
+/// A text as a TIMESTAMP read in `tz`: in `pattern` where one is given (a chrono pattern, `dialect_fns::java_format`'s, as
+/// `timestampFormat` reads it), else where it names no zone or offset of its own (`from_xml`, `from_csv` and `from_json`
+/// under their `timeZone` option); None where it is no timestamp.
+pub(super) fn field_timestamp(text: &str, tz: &Tz, pattern: Option<&str>) -> Option<ScalarValue> {
+    text_instant(text, tz, pattern).ok().map(|us| ScalarValue::TimestampMicrosecond(Some(us), None))
+}
+
+/// A microsecond timestamp's wall-clock time in `tz` written in `pattern` (a chrono pattern): `to_csv`, `to_xml` and
+/// `to_json` under their `timestampFormat`. None where the instant is past the range of a date.
+pub(super) fn pattern_text(micros: i64, tz: &Tz, pattern: &str) -> Option<String> {
+    Some(wall(naive(micros).ok()?, tz).format(pattern).to_string())
+}
+
+/// UTC, where a timestamp is read or written with no zone of its own given.
+pub(super) fn utc() -> Tz {
+    "UTC".parse().expect("UTC is a zone")
 }
 
 /// A microsecond count as UTC's wall-clock time.
@@ -178,7 +191,12 @@ impl SparkZone {
             }
             (DataType::Timestamp(..), Way::Cast) => xs.as_primitive::<TimestampMicrosecondType>().value(r),
             (DataType::Date32, _) => instant(midnight(xs.as_primitive::<Date32Type>().value(r))?, tz).timestamp_micros(),
-            (DataType::Utf8, _) => text_instant(xs.as_string::<i32>().value(r), tz, pattern)?,
+            // (a try's text that reads as no timestamp is NULL, as `try_to_binary`'s is: `spark_try_timestamp` only)
+            (DataType::Utf8, _) => match text_instant(xs.as_string::<i32>().value(r), tz, pattern) {
+                Ok(us) => us,
+                Err(_) if self.name == "spark_try_timestamp" => return Ok(None),
+                Err(why) => return Err(why),
+            },
             (DataType::Int64, _) => match xs.as_primitive::<Int64Type>().value(r).checked_mul(1_000_000) {
                 Some(us) => us,
                 None => return Err(format!("{} seconds since 1970 is no timestamp", xs.as_primitive::<Int64Type>().value(r))),
@@ -505,7 +523,7 @@ fn named_zone(e: &Expr) -> Option<String> {
 fn zone_of(e: &Expr) -> Option<&str> {
     let Expr::ScalarFunction(f) = e else { return None };
     let at = match f.func.name() {
-        ZONED | STORED | "spark_timestamp" | "spark_instant" | "spark_wall" => 1,
+        ZONED | STORED | "spark_timestamp" | "spark_try_timestamp" | "spark_instant" | "spark_wall" => 1,
         COMPARED => 2,
         _ => return None,
     };
@@ -762,7 +780,7 @@ fn set_compared(a: &mut ast::Assignment, target: &[ast::Ident], z: &str) -> anyh
 /// functions: what F's functions write for the same call (python/pondra/spark/functions.py's `_wall`, `_instant` and
 /// `_timestamp` callers), so `spark.sql`, `F.expr` and a filter's text read the zone as F does.
 /// - `TIMESTAMP 'text'`, `CAST(x AS TIMESTAMP)`, `timestamp(x)` and `to_timestamp(x[, pattern])` (its `_ltz` and `_ntz`
-///   too): `spark_timestamp(x, zone[, pattern])`; `try_to_timestamp(x)` and `TRY_CAST` NULL where the text is no timestamp.
+///   too): `spark_timestamp(x, zone[, pattern])`; `try_to_timestamp(x[, pattern])` and `TRY_CAST` NULL where the text is no timestamp.
 /// - What reads a timestamp's wall-clock time (`WALLS`, a cast to a date or text, `EXTRACT`): its argument as
 ///   `spark_wall(x, zone)`, which leaves anything else as it is.
 /// - `unix_timestamp`, `from_unixtime`, `current_date`, `from_utc_timestamp`, `to_utc_timestamp`, `convert_timezone` and
@@ -898,7 +916,7 @@ fn maybe_text(x: &ast::Expr) -> bool {
         ast::Expr::Value(v) => matches!(v.value, ast::Value::SingleQuotedString(_) | ast::Value::DoubleQuotedString(_)),
         ast::Expr::TypedString(t) => type_name(&t.data_type) == "DATE",
         ast::Expr::Interval(_) => false,
-        ast::Expr::Function(f) => !matches!(crate::text::object(&f.name).as_str(), "spark_timestamp" | "spark_instant" | COMPARED | ZONED),
+        ast::Expr::Function(f) => !matches!(crate::text::object(&f.name).as_str(), "spark_timestamp" | "spark_try_timestamp" | "spark_instant" | COMPARED | ZONED),
         _ => true,
     }
 }
@@ -915,8 +933,7 @@ fn has_query(e: &ast::Expr) -> bool {
 /// Whether the turn's answer for this call is wall-clock time made in the zone, to be read as its instant there
 /// (`spark_instant`), and the instant whose offset it keeps in an overlap where it keeps one: `date_trunc` of a timestamp's
 /// wall-clock time (`date_trunc(unit, spark_wall(x, zone))`: to the day or finer it keeps `x`'s, as Java's `truncatedTo`
-/// does in Spark; to a week or longer it is its date's midnight, the earlier), `make_timestamp_ntz`'s parts and
-/// `try_to_timestamp`'s text in a pattern (none).
+/// does in Spark; to a week or longer it is its date's midnight, the earlier), and `make_timestamp_ntz`'s parts (none).
 pub(super) fn after(e: &ast::Expr) -> Option<Option<ast::Expr>> {
     let ast::Expr::Function(f) = e else { return None };
     let args = match &f.args {
@@ -953,7 +970,7 @@ pub(super) fn after(e: &ast::Expr) -> Option<Option<ast::Expr>> {
                 _ => None,
             })
         }
-        ("make_timestamp_ntz" | "try_make_timestamp_ntz", _) | ("try_to_timestamp", 2) => Some(None),
+        ("make_timestamp_ntz" | "try_make_timestamp_ntz", _) => Some(None),
         _ => None,
     }
 }
@@ -1041,6 +1058,7 @@ fn function(f: &mut ast::Function, z: &str) -> anyhow::Result<Option<ast::Expr>>
         ("timestamp" | "to_timestamp" | "to_timestamp_ltz" | "to_timestamp_ntz", [x]) => t(x),
         ("to_timestamp" | "to_timestamp_ltz" | "to_timestamp_ntz", [x, p]) => format!("spark_timestamp({x}, {q}, {p})"),
         ("try_to_timestamp", [x]) => tried(x, &q),
+        ("try_to_timestamp", [x, p]) => format!("spark_try_timestamp({x}, {q}, {p})"),
         ("unix_timestamp" | "to_unix_timestamp", [x]) => format!("unix_seconds(spark_timestamp({x}, {q}, 'yyyy-MM-dd HH:mm:ss'))"),
         ("unix_timestamp" | "to_unix_timestamp", [x, p]) => format!("unix_seconds(spark_timestamp({x}, {q}, {p}))"),
         ("unix_seconds" | "unix_millis" | "unix_micros", [x]) => format!("{name}({})", t(x)),
@@ -1165,6 +1183,21 @@ mod tests {
         let pattern = crate::dialect_fns::java_format("yyyy-MM-dd HH:mm:ss").unwrap();
         assert_eq!(text_instant("2015-04-08 12:12:12", &la, Some(&pattern)), Ok(1_428_520_332_000_000));
         assert!(text_instant("2015-04-08", &la, Some(&pattern)).is_err());
+    }
+
+    /// `try_to_timestamp(text, pattern)`: the text in the pattern as `to_timestamp` reads it, NULL where it reads as none.
+    #[tokio::test]
+    async fn try_to_timestamp_with_a_pattern_is_null_where_the_text_is_none() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{Array, AsArray};
+        use datafusion::arrow::datatypes::TimestampMicrosecondType;
+        let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
+        let sql = "SELECT spark_try_timestamp('2016-12-31', 'UTC', 'yyyy-MM-dd') AS a, spark_try_timestamp('foo', 'UTC', 'yyyy-MM-dd') AS b, spark_timestamp('2016-12-31', 'UTC', 'yyyy-MM-dd') AS c";
+        let batch = ctx.sql(sql).await?.collect().await?.remove(0);
+        let at = |c: usize| batch.column(c).as_primitive::<TimestampMicrosecondType>().clone();
+        assert_eq!(at(0).value(0), utc("2016-12-31 00:00:00"));
+        assert!(at(1).is_null(0), "'foo' is no timestamp in the pattern");
+        assert_eq!(at(2).value(0), utc("2016-12-31 00:00:00"));
+        Ok(())
     }
 
     #[tokio::test]

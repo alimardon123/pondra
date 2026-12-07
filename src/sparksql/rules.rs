@@ -24,6 +24,8 @@ pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
     ("spark_dense_rank", &[(0, "dense_rank()"), (1, "dense_rank()")]),
     ("spark_percent_rank", &[(0, "percent_rank()"), (1, "percent_rank()")]),
     ("spark_rint", &[(1, "rint(CAST($_1 AS DOUBLE))")]), // (of a DECIMAL, its DOUBLE)
+    // (text that is no JSON is NULL, as Spark's answer is; DuckDB's json_array_length refuses it)
+    ("spark_json_array_length", &[(1, "(CASE WHEN json_valid($_1) THEN json_array_length($_1) END)")]),
     // (`timestamp_seconds` with a fraction: its microseconds, a DECIMAL's exact)
     ("spark_timestamp_seconds", &[(1, "to_timestamp_micros(CAST(($_1) * 1000000 AS BIGINT))")]),
     ("spark_array_prepend", &[(2, "(CASE WHEN $_1 IS NULL THEN NULL ELSE array_prepend($_2, $_1) END)")]), // (Spark's order: the array, then the element)
@@ -381,6 +383,7 @@ mod tests {
         fits("SELECT spark_rank(b) OVER (PARTITION BY a ORDER BY b) FROM t", "rank() OVER (PARTITION BY a ORDER BY b)");
         fits("SELECT spark_percent_rank(b) OVER (ORDER BY b) FROM t", "percent_rank() OVER (ORDER BY b)");
         fits("SELECT spark_rint(12.3456) FROM t", "rint(CAST(12.3456 AS DOUBLE))");
+        fits("SELECT spark_json_array_length('[1,2') FROM t", "CASE WHEN json_valid('[1,2') THEN json_array_length('[1,2') END");
         fits("SELECT spark_timestamp_seconds(1230219000.123) FROM t", "to_timestamp_micros(CAST((1230219000.123) * 1000000 AS BIGINT))");
         fits("SELECT spark_array_prepend(a, 'd') FROM t", "array_prepend('d', a)");
         fits("SELECT spark_make_ym_interval(-1, 1) FROM t", "make_interval((-1), 1, 0, 0, 0, 0, 0)");

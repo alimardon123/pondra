@@ -24,6 +24,7 @@ mod generate;
 mod aes;
 mod hash;
 mod intervals;
+mod json;
 mod raise;
 mod sentences;
 mod moments;
@@ -490,7 +491,10 @@ impl VisitorMut for Turn<'_> {
             return ControlFlow::Continue(());
         }
         match (name.as_str(), n) {
+            // (Spark's whole-number literal is an INT where it fits one: an array of those is an ARRAY<INT>, and hash's)
+            ("array", _) if args.iter().all(|e| int_literal(e)) => int_literals(args),
             ("array", _) => widen(args),
+            ("hash", _) => int_literals(args),
             ("map", n) if n % 2 == 0 => {
                 let (keys, values): (Vec<_>, Vec<_>) = args.into_iter().enumerate().partition(|(i, _)| i % 2 == 0);
                 widen(keys.into_iter().map(|(_, k)| k).collect());
@@ -545,7 +549,7 @@ fn zone_read(e: &Expr, names: &HashMap<String, String>) -> bool {
     match e {
         Expr::Function(f) if f.name.0.len() == 1 => {
             let name = crate::text::object(&f.name);
-            matches!(name.as_str(), "unix_timestamp" | "to_unix_timestamp" | "to_timestamp_ntz" | "to_timestamp_ltz" | "convert_timezone") && !names.contains_key(&name)
+            matches!(name.as_str(), "unix_timestamp" | "to_unix_timestamp" | "to_timestamp_ntz" | "to_timestamp_ltz" | "try_to_timestamp" | "convert_timezone") && !names.contains_key(&name)
         }
         _ => false,
     }
@@ -845,6 +849,22 @@ fn widen(values: Vec<&mut Expr>) {
     }
 }
 
+/// A whole number without a suffix that fits an INT, as Spark's literal is one: Pondra's default is a BIGINT.
+fn int_literal(e: &Expr) -> bool {
+    kind(e) == Kind::Whole && e.to_string().parse::<i32>().is_ok()
+}
+
+/// Each of `values` that is an `int_literal` cast to an INT (Spark's type for it).
+fn int_literals(values: Vec<&mut Expr>) {
+    for e in values {
+        if int_literal(e) {
+            if let Ok(to) = expr(&format!("CAST({e} AS INT)")) {
+                *e = to;
+            }
+        }
+    }
+}
+
 /// Each VALUES of a query's body (through UNION and the like), its columns widened as Spark's are (`widen`).
 fn widen_values(body: &mut SetExpr) {
     match body {
@@ -1055,7 +1075,7 @@ fn generators(s: &mut ast::Select) -> Result<()> {
         };
         let Expr::Function(f) = e else { continue };
         let args = match &f.args {
-            FunctionArguments::List(l) if f.name.0.len() == 1 && f.over.is_none() && l.duplicate_treatment.is_none() && l.clauses.is_empty() => l.args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            FunctionArguments::List(l) if f.name.0.len() == 1 && f.over.is_none() && l.duplicate_treatment.is_none() && l.clauses.is_empty() => l.args.iter().map(source_text).collect::<Vec<_>>(),
             _ => continue,
         };
         let kind = crate::text::object(&f.name);
@@ -1071,6 +1091,15 @@ fn generators(s: &mut ast::Select) -> Result<()> {
         *item = SelectItem::UnnamedExpr(expr(&format!("{}('{kind}', make_array({names}), {})", generate::MARKER, args.join(", ")))?);
     }
     Ok(())
+}
+
+/// A generator's argument as written, its source's: `collection => x` (explode, posexplode) and `input => x` (inline) are
+/// their one argument, as the positional form is.
+fn source_text(a: &FunctionArg) -> String {
+    match a {
+        FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. } if matches!(name.value.to_lowercase().as_str(), "collection" | "input") => e.to_string(),
+        a => a.to_string(),
+    }
 }
 
 /// Spark's time windows in a select (`timewindows`): `window(time, width[, slide[, start]])` or `session_window(time, gap)`,
@@ -1285,8 +1314,13 @@ mod tests {
         // (a select's generator: the marker its columns are written out from, by the source's type, `generate::MARKER`)
         assert_eq!(q("SELECT explode(xs) FROM t"), "SELECT spark_generator('explode', make_array(), xs) FROM t");
         assert_eq!(q("SELECT explode(m) AS (k, v), inline_outer(s) AS x FROM t"), "SELECT spark_generator('explode', make_array('k', 'v'), m), spark_generator('inline_outer', make_array('x'), s) FROM t");
+        // (the named source of a generator, `collection =>` or `input =>`, is its one argument: the positional form's marker)
+        assert_eq!(q("SELECT explode(collection => array(10, 20)), inline_outer(input => xs) FROM t"), "SELECT spark_generator('explode', make_array(), array(10, 20)), spark_generator('inline_outer', make_array(), xs) FROM t");
         assert_eq!(q("SELECT 1e10 AS d, -2.5E-3 AS e, 2.5 AS m, 1e300 AS h FROM t"), "SELECT CAST('1e10' AS DOUBLE) AS d, -CAST('2.5E-3' AS DOUBLE) AS e, 2.5 AS m, CAST('1e300' AS DOUBLE) AS h FROM t"); // (a number's own `-` stays its own, a DOUBLE's written as a cast too)
         assert_eq!(q("SELECT MAP() AS m, map(1, 2) AS n FROM VALUES (map()) AS t(x)"), "SELECT map(make_array(), make_array()) AS m, map(1, 2) AS n FROM (VALUES (map(make_array(), make_array()))) AS t (x)"); // (an empty map)
+        // (try_to_timestamp: the text in a pattern is NULL where it reads as none, else as `try_to_timestamp(x)` reads it: TRY_CAST)
+        assert_eq!(q("SELECT try_to_timestamp('2016-12-31', 'yyyy-MM-dd') AS t, try_to_timestamp(s) AS u FROM t"),
+            "SELECT spark_try_timestamp('2016-12-31', 'UTC', 'yyyy-MM-dd') AS t, (CASE WHEN TRY_CAST(s AS TIMESTAMP) IS NULL THEN NULL ELSE spark_timestamp(s, 'UTC') END) AS u FROM t");
         assert_eq!(q("SELECT id FROM RANGE(10)"), "SELECT id FROM (SELECT value AS id FROM range(10)) AS range"); // (Spark's range: `id`)
         // (an array's [i] from 0, ANSI's error past its end: spark_subscript; a name in quotes, a struct's field, as it is)
         assert_eq!(q("SELECT a[0] AS x, a[1][i + 1] AS y, m['k'] AS z, s['f'].g AS w FROM t"),
