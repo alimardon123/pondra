@@ -320,12 +320,6 @@ fn division(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     }
 }
 
-/// `division` for every division of an expression planned with no analyzer of its own (a table's CHECK), before its types
-/// are coerced, so it divides as a query's does.
-pub(crate) fn alone(e: Expr, schema: &DFSchema) -> Result<Expr> {
-    e.transform_up(|e| division(e, schema)).data()
-}
-
 /// Every DECIMAL division of a plan as `pondra_divide`, and Spark's literals in `spark_divide` (above). Before type coercion, which then types what reads each
 /// quotient from the quotient's own type.
 #[derive(Debug)]

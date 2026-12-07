@@ -236,7 +236,8 @@ fn raise(msg: &ArrayRef) -> Result<ArrayRef> {
 const EIGHTHS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
 
 /// `bar(x, min, max, width)`: `width` characters (its whole part), full blocks to x's place between min and max, then a block
-/// of the eighths left over, then spaces. x at or below min is all spaces, at or above max all blocks. A width under 1 is refused (22023).
+/// of the eighths left over, then spaces. x at or below min is all spaces, at or above max all blocks. A width under 1 or past
+/// 1000, or not a number, is refused (22003), as in DuckDB: the answer is built in one call, which the memory watch can't stop.
 fn bar(columns: &[ArrayRef]) -> Result<ArrayRef> {
     let at = |i: usize| -> Result<Vec<Option<f64>>> { Ok(cast(&columns[i], &DataType::Float64)?.as_primitive::<Float64Type>().iter().collect()) };
     let (x, lo, hi) = (at(0)?, at(1)?, at(2)?);
@@ -252,8 +253,14 @@ fn bar(columns: &[ArrayRef]) -> Result<ArrayRef> {
 }
 
 fn one_bar(x: f64, lo: f64, hi: f64, width: f64) -> Result<String> {
+    if !width.is_finite() {
+        return Err(for_datafusion(coded("22003", "Max bar width must not be NaN or infinity")));
+    }
     if width < 1.0 {
-        return Err(for_datafusion(coded("22023", "Max bar width must be >= 1")));
+        return Err(for_datafusion(coded("22003", "Max bar width must be >= 1")));
+    }
+    if width > 1000.0 {
+        return Err(for_datafusion(coded("22003", "Max bar width must be <= 1000")));
     }
     let total = width.floor() as usize;
     if x <= lo {
