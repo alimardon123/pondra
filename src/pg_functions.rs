@@ -143,6 +143,7 @@ pub fn register(ctx: &SessionContext) {
     }));
     let one_or_two = Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Immutable);
     ctx.register_udf(function("parse_ident", one_or_two, |_| DataType::new_list(DataType::Utf8, true), parse_ident));
+    ctx.register_udf(crate::similar_to::udf().as_ref().clone()); // (Postgres's own name for it: `similar_to` rewrites SIMILAR TO with it)
     for (name, kind) in [("to_char", Kind::Char), ("to_date", Kind::Date), ("to_timestamp", Kind::Timestamp)] {
         if let Ok(inner) = ctx.udf(name) {
             ctx.register_udf(ScalarUDF::new_from_impl(Templated { inner, kind }));

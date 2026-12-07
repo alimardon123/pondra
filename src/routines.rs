@@ -21,7 +21,7 @@
 use crate::auth::Role;
 use crate::rights::Scope;
 use crate::codes::Places;
-use crate::ddl::Ddl;
+use crate::ddl::{Ddl, Removal};
 use crate::app::App;
 use crate::answer::Answer;
 use crate::store::{json, Lake};
@@ -422,13 +422,18 @@ fn places<T: ast::VisitMut>(r: &Routine, body: &mut T) -> Result<()> {
     wrong.map_or(Ok(()), |p| bail!("there is no parameter {p} (a function sees only its own parameters: {})", if r.params.is_empty() { "it has none".into() } else { r.params.iter().map(|q| format!("${}", q.name)).collect::<Vec<_>>().join(", ") }))
 }
 
-/// Leader: `DROP MACRO`, `DROP FUNCTION`, `DROP PROCEDURE`.
-pub async fn drop(lake: &Lake, name: &str, if_exists: bool) -> Result<Value> {
+/// Leader: `DROP MACRO`, `DROP FUNCTION`, `DROP PROCEDURE`. A user's drop refuses while a view, materialized view or streaming
+/// task calls it (`ddl::callers`).
+pub async fn drop(lake: &Lake, name: &str, if_exists: bool, removal: Removal) -> Result<Value> {
     let name = crate::ddl::local(lake, name).with_context(|| format!("{name}: not this lake's"))?;
     let Some(r) = lake.cat.get::<Routine>(&key(&name)).await? else {
         ensure!(if_exists, "no function or procedure {name}");
         return Ok(j!({"dropped": false}));
     };
+    if removal == Removal::User {
+        let callers = crate::ddl::callers(lake, &name).await?;
+        ensure!(callers.is_empty(), crate::ddl::still_used(&name, "called", &callers, Some(format!("DROP FUNCTION {name} CASCADE"))));
+    }
     lake.cat.commit(crate::undrop::aside(lake, r.kind_name(), &name, &[key(&name)]).await?, &[key(&name)]).await?; // (kept to be undropped)
     Ok(j!({r.what(): name, "dropped": true}))
 }
@@ -1065,21 +1070,26 @@ async fn steps(app: &App, sql: &str, who: Who) -> Result<Option<Vec<(String, Opt
     };
     let Some(parts) = parts else { return Ok(None) };
     for (part, _) in &parts {
-        match crate::write::parse(part) {
-            Some(Stmt::Invalid(why)) => bail!("{why}"),
-            Some(Stmt::Refused(code, why)) => return Err(crate::codes::coded(code, why)),
-            Some(stmt) => {
-                crate::rights::may_run(who.role, &stmt)?;
-                if let Stmt::Ddl(ds) = &stmt {
-                    for d in ds {
-                        crate::protect::check_ddl(&app.lake, d).await?;
-                    }
-                }
+        let stmt = one_part(part)?;
+        crate::rights::may_run(who.role, &stmt)?;
+        if let Stmt::Ddl(ds) = &stmt {
+            for d in ds {
+                crate::protect::check_ddl(&app.lake, d).await?;
             }
-            None => bail!("{part}: not taken as one statement: write it alone"),
         }
     }
     Ok(Some(parts))
+}
+
+/// One part of a statement taken apart (`steps`, `explained_drop`) as the statement it is: `write::parse`'s answer, with
+/// the code a refusal or a bad statement carries.
+fn one_part(part: &str) -> Result<Stmt> {
+    match crate::write::parse(part) {
+        Some(Stmt::Invalid(why)) => Err(crate::codes::coded("42601", why)),
+        Some(Stmt::Refused(code, why)) => Err(crate::codes::coded(code, why)),
+        Some(stmt) => Ok(stmt),
+        None => bail!("{part}: not taken as one statement: write it alone"),
+    }
 }
 
 /// The statement's first word, past leading comments (`text::first_word` gives the rest of the text).
@@ -1104,6 +1114,8 @@ pub fn several(sql: &str) -> bool {
     match Parser::parse_sql(&GenericDialect {}, sql).as_deref() {
         Ok([Statement::AlterTable(a)]) => a.operations.len() > 1,
         Ok([Statement::Drop { cascade, .. }]) => *cascade,
+        Ok([Statement::DropFunction(f)]) => f.drop_behavior == Some(ast::DropBehavior::Cascade),
+        Ok([Statement::DropProcedure { drop_behavior, .. }]) => *drop_behavior == Some(ast::DropBehavior::Cascade),
         _ => false,
     }
 }
@@ -1123,41 +1135,95 @@ fn alter_steps(sql: &str) -> Option<Vec<(String, Option<String>)>> {
     }).collect())
 }
 
-/// `DROP TABLE t CASCADE` / `DROP VIEW v CASCADE`: the views that read the dropped object, each after
-/// the views that read it (Postgres's order), then the object itself. A task that reads it can't be
-/// dropped by this statement, and says so before anything runs.
+/// `DROP TABLE t CASCADE` / `DROP VIEW v CASCADE` / `DROP MATERIALIZED VIEW m CASCADE` / `DROP FUNCTION f CASCADE` (and
+/// PROCEDURE): the views that read or call the dropped object, each after the views that read them (Postgres's order), then the
+/// object itself. A task that reads or calls it can't be dropped by this statement, and says so before anything runs.
 async fn cascade_steps(lake: &Lake, sql: &str) -> Result<Option<Vec<(String, Option<String>)>>> {
     let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, sql) else { return Ok(None) };
-    let [Statement::Drop { object_type, if_exists, names, cascade: true, .. }] = &stmts[..] else { return Ok(None) };
-    let [name] = &names[..] else { return Ok(None) };
-    let kind = match object_type {
-        ast::ObjectType::Table => "TABLE",
-        ast::ObjectType::View => "VIEW",
+    // (the object as the statement names it, `IF EXISTS`, the DROP it ends with, and whether it is a function: its callers, not its readers)
+    let (name, if_exists, drop, function) = match &stmts[..] {
+        [Statement::Drop { object_type, if_exists, names, cascade: true, .. }] => {
+            let [name] = &names[..] else { return Ok(None) };
+            let kind = match object_type {
+                ast::ObjectType::Table => "TABLE",
+                ast::ObjectType::View => "VIEW",
+                ast::ObjectType::MaterializedView => "MATERIALIZED VIEW",
+                _ => return Ok(None),
+            };
+            (name, *if_exists, format!("DROP {kind}"), false)
+        }
+        [Statement::DropFunction(ast::DropFunction { if_exists, func_desc, drop_behavior: Some(ast::DropBehavior::Cascade) })] => {
+            let [desc] = &func_desc[..] else { return Ok(None) };
+            (&desc.name, *if_exists, "DROP FUNCTION".to_string(), true)
+        }
+        [Statement::DropProcedure { if_exists, proc_desc, drop_behavior: Some(ast::DropBehavior::Cascade) }] => {
+            let [desc] = &proc_desc[..] else { return Ok(None) };
+            (&desc.name, *if_exists, "DROP FUNCTION".to_string(), true) // (DROP FUNCTION drops a procedure too)
+        }
         _ => return Ok(None),
     };
     let Some(local) = crate::ddl::local(lake, &crate::text::object(name)) else { return Ok(None) }; // (another lake's: its own path)
+    let readers = match function {
+        true => crate::ddl::callers(lake, &local).await?,
+        false => crate::ddl::refusing_readers(lake, &local).await?,
+    };
     let mut out = vec![];
-    views_reading(lake, &local, 0, &mut out).await?;
-    let ifx = if *if_exists { "IF EXISTS " } else { "" };
-    out.push((format!("DROP {kind} {ifx}{name}"), None));
+    views_reading(lake, &local, readers, if function { "calls" } else { "reads" }, 0, &mut out).await?;
+    let ifx = if if_exists { "IF EXISTS " } else { "" };
+    out.push((format!("{drop} {ifx}{name}"), None));
     Ok(Some(out))
 }
 
-/// The views that read `name`, deepest first (each one's readers before it), with the notice a drop
-/// of each gives: `drop cascades to view v1`.
-async fn views_reading(lake: &Lake, name: &str, depth: usize, out: &mut Vec<(String, Option<String>)>) -> Result<()> {
+/// `EXPLAIN DROP … CASCADE` (M13b): the drops it would make, in their order (`cascade_steps`: the readers, deepest first,
+/// then the object), as EXPLAIN's two columns, `plan_type` "drop" and `plan` the statement (`explain_view::said`). It
+/// drops nothing. None for any other text (EXPLAIN ANALYZE DROP too: it would run it).
+pub async fn explained_drop(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option<String>> {
+    if !crate::explain::asked(sql) {
+        return Ok(None);
+    }
+    let rest = crate::text::first_word(&crate::text::first_word(sql)[7..]).trim_end().trim_end_matches(';').trim_end(); // (past EXPLAIN)
+    if !(verb(rest).eq_ignore_ascii_case("drop") && several(rest)) {
+        return Ok(None);
+    }
+    let Some(parts) = cascade_steps(lake, rest).await? else {
+        return Err(crate::codes::coded("0A000", "EXPLAIN DROP … CASCADE takes one table, view, materialized view or function of this lake"));
+    };
+    let (mut rows, mut object, mut hidden) = (vec![], String::new(), false);
+    for (part, _) in &parts {
+        if let Stmt::Ddl(ds) = one_part(part)? {
+            for d in &ds {
+                let (name, seen) = match d {
+                    Ddl::DropTable { name, .. } | Ddl::DropView { name, .. } => (name, match crate::ddl::local(lake, name) {
+                        Some(local) => scope.sees(crate::rights::Object::Table(&local)), // (each view's name, and the object's)
+                        None => scope.sees_named(name),
+                    }),
+                    Ddl::DropRoutine { name, .. } => (name, true), // (a function's is seen by anyone, as `depends_seen` says)
+                    _ => continue,
+                };
+                hidden |= !seen;
+                object = name.clone(); // (the object is the last part)
+            }
+        }
+        rows.push(("drop".to_string(), part.clone()));
+    }
+    if hidden {
+        return Err(crate::codes::coded("42501", format!("{object}: EXPLAIN DROP lists objects this role can't see")));
+    }
+    Ok(Some(crate::explain_view::said(&rows)))
+}
+
+/// The views that read or call `name` (`readers`: its labels, as `refusing_readers` or `callers` gives them), deepest first
+/// (each one's readers before it), with the notice a drop of each gives: `drop cascades to view v1`. `how` they use it: reads or calls.
+async fn views_reading(lake: &Lake, name: &str, readers: Vec<String>, how: &str, depth: usize, out: &mut Vec<(String, Option<String>)>) -> Result<()> {
     ensure!(depth < 16, "{name}: views that read views that read it, 16 deep: drop them by hand");
-    for r in crate::ddl::refusing_readers(lake, name).await? {
-        let (kind, view) = match (r.strip_prefix("materialized view "), r.strip_prefix("view ")) {
-            (Some(v), _) => ("MATERIALIZED VIEW", v),
-            (None, Some(v)) => ("VIEW", v),
-            _ => bail!("{r} reads {name}: DROP … CASCADE drops views only: drop it first"),
-        };
+    for r in readers {
+        let Some((kind, view)) = crate::ddl::view_label(&r) else { return Err(crate::codes::coded("2BP01", format!("{r} {how} {name}: DROP … CASCADE drops views only: drop it first"))) };
         let drop = format!("DROP {kind} {}", crate::write::sql_name(view)); // (quoted as stored: a view named "V" stays V)
         if out.iter().any(|(s, _)| *s == drop) {
             continue; // (read by two views: dropped once)
         }
-        Box::pin(views_reading(lake, view, depth + 1, out)).await?; // (a view of a view: the future recurses)
+        let below = crate::ddl::refusing_readers(lake, view).await?;
+        Box::pin(views_reading(lake, view, below, "reads", depth + 1, out)).await?; // (a view of a view: the future recurses)
         out.push((drop, Some(format!("drop cascades to {} {view}", kind.to_lowercase()))));
     }
     Ok(())

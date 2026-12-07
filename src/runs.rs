@@ -811,13 +811,8 @@ pub async fn drop_task(lake: &Lake, name: &str, if_exists: bool) -> Result<serde
         return Ok(serde_json::json!({"dropped": false}));
     }
     if scheduled {
-        if let Some((f, _)) = tasks(lake).await?.iter().find(|(_, t)| t.after.contains(&name)) {
-            bail!("task {f} runs after {name}: drop {f} first, or make it again without it");
-        }
-        let views = lake.cat.scan::<crate::views::View>("v/", "v0").await?;
-        if let Some((v, _)) = views.iter().find(|(_, v)| v.rerun.as_ref().is_some_and(|r| r.moves.after.contains(&name))) {
-            bail!("materialized view {} runs after {name}: drop it first, or make it again without AFTER {name}", &v[2..]);
-        }
+        let waiting = crate::ddl::waiting(lake, &name).await?;
+        ensure!(waiting.is_empty(), crate::ddl::still_used(&name, "waited for", &waiting, None));
         // (kept to be undropped with its last tick: back, it runs as a resumed task does, from where it was)
         let keys = [task_key(&name), tick_key(&name)];
         lake.cat.commit(crate::undrop::aside(lake, "task", &name, &keys).await?, &keys).await?;

@@ -22,8 +22,13 @@ pub async fn answer(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option<Stri
     static ASKED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^EXPLAIN\s+(ANALYZE\s+)?(CREATE\s+(?:OR\s+REPLACE\s+)?MATERIALIZED\s+VIEW\b.*?)[\s;]*$").expect("a regex"));
     let Some(c) = ASKED.captures(crate::text::first_word(sql)) else { return Ok(None) };
     let rows = Box::pin(explained(lake, &c[2], c.get(1).is_some(), scope)).await?;
+    Ok(Some(said(&rows)))
+}
+
+/// The query that says `rows` (`plan_type`, `plan`: EXPLAIN's two columns, in their order), as a VALUES SELECT.
+pub(crate) fn said(rows: &[(String, String)]) -> String {
     let values: Vec<String> = rows.iter().enumerate().map(|(i, (k, v))| format!("({i}, {}, {})", crate::text::literal(k), crate::text::literal(v))).collect();
-    Ok(Some(format!("SELECT plan_type, plan FROM (VALUES {}) AS said(n, plan_type, plan) ORDER BY n", values.join(", "))))
+    format!("SELECT plan_type, plan FROM (VALUES {}) AS said(n, plan_type, plan) ORDER BY n", values.join(", "))
 }
 
 /// What `EXPLAIN [ANALYZE] <stmt>` says of the view `stmt` makes.

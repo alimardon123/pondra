@@ -131,6 +131,9 @@ duck_names engine
 redirect engine
 diff_steps engine
 divide engine
+div engine
+letter_case engine
+radix engine
 duck_scalars engine
 duck_text engine
 eager engine
@@ -229,6 +232,7 @@ connections catalog
 string_agg engine
 sys engine
 signin engine
+similar_to engine
 tasks engine
 temp engine
 tier engine

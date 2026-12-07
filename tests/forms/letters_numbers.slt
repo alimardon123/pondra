@@ -1,0 +1,85 @@
+# Letters and whole numbers as Postgres 16 reads and writes them (checked 2026-12-06).
+
+# upper, lower and initcap map each letter on its own, as Postgres and DuckDB do: no letter becomes two (DataFusion's
+# full mapping wrote STRASSE, i̇, ʼN, ας and FI). DuckDB's upper('ß') is ẞ: Postgres's ß is kept.
+query T
+SELECT upper('straße')
+----
+STRAßE
+
+query T
+SELECT lower('İ')
+----
+i
+
+query T
+SELECT lower('ΑΣ')
+----
+ασ
+
+query T
+SELECT upper('ﬁ')
+----
+ﬁ
+
+query T
+SELECT initcap('ßa élan-vital')
+----
+ßa Élan-Vital
+
+query T
+SELECT upper(x) FROM (VALUES ('a'), ('ß'), (NULL)) v(x) ORDER BY 1
+----
+A
+ß
+NULL
+
+query T
+SELECT ucase('é'), lcase('É')
+----
+É é
+
+# div(y, x): the whole quotient, cut toward zero, a NUMERIC, as Postgres's
+query TTTTT
+SELECT div(7, 2), div(-7, 2), div(7.5, 2), div(10, 3.3), div(-9223372036854775808, -1)
+----
+3 -3 3 3 9223372036854775808
+
+statement error 22012
+SELECT div(7, 0)
+
+statement error div takes whole numbers or DECIMALs
+SELECT div(CAST(7 AS DOUBLE), 2)
+
+# Whole numbers in hexadecimal, octal and binary, as Postgres 16 reads them (0x1F was a binary string, 0b101 was 0 AS b101)
+query IIIII
+SELECT 0x1F, 0o17, 0b101, 0X1f, -0x10
+----
+31 15 5 31 -16
+
+query II
+SELECT 0xFF_FF, 1_000_000
+----
+65535 1000000
+
+query I
+SELECT 0xFFFFFFFFFF
+----
+1099511627775
+
+# and a text cast to an integer reads them too (DuckDB takes 0x and _, Postgres all of them), a cast coercion adds as well
+query IIIII
+SELECT CAST('0x1F' AS INT), CAST(' -0x10 ' AS BIGINT), CAST('0b101' AS SMALLINT), CAST('0o17' AS INT), CAST('1_000' AS INT)
+----
+31 -16 5 15 1000
+
+query I
+SELECT count(*) FROM (VALUES (31), (5)) v(x) WHERE x = '0x1F'
+----
+1
+
+statement error 22P02
+SELECT CAST('1__0' AS INT)
+
+statement error 22P02
+SELECT CAST('_1' AS INT)
