@@ -108,6 +108,8 @@ crm_token = "env:CRM_TOKEN"          # $crm_token, from the applying machine's e
 - `clone` names the database a branch or `[env.test]` is made from. It is made the first time a command
   needs it, with no data copied.
 - `values` are what `$name` stands for in the statements of that environment.
+- `attach.NAME` (as above) attaches an outside lake or catalog. `read_only = true` attaches it read-only, and
+  `endpoint` names an Iceberg catalog's endpoint, as ATTACH's options do.
 - `protected` is covered under [Protected production](#protected-production).
 - `[secrets]` takes a value from the applying machine's environment. It is never written to a database
   or a file.
