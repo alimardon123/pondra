@@ -1,0 +1,22 @@
+What checked arithmetic costs (12-07 audit L6: #1300's cost was not shown)
+
+Run: `cargo test --release --lib checked::tests::checked_costs -- --ignored --nocapture`
+Build: 14365959 (main 2026-12-07 with #1373's INT, SMALLINT and DECIMAL queries), a 4-CPU cloud container, nothing else
+running. Each number is the best of three; "wrapping" is the same session without the `checked_arithmetic` rule and
+with DataFusion's own `sum`, "checked" is Pondra's (an overflow refused, 22003, as Postgres refuses it).
+No TPC-H q1 row: no lineitem file on this machine (`LINEITEM=lineitem.parquet` adds it).
+
+   333.2 ms wrapping,    482.2 ms checked (+44.7%): SELECT sum(value * 3 + 1), sum(value - 7) FROM range(100000000)
+   226.6 ms wrapping,    383.0 ms checked (+69.0%): SELECT sum(value), sum(-value) FROM range(100000000)
+   493.0 ms wrapping,    574.5 ms checked (+16.5%): SELECT max(value * 3 + 1), min(value - 7) FROM range(100000000)
+  1043.6 ms wrapping,   1032.7 ms checked (-1.0%): SELECT value % 1000 AS k, sum(value * 2) FROM range(100000000) GROUP BY k ORDER BY k LIMIT 1
+   479.1 ms wrapping,    603.4 ms checked (+25.9%): SELECT sum(CAST(value AS INT) * 3 + 1), sum(CAST(value AS INT) - 7) FROM range(100000000)
+   686.9 ms wrapping,    754.1 ms checked (+9.8%): SELECT sum(CAST(value % 10000 AS SMALLINT) * 3 + 1) FROM range(100000000)
+   236.0 ms wrapping,    234.5 ms checked (-0.6%): SELECT sum(CAST(value AS DECIMAL(15, 2)) + CAST(0.05 AS DECIMAL(15, 2))) FROM range(20000000)
+   355.4 ms wrapping,    328.8 ms checked (-7.5%): SELECT sum(CAST(value AS DECIMAL(15, 2)) * (1 - CAST(0.05 AS DECIMAL(15, 2))) * (1 + CAST(0.08 AS DECIMAL(15, 2)))) FROM range(20000000)
+
+Reading: where the arithmetic is the whole query (a sum over a generated range, no scan, no group), checking costs
+16% to 69%: the BIGINT sum adds in i128 and refuses past i64, and `-value` checks for the least BIGINT. Behind a
+GROUP BY, or over DECIMALs (whose kernels check already), it is within the noise. A query that reads files spends
+most of its time elsewhere. Next: a BIGINT sum that adds a batch in i64 when the batch's least and greatest values
+can't overflow (one min/max pass, then the plain sum), and i128 only otherwise.

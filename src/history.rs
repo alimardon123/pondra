@@ -293,7 +293,7 @@ fn prints(sql: &str) -> Option<(String, String)> {
 
 /// FNV-1a: a hash that is the same in every build and on every machine, so fingerprints and plan
 /// ids group a lake's rows across releases.
-fn fnv(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))
 }
 

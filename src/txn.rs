@@ -2114,7 +2114,8 @@ async fn upsert_point(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Ar
             found
         }
     };
-    let old = crate::change::kept_back(stored, old, &found)?;
+    let mut found = found;
+    let old = crate::change::kept_back(stored, writer.rules(), old, &mut found)?;
     Ok(Some(((old, new, at, keys), found)))
 }
 
@@ -2171,8 +2172,8 @@ async fn change(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<Tabl
         Some(c) => c,
         None => changing(l, rules, stmt, snapshot).await?,
     };
-    let found = shape_new(writer, &mut changed.1).await?; // (every batch of the new rows: as the table holds them)
-    changed.0 = crate::change::kept_back(stored, std::mem::take(&mut changed.0), &found)?;
+    let mut found = shape_new(writer, &mut changed.1).await?; // (every batch of the new rows: as the table holds them)
+    changed.0 = crate::change::kept_back(stored, rules, std::mem::take(&mut changed.0), &mut found)?;
     Ok((changed, found))
 }
 
@@ -3379,7 +3380,7 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
     // rest (`Flush::defined`, which its rows are packed for, and `Flush::puts`, what goes with them). An ALTER that no longer
     // goes is 40001 too: the table changed while the transaction ran.
     let mut altered: Vec<(String, Arc<TableMeta>)> = vec![];
-    let (mut alter_puts, mut readers) = (vec![], vec![]);
+    let (mut alter_puts, mut readers, mut rules_gone) = (vec![], vec![], vec![]);
     for a in &c.altered {
         let made = defined.iter().position(|(n, _)| *n == a.name);
         let mut m = match (&a.read, made) {
@@ -3391,12 +3392,14 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
                 None => return Err(altered_meanwhile(&a.name, None)),
             },
         };
+        let had = m.expect.clone();
         for alter in &a.alters {
             if let Some((puts, by_position)) = Box::pin(alter.made(lake, &a.name, &mut m)).await.map_err(|e| altered_meanwhile(&a.name, Some(e)))? {
                 alter_puts.extend(puts);
                 readers.extend(by_position);
             }
         }
+        rules_gone.extend(crate::rules::whole::gone(&had, &m.expect)); // (a dropped column's whole-table rules' totals)
         if made.is_none() {
             alter_puts.extend(crate::ddl::deleted_follows(lake, &a.name, &m).await?); // (its replaced rows' table takes the columns made: last, so it wins)
         }
@@ -3518,7 +3521,7 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
     let mut puts: BTreeMap<String, Vec<u8>> = followed.into_iter().chain(drops.iter_mut().flat_map(|d| std::mem::take(&mut d.puts))).collect();
     puts.extend(moved);
     puts.extend(alter_puts);
-    let gone: Vec<String> = drops.iter_mut().flat_map(|d| std::mem::take(&mut d.gone)).chain(moved_gone).chain(followed_gone).collect();
+    let gone: Vec<String> = drops.iter_mut().flat_map(|d| std::mem::take(&mut d.gone)).chain(moved_gone).chain(followed_gone).chain(rules_gone).collect();
     // The indexes it kept (`KeptIndex`), put with the rest, before the deletes are filtered (so one that reuses a name a dropped
     // table's index had keeps its put): each on its table's entry as the commit leaves it (`defined`, `altered`, a staged CREATE
     // TABLE's hidden entry, else the lake's), its columns all there (40001 otherwise), its name free but for the keys this commit

@@ -11,7 +11,7 @@ use datafusion::arrow::compute::{cast, concat, filter, sort_to_indices, SortOpti
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type};
 use datafusion::common::{plan_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
@@ -20,7 +20,10 @@ use datafusion::prelude::SessionContext;
 pub fn register(ctx: &SessionContext) {
     let two = || Signature::any(2, Volatility::Immutable);
     ctx.register_udaf(AggregateUDF::from(PercentileDisc { name: "percentile_disc", aliases: vec!["quantile_disc".into(), "quantile".into()], reservoir: false, double: false, signature: two() }));
-    ctx.register_udaf(AggregateUDF::from(PercentileDisc { name: "reservoir_quantile", aliases: vec![], reservoir: true, double: false, signature: two() }));
+    // (DuckDB's third argument, the sample's size, is taken and not needed: every value is kept, so the answer is DuckDB's
+    // below the size, and above it one DuckDB's random sample could give)
+    let reservoir = Signature::one_of(vec![TypeSignature::Any(2), TypeSignature::Any(3)], Volatility::Immutable);
+    ctx.register_udaf(AggregateUDF::from(PercentileDisc { name: "reservoir_quantile", aliases: vec![], reservoir: true, double: false, signature: reservoir }));
     // (Spark's percentile_disc, a DOUBLE of a number: Spark SQL's turn names its call this, `sparksql::functions`)
     ctx.register_udaf(AggregateUDF::from(PercentileDisc { name: "spark_percentile_disc", aliases: vec![], reservoir: false, double: true, signature: two() }));
     ctx.register_udaf(AggregateUDF::from(Mad(Signature::numeric(1, Volatility::Immutable))));
@@ -45,7 +48,7 @@ impl AggregateUDFImpl for PercentileDisc {
     fn aliases(&self) -> &[String] { &self.aliases }
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-        let [t, p] = args else { return plan_err!("{} takes a value and a percentile", self.name) };
+        let ([t, p] | [t, p, _]) = args else { return plan_err!("{} takes a value and a percentile", self.name) };
         Ok(match p {
             DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => DataType::List(Arc::new(Field::new_list_field(t.clone(), true))),
             _ if self.double && t.is_numeric() => DataType::Float64,

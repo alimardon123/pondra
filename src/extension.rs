@@ -764,79 +764,11 @@ async fn part(lake: &Lake, name: &str, r: &Installed) -> Result<Arc<crate::wasm:
     if r.network.is_empty() && r.secrets.is_empty() && r.files.is_empty() {
         return Ok(part);
     }
-    // (its calls' requests reach what this lake's record grants, read the secrets it lends, as the lake keeps them now, and
-    // read files under the places it names)
-    Ok(Arc::new(part.granted(&r.network, &r.files, lent(lake, &r.secrets).await?)))
-}
-
-/// The caller of a query or statement that calls an extension, as its part's file reads take it (`pondra:files`, step 15-4):
-/// the lake, and the caller's scope, so a part reads only a file its caller may (`ext::check_url`), through the store a
-/// secret covering it makes for that caller, as the caller's own `read_parquet` would. A file on the node's own disk is no
-/// extension's to read, whoever calls it. Its reads run on the extensions' runtime, with none of the request's task-locals:
-/// the program that started the node reads as its scope says, as anyone else does.
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
-struct Caller {
-    lake: std::sync::Weak<Lake>,
-    scope: crate::rights::Scope,
-}
-
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
-impl Caller {
-    /// A part `r` grants files to, its reads made as `scope` may: the part as it was for one that grants none.
-    fn of(lake: &Lake, part: Arc<crate::wasm::Loaded>, r: &Installed, scope: crate::rights::Scope) -> Arc<crate::wasm::Loaded> {
-        match r.files.is_empty() {
-            true => part,
-            false => Arc::new(part.called_by(Arc::new(Caller { lake: Arc::downgrade(&lake.arc()), scope }))),
-        }
-    }
-
-    /// The store `url` is read through for this caller, and its path there, once the caller may read it.
-    fn opened(&self, url: String) -> impl std::future::Future<Output = Result<(Arc<dyn object_store_df::ObjectStore>, object_store_df::path::Path)>> + Send + 'static {
-        let (lake, scope) = (self.lake.clone(), self.scope.clone());
-        async move {
-            let lake = lake.upgrade().context("the lake was closed")?;
-            if crate::connections::named_in(&url).is_none() && crate::ext::on_disk(&url) {
-                return Err(coded("42501", format!("{url} is a path on the node's own disk, which an extension doesn't read")));
-            }
-            crate::ext::check_url(&lake, &url, &scope).await?;
-            crate::ext::store(&lake, &url, &scope).await
-        }
-    }
-}
-
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
-impl crate::wasm::Reads for Caller {
-    fn size(&self, url: String) -> futures::future::BoxFuture<'static, Result<u64>> {
-        use object_store_df::ObjectStoreExt as _;
-        let opened = self.opened(url);
-        Box::pin(async move {
-            let (store, at) = opened.await?;
-            Ok(store.head(&at).await?.size)
-        })
-    }
-
-    fn read(&self, url: String, range: std::ops::Range<u64>) -> futures::future::BoxFuture<'static, Result<bytes::Bytes>> {
-        use object_store_df::ObjectStoreExt as _;
-        let opened = self.opened(url);
-        Box::pin(async move {
-            let (store, at) = opened.await?;
-            let size = store.head(&at).await?.size;
-            let range = range.start.min(size)..range.end.min(size);
-            if range.is_empty() {
-                return Ok(bytes::Bytes::new());
-            }
-            Ok(store.get_range(&at, range).await?)
-        })
-    }
-}
-
-/// The secrets a record lends its part's calls (`pondra:secret`, step 15-4), each by its name as the lake keeps it now: its
-/// fields and `type`, or why its calls can't read it. The lake's own secret alone, never a session's temporary one of that
-/// name, nor a key lent to a branch to read its base with (ADR-058).
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
-async fn lent(lake: &Lake, granted: &[String]) -> Result<Vec<crate::wasm::Lent>> {
-    let mut out = vec![];
-    for name in granted {
+    // (its calls' requests reach what this lake's record grants, and read the secrets it lends (`pondra:secret`, step 15-4),
+    // each by its name as the lake keeps it now: its fields and `type`, or why its calls can't read it. The lake's own secret
+    // alone, never a session's temporary one of that name, nor a key lent to a branch to read its base with, ADR-058)
+    let mut lent = Vec::with_capacity(r.secrets.len());
+    for name in &r.secrets {
         let fields = match lake.cat.get::<crate::ext::Secret>(&crate::ext::secret_key(name)).await? {
             Some(s) if !s.lent => crate::ext::reveal_secret(name, &s).map_err(|e| format!("{e:#}")).map(|mut v| {
                 v.entry("type".into()).or_insert(s.kind.clone());
@@ -844,9 +776,10 @@ async fn lent(lake: &Lake, granted: &[String]) -> Result<Vec<crate::wasm::Lent>>
             }),
             _ => Err(format!("the lake has no secret {name} now: an admin makes it, CREATE SECRET {name} (TYPE …)")),
         };
-        out.push((name.clone(), fields));
+        lent.push((name.clone(), fields));
     }
-    Ok(out)
+    // (and read files under the places it names)
+    Ok(Arc::new(part.granted(&r.network, &r.files, lent)))
 }
 
 /// The functions of the lake's installed extensions a statement `calls` (the query and the views it reads: `mentioned.rs`), in
@@ -869,7 +802,7 @@ pub async fn functions(lake: &Lake, ctx: &datafusion::prelude::SessionContext, c
         };
         // (its file reads are its caller's: the query runs on this node alone, `routines::pinned`, whose request's scope
         // this is; a node running another's share of a query reads as itself, and never calls these)
-        let part = Caller::of(lake, part, r, crate::rights::scope());
+        let part = call::Caller::of(lake, part, r, crate::rights::scope());
         for f in &part.functions {
             if f.is_table() {
                 ctx.register_udtf(&f.name, Arc::new(TableCall { part: part.clone(), function: f.clone() }));
@@ -1029,6 +962,64 @@ static CALLS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| crate::en
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
 mod call {
     use super::*;
+
+    /// The caller of a query or statement that calls an extension, as its part's file reads take it (`pondra:files`, step 15-4):
+    /// the lake, and the caller's scope, so a part reads only a file its caller may (`ext::check_url`), through the store a
+    /// secret covering it makes for that caller, as the caller's own `read_parquet` would. A file on the node's own disk is no
+    /// extension's to read, whoever calls it. Its reads run on the extensions' runtime, with none of the request's task-locals:
+    /// the program that started the node reads as its scope says, as anyone else does.
+    pub(super) struct Caller {
+        pub(super) lake: std::sync::Weak<Lake>,
+        pub(super) scope: crate::rights::Scope,
+    }
+
+    impl Caller {
+        /// A part `r` grants files to, its reads made as `scope` may: the part as it was for one that grants none.
+        pub(super) fn of(lake: &Lake, part: Arc<crate::wasm::Loaded>, r: &Installed, scope: crate::rights::Scope) -> Arc<crate::wasm::Loaded> {
+            match r.files.is_empty() {
+                true => part,
+                false => Arc::new(part.called_by(Arc::new(Caller { lake: Arc::downgrade(&lake.arc()), scope }))),
+            }
+        }
+
+        /// The store `url` is read through for this caller, and its path there, once the caller may read it.
+        fn opened(&self, url: String) -> impl std::future::Future<Output = Result<(Arc<dyn object_store_df::ObjectStore>, object_store_df::path::Path)>> + Send + 'static {
+            let (lake, scope) = (self.lake.clone(), self.scope.clone());
+            async move {
+                let lake = lake.upgrade().context("the lake was closed")?;
+                if crate::connections::named_in(&url).is_none() && crate::ext::on_disk(&url) {
+                    return Err(coded("42501", format!("{url} is a path on the node's own disk, which an extension doesn't read")));
+                }
+                crate::ext::check_url(&lake, &url, &scope).await?;
+                crate::ext::store(&lake, &url, &scope).await
+            }
+        }
+    }
+
+    impl crate::wasm::Reads for Caller {
+        fn size(&self, url: String) -> futures::future::BoxFuture<'static, Result<u64>> {
+            use object_store_df::ObjectStoreExt as _;
+            let opened = self.opened(url);
+            Box::pin(async move {
+                let (store, at) = opened.await?;
+                Ok(store.head(&at).await?.size)
+            })
+        }
+
+        fn read(&self, url: String, range: std::ops::Range<u64>) -> futures::future::BoxFuture<'static, Result<bytes::Bytes>> {
+            use object_store_df::ObjectStoreExt as _;
+            let opened = self.opened(url);
+            Box::pin(async move {
+                let (store, at) = opened.await?;
+                let size = store.head(&at).await?.size;
+                let range = range.start.min(size)..range.end.min(size);
+                if range.is_empty() {
+                    return Ok(bytes::Bytes::new());
+                }
+                Ok(store.get_range(&at, range).await?)
+            })
+        }
+    }
 
     /// `ctx`, ready to read files of `format`, which an installed extension adds (step 15-6, `ext_names::formats_into`): its
     /// part loaded, and the format in the session's `ext_names::Formats`, which `ext_names::file_format` reads. Only the
@@ -1623,7 +1614,7 @@ mod asked {
             if who.depth >= 16 {
                 return Err(coded("54001", format!("{words}: statements an extension answered with, 16 deep (a loop?)")));
             }
-            let part = Caller::of(&app.lake, part(&app.lake, name, r).await?, r, who.scope.clone());
+            let part = call::Caller::of(&app.lake, part(&app.lake, name, r).await?, r, who.scope.clone());
             let (text, w) = (sql.to_string(), words.clone());
             let answer = tokio::task::spawn_blocking(move || part.statement(&w, &text, crate::wasm::Limits::now())).await??;
             answered(app, name, r, &words, sql, answer, who, job).await.map(|a| Some(a.kinded(crate::answer::Kind::new(words.clone()), None)))
@@ -2165,7 +2156,7 @@ mod tests {
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("42501", "peeked (peeked-0.1.wasm) reads files under s3://peek/open/: grant it as you install it, INSTALL peeked FROM '/data/peeked-0.1.wasm' WITH (files = 's3://peek/shut/, s3://peek/open/')".to_string()));
         let peeked = keep(&lake, "peeked", "/data/peeked-0.1.wasm", None, Grants { files: vec!["s3://peek/".into()], ..Grants::default() }, PEEKED.to_vec(), "").await?;
         assert_eq!(peeked.files, ["s3://peek/"], "a prefix of its place grants it; its record keeps what was granted");
-        let caller = |scope: crate::rights::Scope| Caller { lake: Arc::downgrade(&lake.arc()), scope };
+        let caller = |scope: crate::rights::Scope| super::call::Caller { lake: Arc::downgrade(&lake.arc()), scope };
         use crate::wasm::Reads as _;
         let e = caller(crate::rights::Scope::everything()).size("/etc/hostname".into()).await.unwrap_err();
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("42501", "/etc/hostname is a path on the node's own disk, which an extension doesn't read".to_string()));

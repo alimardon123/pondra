@@ -2223,10 +2223,15 @@ def insert_spread():
     """An INSERT … SELECT or CREATE TABLE AS on three nodes is written by every node from its own
     share (`spmd::insert`), recorded in one commit: the rows the query gives, row ids unique, one
     version; a retried job writes nothing; a query whose rows don't split as they are (a GROUP BY)
-    is written by one node."""
+    is written by one node where shuffling it wouldn't pay.
+
+    Node 0 sees a slow network (PONDRA_LINK, as `guard`'s slow node): on this machine's own links the
+    guard's guess said shuffling the GROUP BY pays in some runs and not in others (its rate from a
+    few cold queries: ~15 ms guessed, 3.5 ms here, 15 ms spread). A share that splits as it is never
+    asks the guard (`spmd::writers`)."""
     lake = new_lake()
     ports = [A.port + 1 + i for i in range(3)]
-    nodes = [Node(lake, p, env={"PONDRA_SPREAD_MB": "0"} if i == 0 else {}).start() for i, p in enumerate(ports)]
+    nodes = [Node(lake, p, env={"PONDRA_SPREAD_MB": "0", "PONDRA_LINK": "40,60"} if i == 0 else {}).start() for i, p in enumerate(ports)]
     while len(call(ports[0], "GET", "/stats").get("nodes", ())) < 3:
         time.sleep(0.1)
     q = lambda s, job=None: call(ports[0], "POST", "/sql" + (f"?job={job}" if job else ""), s.encode(), timeout=600)
@@ -14285,7 +14290,8 @@ def agent_branch():
     """A role option `WRITES TO BRANCH [EXPIRING '…']` (step 6 piece 6d): a user under it writes only to its own branch, `<name>_agent`,
     which the node makes when it signs in and drops when it expires. Its sessions start there, and it reads and writes it with the
     grants it holds in main. Every write it sends to main is refused 42501 (403 over HTTP) naming the branch, and main is never changed
-    by it. READ ONLY beside it wins, a superuser takes no role options, and NO WRITES TO BRANCH takes the option back."""
+    by it. READ ONLY beside it wins, a superuser takes no role options, and NO WRITES TO BRANCH takes the option back. EXPIRING drops
+    a branch once its time is up, keeping one with writes of its own for UNDROP DATABASE, and purging one with none."""
     import base64, psycopg
     import adbc_driver_flightsql.dbapi as adbc
     import pyarrow as pa, pyarrow.flight as fl
@@ -14393,6 +14399,10 @@ def agent_branch():
 
     def branches():
         ans = as_(boss, "SELECT name FROM pondra.databases")
+        return [r["name"] for r in ans] if isinstance(ans, list) else ans
+
+    def dropped_names():
+        ans = as_(boss, "SELECT name FROM pondra.dropped")
         return [r["name"] for r in ans] if isinstance(ans, list) else ans
 
     try:
@@ -14632,6 +14642,30 @@ def agent_branch():
             checks["EXPIRING counts from its last use: bot's reads each 3 s for 15 s keep its branch, each reading {1, 8}"] = kept13 == [[1, 8]] * 5
             checks["EXPIRING: bot_agent is no longer listed by pondra.databases within 30 s of expiring"] = gone is False
             checks["EXPIRING: bot's next SELECT reads a fresh branch of main, {1}, and bot_agent is listed again"] = fresh == [1] and back
+            # (bot's fresh branch has the name: UNDROP is refused 42710; once it is dropped with PURGE, UNDROP brings back the
+            # expired branch, with its write. 12-07 A1)
+            ud = pg_run("boss", "UNDROP DATABASE bot_agent")
+            checks["as boss, UNDROP DATABASE bot_agent is refused 42710 saying exists while bot's fresh branch has the name"] = ud[0] == "42710" and "exists" in ud[1]
+            dp = as_(boss, "DROP DATABASE bot_agent PURGE")
+            ud2 = as_(boss, "UNDROP DATABASE bot_agent")
+            back_rows = as_(boss, "SELECT x FROM bot_agent.public.t ORDER BY x")
+            info["undrop_branch"] = [str(dp)[:200], str(ud2)[:200], back_rows]
+            checks["as boss, DROP DATABASE bot_agent PURGE of the fresh branch is ok, then UNDROP DATABASE bot_agent is ok and SELECT x FROM bot_agent.public.t reads [1, 8]"] = \
+                not str(dp).startswith("ERROR") and not str(ud2).startswith("ERROR") and back_rows == [{"x": 1}, {"x": 8}]
+            # (an expired branch with no writes of its own is purged: carol, under the same role, only reads)
+            as_(boss, f"CREATE USER carol PASSWORD '{PW}'")
+            as_(boss, "GRANT agent TO carol")
+            as_(boss, "GRANT SELECT ON t TO carol")
+            carol_reads = as_(basic("carol"), "SELECT x FROM t ORDER BY x")
+            made_c = until(lambda: "carol_agent" in branches(), True, 10)
+            gone_c = until(lambda: "carol_agent" in branches(), False, 30)
+            info["carol"] = {"reads": carol_reads, "made": made_c, "gone": gone_c is False}
+            checks["an expired branch with no writes of its own is purged: carol, who only reads, is no longer listed by pondra.databases within 30 s, and pondra.dropped lists nothing for carol_agent"] = \
+                made_c is True and gone_c is False and "carol_agent" not in dropped_names()
+            if not A.s3:
+                folder_c = os.path.join(os.path.dirname(lake), f"{here}_carol_agent")
+                checks["an expired branch with no writes of its own leaves no folder beside the lake"] = not os.path.exists(folder_c)
+            checks["bot_agent, brought back by UNDROP, is still listed after carol's expiry: UNDROP cleared its expiry"] = "bot_agent" in branches()
         except Exception as e:
             info["exceptions"].append(f"expiring: {e}"[:300])
 
@@ -14652,7 +14686,7 @@ def agent_branch():
     print(json.dumps({"agent_branch": checks, "ok": ok, "info": info}, indent=1, default=str))
     if not ok:
         sys.exit(1)
-    return f"agent_branch: WRITES TO BRANCH sends a user's writes to its own branch (bot_agent), every door and main's refusals included, EXPIRING drops it, READ ONLY wins, a superuser takes no option, all {len(checks)} checks pass"
+    return f"agent_branch: WRITES TO BRANCH sends a user's writes to its own branch (bot_agent), every door and main's refusals included, EXPIRING drops it (keeping one with writes for UNDROP), READ ONLY wins, a superuser takes no option, all {len(checks)} checks pass"
 
 
 def idle_cost():
@@ -27799,9 +27833,9 @@ def table_checks():
     leaves the row out and keeps it in pondra.rejects, naming the check, why, and the run that brought it; `EXPECT (…)` keeps
     the row and counts it. Both are counted in pondra.checks, committed with the rows: an INSERT over HTTP and Postgres, a
     COPY, an /append, Flight's DoPut, Kafka, a bulk INSERT … SELECT (its files), a transaction's COMMIT (a ROLLBACK's rows
-    are counted nowhere). Checks given no name are named as Postgres names them, and SHOW CREATE TABLE gives them back. An
-    ALTER adds one, saying in a notice how many rows already there break it, and drops one. A reader of part of the table
-    sees no counts and no rejects. And what they cost: a COPY of 1,000,000 rows into a table with one EXPECT and one DROP
+    are counted nowhere) and a streaming task's run. Checks given no name are named as Postgres names them, and SHOW
+    CREATE TABLE gives them back. An ALTER adds one, saying in a notice how many rows already there break it, and drops
+    one. A reader of part of the table sees no counts and no rejects. And what they cost: a COPY of 1,000,000 rows into a table with one EXPECT and one DROP
     ROW, against one without."""
     import base64, psycopg, pyarrow as pa, pyarrow.flight as fl, confluent_kafka as ck
     lake = new_lake()
@@ -27937,6 +27971,19 @@ def table_checks():
     checks["…a name taken is refused (42710); DROP CONSTRAINT of DROP ROW: a row it would leave out is written; dropped again, 42704"] = \
         info["taken"] == "42710" and info["drop"] is None and info["missing"] == "42704" and q("SELECT amount FROM t WHERE id = 1502") == [{"amount": -1}] \
         and [r["rule"] for r in after] == ["small", "t_amount_check", "t_amount_expect"]
+    # A streaming task's rows meet its target's checks as a door's do (step 9: pipelines too): DROP ROW leaves one out into
+    # pondra.rejects, EXPECT counts one, and a whole-table rule's totals follow its rows
+    q("CREATE TABLE task_src (id BIGINT, amount BIGINT, customer VARCHAR)")
+    q("CREATE TABLE task_out (id BIGINT, amount BIGINT, customer VARCHAR, CONSTRAINT has_customer CHECK (customer IS NOT NULL) ON VIOLATION DROP ROW, CONSTRAINT big EXPECT (amount < 10000), CONSTRAINT balanced EXPECT (sum(amount) >= 0))")
+    info["task_made"] = call(port, "POST", "/tasks/feed_out", json.dumps({"source": "task_src", "target": "task_out", "sql": "SELECT id, amount, customer FROM task_src"}).encode())
+    q("INSERT INTO task_src VALUES (1, 50, 'a'), (2, 20000, 'b'), (3, 70, NULL), (4, -30000, 'c')")
+    info["task_rows"] = until(lambda: q("SELECT id FROM task_out ORDER BY id"), [{"id": 1}, {"id": 2}, {"id": 4}], 30)
+    info["task_checks"] = q("SELECT rule, on_violation, failed_rows, holds FROM pondra.checks WHERE object = 'task_out' ORDER BY rule")
+    info["task_rejects"] = q("SELECT rule, row, run FROM pondra.rejects WHERE object = 'task_out'")
+    checks["a streaming task's rows meet its target's checks as a door's do: DROP ROW leaves one out into pondra.rejects, EXPECT counts one, a whole-table rule's totals follow (step 9: pipelines too)"] = \
+        info["task_rows"] == [{"id": 1}, {"id": 2}, {"id": 4}] \
+        and [(r["rule"], r["on_violation"], r.get("failed_rows"), r.get("holds")) for r in info["task_checks"]] == [("balanced", "keep", None, False), ("big", "keep", 1, None), ("has_customer", "drop", 1, None)] \
+        and [(r["rule"], json.loads(r["row"])["id"], r["run"]) for r in info["task_rejects"]] == [("has_customer", 3, "task:feed_out")]
     # (rights: a reader of the whole table sees the counts and the rows left out; a reader of part of it, neither)
     basic = lambda u, p: "Basic " + base64.b64encode(f"{u}:{p}".encode()).decode()
     boss, ann, bob = basic("boss", "boss-password-1"), basic("ann", "ann-password-1"), basic("bob", "bob-password-1")
@@ -27973,6 +28020,278 @@ def table_checks():
     a.kill(); b.kill()
     ok = all(checks.values())
     print(json.dumps({"table_checks": checks, "ok": ok, "cost_s": best, **({} if ok else {"info": info})}, indent=1, default=str))
+    sys.exit(0 if ok else 1)
+
+
+def whole_rules():
+    """Step 9 Q1b: a table's whole-table rules (`EXPECT (…)` over the table's aggregates, such as `sum(amount) >= 0`), on every
+    door, through its leader and a follower. pondra.checks says whether each whole-table rule holds now (`holds`) and counts no
+    rows for it; a row rule has no `holds`. Each door's write, a ROLLBACK and a bulk INSERT … SELECT leave `holds` as the
+    table's rows say; a DELETE and an UPDATE take their old rows back; TRUNCATE empties the totals; an ALTER adds a rule over
+    the rows already there, and DROP CONSTRAINT takes one away. Refusals come in Postgres's codes. After a kill and a restart
+    the answers are the same, and a reader of part of the table sees no `holds`. And what it costs: a COPY of 1,000,000 rows
+    into a table with a whole-table rule, against one without."""
+    import base64, psycopg, pyarrow as pa, pyarrow.flight as fl, confluent_kafka as ck
+    lake = new_lake()
+    port, pga, pgb, fport, kport = A.port, A.port + 10, A.port + 11, A.port + 30, A.port + 20
+    a = Node(lake, port, tier_secs=0.5, pg=f"127.0.0.1:{pga}", flight=f"127.0.0.1:{fport}", kafka=f"127.0.0.1:{kport}").start()
+    b = Node(lake, port + 1, tier_secs=0.5, pg=f"127.0.0.1:{pgb}").start()
+    checks, info = {}, {}
+    q = lambda s, p=port: sql(p, s)
+    pg = lambda p: psycopg.connect(f"host=127.0.0.1 port={p} dbname=pondra user=u", autocommit=True)
+    def must(failed):  # (a door's answer that says it failed, raised, as `_raises_text` takes it)
+        if failed:
+            raise RuntimeError(failed)
+    def pg_err(c, s):
+        try:
+            c.execute(s)
+            return None
+        except psycopg.Error as e:
+            return e.sqlstate
+    def copy(c, text):
+        with c.cursor().copy("COPY t FROM STDIN") as cp:
+            cp.write(text.encode())
+    def txn(c, stmts):
+        c.execute("BEGIN")
+        for s in stmts:
+            c.execute(s)
+        c.execute("COMMIT")
+    client = fl.FlightClient(f"grpc://127.0.0.1:{fport}")
+    def put(r):
+        rows = pa.table({"id": pa.array([i for i, _ in r], pa.int64()), "amount": pa.array([v for _, v in r], pa.int64())})
+        w, rd = client.do_put(fl.FlightDescriptor.for_path("t"), rows.schema)
+        w.write_table(rows)
+        w.done_writing()
+        while rd.read() is not None:
+            pass
+        w.close()
+    def kafka(r):
+        kp = ck.Producer({"bootstrap.servers": f"127.0.0.1:{kport}", "enable.idempotence": True, "message.timeout.ms": 20000})
+        for i, v in r:
+            kp.produce("t", key=str(i).encode(), value=json.dumps({"id": i, "amount": v}))
+        must(kp.flush(30))  # (messages not delivered)
+        if until(lambda: q(f"SELECT count(*) AS n FROM t WHERE id BETWEEN {r[0][0]} AND {r[-1][0]}"), [{"n": 2}], 30) != [{"n": 2}]:
+            raise RuntimeError("the Kafka rows did not land")
+    # (a NULL as None: an answer over HTTP leaves a NULL out)
+    norm = lambda rows: [{"rule": r["rule"], "failed_rows": r.get("failed_rows"), "holds": r.get("holds")} for r in rows] if isinstance(rows, list) else rows
+    state = lambda: norm(q("SELECT rule, failed_rows, holds FROM pondra.checks WHERE object = 't' ORDER BY rule"))
+    truth = lambda: q("SELECT (sum(amount) >= 0) IS NOT FALSE AS balanced, (max(amount) < 100) IS NOT FALSE AS small FROM t")[0]
+    holds = lambda st: {r["rule"]: r.get("holds") for r in st} if isinstance(st, list) else {}
+    agree = lambda st, tr: holds(st).get("balanced") == tr["balanced"] and holds(st).get("small") == tr["small"]
+    rec = info["recorded"] = {}
+    def record(key):
+        rec[key] = (state(), truth())
+    q("CREATE TABLE t (id BIGINT, amount BIGINT, CONSTRAINT balanced EXPECT (sum(amount) >= 0), CONSTRAINT small EXPECT (max(amount) < 100), CONSTRAINT pos EXPECT (amount > -1000))")
+    checks["an empty table's whole-table rules hold (as SQL's aggregates over no rows: NULL passes); a whole-table rule counts no rows (failed_rows NULL), a row rule has no holds (NULL)"] = state() == [
+        {"rule": "balanced", "failed_rows": None, "holds": True}, {"rule": "pos", "failed_rows": 0, "holds": None},
+        {"rule": "small", "failed_rows": None, "holds": True}]
+    # (door k writes two rows, base + 1 and base + 2: the sum falls by 40 when k is even, rises by 80 when k is odd)
+    def pair(k):
+        base = 100 * (k + 1)
+        amounts = (-50, 10) if k % 2 == 0 else (60, 20)
+        return [(base + 1, amounts[0]), (base + 2, amounts[1])]
+    values = lambda r: ", ".join(f"({i}, {v})" for i, v in r)
+    lines = lambda r: "".join(f"{i}\t{v}\n" for i, v in r)
+    jsonl = lambda r: "".join(json.dumps({"id": i, "amount": v}) + "\n" for i, v in r).encode()
+    with pg(pga) as ca, pg(pgb) as cb:
+        doors = {
+            "HTTP, leader": lambda r: call(port, "POST", "/sql?job=w-1", f"INSERT INTO t VALUES {values(r)}".encode()),
+            "HTTP, follower": lambda r: call(port + 1, "POST", "/sql?job=w-2", f"INSERT INTO t VALUES {values(r)}".encode()),
+            "Postgres, leader": lambda r: ca.execute(f"INSERT INTO t VALUES {values(r)}"),
+            "Postgres, follower": lambda r: cb.execute(f"INSERT INTO t VALUES {values(r)}"),
+            "COPY, leader": lambda r: copy(ca, lines(r)),
+            "COPY, follower": lambda r: copy(cb, lines(r)),
+            "/append, leader": lambda r: call(port, "POST", "/append/t?producer=wfeed&seq=1", jsonl(r)),
+            "Flight, leader": lambda r: put(r),
+            "Kafka, leader": lambda r: kafka(r),
+            "a transaction's COMMIT, leader": lambda r: txn(ca, [f"INSERT INTO t VALUES {values(r)}"]),
+            "a transaction's COMMIT, follower": lambda r: txn(cb, [f"INSERT INTO t VALUES {values(r)}"]),
+        }
+        info["errors"] = {}
+        for k, (name, go) in enumerate(doors.items()):
+            r = pair(k)
+            if (err := _raises_text(lambda: go(r))):
+                info["errors"][name] = err
+            record(name)
+        ca.execute("BEGIN")
+        ca.execute("INSERT INTO t VALUES (1301, -500), (1302, 10)")
+        ca.execute("ROLLBACK")
+        info["rolled_back"] = q("SELECT count(*) AS n FROM t WHERE id IN (1301, 1302)")
+        record("a ROLLBACK")
+        info["door_rows"] = q("SELECT count(*) AS n FROM t WHERE id BETWEEN 100 AND 1200")
+        # (a bulk INSERT … SELECT over HTTP: 30,000 rows of amount 1)
+        info["bulk"] = call(port, "POST", "/sql?job=bulk-1", b"INSERT INTO t SELECT value, 1 FROM range(100000, 130000)")
+        record("a bulk INSERT … SELECT")
+    checks["after each door's write (HTTP leader, HTTP follower, Postgres leader, Postgres follower, COPY leader, COPY follower, /append leader, Flight leader, Kafka leader, a transaction's COMMIT on the leader and on the follower), and a ROLLBACK, and a bulk INSERT … SELECT, pondra.checks' holds is what the rules say of the table's rows then"] = \
+        not info["errors"] and info["door_rows"] == [{"n": 22}] and info["rolled_back"] == [{"n": 0}] \
+        and all(agree(*v) for v in rec.values())
+    # (changes: a DELETE of the bulk rows, then (a) a row a max of 500, (b) it deleted, (c) and (d) an UPDATE down then back;
+    # once over HTTP, and once more in a Postgres transaction on the follower)
+    changes = info["changes"] = {}
+    q("DELETE FROM t WHERE amount = 1")
+    changes["the bulk rows deleted"] = (state(), truth())
+    def edit(tag, i, j, run):
+        for label, stmt in (("a", f"INSERT INTO t VALUES ({i}, 500)"), ("b", f"DELETE FROM t WHERE id = {i}"),
+                            ("c", f"UPDATE t SET amount = amount - 1000 WHERE id = {j}"),
+                            ("d", f"UPDATE t SET amount = amount + 1000 WHERE id = {j}")):
+            run(stmt)
+            changes[f"{tag} ({label})"] = (state(), truth())
+    edit("HTTP", 9001, 101, q)
+    with pg(pgb) as cb:
+        edit("Postgres transaction, follower", 9002, 102, lambda s: txn(cb, [s]))
+    checks["a DELETE and an UPDATE take their old rows back: holds follows them (a max a DELETE took back is worked out from the table)"] = \
+        all(agree(*v) for v in changes.values()) and all(
+            holds(changes[f"{t} (a)"][0])["small"] is False and holds(changes[f"{t} (b)"][0])["small"] is True
+            for t in ("HTTP", "Postgres transaction, follower"))
+    q("TRUNCATE t")
+    st = state()
+    checks["TRUNCATE empties the totals: both hold again"] = holds(st)["balanced"] is True and holds(st)["small"] is True
+    # (ALTER on a table with rows: its totals start at the rows there)
+    q("INSERT INTO t VALUES (1, -5), (2, -6)")
+    q("ALTER TABLE t ADD CONSTRAINT few EXPECT (count(*) < 2)")
+    few = [holds(state()).get("few")]
+    q("INSERT INTO t VALUES (3, 1)")
+    few.append(holds(state()).get("few"))
+    q("DELETE FROM t WHERE id >= 2")
+    few.append(holds(state()).get("few"))
+    checks["ALTER … ADD CONSTRAINT … EXPECT (count(*) < 2) on a table with rows: its totals start at the rows there, and follow the writes after"] = \
+        few == [False, False, True]
+    q("ALTER TABLE t DROP CONSTRAINT few")
+    checks["DROP CONSTRAINT takes a whole-table rule away"] = "few" not in {r["rule"] for r in state()}
+    # (a clone's rules are its own: totals from the rows it starts with, apart from the table's from then on)
+    q("INSERT INTO t VALUES (5, 100)")  # (balanced: -5 + 100)
+    q("CREATE TABLE t2 CLONE t")
+    of = lambda o: {r["rule"]: r.get("holds") for r in q(f"SELECT rule, holds FROM pondra.checks WHERE object = '{o}'")}
+    cloned = of("t2")
+    q("INSERT INTO t2 VALUES (4, -1000)")
+    info["clone"] = (cloned, of("t"), of("t2"), truth())
+    checks["CREATE TABLE … CLONE: the clone's whole-table rules keep totals of its own, from the rows it starts with"] = \
+        cloned.get("balanced") is True and of("t2").get("balanced") is False and of("t").get("balanced") is truth()["balanced"] is True
+    # (a REAL or DOUBLE sum's rounding: once a row is taken back, its rule is worked out from the table, as a min's is)
+    q("CREATE TABLE fl (x DOUBLE, CONSTRAINT under EXPECT (sum(x) <= 0.2))")
+    q("INSERT INTO fl VALUES (0.1), (0.2)")
+    before_f = of("fl").get("under")
+    q("DELETE FROM fl WHERE x < 0.15")
+    info["float"] = (before_f, of("fl"))
+    checks["a DOUBLE sum with a row taken back holds as a fresh sum says (0.1 + 0.2, less 0.1, is 0.2: not 0.20000000000000004)"] = \
+        before_f is False and of("fl").get("under") is True
+    q("CREATE OR REPLACE TABLE t2 (id BIGINT, amount BIGINT, CONSTRAINT balanced EXPECT (sum(amount) >= 0))")
+    q("INSERT INTO t2 VALUES (1, 5)")
+    info["replaced"] = of("t2")
+    checks["CREATE OR REPLACE TABLE: the new table's whole-table rules start from its own rows, not the old one's totals"] = \
+        of("t2") == {"balanced": True}
+    with pg(pga) as ca:
+        refused = {
+            "keyed": pg_err(ca, "CREATE TABLE k (id BIGINT PRIMARY KEY, a BIGINT, EXPECT (sum(a) > 0))"),
+            "CHECK": pg_err(ca, "CREATE TABLE z (a BIGINT, CHECK (sum(a) > 0))"),
+            "outside": pg_err(ca, "CREATE TABLE z2 (a BIGINT, EXPECT (sum(a) > a))"),
+            "DISTINCT": pg_err(ca, "CREATE TABLE z3 (a BIGINT, EXPECT (count(DISTINCT a) > 0))"),
+            "type": pg_err(ca, "CREATE TABLE w (a INT, EXPECT (sum(a) > 0))") or pg_err(ca, "ALTER TABLE w ALTER COLUMN a TYPE BIGINT"),
+        }
+    info["refused"] = refused
+    checks["refused in Postgres's codes: a keyed table's (0A000), an aggregate in a CHECK (42803), a column outside an aggregate (42803), count(DISTINCT) (0A000), a type change of a column one reads (0A000)"] = \
+        refused == {"keyed": "0A000", "CHECK": "42803", "outside": "42803", "DISTINCT": "0A000", "type": "0A000"}
+    # Step 9 Q1b-3: a materialized view's whole-table rules, kept as its rows come and go: a row view (its filling brings the
+    # rows there; a row its CHECK leaves out counts for nothing) and a row view over a join (a write to the joined table
+    # takes rows out of it and puts them back). After every step each rule holds as the same condition over the view says,
+    # rules that flip on any drift among them (a parity, a count).
+    q("CREATE TABLE src (id BIGINT, amount BIGINT, region VARCHAR)")
+    q("CREATE TABLE regions (region VARCHAR, open BOOLEAN)")
+    q("INSERT INTO regions VALUES ('n', true), ('s', true)")
+    q("INSERT INTO src VALUES (1, 5, 'n'), (2, -3, 's'), (3, 40, 'n')")
+    view_rules = {"vr": {"bal": "sum(amount) >= 0", "odd": "sum(amount) % 2 = 0", "top": "max(amount) < 100", "n": "count(*) < 6"},
+                  "vj": {"bal": "sum(amount) >= 0", "odd": "sum(amount) % 2 = 0", "n": "count(*) < 6"}}
+    rules_sql = lambda v: ", ".join(f"CONSTRAINT {r} EXPECT ({c})" for r, c in view_rules[v].items())
+    made = [q(f"CREATE MATERIALIZED VIEW vr ({rules_sql('vr')}, CONSTRAINT pos CHECK (amount > -100) ON VIOLATION DROP ROW) AS SELECT id, amount FROM src WHERE id > 0"),
+            q(f"CREATE MATERIALIZED VIEW vj ({rules_sql('vj')}) AS SELECT s.id, s.amount FROM src s JOIN regions r ON s.region = r.region WHERE r.open")]
+    info["views_made"] = made
+    def view_state(v):
+        got = q(f"SELECT rule, holds FROM pondra.checks WHERE object = '{v}' AND rule <> 'pos' ORDER BY rule")
+        return {r["rule"]: r.get("holds") for r in got} if isinstance(got, list) else got
+    def view_truth(v):
+        got = q("SELECT " + ", ".join(f"({c}) IS NOT FALSE AS {r}" for r, c in view_rules[v].items()) + f" FROM {v}")
+        return got[0] if isinstance(got, list) else got
+    seen = info["views"] = {}
+    def view_step(label):
+        seen[label] = {v: (view_state(v), view_truth(v)) for v in view_rules}
+    view_step("made, filled from the rows there")
+    for label, stmt in (("INSERT", "INSERT INTO src VALUES (4, -60, 's'), (5, 7, 'n')"),
+                        ("an INSERT its CHECK leaves out of vr", "INSERT INTO src VALUES (6, -500, 'n')"),
+                        ("an UPDATE", "UPDATE src SET amount = amount + 1 WHERE id = 2"),
+                        ("a DELETE", "DELETE FROM src WHERE id = 4"),
+                        ("the joined table takes 's' out of vj", "UPDATE regions SET open = false WHERE region = 's'"),
+                        ("and puts it back", "UPDATE regions SET open = true WHERE region = 's'"),
+                        ("a max of 150", "INSERT INTO src VALUES (7, 150, 'n')"),
+                        ("it deleted", "DELETE FROM src WHERE id = 7"),
+                        ("a bulk INSERT … SELECT", "INSERT INTO src SELECT value, 1, 'n' FROM range(1000, 1003)")):
+        info.setdefault("view_writes", {})[label] = q(stmt)
+        view_step(label)
+    checks["a materialized view's whole-table rules (a row view, its CHECK leaving rows out, and a row view over a join) hold after its filling and every write after (INSERT, UPDATE, DELETE, a write to the joined table and back, a max deleted, a bulk INSERT … SELECT) as the same conditions over the view say"] = \
+        all(st == tr for step in seen.values() for st, tr in step.values()) and seen["a max of 150"]["vr"][0]["top"] is False \
+        and seen["INSERT"]["vr"][0]["bal"] is False and seen["the joined table takes 's' out of vj"]["vj"][1] != seen["INSERT"]["vj"][1]
+    with pg(pga) as ca:
+        view_refused = {
+            "GROUP BY": pg_err(ca, "CREATE MATERIALIZED VIEW vg (CONSTRAINT c EXPECT (count(*) < 5)) AS SELECT region, count(*) AS n FROM src GROUP BY region"),
+            "history": pg_err(ca, "CREATE MATERIALIZED VIEW vh (PRIMARY KEY (id), CONSTRAINT c EXPECT (count(*) < 5)) WITH (scd = 2, sequence_by = amount) AS SELECT id, amount FROM src"),
+            "CHECK": pg_err(ca, "CREATE MATERIALIZED VIEW vc (CONSTRAINT c CHECK (sum(amount) > 0) ON VIOLATION DROP ROW) AS SELECT id, amount FROM src"),
+        }
+    info["view_refused"] = view_refused
+    checks["refused for a view, in Postgres's codes: a GROUP BY view's (0A000), a history view's (0A000), an aggregate in a view's CHECK (42803)"] = \
+        view_refused == {"GROUP BY": "0A000", "history": "0A000", "CHECK": "42803"}
+    before = state()
+    views_before = {v: view_state(v) for v in view_rules}
+    a.kill(); b.kill()
+    a = Node(lake, port, tier_secs=0.5, pg=f"127.0.0.1:{pga}", flight=f"127.0.0.1:{fport}", kafka=f"127.0.0.1:{kport}").start()
+    b = Node(lake, port + 1, tier_secs=0.5, pg=f"127.0.0.1:{pgb}").start()
+    checks["killed and opened again: the same answers"] = until(state, before, 60) == before \
+        and all(view_state(v) == views_before[v] == view_truth(v) for v in view_rules)
+    q("INSERT INTO src VALUES (8, -2000, 'n')")  # (vr's CHECK leaves it out; vj takes it)
+    after_restart = {v: (view_state(v), view_truth(v)) for v in view_rules}
+    q("DROP MATERIALIZED VIEW vj")
+    q("CREATE OR REPLACE MATERIALIZED VIEW vr (CONSTRAINT few EXPECT (count(*) < 3)) AS SELECT id, amount FROM src WHERE id < 3")
+    info["views_after"] = (after_restart, view_state("vr"), view_state("vj"))
+    checks["…and after it, a view's totals still follow its writes; DROP takes a view's rules away, and CREATE OR REPLACE starts the new view's from its own rows"] = \
+        all(st == tr for st, tr in after_restart.values()) and after_restart["vj"][0]["bal"] is False \
+        and view_state("vj") == {} and view_state("vr") == {"few": True}
+    # (rights: as table_checks does)
+    basic = lambda u, p: "Basic " + base64.b64encode(f"{u}:{p}".encode()).decode()
+    boss, ann, bob = basic("boss", "boss-password-1"), basic("ann", "ann-password-1"), basic("bob", "bob-password-1")
+    def ask(auth, s):
+        try:
+            return call(port, "POST", "/sql", s.encode(), headers={"Authorization": auth})
+        except Exception as e:
+            return f"ERROR {e}"
+    now = state()  # (before the first user: from then on a request signs in)
+    q("CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER")
+    for s in ["CREATE USER ann PASSWORD 'ann-password-1'", "CREATE USER bob PASSWORD 'bob-password-1'", "GRANT SELECT (id) ON t TO ann", "GRANT SELECT ON t TO bob"]:
+        ask(boss, s)
+    seen_bob = ask(bob, "SELECT rule, failed_rows, holds FROM pondra.checks WHERE object = 't' ORDER BY rule")
+    seen_ann = ask(ann, "SELECT rule, holds FROM pondra.checks WHERE object = 't' ORDER BY rule")
+    info["seen"] = {"bob": seen_bob, "ann": seen_ann}
+    checks["a reader of the whole table sees whether a whole-table rule holds; a reader of part of it, the rule but not that"] = \
+        norm(seen_bob) == now and isinstance(seen_ann, list) and [{"rule": r["rule"], "holds": r.get("holds")} for r in seen_ann] == [{"rule": r["rule"], "holds": None} for r in now]
+    # (what they cost: COPY of 1,000,000 rows into a table with a whole-table rule against one without; best of two each)
+    data = "".join(f"{i}\t{i % 1000000}\n" for i in range(1_000_000)).encode()
+    took = {"plain": [], "whole": []}
+    for name, rules in (("plain", ""), ("whole", ", EXPECT (sum(v) >= 0 AND max(v) < 2000000 AND count(*) > 0)")):
+        ask(boss, f"CREATE TABLE cost_{name} (id BIGINT, v BIGINT{rules})")
+    with psycopg.connect(f"host=127.0.0.1 port={pga} dbname=pondra user=boss password=boss-password-1", autocommit=True) as c:
+        for _ in range(2):
+            for name in ("plain", "whole"):
+                t0 = time.time()
+                with c.cursor().copy(f"COPY cost_{name} FROM STDIN") as cp:
+                    cp.write(data)
+                took[name].append(round(time.time() - t0, 2))
+    best = {k: min(v) for k, v in took.items()}
+    info["cost"] = took
+    cost_holds = ask(boss, "SELECT holds FROM pondra.checks WHERE object = 'cost_whole'")
+    cost_sum = ask(boss, "SELECT sum(v) AS s FROM cost_whole")
+    checks["COPY of 1,000,000 rows with a whole-table rule: its totals are right (holds True, sum as the table's) and it takes at most 1.5 times the time without (and 1 s)"] = \
+        cost_holds == [{"holds": True}] and cost_sum == [{"s": 2 * sum(range(1_000_000))}] \
+        and best["whole"] <= max(1.5 * best["plain"], best["plain"] + 1.0)
+    a.kill(); b.kill()
+    ok = all(checks.values())
+    print(json.dumps({"whole_rules": checks, "ok": ok, "cost_s": best, **({} if ok else {"info": info})}, indent=1, default=str))
     sys.exit(0 if ok else 1)
 
 
@@ -38356,7 +38675,7 @@ SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, 
         "waits": 72, "serverless": 70, "compacting": 70, "kafkas": 50, "crash": 40, "guarded": 39, "answers_big": 38, "kafka": 38,
         "served": 38, "functions": 36, "backpressure": 35, "server": 35, "copies": 32, "finals": 32, "behind": 30,
         "users": 29, "pace": 25, "found": 24, "doors": 23, "objects": 22, "tails": 21, "fence": 20, "flows": 20,
-        "load": 20, "table_checks": 20, "begin": 18, "live": 17, "refreshed": 16, "fills": 15, "secrets": 15, "history": 14, "lateral": 14,
+        "load": 20, "table_checks": 20, "whole_rules": 20, "begin": 18, "live": 17, "refreshed": 16, "fills": 15, "secrets": 15, "history": 14, "lateral": 14,
         "reader": 14, "workspace": 14, "listings": 13, "clients": 12, "publishing": 12, "clusters": 11, "columns": 11,
         "followers": 11, "measures": 11, "sessions": 11, "alter": 10, "catalogs": 10, "files": 10, "procedures": 10,
         "extensions": 9, "formats": 6, "temps": 9, "cursors": 8, "fills_big": 7, "loads": 7, "outside": 7, "pkey": 7, "recursive": 7,
@@ -38581,7 +38900,7 @@ def shard(sections, k, n):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "measure_checks", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "table_checks", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost", "formats", "every_table", "files_asked"])
+    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "measure_checks", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "table_checks", "whole_rules", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost", "formats", "every_table", "files_asked"])
     ap.add_argument("--s3", action="store_true", help="use s3://$PONDRA_BUCKET/test-… instead of a temp dir")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--runs", type=int, default=20)
@@ -38594,7 +38913,7 @@ if __name__ == "__main__":
     ap.add_argument("--shard", default="1/1", help="all: only the K-th of N shares of its sections, each about as long (CI runs them side by side)")
     A = ap.parse_args()
     try:
-        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "table_checks": table_checks, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked}[A.mode]()
+        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "table_checks": table_checks, "whole_rules": whole_rules, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked}[A.mode]()
         if result is False:
             sys.exit(1)  # (a section that answers False failed: its checks are printed above)
     except BaseException as e:  # a failure ends the run, though threads may still wait on a node (crash's producers retry for ever)
