@@ -252,6 +252,7 @@ wrap_order engine
 write engine
 writer engine
 zeros_in engine
+zones engine
 
 # extensions, built in
 ai extensions:ai

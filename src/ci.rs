@@ -5,6 +5,13 @@
 //! only the token of `ci`, which makes pull requests' databases. Test's token (`ci_test`, a user of its own) and
 //! prod's (`ci_prod`) are secrets of GitHub environments that only jobs of `main` may use: a pull request that names
 //! one is refused before it runs, and prod's reviewer is asked only for a merge's job.
+//!
+//! What the host offers is asked before anything changes (team workflow design §2 rule 5, T8): GitHub keeps
+//! environments of a private repository for Pro, Team and Enterprise, and their required reviewers for Enterprise, so
+//! on a plan without them the tokens are printed for the person to place, and what didn't take effect is named. A
+//! token is never made and then lost: whatever gh didn't take is printed once. Another host (`--host none`, or an
+//! `origin` remote elsewhere) gets no GitHub file and host-neutral words (T10). Grants and links follow each stage's
+//! `clone` (T9), and a protected stage CI applies gets APPLY there (E6).
 
 use crate::project::{maker, node, read_toml, say, server_of, Node, Toml, Where};
 use anyhow::{ensure, Context, Result};
@@ -81,19 +88,126 @@ fn workflow(version: &str, test: bool) -> String {
     y.replace("@VERSION@", version)
 }
 
-/// `pondra ci init`: sets CI up for the project, one step at a time, each line printed as its step is done. A
-/// step that fails stops here with the steps before it done, and running it again is safe: each one does what
-/// it did, or rotates what it made.
-pub async fn init(at: &Where, force: bool) -> Result<()> {
+/// `pondra ci init`'s choices: `--force`, `--host`, `--approvers`.
+pub struct Opts {
+    pub force: bool,
+    pub host: Option<String>,
+    pub approvers: Option<String>,
+}
+
+/// Where the repository is hosted, as far as CI's set-up goes: GitHub (through gh when it is signed in and names the
+/// repository), or any other host, whose CI is given the tokens in host-neutral words.
+enum Host {
+    GitHub(Option<GitHub>),
+    Other,
+}
+
+/// A GitHub repository gh reaches, and what it offers there (`offers`), asked before anything changes.
+struct GitHub {
+    repo: String,
+    envs: bool,      // environments, their secrets and branch policies (a private repository: Pro, Team, Enterprise)
+    reviewers: bool, // an environment's required reviewers (a private repository: Enterprise)
+    plan: String,    // what said so: "public", or the plan's name ("" when it couldn't be read)
+    approvers: Vec<serde_json::Value>, // prod's reviewers: the team `--approvers` names, else the person running this
+    writers: usize,  // people who can push (a self-review is prevented once there are two)
+}
+
+/// `pondra ci init`: sets CI up for the project, one step at a time, each line printed as its step is done. What the
+/// host offers is asked first; a step that fails stops here with the steps before it done, and running it again is
+/// safe: each one does what it did, or rotates what it made. A token made is never lost: one gh didn't take is printed.
+pub async fn init(at: &Where, opts: &Opts) -> Result<()> {
     let dir = Path::new(&at.project);
     ensure!(dir.join("pondra.toml").exists(), "no pondra.toml here: pondra init first");
-    write_workflow(dir, force)?;
+    let host = host(dir, opts)?;
+    match &host {
+        Host::GitHub(_) => write_workflow(dir, opts.force)?,
+        Host::Other => {
+            let test = match read_toml(dir)?.env.contains_key("test") {
+                true => "`pondra apply test` with PONDRA_TEST_TOKEN, then, once approved, ",
+                false => "once approved, ",
+            };
+            say(&format!("• no CI file written (not GitHub): a pull request's job runs `pondra apply pr-N --fresh` and `pondra diff pr-N` with PONDRA_DEV_TOKEN, and when it closes `pondra branch -d pr-N`; a merge to main runs {test}`pondra apply prod` with PONDRA_PROD_TOKEN\n"));
+        }
+    }
     protect_file(dir)?;
     let toml = read_toml(dir)?;
     let tokens = ci_users(at, &toml).await.context("the users CI signs in as weren't all made (the steps above are done)")?;
-    github(dir, &tokens).context("GitHub wasn't set up (the steps above are done: fix gh, or add the secrets by hand)")?;
-    say("next: git add .github pondra.toml && git commit -m \"Pondra CI\" && git push\n");
+    let next = if matches!(host, Host::GitHub(_)) { "git add .github pondra.toml" } else { "git add pondra.toml" };
+    match host {
+        Host::GitHub(Some(gh)) => github(dir, &gh, &tokens).context("GitHub wasn't all set up (the steps above are done, and the tokens it didn't take are printed above)")?,
+        Host::GitHub(None) => shown(&tokens, true),
+        Host::Other => shown(&tokens, false),
+    }
+    say(&format!("next: {next} && git commit -m \"Pondra CI\" && git push\n"));
     Ok(())
+}
+
+/// The host, and on GitHub what it offers, before anything changes: `--host`, else GitHub unless the `origin` remote
+/// names another host. gh signed in and naming the repository: asked what it offers (`offers`); `--approvers` that
+/// names no team is refused here, with nothing changed yet.
+fn host(dir: &Path, opts: &Opts) -> Result<Host> {
+    let github = match opts.host.as_deref() {
+        Some("github") => true,
+        Some("none") => false,
+        Some(other) => anyhow::bail!("--host {other}: github, or none for any other host"),
+        None => remote(dir).is_none_or(|url| url.contains("github")), // (github.com, or a GitHub Enterprise host)
+    };
+    if !github {
+        ensure!(opts.approvers.is_none(), "--approvers names who approves in GitHub: on another host, give your CI's own approval to prod's job");
+        return Ok(Host::Other);
+    }
+    let Some(repo) = repo_of(dir) else {
+        ensure!(opts.approvers.is_none(), "--approvers needs gh signed in to GitHub (gh auth login), naming this folder's repository");
+        return Ok(Host::GitHub(None));
+    };
+    Ok(Host::GitHub(Some(offers(dir, repo, opts.approvers.as_deref())?)))
+}
+
+/// The URL of the folder's `origin` remote, when it has one.
+fn remote(dir: &Path) -> Option<String> {
+    let out = std::process::Command::new("git").arg("-C").arg(dir).args(["remote", "get-url", "origin"]).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// What GitHub offers `repo` (read only: nothing changes). A public repository has environments and required reviewers on
+/// every plan; a private one has environments on Pro, Team and Enterprise, and required reviewers on Enterprise
+/// (GitHub's docs, "Managing environments for deployment"). A plan that can't be read is tried: what gh refuses then is
+/// named, and its tokens printed (`github`).
+fn offers(dir: &Path, repo: String, approvers: Option<&str>) -> Result<GitHub> {
+    let about = gh(dir, &["api", &format!("repos/{repo}"), "-q", r#"[(.private | tostring), .owner.type, .owner.login] | join(" ")"#], None)?;
+    let mut words = about.split_whitespace();
+    let (private, kind, owner) = (words.next() == Some("true"), words.next().unwrap_or(""), words.next().unwrap_or(""));
+    let plan = match private {
+        false => "public".to_string(),
+        true if kind == "Organization" => gh(dir, &["api", &format!("orgs/{owner}"), "-q", ".plan.name // \"\""], None).unwrap_or_default(),
+        true => {
+            let me = gh(dir, &["api", "user", "-q", r#".login + " " + (.plan.name // "")"#], None).unwrap_or_default();
+            me.split_once(' ').filter(|(login, _)| login.eq_ignore_ascii_case(owner)).map(|(_, plan)| plan.trim().to_string()).unwrap_or_default()
+        }
+    };
+    let (envs, reviewers) = match plan.to_lowercase().as_str() {
+        "public" => (true, true),
+        "free" => (false, false),
+        "pro" | "team" => (true, false),
+        _ => (true, true), // (Enterprise, or a plan gh can't read: tried, and a refusal named)
+    };
+    let approvers = match approvers {
+        Some(team) => {
+            let (org, slug) = team.split_once('/').with_context(|| format!("--approvers {team}: a team as org/team"))?;
+            let id = gh(dir, &["api", &format!("orgs/{org}/teams/{slug}"), "-q", ".id"], None).with_context(|| format!("--approvers {team}: no such team that gh can see"))?;
+            vec![json!({"type": "Team", "id": id.parse::<u64>().with_context(|| format!("team {team}'s id: {id}"))?})]
+        }
+        None => {
+            let me = gh(dir, &["api", "user", "-q", ".id"], None)?;
+            vec![json!({"type": "User", "id": me.parse::<u64>().with_context(|| format!("gh's user id: {me}"))?})]
+        }
+    };
+    // (the people who can push, from the first page: two are enough to prevent a self-review)
+    let writers = gh(dir, &["api", &format!("repos/{repo}/collaborators?per_page=100"), "-q", "[.[] | select(.permissions.push)] | length"], None)
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1);
+    Ok(GitHub { repo, envs, reviewers, plan, approvers, writers })
 }
 
 /// Step 1: .github/workflows/pondra.yml. A file that is ours already is said to be; one that differs is kept
@@ -164,26 +278,27 @@ fn key_of(line: &str) -> Option<&str> {
     line.split_once('=').map(|(key, _)| key.trim_end())
 }
 
-/// The CI tokens one `ci init` made, each for the GitHub secret of its name.
+/// The CI tokens one `ci init` made, each for the secret of its name.
 struct Tokens {
     dev: Option<String>,  // PONDRA_DEV_TOKEN: ci, on the server branches are made on (a repository secret)
     test: Option<String>, // PONDRA_TEST_TOKEN: ci_test, on test's server (the test environment's)
     prod: String,         // PONDRA_PROD_TOKEN: ci_prod, for the prod environment
 }
 
-/// Steps 3 and 4: the users CI signs in as, each with a fresh token. ci_prod applies to prod; ci may clone prod on
-/// the server branches are made on; ci_test may clone prod on test's server, and makes test. Test's user is never
-/// ci, even on the branches' server: ci's token is in every pull request's job, and the user that makes a database
-/// owns it. A server that doesn't attach prod yet (Layout B) gets no user: its notice (step 4) says what to run
-/// there, and ci_init again after that.
+/// Steps 3 and 4: the users CI signs in as, each with a fresh token. ci_prod applies to prod; ci may clone the database
+/// branches start from (`[env.dev] clone`, prod unless it says) on the server branches are made on; ci_test may clone
+/// test's base (`[env.test] clone`) on test's server, makes test, and applies to it when it is protected (E6). Test's
+/// user is never ci, even on the branches' server: ci's token is in every pull request's job, and the user that makes a
+/// database owns it. A server that doesn't attach the base yet, or attaches it from where it no longer is (a failover
+/// moved it), gets no user: its notice (step 4) says what to run there, and ci init again after that.
 async fn ci_users(at: &Where, toml: &Toml) -> Result<Tokens> {
     let prod = node(at, toml, "prod").await?;
     let prod_token = ci_user(&prod, "ci_prod").await?;
     prod.sql("GRANT APPLY ON DATABASE prod TO ci_prod").await?;
-    let mut waiting = vec![]; // (the servers that don't attach prod yet)
-    let dev = ci_on(at, toml, &prod, "dev", "ci", &mut waiting).await?;
+    let mut waiting = vec![]; // (the servers that don't attach their base as it is yet)
+    let dev = ci_on(at, toml, "dev", "ci", &mut waiting).await?;
     let test = match toml.env.contains_key("test") {
-        true => ci_on(at, toml, &prod, "test", "ci_test", &mut waiting).await?,
+        true => ci_on(at, toml, "test", "ci_test", &mut waiting).await?,
         false => None,
     };
     let mut said = vec![format!("ci_prod on {}", server_name(toml, "prod", &prod.base))];
@@ -194,25 +309,59 @@ async fn ci_users(at: &Where, toml: &Toml) -> Result<Tokens> {
         said.push(format!("ci_test on {}", server_name(toml, "test", &prod.base)));
     }
     say(&format!("✓ users: {}\n", said.join(", ")));
-    if !waiting.is_empty() {
-        link_prod(&prod, &waiting).await?;
+    for w in &waiting {
+        link(at, toml, w).await?;
     }
     Ok(Tokens { dev, test, prod: prod_token })
 }
 
-/// Makes `user` on the server `env`'s branches (or test) are made on, with CLONE on prod there, and gives back its
-/// token. A server that doesn't attach prod yet gets no user: it is named in `waiting` for step 4 (once).
-async fn ci_on(at: &Where, toml: &Toml, prod: &Node, env: &str, user: &str, waiting: &mut Vec<String>) -> Result<Option<String>> {
-    let node = maker(at, toml, env, "prod").await?;
-    if node.base != prod.base && !attaches_prod(&node).await? {
-        let server = server_name(toml, env, &prod.base);
-        if !waiting.contains(&server) {
-            waiting.push(server);
-        }
-        return Ok(None);
+/// A server that doesn't attach the database its stage clones as it is: the server's name, the base's, and where the
+/// server attaches it from now (None: not at all).
+struct Waiting {
+    server: String,
+    base: String,
+    stale: Option<String>,
+}
+
+/// The database `env`'s branches (dev) or `env` itself start from: its `clone` (T9), prod when dev names none. None for
+/// a stage made empty, which clones nothing.
+fn base_of(toml: &Toml, env: &str) -> Option<String> {
+    match env {
+        "dev" => Some(crate::project::clone_of(toml, "dev").unwrap_or_else(|| "prod".into())),
+        _ => crate::project::clone_of(toml, env),
     }
-    let token = ci_user(&node, user).await?;
-    node.sql(&format!("GRANT CLONE ON DATABASE prod TO {user}")).await?;
+}
+
+/// Makes `user` on the server `env`'s branches (or test) are made on, with CLONE on the database they start from
+/// there (T9), and APPLY on `env` when pondra.toml protects it (E6), and gives back its token. A server that doesn't
+/// attach that database, or attaches it from where it no longer is, gets no user: it is named in `waiting` for step 4.
+async fn ci_on(at: &Where, toml: &Toml, env: &str, user: &str, waiting: &mut Vec<Waiting>) -> Result<Option<String>> {
+    let base = base_of(toml, env);
+    let n = match &base {
+        Some(b) => maker(at, toml, env, b).await?,
+        None => node(at, toml, env).await?,
+    };
+    // (on another server than its base's: that server reads the base where it is, as `maker` goes)
+    if let Some(b) = base.as_ref().filter(|b| server_of(toml, env).is_some_and(|s| server_of(toml, b).as_deref() != Some(s.as_str()))) {
+        let home = node(at, toml, b).await?;
+        let (here, there) = (location(&n, b).await?, location(&home, b).await?);
+        if here.is_none() || here != there {
+            let server = server_name(toml, env, &home.base);
+            if !waiting.iter().any(|w| w.server == server && w.base == *b) {
+                waiting.push(Waiting { server, base: b.clone(), stale: here });
+            }
+            return Ok(None);
+        }
+    }
+    let token = ci_user(&n, user).await?;
+    if let Some(b) = &base {
+        n.sql(&format!("GRANT CLONE ON DATABASE {} TO {user}", crate::project::database(b))).await?;
+    }
+    // (a protected stage CI applies: APPLY there, as ci_prod's on prod, run on the stage's own database. Not there yet:
+    // CI's first apply makes it, and its maker owns it)
+    if env != "dev" && toml.env.get(env).is_some_and(|e| e.protected) && location(&n, env).await?.is_some() {
+        node(at, toml, env).await?.sql(&format!("GRANT APPLY ON DATABASE {} TO {user}", crate::project::database(env))).await?;
+    }
     Ok(Some(token))
 }
 
@@ -222,10 +371,12 @@ fn server_name(toml: &Toml, env: &str, prod_base: &str) -> String {
     server_of(toml, env).unwrap_or_else(|| prod_base.to_string())
 }
 
-/// Whether prod is attached on the server a node is on: its `pondra.databases` names it there.
-async fn attaches_prod(node: &Node) -> Result<bool> {
-    let rows = node.sql("SELECT count(*) AS n FROM pondra.databases WHERE name = 'prod'").await?;
-    Ok(rows[0]["n"].as_u64().unwrap_or(0) > 0)
+/// Where the server a node is on has database `db` from: its location in `pondra.databases` (attached or its own);
+/// None when it hasn't it. After a failover a server can attach a base from where it no longer is: the location tells
+/// them apart, which the name alone doesn't (T10).
+async fn location(node: &Node, db: &str) -> Result<Option<String>> {
+    let rows = node.sql(&format!("SELECT location FROM pondra.databases WHERE name = '{}'", crate::project::database(db))).await?;
+    Ok(rows.as_array().and_then(|r| r.first()).and_then(|r| r["location"].as_str()).map(str::to_string))
 }
 
 /// Makes `user` on `node` if it isn't there, and gives it a fresh token named `github`: the old one is dropped
@@ -240,69 +391,157 @@ async fn ci_user(node: &Node, user: &str) -> Result<String> {
     Ok(made["token"].as_str().context("CREATE TOKEN gave no token")?.to_string())
 }
 
-/// Step 4 (Layout B): for each server that doesn't attach prod yet, the statements that attach it, with a token of
-/// ci_link (CLONE on prod) that lets its branches clone prod. The token is printed here, and only here.
-async fn link_prod(prod: &Node, waiting: &[String]) -> Result<()> {
-    let token = ci_user(prod, "ci_link").await?;
-    prod.sql("GRANT CLONE ON DATABASE prod TO ci_link").await?;
-    let rows = prod.sql("SELECT location FROM pondra.databases WHERE name = 'prod'").await?;
-    let location = rows[0]["location"].as_str().context("prod's location")?;
-    let base = &prod.base; // (prod's own address: its database's URL on its server)
-    for server in waiting {
-        say(&format!(
-            "• {server} doesn't attach prod yet. Run this there with a key of prod's bucket that only reads\n  (TYPE gcs or azure for those clouds), then pondra ci init again:\n    CREATE SECRET prod_read (TYPE s3, KEY_ID '…', SECRET '…', SCOPE '{location}');\n    CREATE SECRET prod_link (TYPE pondra, TOKEN '{token}', SCOPE '{base}');\n    ATTACH '{location}' AS prod (READ_ONLY, ENDPOINT '{base}');\n  The token is shown this once.\n"
-        ));
-    }
+/// The link user of one server, on the base's server: `ci_link_` and the server's name, so each server's link is its own
+/// and rotating one touches no other (S1).
+fn link_user(server: &str) -> String {
+    let host = server.split("://").last().unwrap_or(server);
+    let slug: String = host.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    format!("ci_link_{}", slug.trim_matches('_'))
+}
+
+/// Step 4: for a server that doesn't attach its base as it is yet, the statements that attach it, with a token of
+/// that server's own link user (CLONE on the base) that lets its branches clone it. The token is printed here, and only
+/// here. prod_read carries an S3-compatible store's ENDPOINT and URL_STYLE (MinIO, Ceph), to fill in or leave out (T10).
+async fn link(at: &Where, toml: &Toml, w: &Waiting) -> Result<()> {
+    let home = node(at, toml, &w.base).await?;
+    let db = crate::project::database(&w.base);
+    let user = link_user(&w.server);
+    let token = ci_user(&home, &user).await?;
+    home.sql(&format!("GRANT CLONE ON DATABASE {db} TO {user}")).await?;
+    let location = location(&home, &w.base).await?.with_context(|| format!("{db}'s location on {}", home.base))?;
+    let base = &home.base; // (the base's own address: its database's URL on its server)
+    let (read, linked) = (format!("{db}_read"), format!("{db}_link"));
+    let first = match &w.stale {
+        None => format!("• {} doesn't attach {db} yet.", w.server),
+        Some(old) => format!("• {} attaches {db} from {old}, but {db} is at {location} now (moved?): DETACH {db} there first.", w.server),
+    };
+    let store = match location.split_once("://").map(|(scheme, _)| scheme) {
+        Some("gs") => "TYPE gcs, KEY_ID '…', SECRET '…'",
+        Some("az" | "abfs" | "abfss" | "azure") => "TYPE azure, CONNECTION_STRING '…'",
+        _ => "TYPE s3, KEY_ID '…', SECRET '…', REGION '…', ENDPOINT '…', URL_STYLE '…'",
+    };
+    say(&format!(
+        "{first} Run this there with a key of {db}'s bucket that only reads (on AWS leave ENDPOINT and URL_STYLE out; MinIO and Ceph take URL_STYLE 'path'), then pondra ci init again:\n    CREATE SECRET {read} ({store}, SCOPE '{location}');\n    CREATE SECRET {linked} (TYPE pondra, TOKEN '{token}', SCOPE '{base}');\n    ATTACH '{location}' AS {db} (READ_ONLY, ENDPOINT '{base}');\n  The token is {user}'s, for {} alone, and shown this once.\n",
+        w.server
+    ));
     Ok(())
 }
 
-/// Step 5: GitHub's secrets and environments, set through gh when gh is signed in and names this folder's repository
-/// (each value on gh's standard input). The repository's secret is ci's alone. Test's and prod's tokens are their
+/// The tokens printed for the person to place, where gh can't (shown once): on GitHub with gh missing, or for another
+/// host's CI, in words that host's CI understands.
+fn shown(tokens: &Tokens, github: bool) {
+    let mut all: Vec<String> = tokens.dev.iter().map(|t| format!("PONDRA_DEV_TOKEN={t}")).collect();
+    all.extend(tokens.test.iter().map(|t| format!("PONDRA_TEST_TOKEN={t}")));
+    all.push(format!("PONDRA_PROD_TOKEN={}", tokens.prod));
+    match github {
+        true => {
+            say(&format!("• add these to GitHub (shown once): {}\n", all.join(" ")));
+            say("  PONDRA_DEV_TOKEN as a repository secret; each other one as the secret of its environment (Settings → Environments → test, → prod), each limited to the main branch (Deployment branches and tags), prod with required reviewers\n");
+        }
+        false => {
+            say(&format!("• store these as your CI's secrets (shown once): {}\n", all.join(" ")));
+            say("  PONDRA_DEV_TOKEN for every job; PONDRA_TEST_TOKEN and PONDRA_PROD_TOKEN only for jobs of main, PONDRA_PROD_TOKEN only once a person has approved the release\n");
+        }
+    }
+}
+
+/// Step 5: GitHub's secrets and environments, set through gh (each value on gh's standard input), as far as the
+/// repository's plan offers them (`offers`). The repository's secret is ci's alone. Test's and prod's tokens are their
 /// environments' secrets, and both environments take jobs of `main` only (a deployment branch policy): a pull request
 /// runs its own head's workflow with the repository's secrets, and could otherwise name either environment. Prod's is
-/// reviewed by the person running this. Without gh, the values are printed once and the environments described.
-fn github(dir: &Path, tokens: &Tokens) -> Result<()> {
+/// reviewed by `--approvers`' team or the person running this, and once two people can push, not by whoever started
+/// the job (T11). Whatever doesn't take effect is named, and a token gh didn't take is printed once (T8).
+fn github(dir: &Path, gh_at: &GitHub, tokens: &Tokens) -> Result<()> {
+    let repo = &gh_at.repo;
+    let mut unplaced: Vec<String> = vec![]; // (NAME=value, each a token gh didn't take)
+    let mut missing: Vec<String> = vec![]; // (what didn't take effect)
+    let mut placed: Vec<String> = vec![];
+    let mut failed: Option<anyhow::Error> = None;
+    if let Some(t) = &tokens.dev {
+        match gh(dir, &["secret", "set", "PONDRA_DEV_TOKEN"], Some(t.as_str())) {
+            Ok(_) => placed.push("PONDRA_DEV_TOKEN".into()),
+            Err(e) => {
+                unplaced.push(format!("PONDRA_DEV_TOKEN={t}"));
+                failed = Some(e);
+            }
+        }
+    }
     let mut envs: Vec<(&str, &str, &str)> = vec![]; // (environment, secret, value)
     if let Some(t) = &tokens.test {
         envs.push(("test", "PONDRA_TEST_TOKEN", t.as_str()));
     }
     envs.push(("prod", "PONDRA_PROD_TOKEN", tokens.prod.as_str()));
-    let Some(repo) = repo_of(dir) else {
-        let mut shown: Vec<String> = tokens.dev.iter().map(|t| format!("PONDRA_DEV_TOKEN={t}")).collect();
-        shown.extend(envs.iter().map(|(_, name, value)| format!("{name}={value}")));
-        say(&format!("• add these to GitHub (shown once): {}\n", shown.join(" ")));
-        say("  PONDRA_DEV_TOKEN as a repository secret; each other one as the secret of its environment (Settings → Environments → test, → prod), each limited to the main branch (Deployment branches and tags), prod with required reviewers\n");
-        return Ok(());
-    };
-    if let Some(t) = &tokens.dev {
-        gh(dir, &["secret", "set", "PONDRA_DEV_TOKEN"], Some(t.as_str()))?;
-    }
-    // (prod's reviewer is the person running this: the environment's approval is theirs)
-    let me = gh(dir, &["api", "user", "-q", ".id"], None)?;
-    let reviewer: u64 = me.parse().with_context(|| format!("gh's user id: {me}"))?;
     for &(env, name, value) in &envs {
-        gh(dir, &["api", "-X", "PUT", &format!("repos/{repo}/environments/{env}"), "--input", "-"], Some(environment(env, reviewer).as_str()))?;
-        let policies = format!("repos/{repo}/environments/{env}/deployment-branch-policies");
-        let named = gh(dir, &["api", policies.as_str(), "-q", ".branch_policies[].name"], None)?;
-        if !named.lines().any(|n| n.trim() == "main") {
-            // (once: ci init again finds main named already)
-            gh(dir, &["api", "-X", "POST", policies.as_str(), "--input", "-"], Some(r#"{"name":"main","type":"branch"}"#))?;
+        if !gh_at.envs || failed.is_some() {
+            unplaced.push(format!("{name}={value}"));
+            continue;
         }
-        gh(dir, &["secret", "set", name, "--env", env], Some(value))?;
+        let reviewers = (env == "prod" && gh_at.reviewers).then_some(&gh_at.approvers[..]);
+        let set = || -> Result<()> {
+            gh(dir, &["api", "-X", "PUT", &format!("repos/{repo}/environments/{env}"), "--input", "-"], Some(environment(reviewers, gh_at.writers).as_str()))?;
+            let policies = format!("repos/{repo}/environments/{env}/deployment-branch-policies");
+            let named = gh(dir, &["api", policies.as_str(), "-q", ".branch_policies[].name"], None)?;
+            if !named.lines().any(|n| n.trim() == "main") {
+                // (once: ci init again finds main named already)
+                gh(dir, &["api", "-X", "POST", policies.as_str(), "--input", "-"], Some(r#"{"name":"main","type":"branch"}"#))?;
+            }
+            gh(dir, &["secret", "set", name, "--env", env], Some(value))?;
+            Ok(())
+        };
+        match set() {
+            Ok(()) => placed.push(format!("{name} (in {env})")),
+            Err(e) => {
+                unplaced.push(format!("{name}={value}"));
+                missing.push(format!("the {env} environment ({e:#})"));
+                failed = Some(e);
+            }
+        }
     }
-    let mut names: Vec<String> = tokens.dev.iter().map(|_| "PONDRA_DEV_TOKEN".to_string()).collect();
-    names.extend(envs.iter().map(|(env, name, _)| format!("{name} (in {env})")));
-    let shown: Vec<&str> = envs.iter().map(|(env, _, _)| *env).collect();
-    say(&format!("✓ GitHub {repo}: secrets {}; environments {}, for main only; prod reviewed by you\n", names.join(", "), shown.join(" and ")));
-    Ok(())
+    let mut name = gh_at.plan.chars();
+    let plan = name.next().map_or("this plan".to_string(), |c| format!("GitHub {}{}", c.to_uppercase(), name.as_str())); // (GitHub Free)
+    if !gh_at.envs {
+        missing.push(format!("environments: {plan} keeps them for public repositories (Pro, Team or Enterprise for a private one), so test's and prod's tokens aren't in GitHub: store each where only main's jobs read it, prod's behind an approval"));
+    } else if !gh_at.reviewers && failed.is_none() {
+        missing.push(format!("prod's required reviewers: {plan} keeps them for public repositories (Enterprise for a private one), so a merge's prod job runs without an approval in GitHub"));
+    }
+    if !placed.is_empty() {
+        // (the dev token is the repository's, for every job; an environment's for main's jobs alone)
+        let (every, main): (Vec<&String>, Vec<&String>) = placed.iter().partition(|p| !p.contains(" (in "));
+        let reviewed = match (placed.iter().any(|p| p.starts_with("PONDRA_PROD_TOKEN")) && gh_at.reviewers, gh_at.approvers.first().and_then(|a| a["type"].as_str())) {
+            (true, Some("Team")) => "; prod's job waits for your team's approval",
+            (true, _) => "; prod's job waits for your approval",
+            (false, _) => "",
+        };
+        let selfless = if !reviewed.is_empty() && gh_at.writers > 1 { ", not its own starter's" } else { "" };
+        let list = |v: &[&String]| v.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
+        let said: Vec<String> = [(list(&every), " for every job"), (list(&main), " for main's jobs only")]
+            .into_iter()
+            .filter(|(l, _)| !l.is_empty())
+            .map(|(l, w)| format!("{l}{w}"))
+            .collect();
+        say(&format!("✓ GitHub {repo}: {}{reviewed}{selfless}\n", said.join("; ")));
+    }
+    for m in &missing {
+        say(&format!("• not set up in GitHub: {m}\n"));
+    }
+    if !unplaced.is_empty() {
+        say(&format!("• not stored in GitHub (shown once): {}\n", unplaced.join(" ")));
+    }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
-/// The body that sets GitHub environment `env` up: jobs of the branches its policies name only (`main`, added after
-/// it), and for prod, `reviewer`'s approval first.
-fn environment(env: &str, reviewer: u64) -> String {
+/// The body that sets a GitHub environment up: jobs of the branches its policies name only (`main`, added after it),
+/// and for prod, `reviewers`' approval first, which whoever started the job can't give once `writers` is two or more.
+fn environment(reviewers: Option<&[serde_json::Value]>, writers: usize) -> String {
     let mut body = json!({"deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}});
-    if env == "prod" {
-        body["reviewers"] = json!([{"type": "User", "id": reviewer}]);
+    if let Some(r) = reviewers {
+        body["reviewers"] = json!(r);
+        if writers > 1 {
+            body["prevent_self_review"] = json!(true);
+        }
     }
     body.to_string()
 }
@@ -351,12 +590,16 @@ mod tests {
         assert!(test.contains("environment: test") && test.contains("secrets.PONDRA_TEST_TOKEN"), "test's token is its environment's: {test}");
         assert!(prod.contains("environment: prod") && prod.contains("secrets.PONDRA_PROD_TOKEN"), "{prod}");
         // Both environments take jobs of main only; prod's is reviewed too.
-        let (t, p): (serde_json::Value, serde_json::Value) = (serde_json::from_str(&environment("test", 42)).unwrap(), serde_json::from_str(&environment("prod", 42)).unwrap());
+        let me = [json!({"type": "User", "id": 42})];
+        let (t, p): (serde_json::Value, serde_json::Value) = (serde_json::from_str(&environment(None, 1)).unwrap(), serde_json::from_str(&environment(Some(&me), 1)).unwrap());
         for body in [&t, &p] {
             assert_eq!(body["deployment_branch_policy"], json!({"protected_branches": false, "custom_branch_policies": true}));
         }
         assert_eq!(p["reviewers"], json!([{"type": "User", "id": 42}]));
-        assert!(t.get("reviewers").is_none());
+        assert!(t.get("reviewers").is_none() && p.get("prevent_self_review").is_none(), "one writer may approve their own release");
+        // Two people who can push: whoever started prod's job can't approve it (T11).
+        let two: serde_json::Value = serde_json::from_str(&environment(Some(&me), 2)).unwrap();
+        assert_eq!(two["prevent_self_review"], json!(true));
     }
 
     #[test]
