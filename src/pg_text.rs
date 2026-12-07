@@ -327,24 +327,11 @@ fn quoted_part(cs: &[char], start: usize, s: &str) -> Result<(String, usize), St
 // the JSON functions, `pg_values.rs`'s parameters and casts) ----
 
 /// An interval in Postgres's own text (`postgres` style): `1 year 2 mons 3 days 04:05:06.000004`.
-/// A negative clock after days shows its `+`, as Postgres writes it (`-1 days +00:00:03`).
+/// A positive part after a negative one shows its `+`, as Postgres writes it (`-1 days +00:00:03`). It is the engine's
+/// (`interval_text::write`), so a cast to text writes the same.
 pub(crate) fn interval_text(months: i64, days: i64, micros: i64) -> String {
-    let unit = |n: i64, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
-    let mut parts = vec![];
-    if months / 12 != 0 {
-        parts.push(unit(months / 12, "year"));
-    }
-    if months % 12 != 0 {
-        parts.push(unit(months % 12, "mon"));
-    }
-    if days != 0 {
-        parts.push(unit(days, "day"));
-    }
-    if micros != 0 || parts.is_empty() {
-        let sign = if micros < 0 { "-" } else if days < 0 { "+" } else { "" };
-        parts.push(format!("{sign}{}", clock(micros.unsigned_abs())));
-    }
-    parts.join(" ")
+    let narrow = |v: i64| i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX }); // (an INTERVAL's months and days are i32s)
+    crate::interval_text::write(datafusion::arrow::datatypes::IntervalMonthDayNano::new(narrow(months), narrow(days), micros.saturating_mul(1000)))
 }
 
 /// A time of day as Postgres writes it: `12:34:56.789`, with no fraction for a whole second.
