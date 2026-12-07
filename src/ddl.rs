@@ -828,8 +828,13 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             let by = crate::auth::name();
             let dropped = match (lake.node.settings.get("PONDRA_SERVER_URL").map(str::to_string), &bases, &target) {
                 (Some(server), ..) => {
+                    // (the server names a database by its folder: a branch's is `{here}_{name}`, not `name`)
+                    let folder = target.as_ref().map_or(name.clone(), |t| lake_name(t));
                     let query = format!("if_exists={if_exists}&purge={purge}&by={}", url::form_urlencoded::byte_serialize(by.as_bytes()).collect::<String>());
-                    databases_call(&lake.node, &server, true, format!("/databases/{name}?{query}")).await?
+                    let answer = databases_call(&lake.node, &server, true, format!("/databases/{folder}?{query}")).await?;
+                    // (asked by its folder, a database the server doesn't have is one it didn't drop: nothing below is touched then)
+                    ensure!(target.is_none() || answer["dropped"].as_bool() == Some(true), "{name} is attached here, but the server didn't drop its folder {folder}: nothing changed");
+                    answer
                 }
                 (None, Some(_), Some(t)) if purge => {
                     delete_lake(&t.url, Some(&lake.node.reaches)).await?; // (its own objects alone: its bases' files are theirs)
@@ -998,22 +1003,34 @@ async fn databases_call(node: &crate::node_state::NodeState, server: &str, delet
 }
 
 /// `UNDROP DATABASE name` (an admin's): the database dropped under `name` beside this one, back as it was, and attached
-/// here again. On a server it asks the server (`dbserver::undrop_db`), whose folder holds them.
+/// here again. On a server it asks the server (`dbserver::undrop_db`), whose folder holds them. Refused, 42710, while a
+/// database is attached here as `name` (before the mark comes off, so the folder is still kept if it is refused).
 async fn undrop_database(lake: &Lake, name: &str, by: &crate::auth::Principal) -> Result<Value> {
     ensure!(by.scope.whole(), crate::codes::coded("42501", format!("permission denied: UNDROP DATABASE {name} needs an admin")));
     database_name(name)?;
-    let dir = match lake.node.settings.get("PONDRA_SERVER_URL").map(str::to_string) {
+    // (where its attachment, kept with it, says; else beside this one, where a branch is made)
+    let kept = crate::undrop::newest(lake, "database", name).await?;
+    let at = kept.and_then(|k| k.records.into_iter().find(|(k, _)| *k == attachment_key(name)).and_then(|(_, a)| a["dir"].as_str().map(String::from)));
+    let server = lake.node.settings.get("PONDRA_SERVER_URL").map(str::to_string);
+    let taken = lake.attached.read().unwrap().iter().any(|(n, _)| n == name) || lake.cat.get::<Attachment>(&attachment_key(name)).await?.is_some();
+    let dir = match &server {
         Some(server) => {
-            let answer = databases_call(&lake.node, &server, false, format!("/databases/{name}/undrop")).await?;
+            // (the server names it by its folder, which the kept attachment names; a server refuses a taken name itself
+            // when it can't see one here, so one attached here is refused)
+            let folder = at.as_deref().and_then(|d| d.trim_end_matches('/').rsplit('/').next()).unwrap_or(name).to_string();
+            if taken {
+                return Err(taken_name(name));
+            }
+            let answer = databases_call(&lake.node, server, false, format!("/databases/{folder}/undrop")).await?;
             full(answer["dir"].as_str().context("the server's answer names no folder")?)?
         }
         None => {
-            // (where its attachment, kept with it, says; else beside this one, where a branch is made)
-            let kept = crate::undrop::newest(lake, "database", name).await?;
-            let at = kept.and_then(|k| k.records.into_iter().find(|(k, _)| *k == attachment_key(name)).and_then(|(_, a)| a["dir"].as_str().map(String::from)));
             let dir = full(&at.unwrap_or_else(|| beside(&lake.url, name)))?;
             if crate::undrop::lake_kept(&dir, Some(&lake.node.reaches)).await?.is_none() {
                 return Err(crate::codes::coded("3D000", format!("no dropped database {name} is kept beside this one (pondra.dropped lists those that are)")));
+            }
+            if taken {
+                return Err(taken_name(name));
             }
             crate::undrop::unkeep_lake(&dir, Some(&lake.node.reaches)).await?;
             dir
@@ -1028,7 +1045,14 @@ async fn undrop_database(lake: &Lake, name: &str, by: &crate::auth::Principal) -
     if !lake.attached.read().unwrap().iter().any(|(n, _)| n == name) {
         attach(lake, name, &dir, follow, false).await?;
     }
+    crate::agent::undropped(lake, name).await?; // (an agent's branch brought back: `expire` leaves it until its next sign-in)
     Ok(j!({"database": name, "undropped": true, "dir": dir}))
+}
+
+/// The refusal for UNDROP DATABASE `name` while a database of that name is attached here (its fresh one, or one made
+/// since the drop): DROP it with PURGE first, as the one dropped without PURGE is what UNDROP brings back.
+fn taken_name(name: &str) -> anyhow::Error {
+    crate::codes::coded("42710", format!("database {name} exists: DROP DATABASE {name} PURGE first (dropped without PURGE, that one is what UNDROP brings back), then UNDROP DATABASE {name}"))
 }
 
 /// Delete a lake no process leads (a dropped database's time up, or a branch half made): its folder, or every object
