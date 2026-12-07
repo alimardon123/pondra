@@ -524,13 +524,18 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
 /// it keeps the name Spark gives it (`grouping_id()`).
 fn grouping_ids(s: &mut ast::Select) -> Result<()> {
     let ast::GroupByExpr::Expressions(by, _) = &s.group_by else { return Ok(()) };
-    let mut columns: Vec<String> = vec![];
+    let bare = |e: &Expr| matches!(e, Expr::Function(f) if crate::text::object(&f.name) == "grouping_id" && matches!(&f.args, FunctionArguments::List(l) if l.args.is_empty()));
+    let holds = |e: &Expr| crate::walk::visit_expressions(e, |x| if bare(x) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
+    if !s.projection.iter().any(|i| matches!(i, SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if holds(e))) && !s.having.as_ref().is_some_and(holds) {
+        return Ok(()); // (most grouped selects: no grouping_id() to fill)
+    }
+    let mut columns: Vec<&Expr> = vec![];
     for e in by {
         let each: Vec<&Expr> = match e {
             Expr::Cube(sets) | Expr::Rollup(sets) | Expr::GroupingSets(sets) => sets.iter().flatten().collect(),
             e => vec![e],
         };
-        for c in each.into_iter().map(Expr::to_string) {
+        for c in each {
             if !columns.contains(&c) {
                 columns.push(c);
             }
@@ -539,8 +544,12 @@ fn grouping_ids(s: &mut ast::Select) -> Result<()> {
     if columns.is_empty() {
         return Ok(());
     }
-    let bare = |e: &Expr| matches!(e, Expr::Function(f) if crate::text::object(&f.name) == "grouping_id" && matches!(&f.args, FunctionArguments::List(l) if l.args.is_empty()));
-    let holds = |e: &Expr| crate::walk::visit_expressions(e, |x| if bare(x) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
+    // (the columns as Spark wrote them, not printed and read again: Pondra's grammar has no `a DIV 2`, which the turn writes
+    // out after)
+    let mut filled = expr("grouping_id()")?;
+    if let Expr::Function(ast::Function { args: FunctionArguments::List(l), .. }) = &mut filled {
+        l.args = columns.into_iter().map(|c| FunctionArg::Unnamed(FunctionArgExpr::Expr(c.clone()))).collect();
+    }
     for item in s.projection.iter_mut() {
         if let SelectItem::UnnamedExpr(e) = item {
             if holds(e) {
@@ -548,7 +557,6 @@ fn grouping_ids(s: &mut ast::Select) -> Result<()> {
             }
         }
     }
-    let filled = expr(&format!("grouping_id({})", columns.join(", ")))?;
     let fill = |e: &mut Expr| {
         if bare(e) {
             *e = filled.clone();
@@ -941,6 +949,10 @@ mod tests {
         assert_eq!(q("SELECT decode(x, 1, 'one', NULL, 'none', 'other') AS d, decode(b, 'UTF-8') AS s FROM t"),
             "SELECT CASE WHEN (x) IS NOT DISTINCT FROM (1) THEN 'one' WHEN (x) IS NOT DISTINCT FROM (NULL) THEN 'none' ELSE 'other' END AS d, spark_decode(b, 'UTF-8') AS s FROM t");
         assert!(super::statements("SELECT grouping_id() FROM t").unwrap_err().to_string().contains("GROUP BY"));
+        // (a GROUP BY's `a DIV 2` is turned as anywhere else: it was printed and read again with Pondra's grammar, which
+        // refused DIV, 12-07)
+        assert_eq!(q("SELECT count(*) AS n FROM t GROUP BY a DIV 2"), "SELECT count(*) AS n FROM t GROUP BY CAST(pondra_truncate((a) / (2)) AS BIGINT)");
+        assert!(q("SELECT a DIV 2 AS d, grouping_id() AS g FROM t GROUP BY a DIV 2").ends_with("GROUP BY CAST(pondra_truncate((a) / (2)) AS BIGINT)"));
         assert_eq!(q("SELECT r.id FROM range(0, 10, 2, 4) AS r JOIN my.range(3) ON true"), "SELECT r.id FROM (SELECT value AS id FROM range(0, 10, 2)) AS r JOIN my.range(3) ON true");
         assert_eq!(q("SELECT a DIV 2 AS h FROM t"), "SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) AS h FROM t");
         assert_eq!(q("SELECT int(a) AS i, FLOAT('NaN') AS f, string(a / 2) AS s, decimal(a) AS d, my.int(a) AS m, int(a, b) AS n FROM t"), // (a type's name, called: a cast)
