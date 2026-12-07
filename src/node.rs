@@ -4892,6 +4892,31 @@ mod tests {
         .await
     }
 
+    /// A FAIL link refuses an INSERT … SELECT as it refuses an INSERT VALUES: 23503, its words, nothing landed; and a one-row
+    /// INSERT's parent is found by a point lookup on its key (`constraints::held_now`), a NULL key held, as by a query.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fail_link_refuses_an_insert_select_with_its_code() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO p VALUES (1)").await.unwrap();
+            run("CREATE TABLE f (id BIGINT, pid BIGINT, CONSTRAINT fail_p FOREIGN KEY (pid) REFERENCES p NOT ENFORCED ON VIOLATION FAIL)").await.unwrap();
+            for sql in ["INSERT INTO f VALUES (1, 9)", "INSERT INTO f SELECT id, pid FROM (VALUES (1, 9), (2, 1)) AS v (id, pid)"] {
+                let e = run(sql).await.unwrap_err();
+                assert_eq!(crate::codes::of(&e), "23503", "{sql}: {e:?}");
+                assert!(format!("{e:#}").contains("violates foreign key constraint \"fail_p\""), "{sql}: {e:#}");
+            }
+            run("INSERT INTO f VALUES (3, 1), (4, NULL)").await.unwrap();
+            let n = app.query("SELECT count(*) AS n FROM f", None, &node.scope).await.unwrap();
+            let n: serde_json::Value = serde_json::from_slice(&crate::answer::json(&n).unwrap()).unwrap();
+            assert_eq!(n, serde_json::json!([{"n": 2}]), "only the held and the NULL rows landed");
+            marks.abort();
+        })
+        .await
+    }
+
     /// Step 9 T4-2c: `violations` counts a key fact's broken rows once, as the node reads them: a FOREIGN KEY's orphans (a NULL
     /// key part is no orphan), MATCH FULL's partial NULLs, a view's own rows only, a self-reference, and None for the keys.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

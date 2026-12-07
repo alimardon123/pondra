@@ -28159,9 +28159,13 @@ def references():
             cp.write(text.encode())
     def txn(c, stmts):
         c.execute("BEGIN")
-        for s in stmts:
-            c.execute(s)
-        c.execute("COMMIT")
+        try:
+            for s in stmts:
+                c.execute(s)
+            c.execute("COMMIT")
+        except Exception:
+            c.execute("ROLLBACK")  # (a refused write leaves the session's transaction aborted: end it, as a client does)
+            raise
     client = fl.FlightClient(f"grpc://127.0.0.1:{fport}")
     def put(t, r):
         rows = pa.table({"id": pa.array([i for i, _ in r], pa.int64()), "pid": pa.array([p for _, p in r], pa.int64())})
@@ -28222,8 +28226,9 @@ def references():
         f_refused[name] = refusal(lambda: go("f", [(base + 3, 1), (base + 4, 9)], 0))
         f_held[name] = refusal(lambda: go("f", [(base + 5, 1)], 1))
     info["f"] = {"refused": f_refused, "held": f_held}
-    checks["a FAIL link refuses each door's orphan (23503 on Postgres, its name in the words elsewhere), a refused batch lands none of its rows, and each door's held row lands"] = \
-        all("23503" in f_refused[n] or 'violates foreign key constraint "fail_p"' in f_refused[n] for n in doors) and all(f_held[n] == "" for n in doors) and \
+    checks["a FAIL link refuses each door's orphan (23503 on Postgres, its name in the words elsewhere, Kafka's INVALID_RECORD), a refused batch lands none of its rows, and each door's held row lands"] = \
+        all("23503" in f_refused[n] or 'violates foreign key constraint "fail_p"' in f_refused[n] or (n.startswith("Kafka") and "INVALID_RECORD" in f_refused[n]) for n in doors) \
+        and all(f_held[n] == "" for n in doors) and \
         sorted(r["id"] for r in q("SELECT id FROM f")) == sorted(100 * (k + 1) + 5 for k in range(doors_n))
     # a NULL key passes all three links: no count, kept, not refused
     before_null = (counts("c"), counts("d"), counts("f"))

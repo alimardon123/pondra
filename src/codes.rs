@@ -499,6 +499,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("is not a variable which can be viewed with 'show'") => "42704",                // undefined_object (Postgres: unrecognized configuration parameter)
         _ if has("is a session's:") => "55000",                                                 // (a SET, BEGIN or TEMP table sent with no session: send x-pondra-session)
         _ if has("violates check constraint") => "23514",                                       // check_violation
+        _ if has("violates foreign key constraint") => "23503",                                 // foreign_key_violation (a link's FAIL, carried in words: an INSERT … SELECT's)
         _ if has("is not null, and a row gives it no value") || has("violates not-null") || has("has null but schema specifies non-nullable") || has("declared as non-nullable but contains null") => "23502", // not_null_violation (a page's INSERT and UPDATE: DataFusion's and Arrow's words)
         _ if has("duplicate key") => "23505",                                                   // unique_violation
         _ if has("permission denied") || has("may not ") && (has("this user") || has("this token")) => "42501", // insufficient_privilege
