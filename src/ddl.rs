@@ -584,6 +584,9 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             }
             let mut meant = None; // (what it and its columns mean, put on the new one: `about.rs`)
             if is_materialized(lake, &here).await? {
+                if let Ddl::CreateMaterialized { sql, options, .. } = &*then {
+                    crate::explain_view::plans(lake, &here, sql, options, &by.scope).await?; // (a query that can't be kept is refused while the view it would replace stands)
+                }
                 meant = crate::about::before_replace(lake, &here).await?;
                 drop_view(lake, &name, true, Removal::Replaced).await?; // (refused, saying so, while another view follows it; replaced, not kept)
             }
@@ -707,24 +710,20 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                     false => crate::codes::coded("42P07", format!("{name} is a view: CREATE OR REPLACE MATERIALIZED VIEW {name} replaces it")),
                 });
             }
-            let outside = crate::ext_names::names(&sql);
-            if let [topic] = &outside[..] {
-                if crate::ext_names::spec(topic).is_some_and(|s| s.format == "kafka") {
-                    crate::feeds::create(lake, &name, &sql, topic, &options).await?; // (a topic's records, as they arrive)
-                    crate::views::forget(lake);
-                    let made = match crate::facts::materialized(lake, &name, facts).await {
-                        Ok(()) => crate::about::said_on(lake, &name, said).await,
-                        Err(e) => Err(e),
-                    };
-                    if let Err(e) = made {
-                        drop_view(lake, &name, true, Removal::Replaced).await?; // (refused: nothing made, so nothing kept)
-                        return Err(e);
-                    }
-                    return Ok(j!({"view": name, "feed": true}));
+            if let Some(topic) = crate::views::topic(&sql) {
+                crate::feeds::create(lake, &name, &sql, &topic, &options).await?; // (a topic's records, as they arrive)
+                crate::views::forget(lake);
+                let made = match crate::facts::materialized(lake, &name, facts).await {
+                    Ok(()) => crate::about::said_on(lake, &name, said).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = made {
+                    drop_view(lake, &name, true, Removal::Replaced).await?; // (refused: nothing made, so nothing kept)
+                    return Err(e);
                 }
+                return Ok(j!({"view": name, "feed": true}));
             }
-            ensure!(!crate::seq::calls(&sql), "a materialized view can't call nextval or setval: its rows are worked out again as its tables change, and would be numbered again (number the rows where they are written: an identity column, or DEFAULT nextval('s'))");
-            ensure!(outside.is_empty(), "a materialized view follows the rows its tables take in, and files outside the lake take none: read them into a table (CREATE TABLE … AS, INSERT … SELECT) and follow that, or make a stored view (CREATE VIEW)");
+            crate::views::followable(&sql)?;
             crate::facts::measures_checked(lake, &sql).await?; // (a view with measures: its shape, and each join onto a key, as a view's: ADR-065 §3)
             crate::views::create(lake, &name, &sql, crate::views::options(&options)?, &by.scope).await?;
             let unwritten = match text {
