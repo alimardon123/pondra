@@ -3119,7 +3119,7 @@ def kafka():
     assert p.flush(30) == 0
     checks["Debezium's own encodings: a Decimal's bytes, ms and µs times, BYTEA's base64, as the source has them"] = \
         sql_("SELECT id, balance::VARCHAR AS balance, num::VARCHAR AS num, ts3::VARCHAR AS ts3, t::VARCHAR AS t, t3::VARCHAR AS t3, encode(b, 'hex') AS b FROM kinds") == \
-        [{"id": 1, "balance": "-3.25", "num": "123.4567", "ts3": "2026-09-01T10:00:00.123", "t": "12:34:56.789012", "t3": "12:34:56.789", "b": "00ff10"}]
+        [{"id": 1, "balance": "-3.25", "num": "123.4567", "ts3": "2026-09-01 10:00:00.123", "t": "12:34:56.789012", "t3": "12:34:56.789", "b": "00ff10"}]
     # A scale past 76 is refused as INVALID_RECORD, and the node stays up: a scale of -2^40 once asked for a terabyte
     # of zeros and aborted it (11-06 audit H1). A Decimal sent as a JSON number (JsonConverter's decimal.format=NUMERIC)
     # loads as sent, as it did before Debezium's encodings were read (11-06 audit M3).
@@ -4836,6 +4836,7 @@ def scale():
         "shuffles (GROUP BY, joins, windows) = one node": all(same for same, *_ in shuffles.values()) and sum(sh for _, sh, *_ in shuffles.values()) >= 10,
         "outer, semi and anti joins, subqueries, CTEs and unions run across the nodes": sum(sp for _, _, sp, _ in list(shuffles.values())[14:23]) >= 9,
         "tables that share a key meet where they are, by its ranges": sum(r for *_, r in list(shuffles.values())[23:29]) >= 4,
+        "a union of groups shuffled and their total worked out whole runs across the nodes": shuffles["a union of groups and their total"][1] == 1,
         "Delta and Iceberg readers see sealed files": all(v == n_rows for v in theirs.values()),
     }
     # (step 5 I3-d: a published table's partition_by changes; its readers read the files of both specs, each under its own)
@@ -5753,6 +5754,8 @@ def shuffle_checks(port):
         # (a window over whole partitions is answered as a GROUP BY joined back, `frugal.rs`: spread as on one node)
         "window, whole partitions": "SELECT k, id, v - avg(v) OVER (PARTITION BY k) AS d, count(*) OVER (PARTITION BY k) AS c FROM a WHERE k < 4 ORDER BY k, id",
         "window, OVER () on every row": "SELECT max(v + c) AS m, count(*) AS n FROM (SELECT v, count(*) OVER () AS c FROM a)",
+        # (a rollup: groups shuffled by key beside their total, which every node works out whole and one keeps)
+        "a union of groups and their total": "SELECT k % 100 AS g, count(*) AS n FROM a GROUP BY k % 100 UNION ALL SELECT NULL, count(*) FROM a",
     }
     out = {}
     for name, s in queries.items():
@@ -9545,7 +9548,10 @@ def hot_under_line():
     kind `free`). On 12-01 it held none over 4 runs (resident 148-163 MB), and 769-782 MB over 2 runs of a build without the
     purge (resident 910-912 MB), which jemalloc's own decay gives back over ten seconds. Before the watch went on purging
     for a second after the stopped request left (`oom::SETTLE`), 2 of 3 runs held 606 MB (resident 769 MB): its tasks' last
-    drops freed it after the watch's last look, and the node, idle, didn't look again for 2 s.
+    drops freed it after the watch's last look, and the node, idle, didn't look again for 2 s. And before a stop started
+    those purges itself (12-06), 16 of 308 CI runs held 273-634 MB: the stopped query's tasks had all ended before the
+    watch's next look, which read the node under its line on the pages they freed, so nothing kept it purging (traced on
+    CI: 815 MB of free pages, then the watch idle for 30 s).
     The peak was held to 1.1 × the line (1,126 MB) until 12-01, which runner timing pushed over: past a stop the node grows
     on by what the stopped query's step already in its poll builds, which no stop can cut short. `array_agg`'s steps here
     run 50-400 ms a poll (traced 12-01), and wherever in them the watch stopped it the peak landed up to 112 MB past the
@@ -9953,6 +9959,25 @@ def history():
         checks["HTTP: door, user, node, session, outcome, time and rows"] = (h.get("door"), h.get("outcome"), h.get("rows"), h.get("node"), h.get("class")) == ("http", "ok", 1, f"127.0.0.1:{A.port}", "read") \
             and str(h.get("session", "")).endswith("tab-0001") and h.get("ms") is not None and h.get("plan") is None and len(http) == 1
         checks["Postgres: its door, its rows"] = [(r["door"], r["outcome"], r["rows"]) for r in pgr] == [("postgres", "ok", 3)]
+        # A COPY FROM STDIN is a statement (step 10 piece 6, `audit::Held`): its row as it ends; past its statement_timeout,
+        # stopped as its rows come (57014), as Postgres stops one, and written failed
+        with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as pg:
+            with pg.cursor().copy("COPY t FROM STDIN") as cp:
+                cp.write_row((-1, "copied"))
+            pg.execute("SET statement_timeout = '1s'")
+            try:
+                with pg.cursor().copy("COPY t (k) FROM STDIN") as cp:
+                    cp.write_row((-2,))
+                    time.sleep(1.5)
+                    cp.write_row((-3,))
+                timed = None
+            except psycopg.Error as e:
+                timed = e.sqlstate
+        copied, timed_out = until("COPY t FROM STDIN"), until("COPY t (k) FROM STDIN")
+        seen.update(copied=copied, timed_out=timed_out, timed=timed)
+        checks["a COPY FROM STDIN is a statement: its row (postgres, write, ok); past its statement_timeout stopped (57014), written failed"] = \
+            [(r["door"], r["class"], r["outcome"]) for r in copied] == [("postgres", "write", "ok")] and timed == "57014" \
+            and [(r["outcome"], "statement timeout" in (r["error"] or "")) for r in timed_out] == [("failed", True)] and q("SELECT count(*) AS n FROM t WHERE k < 0")[0]["n"] == 1
         checks["a failed statement: failed, with its error"] = [(r["outcome"], "nope" in (r["error"] or "")) for r in failed] == [("failed", True)]
         try:  # (a client that stops waiting: its statement is dropped on the node, and kept as stopped)
             urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{A.port}/sql", b"SELECT sum(value) AS s FROM range(0, 4000000000) -- h-stopped", method="POST"), timeout=0.5)
@@ -15736,10 +15761,12 @@ def guarded():
             return f"ERROR {e}"
     said["COPY, granted"], said["COPY, not granted"] = copy_rows("orders"), copy_rows("hr")
     # (a Kafka client sends no rows for a topic that isn't there for it, so Kafka's line for hr is carol's refused orders)
-    loads = {(f"INSERT INTO {t} (rows through {door})", outcome) for door in ("Flight DoPut", "Kafka produce", "COPY FROM STDIN")
-             for t, outcome in (("orders", "ok"), ("hr", "refused")) if (door, t) != ("Kafka produce", "hr")}
+    # (a COPY is a statement: its line is its own text)
+    loads = {(f"INSERT INTO {t} (rows through {door})", outcome) for door in ("Flight DoPut", "Kafka produce")
+             for t, outcome in (("orders", "ok"), ("hr", "refused")) if (door, t) != ("Kafka produce", "hr")} \
+        | {("COPY orders FROM STDIN", "ok"), ("COPY hr FROM STDIN", "refused")}
     def loads_audited():
-        got = ask(P, "SELECT \"user\", statement, outcome FROM pondra.audit WHERE statement LIKE '%rows through%' ORDER BY at", auth=boss)
+        got = ask(P, "SELECT \"user\", statement, outcome FROM pondra.audit WHERE statement LIKE '%rows through%' OR statement LIKE 'COPY %' ORDER BY at", auth=boss)
         return {(r["statement"], r["outcome"]) for r in got if r["user"] == "bob"} if isinstance(got, list) else set()
     checks["a load through Flight's DoPut, Kafka's produce or COPY FROM STDIN is in the audit log as its user's, and a refused one always"] = \
         until(lambda: loads <= loads_audited(), True, 15) and said["COPY, granted"] == "ok" and "no table hr" in said["COPY, not granted"]
@@ -21550,7 +21577,7 @@ def objects():
     info["replaced"] = [replaced, new_one]
     checks["materialized views: IF NOT EXISTS, OR REPLACE (its rows there when it answers, a new one's too), refused while another follows"] = same == [{"n": 2, "s": 40}] \
         and replaced == [{"s": 80}] and new_one == [{"region": "eu", "n": 2}, {"region": "us", "n": 1}] \
-        and q("SELECT sum(amount) AS s FROM eu") == [{"s": 80}] and followed[0] == 500 and "follow" in str(followed[2])
+        and q("SELECT sum(amount) AS s FROM eu") == [{"s": 80}] and list(followed[:2]) == [409, "2BP01"] and "follow" in str(followed[2])
     q("CREATE FUNCTION twice(x BIGINT) RETURNS BIGINT RETURN x * 2")
     q("CREATE FUNCTION IF NOT EXISTS twice(x BIGINT) RETURNS BIGINT RETURN x * 3")
     q("CREATE TASK tick SCHEDULE '1 hour' AS SELECT 1")
@@ -34415,7 +34442,8 @@ def duckdb_forms():
         if isinstance(v, bool) or v is None or isinstance(v, str):
             return v
         if isinstance(v, (int, float, decimal.Decimal)):
-            return round(float(v), 6)
+            f = float(v)
+            return "NaN" if f != f else round(f, 6)  # (a NaN is never equal to itself, so two rows of one would never match)
         if type(v).__name__ == "MonthDayNano":  # (an interval as DuckDB's Python gives one: a month as 30 days)
             return str(datetime.timedelta(days=v.months * 30 + v.days, microseconds=v.nanoseconds // 1000))
         if isinstance(v, (list, tuple)):
