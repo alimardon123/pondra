@@ -132,7 +132,7 @@ Each capability carries its own version (`pondra:log/log@1.0.0`, `pondra:clock/c
 later releases add new capabilities beside these and never take one away, so a file built for 1.0 keeps
 loading; before 1.0 a release may change one, and its notes say so. A file built for a later Pondra
 that needs a capability this one lacks is refused at `INSTALL`, naming it and this Pondra's version:
-`hello (hello-0.2.wasm) needs pondra:secret/secret@1.0.0, which Pondra 1.0.0 doesn't offer …`. What every 1.x
+`hello (hello-0.2.wasm) needs pondra:http/http@2.0.0, which Pondra 1.0.0 doesn't offer …`. What every 1.x
 keeps, and how long a part it deprecates lasts, is the [extension contract](https://github.com/alimardon123/pondra/blob/main/docs/extension-contract.md).
 
 ## Requests
@@ -188,6 +188,41 @@ RESET h3.resolution;          -- its default again (or SET h3.resolution = DEFAU
 
 Every call of one query reads the values its session had as the query was planned, and a query of a
 session that set one runs on the node the session is on.
+
+## Secrets
+
+An extension that signs in to a service reads the key from one of the lake's secrets, which the admin
+lends it by name. Name each secret it reads, and read it with `secret`:
+
+```rust
+Extension::new("maps", "0.1")
+    .network(["api.maps.example"])
+    .secret("maps_key")
+    .scalar("place", |code: String| -> Result<String, String> {
+        let key = pondra_extension::secret("maps_key")?.into_iter().find(|(k, _)| k == "token").map(|(_, v)| v);
+        let r = pondra_extension::fetch(&pondra_extension::Request {
+            method: "GET".into(),
+            url: format!("https://api.maps.example/places/{code}"),
+            headers: vec![("authorization".into(), format!("Bearer {}", key.unwrap_or_default()))],
+            body: vec![],
+        }).map_err(|e| format!("{e:?}"))?;
+        Ok(String::from_utf8_lossy(&r.body).into_owned())
+    })
+```
+
+```sql norun
+CREATE SECRET maps_key (TYPE generic, TOKEN '…');
+INSTALL maps FROM '/path/maps-0.1.wasm' WITH (network = 'api.maps.example', secrets = 'maps_key');
+SHOW EXTENSIONS;   -- its secrets column says maps_key
+```
+
+An extension that names a secret its `INSTALL` doesn't lend is refused, and the refusal names every
+grant it needs in one `WITH`: what an extension reads, it can send to any host it reaches, so lend a
+secret only to an extension you trust with it. `secret` answers the secret's fields by their names
+(`token`, `key_id`, `secret`, …, and `type`) as the lake keeps them when the query is planned, so a
+secret made again is read by the next query, and a dropped one answers why not. A grant lends the lake's
+secret of that name, never a session's temporary one, and whoever calls the extension's functions needs
+no right on the secret: its value goes to the extension, not to them.
 
 ## Kinds of object and statements
 
