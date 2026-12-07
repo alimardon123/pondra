@@ -27694,9 +27694,9 @@ def table_checks():
     leaves the row out and keeps it in pondra.rejects, naming the check, why, and the run that brought it; `EXPECT (…)` keeps
     the row and counts it. Both are counted in pondra.checks, committed with the rows: an INSERT over HTTP and Postgres, a
     COPY, an /append, Flight's DoPut, Kafka, a bulk INSERT … SELECT (its files), a transaction's COMMIT (a ROLLBACK's rows
-    are counted nowhere). Checks given no name are named as Postgres names them, and SHOW CREATE TABLE gives them back. An
-    ALTER adds one, saying in a notice how many rows already there break it, and drops one. A reader of part of the table
-    sees no counts and no rejects. And what they cost: a COPY of 1,000,000 rows into a table with one EXPECT and one DROP
+    are counted nowhere) and a streaming task's run. Checks given no name are named as Postgres names them, and SHOW
+    CREATE TABLE gives them back. An ALTER adds one, saying in a notice how many rows already there break it, and drops
+    one. A reader of part of the table sees no counts and no rejects. And what they cost: a COPY of 1,000,000 rows into a table with one EXPECT and one DROP
     ROW, against one without."""
     import base64, psycopg, pyarrow as pa, pyarrow.flight as fl, confluent_kafka as ck
     lake = new_lake()
@@ -27832,6 +27832,19 @@ def table_checks():
     checks["…a name taken is refused (42710); DROP CONSTRAINT of DROP ROW: a row it would leave out is written; dropped again, 42704"] = \
         info["taken"] == "42710" and info["drop"] is None and info["missing"] == "42704" and q("SELECT amount FROM t WHERE id = 1502") == [{"amount": -1}] \
         and [r["rule"] for r in after] == ["small", "t_amount_check", "t_amount_expect"]
+    # A streaming task's rows meet its target's checks as a door's do (step 9: pipelines too): DROP ROW leaves one out into
+    # pondra.rejects, EXPECT counts one, and a whole-table rule's totals follow its rows
+    q("CREATE TABLE task_src (id BIGINT, amount BIGINT, customer VARCHAR)")
+    q("CREATE TABLE task_out (id BIGINT, amount BIGINT, customer VARCHAR, CONSTRAINT has_customer CHECK (customer IS NOT NULL) ON VIOLATION DROP ROW, CONSTRAINT big EXPECT (amount < 10000), CONSTRAINT balanced EXPECT (sum(amount) >= 0))")
+    info["task_made"] = call(port, "POST", "/tasks/feed_out", json.dumps({"source": "task_src", "target": "task_out", "sql": "SELECT id, amount, customer FROM task_src"}).encode())
+    q("INSERT INTO task_src VALUES (1, 50, 'a'), (2, 20000, 'b'), (3, 70, NULL), (4, -30000, 'c')")
+    info["task_rows"] = until(lambda: q("SELECT id FROM task_out ORDER BY id"), [{"id": 1}, {"id": 2}, {"id": 4}], 30)
+    info["task_checks"] = q("SELECT rule, on_violation, failed_rows, holds FROM pondra.checks WHERE object = 'task_out' ORDER BY rule")
+    info["task_rejects"] = q("SELECT rule, row, run FROM pondra.rejects WHERE object = 'task_out'")
+    checks["a streaming task's rows meet its target's checks as a door's do: DROP ROW leaves one out into pondra.rejects, EXPECT counts one, a whole-table rule's totals follow (step 9: pipelines too)"] = \
+        info["task_rows"] == [{"id": 1}, {"id": 2}, {"id": 4}] \
+        and [(r["rule"], r["on_violation"], r.get("failed_rows"), r.get("holds")) for r in info["task_checks"]] == [("balanced", "keep", None, False), ("big", "keep", 1, None), ("has_customer", "drop", 1, None)] \
+        and [(r["rule"], json.loads(r["row"])["id"], r["run"]) for r in info["task_rejects"]] == [("has_customer", 3, "task:feed_out")]
     # (rights: a reader of the whole table sees the counts and the rows left out; a reader of part of it, neither)
     basic = lambda u, p: "Basic " + base64.b64encode(f"{u}:{p}".encode()).decode()
     boss, ann, bob = basic("boss", "boss-password-1"), basic("ann", "ann-password-1"), basic("bob", "bob-password-1")
