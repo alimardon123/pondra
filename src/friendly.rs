@@ -839,16 +839,22 @@ fn positional_join(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
 }
 
 /// DuckDB's `LIMIT 25%` (and `LIMIT 25 PERCENT`), a share of the rows, as `LIMIT pondra_limit_percent(25)`, which
-/// `limit_percent_of` makes the query's share. A share is from 0% to 100% (22003 past it, as DuckDB); `LIMIT 25 % 7` is a
-/// remainder, as it was.
+/// `limit_percent_of` makes the query's share. A share is from 0% to 100% (22003 past it, as DuckDB); a `%` with an
+/// operand after it (`LIMIT 25 % 7`, `% -3`, `% $1`) is a remainder, as it was.
 fn limit_percent(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
     let mut edits = Vec::new();
     for i in (0..t.toks.len()).filter(|&i| t.word(i, Keyword::LIMIT)) {
         let n = t.next(i);
         let Some(Token::Number(share, _)) = t.toks.get(n) else { continue };
         let after = t.next(n);
-        let remainder = matches!(t.toks.get(t.next(after)), Some(Token::Number(..) | Token::LParen));
-        if (t.toks.get(after) == Some(&Token::Mod) && !remainder) || t.word(after, Keyword::PERCENT) {
+        // (`%` is a share only where the LIMIT ends after it, as DuckDB reads it: `LIMIT 25 % 7`, `% -3`, `% $1`,
+        // `% (3)` and `% abs(x)` are remainders)
+        let ends = match t.toks.get(t.next(after)) {
+            None | Some(Token::EOF | Token::SemiColon | Token::RParen) => true,
+            Some(Token::Word(w)) => w.quote_style.is_none() && matches!(w.keyword, Keyword::OFFSET | Keyword::UNION | Keyword::EXCEPT | Keyword::INTERSECT | Keyword::FETCH | Keyword::FOR),
+            _ => false,
+        };
+        if (t.toks.get(after) == Some(&Token::Mod) && ends) || t.word(after, Keyword::PERCENT) {
             ensure!(share.parse::<f64>().is_ok_and(|p| (0.0..=100.0).contains(&p)), crate::codes::coded("22003", format!("LIMIT {share}%: a share of the rows is from 0% to 100%")));
             edits.push((t.start[n], t.end(after), format!("pondra_limit_percent({share})")));
         }
@@ -4359,6 +4365,12 @@ mod tests {
         assert_eq!(crate::codes::of(&text("SELECT id FROM t LIMIT 150%").unwrap_err()), "22003");
         assert_eq!(text("SELECT id % 3 FROM t LIMIT 2").unwrap(), "SELECT id % 3 FROM t LIMIT 2");
         assert_eq!(text("SELECT id FROM t LIMIT 25 % 7").unwrap(), "SELECT id FROM t LIMIT 25 % 7"); // (a remainder)
+        for q in ["SELECT id FROM t LIMIT 10 % -3", "SELECT id FROM t LIMIT 10 % $1", "SELECT id FROM t LIMIT 10 % +3", "SELECT id FROM t LIMIT 10 % abs(-3)", "SELECT id FROM t LIMIT 10 % '3'"] {
+            assert_eq!(text(q).unwrap(), q); // (remainders too)
+        }
+        assert_eq!(text("SELECT * FROM (SELECT id FROM t LIMIT 10%) s").unwrap(), "SELECT * FROM (SELECT id FROM t LIMIT pondra_limit_percent(10)) s");
+        assert_eq!(text("SELECT id FROM t LIMIT 10% UNION ALL SELECT 1").unwrap(), "SELECT id FROM t LIMIT pondra_limit_percent(10) UNION ALL SELECT 1");
+        assert_eq!(text("SELECT id FROM t LIMIT 10%;").unwrap(), "SELECT id FROM t LIMIT pondra_limit_percent(10);");
         assert_eq!(text("SELECT * FROM t TABLESAMPLE (10 PERCENT) LIMIT 3").unwrap(), "SELECT * FROM t TABLESAMPLE (10 PERCENT) LIMIT 3");
         let shared = |sql: &str| -> Result<String> {
             let mut q = query(sql)?;

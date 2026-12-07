@@ -193,8 +193,15 @@ impl Dialect for Spark {
         parser.next_token();
         Some(parser.parse_function(ast::ObjectName::from(vec![ast::Ident::new("exists")])))
     }
-    fn parse_infix(&self, parser: &mut Parser, expr: &Expr, precedence: u8) -> Option<std::result::Result<Expr, datafusion::sql::sqlparser::parser::ParserError>> {
-        SparkSqlDialect.parse_infix(parser, expr, precedence)
+    /// Spark's `DIV`, which binds as `*` does: sqlparser's Spark reads all that follows it as its right side, `x DIV 2 > 0`
+    /// as `x DIV (2 > 0)`.
+    fn parse_infix(&self, parser: &mut Parser, expr: &Expr, _: u8) -> Option<std::result::Result<Expr, datafusion::sql::sqlparser::parser::ParserError>> {
+        use datafusion::sql::sqlparser::{dialect::Precedence, keywords::Keyword};
+        if !parser.parse_keyword(Keyword::DIV) {
+            return None;
+        }
+        let right = parser.parse_subexpr(self.prec_value(Precedence::MulDivModOp));
+        Some(right.map(|right| Expr::BinaryOp { left: Box::new(expr.clone()), op: BinaryOperator::MyIntegerDivide, right: Box::new(right) }))
     }
 }
 
@@ -943,6 +950,10 @@ mod tests {
         assert!(super::statements("SELECT grouping_id() FROM t").unwrap_err().to_string().contains("GROUP BY"));
         assert_eq!(q("SELECT r.id FROM range(0, 10, 2, 4) AS r JOIN my.range(3) ON true"), "SELECT r.id FROM (SELECT value AS id FROM range(0, 10, 2)) AS r JOIN my.range(3) ON true");
         assert_eq!(q("SELECT a DIV 2 AS h FROM t"), "SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) AS h FROM t");
+        assert_eq!(q("SELECT a DIV 2 > 0 AS h FROM t"), "SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) > 0 AS h FROM t"); // (DIV binds as `*`)
+        for sql in ["SELECT a DIV 2 * 3 AS h FROM t", "SELECT 1 + a DIV 2 AS h FROM t"] {
+            assert!(q(sql).contains("pondra_truncate((a) / (2))"), "{sql}: {}", q(sql)); // (`(a DIV 2) * 3`, `1 + (a DIV 2)`)
+        }
         assert_eq!(q("SELECT int(a) AS i, FLOAT('NaN') AS f, string(a / 2) AS s, decimal(a) AS d, my.int(a) AS m, int(a, b) AS n FROM t"), // (a type's name, called: a cast)
             "SELECT CAST(pondra_truncate(a) AS INT) AS i, CAST('NaN' AS FLOAT) AS f, CAST(spark_divide(a, 2) AS VARCHAR) AS s, CAST(a AS DECIMAL(10,0)) AS d, my.int(a) AS m, int(a, b) AS n FROM t");
         // (a DECIMAL and a DOUBLE Spark gives one type widen to a DOUBLE: a VALUES column, an array's, a map's keys or values, if's)
