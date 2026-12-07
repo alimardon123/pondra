@@ -163,6 +163,7 @@ PROCESS = {
     "extension.rs:PARTS": "extensions' parts loaded in this process, by their file's SHA-256: a part holds no lake's state and its file never changes under its hash, so one serves every node",
     "extension.rs:TURNS": "the extension calls running in this process, against one a core: the cores are the machine's, so every node in a process shares one count (each call gives its turn back as it ends)",
     "wasm.rs:ENGINE": "Wasmtime's engine, the process's compiler: compiled code is shared by every node in a process, and holds no node's state",
+    "http.rs:RUNTIME": "the runtime extensions' requests wait on (`http@1`): two threads that only wait on the network, for every node's calls in a process; a request carries its node's grants and limits with it, so the runtime holds no node's state",
     "store.rs:DISKS": "the window sorts' spill disks (`window_sorts`, invariant 423), one for each merge fan-in (PONDRA_SPILL_FAN_IN, else of the node's memory for queries: 4 to 64, so at most 61), made once: the disk is the machine's, as ledger.rs's ROOM says, and holds no node's state",
     "functions.rs:FUNCTIONS": "Spark's functions, made against a session with nothing of a lake",
     "registry.rs:REGISTRY": "the build's extensions, registered once from `crate::built_in` and never changed after: the same for every node, and no section holds a node's state",

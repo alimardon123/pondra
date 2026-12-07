@@ -23855,7 +23855,8 @@ def extensions():
     by the variable's name, and runs none another node installed. A record a raw request built, and a file swapped under its
     hash, are refused. An installed extension adds a kind of object and statements (step 15-5's gate): listed on every node,
     its objects kept once they fit the kind's schema, its SQL run as the caller, an admin's, not inside a transaction, and
-    its UNINSTALL refused while its objects remain."""
+    its UNINSTALL refused while its objects remain. A part that reaches hosts is installed only when its INSTALL grants each
+    (step 15-4), and its requests reach only those, over HTTPS, at public addresses."""
     fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tests/fixtures/extensions/words-0.1.wasm")
     lake, owner_key = new_lake(), uuid.uuid4().hex
     cache = tempfile.mkdtemp(prefix="pondra-ext-cache-")
@@ -23919,9 +23920,22 @@ def extensions():
         print(f"extensions: a query beside {len(spun)} runaway ones answered in {took:.2f} s; they all ended in {time.time() - started:.1f} s", file=sys.stderr)
         # E5: a part may use the node's log and the clock, and nothing else this Pondra doesn't offer
         fixtures = os.path.dirname(fixture)
-        e = refused(f"INSTALL later FROM '{fixtures}/needs-http.wasm'")
+        e = refused(f"INSTALL later FROM '{fixtures}/needs-secret.wasm'")
         checks["a file that needs a capability this Pondra doesn't offer is refused at INSTALL, naming it and the import (0A000)"] = \
-            "0A000" in e and "later (needs-http.wasm) needs pondra:http/http@1.0.0, which Pondra " in e and " doesn't offer" in e
+            "0A000" in e and "later (needs-secret.wasm) needs pondra:secret/secret@1.0.0, which Pondra " in e and " doesn't offer" in e
+        # Step 15-4: a part that reaches hosts (`pondra:http`) is installed only when its INSTALL grants each it names, and its
+        # requests reach only the hosts granted, over HTTPS, at public addresses (none of these asks leaves this machine)
+        e = refused(f"INSTALL fetched FROM '{fixtures}/fetched-0.1.wasm'")
+        checks["a part that reaches a host is refused at INSTALL until it is granted, naming the WITH to write (42501)"] = \
+            "42501" in e and "fetched (fetched-0.1.wasm) reaches example.com" in e and "WITH (network = 'example.com')" in e
+        q(f"INSTALL fetched FROM '{fixtures}/fetched-0.1.wasm' WITH (network = 'example.com, 127.0.0.1:{A.port}')")
+        shown = {r["name"]: r for r in q("SHOW EXTENSIONS")}
+        checks["SHOW EXTENSIONS says the hosts an extension was granted"] = shown.get("fetched", {}).get("network") == f"example.com, 127.0.0.1:{A.port}"
+        said = lambda url, i=0: (q(f"SELECT fetched('{url}') AS r", i) or [{}])[0].get("r") or ""
+        checks["an extension's requests go over https:// only, to a public address, to a host granted, on every node"] = \
+            "https:// only" in said("http://example.com/") and "isn't a public address" in said(f"https://127.0.0.1:{A.port}/stats") and \
+            all(said("https://example.org/", i).startswith(f"error: not granted: fetched may reach example.com, 127.0.0.1:{A.port}, not example.org") for i in range(3))
+        q("UNINSTALL fetched")
         # Step 15-5, its gate: an extension built outside the node (tests/extensions/widgets) adds a kind of object and
         # statements. Any node reads its statements; the leader keeps its objects once their definition fits the kind's
         # schema; the SQL it answers with runs as its caller.
