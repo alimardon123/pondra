@@ -221,7 +221,6 @@ impl Hot {
             s.need.retain(|k, _| !replaced.contains(base(k)));
         }
         // (held as its path, or as `path#…` without its deleted rows: `key`)
-        let held = |rows: &BTreeMap<String, Arc<Vec<usize>>>, p: &str| rows.range(p.to_string()..).next().is_some_and(|(k, _)| base(k) == p);
         let gone: HashSet<&str> = replaced.iter().map(|(p, _)| p.as_str()).filter(|p| held(&s.rows, p)).collect();
         if gone.is_empty() {
             return; // (most commits: what they replaced went at an earlier one)
@@ -459,10 +458,13 @@ impl State {
         self.need.insert(key, bytes);
     }
 
-    /// Has a scan read this file before? (The first read only notes it: data read once isn't worth
-    /// decoding twice.)
-    fn twice(&mut self, path: &str) -> bool {
-        if self.rows.contains_key(path) || self.read_once.contains(path) {
+    /// Has a scan read this file before (`key`'s file: whole, or any spread query's share of it)? (The first read only
+    /// notes it: data read once isn't worth decoding twice.) By file, not by key: GCP 12-07 (TPC-DS SF10, 3 nodes), the
+    /// members held `store_sales` as earlier spread queries' shares of it, and q17, which reads it whole, read it whole
+    /// for the first time on its first run, loaded it after its second and ran cold three times (1.4 s; 1.1 s on one node).
+    fn twice(&mut self, key: &str) -> bool {
+        let path = base(key);
+        if self.read_once.contains(path) || held(&self.rows, path) {
             return true;
         }
         self.once.push_back(path.to_string());
@@ -524,6 +526,9 @@ fn key(f: &DataFile, deletes: bool) -> String {
 
 /// A name here's file: `key` without its deletes (or its cut).
 fn base(key: &str) -> &str { key.rsplit_once('#').map_or(key, |(path, _)| path) }
+
+/// Whether `path` is held here, whole or in part (as its path, `path#…` without its deleted rows: `key`, or a share: `cut_key`).
+fn held(rows: &BTreeMap<String, Arc<Vec<usize>>>, path: &str) -> bool { rows.range(path.to_string()..).next().is_some_and(|(k, _)| base(k) == path) }
 
 /// The name here of a spread query's share of a file by byte ranges (`spmd::deal`): its path and the ranges, its rows
 /// held apart from the whole file's (which `put` may hold under its path). A cut file has no deletes (`key`'s `#`).
@@ -1503,6 +1508,11 @@ mod tests {
         assert_eq!((s.once.len(), s.read_once.len()), (NEED, NEED));
         assert!(!s.twice("a"), "forgotten past NEED files");
         assert!(s.twice(&format!("f{}", NEED - 1)) && !s.read_once.contains("f0"), "the newest kept, the oldest gone");
+        // By file: a spread query's share of it read once, then the file whole (or another share), is read twice.
+        assert!(!s.twice("b#0-10,20-30") && s.twice("b"), "a share read once, then the whole file");
+        assert!(!s.twice("c") && s.twice("c#10-20"), "the whole file read once, then a share");
+        s.rows.insert("d#0-10".into(), Arc::new(vec![]));
+        assert!(s.twice("d"), "a share held: the file is read again");
     }
 
     /// SmithDB review K1: a top-N reads a table's files newest first through a filter and a projection (DataFusion's own

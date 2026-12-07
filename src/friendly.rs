@@ -88,7 +88,8 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         Pass {
             name: "friendly.marked",
             order: 20,
-            words: vec!["bytea", "character"],
+            // (`zone`: `x AT TIME ZONE z`, which `wants_marked`'s `at time zone` finds too)
+            words: vec!["bytea", "character", "zone"],
             // (`(a, b) IN (SELECT …)` and its NOT IN, `CHAR VARYING`, `DEFAULT VALUES`, `ESCAPE '…'`, an array literal or
             // `ARRAY[`, a JSONPath after `->` or `->>`, a national string `N'…'`, DuckDB's `#n`)
             marks: vec![&["+0'"], &["+1'"], &["+2'"], &["+3'"], &["+4'"], &["+5'"], &["+6'"], &["+7'"], &["+8'"], &["+9'"], &["-0'"], &["-1'"], &["-2'"], &["-3'"], &["-4'"], &["-5'"], &["-6'"], &["-7'"], &["-8'"], &["-9'"],
@@ -219,10 +220,10 @@ fn wants_marked(sql: &str) -> bool {
     // literal in either of its forms (matched by the word, since the escape form has no `\x` to match),
     // `(a, b) IN (SELECT …)`, a character type's Postgres name, DEFAULT VALUES, LIKE … ESCAPE, an array literal
     // `[…]` or `ARRAY[…]` (a `[` straight after a word, `)`, `]` or `"` is a subscript, `arr[1]`), and a JSONPath
-    // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), a national string `N'…'`, and a bitwise NOT `~x`
-    // (a `~` where an expression starts, not Postgres's `a ~ 'regex'`), and DuckDB's `#n`)
+    // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), a national string `N'…'`, a bitwise NOT `~x`
+    // (a `~` where an expression starts, not Postgres's `a ~ 'regex'`), DuckDB's `#n`, and `AT TIME ZONE`)
     static MORE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\)\s*(?:not\s+)?in\s*\(\s*(?:select|with)\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d"#).expect("a regex")
+        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\)\s*(?:not\s+)?in\s*\(\s*(?:select|with)\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#).expect("a regex")
     });
     MORE.is_match(sql)
 }
@@ -2793,6 +2794,11 @@ fn expression(e: &mut Expr) -> Result<()> {
         *e = templated("pondra_bit_not($_1)", &[(**expr).clone()]);
         return Ok(());
     }
+    // (`x AT TIME ZONE z`, which DataFusion plans as a cast to x's zone and not as Postgres answers: `pondra_at_time_zone(x, z)`)
+    if let Expr::AtTimeZone { timestamp, time_zone } = e {
+        *e = templated("pondra_at_time_zone($_1, $_2)", &[(**timestamp).clone(), (**time_zone).clone()]);
+        return Ok(());
+    }
     // (DuckDB's `a // b`: a whole number of two whole numbers, toward zero, and a plain division of any other two, which is
     // Postgres's `/`: -7 // 2 is -3, 7.5 // 2 is 3.75, as DuckDB answers)
     if let Expr::BinaryOp { op: op @ BinaryOperator::DuckIntegerDivide, .. } = e {
@@ -4773,6 +4779,19 @@ mod tests {
         });
         assert_eq!(e.to_string(), "pondra_bit_not(x) + pondra_bit_not((y - 1))");
         assert!(wanted("SELECT ~x FROM t") && wanted("SELECT 1, ~(x + 1) FROM t") && wanted("SELECT x FROM t WHERE ~x = 0"));
+    }
+
+    #[test]
+    fn an_at_time_zone_is_pondra_at_time_zone() {
+        // (`x AT TIME ZONE z` as `pondra_at_time_zone(x, z)`, a text that `wants_marked` finds by its words, and no other)
+        let mut e = Parser::new(&GenericDialect {}).try_with_sql("ts AT TIME ZONE 'UTC'").unwrap().parse_expr().unwrap();
+        let _ = crate::walk::visit_expressions_mut(&mut e, |e| {
+            expression(e).unwrap();
+            ControlFlow::<()>::Continue(())
+        });
+        assert_eq!(e.to_string(), "pondra_at_time_zone(ts, 'UTC')");
+        assert!(wants_marked("SELECT ts AT TIME ZONE 'UTC' FROM t"));
+        assert!(!wants_marked("SELECT zone FROM t"));
     }
 
     #[test]
