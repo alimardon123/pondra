@@ -241,7 +241,7 @@ fn rename_view(w: &mut Words) -> Result<Stmt> {
         w.expect_all(&["rename", "to"])?;
         let to = w.name()?;
         w.done()?;
-        Ok(Stmt::Ddl(vec![Ddl::RenameTable { name, to, stays: false }]))
+        Ok(Stmt::Ddl(vec![Ddl::RenameTable { name, to, stays: false, binding: None }]))
     })
 }
 
@@ -346,13 +346,20 @@ fn create_database(w: &mut Words) -> Result<Stmt> {
 /// lake held in memory moves there, and goes on there (`memory.rs`). `ALTER DATABASE b SET (protected = true | false)`:
 /// a database's protection (ADR-058: `protect.rs`).
 fn alter_database(w: &mut Words) -> Result<Stmt> {
-    formed("ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir' or SET (protected = true | false)", w, |w| {
+    formed("ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (binding = 'object' | 'name') or RESET (binding)", w, |w| {
         w.expect_all(&["alter", "database"])?;
         let database = database(w)?;
         if w.is("refresh") {
             let tables = if w.0.is_empty() { vec![] } else { w.names()? };
             w.done()?;
             return Ok(Stmt::Ddl(vec![Ddl::Refresh { database: Some(database), tables }]));
+        }
+        if w.is("reset") {
+            w.expect_sym('(')?;
+            w.expect("binding")?;
+            w.expect_sym(')')?;
+            w.done()?;
+            return Ok(Stmt::Ddl(vec![Ddl::Binding { database, binding: None }]));
         }
         w.expect("set")?;
         if w.is("location") {
@@ -361,6 +368,17 @@ fn alter_database(w: &mut Words) -> Result<Stmt> {
             return Ok(Stmt::Ddl(vec![Ddl::SetLocation { database, to }]));
         }
         w.expect_sym('(')?;
+        if w.is("binding") {
+            w.expect_sym('=')?;
+            let word = w.string()?;
+            w.expect_sym(')')?;
+            w.done()?;
+            // (a bad word is refused here: `formed` would drop its SQLSTATE)
+            return Ok(match crate::ddl::Binding::parse(&word) {
+                Ok(binding) => Stmt::Ddl(vec![Ddl::Binding { database, binding: Some(binding) }]),
+                Err(e) => Stmt::of_error(&e, format!("{e:#}")),
+            });
+        }
         w.expect("protected")?;
         w.expect_sym('=')?;
         let on = match w.next().map(|v| v.word()).as_deref() {

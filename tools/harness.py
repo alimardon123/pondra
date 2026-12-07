@@ -23957,9 +23957,9 @@ def extensions():
         print(f"extensions: a query beside {len(spun)} runaway ones answered in {took:.2f} s; they all ended in {time.time() - started:.1f} s", file=sys.stderr)
         # E5: a part may use the node's log and the clock, and nothing else this Pondra doesn't offer
         fixtures = os.path.dirname(fixture)
-        e = refused(f"INSTALL later FROM '{fixtures}/needs-secret.wasm'")
+        e = refused(f"INSTALL later FROM '{fixtures}/needs-later.wasm'")
         checks["a file that needs a capability this Pondra doesn't offer is refused at INSTALL, naming it and the import (0A000)"] = \
-            "0A000" in e and "later (needs-secret.wasm) needs pondra:secret/secret@1.0.0, which Pondra " in e and " doesn't offer" in e
+            "0A000" in e and "later (needs-later.wasm) needs pondra:http/http@2.0.0, which Pondra " in e and " doesn't offer" in e
         # Step 15-4: a part that reaches hosts (`pondra:http`) is installed only when its INSTALL grants each it names, and its
         # requests reach only the hosts granted, over HTTPS, at public addresses (none of these asks leaves this machine)
         e = refused(f"INSTALL fetched FROM '{fixtures}/fetched-0.1.wasm'")
@@ -23995,6 +23995,24 @@ def extensions():
         q("SET tuned.times = DEFAULT", headers=one)
         checks["RESET, and SET … = DEFAULT, give a setting its default back"] = greet() == "HELLO ADA"
         q("UNINSTALL tuned")
+        # Step 15-4: the lake's secrets an extension reads (tests/extensions/keyed, with the kit), lent by name at INSTALL and read
+        # as the lake keeps them when a query is planned, by any caller (its value goes to the extension, not to the caller)
+        e = refused(f"INSTALL keyed FROM '{fixtures}/keyed-0.1.wasm'")
+        checks["a part that reads a secret is refused at INSTALL until it is lent, naming the WITH to write (42501)"] = \
+            "42501" in e and "keyed (keyed-0.1.wasm) reads the secret maps_key" in e and "WITH (secrets = 'maps_key')" in e
+        q("CREATE SECRET maps_key (TYPE generic, TOKEN 'abc')")
+        q(f"INSTALL keyed FROM '{fixtures}/keyed-0.1.wasm' WITH (secrets = 'maps_key')")
+        token = lambda i=0, headers=None: (q("SELECT key_field('token') AS t", i, headers=headers) or [{}])[0].get("t")
+        checks["SHOW EXTENSIONS says the secrets an extension was lent, and its calls read them on every node, whoever calls"] = \
+            {r["name"]: r for r in q("SHOW EXTENSIONS")}.get("keyed", {}).get("secrets") == "maps_key" and \
+            [token(i) for i in range(3)] == ["abc"] * 3 and token(1, reader) == "abc"
+        q("CREATE OR REPLACE SECRET maps_key (TYPE generic, TOKEN 'xyz')")
+        checks["a secret made again is what the next query's calls read"] = until(token, "xyz", 15) == "xyz"
+        other = (q("SELECT lent('other') AS l") or [{}])[0].get("l") or ""
+        checks["an extension reads only the secrets its INSTALL lent it"] = other.startswith("keyed isn't lent the secret other")
+        q("DROP SECRET maps_key")
+        checks["a dropped secret is read by no call: it says why"] = "the lake has no secret maps_key now" in refused("SELECT key_field('token')")
+        q("UNINSTALL keyed")
         # Step 15-5, its gate: an extension built outside the node (tests/extensions/widgets) adds a kind of object and
         # statements. Any node reads its statements; the leader keeps its objects once their definition fits the kind's
         # schema; the SQL it answers with runs as its caller.

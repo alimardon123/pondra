@@ -683,6 +683,11 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     if let Some(s) = crate::extension::write(sql) {
         return Some(s); // (INSTALL name FROM a file or URL, and UNINSTALL: `extension.rs`)
     }
+    if head == "alter" {
+        if let Some(s) = crate::ddl::with_tail(sql) {
+            return Some(s); // (ALTER TABLE | VIEW … RENAME TO … WITH (binding = …): `ddl::with_tail`, before the words below)
+        }
+    }
     if let Some(s) = crate::statements::matched(sql) {
         // (a statement by its words, the registry's statements section: an extension's, and the families of the core's PR 8
         // has moved, `core_statements.rs`; one its reader says is DataFusion's own, for DataFusion's planner)
@@ -916,7 +921,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetNotNull }] => alter(&a, c, Change::NotNull(true)),
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::DropNotNull }] => alter(&a, c, Change::NotNull(false)),
             [ast::AlterTableOperation::RenameTable { table_name: ast::RenameTableNameKind::As(to) | ast::RenameTableNameKind::To(to) }] => {
-                Stmt::Ddl(vec![Ddl::RenameTable { name: object(&a.name), to: object(to), stays: false }])
+                Stmt::Ddl(vec![Ddl::RenameTable { name: object(&a.name), to: object(to), stays: false, binding: None }])
             }
             [ast::AlterTableOperation::SwapWith { table_name }] => Stmt::Ddl(vec![Ddl::Swap { name: object(&a.name), with: object(table_name) }]),
             // Snowflake's and Databricks' `ALTER TABLE t CLUSTER BY (a, b)`: `SET (cluster_by = 'a, b')`.
@@ -3732,8 +3737,8 @@ mod section {
     #[test]
     fn a_form_written_wrong_is_refused_in_its_familys_words() {
         for (sql, said) in [
-            ("ALTER DATABASE b RENAME TO c", "expected SET near rename (ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir' or SET (protected = true | false))"),
-            ("ALTER DATABASE b SET (protected = maybe)", "protected is true or false (ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir' or SET (protected = true | false))"),
+            ("ALTER DATABASE b RENAME TO c", "expected SET near rename (ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (binding = 'object' | 'name') or RESET (binding))"),
+            ("ALTER DATABASE b SET (protected = maybe)", "protected is true or false (ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (binding = 'object' | 'name') or RESET (binding))"),
             ("ALTER VIEW v RENAME w", "expected TO near w (ALTER [MATERIALIZED] VIEW v RENAME TO w)"),
             ("ALTER MATERIALIZED VIEW m DETACH now", "unexpected words near now (ALTER MATERIALIZED VIEW v DETACH)"),
             ("CREATE TABLE c CLONE", "expected a name at the end (CREATE TABLE c [SHALLOW] CLONE t)"),

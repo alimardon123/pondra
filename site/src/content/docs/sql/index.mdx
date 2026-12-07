@@ -21,7 +21,7 @@ built in: `httpfs`, `parquet`, `json`, `icu`, `iceberg`, `delta` and `aws`. Pond
 install for them, so each statement answers with a notice (`httpfs is built into Pondra: nothing to
 install`) and does nothing else. Their limits: `httpfs` reads `s3://` files, and `http(s)://` files
 only when a secret covers the URL (`CREATE SECRET … TYPE http`); `json` reads newline-delimited JSON,
-not JSON arrays; `icu` gives `SET TimeZone` and `AT TIME ZONE`, not `timezone()`; `aws` reads `s3://`
+not JSON arrays; `icu` gives `SET TimeZone`, `AT TIME ZONE` and `timezone(zone, ts)`, not collations; `aws` reads `s3://`
 files with the AWS credential chain. `FORCE INSTALL` and `INSTALL … FROM core` are read the same way.
 Any other DuckDB name is refused by name with SQLSTATE `0A000`, and so is a DuckDB extension file
 (`LOAD '…duckdb_extension'`), which is DuckDB's own native code. Pondra's own extensions are

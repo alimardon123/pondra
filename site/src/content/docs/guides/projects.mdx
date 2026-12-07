@@ -44,7 +44,7 @@ pondra apply --url http://127.0.0.1:8080
 
 ```text
 a project in shop: pondra.toml, objects/, migrations/, seeds/, tests/, .gitignore
-dev: apply 1
+local: apply 1
   + schema     sales                 made
   + table      sales.orders          made
   + view       sales.big             made
@@ -127,7 +127,7 @@ pondra plan --url http://127.0.0.1:8080
 ```
 
 ```text
-dev: after apply 1
+local: after apply 1
   ~ table      sales.orders  ADD COLUMN channel VARCHAR
   ~ view       sales.big     replaced
 ```
@@ -147,7 +147,7 @@ pondra apply --url http://127.0.0.1:8080
 ```
 
 ```text
-dev: apply 2
+local: apply 2
   ~ table      sales.orders  ADD COLUMN channel VARCHAR
   ~ view       sales.big     replaced
   ✓ tests      1 passed
@@ -208,7 +208,7 @@ pondra status --url http://127.0.0.1:8080
 ```
 
 ```text
-dev: after apply 2
+local: after apply 2
 Changed outside an apply (pondra capture NAME writes it into the files, pondra apply puts it back):
   ~ table      sales.orders   columns changed outside an apply: added note
 Untracked (pondra capture NAME):
@@ -230,11 +230,11 @@ pondra status --url http://127.0.0.1:8080
 ```
 
 ```text
-dev: captured into the files
+local: captured into the files
   wrote objects/sales.sql
   wrote objects/sales/scratch.sql
   git diff shows the change; commit it, and pondra apply makes it everywhere else
-dev: after apply 2
+local: after apply 2
   nothing differs: the database is the files
 ```
 
@@ -260,7 +260,7 @@ find exported -type f | sort
 ```
 
 ```text
-dev: 5 files in exported
+local: 5 files in exported
 exported/objects/sales/big.sql
 exported/objects/sales/orders.sql
 exported/objects/sales/scratch.sql
