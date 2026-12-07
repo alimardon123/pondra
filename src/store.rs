@@ -4727,7 +4727,7 @@ impl Catalog {
         let mut id = self.order.lock().await;
         let mut t1 = self.stage("order", t0);
         if format >= crate::format::STAMPS {
-            self.stamped(&mut puts, *id).await?;
+            self.stamped(&mut puts, *id, format >= crate::format::TOLD).await?;
             t1 = self.stage("stamps", t1);
         }
         if self.kept.load(Relaxed) {
@@ -4754,7 +4754,7 @@ impl Catalog {
     /// This write's table entries stamped with its commit `c` (`stamps::stamp`), in the write order: each entry's old value
     /// is the memtable's, a write still in flight included, so it is the one this write replaces. An entry written as it was
     /// stays as it was. The new entry, parsed here, is kept as the next read's parse (`parsed`).
-    async fn stamped(&self, puts: &mut [(String, Bytes)], c: u64) -> Result<()> {
+    async fn stamped(&self, puts: &mut [(String, Bytes)], c: u64, told: bool) -> Result<()> {
         let now = crate::log::now_ms();
         // (the log's last commit as of this write: the segment it commits, if it commits one, else the last before)
         let next = puts.iter().find(|(k, _)| k == "n").and_then(|(_, v)| serde_json::from_slice::<u64>(v).ok()).unwrap_or_else(|| self.last_n.load(Relaxed));
@@ -4766,7 +4766,7 @@ impl Catalog {
             }
             let Ok(mut new) = serde_json::from_slice::<TableMeta>(value) else { continue }; // (not an entry this build reads: as it came)
             let old = old.and_then(|raw| self.parsed(key, &raw).ok());
-            crate::stamps::stamp(old.as_deref(), &mut new, c, n, now);
+            crate::stamps::stamp(old.as_deref(), &mut new, c, n, now, told);
             *value = Bytes::from(json(&new));
             self.metas.lock().unwrap().put(key, value, &Arc::new(new));
         }
