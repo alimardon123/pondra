@@ -815,12 +815,17 @@ impl Backend {
         (QueryResponse::new(info, rows), ended)
     }
 
+    /// A new statement while this node stops: refused, so it goes to another node, as a new connection does (`drain.rs`).
+    fn stopping(&self) -> PgWireResult<()> {
+        match self.app.lake.node.drain.draining() {
+            true => Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57P01".into(), "this node is stopping: connect to another node".into())))),
+            false => Ok(()),
+        }
+    }
+
     /// `run`, a panic in it answered as an error (`panics.rs`); in a transaction, an error fails it.
     async fn caught(&self, user: &str, sql: &str, format: &Format) -> PgWireResult<Response> {
-        if self.app.lake.node.drain.draining() {
-            // (stopping: the statement goes to another node, as a new connection does; `drain.rs`)
-            return Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57P01".into(), "this node is stopping: connect to another node".into()))));
-        }
+        self.stopping()?;
         // (boxed where it is made, as each statement future here is: moved by value through `panics::door`,
         // `audit::statement` and `authored::door`, its 100 KB and more were copied at each, 60% of a remembered answer's
         // instructions at this door)
@@ -986,12 +991,18 @@ impl Backend {
         }
     }
 
-    /// `COPY t FROM STDIN`: what is to come, noted on the connection (`on_copy_data` gathers it). Its line in the audit log
-    /// is written when it ends, or now if it is refused (`writer::Load`).
-    async fn copy_in<C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, _user: &str, c: Copy) -> PgWireResult<Response> {
-        let mut load = crate::writer::Load::new(&self.app, self.who(), "COPY FROM STDIN", &c.table);
-        let (copy, n, kept) = self.copy_begun(client, c).await.inspect_err(|e| load.end(Some(said(e))))?;
-        *self.copy.lock().unwrap() = Some(Pending { copy, data: vec![], ends: Default::default(), rows: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, load, kept, kept_bytes: 0 });
+    /// `COPY t FROM STDIN` (`sql`, as the client sent it): what is to come, noted on the connection (`on_copy_data` gathers
+    /// it). It is a statement, held from here to its end as `caught` holds one (`audit::Held`): refused while this node
+    /// stops, in its user's quota and timeout, one line of the audit log and of `pondra.history` as it ends, or now if it
+    /// is refused; and counted by the drain until it ends, as an answer sent in pieces is (`Drain::carried`).
+    async fn copy_in<C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, sql: &str, c: Copy) -> PgWireResult<Response> {
+        self.stopping()?;
+        let mut held = crate::audit::Held::new::<PgWireError>(&self.app, &self.who(), sql).await?;
+        let (begun, unseen) = crate::rights::noting(self.copy_begun(client, c)).await; // (a table it can't see: refused in the audit log)
+        held.told_unseen(unseen);
+        let (copy, n, kept) = begun.inspect_err(|e| held.end(Some(said(e))))?;
+        let busy = self.app.lake.node.drain.carried(); // (this call's own `busy` is held: `on_query`, `on_execute`)
+        *self.copy.lock().unwrap() = Some(Pending { copy, data: vec![], ends: Default::default(), rows: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, held, _busy: busy, kept, kept_bytes: 0 });
         Ok(Response::CopyIn(CopyResponse::new(0, n, stream::empty())))
     }
 
@@ -1755,9 +1766,10 @@ struct Pending {
     seq: u64,
     job: String,
     ended: bool,
-    load: crate::writer::Load, // (its line in the audit log, written as it ends: when it is dropped, with the connection too)
-    kept: Option<String>,      // (the open transaction that keeps its rows: `txn::copy_kept`)
-    kept_bytes: usize,         // (… and how much of them it keeps: `txn::copied`)
+    held: crate::audit::Held,       // (the statement, written as it ends: when it is dropped, with the connection too)
+    _busy: crate::node_state::Busy, // (the drain waits for it)
+    kept: Option<String>,           // (the open transaction that keeps its rows: `txn::copy_kept`)
+    kept_bytes: usize,              // (… and how much of them it keeps: `txn::copied`)
 }
 
 /// A COPY FROM's writer: a table this session's transaction made (`txn::made_in`) as the transaction has it, which nobody
@@ -1790,12 +1802,18 @@ impl CopyHandler for Backend {
         let mut p = {
             let mut copy = self.copy.lock().unwrap();
             let Some(p) = copy.as_mut() else { return Err(self.err()(anyhow::anyhow!("COPY data without a COPY"))) };
+            if let Err(e) = p.held.due() {
+                p.held.end(Some(said(&e))); // (past its timeout: stopped as it next goes on, its chunks before it kept, `load`)
+                let p = copy.take().expect("there");
+                self.copy_failed(&p, &e);
+                return Err(written_before(e, p.rows));
+            }
             if !p.ended {
                 p.data.extend_from_slice(&data.data); // (what follows the end marker is not gathered)
                 let end = p.ends.end(&p.data, p.copy.format == "csv"); // (each byte is looked at once, as it comes)
                 if p.data.len() - end > LONGEST_ROW {
                     let e = self.err()(crate::codes::coded("54000", "a row of COPY data is longer than 64 MB"));
-                    p.load.end(Some(said(&e)));
+                    p.held.end(Some(said(&e)));
                     *copy = None; // (dropped: nothing more is gathered, and the connection goes on)
                     return Err(e);
                 }
@@ -1808,7 +1826,7 @@ impl CopyHandler for Backend {
         // (a chunk refused ends the COPY: pgwire answers it, and drops what the client still sends, so its bytes go too)
         if let Err(e) = self.load(&mut p, false).await {
             let e = written_before(e, p.rows);
-            p.load.end(Some(said(&e)));
+            p.held.end(Some(said(&e)));
             self.copy_failed(&p, &e);
             return Err(e);
         }
@@ -1823,8 +1841,12 @@ impl CopyHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let Some(mut p) = self.copy.lock().unwrap().take() else { return Err(self.err()(anyhow::anyhow!("COPY done without a COPY"))) };
-        let loaded = self.load(&mut p, true).await.map_err(|e| written_before(e, p.rows));
-        p.load.end(loaded.as_ref().err().map(said));
+        let loaded = match p.held.due() {
+            Ok(()) => self.load(&mut p, true).await,
+            Err(e) => Err(e), // (past its timeout: what came since its last chunk isn't loaded)
+        };
+        let loaded = loaded.map_err(|e| written_before(e, p.rows));
+        p.held.end(loaded.as_ref().err().map(said));
         if let Err(e) = &loaded {
             self.copy_failed(&p, e);
         }
@@ -1846,7 +1868,7 @@ impl CopyHandler for Backend {
     {
         let e = PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57014".into(), format!("COPY from stdin failed: {}", fail.message))));
         if let Some(mut p) = self.copy.lock().unwrap().take() {
-            p.load.end(Some(said(&e)));
+            p.held.end(Some(said(&e)));
             self.copy_failed(&p, &e);
         }
         e
@@ -2074,7 +2096,7 @@ impl SimpleQueryHandler for Backend {
             let one = Box::pin(async {
                 let read = &self.in_language(self.language(), q)?; // (each read in the language the session has when it comes to it: a SET language before it counts)
                 let out = match Copy::of(read) {
-                    Some(Ok(c)) if !c.to => crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, &user, c))).await,
+                    Some(Ok(c)) if !c.to => crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, read, c))).await,
                     _ => self.told(client, &user, read, &Format::UnifiedText, streams).await,
                 };
                 // (a spot in the statement, said in the query as sent; none in a text another language's read made: E1)
@@ -2233,7 +2255,7 @@ impl ExtendedQueryHandler for Backend {
         let user = self.user_of(client);
         let statement = &portal.statement.statement;
         if let Some(Ok(c)) = Copy::of(&statement.sql).filter(|c| c.as_ref().is_ok_and(|c| !c.to)) {
-            return crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, &user, c))).await;
+            return crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, &statement.sql, c))).await;
         }
         let who = self.signed().await?; // (a key lookup's and a plan's types, of what it may read: as whoever signed in)
         let run = Box::pin(async {
