@@ -4264,6 +4264,29 @@ mod tests {
         app.lake.cat.commit(puts, &[]).await.unwrap();
     }
 
+    /// One statement of a session named `session`, run as a door runs it (`temp::named`); its error names the statement.
+    async fn in_session(app: &crate::app::App, session: &str, sql: &str) -> anyhow::Result<()> {
+        if let Some(at) = crate::temp::sessions(&app.lake) {
+            at.with(session, false, |_| Ok(()))?; // (held as a session, as a door holds one)
+        }
+        let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
+        let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
+        let run = crate::statement::run_rows(app, req, crate::statement::How::NONE, who);
+        crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await.map(|_| ()).map_err(|e| anyhow::anyhow!("{sql}: {e:#}"))
+    }
+
+    /// The run of each row left out (`pondra$rejects`' `run`), in the order `findings` reads them.
+    async fn left_out_runs(app: &crate::app::App) -> Vec<String> {
+        let (lake, scope) = (&app.lake, &crate::auth::Principal::node().scope);
+        let meta = std::sync::Arc::new(lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(crate::rejects::TABLE)).await.unwrap().unwrap());
+        let ctx = crate::query::session_for(lake, "SELECT 1", "", None, scope).await.unwrap();
+        let left_out = crate::query::table_view(lake, &ctx, crate::rejects::TABLE, &meta, false, None, scope).await.unwrap();
+        ctx.register_table("rejects", left_out).unwrap();
+        let batches = ctx.sql("SELECT run FROM rejects ORDER BY \"row\"").await.unwrap().collect().await.unwrap();
+        let runs = serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&batches).unwrap()).unwrap();
+        runs.as_array().unwrap().iter().map(|r| r["run"].as_str().unwrap().to_string()).collect()
+    }
+
     /// A table's findings as its readers see them: its rows; `pondra$expectations` (the counts per expectation,
     /// `views::EXPECTED`) and `pondra$rejects` (`rejects::TABLE`, the rows left out). No SQL name reaches either, so each is
     /// read as `query.rs` reads `pondra.checks`: its table's provider made by `table_view` and registered in a session.
@@ -4371,15 +4394,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transactions_findings_commit_and_roll_back_with_its_rows() {
         use serde_json::json as j;
-        async fn in_session(app: &crate::app::App, session: &str, sql: &str) -> anyhow::Result<()> {
-            if let Some(at) = crate::temp::sessions(&app.lake) {
-                at.with(session, false, |_| Ok(()))?; // (held as a session, as a door holds one)
-            }
-            let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
-            let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
-            let run = crate::statement::run_rows(app, req, crate::statement::How::NONE, who);
-            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await.map(|_| ()).map_err(|e| anyhow::anyhow!("{sql}: {e:#}"))
-        }
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
@@ -4398,6 +4412,178 @@ mod tests {
             }
             let (rows2, counts2, rejects2) = findings(&app, "t").await;
             assert_eq!((rows2, counts2, rejects2), (rows, counts, rejects), "the rolled back transaction leaves nothing more");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// An UPDATE's new version that a check leaves out keeps the row's old version; a kept one is counted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_updates_new_version_left_out_keeps_its_old_row() {
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
+            crate::write::on_node(&app, crate::write::parse("INSERT INTO t VALUES (5), (50), (95)").unwrap(), None, &node).await.unwrap();
+            give_checks(&app, "t").await;
+            crate::write::on_node(&app, crate::write::parse("UPDATE t SET a = a - 10 WHERE a = 5").unwrap(), None, &node).await.unwrap();
+            crate::write::on_node(&app, crate::write::parse("UPDATE t SET a = a + 10 WHERE a = 95").unwrap(), None, &node).await.unwrap();
+            let (rows, counts, rejects) = findings(&app, "t").await;
+            assert_eq!(rows, j!([{"a": 5}, {"a": 50}, {"a": 105}]), "the old 5 stays; 95 became 105");
+            assert_eq!(counts, j!([{"expectation": "positive", "n": 1}, {"expectation": "small", "n": 1}]), "the counts");
+            assert_eq!(rejects.as_array().map(Vec::len), Some(1), "one new version left out: {rejects}");
+            assert_eq!(rejects[0]["rule"], "positive");
+            assert_eq!(serde_json::from_str::<serde_json::Value>(rejects[0]["row"].as_str().unwrap()).unwrap(), j!({"a": -5}));
+            marks.abort();
+        })
+        .await
+    }
+
+    /// The same on a keyed table: a changed row left out keeps its old version, a key-moving UPDATE leaves its row in place.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_keyed_tables_change_left_out_keeps_its_old_row() {
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            crate::write::on_node(&app, crate::write::parse("CREATE TABLE k (id BIGINT PRIMARY KEY, a BIGINT)").unwrap(), None, &node).await.unwrap();
+            crate::write::on_node(&app, crate::write::parse("INSERT INTO k VALUES (1, 5), (2, 95)").unwrap(), None, &node).await.unwrap();
+            give_checks(&app, "k").await;
+            for sql in ["UPDATE k SET a = a - 10 WHERE id = 1", "UPDATE k SET a = a + 10 WHERE id = 2", "UPDATE k SET id = 3, a = -1 WHERE id = 1"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap();
+            }
+            let (rows, counts, rejects) = findings(&app, "k").await;
+            assert_eq!(rows, j!([{"a": 5}, {"a": 105}]), "row 1 keeps 5; row 2 became 105");
+            assert_eq!(counts, j!([{"expectation": "positive", "n": 2}, {"expectation": "small", "n": 1}]), "the counts");
+            assert_eq!(rejects.as_array().map(Vec::len), Some(2), "two new versions left out: {rejects}");
+            assert!(rejects.as_array().unwrap().iter().all(|r| r["rule"] == "positive"), "{rejects}");
+            let ids = app.query("SELECT id FROM k ORDER BY id", None, &node.scope).await.unwrap();
+            let ids = serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&ids).unwrap()).unwrap();
+            assert_eq!(ids, j!([{"id": 1}, {"id": 2}]), "the key moved by a left-out change stays");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// Upserts' findings commit once: a proposal left out is not counted again when it is written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upserts_findings_are_counted_once() {
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            crate::write::on_node(&app, crate::write::parse("CREATE TABLE k (id BIGINT PRIMARY KEY, a BIGINT)").unwrap(), None, &node).await.unwrap();
+            crate::write::on_node(&app, crate::write::parse("INSERT INTO k VALUES (1, 5), (2, 95)").unwrap(), None, &node).await.unwrap();
+            give_checks(&app, "k").await;
+            for sql in [
+                "INSERT INTO k VALUES (1, -7) ON CONFLICT (id) DO UPDATE SET a = excluded.a",
+                "INSERT INTO k VALUES (9, -2) ON CONFLICT (id) DO NOTHING",
+                "INSERT INTO k VALUES (1, -8), (10, 200) ON CONFLICT (id) DO UPDATE SET a = excluded.a",
+            ] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap();
+            }
+            let (rows, counts, rejects) = findings(&app, "k").await;
+            assert_eq!(rows, j!([{"a": 5}, {"a": 95}, {"a": 200}]), "1 keeps 5, 9 is left out, 10 is inserted");
+            assert_eq!(counts, j!([{"expectation": "positive", "n": 3}, {"expectation": "small", "n": 1}]), "each row counted once");
+            assert_eq!(rejects.as_array().map(Vec::len), Some(3), "three rejects: {rejects}");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A transaction's change left out keeps the old rows, and its findings commit with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_change_left_out_keeps_its_old_row() {
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            crate::write::on_node(&app, crate::write::parse("CREATE TABLE k (id BIGINT PRIMARY KEY, a BIGINT)").unwrap(), None, &node).await.unwrap();
+            crate::write::on_node(&app, crate::write::parse("INSERT INTO k VALUES (1, 5), (2, 95)").unwrap(), None, &node).await.unwrap();
+            give_checks(&app, "k").await;
+            for sql in ["BEGIN", "UPDATE k SET a = a - 10 WHERE id = 1", "UPDATE k SET a = a + 10 WHERE id = 2", "COMMIT"] {
+                in_session(&app, "txn-3", sql).await.unwrap();
+            }
+            let (rows, counts, rejects) = findings(&app, "k").await;
+            assert_eq!(rows, j!([{"a": 5}, {"a": 105}]), "row 1 keeps 5; row 2 became 105");
+            assert_eq!(counts, j!([{"expectation": "positive", "n": 1}, {"expectation": "small", "n": 1}]), "the counts");
+            assert_eq!(rejects.as_array().map(Vec::len), Some(1), "one new version left out: {rejects}");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A row no door shaped is refused by a table with such checks, and the table stays empty.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_no_door_shaped_are_refused_by_a_table_with_such_checks() {
+        use datafusion::arrow::{array::{Int64Array, RecordBatch}, datatypes::{DataType, Field, Schema}};
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
+            give_checks(&app, "t").await;
+            let schema = std::sync::Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+            let batch = RecordBatch::try_new(schema, vec![std::sync::Arc::new(Int64Array::from(vec![1]))]).unwrap();
+            let src = crate::log::Src { producer: "task-1".into(), seq: 1, prev: None, door: false };
+            let e = match app.log().unwrap().append("t".into(), src, batch).await {
+                Ok(_) => panic!("a row no door shaped is refused"),
+                Err(e) => e,
+            };
+            assert_eq!(crate::codes::of(&anyhow::Error::from(e)), "0A000", "refused by name");
+            let (rows, _, _) = findings(&app, "t").await;
+            assert_eq!(rows, j!([]), "the table stays empty");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A bulk INSERT's findings commit with its files, once: a second record of the same files is a duplicate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bulk_inserts_findings_commit_with_its_files_once() {
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
+            give_checks(&app, "t").await;
+            let f = crate::write::write_files(&app.lake, &app.lake.session(), "t", "SELECT value AS a FROM range(-2, 8) UNION ALL SELECT 500", "bulk-1", None).await.unwrap().expect("files to record");
+            app.record_files(f.clone()).await.unwrap();
+            let again = app.record_files(f).await.unwrap();
+            assert_eq!(again["duplicate"], true, "the same files sent again: {again}");
+            let (rows, counts, rejects) = findings(&app, "t").await;
+            assert_eq!(rows, j!([{"a": 1}, {"a": 2}, {"a": 3}, {"a": 4}, {"a": 5}, {"a": 6}, {"a": 7}, {"a": 500}]), "the kept rows");
+            assert_eq!(counts, j!([{"expectation": "positive", "n": 3}, {"expectation": "small", "n": 1}]), "the counts, once");
+            assert_eq!(rejects.as_array().map(Vec::len), Some(3), "three rejects: {rejects}");
+            assert!(rejects.as_array().unwrap().iter().all(|r| r["rule"] == "positive"), "{rejects}");
+            let mut left: Vec<serde_json::Value> = rejects.as_array().unwrap().iter().map(|r| serde_json::from_str(r["row"].as_str().unwrap()).unwrap()).collect();
+            left.sort_by_key(|r| r["a"].as_i64());
+            assert_eq!(left, vec![j!({"a": -2}), j!({"a": -1}), j!({"a": 0})], "the rows left out");
+            assert_eq!(left_out_runs(&app).await, ["bulk-1", "bulk-1", "bulk-1"], "every reject names its write's run");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A bulk insert whose checks changed while its rows were written is refused, and the table holds no rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bulk_insert_whose_checks_changed_meanwhile_is_refused() {
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
+            give_checks(&app, "t").await;
+            let f = crate::write::write_files(&app.lake, &app.lake.session(), "t", "SELECT value AS a FROM range(-2, 8) UNION ALL SELECT 500", "bulk-2", None).await.unwrap().expect("files to record");
+            let key = crate::store::table_key("t");
+            let mut meta = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap();
+            meta.expect[0].id = "k2".into();
+            app.lake.cat.commit(vec![(key, crate::store::json(&meta))], &[]).await.unwrap();
+            let e = app.record_files(f).await.expect_err("the checks changed meanwhile");
+            assert_eq!(crate::codes::of(&e), "40001", "refused as a conflict: {e:#}");
+            let (rows, _, _) = findings(&app, "t").await;
+            assert_eq!(rows, j!([]), "the table holds no rows");
             marks.abort();
         })
         .await

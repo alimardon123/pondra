@@ -10,6 +10,7 @@
 //! commit: the new versions, the old ones, and what views derive from them. So a change applies
 //! once (its job id), all or nothing, and streams like any other write.
 use crate::rights::Privilege;
+use crate::rules::Expected;
 use crate::log::{Append, Outcome, Sequencer, Src};
 use crate::store::*;
 use crate::sys;
@@ -587,14 +588,14 @@ async fn session(lake: &Lake, sql: &str, upto: u64, scope: &crate::rights::Scope
 }
 
 /// The rows an INSERT … ON CONFLICT proposes for `name`, worked out as a plain INSERT's rows are (`write::whole_rows_of`, then
-/// `write::rows_of` with `How::Load`: shaped for the table's rules as of `at`). Both paths of an upsert take them from here:
+/// `write::rows_of` with `How::Proposed`: shaped for the table's rules as of `at`, as a load's are, its checks that keep or
+/// leave out a row decided on the rows the upsert writes, `decided`). Both paths of an upsert take them from here:
 /// `txn::upsert_point` for a one-row upsert, before its locks, and `merge`. `meta` is the table as SQL names it, `rules` its
 /// rules, `given` the columns the rows give (`Upsert::given`).
 pub(crate) async fn proposed_rows(lake: &Lake, name: &str, meta: &TableMeta, rules: &Arc<crate::rules::Table>, given: &[String], query: &str, at: u64, scope: &crate::rights::Scope) -> Result<RecordBatch> {
     let sql = crate::write::whole_rows_of(lake, name, meta, given, query, scope).await?;
     let files = FILES.try_with(|f| *f).unwrap_or(false); // (as the planned MERGE reads its files: `session`)
-    let (rows, found) = crate::write::rows_of(lake, lake, rules, name, &sql, Some(at), files, crate::rules::How::Load, scope).await?.into_parts();
-    found.unreached(name)?; // (an upsert's findings: step 9 Q1a-2)
+    let (rows, _) = crate::write::rows_of(lake, lake, rules, name, &sql, Some(at), files, crate::rules::How::Proposed, scope).await?.into_parts();
     Ok(rows)
 }
 
@@ -686,20 +687,36 @@ async fn run_locked(lake: &Lake, seq: &Sequencer, sql: &str, job: &str, scope: &
     if insert && !job.is_empty() && crate::write::sent(lake, job).await? {
         return Ok(j!({"duplicate": true}));
     }
-    let (old, new) = match (point, &stmt) {
-        (Some(p), _) => p,
-        (None, crate::write::Stmt::Insert(_, query)) => (vec![], vec![inserted(lake, &table, &stored, query, upto, scope).await?]),
+    let rules = stored.rules()?;
+    let (old, new, found, made_for) = match (point, &stmt) {
+        (None, crate::write::Stmt::Insert(_, query)) => {
+            let (rows, found) = inserted(lake, &table, &stored, query, upto, scope).await?;
+            (vec![], vec![rows], found, None)
+        }
         (None, crate::write::Stmt::InsertInto(t, names, query)) => {
             let query = crate::write::whole_rows(lake, t, names, query, scope).await?;
-            (vec![], vec![inserted(lake, &table, &stored, &query, upto, scope).await?])
+            let (rows, found) = inserted(lake, &table, &stored, &query, upto, scope).await?;
+            (vec![], vec![rows], found, None)
         }
-        (None, _) => rows_of(lake, &table, &meta, &stored.rules()?, &stmt, upto, scope).await?,
+        (point, _) => {
+            let (old, new) = match point {
+                Some(p) => p,
+                None => rows_of(lake, &table, &meta, &rules, &stmt, upto, scope).await?,
+            };
+            match rules.expect.is_empty() {
+                true => (old, new, Expected::default(), None),
+                false => {
+                    let (old, new, found) = decided(&table, &stored, &rules, old, new)?;
+                    (old, new, found, Some(&rules))
+                }
+            }
+        }
     };
     // Only a change that takes rows back asks what follows the table: one of no rows is answered as
     // Postgres does (DELETE 0), and one that only adds rows (an INSERT, a MERGE that matched none)
     // is followed as any write's rows are. (dbt deletes a model's matching keys on every run.)
     let takes_back = old.iter().any(|b| b.num_rows() > 0);
-    if !takes_back && new.iter().all(|b| b.num_rows() == 0) {
+    if !takes_back && new.iter().all(|b| b.num_rows() == 0) && found.is_empty() {
         return Ok(j!({"rows": 0}));
     }
     if takes_back {
@@ -737,17 +754,58 @@ async fn run_locked(lake: &Lake, seq: &Sequencer, sql: &str, job: &str, scope: &
             crate::constraints::distinct_keys(&stored, &table, &new)?;
         }
     }
-    commit(lake, seq, &table, &stored, old, new, job, plain, insert).await
+    commit(lake, seq, &table, &stored, (old, new), job, plain, insert, (found, made_for)).await
 }
 
 /// A plain INSERT's rows into `table` (one with an enforced UNIQUE: `constraints.rs`), as of `upto`, shaped once
-/// (`write::rows`, `How::Insert`: no key twice among them), and each held by its writer's INSERT filter (`write::held`).
-async fn inserted(lake: &Lake, table: &str, stored: &std::sync::Arc<TableMeta>, query: &str, upto: u64, scope: &crate::rights::Scope) -> Result<RecordBatch> {
+/// (`write::rows`, `How::Insert`: no key twice among them), and each held by its writer's INSERT filter (`write::held`); with
+/// what their checks that keep or leave out a row found, which commit with them (`commit`).
+async fn inserted(lake: &Lake, table: &str, stored: &std::sync::Arc<TableMeta>, query: &str, upto: u64, scope: &crate::rights::Scope) -> Result<(RecordBatch, Expected)> {
     let rules = stored.rules()?;
     let (rows, found) = crate::write::rows(lake, &session(lake, query, upto, scope).await?, &rules, table, query, crate::rules::How::Insert).await?.into_parts();
-    found.unreached(table)?; // (the leader's change: step 9 Q1a-2)
     crate::write::held(lake, table, &rows, scope).await?;
-    Ok(rows)
+    Ok((rows, found))
+}
+
+/// A change's new rows (`new`: new versions, with their `_row_id`, and new rows) as `rules::shape` makes a change's (rows the
+/// table holds): each batch checked (`rules::checked`), then through the checks that keep or leave out a row
+/// (`rules::Table::decide`); with the change's old rows less those whose change was left out (`kept_back`), and what the checks
+/// found. The leader's UPDATE and MERGE come here (their new versions are worked out from SQL, `rows_of`,
+/// `txn::point_change`, not shaped), when the table has such checks: their rows are then not checked again (`appends`' `made_for`).
+fn decided(table: &str, meta: &TableMeta, rules: &crate::rules::Table, old: Vec<RecordBatch>, new: Vec<RecordBatch>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>, Expected)> {
+    let (mut kept, mut found) = (Vec::with_capacity(new.len()), Expected::default());
+    for b in new.into_iter().filter(|b| b.num_rows() > 0) {
+        let rows = crate::rules::checked(rules, table, b, true, crate::defaults::base())?; // (an UPDATE may not empty a NOT NULL column; jsonb in its own form)
+        let (rows, f) = rules.decide(table, rows, crate::defaults::base())?;
+        kept.push(rows);
+        found.add(f)?;
+    }
+    Ok((kept_back(meta, old, &found)?, kept, found))
+}
+
+/// A change's old rows (`old`), less those whose new version its checks left out (`found`'s dropped rows): such a row's change
+/// is dropped, never the row, so it is neither replaced nor marked deleted. An old row is paired with a left-out new version by
+/// `_row_id` (an UPDATE's, a MERGE's matched row: the new version keeps it), and in a keyed table by key too (an upsert's new
+/// row for a key a row holds, which has no id yet).
+pub(crate) fn kept_back(meta: &TableMeta, old: Vec<RecordBatch>, found: &Expected) -> Result<Vec<RecordBatch>> {
+    let Some((dropped, _)) = found.dropped.as_ref().filter(|(d, _)| d.num_rows() > 0) else { return Ok(old) };
+    let by_id = dropped.column_by_name(ROW_ID).is_some_and(|c| c.null_count() < c.len());
+    let key: Vec<String> = meta.key.iter().map(|c| meta.name_of(c).to_string()).collect(); // (the rows' SQL names)
+    old.into_iter()
+        .map(|o| {
+            if o.num_rows() == 0 {
+                return Ok(o);
+            }
+            let mut keep = BooleanArray::from(vec![true; o.num_rows()]);
+            if by_id {
+                keep = datafusion::arrow::compute::and(&keep, &crate::constraints::absent(&o, dropped, &[ROW_ID.to_string()])?)?;
+            }
+            if !key.is_empty() {
+                keep = datafusion::arrow::compute::and(&keep, &crate::constraints::absent(&o, dropped, &key)?)?;
+            }
+            Ok(datafusion::arrow::compute::filter_record_batch(&o, &keep)?)
+        })
+        .collect()
 }
 
 /// What an UPDATE, DELETE or MERGE of `table` changes, as of commit `upto`: the old versions of
@@ -1256,13 +1314,18 @@ async fn not_unseen(lake: &Lake, table: &str, rows: Vec<RecordBatch>, on: &[Stri
 /// are under their SQL names (the log takes them so: `log::pack`). `plain`: a plain INSERT's rows.
 /// `shaped`: the rows are a plain INSERT's that `run` shaped for `meta`, its job found new first.
 #[allow(clippy::too_many_arguments)]
-async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, old: Vec<RecordBatch>, new: Vec<RecordBatch>, job: &str, plain: bool, shaped: bool) -> Result<Value> {
+/// `found`: what the change's checks that keep or leave out a row found (`decided`, `inserted`), committed with its rows, and
+/// the rules its new rows were checked for (`appends`' `made_for`).
+#[allow(clippy::too_many_arguments)]
+async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, (old, new): (Vec<RecordBatch>, Vec<RecordBatch>), job: &str, plain: bool, shaped: bool, (found, made_for): (Expected, Option<&Arc<crate::rules::Table>>)) -> Result<Value> {
     // A retried job's change is in already: say so before the key check, which would find the
     // change's own rows and refuse a retried plain INSERT (23505) where the job is a duplicate.
     if !shaped && !job.is_empty() && lake.cat.get::<u64>(&producer_key(&format!("sql:{job}"))).await?.unwrap_or(0) > 0 {
         return Ok(j!({"duplicate": true}));
     }
-    let (pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &format!("sql:{job}"), plain, shaped, None).await?;
+    let producer = format!("sql:{job}");
+    let (mut pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &producer, plain, shaped, made_for).await?;
+    carry(&mut pending, table, meta, &producer, crate::views::table_checked(meta, table, &producer, &found)?)?;
     if pending.is_empty() {
         return Ok(j!({"rows": 0}));
     }
@@ -1370,6 +1433,24 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
     Ok((pending, (replaced, added, inserted)))
 }
 
+/// A change's appends (`pending`, as `appends` made them) with the rows its checks' findings make (`also`: `views::table_checked`),
+/// on its table's append, which commits them once (`Append::also`): an empty one under the change's producer (`producer`, seq
+/// 1) when every row was left out.
+pub(crate) fn carry(pending: &mut Vec<Append>, table: &str, meta: &TableMeta, producer: &str, also: Vec<(String, RecordBatch)>) -> Result<()> {
+    if also.is_empty() {
+        return Ok(());
+    }
+    match pending.iter_mut().find(|a| a.table == table) {
+        Some(a) => a.also.extend(also),
+        None => {
+            let src = Src { producer: producer.to_string(), seq: 1, prev: None, door: false };
+            let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
+            pending.push(Append { table: table.into(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, also });
+        }
+    }
+    Ok(())
+}
+
 /// A keyed table's change as one batch for the log: its new versions, and the old rows whose key no new version has, marked
 /// deleted (`_deleted`, without `_version`). Under SQL's names, with `_row_id` and `_created_at`. None when no row
 /// is in either. Used by `appends`, whose rows are checked as they are (`upserts_shaped` is an autocommitted change's).
@@ -1384,13 +1465,14 @@ pub fn upserts(meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Re
 
 /// `upserts` for an autocommitted UPDATE, DELETE or MERGE (`txn::autocommit_as`), whose new rows `txn::change` shaped for
 /// `rules`, the table's rules as `stored.rules()` gives them: they go in as shaped, and the marked old rows through
-/// `rules::with_markers`, which writes them as the table holds them. None when no row is in either, as `upserts`.
-pub fn upserts_shaped(meta: &TableMeta, rules: &Arc<crate::rules::Table>, old: &[RecordBatch], new: &[RecordBatch]) -> Result<Option<crate::rules::Shaped>> {
+/// `rules::with_markers`, which writes them as the table holds them, with what the change's checks found (`found`). None when
+/// no row is in either and the checks found nothing.
+pub fn upserts_shaped(meta: &TableMeta, rules: &Arc<crate::rules::Table>, old: &[RecordBatch], new: &[RecordBatch], found: Expected) -> Result<Option<crate::rules::Shaped>> {
     let (new, gone) = marked(meta, old, new)?;
-    if new.is_empty() && gone.is_empty() {
+    if new.is_empty() && gone.is_empty() && found.is_empty() {
         return Ok(None);
     }
-    Ok(Some(crate::rules::with_markers(rules, new, gone)?))
+    Ok(Some(crate::rules::with_markers(rules, new, gone, found)?))
 }
 
 /// `upserts`' two parts: the new rows (none empty, under SQL's names with their ids), and, per old batch that keeps any,
