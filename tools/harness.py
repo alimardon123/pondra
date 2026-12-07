@@ -1718,7 +1718,9 @@ def tiering():
             sql(A.port, "UPDATE spans SET i = i + INTERVAL '1 day' WHERE k = 2")
         call(A.port, "POST", "/tier", timeout=600)
     untiered = call(A.port, "GET", "/stats")["untiered_rows"]
-    want = [{"k": r, "i": f"{r} mons {-r + (r == 2)} days {r}.000000001 secs", "l": [f"{r} hours", None]} for r in range(1, rounds + 1)]
+    # (an interval's text as Postgres writes it: 12 months are `1 year`, the time `+hh:mm:ss.f`)
+    year_mons = lambda r: " ".join(p for p in [f"{r // 12} year{'s' * (r // 12 != 1)}" * (r >= 12), f"{r % 12} mon{'s' * (r % 12 != 1)}" * (r % 12 != 0)] if p)
+    want = [{"k": r, "i": f"{year_mons(r)} {-r + (r == 2)} days +00:00:{r:02d}.000000001", "l": [f"{r} hours", None]} for r in range(1, rounds + 1)]
     spans = sql(A.port, "SELECT k, CAST(i AS VARCHAR) AS i, l FROM spans ORDER BY k") == want
     out = subprocess.run([BIN, "catalog", "--dir", lake, "t/"], capture_output=True, text=True).stdout
     files = {l.split(" ", 1)[0][2:]: len(json.loads(l.split(" ", 1)[1])["files"]) for l in out.splitlines()}
@@ -22260,11 +22262,12 @@ def ddlgaps():
         flowed == 2 and dropped.get("dropped") is True and stopped == 2 and quiet.get("dropped") is False and plain_again[0] != 200 and "no task mirror" in plain_again[2]
     info["objects_task_rows"] = [r for r in q("SELECT name FROM pondra.objects") if r.get("name") == "mirror"]
 
-    # A zone of one hour digit (`-0`, `+5`) is read as its hours, as UTC (Arrow reads only two digits)
+    # A zone of one hour digit (`-0`, `+5`) is read as its hours (Arrow reads only two digits). A TIMESTAMP keeps the
+    # wall clock its text writes, the zone dropped, as Postgres reads it; a TIMESTAMPTZ is that instant (12-07)
     zones = q("SELECT TIMESTAMP '2020-01-01 00:00:00-0' AS a, TIMESTAMP '2020-01-01 00:00:00+5' AS b, TIMESTAMPTZ '2020-01-01 00:00:00+5' AS c")[0]
     info["zones"] = zones
-    checks["TIMESTAMP '…-0' and '…+5': read as UTC and +05:00 (TIMESTAMPTZ too)"] = \
-        zones == {"a": "2020-01-01T00:00:00", "b": "2019-12-31T19:00:00", "c": "2019-12-31T19:00:00Z"}
+    checks["TIMESTAMP '…-0' and '…+5': their wall clock, the zone dropped; TIMESTAMPTZ '…+5' is +05:00"] = \
+        zones == {"a": "2020-01-01T00:00:00", "b": "2020-01-01T00:00:00", "c": "2019-12-31T19:00:00Z"}
 
     # DROP TABLE t CASCADE drops the views that read it, deepest first, then t; RESTRICT names them
     q("CREATE TABLE base_t (id INT, v INT)")

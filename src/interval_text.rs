@@ -78,9 +78,15 @@ pub fn code(refusal: &str) -> &'static str {
 }
 
 /// `text` read as an interval (`parse`) and written as the plain text Arrow's reader takes for the same interval:
-/// `14 months 3 days 14706500000000 nanoseconds`, `0 seconds`.
+/// `14 months 3 days 14706500000000 nanoseconds`, `0 seconds`. A text both of Arrow's readers (a CAST's, whose bare number
+/// is months, and an `INTERVAL '…'`'s, whose bare number is seconds) read as that interval is kept as it is written
+/// (`'30 minutes'`), so a statement kept as text, a view's or a window's, keeps its own words.
 pub fn canonical(text: &str) -> Result<String, String> {
+    use datafusion::arrow::compute::kernels::cast_utils::{parse_interval_month_day_nano_config as arrow, IntervalParseConfig, IntervalUnit};
     let i = parse(text)?;
+    if [IntervalUnit::Month, IntervalUnit::Second].into_iter().all(|unit| arrow(text, IntervalParseConfig::new(unit)).is_ok_and(|a| a == i)) {
+        return Ok(text.to_string());
+    }
     let parts: Vec<String> = [(i64::from(i.months), "months"), (i64::from(i.days), "days"), (i.nanoseconds, "nanoseconds")].iter().filter(|(v, _)| *v != 0).map(|(v, u)| format!("{v} {u}")).collect();
     Ok(if parts.is_empty() { "0 seconds".to_string() } else { parts.join(" ") })
 }
@@ -515,7 +521,13 @@ mod tests {
             assert_eq!(write(v), text);
         }
         assert_eq!(canonical("1 year 2 mons 3 days 04:05:06.5").unwrap(), "14 months 3 days 14706500000000 nanoseconds");
-        assert_eq!(canonical("0 days").unwrap(), "0 seconds");
+        assert_eq!(canonical("0 days").unwrap(), "0 days");
+        assert_eq!(canonical("0").unwrap(), "0");
+        // (a text Arrow reads as Postgres does is kept as written; a bare number is seconds, a CAST's reader's months)
+        assert_eq!(canonical("30 minutes").unwrap(), "30 minutes");
+        assert_eq!(canonical("1 day 2 hours").unwrap(), "1 day 2 hours");
+        assert_eq!(canonical("5").unwrap(), "5000000000 nanoseconds");
+        assert_eq!(canonical("0.5 weeks").unwrap(), "3 days 43200000000000 nanoseconds");
         assert!(canonical("abc").is_err());
     }
 
