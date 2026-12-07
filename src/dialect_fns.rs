@@ -1793,7 +1793,7 @@ mod tests {
     #[test]
     fn duckdbs_names_written_as_pondras() {
         let us = |x: &str| format!("(CAST(date_part('epoch', date_trunc('minute', {x})) AS BIGINT) * 1000000 + CAST(date_part('microsecond', {x}) AS BIGINT))");
-        assert_eq!(said("sign(x)").unwrap(), "CAST(CASE WHEN isnan(CAST(x AS DOUBLE)) THEN 0 ELSE signum(x) END AS TINYINT)");
+        assert_eq!(said("sign(x)"), None, "sign is its own function, Postgres's (duck_math)");
         assert_eq!(said("strlen(s)").unwrap(), "CAST(octet_length(s) AS BIGINT)");
         assert_eq!(said("even(x)").unwrap(), "CASE WHEN CAST(x AS DOUBLE) >= 0 THEN ceil(CAST(x AS DOUBLE) / 2) * 2 ELSE floor(CAST(x AS DOUBLE) / 2) * 2 END");
         assert_eq!(said("prefix(s, 'a')").unwrap(), "starts_with(s, 'a')");
