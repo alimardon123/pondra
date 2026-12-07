@@ -891,6 +891,25 @@ fn localized(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if !text || matches!(value, Expr::ScalarFunction(f) if f.func.name() == "pondra_local_text") {
         return Ok(Transformed::no(e));
     }
+    // (a literal's text is cut here, once, and stays a literal: `optimize::Seconds` still gives `'… 10:00'` its seconds)
+    if let Expr::Literal(v @ (ScalarValue::Utf8(Some(_)) | ScalarValue::LargeUtf8(Some(_)) | ScalarValue::Utf8View(Some(_))), _) = value {
+        let s = v.try_as_str().flatten().unwrap_or_default();
+        let local = local_text(s);
+        if local.len() == s.len() {
+            return Ok(Transformed::no(e));
+        }
+        let cut = |v: &ScalarValue| match v {
+            ScalarValue::LargeUtf8(_) => ScalarValue::LargeUtf8(Some(local.to_string())),
+            ScalarValue::Utf8View(_) => ScalarValue::Utf8View(Some(local.to_string())),
+            _ => ScalarValue::Utf8(Some(local.to_string())),
+        };
+        let literal = Box::new(Expr::Literal(cut(v), None));
+        return Ok(Transformed::yes(match e {
+            Expr::Cast(c) => Expr::Cast(Cast::new_from_field(literal, c.field)),
+            Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(literal, c.field)),
+            e => e,
+        }));
+    }
     let local = |v: Expr| Box::new(WHOLE[4].call(vec![v]));
     Ok(Transformed::yes(match e {
         Expr::Cast(c) => Expr::Cast(Cast::new_from_field(local(*c.expr), c.field)),

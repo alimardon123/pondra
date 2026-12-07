@@ -2041,10 +2041,15 @@ fn numeric(t: &DataType) -> bool { matches!(t, DataType::Numeric(_) | DataType::
 /// when the whole expression is `text` instead.
 fn typed_literal(e: &mut Expr) -> Result<Option<String>> {
     match e {
-        Expr::Cast { data_type, expr: inner, .. } => {
+        Expr::Cast { kind, data_type, expr: inner, .. } => {
             spell(data_type)?;
+            let lenient = matches!(kind, CastKind::TryCast | CastKind::SafeCast) && matches!(data_type, DataType::Interval { .. });
             match inner.as_mut() {
-                Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => literal(data_type, s),
+                // (`TRY_CAST('abc' AS INTERVAL)`: a text that is no interval is left to the cast, which makes it NULL)
+                Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => match literal(data_type, s) {
+                    Err(_) if lenient => Ok(None),
+                    r => r,
+                },
                 // (`1E-7::numeric`: the number itself, as its plain digits)
                 Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) if numeric(data_type) => {
                     if let Some(plain) = plain_decimal(n)? {
