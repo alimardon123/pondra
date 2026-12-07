@@ -1784,7 +1784,7 @@ pub(crate) fn cache_base() -> std::io::Result<std::path::PathBuf> {
 /// PONDRA_CACHE_DIR / PONDRA_CACHE_GB): under `cache_base`, sized to the disk's room, up to 80% of
 /// the disk (`cache::tier_most`), which spills and other files take back as they grow. PONDRA_CACHE_GB
 /// caps it. 0 GB turns it off. One per folder on a node (`NodeState::tiers`): a lake and the branches that read it as
-/// their base share it.
+/// their base share it, and so do the nodes on one machine, each finding the files the others keep when it opens it.
 fn disk_tier(url: &str, store: &Store, node: &Arc<NodeState>) -> Option<Arc<crate::cache::Disk>> {
     let dir = match cache_base() {
         Ok(dir) => dir,

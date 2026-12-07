@@ -124,6 +124,9 @@ impl Disk {
         Some((self.dir.join(key), len))
     }
 
+    /// Takes `key` out of the index alone: its file is gone already (another node sharing the folder let it go).
+    pub fn forget(&self, key: &str) { drop(self.index.lock().unwrap().pop(key)); }
+
     /// Keep an object (written atomically: a reader never sees half a file; the temporary name
     /// is unique, as two writers — or two nodes sharing the folder — may keep the same object).
     pub fn put(&self, key: &str, bytes: &[u8]) {
@@ -463,7 +466,18 @@ impl CachedStore {
             Some(GetRange::Suffix(n)) => size.saturating_sub(n)..size,
             None => 0..size,
         };
-        let bytes = if options.head { Bytes::new() } else { disk.read(file, range.clone()).await.ok()? };
+        let bytes = match options.head {
+            true => Bytes::new(),
+            false => match disk.read(file, range.clone()).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        disk.forget(&key); // (another node on this machine let it go: fetched again, not read through from here on)
+                    }
+                    return None;
+                }
+            },
+        };
         let meta = ObjectMeta { location: location.clone(), last_modified: chrono::DateTime::UNIX_EPOCH, size, e_tag: None, version: None };
         Some((bytes, meta, range))
     }
