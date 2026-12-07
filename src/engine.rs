@@ -47,15 +47,21 @@ pub fn with_files(ctx: SessionContext) -> SessionContext {
     ctx
 }
 
+/// DataFusion's state with Pondra's config (`optimize::config`: TIMESTAMPTZ in UTC, …) and its column types
+/// (`column_types::sql::Named`: INET, FILE, DuckDB's MAP(K, V) as a cast's type): the session every query starts from
+/// (`session`) and the one a CREATE TABLE's declared columns are read in (`write::declared`).
+pub fn typed(config: SessionConfig) -> SessionStateBuilder {
+    let config = crate::optimize::config(config);
+    let types = Arc::new(crate::column_types::sql::Named(config.options().clone()));
+    SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types)
+}
+
 /// The session every query starts from: DataFusion's, with Pondra's rules and planners, and every function set of the
 /// process tier in the registry (`Functions`, `Tier::Process`): the engine's own, Spark's, Postgres's, MATCH_RECOGNIZE's,
 /// the AI functions. A lake keeps it with its own tier added (`Lake::session_on`), and a node's statements add theirs.
 pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
-    let config = crate::optimize::config(config.with_information_schema(true));
-    let options = config.options().clone();
-    let state = SessionStateBuilder::new().with_config(config).with_runtime_env(rt).with_default_features();
-    let state = state.with_analyzer_rules(crate::optimize::analyzer_rules()).with_optimizer_rules(crate::optimize::rules()).with_physical_optimizer_rules(crate::optimize::physical_rules());
-    let mut state = state.with_type_planner(Arc::new(crate::column_types::sql::Named(options))); // (INET, FILE, MAP(K, V) as a cast's type)
+    let state = typed(config.with_information_schema(true)).with_runtime_env(rt);
+    let mut state = state.with_analyzer_rules(crate::optimize::analyzer_rules()).with_optimizer_rules(crate::optimize::rules()).with_physical_optimizer_rules(crate::optimize::physical_rules());
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::column_types::sql::Compared)); // (ip = '10.0.0.1')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, substrings()); // (SUBSTRING of bytes too)
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::intervals::planner()); // (n * INTERVAL '37 seconds')
@@ -67,6 +73,19 @@ pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
         }
     }
     ctx
+}
+
+/// The functions a process's own engine has (lower-cased, as `Mentioned::functions` gives a call's name): the names of
+/// `session`'s state, which has every function set of the process tier in the registry (`Tier::Process`) and no lake's
+/// or a node's tiers (`files()`, `secrets()`, Python, Flight, extensions). A statement that calls only these reads no
+/// lake's rows beyond its tables (`Reads`); a view calling one of them has no `calls` edge to keep (`ddl::calls_of`).
+/// Built once, as `defaults::BASE` is: the one list both read.
+pub(crate) fn own_functions() -> &'static std::collections::HashSet<String> {
+    static OWN: std::sync::LazyLock<std::collections::HashSet<String>> = std::sync::LazyLock::new(|| {
+        let state = session(SessionConfig::new(), Arc::new(RuntimeEnv::default())).state();
+        state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys()).chain(state.table_functions().keys()).map(|n| n.to_lowercase()).collect()
+    });
+    &OWN
 }
 
 /// The registry's functions section (designs/redesign/redesign.md §6): the sets of functions sessions have, each added by

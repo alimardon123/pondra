@@ -268,6 +268,7 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `substring('abcdef', -1, 3)` | `'a'`: the positions before the text count | `'f'`: from the end | `'a'`, Postgres's |
 | `split_part(s, ',', 0)` | refused | `''` | refused (`22023`), Postgres's |
 | `x SIMILAR TO 'a%'` | the whole text against SQL's pattern (`%`, `_`, `.` literal) | a regular expression | Postgres's |
+| `CAST(0.1 AS REAL) = 0.1` | false: compared as `DOUBLE`s | true: compared as `FLOAT`s | false, Postgres's. Where a `REAL` and a `DECIMAL` become one value (`coalesce`, `CASE`, `UNION`, a list, `VALUES`) it is a `REAL` in all three |
 | `CAST(INTERVAL '1 year 2 months' AS VARCHAR)`, `CAST(INTERVAL '-1 day' AS VARCHAR)` | `'1 year 2 mons'`, `'-1 days'` | `'1 year 2 months'`, `'-1 day'` | Postgres's |
 | `CAST(CAST('inf' AS DOUBLE) AS VARCHAR)`, of `'nan'` | `'Infinity'`, `'NaN'` | `'inf'`, `'nan'` | Postgres's; inside a list, whose text is DuckDB's, `[inf, nan]` |
 | `upper('straße')` | `'STRAßE'`: `ß` has no capital of its own | `'STRAẞE'`, the capital `ẞ` | Postgres's. Each letter maps on its own in all three (`lower('İ')` is `'i'`); Spark SQL's door keeps Java's `'STRASSE'` |
@@ -710,7 +711,7 @@ one script's (statements sent together over HTTP).
   - Pondra's own statements read as written in any language: `SET`, `SHOW`, `RESET`, `PREPARE`, `DISCARD`, transactions, cursors,
     `CHECKPOINT`, and the statements of their own words (`COPY`, `ATTACH`, `CREATE SEQUENCE`, `CREATE USER`, …).
   - A text Spark's grammar refuses is refused in its words (`42601`), DuckDB's forms (`FROM t SELECT …`) among them.
-  - A routine's or a task's body is Pondra's SQL, and runs as it is.
+  - A function's, procedure's or task's body written in it is kept as Pondra's SQL, as a view is; a body of several statements (BEGIN … END, IF, a loop) is refused (`0A000`): write it in Pondra's SQL.
   - The Postgres port's sessions read Pondra's SQL, whatever the node's language, until one sets its own: it is the
     SQL its clients' drivers write. A pooler's reset (`RESET ALL`, or PgBouncer's `DISCARD ALL`) gives it back, so
     the next client of a pooled connection reads Pondra's SQL.
@@ -824,7 +825,7 @@ A script's blocks, branches, loops, handlers and parallel statements are explain
 | Statement | Syntax |
 |---|---|
 | Create a schema | `CREATE SCHEMA [IF NOT EXISTS] s [AUTHORIZATION user]`: the `AUTHORIZATION` owner is accepted and not kept |
-| Drop a schema | `DROP SCHEMA [IF EXISTS] s [CASCADE]` |
+| Drop a schema | `DROP SCHEMA [IF EXISTS] s [CASCADE]`. CASCADE also drops the views and materialized views outside it that read it (deepest first); a streaming task outside it refuses it (`2BP01`) before anything is dropped |
 | Make a new lake | `CREATE DATABASE [IF NOT EXISTS] name [LOCATION 'dir']`: a lake beside this one, attached. On a [folder of lakes](/pondra/guides/server/) it makes a new served database, and `DROP DATABASE name` drops one, folder and all. A name starting with `_` is refused (42602): the server keeps those for its own folder, `_pondra` |
 | Branch a database | `CREATE DATABASE [IF NOT EXISTS] name [LOCATION 'dir'] CLONE base [WITH (schemas = (s, …))] [WITH NO DATA]`: a whole database as `base` is now, no data file copied ([branches](/pondra/guides/environments/)) |
 | Bring a branch's tables up to date | `ALTER DATABASE name REFRESH [t, …]`: those tables (a materialized view: the tables it reads; none named: every table the branch took from its base), and the views that follow them, as the base has them now, in one commit |
@@ -1340,8 +1341,8 @@ follow this table, as the node lists them.
 | `DROP MATERIALIZED VIEW m` while a view, materialized view or streaming task reads `m` | refused (`2BP01`), naming them: `m is followed by view pv: DROP MATERIALIZED VIEW m CASCADE drops them too, or drop them first`. A plain view over `m` counts, as a materialized view over it does. `CREATE OR REPLACE MATERIALIZED VIEW m` isn't refused |
 | `DROP FUNCTION f` while a view, materialized view or streaming task calls `f` | refused (`2BP01`): `f is called by view c: DROP FUNCTION f CASCADE drops them too, or drop them first`. `DROP MACRO f` is refused the same way, and takes no `CASCADE`: `DROP FUNCTION f CASCADE` does it. `CREATE OR REPLACE MACRO f` isn't refused. A call is matched by the function's last name part, so while another function has the same last part (`s.f` and `f`), the calls can't be told apart: no caller is named and the drop goes ahead |
 | `DROP TASK x` while a task runs `AFTER` `x`, or a materialized view runs `AFTER` it | refused (`2BP01`), naming the one that runs after it: `x is waited for by task y: drop them first` |
-| `DROP SCHEMA s CASCADE` | takes the schema's views, materialized views and functions together, with no refusal among them: views in a schema may read each other. A table in it is still refused while a view outside the schema reads it |
-| `EXPLAIN DROP TABLE t CASCADE` (or a view, materialized view or function) | lists the drops `DROP … CASCADE` would make, deepest first, the object last, as `plan_type` `drop` rows; drops nothing. Refused as the DROP is (`2BP01`, a task that reads `t`); `EXPLAIN DROP SCHEMA … CASCADE` is `0A000` |
+| `DROP SCHEMA s CASCADE` | takes the schema's views, materialized views and functions together, with no refusal among them: views in a schema may read each other. It also drops the views and materialized views outside it that read it, deepest first; a streaming task outside it refuses it (`2BP01`) before anything is dropped |
+| `EXPLAIN DROP TABLE t CASCADE` (or a view, materialized view or function) | lists the drops `DROP … CASCADE` would make, deepest first, the object last, as `plan_type` `drop` rows; drops nothing. Refused as the DROP is (`2BP01`, a task that reads `t`); `EXPLAIN DROP SCHEMA … CASCADE` lists its drops the same way |
 | a change to a table a window, session, join or min/max view follows | refused, with the view's name, because such a view cannot take a row back |
 | a `FOREIGN KEY` or `REFERENCES` without `NOT ENFORCED` | refused: a reference isn't checked yet |
 | `UNIQUE NULLS NOT DISTINCT` | a parser error: `Expected: ',' or ')' after column definition, found: NULLS` |

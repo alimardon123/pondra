@@ -461,7 +461,7 @@ impl Log {
     pub async fn queue_shaped(&self, table: String, src: Src, rows: Shaped) -> Result<impl std::future::Future<Output = Result<Ack>> + use<>> {
         let (made_for, also) = (rows.table().clone(), rows.derived().to_vec());
         let (batch, found) = rows.into_parts();
-        debug_assert!(found.is_empty() == also.is_empty(), "a write's checks' findings made into rows (`Writer::queue`)");
+        anyhow::ensure!(found.is_empty() == also.is_empty(), "{table}: a write's checks' findings weren't made into rows (`Writer::queue`)");
         self.queued(table, src, batch, Some(made_for), also).await
     }
 

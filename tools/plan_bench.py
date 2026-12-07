@@ -2,7 +2,11 @@
 """Scan planning at scale: is planning on the server, from the catalog's own record, cheaper than a client reading the
 written Iceberg metadata (metadata JSON, manifest list, manifests) itself?
 
-  plan_bench.py [--files 100000] [--versions 1000] [--port 28500] [--iceberg-files round|asked|unpublished] [--out plan_bench.json]
+  plan_bench.py [--files 100000] [--versions 1000] [--port 28500] [--iceberg-files round|asked|unpublished] [--out plan_bench.json] [--s3]
+
+--s3: the lake in a fresh s3://$PONDRA_BUCKET/test-<id> prefix (AWS_* env vars: tools/sim_r2.py, R2, MinIO), as the
+harness's --s3; PyIceberg's own planning then reads the bucket with its own settings (AWS_ENDPOINT_URL), and its error is
+reported in place of its time where it can't.
 
 A table `big` gets --files fake files, registered with the leader the way finished INSERT jobs are (`/cluster/files`),
 each with min/max statistics on `id` (file i covers ids [i*1000, i*1000+999]). They don't exist in the bucket, so a plan
@@ -139,6 +143,14 @@ def wait_written(lake, before, secs, ending):
 
 
 def metadata_objects(lake):
+    if lake.startswith("s3://"):  # (the objects under data/big/metadata/, by name: their sizes)
+        import boto3
+        s3 = boto3.client("s3", endpoint_url=os.environ.get("AWS_ENDPOINT"), region_name=os.environ.get("AWS_REGION", "auto"))
+        bucket, prefix = lake[5:].split("/", 1)
+        out = {}
+        for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=f"{prefix}/data/{TABLE}/metadata/"):
+            out.update({o["Key"].rsplit("/", 1)[1]: o["Size"] for o in page.get("Contents", [])})
+        return out
     root = os.path.join(lake, "data", TABLE, "metadata")
     if not os.path.isdir(root):  # (unpublished: nothing there before a load)
         return {}
@@ -250,7 +262,10 @@ def main():
     native_warm_ms, _ = median_ms(lambda: sql(port, NATIVE))
     native_filtered_ms, _ = median_ms(lambda: sql(port, NATIVE + " WHERE id < 5000"))
     pyi_server_ms, pyi_server_files = median_ms(lambda: pyiceberg_plan(server))
-    pyi_client_ms, pyi_client_files = median_ms(lambda: pyiceberg_plan(client))
+    try:
+        pyi_client_ms, pyi_client_files = median_ms(lambda: pyiceberg_plan(client))
+    except Exception as e:  # (PyIceberg reaching the bucket itself)
+        pyi_client_ms, pyi_client_files = None, f"{type(e).__name__}: {str(e)[:200]}"
 
     record(port, [fake(total)])  # one commit, then one plan of the new version
     total += 1
@@ -288,7 +303,7 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=28500)
     ap.add_argument("--iceberg-files", default="round", choices=["round", "asked", "unpublished"], help="PONDRA_ICEBERG_FILES on the node (unpublished: a table that publishes no Iceberg)")
     ap.add_argument("--out", help="also write the numbers to this file")
+    ap.add_argument("--s3", action="store_true", help="a lake in s3://$PONDRA_BUCKET (AWS_* env vars: sim_r2.py, R2, MinIO)")
     A = ap.parse_args()
-    A.s3 = False  # (new_lake reads it: a local lake)
     harness.A = A
     main()
