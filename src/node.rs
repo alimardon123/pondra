@@ -3196,7 +3196,7 @@ mod tests {
             tasks_until(&app, &node, "SELECT v FROM ev_out2 ORDER BY v", "a\nb\nc\nd\ne\ny\nz").await;
             run_sql(&app, &node, "ALTER TABLE gone RENAME TO ev3").await.expect("caught up now");
             run_sql(&app, &node, "INSERT INTO ev3 VALUES ('w')").await.unwrap();
-            tasks_until(&app, &node, "SELECT v FROM ev_out2 ORDER BY v", "a\nb\nc\nd\ne\ny\nz\nw").await;
+            tasks_until(&app, &node, "SELECT v FROM ev_out2 ORDER BY v", "a\nb\nc\nd\ne\nw\ny\nz").await;
             // (5) a task on the name refuses a rename that would leave it there
             run_sql(&app, &node, "CREATE TABLE nm (v VARCHAR)").await.unwrap();
             crate::tasks::create(&lake, "nametk", &task("nm", "nm_out"), &node.scope).await.unwrap();
