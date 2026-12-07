@@ -1708,7 +1708,7 @@ async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who,
 /// be remembered)? In a view it reads too.
 pub async fn volatile(lake: &Lake, sql: &str, scope: &Scope) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
-    if crate::extension::calls(lake, sql, |f| f.volatile, scope).await {
+    if crate::extension::calls(lake, sql, |_, f| f.volatile, scope).await {
         return true; // (an extension's function that says it may answer the same arguments differently: `extension.rs`)
     }
     let Ok(all) = listed(lake).await else { return true };
@@ -1716,11 +1716,12 @@ pub async fn volatile(lake: &Lake, sql: &str, scope: &Scope) -> bool {
 }
 
 /// Does `sql` read a Python table function, itself or through a view? Then it runs on one node:
-/// each would call it.
+/// each would call it. So does a query that calls a function of an extension that reads files: they are read as its caller
+/// may, whose scope only the node it was asked of has (another node runs its share as itself).
 pub async fn pinned(lake: &Lake, sql: &str, scope: &Scope) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
-    if crate::extension::calls(lake, sql, |f| !f.columns.is_empty(), scope).await {
-        return true; // (an extension's table function, as a Python one: `extension.rs`)
+    if crate::extension::calls(lake, sql, |r, f| !f.columns.is_empty() || !r.files.is_empty(), scope).await {
+        return true; // (an extension's table function, as a Python one, and one that reads files as its caller: `extension.rs`)
     }
     let Ok(all) = listed(lake).await else { return false };
     reads_any(lake, sql, all.iter().filter(|(_, r)| r.kind == Kind::Table && r.python()), scope).await

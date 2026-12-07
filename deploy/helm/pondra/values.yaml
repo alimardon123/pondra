@@ -29,7 +29,8 @@ bucket:
   env: {}                 # plain ones, e.g. {AWS_REGION: auto, AWS_ENDPOINT: "https://<account>.r2.cloudflarestorage.com"}
 
 # A folder lake shared by several nodes or readers: a ReadWriteMany claim (NFS, EFS, Filestore,
-# Azure Files). Each node mounts its `subPath` at /data/lake.
+# Azure Files) whose file system takes file locks (NFS 4, or 3 with its lock service; not `nolock`):
+# the nodes take turns at the folder's updates through one. Each node mounts its `subPath` at /data/lake.
 sharedStorage:
   existingClaim: ""
   subPath: lake

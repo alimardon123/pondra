@@ -17,7 +17,7 @@ const OURS: [&str; 4] = ["host", "content-length", "transfer-encoding", "connect
 /// The headers that go only to the host they were written for: a redirect to another host drops them, as a browser does.
 const SECRET: [&str; 3] = ["authorization", "cookie", "proxy-authorization"];
 
-/// The runtime extensions' requests run on: a call waits on its request from its own thread (`fetch`), which may be a
+/// The runtime extensions' requests and file reads run on: a call waits on one from its own thread (`wait`), which may be a
 /// runtime's blocking thread, a worker inside `block_in_place`, or a test's one-thread runtime, none of which may start a
 /// runtime's `block_on`. Its two threads only wait on the network; its client's connections stay on it.
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
@@ -49,11 +49,17 @@ pub(super) fn fetch(request: Request, reach: Reach) -> Result<Response, Error> {
         let value = HeaderValue::from_str(&value).map_err(|_| Error::Refused(format!("the header {name}'s value isn't one a header may have")))?;
         headers.append(name, value);
     }
+    wait(exchange(method, url, headers, request.body, reach)).unwrap_or_else(|| Err(Error::Failed("the request stopped before it was answered".to_string())))
+}
+
+/// `f` run on `RUNTIME`, waited for from this thread (a call's: its requests, and its file reads, `files`); None when it
+/// stopped before it answered.
+pub(super) fn wait<T: Send + 'static>(f: impl std::future::Future<Output = T> + Send + 'static) -> Option<T> {
     let (sent, got) = std::sync::mpsc::sync_channel(1);
     RUNTIME.spawn(async move {
-        let _ = sent.send(exchange(method, url, headers, request.body, reach).await); // (a call gone stops waiting: nothing to tell)
+        let _ = sent.send(f.await); // (a call gone stops waiting: nothing to tell)
     });
-    got.recv().unwrap_or_else(|_| Err(Error::Failed("the request stopped before it was answered".to_string())))
+    got.recv().ok()
 }
 
 /// The request, and the redirects it is sent on to, each to a granted host (`reached`); the last answer, read whole.

@@ -5,7 +5,8 @@
 #
 # $env:PONDRA_VERSION = "0.22.1" for a given release; $env:PONDRA_INSTALL = "<folder>" for another
 # place; $env:PONDRA_ARCHIVE = "<file or URL>" for a build of your own (CI tries this script that way);
-# $env:PONDRA_SHA256 = "<hex>" to check an archive of your own.
+# $env:PONDRA_SHA256 = "<hex>" to check an archive of your own, or $env:PONDRA_SUMS = "<file or URL>" to check
+# it against a SHA256SUMS list carried in with it (a closed network's mirror of a release).
 & {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'  # (Windows PowerShell downloads slowly while drawing progress)
@@ -24,10 +25,22 @@
         } else {
             Copy-Item -LiteralPath $archive -Destination $zip
         }
-        # The SHA-256 the zip must have: PONDRA_SHA256, or else the release's own line of its SHA256SUMS
-        # (release.yml makes the file). An archive of your own, with no hash given, isn't checked.
+        # The SHA-256 the zip must have: PONDRA_SHA256; or its line of PONDRA_SUMS, by the archive's file name; or
+        # else the release's own line of its SHA256SUMS (release.yml makes the file). An archive of your own, with no
+        # hash or list given, isn't checked.
         $want = $env:PONDRA_SHA256
-        if (-not $want -and -not $env:PONDRA_ARCHIVE) {
+        if (-not $want -and $env:PONDRA_SUMS) {
+            $sums = Join-Path $tmp 'sums'
+            if ($env:PONDRA_SUMS -match '^https?://') {
+                Invoke-WebRequest -Uri $env:PONDRA_SUMS -OutFile $sums -UseBasicParsing
+            } else {
+                Copy-Item -LiteralPath $env:PONDRA_SUMS -Destination $sums
+            }
+            $name = ($archive -split '[/\\]')[-1]
+            $line = Get-Content -LiteralPath $sums | Where-Object { ($_ -split '\s+')[1] -in @($name, "*$name") } | Select-Object -First 1
+            if (-not $line) { throw "pondra: $env:PONDRA_SUMS lists no ${name}: not installed" }
+            $want = ($line -split '\s+')[0]
+        } elseif (-not $want -and -not $env:PONDRA_ARCHIVE) {
             $sums = Join-Path $tmp 'sums'
             try {
                 Invoke-WebRequest -Uri "$releases/$at/SHA256SUMS" -OutFile $sums -UseBasicParsing
