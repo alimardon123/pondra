@@ -1679,18 +1679,12 @@ fn sql_of(entry: &str, value: &[u8]) -> Option<String> {
     }
 }
 
-/// The engine's own functions (DataFusion's, and the tiers' that `engine::session` adds): a view calling one of them has no
-/// `calls` edge to keep. Built once, as `defaults::BASE` is.
-static BUILT_IN: std::sync::LazyLock<std::collections::HashSet<String>> = std::sync::LazyLock::new(|| {
-    let state = crate::engine::session(datafusion::prelude::SessionConfig::new(), Arc::new(Default::default())).state();
-    state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys()).chain(state.table_functions().keys()).cloned().collect()
-});
-
 /// The user functions an entry's SQL calls (`Mentioned::functions`: each by the last part of its name, lower-cased), but the
-/// engine's own (`BUILT_IN`). A view, stored view, materialized view or task (`j/`, `k/`) with SQL.
+/// engine's own (`engine::own_functions`: a view calling one of them has no `calls` edge to keep). A view, stored view,
+/// materialized view or task (`j/`, `k/`) with SQL.
 fn calls_of(entry: &str, value: &[u8]) -> Vec<String> {
     let Some(sql) = sql_of(entry, value) else { return vec![] };
-    crate::mentioned::Mentioned::of_text(&sql, true).map(|m| m.functions.into_iter().filter(|f| !BUILT_IN.contains(f)).collect()).unwrap_or_default()
+    crate::mentioned::Mentioned::of_text(&sql, true).map(|m| m.functions.into_iter().filter(|f| !crate::engine::own_functions().contains(f)).collect()).unwrap_or_default()
 }
 
 /// A table name a query reads, as the records keep it: one or two parts as `local_in` makes them (`public.t` is `t`), three
