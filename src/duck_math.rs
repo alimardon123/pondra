@@ -1,7 +1,8 @@
 //! DuckDB's math, path and uuid functions that Pondra's session names otherwise or doesn't have: `ceil` (`ceiling`) and
 //! `floor` whole for a DECIMAL, the other names of `lcm` and `gcd`; `lgamma`, `gamma`, `nextafter`, `signbit`, `bit_count`, `round_even` (`roundbankers`); `md5_number_lower`,
 //! `md5_number_upper`, `regexp_escape`, `parse_formatted_bytes`; `path_join` and the `parse_path` family; `uuid_extract_version`
-//! and `uuid_extract_timestamp`; `normalized_interval`.
+//! and `uuid_extract_timestamp`; `normalized_interval`. And `sqrt` of a negative number: NaN, as DuckDB and Spark answer it, and
+//! as `ln(0)` is -inf and `x / 0.0` inf (Postgres refuses all three; DataFusion refused this one alone).
 use datafusion::arrow::array::{new_empty_array, ArrayRef, AsArray};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, IntervalMonthDayNano, IntervalUnit, TimeUnit};
 use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
@@ -34,6 +35,9 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(ScalarUDF::new_from_impl(Gamma { log: true, signature: Signature::numeric(1, Volatility::Immutable) }));
     ctx.register_udf(ScalarUDF::new_from_impl(NextAfter(Signature::user_defined(Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(SignBit(Signature::numeric(1, Volatility::Immutable))));
+    if let Ok(inner) = ctx.udf("sqrt") {
+        ctx.register_udf(ScalarUDF::new_from_impl(Sqrt { inner }));
+    }
     ctx.register_udf(ScalarUDF::new_from_impl(BitCount(Signature::user_defined(Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(RoundEven(Signature::any(2, Volatility::Immutable))).with_aliases(["roundbankers"]));
     for upper in [false, true] {
@@ -178,6 +182,33 @@ impl ScalarUDFImpl for Whole {
                 let out = a.as_primitive::<Decimal128Type>().unary::<_, Decimal128Type>(whole).with_precision_and_scale(p, 0)?;
                 ColumnarValue::Array(Arc::new(out))
             }
+        })
+    }
+}
+
+/// `sqrt(x)`: DataFusion's, a negative number's square root NaN (DuckDB's and Spark's answer) where DataFusion's refused it.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Sqrt {
+    inner: Arc<ScalarUDF>,
+}
+
+impl ScalarUDFImpl for Sqrt {
+    fn name(&self) -> &str { self.inner.name() }
+    fn signature(&self) -> &Signature { self.inner.signature() }
+    fn documentation(&self) -> Option<&datafusion::logical_expr::Documentation> { self.inner.documentation() }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
+    fn output_ordering(&self, inputs: &[datafusion::logical_expr::sort_properties::ExprProperties]) -> Result<datafusion::logical_expr::sort_properties::SortProperties> {
+        self.inner.output_ordering(inputs)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        use datafusion::arrow::array::Array;
+        use datafusion::arrow::datatypes::{Float32Type, Float64Type};
+        Ok(match &args.args[0] {
+            ColumnarValue::Scalar(ScalarValue::Float64(v)) => ColumnarValue::Scalar(ScalarValue::Float64(v.map(f64::sqrt))),
+            ColumnarValue::Scalar(ScalarValue::Float32(v)) => ColumnarValue::Scalar(ScalarValue::Float32(v.map(f32::sqrt))),
+            ColumnarValue::Array(a) if *a.data_type() == DataType::Float64 => ColumnarValue::Array(Arc::new(a.as_primitive::<Float64Type>().unary::<_, Float64Type>(f64::sqrt))),
+            ColumnarValue::Array(a) if *a.data_type() == DataType::Float32 => ColumnarValue::Array(Arc::new(a.as_primitive::<Float32Type>().unary::<_, Float32Type>(f32::sqrt))),
+            other => return exec_err!("sqrt of {}", other.data_type()),
         })
     }
 }

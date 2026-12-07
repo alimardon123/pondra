@@ -248,6 +248,30 @@ A parameter goes with the request, in JSON. The Python and JavaScript clients do
 </Tabs>
 
 
+
+### Where Postgres and DuckDB differ
+
+Some texts mean one thing in Postgres and another in DuckDB. Pondra gives one answer for each, whichever door the query
+comes through: Postgres's where both answer (but for the last three rows, DuckDB's), and the one that answers where the
+other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` and `0.0` tie in a sort, a window's
+`PARTITION BY` and `GROUP BY`, as `=` makes them one in all three.
+
+| Text | Postgres | DuckDB | Pondra |
+|---|---|---|---|
+| `5 / 2`, `-7 / 2` of whole numbers | `2`, `-3`: a whole number, cut toward zero | `2.5`, `-3.5` | `2`, `-3`, Postgres's. DuckDB's `//` is accepted and answers the same; `7.0 / 2` is `3.5` in all three |
+| `ORDER BY x DESC`, `OVER (ORDER BY x DESC)` | NULLs first | NULLs last | NULLs first, Postgres's: a NULL sorts above every value. `ASC` puts them last in all three, and `NULLS FIRST` or `NULLS LAST` says where |
+| `'a_b' LIKE 'a\_b'` | true: a backslash escapes | false: no escape unless `ESCAPE` gives one | true, Postgres's |
+| `substring('abcdef', -1, 3)` | `'a'`: the positions before the text count | `'f'`: from the end | `'a'`, Postgres's |
+| `split_part(s, ',', 0)` | refused | `''` | refused (`22023`), Postgres's |
+| `x SIMILAR TO 'a%'` | the whole text against SQL's pattern (`%`, `_`, `.` literal) | a regular expression | Postgres's |
+| `CAST('on' AS BOOLEAN)`, `CAST(' true ' AS BOOLEAN)` | true | refused | true, Postgres's |
+| `TRUE \|\| FALSE`, `1 \|\| 2` | refused | `'truefalse'`, `'12'` | DuckDB's: each side's text, joined |
+| `x / 0.0`, `ln(0.0)`, `sqrt(-1.0)`, `power(-8, 1.0 / 3)` of `DOUBLE`s | refused | `inf`, `-inf`, `NaN` | DuckDB's. A whole number or a `DECIMAL` over zero is refused (`22012`), as Postgres refuses it: DuckDB's `/` of them is a `DOUBLE`'s |
+| `max(b)` of `BOOLEAN`s, `SELECT 1 UNION SELECT 'a'` | refused | `true`; `'1'`, `'a'` | DuckDB's |
+| `extract(second FROM TIMESTAMP '… 00:00:01.5')` | `1.5` | `1` | `1`, DuckDB's (`second(ts)` too) |
+| `round(CAST(2.5 AS DOUBLE))` | `2`: a half to the even neighbour | `3`: a half away from zero | `3`, DuckDB's, as `round` of a `DECIMAL` is in all three; `round_even` takes a half to the even one |
+| `CAST(CAST(1 AS DOUBLE) AS VARCHAR)` | `'1'` | `'1.0'` | `'1.0'`, DuckDB's |
+
 ### LATERAL over a function's rows
 
 A function that makes rows from a column of the same `FROM` reads each row's own value, as Postgres
