@@ -536,8 +536,10 @@ too: `/append`, Flight's DoPut, and `COPY … FROM STDIN`. A Kafka topic is this
 produce is refused. In a transaction, a write to its branch runs at once, as a commit of its own, and a
 notice says that `ROLLBACK` won't undo it: the branch is the member's sandbox already. Its branch is read
 like any database, `ann_agent.public.notes`, by the member and by this database's superusers, who review
-its work from here. **`EXPIRING '1 day'`** drops the branch with its files once that long has passed since
-it was made (the leader checks hourly), and the next sign-in makes a fresh one. **`NO WRITES TO BRANCH`**
+its work from here. **`EXPIRING '1 day'`** drops the branch once that long has passed since its last use (the
+leader checks hourly): with its files when it holds no writes of its own, else kept for 7 days, so
+`UNDROP DATABASE ann_agent` brings it back (after `DROP DATABASE ann_agent PURGE` of a fresh one, if the
+member signed in since). The next sign-in makes a fresh one. **`NO WRITES TO BRANCH`**
 takes the option back. **`READ ONLY`** beside it wins: such a member writes nowhere and gets no branch. A
 superuser takes no role options. No one else may make, attach or restore a database by a member's branch
 name (SQLSTATE 42710).

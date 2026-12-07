@@ -14290,7 +14290,8 @@ def agent_branch():
     """A role option `WRITES TO BRANCH [EXPIRING '…']` (step 6 piece 6d): a user under it writes only to its own branch, `<name>_agent`,
     which the node makes when it signs in and drops when it expires. Its sessions start there, and it reads and writes it with the
     grants it holds in main. Every write it sends to main is refused 42501 (403 over HTTP) naming the branch, and main is never changed
-    by it. READ ONLY beside it wins, a superuser takes no role options, and NO WRITES TO BRANCH takes the option back."""
+    by it. READ ONLY beside it wins, a superuser takes no role options, and NO WRITES TO BRANCH takes the option back. EXPIRING drops
+    a branch once its time is up, keeping one with writes of its own for UNDROP DATABASE, and purging one with none."""
     import base64, psycopg
     import adbc_driver_flightsql.dbapi as adbc
     import pyarrow as pa, pyarrow.flight as fl
@@ -14398,6 +14399,10 @@ def agent_branch():
 
     def branches():
         ans = as_(boss, "SELECT name FROM pondra.databases")
+        return [r["name"] for r in ans] if isinstance(ans, list) else ans
+
+    def dropped_names():
+        ans = as_(boss, "SELECT name FROM pondra.dropped")
         return [r["name"] for r in ans] if isinstance(ans, list) else ans
 
     try:
@@ -14637,6 +14642,30 @@ def agent_branch():
             checks["EXPIRING counts from its last use: bot's reads each 3 s for 15 s keep its branch, each reading {1, 8}"] = kept13 == [[1, 8]] * 5
             checks["EXPIRING: bot_agent is no longer listed by pondra.databases within 30 s of expiring"] = gone is False
             checks["EXPIRING: bot's next SELECT reads a fresh branch of main, {1}, and bot_agent is listed again"] = fresh == [1] and back
+            # (bot's fresh branch has the name: UNDROP is refused 42710; once it is dropped with PURGE, UNDROP brings back the
+            # expired branch, with its write. 12-07 A1)
+            ud = pg_run("boss", "UNDROP DATABASE bot_agent")
+            checks["as boss, UNDROP DATABASE bot_agent is refused 42710 saying exists while bot's fresh branch has the name"] = ud[0] == "42710" and "exists" in ud[1]
+            dp = as_(boss, "DROP DATABASE bot_agent PURGE")
+            ud2 = as_(boss, "UNDROP DATABASE bot_agent")
+            back_rows = as_(boss, "SELECT x FROM bot_agent.public.t ORDER BY x")
+            info["undrop_branch"] = [str(dp)[:200], str(ud2)[:200], back_rows]
+            checks["as boss, DROP DATABASE bot_agent PURGE of the fresh branch is ok, then UNDROP DATABASE bot_agent is ok and SELECT x FROM bot_agent.public.t reads [1, 8]"] = \
+                not str(dp).startswith("ERROR") and not str(ud2).startswith("ERROR") and back_rows == [{"x": 1}, {"x": 8}]
+            # (an expired branch with no writes of its own is purged: carol, under the same role, only reads)
+            as_(boss, f"CREATE USER carol PASSWORD '{PW}'")
+            as_(boss, "GRANT agent TO carol")
+            as_(boss, "GRANT SELECT ON t TO carol")
+            carol_reads = as_(basic("carol"), "SELECT x FROM t ORDER BY x")
+            made_c = until(lambda: "carol_agent" in branches(), True, 10)
+            gone_c = until(lambda: "carol_agent" in branches(), False, 30)
+            info["carol"] = {"reads": carol_reads, "made": made_c, "gone": gone_c is False}
+            checks["an expired branch with no writes of its own is purged: carol, who only reads, is no longer listed by pondra.databases within 30 s, and pondra.dropped lists nothing for carol_agent"] = \
+                made_c is True and gone_c is False and "carol_agent" not in dropped_names()
+            if not A.s3:
+                folder_c = os.path.join(os.path.dirname(lake), f"{here}_carol_agent")
+                checks["an expired branch with no writes of its own leaves no folder beside the lake"] = not os.path.exists(folder_c)
+            checks["bot_agent, brought back by UNDROP, is still listed after carol's expiry: UNDROP cleared its expiry"] = "bot_agent" in branches()
         except Exception as e:
             info["exceptions"].append(f"expiring: {e}"[:300])
 
@@ -14657,7 +14686,7 @@ def agent_branch():
     print(json.dumps({"agent_branch": checks, "ok": ok, "info": info}, indent=1, default=str))
     if not ok:
         sys.exit(1)
-    return f"agent_branch: WRITES TO BRANCH sends a user's writes to its own branch (bot_agent), every door and main's refusals included, EXPIRING drops it, READ ONLY wins, a superuser takes no option, all {len(checks)} checks pass"
+    return f"agent_branch: WRITES TO BRANCH sends a user's writes to its own branch (bot_agent), every door and main's refusals included, EXPIRING drops it (keeping one with writes for UNDROP), READ ONLY wins, a superuser takes no option, all {len(checks)} checks pass"
 
 
 def idle_cost():

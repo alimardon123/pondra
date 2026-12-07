@@ -1285,10 +1285,14 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
         kind: "table".into(), at_ms: d.at_ms, until: d.at_ms + d.keep_ms, by: d.by, name,
     }).collect();
     // (a database's own record keeps only its attachment here: its folder's mark is what lists it, `undrop::LAKE_MARK`)
-    gone.extend(crate::undrop::all(lake).await?.into_iter().filter(|(_, k)| k.kind != "database").map(|(name, k)| Gone { kind: k.kind.clone(), at_ms: k.at_ms, until: k.until(), rows: None, bytes: None, by: k.by, name }));
+    let kept = crate::undrop::all(lake).await?;
+    gone.extend(kept.iter().filter(|(_, k)| k.kind != "database").map(|(name, k)| Gone { kind: k.kind.clone(), at_ms: k.at_ms, until: k.until(), rows: None, bytes: None, by: k.by.clone(), name: name.clone() }));
     if sql.to_lowercase().contains("pondra.dropped") {
         let beside = crate::undrop::lakes_kept(&crate::ddl::folder_of(&lake.url), Some(&lake.node.reaches)).await.unwrap_or_default(); // (a folder that won't list: none)
-        gone.extend(beside.into_iter().map(|(name, _, k)| Gone { kind: "database".into(), at_ms: k.at_ms, until: k.until(), rows: None, bytes: None, by: k.by, name }));
+        // (a kept database is named by its database record's attachment, which says its folder: a branch's folder is
+        // `{here}_{name}`, and UNDROP DATABASE takes the name; a folder none names is listed as it is)
+        let named = |dir: &str| kept.iter().filter(|(_, k)| k.kind == "database").find(|(n, k)| k.records.iter().any(|(key, a)| *key == crate::ddl::attachment_key(n) && a["dir"].as_str() == Some(dir))).map(|(n, _)| n.clone());
+        gone.extend(beside.into_iter().map(|(folder, dir, k)| Gone { kind: "database".into(), at_ms: k.at_ms, until: k.until(), rows: None, bytes: None, by: k.by, name: named(&dir).unwrap_or(folder) }));
         // (deleted files a version of which is kept (`files::deleted`): a file has no rows, and its bytes are its newest version's)
         gone.extend(crate::files::deleted(lake).await?.into_iter().map(|f| Gone { kind: "file".into(), at_ms: f.at_ms, until: f.kept_until(), rows: None, bytes: Some(f.bytes), by: f.by, name: f.path }));
     }
