@@ -63,6 +63,25 @@ removes or changes one of these fails.
 Not part of the contract: anything in Rust (the registry's types, DataFusion's traits, the sections' code), the catalog's
 keys, and the `/cluster/*` routes. An extension never links Pondra's Rust, which is why no release asks for a rebuild.
 
+## What an app package will keep (named now, built after 1.0)
+
+An app built on Pondra (an editable sheet comes first) is an installed extension package and nothing else: a folder or a
+zip with `pondra-extension.toml` (ADR-075 §1) holding its schema and tasks, its routes, its pages, and its own role with
+its grants. 1.0 builds none of it: no page or route of a package is served, and no container runtime is started (`[app]`
+comes at 1.3, as ADR-075 has it). It names the parts here so that a 1.x adds them as additions, not a break:
+
+- **Its schema and tasks:** the objects of its `sql/*.sql`, made as it is installed and listed with the package as their
+  `origin`; `UNINSTALL` is refused while they hold data, as it is today while a kind of the extension's has objects.
+- **Its routes:** entries in the registry's routes section (redesign §5, "routes and listeners"): a path under
+  `/apps/<package>/`, the right it needs, and its handler, an export of a later world, run as the signed-in caller narrowed
+  to the package's grants. A package claims no path outside its own prefix.
+- **Its pages:** its static files and console modules (ADR-075 §5) served under `/apps/<package>/`, the console's origin,
+  with the viewer's session; every request a page makes goes to its node, as the console's do.
+- **Its own role and grants:** work no caller is there for (its tasks, its jobs) runs as a role of the package's own, made
+  as it is installed, with only the grants its manifest asks for. `INSTALL` shows them and refuses until they are written
+  in its `WITH`, as it does for `network`, `secrets` and `files` (ADR-075 §6, §10), and `SHOW EXTENSIONS` lists them. A
+  call made for a caller still runs as that caller (below): only the package's own work runs as its role.
+
 ## How versions move
 
 - **The rule:** a Pondra loads an extension when it offers every import the extension needs, and calls only the exports
