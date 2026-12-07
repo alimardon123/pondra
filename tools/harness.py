@@ -12415,15 +12415,8 @@ def server():
     # a user name with no `/` signs in to the default (`lake`, open here); a database that doesn't exist is refused by name.
     # Last of the checks: an open Kafka client keeps its database's node running (librdkafka never closes an idle connection),
     # which the idle checks above would have seen. Every client here is closed (flushed, or closed) before the server stops.
-    import confluent_kafka as ck, confluent_kafka.admin
+    import confluent_kafka as ck
     ksasl = lambda u, p: {"bootstrap.servers": f"127.0.0.1:{port + 1}", "security.protocol": "SASL_PLAINTEXT", "sasl.mechanisms": "PLAIN", "sasl.username": u, "sasl.password": p}
-    def signing_in(u, p):  # (what the client is told: the server's words come on its error callback, or in the error raised)
-        errs = []
-        try:
-            confluent_kafka.admin.AdminClient({**ksasl(u, p), "error_cb": lambda e: errs.append(str(e))}).list_topics(timeout=15)
-            return "signed in"
-        except Exception as e:
-            return f"{e} {' '.join(errs)}"
     sql(port, "CREATE TABLE kin (id BIGINT, v VARCHAR)")  # (a topic is a table: new ones, so the checks above see none of them)
     at("hr", "CREATE TABLE kin (id BIGINT, v VARCHAR)", boss)
     at("hr", "GRANT SELECT, INSERT ON kin TO bob", boss)  # (named, so this check is about the sign-in, not about ALL TABLES)
@@ -12442,14 +12435,15 @@ def server():
         if m is not None and m.error() is None:
             bob_read.append(json.loads(m.value()))
     bob_c.close()
-    wrong, missing = signing_in("hr/bob", "wrong"), signing_in("nosuch/x", "x")
-    seen["kafka"] = {"open_left": open_left, "bob_left": bob_left, "bob_read": bob_read, "wrong": wrong, "missing": missing}
+    # (the server's answers to a sign-in, by hand: librdkafka reports a refused one as a broker it can't reach)
+    right, wrong, missing = (kafka_sign_in(port + 1, u, p) for u, p in [("hr/bob", "bob-password-1"), ("hr/bob", "wrong"), ("nosuch/x", "x")])
+    seen["kafka"] = {"open_left": open_left, "bob_left": bob_left, "bob_read": bob_read, "right": right, "wrong": wrong, "missing": missing}
     checks["Kafka on the server: no sign-in writes the default database's table (psql reads the three rows back)"] = \
         open_left == 0 and pq("lake", "SELECT id, v FROM kin ORDER BY id") == [(0, "open0"), (1, "open1"), (2, "open2")]
     checks["Kafka sign-in hr/bob writes hr's table, read back by a consumer with the same sign-in; hr holds that row only"] = \
         bob_left == 0 and bob_read == [{"id": 1, "v": "bob"}] and at("hr", "SELECT id, v FROM kin ORDER BY id", boss) == [{"id": 1, "v": "bob"}]
     checks["Kafka: the same name with a wrong password is refused; nosuch/x is refused, saying the database does not exist"] = \
-        wrong != "signed in" and "does not exist" in missing
+        right == (0, None) and wrong[0] == 58 and missing[0] == 58 and 'database "nosuch" does not exist' in (missing[1] or "")
     tokened.kill()
     refused = subprocess.run([BIN, "serve", folder, "--addr", f"127.0.0.1:{port + 5}", "--flight", "127.0.0.1:1"], capture_output=True, text=True, timeout=30)
     checks["--flight is refused by name (a Flight port is one lake's)"] = refused.returncode != 0 and "one lake" in refused.stderr
@@ -28628,7 +28622,7 @@ def listings():
             checks["POST /insert of hr, by a user who may write another table but not make one, is answered as of a table that isn't there (42P01)"] = \
                 same(a, b) and "42P01" in a and "permission denied" not in a and "may not" not in a
     # (Kafka: its topics are the tables it knows of; a record for one it doesn't is for a topic that isn't there)
-    import confluent_kafka as ck, confluent_kafka.admin
+    import confluent_kafka as ck
     sasl = lambda u, p: {"bootstrap.servers": f"127.0.0.1:{A.port + 31}", "security.protocol": "SASL_PLAINTEXT", "sasl.mechanisms": "PLAIN", "sasl.username": u, "sasl.password": p}
     topics = {u: set(ck.admin.AdminClient(sasl(u, p)).list_topics(timeout=15).topics) for u, p in [("ann", "ann-password-1"), ("boss", "boss-password-1")]}
     unseen["Kafka's topics"] = {u: sorted(t) for u, t in topics.items()}
