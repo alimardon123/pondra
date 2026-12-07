@@ -45,6 +45,8 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(TypeOf { signature: Signature::any(1, Volatility::Immutable) }));
     FIELDS.iter().for_each(|&(name, field)| ctx.register_udf(ScalarUDF::new_from_impl(DateField::new(name, field))));
     ctx.register_udf(ScalarUDF::new_from_impl(Mask::new()));
+    // (Spark's array_intersect keeps a NULL both hold, as DataFusion's does; Pondra's SQL's is DuckDB's, `list_intersect`)
+    ctx.register_udf(crate::duck_lists::alone(datafusion::functions_nested::set_ops::array_intersect_udf(), "spark_array_intersect"));
     [false, true].into_iter().for_each(|lenient| ctx.register_udf(ScalarUDF::new_from_impl(ToBinary::new(lenient))));
     ["spark_try_element_at", "spark_element_at", "spark_subscript"].into_iter().for_each(|name| ctx.register_udf(ScalarUDF::new_from_impl(TryElementAt::new(name))));
     [false, true].into_iter().for_each(|zero_based| ctx.register_udf(ScalarUDF::new_from_impl(SparkIndex::new(zero_based))));
@@ -113,7 +115,7 @@ pub fn spark_functions() -> &'static Spark {
 fn spark_of(ctx: &SessionContext) -> Spark {
     use datafusion::execution::FunctionRegistry;
     let new = |name: &str, aliases: &[String]| std::iter::once(name).chain(aliases.iter().map(String::as_str)).all(|n| ctx.udf(n).is_err() && ctx.udaf(n).is_err() && ctx.udwf(n).is_err());
-    let ours = |n: &str| matches!(n, "monthname" | "url_encode" | "url_decode"); // (Pondra's SQL's are DuckDB's: `April`, `%20`; Spark's `Apr`, `+`)
+    let ours = |n: &str| matches!(n, "monthname" | "url_encode" | "url_decode" | "weekday" | "bit_count"); // (Pondra's SQL's are DuckDB's: `April`, `%20`, 0 for Sunday, a TINYINT bit count; Spark's `Apr`, `+`, 0 for Monday, an INT)
     let (scalar, shared): (Vec<_>, Vec<_>) = datafusion_spark::all_default_scalar_functions().into_iter().partition(|f| new(f.name(), f.aliases()) && !ours(f.name()));
     let aggregate = datafusion_spark::all_default_aggregate_functions().into_iter().filter(|f| new(f.name(), f.aliases()));
     let mut names: std::collections::HashMap<String, String> = shared.iter().flat_map(|f| std::iter::once(f.name().to_string()).chain(f.aliases().iter().cloned()).map(|n| (n, format!("spark_{}", f.name())))).collect();
@@ -128,6 +130,8 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["aes_encrypt", "aes_decrypt", "try_aes_decrypt"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `aes::SparkAes`)
     names.extend(["raise_error", "assert_true"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `raise::SparkRaise`)
     names.insert("sentences".into(), "spark_sentences".into()); // (and this: `sentences::SparkSentences`)
+    names.insert("array_intersect".into(), "spark_array_intersect".into()); // (and this: DataFusion's, `add`)
+    names.insert("instr".into(), "strpos".into()); // (and this: strpos, an INTEGER as Spark's is; DuckDB's `instr` is a BIGINT)
     names.extend(["reverse", "decode", "encode", "validate_utf8", "try_validate_utf8", "conv"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`)
     names.extend(super::moments::MOMENTS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `moments::SparkMoment`)
     names.insert("product".into(), "spark_product".into()); // (and this: `moments::SparkProduct`)
@@ -1677,6 +1681,34 @@ mod tests {
                 let b = text_of(&ctx, &format!("SELECT {theirs} FROM {values}")).await.unwrap();
                 assert_eq!(a, b, "{ours} of {values}");
             }
+        }
+    }
+
+    /// `spark_sum(DISTINCT x)` over BIGINTs is checked like `spark_sum(x)` (audit 12-06 L5): the distinct values raise 22003
+    /// with Spark's words where their sum is past a BIGINT (DataFusion's would wrap), in a window's frame and beside another
+    /// DISTINCT too; a sum that fits is the number; none is NULL.
+    #[tokio::test]
+    async fn spark_s_distinct_sum_raises_where_a_bigint_overflows() {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        for sql in [
+            "SELECT spark_sum(DISTINCT x) FROM (VALUES (9223372036854775807), (1), (1)) AS t(x)",
+            "SELECT spark_sum(DISTINCT x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (9223372036854775807, 1), (1, 2)) AS t(x, y) ORDER BY y DESC",
+            // (beside another DISTINCT, the plan keeps the distinct sum: a lone one becomes a sum over a GROUP BY, `Total`)
+            "SELECT spark_sum(DISTINCT x), count(DISTINCT y) FROM (VALUES (9223372036854775807, 1), (1, 2), (1, 3)) AS t(x, y)",
+        ] {
+            let (code, text) = raised(&ctx, sql).await.unwrap_or_else(|| panic!("{sql} answers, where Spark's raises"));
+            assert_eq!(code, "22003", "{sql}: Spark's SQLSTATE");
+            assert!(text.contains("[ARITHMETIC_OVERFLOW] long overflow"), "{sql}: {text}");
+        }
+        for (sql, want) in [
+            ("SELECT spark_sum(DISTINCT x) FROM (VALUES (1), (1), (2)) AS t(x)", "3"),
+            ("SELECT spark_sum(DISTINCT x), count(DISTINCT y) FROM (VALUES (1, 1), (1, 2), (2, 2)) AS t(x, y)", "3"),
+            ("SELECT spark_sum(DISTINCT x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (2, 1), (2, 2), (5, 3)) AS t(x, y) ORDER BY y DESC", "7"),
+            ("SELECT spark_sum(DISTINCT x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (2, 1), (2, 2), (5, 3)) AS t(x, y) ORDER BY y LIMIT 2 OFFSET 1", "2"),
+            ("SELECT spark_sum(DISTINCT x) FROM (VALUES (CAST(NULL AS BIGINT)), (CAST(NULL AS BIGINT))) AS t(x)", "NULL"),
+            ("SELECT spark_sum(DISTINCT x) FROM (VALUES (CAST(1 AS BIGINT)), (CAST(1 AS BIGINT))) AS t(x) WHERE x > 5", "NULL"),
+        ] {
+            assert_eq!(text_of(&ctx, sql).await.unwrap(), want, "{sql}");
         }
     }
 }

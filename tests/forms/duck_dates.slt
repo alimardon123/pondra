@@ -80,3 +80,123 @@ SELECT year(TIME '10:00:00')
 
 statement error week takes
 SELECT week(INTERVAL '14 months')
+
+query IIII
+SELECT hour(DATE '2024-01-01'), hour(TIME '01:02:03.5'), minute(TIME '01:02:03.5'), second(TIME '01:02:03.5')
+----
+0 1 2 3
+
+query III
+SELECT hour(INTERVAL '30 hours'), minute(INTERVAL '90 minutes'), second(INTERVAL '1 minute 2.5 seconds')
+----
+30 30 2
+
+query III
+SELECT hour(INTERVAL '-30 hours'), minute(INTERVAL '-90 minutes'), second(INTERVAL '-1 minute 2.5 seconds')
+----
+-30 -30 -57
+
+query II
+SELECT millisecond(INTERVAL '1 minute 1.5 seconds'), nanosecond(INTERVAL '1 minute 2.5 seconds')
+----
+1500 2500000000
+
+query I
+SELECT epoch_ms(TIME '01:02:03.5')
+----
+3723500
+
+query I
+SELECT epoch_ms(INTERVAL '-3 days')
+----
+-259200000
+
+query I
+SELECT epoch_ms(INTERVAL '1 month')
+----
+2592000000
+
+query I
+SELECT timezone(TIME '01:02:03.5')
+----
+0
+
+query T
+SELECT last_day(TIMESTAMP '2024-02-10 01:02:03')
+----
+2024-02-29
+
+query T
+SELECT make_date(19000)
+----
+2022-01-08
+
+query I
+SELECT epoch_ms(make_time(1, 2, 3.25))
+----
+3723250
+
+# epoch_us and epoch_ns of a time (from midnight), an interval (a month as 30 days) and a date
+query IIIIII
+SELECT epoch_us(TIME '01:02:03.5') AS a, epoch_ns(INTERVAL '1 day 1 second') AS b, epoch_us(INTERVAL '1 month') AS c, epoch_us(DATE '1970-01-02') AS d, epoch_ns(CAST('1970-01-01 00:00:01+01' AS TIMESTAMPTZ)) AS e, epoch_us(CAST(NULL AS INTERVAL)) AS f
+----
+3723500000 86401000000000 2592000000000 86400000000 -3599000000000 NULL
+
+# isfinite and isinf of a date or a timestamp: none is infinite here
+query BBBB
+SELECT isfinite(DATE '2024-01-01') AS a, isinf(TIMESTAMP '2024-01-01 00:00:00') AS b, isfinite(CAST(NULL AS DATE)) AS c, isinf(CAST('inf' AS DOUBLE)) AS d
+----
+true false NULL true
+
+# century, decade and millennium of an interval are its whole years over 100, 10 and 1000; before year 1 they count down
+# from -1 (year 0, 1 BC, is in century -1)
+query IIIIIII
+SELECT century(INTERVAL '3 days') AS a, century(INTERVAL '300 years') AS b, century(INTERVAL '-150 years') AS c, millennium(INTERVAL '2500 years') AS d, decade(INTERVAL '-25 years') AS e, century(DATE '0001-01-01' - INTERVAL 1 DAY) AS f, century(DATE '0001-01-01' - INTERVAL '101 years') AS g
+----
+0 3 -1 2 -2 -1 -2
+
+# make_timestamp of six parts is a TIMESTAMP in microseconds, as DuckDB's: a year 3 is a moment, a NULL part a NULL one
+query BTB
+SELECT make_timestamp(3,3,3,3,3,3.5) = TIMESTAMP '0003-03-03 03:03:03.5' AS a, typeof(make_timestamp(2024,1,1,0,0,0)) AS b, make_timestamp(NULL,1,1,0,0,0) IS NULL AS c
+----
+true TIMESTAMP true
+
+# make_timestamptz of a count of microseconds since 1970 (UTC), before it too, and of a NULL
+query BBBT
+SELECT make_timestamptz(1710032523000000) = CAST('2024-03-10 01:02:03+00:00' AS TIMESTAMPTZ) AS a, make_timestamptz(-1000000) = CAST('1969-12-31 23:59:59+00:00' AS TIMESTAMPTZ) AS b, make_timestamptz(NULL) IS NULL AS c, typeof(make_timestamptz(0)) AS d
+----
+true true true TIMESTAMP WITH TIME ZONE
+
+# strptime and try_strptime of a list of formats: each is tried in order, the first that fits is the answer; try_strptime is NULL
+# where none fits, and strptime errors
+query BBBT
+SELECT strptime('2024-03-10', ['%d/%m/%Y', '%Y-%m-%d']) = TIMESTAMP '2024-03-10 00:00:00' AS a, strptime('10/03/2024', ['%d/%m/%Y', '%Y-%m-%d']) = TIMESTAMP '2024-03-10 00:00:00' AS b, try_strptime('2024/03/10', ['%d/%m/%Y', '%Y-%m-%d']) IS NULL AS c, typeof(strptime('2024-03-10', ['%d/%m/%Y', '%Y-%m-%d'])) AS d
+----
+true true true TIMESTAMP
+
+statement error 22007 Could not parse
+SELECT strptime('2024/03/10', ['%d/%m/%Y', '%Y-%m-%d'])
+
+# date_part, datepart, date_trunc and datetrunc of a NULL part: NULL, typed as DuckDB types it (DOUBLE, then TIMESTAMP)
+query TBTBTBTB
+SELECT typeof(date_part(NULL, TIMESTAMP '2024-01-01 01:02:03')) AS a, date_part(NULL, TIMESTAMP '2024-01-01 01:02:03') IS NULL AS b, typeof(datepart(NULL, DATE '2024-01-01')) AS c, datepart(NULL, DATE '2024-01-01') IS NULL AS d, typeof(date_trunc(NULL, TIMESTAMP '2024-01-01 01:02:03')) AS e, date_trunc(NULL, TIMESTAMP '2024-01-01 01:02:03') IS NULL AS f, typeof(datetrunc(NULL, DATE '2024-01-01')) AS g, datetrunc(NULL, DATE '2024-01-01') IS NULL AS h
+----
+DOUBLE true DOUBLE true TIMESTAMP true TIMESTAMP true
+
+# date_diff, datediff, date_sub and datesub of a NULL part: a NULL BIGINT
+query TBTBTBTB
+SELECT typeof(date_diff(NULL, DATE '2024-01-01', DATE '2024-02-01')) AS a, date_diff(NULL, DATE '2024-01-01', DATE '2024-02-01') IS NULL AS b, typeof(datediff(NULL, TIMESTAMP '2024-01-01', TIMESTAMP '2024-02-01')) AS c, datediff(NULL, TIMESTAMP '2024-01-01', TIMESTAMP '2024-02-01') IS NULL AS d, typeof(date_sub(NULL, DATE '2024-01-01', DATE '2024-02-01')) AS e, date_sub(NULL, DATE '2024-01-01', DATE '2024-02-01') IS NULL AS f, typeof(datesub(NULL, TIMESTAMP '2024-01-01', TIMESTAMP '2024-02-01')) AS g, datesub(NULL, TIMESTAMP '2024-01-01', TIMESTAMP '2024-02-01') IS NULL AS h
+----
+BIGINT true BIGINT true BIGINT true BIGINT true
+
+# time_bucket of a DATE (its bucket a DATE), datesub of two TIMESTAMPs (whole hours), julian of a moment (a DOUBLE), and the type
+# of the local clock's moment
+query TTIT
+SELECT CAST(time_bucket(INTERVAL 1 MONTH, DATE '2026-03-17') AS VARCHAR) AS a, CAST(time_bucket(INTERVAL 1 WEEK, DATE '2026-03-17') AS VARCHAR) AS b, datesub('hour', TIMESTAMP '2024-01-01 10:00:00', TIMESTAMP '2024-01-02 01:30:00') AS c, CAST(julian(TIMESTAMP '2024-01-01 06:00:00') AS VARCHAR) AS d
+----
+2026-03-01 2026-03-16 15 2460311.25
+
+query TB
+SELECT typeof(current_localtimestamp()) AS a, age(TIMESTAMP '2024-01-01') IS NOT NULL AS b
+----
+TIMESTAMP true

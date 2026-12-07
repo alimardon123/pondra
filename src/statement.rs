@@ -50,10 +50,10 @@ pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'
 
 /// A statement a door answers, answered once its writes are in the bucket when its session asked for durable acks (`SET
 /// ack = 'durable'`), not once the nodes the node's `--ack` counts hold them: a write, a prepared one at its EXECUTE, one
-/// in a transaction at its COMMIT (`durably`). Every door calls it where it answers a statement: `run` (HTTP, MCP,
-/// Flight's statements) and the Postgres door's every statement; its COPY and Flight's EndTransaction call `durably`.
+/// in a transaction at its COMMIT (`durably`). `run` calls it for every door's statement (HTTP's, MCP's, Flight's, the
+/// Postgres door's: 3c-2); the Postgres door's COPY and Flight's EndTransaction call `durably`.
 /// (12-02 audit H4: the Postgres door answered its writes, COMMIT and COPY without it, so two nodes lost could lose one.)
-pub(crate) async fn acked(app: &App, sql: &str) -> Result<()> {
+async fn acked(app: &App, sql: &str) -> Result<()> {
     if crate::set::durable() && (is_write(sql) || crate::set::executed(sql).is_some_and(|run| is_write(&run))) {
         durably(app).await?;
     }
@@ -488,7 +488,7 @@ async fn point_in_txn(app: &App, sent: &str, how: &How<'_>, who: &Who, takes: Ta
 }
 
 /// Phase 0 (ADR-036 §6): `sql` as a key lookup, answered with no planning, the same at every door and for every caller
-/// (`point_first`, `point_in_txn`, `query`, `routines::one`, the Postgres door): recognized here, read by `Lookup::row`. In a transaction,
+/// (`point_first`, `point_in_txn`, `query`, `routines::one`): recognized here, read by `Lookup::row`. In a transaction,
 /// the row as it has it (`txn::lookup_row`; a failed one's statements are SQL's, which refuses them); outside one, the lake's
 /// newest, its key's parameters from `params` (`Point::key_by`). Of what `scope` may read (`serve::point`). None: SQL
 /// answers it. `sql`'s names are as the session's search path places them: a caller that hasn't placed them asks only
@@ -616,8 +616,8 @@ pub(crate) fn refused(sql: &str) -> Option<anyhow::Error> {
 }
 
 /// Step 2's inside, on a statement already expanded (`run` makes it, inside `audit::statement`, or in a transaction inside
-/// `routines::guarded`; the Postgres door's query, inside its own: `pg::caught`): the key lookup, the remembered answer or
-/// the run, on the front's `Expanded` (its text is the key and what is audited).
+/// `routines::guarded`; the Postgres door's COPY TO, inside `pg::Backend::guarded`): the key lookup, the remembered answer
+/// or the run, on the front's `Expanded` (its text is the key and what is audited).
 pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'_>, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let one = front.text.as_str();
     if takes.takes_point() && !crate::temp::mentioned(one) {
@@ -862,11 +862,11 @@ mod tests {
     }
 
     /// Only `run` starts SQL from its start (step 8): a script's and a statement's way in (`routines::script`,
-    /// `routines::one`) are run's own, a script's statements' (script.rs) and Postgres's until its door moves onto `run`
-    /// (step 10). A new door or a runner inside the node calls `run`, or `run_rows`.
+    /// `routines::one`) are run's own and a script's statements' (script.rs); the Postgres door's are `run`'s since step 10
+    /// (3c-2). A new door or a runner inside the node calls `run`, or `run_rows`.
     #[test]
     fn only_run_starts_sql() {
-        let allowed = ["statement.rs", "routines.rs", "script.rs", "pg.rs"];
+        let allowed = ["statement.rs", "routines.rs", "script.rs"];
         let starts = regex::Regex::new(r"routines::(?:script|one)\s*\(").unwrap();
         let (mut found, mut dirs) = (vec![], vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))]);
         while let Some(dir) = dirs.pop() {

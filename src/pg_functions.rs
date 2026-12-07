@@ -143,6 +143,7 @@ pub fn register(ctx: &SessionContext) {
     }));
     let one_or_two = Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Immutable);
     ctx.register_udf(function("parse_ident", one_or_two, |_| DataType::new_list(DataType::Utf8, true), parse_ident));
+    ctx.register_udf(crate::similar_to::udf().as_ref().clone()); // (Postgres's own name for it: `similar_to` rewrites SIMILAR TO with it)
     for (name, kind) in [("to_char", Kind::Char), ("to_date", Kind::Date), ("to_timestamp", Kind::Timestamp)] {
         if let Ok(inner) = ctx.udf(name) {
             ctx.register_udf(ScalarUDF::new_from_impl(Templated { inner, kind }));
@@ -154,11 +155,17 @@ pub fn register(ctx: &SessionContext) {
         ctx.register_udf(crate::duck_lists::alone(date_format, "date_format"));
     }
     crate::pg_bytea::register(ctx);
+    // (DataFusion's strpos goes by `instr` too, which DuckDB has as a BIGINT of its own: `pg_bytea` registers strpos with
+    // that alias, so here strpos is made again under `position` alone, an INTEGER still, and `instr` is made over it)
+    let strpos = crate::pg_bytea::strpos();
+    ctx.register_udf(crate::duck_lists::with_aliases(strpos.clone(), "strpos", vec!["position".into()]));
+    ctx.register_udf(crate::duck_lists::bigint(strpos, "instr"));
 }
 
 /// `generate_series(1, array_upper(…, 1))`: DataFusion's series take only BIGINT literals, and Postgres's
 /// clients pass INTEGER ones (pgjdbc's type cache, Grafana's schema lookups), so any integer literal is
-/// taken as a BIGINT (and a NULL of one as NULL: no rows, as in Postgres).
+/// taken as a BIGINT (and a NULL of one as NULL: no rows, as in Postgres). Its timestamps take only nanoseconds,
+/// so a timestamp literal of any other unit is taken as a nanosecond one of the same zone.
 #[derive(Debug)]
 struct Widened(Arc<dyn TableFunctionImpl>);
 
@@ -167,6 +174,10 @@ impl TableFunctionImpl for Widened {
         let widened = args.exprs().iter().map(|e| match e {
             Expr::Literal(v, _) if v.data_type().is_integer() && (v.is_null() || v.data_type() != DataType::Int64) => {
                 Ok(Expr::Literal(if v.is_null() { ScalarValue::Null } else { v.cast_to(&DataType::Int64)? }, None))
+            }
+            Expr::Literal(v, _) if matches!(v.data_type(), DataType::Timestamp(unit, _) if unit != TimeUnit::Nanosecond) => {
+                let DataType::Timestamp(_, zone) = v.data_type() else { unreachable!("a timestamp, by the guard") };
+                Ok(Expr::Literal(v.cast_to(&DataType::Timestamp(TimeUnit::Nanosecond, zone))?, None))
             }
             e => Ok(e.clone()),
         }).collect::<Result<Vec<_>>>()?;
@@ -380,6 +391,26 @@ mod tests {
         assert!(f.contains(r#"| crm."Sales" | "Sales" | NULL | 'it''s' |"#), "{f}");
         let c = one("SELECT to_char(TIMESTAMP '2024-03-05 14:07:09', 'YYYY-MM-DD HH24:MI:SS') AS a, to_char(TIMESTAMP '2024-03-05 14:07:09', '%Y') AS b, to_date('05 Mar 2024', 'DD Mon YYYY') AS d").await;
         assert!(c.contains("| 2024-03-05 14:07:09 | 2024 | 2024-03-05 |"), "{c}");
+    }
+
+    #[tokio::test]
+    async fn a_timestamp_of_another_unit_is_a_nanosecond_one_in_a_series() {
+        // (Pondra's TIMESTAMP is microseconds, DataFusion's series want nanoseconds: 2024-01-01 to 2024-01-02 every 12 hours)
+        let ctx = SessionContext::new();
+        let series = ctx.table_function("generate_series").unwrap().function().clone();
+        let state = ctx.state();
+        let day = 1_704_067_200_000_000i64;
+        let step = ScalarValue::IntervalMonthDayNano(Some(datafusion::arrow::datatypes::IntervalMonthDayNano::new(0, 0, 12 * 3_600_000_000_000)));
+        let exprs = [
+            Expr::Literal(ScalarValue::TimestampMicrosecond(Some(day), None), None),
+            Expr::Literal(ScalarValue::TimestampMicrosecond(Some(day + 86_400_000_000), None), None),
+            Expr::Literal(step, None),
+        ];
+        let rows = Widened(series).call_with_args(TableFunctionArgs::new(&exprs, &state)).unwrap();
+        ctx.register_table("s", rows).unwrap();
+        let batches = ctx.sql("SELECT count(*) AS n FROM s").await.unwrap().collect().await.unwrap();
+        let b = datafusion::arrow::util::pretty::pretty_format_batches(&batches).unwrap().to_string();
+        assert!(b.contains("| 3 |"), "{b}");
     }
 
     #[tokio::test]

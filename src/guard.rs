@@ -38,6 +38,7 @@ pub struct Seen {
     here: Mutex<Option<f64>>, // bytes of tables read per second, one node
     took: Times,
     spread_took: Times,
+    shuffled: Mutex<lru::LruCache<u64, ()>>, // (the queries that took a shuffle: `took_shuffle`)
 }
 
 impl Default for Seen {
@@ -47,6 +48,7 @@ impl Default for Seen {
             here: Mutex::new(None),
             took: Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(4096).unwrap())),
             spread_took: Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(4096).unwrap())),
+            shuffled: Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(4096).unwrap())),
         }
     }
 }
@@ -119,6 +121,19 @@ pub fn ran_spread(lake: &crate::store::Lake, sql: &str, took: Duration) {
     note(&seen.spread_took, sql, took)
 }
 
+/// Query `sql` spread by a shuffle: its plan had no gather to split at (`spmd::query`).
+pub fn took_shuffle(lake: &crate::store::Lake, sql: &str) {
+    if let Ok(seen) = lake.state::<Seen>() {
+        seen.shuffled.lock().unwrap().put(key(sql), ());
+    }
+}
+
+/// Whether query `sql` spread by a shuffle before (`took_shuffle`): asked again, it shuffles without the plan that looks
+/// for a gather first.
+pub fn shuffles(lake: &crate::store::Lake, sql: &str) -> bool {
+    lake.state::<Seen>().is_ok_and(|seen| seen.shuffled.lock().unwrap().contains(&key(sql)))
+}
+
 /// A query's last three times, one way. A busy machine makes a run slower, never faster, so the
 /// best of them is what that way costs: one slow run doesn't turn the choice.
 type Times = Mutex<lru::LruCache<u64, Vec<f64>>>;
@@ -143,12 +158,29 @@ fn spread_runs(seen: &Seen, sql: &str) -> (Option<f64>, usize) {
     all.get(&key(sql)).map_or((None, 0), |t| (t.iter().copied().reduce(f64::min), t.len()))
 }
 
-/// A query as the same query asked again (its comments and spacing aside).
+/// A query as the same query asked again (its comments and spacing aside): `/* … */` ones too, which a benchmark's
+/// runs of one query mark each run with.
 fn key(sql: &str) -> u64 {
     use std::hash::{Hash, Hasher};
+    let (mut text, mut rest) = (String::with_capacity(sql.len()), sql);
+    while let Some(at) = rest.find("/*") {
+        text.push_str(&rest[..at]);
+        text.push(' ');
+        rest = rest[at + 2..].split_once("*/").map_or("", |(_, after)| after);
+    }
+    text.push_str(rest);
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    sql.lines().map(|l| l.split("--").next().unwrap_or("")).flat_map(str::split_whitespace).for_each(|w| w.hash(&mut h));
+    text.lines().map(|l| l.split("--").next().unwrap_or("")).flat_map(str::split_whitespace).for_each(|w| w.hash(&mut h));
     h.finish()
+}
+
+/// Whether query `sql` spread pays, where it ran both ways (`pays`' first answer); None where it hasn't yet.
+pub fn settled(lake: &crate::store::Lake, sql: &str) -> Option<bool> {
+    let seen = lake.state::<Seen>().ok()?;
+    match (best(&seen.took, sql), spread_runs(&seen, sql), crate::env::is_set("PONDRA_LINK")) {
+        (Some(here), (Some(spread), runs), false) if spread < here || runs >= 2 => Some(spread < here),
+        _ => None,
+    }
 }
 
 /// Does spreading query `sql` pay: moving `moved` bytes (as they are in memory) in `steps` steps
@@ -190,6 +222,15 @@ pub fn bytes_out(plan: &Arc<dyn ExecutionPlan>) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A query asked again is the same query, its comments and spacing aside, but not another one.
+    #[test]
+    fn a_query_asked_again_is_known_by_its_words() {
+        let q = key("SELECT a FROM t WHERE b = 1");
+        assert_eq!(key("/* run 1 */ SELECT a\n  FROM t -- the first\nWHERE b = 1"), q);
+        assert_eq!(key("SELECT a /* a note */ FROM t WHERE b = 1 /* the end"), q);
+        assert_ne!(key("SELECT a FROM t WHERE b = 2"), q);
+    }
 
     #[tokio::test]
     async fn two_lakes_keep_their_query_times_apart() -> anyhow::Result<()> {

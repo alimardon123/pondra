@@ -73,7 +73,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), shape: Default::default(), ended: Default::default(), late: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer };
         Some((Arc::new(Pg(backend, Arc::new(startup), self.cancel.clone())), session))
     }
@@ -133,7 +133,6 @@ struct Backend {
     me: std::sync::Weak<Backend>,                          // (a statement runs on the queries' runtime: `told`)
     parsed: std::sync::Mutex<std::collections::HashSet<String>>, // (the names its Parses gave, which pgwire's store can't list: `forgotten`)
     forget: std::sync::Mutex<Option<Forget>>,              // (what the statement just run dropped of them: `forgets`)
-    shape: std::sync::Mutex<Option<crate::pg_types::Shape>>, // (the chain's query's columns, read before its rows may go to `told` as its plan makes them: `streamed`; 3c-2 deletes it)
     ended: std::sync::Mutex<Option<crate::answer::Ended>>, // (the End of the answer `told` just gave as it is made: what its statement said after its rows, `rows_out`)
     late: std::sync::Mutex<Vec<crate::answer::Ended>>,     // (the Ends of answers pgwire writes a few rows an Execute: written once their rows are, `on_execute`)
 }
@@ -539,6 +538,35 @@ fn written_before(e: PgWireError, rows: u64) -> PgWireError {
 /// caller, said as to one who may not see code.
 fn plain(e: anyhow::Error) -> PgWireError { worded(e, false) }
 
+/// `e` with where it stood in the text the client sent, as `position` says from the spot it has (Postgres's `P`: from 1,
+/// in characters; psql draws its `LINE 1:` and caret from it, E1). None leaves it at no spot.
+fn positioned(e: PgWireError, position: impl FnOnce(Option<usize>) -> Option<usize>) -> PgWireError {
+    match e {
+        PgWireError::UserError(mut info) => {
+            info.position = position(info.position.as_deref().and_then(|p| p.parse().ok())).map(|p| p.to_string());
+            PgWireError::UserError(info)
+        }
+        e => e,
+    }
+}
+
+/// Where the `i`th of `statements` (`routines::split`'s of `query`) stands in `query`: the characters before it. None where
+/// its text isn't the query's there, so a spot in it is no place in the query. On an error's way out only.
+fn stands(query: &str, statements: &[String], i: usize) -> Option<usize> {
+    let mut from = 0;
+    for (j, s) in statements.iter().map(|s| s.trim()).enumerate() {
+        let at = from + query[from..].find(s)?;
+        if !query[from..at].chars().all(|c| c.is_whitespace() || c == ';') {
+            return None; // (something between it and the one before: a comment the split dropped)
+        }
+        if j == i {
+            return Some(query[..at].chars().count());
+        }
+        from = at + s.len();
+    }
+    None
+}
+
 impl Backend {
     /// This connection's session, with its node's sessions (the scope its statements run in: `temp::SESSION`).
     fn named(&self) -> Option<crate::temp::Named> { crate::temp::named(&self.app.lake, Some(self.session.clone())) }
@@ -560,186 +588,15 @@ impl Backend {
         }
     }
 
-    /// Run one statement the way `POST /sql` does, for a client whose role comes from its user name. Outside a transaction,
-    /// through the statement path every door takes (`pipelined`: `statement::run` acks what it runs as its session asked;
-    /// the door's own SHOW, COPY TO and DEALLOCATE write nothing to wait for); in one, and a transaction's own words
-    /// anywhere, by the door's chain (`chain`), acked here, until 3c-2 moves them too.
-    /// (The chain boxed where it is made: held inline, its 33 KB rode in every statement's future, which `caught` boxes,
-    /// copied at each move. Each future here is kept a few KB: a statement's heavy, rare branches are boxed where made.)
-    async fn run(&self, user: &str, sql: &str, format: &Format) -> PgWireResult<Response> {
-        if !crate::txn::open() && !controls(sql) {
-            return self.pipelined(user, sql, format).await;
-        }
-        let answer = Box::pin(self.chain(user, sql, format)).await?;
-        crate::statement::acked(&self.app, sql).await.map_err(self.err())?; // (a session that asked for durable acks)
-        Ok(answer)
-    }
-
-    /// Today's chain, for a statement in a transaction and a transaction's words (BEGIN, COMMIT…): 3c-2 deletes it.
-    async fn chain(&self, user: &str, sql: &str, format: &Format) -> PgWireResult<Response> {
-        crate::dialect_stmts::refused(sql).map_err(self.err())?; // (as every door refuses them: `dialect_stmts.rs`)
-        if let Some(c) = crate::vars::change(sql) {
-            // DECLARE $day …, $day = …: this connection's variable (`vars.rs`)
-            let kind = c.kind();
-            Box::pin(crate::vars::apply(&self.app, c, &self.who().scope)).await.map_err(self.err())?;
-            return Ok(Response::Execution(tag(&kind, None)));
-        }
-        let bound = crate::vars::bound(sql).map_err(self.err())?; // (`$day`: its value; `$1` is the protocol's)
-        let bound = self.placed(bound.into_owned()).await?; // (the session's search path: full names, ahead of the key lookup)
-        let sql: &str = &bound;
-        // (dbt's leading comment is no part of the statement; nothing below changes one of these, so it is answered first:
-        // no key lookup, macros or dialect for a BEGIN or COMMIT)
-        let statement = crate::text::first_word(sql.trim().trim_end_matches(';'));
-        if let Some(word) = crate::text::control(statement) {
-            if debug() {
-                eprintln!("pg {user}: {statement}");
-            }
-            // BEGIN, COMMIT, ROLLBACK: this connection's transaction (ADR-036 §5)
-            let answer = crate::txn::command(&self.app, word, statement).await;
-            crate::cursors::sweep(); // (a COMMIT or ROLLBACK ends the cursors without HOLD: their answers go now, refused or not)
-            let (words, warning) = answer.map_err(self.err())?;
-            warning.iter().for_each(|w| crate::routines::heard(crate::answer::Notice::warning(w.clone())));
-            // (the client sees each one in ReadyForQuery's status: a savepoint leaves the transaction open, ROLLBACK TO
-            // reopens it after a failure, and only BEGIN and COMMIT or ROLLBACK start and end it)
-            let kind = Kind::new(words);
-            return Ok(match crate::txn::word_change(word) {
-                Some(crate::answer::Txn::Started) => Response::TransactionStart(tag(&kind, None)),
-                None => Response::Execution(tag(&kind, None)),
-                Some(crate::answer::Txn::Ended) => Response::TransactionEnd(tag(&kind, None)),
-            });
-        }
-        let reader = self.who().role >= crate::auth::Role::Read;
-        if reader {
-            // A key lookup: phase 0, before anything else (ADR-036 §6), as every door's (`statement::lookup`): in a transaction
-            // its own version or its snapshot's (of what its caller may read).
-            let t0 = crate::clock::Instant::now();
-            if let Some(l) = crate::statement::lookup(&self.app.lake, sql, &Default::default(), &self.who().scope).await.map_err(self.err())? {
-                let t1 = t0.elapsed();
-                if let Some(b) = l.row(&self.app.lake).await.map_err(self.err())? {
-                    if trace() {
-                        eprintln!("pg point: parse {} µs, row {} µs", t1.as_micros(), (t0.elapsed() - t1).as_micros());
-                    }
-                    return Ok(Response::Query(rows(&crate::pg_types::typed(&b.schema(), &l.point.types().into()), vec![b], format)?));
-                }
-            }
-        }
-        let front = crate::routines::expand_front(&self.app.lake, sql.trim().trim_end_matches(';'), &self.who().scope).await.map_err(self.err())?; // (macros: ADR-023; trimmed as `pg_dialect` trims, so its tree is kept)
-        let front = match pg_dialect(&self.app.lake, &front.text, user) {
-            d if d == front.text => front,
-            d => crate::front::Expanded::of_text(d), // (a driver's catalog query or version(), rewritten: its own text, no tree)
-        };
-        let sql = crate::sys::planned(&front.text).map_err(self.err())?.into_owned();
-        if debug() {
-            eprintln!("pg {user}: {sql}");
-        }
-        let _busy = crate::txn::next(&self.app, &sql).await.map_err(self.err())?; // (a failed transaction takes nothing but its end; READ COMMITTED reads the newest commit; the guard keeps the transaction busy while this runs)
-        if let Some(b) = crate::txn::locked_read(&self.app, &sql, &self.who().scope).await.map_err(self.err())? {
-            let schema = b.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(datafusion::arrow::datatypes::Schema::empty()));
-            let schema = crate::pg_types::typed(&schema, &crate::pg_types::columns(&self.app.lake, &bound, &self.who().scope).await);
-            return Ok(Response::Query(rows(&schema, b, format)?)); // (a locking read in a transaction: the rows it locked)
-        }
-        if let Some(cmd) = crate::cursors::of(&sql) {
-            // DECLARE, FETCH, MOVE, CLOSE: this connection's cursors (cursors.rs). Before the settings and
-            // session commands, which read CLOSE as their own.
-            let role = self.who().role;
-            return Ok(match crate::cursors::run(&self.app, cmd.map_err(self.err())?, role, &self.who().scope).await.map_err(self.err())? {
-                crate::cursors::Answer::Rows(batches) => {
-                    let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
-                    let mut answer = rows(&schema, batches, format)?;
-                    answer.command_tag = Kind::new("FETCH").prefix(); // (its command tag: "FETCH n", the rows counted as they go out)
-                    Response::Query(answer)
-                }
-                crate::cursors::Answer::Done(kind, rows) => Response::Execution(tag(&kind, rows)),
-            });
-        }
-        if crate::set::is(&sql) {
-            // SET, RESET, PREPARE, EXECUTE, DEALLOCATE, DISCARD: this connection's (round 31)
-            let out = match crate::set::statement(&self.app.lake, &sql, &self.who().scope).await {
-                Ok(crate::set::Done::Said(kind)) => Ok(Response::Execution(tag(&kind, None))),
-                Ok(crate::set::Done::Run(sql)) => Box::pin(self.chain(user, &sql, format)).await,
-                Err(_) if crate::text::first_word(&sql).to_uppercase().starts_with("DEALLOCATE") => Ok(Response::Execution(tag(&Kind::new("DEALLOCATE"), None))), // (a statement the protocol prepared: pgwire's)
-                Err(e) => Err(self.err()(e)),
-            };
-            if let Some(f) = forgets(&sql).filter(|_| out.is_ok()) {
-                *self.forget.lock().unwrap() = Some(f); // (dropped from pgwire's store once the message is answered: `forgotten`)
-            }
-            return out;
-        }
-        if let Some(r) = session_command(&sql) {
-            return Ok(r);
-        }
-        if let Some(copy) = Copy::of(&sql) {
-            return self.copy_out(copy?).await;
-        }
-        let role = self.who().role;
-        if role < crate::auth::Role::Read {
-            return Err(self.err()(crate::codes::coded("28000", "sign in first")));
-        }
-        if crate::routines::runs_procedure(&sql) {
-            let who = crate::routines::Who::signed(self.who(), role, false); // (planned for its sign-in)
-            let whole = async { crate::routines::one(&self.app, &sql, who, None).await?.whole().await };
-            return match whole.await.map_err(self.err())? {
-                w if w.is_rows() => Ok(Response::Query(rows(&w.schema, w.rows, format)?)),
-                _ => Ok(Response::Execution(tag(&Kind::new(if crate::routines::do_of(&sql).is_some() { "DO" } else if crate::rerun::refresh_of(&sql).is_some() { "REFRESH MATERIALIZED VIEW" } else { "CALL" }), None))),
-            };
-        }
-        if let Some(w) = crate::with_writes::of(&sql) {
-            // a WITH that writes (`WITH m AS (DELETE … RETURNING *) INSERT …`): its steps, then its answer, under its command's tag
-            let w = w.map_err(self.err())?;
-            let who = crate::routines::Who::signed(self.who(), role, false); // (planned for its sign-in)
-            let whole = async { Box::pin(crate::with_writes::run(&self.app, &w, who, None)).await?.whole().await };
-            return Ok(match whole.await.map_err(self.err())? {
-                w2 if w2.is_rows() => {
-                    let schema = crate::pg_types::typed(&w2.schema, &crate::pg_types::columns(&self.app.lake, &bound, &self.who().scope).await);
-                    let mut answer = rows(&schema, w2.rows, format)?;
-                    answer.command_tag = w.kind().prefix();
-                    Response::Query(answer)
-                }
-                w2 => Response::Execution(tag(&w.kind(), Some(w2.status.said.as_ref().and_then(|v| v["rows"].as_u64()).unwrap_or(0)))),
-            });
-        }
-        if let Some(r) = crate::returning::of(&sql) {
-            // INSERT, UPDATE or DELETE … RETURNING: the rows it wrote, under its command's tag (`INSERT 0 3`)
-            let b = Box::pin(crate::returning::run(&self.app, &r, role, false, &self.who(), None)).await.map_err(self.err())?;
-            let schema = crate::pg_types::typed(&b.schema(), &crate::pg_types::columns(&self.app.lake, &bound, &self.who().scope).await);
-            let mut answer = rows(&schema, vec![b], format)?;
-            answer.command_tag = r.kind().prefix();
-            return Ok(Response::Query(answer));
-        }
-        if let Some(stmt) = crate::write::parse(&sql) {
-            crate::history::parsed(&stmt); // (the history writer takes its table from here: `history::touched`)
-            crate::rights::may_run(role, &stmt).map_err(self.err())?;
-            let kind = stmt.kind(&sql);
-            let v = crate::write::on_node(&self.app, stmt, None, &self.who()).await.map_err(self.err())?;
-            return Ok(Response::Execution(tag(&kind, Some(v["rows"].as_u64().unwrap_or(0)))));
-        }
-        let catalog = crate::pg_catalog::wanted(&sql);
-        // (its uuids and Postgres names, from the statement as written; a catalog query has names only. Read before its rows:
-        // an answer that goes to `told` as its plan makes it is typed by them there, `streamed`)
-        let shape = crate::pg_types::columns(&self.app.lake, &bound, &self.who().scope).await;
-        let batches = match catalog {
-            true => crate::pg_catalog::answer(&self.app.lake, &sql, if user.is_empty() { "pondra" } else { user }, &self.who().scope).await.map_err(self.err())?,
-            false => {
-                *self.shape.lock().unwrap() = Some(shape.clone());
-                self.answer(&front).await.map_err(self.err())?
-            }
-        };
-        if crate::query::handed().is_some() {
-            return Ok(Response::EmptyQuery); // (its rows went to `told` as its plan made them: only the statement's end is left)
-        }
-        let schema = match batches.first() {
-            Some(b) => b.schema(),
-            None => self.schema(&sql, user).await?,
-        };
-        let schema = crate::pg_types::typed(&schema, &shape);
-        Ok(Response::Query(rows(&schema, batches, format)?))
-    }
-
-    /// One statement outside a transaction (3c-1): the door's own, each as a transaction takes a statement
+    /// Run one statement the way `POST /sql` does, for a client whose role comes from its user name: in a transaction or
+    /// out of one, a transaction's own words too (BEGIN, COMMIT…: `routines::one`'s, their tag and status byte said by
+    /// `done`), through the statement path every door takes (`piped`: `statement::run`, which acks what it runs as its
+    /// session asked, once). The door answers only what is the wire's, each as a transaction takes a statement
     /// (`Backend::guarded`, M2): a session's SHOW and a word that does nothing here (`session_command`), `COPY … TO STDOUT`
-    /// (`copy_out`), a DEALLOCATE of a statement only the protocol prepared (`protocols_only`); anything else through the
-    /// statement path (`piped`). What it drops of pgwire's store, once it ran (`forgets`).
-    async fn pipelined(&self, user: &str, sql: &str, format: &Format) -> PgWireResult<Response> {
+    /// (`copy_out`), a DEALLOCATE of a statement only the protocol prepared (`protocols_only`); none writes anything to
+    /// wait for. What it drops of pgwire's store, once it ran (`forgets`). (Its future is copied as `caught` boxes it, so
+    /// each branch here is kept a few KB: a heavy, rare one is boxed where it is made.)
+    async fn run(&self, user: &str, sql: &str, format: &Format) -> PgWireResult<Response> {
         let forget = forgets(sql);
         let out = if let Some(r) = session_command(sql) {
             self.guarded(sql, async move { Ok(r) }).await
@@ -767,9 +624,10 @@ impl Backend {
         out
     }
 
-    /// `f`, a statement the door answers itself (`pipelined`), as a transaction takes one (`routines::guarded`, M2): another
-    /// database's statement refused first, as the chain refused it (`dialect_stmts`: SHOW VOLUMES, COPY INTO), gated
-    /// (`txn::next`: `default_transaction_read_only`), busy while it runs. (`caught` audits it: one line, however deep.)
+    /// `f`, a statement the door answers itself (`run`), as a transaction takes one (`routines::guarded`, M2): another
+    /// database's statement refused first, as every door refuses it (`dialect_stmts`: SHOW VOLUMES, COPY INTO), gated
+    /// (`txn::next`: a failed transaction's 25P02, `default_transaction_read_only`), busy while it runs. (`caught` audits
+    /// it: one line, however deep.)
     async fn guarded(&self, sql: &str, f: impl std::future::Future<Output = PgWireResult<Response>>) -> PgWireResult<Response> {
         crate::dialect_stmts::refused(sql).map_err(self.err())?;
         let by = self.who();
@@ -785,7 +643,7 @@ impl Backend {
         self.parsed.lock().unwrap().contains(name) && !crate::set::prepared(&name.to_lowercase())
     }
 
-    /// A statement outside a transaction through the statement path every door takes (`statement::run`): read in the
+    /// A statement, in a transaction or out of one, through the statement path every door takes (`statement::run`): read in the
     /// session's language already (`How::read`: the door reads its own, `language`), under Postgres's catalog as this
     /// connection's user (`pg_catalog::speaking_as`), taken as the Postgres door takes rows (`Takes::KeptRows`: a key lookup's
     /// row unplanned, a query's kept as HTTP's Arrow answer, a big one handed to `told` as its plan makes it).
@@ -798,22 +656,29 @@ impl Backend {
         let by = self.who();
         let role = by.role;
         let who = crate::routines::Who::signed(by, role, false); // (planned for its sign-in)
-        // (`read: Some(true)`: the door's text is never the client's as sent, so no spot is said in it, E1)
-        let how = crate::statement::How { read: Some(true), placed, ..crate::statement::How::NONE };
+        // (a spot is said in the door's text where it is the statement as it came here, cut at most at its end (`pg_said`
+        // drops a last `;`): no search path placed it and no catalog rewrite changed it. Its caller says it in the text the
+        // client sent, `positioned`. E1)
+        let as_sent = sql.starts_with(text.as_str());
+        let how = crate::statement::How { read: Some(!as_sent), placed, ..crate::statement::How::NONE };
         let req = crate::routines::Request { sql: text, ..Default::default() };
         let run = crate::statement::run(&self.app, req, how, who, crate::answer::Takes::KeptRows);
-        match Box::pin(crate::pg_catalog::speaking_as(user, rewritten, run)).await.map_err(&err)? {
+        let spotted = |e: anyhow::Error| {
+            let at = crate::codes::at(&e).filter(|_| as_sent);
+            positioned(err(e), |_| at)
+        };
+        match Box::pin(crate::pg_catalog::speaking_as(user, rewritten, run)).await.map_err(spotted)? {
             Some(answer) => self.response(answer.whole().await.map_err(&err)?, sql, user, format).await,
             None => Ok(Response::EmptyQuery), // (its rows went to `told` as its plan made them, typed there: only the statement's end is left)
         }
     }
 
     /// `sql` as the door sends it to the statement path: placed by the session's search path first where a key lookup or
-    /// Postgres's catalog reads its names (`placed`: ahead of `point_first`, `How::placed`, and of the catalog's rewrite, as
-    /// the chain placed them), then said Pondra's way (`pg_said`). Any other text the front places as it expands it, so a
-    /// view's authored text stays the client's. With whether its names are placed (or there's no path to place them by: then
-    /// `point_first` doesn't ask again), and whether the catalog's rewrite changed it (never for a CALL or a DO, whose body's
-    /// texts are its own).
+    /// Postgres's catalog reads its names (`placed`: ahead of a key lookup, `point_first`'s or `point_in_txn`'s, by
+    /// `How::placed`, and of the catalog's rewrite), then said Pondra's way (`pg_said`). Any other text the front places
+    /// as it expands it, so a view's authored text stays the client's. With whether its names are placed (or there's no
+    /// path to place them by: then neither asks again), and whether the catalog's rewrite changed it (never for a CALL or
+    /// a DO, whose body's texts are its own).
     async fn read_for_run(&self, sql: &str, user: &str) -> PgWireResult<(String, bool, bool)> {
         if sql.contains("/*!") {
             crate::dialect_stmts::hint_refused(sql).map_err(self.err())?; // (a byte search first, S4)
@@ -886,7 +751,7 @@ impl Backend {
     /// buffer (`feed`) and leave with the answer, in its one write (pgwire feeds an answer and writes it at ReadyForQuery):
     /// a write each, a DO that printed 8 lines took 9 writes, and a connection idle a while sends its first ones slowly
     /// (TCP's slow start after idle). `streams`: a query's answer past `query::stream_bytes` comes here as its plan makes
-    /// it (`answer` arms the hand for rows), for a door that writes it before the next statement runs; what the statement
+    /// it (`statement::query` arms the hand for rows), for a door that writes it before the next statement runs; what the statement
     /// says after its first row goes with its End (`rows_out`).
     async fn told<C: Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, user: &str, sql: &str, format: &Format, streams: bool) -> PgWireResult<Response> {
         let t0 = crate::clock::Instant::now();
@@ -908,19 +773,14 @@ impl Backend {
             // (each with its own severity and code: a WARNING is a WARNING, a cut answer's among them, `answer::cut_said`)
             let _ = client.feed(notice(n)).await; // (a client gone: the answer fails too)
         }
-        let shape = self.shape.lock().unwrap().take();
         let out = match ended {
             Ok(done) => {
                 *self.ended.lock().unwrap() = None;
                 done.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m))))
             }
             Err(answer) => {
-                // (the chain read its query's columns before its rows, `shape`; a statement the statement path ran is read here,
-                // as the client wrote it, in the statement's session and sign-in: `shape_of`)
-                let shape = match shape {
-                    Some(shape) => shape,
-                    None => crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.who(), self.shape_of(sql))).await,
-                };
+                // (its columns as the client wrote the statement, read in the statement's session and sign-in: `shape_of`)
+                let shape = crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.who(), self.shape_of(sql))).await;
                 let (rows, ended) = self.streamed(answer, shape, format);
                 *self.ended.lock().unwrap() = Some(ended);
                 Ok(Response::Query(rows))
@@ -933,7 +793,7 @@ impl Backend {
     }
 
     /// An answer handed to `told` as its plan makes it: its rows as DataRows, encoded a batch at a time as the client takes
-    /// them, typed by the statement's columns (`shape`: the chain's, or `shape_of`). One whose statement fails after its rows ends with that
+    /// them, typed by the statement's columns (`shape_of`). One whose statement fails after its rows ends with that
     /// error, an ErrorResponse after them, never as if whole; a suspended portal holds it between Executes.
     fn streamed(&self, answer: crate::answer::Answer, shape: crate::pg_types::Shape, format: &Format) -> (QueryResponse, crate::answer::Ended) {
         let schema = crate::pg_types::typed(&answer.schema, &shape);
@@ -955,12 +815,17 @@ impl Backend {
         (QueryResponse::new(info, rows), ended)
     }
 
+    /// A new statement while this node stops: refused, so it goes to another node, as a new connection does (`drain.rs`).
+    fn stopping(&self) -> PgWireResult<()> {
+        match self.app.lake.node.drain.draining() {
+            true => Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57P01".into(), "this node is stopping: connect to another node".into())))),
+            false => Ok(()),
+        }
+    }
+
     /// `run`, a panic in it answered as an error (`panics.rs`); in a transaction, an error fails it.
     async fn caught(&self, user: &str, sql: &str, format: &Format) -> PgWireResult<Response> {
-        if self.app.lake.node.drain.draining() {
-            // (stopping: the statement goes to another node, as a new connection does; `drain.rs`)
-            return Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57P01".into(), "this node is stopping: connect to another node".into()))));
-        }
+        self.stopping()?;
         // (boxed where it is made, as each statement future here is: moved by value through `panics::door`,
         // `audit::statement` and `authored::door`, its 100 KB and more were copied at each, 60% of a remembered answer's
         // instructions at this door)
@@ -970,7 +835,7 @@ impl Backend {
         let out = crate::audit::statement(&self.app, Some(&by), sql, run).await;
         if let Err(e) = &out {
             if crate::text::control(sql).is_none() {
-                crate::txn::failed(&e.to_string());
+                crate::txn::failed(&said(e)); // (its words as the client reads them, which a later statement's 25P02 quotes)
             }
         }
         out
@@ -1126,12 +991,18 @@ impl Backend {
         }
     }
 
-    /// `COPY t FROM STDIN`: what is to come, noted on the connection (`on_copy_data` gathers it). Its line in the audit log
-    /// is written when it ends, or now if it is refused (`writer::Load`).
-    async fn copy_in<C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, _user: &str, c: Copy) -> PgWireResult<Response> {
-        let mut load = crate::writer::Load::new(&self.app, self.who(), "COPY FROM STDIN", &c.table);
-        let (copy, n, kept) = self.copy_begun(client, c).await.inspect_err(|e| load.end(Some(said(e))))?;
-        *self.copy.lock().unwrap() = Some(Pending { copy, data: vec![], ends: Default::default(), rows: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, load, kept, kept_bytes: 0 });
+    /// `COPY t FROM STDIN` (`sql`, as the client sent it): what is to come, noted on the connection (`on_copy_data` gathers
+    /// it). It is a statement, held from here to its end as `caught` holds one (`audit::Held`): refused while this node
+    /// stops, in its user's quota and timeout, one line of the audit log and of `pondra.history` as it ends, or now if it
+    /// is refused; and counted by the drain until it ends, as an answer sent in pieces is (`Drain::carried`).
+    async fn copy_in<C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, sql: &str, c: Copy) -> PgWireResult<Response> {
+        self.stopping()?;
+        let mut held = crate::audit::Held::new::<PgWireError>(&self.app, &self.who(), sql).await?;
+        let (begun, unseen) = crate::rights::noting(self.copy_begun(client, c)).await; // (a table it can't see: refused in the audit log)
+        held.told_unseen(unseen);
+        let (copy, n, kept) = begun.inspect_err(|e| held.end(Some(said(e))))?;
+        let busy = self.app.lake.node.drain.carried(); // (this call's own `busy` is held: `on_query`, `on_execute`)
+        *self.copy.lock().unwrap() = Some(Pending { copy, data: vec![], ends: Default::default(), rows: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, held, _busy: busy, kept, kept_bytes: 0 });
         Ok(Response::CopyIn(CopyResponse::new(0, n, stream::empty())))
     }
 
@@ -1139,7 +1010,7 @@ impl Backend {
     /// Postgres's does, so its COMMIT can't write the chunks kept before (a ROLLBACK then, 25P02 until it ends).
     fn copy_failed(&self, p: &Pending, e: &PgWireError) {
         if p.kept.is_some() {
-            crate::temp::SESSION.sync_scope(self.named(), || crate::txn::failed(&e.to_string()));
+            crate::temp::SESSION.sync_scope(self.named(), || crate::txn::failed(&said(e)));
         }
     }
 
@@ -1283,17 +1154,6 @@ impl Backend {
         Ok(())
     }
 
-    /// A query's answer, from the results cache every door shares (`statement::query`, phase 5): a dashboard's
-    /// repeated query is a lookup until the next commit, however many connections or doors ask (`Takes::KeptRows`: kept
-    /// as HTTP's Arrow answer). No rows when they went to `told` as its plan made them (`query::handed`).
-    async fn answer(&self, front: &crate::front::Expanded) -> anyhow::Result<Vec<RecordBatch>> {
-        let scope = self.signed().await?.scope; // (what its sign-in may read: planned for it, and its answer kept under its key)
-        match crate::statement::query(&self.app, front, &crate::statement::How::NONE, false, &scope, crate::answer::Takes::KeptRows).await? {
-            Some(answer) => Ok(answer.whole().await?.rows),
-            None => Ok(vec![]), // (handed: `run` sends the statement's end)
-        }
-    }
-
     /// A query's result columns, without running it.
     async fn schema(&self, sql: &str, user: &str) -> PgWireResult<Arc<Schema>> {
         let sql = crate::sys::planned(sql).map_err(self.err())?;
@@ -1314,7 +1174,7 @@ impl Backend {
     }
 }
 
-/// psql, JDBC and SQLAlchemy ask for a few Postgres-only things on connect (`pg_said`), as the chain and Describe read them.
+/// psql, JDBC and SQLAlchemy ask for a few Postgres-only things on connect (`pg_said`), as Describe reads them.
 fn pg_dialect(lake: &crate::store::Lake, sql: &str, user: &str) -> String { pg_said(sql, user, || crate::pg_catalog::schema_of(crate::path::current(lake).as_ref())).0.into_owned() }
 
 /// `sql` as Pondra reads what only Postgres says (what psql, JDBC and SQLAlchemy ask on connect, a driver's catalog query,
@@ -1346,25 +1206,16 @@ fn pg_said<'a>(sql: &'a str, user: &str, schema: impl FnOnce() -> String) -> (st
     (said, rewritten)
 }
 
-/// Is `sql` one of a transaction's words (`text::control`: BEGIN, START TRANSACTION, COMMIT, END, ROLLBACK [TO], ABORT,
-/// SAVEPOINT, RELEASE), past a comment before it? They stay on the chain until 3c-2. Three letters are read first, so
-/// another statement allocates nothing here (L3).
-fn controls(sql: &str) -> bool {
-    const HEADS: [&[u8]; 8] = [b"BEG", b"STA", b"COM", b"END", b"ROL", b"ABO", b"SAV", b"REL"];
-    let head = crate::text::first_word(sql).as_bytes();
-    head.get(..3).is_some_and(|h| HEADS.iter().any(|w| h.eq_ignore_ascii_case(w))) && crate::text::control(sql).is_some()
-}
-
 /// Does `sql` begin with SELECT (past a comment), so a key lookup may answer it (`serve::point` reads no other)?
 fn looks_up(sql: &str) -> bool { crate::text::first_word(sql).get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")) }
 
 /// What a statement that sent no rows did, as Postgres's command tag says it (L1): its kind (`Status::kind`; an installed
 /// extension's statement may say none: then its first word), its count where the kind counts (MOVE's rows moved, else the
 /// write's `rows`, 0 when it said none), as a transaction's start or end where it began or ended one (`Status::txn`: the
-/// status byte, as the chain answered BEGIN and COMMIT).
+/// status byte, as `routines::one` says a transaction's word changed it).
 fn done(status: &crate::answer::Status, sql: &str) -> Response {
     if status.kind.is_none() && crate::text::first_word(sql).is_empty() {
-        return Response::EmptyQuery; // (only comments: Postgres's EmptyQueryResponse, as the chain answered, D6)
+        return Response::EmptyQuery; // (only comments: Postgres's EmptyQueryResponse, D6)
     }
     let kind = status.kind.clone().unwrap_or_else(|| Kind::new(crate::text::first_words(sql, 1).concat()));
     let rows = status.rows.or_else(|| status.said.as_ref().and_then(|s| s["rows"].as_u64())).unwrap_or(0);
@@ -1381,7 +1232,7 @@ fn done(status: &crate::answer::Status, sql: &str) -> Response {
 fn rows_tag(kind: Option<&Kind>) -> Option<String> { kind.filter(|k| k.counts() && k.words() != "SELECT").map(Kind::prefix) }
 
 /// `sql` with each `$i` as NULL, as Describe plans a statement it hasn't the values of (each `$i` once: `$1` is not the
-/// start of `$10`).
+/// start of `$10`): Describe's probes and `planned_columns`.
 fn nulled(sql: &str) -> String {
     let n = (1..).take_while(|i| sql.contains(&format!("${i}"))).count();
     crate::pg_values::substitute(sql, &vec!["NULL".to_string(); n])
@@ -1400,15 +1251,18 @@ fn tag(kind: &Kind, rows: Option<u64>) -> Tag {
 }
 
 /// Postgres's session commands: `SHOW` of a Postgres setting (what the session set, or what
-/// clients expect), and a transaction's word `text::control` declines (COMMIT PREPARED) accepted. (`SET`, `CLOSE`, `DISCARD`
+/// clients expect), and a transaction's word `text::control` declines (COMMIT PREPARED) accepted. A transaction's own words
+/// (`text::control`'s) are the statement path's (`routines::one`). (`SET`, `CLOSE`, `DISCARD`
 /// and the rest: `set.rs`, `cursors.rs`.)
 fn session_command(sql: &str) -> Option<Response> {
     let word = crate::text::first_word(sql).split_whitespace().next()?;
     if !["SHOW", "BEGIN", "START", "COMMIT", "END", "ROLLBACK"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
         return None; // (any other statement: no word upper-cased, no script read, L3)
     }
-    if crate::script::is(sql) {
-        return None; // (`BEGIN … END` that opens a block is a script's)
+    if crate::text::control(sql).is_some() || crate::script::is(sql) {
+        // (a transaction's word is `txn::command`'s, through the statement path: answered here it would begin or end
+        // nothing; `BEGIN … END` that opens a block is a script's. Only these six words get here: L3)
+        return None;
     }
     // (past a comment: dbt's. A word that is only a no-op here is refused when a comment came before it,
     // as it was before this: a `BEGIN` answered as if it began a transaction would autocommit what follows.)
@@ -1912,9 +1766,10 @@ struct Pending {
     seq: u64,
     job: String,
     ended: bool,
-    load: crate::writer::Load, // (its line in the audit log, written as it ends: when it is dropped, with the connection too)
-    kept: Option<String>,      // (the open transaction that keeps its rows: `txn::copy_kept`)
-    kept_bytes: usize,         // (… and how much of them it keeps: `txn::copied`)
+    held: crate::audit::Held,       // (the statement, written as it ends: when it is dropped, with the connection too)
+    _busy: crate::node_state::Busy, // (the drain waits for it)
+    kept: Option<String>,           // (the open transaction that keeps its rows: `txn::copy_kept`)
+    kept_bytes: usize,              // (… and how much of them it keeps: `txn::copied`)
 }
 
 /// A COPY FROM's writer: a table this session's transaction made (`txn::made_in`) as the transaction has it, which nobody
@@ -1947,12 +1802,18 @@ impl CopyHandler for Backend {
         let mut p = {
             let mut copy = self.copy.lock().unwrap();
             let Some(p) = copy.as_mut() else { return Err(self.err()(anyhow::anyhow!("COPY data without a COPY"))) };
+            if let Err(e) = p.held.due() {
+                p.held.end(Some(said(&e))); // (past its timeout: stopped as it next goes on, its chunks before it kept, `load`)
+                let p = copy.take().expect("there");
+                self.copy_failed(&p, &e);
+                return Err(written_before(e, p.rows));
+            }
             if !p.ended {
                 p.data.extend_from_slice(&data.data); // (what follows the end marker is not gathered)
                 let end = p.ends.end(&p.data, p.copy.format == "csv"); // (each byte is looked at once, as it comes)
                 if p.data.len() - end > LONGEST_ROW {
                     let e = self.err()(crate::codes::coded("54000", "a row of COPY data is longer than 64 MB"));
-                    p.load.end(Some(said(&e)));
+                    p.held.end(Some(said(&e)));
                     *copy = None; // (dropped: nothing more is gathered, and the connection goes on)
                     return Err(e);
                 }
@@ -1965,7 +1826,7 @@ impl CopyHandler for Backend {
         // (a chunk refused ends the COPY: pgwire answers it, and drops what the client still sends, so its bytes go too)
         if let Err(e) = self.load(&mut p, false).await {
             let e = written_before(e, p.rows);
-            p.load.end(Some(said(&e)));
+            p.held.end(Some(said(&e)));
             self.copy_failed(&p, &e);
             return Err(e);
         }
@@ -1980,8 +1841,12 @@ impl CopyHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let Some(mut p) = self.copy.lock().unwrap().take() else { return Err(self.err()(anyhow::anyhow!("COPY done without a COPY"))) };
-        let loaded = self.load(&mut p, true).await.map_err(|e| written_before(e, p.rows));
-        p.load.end(loaded.as_ref().err().map(said));
+        let loaded = match p.held.due() {
+            Ok(()) => self.load(&mut p, true).await,
+            Err(e) => Err(e), // (past its timeout: what came since its last chunk isn't loaded)
+        };
+        let loaded = loaded.map_err(|e| written_before(e, p.rows));
+        p.held.end(loaded.as_ref().err().map(said));
         if let Err(e) = &loaded {
             self.copy_failed(&p, e);
         }
@@ -2003,7 +1868,7 @@ impl CopyHandler for Backend {
     {
         let e = PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57014".into(), format!("COPY from stdin failed: {}", fail.message))));
         if let Some(mut p) = self.copy.lock().unwrap().take() {
-            p.load.end(Some(said(&e)));
+            p.held.end(Some(said(&e)));
             self.copy_failed(&p, &e);
         }
         e
@@ -2227,13 +2092,15 @@ impl SimpleQueryHandler for Backend {
         // (pgwire writes the answers once all the statements have run: so only a lone statement's answer comes as its plan
         // makes it, written here; each of several is collected, as before answers streamed)
         let streams = statements.len() == 1;
-        for q in statements.iter().map(|q| q.trim()) {
+        for (i, q) in statements.iter().map(|q| q.trim()).enumerate() {
             let one = Box::pin(async {
-                let q = &self.in_language(self.language(), q)?; // (each read in the language the session has when it comes to it: a SET language before it counts)
-                PgWireResult::Ok(match Copy::of(q) {
-                    Some(Ok(c)) if !c.to => crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, &user, c))).await?,
-                    _ => self.told(client, &user, q, &Format::UnifiedText, streams).await?,
-                })
+                let read = &self.in_language(self.language(), q)?; // (each read in the language the session has when it comes to it: a SET language before it counts)
+                let out = match Copy::of(read) {
+                    Some(Ok(c)) if !c.to => crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, read, c))).await,
+                    _ => self.told(client, &user, read, &Format::UnifiedText, streams).await,
+                };
+                // (a spot in the statement, said in the query as sent; none in a text another language's read made: E1)
+                out.map_err(|e| positioned(e, |at| Some(at? + stands(query, &statements, i).filter(|_| read == q)?)))
             });
             match crate::context::scope(one).await? {
                 // (each statement in a context of its own)
@@ -2388,14 +2255,16 @@ impl ExtendedQueryHandler for Backend {
         let user = self.user_of(client);
         let statement = &portal.statement.statement;
         if let Some(Ok(c)) = Copy::of(&statement.sql).filter(|c| c.as_ref().is_ok_and(|c| !c.to)) {
-            return crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, &user, c))).await;
+            return crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, &statement.sql, c))).await;
         }
         let who = self.signed().await?; // (a key lookup's and a plan's types, of what it may read: as whoever signed in)
         let run = Box::pin(async {
             let inferred = crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, self.types(statement, false))).await;
             self.told(client, &user, &bind(portal, inferred)?, &portal.result_column_format, true).await
         });
-        let out = crate::context::carried(statement.found.context.clone(), run).await?;
+        // (its values are bound into its text, which its Parse read in the session's language: a spot in that text is no
+        // place in the Parse's, until Bind hands values to the run (step 10 piece 5), E1)
+        let out = crate::context::carried(statement.found.context.clone(), run).await.map_err(|e| positioned(e, |_| None))?;
         let ended = self.ended.lock().unwrap().take(); // (a portal's: pgwire writes its rows, and what came after them is the run log's)
         match statement.answered(&out, &portal.result_column_format) {
             Ok(()) => match out {
@@ -2412,7 +2281,7 @@ impl ExtendedQueryHandler for Backend {
                 out => Ok(out),
             },
             Err(e) => {
-                crate::temp::SESSION.sync_scope(self.named(), || crate::txn::failed(&e.to_string())); // (as any error fails a transaction: `caught`)
+                crate::temp::SESSION.sync_scope(self.named(), || crate::txn::failed(&said(&e))); // (as any error fails a transaction: `caught`)
                 Err(e)
             }
         }
@@ -2570,7 +2439,7 @@ impl Backend {
             let marks = crate::pg_types::columns(&self.app.lake, &written, &self.who().scope).await; // (its uuids, from the statement as written)
             let sql = crate::vars::bound(sql).map_err(self.err())?;
             let sql = crate::routines::expand(&self.app.lake, &sql, &self.who().scope).await.map_err(self.err())?;
-            let probe = crate::pg_values::substitute(&sql, &vec!["NULL".to_string(); (1..).take_while(|i| sql.contains(&format!("${i}"))).count()]); // (each `$i` once: `$1` is not the start of `$10`)
+            let probe = nulled(&sql); // (each `$i` as NULL, as a plain statement's are planned)
             if let Some(w) = crate::with_writes::of(&pg_dialect(&self.app.lake, &probe, "")) {
                 let w = w.map_err(self.err())?;
                 return Ok(match crate::with_writes::columns(&self.app, &w, &self.who().scope).await.map_err(self.err())? {
@@ -2583,8 +2452,8 @@ impl Backend {
             }
         }
         let point = crate::serve::point(&self.app.lake, sql, &self.who().scope).await.ok().flatten().and_then(|p| Some(crate::pg_types::typed(&p.schema().ok()?, &p.types().into()))); // (a key lookup's columns, unplanned, first)
-        if point.is_none() && (session_command(sql).is_some() || crate::set::is(sql) || crate::rerun::refresh_of(sql).is_some() || crate::vars::change(sql).is_some() || crate::write::parse(sql).is_some() || Copy::of(sql).is_some() || crate::script::is(sql)) {
-            return Ok((vec![], Columns::None)); // (a COPY's columns come with its data)
+        if point.is_none() && (session_command(sql).is_some() || crate::text::control(sql).is_some() || crate::set::is(sql) || crate::rerun::refresh_of(sql).is_some() || crate::vars::change(sql).is_some() || crate::write::parse(sql).is_some() || Copy::of(sql).is_some() || crate::script::is(sql)) {
+            return Ok((vec![], Columns::None)); // (a COPY's columns come with its data; a transaction's word sends none)
         }
         let marks = match point {
             Some(_) => Default::default(),
@@ -2596,7 +2465,7 @@ impl Backend {
         let schema = match point {
             Some(s) => s,
             None => {
-                let probe = crate::pg_values::substitute(&sql, &vec!["NULL".to_string(); (1..).take_while(|i| sql.contains(&format!("${i}"))).count()]); // (each `$i` once: `$1` is not the start of `$10`)
+                let probe = nulled(sql);
                 crate::pg_types::typed(&self.schema(&probe, "").await?, &marks)
             }
         };
@@ -2993,6 +2862,49 @@ mod tests {
         assert!(matches!(done(&Default::default(), "-- only a comment"), Response::EmptyQuery));
     }
 
+    /// A transaction's word, answered as `routines::one_in` says it (`txn::command`'s tag its kind, `txn::word_change` its
+    /// status), goes out under that tag as Postgres answers it: BEGIN starts a transaction, COMMIT and ROLLBACK end one,
+    /// ROLLBACK TO reopens one, a savepoint's words leave it as it is, a failed transaction's COMMIT says ROLLBACK.
+    /// (START TRANSACTION's tag is BEGIN here, where Postgres says START TRANSACTION: `txn::begin`'s, from before 3c-2, L6.)
+    #[test]
+    fn a_transactions_word_says_its_tag_and_status() {
+        let cases = [
+            ("BEGIN", "BEGIN", "TransactionStart"),
+            ("START TRANSACTION", "BEGIN", "TransactionStart"),
+            ("BEGIN ISOLATION LEVEL SERIALIZABLE", "BEGIN", "TransactionStart"),
+            ("COMMIT", "COMMIT", "TransactionEnd"),
+            (r#"/* {"app": "dbt"} */ commit"#, "COMMIT", "TransactionEnd"),
+            ("END", "COMMIT", "TransactionEnd"),
+            ("COMMIT", "ROLLBACK", "TransactionEnd"),
+            ("ROLLBACK", "ROLLBACK", "TransactionEnd"),
+            ("ABORT", "ROLLBACK", "TransactionEnd"),
+            ("ROLLBACK TO SAVEPOINT a", "ROLLBACK", "TransactionStart"),
+            ("SAVEPOINT a", "SAVEPOINT", "Execution"),
+            ("RELEASE a", "RELEASE", "Execution"),
+        ];
+        for (sql, said, variant) in cases {
+            let word = crate::text::control(sql).expect(sql);
+            let mut whole = crate::answer::Whole::done(serde_json::json!({"transaction": said.to_lowercase()}));
+            (whole.status.kind, whole.status.txn) = (Some(Kind::new(said)), crate::txn::word_change(word));
+            assert!(!whole.is_rows(), "{sql}: `response` sends it to `done`");
+            let (v, t) = match done(&whole.status, sql) {
+                Response::Execution(t) => ("Execution", t),
+                Response::TransactionStart(t) => ("TransactionStart", t),
+                Response::TransactionEnd(t) => ("TransactionEnd", t),
+                _ => panic!("{sql}: no command's answer"),
+            };
+            assert_eq!((v, pgwire::messages::response::CommandComplete::from(t).tag.as_str()), (variant, said), "{sql}");
+        }
+    }
+
+    /// Describe plans a statement with each `$i` as NULL (`nulled`): each once, `$1` not the start of `$10`.
+    #[test]
+    fn each_parameter_is_null_where_describe_plans_it() {
+        assert_eq!(nulled("SELECT * FROM t WHERE a = $1 AND b = $2"), "SELECT * FROM t WHERE a = NULL AND b = NULL");
+        assert_eq!(nulled("SELECT 1"), "SELECT 1");
+        assert_eq!(nulled("SELECT $1 || $10"), "SELECT NULL || $10");
+    }
+
     /// Rows go out under their kind's tag where it counts and isn't SELECT (`rows_tag`); pgwire adds the count.
     #[test]
     fn rows_go_out_under_their_statements_tag() {
@@ -3007,28 +2919,22 @@ mod tests {
         }
     }
 
-    /// A transaction's word is told apart by three letters first, then `text::control` (`controls`); a block, a run started
-    /// and COMMIT PREPARED are none.
-    #[test]
-    fn a_transactions_word_stays_on_the_chain() {
-        for sql in ["BEGIN", "begin;", "/* dbt */ commit;", "START TRANSACTION", "BEGIN ISOLATION LEVEL SERIALIZABLE", "END", "ABORT", "ROLLBACK TO SAVEPOINT a", "SAVEPOINT a", "RELEASE a"] {
-            assert!(controls(sql), "{sql}");
-        }
-        for sql in ["SELECT 1", "START CALL p()", "BEGIN IF 1 = 1 THEN SELECT 1; END IF; END", "COMMIT PREPARED 'x'", "INSERT INTO t VALUES (1)", "SHOW search_path", "DECLARE c CURSOR FOR SELECT 1", "EN", ""] {
-            assert!(!controls(sql), "{sql}");
-        }
-    }
-
-    /// The door answers a SHOW of a Postgres setting no session keeps and a word that does nothing here; SET, RESET, CLOSE and DEALLOCATE are the
-    /// statement path's (`set.rs`, `cursors.rs`), and a commented COMMIT, a block and a run started are no session command.
+    /// The door answers a SHOW of a Postgres setting no session keeps and a word that does nothing here (COMMIT PREPARED,
+    /// ROLLBACK PREPARED). A transaction's own words are the statement path's (`routines::one`, 3c-2), and so are SET,
+    /// RESET, CLOSE and DEALLOCATE (`set.rs`, `cursors.rs`); a commented COMMIT, a block, a run started and a SHOW the
+    /// registry refuses (1.1's SHOW PIPELINES: `refusals.rs`) are no session command.
     #[test]
     fn the_door_answers_only_a_show_and_a_word_that_does_nothing() {
         for sql in ["SET x = 1", "RESET x", "CLOSE c", "DEALLOCATE p", "SELECT 1", "/* dbt */ COMMIT", "BEGIN IF 1 = 1 THEN SELECT 1; END IF; END", "START CALL p()",
-                    "SHOW USERS", "SHOW CREATE TABLE t", "SHOW search_path", "SHOW ack", "SHOW TABLES", "SHOW PIPELINES"] {
+                    "SHOW USERS", "SHOW CREATE TABLE t", "SHOW search_path", "SHOW ack", "SHOW TABLES", "SHOW PIPELINES",
+                    "BEGIN", "begin;", "/* dbt */ commit;", "START TRANSACTION", "BEGIN ISOLATION LEVEL SERIALIZABLE", "COMMIT", "END", "ABORT",
+                    "ROLLBACK", "rollback", "ROLLBACK TO SAVEPOINT a", "SAVEPOINT a", "RELEASE a"] {
             assert!(session_command(sql).is_none(), "{sql}"); // (the front's SHOWs: `routines::show`, `set::show`, `objects::show_create`)
         }
         assert!(matches!(session_command("SHOW TRANSACTION ISOLATION LEVEL"), Some(Response::Query(_))));
-        assert!(matches!(session_command("COMMIT PREPARED 'x'"), Some(Response::Execution(_))));
+        for sql in ["COMMIT PREPARED 'x'", "ROLLBACK PREPARED 'x'"] {
+            assert!(matches!(session_command(sql), Some(Response::Execution(_))), "{sql}"); // (`text::control` declines them)
+        }
     }
 
     /// What only Postgres says, said Pondra's way before the statement path reads it (`pg_said`): a plain statement borrowed and
@@ -3048,5 +2954,25 @@ mod tests {
         assert!(insert.contains("'ann'") && rewritten, "{insert}");
         let (cast, rewritten) = said("SELECT 't'::regclass");
         assert!(cast.contains("pondra_regclass('t')") && rewritten, "{cast}");
+    }
+
+    /// Where each of a query's statements stands in it (`stands`), so a spot in one is said in the query as Postgres's
+    /// `P` counts (E1): the characters before it, a comment that leads it its own, a multi-byte one counted once; none
+    /// past one whose text isn't the query's there.
+    #[test]
+    fn a_statements_spot_is_said_in_the_query_it_came_in() {
+        let query = "-- \u{e9}\nSELECT 1;  SELECT nope FROM t;\n\tSELECT 2";
+        let statements = crate::routines::split(query);
+        assert_eq!((0..3).map(|i| stands(query, &statements, i)).collect::<Vec<_>>(), [Some(0), Some(16), Some(37)]);
+        assert_eq!(stands("SELECT 1; SELECT 2", &["SELECT 1".into(), "SELECT 3".into()], 1), None);
+        let at = |e: PgWireError| match e {
+            PgWireError::UserError(info) => info.position,
+            e => panic!("{e}"),
+        };
+        let error = || positioned(plain(anyhow::anyhow!("no column nope")), |_| Some(8));
+        assert_eq!(at(error()), Some("8".to_string()));
+        assert_eq!(at(positioned(error(), |p| Some(p? + 16))), Some("24".to_string()));
+        assert_eq!(at(positioned(error(), |_| None)), None);
+        assert_eq!(at(positioned(plain(anyhow::anyhow!("no spot")), |p| Some(p? + 16))), None);
     }
 }

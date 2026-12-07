@@ -118,8 +118,8 @@ pub async fn shown(lake: &Lake, ctx: &SessionContext, upto: Option<u64>, scope: 
     for (key, v) in lake.cat.scan::<crate::views::View>("v/", "v0").await? {
         let name = &key[2..];
         let object = v.shown(name);
-        if !(scope.whole() || matches!(scope.columns(object), Some(None))) {
-            continue;
+        if !(scope.whole() || scope.reads_all(object)) {
+            continue; // (every column and no row filter: a row kept as text can't be filtered or cut to granted columns)
         }
         let secs = held(lake.cat.meta(&table_key(name)).await?.as_deref());
         objects.push(object.to_string());

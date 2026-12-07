@@ -375,9 +375,9 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     gone.extend(dropped.keys());
     let mut stale = vec![]; // (the snapshots Iceberg let go: deleted once the new version is written)
     if new.publish.iter().any(|f| f == "iceberg") {
-        if let Some(state) = lake.cat.get_raw(&crate::delta::state_key(name, "iceberg")).await? {
-            let (reset, objects) = crate::iceberg::reset(&state, &folder)?;
-            puts.push((crate::delta::state_key(name, "iceberg"), reset));
+        let key = crate::delta::state_key(name, "iceberg");
+        if let Some((reset, objects)) = crate::iceberg::reset(lake, name, lake.cat.get_raw(&key).await?.as_deref(), old.as_ref(), &folder)? {
+            puts.push((key, reset));
             stale = objects;
         }
     }

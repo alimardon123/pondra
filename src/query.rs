@@ -1981,6 +1981,51 @@ pub async fn session_for(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     session_reading(lake, sql, except, upto, false, scope).await
 }
 
+/// The tables the statements planned in a remembered run read (`session_reading`), and whether one read anything those
+/// don't say: a listing, an unparsed text, a function that reads a lake, another lake, files… (sqlp1205/R1).
+#[derive(Default)]
+pub(crate) struct Reads {
+    planned: u32,
+    tables: std::collections::BTreeSet<String>,
+    other: bool,
+}
+
+tokio::task_local! {
+    /// The recorder of the run being made (`reading`), where its statements are planned.
+    pub(crate) static READS: Arc<std::sync::Mutex<Reads>>;
+}
+
+/// The tables `work`'s statements read, where they say them all. None also where nothing was planned in it or it read no
+/// table: a kept answer is then kept by the catalog's version (`KeptBy::At`).
+pub(crate) async fn reading<T>(work: impl std::future::Future<Output = T>) -> (T, Option<std::collections::BTreeSet<String>>) {
+    let reads = Arc::new(std::sync::Mutex::new(Reads::default()));
+    let out = READS.scope(reads.clone(), work).await;
+    let r = reads.lock().unwrap();
+    let tables = (r.planned > 0 && !r.other && !r.tables.is_empty()).then(|| r.tables.clone());
+    (out, tables)
+}
+
+/// Notes into the recorder of the run being made (`reading`); nothing outside one.
+fn noted(f: impl FnOnce(&mut Reads)) { let _ = READS.try_with(|r| f(&mut r.lock().unwrap())); }
+
+/// `work`, noting into the recorder `reads` when there is one (work a run started carries it: `auth::Carried`).
+pub(crate) async fn with_reads<T>(reads: Option<Arc<std::sync::Mutex<Reads>>>, work: impl std::future::Future<Output = T>) -> T {
+    match reads {
+        Some(r) => READS.scope(r, work).await,
+        None => work.await,
+    }
+}
+
+/// The functions a process's own engine has (lower-cased): a statement that calls only these reads no lake's rows
+/// beyond its tables (`Reads`). The lake's tiers (`files()`, `secrets()`, Python, Flight, extensions) are not among them.
+fn process_functions() -> &'static std::collections::HashSet<String> {
+    static PROCESS: std::sync::LazyLock<std::collections::HashSet<String>> = std::sync::LazyLock::new(|| {
+        let state = crate::engine::session(SessionConfig::new(), Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default())).state();
+        state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys()).chain(state.table_functions().keys()).map(|n| n.to_lowercase()).collect()
+    });
+    &PROCESS
+}
+
 /// `session_for`, every table and view read and their names matched against the text's words when `scan` (as every
 /// statement did before `named_records`: the oracle its test checks against).
 async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>, scan: bool, scope: &crate::rights::Scope) -> Result<SessionContext> {
@@ -2027,6 +2072,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         None => stored_views(lake, &seen, listing, scope).await?, // (their tables are wanted too)
     };
     views.retain(|(n, _)| !temps.iter().any(|(m, _)| m == n));
+    let temp_views = !temps.is_empty();
     views.extend(temps);
     let text = views.iter().fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
     // (each function it calls, `mentioned.rs`; an unparsed text's words)
@@ -2066,6 +2112,16 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         default.register_schema(&s, Arc::new(MemorySchemaProvider::new()))?;
     }
     let named_only = found.is_some(); // (each entry is a table it names)
+    // (a name it reads that is neither a table nor a view here, its text's or its views': read by a path its entries don't
+    // say (a materialized view's parts, a table at a moment, a system list…), so `reading` keeps its run by the catalog's version)
+    let unknown = match (&found, &mentioned) {
+        (Some((tables, views)), Some(m)) => local(&catalog, &m.tables).any(|n| {
+            let known = |n: &str| tables.contains_key(&table_key(n)) || views.iter().any(|(v, _)| v == n);
+            !known(&n) && !known(&n.to_lowercase())
+        }),
+        _ => true,
+    };
+    let (mut read, mut ttl) = (std::collections::BTreeSet::new(), false); // (what `reading` notes: the tables read, and one whose rows age out without a commit)
     let (made, dropped) = crate::txn::own_tables_in(lake); // (the tables this session's transaction made: its own, `txn::made_in`; and dropped)
     let entries = match found {
         Some((tables, _)) => tables,
@@ -2098,6 +2154,8 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
                 told.extend(crate::about::deprecated(name, &meta.about)); // (of one it may read: a tag's words are its about's)
             }
             let stored = stored.as_deref().unwrap_or(name);
+            read.insert(name.to_string());
+            ttl |= meta.ttl.is_some();
             let touched = crate::txn::touched(name);
             if let Some((_, _, reads_itself)) = target {
                 // (a MERGE's target, with its system columns, as `TARGET_NAME`; and by its own name only where the MERGE reads it)
@@ -2132,6 +2190,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         }
     }
     let (names, direct) = (crate::ext_names::names(&text), crate::ext_names::names(sql));
+    let ext_read = !names.is_empty();
     let metas = futures::future::join_all(names.iter().map(|n| crate::ext::meta(lake, n, scope))).await; // (listed at once)
     for (name, meta) in names.into_iter().zip(metas) {
         let meta = match meta {
@@ -2142,12 +2201,15 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         let view = table_view_once(lake, &ctx, &name, meta.clone(), upto, scope).await?;
         ctx.register_table(datafusion::common::TableReference::bare(name.clone()), named(&ctx, view, &meta, false)?)?; // (another engine's names for its columns)
     }
-    for name in crate::past_names::names(&text) {
+    let past = crate::past_names::names(&text);
+    let (past_read, feed) = (!past.is_empty(), crate::change_feed::names(&text));
+    let feed_read = !feed.is_empty();
+    for name in past {
         if let Some(t) = at_read(lake, &ctx, &name, upto, named_sys, scope, &asked, false).await? {
             ctx.register_table(datafusion::common::TableReference::bare(name), t)?;
         }
     }
-    for name in crate::change_feed::names(&text) {
+    for name in feed {
         ctx.register_table(datafusion::common::TableReference::bare(name.clone()), crate::change_feed::table(lake, &name, upto, scope).await?)?; // (`changes(t)`, M4: its feed, read as the query runs)
     }
     for name in parts_names(&text) {
@@ -2277,7 +2339,8 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             ctx.register_catalog(ns.clone(), catalog);
         }
     }
-    if (crate::runs::mentioned(&text) || !crate::lists::mentioned(&text).is_empty()) && default.schema("pondra").is_none() {
+    let system_read = crate::runs::mentioned(&text) || !crate::lists::mentioned(&text).is_empty(); // (a system table: its rows are the node's, not the tables' entries)
+    if system_read && default.schema("pondra").is_none() {
         // (`pondra.runs`, `pondra.routines`, `pondra.tasks`, the lists; a lake's own schema called pondra is one made before 0.80, which wins as it did: 0.80 refuses a new one, 42939)
         use datafusion::catalog::SchemaProvider;
         let system = Arc::new(MemorySchemaProvider::new());
@@ -2365,6 +2428,18 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             ctx.deregister_table(datafusion::common::TableReference::bare(n))?; // (files its views read: theirs, not tables to list)
         }
     }
+    // (what a remembered run notes (`reading`): the tables its entries read, and whether it read anything they don't say:
+    // a listing, an unparsed text, a view or a file's name, a function the engine doesn't have, a table that ages out, the
+    // system tables, another lake, a request's tables)
+    let other = !named_only || unknown || temp_views || ext_read || past_read || feed_read || ttl || every || system_read
+        || !lake.attached.read().unwrap().is_empty()
+        || SENT.try_with(|s| !s.is_empty()).unwrap_or(false)
+        || mentioned.as_ref().is_none_or(|m| m.functions.iter().any(|f| !process_functions().contains(f)));
+    noted(|r| {
+        r.planned += 1;
+        r.tables.extend(read);
+        r.other |= other;
+    });
     if (listing || shows_columns(sql) || crate::friendly::showing()) && !scope.whole() {
         shown(&ctx).await?; // (a table granted in part, as DESCRIBE or a listing shows it: the columns its user may read)
     }

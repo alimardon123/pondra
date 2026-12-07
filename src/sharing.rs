@@ -197,7 +197,7 @@ async fn log_of(app: &App, t: &Shared, version: Option<i64>) -> Result<(String, 
     };
     let log = at(version).await?;
     // A version of another Delta table id than the newest's is of the table this one was made in place of (CREATE OR
-    // REPLACE: `delta::Published::made`), another table, which the share, granted on the one there now, doesn't serve.
+    // REPLACE: `delta::Said::made`), another table, which the share, granted on the one there now, doesn't serve.
     if let Some(v) = version {
         if log.metadata["id"] != at(None).await?.metadata["id"] {
             return Err(invalid(format!("{}.{} has no version {v} to share: the table there now was made in place of another (CREATE OR REPLACE) since, and the versions before are that table's", t.schema, t.name)));

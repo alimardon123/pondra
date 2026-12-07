@@ -101,19 +101,24 @@ impl ScalarUDFImpl for RegexpExtractAll {
     }
 }
 
-/// `re` with the options applied (`i`, `c` and `l`, in order; any other letter is refused).
+/// `re` with the options applied (`i`, `c`, `l` and `s`, in order; `m`, `n` and `p` are accepted and change nothing, as Rust's
+/// regex is already newline-sensitive, the way DuckDB 2.0's are; `g` is refused as DuckDB refuses it outside regexp_replace,
+/// 12-06 audit L15; any other letter is refused).
 fn compile(pattern: &str, options: &str) -> Result<regex::Regex> {
-    let (mut insensitive, mut literal) = (false, false);
+    let (mut insensitive, mut literal, mut dot_all) = (false, false, false);
     for o in options.chars() {
         match o {
             'i' => insensitive = true,
             'c' => insensitive = false,
             'l' => literal = true,
+            's' => dot_all = true,
+            'm' | 'n' | 'p' => {}
+            'g' => return Err(bad("Option 'g' (global replace) is only valid for regexp_replace")),
             other => return Err(bad(format!("Unrecognized Regex option {other}"))),
         }
     }
     let pattern = if literal { regex::escape(pattern) } else { pattern.to_string() };
-    regex::RegexBuilder::new(&pattern).case_insensitive(insensitive).build().map_err(|e| bad(format!("regexp_extract_all: {e}")))
+    regex::RegexBuilder::new(&pattern).case_insensitive(insensitive).dot_matches_new_line(dot_all).build().map_err(|e| bad(format!("regexp_extract_all: {e}")))
 }
 
 /// The matches of `re` in `s` as RE2 gives them: an empty match right after a match that isn't empty is kept (`a*` in
@@ -238,9 +243,12 @@ fn readable(n: i64, decimal: bool) -> String {
         };
     }
     let k = (1..=5u32).rev().find(|&k| size >= base.pow(k)).unwrap_or(1);
-    let tenths = size * 10 / base.pow(k);
+    // (DuckDB 2.0's rule, checked on 14 values and at each tenth's threshold, 12-06 audit L15: each unit below the one shown is
+    // divided out by integer division, then the whole part is x / base and the tenth (x % base) * 10 / base, both floored:
+    // 1258292 is 1.1 MiB (its KiB count is 1228, tenth 1), 1572863 is 1.4 MiB, its KiB count 1535, not the exact 1.4999 rounded up)
+    let x = size / base.pow(k - 1);
     let sign = if n < 0 { "-" } else { "" };
-    format!("{sign}{}.{} {}", tenths / 10, tenths % 10, units[k as usize - 1])
+    format!("{sign}{}.{} {}", x / base, (x % base) * 10 / base, units[k as usize - 1])
 }
 
 /// `to_base(n, radix[, min_length])`: `n` in `radix` (2 to 36), its digits upper-case, padded on the left with zeros to
@@ -329,6 +337,12 @@ mod tests {
         assert!(refused(&ctx, "SELECT regexp_extract_all('abc', 'a', 1)").await.contains("Pattern has 0 groups. Cannot access group 1"));
         assert!(refused(&ctx, "SELECT regexp_extract_all('ab', '(a)(b)', 3)").await.contains("Pattern has 2 groups. Cannot access group 3"));
         assert!(refused(&ctx, "SELECT regexp_extract_all('abc', 'a', 0, 'e')").await.contains("Unrecognized Regex option e"));
+        // (DuckDB 2.0: `.` stops at a newline unless s lets it take one; m, n and p change nothing, 12-06 audit L15)
+        let (m, n, dot_all) = (ask(&ctx, "SELECT regexp_extract_all('a\nb', 'a.b', 0, 'm')").await.unwrap(), ask(&ctx, "SELECT regexp_extract_all('a\nb', 'a.b', 0, 'n')").await.unwrap(), ask(&ctx, "SELECT regexp_extract_all('a\nb', 'a.b', 0, 's')").await.unwrap());
+        assert_eq!(m, n);
+        assert_ne!(m, dot_all);
+        // (DuckDB 2.0's words for g, which only regexp_replace takes)
+        assert!(refused(&ctx, "SELECT regexp_extract_all('abc', 'a', 0, 'g')").await.contains("Option 'g' (global replace) is only valid for regexp_replace"));
     }
 
     #[tokio::test]
@@ -378,6 +392,10 @@ mod tests {
             ("SELECT format_bytes(1024)", "1.0 KiB"),
             ("SELECT formatreadablesize(1536)", "1.5 KiB"),
             ("SELECT format_bytes(1048575)", "1023.9 KiB"),
+            // (the tenth floors: DuckDB 2.0's answers, 12-06 audit L15)
+            ("SELECT format_bytes(1258292)", "1.1 MiB"),
+            ("SELECT format_bytes(1572863)", "1.4 MiB"),
+            ("SELECT format_bytes(2097151)", "1.9 MiB"),
             ("SELECT format_bytes(1073741824)", "1.0 GiB"),
             ("SELECT format_bytes(0)", "0 bytes"),
             ("SELECT format_bytes(-1024)", "-1.0 KiB"),

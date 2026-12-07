@@ -2970,13 +2970,18 @@ def clients():
     py_refused = [_raises_text(lambda m=m: admin.at(**m)) for m in ({"version": "x"}, {"version": 2.5}, {"offset": -1})]
     js_index = "file://" + os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "js", "index.js"))
     js_code = "import { atQuery } from " + json.dumps(js_index) + "; const out = []; " \
-        "for (const m of [{ offset: 30 }, { version: 5 }, { version: 'x' }, { version: 2.5 }, { offset: -1 }]) { try { out.push(atQuery('SELECT 1', m).split('AT (')[1]); } catch (e) { out.push('refused: ' + e.message); } } " \
+        "for (const m of [{ offset: 30 }, { version: 5 }, { offset: 1e21 }, { version: 9007199254740993n }, { version: 'x' }, { version: 2.5 }, { offset: -1 }]) { try { out.push(atQuery('SELECT 1', m).split('AT (')[1]); } catch (e) { out.push('refused: ' + e.message); } } " \
         "console.log(JSON.stringify(out));"
     ran = subprocess.run(["node", "--input-type=module", "-e", js_code], capture_output=True, text=True, timeout=60) if shutil.which("node") else None
     js_said = json.loads(ran.stdout.strip().splitlines()[-1]) if ran and ran.returncode == 0 and ran.stdout.strip() else None
     checks["db.at: an offset is written as seconds back, and a version that is no whole number or an offset below 0 is refused, in Python and in JS (12-05 audit M10)"] = \
         all("version is a whole number" in t for t in py_refused[:2]) and "offset is seconds back" in py_refused[2] \
-        and bool(js_said) and js_said[:2] == ["OFFSET => -30) AS q", "VERSION => 5) AS q"] and all(t.startswith("refused: at(): ") for t in js_said[2:])
+        and bool(js_said) and js_said[:2] == ["OFFSET => -30) AS q", "VERSION => 5) AS q"] and all(t.startswith("refused: at(): ") for t in js_said[4:])
+    # (in digits however big: never `1e+21`, nor a version past 2^53 rounded, 12-06 audit L3)
+    from pondra.client import _at_clause
+    checks["db.at: a huge offset and a version past 2^53 are written in their digits, in Python and in JS (12-06 audit L3)"] = \
+        bool(js_said) and js_said[2:4] == ["OFFSET => -1000000000000000000000) AS q", "VERSION => 9007199254740993) AS q"] \
+        and [_at_clause(offset=1e21), _at_clause(version=9007199254740993), _at_clause(version="9007199254740993")] == ["OFFSET => -1000000000000000000000", "VERSION => 9007199254740993", "VERSION => 9007199254740993"]
     if not checks["db.at: an offset is written as seconds back, and a version that is no whole number or an offset below 0 is refused, in Python and in JS (12-05 audit M10)"]:
         print("db.at:", back, py_refused, js_said, ran and ran.stderr[-300:])
     a.kill(); b.kill()
@@ -3114,7 +3119,7 @@ def kafka():
     assert p.flush(30) == 0
     checks["Debezium's own encodings: a Decimal's bytes, ms and µs times, BYTEA's base64, as the source has them"] = \
         sql_("SELECT id, balance::VARCHAR AS balance, num::VARCHAR AS num, ts3::VARCHAR AS ts3, t::VARCHAR AS t, t3::VARCHAR AS t3, encode(b, 'hex') AS b FROM kinds") == \
-        [{"id": 1, "balance": "-3.25", "num": "123.4567", "ts3": "2026-09-01T10:00:00.123", "t": "12:34:56.789012", "t3": "12:34:56.789", "b": "00ff10"}]
+        [{"id": 1, "balance": "-3.25", "num": "123.4567", "ts3": "2026-09-01 10:00:00.123", "t": "12:34:56.789012", "t3": "12:34:56.789", "b": "00ff10"}]
     # A scale past 76 is refused as INVALID_RECORD, and the node stays up: a scale of -2^40 once asked for a terabyte
     # of zeros and aborted it (11-06 audit H1). A Decimal sent as a JSON number (JsonConverter's decimal.format=NUMERIC)
     # loads as sent, as it did before Debezium's encodings were read (11-06 audit M3).
@@ -4831,6 +4836,7 @@ def scale():
         "shuffles (GROUP BY, joins, windows) = one node": all(same for same, *_ in shuffles.values()) and sum(sh for _, sh, *_ in shuffles.values()) >= 10,
         "outer, semi and anti joins, subqueries, CTEs and unions run across the nodes": sum(sp for _, _, sp, _ in list(shuffles.values())[14:23]) >= 9,
         "tables that share a key meet where they are, by its ranges": sum(r for *_, r in list(shuffles.values())[23:29]) >= 4,
+        "a union of groups shuffled and their total worked out whole runs across the nodes": shuffles["a union of groups and their total"][1] == 1,
         "Delta and Iceberg readers see sealed files": all(v == n_rows for v in theirs.values()),
     }
     # (step 5 I3-d: a published table's partition_by changes; its readers read the files of both specs, each under its own)
@@ -5748,6 +5754,8 @@ def shuffle_checks(port):
         # (a window over whole partitions is answered as a GROUP BY joined back, `frugal.rs`: spread as on one node)
         "window, whole partitions": "SELECT k, id, v - avg(v) OVER (PARTITION BY k) AS d, count(*) OVER (PARTITION BY k) AS c FROM a WHERE k < 4 ORDER BY k, id",
         "window, OVER () on every row": "SELECT max(v + c) AS m, count(*) AS n FROM (SELECT v, count(*) OVER () AS c FROM a)",
+        # (a rollup: groups shuffled by key beside their total, which every node works out whole and one keeps)
+        "a union of groups and their total": "SELECT k % 100 AS g, count(*) AS n FROM a GROUP BY k % 100 UNION ALL SELECT NULL, count(*) FROM a",
     }
     out = {}
     for name, s in queries.items():
@@ -8252,11 +8260,12 @@ def planned():
 
 
 def files_asked():
-    """Iceberg files on request (redesign step 14d, PONDRA_ICEBERG_FILES=asked), on two nodes: a table's rounds write its
-    manifests but no manifest list, metadata file or version hint; a load (PyIceberg's, through the follower) writes the
-    lists of the versions it lists and the version's metadata, once, every node the same bytes; PyIceberg planning on the
-    server and on its own, and DuckDB through the catalog, read Pondra's rows, every version listed by id the same; a version
-    committed since has no list until a load asks for it."""
+    """Iceberg files on request (redesign step 14d, PONDRA_ICEBERG_FILES=asked), on two nodes, for a table published from
+    its record (step 14e-3b: no `i/` state): its rounds write nothing to its metadata folder, no manifest, list, metadata
+    file or version hint; a load (PyIceberg's, through the follower) writes the objects of the versions it lists, each
+    `d-`, named for what it holds, once, every node the same bytes; PyIceberg planning on the server and on its own, and
+    DuckDB through the catalog, read Pondra's rows, every version listed by id the same; a version committed since writes
+    nothing until a load asks for it."""
     import glob as g
     from pyiceberg.catalog import load_catalog
     import duckdb, site
@@ -8282,12 +8291,15 @@ def files_asked():
     want = q("SELECT count(*) AS n FROM p")[0]["n"]
     until(lambda: rows(_try(version)), want, 30)
     meta = lambda: sorted(os.path.basename(f) for f in g.glob(f"{lake}/data/p/metadata/*"))
-    kinds = lambda names: (sum(n.startswith("snap-") for n in names), sum(n.endswith(".metadata.json") for n in names), "version-hint.text" in names, sum(n.endswith("-m0.avro") or n.endswith("-m1.avro") for n in names))
+    # (lists, metadata files, the hint, manifests, and whether every object is one a load derived)
+    lists = lambda n: n.endswith(".avro") and not (n.endswith("-m0.avro") or n.endswith("-m1.avro"))  # (a past version's is d-<hash>.avro)
+    kinds = lambda names: (sum(lists(n) for n in names), sum(n.endswith(".metadata.json") for n in names), "version-hint.text" in names,
+                           sum(n.endswith("-m0.avro") or n.endswith("-m1.avro") for n in names), all(n.startswith("d-") for n in names))
     checks, before = {}, None
     if not A.s3:
-        before = kinds(meta())
-        checks["asked: the rounds wrote each version's manifests, and no manifest list, metadata file or version hint"] = before[:3] == (0, 0, False) and before[3] >= 4
-    tp = server.load_table("default.p")  # (a load: the lists of the versions it lists and its metadata are written now)
+        before = meta()
+        checks["asked: the rounds wrote nothing to the table's metadata folder: no manifest, manifest list, metadata file or version hint"] = before == []
+    tp = server.load_table("default.p")  # (a load: the objects of the versions it lists are written now)
     by_id = lambda tbl: sorted(r["id"] for r in tbl.to_pylist())
     ids = [s.snapshot_id for s in tp.metadata.snapshots]
     tc = own.load_table("default.p")
@@ -8304,28 +8316,26 @@ def files_asked():
     checks["DuckDB through the catalog (the leader's load: the same objects, already there) reads Pondra's rows"] = duck_n == want
     if not A.s3:
         loaded = meta()
-        written = {n: open(f"{lake}/data/p/metadata/{n}", "rb").read() for n in loaded if n.startswith("snap-") or n.endswith(".metadata.json")}
+        written = {n: open(f"{lake}/data/p/metadata/{n}", "rb").read() for n in loaded}
         k = kinds(loaded)
-        # (a background round may make a version between the two loads: each loaded version's metadata, with its list)
-        versions = [n[1:-len(".metadata.json")] for n in loaded if n.endswith(".metadata.json")]
-        checks["after the loads: a list for each version listed, each loaded version's metadata with its own list, still no hint, every list named for its version"] = \
-            k[0] >= len(ids) and 1 <= k[1] <= 2 and not k[2] and all(re.fullmatch(r"snap-\d+\.avro", n) for n in loaded if n.startswith("snap-")) and all(f"snap-{v}.avro" in loaded for v in versions)
+        checks["after the loads: a list for each version listed, the version's metadata, its manifests, every object derived (d-), still no hint"] = \
+            k[0] >= len(ids) and k[1] >= 1 and not k[2] and k[3] >= 1 and k[4] and os.path.basename(tp.metadata_location) in loaded
         q("INSERT INTO p VALUES (1000, DATE '2024-02-09', 'later')")
         q("CHECKPOINT")
-        until(lambda: q("SELECT count(*) AS n FROM p")[0]["n"] == want + 1 and len(meta()) > len(loaded), True, 30)
-        later = meta()
-        checks["a version committed since: its manifest written, no list or metadata until a load asks for it"] = kinds(later)[:2] == k[:2]
+        until(lambda: rows(_try(version)), want + 1, 30)
+        checks["a version committed since: nothing written until a load asks for it (a plan writes nothing)"] = meta() == loaded
         again = server.load_table("default.p")
-        after = {n: open(f"{lake}/data/p/metadata/{n}", "rb").read() for n in meta() if n.startswith("snap-") or n.endswith(".metadata.json")}
+        after = {n: open(f"{lake}/data/p/metadata/{n}", "rb").read() for n in meta()}
         checks["loaded again: the new version's list and metadata written; those written before unchanged, byte for byte"] = \
-            again.scan().to_arrow().num_rows == want + 1 and all(after.get(n) == v for n, v in written.items()) and kinds(meta())[1] >= 2 and kinds(meta())[0] >= k[0] + 1
+            again.scan().to_arrow().num_rows == want + 1 and all(after.get(n) == v for n, v in written.items()) and os.path.basename(again.metadata_location) in after \
+            and kinds(list(after))[0] > k[0] and kinds(list(after))[4]
     [x.kill() for x in (a, b)]
     ok = all(checks.values())
     print(json.dumps({"files_asked": checks, "ok": ok}, indent=1))
     if not ok:
-        print(before, want, duck_n, sorted(meta()) if not A.s3 else None)
+        print(before, want, duck_n, ids, sorted(meta()) if not A.s3 else None)
         sys.exit(1)
-    return f"files_asked: Iceberg lists and metadata written when a client loads a version: all {len(checks)} checks pass"
+    return f"files_asked: Iceberg objects written when a client loads a version: all {len(checks)} checks pass"
 
 
 def every_table():
@@ -9538,7 +9548,10 @@ def hot_under_line():
     kind `free`). On 12-01 it held none over 4 runs (resident 148-163 MB), and 769-782 MB over 2 runs of a build without the
     purge (resident 910-912 MB), which jemalloc's own decay gives back over ten seconds. Before the watch went on purging
     for a second after the stopped request left (`oom::SETTLE`), 2 of 3 runs held 606 MB (resident 769 MB): its tasks' last
-    drops freed it after the watch's last look, and the node, idle, didn't look again for 2 s.
+    drops freed it after the watch's last look, and the node, idle, didn't look again for 2 s. And before a stop started
+    those purges itself (12-06), 16 of 308 CI runs held 273-634 MB: the stopped query's tasks had all ended before the
+    watch's next look, which read the node under its line on the pages they freed, so nothing kept it purging (traced on
+    CI: 815 MB of free pages, then the watch idle for 30 s).
     The peak was held to 1.1 × the line (1,126 MB) until 12-01, which runner timing pushed over: past a stop the node grows
     on by what the stopped query's step already in its poll builds, which no stop can cut short. `array_agg`'s steps here
     run 50-400 ms a poll (traced 12-01), and wherever in them the watch stopped it the peak landed up to 112 MB past the
@@ -9946,6 +9959,25 @@ def history():
         checks["HTTP: door, user, node, session, outcome, time and rows"] = (h.get("door"), h.get("outcome"), h.get("rows"), h.get("node"), h.get("class")) == ("http", "ok", 1, f"127.0.0.1:{A.port}", "read") \
             and str(h.get("session", "")).endswith("tab-0001") and h.get("ms") is not None and h.get("plan") is None and len(http) == 1
         checks["Postgres: its door, its rows"] = [(r["door"], r["outcome"], r["rows"]) for r in pgr] == [("postgres", "ok", 3)]
+        # A COPY FROM STDIN is a statement (step 10 piece 6, `audit::Held`): its row as it ends; past its statement_timeout,
+        # stopped as its rows come (57014), as Postgres stops one, and written failed
+        with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as pg:
+            with pg.cursor().copy("COPY t FROM STDIN") as cp:
+                cp.write_row((-1, "copied"))
+            pg.execute("SET statement_timeout = '1s'")
+            try:
+                with pg.cursor().copy("COPY t (k) FROM STDIN") as cp:
+                    cp.write_row((-2,))
+                    time.sleep(1.5)
+                    cp.write_row((-3,))
+                timed = None
+            except psycopg.Error as e:
+                timed = e.sqlstate
+        copied, timed_out = until("COPY t FROM STDIN"), until("COPY t (k) FROM STDIN")
+        seen.update(copied=copied, timed_out=timed_out, timed=timed)
+        checks["a COPY FROM STDIN is a statement: its row (postgres, write, ok); past its statement_timeout stopped (57014), written failed"] = \
+            [(r["door"], r["class"], r["outcome"]) for r in copied] == [("postgres", "write", "ok")] and timed == "57014" \
+            and [(r["outcome"], "statement timeout" in (r["error"] or "")) for r in timed_out] == [("failed", True)] and q("SELECT count(*) AS n FROM t WHERE k < 0")[0]["n"] == 1
         checks["a failed statement: failed, with its error"] = [(r["outcome"], "nope" in (r["error"] or "")) for r in failed] == [("failed", True)]
         try:  # (a client that stops waiting: its statement is dropped on the node, and kept as stopped)
             urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{A.port}/sql", b"SELECT sum(value) AS s FROM range(0, 4000000000) -- h-stopped", method="POST"), timeout=0.5)
@@ -14569,20 +14601,22 @@ def agent_branch():
             info["branch_went"] = went
             checks["bot's Postgres session, its branch dropped under it, is refused 3D000 saying its branch isn't attached, not read in main"] = \
                 went is not None and went[0] == "3D000" and "isn't attached here" in went[1]
-            exp = as_(boss, "ALTER ROLE agent WRITES TO BRANCH EXPIRING '3 seconds'")
+            exp = as_(boss, "ALTER ROLE agent WRITES TO BRANCH EXPIRING '10 seconds'")
             ins13 = as_(bot, "INSERT INTO t VALUES (8)")
             on13 = xs(bot)
-            # (kept from its last use, 12-05 audit M2: read each 2 s, past twice its 3 s, it keeps its 8)
+            # (kept from its last use, 12-05 audit M2: read each 3 s for 15 s, past its 10 s, it keeps its 8. A sign-in renews
+            # it once half its span is gone, so each read finds 4 s left at least: 3 s read each 2 s left 1, which a loaded
+            # runner's slow read went past, 12-06 #1312)
             kept13 = []
-            for _ in range(3):
-                time.sleep(2)
+            for _ in range(5):
+                time.sleep(3)
                 kept13.append(xs(bot))
             gone = until(lambda: "bot_agent" in branches(), False, 30)
             fresh = xs(bot)
             back = "bot_agent" in branches()
             info["expiring"] = {"alter": exp, "insert": ins13, "on_branch": on13, "kept": kept13, "gone": gone is False, "fresh": fresh, "listed_again": back}
-            checks["EXPIRING '3 seconds': bot's INSERT of 8 lands on its branch, which reads {1, 8}"] = not str(ins13).startswith("ERROR") and on13 == [1, 8]
-            checks["EXPIRING counts from its last use: bot's reads each 2 s for 6 s keep its branch, each reading {1, 8}"] = kept13 == [[1, 8]] * 3
+            checks["EXPIRING '10 seconds': bot's INSERT of 8 lands on its branch, which reads {1, 8}"] = not str(ins13).startswith("ERROR") and on13 == [1, 8]
+            checks["EXPIRING counts from its last use: bot's reads each 3 s for 15 s keep its branch, each reading {1, 8}"] = kept13 == [[1, 8]] * 5
             checks["EXPIRING: bot_agent is no longer listed by pondra.databases within 30 s of expiring"] = gone is False
             checks["EXPIRING: bot's next SELECT reads a fresh branch of main, {1}, and bot_agent is listed again"] = fresh == [1] and back
         except Exception as e:
@@ -15727,10 +15761,12 @@ def guarded():
             return f"ERROR {e}"
     said["COPY, granted"], said["COPY, not granted"] = copy_rows("orders"), copy_rows("hr")
     # (a Kafka client sends no rows for a topic that isn't there for it, so Kafka's line for hr is carol's refused orders)
-    loads = {(f"INSERT INTO {t} (rows through {door})", outcome) for door in ("Flight DoPut", "Kafka produce", "COPY FROM STDIN")
-             for t, outcome in (("orders", "ok"), ("hr", "refused")) if (door, t) != ("Kafka produce", "hr")}
+    # (a COPY is a statement: its line is its own text)
+    loads = {(f"INSERT INTO {t} (rows through {door})", outcome) for door in ("Flight DoPut", "Kafka produce")
+             for t, outcome in (("orders", "ok"), ("hr", "refused")) if (door, t) != ("Kafka produce", "hr")} \
+        | {("COPY orders FROM STDIN", "ok"), ("COPY hr FROM STDIN", "refused")}
     def loads_audited():
-        got = ask(P, "SELECT \"user\", statement, outcome FROM pondra.audit WHERE statement LIKE '%rows through%' ORDER BY at", auth=boss)
+        got = ask(P, "SELECT \"user\", statement, outcome FROM pondra.audit WHERE statement LIKE '%rows through%' OR statement LIKE 'COPY %' ORDER BY at", auth=boss)
         return {(r["statement"], r["outcome"]) for r in got if r["user"] == "bob"} if isinstance(got, list) else set()
     checks["a load through Flight's DoPut, Kafka's produce or COPY FROM STDIN is in the audit log as its user's, and a refused one always"] = \
         until(lambda: loads <= loads_audited(), True, 15) and said["COPY, granted"] == "ok" and "no table hr" in said["COPY, not granted"]
@@ -18781,10 +18817,11 @@ def begin():
     except pondra.PondraError as e:
         py_at = e.position
     stood_info = [places, py_at]
-    checks["…and where a syntax or planning error stood (x-pondra-position, PondraError.position), in the text as sent"] = places == {
+    want_at = {
         "SELEC 1": "1", "SELECT 1 FORM accounts": "15", "SELECT 1;\nSELECT 2 3": "20", "SELECT (1": "10", "SELECT nope FROM accounts": "8",
         "FROM accounts SELECT nope": "22", "SELECT 1/0": None, "SELECT 1;\nSELECT nope FROM accounts": "18", "-- é\nSELECT 1; SELECT nope FROM accounts": "23",
-        "BEGIN; SELECT nope FROM accounts; COMMIT": "15", "SELECT 1; FROM accounts SELECT nope": "32", "DO LANGUAGE sql $$ SELECT nope FROM accounts $$": None} and py_at == 15
+        "BEGIN; SELECT nope FROM accounts; COMMIT": "15", "SELECT 1; FROM accounts SELECT nope": "32", "DO LANGUAGE sql $$ SELECT nope FROM accounts $$": None}
+    checks["…and where a syntax or planning error stood (x-pondra-position, PondraError.position), in the text as sent"] = places == want_at and py_at == 15
     # …and where the door or the front changed the statement only as a tree, at the place its own name stands: a view read
     # (the expander puts its query in), a session's search path (the door writes `public.accounts`), and a script's
     # statement in that session; where a text pass changed the text first (`AT (VERSION => …)`), nowhere (E1)
@@ -18802,6 +18839,26 @@ def begin():
     stood_info.append(trees)
     checks["…and where the door or the front changed it only as a tree (a view, a search path), at its name; a text pass, nowhere"] = trees == {
         "view": "8", "path": "8", "path script": "18", "path table": "15", "text pass": None}
+    # …and at the Postgres port, as Postgres's P (psycopg's diag.statement_position, psql's caret): the same spots, a
+    # statement's counted from the start of the query it came in (the port splits a script itself); none for a query
+    # with values bound in (the extended protocol's, which the port still writes into its text: E1)
+    def pg_stood(stmt, setup=None, values=None):
+        with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake", autocommit=True) as c:
+            if setup:
+                c.execute(setup)
+            try:
+                c.execute(stmt, values)
+            except psycopg.Error as e:
+                return None if e.diag.statement_position is None else str(e.diag.statement_position)
+        return "no error"
+    pg_places = {s: pg_stood(s) for s in places}
+    pg_trees = {"view": pg_stood("SELECT nope FROM e1_accounts"), "path": pg_stood("SELECT nope FROM accounts", "SET search_path = public"),
+                "path script": pg_stood("SELECT 1; SELECT nope FROM accounts", "SET search_path = public"),
+                "text pass": pg_stood("SELECT nope FROM accounts AT (VERSION => 1)"), "bound": pg_stood("SELECT nope FROM accounts WHERE id = %s", values=(7,))}
+    caret = subprocess.run(["psql", f"host=127.0.0.1 port={pga} user=u dbname=lake", "-X", "-c", "SELECT 1; SELECT nope FROM accounts"], capture_output=True, text=True, timeout=60)
+    stood_info.append({"pg": pg_places, "pg trees": pg_trees, "psql": caret.stderr[-300:]})
+    checks["…and at the Postgres port, as Postgres's P: psycopg's statement_position, psql's LINE and caret, a script's from its start"] = pg_places == want_at and pg_trees == {"view": "8", "path": "8", "path script": "18", "text pass": None, "bound": None} and \
+        "LINE 1: SELECT 1; SELECT nope FROM accounts\n" + " " * 25 + "^" in caret.stderr
     with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
         status = [c.info.transaction_status.name]
         c.execute("SELECT 1")
@@ -19974,7 +20031,7 @@ def begin():
         unset == {"insert": ("23502", 0), "update": ("23502", 0), "keyed": ("23502", 0)}
     a.kill(); b.kill()
     ok = all(checks.values())
-    print(json.dumps({"begin": checks, "ok": ok, "info": {"transfers": done[0], "retried": retried[0], "errors": errors[:3], "codes": codes, "status": status, "refused": refused, "errs": errs, "many": many, "keyed": keyed, "unset": unset, "t11": info.get("t11")}}, indent=1, default=str))
+    print(json.dumps({"begin": checks, "ok": ok, "info": {"transfers": done[0], "retried": retried[0], "errors": errors[:3], "codes": codes, "status": status, "refused": refused, "errs": errs, "many": many, "keyed": keyed, "unset": unset, "t10": info.get("t10"), "t11": info.get("t11")}}, indent=1, default=str))
     if not ok:
         sys.exit(1)
 
@@ -23453,9 +23510,9 @@ def vectors():
 
 
 def remembered():
-    """The Postgres port answers a repeated query as HTTP does (`App::remembers`): the same text at the same
-    catalog version, from any connection, runs once (`pondra_queries_total`), and a commit makes the next one
-    run again with the new rows. Never what may answer otherwise: a transaction's reads (its own writes), now(),
+    """The Postgres port answers a repeated query as HTTP does (`App::remembers`): the same text, while nothing it reads
+    has changed, from any connection, runs once (`pondra_queries_total`), and a commit to a table it reads makes the next
+    one run again with the new rows. Never what may answer otherwise: a transaction's reads (its own writes), now(),
     random(), a temporary table, a session with a DataFusion setting. A user granted some tables has its answers
     remembered under what it may read: it is told a table another user's remembered answer read isn't there (it holds
     no privilege on it), a user granted fewer columns is refused, a REVOKE is another key; and its key lookups are answered of the columns it may
@@ -23497,6 +23554,15 @@ def remembered():
     before = ran()
     after = b.execute(Q).fetchall()
     checks["after a commit the next ask runs again, with the new row, as HTTP answers it"] = ran() - before == 1 and after[0][0] == 335 and q(Q) == [{"n": 335, "s": after[0][1]}]
+
+    # 2a. A commit to another table keeps the answer: nothing it reads has changed, so nothing runs (sqlp1205/R1).
+    q("CREATE TABLE r_u (id BIGINT)")
+    q("INSERT INTO r_u VALUES (1)")
+    time.sleep(0.3)  # (the audit log's line, 50 ms after the DDL: a commit no read sees)
+    before = ran()
+    kept = [c.execute(Q).fetchall() for c in (a, b)]
+    info["a commit to another table: runs"] = ran() - before
+    checks["a commit to another table keeps the answer: no run, the same answer as before it"] = ran() - before == 0 and kept == [after, after]
 
     # 2b. One results cache for every door: an answer HTTP's Arrow kept is the port's, and the port's is HTTP's Arrow's.
     Q2, Q3 = "SELECT count(*) AS n FROM r_t WHERE id % 3 = 2", "SELECT count(*) AS n FROM r_t WHERE id % 3 = 0"
@@ -34376,7 +34442,8 @@ def duckdb_forms():
         if isinstance(v, bool) or v is None or isinstance(v, str):
             return v
         if isinstance(v, (int, float, decimal.Decimal)):
-            return round(float(v), 6)
+            f = float(v)
+            return "NaN" if f != f else round(f, 6)  # (a NaN is never equal to itself, so two rows of one would never match)
         if type(v).__name__ == "MonthDayNano":  # (an interval as DuckDB's Python gives one: a month as 30 days)
             return str(datetime.timedelta(days=v.months * 30 + v.days, microseconds=v.nanoseconds // 1000))
         if isinstance(v, (list, tuple)):
