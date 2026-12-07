@@ -125,14 +125,14 @@ pub const NAMES: &[&str] = &[
     "countif", "count_if", "isodow", "regexp_full_match", "make_timestamp", "time_bucket", "list_aggregate",
     "list_aggr", "array_aggregate", "array_aggr", "aggregate", "list_count", "json_group_structure", "list_unique",
     "array_unique", "list_reverse_sort", "array_reverse_sort", "like_escape", "not_like_escape", "ilike_escape",
-    "not_ilike_escape", "constant_or_null", "list_last", "list_string_agg", "list_select", "array_select",
-    "list_where", "array_where", "list_grade_up", "array_grade_up", "grade_up", "age", "date", "timestamp_trunc",
-    "datetime_trunc", "timestamp_diff", "datetime_diff", "format_date", "format_timestamp", "format_datetime",
-    "parse_date", "parse_timestamp", "parse_datetime", "grouping_id", "strlen", "even", "prefix", "suffix",
-    "unicode", "ord", "dayofmonth", "weekofyear", "yearweek", "julian", "to_years", "to_months", "to_weeks",
-    "to_days", "to_hours", "to_minutes", "to_seconds", "to_milliseconds", "to_microseconds", "to_decades",
-    "to_centuries", "to_millennia", "geomean", "geometric_mean", "list_sort", "array_sort", "to_base64", "base64",
-    "from_base64", "monthname",
+    "not_ilike_escape", "constant_or_null", "array_slice", "list_slice", "list_last", "list_string_agg",
+    "list_select", "array_select", "list_where", "array_where", "list_grade_up", "array_grade_up", "grade_up", "age",
+    "date", "timestamp_trunc", "datetime_trunc", "timestamp_diff", "datetime_diff", "format_date",
+    "format_timestamp", "format_datetime", "parse_date", "parse_timestamp", "parse_datetime", "grouping_id",
+    "strlen", "even", "prefix", "suffix", "unicode", "ord", "dayofmonth", "weekofyear", "yearweek", "julian",
+    "to_years", "to_months", "to_weeks", "to_days", "to_hours", "to_minutes", "to_seconds", "to_milliseconds",
+    "to_microseconds", "to_decades", "to_centuries", "to_millennia", "geomean", "geometric_mean", "list_sort",
+    "array_sort", "to_base64", "base64", "from_base64", "monthname",
 ];
 
 /// The text `name(args)` is, or None: not one of these, or not with these arguments.
