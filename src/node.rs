@@ -1078,9 +1078,11 @@ mod tests {
                 }
             };
             let widgets = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/extensions/widgets-0.1.wasm");
-            for sql in [format!("INSTALL widgets FROM '{widgets}'"), "CREATE TABLE m (region TEXT, v BIGINT)".into(), "INSERT INTO m VALUES ('eu', 1), ('us', 2)".into(),
-                "CREATE USER ann PASSWORD 'ann-password-1'".into(), "GRANT SELECT ON m TO ann WHERE region = 'eu'".into()] {
-                run(sql.clone(), node.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            // (a file on this machine's disk: the node's owner's to install from, as the shell's statements are, `ext::owner`)
+            let install = format!("INSTALL widgets FROM '{widgets}'");
+            crate::ext::scope(true, run(install.clone(), node.clone())).await.unwrap_or_else(|e| panic!("{install}: {e}"));
+            for sql in ["CREATE TABLE m (region TEXT, v BIGINT)", "INSERT INTO m VALUES ('eu', 1), ('us', 2)", "CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON m TO ann WHERE region = 'eu'"] {
+                run(sql.into(), node.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
             }
             // (the rows the extension was given: its answer's `ipc`, Arrow IPC in hex)
             let given = |answer: serde_json::Value| {
