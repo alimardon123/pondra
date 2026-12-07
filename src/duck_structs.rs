@@ -1,9 +1,10 @@
 //! DuckDB's struct, map and array names that DataFusion has under others, or not at all: `struct_extract` and `struct_extract_at`,
 //! `struct_keys`, `struct_values`, `struct_concat`, `struct_update`, `struct_contains` (`struct_has`) and `struct_position`
-//! (`struct_indexof`), `map_contains` and `map_extract_value`, `array_value` and `array_zip` (DataFusion's `make_array` and
-//! `list_zip`, under DuckDB's names), the negated dot products and `array_cross_product`. A NULL in gives a NULL out.
-use datafusion::arrow::array::{make_array, Array, ArrayRef, AsArray, BooleanArray, Float64Builder, Int64Array, ListBuilder, StringBuilder, StructArray, UInt32Array};
-use datafusion::arrow::buffer::NullBuffer;
+//! (`struct_indexof`), `map_contains` and `map_extract_value`, `array_value` (DataFusion's `make_array`, under DuckDB's name),
+//! `list_zip` and `array_zip` (a wrapper over DataFusion's `arrays_zip` with DuckDB's NULL lists and `truncate` flag) and
+//! `array_cross_product`. A NULL in gives a NULL out, except that a NULL list zips as an empty one.
+use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayRef, AsArray, BooleanArray, Float64Builder, Int64Array, ListArray, ListBuilder, StringBuilder, StructArray, UInt32Array};
+use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Float64Type};
 use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
@@ -29,12 +30,10 @@ pub fn register(ctx: &SessionContext) {
         ctx.register_udf(ScalarUDF::new_from_impl(MapGet { value, signature: any(2) }));
     }
     ctx.register_udf(ScalarUDF::new_from_impl(Cross(any(2))));
-    ctx.register_udf(ScalarUDF::new_from_impl(NegDot(any(2))).with_aliases(["list_negative_dot_product", "array_negative_inner_product", "array_negative_dot_product"]));
     // (DataFusion's own, under DuckDB's names: `with_aliases` keeps the function's own name too)
     let make = ctx.udf("make_array").expect("DataFusion's make_array");
     ctx.register_udf((*make).clone().with_aliases(["array_value"]));
-    let zip = ctx.udf("list_zip").expect("DataFusion's list_zip");
-    ctx.register_udf((*zip).clone().with_aliases(["array_zip"]));
+    ctx.register_udf(ScalarUDF::new_from_impl(ListZip(variadic())).with_aliases(["array_zip"]));
 }
 
 fn refused(code: &'static str, why: String) -> DataFusionError { crate::codes::for_datafusion(crate::codes::coded(code, why)) }
@@ -352,36 +351,114 @@ impl ScalarUDFImpl for Cross {
     }
 }
 
-/// `list_negative_inner_product(a, b)` and its other names: the dot product of two lists, negated, as DuckDB has it (-14 for
-/// [1, 2, 3] · [1, 2, 3]). The dot product is worked here: `dot_product` is ai's, registered after this module's functions.
+/// `list_zip(l1, l2, …[, truncate])` and `array_zip`: DataFusion's `arrays_zip` with DuckDB's NULLs and flag. A NULL list zips as an
+/// empty one (`list_zip([1, 2], NULL)` is `[(1, NULL), (2, NULL)]`, `list_zip(NULL::INT[], NULL::INT[])` is `[]`). A BOOLEAN last
+/// argument is `truncate`, one value for the call: true cuts each row to its shortest list, false or NULL pads to the longest.
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct NegDot(Signature);
+struct ListZip(Signature);
 
-impl ScalarUDFImpl for NegDot {
-    fn name(&self) -> &str { "list_negative_inner_product" }
-    fn signature(&self) -> &Signature { &self.0 }
-    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Float64) }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let floats = DataType::List(Arc::new(Field::new_list_field(DataType::Float64, true)));
-        let columns = per_row(&args)?;
-        let (a, b) = (cast(&columns[0], &floats)?, cast(&columns[1], &floats)?);
-        let (a, b) = (a.as_list::<i32>(), b.as_list::<i32>());
-        let mut out = Float64Builder::new();
-        for row in 0..a.len() {
-            let (x, y) = (a.value(row), b.value(row));
-            let (x, y) = (x.as_primitive::<Float64Type>(), y.as_primitive::<Float64Type>());
-            // (a NULL list or a NULL item gives a NULL, as `dot_product` does; DuckDB 2.0 refuses a NULL item)
-            if a.is_null(row) || b.is_null(row) || x.null_count() > 0 || y.null_count() > 0 {
-                out.append_null();
-                continue;
-            }
-            if x.len() != y.len() {
-                return exec_err!("{}: lists of {} and {} numbers", self.name(), x.len(), y.len());
-            }
-            let dot: f64 = x.values().iter().zip(y.values().iter()).map(|(p, q)| p * q).sum();
-            out.append_value(-dot);
+/// How many of a `list_zip` call's arguments are lists, and whether the last one is the BOOLEAN `truncate`.
+fn zip_lists(types: &[DataType]) -> (usize, bool) {
+    let truncate = types.len() >= 2 && types[types.len() - 1] == DataType::Boolean;
+    (types.len() - usize::from(truncate), truncate)
+}
+
+/// The type DataFusion's `arrays_zip` reads a list argument as: a LargeList or FixedSizeList as a List, a NULL as a List of NULLs.
+fn list_type(t: &DataType) -> Result<DataType> {
+    match t {
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => Ok(DataType::List(f.clone())),
+        DataType::Null => Ok(DataType::List(Arc::new(Field::new_list_field(DataType::Null, true)))),
+        t => plan_err!("list_zip takes lists, not {t}"),
+    }
+}
+
+/// `a` (a list column) as a List whose NULL rows are empty lists: no NULL rows, and no items under a NULL row.
+fn emptied(a: &ArrayRef) -> Result<ArrayRef> {
+    let a = match a.data_type() {
+        DataType::List(_) => Arc::clone(a),
+        t => cast(a, &list_type(t)?)?,
+    };
+    let l = a.as_list::<i32>();
+    if l.null_count() == 0 {
+        return Ok(a);
+    }
+    let (mut items, mut lengths) = (Vec::new(), Vec::with_capacity(l.len()));
+    let offsets = l.value_offsets();
+    for row in 0..l.len() {
+        let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
+        let len = if l.is_valid(row) { end - start } else { 0 };
+        items.extend((start..start + len).map(|i| i as u32));
+        lengths.push(len);
+    }
+    let DataType::List(item) = a.data_type() else { return exec_err!("list_zip takes lists") };
+    let values = take(l.values(), &UInt32Array::from(items), None)?;
+    Ok(Arc::new(ListArray::try_new(item.clone(), OffsetBuffer::from_lengths(lengths), values, None)?))
+}
+
+/// `zipped` (the rows of the zip of `lists`, all non-NULL) with each row cut to the shortest of `lists`' lengths in that row.
+fn cut_to_shortest(zipped: &ArrayRef, lists: &[ArrayRef]) -> Result<ArrayRef> {
+    let n = zipped.len();
+    let mut keep = vec![usize::MAX; n];
+    for l in lists {
+        let offsets = l.as_list::<i32>().value_offsets();
+        for (row, k) in keep.iter_mut().enumerate() {
+            *k = (*k).min((offsets[row + 1] - offsets[row]) as usize);
         }
-        answer(Arc::new(out.finish()), &args.args)
+    }
+    let out = zipped.as_list::<i32>();
+    let offsets = out.value_offsets();
+    let (mut items, mut lengths) = (Vec::new(), Vec::with_capacity(n));
+    for row in 0..n {
+        let len = if out.is_valid(row) { keep[row].min((offsets[row + 1] - offsets[row]) as usize) } else { 0 };
+        let start = offsets[row] as usize;
+        items.extend((start..start + len).map(|i| i as u32));
+        lengths.push(len);
+    }
+    let DataType::List(item) = zipped.data_type() else { return exec_err!("list_zip's answer is a list") };
+    let values = take(out.values(), &UInt32Array::from(items), None)?;
+    Ok(Arc::new(ListArray::try_new(item.clone(), OffsetBuffer::from_lengths(lengths), values, out.nulls().cloned())?))
+}
+
+impl ScalarUDFImpl for ListZip {
+    fn name(&self) -> &str { "list_zip" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        let (lists, _) = zip_lists(args);
+        let inner = args[..lists].iter().map(list_type).collect::<Result<Vec<_>>>()?;
+        datafusion::functions_nested::arrays_zip::arrays_zip_udf().return_type(&inner)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let types: Vec<DataType> = args.arg_fields.iter().map(|f| f.data_type().clone()).collect();
+        let (lists, flagged) = zip_lists(&types);
+        let truncate = match (flagged, args.args.last()) {
+            (false, _) => false,
+            (true, Some(ColumnarValue::Scalar(ScalarValue::Boolean(b)))) => b.unwrap_or(false),
+            _ => return exec_err!("list_zip's truncate is one value for the whole call"),
+        };
+        let n = args.number_rows;
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(lists);
+        for (value, t) in args.args[..lists].iter().zip(&types) {
+            let column = match t {
+                DataType::Null => new_null_array(&list_type(t)?, n),
+                _ => value.to_array(n)?,
+            };
+            arrays.push(emptied(&column)?);
+        }
+        let fields: Vec<FieldRef> = arrays.iter().map(|c| Arc::new(Field::new("", c.data_type().clone(), true))).collect();
+        let inner = datafusion::functions_nested::arrays_zip::arrays_zip_udf();
+        let none: Vec<Option<&ScalarValue>> = vec![None; fields.len()];
+        let return_field = inner.return_field_from_args(ReturnFieldArgs { arg_fields: &fields, scalar_arguments: &none })?;
+        let zipped = inner
+            .invoke_with_args(ScalarFunctionArgs {
+                args: arrays.iter().map(|c| ColumnarValue::Array(Arc::clone(c))).collect(),
+                arg_fields: fields,
+                number_rows: n,
+                return_field,
+                config_options: Arc::clone(&args.config_options),
+            })?
+            .to_array(n)?;
+        let zipped = if truncate { cut_to_shortest(&zipped, &arrays)? } else { zipped };
+        answer(zipped, &args.args)
     }
 }
 
@@ -457,5 +534,18 @@ mod tests {
         assert_eq!(row("SELECT list_negative_inner_product([1, 2], [3, NULL]), list_negative_inner_product(make_array(), make_array()) = 0").await.unwrap(), ok(&["NULL", "true"]));
         let short = row("SELECT array_cross_product([1, 2], [2, 3])").await.unwrap_err();
         assert!(short.contains("array_cross_product takes lists of 3 numbers"), "{short}");
+    }
+
+    #[tokio::test]
+    async fn list_zip_has_duckdb_nulls_and_truncate() {
+        // (DuckDB 2.0: [(1, 3), (2, 4)] truncated; [(1, 3), (2, 4), (NULL, 5)] padded, with or without a false flag; [(1, NULL),
+        // (2, NULL)] for a NULL list; [] for two NULL lists, and for a NULL list truncated)
+        let ok = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(row("SELECT list_zip([1, 2], [3, 4, 5], true)").await.unwrap(), ok(&["[{1: 1, 2: 3}, {1: 2, 2: 4}]"]));
+        assert_eq!(row("SELECT list_zip([1, 2], [3, 4, 5], false)").await.unwrap(), ok(&["[{1: 1, 2: 3}, {1: 2, 2: 4}, {1: , 2: 5}]"]));
+        assert_eq!(row("SELECT list_zip([1, 2], [3, 4, 5])").await.unwrap(), ok(&["[{1: 1, 2: 3}, {1: 2, 2: 4}, {1: , 2: 5}]"]));
+        assert_eq!(row("SELECT list_zip([1, 2], NULL)").await.unwrap(), ok(&["[{1: 1, 2: }, {1: 2, 2: }]"]));
+        assert_eq!(row("SELECT array_zip(NULL::INT[], NULL::INT[])").await.unwrap(), ok(&["[]"]));
+        assert_eq!(row("SELECT list_zip([1, 2], NULL, true)").await.unwrap(), ok(&["[]"]));
     }
 }

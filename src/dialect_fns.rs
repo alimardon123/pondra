@@ -392,6 +392,10 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                 _ => span(1),
             }
         }
+        // (DuckDB's array_slice and list_slice take a string too, a slice of its characters, as its subscript does: the call
+        // is the subscript, `x[from:to]`, which plans either, engine.rs's `Substrings`)
+        ("array_slice" | "list_slice", 3) => format!("({})[{}:{}]", a[0], a[1], a[2]),
+        ("array_slice" | "list_slice", 4) => format!("({})[{}:{}:{}]", a[0], a[1], a[2], a[3]),
         // (DuckDB's list_last, which takes the last item as it is, NULL or not, and list_string_agg, which takes no separator)
         ("list_last", 1) => format!("array_element({}, -1)", a[0]),
         ("list_string_agg", 1) => joined(a[0], "','"),
@@ -1732,6 +1736,8 @@ mod tests {
     #[test]
     fn duckdbs_list_functions_written_as_pondras() {
         assert_eq!(said("list_select(l, i)").unwrap(), "CASE WHEN (l) IS NULL THEN NULL ELSE array_transform(i, __i -> CASE WHEN __i BETWEEN 1 AND cardinality(l) THEN array_element(l, __i) END) END");
+        assert_eq!(said("array_slice('DuckDB', 0, -3)").unwrap(), "('DuckDB')[0:-3]");
+        assert_eq!(said("list_slice(l, 1, 5, 2)").unwrap(), "(l)[1:5:2]");
         assert_eq!(said("list_where(l, m)").unwrap(), "CASE WHEN (l) IS NULL OR (m) IS NULL THEN NULL ELSE array_transform(array_filter(arrays_zip(l, m), __p -> __p['2']), __p -> __p['1']) END");
         assert_eq!(said("list_grade_up(l)").unwrap(), "array_transform(array_sort(arrays_zip(array_transform(l, __v -> __v IS NULL), l, range(1, CAST(cardinality(l) AS BIGINT) + 1)), 'ASC'), __s -> __s['3'])");
         assert_eq!(said("grade_up(l, 'desc', 'nulls first')").unwrap(), "array_transform(array_sort(arrays_zip(array_transform(l, __v -> __v IS NULL), l, array_transform(range(1, CAST(cardinality(l) AS BIGINT) + 1), __i -> -__i)), 'DESC'), __s -> -__s['3'])");

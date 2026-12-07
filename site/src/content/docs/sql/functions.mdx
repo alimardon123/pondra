@@ -526,15 +526,20 @@ answer a change where Postgres refuses it (`42883`). Keep the documents you chan
 
 A vector is a `FLOAT[]` column. The distance functions take two vectors of the same length and
 give a `DOUBLE`. Vectors of different lengths are an error. If either side is `NULL` or holds a
-`NULL`, the answer is `NULL`, and so is a cosine of a vector of zeros, which has no direction. Each
-also answers to DuckDB's names, so SQL written for DuckDB runs as it is.
+`NULL`, the answer is `NULL`, and so is a cosine of a vector of zeros, which has no direction.
 
-| Function | Meaning | Also called |
+DuckDB's names give DuckDB's answers, so SQL written for DuckDB runs as it is: a `FLOAT` for two
+`FLOAT` vectors (a `DOUBLE` when either is one), `NaN` for a cosine of a vector of zeros, and `NULL`
+for a cosine of two empty vectors. Their last digits can differ from DuckDB's, whose sums run in
+another order.
+
+| Function | Meaning | DuckDB's names |
 |---|---|---|
 | `cosine_similarity(a, b)` | 1 for the same direction, 0 for unrelated, -1 for opposite | `array_cosine_similarity`, `list_cosine_similarity` |
 | `cosine_distance(a, b)` | `1 - cosine_similarity(a, b)`: 0 for the same direction | `array_cosine_distance`, `list_cosine_distance` |
 | `l2_distance(a, b)` | Euclidean distance: 0 for the same vector | `array_distance`, `list_distance` |
-| `dot_product(a, b)` | the sum of the products of each pair of numbers | `inner_product`, `array_inner_product`, `list_inner_product`, `array_dot_product`, `list_dot_product` |
+| `dot_product(a, b)`, `inner_product(a, b)` | the sum of the products of each pair of numbers | `array_inner_product`, `list_inner_product`, `array_dot_product`, `list_dot_product` |
+| `-dot_product(a, b)` | the dot product negated, so an ascending `ORDER BY` puts the nearest first | `array_negative_inner_product`, `list_negative_inner_product`, `array_negative_dot_product`, `list_negative_dot_product` |
 
 An array literal, `[1.0, 0.0, 0.0]`, is a vector, so "most like this" is an `ORDER BY`:
 
@@ -725,10 +730,13 @@ word   rest
 hello  5
 ```
 
+`CAST(x AS BYTEA)` (or `BLOB`) reads text as Postgres does: `'\x00ff'` is the two bytes 00 ff, and
+other text is its own bytes, with `\\` a backslash and `\377` a byte in octal. Text Postgres refuses
+and DuckDB reads is DuckDB's: `'\xAA\xBB'` and `'a\xAAb'`, each `\xHH` one byte. Where both read it,
+Postgres's answer stands: `'\xAABB'` is two bytes, where DuckDB's are four.
+
 <Aside type="caution">
-`CAST(x AS BYTEA)` makes bytes. `BINARY`, `VARBINARY` and `BLOB` name a column's type in `CREATE
-TABLE`, but a `CAST` takes only `BYTEA`. Other string functions don't take bytes: `CAST(b AS VARCHAR)`
-first, then use the string function.
+Other string functions don't take bytes: `CAST(b AS VARCHAR)` first, then use the string function.
 </Aside>
 
 ## Dates and times

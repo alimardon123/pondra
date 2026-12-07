@@ -498,6 +498,10 @@ impl ExprPlanner for Substrings {
         let place = |k: Expr| when(k.clone().lt(lit(0)), character_length(s.clone()) + k.clone() + lit(1)).otherwise(k);
         let (from, to) = match access {
             GetFieldAccess::ListIndex { key } => (place(*key.clone()), place(*key)),
+            // (a step is a list's: DuckDB refuses it on a string too)
+            GetFieldAccess::ListRange { stride, .. } if *stride != lit(1i64) => {
+                return Err(crate::codes::for_datafusion(crate::codes::coded("0A000", "a string's slice takes no step, as in DuckDB: slice its characters, string_to_array(s, NULL)[from:to:step], and join them with array_to_string(…, '')")))
+            }
             GetFieldAccess::ListRange { start, stop, .. } => (place(*start), place(*stop)),
             GetFieldAccess::NamedStructField { .. } => unreachable!(),
         };

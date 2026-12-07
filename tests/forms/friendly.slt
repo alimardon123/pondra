@@ -512,6 +512,12 @@ SELECT reservoir_quantile(x, 1.0) FROM qd
 ----
 9
 
+# (DuckDB's third argument, the sample's size, is taken: every value is kept, 12-07)
+query I
+SELECT reservoir_quantile(x, 0.5, 1024) FROM qd
+----
+4
+
 query IR
 SELECT g, mad(x) FROM qd GROUP BY g ORDER BY g
 ----

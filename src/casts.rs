@@ -701,7 +701,7 @@ impl AnalyzerRule for StampCasts {
             // (most plans cast nothing to text: their inputs' schemas aren't merged for nothing)
             let mut any = false;
             plan.apply_expressions(|e| {
-                any = e.exists(|e| Ok(to_text(e)))?;
+                any = e.exists(|e| Ok(to_text(e) || crate::pg_bytea::to_bytes(e)))?;
                 Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
             })?;
             if !any {
@@ -711,7 +711,7 @@ impl AnalyzerRule for StampCasts {
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
             plan.map_expressions(|e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| stamped(e, &schema))?;
+                let e = e.transform_up(|e| stamped(e, &schema)?.transform_data(|e| crate::pg_bytea::read(e, &schema)))?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })
