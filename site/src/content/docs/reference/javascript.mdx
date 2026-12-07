@@ -413,7 +413,7 @@ and the `.sql` files under `objects/`, and at the top of `migrations/`, `seeds/`
 machine, so this works in Node, Bun and Deno, not in a browser. `apply` plans first and throws, applying nothing,
 when the plan refuses something. `test: true` runs `tests/` after.
 
-```js
+```js norun
 const plan = await db.plan("sales", { env: "dev" });
 console.log(plan.plan.steps);                   // what an apply would do
 const done = await db.apply("sales", { env: "dev", test: true });

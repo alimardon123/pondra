@@ -557,7 +557,7 @@ except pondra.PondraError as e:
 sends `[secrets]`' values from this machine's environment. `apply` plans first and raises, applying nothing, when
 the plan refuses something. `test=True` runs `tests/` after.
 
-```python
+```python norun
 plan = con.plan("sales", env="dev")
 print(plan["plan"]["steps"])                    # what an apply would do
 done = con.apply("sales", env="dev", test=True)
