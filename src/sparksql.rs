@@ -416,7 +416,7 @@ impl VisitorMut for Turn<'_> {
                 }
                 // (a column of the same text as before, named as it is written and holding no literal, keeps DataFusion's own name,
                 // which is that text; else it is aliased: DataFusion names a literal by its type, `Int64(0)`)
-                let literal = ast::visit_expressions(&*e, |x| if matches!(x, Expr::Value(_)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
+                let literal = crate::walk::visit_expressions(&*e, |x| if matches!(x, Expr::Value(_)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
                 if (now.to_string() == was && named == was && !literal) || matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
                     continue;
                 }
