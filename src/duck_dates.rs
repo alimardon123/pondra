@@ -32,6 +32,7 @@ pub fn register(ctx: &SessionContext) {
         ctx.register_udf(ScalarUDF::new_from_impl(Make { name, ns, signature: sig() }));
     }
     ctx.register_udf(ScalarUDF::new_from_impl(Quarters(sig())));
+    ctx.register_udf(SECONDS.as_ref().clone());
     ctx.register_udf(ScalarUDF::new_from_impl(MakeDate(Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(3)], Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(MakeTime(Signature::any(3, Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(LastDay(sig())));
@@ -434,6 +435,83 @@ pub(crate) fn epoch_of(x: &ColumnarValue, rows: usize, unit_ns: i128) -> Result<
             }),
     };
     answer(Arc::new(out), scalar)
+}
+
+/// `date_part('second', x)` and `extract(second FROM x)`: the seconds with their fraction, a DOUBLE (`… 00:00:01.5` is 1.5), as
+/// Postgres and Spark answer them (his pick on 12-07, of the five cases where Postgres and DuckDB differ); DataFusion's, and
+/// DuckDB's, are whole (1), and DuckDB's `second(x)` stays whole (`Part`). Every other part is DataFusion's `date_part`,
+/// wrapped here under its names.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Seconds(Arc<ScalarUDF>);
+
+/// `date_part` as this module answers it (`Seconds`), the one `extract(…)` is planned as too (`extracts`).
+static SECONDS: std::sync::LazyLock<Arc<ScalarUDF>> = std::sync::LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(Seconds(datafusion::functions::datetime::date_part()))));
+
+/// `extract(part FROM x)` planned as `date_part` (`SECONDS`): DataFusion's planner calls its own `date_part`, not the
+/// session's, so its seconds would be whole. First of a session's planners (`engine::session`).
+pub(crate) fn extracts() -> Arc<dyn datafusion::logical_expr::planner::ExprPlanner> {
+    #[derive(Debug)]
+    struct Extracts;
+    impl datafusion::logical_expr::planner::ExprPlanner for Extracts {
+        fn plan_extract(&self, args: Vec<datafusion::logical_expr::Expr>) -> Result<datafusion::logical_expr::planner::PlannerResult<Vec<datafusion::logical_expr::Expr>>> {
+            Ok(datafusion::logical_expr::planner::PlannerResult::Planned(SECONDS.call(args)))
+        }
+    }
+    Arc::new(Extracts)
+}
+
+impl Seconds {
+    /// Whether the call's part (its first argument, a constant) names the seconds: `second`, `seconds`, `sec`, `s`…, as
+    /// DataFusion reads a part.
+    fn of(part: Option<&ScalarValue>) -> bool {
+        use datafusion::arrow::compute::kernels::cast_utils::IntervalUnit as Unit;
+        use std::str::FromStr;
+        let text = part.and_then(|p| p.try_as_str().flatten()).map(|p| p.trim_matches(|c| c == '\'' || c == '"').to_string());
+        text.is_some_and(|t| matches!(Unit::from_str(&t), Ok(Unit::Second)))
+    }
+}
+
+impl ScalarUDFImpl for Seconds {
+    fn name(&self) -> &str { self.0.name() }
+    fn aliases(&self) -> &[String] { self.0.aliases() }
+    fn signature(&self) -> &Signature { self.0.signature() }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.0.inner().return_type(types) }
+    fn return_field_from_args(&self, args: datafusion::logical_expr::ReturnFieldArgs) -> Result<FieldRef> {
+        match Self::of(args.scalar_arguments.first().copied().flatten()) {
+            true => Ok(Arc::new(Field::new(self.name(), DataType::Float64, args.arg_fields.get(1).is_none_or(|f| f.is_nullable())))),
+            false => self.0.return_field_from_args(args),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let part = match args.args.first() {
+            Some(ColumnarValue::Scalar(p)) => Some(p.clone()),
+            _ => None,
+        };
+        if !Self::of(part.as_ref()) {
+            return self.0.invoke_with_args(args);
+        }
+        let x = &args.args[1];
+        let a = x.to_array(args.number_rows)?;
+        let out: datafusion::arrow::array::Float64Array = match a.data_type() {
+            // (an interval's seconds past its whole minutes, fraction and sign kept: '1 minute 2.5 seconds' is 2.5, as Postgres)
+            DataType::Interval(IntervalUnit::MonthDayNano) => a.as_primitive::<IntervalMonthDayNanoType>().unary(|d| (d.nanoseconds % 60_000_000_000) as f64 / 1e9),
+            DataType::Interval(IntervalUnit::DayTime) => a.as_primitive::<datafusion::arrow::datatypes::IntervalDayTimeType>().unary(|d| (d.milliseconds % 60_000) as f64 / 1e3),
+            _ => {
+                let (secs, subsecs) = (date_part(&a, DatePart::Second)?, date_part(&a, DatePart::Nanosecond)?);
+                let (secs, subsecs) = (secs.as_primitive::<Int32Type>(), subsecs.as_primitive::<Int32Type>());
+                // (the nanoseconds past the whole second; a NULL there, where they overflow, as none: DataFusion's `seconds`)
+                secs.iter().zip(subsecs.iter()).map(|(s, n)| s.map(|s| s as f64 + (n.unwrap_or(0) % 1_000_000_000) as f64 / 1e9)).collect()
+            }
+        };
+        Ok(match x {
+            ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
+            ColumnarValue::Array(_) => ColumnarValue::Array(Arc::new(out)),
+        })
+    }
+    fn preimage(&self, args: &[datafusion::logical_expr::Expr], lit: &datafusion::logical_expr::Expr, info: &datafusion::logical_expr::simplify::SimplifyContext) -> Result<datafusion::logical_expr::preimage::PreimageResult> {
+        self.0.preimage(args, lit, info)
+    }
+    fn documentation(&self) -> Option<&datafusion::logical_expr::Documentation> { self.0.documentation() }
 }
 
 #[cfg(test)]

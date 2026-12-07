@@ -344,10 +344,10 @@ SELECT list_reduce(CAST([] AS BIGINT[]), (a, b) -> a + b) AS a
 
 # DuckDB's functions written as Pondra's (D1): each answer is DuckDB 2.0's for the same query
 
-query III
-SELECT sign(-3.5) AS a, sign(0) AS b, sign(7) AS c
+query BBB
+SELECT sign(-3.5) = -1 AS a, sign(0) = 0 AS b, sign(7) = 1 AS c
 ----
--1 0 1
+true true true
 
 query II
 SELECT strlen('héllo') AS a, strlen('') AS b
@@ -390,11 +390,12 @@ SELECT to_years(3) = INTERVAL '3 years' AS a, to_seconds(7.5) = INTERVAL '7.5 se
 true true true true true true true
 
 # Their edges and types, each DuckDB 2.0's: NaN's sign is 0, strlen a BIGINT, unicode an INTEGER, list_unique a UBIGINT,
-# to_days(NULL) a NULL interval, and an interval past what one holds refused (it was the largest one, silently)
-query ITTTTB
-SELECT sign(CAST('nan' AS DOUBLE)) AS a, typeof(sign(3)) AS b, typeof(strlen('x')) AS c, typeof(unicode('a')) AS d, typeof(list_unique([1])) AS e, to_days(NULL) IS NULL AS f
+# to_days(NULL) a NULL interval, and an interval past what one holds refused (it was the largest one, silently). sign's
+# type is Postgres's, a DOUBLE (DuckDB's is a TINYINT: `two_bases.slt`)
+query BTTTTB
+SELECT sign(CAST('nan' AS DOUBLE)) = 0 AS a, typeof(sign(3)) AS b, typeof(strlen('x')) AS c, typeof(unicode('a')) AS d, typeof(list_unique([1])) AS e, to_days(NULL) IS NULL AS f
 ----
-0 TINYINT BIGINT INTEGER UBIGINT true
+true DOUBLE BIGINT INTEGER UBIGINT true
 
 statement error 22008 interval out of range
 SELECT to_hours(3000000000)

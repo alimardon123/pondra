@@ -131,6 +131,7 @@ PROCESS = {
     "casts.rs:WHOLE": "functions' definitions (pondra_whole, pondra_truncate, pondra_nested_text, pondra_leaf_text, pondra_local_text, pondra_interval_text, pondra_try_interval_text), the same for every lake",
     "radix.rs:WHOLE_TEXT": "a function's definition (pondra_whole_text), the same for every lake",
     "pg_bytea.rs:BYTEA_TEXT": "functions' definitions (pondra_bytea_text, pondra_try_bytea_text), the same for every lake",
+    "duck_dates.rs:SECONDS": "a function's definition (date_part with its seconds' fraction, which extract is planned as), the same for every lake",
     "avg.rs:AVG_OF": "a function's definition (pondra_avg_of), the same for every lake",
     "multiply.rs:MULTIPLY": "a function's definition (pondra_multiply), the same for every lake",
     "divide.rs:DIVIDE": "a function's definition (pondra_divide, Postgres's places), the same for every lake",
