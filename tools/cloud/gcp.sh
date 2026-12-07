@@ -127,7 +127,14 @@ EOF
     --source-tags "$name" --target-tags "$name"
   there compute firewall-rules describe "$name-ssh" || g compute firewall-rules create "$name-ssh" --network "$network" --direction INGRESS \
     --allow tcp:22 --source-ranges "$ssh_from" --target-tags "$name"
-  there storage buckets describe "gs://$bucket" || g storage buckets create "gs://$bucket" --location "${zone%-*}" --uniform-bucket-level-access
+  # Soft delete off: by default GCS keeps a deleted object 7 days and bills it, and a lake deletes its log segments and
+  # small files within minutes, so a run's cost and bytes would count a week of them (Cryo review S1, 12-07). A bucket
+  # an earlier `up` made is turned off too.
+  if there storage buckets describe "gs://$bucket"; then
+    g storage buckets update "gs://$bucket" --soft-delete-duration=0
+  else
+    g storage buckets create "gs://$bucket" --location "${zone%-*}" --uniform-bucket-level-access --soft-delete-duration=0
+  fi
 
   # A VM that nobody deletes costs money: it deletes itself after --max-hours (0: never).
   life=; [ "$max_hours" != 0 ] && life="--max-run-duration=${max_hours}h --instance-termination-action=DELETE"
