@@ -158,6 +158,10 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `lenght(s)`, `cuont(x)`, a column mistyped | refused (`42883`, `42703`), naming the one it may have meant: one that is it without its `_`s, else the shortest that begins with it, else one a letter or two off for a name of five letters or more, never a short name's look-alike (`len` is `length`, not `ln`). A column is named as a query writes it (`category`, not `'foods.csv'.category`) |
 | `SELECT @@VERSION` | SQL Server's `version()`; another `@@name` is refused (`0A000`) with `SHOW name` |
 | `N'gift'` | Postgres's (and the standard's) national character string: the string `'gift'` |
+| `CAST(i AS VARCHAR)` of an `INTERVAL`, `CAST('3 days 04:05:06' AS INTERVAL)`, `INTERVAL '5'` | Postgres's interval text, written (`1 day 02:00:00`, `-1 days +01:00:00`, `1 year 2 mons`) and read: a clock, a bare number as seconds, `1-2` (years and months), ISO 8601's `P1Y2M3DT4H`, `ago`, and a fraction carried down (`'1.5 days'` is a day and 12 hours, a month 30 days). The same unit twice adds up |
+| `CAST('2024-01-02 03:04:05+02' AS TIMESTAMP)` | the wall-clock time the text writes, its zone (`+02`, `Z`, `UTC`, `America/New_York`) dropped, as Postgres and DuckDB read it; a `TIMESTAMPTZ` keeps the instant |
+| `CAST(CAST(1e20 AS DOUBLE) AS VARCHAR)` | `1e+20`: a float's exponent with its sign and two digits (`1e-07`), as both bases write it |
+| `CAST(CAST('inf' AS DOUBLE) AS VARCHAR)` | `Infinity`, `-Infinity` and `NaN`, as Postgres writes them (DuckDB writes `inf` and `nan`, as a list's text here does: `[inf, nan]`) |
 | `SELECT x * 2 AS y FROM t WHERE y > 1` | a select's alias in its `WHERE` (a column of that name wins) |
 | `SUMMARIZE t`, `SUMMARIZE SELECT …` | a row per column: its type, min and max, distinct values about, mean, spread, quartiles, count and NULLs |
 | `FROM t USING SAMPLE 10%` (or `n ROWS`), `FROM t TABLESAMPLE 10%`, `FROM t TABLESAMPLE (10)` (or `(n ROWS)`) | a sample: each row kept on its own, or `n` of them |
@@ -264,11 +268,15 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `substring('abcdef', -1, 3)` | `'a'`: the positions before the text count | `'f'`: from the end | `'a'`, Postgres's |
 | `split_part(s, ',', 0)` | refused | `''` | refused (`22023`), Postgres's |
 | `x SIMILAR TO 'a%'` | the whole text against SQL's pattern (`%`, `_`, `.` literal) | a regular expression | Postgres's |
+| `CAST(0.1 AS REAL) = 0.1` | false: compared as `DOUBLE`s | true: compared as `FLOAT`s | false, Postgres's. Where a `REAL` and a `DECIMAL` become one value (`coalesce`, `CASE`, `UNION`, a list, `VALUES`) it is a `REAL` in all three |
+| `CAST(INTERVAL '1 year 2 months' AS VARCHAR)`, `CAST(INTERVAL '-1 day' AS VARCHAR)` | `'1 year 2 mons'`, `'-1 days'` | `'1 year 2 months'`, `'-1 day'` | Postgres's |
+| `CAST(CAST('inf' AS DOUBLE) AS VARCHAR)`, of `'nan'` | `'Infinity'`, `'NaN'` | `'inf'`, `'nan'` | Postgres's; inside a list, whose text is DuckDB's, `[inf, nan]` |
 | `upper('straße')` | `'STRAßE'`: `ß` has no capital of its own | `'STRAẞE'`, the capital `ẞ` | Postgres's. Each letter maps on its own in all three (`lower('İ')` is `'i'`); Spark SQL's door keeps Java's `'STRASSE'` |
 | `CAST('on' AS BOOLEAN)`, `CAST(' true ' AS BOOLEAN)` | true | refused | true, Postgres's |
 | `TRUE \|\| FALSE`, `1 \|\| 2` | refused | `'truefalse'`, `'12'` | DuckDB's: each side's text, joined |
 | `x / 0.0`, `ln(0.0)`, `sqrt(-1.0)`, `power(-8, 1.0 / 3)` of `DOUBLE`s | refused | `inf`, `-inf`, `NaN` | DuckDB's. A whole number or a `DECIMAL` over zero is refused (`22012`), as Postgres refuses it: DuckDB's `/` of them is a `DOUBLE`'s |
 | `max(b)` of `BOOLEAN`s, `SELECT 1 UNION SELECT 'a'` | refused | `true`; `'1'`, `'a'` | DuckDB's |
+| `INTERVAL '1 day 1 day'` | refused | `2 days` | DuckDB's: a unit written twice adds up |
 | `extract(second FROM TIMESTAMP '… 00:00:01.5')` | `1.5` | `1` | `1`, DuckDB's (`second(ts)` too) |
 | `round(CAST(2.5 AS DOUBLE))` | `2`: a half to the even neighbour | `3`: a half away from zero | `3`, DuckDB's, as `round` of a `DECIMAL` is in all three; `round_even` takes a half to the even one |
 | `CAST(CAST(1 AS DOUBLE) AS VARCHAR)` | `'1'` | `'1.0'` | `'1.0'`, DuckDB's |
@@ -703,7 +711,7 @@ one script's (statements sent together over HTTP).
   - Pondra's own statements read as written in any language: `SET`, `SHOW`, `RESET`, `PREPARE`, `DISCARD`, transactions, cursors,
     `CHECKPOINT`, and the statements of their own words (`COPY`, `ATTACH`, `CREATE SEQUENCE`, `CREATE USER`, …).
   - A text Spark's grammar refuses is refused in its words (`42601`), DuckDB's forms (`FROM t SELECT …`) among them.
-  - A routine's or a task's body is Pondra's SQL, and runs as it is.
+  - A function's, procedure's or task's body written in it is kept as Pondra's SQL, as a view is; a body of several statements (BEGIN … END, IF, a loop) is refused (`0A000`): write it in Pondra's SQL.
   - The Postgres port's sessions read Pondra's SQL, whatever the node's language, until one sets its own: it is the
     SQL its clients' drivers write. A pooler's reset (`RESET ALL`, or PgBouncer's `DISCARD ALL`) gives it back, so
     the next client of a pooled connection reads Pondra's SQL.

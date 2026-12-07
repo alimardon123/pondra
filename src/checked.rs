@@ -25,7 +25,7 @@ use datafusion::logical_expr::sort_properties::ExprProperties;
 use datafusion::logical_expr::statistics::Distribution;
 use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr_common::datum::apply;
-use datafusion::physical_expr::expressions::BinaryExpr;
+use datafusion::physical_expr::expressions::{BinaryExpr, NegativeExpr};
 use datafusion::physical_expr::window::{PlainAggregateWindowExpr, StandardWindowExpr};
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -61,16 +61,95 @@ impl PhysicalOptimizerRule for Checked {
     }
 }
 
-/// `e` with each `+`, `-` and `*` in it checked (and for an expression planned outside the physical rules: a MATCH_RECOGNIZE
-/// DEFINE's, a row rule's filter).
+/// `e` planned alone over `schema` (`create_physical_expr`, which runs none of the physical rules), its arithmetic checked as
+/// `Checked` checks a query's: a CHECK's, a DEFAULT's, a keyed UPDATE's and an upsert's SET, a time bucket's, a row rule's
+/// filter and a MATCH_RECOGNIZE DEFINE's. Every expression worked out outside a plan is planned here (12-07 audit H1: a
+/// keyed UPDATE by its key and a CHECK wrapped round where a query refused).
+pub(crate) fn physical(session: &dyn datafusion::catalog::Session, e: Expr, schema: &DFSchema) -> Result<Arc<dyn PhysicalExpr>> {
+    Ok(checked(&session.create_physical_expr(e, schema)?)?.data)
+}
+
+/// `e` with each `+`, `-` and `*` in it checked, and each negation (a column's `-x`, whose BIGINT -9223372036854775808
+/// DataFusion's negation wraps round to itself).
 pub(crate) fn checked(e: &Arc<dyn PhysicalExpr>) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
-    Arc::clone(e).transform_up(|x| match x.downcast_ref::<BinaryExpr>() {
-        Some(b) if matches!(b.op(), Operator::Plus | Operator::Minus | Operator::Multiply) => {
+    Arc::clone(e).transform_up(|x| {
+        if let Some(b) = x.downcast_ref::<BinaryExpr>().filter(|b| matches!(b.op(), Operator::Plus | Operator::Minus | Operator::Multiply)) {
             let b = BinaryExpr::new(Arc::clone(b.left()), *b.op(), Arc::clone(b.right())).with_fail_on_overflow(true);
-            Ok(Transformed::yes(Arc::new(Fast(b)) as Arc<dyn PhysicalExpr>))
+            return Ok(Transformed::yes(Arc::new(Fast(b)) as Arc<dyn PhysicalExpr>));
         }
-        _ => Ok(Transformed::no(x)),
+        match x.downcast_ref::<NegativeExpr>() {
+            Some(n) => Ok(Transformed::yes(Arc::new(Negated(NegativeExpr::new(Arc::clone(n.arg())))) as Arc<dyn PhysicalExpr>)),
+            None => Ok(Transformed::no(x)),
+        }
     })
+}
+
+/// A checked negation (DataFusion's `NegativeExpr`, whose kernel wraps round): a whole number's least value is refused
+/// (22003, arrow's checked kernel says which), and every other value is negated as fast as before. A constant's
+/// negation is checked already. Its bounds, statistics and ordering are the `NegativeExpr`'s.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Negated(NegativeExpr);
+
+impl std::fmt::Display for Negated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Whether `a` holds its whole-number type's least value, which has no negation in it.
+fn holds_least(a: &dyn Array) -> bool {
+    use datafusion::arrow::compute::min;
+    use datafusion::arrow::datatypes::{Int16Type, Int32Type, Int8Type};
+    match a.data_type() {
+        DataType::Int8 => min(a.as_primitive::<Int8Type>()) == Some(i8::MIN),
+        DataType::Int16 => min(a.as_primitive::<Int16Type>()) == Some(i16::MIN),
+        DataType::Int32 => min(a.as_primitive::<Int32Type>()) == Some(i32::MIN),
+        DataType::Int64 => min(a.as_primitive::<Int64Type>()) == Some(i64::MIN),
+        _ => false,
+    }
+}
+
+impl PhysicalExpr for Negated {
+    fn data_type(&self, schema: &Schema) -> Result<DataType> {
+        self.0.data_type(schema)
+    }
+    fn nullable(&self, schema: &Schema) -> Result<bool> {
+        self.0.nullable(schema)
+    }
+    fn return_field(&self, schema: &Schema) -> Result<FieldRef> {
+        self.0.return_field(schema)
+    }
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        Ok(match self.0.arg().evaluate(batch)? {
+            ColumnarValue::Array(a) if holds_least(&a) => ColumnarValue::Array(numeric::neg(&a)?),
+            // (floats and DECIMALs have no least value to refuse; an interval's parts and a duration's may: checked)
+            ColumnarValue::Array(a) if a.data_type().is_numeric() => ColumnarValue::Array(numeric::neg_wrapping(&a)?),
+            ColumnarValue::Array(a) => ColumnarValue::Array(numeric::neg(&a)?),
+            ColumnarValue::Scalar(s) => ColumnarValue::Scalar(s.arithmetic_negate()?),
+        })
+    }
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        self.0.children()
+    }
+    fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn PhysicalExpr>>) -> Result<Arc<dyn PhysicalExpr>> {
+        let [arg]: [Arc<dyn PhysicalExpr>; 1] = children.try_into().map_err(|_| datafusion::common::DataFusionError::Internal("a negation has one child".into()))?;
+        Ok(Arc::new(Negated(NegativeExpr::new(arg))))
+    }
+    fn evaluate_bounds(&self, children: &[&Interval]) -> Result<Interval> {
+        self.0.evaluate_bounds(children)
+    }
+    fn propagate_constraints(&self, interval: &Interval, children: &[&Interval]) -> Result<Option<Vec<Interval>>> {
+        self.0.propagate_constraints(interval, children)
+    }
+    fn evaluate_statistics(&self, children: &[&Distribution]) -> Result<Distribution> {
+        self.0.evaluate_statistics(children)
+    }
+    fn get_properties(&self, children: &[ExprProperties]) -> Result<ExprProperties> {
+        self.0.get_properties(children)
+    }
+    fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt_sql(f)
+    }
 }
 
 /// A checked `+`, `-` or `*` (DataFusion's `BinaryExpr`, `fail_on_overflow`), BIGINTs' as fast as a wrapping one: each
@@ -213,10 +292,10 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
         };
         Arc::new(SortExec::new(order, Arc::clone(x.input())).with_fetch(x.fetch()).with_preserve_partitioning(x.preserve_partitioning()))
     } else if let Some(x) = p.downcast_ref::<BoundedWindowAggExec>() {
-        let ws = windows(x.window_expr(), &mut any)?;
+        let ws = windows(x.window_expr(), &x.input().schema(), &mut any)?;
         Arc::new(BoundedWindowAggExec::try_new(ws, Arc::clone(x.input()), x.input_order_mode.clone(), repartitions(config))?)
     } else if let Some(x) = p.downcast_ref::<WindowAggExec>() {
-        let ws = windows(x.window_expr(), &mut any)?;
+        let ws = windows(x.window_expr(), &x.input().schema(), &mut any)?;
         Arc::new(WindowAggExec::try_new(ws, Arc::clone(x.input()), repartitions(config))?)
     } else if let Some(x) = p.downcast_ref::<HashJoinExec>() {
         let on = x.on().iter().map(|(l, r)| Ok((all([l], &mut any)?.remove(0), all([r], &mut any)?.remove(0)))).collect::<Result<_>>()?;
@@ -231,11 +310,14 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
     Ok(if any { Transformed::yes(new) } else { Transformed::no(p) })
 }
 
-/// A window's functions with their arguments, partitions and orders checked. DataFusion rebuilds a sliding aggregate's
-/// (`with_new_expressions`, its FILTER kept); a plain aggregate's is made again from its parts where it has no FILTER (which
-/// DataFusion doesn't show: its Debug text says), and another function's with its own arguments (`lag(x + 1)`'s `x + 1`
-/// wraps, as an aggregate's does under a FILTER).
-fn windows(ws: &[Arc<dyn WindowExpr>], any: &mut bool) -> Result<Vec<Arc<dyn WindowExpr>>> {
+/// A window's functions with their arguments, partitions and orders checked, over `input`'s rows. DataFusion rebuilds a
+/// sliding aggregate's (`with_new_expressions`, its FILTER kept); a plain aggregate's is made again from its parts where it has
+/// no FILTER (which DataFusion doesn't show: its Debug text says), and a function's of its own (`lag(x + 1)`) from its
+/// arguments, with IGNORE NULLS as it was (which DataFusion shows only in its Debug text). A function reversed by a rule
+/// before this one (none is: this is the first) is left as it is. An aggregate's FILTER isn't reachable from here (its
+/// trait is DataFusion's own), so `x * 2` in one still wraps round.
+fn windows(ws: &[Arc<dyn WindowExpr>], input: &Schema, any: &mut bool) -> Result<Vec<Arc<dyn WindowExpr>>> {
+    use datafusion::physical_plan::windows::{create_udwf_window_expr, WindowUDFExpr};
     ws.iter()
         .map(|w| {
             let mut here = false;
@@ -249,7 +331,17 @@ fn windows(ws: &[Arc<dyn WindowExpr>], any: &mut bool) -> Result<Vec<Arc<dyn Win
                 let unfiltered = format!("{p:?}").ends_with("filter: None }");
                 a.with_new_expressions(args, a_sorts).filter(|_| unfiltered).map(|a| Arc::new(PlainAggregateWindowExpr::new(Arc::new(a), &by, &order, frame, None)) as _)
             } else if let Some(s) = w.as_any().downcast_ref::<StandardWindowExpr>() {
-                Some(Arc::new(StandardWindowExpr::new(Arc::clone(s.get_standard_func_expr()), &by, &order, frame)))
+                let func = s.get_standard_func_expr();
+                let made = match func.as_any().downcast_ref::<WindowUDFExpr>() {
+                    Some(u) => {
+                        let shown = format!("{u:?}");
+                        let ignore_nulls = shown.ends_with("is_reversed: false, ignore_nulls: true }");
+                        let args = all(u.args(), &mut here)?;
+                        (ignore_nulls || shown.ends_with("is_reversed: false, ignore_nulls: false }")).then(|| create_udwf_window_expr(u.fun(), &args, input, func.name().to_string(), ignore_nulls)).transpose()?
+                    }
+                    None => None,
+                };
+                Some(Arc::new(StandardWindowExpr::new(made.unwrap_or_else(|| Arc::clone(func)), &by, &order, frame)))
             } else {
                 w.with_new_expressions(args, by, sorts)
             };

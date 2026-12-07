@@ -20,8 +20,10 @@ use futures::{StreamExt, TryStreamExt};
 /// each hold one partition value, which a writer does when the table publishes its spec
 /// (`iceberg::Layout`). Not a bucketed table's (`bucket(n, c)`): a file's footer gives its column's range, which says its
 /// day or its truncated value but not its bucket, so those appends are copied too, split as the table's own writes are
-/// (audit 11-21 M1). (A keyed table's: not yet.)
-pub fn fits_as_written(meta: &TableMeta) -> bool { !meta.mapped() && meta.key.is_empty() && crate::iceberg::Layout::followable(meta) && !bucketed(meta) }
+/// (audit 11-21 M1). (A keyed table's: not yet.) Not a table with checks: no footer says a row holds a condition (a NOT NULL
+/// its null counts do, `footer`), so its rows are copied through them (`write::write_files`): a row that breaks a CHECK is
+/// refused (23514), and what the others find commits with them.
+pub fn fits_as_written(meta: &TableMeta) -> bool { !meta.mapped() && meta.key.is_empty() && crate::iceberg::Layout::followable(meta) && !bucketed(meta) && meta.checks.is_empty() && meta.expect.is_empty() }
 
 /// Is a field of the table's partition spec a bucket?
 fn bucketed(meta: &TableMeta) -> bool {
@@ -45,6 +47,15 @@ mod as_written_tests {
         };
         assert!(fits_as_written(&made("day(ts)")) && fits_as_written(&made("truncate(10, id), day(ts)")));
         assert!(!fits_as_written(&made("bucket(4, id)")) && !fits_as_written(&made("day(ts), bucket(16, id)")));
+    }
+
+    /// A table with a CHECK takes another engine's files through it, not as written: a footer can't say a row holds it.
+    #[test]
+    fn a_checked_tables_appends_are_copied_through_its_checks() {
+        let mut meta = TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+        assert!(fits_as_written(&meta));
+        meta.checks = vec![("t_id_check".into(), "id > 0".into())];
+        assert!(!fits_as_written(&meta));
     }
 }
 
@@ -170,6 +181,9 @@ pub struct FileCommit {
     pub producer: Option<String>,
     /// Another engine's own id for the version its commit makes, and its summary's keys (ADR-028, `stamps::name`).
     pub name: Option<(i64, serde_json::Map<String, serde_json::Value>)>,
+    /// Rows its files' checks derived (their counts and the rows they left out: `write::Files::findings`), committed with its
+    /// job's mark, once (`log::Append::also`).
+    pub also: Vec<(String, RecordBatch)>,
 }
 
 impl FileCommit {
@@ -239,7 +253,7 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
             }
             let src = Src { producer: c.producer(), seq: 1, prev: None, door: false }; // (the job, once)
             let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
-            marks.push(Append { table: c.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, also: vec![] });
+            marks.push(Append { table: c.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, also: c.also.clone() });
             // (a COPY INTO file's record and the job mark of the version it replaces: in this commit, so the file's rows and its record land together)
             let (record, lost) = match crate::copy::load_of(&c.job) {
                 Some(load) => crate::copy::entries(lake, &load, &c.job, c.added.iter().map(|f| f.rows).sum()).await?,
@@ -274,6 +288,9 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
 /// Whether they went in now (else they were in already).
 pub async fn upserts(lake: &Lake, seq: &crate::log::Sequencer, table: &str, rows: RecordBatch, job: &str) -> Result<bool> {
     use crate::log::{Append, Outcome, Src};
+    if lake.cat.meta(&table_key(table)).await?.is_some_and(|m| !m.expect.is_empty()) {
+        return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT and ON VIOLATION DROP ROW checks don't reach another engine's change to a keyed table yet")));
+    }
     let first = loop {
         if let Some(first) = lake.ids.take(rows.num_rows() as u64) {
             break first;

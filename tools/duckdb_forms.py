@@ -358,6 +358,9 @@ FORMS = {
     "aggregate, list_aggregate's other name": "SELECT aggregate([1, 2, 3], 'sum') AS a, aggregate(['b', 'a'], 'string_agg', '-') AS b, aggregate([1, NULL, 2], 'count') AS c, aggregate([1, 2, 3], 'last') AS d",
     "a NULL part of date_part, date_trunc and date_diff": "SELECT typeof(date_part(NULL, TIMESTAMP '2024-01-01 01:02:03')) AS a, date_part(NULL, TIMESTAMP '2024-01-01 01:02:03') AS b, typeof(date_trunc(NULL, TIMESTAMP '2024-01-01 01:02:03')) AS c, typeof(date_diff(NULL, DATE '2024-01-01', DATE '2024-02-01')) AS d, datesub(NULL, DATE '2024-01-01', DATE '2024-02-01') AS e, typeof(datepart(NULL, DATE '2024-01-01')) AS f",
     "time_bucket of a DATE, datesub, julian, the local clock's type": "SELECT CAST(time_bucket(INTERVAL 1 MONTH, DATE '2026-03-17') AS VARCHAR) AS a, datesub('hour', TIMESTAMP '2024-01-01 10:00:00', TIMESTAMP '2024-01-02 01:30:00') AS b, julian(TIMESTAMP '2024-01-01 06:00:00') AS c, typeof(current_localtimestamp()) AS d",
+    "a float's exponent written with its sign": "SELECT CAST(CAST(1e20 AS DOUBLE) AS VARCHAR) AS a, CAST(CAST(1e-7 AS DOUBLE) AS VARCHAR) AS b",
+    "an interval's clock text read": "SELECT CAST('3 days 04:05:06' AS INTERVAL) = INTERVAL '3 days 4 hours 5 minutes 6 seconds' AS a, CAST('5' AS INTERVAL) = INTERVAL '5 seconds' AS b",
+    "a TIMESTAMP's text with a zone is its wall-clock time": "SELECT CAST('2024-01-02 03:04:05+02' AS TIMESTAMP) AS a",
     "a text cast to an integer reads 0x and _": "SELECT CAST('0x1F' AS INTEGER) AS a, CAST('1_000' AS INTEGER) AS b",
     "lower and upper map each letter on its own": "SELECT lower('ΑΣ') AS a, upper('é') AS b, lower('İ') AS c",
     "a BLOB's \\xHH escapes, where Postgres refuses the text": "SELECT octet_length(CAST('\\xAA\\xBB' AS BLOB)) AS a, hex(CAST('a\\xAAb' AS BLOB)) AS b, md5(CAST('\\xAA\\xBB' AS BLOB)) AS c",
@@ -368,6 +371,8 @@ FORMS = {
     "|| of two values neither of them text": "SELECT TRUE || FALSE AS a, 1 || 2 AS b, DATE '2024-01-01' || 7 AS c, 1.5 || NULL AS d, CAST(2.5 AS DOUBLE) || TRUE AS e",
     "a DOUBLE's edges: inf and NaN, not an error": "SELECT sqrt(CAST(-1 AS DOUBLE)) AS a, ln(CAST(0 AS DOUBLE)) AS b, CAST(1 AS DOUBLE) / 0 AS c, power(-8, 1.0 / 3) AS d",
     "interval comparisons by span": "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS a, INTERVAL '1 day' < INTERVAL '25 hours' AS b, INTERVAL '1 month' = INTERVAL '30 days' AS c, INTERVAL '1 month' > INTERVAL '29 days' AS d, INTERVAL '24 hours' BETWEEN INTERVAL '1 day' AND INTERVAL '2 days' AS e, INTERVAL '1 day' IN (INTERVAL '24 hours') AS f, INTERVAL '1 day' IS NOT DISTINCT FROM INTERVAL '24 hours' AS g, INTERVAL '1 day' <> INTERVAL '24 hours' AS h",
+    "a float beside a DECIMAL in a list, a map or VALUES is the float": "SELECT CAST([CAST(0.1 AS DOUBLE), 1.5] AS VARCHAR) AS a, typeof([1.5, CAST(0.1 AS REAL)]) AS b, CAST(MAP {'a': CAST(0.1 AS DOUBLE), 'b': 1.5} AS VARCHAR) AS c, CAST(list_concat([CAST(0.1 AS DOUBLE)], [1.5]) AS VARCHAR) AS d, (SELECT CAST(min(x) AS VARCHAR) FROM (VALUES (CAST(0.1 AS DOUBLE)), (1.5)) v(x)) AS e",
+    "a REAL stays a REAL beside a DECIMAL in coalesce, CASE and UNION": "SELECT typeof(coalesce(CAST(0.1 AS REAL), 1.5)) AS a, CAST(CASE WHEN true THEN CAST(0.1 AS REAL) ELSE 1.5 END AS VARCHAR) AS b, (SELECT typeof(x) FROM (SELECT CAST(0.1 AS REAL) AS x UNION ALL SELECT 1.5) LIMIT 1) AS c",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
@@ -400,6 +405,8 @@ GAPS = {
     "PRAGMA table_info": ("PRAGMA table_info('u')", "2027-06-01", "refused", "refused by name, saying DESCRIBE u"),
     "quantile_cont of a DECIMAL": ("SELECT quantile_cont(x, 0.5) AS q FROM t", "2027-06-01", "differs", "a DECIMAL's continuous quantile is a DOUBLE, as Postgres's percentile_cont gives (8.25); DuckDB's keeps the column's scale (8.2)"),
     "SUMMARIZE a query": ("SUMMARIZE SELECT id FROM u", "2027-06-01", "differs", "avg, std and the quartiles are numbers (exact); DuckDB's are text, its quartiles approximate"),
+    "an interval's text is Postgres's": ("SELECT CAST(INTERVAL '1 year 2 months' AS VARCHAR) AS a, CAST(INTERVAL '-1 day' AS VARCHAR) AS b", "2027-06-01", "differs", "an interval is written as Postgres writes it, 1 year 2 mons and -1 days; DuckDB 2.0 writes months and -1 day"),
+    "a float's infinity and NaN are Postgres's text": ("SELECT CAST(CAST('inf' AS DOUBLE) AS VARCHAR) AS a, CAST(CAST('nan' AS DOUBLE) AS VARCHAR) AS b", "2027-06-01", "differs", "a float's infinity and NaN are written as Postgres writes them, Infinity and NaN; DuckDB 2.0 writes inf and nan"),
     "upper keeps ß": ("SELECT upper('straße') AS a", "2027-06-01", "differs", "upper maps each letter on its own and keeps ß, as Postgres does; DuckDB 2.0 writes the capital ẞ (STRAẞE)"),
     "SIMILAR TO's % and _ and . keep SQL's meaning": ("SELECT 'ab' SIMILAR TO 'a%' AS a, 'abc' SIMILAR TO 'a.c' AS b", "2027-06-01", "differs", "x SIMILAR TO p matches the whole text, with % any text, _ one character and . literal (Postgres's and SQL's; the rest of p a regular expression): 'ab' SIMILAR TO 'a%' is true here; DuckDB 2.0 reads p as an unanchored regular expression, where 'ab' SIMILAR TO 'a%' is false and 'abc' SIMILAR TO 'a.c' true"),
     "ORDER BY … DESC puts NULLs first": ("SELECT x, row_number() OVER (ORDER BY x DESC) AS n FROM (VALUES (1), (NULL), (2)) v(x)", "2027-06-01", "differs", "a NULL sorts above every value, so first in DESC and last in ASC, as Postgres sorts it; DuckDB puts NULLs last either way (NULLS FIRST or NULLS LAST says which, in both)"),
@@ -407,4 +414,5 @@ GAPS = {
     "substring from before the first character": ("SELECT substring('abcdef', -1, 3) AS a", "2027-06-01", "differs", "a start before 1 counts the positions before the text, as Postgres counts them ('a'); DuckDB counts a negative start from the end ('f')"),
     "split_part of field 0": ("SELECT split_part('a,b,c', ',', 0) AS a", "2027-06-01", "refused", "field 0 is refused (22023), as Postgres refuses it; DuckDB answers ''"),
     "intervals group by their fields": ("SELECT count(DISTINCT i) AS a FROM (VALUES (INTERVAL '1 day'), (INTERVAL '24 hours')) v(i)", "2027-03-01", "differs", "GROUP BY, DISTINCT, min, max, a join's keys and a window's ORDER BY take '1 day' and '24 hours' as two intervals; comparisons and ORDER BY compare spans (a month 30 days, a day 24 hours), as Postgres and DuckDB do everywhere"),
+    "a REAL compared with a DECIMAL compares DOUBLEs": ("SELECT CAST(0.1 AS REAL) = 0.1 AS a", "2027-06-01", "differs", "a REAL meeting a DECIMAL in a comparison or arithmetic is read as a DOUBLE, as Postgres reads it (false); DuckDB compares FLOATs (true)"),
 }

@@ -541,7 +541,14 @@ static HEADS: LazyLock<Vec<Head>> = LazyLock::new(|| heads(&[
 ]));
 
 /// The heads that count only when sqlparser can't read the statement (its names are then left alone otherwise).
-static LATE: LazyLock<Vec<Head>> = LazyLock::new(|| heads(&[(r"alter\s+view", Fam::Relation, false), (r"insert\s+into", Fam::Relation, false), (r"comment\s+on\s+task", Fam::Task, false)]));
+/// (A table's checks that keep or leave out a row are such words, `rules::create::listed`: CREATE TABLE's and ALTER TABLE's.)
+static LATE: LazyLock<Vec<Head>> = LazyLock::new(|| heads(&[
+    (r"alter\s+view", Fam::Relation, false),
+    (r"insert\s+into", Fam::Relation, false),
+    (r"comment\s+on\s+task", Fam::Task, false),
+    (r"create(?:\s+or\s+replace)?(?:\s+(?:global|local))?(?:\s+(?:unlogged|transient))?\s+table", Fam::Relation, true),
+    (r"alter\s+table(?:\s+only)?", Fam::Relation, false),
+]));
 
 /// The name after a head, placed as the path says, and the text with only that name changed.
 async fn head(lake: &Lake, path: &Path, sql: &str, heads: &[Head]) -> Result<Option<String>> {

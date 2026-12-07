@@ -488,7 +488,7 @@ enum Acc {
     Unit,
 }
 
-/// A sum, in the type it is added in: wrapping integers, a decimal's unscaled value, or a DOUBLE as fsum's (hi, lo) pair
+/// A sum, in the type it is added in: whole numbers (past their range refused, 22003, as the query's `sum`), a decimal's unscaled value, or a DOUBLE as fsum's (hi, lo) pair
 /// (bits). A REAL is summed as a DOUBLE, since sum's argument is coerced to one. Floats are kept by their bits, so two sums
 /// are equal when their bits are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -503,11 +503,11 @@ enum Num {
 fn num_add(acc: Option<Num>, v: &ScalarValue) -> Result<Num> {
     Ok(match (acc, v) {
         (None, ScalarValue::Int64(Some(x))) => Num::Int(*x),
-        (Some(Num::Int(s)), ScalarValue::Int64(Some(x))) => Num::Int(s.wrapping_add(*x)),
+        (Some(Num::Int(s)), ScalarValue::Int64(Some(x))) => Num::Int(s.checked_add(*x).ok_or_else(|| coded("22003", "bigint out of range: a MATCH_RECOGNIZE sum"))?),
         (None, ScalarValue::UInt64(Some(x))) => Num::Uint(*x),
-        (Some(Num::Uint(s)), ScalarValue::UInt64(Some(x))) => Num::Uint(s.wrapping_add(*x)),
+        (Some(Num::Uint(s)), ScalarValue::UInt64(Some(x))) => Num::Uint(s.checked_add(*x).ok_or_else(|| coded("22003", "UBIGINT out of range: a MATCH_RECOGNIZE sum"))?),
         (None, ScalarValue::Decimal128(Some(x), _, _)) => Num::Dec(*x),
-        (Some(Num::Dec(s)), ScalarValue::Decimal128(Some(x), _, _)) => Num::Dec(s.wrapping_add(*x)),
+        (Some(Num::Dec(s)), ScalarValue::Decimal128(Some(x), _, _)) => Num::Dec(s.checked_add(*x).ok_or_else(|| coded("22003", "numeric out of range: a MATCH_RECOGNIZE sum"))?),
         (None, ScalarValue::Float64(Some(x))) => float_add(0.0, 0.0, *x),
         (Some(Num::Float(h, l)), ScalarValue::Float64(Some(x))) => float_add(f64::from_bits(h), f64::from_bits(l), *x),
         _ => bail!("MATCH_RECOGNIZE: a sum of {v} doesn't add to the sum so far"),
@@ -1616,7 +1616,7 @@ fn glue_expr(base: &SessionState, text: &str, frame: &DFSchema) -> Result<Arc<dy
     if let Some(name) = called {
         return Err(coded("0A000", format!("{name} is a Python or external function, which a DEFINE that reads the match (FIRST, LAST, an aggregate) can't call yet: call it on the row's own values, as {name}(b.price, PREV(b.price))")));
     }
-    Ok(crate::checked::checked(&base.create_physical_expr(expr, frame)?)?.data)
+    Ok(crate::checked::physical(base, expr, frame)?)
 }
 
 /// A DEFINE's error, named by its variable. The SQLSTATE is the error's own: a refusal's, or the one its words give (a
