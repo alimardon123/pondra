@@ -74,12 +74,12 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
     ];
     forms.extend(tables);
     vec![
-        // (a digit group's trigger: a digit and `_` in a row, as every group has, `1_000`, `1.000_5`)
+        // (a digit group's trigger: a digit and `_` in a row, as every group has, `1_000`, `1.000_5`; a radix's, `0x`, `0o`, `0b`)
         Pass {
             name: "friendly.text",
             order: 40,
             words: vec!["for", "asof", "sample", "tablesample", "tblproperties", "top", "positional", "materialized", "filter", "struct", "like", "ilike", "similar", "percent"],
-            marks: vec![&["@@"], &["^"], &[":"], &["%"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
+            marks: vec![&["@@"], &["^"], &[":"], &["%"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
             run: Run::Text(text),
         },
         // (`json_extract…` is a word's start, so a mark; `).a`, Snowflake's `payload:page`)
@@ -273,14 +273,14 @@ fn alias_after_table(sql: &str) -> bool {
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\^|\bstruct\s*\(\s*(?:"[^"]*"|\w+)\s+["\w]|\bas\s+(?:not\s+)?materialized\b|\)\s*filter\s*\(|\basof\b|\bpositional\s+join\b|\busing\s+sample\b|\btablesample\b|\d_\d|\bfor\s+(?:no\s+key\s+update|key\s+share)\b|\btblproperties\b|@@\w|\btop\b|\*\s*(?:not\s+)?(?:i?like|similar\s+to)\s*'|\blimit\s+[\d.]+\s*(?:%|percent\b)|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)\s*:[^:=]"#).expect("a regex"));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\^|\bstruct\s*\(\s*(?:"[^"]*"|\w+)\s+["\w]|\bas\s+(?:not\s+)?materialized\b|\)\s*filter\s*\(|\basof\b|\bpositional\s+join\b|\busing\s+sample\b|\btablesample\b|\d_\d|\bfor\s+(?:no\s+key\s+update|key\s+share)\b|\btblproperties\b|@@\w|\b0[xob][0-9a-f]|\btop\b|\*\s*(?:not\s+)?(?:i?like|similar\s+to)\s*'|\blimit\s+[\d.]+\s*(?:%|percent\b)|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)\s*:[^:=]"#).expect("a regex"));
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
     }
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [prefix_aliases, positional_join, limit_percent, carets, digit_groups, struct_types, materialized, filter_where, asof_on, using_sample, sample_percent, lock_words, at_at_words, property_keys, top_alias, star_patterns];
+    let passes = [prefix_aliases, positional_join, limit_percent, carets, digit_groups, radix_numbers, struct_types, materialized, filter_where, asof_on, using_sample, sample_percent, lock_words, at_at_words, property_keys, top_alias, star_patterns];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -1011,6 +1011,29 @@ fn digit_groups(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
         let (Token::Number(..), Token::Word(w)) = (&t.toks[i], &t.toks[i + 1]) else { continue };
         if w.quote_style.is_none() && t.end(i) == t.start[i + 1] && GROUPS.is_match(&w.value) {
             edits.push((t.start[i], t.end(i + 1), t.sql[t.start[i]..t.end(i + 1)].replace('_', "")));
+        }
+    }
+    Ok(edits)
+}
+
+/// Postgres 16's whole numbers in hexadecimal, octal and binary, `0x1F`, `0o17` and `0b101` (`_` between digit groups too):
+/// written as the decimal number they are (`radix::decimal`). The tokenizer read `0x1F` as MySQL's binary string `X'1F'`,
+/// and `0b101` as `0 AS b101`. A `0` with a word glued to it that isn't such a number is left as it was.
+fn radix_numbers(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    let mut edits = Vec::new();
+    for i in 0..t.toks.len() {
+        let (start, mut end, mut j) = match &t.toks[i] {
+            Token::HexStringLiteral(_) if t.sql[t.start[i]..].starts_with("0x") => (t.start[i], t.end(i), i + 1),
+            Token::Number(n, _) if n == "0" && matches!(t.toks.get(i + 1), Some(Token::Word(w)) if w.quote_style.is_none()) && t.end(i) == t.start[i + 1] => (t.start[i], t.end(i + 1), i + 2),
+            _ => continue,
+        };
+        // (the tokens that touch it go on with its digits: `0xFF_FF` is X'FF' and then the word `_FF`)
+        while j < t.toks.len() && t.start[j] == end && matches!(&t.toks[j], Token::Word(w) if w.quote_style.is_none()) | matches!(&t.toks[j], Token::Number(..)) {
+            end = t.end(j);
+            j += 1;
+        }
+        if let Some(d) = crate::radix::decimal(&t.sql[start + 1..end]) {
+            edits.push((start, end, d));
         }
     }
     Ok(edits)
@@ -3467,8 +3490,8 @@ fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
                 }
                 let t = |i: usize| text(vals[i].clone(), a[i]);
                 match (n.as_str(), vals.len()) {
-                    ("lower" | "lcase", 1) => Held::Text(t(0)?.to_lowercase()),
-                    ("upper" | "ucase", 1) => Held::Text(t(0)?.to_uppercase()),
+                    ("lower" | "lcase", 1) => Held::Text(crate::letter_case::lower_text(&t(0)?)),
+                    ("upper" | "ucase", 1) => Held::Text(crate::letter_case::upper_text(&t(0)?)),
                     ("length" | "len" | "char_length" | "character_length", 1) => Held::Number(t(0)?.chars().count() as f64),
                     ("strlen" | "octet_length", 1) => Held::Number(t(0)?.len() as f64), // (bytes, as DuckDB's strlen counts them)
                     ("starts_with" | "prefix" | "startswith", 2) => Held::Bool(t(0)?.starts_with(&t(1)?)),

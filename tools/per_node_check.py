@@ -129,6 +129,7 @@ PROCESS = {
     "python.rs:PYTHON": "what the process's Python (EXE's or CHOSEN's) said of itself",
     "engine.rs:JSON_TEXT": "a function's definition (pondra_json_text), the same for every lake",
     "casts.rs:WHOLE": "functions' definitions (pondra_whole, pondra_truncate, pondra_nested_text, pondra_leaf_text, pondra_local_text, pondra_interval_text, pondra_try_interval_text), the same for every lake",
+    "radix.rs:WHOLE_TEXT": "a function's definition (pondra_whole_text), the same for every lake",
     "avg.rs:AVG_OF": "a function's definition (pondra_avg_of), the same for every lake",
     "multiply.rs:MULTIPLY": "a function's definition (pondra_multiply), the same for every lake",
     "divide.rs:DIVIDE": "a function's definition (pondra_divide, Postgres's places), the same for every lake",
