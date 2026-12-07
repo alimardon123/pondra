@@ -2589,7 +2589,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
             ensure!(!system(&to), "{to} is a system column's name");
             ensure!(m.stored(&to).is_none(), crate::rules::alter::has_column(name, &to));
             m.rename_column(&stored, &to);
-            for (_, condition) in &mut m.checks {
+            for condition in m.checks.iter_mut().map(|(_, c)| c).chain(m.expect.iter_mut().map(|e| &mut e.check)) {
                 *condition = crate::rules::alter::check_renamed(condition, column, &to); // (its checks are in SQL's names: they follow it)
             }
             j!({"renamed": column, "to": to})
@@ -2608,6 +2608,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
             m.merge.remove(&stored);
             crate::constraints::without_column(m, &stored); // (its UNIQUE and the facts naming it go with it, as in Postgres)
             m.checks.retain(|(_, condition)| !crate::rules::alter::check_reads(condition, column)); // (and its checks)
+            m.expect.retain(|e| !crate::rules::alter::check_reads(&e.check, column));
             m.drop_column(&stored);
             j!({"dropped": column})
         }
