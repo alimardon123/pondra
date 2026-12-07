@@ -29728,6 +29728,15 @@ def sparksql():
         got["postgres"] = [pg.execute("SELECT 7 / 2 AS h").fetchall()]  # (Pondra's SQL: a whole number's `/` is one)
         pg.execute("SET language = 'spark'")
         got["postgres"] += [pg.execute('SELECT 7 / 2 AS h, "x" AS s').fetchall(), pg.execute("SELECT %s / 2 AS h", (7,)).fetchall(), pg.execute("SHOW language").fetchall()]
+        # A function made in the Spark session keeps Spark's `/` (its body stored translated, as a view's is); a procedure's
+        # BEGIN … END is refused in it (0A000), naming Spark SQL.
+        pg.execute("CREATE FUNCTION spark_half(x INT) RETURNS DOUBLE RETURN x / 2")
+        try:
+            pg.execute("CREATE PROCEDURE spark_block() AS BEGIN INSERT INTO spark_ints VALUES (1); END")
+            block = "made"
+        except psycopg.Error as e:
+            block = f"{e.sqlstate} {e}"
+        got["bodies"] = [block, q("SELECT spark_half(7) AS h"), "spark_divide" in str(q("SHOW CREATE FUNCTION spark_half"))]
         # A pooler resets a connection before it hands it to another client (RESET ALL, or PgBouncer's DISCARD ALL): the
         # next client's statements read as Pondra's SQL again. DISCARD ALL waits for a transaction to end, as Postgres's.
         reset = []
@@ -29802,6 +29811,8 @@ def sparksql():
         got["pooled"][:2] == [("RESET ALL", [("pondra",)], [(3,)]), ("DISCARD ALL", [("pondra",)], [(3,)])] and str(got["pooled"][2]).startswith("25001 ")
     checks["in a Spark session Pondra's own statements read as written, and an INSERT's cast into an INT column rounds, as Pondra's table casts"] = \
         got["own"][1] == [{"n": 1}] and got["own"][3] == [{"a": 3}]
+    checks["a function made in a Spark session: 7 / 2 is 3.5 through Pondra's door, its body SHOW CREATEs as spark_divide; a procedure's BEGIN … END is refused (0A000, Spark SQL)"] = \
+        got["bodies"][1] == [{"h": 3.5}] and got["bodies"][2] and got["bodies"][0].startswith("0A000 ") and "Spark SQL" in got["bodies"][0]
     checks["SET language = 'spark' is the dialect's setting, SHOW language says which, SET language TO pondra and RESET give Pondra's SQL back"] = \
         got["language"] == [[{"language": "spark"}], [{"a": 2}], [{"language": "spark"}], [{"language": "pondra"}], [{"a": 3}], [{"language": "pondra"}], [{"language": "pondra"}]]
     checks["a cast to an integer cuts the fraction toward zero in Spark's dialect (spark_sql, a session's SET, the frames' cast; 2.7 is 2, -2.7 is -2), and rounds in Pondra's SQL (3, -3)"] = \
