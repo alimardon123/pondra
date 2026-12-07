@@ -478,7 +478,7 @@ impl Log {
                     Some(t) if crate::rules::Table::same(t, &rules) => batch,
                     // (checks that keep or leave out a row changed: what they found is the old ones'. Sent again, they are shaped anew)
                     Some(t) if t.expect != rules.expect => return Err(crate::codes::coded("40001", format!("could not serialize the write into {table}: its checks changed while its rows were on their way. Send them again"))),
-                    // (rows no door shaped, a task's: what checks that keep or leave out a row find has no commit to go with here)
+                    // (rows nothing shaped, as a door and a streaming task shape theirs: what checks that keep or leave out a row find has no commit to go with here)
                     None if !rules.expect.is_empty() => return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT and ON VIOLATION DROP ROW checks don't reach this way of writing yet"))),
                     _ => crate::rules::checked(&rules, &table, batch, true, crate::defaults::base())?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
                 };
