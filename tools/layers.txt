@@ -168,6 +168,7 @@ in_task engine
 in_turn engine
 index engine
 intervals engine
+interval_text engine
 json_rows engine
 keys_below engine
 kept engine

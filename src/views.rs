@@ -2883,7 +2883,7 @@ async fn spread(app: &crate::app::App, name: &str, v: &View, upto: u64, node: &c
     let forced = crate::env::is_set("PONDRA_TEST_FILL_SPREAD");
     let out = if forced { crate::spmd::SPREAD.scope(true, insert).await } else { insert.await };
     match out {
-        Ok(Some((_, files))) => Some(files),
+        Ok(Some(w)) => Some(w.files), // (a view's table has no checks of its own: its expectations are the view's, and `spread` takes none)
         Ok(None) => None,
         Err(e) => {
             eprintln!("filling {name} across the nodes failed, filling it from here: {e:#}");
