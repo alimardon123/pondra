@@ -794,6 +794,7 @@ def loads():
     checks["10c. PATTERN = '…' is refused, saying a glob in the path"] = "a glob in the path" in refused(f"COPY INTO orders FROM '{d}/in/' PATTERN = '*.csv'")
     run("CREATE VIEW vw AS SELECT * FROM orders")
     checks["10d. a view as the target is refused"] = "a view" in refused(f"COPY INTO vw FROM '{d}/in/' (FORMAT csv, HEADER true)")
+    run("DROP VIEW vw")  # (else it follows orders' rename below, and DROP TABLE orders2 would refuse: vw reads it)
     run("CREATE TABLE kt (id BIGINT PRIMARY KEY, amount BIGINT)")
     checks["10e. a keyed table is refused: INSERT INTO … SELECT … upserts each run"] = "upserts each run" in refused(f"COPY INTO kt FROM '{d}/in/' (FORMAT csv, HEADER true)")
 
