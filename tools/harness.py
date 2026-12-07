@@ -24045,9 +24045,12 @@ def extensions():
             [until(lambda i=i: peek("s3://peek/open/a.txt", i), "hello from a bucket", 15) for i in range(3)] == ["hello from a bucket"] * 3 and \
             peek("s3://peek/open/a.txt", 1, admin) == "hello from a bucket" and \
             (q("SELECT sized('s3://peek/open/a.txt') AS n, peek_at('s3://peek/open/a.txt', 6, 4) AS p") or [{}])[0] == {"n": 19, "p": "from"}
-        checks["it reads no file outside the places granted, nor one its caller may not read (a reader with no use of the secret)"] = \
+        # (a user with no use of the secret: a token of the node's own, as `reader`, reads as the node does)
+        q("CREATE USER filer PASSWORD 'filer-password-1'")
+        filer = {"authorization": "Bearer " + q("CREATE TOKEN files FOR USER filer")["token"]}
+        checks["it reads no file outside the places granted, nor one its caller may not read (a user with no use of the secret)"] = \
             peek("s3://peek/shut/b.txt").startswith("not granted: peeked may read files under s3://peek/open/, s3://nosecret/, not s3://peek/shut/b.txt") and \
-            "no secret covers s3://nosecret/a.txt" in peek("s3://nosecret/a.txt") and "no secret covers s3://peek/open/a.txt" in peek("s3://peek/open/a.txt", 1, reader) and \
+            "no secret covers s3://nosecret/a.txt" in peek("s3://nosecret/a.txt") and "no secret covers s3://peek/open/a.txt" in peek("s3://peek/open/a.txt", 0, filer) and \
             "38000" in (e := refused("SELECT sized('s3://peek/shut/b.txt')")) and "not granted" in e
         q("DROP SECRET peek_s3")
         q("UNINSTALL peeked")
