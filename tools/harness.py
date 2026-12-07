@@ -794,6 +794,7 @@ def loads():
     checks["10c. PATTERN = '…' is refused, saying a glob in the path"] = "a glob in the path" in refused(f"COPY INTO orders FROM '{d}/in/' PATTERN = '*.csv'")
     run("CREATE VIEW vw AS SELECT * FROM orders")
     checks["10d. a view as the target is refused"] = "a view" in refused(f"COPY INTO vw FROM '{d}/in/' (FORMAT csv, HEADER true)")
+    run("DROP VIEW vw")  # (else it follows orders' rename below, and DROP TABLE orders2 would refuse: vw reads it)
     run("CREATE TABLE kt (id BIGINT PRIMARY KEY, amount BIGINT)")
     checks["10e. a keyed table is refused: INSERT INTO … SELECT … upserts each run"] = "upserts each run" in refused(f"COPY INTO kt FROM '{d}/in/' (FORMAT csv, HEADER true)")
 
@@ -12163,10 +12164,11 @@ def renames():
     """ALTER TABLE | VIEW … RENAME TO (ADR-030), on two nodes: rows still in the log stay the
     table's; its files stay in the folder it keeps, and its Delta and Iceberg copies stay there
     for other engines (PyIceberg through the catalog by its new name); the follower reads it by
-    its new name; a stored view reads by name, so it reads whatever takes the name next (dbt's
-    rename-and-replace); a new table under the old name gets a folder of its own. Refused by
-    name: a name that is taken, a table a materialized view or a task follows, a materialized
-    view."""
+    its new name; a stored view reads the table by name, and a rename carries it, so a view that
+    reads the old name reads the table under its new one, unless a transaction's rename-and-replace
+    takes the name (dbt's: the view reads the new table under the old name); a new table under the
+    old name gets a folder of its own. Refused by name: a name that is taken, a table a
+    materialized view or a task follows, a materialized view."""
     import deltalake
     from pyiceberg.catalog import load_catalog
     lake = new_lake()
@@ -12178,12 +12180,11 @@ def renames():
     q("CHECKPOINT")
     q("INSERT INTO events VALUES (3, 'c')")  # (in the log only)
     q("CREATE VIEW recent AS SELECT * FROM events WHERE id > 1")
-    renamed = q("ALTER TABLE events RENAME TO events_old")
+    # (dbt's rename-and-replace in one transaction: the view of the name reads the new table under it)
+    renamed = q("BEGIN; ALTER TABLE events RENAME TO events_old; CREATE TABLE events (id BIGINT, v VARCHAR) WITH (publish = 'delta'); INSERT INTO events VALUES (10, 'z'); COMMIT")
     checks = {"rows in the log before the rename are the renamed table's": q("SELECT count(*) AS n FROM events_old") == [{"n": 3}],
-              "the follower reads it by its new name, and the old one is gone": until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM events_old")), [{"n": 3}], 15) == [{"n": 3}]
-                  and bool(_raises_text(lambda: sql(A.port + 1, "SELECT * FROM events")))}
-    q("CREATE TABLE events (id BIGINT, v VARCHAR) WITH (publish = 'delta')")
-    q("INSERT INTO events VALUES (10, 'z')")
+              "the follower reads it by its new name, and the old name is the new table": until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM events_old")), [{"n": 3}], 15) == [{"n": 3}]
+                  and until(lambda: _try(lambda: sql(A.port + 1, "SELECT id FROM events")), [{"id": 10}], 15) == [{"id": 10}]}
     checks["a view reads by name: the new table under the old name (dbt's rename-and-replace)"] = q("SELECT id FROM recent") == [{"id": 10}]
     q("CHECKPOINT")
     if not A.s3:
@@ -23956,9 +23957,9 @@ def extensions():
         print(f"extensions: a query beside {len(spun)} runaway ones answered in {took:.2f} s; they all ended in {time.time() - started:.1f} s", file=sys.stderr)
         # E5: a part may use the node's log and the clock, and nothing else this Pondra doesn't offer
         fixtures = os.path.dirname(fixture)
-        e = refused(f"INSTALL later FROM '{fixtures}/needs-secret.wasm'")
+        e = refused(f"INSTALL later FROM '{fixtures}/needs-later.wasm'")
         checks["a file that needs a capability this Pondra doesn't offer is refused at INSTALL, naming it and the import (0A000)"] = \
-            "0A000" in e and "later (needs-secret.wasm) needs pondra:secret/secret@1.0.0, which Pondra " in e and " doesn't offer" in e
+            "0A000" in e and "later (needs-later.wasm) needs pondra:http/http@2.0.0, which Pondra " in e and " doesn't offer" in e
         # Step 15-4: a part that reaches hosts (`pondra:http`) is installed only when its INSTALL grants each it names, and its
         # requests reach only the hosts granted, over HTTPS, at public addresses (none of these asks leaves this machine)
         e = refused(f"INSTALL fetched FROM '{fixtures}/fetched-0.1.wasm'")
@@ -23994,6 +23995,24 @@ def extensions():
         q("SET tuned.times = DEFAULT", headers=one)
         checks["RESET, and SET … = DEFAULT, give a setting its default back"] = greet() == "HELLO ADA"
         q("UNINSTALL tuned")
+        # Step 15-4: the lake's secrets an extension reads (tests/extensions/keyed, with the kit), lent by name at INSTALL and read
+        # as the lake keeps them when a query is planned, by any caller (its value goes to the extension, not to the caller)
+        e = refused(f"INSTALL keyed FROM '{fixtures}/keyed-0.1.wasm'")
+        checks["a part that reads a secret is refused at INSTALL until it is lent, naming the WITH to write (42501)"] = \
+            "42501" in e and "keyed (keyed-0.1.wasm) reads the secret maps_key" in e and "WITH (secrets = 'maps_key')" in e
+        q("CREATE SECRET maps_key (TYPE generic, TOKEN 'abc')")
+        q(f"INSTALL keyed FROM '{fixtures}/keyed-0.1.wasm' WITH (secrets = 'maps_key')")
+        token = lambda i=0, headers=None: (q("SELECT key_field('token') AS t", i, headers=headers) or [{}])[0].get("t")
+        checks["SHOW EXTENSIONS says the secrets an extension was lent, and its calls read them on every node, whoever calls"] = \
+            {r["name"]: r for r in q("SHOW EXTENSIONS")}.get("keyed", {}).get("secrets") == "maps_key" and \
+            [token(i) for i in range(3)] == ["abc"] * 3 and token(1, reader) == "abc"
+        q("CREATE OR REPLACE SECRET maps_key (TYPE generic, TOKEN 'xyz')")
+        checks["a secret made again is what the next query's calls read"] = until(token, "xyz", 15) == "xyz"
+        other = (q("SELECT lent('other') AS l") or [{}])[0].get("l") or ""
+        checks["an extension reads only the secrets its INSTALL lent it"] = other.startswith("keyed isn't lent the secret other")
+        q("DROP SECRET maps_key")
+        checks["a dropped secret is read by no call: it says why"] = "the lake has no secret maps_key now" in refused("SELECT key_field('token')")
+        q("UNINSTALL keyed")
         # Step 15-5, its gate: an extension built outside the node (tests/extensions/widgets) adds a kind of object and
         # statements. Any node reads its statements; the leader keeps its objects once their definition fits the kind's
         # schema; the SQL it answers with runs as its caller.
