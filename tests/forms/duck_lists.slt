@@ -27,3 +27,132 @@ query T
 SELECT list_distinct([NULL, NULL])::text
 ----
 []
+
+# DuckDB's list_has_all and list_has_any: NULL for a NULL list, a NULL item never matched; list_intersect: [] for a
+# NULL second list, never a NULL item (array_intersect is it, in DuckDB's door); list_resize: a NULL size is 0
+query BBBBTTTTT
+SELECT list_has_all([1, 2], NULL) IS NULL, list_has_all([1], [1, NULL]), list_has_any([1, NULL], [NULL]), list_has_any([1, 2], CAST(NULL AS INT[])) IS NULL, list_intersect([3, 1, 2], NULL)::text, array_sort(list_intersect([3, 1, 2, 2, NULL], [2, 2, NULL, 3]))::text, array_intersect([1, NULL], [NULL, 1])::text, list_resize([3, 1, 2], NULL)::text, list_resize([3, 1, 2], NULL, 9)::text
+----
+true true false true [] [2, 3] [1] [] []
+
+# array_position and list_indexof answer an INTEGER, array_length a BIGINT; NULL where no item is
+query IIIT
+SELECT list_position([5, 6], 6), list_indexof([5, 6], 9), array_length([5, 6]), typeof(list_position([5, 6], 6))
+----
+2 NULL 2 INTEGER
+
+# array_extract of a text is its character (1 the first, -1 the last, '' at 0 or past the end); a list's item as it was
+query TTIIT
+SELECT array_extract('abc', 1), array_extract('abc', -1), length(array_extract('abc', 0)), length(array_extract('abc', 5)), list_element('héllo', 2)
+----
+a c 0 0 é
+
+# contains of a list is whether it holds the item: NULL for a NULL item or list, true past a NULL item; text is the string's
+query BBBBB
+SELECT contains([1, 2], 3), contains([1, 2, NULL], CAST(NULL AS INT)) IS NULL, contains([1, NULL], 1), contains(CAST(NULL AS INT[]), 1) IS NULL, contains('abc', 'b')
+----
+false true true true true
+
+# repeat of a list is the list n times ([] for 0 or less), of bytes the bytes n times (a BLOB); text as before
+query TIIT
+SELECT repeat([1, 2], 2)::text, cardinality(repeat([1, 2], -1)), octet_length(repeat(X'0102', 2)), repeat('ab', 2)
+----
+[1, 2, 1, 2] 0 4 abab
+
+# to_hex of text and bytes is uppercase hex of their bytes; bin of text is its bytes' bits
+query TTT
+SELECT to_hex('é'), to_hex(X'0a61'), bin('é')
+----
+C3A9 0A61 1100001110101001
+
+# encode of text is its UTF-8 bytes and decode of bytes the text they spell; unicode and ord are the first character's code point
+query ITTIIT
+SELECT octet_length(encode('é')), decode(encode('é')), decode(X'c3a9'), unicode('é'), ord('a'), arrow_typeof(unicode('é'))
+----
+2 é é 233 97 Int32
+
+query I
+SELECT unicode('')
+----
+-1
+
+statement error invalid byte sequence for encoding
+SELECT decode(X'ff')
+
+# aggregate is DuckDB's other name for list_aggregate: the same answers, the aggregate's name a literal
+query ITII
+SELECT aggregate([1, 2, 3], 'sum') AS a, aggregate(['b', 'a'], 'string_agg', '-') AS b, aggregate([1, NULL, 2], 'count') AS c, aggregate([1, 2, 3], 'last') AS d
+----
+6 b-a 2 3
+
+# A timestamp series of any unit: Pondra's TIMESTAMP is microseconds, DataFusion's series take nanoseconds (DuckDB: 3 rows, then 2 for range,
+# whose end is left out)
+query II
+SELECT count(*), count(*) FILTER (WHERE generate_series = TIMESTAMP '2024-01-01 12:00:00') FROM generate_series(TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-02', INTERVAL '12 hours')
+----
+3 1
+
+query I
+SELECT count(*) FROM range(TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-02', INTERVAL '12 hours')
+----
+2
+
+# divide answers in the arguments' common type, as DuckDB's (SMALLINT and UINTEGER a BIGINT); a zero divisor under a value is refused (22012)
+query TTTTT
+SELECT typeof(divide(CAST(7 AS SMALLINT), CAST(2 AS SMALLINT))) AS a, typeof(divide(CAST(7 AS SMALLINT), CAST(2 AS UINTEGER))) AS b, typeof(divide(CAST(7 AS FLOAT), CAST(2 AS FLOAT))) AS c, typeof(divide(CAST(7 AS INTEGER), CAST(2 AS DOUBLE))) AS d, typeof(divide(CAST(NULL AS SMALLINT), CAST(2 AS SMALLINT))) AS e
+----
+SMALLINT BIGINT FLOAT DOUBLE SMALLINT
+
+query IT
+SELECT divide(CAST(-7 AS SMALLINT), CAST(2 AS SMALLINT)), typeof(divide(CAST(7 AS UINTEGER), CAST(2 AS UINTEGER)))
+----
+-3 UINTEGER
+
+query I
+SELECT divide(CAST(NULL AS INTEGER), CAST(0 AS INTEGER))
+----
+NULL
+
+statement error 22012
+SELECT divide(CAST(7 AS SMALLINT), CAST(0 AS SMALLINT))
+
+# bit_count of an integer is a TINYINT, as DuckDB's (Spark's INT is its own name, spark_bit_count)
+query IT
+SELECT bit_count(CAST(-1 AS INTEGER)), typeof(bit_count(CAST(-1 AS INTEGER)))
+----
+32 TINYINT
+
+query T
+SELECT typeof(bit_count(CAST(NULL AS BIGINT)))
+----
+TINYINT
+
+# instr is DuckDB's, a BIGINT; strpos stays Postgres's INTEGER (DataFusion's strpos goes by `instr` too)
+query TTIT
+SELECT typeof(instr('abc', 'b')), typeof(strpos('abc', 'b')), instr('abc', 'z'), typeof(instr(NULL, 'b'))
+----
+BIGINT INTEGER 0 BIGINT
+
+query I
+SELECT strpos('abc', 'c')
+----
+3
+
+# trunc of a DECIMAL keeps its precision and takes its scale from the places: DuckDB's trunc(2.5) is 2 DECIMAL(4,0), trunc(2.75, 1) 2.7
+query TTT
+SELECT CAST(trunc(CAST(2.75 AS DECIMAL(4,2)), 1) AS VARCHAR), typeof(trunc(CAST(2.75 AS DECIMAL(4,2)), 1)), CAST(trunc(CAST(125.75 AS DECIMAL(5,2)), -1) AS VARCHAR)
+----
+2.7 DECIMAL(4,1) 120
+
+query TT
+SELECT typeof(trunc(CAST(2.5 AS DECIMAL(4,1)))), CAST(trunc(CAST(2.5 AS DECIMAL(4,1))) AS VARCHAR)
+----
+DECIMAL(4,0) 2
+
+query TT
+SELECT typeof(trunc(CAST(NULL AS DECIMAL(4,2)), 1)), CAST(trunc(CAST(-2.75 AS DECIMAL(4,2)), 5) AS VARCHAR)
+----
+DECIMAL(4,1) -2.75
+
+statement error must be a constant expression
+SELECT trunc(CAST(2.75 AS DECIMAL(4,2)), n) FROM (VALUES (1)) v(n)

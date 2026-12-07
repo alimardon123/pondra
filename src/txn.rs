@@ -61,6 +61,59 @@ struct Changes {
     loads: Vec<RecordBatch>,
     written: bool,
     named: BTreeSet<(String, String)>,
+    /// What its statements' checks found (`rules::Expected`), statement by statement: committed with its rows (`Found`), and
+    /// rolled back with them, as a savepoint holds it too (`Mark`).
+    found: Vec<Found>,
+}
+
+/// What a statement's checks found (`rules::Expected`), as a transaction keeps it and its COMMIT carries it to the leader, who
+/// makes it the rows that commit with the transaction's (`views::table_checked`): each check's count, and the rows it left out
+/// (as IPC, `ipc`) with the check that did, row by row.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Found {
+    counts: Vec<(crate::rules::Expect, i64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dropped: Option<(String, Vec<crate::rules::Expect>)>,
+}
+
+impl Found {
+    fn of(e: crate::rules::Expected) -> Result<Found> {
+        let dropped = match e.dropped {
+            Some((rows, why)) => Some((ipc(&[rows])?, why)),
+            None => None,
+        };
+        Ok(Found { counts: e.counts, dropped })
+    }
+
+    fn expected(&self) -> Result<crate::rules::Expected> {
+        let dropped = match &self.dropped {
+            Some((rows, why)) => {
+                let rows = unipc(rows)?;
+                let schema = rows.first().map(|b| b.schema()).context("a statement's rows left out")?;
+                Some((datafusion::arrow::compute::concat_batches(&schema, &rows)?, why.clone()))
+            }
+            None => None,
+        };
+        Ok(crate::rules::Expected { counts: self.counts.clone(), dropped })
+    }
+}
+
+/// A statement of the open transaction `id` wrote rows of `table` whose checks found `found`: kept with its rows (`Changes::found`).
+fn kept_found(table: &str, id: &str, found: crate::rules::Expected) -> Result<()> {
+    if found.is_empty() {
+        return Ok(());
+    }
+    let found = Found::of(found)?;
+    let n = crate::temp::here().context(NO_SESSION)?;
+    let mut book = n.at.book.lock().unwrap();
+    let t = book.txns.get_mut(&n.name).filter(|t| t.state == State::Open).context("no transaction in progress")?;
+    if t.id != id {
+        return Err(ended_since());
+    }
+    let c = t.tables.entry(table.to_string()).or_default();
+    c.written = true;
+    c.found.push(found);
+    Ok(())
 }
 
 /// A statement's rows of `c` were shaped for `rules`: the names its columns go by (`Changes::named`), unless the rows before
@@ -711,12 +764,15 @@ pub async fn copied(lake: &Lake, table: &str, rows: crate::rules::Shaped, made_f
     *kept += rows.rows().get_array_memory_size();
     copy_room(*kept)?;
     let key = stored_table(lake, table).await?.logical_ref().key.clone();
+    let (rows, found) = rows.into_parts();
     if key.is_empty() {
         let at = snapshot().context(NO_SESSION)?;
-        return keep(table, &[], vec![], vec![rows.into_rows()], made_for, at, None, id);
+        keep(table, &[], vec![], vec![rows], made_for, at, None, id)?;
+    } else {
+        let (rows, texts) = last_of_each(&rows, key_texts(&rows, &key)?)?;
+        keep_load(table, &key, rows, texts, made_for, id)?;
     }
-    let (rows, texts) = last_of_each(rows.rows(), key_texts(rows.rows(), &key)?)?;
-    keep_load(table, &key, rows, texts, made_for, id)
+    kept_found(table, id, found) // (its checks' counts and rows left out, with its rows)
 }
 
 /// A keyed COPY's chunk `rows` (each key once: `last_of_each`) kept in transaction `id` (`copied`). Nothing is read: each row
@@ -2158,7 +2214,9 @@ async fn change(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<Tabl
 /// A change's new rows as the table holds them: each batch with rows through its writer (`Writer::shape`, `Change`), once.
 async fn shape_new(writer: &crate::writer::Writer, new: &mut [RecordBatch]) -> Result<()> {
     for b in new.iter_mut().filter(|b| b.num_rows() > 0) {
-        *b = writer.shape(crate::rules::Rows::Whole(b.clone())).await?.into_rows();
+        let (rows, found) = writer.shape(crate::rules::Rows::Whole(b.clone())).await?.into_parts();
+        found.unreached(writer.table())?; // (a transaction's: carried to its COMMIT next)
+        *b = rows;
     }
     Ok(())
 }
@@ -2308,7 +2366,9 @@ pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cra
                 let kept = with_txn(|t| t.by_key.get(&name).map(|by| by.kept(&texts))).flatten().unwrap_or_else(|| vec![None; texts.len()]);
                 crate::constraints::key_check_over(lake, &name, &stored, rows.rows(), &kept, false).await?;
             }
-            (vec![], vec![rows.into_rows()], at, keys)
+            let (rows, found) = rows.into_parts();
+            kept_found(&name, &id, found)?; // (its checks' counts and rows left out, with its rows)
+            (vec![], vec![rows], at, keys)
         }
         None => {
             let changed = change(&l, &writer, &stored, stmt, snapshot, scope).await?;
@@ -2883,6 +2943,10 @@ pub struct Commit {
     /// 40001 at COMMIT when the table names one otherwise (`write_changes`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub named: BTreeMap<String, BTreeSet<(String, String)>>,
+    /// Per table, what its statements' checks found (`Changes::found`), which the leader makes into the rows that commit with
+    /// its rows (`write_changes`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub found: BTreeMap<String, Vec<Found>>,
     /// The rows themselves, table by table as `tables` lists them (new, old), when this node leads: handed over as they
     /// are, with nothing encoded to send or read back (`commit`). Empty when the commit came over HTTP.
     #[serde(skip)]
@@ -2957,6 +3021,7 @@ impl Commit {
             indexes: vec![],
             loads: BTreeMap::new(),
             load_rows: BTreeMap::new(),
+            found: BTreeMap::new(),
         };
         for i in (0..self.tables.len()).rev() {
             let Some(from) = hidden.get(&self.tables[i].0) else { continue };
@@ -2984,6 +3049,9 @@ impl Commit {
             }
             if let Some(l) = self.load_rows.remove(to) {
                 early.load_rows.insert(from.clone(), l);
+            }
+            if let Some(f) = self.found.remove(to) {
+                early.found.insert(from.clone(), f);
             }
         }
         Some(early)
@@ -3062,7 +3130,7 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
         release_txn(&t);
         return Ok(("ROLLBACK", None, j!({})));
     }
-    if t.kept.made.is_empty() && t.kept.dropped.is_empty() && t.kept.altered.is_empty() && t.kept.renamed.is_empty() && t.kept.indexes.is_empty() && t.tables.values().all(|c| c.new.is_empty() && c.old.is_empty() && c.loads.is_empty()) {
+    if t.kept.made.is_empty() && t.kept.dropped.is_empty() && t.kept.altered.is_empty() && t.kept.renamed.is_empty() && t.kept.indexes.is_empty() && t.tables.values().all(|c| c.new.is_empty() && c.old.is_empty() && c.loads.is_empty() && c.found.is_empty()) {
         release_txn(&t); // (it only read)
         return Ok(("COMMIT", None, j!({})));
     }
@@ -3092,8 +3160,9 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
     }
     let placed = t.tables.iter().filter(|(_, c)| !c.placed.is_empty()).map(|(n, c)| (n.clone(), c.placed.clone())).collect();
     let named = t.tables.iter().filter(|(_, c)| !c.named.is_empty()).map(|(n, c)| (n.clone(), c.named.clone())).collect();
+    let found = t.tables.iter().filter(|(_, c)| !c.found.is_empty()).map(|(n, c)| (n.clone(), c.found.clone())).collect();
     let made = t.kept.made.iter().map(|m| (m.name.clone(), m.spec.clone())).collect();
-    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), loads, load_rows };
+    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), loads, load_rows, found };
     let sent = match &app.seq {
         Some(seq) => commit_here(&app.lake, seq, &app.lock, c).await,
         None => crate::write::post(&app.lake.node, &app.members.leader().addr, &crate::write::Request::Txn(c)).await,
@@ -3455,7 +3524,19 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
             true => (false, new.into_iter().chain(free).collect()),
             false => (true, new),
         };
-        let (p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, plain, false, made_for.as_ref())).await?;
+        let (mut p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, plain, false, made_for.as_ref())).await?;
+        // (its statements' checks' counts and rows left out, with its rows: on its own append, or on one of no rows that moves its
+        // producer as its rows' would, when the checks left every row out)
+        let mut also = vec![];
+        for f in c.found.get(name).into_iter().flatten() {
+            also.extend(crate::views::table_checked(&stored, name, &producer, &f.expected()?)?);
+        }
+        if !also.is_empty() {
+            match p.iter_mut().find(|a| a.table == *name) {
+                Some(a) => a.also = also,
+                None => p.push(crate::log::Append { table: name.clone(), src: crate::log::Src { producer: producer.clone(), seq: 1, prev: None, door: false }, batch: RecordBatch::new_empty(crate::answer::schema(&stored.logical_columns())?), ack: tokio::sync::oneshot::channel().0, placed: None, also }),
+            }
+        }
         pending.extend(p);
     }
     if pending.is_empty() && defined.is_empty() && drops.is_empty() && altered.is_empty() && c.renamed.is_empty() && c.indexes.is_empty() {

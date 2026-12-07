@@ -120,38 +120,7 @@ pub struct Hop {
     pub written: String,
 }
 
-/// An expectation, as Databricks' pipelines have them: a condition each of a view's rows should
-/// meet, checked as they are written. A row breaks it when the condition is false (NULL passes, as
-/// with Postgres's CHECK). `CONSTRAINT c CHECK (…)` fails the write that brings such a row;
-/// `EXPECT (…)` keeps it and counts it, and takes no `ON VIOLATION` (M19); `CHECK (…) ON VIOLATION DROP ROW` leaves it out.
-/// Counted in `pondra$expectations`, committed with the rows (`pondra.checks`). A check given no name is named from its
-/// condition (`check_name`, M1).
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
-pub struct Expect {
-    pub name: String,
-    pub check: String,
-    pub on: OnViolation,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
-#[serde(rename_all = "lowercase")]
-pub enum OnViolation {
-    Keep,
-    Drop,
-    Fail,
-}
-
-impl OnViolation {
-    fn word(self) -> &'static str {
-        match self {
-            OnViolation::Keep => "keep",
-            OnViolation::Drop => "drop",
-            OnViolation::Fail => "fail",
-        }
-    }
-}
-
-pub use crate::table_record::History;
+pub use crate::table_record::{Expect, History, OnViolation};
 
 /// A history view's table as it is read: its versions, each with `__start_at` and `__end_at`. Its versions are read
 /// under a name of their own for the moment it is planned: the context's catalog is the query's, so one query that
@@ -685,7 +654,7 @@ pub fn constraints(sql: &str) -> Result<Option<(String, Vec<Expect>, Option<Vec<
         };
         let check = crate::grouping::expression(&text(start + 1, end - 1)).into_owned(); // (grouped once, here: every write runs it)
         let name = name.unwrap_or_else(|| check_name(&view, &check, on, &expect));
-        expect.push(Expect { name, check, on });
+        expect.push(Expect { name, check, on, id: String::new() });
     }
     if expect.is_empty() && key.is_none() {
         return Ok(None);
@@ -1339,56 +1308,52 @@ fn let_in(v: &View, rows: RecordBatch) -> Result<RecordBatch> {
     })
 }
 
-/// A view's new rows through its expectations: the rows it keeps, a row of `pondra$expectations` per
-/// expectation some broke, and the rows it left out, as `pondra$rejects` keeps them (each with the
-/// first expectation that left it out; `run`, the job that brought them). A `FAIL` one refuses the
-/// write (`filling`: rows that were there when the view was made can't be refused any more: they are
-/// dropped, and kept as rejects too).
+/// A view's new rows through its expectations (`rules::expected`): the rows it keeps, a row of `pondra$expectations` per
+/// expectation some broke, and the rows it left out, as `pondra$rejects` keeps them (`checked_rows`; `run`, the job that
+/// brought them). A `FAIL` one refuses the write (`filling`: rows that were there when the view was made can't be refused
+/// any more: they are dropped, and kept as rejects too).
 fn expected(view: &str, v: &View, rows: RecordBatch, filling: bool, run: &str) -> Result<(RecordBatch, Option<RecordBatch>, Option<RecordBatch>)> {
-    use datafusion::arrow::array::{Int64Array, StringArray};
-    if v.expect.is_empty() || rows.num_rows() == 0 {
-        return Ok((rows, None, None));
-    }
-    let (mut keep, mut failed, mut why) = (vec![true; rows.num_rows()], vec![], vec![None::<&Expect>; rows.num_rows()]);
-    for e in &v.expect {
-        let bad = crate::rules::fit::breaking(crate::defaults::base(), &rows, &e.check)?;
-        let n = bad.true_count();
-        if n == 0 {
-            continue;
-        }
-        if e.on == OnViolation::Fail && !filling {
-            return Err(anyhow::Error::new(crate::codes::Violation(format!("new row for relation \"{view}\" violates check constraint \"{}\": CHECK ({})", e.name, e.check), "23514")));
-        }
-        if e.on != OnViolation::Keep {
-            for (i, b) in bad.values().iter().enumerate() {
-                if b && keep[i] {
-                    (keep[i], why[i]) = (false, Some(e));
-                }
-            }
-        }
-        failed.push((e, n as i64));
-    }
-    if failed.is_empty() {
-        return Ok((rows, None, None));
-    }
-    let text = |f: &dyn Fn(&(&Expect, i64)) -> String| std::sync::Arc::new(failed.iter().map(f).map(Some).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef;
+    let (kept, found) = crate::rules::expected(&v.expect, view, rows, filling, crate::defaults::base(), None)?;
     let id = v.fill.as_ref().map_or("", |f| f.id.as_str());
+    let (counts, rejected) = checked_rows(view, &|_| id.to_string(), v.shown(view), id, run, &found)?;
+    Ok((kept, counts, rejected))
+}
+
+/// What a write's checks found (`rules::Expected`), as the rows that commit with it: a row of `pondra$expectations` per
+/// check some row broke, under `object` (its `view` column) and the check's `id_of` (a view's filling's id, a table's
+/// rule's own), and the rows left out as `pondra$rejects` keeps them, under `shown` (the object as `pondra.rejects` names
+/// it) and `owner` (the id `rejects::shown` finds its object's rows by), each with the first check that left it out and
+/// `run`, the write that brought them.
+pub(crate) fn checked_rows(object: &str, id_of: &dyn Fn(&Expect) -> String, shown: &str, owner: &str, run: &str, found: &crate::rules::Expected) -> Result<(Option<RecordBatch>, Option<RecordBatch>)> {
+    use datafusion::arrow::array::{Int64Array, StringArray};
+    if found.is_empty() {
+        return Ok((None, None));
+    }
+    let text = |f: &dyn Fn(&(Expect, i64)) -> String| std::sync::Arc::new(found.counts.iter().map(f).map(Some).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef;
     let counts = RecordBatch::try_from_iter(vec![
-        ("view", text(&|_| view.to_string())),
-        ("id", text(&|_| id.to_string())),
+        ("view", text(&|_| object.to_string())),
+        ("id", text(&|(e, _)| id_of(e))),
         ("expectation", text(&|(e, _)| e.name.clone())),
         ("action", text(&|(e, _)| e.on.word().to_string())),
-        ("failed", std::sync::Arc::new(failed.iter().map(|(_, n)| *n).collect::<Int64Array>())),
+        ("failed", std::sync::Arc::new(found.counts.iter().map(|(_, n)| *n).collect::<Int64Array>())),
     ])?;
-    if keep.iter().all(|k| *k) {
-        return Ok((rows, Some(counts), None));
-    }
-    let left: Vec<bool> = keep.iter().map(|k| !k).collect();
-    let reasons: Vec<(&str, String)> = why.iter().flatten().map(|e| (e.name.as_str(), format!("CHECK ({})", e.check))).collect();
-    let reasons: Vec<(&str, &str)> = reasons.iter().map(|(r, c)| (*r, c.as_str())).collect();
-    let rejected = crate::rejects::keep(v.shown(view), v.fill.as_ref().map_or("", |f| f.id.as_str()), run, &reasons, &datafusion::arrow::compute::filter_record_batch(&rows, &left.into())?)?;
-    let kept = datafusion::arrow::compute::filter_record_batch(&rows, &keep.into())?;
-    Ok((kept, Some(counts), Some(rejected)))
+    let rejected = match &found.dropped {
+        Some((rows, why)) => {
+            let reasons: Vec<(&str, String)> = why.iter().map(|e| (e.name.as_str(), format!("CHECK ({})", e.check))).collect();
+            let reasons: Vec<(&str, &str)> = reasons.iter().map(|(r, c)| (*r, c.as_str())).collect();
+            Some(crate::rejects::keep(shown, owner, run, &reasons, rows)?)
+        }
+        None => None,
+    };
+    Ok((Some(counts), rejected))
+}
+
+/// A table's checks' findings (`rules::Expected`) as the rows that commit with its write (`log::Append::also`): the counts
+/// under its name and each check's own id, the rows left out under its name and its id (`TableMeta::marks`), from
+/// `producer`'s write.
+pub(crate) fn table_checked(meta: &TableMeta, table: &str, producer: &str, found: &crate::rules::Expected) -> Result<Vec<(String, RecordBatch)>> {
+    let (counts, rejected) = checked_rows(table, &|e| e.id.clone(), table, meta.marks.as_deref().unwrap_or_default(), crate::rejects::run(producer), found)?;
+    Ok(counts.map(|c| (EXPECTED.to_string(), c)).into_iter().chain(rejected.map(|r| (crate::rejects::TABLE.to_string(), r))).collect())
 }
 
 /// A session view: the SQL runs over each closed session's rows, grouped by session too, so its
@@ -2533,6 +2498,8 @@ pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
         return Ok(i);
     }
     let mut i = Inline::default();
+    // (a table's checks' counts and the rows they leave out come with its appends, as parts no producer names: `Append::also`)
+    i.tables.extend([EXPECTED.to_string(), crate::rejects::TABLE.to_string()]);
     for (key, v) in lake.cat.scan::<View>("v/", "v0").await? {
         if !v.inline() {
             continue;
@@ -2544,12 +2511,6 @@ pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
         i.tables.extend([crate::sys::deleted(&t), t.clone()]);
         if !v.looks_up.is_empty() {
             i.joins.insert(t.clone(), (v.source.clone(), v.looks_up.iter().flat_map(|j| [j.clone(), crate::sys::deleted(j)]).collect()));
-        }
-        if !v.expect.is_empty() || v.once.is_some() {
-            i.tables.insert(EXPECTED.into()); // (their counts, and late rows')
-        }
-        if v.expect.iter().any(|e| e.on != OnViolation::Keep) {
-            i.tables.insert(crate::rejects::TABLE.into()); // (the rows they drop: `derive`)
         }
         if v.fill.as_ref().is_some_and(|f| f.upto.is_none() && !kept.bounded.lock().unwrap().contains(&f.id)) {
             i.unbounded.push((t, v));
@@ -3351,6 +3312,8 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, scope: &crate::rights
     let s = |f: &dyn Fn(usize, &(String, View)) -> Option<String>| std::sync::Arc::new(views.iter().enumerate().map(|(i, x)| f(i, x)).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef;
     let reads = |v: &View| crate::spmd::tables(&v.sql).map(|t| t.into_iter().filter(|t| *t != v.source).collect::<Vec<_>>().join(", ")).filter(|r| !r.is_empty());
     // (a view's late rows are counted under its fill's id; a matches view's, under its own)
+    // (a count of rows is shown to a caller who reads the whole view: one under a row filter would learn of rows it can't see)
+    let counted = |n: &str, v: &View| scope.whole() || scope.reads_all(v.shown(n));
     let late = |v: &View| {
         let id = v.matches.as_ref().map(|m| m.id.clone()).or_else(|| v.fill.as_ref().map(|f| f.id.clone())).unwrap_or_default();
         failed.get(&(id, crate::once::LATE.to_string())).copied().unwrap_or(0)
@@ -3365,7 +3328,7 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, scope: &crate::rights
         ("suspended", std::sync::Arc::new(views.iter().map(|(_, v)| Some(v.rerun.as_ref().is_some_and(|b| b.suspended))).collect::<datafusion::arrow::array::BooleanArray>())),
         ("reads", s(&|_, (_, v)| code_for_caller(scope, || reads(v)).flatten())),
         ("checks", std::sync::Arc::new(views.iter().map(|(_, v)| v.expect.len() as i64).collect::<Int64Array>())),
-        ("late_rows", std::sync::Arc::new(views.iter().map(|(_, v)| (v.once.is_some() || v.matches.is_some()).then(|| late(v))).collect::<Int64Array>())),
+        ("late_rows", std::sync::Arc::new(views.iter().map(|(n, v)| (counted(n, v) && (v.once.is_some() || v.matches.is_some())).then(|| late(v))).collect::<Int64Array>())),
         ("error", s(&|_, (n, v)| code_for_caller(scope, || if v.rerun.is_some() { crate::rerun::failing(lake, n, identity(v)) } else { failing(lake, n, identity(v)) }).flatten())), // (an error names tables and keys: S27)
         ("definition", s(&|_, (_, v)| code_for_caller(scope, || shown(v.definition())))),
     ])?;
@@ -3376,7 +3339,7 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, scope: &crate::rights
         ("rule", e(&|(_, _, x)| x.name.clone())),
         ("condition", std::sync::Arc::new(all.iter().map(|(_, _, x)| code_for_caller(scope, || x.check.clone())).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef),
         ("on_violation", e(&|(_, _, x)| x.on.word().to_string())),
-        ("failed_rows", std::sync::Arc::new(all.iter().map(|(_, v, x)| failed.get(&(v.fill.as_ref().map_or(String::new(), |f| f.id.clone()), x.name.clone())).copied().unwrap_or(0)).collect::<Int64Array>())),
+        ("failed_rows", std::sync::Arc::new(all.iter().map(|(n, v, x)| counted(n, v).then(|| failed.get(&(v.fill.as_ref().map_or(String::new(), |f| f.id.clone()), x.name.clone())).copied().unwrap_or(0))).collect::<Int64Array>())),
     ])?;
     let mem = |b: RecordBatch| -> Result<std::sync::Arc<dyn datafusion::catalog::TableProvider>> { Ok(std::sync::Arc::new(MemTable::try_new(b.schema(), vec![vec![b]])?)) };
     Ok(vec![("flows", mem(flows)?), ("checks", mem(checks)?)])
@@ -3509,7 +3472,7 @@ mod tests {
     #[test]
     fn a_dropped_row_is_kept_naming_its_first_rule_and_its_run() -> Result<()> {
         use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
-        let e = |name: &str, check: &str, on| Expect { name: name.into(), check: check.into(), on };
+        let e = |name: &str, check: &str, on| Expect { name: name.into(), check: check.into(), on, id: String::new() };
         let v = View { source: "t".into(), sql: String::new(), emit: None, sessions: None, ids: false, join: None, fill: Some(Fill { id: "f1".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None,
             expect: vec![e("positive", "amount > 0", OnViolation::Drop), e("small", "amount < 10", OnViolation::Drop), e("seen", "amount <> 5", OnViolation::Keep)] };
         let rows = RecordBatch::try_from_iter(vec![("id", Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef), ("amount", Arc::new(Int64Array::from(vec![-1, 5, 50, 2])) as ArrayRef)])?;

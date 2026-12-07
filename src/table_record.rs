@@ -24,6 +24,8 @@ pub struct Table {
     pub unique: Vec<(String, Vec<String>)>,
     /// The CHECK constraints: (name, condition), as the table keeps them, over SQL's names.
     pub checks: Vec<(String, String)>,
+    /// The checks that keep or leave out a row instead of failing its write (`TableMeta::expect`, `rules::expected`).
+    pub expect: Vec<Expect>,
     /// Is any column renamed or dropped, so that a stored name is not SQL's.
     pub mapped: bool,
     /// SQL's names in SQL's order (`TableMeta::sql_order`): the columns an INSERT without a column list fills, first to
@@ -32,6 +34,8 @@ pub struct Table {
     /// `checks` planned for `schema` once, at the first write a CHECK looks at (`checks`), not parsed and planned again at
     /// every write: three CHECKs cost a one-row INSERT 0.3 ms that way, and 0.6 ms in a transaction, whose COMMIT checks again.
     pub planned: Planned,
+    /// `expect`'s conditions planned the same way, in its order.
+    pub planned_expect: Planned,
 }
 
 /// `Table::planned`: the session the plans were made in (`SessionContext::session_id`), and each CHECK's plan in the order
@@ -91,6 +95,41 @@ pub enum Kind {
     Unique,
     PrimaryKey,
     ForeignKey,
+}
+
+/// An expectation, as Databricks' pipelines have them: a condition each of a view's or a table's rows should
+/// meet, checked as they are written (`rules::expected`). A row breaks it when the condition is false (NULL passes, as
+/// with Postgres's CHECK). `CONSTRAINT c CHECK (…)` fails the write that brings such a row;
+/// `EXPECT (…)` keeps it and counts it, and takes no `ON VIOLATION` (M19); `CHECK (…) ON VIOLATION DROP ROW` leaves it out.
+/// Counted in `pondra$expectations`, committed with the rows (`pondra.checks`). A check given no name is named from its
+/// condition (`check_name`, M1).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Expect {
+    pub name: String,
+    pub check: String,
+    pub on: OnViolation,
+    /// A table's rule's own id, given when it is added, so one dropped and added again under its name counts from 0
+    /// (`pondra$expectations`' `id`). Empty for a view's, which are counted under its filling's id.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum OnViolation {
+    Keep,
+    Drop,
+    Fail,
+}
+
+impl OnViolation {
+    pub fn word(self) -> &'static str {
+        match self {
+            OnViolation::Keep => "keep",
+            OnViolation::Drop => "drop",
+            OnViolation::Fail => "fail",
+        }
+    }
 }
 
 /// Files a query reads as one table (an `ext:` name, `ext_names.rs`): where, in which format, with which options.

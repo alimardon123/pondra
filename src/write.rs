@@ -1819,7 +1819,9 @@ fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, name
         async move {
             let rows = crate::rules::Rows::Named(b?, t.left_out(&names));
             let shaped = crate::rules::shape(&t, &table, rows, crate::rules::How::Load, &crate::defaults::Node::at(&lake, at)).await.map_err(refused)?;
-            Ok(RecordBatch::try_new(out, shaped.into_rows().columns().to_vec())?)
+            let (rows, found) = shaped.into_parts();
+            found.unreached(&table).map_err(refused)?; // (a bulk write's findings: step 9 Q1a-2)
+            Ok(RecordBatch::try_new(out, rows.columns().to_vec())?)
         }
     });
     Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, shaped))
@@ -2267,7 +2269,7 @@ pub(crate) fn filtered_there(table: &str) -> anyhow::Error {
 /// a duplicate. Its ack once it is in, and in this node's reads of that database (`seen_there`). `meta`: the table's entry
 /// there, for its producer's mark (`log::mark_name`); `placed`: the order its rows were put by, which that leader checks
 /// (`log::placed_for`).
-pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta, batch: RecordBatch, src: Src, placed: Option<u64>) -> Result<crate::log::Ack> {
+pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta, batch: RecordBatch, src: Src, placed: Option<u64>, also: Vec<(String, RecordBatch)>) -> Result<crate::log::Ack> {
     // (its entry there now, each batch: a table whose rows its leader checks under its lock (`log::routed`) is refused by
     // name, as a flush from here would commit around that check and its joined views would miss the rows: 12-06 audit H3)
     if other.cat.meta(&table_key(table)).await?.is_some_and(|m| crate::log::routed(&m)) {
@@ -2275,7 +2277,7 @@ pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta
     }
     let mark = (!src.producer.is_empty()).then(|| producer_key(&crate::log::mark_name(&src, meta)));
     let (ack, _) = tokio::sync::oneshot::channel();
-    let append = Append { table: table.into(), src, batch, ack, placed };
+    let append = Append { table: table.into(), src, batch, ack, placed, also };
     let out = deliver(&other.url, Some(Request::Flush(encode_flush(&pack(other, &[append]).await?)?.into())), "", false, &other.node).await?;
     match mark {
         Some(_) => seen_there(other, mark).await,
@@ -3259,7 +3261,13 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, stmt: &Stmt, job
                 crate::constraints::key_check(target, table, s, None, rows.rows(), false).await?; // (the keys are new: checked here, where the rows are)
             }
             let (ack, _) = tokio::sync::oneshot::channel();
-            let append = Append { table: table.into(), src: Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false }, batch: rows.into_rows(), ack, placed: crate::log::placed_for(table) };
+            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false };
+            let (batch, found) = rows.into_parts();
+            let also = match (&stored, found.is_empty()) {
+                (Some(s), false) => crate::views::table_checked(s, table, &src.producer, &found)?, // (its checks' findings, with its rows)
+                _ => found.unreached(table).map(|_| vec![])?,
+            };
+            let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), also };
             Ok(Some(Request::Flush(encode_flush(&pack(target, &[append]).await?)?.into())))
         }
         (_, Stmt::Insert(_, sql)) => {
