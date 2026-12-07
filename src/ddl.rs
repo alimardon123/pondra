@@ -372,6 +372,7 @@ pub enum Ddl {
     RestoreDatabase { name: String, from: String, #[serde(default, skip_serializing_if = "Option::is_none")] dir: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] at: Option<u64> }, // RESTORE DATABASE b FROM 'url': a new lake, attached
     Backup(crate::backup::Take), // the backup's (or the restored lake's) leader: a run
     Protect { database: String, on: bool, #[serde(default)] by: String }, // ALTER DATABASE b SET (protected = …): b's leader (ADR-058, `protect.rs`)
+    Binding { database: String, #[serde(default, skip_serializing_if = "Option::is_none")] binding: Option<Binding> }, // ALTER DATABASE d SET (binding = …) | RESET (binding): d's default for a rename's readers (`binding_default`)
     // (the wire op keeps the old word: a node of the last release sends it to the leader)
     #[serde(rename = "deploy")]
     Apply { claim: bool, after: u64, record: Vec<u8> }, // an apply's entry: its claim, its record, a migration done (`apply::keep`, ADR-047 §4)
@@ -791,6 +792,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::BackupDatabase { .. } | Ddl::RestoreDatabase { .. } => bail!("BACKUP and RESTORE DATABASE are run on the node the statement reaches (backup::statement), not recorded as DDL"),
         Ddl::Backup(t) => crate::backup::take(lake, t).await,
         Ddl::Protect { database, on, by } => crate::protect::set(lake, &database, on, &by).await,
+        Ddl::Binding { database, binding } => binding_default(lake, &database, binding).await,
         Ddl::Apply { claim, after, record } => crate::apply::keep(lake, claim, after, &record).await,
         Ddl::CreateDatabase { name, if_not_exists, dir, clone: None } => {
             database_name(&name)?;
@@ -1566,6 +1568,7 @@ pub const PREFIXES: &[crate::records::Prefix] = &[
     crate::records::Prefix { prefix: "dt/", owner: "ddl", holds: "a dropped table, kept while it can be undropped (dt/name/at)" },
     crate::records::Prefix { prefix: FOLDER_USES, owner: "ddl", holds: "a folder a table uses: its own, a clone's share, a dropped one's kept (fu/folder/entry)" },
     crate::records::Prefix { prefix: DEPENDS, owner: "ddl", holds: "an object another reads or calls, and who (dep/name/entry, dep/%fn/name/entry, dep/%task/name/entry)" },
+    crate::records::Prefix { prefix: DEFAULT_KEY, owner: "ddl", holds: "a database's default setting for a rename's readers, 'object' or 'name' (ALTER DATABASE d SET (binding = …))" },
 ];
 
 /// Where the folders tables use are recorded: `fu/{folder}/{entry}`, the entry `t/{name}` or `dt/{name}/{at}`.
@@ -2740,6 +2743,9 @@ impl Binding {
     /// The words a setting takes, in the order of the variants.
     pub const WORDS: &'static [&'static str] = &["object", "name"];
 
+    /// The word a setting is said by.
+    pub(crate) fn word(self) -> &'static str { Self::WORDS[self as usize] }
+
     /// The setting a word says (22023 for another word, naming the two).
     pub(crate) fn parse(word: &str) -> Result<Binding> {
         match Self::WORDS.iter().position(|w| *w == word) {
@@ -2754,6 +2760,18 @@ impl Binding {
 
 /// The plain key a database's default setting is kept under (`ALTER DATABASE d SET (binding = …)`): read by `carried_readers`.
 pub(crate) const DEFAULT_KEY: &str = "binding";
+
+/// `ALTER DATABASE d SET (binding = …)` or `RESET (binding)`: run on d's own leader, as `protect::set` is (`database == here`).
+async fn binding_default(lake: &Lake, database: &str, binding: Option<Binding>) -> Result<Value> {
+    let here = lake_name(lake);
+    ensure!(database == here, "this is the database {here}: ALTER DATABASE {database} SET (binding = …) is run on {database}");
+    let (puts, gone) = match binding {
+        Some(b) => (vec![(DEFAULT_KEY.to_string(), json(&b))], vec![]),
+        None => (vec![], vec![DEFAULT_KEY.to_string()]),
+    };
+    lake.cat.commit(puts, &gone).await?;
+    Ok(j!({"database": database, "binding": binding}))
+}
 
 /// The about key `binding` of a view (`ALTER VIEW v SET (binding = …)`): what a rename of a table or view it reads does to it.
 /// Tasks and functions stay on the name.
