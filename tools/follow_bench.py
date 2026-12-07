@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What a follow costs the node: idle memory and CPU with N followers open, and CPU and wall time per commit while they follow.
 
-  PONDRA_BIN=/path/to/pondra python3 tools/follow_bench.py [--port 28611] [--followers 0,1,100,1000] [--door watch|live] [--json out.json]
+  PONDRA_BIN=/path/to/pondra python3 tools/follow_bench.py [--port 28611] [--followers 0,1,100,1000] [--door watch|live|live-own] [--json out.json]
 
 For each N a fresh node (a fresh lake, so the RSS is not left over from the last N) serves one table. N followers open
 GET /watch/followed (the door `harness.py`'s follows use: NDJSON, one line per row as it commits, from the commit after the
@@ -11,6 +11,7 @@ request). Each follower is a thread that counts its lines. Measured: idle RSS an
 `--door live` opens live screens instead (review pick fapp1207/L1): N `GET /live` of one aggregate over the table, every
 screen the same text under the same sign-in, so they share one run a commit. A screen is done once its last line counts
 every row; a busy table is asked at most every `every_ms` (10 here), so a screen may skip a commit's line for the next.
+`--door live-own` adds `now()` to that text, so it can't be remembered and every screen runs it itself (the way before).
 """
 import argparse, http.client, json, os, resource, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.parse
 
@@ -19,6 +20,7 @@ TICK = os.sysconf("SC_CLK_TCK")
 TABLE, COMMITS, IDLE_SECS = "followed", 20, 5
 SEEDED = 3  # (rows the table has before the commits)
 LIVE = f"SELECT count(*) AS n, sum(id) AS s FROM {TABLE}"
+LIVE_OWN = f"SELECT count(*) AS n, sum(id) AS s, now() AS at FROM {TABLE}"  # (moves with the clock: a run per screen)
 
 
 def call(port, method, path, body=b"", timeout=30):
@@ -50,15 +52,15 @@ def rss_mb(pid):
 
 class Follower(threading.Thread):
     """One GET /watch/followed: `ready` once the answer's headers are in (the follow has started), `rows` the NDJSON lines since.
-    A live screen (`live`): one GET /live of `LIVE`, `rows` the commits its last answer counts."""
+    A live screen (`live`, its text): one GET /live of it, `rows` the commits its last answer counts."""
 
-    def __init__(self, port, live=False):
+    def __init__(self, port, live=None):
         super().__init__(daemon=True)
         self.port, self.conn, self.rows, self.error, self.live = port, None, 0, None, live
         self.ready = threading.Event()
 
     def run(self):
-        path = "/live?every_ms=10&sql=" + urllib.parse.quote(LIVE) if self.live else f"/watch/{TABLE}"
+        path = "/live?every_ms=10&sql=" + urllib.parse.quote(self.live) if self.live else f"/watch/{TABLE}"
         try:
             self.conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=None)  # (a follow idles as long as it likes)
             self.conn.request("GET", path)
@@ -112,7 +114,7 @@ def stop_node(p, secs=120):
             p.wait()
 
 
-def measure(port, pid, followers, live=False):
+def measure(port, pid, followers, live=None):
     """One N: the node (`pid`) is up with `followers` open. Returns the figures for it."""
     fs = [Follower(port, live) for _ in range(followers)]
     for f in fs:
@@ -158,7 +160,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--port", type=int, default=28611)
     ap.add_argument("--followers", default="0,1,100,1000", help="comma-separated follower counts")
-    ap.add_argument("--door", choices=["watch", "live"], default="watch", help="followers of the table (/watch) or live screens of one aggregate over it (/live)")
+    ap.add_argument("--door", choices=["watch", "live", "live-own"], default="watch", help="followers of the table (/watch), live screens of one aggregate over it (/live), or live screens that each run it (live-own)")
     ap.add_argument("--json", help="also write the results to this file")
     a = ap.parse_args()
     if a.port >= 32768:
@@ -180,7 +182,7 @@ def main():
             call(a.port, "POST", f"/tables/{TABLE}", json.dumps([["id", "Int64"], ["s", "Utf8"]]).encode())
             for i in range(SEEDED):
                 call(a.port, "POST", "/sql", f"INSERT INTO {TABLE} VALUES ({i}, 'seed')".encode())
-            results.append(measure(a.port, NODE[0].pid, n, a.door == "live"))
+            results.append(measure(a.port, NODE[0].pid, n, {"live": LIVE, "live-own": LIVE_OWN}.get(a.door)))
             stop_node(NODE[0])
             NODE.clear()
     except KeyboardInterrupt:
