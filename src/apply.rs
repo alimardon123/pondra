@@ -93,6 +93,8 @@ pub struct Ask {
     pub run: Option<String>, // a link to the CI run that sent it
     #[serde(default)]
     pub change: Option<String>, // a change reference: a pull request or ticket
+    #[serde(default)]
+    pub reason: Option<String>, // why, in the caller's words: an emergency's (E10)
 }
 
 #[derive(Deserialize, Default)]
@@ -725,6 +727,9 @@ pub struct Record {
     /// The change reference, a pull request or ticket (`Ask.change`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<String>,
+    /// Why, in the caller's words: an emergency apply's reason (`Ask.reason`, E10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Who approved the plan and when: set by the approval step, None until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<Value>,
@@ -1215,7 +1220,7 @@ pub(crate) fn admin_for(who: &Who, applier: bool) -> Option<crate::auth::Princip
 /// The claim, the apply's statements (`statements`), and its record's end (`making`'s span).
 async fn claim_to_record(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: Who) -> Result<Record> {
     let by = &who.asker();
-    let mut record = Record { project: p.name.clone(), env: ask.env.clone(), commit: ask.commit.clone(), who: caller(who.clone()), started_ms: crate::log::now_ms(), status: "running".into(), new: plan.new, plan: ask.plan.clone(), kind: ask.kind.clone(), tag: ask.tag.clone(), run: ask.run.clone(), change: ask.change.clone(), ..Default::default() };
+    let mut record = Record { project: p.name.clone(), env: ask.env.clone(), commit: ask.commit.clone(), who: caller(who.clone()), started_ms: crate::log::now_ms(), status: "running".into(), new: plan.new, plan: ask.plan.clone(), kind: ask.kind.clone(), tag: ask.tag.clone(), run: ask.run.clone(), change: ask.change.clone(), reason: ask.reason.clone(), ..Default::default() };
     let claimed = crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Apply { claim: true, after: plan.after, record: json(&record) }]), None, false, by).await?;
     // (the leader's answer keeps `keep`'s old key, "deploy": see there)
     record.n = claimed["deploy"].as_u64().context("an apply number")?;
@@ -1682,10 +1687,11 @@ mod tests {
         let old: Record = serde_json::from_value(j!({"n": 1, "project": "sales", "who": "ann", "started_ms": 0, "status": "ok"})).unwrap();
         assert!(old.plan.is_none() && old.change.is_none() && old.approval.is_none());
         assert!(serde_json::to_value(&old).unwrap().get("plan").is_none(), "an unset field is not written");
-        let r = Record { plan: Some("p1".into()), kind: Some("hotfix".into()), tag: Some("v1.2".into()), run: Some("https://ci.example/1".into()), change: Some("PR 7".into()), ..old.clone() };
+        let r = Record { plan: Some("p1".into()), kind: Some("hotfix".into()), tag: Some("v1.2".into()), run: Some("https://ci.example/1".into()), change: Some("PR 7".into()), reason: Some("prod is down".into()), ..old.clone() };
         let back: Record = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
         assert_eq!((back.plan.as_deref(), back.kind.as_deref(), back.tag.as_deref()), (Some("p1"), Some("hotfix"), Some("v1.2")));
         assert_eq!((back.run.as_deref(), back.change.as_deref()), (Some("https://ci.example/1"), Some("PR 7")));
+        assert_eq!(back.reason.as_deref(), Some("prod is down"), "an emergency's reason (E10)");
     }
 
     async fn topic_fed() {
