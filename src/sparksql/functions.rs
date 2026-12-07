@@ -266,6 +266,9 @@ impl ScalarUDFImpl for IntArg {
     fn name(&self) -> &str {
         self.inner.name()
     }
+    fn aliases(&self) -> &[String] {
+        self.inner.aliases() // (each name the function was reached by is this one's: `dateadd` too, so a session built again keeps it)
+    }
     fn signature(&self) -> &Signature {
         &self.signature
     }
