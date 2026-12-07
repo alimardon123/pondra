@@ -126,6 +126,15 @@ pub async fn shown(lake: &Lake, ctx: &SessionContext, upto: Option<u64>, scope: 
         ids.push(v.fill.as_ref().map_or(String::new(), |f| f.id.clone())); // (a view made before fills had ids: its rows by its name, as they are kept)
         since.push(now.saturating_sub(i64::try_from(secs).unwrap_or(i64::MAX).saturating_mul(1_000_000)));
     }
+    // (a table's rows its checks left out, under its name and its own id, `views::table_checked`: shown for its retention, as a
+    // view's, whatever its checks are now; a table made again under the name has none of the earlier one's)
+    for (key, m) in lake.cat.scan::<crate::store::TableMeta>("t/", "t0").await? {
+        let name = &key[2..];
+        let Some(id) = m.marks.as_ref().filter(|_| !crate::sys::hidden(name) && (scope.whole() || scope.reads_all(name))) else { continue };
+        objects.push(name.to_string());
+        ids.push(id.clone());
+        since.push(now.saturating_sub(i64::try_from(held(Some(&m))).unwrap_or(i64::MAX).saturating_mul(1_000_000)));
+    }
     let ts = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
     let schema = Arc::new(Schema::new(vec![Field::new("object", DataType::Utf8, false), Field::new(VIEW, DataType::Utf8, false), Field::new("since", ts, false)]));
     let kept = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(objects)), Arc::new(StringArray::from(ids)), Arc::new(TimestampMicrosecondArray::from(since).with_timezone("UTC"))])?;

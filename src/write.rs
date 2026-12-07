@@ -59,6 +59,8 @@ enum TableSpec {
         properties: Option<BTreeMap<String, String>>, // other engines' (`write.delete.mode`, say): published for them
         #[serde(default)]
         checks: Vec<(String, String)>, // CHECK constraints: (name, condition), made with the table
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        expect: Vec<crate::rules::Expect>, // the checks that keep (EXPECT) or leave out (ON VIOLATION DROP ROW) a row: a new table's (`rules::expected`)
         #[serde(default)]
         retention: Option<String>, // how long its past is kept: '7 days' (ADR-043)
         #[serde(default)]
@@ -138,10 +140,11 @@ pub(crate) enum Def {
 pub(crate) fn deferrable(spec: &str) -> Result<bool> {
     Ok(match serde_json::from_str::<TableSpec>(spec)? {
         TableSpec::Columns(_) => default_publish().is_empty(),
-        TableSpec::Full { key, identity, constraints, partition_by, publish, file_format, shown, .. } => {
+        TableSpec::Full { key, identity, constraints, expect, partition_by, publish, file_format, shown, .. } => {
             key.is_empty()
                 && identity.is_empty()
                 && constraints.is_empty()
+                && expect.is_empty() // (made at once with the tables its checks' findings go to: a transaction stages it, `made_as`)
                 && partition_by.as_deref().is_none_or(str::is_empty)
                 && publish.unwrap_or_else(default_publish).is_empty()
                 && file_format.is_none_or(|f| f.is_empty() || f.eq_ignore_ascii_case("parquet"))
@@ -179,9 +182,9 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
     let owner = crate::sys::staged_for(name.as_str()).unwrap_or(name.as_str()); // (a staged table takes its folder and sequences' names from the table it replaces)
     ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(name)).await?.is_none(), "{name} is a view");
     let mut kept: (Vec<(String, Vec<u8>)>, Vec<String>) = Default::default(); // (what reads it by position, kept reading it as it did: `shown_as_stored`)
-    let (columns, key, merge, publish, cluster, ttl, partition, order, not_null, mut defaults, properties, checks, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off) = match serde_json::from_str(spec)? {
-        TableSpec::Columns(c) => (c, vec![], BTreeMap::new(), None, None, None, None, None, vec![], BTreeMap::new(), None, vec![], None, BTreeMap::new(), vec![], BTreeMap::new(), BTreeMap::new(), None, None, None, vec![]),
-        TableSpec::Full { columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off } => (columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off),
+    let (columns, key, merge, publish, cluster, ttl, partition, order, not_null, mut defaults, properties, checks, mut expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off) = match serde_json::from_str(spec)? {
+        TableSpec::Columns(c) => (c, vec![], BTreeMap::new(), None, None, None, None, None, vec![], BTreeMap::new(), None, vec![], vec![], None, BTreeMap::new(), vec![], BTreeMap::new(), BTreeMap::new(), None, None, None, vec![]),
+        TableSpec::Full { columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off } => (columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off),
     };
     // (what the definition gets wrong is the statement's: 42P16 when it says no code of its own)
     let (retention, columns, ttl, file_format) = async {
@@ -233,17 +236,21 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
         }
         crate::rules::create::identity_types(&columns, &identity)?;
         crate::defaults::definition(&columns, &defaults, &checks).await?; // (a DEFAULT, a CHECK: as a temporary table's are)
+        crate::rules::create::rules_of(name, &columns, &checks, &constraints, &mut expect)?; // (its checks that keep or leave out a row: the one place they are checked)
         Ok((retention, columns, ttl, file_format))
     }
     .await
     .map_err(definition)?;
-    let plain = identity.is_empty() && key.is_empty() && constraints.is_empty() && partition.as_ref().is_none_or(|p| p.is_empty()); // (`defer`'s)
+    let plain = identity.is_empty() && key.is_empty() && constraints.is_empty() && expect.is_empty() && partition.as_ref().is_none_or(|p| p.is_empty()); // (`defer`'s)
     // (a key's columns are NOT NULL too: a row with no key has nothing to be found by)
     let not_null: Vec<String> = columns.iter().map(|(c, _)| c).filter(|c| crate::rules::create::required(c.as_str(), &not_null, &key, &identity)).cloned().collect();
     let mut defaulted = publish.is_none(); // (a new table published as the node's --publish says)
     let file_format = file_format.map(crate::file_formats::recorded); // (its entry's: none for Parquet)
     if file_format.as_ref().is_some_and(|f| !f.is_empty()) {
         crate::format::require(lake, crate::format::FORMATS, "a table's files in another format than Parquet").await?;
+    }
+    if !expect.is_empty() {
+        crate::format::require(lake, crate::format::RULES, "a table's EXPECT or ON VIOLATION DROP ROW checks").await?; // (an older node would write past them)
     }
     let there = match dropped {
         true => None,
@@ -283,7 +290,7 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
                 i.sequence = crate::seq::owned(lake, owner, c, [vec![crate::seq::Opt::As(as_type.into())], i.declared.clone()].concat()).await?;
                 defaults.insert(c.clone(), crate::rules::create::identity_default(&i.sequence));
             }
-            { let mut entry = TableMeta::made(crate::store::Made { columns, not_null, defaults, identity, enums, sql_types, ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = publish.unwrap_or_else(default_publish); entry.cluster = cluster.unwrap_or_default(); entry.ttl = ttl; entry.partition = partition.filter(|p| !p.is_empty()); entry.order = order; entry.checks = checks; entry.constraints = constraints; entry.folder = folder; entry.tiered = lake.visible(); entry.made = Some((lake.visible(), crate::log::now_ms())); entry.marks = Some(crate::log::new_marks()); entry.made_by = made_by; entry.ids = true; entry.struct_ids = true; entry.properties = properties.unwrap_or_default(); entry.retention_secs = retention; entry.file_format = file_format.unwrap_or_default(); entry.past_from = crate::tier::past_from_making(lake, &entry).await; entry }
+            { let mut entry = TableMeta::made(crate::store::Made { columns, not_null, defaults, identity, enums, sql_types, ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = publish.unwrap_or_else(default_publish); entry.cluster = cluster.unwrap_or_default(); entry.ttl = ttl; entry.partition = partition.filter(|p| !p.is_empty()); entry.order = order; entry.checks = checks; entry.expect = expect; entry.constraints = constraints; entry.folder = folder; entry.tiered = lake.visible(); entry.made = Some((lake.visible(), crate::log::now_ms())); entry.marks = Some(crate::log::new_marks()); entry.made_by = made_by; entry.ids = true; entry.struct_ids = true; entry.properties = properties.unwrap_or_default(); entry.retention_secs = retention; entry.file_format = file_format.unwrap_or_default(); entry.past_from = crate::tier::past_from_making(lake, &entry).await; entry }
         }
         Some(mut m) => {
             // (a CREATE TABLE … AS SELECT's definition is sent again only under the job that made the table: the same
@@ -399,6 +406,9 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
     let (mut puts, readers) = kept;
     if defer && fresh && plain && meta.publish.is_empty() && puts.is_empty() && readers.is_empty() {
         return Ok(Def::Later(name.clone(), Box::new(meta), out)); // (written with its files: `in_one_commit`)
+    }
+    if fresh {
+        puts.extend(crate::views::checked_tables(lake, &meta.expect, meta.retention_secs).await?); // (where its checks' findings go: made with it)
     }
     puts.push((table_key(name), json(&meta)));
     lake.cat.commit(puts, &[]).await?;
@@ -751,6 +761,31 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             None => Stmt::Invalid(format!("{e:#}")),
         }),
     }
+    // CREATE TABLE t (…, EXPECT (…), CHECK (…) ON VIOLATION DROP ROW) and ALTER TABLE t ADD …: a table's checks that keep or
+    // leave out a row (step 9 Q1a), which the parser doesn't take: carried on the parsed statement (`rules::create::carry`)
+    use crate::rules::create::Listed;
+    match crate::rules::create::listed(sql) {
+        Ok(Some(Listed::Text(rest, expect))) => {
+            return Some(match parse(&rest) {
+                Some(Stmt::Create(mut c)) => {
+                    crate::rules::create::carry(&mut c, &expect);
+                    Stmt::Create(c)
+                }
+                Some(other) if expect.is_empty() => other, // (ALTER TABLE … ADD CHECK (…) ON VIOLATION FAIL: a plain CHECK)
+                Some(refused @ (Stmt::Invalid(_) | Stmt::Refused(..))) => refused,
+                _ => Stmt::Invalid("a table's EXPECT (…) and CHECK (…) ON VIOLATION DROP ROW are written in its CREATE TABLE t (…) list, or added by ALTER TABLE t ADD".into()), // (never dropped unread)
+            });
+        }
+        Ok(Some(Listed::Add { table, rule })) => {
+            let named = Parser::new(&datafusion::sql::sqlparser::dialect::GenericDialect {}).try_with_sql(&table).and_then(|mut p| p.parse_object_name(false));
+            return Some(match named {
+                Ok(name) => Stmt::Ddl(vec![Ddl::Constraint { table: object(&name), change: crate::constraints::Change::AddRule(rule) }]),
+                Err(e) => Stmt::Invalid(format!("ALTER TABLE {table}: {e}")),
+            });
+        }
+        Ok(None) => {}
+        Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
+    }
     if head == "undrop" {
         return Some(undrop(first_word(sql)));
     }
@@ -795,6 +830,8 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Statement::CreateTable(c) if c.location.is_some() || c.file_format.is_some() || c.hive_formats.as_ref().is_some_and(|h| h.location.is_some() || h.storage.is_some() || h.row_format.is_some() || h.serde_properties.is_some()) => {
             Stmt::Refused("0A000", "CREATE TABLE … LOCATION / STORED AS: a lake's tables keep their files in the lake; files elsewhere are CREATE EXTERNAL TABLE t … STORED AS PARQUET LOCATION '…' (a view of them), and a Delta or Iceberg table elsewhere is ATTACH 'url' AS name (TYPE delta | iceberg)".into())
         }
+        // (the checks a table's words give ride on its options, `rules::create::carry`: never the statement's own)
+        Statement::CreateTable(c) if crate::rules::create::carries(&c) => Stmt::Invalid(format!("CREATE TABLE … WITH ({} = …): a table's checks are written in its list: EXPECT (…), CHECK (…) ON VIOLATION DROP ROW", crate::rules::create::CARRIED)),
         Statement::CreateTable(c) => Stmt::Create(Box::new(c)),
         // What a write may say that Pondra doesn't do is refused by name, never read and dropped:
         // INSERT OVERWRITE appended, and RETURNING answered no rows.
@@ -1100,10 +1137,14 @@ async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &cr
     }
     // (what the statement declares, read from its AST alone: `rules/create.rs`, refused in the order a node always has)
     let d = crate::rules::create::declared(c)?;
+    if !d.expect.is_empty() && !c.temporary {
+        // (asked here too: a leader from before would take the definition without them, and its writes past them)
+        crate::format::require(from, crate::format::RULES, "a table's EXPECT or ON VIOLATION DROP ROW checks").await?;
+    }
     if d.keyed() && !columns.iter().any(|(c, _)| c == "_deleted") {
         columns.push(("_deleted".into(), "Boolean".into())); // (so DELETE works; writes leave it out)
     }
-    let spec = j!({"columns": columns, "key": d.key, "merge": d.merge, "publish": d.list("publish"), "cluster_by": d.list("cluster_by"), "ttl": d.options.get("ttl"), "partition_by": d.options.get("partition_by"), "order_by": d.options.get("order_by"), "not_null": d.not_null, "defaults": d.defaults, "checks": d.checks, "retention": d.options.get("retention"), "file_format": d.options.get("file_format"), "identity": d.identity, "constraints": d.constraints, "enums": enums, "sql_types": sql_types});
+    let spec = j!({"columns": columns, "key": d.key, "merge": d.merge, "publish": d.list("publish"), "cluster_by": d.list("cluster_by"), "ttl": d.options.get("ttl"), "partition_by": d.options.get("partition_by"), "order_by": d.options.get("order_by"), "not_null": d.not_null, "defaults": d.defaults, "checks": d.checks, "expect": d.expect, "retention": d.options.get("retention"), "file_format": d.options.get("file_format"), "identity": d.identity, "constraints": d.constraints, "enums": enums, "sql_types": sql_types});
     Ok((spec.to_string(), planned))
 }
 
@@ -1688,6 +1729,107 @@ pub struct Files {
     /// An INSERT without a column list: the order its node put the values by (`log::placed_for`), which `record` checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     placed: Option<u64>,
+    /// What the table's checks that keep or leave out a row did with its rows (`shaped_stream`), committed with its files.
+    #[serde(default, skip_serializing_if = "Checked::is_empty")]
+    checked: Checked,
+}
+
+/// The rows a bulk write wrote into the table's folder (`write_rows_as`): their columns, stored names and types; their files;
+/// and what the table's checks that keep or leave out a row did with them, which the leader commits with the files.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Written {
+    pub columns: Vec<(String, String)>,
+    pub files: Vec<DataFile>,
+    #[serde(default, skip_serializing_if = "Checked::is_empty")]
+    pub checked: Checked,
+}
+
+/// What a bulk write's checks that keep or leave out a row did (`shaped_stream`): the ids of the checks its rows went through
+/// (every one the table had as they were written, so the leader can tell they still are its checks: `Files::commits`), and what
+/// they found. Plain data, so a member's share sends it to its coordinator, and a node to its leader.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Checked {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    applied: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    found: Option<crate::rules::Found>,
+}
+
+impl Checked {
+    fn is_empty(&self) -> bool { self.applied.is_empty() && self.found.is_none() }
+
+    /// The checks of several shares of one write (`spmd::gathered`): each share went through the same checks (else refused, as
+    /// shares with different columns are), and what they found together.
+    pub fn joined(all: Vec<Checked>) -> Result<Checked> {
+        let mut all = all.into_iter();
+        let Some(first) = all.next() else { return Ok(Checked::default()) };
+        let mut found = first.found.as_ref().map(|f| f.expected()).transpose()?.unwrap_or_default();
+        let mut bytes = found.dropped.as_ref().map_or(0, |(b, _)| b.get_array_memory_size());
+        for c in all {
+            ensure!(c.applied == first.applied, "nodes wrote with different checks: the table's changed while they wrote; run it again");
+            if let Some(f) = c.found {
+                let more = f.expected()?;
+                bytes += more.dropped.as_ref().map_or(0, |(b, _)| b.get_array_memory_size());
+                kept_out(bytes)?;
+                found.add(more)?;
+            }
+        }
+        Ok(Checked { found: (!found.is_empty()).then(|| crate::rules::Found::of(found)).transpose()?, applied: first.applied })
+    }
+}
+
+/// The most rows left out by a table's checks one bulk write keeps (`Sink`), as their bytes: a write past it is refused, as a
+/// staged file past 64 MB is, so they never take more memory than that on their way to their commit.
+const KEPT_OUT_BYTES: usize = 64 << 20;
+
+fn kept_out(bytes: usize) -> Result<()> {
+    match bytes > KEPT_OUT_BYTES {
+        true => Err(crate::codes::coded("54000", "a bulk write keeps 64 MB of the rows its table's checks leave out: write the rows in parts, or fix them")),
+        false => Ok(()),
+    }
+}
+
+/// What a bulk write's batches found, summed as each is shaped (`shaped_stream`), for one try of it: `frugally`'s second try
+/// makes its own, so it starts again.
+#[derive(Default)]
+struct Sink(std::sync::Mutex<Kept>);
+
+/// `Sink`'s findings so far: each check's count (`counts`), and the rows left out (`rows`, up to `KEPT_OUT_BYTES` of them),
+/// each with the check that left it out (`why`).
+#[derive(Default)]
+struct Kept {
+    counts: crate::rules::Expected,
+    rows: Vec<RecordBatch>,
+    why: Vec<crate::rules::Expect>,
+    bytes: usize,
+}
+
+impl Sink {
+    /// A batch's findings: counts summed by check, its rows left out kept for the end.
+    fn add(&self, e: crate::rules::Expected) -> Result<()> {
+        if e.is_empty() {
+            return Ok(());
+        }
+        let mut kept = self.0.lock().unwrap();
+        if let Some((b, why)) = e.dropped {
+            kept.bytes += b.get_array_memory_size();
+            kept_out(kept.bytes)?;
+            kept.rows.push(b);
+            kept.why.extend(why);
+        }
+        kept.counts.add(crate::rules::Expected { counts: e.counts, dropped: None })
+    }
+
+    /// What every batch found, with the ids of the checks the rows went through (`applied`).
+    fn checked(&self, applied: Vec<String>) -> Result<Checked> {
+        let Kept { mut counts, rows, why, .. } = std::mem::take(&mut *self.0.lock().unwrap());
+        if let Some(first) = rows.first() {
+            let schema = first.schema();
+            let rows = rows.iter().map(|b| crate::rules::fit::conform(b, &schema)).collect::<Result<Vec<_>>>()?;
+            counts.dropped = Some((concat_batches(&schema, &rows)?, why));
+        }
+        Ok(Checked { applied, found: (!counts.is_empty()).then(|| crate::rules::Found::of(counts)).transpose()? })
+    }
 }
 
 impl Files {
@@ -1697,9 +1839,21 @@ impl Files {
     /// Where its files are.
     pub fn paths(&self) -> Vec<String> { self.files.iter().map(|f| f.path.clone()).collect() }
 
+    /// What its rows' checks found, as the rows of `pondra$expectations` and `pondra$rejects` that commit with its files, in one
+    /// commit (`adopt::FileCommit::also`), made as a row write's are (`views::table_checked`, the job its run). Refused (40001)
+    /// when `meta`, the table now, has other checks than the ones its rows went through: one added, dropped or made again while
+    /// they were written.
+    pub(crate) fn findings(&self, meta: &TableMeta) -> Result<Vec<(String, RecordBatch)>> {
+        if !self.checked.applied.iter().eq(meta.expect.iter().map(|e| &e.id)) {
+            return Err(crate::codes::coded("40001", format!("could not serialize the INSERT into {}: its checks changed while its rows were written. Run it again", self.table)));
+        }
+        let found = self.checked.found.as_ref().map(|f| f.expected()).transpose()?.unwrap_or_default();
+        crate::views::table_checked(meta, &self.table, &format!("job:{}", self.job), &found)
+    }
+
     /// The files an INSERT wrote without rows (`keep_load`: a Parquet file's copy), as `write_rows` would have given them.
     pub(crate) fn new(table: &str, job: &str, columns: Vec<(String, String)>, files: Vec<DataFile>) -> Self {
-        Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table) }
+        Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table), checked: Checked::default() }
     }
 }
 
@@ -1717,7 +1871,7 @@ pub async fn write_files_as(lake: &Lake, ctx: &SessionContext, table: &str, meta
         return Ok(None);
     }
     // (out of memory, once more frugally: the first try's files are never recorded, and the orphan sweep takes them)
-    let (columns, files) = crate::query::frugally(&lake.node, ctx, |ctx| {
+    let Written { columns, files, checked } = crate::query::frugally(&lake.node, ctx, |ctx| {
         let meta = meta.clone();
         async move {
             in_order(&ctx);
@@ -1728,7 +1882,7 @@ pub async fn write_files_as(lake: &Lake, ctx: &SessionContext, table: &str, meta
             }
         }
     }).await?;
-    Ok(Some(Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table) }))
+    Ok(Some(Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table), checked }))
 }
 
 /// Whether the leader has recorded this INSERT's files already.
@@ -1749,13 +1903,13 @@ pub fn in_order(ctx: &SessionContext) { ctx.state_ref().write().config_mut().opt
 /// (`rules::shape`, `shaped_stream`): the columns the query leaves out at the end take their DEFAULT, the values it gives
 /// are cast to their columns' types as INSERT casts them, and the table's held forms, NOT NULLs and CHECKs meet each row
 /// under SQL's names. So a bulk INSERT, COPY INTO and a member's share refuse what INSERT refuses, in its words.
-pub async fn write_rows(lake: &Lake, ctx: &SessionContext, table: &str, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> Result<(Vec<(String, String)>, Vec<DataFile>)> {
+pub async fn write_rows(lake: &Lake, ctx: &SessionContext, table: &str, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> Result<Written> {
     let meta = lake.cat.meta(&table_key(table)).await?; // (as parsed once a version: `rules` is the memo)
     write_rows_as(lake, ctx, table, meta, df, stamp).await
 }
 
 /// `write_rows` into the table as `meta` has it: the lake's entry, or a CREATE TABLE … AS's not written yet (`in_one_commit`).
-pub async fn write_rows_as(lake: &Lake, ctx: &SessionContext, table: &str, meta: Option<Arc<TableMeta>>, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> Result<(Vec<(String, String)>, Vec<DataFile>)> {
+pub async fn write_rows_as(lake: &Lake, ctx: &SessionContext, table: &str, meta: Option<Arc<TableMeta>>, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> Result<Written> {
     use datafusion::arrow::datatypes::DataType;
     use datafusion::prelude::{cast as cast_to, Expr};
     let given = df.schema().columns(); // (the table's first columns, by position: the others are left out)
@@ -1784,8 +1938,9 @@ pub async fn write_rows_as(lake: &Lake, ctx: &SessionContext, table: &str, meta:
     };
     let (partition, spec, key) = meta.as_ref().map(|m| (m.partition.clone(), m.spec, m.key.clone())).unwrap_or_default(); // (a keyed table's: a view's filling written by every node, `views::spread`)
     let next = Arc::new(std::sync::atomic::AtomicU64::new(0)); // (the streams share one block of ids)
+    let sink = Arc::new(Sink::default()); // (this try's: a second makes its own)
     let streams = df.execute_stream_partitioned().await?.into_iter().map(|rows| match &rules {
-        Some((t, names)) => shaped_stream(lake.arc(), t.clone(), table, names.clone(), at, rows),
+        Some((t, names)) => shaped_stream(lake.arc(), t.clone(), table, names.clone(), at, rows, sink.clone()),
         None => refusals(rows),
     }).map(|rows| match stamp {
         Some(reserved) => crate::sys::stamp_stream(rows, next.clone(), reserved),
@@ -1794,14 +1949,16 @@ pub async fn write_rows_as(lake: &Lake, ctx: &SessionContext, table: &str, meta:
     // (files of up to 4M rows, as a merge writes them: `maintain` leaves them alone)
     let mut files = crate::tier::write_streams_as(lake, table, meta.as_deref(), streams.collect::<Result<Vec<_>>>()?, 4_000_000, &key, partition.as_deref()).await?; // (the entry given)
     files.iter_mut().for_each(|f| f.spec = spec); // (split by the spec read with the table: `TableMeta::spec_of`)
-    Ok((columns, files))
+    let applied = rules.as_ref().map(|(t, _)| t.expect.iter().map(|e| e.id.clone()).collect()).unwrap_or_default();
+    Ok(Written { columns, files, checked: sink.checked(applied)? })
 }
 
 /// A bulk write's rows, each batch shaped for `t` (`rules::shape`) as rows whose columns are `names`, the table's first ones
 /// (the others left out, so those with a DEFAULT take it, worked out with `now()` at `at`), then put under the stored names
 /// the files hold (ADR-022). A value the query's reader refuses as its column's type (`read_csv`'s `types`) gets the words a
 /// cast's refusal gets (`refusals`).
-fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, names: Arc<[String]>, at: Option<chrono::DateTime<chrono::Utc>>, rows: datafusion::execution::SendableRecordBatchStream) -> datafusion::execution::SendableRecordBatchStream {
+/// What the table's checks that keep or leave out a row find goes into `sink`, for the write's commit.
+fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, names: Arc<[String]>, at: Option<chrono::DateTime<chrono::Utc>>, rows: datafusion::execution::SendableRecordBatchStream, sink: Arc<Sink>) -> datafusion::execution::SendableRecordBatchStream {
     use futures::StreamExt;
     let stored: Vec<_> = t.schema.fields().iter().map(|f| match t.column(f.name()) {
         Some(c) => Arc::new(f.as_ref().clone().with_name(&c.stored)), // (by lookup, each at once: `b` stored as `a` while `a` is `a~2`)
@@ -1810,12 +1967,12 @@ fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, name
     let out = Arc::new(datafusion::arrow::datatypes::Schema::new(stored));
     let (schema, table) = (out.clone(), table.to_string());
     let shaped = refusals(rows).then(move |b| {
-        let (lake, t, table, names, out) = (lake.clone(), t.clone(), table.clone(), names.clone(), out.clone());
+        let (lake, t, table, names, out, sink) = (lake.clone(), t.clone(), table.clone(), names.clone(), out.clone(), sink.clone());
         async move {
             let rows = crate::rules::Rows::Named(b?, t.left_out(&names));
             let shaped = crate::rules::shape(&t, &table, rows, crate::rules::How::Load, &crate::defaults::Node::at(&lake, at)).await.map_err(refused)?;
             let (rows, found) = shaped.into_parts();
-            found.unreached(&table).map_err(refused)?; // (a bulk write's findings: step 9 Q1a-2)
+            sink.add(found).map_err(refused)?;
             Ok(RecordBatch::try_new(out, rows.columns().to_vec())?)
         }
     });
@@ -1881,7 +2038,8 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
     }
     ensure!(f.placed.is_none_or(|placed| meta.places(placed)), crate::log::moved(&f.table)); // (a move the node hadn't seen: `log::placed_for`)
     let rows: u64 = f.files.iter().map(|f| f.rows).sum();
-    let commit = crate::adopt::FileCommit { table: f.table.clone(), job: f.job.clone(), added: f.files, new: Some(new), ..Default::default() };
+    let also = f.findings(&meta)?;
+    let commit = crate::adopt::FileCommit { table: f.table.clone(), job: f.job.clone(), added: f.files, new: Some(new), also, ..Default::default() };
     Ok(match crate::adopt::file(lake, seq, &[commit]).await? {
         Some(_) => j!({"rows": rows}),
         None => j!({"duplicate": true}),
@@ -2035,7 +2193,8 @@ fn writes_alone(app: &crate::app::App, query: &str) -> bool {
 /// one), partitions or publishing (nor does the node publish its new tables)?
 fn plain(c: &ast::CreateTable) -> bool {
     let Ok(d) = crate::rules::create::declared(c) else { return false }; // (refused when the table is defined)
-    d.key.is_empty() && d.identity.is_empty() && d.constraints.is_empty() && !d.options.contains_key("partition_by") && d.list("publish").is_none_or(|p| p.is_empty()) && default_publish().is_empty()
+    // (a table with checks that keep or leave out a row is made, then filled: its rows meet them as an INSERT's, Q1a-2b)
+    d.key.is_empty() && d.identity.is_empty() && d.constraints.is_empty() && d.expect.is_empty() && !d.options.contains_key("partition_by") && d.list("publish").is_none_or(|p| p.is_empty()) && default_publish().is_empty()
 }
 
 /// Can a transaction keep `c`, a CREATE TABLE … AS or one `table_def` can't defer, until COMMIT, made under a hidden name
@@ -2819,7 +2978,7 @@ async fn everywhere(app: &crate::app::App, table: &str, query: &str, job: &str, 
         return Ok(Some(None));
     }
     match crate::spmd::insert(&app.lake, &crate::spmd::Over::of(&*app.members), app.members.me(), &query, table, stamp.map(|r| (r, to)), None, scope).await {
-        Ok(Some((columns, files))) => Ok(Some(Some(Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table) }))),
+        Ok(Some(Written { columns, files, checked })) => Ok(Some(Some(Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table), checked }))),
         Ok(None) => Ok(None),
         Err(e) => {
             eprintln!("INSERT into {table} across the nodes failed, writing it from here: {e:#}");
@@ -3066,6 +3225,7 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
     for mut d in ddls {
         crate::attach_at::into(lake, &d).await?; // (`DROP TABLE nov1.t`, a database at a moment's: 25006, not "no table")
         crate::branch::door(lake, &mut d, by).await?;
+        crate::constraints::named_here(lake, &mut d).await?; // (a plain CHECK given no name: an AddCheck any leader reads)
         out = match &d {
             crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => crate::backup::statement(lake, lock, d.clone(), &by.scope).await?,
             crate::ddl::Ddl::FetchExtension { .. } => crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope).await?,
@@ -3076,9 +3236,29 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
             },
         };
         app.settle(&d).await?;
+        breaking(lake, &mut out, &by.scope).await?;
         told(&out);
     }
     Ok(out)
+}
+
+/// An added check that keeps or leaves out a row (`constraints::added_rule`'s `breaking`): how many rows already there break
+/// it, said in a notice to a caller who reads the whole table, counted here, outside the lake's lock. They stay; the table's
+/// checks count the rows written from now on (`pondra.checks`).
+async fn breaking(lake: &Lake, out: &mut Value, scope: &crate::rights::Scope) -> Result<()> {
+    let (Some(cond), Some(table)) = (out["breaking"].as_str(), out["table"].as_str()) else { return Ok(()) };
+    let (table, constraint) = (table.to_string(), out["constraint"].as_str().unwrap_or_default().to_string());
+    if !(scope.whole() || scope.reads_all(&table)) {
+        return Ok(());
+    }
+    let sql = format!("SELECT count(*) AS n FROM {} WHERE {cond}", sql_name(&table));
+    let found = crate::engine::sql(&crate::constraints::every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await?;
+    let n = found.first().and_then(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().map(|a| a.value(0))).unwrap_or(0);
+    if n > 0 {
+        let rows = if n == 1 { "row" } else { "rows" };
+        out["notice"] = j!(format!("constraint \"{constraint}\" of relation \"{table}\": {n} {rows} already there break it; they stay, and the rows written from now on are checked"));
+    }
+    Ok(())
 }
 
 /// One request of a statement, sent as `by_inbox` describes: to the lake it writes (an attached lake's leader, if the name is

@@ -1,0 +1,226 @@
+# Texts of floats, intervals and timestamps, as Postgres 16 and DuckDB 2.0 write and read them (checked 2026-12-06).
+
+# A float's exponent has a sign and two digits, in both bases (Arrow wrote 1e20 and 1e-7)
+query T
+SELECT CAST(CAST(1e20 AS DOUBLE) AS VARCHAR)
+----
+1e+20
+
+query T
+SELECT CAST(CAST(1e-7 AS DOUBLE) AS VARCHAR)
+----
+1e-07
+
+query T
+SELECT CAST(CAST(123456789012345678 AS DOUBLE) AS VARCHAR)
+----
+1.2345678901234568e+17
+
+query T
+SELECT CAST(CAST(1e20 AS REAL) AS VARCHAR)
+----
+1e+20
+
+query T
+SELECT CAST(CAST(0.1 AS DOUBLE) AS VARCHAR)
+----
+0.1
+
+query T
+SELECT CAST([CAST(1e20 AS DOUBLE), CAST(1.5 AS DOUBLE)] AS VARCHAR)
+----
+[1e+20, 1.5]
+
+# A float's infinities and NaN are Postgres's text (DuckDB writes inf, -inf and nan, as a list's text here does)
+query TTT
+SELECT CAST(CAST('inf' AS DOUBLE) AS VARCHAR), CAST(CAST('-inf' AS DOUBLE) AS VARCHAR), CAST(CAST('nan' AS DOUBLE) AS VARCHAR)
+----
+Infinity -Infinity NaN
+
+query T
+SELECT CAST(CAST('inf' AS REAL) AS VARCHAR)
+----
+Infinity
+
+query T
+SELECT CAST([CAST('inf' AS DOUBLE), CAST('nan' AS DOUBLE), CAST(1e20 AS DOUBLE)] AS VARCHAR)
+----
+[inf, nan, 1e+20]
+
+# An interval's text is Postgres's (DuckDB writes `months` and `-1 day`; Arrow wrote `1 days 2 hours`)
+query T
+SELECT CAST(INTERVAL '1 day 2 hours' AS VARCHAR)
+----
+1 day 02:00:00
+
+query T
+SELECT CAST(INTERVAL '1 year 2 months 3 days 04:05:06.5' AS VARCHAR)
+----
+1 year 2 mons 3 days 04:05:06.5
+
+query T
+SELECT CAST(INTERVAL '-1 day' AS VARCHAR)
+----
+-1 days
+
+query T
+SELECT CAST(INTERVAL '90 minutes' AS VARCHAR)
+----
+01:30:00
+
+query T
+SELECT CAST(INTERVAL '0 seconds' AS VARCHAR)
+----
+00:00:00
+
+query T
+SELECT CAST(INTERVAL '-1 day 1 hour' AS VARCHAR)
+----
+-1 days +01:00:00
+
+query T
+SELECT CAST(INTERVAL '36 hours' AS VARCHAR)
+----
+36:00:00
+
+query T
+SELECT CAST(INTERVAL '-2 years -1 month' AS VARCHAR)
+----
+-2 years -1 mons
+
+query T
+SELECT CAST(INTERVAL '0.000001 seconds' AS VARCHAR)
+----
+00:00:00.000001
+
+query T
+SELECT CAST(INTERVAL '-1 minute' AS VARCHAR)
+----
+-00:01:00
+
+# An interval's text is read as Postgres reads it: a clock, a bare number of seconds, a year-month, ISO 8601, `ago`, and a
+# fraction that cascades (Arrow refused the clock forms, read '5' as 5 months and dropped '0.5 weeks''s days)
+query T
+SELECT CAST(INTERVAL '3 days 04:05:06' AS VARCHAR)
+----
+3 days 04:05:06
+
+query T
+SELECT CAST(CAST('04:05' AS INTERVAL) AS VARCHAR)
+----
+04:05:00
+
+query T
+SELECT CAST(INTERVAL '5' AS VARCHAR)
+----
+00:00:05
+
+query T
+SELECT CAST(CAST('5' AS INTERVAL) AS VARCHAR)
+----
+00:00:05
+
+query T
+SELECT CAST(INTERVAL '1-2' AS VARCHAR)
+----
+1 year 2 mons
+
+query T
+SELECT CAST(INTERVAL 'P1Y2M3DT4H5M6S' AS VARCHAR)
+----
+1 year 2 mons 3 days 04:05:06
+
+query T
+SELECT CAST(INTERVAL '1 day ago' AS VARCHAR)
+----
+-1 days
+
+query T
+SELECT CAST(INTERVAL '0.5 weeks' AS VARCHAR)
+----
+3 days 12:00:00
+
+query T
+SELECT CAST(INTERVAL '1.75 mons' AS VARCHAR)
+----
+1 mon 22 days 12:00:00
+
+query T
+SELECT CAST(INTERVAL '1 day -01:00:00' AS VARCHAR)
+----
+1 day -01:00:00
+
+# (26 hours is the span of 1 day 2 hours, so both are equal, as in Postgres; each keeps its own fields)
+query TT
+SELECT CAST(x AS INTERVAL) = INTERVAL '1 day 2 hours', CAST(CAST(x AS INTERVAL) AS VARCHAR) FROM (VALUES ('1 day 02:00:00'), ('26:00:00')) v(x) ORDER BY 2
+----
+true 1 day 02:00:00
+true 26:00:00
+
+query T
+SELECT CAST(TIMESTAMP '2024-01-01 00:00:00' + CAST('1 day 02:00:00' AS INTERVAL) AS VARCHAR)
+----
+2024-01-02 02:00:00
+
+query T
+SELECT TRY_CAST('abc' AS INTERVAL)
+----
+NULL
+
+statement error 22007
+SELECT CAST('abc' AS INTERVAL)
+
+statement error 22007
+SELECT INTERVAL '1 fortnight'
+
+statement error 22015
+SELECT INTERVAL '2147483648 days'
+
+# A text cast to a TIMESTAMP with no zone is the wall-clock time it writes, any zone after it dropped, as both bases read it
+# (Arrow's cast read it as an instant and wrote the time at UTC: 01:04:05)
+query T
+SELECT CAST(CAST('2024-01-02 03:04:05+02' AS TIMESTAMP) AS VARCHAR)
+----
+2024-01-02 03:04:05
+
+query T
+SELECT CAST(CAST('2024-01-02 03:04:05.5-05:30' AS TIMESTAMP) AS VARCHAR)
+----
+2024-01-02 03:04:05.5
+
+query T
+SELECT CAST(CAST('2024-01-02T03:04:05+0200' AS TIMESTAMP) AS VARCHAR)
+----
+2024-01-02 03:04:05
+
+query T
+SELECT CAST(CAST('2024-01-02 03:04:05Z' AS TIMESTAMP) AS VARCHAR)
+----
+2024-01-02 03:04:05
+
+query T
+SELECT CAST(CAST('2024-01-02 03:04:05 America/New_York' AS TIMESTAMP) AS VARCHAR)
+----
+2024-01-02 03:04:05
+
+query T
+SELECT CAST(TIMESTAMP '2024-01-02 03:04:05+02' AS VARCHAR)
+----
+2024-01-02 03:04:05
+
+query T
+SELECT TIMESTAMP '2024-01-02 03:04:05' = '2024-01-02 03:04:05+02'
+----
+true
+
+query T
+SELECT CAST(CAST(x AS TIMESTAMP) AS VARCHAR) FROM (VALUES ('2024-01-02 03:04:05+02'), ('2024-01-02 04:00:00')) v(x) ORDER BY 1
+----
+2024-01-02 03:04:05
+2024-01-02 04:00:00
+
+# a TIMESTAMPTZ keeps the instant the offset names
+query T
+SELECT CAST(CAST('2024-01-02 03:04:05+02' AS TIMESTAMPTZ) AS VARCHAR)
+----
+2024-01-02 01:04:05+00
