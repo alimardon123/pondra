@@ -856,7 +856,7 @@ pub async fn renamed_first(app: &crate::app::App, name: &str) -> Result<Option<S
     if !with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name && !r.made)).unwrap_or(false) {
         return Ok(None);
     }
-    Ok(Box::pin(made_at_once(app)).await?.map(|ran| crate::rules::txn::ran_before_write(name, &ran)))
+    Ok(Box::pin(made_at_once(app, &[])).await?.map(|ran| crate::rules::txn::ran_before_write(name, &ran)))
 }
 
 /// A write kept for `name`, a table transaction `t` renamed and not yet at once (`keep`, `keep_load`): never, as each write
@@ -1001,7 +1001,7 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
             index_kept(lake, c.clone()).await
         }
         Stmt::Ddl(ds) if matches!(&ds[..], [crate::ddl::Ddl::RenameTable { .. }]) => {
-            let [crate::ddl::Ddl::RenameTable { name, to }] = &ds[..] else { return Ok(None) };
+            let [crate::ddl::Ddl::RenameTable { name, to, .. }] = &ds[..] else { return Ok(None) };
             rename_kept(lake, name, to).await
         }
         Stmt::Ddl(ds) => {
@@ -1199,7 +1199,7 @@ async fn named_if_written(app: &crate::app::App, name: &str) -> Result<()> {
     if other.is_some() || !with_txn(|t| t.kept.renamed.iter().any(|r| r.made && r.to == name)).unwrap_or(false) || !written(&name) {
         return Ok(());
     }
-    if let Some(ran) = Box::pin(made_at_once(app)).await? {
+    if let Some(ran) = Box::pin(made_at_once(app, &[])).await? {
         crate::routines::heard(crate::answer::Notice::notice(crate::rules::txn::ran_before_alter(&name, &ran)));
     }
     Ok(())
@@ -1850,7 +1850,8 @@ pub async fn ddl_at_once(app: &crate::app::App, stmt: &Stmt) -> Result<Option<St
         return Err(crate::rules::txn::ddl_pending(&name));
     }
     // (it may name or read a table this transaction made or dropped, which nobody else sees: those run at once first, as before)
-    let ran = Box::pin(made_at_once(app)).await?; // (boxed: its future is made for DDL in a transaction alone)
+    let making = if matches!(stmt, Stmt::Create(_)) { names } else { vec![] }; // (a CREATE's table is made as the renames run: `made_at_once`)
+    let ran = Box::pin(made_at_once(app, &making)).await?; // (boxed: its future is made for DDL in a transaction alone)
     Ok(Some(match ran {
         None => note,
         Some(ran) => format!("{note}. So did {ran} before it in this transaction"),
@@ -1887,7 +1888,7 @@ pub fn on_branch(word: &str, table: &str, scope: &crate::rights::Scope) -> Resul
 /// 40001 otherwise), whose rows kept so far stay the transaction's, written at COMMIT as any table's. So what isn't kept yet
 /// runs as it did, and nothing is refused that ran before. What ran ("the DROP TABLE of a, the CREATE TABLE of b and the ALTER
 /// TABLE of c"), None for nothing.
-pub async fn made_at_once(app: &crate::app::App) -> Result<Option<String>> {
+pub async fn made_at_once(app: &crate::app::App, making: &[String]) -> Result<Option<String>> {
     let dropped = with_txn(|t| t.kept.dropped.clone()).unwrap_or_default();
     for d in &dropped {
         if !app.lake.cat.get::<TableMeta>(&table_key(&d.name)).await?.is_some_and(|m| d.is(&m)) {
@@ -1899,6 +1900,14 @@ pub async fn made_at_once(app: &crate::app::App) -> Result<Option<String>> {
     }
     // (its renames next, each of the table it read: one whose new name another still holds after that one, and a swap's through a
     // name of its own, `a → b, b → a` as `a → b__<id>, b → a, b__<id> → b`)
+    // (the renames whose names another takes, or the transaction makes a table under (`making`: the one a CREATE that runs
+    // at once makes): their readers and grants stay: `ddl::staying`)
+    let staying: Vec<String> = with_txn(|t| {
+        let renames: Vec<(&str, &str)> = t.kept.renamed.iter().map(|r| (r.from.as_str(), r.to.as_str())).collect();
+        let made: Vec<&str> = t.kept.made.iter().map(|m| m.name.as_str()).chain(making.iter().map(String::as_str)).collect();
+        crate::ddl::staying(&renames, &made).into_iter().map(str::to_string).collect()
+    })
+    .unwrap_or_default();
     let mut renamed: Vec<(String, Renamed)> = with_txn(|t| t.kept.renamed.iter().map(|r| (r.from.clone(), r.clone())).collect()).unwrap_or_default();
     let ran_renames: Vec<String> = renamed.iter().filter(|(_, r)| !r.made).map(|(_, r)| format!("{} to {}", r.from, r.to)).collect();
     let ran_made: Vec<String> = renamed.iter().filter(|(_, r)| r.made).map(|(_, r)| r.to.clone()).collect(); // (a staged CREATE TABLE's: `made_as`)
@@ -1913,7 +1922,7 @@ pub async fn made_at_once(app: &crate::app::App) -> Result<Option<String>> {
             true => format!("{}__{}", r.to, with_txn(|t| t.id[..8].to_string()).context(NO_SESSION)?),
             false => r.to.clone(),
         };
-        Box::pin(at_once(crate::write::ddl_now(app, crate::ddl::Ddl::RenameTable { name: r.from.clone(), to: to.clone() }))).await?;
+        Box::pin(at_once(crate::write::ddl_now(app, crate::ddl::Ddl::RenameTable { name: r.from.clone(), to: to.clone(), stays: staying.contains(&r.from) }))).await?;
         crate::write::seen_there(&app.lake, Some(table_key(&to))).await; // (a follower reads it renamed before what follows)
         match swap {
             true => renamed.push((was, Renamed { from: to, ..r })),
@@ -3334,11 +3343,13 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
         crate::ddl::renamable(lake, &r.from).await?;
         held.push(crate::ddl::still(lake, &[r.from.clone(), crate::sys::deleted(&r.from)]).await?);
     }
-    let (moved, moved_gone) = match c.renamed.is_empty() {
+    let (moved, moved_gone, _) = match c.renamed.is_empty() {
         true => Default::default(),
         false => {
             let renames: Vec<(&str, &str)> = c.renamed.iter().map(|r| (r.from.as_str(), r.to.as_str())).collect();
-            crate::ddl::moved(lake, &renames, &drops.iter().map(|d| d.name.as_str()).collect::<Vec<_>>()).await?
+            let made: Vec<&str> = c.made.iter().map(|(n, _)| n.as_str()).collect();
+            let staying = crate::ddl::staying(&renames, &made);
+            crate::ddl::moved(lake, &renames, &drops.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), &staying).await?
         }
     };
     // The tables it made (step 10, T1): made again here, under the lake's lock, from their definitions, and written in the

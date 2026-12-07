@@ -129,7 +129,7 @@ fn ddl_touches(d: &Ddl) -> Vec<Touch> {
         | Ddl::DropTask { name, .. } | Ddl::AlterTask { name, .. } | Ddl::DetachView { name } | Ddl::SuspendView { name, .. } | Ddl::KeepView { name, .. } | Ddl::ViewFacts { view: name, .. } | Ddl::PlaceViewColumn { view: name, .. }
         | Ddl::FetchExtension { name, .. } | Ddl::InstallExtension { name, .. } | Ddl::UninstallExtension { name, .. } | Ddl::Entry { object: name, .. } => object(name),
         Ddl::AlterColumn { table, .. } | Ddl::Constraint { table, .. } => object(table),
-        Ddl::RenameTable { name, to } => vec![Touch::Object(name.clone()), Touch::Object(to.clone())],
+        Ddl::RenameTable { name, to, .. } => vec![Touch::Object(name.clone()), Touch::Object(to.clone())],
         Ddl::Swap { .. } => vec![], // (a swap changes what two tables hold, as writes do: a protected database allows it, and no definition changes)
         Ddl::ReplaceTable { name, .. } => object(name), // (a replace takes the table's place: its definition changes as a drop's does)
         Ddl::Replacing { name, then } => std::iter::once(Touch::Object(name.clone())).chain(ddl_touches(then)).collect(),
