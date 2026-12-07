@@ -3273,6 +3273,7 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
 /// it, said in a notice to a caller who reads the whole table, counted here, outside the lake's lock. They stay; the table's
 /// checks count the rows written from now on (`pondra.checks`).
 async fn breaking(lake: &Lake, out: &mut Value, scope: &crate::rights::Scope) -> Result<()> {
+    let link = out.as_object_mut().and_then(|o| o.remove("link")); // (this node's only: the caller's answer never has it)
     let Some(table) = out["table"].as_str() else { return Ok(()) };
     let (table, constraint) = (table.to_string(), out["constraint"].as_str().unwrap_or_default().to_string());
     if !(scope.whole() || scope.reads_all(&table)) {
@@ -3287,15 +3288,33 @@ async fn breaking(lake: &Lake, out: &mut Value, scope: &crate::rights::Scope) ->
         }
         return Ok(());
     }
+    if let Some(link) = link {
+        // (a FOREIGN KEY kept as a link: the rows whose key no parent row holds, counted as the node reads them)
+        let Ok(c) = serde_json::from_value::<crate::constraints::Constraint>(link) else { return Ok(()) };
+        let Some((parent, _)) = &c.references else { return Ok(()) };
+        if scope.whole() || scope.reads_all(parent) {
+            if let Ok(Some(n)) = crate::constraints::violations(lake, &table, &c, lake.visible()).await {
+                if n > 0 {
+                    out["notice"] = j!(already_breaking(&constraint, &table, n));
+                }
+            }
+        }
+        return Ok(()); // (an error gives no notice: the link is kept already, and a done statement never fails for its notice)
+    }
     let Some(cond) = out["breaking"].as_str() else { return Ok(()) };
     let sql = format!("SELECT count(*) AS n FROM {} WHERE {cond}", sql_name(&table));
-    let found = crate::engine::sql(&crate::constraints::every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await?;
-    let n = found.first().and_then(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().map(|a| a.value(0))).unwrap_or(0);
+    let n = crate::constraints::counted(lake, &sql, lake.visible()).await?;
     if n > 0 {
-        let rows = if n == 1 { "row" } else { "rows" };
-        out["notice"] = j!(format!("constraint \"{constraint}\" of relation \"{table}\": {n} {rows} already there break it; they stay, and the rows written from now on are checked"));
+        out["notice"] = j!(already_breaking(&constraint, &table, n));
     }
     Ok(())
+}
+
+/// The notice for rows already there that break a constraint kept with them (`breaking`): they stay, and the rows
+/// written from now on are checked.
+pub(crate) fn already_breaking(constraint: &str, table: &str, n: u64) -> String {
+    let rows = if n == 1 { "row" } else { "rows" };
+    format!("constraint \"{constraint}\" of relation \"{table}\": {n} {rows} already there break it; they stay, and the rows written from now on are checked")
 }
 
 /// One request of a statement, sent as `by_inbox` describes: to the lake it writes (an attached lake's leader, if the name is

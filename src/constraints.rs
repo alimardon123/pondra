@@ -17,6 +17,7 @@
 //! one new key at once wait for each other and the second is refused. A change keeps the keys it
 //! replaces or deletes, so an UPDATE or an upsert of a key still replaces its row, and the loading
 //! doors keep doing so, which is what a keyed stream is.
+use crate::ext_names::quoted;
 use crate::log::{Ack, Append, Outcome, Sequencer, Src, To};
 use crate::rules::keys::{once, pkey, shown, twice, violated};
 use crate::store::{Lake, TableMeta};
@@ -188,13 +189,40 @@ pub(crate) async fn every_row(lake: &Lake, sql: &str, at: u64) -> Result<datafus
     crate::query::session_for(lake, sql, "", Some(at), &crate::auth::Principal::node().scope).await
 }
 
+/// `sql`'s one count (its first column, a count(*)) as the node reads it as of `at` (`every_row`): 0 with no row.
+pub(crate) async fn counted(lake: &Lake, sql: &str, at: u64) -> Result<u64> {
+    let found = crate::engine::sql(&every_row(lake, sql, at).await?, sql).await?.collect().await?;
+    Ok(found.first().and_then(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().map(|a| a.value(0) as u64)).unwrap_or(0))
+}
+
+/// How many of `object`'s rows as of `at` break the key fact `c` (its columns as SQL names them: a table's entry gives
+/// them by `Constraint::named`, a link's after `link_to` has them), counted as the node (`every_row`: every row, granted
+/// or not; a view's object reads the view's own rows). A FOREIGN KEY's: the rows whose key no row of its parent holds,
+/// a key with a NULL in it held (as a write's check holds it, `rules::links::check`), but with MATCH FULL only an
+/// all-NULL key held. None: not counted (yet: UNIQUE and PRIMARY KEY, L6's K1), never read as "0 rows".
+pub async fn violations(lake: &Lake, object: &str, c: &Constraint, at: u64) -> Result<Option<u64>> {
+    match c.kind {
+        Kind::Unique | Kind::PrimaryKey => Ok(None),
+        Kind::ForeignKey => {
+            let Some((parent, keys)) = &c.references else { return Ok(None) };
+            if keys.is_empty() || keys.len() != c.columns.len() {
+                return Ok(None);
+            }
+            // (a key with some NULL never equals a parent row, so NOT EXISTS holds for it: MATCH SIMPLE counts the rows whose key has none NULL)
+            let given = c.columns.iter().map(|k| format!("c.{} IS NOT NULL", quoted(k))).collect::<Vec<_>>().join(if c.full { " OR " } else { " AND " });
+            let same = c.columns.iter().zip(keys).map(|(k, p)| format!("p.{} = c.{}", quoted(p), quoted(k))).collect::<Vec<_>>().join(" AND ");
+            let sql = format!("SELECT count(*) AS n FROM {} AS c WHERE ({given}) AND NOT EXISTS (SELECT 1 FROM {} AS p WHERE {same})", crate::write::sql_name(object), crate::write::sql_name(parent));
+            Ok(Some(counted(lake, &sql, at).await?))
+        }
+    }
+}
+
 /// The rows of `table` as of `upto` that hold one of `keys` (columns as SQL names them, one row per key), in one query, the
 /// keys as a table of their own, so the files' key ranges prune; `limit` ends it. The leader's check: every row, granted or not.
 async fn holders(lake: &Lake, table: &str, keys: &RecordBatch, upto: u64, limit: &str) -> Result<Vec<RecordBatch>> {
-    let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
     let names: Vec<String> = keys.schema().fields().iter().map(|f| f.name().clone()).collect();
-    let cols = names.iter().map(|c| format!("t.{}", q(c))).collect::<Vec<_>>().join(", ");
-    let on = names.iter().map(|c| format!("t.{0} = n.{0}", q(c))).collect::<Vec<_>>().join(" AND ");
+    let cols = names.iter().map(|c| format!("t.{}", quoted(c))).collect::<Vec<_>>().join(", ");
+    let on = names.iter().map(|c| format!("t.{0} = n.{0}", quoted(c))).collect::<Vec<_>>().join(" AND ");
     let sql = format!("SELECT {cols} FROM {} AS t JOIN __pondra_keys AS n ON {on}{limit}", crate::write::sql_name(table));
     let ctx = every_row(lake, &sql, upto).await?;
     ctx.register_batch("__pondra_keys", keys.clone())?;
@@ -209,15 +237,14 @@ fn is_point_type(stored: &str) -> bool {
 /// A value of `columns` a new row gives that a row the table keeps has already. `plain`: the new rows
 /// are a plain INSERT's, which replace no row of their keys, so those rows count too.
 async fn kept(lake: &Lake, table: &str, meta: &TableMeta, columns: &[String], old: Option<&RecordBatch>, new: &RecordBatch, plain: bool) -> Result<Option<String>> {
-    let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
-    let on = columns.iter().map(|c| format!("t.{0} = n.{0}", q(c))).collect::<Vec<_>>().join(" AND ");
-    let given = columns.iter().map(|c| format!("n.{} IS NOT NULL", q(c))).collect::<Vec<_>>().join(" AND ");
-    let mut sql = format!("SELECT {} FROM {} AS t JOIN __pondra_new AS n ON {on} WHERE {given}", columns.iter().map(|c| format!("t.{}", q(c))).collect::<Vec<_>>().join(", "), crate::write::sql_name(table));
+    let on = columns.iter().map(|c| format!("t.{0} = n.{0}", quoted(c))).collect::<Vec<_>>().join(" AND ");
+    let given = columns.iter().map(|c| format!("n.{} IS NOT NULL", quoted(c))).collect::<Vec<_>>().join(" AND ");
+    let mut sql = format!("SELECT {} FROM {} AS t JOIN __pondra_new AS n ON {on} WHERE {given}", columns.iter().map(|c| format!("t.{}", quoted(c))).collect::<Vec<_>>().join(", "), crate::write::sql_name(table));
     if old.is_some_and(|o| o.num_rows() > 0) {
         sql += &format!(" AND t.{0} NOT IN (SELECT {0} FROM __pondra_old)", crate::text::ROW_ID); // (the rows the change replaces)
     }
     if !meta.key.is_empty() && !plain {
-        let same = meta.key.iter().map(|k| format!("w.{0} = t.{0}", q(k))).collect::<Vec<_>>().join(" AND ");
+        let same = meta.key.iter().map(|k| format!("w.{0} = t.{0}", quoted(k))).collect::<Vec<_>>().join(" AND ");
         sql += &format!(" AND NOT EXISTS (SELECT 1 FROM __pondra_new AS w WHERE {same})"); // (a key's new version replaces its row)
     }
     sql += " LIMIT 1";
@@ -334,6 +361,16 @@ pub(crate) async fn link_to(lake: &Lake, table: &str, own: &TableMeta, c: &mut C
     Ok(())
 }
 
+/// `puts` committed, then the flushes sequenced before them waited for (the sequencer's block): every write that reads
+/// the new entry checks it, and a count at `lake.visible()` sees every row flushed before.
+async fn kept_then_settled(lake: &Lake, puts: Vec<(String, Vec<u8>)>) -> Result<()> {
+    lake.cat.commit(puts, &[]).await?;
+    if let Some(to) = lake.to.get() {
+        to.block().await?; // (a flush through the sequencer: those before it are in)
+    }
+    Ok(())
+}
+
 /// Leader, under the lake's lock: carry out a change of `table`'s constraints. A UNIQUE or a CHECK
 /// added must hold for every row already there.
 pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_json::Value> {
@@ -373,17 +410,28 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 let found: Vec<crate::rules::Expect> = m.to_rules()?.links.into_iter().filter(|l| l.rule.name == name).map(|l| l.rule).collect();
                 puts.extend(crate::views::checked_tables(lake, &found, m.retention_secs, None).await?);
             }
+            if c.on == Some(OnViolation::Fail) {
+                // (the rows already there are counted as the node reads them. Known window: a link is checked by the node that
+                // writes (`rules::links`), not refused by the leader for a stale entry as an enforced UNIQUE is (`checked`); a write
+                // that read the old entry and flushes after the block can land an orphan neither counted nor checked. Not fixed here.)
+                puts.push((key.clone(), crate::store::json(&m)));
+                let found = async { kept_then_settled(lake, std::mem::take(&mut puts)).await?; violations(lake, table, &c, lake.visible()).await }.await;
+                if let Ok(None | Some(0)) = found {
+                    return Ok(serde_json::json!({"table": table, "constraint": name}));
+                }
+                lake.cat.commit(vec![(key, crate::store::json(&before))], &[]).await?; // (under the lock: nothing else rewrote the entry)
+                let n = found?.unwrap_or_default();
+                let (rows, have) = if n == 1 { ("row", "has") } else { ("rows", "have") };
+                let parent = c.references.as_ref().map(|(p, _)| p.as_str()).unwrap_or_default();
+                return Err(anyhow::Error::new(crate::codes::Violation(format!("insert or update on table \"{table}\" violates foreign key constraint \"{name}\": {n} {rows} already there {have} a key no row of \"{parent}\" holds (delete or fix them first, or add it without ON VIOLATION FAIL, which counts them)"), "23503")));
+            }
             if c.enforced {
                 // Kept first, so every write from here on is checked (or refused, from a node
                 // that doesn't know of it yet: `log::commit`); then, once the flushes sequenced
                 // before it are in, the rows already there are checked, and it goes if two share a value.
-                lake.cat.commit(vec![(key.clone(), crate::store::json(&m))], &[]).await?;
-                if let Some(to) = lake.to.get() {
-                    to.block().await?; // (a flush through the sequencer: those before it are in)
-                }
-                let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
-                let cols = c.columns.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
-                let given = c.columns.iter().map(|c| format!("{} IS NOT NULL", q(c))).collect::<Vec<_>>().join(" AND ");
+                kept_then_settled(lake, vec![(key.clone(), crate::store::json(&m))]).await?;
+                let cols = c.columns.iter().map(|c| quoted(c)).collect::<Vec<_>>().join(", ");
+                let given = c.columns.iter().map(|c| format!("{} IS NOT NULL", quoted(c))).collect::<Vec<_>>().join(" AND ");
                 let sql = format!("SELECT {cols} FROM {} WHERE {given} GROUP BY {cols} HAVING count(*) > 1 LIMIT 1", crate::write::sql_name(table));
                 // (every row, granted or not: the node's own scope, as the leader's checks of a write are, `held`)
                 let found = async { crate::engine::sql(&every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await.map_err(anyhow::Error::from) }.await;
@@ -398,7 +446,10 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 }
                 return Ok(serde_json::json!({"table": table, "constraint": name}));
             }
-            serde_json::json!({"table": table, "constraint": name})
+            match c.on {
+                Some(_) => serde_json::json!({"table": table, "constraint": name, "link": c}), // (Keep or DROP ROW: `write::breaking` counts its rows)
+                None => serde_json::json!({"table": table, "constraint": name}),
+            }
         }
         Change::AddRule(_) => unreachable!("an AddRule is an AddCheck or added above"),
         Change::AddCheck(name, cond) => {
@@ -409,8 +460,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 return Err(crate::codes::coded("42710", format!("constraint \"{name}\" for relation \"{table}\" already exists")));
             }
             let sql = format!("SELECT count(*) AS n FROM {} WHERE NOT ({cond})", crate::write::sql_name(table));
-            let found = crate::engine::sql(&every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await?;
-            let n = found.first().and_then(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().map(|a| a.value(0))).unwrap_or(0);
+            let n = counted(lake, &sql, lake.visible()).await?;
             if n > 0 {
                 return Err(anyhow::Error::new(crate::codes::Violation(format!("check constraint \"{name}\" of relation \"{table}\" is violated by {n} row{}", if n == 1 { "" } else { "s" }), "23514")));
             }

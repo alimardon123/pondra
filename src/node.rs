@@ -4778,6 +4778,11 @@ mod tests {
             run(&orders.replacen("CREATE TABLE", "CREATE OR ALTER TABLE", 1)).await.unwrap();
             let again = entry("orders").await;
             assert_eq!((find(&again, "orders_customer_fkey").id, find(&again, "has_shop").id), (customer.id.clone(), shop.id.clone()));
+            // (the row with customer 9 is already there: a FAIL link refuses to be added over it)
+            let e = run("ALTER TABLE orders ADD CONSTRAINT o_c FOREIGN KEY (customer) REFERENCES customers (id) NOT ENFORCED ON VIOLATION FAIL").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            assert!(format!("{e:#}").contains("1 row already there has a key no row of \"customers\" holds"), "{e:#}");
+            run("DELETE FROM orders WHERE customer = 9").await.unwrap();
             run("ALTER TABLE orders ADD CONSTRAINT o_c FOREIGN KEY (customer) REFERENCES customers (id) NOT ENFORCED ON VIOLATION FAIL").await.unwrap();
             let e = run("INSERT INTO orders VALUES (4, 42, 1)").await.unwrap_err();
             assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
@@ -4840,11 +4845,96 @@ mod tests {
             let rejects = json(app.query("SELECT rule, reason FROM pondra.rejects WHERE object = 'orders'", None, &node.scope).await.unwrap());
             assert_eq!(rejects, j!([{"rule": "orders_customer_fkey", "reason": "FOREIGN KEY (customer) REFERENCES customers(id)"}]), "a link's reject gives its clause");
 
+            // (rows (1, NULL) and (7, 7) break it: refused while they are there)
+            let e = run("ALTER TABLE orders ADD CONSTRAINT at_spot2 FOREIGN KEY (x, y) REFERENCES spots (x, y) MATCH FULL NOT ENFORCED ON VIOLATION FAIL").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            assert!(format!("{e:#}").contains("2 rows already there have a key no row of \"spots\" holds"), "{e:#}");
+            run("DELETE FROM orders WHERE a IN (3, 5)").await.unwrap();
             run("ALTER TABLE orders ADD CONSTRAINT at_spot2 FOREIGN KEY (x, y) REFERENCES spots (x, y) MATCH FULL NOT ENFORCED ON VIOLATION FAIL").await.unwrap();
             let e = run("INSERT INTO orders VALUES (6, 1, 1, NULL)").await.unwrap_err();
             assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
             assert!(format!("{e:#}").contains("\"at_spot2\": MATCH FULL does not allow mixing of null and nonnull key values."), "{e:#}");
             run("INSERT INTO orders VALUES (7, 1, NULL, NULL)").await.unwrap();
+            marks.abort();
+        })
+        .await
+    }
+
+    /// Step 9 T4-2c: a link added to a table with rows counts the rows already there that break it. FAIL refuses the ADD and keeps
+    /// nothing; Keep adds it and says how many break it (said once, by the node that ran it, never in its answer); a FAIL link
+    /// over rows that break none is added with no notice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_links_rows_already_there_are_counted_when_it_is_added() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            run("CREATE TABLE customers (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO customers VALUES (1), (2)").await.unwrap();
+            run("CREATE TABLE orders (id BIGINT, customer BIGINT)").await.unwrap();
+            run("INSERT INTO orders VALUES (1, 1), (2, 3), (3, NULL), (4, 3)").await.unwrap();
+            let e = run("ALTER TABLE orders ADD CONSTRAINT o_fk FOREIGN KEY (customer) REFERENCES customers NOT ENFORCED ON VIOLATION FAIL").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            assert!(format!("{e:#}").contains("2 rows already there have a key no row of \"customers\" holds"), "{e:#}");
+            let entry = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("orders")).await.unwrap().unwrap();
+            assert!(!entry.constraints.iter().any(|c| c.name == "o_fk"), "nothing kept");
+            run("INSERT INTO orders VALUES (5, 9)").await.unwrap(); // (nothing kept: no check)
+            let answer = run("ALTER TABLE orders ADD CONSTRAINT o_keep FOREIGN KEY (customer) REFERENCES customers NOT ENFORCED").await.unwrap();
+            assert_eq!(answer["notice"], serde_json::json!(crate::write::already_breaking("o_keep", "orders", 3)));
+            assert!(answer.get("link").is_none(), "the link is the node's, never in the answer");
+            run("DELETE FROM orders WHERE customer NOT IN (1, 2)").await.unwrap();
+            let answer = run("ALTER TABLE orders ADD CONSTRAINT o_fail FOREIGN KEY (customer) REFERENCES customers NOT ENFORCED ON VIOLATION FAIL").await.unwrap();
+            assert!(answer.get("notice").is_none(), "{answer}");
+            let e = run("INSERT INTO orders VALUES (6, 7)").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// Step 9 T4-2c: `violations` counts a key fact's broken rows once, as the node reads them: a FOREIGN KEY's orphans (a NULL
+    /// key part is no orphan), MATCH FULL's partial NULLs, a view's own rows only, a self-reference, and None for the keys.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_facts_broken_rows_are_counted_once() {
+        use crate::constraints::{violations, Constraint, Kind};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let fk = |columns: &[&str], parent: &str, keys: &[&str], full: bool| Constraint {
+                name: "fk".into(),
+                kind: Kind::ForeignKey,
+                columns: columns.iter().map(|c| c.to_string()).collect(),
+                references: Some((parent.to_string(), keys.iter().map(|k| k.to_string()).collect())),
+                full,
+                enforced: false,
+                on: Some(crate::rules::OnViolation::Keep),
+                id: String::new(),
+            };
+            run("CREATE TABLE customers (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO customers VALUES (1), (2)").await.unwrap();
+            run("CREATE TABLE orders (id BIGINT, customer BIGINT)").await.unwrap();
+            run("INSERT INTO orders VALUES (1, 3), (2, 3), (3, NULL), (4, 1)").await.unwrap();
+            run("CREATE VIEW v AS SELECT * FROM orders WHERE id > 1").await.unwrap();
+            let customers = fk(&["customer"], "customers", &["id"], false);
+            assert_eq!(violations(&app.lake, "orders", &customers, app.lake.visible()).await.unwrap(), Some(2), "a NULL key is no orphan");
+            assert_eq!(violations(&app.lake, "v", &customers, app.lake.visible()).await.unwrap(), Some(1), "a view counts its own rows");
+
+            run("CREATE TABLE pp (a BIGINT, b BIGINT, PRIMARY KEY (a, b))").await.unwrap();
+            run("INSERT INTO pp VALUES (1, 1)").await.unwrap();
+            run("CREATE TABLE cc (x BIGINT, y BIGINT)").await.unwrap();
+            run("INSERT INTO cc VALUES (1, 1), (1, NULL), (NULL, NULL), (2, 2)").await.unwrap();
+            assert_eq!(violations(&app.lake, "cc", &fk(&["x", "y"], "pp", &["a", "b"], false), app.lake.visible()).await.unwrap(), Some(1), "MATCH SIMPLE");
+            assert_eq!(violations(&app.lake, "cc", &fk(&["x", "y"], "pp", &["a", "b"], true), app.lake.visible()).await.unwrap(), Some(2), "MATCH FULL");
+
+            run("CREATE TABLE emp (id BIGINT PRIMARY KEY, boss BIGINT)").await.unwrap();
+            run("INSERT INTO emp VALUES (1, NULL), (2, 1), (3, 9)").await.unwrap();
+            assert_eq!(violations(&app.lake, "emp", &fk(&["boss"], "emp", &["id"], false), app.lake.visible()).await.unwrap(), Some(1), "a self-reference");
+
+            let unique = Constraint { name: "u".into(), kind: Kind::Unique, columns: vec!["id".into()], references: None, full: false, enforced: true, on: None, id: String::new() };
+            let key = Constraint { kind: Kind::PrimaryKey, ..unique.clone() };
+            assert_eq!(violations(&app.lake, "customers", &unique, app.lake.visible()).await.unwrap(), None);
+            assert_eq!(violations(&app.lake, "customers", &key, app.lake.visible()).await.unwrap(), None);
             marks.abort();
         })
         .await
