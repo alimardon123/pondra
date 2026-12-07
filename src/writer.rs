@@ -202,6 +202,14 @@ impl Writer {
     /// The table's rules: its columns under SQL's names (ADR-022), for a door's decoding.
     pub fn rules(&self) -> &Arc<crate::rules::Table> { &self.rules }
 
+    /// The lake the table is in and its name there: another database's by its own name (an agent's branch's), else this one's.
+    fn placed(&self) -> (&crate::store::Lake, &str) {
+        match &self.there {
+            Some((other, local)) => (&**other, local.as_str()),
+            None => (&*self.app.lake, self.table.as_str()),
+        }
+    }
+
     /// One batch: `shape`, then `queue`.
     pub async fn put(&self, rows: Rows, src: Src) -> Result<Queued, Refused> {
         let shaped = self.shape(rows).await?;
@@ -219,10 +227,7 @@ impl Writer {
         // it, `seq::may_move`: a door that holds its caller in hand, not in scope, as Postgres's COPY between its messages
         // does, has it here)
         // (another database's table: its DEFAULTs' and identities' sequences are that database's, by the table's name there)
-        let (lake, table) = match &self.there {
-            Some((other, local)) => (&**other, local.as_str()),
-            None => (&*self.app.lake, self.table.as_str()),
-        };
+        let (lake, table) = self.placed();
         let node = crate::defaults::Node::new(lake);
         let shape = crate::rules::shape(&self.rules, table, rows, self.how, &node);
         let shaped = match &self.who {
@@ -254,7 +259,7 @@ impl Writer {
         let shaped = match shaped.expected().is_empty() {
             true => shaped,
             false => {
-                let derived = crate::views::table_checked(&self.meta, &self.table, &src.producer, shaped.expected()).map_err(Refused::Rows)?;
+                let derived = crate::views::table_checked(&self.meta, self.placed().1, &src.producer, shaped.expected()).map_err(Refused::Rows)?; // (another database's: by its own name there, as SQL's write names it)
                 shaped.with_derived(derived)
             }
         };
