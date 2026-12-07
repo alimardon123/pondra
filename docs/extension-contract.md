@@ -15,14 +15,15 @@ removes or changes one of these fails.
   and `finish`, and in `extension-with-file-formats` `infer`, `read-open`, `read-chunk`, `read-close`, `write-open`,
   `write-batch` and `write-finish`. A later world adds exports and keeps these.
 - **Each import at `@1`:** `pondra:log/log@1.0.0`, `pondra:clock/clock@1.0.0`, `pondra:http/http@1.0.0`,
-  `pondra:settings/settings@1.0.0` and `pondra:secret/secret@1.0.0` today; `request` and `files` as step 15 adds them
-  (`wit/deps/`).
+  `pondra:settings/settings@1.0.0`, `pondra:secret/secret@1.0.0` and `pondra:files/files@1.0.0` today; `request` as step
+  15 adds it (`wit/deps/`).
 - **`describe()`'s JSON:** `name`, `version`, each function's `name`, `arguments`, `returns`, `volatile` and `columns`
   (each `name` and `type`), a type written as Arrow's `DataType` displays it; each aggregate's `name`, `arguments`,
   `returns` and `state` (the types of the columns a group's state is kept in); each kind's `name`, `about` and `schema`
   (a JSON Schema of an object, of which a host reads `type`, `properties`, `required`, `items` and `enum`); each
   statement's `words` and `about`; each file format's `name`, `suffixes`, `options` and `about`; `network`, the hosts
-  a part that imports `http` reaches; `secrets`, the names of the lake's secrets a part that imports `secret` reads; and
+  a part that imports `http` reaches; `secrets`, the names of the lake's secrets a part that imports `secret` reads;
+  `files`, the places a part that imports `files` reads from; and
   each setting's `name`, `type`, `default` and `about`. The JSON only grows, and a host passes over fields it doesn't
   know, so an extension may say more than the host it runs on reads.
 - **How a request is sent** (`http@1`): `fetch` takes a method, an `https://` URL, headers and a body, and answers the
@@ -44,6 +45,13 @@ removes or changes one of these fails.
   `secret`, `token`, …, and `type`), each by its name, as the lake keeps it when the call's query is planned, for a secret
   its INSTALL lends it (`WITH (secrets = '…')`), never a session's temporary one; or why not, as text: not lent, or gone.
   A name is lower-case letters, digits, `_` and `-`.
+- **How a file is read** (`files@1`): `size(url)` and `read(url, offset, length)` (fewer bytes at its end) read a file
+  only under a place its INSTALL grants (`WITH (files = 's3://maps/, @tiles/')`: a URL prefix, whole or followed by a path,
+  no `.` or `..` after it) and only where the call's caller may read it, as their own `read_parquet` would (a secret that
+  covers it for them, or a connection granted to them): both must hold, or the answer says which didn't (`not granted: …`,
+  or the caller's refusal). Never a path on the node's own disk. A read has what is left of its call's time, less a tenth,
+  and at most the bytes left of its call's memory (`too big`). Every function of a part that imports it is volatile, and a
+  query that calls one runs on the node it was asked of, the one that knows its caller.
 - **How an aggregate is called:** the host keeps each group's state, a row of the `state` columns, NULL in every column
   for a new group, and the extension keeps nothing between calls. `update(name, states, rows)` is given the states of the
   groups a batch touches (numbered 0 to n-1) and the batch's rows, a column per argument and a last `UInt32` column naming
@@ -92,13 +100,14 @@ extension that uses it gets a notice at `INSTALL` and in `SHOW EXTENSIONS`. It i
   caller's right to define the lake's objects (an admin's).
 - A job it starts runs as the job's owner, whose rights are checked again each time it runs.
 - `http@1` reaches only the hosts its grants name, through the same check that keeps the doors off private addresses.
+- `files@1` reads a file only under a place its grants name and only where its caller may read it: the two together.
 - Grants are given once, at `INSTALL … WITH (network = '…', secrets = '…', files = '…')`. An extension that asks for
   grants it wasn't given is refused, and the refusal lists the `WITH` to write.
 
-`http@1`, `secret@1` and their grants are built (step 15-4): `INSTALL maps FROM '…' WITH (network = 'api.maps.example',
-secrets = 'maps_key')` keeps the hosts and the secrets' names in the extension's record, a part whose `describe()` names a
-host or a secret the `WITH` doesn't grant is refused at INSTALL (42501, with the `WITH` to write, every grant in it), and
-`SHOW EXTENSIONS` shows each one's `network` and `secrets`. A call reads a lent secret as the lake keeps it when its query
-is planned, never a session's temporary one, and its caller needs no right on it. Statements run as their caller (step
-15-3). The rest are step 15's to build (pieces 15-3 and 15-4): until they are, an installed extension's functions carry
-no caller's rights, and `files` isn't a grant an INSTALL takes.
+`http@1`, `secret@1`, `files@1` and their grants are built (step 15-4): `INSTALL maps FROM '…' WITH (network =
+'api.maps.example', secrets = 'maps_key', files = 's3://maps/')` keeps the hosts, the secrets' names and the places in the
+extension's record, a part whose `describe()` names a host, a secret or a place the `WITH` doesn't grant is refused at
+INSTALL (42501, with the `WITH` to write, every grant in it), and `SHOW EXTENSIONS` shows each one's `network`, `secrets`
+and `files`. A call reads a lent secret as the lake keeps it when its query is planned, never a session's temporary one,
+and its caller needs no right on it; it reads a file only as its caller may. Statements run as their caller (step 15-3).
+`request@1` is step 15's still to build.

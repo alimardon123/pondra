@@ -1014,7 +1014,7 @@ SELECT taxed(100) AS t;
 | Make a secret | `CREATE [OR REPLACE] [PERSISTENT] SECRET [IF NOT EXISTS] name (TYPE s3 \| r2 \| gcs \| azure \| http \| iceberg \| kafka \| pondra \| git \| generic, KEY value, …, SCOPE 'url')`; `TYPE pondra, TOKEN '…', SCOPE 'https://…'` is how a lake attached `READ_ONLY` asks its own server's leader to pin a branch; `TYPE git, TOKEN '…', SCOPE 'https://github.com/acme'` is a person's token for [Git folders](/pondra/guides/git/), sent only to the repositories its `SCOPE` covers and never used to read files |
 | A session's own | `CREATE [OR REPLACE] TEMPORARY SECRET [IF NOT EXISTS] name (…)`, or `CREATE [OR REPLACE] TEMP SECRET`: in the node's memory for this session only, used before the lake's |
 | Drop a secret | `DROP [PERSISTENT \| TEMPORARY] SECRET [IF EXISTS] name [PURGE]`: kept sealed for 7 days for `UNDROP SECRET name`; `PURGE` keeps nothing and lets go of the copies earlier drops of the name kept, for a key that leaked |
-| Install an extension | `[FORCE] INSTALL name FROM 'path or URL' [VERSION 'v'] [WITH (network = 'host, …', secrets = 'name, …')]`: a WebAssembly component, kept in the lake by its SHA-256; `VERSION` must be the one the file says; `network` grants the hosts its requests reach, `secrets` the lake's secrets it reads |
+| Install an extension | `[FORCE] INSTALL name FROM 'path or URL' [VERSION 'v'] [WITH (network = 'host, …', secrets = 'name, …', files = 'place, …')]`: a WebAssembly component, kept in the lake by its SHA-256; `VERSION` must be the one the file says; `network` grants the hosts its requests reach, `secrets` the lake's secrets it reads, `files` the places it reads files from |
 | List and drop extensions | `SHOW EXTENSIONS [LIKE 'pattern']` (or `SELECT * FROM extensions()`), `UNINSTALL [IF EXISTS] name` |
 
 `COPY table TO …` is short for `COPY (SELECT * FROM table) TO …`. A URL needs a secret whose `SCOPE`
@@ -1042,8 +1042,10 @@ versioned on its own: the node's log (`pondra:log/log@1.0.0`, its lines carrying
 at most 100 a call), the time (`pondra:clock/clock@1.0.0`, which makes every one of its functions
 volatile), requests (`pondra:http/http@1.0.0`, volatile too), its own settings
 (`pondra:settings/settings@1.0.0`, which a session sets as `SET name.setting = …`: [above](#settings-and-prepared-statements)),
-and the lake's secrets its `INSTALL` lends it by name (`pondra:secret/secret@1.0.0`, `WITH (secrets = 'maps_key')`,
-read as the lake keeps them, never a session's temporary one). A part that sends requests names the
+the lake's secrets its `INSTALL` lends it by name (`pondra:secret/secret@1.0.0`, `WITH (secrets = 'maps_key')`,
+read as the lake keeps them, never a session's temporary one), and files under the places its `INSTALL` grants
+(`pondra:files/files@1.0.0`, `WITH (files = 's3://maps/')`, each read only where the caller may read it, and volatile).
+A part that sends requests names the
 hosts it reaches, and is installed only when `WITH (network = '…')` grants each of them: without it the
 refusal (`42501`) says the `WITH` to write, as `fetched (fetched-0.1.wasm) reaches example.com: grant it as
 you install it, INSTALL fetched FROM '…' WITH (network = 'example.com')`, and so is one that reads a secret

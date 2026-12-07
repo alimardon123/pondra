@@ -23858,7 +23858,8 @@ def extensions():
     its objects kept once they fit the kind's schema, its SQL run as the caller, an admin's, not inside a transaction, and
     its UNINSTALL refused while its objects remain. A part that reaches hosts is installed only when its INSTALL grants each
     (step 15-4), and its requests reach only those, over HTTPS, at public addresses; a session sets a part's settings under
-    its name, and its calls read them."""
+    its name, and its calls read them; the secrets its INSTALL lends it are read as the lake keeps them, by any caller; and
+    it reads files only under the places its INSTALL grants, and of those only what its caller may read."""
     fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tests/fixtures/extensions/words-0.1.wasm")
     lake, owner_key = new_lake(), uuid.uuid4().hex
     cache = tempfile.mkdtemp(prefix="pondra-ext-cache-")
@@ -23978,6 +23979,45 @@ def extensions():
         q("DROP SECRET maps_key")
         checks["a dropped secret is read by no call: it says why"] = "the lake has no secret maps_key now" in refused("SELECT key_field('token')")
         q("UNINSTALL keyed")
+        # Step 15-4: the files an extension reads (tests/extensions/peeked, with the kit): only under a place its INSTALL grants,
+        # and of those only what its caller may read (a secret covering the URL that the caller may use), through that secret
+        import boto3
+        s3p, said = A.port + 77, tempfile.TemporaryFile()
+        sim = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sim_r2.py"), "--port", str(s3p), "--zero"], stdout=subprocess.DEVNULL, stderr=said)
+        atexit.register(sim.kill)
+        s3 = boto3.client("s3", endpoint_url=f"http://127.0.0.1:{s3p}", region_name="us-east-1", aws_access_key_id="k", aws_secret_access_key="s")
+        for _ in range(600):  # (a first import of moto on a fresh machine takes a while)
+            if sim.poll() is not None:
+                said.seek(0)
+                raise RuntimeError(f"the S3 simulator (sim_r2.py) stopped: {said.read().decode(errors='replace')[-2000:]} (pip install -r tools/requirements.txt: moto[server])")
+            try:
+                s3.create_bucket(Bucket="peek")
+                break
+            except Exception:
+                time.sleep(0.1)
+        s3.put_object(Bucket="peek", Key="open/a.txt", Body=b"hello from a bucket")
+        s3.put_object(Bucket="peek", Key="shut/b.txt", Body=b"not for it")
+        e = refused(f"INSTALL peeked FROM '{fixtures}/peeked-0.1.wasm'")
+        checks["a part that reads files is refused at INSTALL until their place is granted, naming the WITH to write (42501)"] = \
+            "42501" in e and "peeked (peeked-0.1.wasm) reads files under s3://peek/open/" in e and "WITH (files = 's3://peek/open/')" in e
+        q(f"INSTALL peeked FROM '{fixtures}/peeked-0.1.wasm' WITH (files = 's3://peek/open/, s3://nosecret/')")
+        peek = lambda url, i=0, headers=None: (q(f"SELECT peek('{url}') AS p", i, headers=headers) or [{}])[0].get("p") or ""
+        uncovered = peek("s3://peek/open/a.txt")
+        q(f"CREATE SECRET peek_s3 (TYPE s3, KEY_ID 'k', SECRET 's', ENDPOINT 'http://127.0.0.1:{s3p}', SCOPE 's3://peek')")
+        checks["SHOW EXTENSIONS says the places an extension may read files under"] = \
+            {r["name"]: r for r in q("SHOW EXTENSIONS")}.get("peeked", {}).get("files") == "s3://peek/open/, s3://nosecret/"
+        checks["an extension reads a file under its place through the secret covering it, on every node and for an admin"] = \
+            "no secret covers s3://peek/open/a.txt" in uncovered and \
+            [until(lambda i=i: peek("s3://peek/open/a.txt", i), "hello from a bucket", 15) for i in range(3)] == ["hello from a bucket"] * 3 and \
+            peek("s3://peek/open/a.txt", 1, admin) == "hello from a bucket" and \
+            (q("SELECT sized('s3://peek/open/a.txt') AS n, peek_at('s3://peek/open/a.txt', 6, 4) AS p") or [{}])[0] == {"n": 19, "p": "from"}
+        checks["it reads no file outside the places granted, nor one its caller may not read (a reader with no use of the secret)"] = \
+            peek("s3://peek/shut/b.txt").startswith("not granted: peeked may read files under s3://peek/open/, s3://nosecret/, not s3://peek/shut/b.txt") and \
+            "no secret covers s3://nosecret/a.txt" in peek("s3://nosecret/a.txt") and "no secret covers s3://peek/open/a.txt" in peek("s3://peek/open/a.txt", 1, reader) and \
+            "38000" in (e := refused("SELECT sized('s3://peek/shut/b.txt')")) and "not granted" in e
+        q("DROP SECRET peek_s3")
+        q("UNINSTALL peeked")
+        sim.kill()
         # Step 15-5, its gate: an extension built outside the node (tests/extensions/widgets) adds a kind of object and
         # statements. Any node reads its statements; the leader keeps its objects once their definition fits the kind's
         # schema; the SQL it answers with runs as its caller.
