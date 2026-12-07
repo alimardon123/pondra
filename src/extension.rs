@@ -66,6 +66,56 @@ pub struct Installed {
     /// The file formats it adds, as its `describe()` said (step 15-6).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_formats: Vec<FormatAdded>,
+    /// The hosts its requests may reach (`pondra:http`, step 15-4): its INSTALL's `WITH (network = '…')`, which granted at
+    /// least those its `describe()` asks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network: Vec<String>,
+    /// Its settings, as its `describe()` declared them (`pondra:settings`, step 15-4): a session sets one under the
+    /// extension's name, `SET h3.resolution = 9` (`setting`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<SettingAdded>,
+}
+
+/// One of an extension's settings: its name (a lower-case word, set under the extension's: `h3.resolution`), the type its
+/// values take (`SETTING_TYPES`), what it is where its session didn't set it (none: no value), and one line on it.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct SettingAdded {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub about: String,
+}
+
+/// The types an extension's setting may take.
+pub const SETTING_TYPES: [&str; 4] = ["text", "int", "float", "bool"];
+
+impl SettingAdded {
+    /// `value` as the setting keeps it, the text its part reads: an `int`'s digits, a `float`'s number, a `bool`'s `true` or
+    /// `false` (from `on`, `yes`, `1`, `off`, `no` and `0` too, as Postgres takes them), a `text`'s as written. One that
+    /// isn't of its type is refused as Postgres refuses it (22023). `of`: the extension's name.
+    pub fn taken(&self, of: &str, value: &str) -> Result<String> {
+        let v = value.trim();
+        let taken = match self.kind.as_str() {
+            "int" => v.parse::<i64>().ok().map(|n| n.to_string()),
+            "float" => v.parse::<f64>().ok().filter(|f| f.is_finite()).map(|_| v.to_string()),
+            "bool" => match v.to_ascii_lowercase().as_str() {
+                "true" | "on" | "yes" | "1" => Some("true".to_string()),
+                "false" | "off" | "no" | "0" => Some("false".to_string()),
+                _ => None,
+            },
+            _ => Some(value.to_string()),
+        };
+        let what = match self.kind.as_str() {
+            "int" => "a whole number",
+            "float" => "a number",
+            "bool" => "true or false",
+            _ => "text",
+        };
+        taken.ok_or_else(|| coded("22023", format!("invalid value for parameter \"{of}.{}\": \"{value}\" (it takes {what})", self.name)))
+    }
 }
 
 /// A kind of object an installed extension adds: its name (lower-case words, as the core's kinds are named), one line on
@@ -132,15 +182,40 @@ enum Origin {
     Source(String),
 }
 
-/// A statement's words: the verb, the name (lower case), what it is from and its version, and `IF EXISTS` for an UNINSTALL.
+/// A statement's words: the verb, the name (lower case), what it is from, its version and its grants (`WITH (key = 'value',
+/// …)`, keys lower-cased), and `IF EXISTS` for an UNINSTALL.
 #[derive(Debug)]
 struct Ask {
     verb: Verb,
     name: String,
     from: Option<Origin>,
     version: Option<String>,
+    with: Vec<(String, String)>,
     if_exists: bool,
 }
+
+/// A host a grant or a `describe()` names (step 15-4): a lower-case name or IPv4 address, or an IPv6 address in brackets,
+/// with `:port` when it isn't HTTPS's own.
+pub(crate) fn host_ok(host: &str) -> bool {
+    let (name, port) = match host.rsplit_once(':').filter(|(n, _)| !n.starts_with('[') || n.ends_with(']')) {
+        Some((n, p)) => (n, Some(p)),
+        None => (host, None),
+    };
+    let named = match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+        Some(v6) => v6.parse::<std::net::Ipv6Addr>().is_ok(),
+        None => !name.is_empty() && name.len() <= 253 && name.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')),
+    };
+    named && port.is_none_or(|p| p.parse::<u16>().is_ok_and(|p| p > 0))
+}
+
+/// The hosts `WITH (network = 'a, b')` grants: lower-cased, each one `host_ok`'s, or None when one isn't.
+fn hosts(granted: &str) -> Option<Vec<String>> {
+    let hosts: Vec<String> = granted.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+    hosts.iter().all(|h| host_ok(h)).then_some(hosts)
+}
+
+/// The grants an INSTALL may give (step 15-4; `secrets` and `files` come with 15-3's principal on calls).
+const GRANTS: [&str; 1] = ["network"];
 
 /// The answer to `sql` as the words say it, for the statements this file takes: `INSTALL` and `LOAD` of a name, and
 /// `UNINSTALL`. A statement none of these is None, and goes on as it did.
@@ -152,7 +227,8 @@ fn read_sql(sql: &str) -> Option<Ask> {
 }
 
 /// The statement the tokens are, or None when they are not one of these: `[FORCE] INSTALL name [FROM repo | 'file or URL']
-/// [VERSION 'v']`, `LOAD name`, `UNINSTALL [IF EXISTS] name`. The name is a word, bare or quoted, or a string.
+/// [VERSION 'v'] [WITH (key = 'value', …)]`, `LOAD name`, `UNINSTALL [IF EXISTS] name`. The name is a word, bare or quoted,
+/// or a string.
 fn read(tokens: &[Token]) -> Option<Ask> {
     let mut words: Vec<&Token> = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_) | Token::EOF)).collect();
     if matches!(words.last(), Some(Token::SemiColon)) {
@@ -181,7 +257,7 @@ fn read(tokens: &[Token]) -> Option<Ask> {
     }
     let name = name_of(at(i))?.to_lowercase();
     i += 1;
-    let (mut from, mut version) = (None, None);
+    let (mut from, mut version, mut with) = (None, None, vec![]);
     if verb == Verb::Install {
         if keyword(at(i), "from") {
             from = Some(source(at(i + 1))?);
@@ -191,8 +267,24 @@ fn read(tokens: &[Token]) -> Option<Ask> {
             version = Some(name_of(at(i + 1))?);
             i += 2;
         }
+        if keyword(at(i), "with") && matches!(at(i + 1), Some(Token::LParen)) {
+            i += 2;
+            loop {
+                let (Some(Token::Word(key)), Some(Token::Eq), Some(Token::SingleQuotedString(value))) = (at(i), at(i + 1), at(i + 2)) else { return None };
+                with.push((key.value.to_lowercase(), value.clone()));
+                i += 3;
+                match at(i) {
+                    Some(Token::Comma) => i += 1,
+                    Some(Token::RParen) => {
+                        i += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+        }
     }
-    (i == words.len()).then_some(Ask { verb, name, from, version, if_exists })
+    (i == words.len()).then_some(Ask { verb, name, from, version, with, if_exists })
 }
 
 /// Is this token the keyword `word` (and not a quoted identifier of that name)?
@@ -233,9 +325,30 @@ fn writes(ask: &Ask) -> bool {
     valid(&ask.name)
         && match (ask.verb, &ask.from) {
             (Verb::Uninstall, _) => true,
-            (Verb::Install, Some(Origin::Source(_))) => !built_in(&ask.name),
+            (Verb::Install, Some(Origin::Source(_))) => !built_in(&ask.name) && granted(ask).is_ok(),
             _ => false,
         }
+}
+
+/// The hosts an INSTALL's `WITH` grants (none without one), or why its `WITH` isn't one an INSTALL takes: a key that isn't a
+/// grant (`GRANTS`), a host that isn't one, or a `WITH` on an INSTALL that reads no file.
+fn granted(ask: &Ask) -> Result<Vec<String>> {
+    let Some((key, value)) = ask.with.iter().find(|(k, _)| k == "network") else {
+        return match ask.with.first() {
+            Some((key, _)) => Err(coded("42601", format!("INSTALL {} WITH ({key} = …): an INSTALL grants {} ('host, …'); secrets and files come with the rights on calls (step 15-3)", ask.name, GRANTS.join(", ")))),
+            None => Ok(vec![]),
+        };
+    };
+    if let Some((other, _)) = ask.with.iter().find(|(k, _)| !GRANTS.contains(&k.as_str())) {
+        return Err(coded("42601", format!("INSTALL {} WITH ({other} = …): an INSTALL grants {} ('host, …'); secrets and files come with the rights on calls (step 15-3)", ask.name, GRANTS.join(", "))));
+    }
+    if ask.with.iter().filter(|(k, _)| k == key).count() > 1 {
+        return Err(coded("42601", format!("INSTALL {} WITH names {key} twice: name every host in one, network = 'a.example, b.example'", ask.name)));
+    }
+    if !matches!(ask.from, Some(Origin::Source(_))) {
+        return Err(coded("42601", format!("INSTALL {} WITH (…): grants come with the file they are for, INSTALL {} FROM 'file or URL' WITH (…)", ask.name, ask.name)));
+    }
+    hosts(value).ok_or_else(|| coded("22023", format!("WITH (network = '{value}'): a host is a name or an address, with :port when it isn't HTTPS's own (443), each one apart by commas")))
 }
 
 /// The answer to a statement the node gives from the words. `installed` says whether a LOAD's name has a record (the lake's).
@@ -255,6 +368,7 @@ fn answer(ask: &Ask, installed: bool) -> Result<Said> {
     if !valid(name) {
         return Err(coded("0A000", format!("{name}: an extension's name is letters, digits, _ and -")));
     }
+    granted(ask)?;
     if built_in(name) {
         if matches!(ask.from, Some(Origin::Source(_))) {
             return Err(coded("0A000", format!("{name} is built into Pondra: an extension can't take a built-in's name")));
@@ -300,9 +414,10 @@ pub fn row(sql: &str) -> Option<Result<String>> {
 #[cfg(feature = "lake")]
 pub fn write(sql: &str) -> Option<Stmt> {
     let ask = read_sql(sql).filter(writes)?;
+    let network = granted(&ask).ok()?; // (`writes` asked it: a WITH that isn't one is `answer`'s to refuse)
     let d = match (ask.verb, ask.from) {
         (Verb::Uninstall, _) => Ddl::UninstallExtension { name: ask.name, if_exists: ask.if_exists },
-        (_, Some(Origin::Source(from))) => Ddl::FetchExtension { name: ask.name, from, version: ask.version },
+        (_, Some(Origin::Source(from))) => Ddl::FetchExtension { name: ask.name, from, version: ask.version, network },
         _ => return None,
     };
     Some(Stmt::Ddl(vec![d]))
@@ -317,14 +432,14 @@ fn key(name: &str) -> String { format!("xt/{name}") }
 /// goes to the leader: under this node's lock when it leads, else sent to it, as `backup::statement` sends its attach.
 #[cfg(feature = "lake")]
 pub async fn fetch(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, d: Ddl, by: &str, scope: &crate::rights::Scope) -> Result<serde_json::Value> {
-    let Ddl::FetchExtension { name, from, version } = d else { anyhow::bail!("only INSTALL … FROM is read on the node") };
+    let Ddl::FetchExtension { name, from, version, network } = d else { anyhow::bail!("only INSTALL … FROM is read on the node") };
     if cfg!(target_arch = "wasm32") {
         return Err(coded("0A000", format!("{name}: extensions in the page come after 1.0 (X3 in the plan)")));
     }
     unsigned_allowed(&name)?;
     let max = crate::env::value::<u64>("PONDRA_EXTENSION_FILE_MB") * (1 << 20);
     let bytes = bytes_of(lake, &from, max, scope).await?;
-    let record = keep(lake, &name, &from, version, bytes, by).await?;
+    let record = keep(lake, &name, &from, version, network, bytes, by).await?;
     let install = Ddl::InstallExtension { name, record };
     match lock {
         Some(lock) => {
@@ -408,11 +523,13 @@ async fn bytes_of(lake: &Lake, from: &str, max: u64, scope: &crate::rights::Scop
 
 /// Checks the file's bytes, loads them (`wasm::load`: compiled, and asked what it has), and keeps them at
 /// `ext/<name>/<version>/<sha256>.wasm` (content-addressed: a file already there is kept already); then makes the record of
-/// them, its version and functions as the file says. A file that isn't WebAssembly is refused by its name, one that isn't a
-/// component Pondra can load saying why, a `VERSION` the file doesn't say by both versions, and a function whose name another
-/// function has by that name (`clash`). `by`: who installs it, a name (none: the node's own, "admin").
+/// them, its version and functions as the file says, and the hosts `network` grants its requests. A file that isn't
+/// WebAssembly is refused by its name, one that isn't a component Pondra can load saying why, a `VERSION` the file doesn't
+/// say by both versions, a function whose name another function has by that name (`clash`), and a part that asks to reach a
+/// host `network` doesn't grant by the `WITH` that would (42501: the admin who installs it says which hosts it reaches).
+/// `by`: who installs it, a name (none: the node's own, "admin").
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
-pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, bytes: Vec<u8>, by: &str) -> Result<Installed> {
+pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, network: Vec<String>, bytes: Vec<u8>, by: &str) -> Result<Installed> {
     let file = file_of(from);
     if !bytes.starts_with(b"\0asm") {
         return Err(coded("22023", format!("{file} is not a WebAssembly file")));
@@ -423,6 +540,13 @@ pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, 
         return Err(coded("22023", format!("{file} is {} {}, not {asked}", part.name, part.version)));
     }
     let version = part.version.clone();
+    let asked: Vec<&String> = part.asks.iter().filter(|h| !network.contains(h)).collect();
+    if !asked.is_empty() {
+        let all: Vec<&String> = network.iter().chain(asked.iter().copied()).collect();
+        let all = all.iter().map(|h| h.as_str()).collect::<Vec<_>>().join(", ");
+        let asked = asked.iter().map(|h| h.as_str()).collect::<Vec<_>>().join(", ");
+        return Err(coded("42501", format!("{name} ({file}) reaches {asked}: grant it as you install it, INSTALL {name} FROM '{from}' WITH (network = '{all}')")));
+    }
     let functions = described(&part);
     clash(lake, name, &functions, &part.kinds, &part.statements, &part.formats).await?;
     let size = bytes.len() as u64;
@@ -448,12 +572,14 @@ pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, 
         kinds: part.kinds.clone(),
         statements: part.statements.clone(),
         file_formats: part.formats.clone(),
+        network,
+        settings: part.settings.clone(),
     })
 }
 
 /// A page has no host for an extension's part (X3 in the plan: after 1.0); `fetch` refuses before this.
 #[cfg(all(feature = "lake", target_arch = "wasm32"))]
-pub async fn keep(_: &Lake, name: &str, _: &str, _: Option<String>, _: Vec<u8>, _: &str) -> Result<Installed> {
+pub async fn keep(_: &Lake, name: &str, _: &str, _: Option<String>, _: Vec<String>, _: Vec<u8>, _: &str) -> Result<Installed> {
     Err(coded("0A000", format!("{name}: extensions in the page come after 1.0 (X3 in the plan)")))
 }
 
@@ -538,7 +664,7 @@ static PARTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<Str
 
 /// A part from its bytes, compiled off the async threads (a megabyte takes Cranelift a second the first time; the disk cache
 /// makes it milliseconds after) and kept in `PARTS`. One that needs a capability this Pondra doesn't offer is refused naming
-/// `who` and the import (`words (words-0.2.wasm) needs pondra:http/http@1.0.0, …`, 0A000).
+/// `who` and the import (`words (words-0.2.wasm) needs pondra:secret/secret@1.0.0, …`, 0A000).
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
 async fn part_of(bytes: Vec<u8>, sha256: &str, who: &str) -> Result<Arc<crate::wasm::Loaded>> {
     if let Some(p) = PARTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(sha256) {
@@ -565,10 +691,13 @@ async fn part(lake: &Lake, name: &str, r: &Installed) -> Result<Arc<crate::wasm:
         Some(p) => p,
         None => part_of(the_file(lake, name, r).await?.to_vec(), &r.sha256, name).await?,
     };
-    if described(&part) != r.functions || part.kinds != r.kinds || part.statements != r.statements || part.formats != r.file_formats {
-        return Err(coded("XX001", format!("the extension {name}'s file doesn't have the functions, kinds, statements and file formats its record names: INSTALL it again")));
+    if described(&part) != r.functions || part.kinds != r.kinds || part.statements != r.statements || part.formats != r.file_formats || part.settings != r.settings {
+        return Err(coded("XX001", format!("the extension {name}'s file doesn't have the functions, kinds, statements, file formats and settings its record names: INSTALL it again")));
     }
-    Ok(part)
+    Ok(match r.network.is_empty() {
+        true => part,
+        false => Arc::new(part.granted(&r.network)), // (its calls' requests reach what this lake's record grants)
+    })
 }
 
 /// The functions of the lake's installed extensions a statement `calls` (the query and the views it reads: `mentioned.rs`), in
@@ -583,6 +712,12 @@ pub async fn functions(lake: &Lake, ctx: &datafusion::prelude::SessionContext, c
     }
     for (name, r) in &named(installed, calls) {
         let part = part(lake, name, r).await?;
+        // (its calls read the settings the session has now, as it plans the query: every call of the query reads the same)
+        let set = crate::set::of_extension(name);
+        let part = match set.is_empty() {
+            true => part,
+            false => Arc::new(part.set(&set)),
+        };
         for f in &part.functions {
             if f.is_table() {
                 ctx.register_udtf(&f.name, Arc::new(TableCall { part: part.clone(), function: f.clone() }));
@@ -1219,6 +1354,35 @@ pub async fn listed(lake: &Lake) -> Result<Vec<(String, Installed)>> {
     Ok(all.to_vec())
 }
 
+/// `SET <extension>.<name> = value` (`pondra:settings`, step 15-4), where `n`'s first part names one of the lake's installed
+/// extensions: the value as its setting keeps it (`SettingAdded::taken`), or refused, a name it doesn't declare as
+/// Postgres refuses one (42704, naming those it does). None: no installed extension is named so.
+#[cfg(feature = "lake")]
+pub async fn setting(lake: &Lake, n: &str, value: &str) -> Option<Result<String>> {
+    let (of, name) = n.split_once('.')?;
+    let installed = match listed(lake).await {
+        Ok(installed) => installed,
+        Err(e) => return Some(Err(e)),
+    };
+    let (_, r) = installed.iter().find(|(x, _)| x == of)?;
+    Some(match r.settings.iter().find(|s| s.name == name) {
+        Some(s) => s.taken(of, value),
+        None => {
+            let has = match r.settings.is_empty() {
+                true => "none".to_string(),
+                false => r.settings.iter().map(|s| format!("{of}.{}", s.name)).collect::<Vec<_>>().join(", "),
+            };
+            Err(coded("42704", format!("unrecognized configuration parameter \"{n}\": the extension {of}'s settings are {has}")))
+        }
+    })
+}
+
+/// `setting` as the settings section asks it (`settings::Installed`), the lake as `Any`.
+#[cfg(feature = "lake")]
+fn setting_of<'a>(lake: &'a (dyn std::any::Any + Send + Sync), n: &'a str, value: &'a str) -> futures::future::BoxFuture<'a, Option<Result<String>>> {
+    Box::pin(async move { setting(lake.downcast_ref::<Lake>()?, n, value).await })
+}
+
 /// The file formats the lake's installed extensions add (step 15-6): what `read_<format>(…)` and a path's ending name.
 #[cfg(feature = "lake")]
 pub async fn formats(lake: &Lake) -> Result<Vec<FormatAdded>> {
@@ -1256,6 +1420,8 @@ pub static EXT_HOST: crate::registry::BuiltIn = crate::registry::BuiltIn {
         let lists = r.section_mut::<crate::lists::Mores>();
         lists.add(crate::lists::More { list: "kinds", rows: kind_rows });
         lists.add(crate::lists::More { list: "statements", rows: statement_rows });
+        lists.add(crate::lists::More { list: "settings", rows: setting_rows });
+        r.section_mut::<crate::settings::Installed>().set(setting_of);
         r.section_mut::<crate::records::Prefixes>().add(PREFIXES);
         r.section_mut::<crate::ext_names::FormatHost>().lists(|lake| Box::pin(formats(lake)));
         #[cfg(not(target_arch = "wasm32"))]
@@ -1292,8 +1458,8 @@ mod asked {
     }
 
     /// The statement `sql` is, if a lake's installed extension adds it (`statements::Installs::ask`): the entry whose words
-    /// begin it, the longest where two do. Run on its own, by an admin (until 15-3's grants): the extension's part is asked
-    /// what it means (`Loaded::statement`), and its answer carried out as the caller (`answered`).
+    /// begin it, the longest where two do. Run on its own, by any caller (step 15-3): the extension's part is asked what it
+    /// means (`Loaded::statement`), and its answer carried out as the caller, with the caller's rights (`answered`).
     pub(super) fn ask<'a>(app: &'a crate::app::App, sql: &'a str, who: &'a crate::routines::Who, job: Option<String>) -> futures::future::BoxFuture<'a, Result<Option<crate::answer::Answer>>> {
         Box::pin(async move {
             let installed = listed(&app.lake).await?;
@@ -1301,9 +1467,6 @@ mod asked {
             let words = s.words.join(" ");
             if crate::txn::open() {
                 return Err(coded("0A000", format!("{words} is the extension {name}'s, and runs on its own: not inside BEGIN … COMMIT")));
-            }
-            if who.role < crate::auth::Role::Admin {
-                return Err(coded("42501", format!("{words} is the extension {name}'s: an admin runs it")));
             }
             if who.depth >= 16 {
                 return Err(coded("54001", format!("{words}: statements an extension answered with, 16 deep (a loop?)")));
@@ -1319,7 +1482,8 @@ mod asked {
 /// What an extension's statement answered, carried out as its caller: `{"sql": […]}` run in order through
 /// `routines::one`, one deeper, the last one's answer given, each under a job of its own (`{job}:{i}`, as a script's
 /// statements are: one job for all of them answered every write after the first a duplicate, 12-05 audit H4); `{"put": …}` or `{"drop": …}` of an object of one of its kinds,
-/// sent to the leader (`keep_object`). Anything else is refused in the extension's name (38000).
+/// sent to the leader (`keep_object`) once the caller may define the lake (an admin's right, as CREATE VIEW's: 42501). Anything
+/// else is refused in the extension's name (38000).
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]
 async fn answered(app: &crate::app::App, name: &str, r: &Installed, words: &str, sql: &str, answer: serde_json::Value, who: &crate::routines::Who, job: Option<String>) -> Result<crate::answer::Answer> {
@@ -1345,6 +1509,8 @@ async fn answered(app: &crate::app::App, name: &str, r: &Installed, words: &str,
     if !valid(object) {
         return Err(wrong(&format!("an object named {object:?}: a name is lower-case letters, digits, _ and -")));
     }
+    // (keeping or dropping an object defines the lake, as CREATE VIEW does: the caller's right, step 15-3)
+    crate::rights::may(&who.asker(), crate::rights::Action::Define, crate::rights::Object::Lake)?;
     let tree = serde_json::json!({"extension": name, "kind": kind, "name": object, "definition": if put { of["definition"].clone() } else { serde_json::Value::Null }, "text": sql, "by": who.name()});
     let stmt = crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Entry { words: crate::statements::INSTALLED.to_string(), object: format!("xo/{name}/{kind}/{object}"), tree }]);
     let said = crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?;
@@ -1426,6 +1592,23 @@ fn last_listed(lake: &dyn std::any::Any) -> Vec<(String, Installed)> {
     last.as_ref().map(|(_, all)| all.to_vec()).unwrap_or_default()
 }
 
+/// `pondra.settings`' rows for the lake's installed extensions' settings, in its columns (`settings::rows`): each by its
+/// extension's name and its own (`h3.resolution`), a session's to set, its value what the session reading it set, else its
+/// default.
+#[cfg(feature = "lake")]
+fn setting_rows(lake: &dyn std::any::Any) -> Vec<serde_json::Value> {
+    let mut out = vec![];
+    for (of, r) in last_listed(lake) {
+        for s in &r.settings {
+            let name = format!("{of}.{}", s.name);
+            let value = crate::set::shown(&name).or_else(|| s.default.clone());
+            out.push(serde_json::json!({"name": name, "variable": null, "type": s.kind, "default_value": s.default, "value": value,
+                "scope": "session", "change": "own", "who": "session", "session": true}));
+        }
+    }
+    out
+}
+
 /// `pondra.kinds`' rows for the lake's installed extensions' kinds, in its columns (`objects::rows`): each statement of its
 /// extension whose words end in the kind's name is one of its statements.
 #[cfg(feature = "lake")]
@@ -1452,14 +1635,15 @@ fn statement_rows(lake: &dyn std::any::Any) -> Vec<serde_json::Value> {
         for s in &r.statements {
             let words: Vec<&str> = s.words.iter().map(String::as_str).collect();
             let shadowed = crate::statements::taken_by(&words).map(|by| format!("shadowed: {} has a statement that begins so, read first", if by == crate::statements::CORE { "Pondra" } else { by }));
-            out.push(serde_json::json!({"statement": s.words.join(" "), "extension": name, "about": s.about, "right": "admin", "needs": [], "refused": shadowed, "example": null, "code": null}));
+            out.push(serde_json::json!({"statement": s.words.join(" "), "extension": name, "about": s.about, "right": "what it names", "needs": [], "refused": shadowed, "example": null, "code": null}));
         }
     }
     out
 }
 
-/// `extensions()`: each extension's name, version, file's hash and size, where it came from, who installed it and when, and
-/// whether it is built in (the DuckDB names, with the version `built in`). `SHOW EXTENSIONS` reads it.
+/// `extensions()`: each extension's name, version, file's hash and size, where it came from, who installed it and when,
+/// whether it is built in (the DuckDB names, with the version `built in`), and the hosts its grants let it reach (`network`,
+/// step 15-4). `SHOW EXTENSIONS` reads it.
 #[cfg(feature = "lake")]
 pub fn register(ctx: &datafusion::prelude::SessionContext, lake: std::sync::Weak<Lake>) {
     ctx.register_udtf("extensions", Arc::new(Listing(lake)));
@@ -1498,6 +1682,7 @@ impl datafusion::catalog::TableProvider for Extensions {
             Field::new("installed_by", DataType::Utf8, true),
             Field::new("installed_at", DataType::Timestamp(TimeUnit::Millisecond, None), true),
             Field::new("built_in", DataType::Boolean, false),
+            Field::new("network", DataType::Utf8, true),
         ]))
     }
     fn table_type(&self) -> datafusion::datasource::TableType { datafusion::datasource::TableType::View }
@@ -1517,6 +1702,7 @@ impl datafusion::catalog::TableProvider for Extensions {
             Arc::new(rows.iter().map(|(_, r)| r.as_ref().map(|r| r.by.as_str())).collect::<StringArray>()),
             Arc::new(rows.iter().map(|(_, r)| r.as_ref().map(|r| r.at_ms as i64)).collect::<TimestampMillisecondArray>()),
             Arc::new(BooleanArray::from(rows.iter().map(|(_, r)| r.is_none()).collect::<Vec<bool>>())),
+            Arc::new(rows.iter().map(|(_, r)| r.as_ref().filter(|r| !r.network.is_empty()).map(|r| r.network.join(", "))).collect::<StringArray>()),
         ];
         let batch = datafusion::arrow::record_batch::RecordBatch::try_new(self.schema(), columns)?;
         datafusion::catalog::MemTable::try_new(self.schema(), vec![vec![batch]])?.scan(state, projection, &[], None).await
@@ -1651,6 +1837,40 @@ mod tests {
         let a = asked("UNINSTALL words");
         assert_eq!((a.verb, a.name.as_str(), a.if_exists), (Verb::Uninstall, "words", false));
         assert!(asked("UNINSTALL IF EXISTS Words").if_exists);
+        let a = asked("INSTALL maps FROM '/data/maps.wasm' VERSION '1.0' WITH (Network = 'api.maps.example, Tiles.Example:8443')");
+        assert_eq!(granted(&a).unwrap(), ["api.maps.example", "tiles.example:8443"], "its grants, lower-cased");
+        assert_eq!(a.version.as_deref(), Some("1.0"));
+        assert!(read_sql("INSTALL maps FROM '/data/maps.wasm' WITH (network = 'a.example'").is_none(), "a WITH not closed isn't the statement");
+        assert!(read_sql("INSTALL maps FROM '/data/maps.wasm' WITH network = 'a.example'").is_none());
+    }
+
+    /// An INSTALL grants its file's requests the hosts `WITH (network = '…')` names (step 15-4): a name or an address, with a
+    /// port when it isn't HTTPS's own. Any other grant, a host that isn't one, or a WITH with no file to grant is refused.
+    #[cfg(feature = "lake")]
+    #[test]
+    fn an_install_grants_the_hosts_its_with_names() {
+        assert!(host_ok("api.example.com") && host_ok("example.com:8443") && host_ok("10.0.0.5") && host_ok("[2001:db8::1]:443") && host_ok("localhost"));
+        assert!(!host_ok("") && !host_ok("Example.com") && !host_ok("https://example.com") && !host_ok("example.com/x") && !host_ok("example.com:0"));
+        assert!(!host_ok("a..b") && !host_ok("example.com:99999") && !host_ok("[not:v6]") && !host_ok("*.example.com"));
+        assert!(!is("INSTALL maps FROM '/data/maps.wasm' WITH (network = 'a.example')"), "a write, with its grant");
+        let grants = match write("INSTALL maps FROM '/data/maps.wasm' WITH (network = 'a.example, b.example')") {
+            Some(Stmt::Ddl(d)) => match &d[..] {
+                [Ddl::FetchExtension { network, .. }] => network.clone(),
+                _ => vec![],
+            },
+            _ => vec![],
+        };
+        assert_eq!(grants, ["a.example", "b.example"], "INSTALL … FROM with its grant is a fetch carrying it");
+        let refused = |sql: &str| answered(sql).err().map(|e| (crate::codes::of(&e).to_string(), format!("{e:#}"))).unwrap_or_default();
+        let (code, said) = refused("INSTALL maps FROM '/data/maps.wasm' WITH (secrets = 'maps_key')");
+        assert!(code == "42601" && said.contains("an INSTALL grants network ('host, …'); secrets and files come with the rights on calls"), "{said}");
+        let (code, said) = refused("INSTALL maps FROM '/data/maps.wasm' WITH (network = 'https://a.example/')");
+        assert!(code == "22023" && said.starts_with("WITH (network = 'https://a.example/'): a host is a name or an address"), "{said}");
+        let (code, said) = refused("INSTALL maps FROM '/data/maps.wasm' WITH (network = 'a.example', network = 'b.example')");
+        assert!(code == "42601" && said.contains("names network twice"), "{said}");
+        let (code, said) = refused("INSTALL maps WITH (network = 'a.example')");
+        assert!(code == "42601" && said.contains("grants come with the file they are for"), "{said}");
+        assert!(write("INSTALL maps FROM '/data/maps.wasm' WITH (secrets = 'k')").is_none(), "answered, not written");
     }
 
     #[test]
@@ -1685,25 +1905,25 @@ mod tests {
     async fn an_installed_extension_is_kept_until_uninstalled() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-extension-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let e = keep(&lake, "words", "/data/words-0.1.txt", None, b"text".to_vec(), "").await.err().unwrap();
+        let e = keep(&lake, "words", "/data/words-0.1.txt", None, vec![], b"text".to_vec(), "").await.err().unwrap();
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("22023", "words-0.1.txt is not a WebAssembly file".to_string()));
-        let e = keep(&lake, "words", "/data/module.wasm", None, b"\0asm\x01\0\0\0".to_vec(), "").await.err().unwrap();
+        let e = keep(&lake, "words", "/data/module.wasm", None, vec![], b"\0asm\x01\0\0\0".to_vec(), "").await.err().unwrap();
         assert!(crate::codes::of(&e) == "22023" && format!("{e:#}").contains("not a WebAssembly component"), "{e:#}");
 
-        let first = keep(&lake, "words", "/data/words-0.1.wasm", None, WORDS.to_vec(), "").await?;
+        let first = keep(&lake, "words", "/data/words-0.1.wasm", None, vec![], WORDS.to_vec(), "").await?;
         assert_eq!((first.version.as_str(), first.bytes as usize), ("0.1", WORDS.len()), "the version is the file's own");
         assert_eq!(first.functions[0], Described { name: "word_count".into(), arguments: vec!["Utf8".into()], returns: "Int64".into(), volatile: false, columns: vec![], state: vec![] });
-        let e = keep(&lake, "words", "/data/words.wasm", Some("0.2".into()), WORDS.to_vec(), "").await.err().unwrap();
+        let e = keep(&lake, "words", "/data/words.wasm", Some("0.2".into()), vec![], WORDS.to_vec(), "").await.err().unwrap();
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("22023", "words.wasm is words 0.1, not 0.2".to_string()));
-        let again = keep(&lake, "words", "https://x.org/words.wasm", Some("0.1".into()), WORDS.to_vec(), "").await?;
+        let again = keep(&lake, "words", "https://x.org/words.wasm", Some("0.1".into()), vec![], WORDS.to_vec(), "").await?;
         assert_eq!(again.sha256, first.sha256, "the same bytes are kept once");
         let out = install(&lake, "words", first.clone()).await?;
         assert_eq!(out["sha256"], serde_json::json!(first.sha256));
         assert_eq!(install(&lake, "words", again).await?["unchanged"], true, "the same file is unchanged");
         let names: Vec<String> = listed(&lake).await?.into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, ["words"]);
-        assert!(keep(&lake, "words", "/data/words-0.1.wasm", None, WORDS.to_vec(), "").await.is_ok(), "installed again over itself: its own names");
-        let e = keep(&lake, "words2", "/data/words-0.1.wasm", None, WORDS.to_vec(), "").await.err().unwrap();
+        assert!(keep(&lake, "words", "/data/words-0.1.wasm", None, vec![], WORDS.to_vec(), "").await.is_ok(), "installed again over itself: its own names");
+        let e = keep(&lake, "words2", "/data/words-0.1.wasm", None, vec![], WORDS.to_vec(), "").await.err().unwrap();
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("42723", "words2's function word_count: the extension words has a function word_count already".to_string()));
         let upper = Described { name: "upper".into(), arguments: vec!["Utf8".into()], returns: "Utf8".into(), volatile: false, columns: vec![], state: vec![] };
         let e = clash(&lake, "mine", &[upper], &[], &[], &[]).await.err().unwrap();
@@ -1718,10 +1938,54 @@ mod tests {
         let e = uninstall(&lake, "words", false).await.err().unwrap();
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("42704", "extension words is not installed".to_string()));
         assert_eq!(uninstall(&lake, "words", true).await?["removed"], false, "IF EXISTS takes nothing and says so");
+        // (a part that reaches hosts is installed only when its INSTALL grants each: step 15-4)
+        let e = keep(&lake, "fetched", "/data/fetched-0.1.wasm", None, vec!["api.other.example".into()], FETCHED.to_vec(), "").await.err().unwrap();
+        assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("42501", "fetched (fetched-0.1.wasm) reaches example.com: grant it as you install it, INSTALL fetched FROM '/data/fetched-0.1.wasm' WITH (network = 'api.other.example, example.com')".to_string()));
+        let granted = keep(&lake, "fetched", "/data/fetched-0.1.wasm", None, vec!["example.com".into(), "api.other.example".into()], FETCHED.to_vec(), "").await?;
+        assert_eq!(granted.network, ["example.com", "api.other.example"], "its record keeps what was granted");
+        assert!(granted.functions.iter().all(|f| f.volatile), "requests make its functions volatile");
+        install(&lake, "fetched", granted).await?;
+        std::env::set_var("PONDRA_ALLOW_UNSIGNED_EXTENSIONS", "true"); // (a node loads a part only so: `unsigned_allowed`)
+        let (_, r) = listed(&lake).await?.into_iter().find(|(n, _)| n == "fetched").unwrap();
+        assert_eq!(&*part(&lake, "fetched", &r).await?.network, ["example.com", "api.other.example"], "a lake's record grants its part's calls");
+        // Settings (`pondra:settings`, step 15-4): its record keeps those its describe() declares, and SET checks a value
+        // against its type, by the extension's name and the setting's
+        let tuned = keep(&lake, "tuned", "/data/tuned-0.1.wasm", None, vec![], TUNED.to_vec(), "").await?;
+        assert_eq!(tuned.settings.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["greeting", "times", "loud", "ratio"], "its record keeps its settings");
+        install(&lake, "tuned", tuned).await?;
+        assert_eq!(setting(&lake, "tuned.loud", "on").await.transpose()?, Some("true".to_string()), "a bool as Postgres takes one");
+        assert_eq!(setting(&lake, "tuned.times", " 3 ").await.transpose()?, Some("3".to_string()));
+        let e = setting(&lake, "tuned.times", "often").await.unwrap().unwrap_err();
+        assert_eq!((crate::codes::of(&e), e.to_string().as_str()), ("22023", "invalid value for parameter \"tuned.times\": \"often\" (it takes a whole number)"));
+        let e = setting(&lake, "tuned.volume", "11").await.unwrap().unwrap_err();
+        assert_eq!((crate::codes::of(&e), e.to_string().as_str()), ("42704", "unrecognized configuration parameter \"tuned.volume\": the extension tuned's settings are tuned.greeting, tuned.times, tuned.loud, tuned.ratio"));
+        assert!(setting(&lake, "fetched.x", "1").await.unwrap().is_err(), "an extension with no settings has none to set");
+        assert!(setting(&lake, "other.x", "1").await.is_none() && setting(&lake, "timezone", "UTC").await.is_none(), "no installed extension is named so");
+        let (_, r) = listed(&lake).await?.into_iter().find(|(n, _)| n == "tuned").unwrap();
+        assert_eq!(part(&lake, "tuned", &r).await?.settings, r.settings, "its record's settings are its part's");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    /// `tests/extensions/tuned` (tools/extension_fixture.sh): settings.
+    #[cfg(feature = "lake")]
+    const TUNED: &[u8] = include_bytes!("../tests/fixtures/extensions/tuned-0.1.wasm");
+
+    /// A setting's value is kept as its part reads it, of its type or refused (`SettingAdded::taken`).
+    #[test]
+    fn a_settings_value_is_taken_in_its_type() {
+        let of = |kind: &str| SettingAdded { name: "s".into(), kind: kind.into(), default: None, about: String::new() };
+        let took = |kind: &str, v: &str| of(kind).taken("x", v).ok();
+        assert_eq!([took("int", "-12"), took("int", "1.5"), took("int", "")], [Some("-12".into()), None, None]);
+        assert_eq!([took("float", "1.5"), took("float", "1e3"), took("float", "NaN"), took("float", "inf")], [Some("1.5".into()), Some("1e3".into()), None, None]);
+        assert_eq!([took("bool", "ON"), took("bool", "no"), took("bool", "1"), took("bool", "maybe")], [Some("true".into()), Some("false".into()), Some("true".into()), None]);
+        assert_eq!(took("text", " as written "), Some(" as written ".into()), "text is kept as written");
+    }
+
+    /// `tests/extensions/fetched` (tools/extension_fixture.sh): requests, asking to reach example.com.
+    #[cfg(feature = "lake")]
+    const FETCHED: &[u8] = include_bytes!("../tests/fixtures/extensions/fetched-0.1.wasm");
 
     /// No more extension calls run at once than `CALLS`: the rest wait their turn.
     #[cfg(feature = "lake")]
@@ -1753,7 +2017,7 @@ mod tests {
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         // (each node asks the switch as it loads a part, the node this test is included: `unsigned_allowed`)
         std::env::set_var("PONDRA_ALLOW_UNSIGNED_EXTENSIONS", "true");
-        let record = keep(&lake, "words", "/data/words-0.1.wasm", None, WORDS.to_vec(), "").await?;
+        let record = keep(&lake, "words", "/data/words-0.1.wasm", None, vec![], WORDS.to_vec(), "").await?;
         install(&lake, "words", record).await?;
         let run = |sql: &'static str| {
             let lake = &lake;
@@ -1798,7 +2062,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pondra-formats-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         std::env::set_var("PONDRA_ALLOW_UNSIGNED_EXTENSIONS", "true");
-        let record = keep(&lake, "csvw", "/data/csvw-0.1.wasm", None, CSVW.to_vec(), "").await?;
+        let record = keep(&lake, "csvw", "/data/csvw-0.1.wasm", None, vec![], CSVW.to_vec(), "").await?;
         assert_eq!(record.file_formats[0].name, "csvw");
         install(&lake, "csvw", record).await?;
         let sales = b"id,name,amount\n1,ann,2.5\n2,\"bo, jr\",3\n3,cy,\n".to_vec();
@@ -1886,7 +2150,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pondra-aggregates-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         std::env::set_var("PONDRA_ALLOW_UNSIGNED_EXTENSIONS", "true");
-        let record = keep(&lake, "folds", "/data/folds-0.1.wasm", None, FOLDS.to_vec(), "").await?;
+        let record = keep(&lake, "folds", "/data/folds-0.1.wasm", None, vec![], FOLDS.to_vec(), "").await?;
         install(&lake, "folds", record).await?;
         let int = |b: &[datafusion::arrow::record_batch::RecordBatch], c: usize| datafusion::arrow::compute::cast(b[0].column(c), &datafusion::arrow::datatypes::DataType::Int64).unwrap().as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap().value(0);
         let got = run(&lake, false, "SELECT count(*) AS n, sum(CASE WHEN abs(a - b) < 1e-9 THEN 1 ELSE 0 END) AS same FROM (SELECT g, geo_mean(x) AS a, exp(avg(ln(x))) AS b FROM (SELECT v % 140000 AS g, CAST(v % 7 + 1 AS DOUBLE) AS x FROM range(280000) AS t(v)) AS r GROUP BY g) AS d").await?;

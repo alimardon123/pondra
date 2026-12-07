@@ -794,6 +794,7 @@ def loads():
     checks["10c. PATTERN = '…' is refused, saying a glob in the path"] = "a glob in the path" in refused(f"COPY INTO orders FROM '{d}/in/' PATTERN = '*.csv'")
     run("CREATE VIEW vw AS SELECT * FROM orders")
     checks["10d. a view as the target is refused"] = "a view" in refused(f"COPY INTO vw FROM '{d}/in/' (FORMAT csv, HEADER true)")
+    run("DROP VIEW vw")  # (else it follows orders' rename below, and DROP TABLE orders2 would refuse: vw reads it)
     run("CREATE TABLE kt (id BIGINT PRIMARY KEY, amount BIGINT)")
     checks["10e. a keyed table is refused: INSERT INTO … SELECT … upserts each run"] = "upserts each run" in refused(f"COPY INTO kt FROM '{d}/in/' (FORMAT csv, HEADER true)")
 
@@ -2223,10 +2224,15 @@ def insert_spread():
     """An INSERT … SELECT or CREATE TABLE AS on three nodes is written by every node from its own
     share (`spmd::insert`), recorded in one commit: the rows the query gives, row ids unique, one
     version; a retried job writes nothing; a query whose rows don't split as they are (a GROUP BY)
-    is written by one node."""
+    is written by one node where shuffling it wouldn't pay.
+
+    Node 0 sees a slow network (PONDRA_LINK, as `guard`'s slow node): on this machine's own links the
+    guard's guess said shuffling the GROUP BY pays in some runs and not in others (its rate from a
+    few cold queries: ~15 ms guessed, 3.5 ms here, 15 ms spread). A share that splits as it is never
+    asks the guard (`spmd::writers`)."""
     lake = new_lake()
     ports = [A.port + 1 + i for i in range(3)]
-    nodes = [Node(lake, p, env={"PONDRA_SPREAD_MB": "0"} if i == 0 else {}).start() for i, p in enumerate(ports)]
+    nodes = [Node(lake, p, env={"PONDRA_SPREAD_MB": "0", "PONDRA_LINK": "40,60"} if i == 0 else {}).start() for i, p in enumerate(ports)]
     while len(call(ports[0], "GET", "/stats").get("nodes", ())) < 3:
         time.sleep(0.1)
     q = lambda s, job=None: call(ports[0], "POST", "/sql" + (f"?job={job}" if job else ""), s.encode(), timeout=600)
@@ -12158,10 +12164,11 @@ def renames():
     """ALTER TABLE | VIEW … RENAME TO (ADR-030), on two nodes: rows still in the log stay the
     table's; its files stay in the folder it keeps, and its Delta and Iceberg copies stay there
     for other engines (PyIceberg through the catalog by its new name); the follower reads it by
-    its new name; a stored view reads by name, so it reads whatever takes the name next (dbt's
-    rename-and-replace); a new table under the old name gets a folder of its own. Refused by
-    name: a name that is taken, a table a materialized view or a task follows, a materialized
-    view."""
+    its new name; a stored view reads the table by name, and a rename carries it, so a view that
+    reads the old name reads the table under its new one, unless a transaction's rename-and-replace
+    takes the name (dbt's: the view reads the new table under the old name); a new table under the
+    old name gets a folder of its own. Refused by name: a name that is taken, a table a
+    materialized view or a task follows, a materialized view."""
     import deltalake
     from pyiceberg.catalog import load_catalog
     lake = new_lake()
@@ -12173,12 +12180,11 @@ def renames():
     q("CHECKPOINT")
     q("INSERT INTO events VALUES (3, 'c')")  # (in the log only)
     q("CREATE VIEW recent AS SELECT * FROM events WHERE id > 1")
-    renamed = q("ALTER TABLE events RENAME TO events_old")
+    # (dbt's rename-and-replace in one transaction: the view of the name reads the new table under it)
+    renamed = q("BEGIN; ALTER TABLE events RENAME TO events_old; CREATE TABLE events (id BIGINT, v VARCHAR) WITH (publish = 'delta'); INSERT INTO events VALUES (10, 'z'); COMMIT")
     checks = {"rows in the log before the rename are the renamed table's": q("SELECT count(*) AS n FROM events_old") == [{"n": 3}],
-              "the follower reads it by its new name, and the old one is gone": until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM events_old")), [{"n": 3}], 15) == [{"n": 3}]
-                  and bool(_raises_text(lambda: sql(A.port + 1, "SELECT * FROM events")))}
-    q("CREATE TABLE events (id BIGINT, v VARCHAR) WITH (publish = 'delta')")
-    q("INSERT INTO events VALUES (10, 'z')")
+              "the follower reads it by its new name, and the old name is the new table": until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM events_old")), [{"n": 3}], 15) == [{"n": 3}]
+                  and until(lambda: _try(lambda: sql(A.port + 1, "SELECT id FROM events")), [{"id": 10}], 15) == [{"id": 10}]}
     checks["a view reads by name: the new table under the old name (dbt's rename-and-replace)"] = q("SELECT id FROM recent") == [{"id": 10}]
     q("CHECKPOINT")
     if not A.s3:
@@ -14285,7 +14291,8 @@ def agent_branch():
     """A role option `WRITES TO BRANCH [EXPIRING '…']` (step 6 piece 6d): a user under it writes only to its own branch, `<name>_agent`,
     which the node makes when it signs in and drops when it expires. Its sessions start there, and it reads and writes it with the
     grants it holds in main. Every write it sends to main is refused 42501 (403 over HTTP) naming the branch, and main is never changed
-    by it. READ ONLY beside it wins, a superuser takes no role options, and NO WRITES TO BRANCH takes the option back."""
+    by it. READ ONLY beside it wins, a superuser takes no role options, and NO WRITES TO BRANCH takes the option back. EXPIRING drops
+    a branch once its time is up, keeping one with writes of its own for UNDROP DATABASE, and purging one with none."""
     import base64, psycopg
     import adbc_driver_flightsql.dbapi as adbc
     import pyarrow as pa, pyarrow.flight as fl
@@ -14393,6 +14400,10 @@ def agent_branch():
 
     def branches():
         ans = as_(boss, "SELECT name FROM pondra.databases")
+        return [r["name"] for r in ans] if isinstance(ans, list) else ans
+
+    def dropped_names():
+        ans = as_(boss, "SELECT name FROM pondra.dropped")
         return [r["name"] for r in ans] if isinstance(ans, list) else ans
 
     try:
@@ -14632,6 +14643,30 @@ def agent_branch():
             checks["EXPIRING counts from its last use: bot's reads each 3 s for 15 s keep its branch, each reading {1, 8}"] = kept13 == [[1, 8]] * 5
             checks["EXPIRING: bot_agent is no longer listed by pondra.databases within 30 s of expiring"] = gone is False
             checks["EXPIRING: bot's next SELECT reads a fresh branch of main, {1}, and bot_agent is listed again"] = fresh == [1] and back
+            # (bot's fresh branch has the name: UNDROP is refused 42710; once it is dropped with PURGE, UNDROP brings back the
+            # expired branch, with its write. 12-07 A1)
+            ud = pg_run("boss", "UNDROP DATABASE bot_agent")
+            checks["as boss, UNDROP DATABASE bot_agent is refused 42710 saying exists while bot's fresh branch has the name"] = ud[0] == "42710" and "exists" in ud[1]
+            dp = as_(boss, "DROP DATABASE bot_agent PURGE")
+            ud2 = as_(boss, "UNDROP DATABASE bot_agent")
+            back_rows = as_(boss, "SELECT x FROM bot_agent.public.t ORDER BY x")
+            info["undrop_branch"] = [str(dp)[:200], str(ud2)[:200], back_rows]
+            checks["as boss, DROP DATABASE bot_agent PURGE of the fresh branch is ok, then UNDROP DATABASE bot_agent is ok and SELECT x FROM bot_agent.public.t reads [1, 8]"] = \
+                not str(dp).startswith("ERROR") and not str(ud2).startswith("ERROR") and back_rows == [{"x": 1}, {"x": 8}]
+            # (an expired branch with no writes of its own is purged: carol, under the same role, only reads)
+            as_(boss, f"CREATE USER carol PASSWORD '{PW}'")
+            as_(boss, "GRANT agent TO carol")
+            as_(boss, "GRANT SELECT ON t TO carol")
+            carol_reads = as_(basic("carol"), "SELECT x FROM t ORDER BY x")
+            made_c = until(lambda: "carol_agent" in branches(), True, 10)
+            gone_c = until(lambda: "carol_agent" in branches(), False, 30)
+            info["carol"] = {"reads": carol_reads, "made": made_c, "gone": gone_c is False}
+            checks["an expired branch with no writes of its own is purged: carol, who only reads, is no longer listed by pondra.databases within 30 s, and pondra.dropped lists nothing for carol_agent"] = \
+                made_c is True and gone_c is False and "carol_agent" not in dropped_names()
+            if not A.s3:
+                folder_c = os.path.join(os.path.dirname(lake), f"{here}_carol_agent")
+                checks["an expired branch with no writes of its own leaves no folder beside the lake"] = not os.path.exists(folder_c)
+            checks["bot_agent, brought back by UNDROP, is still listed after carol's expiry: UNDROP cleared its expiry"] = "bot_agent" in branches()
         except Exception as e:
             info["exceptions"].append(f"expiring: {e}"[:300])
 
@@ -14652,7 +14687,7 @@ def agent_branch():
     print(json.dumps({"agent_branch": checks, "ok": ok, "info": info}, indent=1, default=str))
     if not ok:
         sys.exit(1)
-    return f"agent_branch: WRITES TO BRANCH sends a user's writes to its own branch (bot_agent), every door and main's refusals included, EXPIRING drops it, READ ONLY wins, a superuser takes no option, all {len(checks)} checks pass"
+    return f"agent_branch: WRITES TO BRANCH sends a user's writes to its own branch (bot_agent), every door and main's refusals included, EXPIRING drops it (keeping one with writes for UNDROP), READ ONLY wins, a superuser takes no option, all {len(checks)} checks pass"
 
 
 def idle_cost():
@@ -23871,7 +23906,9 @@ def extensions():
     by the variable's name, and runs none another node installed. A record a raw request built, and a file swapped under its
     hash, are refused. An installed extension adds a kind of object and statements (step 15-5's gate): listed on every node,
     its objects kept once they fit the kind's schema, its SQL run as the caller, an admin's, not inside a transaction, and
-    its UNINSTALL refused while its objects remain."""
+    its UNINSTALL refused while its objects remain. A part that reaches hosts is installed only when its INSTALL grants each
+    (step 15-4), and its requests reach only those, over HTTPS, at public addresses; a session sets a part's settings under
+    its name, and its calls read them."""
     fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tests/fixtures/extensions/words-0.1.wasm")
     lake, owner_key = new_lake(), uuid.uuid4().hex
     cache = tempfile.mkdtemp(prefix="pondra-ext-cache-")
@@ -23935,9 +23972,44 @@ def extensions():
         print(f"extensions: a query beside {len(spun)} runaway ones answered in {took:.2f} s; they all ended in {time.time() - started:.1f} s", file=sys.stderr)
         # E5: a part may use the node's log and the clock, and nothing else this Pondra doesn't offer
         fixtures = os.path.dirname(fixture)
-        e = refused(f"INSTALL later FROM '{fixtures}/needs-http.wasm'")
+        e = refused(f"INSTALL later FROM '{fixtures}/needs-secret.wasm'")
         checks["a file that needs a capability this Pondra doesn't offer is refused at INSTALL, naming it and the import (0A000)"] = \
-            "0A000" in e and "later (needs-http.wasm) needs pondra:http/http@1.0.0, which Pondra " in e and " doesn't offer" in e
+            "0A000" in e and "later (needs-secret.wasm) needs pondra:secret/secret@1.0.0, which Pondra " in e and " doesn't offer" in e
+        # Step 15-4: a part that reaches hosts (`pondra:http`) is installed only when its INSTALL grants each it names, and its
+        # requests reach only the hosts granted, over HTTPS, at public addresses (none of these asks leaves this machine)
+        e = refused(f"INSTALL fetched FROM '{fixtures}/fetched-0.1.wasm'")
+        checks["a part that reaches a host is refused at INSTALL until it is granted, naming the WITH to write (42501)"] = \
+            "42501" in e and "fetched (fetched-0.1.wasm) reaches example.com" in e and "WITH (network = 'example.com')" in e
+        q(f"INSTALL fetched FROM '{fixtures}/fetched-0.1.wasm' WITH (network = 'example.com, 127.0.0.1:{A.port}')")
+        shown = {r["name"]: r for r in q("SHOW EXTENSIONS")}
+        checks["SHOW EXTENSIONS says the hosts an extension was granted"] = shown.get("fetched", {}).get("network") == f"example.com, 127.0.0.1:{A.port}"
+        said = lambda url, i=0: (q(f"SELECT fetched('{url}') AS r", i) or [{}])[0].get("r") or ""
+        checks["an extension's requests go over https:// only, to a public address, to a host granted, on every node"] = \
+            "https:// only" in said("http://example.com/") and "isn't a public address" in said(f"https://127.0.0.1:{A.port}/stats") and \
+            all(said("https://example.org/", i).startswith(f"error: not granted: fetched may reach example.com, 127.0.0.1:{A.port}, not example.org") for i in range(3))
+        q("UNINSTALL fetched")
+        # Step 15-4: an extension's settings (tests/extensions/tuned, with the kit), declared by its describe(), set by a session
+        # under the extension's name and checked against their types, read by its calls as the session set them (its queries
+        # then run on its node), and listed by SHOW ALL with the session's values
+        q(f"INSTALL tuned FROM '{fixtures}/tuned-0.1.wasm'")
+        one = {**signed, "x-pondra-session": "harness-tuned"}
+        greet = lambda i=0, headers=one: (q("SELECT greet('Ada') AS g", i, headers=headers) or [{}])[0].get("g")
+        default = greet()
+        for statement in ["SET tuned.greeting = 'hi'", "SET tuned.times = 2", "SET tuned.loud = on"]:
+            q(statement, headers=one)
+        checks["a session sets an extension's settings under its name and its calls read them; elsewhere they are the defaults"] = \
+            default == "hello Ada" and greet() == "HI HI ADA" and greet(1, signed) == "hello Ada"
+        wrong, unknown = refused("SET tuned.times = 'often'", headers=one), refused("SET tuned.volume = 11", headers=one)
+        checks["a setting's value of another type is refused (22023), and a name the extension doesn't declare (42704)"] = \
+            "22023" in wrong and 'invalid value for parameter "tuned.times"' in wrong and "42704" in unknown and "tuned.greeting, tuned.times" in unknown
+        rows = {r["name"]: r for r in q("SELECT name, value, default_value FROM pondra.settings WHERE name LIKE 'tuned.%'", headers=one)}
+        checks["SHOW ALL lists an extension's settings with the session's values, and SHOW names one"] = \
+            rows.get("tuned.greeting", {}).get("value") == "hi" and rows.get("tuned.ratio", {}).get("default_value") is None and \
+            q("SHOW tuned.greeting", headers=one) == [{"tuned.greeting": "hi"}] and "unrecognized configuration parameter" in refused("SHOW tuned.volume", headers=one)
+        q("RESET tuned.greeting", headers=one)
+        q("SET tuned.times = DEFAULT", headers=one)
+        checks["RESET, and SET … = DEFAULT, give a setting its default back"] = greet() == "HELLO ADA"
+        q("UNINSTALL tuned")
         # Step 15-5, its gate: an extension built outside the node (tests/extensions/widgets) adds a kind of object and
         # statements. Any node reads its statements; the leader keeps its objects once their definition fits the kind's
         # schema; the SQL it answers with runs as its caller.
@@ -23946,8 +24018,8 @@ def extensions():
         checks["an installed extension's kind is in pondra.kinds, with its statements, on every node"] = \
             until(kinds, [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}], 15) == [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}]
         listed = q("SELECT statement, extension, \"right\" FROM pondra.statements WHERE extension = 'widgets' ORDER BY 1", 2)
-        checks["its statements are in pondra.statements, each an admin's"] = \
-            [(r["statement"], r["right"]) for r in listed] == [("CREATE WIDGET", "admin"), ("DROP WIDGET", "admin"), ("LOG WIDGET", "admin")]
+        checks["its statements are in pondra.statements, each needing what it names (run as its caller)"] = \
+            [(r["statement"], r["right"]) for r in listed] == [("CREATE WIDGET", "what it names"), ("DROP WIDGET", "what it names"), ("LOG WIDGET", "what it names")]
         made, e = q("CREATE WIDGET w1 SIZE 3 COLOR red", 1), refused("CREATE WIDGET w2 SIZE big", 2)
         checks["CREATE WIDGET keeps a widget, asked of any node; one whose definition doesn't fit the kind's schema is refused (22023)"] = \
             "w1" in json.dumps(made) and "22023" in e and "widget w2: size: not an integer" in e
@@ -23959,7 +24031,10 @@ def extensions():
         checks["an extension's statement may answer with SQL, run as its caller"] = until(names, [{"name": "w0"}, {"name": "w1"}], 15) == [{"name": "w0"}, {"name": "w1"}]
         checks["an extension's statement answered with two writes, under one job (?job=), makes both, and sent again neither (12-05 audit H4)"] = \
             len(logged) == 2 and names() == [{"name": "w0"}, {"name": "w1"}]
-        checks["a reader may not run an extension's statement (42501)"] = "42501" in refused("CREATE WIDGET w3 SIZE 1", 1, headers=reader)
+        # (step 15-3: an extension's statement runs as its caller, so a reader's does what a reader may and no more)
+        kept, wrote = refused("CREATE WIDGET w3 SIZE 1", 1, headers=reader), refused("LOG WIDGET w3", 1, headers=reader)
+        checks["a reader's extension statement has a reader's rights: it keeps no object of the kind, and its SQL writes nothing (42501)"] = \
+            "42501" in kept and "42501" in wrote and names() == [{"name": "w0"}, {"name": "w1"}]
         checks["an extension's statement runs on its own, not inside BEGIN … COMMIT (0A000)"] = "0A000" in refused("BEGIN; CREATE WIDGET w4 SIZE 1; COMMIT")
         e = refused("UNINSTALL widgets")
         checks["UNINSTALL is refused while its kinds have objects, naming them (2BP01)"] = "2BP01" in e and "widget w1" in e
@@ -28074,11 +28149,68 @@ def whole_rules():
     info["refused"] = refused
     checks["refused in Postgres's codes: a keyed table's (0A000), an aggregate in a CHECK (42803), a column outside an aggregate (42803), count(DISTINCT) (0A000), a type change of a column one reads (0A000)"] = \
         refused == {"keyed": "0A000", "CHECK": "42803", "outside": "42803", "DISTINCT": "0A000", "type": "0A000"}
+    # Step 9 Q1b-3: a materialized view's whole-table rules, kept as its rows come and go: a row view (its filling brings the
+    # rows there; a row its CHECK leaves out counts for nothing) and a row view over a join (a write to the joined table
+    # takes rows out of it and puts them back). After every step each rule holds as the same condition over the view says,
+    # rules that flip on any drift among them (a parity, a count).
+    q("CREATE TABLE src (id BIGINT, amount BIGINT, region VARCHAR)")
+    q("CREATE TABLE regions (region VARCHAR, open BOOLEAN)")
+    q("INSERT INTO regions VALUES ('n', true), ('s', true)")
+    q("INSERT INTO src VALUES (1, 5, 'n'), (2, -3, 's'), (3, 40, 'n')")
+    view_rules = {"vr": {"bal": "sum(amount) >= 0", "odd": "sum(amount) % 2 = 0", "top": "max(amount) < 100", "n": "count(*) < 6"},
+                  "vj": {"bal": "sum(amount) >= 0", "odd": "sum(amount) % 2 = 0", "n": "count(*) < 6"}}
+    rules_sql = lambda v: ", ".join(f"CONSTRAINT {r} EXPECT ({c})" for r, c in view_rules[v].items())
+    made = [q(f"CREATE MATERIALIZED VIEW vr ({rules_sql('vr')}, CONSTRAINT pos CHECK (amount > -100) ON VIOLATION DROP ROW) AS SELECT id, amount FROM src WHERE id > 0"),
+            q(f"CREATE MATERIALIZED VIEW vj ({rules_sql('vj')}) AS SELECT s.id, s.amount FROM src s JOIN regions r ON s.region = r.region WHERE r.open")]
+    info["views_made"] = made
+    def view_state(v):
+        got = q(f"SELECT rule, holds FROM pondra.checks WHERE object = '{v}' AND rule <> 'pos' ORDER BY rule")
+        return {r["rule"]: r.get("holds") for r in got} if isinstance(got, list) else got
+    def view_truth(v):
+        got = q("SELECT " + ", ".join(f"({c}) IS NOT FALSE AS {r}" for r, c in view_rules[v].items()) + f" FROM {v}")
+        return got[0] if isinstance(got, list) else got
+    seen = info["views"] = {}
+    def view_step(label):
+        seen[label] = {v: (view_state(v), view_truth(v)) for v in view_rules}
+    view_step("made, filled from the rows there")
+    for label, stmt in (("INSERT", "INSERT INTO src VALUES (4, -60, 's'), (5, 7, 'n')"),
+                        ("an INSERT its CHECK leaves out of vr", "INSERT INTO src VALUES (6, -500, 'n')"),
+                        ("an UPDATE", "UPDATE src SET amount = amount + 1 WHERE id = 2"),
+                        ("a DELETE", "DELETE FROM src WHERE id = 4"),
+                        ("the joined table takes 's' out of vj", "UPDATE regions SET open = false WHERE region = 's'"),
+                        ("and puts it back", "UPDATE regions SET open = true WHERE region = 's'"),
+                        ("a max of 150", "INSERT INTO src VALUES (7, 150, 'n')"),
+                        ("it deleted", "DELETE FROM src WHERE id = 7"),
+                        ("a bulk INSERT … SELECT", "INSERT INTO src SELECT value, 1, 'n' FROM range(1000, 1003)")):
+        info.setdefault("view_writes", {})[label] = q(stmt)
+        view_step(label)
+    checks["a materialized view's whole-table rules (a row view, its CHECK leaving rows out, and a row view over a join) hold after its filling and every write after (INSERT, UPDATE, DELETE, a write to the joined table and back, a max deleted, a bulk INSERT … SELECT) as the same conditions over the view say"] = \
+        all(st == tr for step in seen.values() for st, tr in step.values()) and seen["a max of 150"]["vr"][0]["top"] is False \
+        and seen["INSERT"]["vr"][0]["bal"] is False and seen["the joined table takes 's' out of vj"]["vj"][1] != seen["INSERT"]["vj"][1]
+    with pg(pga) as ca:
+        view_refused = {
+            "GROUP BY": pg_err(ca, "CREATE MATERIALIZED VIEW vg (CONSTRAINT c EXPECT (count(*) < 5)) AS SELECT region, count(*) AS n FROM src GROUP BY region"),
+            "history": pg_err(ca, "CREATE MATERIALIZED VIEW vh (PRIMARY KEY (id), CONSTRAINT c EXPECT (count(*) < 5)) WITH (scd = 2, sequence_by = amount) AS SELECT id, amount FROM src"),
+            "CHECK": pg_err(ca, "CREATE MATERIALIZED VIEW vc (CONSTRAINT c CHECK (sum(amount) > 0) ON VIOLATION DROP ROW) AS SELECT id, amount FROM src"),
+        }
+    info["view_refused"] = view_refused
+    checks["refused for a view, in Postgres's codes: a GROUP BY view's (0A000), a history view's (0A000), an aggregate in a view's CHECK (42803)"] = \
+        view_refused == {"GROUP BY": "0A000", "history": "0A000", "CHECK": "42803"}
     before = state()
+    views_before = {v: view_state(v) for v in view_rules}
     a.kill(); b.kill()
     a = Node(lake, port, tier_secs=0.5, pg=f"127.0.0.1:{pga}", flight=f"127.0.0.1:{fport}", kafka=f"127.0.0.1:{kport}").start()
     b = Node(lake, port + 1, tier_secs=0.5, pg=f"127.0.0.1:{pgb}").start()
-    checks["killed and opened again: the same answers"] = until(state, before, 60) == before
+    checks["killed and opened again: the same answers"] = until(state, before, 60) == before \
+        and all(view_state(v) == views_before[v] == view_truth(v) for v in view_rules)
+    q("INSERT INTO src VALUES (8, -2000, 'n')")  # (vr's CHECK leaves it out; vj takes it)
+    after_restart = {v: (view_state(v), view_truth(v)) for v in view_rules}
+    q("DROP MATERIALIZED VIEW vj")
+    q("CREATE OR REPLACE MATERIALIZED VIEW vr (CONSTRAINT few EXPECT (count(*) < 3)) AS SELECT id, amount FROM src WHERE id < 3")
+    info["views_after"] = (after_restart, view_state("vr"), view_state("vj"))
+    checks["…and after it, a view's totals still follow its writes; DROP takes a view's rules away, and CREATE OR REPLACE starts the new view's from its own rows"] = \
+        all(st == tr for st, tr in after_restart.values()) and after_restart["vj"][0]["bal"] is False \
+        and view_state("vj") == {} and view_state("vr") == {"few": True}
     # (rights: as table_checks does)
     basic = lambda u, p: "Basic " + base64.b64encode(f"{u}:{p}".encode()).decode()
     boss, ann, bob = basic("boss", "boss-password-1"), basic("ann", "ann-password-1"), basic("bob", "bob-password-1")

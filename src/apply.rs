@@ -431,7 +431,7 @@ fn renames(sql: &str) -> Vec<(String, String)> {
     for stmt in crate::routines::split(sql) {
         let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse(&stmt) else { continue };
         for d in ds {
-            let crate::ddl::Ddl::RenameTable { name, to } = d else { continue };
+            let crate::ddl::Ddl::RenameTable { name, to, .. } = d else { continue };
             let (schema, table) = crate::text::split(&name);
             let to = match to.contains('.') {
                 true => {

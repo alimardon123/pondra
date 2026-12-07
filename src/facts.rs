@@ -170,7 +170,7 @@ const WANT_CREATE: &str = "CREATE VIEW v (PRIMARY KEY (id) NOT ENFORCED) AS SELE
 
 /// Puts the facts in a `CREATE VIEW` or `CREATE MATERIALIZED VIEW` (through its IF NOT EXISTS and OR
 /// REPLACE). A materialized view's go in its options as JSON, for `taken`.
-fn keep(d: &mut Ddl, facts: &[Constraint]) -> bool {
+pub(crate) fn keep(d: &mut Ddl, facts: &[Constraint]) -> bool {
     match d {
         Ddl::CreateView { facts: kept, .. } => {
             *kept = Some(facts.to_vec());
@@ -262,11 +262,6 @@ fn made(view: &str, facts: &[Constraint], change: &Change, columns: &[String], k
     }
 }
 
-/// Is `view` a materialized view (its rows kept, or its windows still open: `once`)?
-async fn is_materialized(lake: &Lake, view: &str) -> Result<bool> {
-    Ok(lake.cat.get::<Value>(&crate::views::view_key(view)).await?.is_some() || lake.cat.get::<Value>(&crate::views::view_key(&crate::once::open(view))).await?.is_some())
-}
-
 /// The names of a materialized view's expectations (its `v/` entry), or none for a view that has none.
 async fn expectation_names(lake: &Lake, view: &str) -> Result<Vec<String>> {
     let entry = match lake.cat.get::<crate::views::View>(&crate::views::view_key(view)).await? {
@@ -278,7 +273,7 @@ async fn expectation_names(lake: &Lake, view: &str) -> Result<Vec<String>> {
 
 /// Is `view` a stored view or a materialized view?
 pub(crate) async fn is_view(lake: &Lake, view: &str) -> Result<bool> {
-    Ok(lake.cat.get::<StoredView>(&query_key(view)).await?.is_some() || is_materialized(lake, view).await?)
+    Ok(lake.cat.get::<StoredView>(&query_key(view)).await?.is_some() || crate::ddl::is_materialized(lake, view).await?)
 }
 
 /// `ALTER TABLE t …` given a view's name: refused, saying what to write (SQLSTATE 42809).
@@ -309,7 +304,7 @@ pub async fn apply(lake: &Lake, view: &str, if_exists: bool, change: Change, sco
             }
             None => false,
         }
-    } else if is_materialized(lake, view).await? {
+    } else if crate::ddl::is_materialized(lake, view).await? {
         let mut k = kept(lake, view).await?;
         let expect = expectation_names(lake, view).await?;
         match made(view, &k.facts, &change, &k.columns, &k.key, &expect)? {

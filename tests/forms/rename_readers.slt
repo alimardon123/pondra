@@ -1,0 +1,32 @@
+# A RENAME carries the plain views that read the table: the view answers under the new name, and a RENAME back carries it
+# back (ddl::carried_readers). A view's query is kept as written, its qualifiers renamed with the table.
+statement ok
+CREATE TABLE rr_t (id INT, n VARCHAR(5))
+
+statement ok
+INSERT INTO rr_t VALUES (1, 'a'), (2, 'b')
+
+statement ok
+CREATE VIEW rr_v AS SELECT rr_t.id, n FROM rr_t WHERE id > 1
+
+statement ok
+ALTER TABLE rr_t RENAME TO rr_u
+
+query IT
+SELECT id, n FROM rr_v
+----
+2 b
+
+statement ok
+ALTER TABLE rr_u RENAME TO rr_t
+
+query IT
+SELECT id, n FROM rr_v
+----
+2 b
+
+statement ok
+DROP VIEW rr_v
+
+statement ok
+DROP TABLE rr_t

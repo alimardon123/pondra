@@ -45,6 +45,16 @@ pub struct Bases {
     pub owner: Option<String>, // (who made it: it or an admin drops it, `door`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<Agent>, // (whose WRITES TO BRANCH branch it is, and when it expires: `agent::mine`, `agent::expire`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<MadeWith>, // (what it was made with: `own_writes`; none for a branch made by an older release)
+}
+
+/// What a branch was made with: the log's next segment number (`n`) it was made at, and the digest of its definitions
+/// then (`definitions`). A branch that writes moves `n`; a definition changed or made or dropped moves the digest.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct MadeWith {
+    pub n: u64,
+    pub defs: u64,
 }
 
 /// A branch made for a principal under WRITES TO BRANCH (step 6 piece 6d, `agent.rs`): whose it is, and when it goes.
@@ -697,10 +707,14 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
         let meta: TableMeta = serde_json::from_slice(v).ok()?;
         Some(format!("ld/{}/", meta.folder(name)))
     }).collect();
-    // (the running totals of the whole-table rules of the tables it takes: hidden tables that come with theirs)
+    // (the running totals of the whole-table rules of the tables and views it takes: hidden tables that come with theirs)
     let totals: std::collections::BTreeSet<String> = snap.iter().filter_map(|(k, v)| {
-        let name = k.strip_prefix("t/").filter(|n| wanted(n) && !n.starts_with("pondra$"))?;
-        Some(crate::rules::whole::tables_of(&serde_json::from_slice::<TableMeta>(v).ok()?.expect)) // (one that won't read fails below)
+        let rules = match k.split_once('/') {
+            Some(("t", name)) if wanted(name) && !name.starts_with("pondra$") => serde_json::from_slice::<TableMeta>(v).ok()?.expect,
+            Some(("v", name)) if wanted(name) => serde_json::from_slice::<View>(v).ok()?.expect,
+            _ => return None,
+        };
+        Some(crate::rules::whole::tables_of(&rules)) // (one that won't read fails below)
     }).flatten().collect();
     let (mut tables, mut tiered) = (0, end);
     for (k, v) in &snap {
@@ -768,9 +782,11 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     objects.extend(crate::extension::files(&snap)); // (and each installed extension's file, as its record names it)
     use futures::{StreamExt, TryStreamExt};
     futures::stream::iter(objects).map(|p| copy(&base, lake, p)).buffer_unordered(16).try_collect::<Vec<_>>().await?;
-    puts.push(("n".into(), json(&next.max(lake.cat.get::<u64>("n").await?.unwrap_or(0)))));
+    let n = next.max(lake.cat.get::<u64>("n").await?.unwrap_or(0));
+    puts.push(("n".into(), json(&n)));
     puts.push(("b".into(), json(&block.max(lake.cat.get::<u64>("b").await?.unwrap_or(0)))));
-    let me = Bases { base: m.base.clone(), at_ms: crate::log::now_ms(), me: m.me.clone(), lakes: m.lakes.clone(), schemas: m.schemas.clone(), data: m.data, owner: m.owner_name.clone(), agent: m.agent.clone() };
+    let defs = definitions(puts.iter().map(|(k, v)| (k.as_str(), v.as_slice())));
+    let me = Bases { base: m.base.clone(), at_ms: crate::log::now_ms(), me: m.me.clone(), lakes: m.lakes.clone(), schemas: m.schemas.clone(), data: m.data, owner: m.owner_name.clone(), agent: m.agent.clone(), made: Some(MadeWith { n, defs }) };
     puts.push((BASES.into(), json(&me)));
     if m.lakes.values().any(|b| b.sealed.is_some()) || m.secrets.iter().any(|(_, s)| s.lent) {
         // (a release before it finds no key in a base, and can't renew its pin; and would let a statement use a lent key)
@@ -780,6 +796,66 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     lake.cat.commit(puts, &[]).await?;
     load(lake).await?;
     Ok(j!({"branch": lake.url, "of": m.base, "tables": tables}))
+}
+
+/// A digest of the records that hold what a user defined: those under a kind's prefix (`objects::all_kinds`) or a comment's
+/// (`objects::PREFIXES`), as `make` takes them and `own_writes` reads them back. A table counts as its key and its columns
+/// (`logical_columns`: a file, a tiering or a compaction moves none of them, ALTER TABLE does); a table whose name holds `$`
+/// (the run log, the audit, the history, a staged or a deleted table) is left out, and one whose value doesn't parse counts
+/// as its bytes. Each other record counts as its key and value. A key given twice counts once, its last value (as a commit
+/// does), and the digest is over the keys in order.
+pub(crate) fn definitions<'a>(records: impl Iterator<Item = (&'a str, &'a [u8])>) -> u64 {
+    let kinds: Vec<&str> = all_kinds().map(|k| k.prefix).chain(crate::objects::PREFIXES.iter().map(|p| p.prefix)).collect();
+    let mut defs: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+    for (key, value) in records.filter(|(k, _)| kinds.iter().any(|p| k.starts_with(p))) {
+        match key.strip_prefix("t/") {
+            Some(name) if name.contains('$') => {}
+            Some(_) => {
+                let columns = match serde_json::from_slice::<TableMeta>(value) {
+                    Ok(meta) => json(&meta.logical_columns()),
+                    Err(_) => value.to_vec(),
+                };
+                defs.insert(key, columns);
+            }
+            None => {
+                defs.insert(key, value.to_vec());
+            }
+        }
+    }
+    let mut bytes = vec![];
+    for (key, value) in &defs {
+        bytes.extend((key.len() as u64).to_le_bytes());
+        bytes.extend(key.as_bytes());
+        bytes.extend((value.len() as u64).to_le_bytes());
+        bytes.extend(value);
+    }
+    crate::history::fnv(&bytes)
+}
+
+/// Does the branch `branch` (attached, as its lake is now) hold writes of its own? `agent::expire` drops one that holds
+/// none with its files, and keeps one that does for UNDROP DATABASE. It does when its segment number has moved since it
+/// was made (rows were written), or its definitions differ from then (a table, view, function or comment made, dropped or
+/// altered). One made by an older release can't be told: it holds writes (`worked`).
+pub async fn own_writes(branch: &Lake) -> Result<bool> {
+    let made = branch.cat.get::<Bases>(BASES).await?.and_then(|b| b.made);
+    let n = branch.cat.get::<u64>("n").await?.unwrap_or(0);
+    let mut prefixes: Vec<&str> = all_kinds().map(|k| k.prefix).chain(crate::objects::PREFIXES.iter().map(|p| p.prefix)).collect();
+    prefixes.sort_unstable();
+    prefixes.dedup();
+    let mut records = vec![];
+    for p in prefixes {
+        records.extend(branch.cat.scan_raw(p, &format!("{}0", p.trim_end_matches('/'))).await?);
+    }
+    let defs = definitions(records.iter().map(|(k, v)| (k.as_str(), &v[..])));
+    Ok(worked(made.as_ref(), n, defs))
+}
+
+/// `own_writes`'s decision: from what the branch was made with (`made`), its segment number now (`n`) and its digest now.
+fn worked(made: Option<&MadeWith>, n: u64, defs: u64) -> bool {
+    match made {
+        None => true,
+        Some(m) => n > m.n || defs != m.defs,
+    }
 }
 
 /// The base's catalog at a version that holds `pin`, written at `at_ms` or later.
@@ -944,7 +1020,10 @@ pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
     }
     // (each with its `$deleted` and the running totals of its whole-table rules, as the base has them)
     let totals = |t: &String| -> Vec<String> {
-        let rules = snap.get(&table_key(t)).and_then(|v| serde_json::from_slice::<TableMeta>(v).ok()).map(|m| m.expect).unwrap_or_default();
+        let rules = match theirs.get(t) {
+            Some(v) => v.expect.clone(), // (a view's rules are its own, not its table's)
+            None => snap.get(&table_key(t)).and_then(|v| serde_json::from_slice::<TableMeta>(v).ok()).map(|m| m.expect).unwrap_or_default(),
+        };
         crate::rules::whole::tables_of(&rules).into_iter().filter_map(|k| k.strip_prefix("t/").map(str::to_string)).collect()
     };
     let all: Vec<String> = set.iter().flat_map(|t| [t.clone(), crate::sys::deleted(t)].into_iter().chain(totals(t))).filter(|t| snap.contains_key(&table_key(t))).collect();
@@ -1034,5 +1113,70 @@ mod tests {
         let of = CloneOf { agent: Some(Agent { user: "bot".into(), expires_ms: None }), ..c };
         let back: CloneOf = serde_json::from_value(serde_json::to_value(&of).unwrap()).unwrap();
         assert_eq!(back.agent.as_ref().map(|a| a.user.as_str()), Some("bot"));
+    }
+
+    #[test]
+    fn what_a_branch_was_made_with_reads_back_and_an_old_record_has_none() {
+        let old: Bases = serde_json::from_str(r#"{"base":"/a","at_ms":1,"me":"/b","lakes":{}}"#).unwrap();
+        assert!(old.made.is_none(), "an old record reads with none");
+        assert!(serde_json::to_value(&old).unwrap().get("made").is_none());
+        let made = Bases { made: Some(MadeWith { n: 7, defs: 9 }), ..old };
+        let back: Bases = serde_json::from_value(serde_json::to_value(&made).unwrap()).unwrap();
+        assert_eq!(back.made, Some(MadeWith { n: 7, defs: 9 }));
+    }
+
+    /// The digest of `records`, as `definitions` takes them.
+    fn digest(records: &[(&str, &[u8])]) -> u64 { definitions(records.iter().copied()) }
+
+    #[test]
+    fn definitions_are_the_same_in_any_order() {
+        let (a, b): (&[u8], &[u8]) = (b"1", b"2");
+        assert_eq!(digest(&[("v/a", a), ("ty/b", b)]), digest(&[("ty/b", b), ("v/a", a)]));
+        assert_ne!(digest(&[("v/a", a)]), digest(&[("v/a", b)]), "a value counts");
+    }
+
+    /// The table `name` as the catalog holds it, read back from `lake`: its record's bytes.
+    async fn table_bytes(lake: &Lake, name: &str) -> Vec<u8> { lake.cat.scan_raw(&crate::store::table_key(name), &format!("t/{name}0")).await.unwrap().into_values().next().expect("table").to_vec() }
+
+    #[tokio::test]
+    async fn a_table_counts_by_its_key_and_columns_not_its_files() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-branch-defs-{}", uuid::Uuid::new_v4().simple()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "t", r#"{"columns": [["a", "Int64"]]}"#).await?;
+        let (key, run_log) = (table_key("t"), table_key("pondra$history"));
+        let raw = table_bytes(&lake, "t").await;
+        let mut meta: TableMeta = serde_json::from_slice(&raw)?;
+        meta.tiered += 1;
+        meta.files.clear();
+        let moved = json(&meta);
+        let base = digest(&[(&key, &raw)]);
+        assert_eq!(base, digest(&[(&key, &moved)]), "files and tiering don't count");
+        meta.add_column("b", "Int64", None, None);
+        assert_ne!(base, digest(&[(&key, &json(&meta))]), "a new column does");
+        assert_ne!(base, digest(&[(&key, &raw), ("t/u", &raw)]), "a new table does");
+        assert_eq!(base, digest(&[(&key, &raw), (&run_log, &raw)]), "a table of the system's doesn't");
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn definitions_count_kinds_and_comments_and_no_other_record() {
+        let (v, cm, rest): (&[u8], &[u8], &[u8]) = (b"v", b"c", b"x");
+        let base = digest(&[("v/q", v)]);
+        assert_ne!(base, digest(&[("v/q", rest)]), "a view's value");
+        assert_ne!(base, digest(&[("v/q", v), ("cm/materialized view/q", cm)]), "a comment");
+        for other in ["s/000000000001", "n", "c", "bs"] {
+            assert_eq!(base, digest(&[("v/q", v), (other, rest)]), "{other} isn't a definition");
+        }
+    }
+
+    #[test]
+    fn worked_is_judged_from_what_the_branch_was_made_with() {
+        let made = MadeWith { n: 5, defs: 8 };
+        assert!(worked(None, 5, 8), "made by an older release: can't tell");
+        assert!(!worked(Some(&made), 5, 8), "same segment and definitions");
+        assert!(worked(Some(&made), 6, 8), "rows written");
+        assert!(worked(Some(&made), 5, 9), "a definition changed");
     }
 }

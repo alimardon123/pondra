@@ -215,6 +215,7 @@ def environments_check(bin, work, port, root):
     q("INSERT INTO kv VALUES (1, 'a'), (2, 'b'), (3, 'c')")
     q("CREATE TABLE ledger (id BIGINT, amount BIGINT, CONSTRAINT balanced EXPECT (sum(amount) >= 0))")  # (a whole-table rule)
     q("INSERT INTO ledger VALUES (1, 10), (2, -4)")
+    q("CREATE MATERIALIZED VIEW outgo (CONSTRAINT bounded EXPECT (sum(amount) >= -50)) AS SELECT id, amount FROM ledger WHERE amount < 0")  # (a view's)
     q("CREATE MATERIALIZED VIEW sales.totals AS SELECT id % 2 AS odd, count(*) AS n, sum(amount) AS s FROM sales.orders GROUP BY id % 2")
     prod.post("/tier")
     q("UPDATE sales.orders SET amount = -1 WHERE id <= 10")
@@ -289,11 +290,12 @@ def environments_check(bin, work, port, root):
         sorted(changed) == sorted(list(model) + [5001]) and all(changed[i][3] == 0 for i in range(21, 26)) \
         and rows(prod, every) == before and rows(dev, "SELECT sum(n) FROM sales.totals") == [(len(changed),)] \
         and len(parquet(prod_dir)) == files_before and len(parquet(dev_dir)) > 0
-    balanced = lambda n: rows(n, "SELECT rule, holds FROM pondra.checks WHERE object = 'ledger' ORDER BY rule")
+    balanced = lambda n: rows(n, "SELECT object, rule, holds FROM pondra.checks WHERE object IN ('ledger', 'outgo') ORDER BY 1, 2")
+    held = lambda ledger, outgo: [("ledger", "balanced", ledger), ("outgo", "bounded", outgo)]
     took_rules = balanced(dev)
     dev.q("INSERT INTO ledger VALUES (4, -100)")
-    checks["a table's whole-table rule comes with it, its running totals as prod's: dev's writes move dev's alone"] = \
-        took_rules == [("balanced", True)] and balanced(dev) == [("balanced", False)] and balanced(prod) == [("balanced", True)]
+    checks["a table's whole-table rule comes with it, and its view's, their running totals as prod's: dev's writes move dev's alone"] = \
+        took_rules == held(True, True) and balanced(dev) == held(False, False) and balanced(prod) == held(True, True)
     diff = until(lambda: (lambda d: d if d == [("delete", 5), ("insert", 1), ("update_postimage", 5), ("update_preimage", 5)] else None)(
         rows(prod, "SELECT _change_type, count(*) FROM pondra.diff('sales.orders', 'dev.sales.orders') GROUP BY 1 ORDER BY 1")))
     checks["pondra.diff('sales.orders', 'dev.sales.orders'): one inserted, five changed, five deleted"] = diff is not None \
@@ -343,8 +345,8 @@ def environments_check(bin, work, port, root):
     dev.q("ALTER TABLE ledger ADD CONSTRAINT few EXPECT (count(*) < 100)")  # (a rule of dev's own: REFRESH takes it away)
     q("INSERT INTO ledger VALUES (5, 2)")
     dev.q("ALTER DATABASE dev REFRESH ledger")
-    checks["REFRESH of a table with a whole-table rule: its rules and their totals as prod has them now, dev's own taken away"] = \
-        balanced(dev) == [("balanced", True)] == balanced(prod) and rows(dev, "SELECT sum(amount) FROM ledger") == [(9,)]
+    checks["REFRESH of a table with a whole-table rule: its rules and its view's, their totals as prod has them now, dev's own taken away"] = \
+        balanced(dev) == held(True, True) == balanced(prod) and rows(dev, "SELECT sum(amount) FROM ledger") == [(9,)]
     checks["ALTER DATABASE dev REFRESH t: t and its view as prod has them now (ids, versions, the log tail); other tables as they were"] = \
         rows(dev, every) == now_rows and rows(dev, totals_sql) == now_totals and rows(dev, kv) == now_kv and rows(dev, keyed) == own_k
     dev.q("INSERT OR REPLACE INTO kv VALUES (1, 'after')")  # (an upsert: what dev writes after is newer)

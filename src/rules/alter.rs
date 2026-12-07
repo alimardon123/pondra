@@ -284,13 +284,169 @@ pub fn column_renamed(sql: &str, is: &dyn Fn(&str) -> bool, from: &str, to: &str
         return None;
     }
     let at = crate::text::Offsets::of(sql);
-    let mut edits = rename.edits.into_iter().map(|(span, with)| at.range(span).map(|(a, b)| (a, b, with))).collect::<Option<Vec<_>>>()?;
-    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
-    let mut out = sql.to_string();
-    for (a, b, with) in edits {
-        out.replace_range(a..b, &with);
+    let edits = rename.edits.into_iter().map(|(span, with)| at.range(span).map(|(a, b)| (a, b, with))).collect::<Option<Vec<_>>>()?;
+    crate::text::spliced(sql, edits)
+}
+
+/// `sql` (a query) with the relations that move rewritten to their new stored names: each table factor naming one, at any
+/// depth, and each qualifier that names an unaliased one (`t` of `t.c`, `s.t` of `s.t.c`, `t` of `t.*`). `to(name as written)`
+/// gives the new stored name of a relation that moves (`t`, `public.t`, `"memory"."public"."t"` as written), None for one that
+/// stays. A schema that stays changes only the last part of a name as written (`"lake"."public".` stays as written); a schema
+/// that changes writes the whole name. None where it can't tell: an alias or CTE named as a moved relation, a query already
+/// using the new name (as a relation, an alias, a CTE or the first part of a compound name: an outer one would be captured),
+/// a table function that moves, or a text that isn't one query.
+pub fn relations_renamed(sql: &str, to: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [ast::Statement::Query(_)] = statements.as_slice() else { return None };
+    let mut facts = Facts { to, moves: vec![], aliases: vec![], used: vec![], compounds: vec![], unsure: false };
+    let _ = crate::walk::visit(&statements[0], &mut facts);
+    if facts.unsure {
+        return None;
     }
-    Some(out)
+    if facts.moves.is_empty() {
+        return Some(sql.to_string());
+    }
+    let old: Vec<String> = facts.moves.iter().filter_map(|m| m.parts.last().map(ident)).collect();
+    let new: Vec<&str> = facts.moves.iter().map(|m| crate::text::split(&m.new).1).collect();
+    if facts.aliases.iter().any(|a| old.contains(a)) || new.iter().any(|n| facts.used.iter().any(|u| u == n)) {
+        return None;
+    }
+    let at = crate::text::Offsets::of(sql);
+    let mut edits = vec![];
+    for m in &facts.moves {
+        edits.push(renamed_part(&at, &m.parts, m)?);
+    }
+    // (a qualifier names the longest prefix of its name that an unaliased relation that moves ends with)
+    for (parts, longest) in &facts.compounds {
+        let prefix = (1..=*longest).rev().find_map(|k| facts.moves.iter().find(|m| !m.aliased && ends_with(&m.parts, &parts[..k])).map(|m| (k, m)));
+        if let Some((k, m)) = prefix {
+            edits.push(renamed_part(&at, &parts[..k], m)?);
+        }
+    }
+    crate::text::spliced(sql, edits)
+}
+
+/// A relation that moves, as its factor names it: its parts, whether it is aliased, and its new stored name.
+struct Move {
+    parts: Vec<ast::Ident>,
+    aliased: bool,
+    new: String,
+}
+
+/// What `relations_renamed` walks a query for: its moving relations, every alias and CTE name (`aliases`, and with the other
+/// names a query uses, `used`), each compound name's parts with how many leading parts may be a qualifier, and whether it
+/// can't tell (`unsure`).
+struct Facts<'a> {
+    to: &'a dyn Fn(&str) -> Option<String>,
+    moves: Vec<Move>,
+    aliases: Vec<String>,
+    used: Vec<String>,
+    compounds: Vec<(Vec<ast::Ident>, usize)>,
+    unsure: bool,
+}
+
+impl Facts<'_> {
+    fn qualifier(&mut self, name: &ast::ObjectName, longest: usize) {
+        match idents(name) {
+            Some(parts) => {
+                self.used.extend(parts.first().map(ident));
+                self.compounds.push((parts, longest));
+            }
+            None => self.unsure = true,
+        }
+    }
+}
+
+impl ast::Visitor for Facts<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<()> {
+        for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
+            self.aliases.push(ident(&cte.alias.name));
+            self.used.push(ident(&cte.alias.name));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, s: &ast::Select) -> ControlFlow<()> {
+        for item in &s.projection {
+            if let ast::SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(name), _) = item {
+                let n = idents(name).map_or(0, |p| p.len());
+                self.qualifier(name, n);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, e: &ast::Expr) -> ControlFlow<()> {
+        match e {
+            ast::Expr::CompoundIdentifier(parts) => self.compounds.push((parts.clone(), parts.len().saturating_sub(1))),
+            ast::Expr::QualifiedWildcard(name, _) => {
+                let n = idents(name).map_or(0, |p| p.len());
+                self.qualifier(name, n);
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, f: &ast::TableFactor) -> ControlFlow<()> {
+        match f {
+            ast::TableFactor::Table { name, alias, args, .. } => {
+                if let Some(a) = alias {
+                    self.aliases.push(ident(&a.name));
+                    self.used.push(ident(&a.name));
+                }
+                let Some(parts) = idents(name) else {
+                    self.unsure = true;
+                    return ControlFlow::Continue(());
+                };
+                self.used.extend(parts.last().map(ident));
+                if let Some(new) = (self.to)(&crate::text::object(name)) {
+                    self.unsure |= args.is_some(); // (a table function of the name that moves)
+                    self.moves.push(Move { parts, aliased: alias.is_some(), new });
+                }
+            }
+            ast::TableFactor::Derived { alias: Some(a), .. } => {
+                self.aliases.push(ident(&a.name));
+                self.used.push(ident(&a.name));
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// A name's parts as identifiers, None for a part that is a function (a dialect's).
+fn idents(n: &ast::ObjectName) -> Option<Vec<ast::Ident>> { n.0.iter().map(|p| p.as_ident().cloned()).collect() }
+
+/// Does `whole` end with the parts `part`?
+fn ends_with(whole: &[ast::Ident], part: &[ast::Ident]) -> bool {
+    whole.len() >= part.len() && whole[whole.len() - part.len()..].iter().zip(part).all(|(a, b)| ident(a) == ident(b))
+}
+
+/// The edit that makes the name `parts` (as written: a table's, or a qualifier's) name `m`'s new name: its last part where the
+/// schema stays (`m`'s as written: the one before its last part, `public` for a bare name), else the whole name.
+fn renamed_part(at: &crate::text::Offsets<'_>, parts: &[ast::Ident], m: &Move) -> Option<(usize, usize, String)> {
+    let (schema, table) = crate::text::split(&m.new);
+    let was = match m.parts.len() {
+        1 => crate::text::PUBLIC.to_string(),
+        n => ident(&m.parts[n - 2]),
+    };
+    let (first, last) = (parts.first()?.span, parts.last()?.span);
+    if schema == was {
+        let (a, b) = at.range(last)?;
+        return Some((a, b, crate::objects::ident(table)));
+    }
+    let ((a, _), (_, b)) = (at.range(first)?, at.range(last)?);
+    Some((a, b, format!("{}.{}", crate::objects::ident(schema), crate::objects::ident(table))))
+}
+
+/// A RENAME of `name` (a table, or a view) that a view or a materialized view or streaming task reads by name in a way the rename
+/// can't rewrite (`labels`: the readers): refused, 0A000.
+pub fn renamed_by_views(name: &str, labels: &[String]) -> anyhow::Error {
+    crate::codes::coded("0A000", format!("{} reads {name} by name in a way the rename can't rewrite: change or drop it first", labels.join(", ")))
 }
 
 /// The column `column` of an expression that is it bare: `c`, or `q.c` whose qualifier doesn't name it (`c.f` is a field).
@@ -680,6 +836,29 @@ mod tests {
         assert!(check_reads("abs(t.m) < 3", "m"));
         assert!(!check_reads("nm > 0", "m"));
         assert!(!check_reads("'m' <> name", "m"));
+    }
+
+    #[test]
+    fn a_rename_rewrites_the_relations_a_query_names() {
+        let r = |sql: &str, moves: &[(&str, &str)]| {
+            let to = |w: &str| crate::text::local_in("memory", w).and_then(|n| moves.iter().find(|(f, _)| *f == n).map(|(_, t)| t.to_string()));
+            super::relations_renamed(sql, &to)
+        };
+        let t = [("t", "u")];
+        assert_eq!(r("SELECT id FROM t", &t).as_deref(), Some("SELECT id FROM u"));
+        assert_eq!(r("SELECT id FROM public.t", &t).as_deref(), Some("SELECT id FROM public.u"));
+        assert_eq!(r("SELECT id FROM \"memory\".\"public\".\"t\"", &t).as_deref(), Some("SELECT id FROM \"memory\".\"public\".u"));
+        assert_eq!(r("SELECT id FROM s.t", &[("s.t", "s2.u")]).as_deref(), Some("SELECT id FROM s2.u"));
+        assert_eq!(r("SELECT x.id FROM t AS x", &t).as_deref(), Some("SELECT x.id FROM u AS x"));
+        assert_eq!(r("SELECT t.c FROM t", &t).as_deref(), Some("SELECT u.c FROM u"));
+        assert_eq!(r("WITH w AS (SELECT id FROM t) SELECT id FROM w WHERE id IN (SELECT id FROM t)", &t).as_deref(), Some("WITH w AS (SELECT id FROM u) SELECT id FROM w WHERE id IN (SELECT id FROM u)"));
+        assert_eq!(r("SELECT t.id, v.c FROM t JOIN v ON t.id = v.id", &[("t", "u"), ("v", "w")]).as_deref(), Some("SELECT u.id, w.c FROM u JOIN w ON u.id = w.id"));
+        assert_eq!(r("SELECT /* the id */ t.id -- all\nFROM t", &t).as_deref(), Some("SELECT /* the id */ u.id -- all\nFROM u"));
+        assert_eq!(r("SELECT id FROM other", &t).as_deref(), Some("SELECT id FROM other"));
+        assert_eq!(r("SELECT t.id FROM t AS t", &t), None);
+        assert_eq!(r("SELECT id FROM u WHERE id IN (SELECT id FROM t)", &t), None);
+        assert_eq!(r("WITH u AS (SELECT 1 AS id) SELECT id FROM t", &t), None);
+        assert_eq!(r("SELECT FROM", &t), None);
     }
 
     #[test]
