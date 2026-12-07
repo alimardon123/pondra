@@ -200,3 +200,9 @@ query TB
 SELECT typeof(current_localtimestamp()) AS a, age(TIMESTAMP '2024-01-01') IS NOT NULL AS b
 ----
 TIMESTAMP true
+
+# make_date of DuckDB's struct of the parts, in any order; a NULL part is a NULL (12-07)
+query TTB
+SELECT make_date({'year': 2024, 'month': 11, 'day': 14}), make_date({'month': 2, 'day': 29, 'year': 2024}), make_date({'year': NULL, 'month': 11, 'day': 14}) IS NULL
+----
+2024-11-14 2024-02-29 true

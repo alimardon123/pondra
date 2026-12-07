@@ -10,6 +10,7 @@ pub mod rows;
 pub mod txn;
 pub mod typed;
 pub mod types;
+pub mod whole;
 
 #[cfg(feature = "lake")]
 use crate::store::TableMeta;
@@ -23,7 +24,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
-pub use crate::table_record::{Column, Expect, OnViolation, Planned, Table};
+pub use crate::table_record::{Column, Expect, OnViolation, Planned, PlannedRules, Table};
 
 impl Planned {
     /// The plans of `checks` (in this order) for `schema`, made in `base` at the first call. None for a CHECK planned at each
@@ -62,6 +63,19 @@ impl Table {
     /// upsert's proposal (`How::Proposed`).
     pub fn decide(&self, name: &str, rows: RecordBatch, base: &SessionContext) -> Result<(RecordBatch, Expected)> {
         expected(&self.expect, name, rows, false, base, Some((&self.planned_expect, &self.schema)))
+    }
+
+    /// What a change's old rows (`old`, under SQL's names) take back from the totals of the table's whole-table rules
+    /// (`whole::Partials::taken`), added to `found`: committed with the change, as its new rows' are.
+    pub fn taken(&self, old: &[RecordBatch], base: &SessionContext, found: &mut Expected) -> Result<()> {
+        if !self.expect.iter().any(|e| e.on == OnViolation::Keep) || old.iter().all(|b| b.num_rows() == 0) {
+            return Ok(());
+        }
+        let plans = whole::planned(&self.expect, base, &self.schema, &self.planned_expect.whole)?;
+        for b in old.iter().filter(|b| b.num_rows() > 0) {
+            whole::add(found, &self.expect, &plans, &fit::conform(b, &self.schema)?, true)?;
+        }
+        Ok(())
     }
 
     /// The columns a loading door's rows left out, for `shape`: none when no column has a DEFAULT (`fills`), else each column
@@ -276,11 +290,14 @@ pub struct Expected {
     pub counts: Vec<(Expect, i64)>,
     /// The rows the checks left out (`OnViolation::Drop`), each with the first check, in order, that left it out.
     pub dropped: Option<(RecordBatch, Vec<Expect>)>,
+    /// Each whole-table rule's partial rows (`whole::Partials`): what the write's rows add to its running totals, or take
+    /// back from them (a change's old rows).
+    pub wholes: Vec<(Expect, RecordBatch)>,
 }
 
 impl Expected {
-    /// Did no row break a check?
-    pub fn is_empty(&self) -> bool { self.counts.is_empty() }
+    /// Did no row break a check, and does the write add nothing to a whole-table rule's totals?
+    pub fn is_empty(&self) -> bool { self.counts.is_empty() && self.wholes.is_empty() }
 
     /// These findings and `more`'s, as one write's: each check's counts summed, the rows left out together.
     pub fn add(&mut self, more: Expected) -> Result<()> {
@@ -297,6 +314,12 @@ impl Expected {
             }
             (a, b) => a.or(b),
         };
+        for (e, b) in more.wholes {
+            match self.wholes.iter_mut().find(|(x, _)| *x == e) {
+                Some((_, a)) => *a = whole::combined(&datafusion::arrow::compute::concat_batches(&a.schema(), &[a.clone(), b])?)?,
+                None => self.wholes.push((e, b)),
+            }
+        }
         Ok(())
     }
 
@@ -319,6 +342,9 @@ pub struct Found {
     counts: Vec<(Expect, i64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dropped: Option<(String, Vec<u32>)>,
+    /// Each whole-table rule's partial rows, as base64 Arrow IPC.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    wholes: Vec<(Expect, String)>,
 }
 
 #[cfg(feature = "lake")]
@@ -337,7 +363,8 @@ impl Found {
             }
             None => None,
         };
-        Ok(Found { counts: e.counts, dropped })
+        let wholes = e.wholes.into_iter().map(|(r, b)| Ok((r, base64::engine::general_purpose::STANDARD.encode(crate::answer::ipc(&[b])?)))).collect::<Result<_>>()?;
+        Ok(Found { counts: e.counts, dropped, wholes })
     }
 
     pub fn expected(&self) -> Result<Expected> {
@@ -351,7 +378,13 @@ impl Found {
             }
             None => None,
         };
-        Ok(Expected { counts: self.counts.clone(), dropped })
+        let mut wholes = vec![];
+        for (r, b) in &self.wholes {
+            let rows = crate::query::read_ipc(&base64::engine::general_purpose::STANDARD.decode(b)?)?;
+            let schema = rows.first().map(|b| b.schema()).context("a whole-table rule's partial rows")?;
+            wholes.push((r.clone(), datafusion::arrow::compute::concat_batches(&schema, &rows)?));
+        }
+        Ok(Expected { counts: self.counts.clone(), dropped, wholes })
     }
 }
 
@@ -394,7 +427,7 @@ pub fn not_a_row_rule(check: &str) -> Option<anyhow::Error> {
     let _ = crate::walk::visit_expressions(&e, |x| {
         why = match x {
             Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => Some(crate::codes::coded("0A000", "cannot use subquery in check constraint (a check reading another table comes with step 9 Q1c)")),
-            Expr::Function(f) if f.over.is_none() && aggregate(&f.name) => Some(crate::codes::coded("42803", "aggregate functions are not allowed in check constraints (a check over a whole table's rows comes with step 9 Q1b)")),
+            Expr::Function(f) if f.over.is_none() && aggregate(&f.name) => Some(crate::codes::coded("42803", "aggregate functions are not allowed in check constraints: an aggregate goes in EXPECT (…), whose totals are kept as each commit lands")),
             Expr::Function(f) if f.over.is_some() => Some(crate::codes::coded("42P20", "window functions are not allowed in check constraints")),
             _ => None,
         };
@@ -409,25 +442,34 @@ pub fn not_a_row_rule(check: &str) -> Option<anyhow::Error> {
 /// `filling` (a view's rows that were there when it was made: left out and kept instead). A row breaks a check when its
 /// condition is false (NULL passes, as with a CHECK); a row marked `_deleted` breaks none, as `checks` has it. `planned`:
 /// the checks' plans over `schema`, made once (a table's `planned_expect`); None plans each one now (a view's).
-pub fn expected(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, base: &SessionContext, planned: Option<(&Planned, &SchemaRef)>) -> Result<(RecordBatch, Expected)> {
+pub fn expected(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, base: &SessionContext, planned: Option<(&PlannedRules, &SchemaRef)>) -> Result<(RecordBatch, Expected)> {
     let mut found = Expected::default();
     if rules.is_empty() || rows.num_rows() == 0 {
         return Ok((rows, found));
     }
+    // (a whole-table rule adds the rows it keeps to its totals, after the row rules: `whole`)
+    let wholes = match planned {
+        Some((p, schema)) => whole::planned(rules, base, schema, &p.whole)?,
+        // (a view's rules, planned for these rows: of them only its whole-table rules have ids, `views::create`)
+        None if rules.iter().any(|e| !e.id.is_empty()) => whole::planned(rules, base, &rows.schema(), &Default::default())?,
+        None => Arc::new(vec![None; rules.len()]),
+    };
+    let row_rules: Vec<usize> = (0..rules.len()).filter(|&r| wholes[r].is_none()).collect();
     // (a delete marker breaks no check, as `checks` has it; a NULL marker is none)
     let markers = rows.column_by_name("_deleted").and_then(|d| d.as_boolean_opt()).map(|d| match d.null_count() {
         0 => d.clone(),
         _ => datafusion::arrow::compute::prep_null_mask_filter(d), // (which takes a NULL as false, and wants some)
     });
     let plans = match planned {
-        Some((p, schema)) => Some((p.of(base, schema, &rules.iter().map(|e| e.check.as_str()).collect::<Vec<_>>()), fit::conform(&rows, schema)?)),
+        Some((p, schema)) => Some((p.rows.of(base, schema, &row_rules.iter().map(|&r| rules[r].check.as_str()).collect::<Vec<_>>()), fit::conform(&rows, schema)?)),
         None => None,
     };
     let n = rows.num_rows();
     let (mut keep, mut why) = (vec![true; n], vec![None::<usize>; n]);
-    for (r, e) in rules.iter().enumerate() {
+    for (k, &r) in row_rules.iter().enumerate() {
+        let e = &rules[r];
         let bad = match &plans {
-            Some((plans, all)) => match &plans[r] {
+            Some((plans, all)) => match &plans[k] {
                 Some(p) => fit::refused(p, all, &e.check)?,
                 None => fit::breaking(base, all, &e.check)?,
             },
@@ -453,12 +495,22 @@ pub fn expected(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, 
         }
         found.counts.push((e.clone(), broke as i64));
     }
-    if keep.iter().all(|k| *k) {
-        return Ok((rows, found));
+    let kept = match keep.iter().all(|k| *k) {
+        true => rows,
+        false => {
+            let left: BooleanArray = keep.iter().map(|k| Some(!k)).collect();
+            found.dropped = Some((datafusion::arrow::compute::filter_record_batch(&rows, &left)?, why.iter().flatten().map(|&r| rules[r].clone()).collect()));
+            datafusion::arrow::compute::filter_record_batch(&rows, &keep.into())?
+        }
+    };
+    if wholes.iter().any(Option::is_some) {
+        let rows = match planned {
+            Some((_, schema)) => fit::conform(&kept, schema)?, // (as its totals were planned: the table's columns)
+            None => kept.clone(),
+        };
+        whole::add(&mut found, rules, &wholes, &rows, false)?;
     }
-    let left: BooleanArray = keep.iter().map(|k| Some(!k)).collect();
-    found.dropped = Some((datafusion::arrow::compute::filter_record_batch(&rows, &left)?, why.iter().flatten().map(|&r| rules[r].clone()).collect()));
-    Ok((datafusion::arrow::compute::filter_record_batch(&rows, &keep.into())?, found))
+    Ok((kept, found))
 }
 
 /// A write's rows, shaped for the table they go into, in the order every door runs them (§3 of the design, steps 1 to 8):
@@ -926,6 +978,6 @@ mod tests {
         assert_eq!(code("id IN (SELECT id FROM t)").as_deref(), Some("0A000"));
         assert_eq!(code("EXISTS (SELECT 1)").as_deref(), Some("0A000"));
         assert_eq!(code("amount > 0 AND lower(code) <> 'x'"), None);
-        assert!(crate::codes::words(&not_a_row_rule("count(*) > 1").expect("refused")).contains("step 9 Q1b"));
+        assert!(crate::codes::words(&not_a_row_rule("count(*) > 1").expect("refused")).contains("goes in EXPECT"));
     }
 }

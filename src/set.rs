@@ -79,7 +79,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
     Ok(match parsed.remove(0) {
         Statement::Set(Set::SingleAssignment { variable, values, .. }) => {
             let value = values.iter().map(text).collect::<Result<Vec<_>>>()?.join(", ");
-            set(&session()?, &variable.to_string(), value)?;
+            assign(lake, &session()?, &variable.to_string(), value).await?;
             Done::Said(Kind::new("SET"))
         }
         Statement::Set(Set::SetTimeZone { value, .. }) => {
@@ -89,7 +89,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         Statement::Set(Set::MultipleAssignments { assignments }) => {
             let session = session()?;
             for a in assignments {
-                set(&session, &a.name.to_string(), text(&a.value)?)?;
+                assign(lake, &session, &a.name.to_string(), text(&a.value)?).await?;
             }
             Done::Said(Kind::new("SET"))
         }
@@ -180,6 +180,31 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         }
         _ => bail!("not a setting or a prepared statement (SET name = value or SHOW name for a setting, PREPARE name AS … for a statement)"),
     })
+}
+
+/// `SET variable = value` in `session`: one of an installed extension's settings (`h3.resolution`, step 15-4) checked
+/// against its record (the extension host's `settings::Installed`), and `DEFAULT` unsetting it; any other as `set` takes it.
+async fn assign(lake: &Lake, session: &str, variable: &str, value: String) -> Result<()> {
+    let n = variable.to_lowercase();
+    let check = crate::settings::Installed::check(crate::registry::get()).filter(|_| n.contains('.') && !n.starts_with("datafusion."));
+    if let Some(check) = check {
+        if let Some(taken) = check(lake, &n, &value).await {
+            if value.eq_ignore_ascii_case("default") {
+                return reset(session, Some(&n));
+            }
+            let taken = taken?;
+            return crate::temp::with(session, false, |s| Ok(drop(s.settings.insert(n, taken))));
+        }
+    }
+    set(session, variable, value)
+}
+
+/// The settings the current session set for the installed extension `of` (`SET of.name = …`), by their own names: what its
+/// calls read (`pondra:settings`, `extension::functions`).
+pub fn of_extension(of: &str) -> Vec<(String, String)> {
+    let Some(s) = crate::temp::current() else { return vec![] };
+    let prefix = format!("{of}.");
+    crate::temp::peek(&s, |x| Some(x.settings.iter().filter_map(|(k, v)| Some((k.strip_prefix(&prefix)?.to_string(), v.clone()))).collect())).unwrap_or_default()
 }
 
 /// `RESET name` in `session`, or `RESET ALL` for None. `name` as kept (`name`).
@@ -479,10 +504,11 @@ fn set(session: &str, variable: &str, value: String) -> Result<()> {
     Ok(())
 }
 
-/// Does the current session have settings of DataFusion's? (Its queries then run on its node,
-/// planned with them, and aren't answered from what another query found.)
+/// Does the current session have settings of DataFusion's, or of an installed extension's (`h3.resolution`, the only other
+/// names with a dot `SET` keeps)? Its queries then run on its node, planned with them (an extension's calls read them as
+/// the query is planned: `extension::functions`), and aren't answered from what another query found.
 pub fn any() -> bool {
-    crate::temp::current().is_some_and(|s| crate::temp::with(&s, false, |s| Ok(s.settings.keys().any(|k| k.starts_with("datafusion.")))).unwrap_or(false))
+    crate::temp::current().is_some_and(|s| crate::temp::with(&s, false, |s| Ok(s.settings.keys().any(|k| k.contains('.')))).unwrap_or(false))
 }
 
 /// A query's session with the current session's settings of DataFusion's. (Spark SQL's meaning is in the statement
@@ -577,6 +603,14 @@ pub fn show(sql: &str) -> Option<String> {
         return None;
     }
     static SHOW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*show\s+([a-z_][a-z0-9_]*)\s*;?\s*$").expect("a regex"));
+    static DOTTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*show\s+([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\s*;?\s*$").expect("a regex"));
+    if let Some(c) = DOTTED.captures(sql).filter(|c| !["datafusion", "spark"].contains(&c[1].to_lowercase().as_str())) {
+        // (an installed extension's setting, `SHOW h3.resolution`: its row of `pondra.settings`, which the lake's records add,
+        // the session's value else its default; a name no installed extension declares is refused as Postgres refuses it)
+        let n = format!("{}.{}", c[1].to_lowercase(), c[2].to_lowercase());
+        let unknown = format!("unrecognized configuration parameter \"{n}\"");
+        return Some(format!("SELECT CASE WHEN count(*) = 0 THEN error('{unknown}') ELSE max(value) END AS \"{n}\" FROM pondra.settings WHERE name = '{n}'"));
+    }
     let n = SHOW.captures(sql)?[1].to_lowercase();
     if n == "all" {
         return Some("SELECT name, value, type, default_value, scope, change FROM pondra.settings ORDER BY name".into());

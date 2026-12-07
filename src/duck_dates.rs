@@ -228,7 +228,8 @@ impl ScalarUDFImpl for Zone {
     }
 }
 
-/// `make_date(n)`: the DATE n days after 1970-01-01. Three parts (`make_date(y, m, d)`) are DataFusion's, which this keeps.
+/// `make_date(n)`: the DATE n days after 1970-01-01. Three parts (`make_date(y, m, d)`) are DataFusion's, which this keeps,
+/// and so is DuckDB's struct of them, `make_date({'year': 2024, 'month': 11, 'day': 14})`: a NULL struct is a NULL.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct MakeDate(Signature);
 
@@ -241,6 +242,21 @@ impl ScalarUDFImpl for MakeDate {
             return delegate(&datafusion::functions::datetime::make_date(), args, DataType::Date32);
         }
         let [n] = &args.args[..] else { return exec_err!("make_date takes one or three values") };
+        if let DataType::Struct(_) = n.data_type() {
+            let scalar = matches!(n, ColumnarValue::Scalar(_));
+            let whole = n.to_array(args.number_rows)?;
+            let gone = datafusion::arrow::compute::is_null(&whole)?;
+            let parts = ["year", "month", "day"].map(|name| {
+                let part = whole.as_struct().column_by_name(name).ok_or_else(|| datafusion::common::DataFusionError::Execution(format!("make_date's struct has the fields year, month and day, not {}", n.data_type())))?;
+                Ok(ColumnarValue::Array(datafusion::arrow::compute::nullif(&cast(part, &DataType::Int64)?, &gone)?))
+            });
+            let args = ScalarFunctionArgs { args: parts.into_iter().collect::<Result<Vec<_>>>()?, ..args };
+            let out = delegate(&datafusion::functions::datetime::make_date(), args, DataType::Date32)?;
+            return match scalar {
+                true => Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out.to_array(1)?, 0)?)),
+                false => Ok(out),
+            };
+        }
         n.cast_to(&DataType::Int32, None)?.cast_to(&DataType::Date32, None)
     }
 }
