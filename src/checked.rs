@@ -814,16 +814,16 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// A UBIGINT's sum is checked as a BIGINT's: past its range it refuses (22003), where DataFusion's wrapped round, and its
+    /// A UBIGINT's sum is checked as a BIGINT's (`arrow_cast`: the bare session has no UBIGINT name, the front's passes give it): past its range it refuses (22003), where DataFusion's wrapped round, and its
     /// answer is a UBIGINT. Its GROUP BY and a `sum(DISTINCT …)` beside another DISTINCT are checked too.
     #[tokio::test]
     async fn a_ubigint_sum_refuses_past_its_range() {
         let ctx = session();
         let mut wrong = Vec::new(); // (every case's mismatch, at once)
         for sql in [
-            "SELECT sum(x) FROM (VALUES (CAST(18446744073709551615 AS UBIGINT)), (CAST(1 AS UBIGINT))) v(x)",
-            "SELECT k, sum(x) FROM (VALUES (1, CAST(18446744073709551615 AS UBIGINT)), (1, CAST(1 AS UBIGINT))) v(k, x) GROUP BY k",
-            "SELECT sum(DISTINCT x), count(DISTINCT y) FROM (VALUES (CAST(18446744073709551615 AS UBIGINT), 1), (CAST(1 AS UBIGINT), 2)) v(x, y)",
+            "SELECT sum(x) FROM (VALUES (arrow_cast(18446744073709551615, 'UInt64')), (arrow_cast(1, 'UInt64'))) v(x)",
+            "SELECT k, sum(x) FROM (VALUES (1, arrow_cast(18446744073709551615, 'UInt64')), (1, arrow_cast(1, 'UInt64'))) v(k, x) GROUP BY k",
+            "SELECT sum(DISTINCT x), count(DISTINCT y) FROM (VALUES (arrow_cast(18446744073709551615, 'UInt64'), 1), (arrow_cast(1, 'UInt64'), 2)) v(x, y)",
         ] {
             match rows(&ctx, sql).await {
                 Ok(r) => wrong.push(format!("{sql}: answered {r:?}")),
@@ -832,8 +832,8 @@ mod tests {
             }
         }
         for (sql, want) in [
-            ("SELECT sum(x), arrow_typeof(sum(x)) FROM (VALUES (CAST(18446744073709551614 AS UBIGINT)), (CAST(1 AS UBIGINT))) v(x)", "18446744073709551615,UInt64"),
-            ("SELECT sum(x) FROM (VALUES (CAST(1 AS UBIGINT))) v(x) WHERE false", "NULL"),
+            ("SELECT sum(x), arrow_typeof(sum(x)) FROM (VALUES (arrow_cast(18446744073709551614, 'UInt64')), (arrow_cast(1, 'UInt64'))) v(x)", "18446744073709551615,UInt64"),
+            ("SELECT sum(x) FROM (VALUES (arrow_cast(1, 'UInt64'))) v(x) WHERE false", "NULL"),
         ] {
             match rows(&ctx, sql).await {
                 Ok(r) if r == [want] => {}
