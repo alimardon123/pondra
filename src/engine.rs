@@ -436,7 +436,9 @@ fn union_text(u: &UnionArray) -> datafusion::arrow::error::Result<StringArray> {
 
 /// `NULL || NULL`, both sides of no type (a NULL, a CASE of NULLs): NULL text, as Postgres reads `unknown || unknown`,
 /// where DataFusion found no string type for the two and refused the query. DuckDB answers NULL too. A NULL beside text or
-/// a list keeps the planning it has.
+/// a list keeps the planning it has. And `||` of two values neither of which is text, a list or bytes (`TRUE || FALSE`,
+/// `1 || 2`, `DATE '2024-01-01' || 7`): both sides' text joined, as DuckDB answers ('truefalse', '12'), where Postgres and
+/// DataFusion refused it.
 #[derive(Debug)]
 struct NullConcat;
 
@@ -447,8 +449,16 @@ impl ExprPlanner for NullConcat {
             return Ok(PlannerResult::Planned(datafusion::functions::string::expr_fn::starts_with(e.left, e.right)));
         }
         let null = |x: &Expr| x.get_type(schema).is_ok_and(|t| t == DataType::Null);
+        let scalar = |x: &Expr| {
+            x.get_type(schema).is_ok_and(|t| {
+                t == DataType::Null || t.is_numeric() || matches!(t, DataType::Boolean | DataType::Date32 | DataType::Date64 | DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(..))
+            })
+        };
         if matches!(e.op, BinaryOperator::StringConcat) && null(&e.left) && null(&e.right) {
             e.left = datafusion::logical_expr::cast(e.left, DataType::Utf8);
+        } else if matches!(e.op, BinaryOperator::StringConcat) && scalar(&e.left) && scalar(&e.right) {
+            e.left = datafusion::logical_expr::cast(e.left, DataType::Utf8);
+            e.right = datafusion::logical_expr::cast(e.right, DataType::Utf8);
         }
         Ok(PlannerResult::Original(e))
     }

@@ -993,3 +993,59 @@ SELECT #2, count(*) FROM np_t GROUP BY #2 ORDER BY #1
 x 1
 y 1
 z 1
+
+# x SIMILAR TO p is Postgres's: the whole text matches, % and _ are SQL's wildcards, . is literal, the rest a regular expression
+query B
+SELECT 'ab' SIMILAR TO 'a'
+----
+false
+
+query B
+SELECT 'ab' SIMILAR TO 'a%'
+----
+true
+
+query B
+SELECT 'a.c' SIMILAR TO 'a.c'
+----
+true
+
+query B
+SELECT 'abc' SIMILAR TO 'a.c'
+----
+false
+
+query B
+SELECT 'b' SIMILAR TO 'a|b'
+----
+true
+
+query B
+SELECT 'ab' NOT SIMILAR TO 'a_'
+----
+false
+
+query B
+SELECT 'a' SIMILAR TO 'a\%'
+----
+false
+
+query B
+SELECT 'a%' SIMILAR TO 'a\%'
+----
+true
+
+query B
+SELECT 'a%' SIMILAR TO 'a#%' ESCAPE '#'
+----
+true
+
+query B
+SELECT 'ax' SIMILAR TO 'a#%' ESCAPE '#'
+----
+false
+
+query B
+SELECT 'x' SIMILAR TO CAST(NULL AS TEXT)
+----
+NULL
