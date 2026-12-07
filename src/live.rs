@@ -97,13 +97,14 @@ pub async fn live(State(app): State<App>, Query(p): Query<Params>, who: Option<a
             let (tag, shows) = (format!("\"id\":{},", serde_json::Value::from(q.id)), who.scope.shows_code());
             all.push(match watch(&app, &who, signed, &h, None, "application/json", &one, every, tag.clone()).await {
                 Ok(w) => lines(w).boxed(),
-                Err(e) => futures::stream::once(async move { Ok(error(e, &tag, shows)) }).boxed(),
+                Err(e) => futures::stream::once(async move { vec![error(e, &tag, shows)] }).boxed(),
             });
         }
-        return ([("content-type", "application/x-ndjson")], Body::from_stream(app.lake.node.drain.endless(futures::stream::select_all(all).take_until(revoked)))).into_response();
+        // (merged by whole lines: a line's parts never interleave with another query's)
+        return ([("content-type", "application/x-ndjson")], Body::from_stream(sent(app.lake.node.drain.endless(futures::stream::select_all(all).take_until(revoked))))).into_response();
     }
     match watch(&app, &who, signed, &headers, p.sql.as_deref(), &kind, &body, every, String::new()).await {
-        Ok(w) => ([("content-type", "application/x-ndjson")], Body::from_stream(app.lake.node.drain.endless(lines(w).take_until(revoked)))).into_response(),
+        Ok(w) => ([("content-type", "application/x-ndjson")], Body::from_stream(sent(app.lake.node.drain.endless(lines(w).take_until(revoked))))).into_response(),
         Err(e) => (axum::http::StatusCode::BAD_REQUEST, crate::codes::told(&e, who.scope.shows_code())).into_response(),
     }
 }
@@ -129,9 +130,9 @@ async fn watch(app: &App, who: &crate::auth::Principal, (current, follows): (&to
 }
 
 /// Its answers as lines: the first at once, then one each time it changes; a line now and then
-/// while nothing does, so a client gone is noticed.
-fn lines(w: Watch) -> impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send {
-    let steps = futures::stream::unfold(Some(w), |state| async move {
+/// while nothing does, so a client gone is noticed. Each item is one whole line, in parts (`sent` writes them).
+fn lines(w: Watch) -> impl futures::Stream<Item = Vec<bytes::Bytes>> + Send {
+    futures::stream::unfold(Some(w), |state| async move {
         let mut w = state?;
         let (mut hwm, mut temp) = (w.app.lake.hwm.subscribe(), crate::temp::sessions(&w.app.lake).map_or_else(|| tokio::sync::watch::channel(0u64).1, |at| at.changes()));
         loop {
@@ -180,8 +181,12 @@ fn lines(w: Watch) -> impl futures::Stream<Item = Result<bytes::Bytes, std::io::
             let head = bytes::Bytes::from(format!("{{{}\"at\":{}{cut},\"rows\":", w.tag, w.seen));
             return Some((vec![head, rows, bytes::Bytes::from_static(b"}\n")], Some(w)));
         }
-    });
-    steps.flat_map(|parts| futures::stream::iter(parts.into_iter().map(Ok::<_, std::io::Error>)))
+    })
+}
+
+/// Whole lines (`lines`), merged and cut only between lines, as the answer's bytes: each line's parts one after another.
+fn sent(lines: impl futures::Stream<Item = Vec<bytes::Bytes>> + Send) -> impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send {
+    lines.flat_map(|parts| futures::stream::iter(parts.into_iter().map(Ok::<_, std::io::Error>)))
 }
 
 /// The query's answer now, as `lines` sends it: its rows as JSON, and where MAX_ROWS cut them (`,"cut":n`, or none), as every
