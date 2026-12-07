@@ -209,6 +209,50 @@ impl View {
     pub fn follows(&self, table: &str) -> bool {
         self.source == table || self.join.as_ref().is_some_and(|j| j.tables.iter().any(|t| t == table)) || self.rerun.as_ref().is_some_and(|r| r.joins.iter().any(|t| t == table)) || self.looks_up.iter().any(|t| t == table)
     }
+    /// This view with the names it reads moved (`name_of`) and the texts it writes edited (`edit`), for a RENAME of the tables it
+    /// follows (`ddl::carried_readers`): its source, its joins, its lookups and the tables a run by key or a full run reads; its
+    /// query as written and as it runs, its SHOW CREATE text, its EMIT FINAL window's HOP text, and a MATCH_RECOGNIZE's inner and
+    /// outer queries. None when `edit` can't move one of them. `authored` is the caller's to prove again, and `from` (the plain
+    /// views it was made from) is left as it is.
+    pub(crate) fn tables_renamed(&self, edit: &dyn Fn(&str) -> Option<String>, name_of: &dyn Fn(&str) -> String) -> Option<View> {
+        // (a text that isn't there stays absent; one that is, edited)
+        fn text(t: &Option<String>, edit: &dyn Fn(&str) -> Option<String>) -> Option<Option<String>> {
+            match t {
+                Some(t) => edit(t).map(Some),
+                None => Some(None),
+            }
+        }
+        // (a MATCH_RECOGNIZE's written query ends with its EMIT FINAL, which isn't SQL: it is taken off, edited, and put back)
+        let written = |w: &str| match w.strip_suffix("\nEMIT FINAL") {
+            Some(q) => edit(q).map(|q| format!("{q}\nEMIT FINAL")),
+            None => edit(w),
+        };
+        let names = |ts: &mut Vec<String>| ts.iter_mut().for_each(|t| *t = name_of(t.as_str()));
+        let mut v = self.clone();
+        v.source = name_of(&self.source);
+        if let Some(j) = v.join.as_mut() {
+            names(&mut j.tables);
+        }
+        names(&mut v.looks_up);
+        if let Some(r) = v.rerun.as_mut() {
+            names(&mut r.joins);
+            if let Some(f) = r.full.as_mut() {
+                names(&mut f.reads);
+            }
+        }
+        v.sql = edit(&self.sql)?;
+        v.written = text(&self.written, &written)?;
+        v.defined = text(&self.defined, edit)?;
+        if let Some(h) = v.once.as_mut().and_then(|o| o.hop.as_mut()) {
+            h.written = edit(&h.written)?;
+        }
+        if let Some(m) = v.matches.as_mut() {
+            m.inner = edit(&m.inner)?;
+            m.outer = text(&m.outer, edit)?;
+        }
+        Some(v)
+    }
+
     /// Are its rows derived as flushes are packed (`derive`)? Sessions are cut as they close,
     /// stream joins and views kept by key run once rows commit.
     pub fn inline(&self) -> bool { self.sessions.is_none() && self.join.is_none() && self.rerun.is_none() && self.matches.is_none() }
@@ -2477,6 +2521,12 @@ pub struct Inline {
     pub joins: std::collections::HashMap<String, (String, Vec<String>)>, // a GROUP BY view's table -> its source, the tables it joins and their `$deleted`s (M18b)
 }
 
+/// Is a view still being filled from its source's rows (`fill`, no `fill:{entry}` mark yet)? A fill reads its source by name
+/// (`fill_all`), so a RENAME of that source would have it read under a name that's gone: `ddl::carried_readers` waits for it.
+pub(crate) async fn unfilled(lake: &Lake, entry: &str, v: &View) -> Result<bool> {
+    Ok(v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{entry}"))).await?.is_none())
+}
+
 pub fn forget(lake: &Lake) {
     if let Ok(k) = lake.state::<Kept>() {
         *k.inline.lock().unwrap() = None;
@@ -3654,5 +3704,55 @@ mod tests {
         let now: u64 = 1_000_000;
         let since = |part: &str, _: i64| if part == "b" { now - 7_000 } else { now };
         assert_eq!(least_of(&parts(&[("a", 100_000_000), ("b", 50_000_000)]), 0, Some(5), since, now), Some(57_000_000));
+    }
+
+    /// A RENAME of `src_t` moves every name a view reads and every text it writes (`tables_renamed`), each field set: its
+    /// source, joins, lookups, run's reads, query, as written, SHOW CREATE text and HOP window's text.
+    #[test]
+    fn tables_renamed_moves_every_name_and_text() {
+        let to = |w: &str| (w == "src_t").then(|| "src_u".to_string());
+        let edit = |text: &str| crate::rules::alter::relations_renamed(text, &to);
+        let name_of = |n: &str| if n == "src_t" { "src_u".to_string() } else { n.to_string() };
+        let sql = "SELECT k, sum(x) AS s FROM src_t GROUP BY k";
+        let v = View {
+            source: "src_t".into(), sql: sql.into(), emit: None, sessions: None, ids: false,
+            join: Some(Join { tables: vec!["src_t".into(), "cust".into()], time: vec![], within_secs: None }),
+            fill: Some(Fill { id: "f1".into(), upto: None }), expect: vec![],
+            once: Some(Once { into: "w".into(), column: "ts".into(), time: "ts".into(), bucket: "b".into(), lateness_secs: 0, idle_secs: None, hop: Some(Hop { slide_secs: 60, size_secs: 300, end: "e".into(), written: "SELECT k FROM src_t".into() }) }),
+            written: Some(sql.into()),
+            rerun: Some(crate::rerun::Rerun { id: "r1".into(), keys: vec![], full: Some(crate::rerun::Full { reads: vec!["src_t".into()], timed: false }), reason: String::new(), asked: false, lag_secs: None, moves: Default::default(), suspended: false, joins: vec!["src_t".into()], newest: None, versions: None, top: None }),
+            matches: None, from: vec![], authored: None, looks_up: vec!["src_t".into()], defined: Some(sql.into()),
+        };
+        let r = v.tables_renamed(&edit, &name_of).expect("every text is moved");
+        assert_eq!(r.source, "src_u");
+        assert_eq!(r.join.as_ref().unwrap().tables, ["src_u", "cust"]);
+        assert_eq!(r.looks_up, ["src_u"]);
+        let run = r.rerun.as_ref().unwrap();
+        assert_eq!((run.joins.clone(), run.full.as_ref().unwrap().reads.clone()), (vec!["src_u".to_string()], vec!["src_u".to_string()]));
+        for text in [&r.sql, r.written.as_ref().unwrap(), r.defined.as_ref().unwrap(), &r.once.as_ref().unwrap().hop.as_ref().unwrap().written] {
+            assert!(text.contains("src_u") && !text.contains("src_t"), "{text}");
+        }
+    }
+
+    /// A MATCH_RECOGNIZE view's texts as `matches::create` makes them: its written query ends with EMIT FINAL, which is put back
+    /// after the edit, and its inner and outer queries are moved too.
+    #[test]
+    fn tables_renamed_moves_a_match_recognize_views_texts() {
+        let to = |w: &str| (w == "src_t").then(|| "src_u".to_string());
+        let edit = |text: &str| crate::rules::alter::relations_renamed(text, &to);
+        let name_of = |n: &str| if n == "src_t" { "src_u".to_string() } else { n.to_string() };
+        let sql = "SELECT * FROM src_t MATCH_RECOGNIZE (PARTITION BY k ORDER BY ts MEASURES A.ts AS t ONE ROW PER MATCH PATTERN (A) DEFINE A AS true)";
+        let v = View {
+            source: "src_t".into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None,
+            written: Some(format!("{sql}\nEMIT FINAL")), rerun: None, from: vec![], authored: None, looks_up: vec![], defined: None,
+            matches: Some(crate::matches::Matches { id: "m1".into(), time: "ts".into(), lateness_secs: 0, idle_secs: None, look: 0, part: vec!["k".into()], within: false, inner: "SELECT * FROM (SELECT * FROM src_t) AS __mr_open".into(), outer: Some("SELECT * FROM __matches".into()) }),
+        };
+        let r = v.tables_renamed(&edit, &name_of).expect("a MATCH_RECOGNIZE view's texts are moved");
+        let written = r.written.as_deref().unwrap();
+        assert!(written.ends_with("\nEMIT FINAL") && written.contains("src_u") && !written.contains("src_t"), "{written}");
+        assert!(r.sql.contains("src_u") && !r.sql.contains("src_t"), "{}", r.sql);
+        let m = r.matches.as_ref().unwrap();
+        assert!(m.inner.contains("src_u") && !m.inner.contains("src_t"), "{}", m.inner);
+        assert_eq!(m.outer.as_deref(), Some("SELECT * FROM __matches"));
     }
 }

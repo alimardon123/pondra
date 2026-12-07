@@ -387,9 +387,11 @@ SELECT count(*) AS n FROM journeys;
 - To swap a table in, do it in one transaction: `BEGIN; ALTER TABLE t RENAME TO t_old; CREATE TABLE t …;
   COMMIT`. Inside it, a view of `t` keeps reading the name, so it reads the new table (or
   `ALTER TABLE a SWAP WITH b` exchanges two tables in one step).
-- The rename is refused, with the name, when the new name is taken, when a materialized view or a
-  task follows the table, and when a view reads the name in a way the rename can't rewrite (an alias
-  named as the new name). Drop or change those first.
+- A materialized view that follows the table moves with it, as a plain view does. The rename is refused,
+  with the name, when the new name is taken, when a streaming task follows the table, when a materialized
+  view that follows it would stay on the name (`binding = 'name'`) or is still being filled, or is kept by
+  key with changes still to run (`REFRESH MATERIALIZED VIEW` it first), and when a view reads the name in a
+  way the rename can't rewrite (an alias named as the new name). Drop or change those first.
 
 `ALTER VIEW old_name RENAME TO new_name` renames a stored view, and takes the same `WITH (binding = …)`.
 A materialized view isn't renamed: drop it and create it again under the new name.
