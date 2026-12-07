@@ -4165,7 +4165,7 @@ def refreshed():
             moved == [[{"n": 0}], [{"n": 0}], [{"n": 3}], [{"n": 3}]]
             and moves == {"after_load": "AFTER load_more", "at_minute": "SCHEDULE 'cron * * * * * UTC'", "hourly": "SCHEDULE '1 hour'", "clock": "SCHEDULE '1 second'"}
             and "AFTER load_more AS" in shown_moves[0] and "SCHEDULE 'cron * * * * * UTC' AS" in shown_moves[1] and "SCHEDULE '1 second' AS" in shown_moves[2]
-            and "after_load runs after load_more" in kept_task,
+            and "load_more is waited for by task after_load" in kept_task,
         "SUSPEND holds a view still, REFRESH still runs it, RESUME lets it move; pondra.flows says suspended; one kept in each commit refused (501), no such view 404, an unknown word 400":
             held_rows == [[{"n": 3}], [{"suspended": True}], [{"n": 4}], [{"n": 4}], [{"n": 5}], [{"suspended": False}], [501, 404, 400]],
         "refused by name: a schedule on a view kept in each commit, AFTER no task, SCHEDULE and AFTER both, a schedule that isn't one, AFTER two tasks on two schedules (as CREATE TASK says it)":
@@ -31888,7 +31888,7 @@ console.log("done"); await db.close();"""
     checks["refused by name: a task after itself, a loop, two schedules, a missing task, DROP of a followed one, EXECUTE of none, an unknown option, "
            "a schedule past a hundred years or a day that never comes (the nodes still up)"] = (
         "follow itself" in refused["itself"] and "follow itself" in refused["a loop"] and "2 different schedules" in refused["two schedules"]
-        and "no task nothing" in refused["missing"] and "runs after load" in refused["followed"] and "no task nothing" in refused["no task"]
+        and "no task nothing" in refused["missing"] and "waited for by" in refused["followed"] and "no task nothing" in refused["no task"]
         and "retries, retry_delay" in refused["an option"] and "a hundred years" in refused["too long"] and "never comes" in refused["never"]
         and (time.sleep(1.5) or all(n.alive() for n in nodes)) and status("root") == "ok")
     # (11-30 audit L8: a task's statement is one block, and its tick holds no session: each statement in it commits on its own,
