@@ -16,7 +16,7 @@
 //! ```
 //!
 //! Built for `wasm32-unknown-unknown` and made a component with `wasm-tools component new`, it imports nothing but what
-//! it uses of Pondra's capabilities (`log`, `clock`, `http`): no files, no sockets, no WASI.
+//! it uses of Pondra's capabilities (`log`, `clock`, `http`, `settings`): no files, no sockets, no WASI.
 //!
 //! - **Types come from the signature:** an argument or an answer is `i64`, `i32`, `f64`, `bool` or `String` (Arrow's
 //!   `Int64`, `Int32`, `Float64`, `Boolean`, `Utf8`), or an `Option` of one. A NULL argument gives NULL without calling a
@@ -27,6 +27,8 @@
 //!   clock or sends requests is volatile whatever it says.
 //! - **Requests** (`get`, `fetch`) go over HTTPS to the hosts you name with `network`, once the admin grants them:
 //!   `INSTALL name FROM '…' WITH (network = 'api.example.com')`.
+//! - **Settings** you declare with `Extension::setting` a session sets under your extension's name, `SET name.key = …`;
+//!   your functions read them with `setting`.
 extern crate self as pondra_extension;
 
 use arrow_array::{cast::AsArray, types, Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray};
@@ -66,6 +68,10 @@ pub fn fetch(request: &Request) -> Result<Response, HttpError> { bindings::pondr
 
 /// `GET url`, as `fetch` sends it.
 pub fn get(url: &str) -> Result<Response, HttpError> { fetch(&Request { method: "GET".into(), url: url.into(), headers: vec![], body: vec![] }) }
+
+/// One of the extension's settings (`Extension::setting`) as the caller's session set it (`SET name.key = …`), else its
+/// default: text as `SET` took it (an `int`'s digits, a `bool`'s `true` or `false`). Every call of one query reads the same.
+pub fn setting(name: &str) -> Option<String> { bindings::pondra::settings::settings::get(name) }
 
 /// A value an argument or an answer can be: its Arrow type, read from a column's row and written to a column.
 pub trait Value: Sized + 'static {
@@ -301,22 +307,30 @@ struct Function {
     open: Option<Open>,
 }
 
-/// What an extension has: its name, its version, its functions, and the hosts its requests reach.
+/// What an extension has: its name, its version, its functions, the hosts its requests reach and its settings.
 pub struct Extension {
     name: String,
     version: String,
     functions: Vec<Function>,
     network: Vec<String>,
+    settings: Vec<(String, &'static str, Option<String>, String)>,
 }
 
 impl Extension {
     /// An extension of this name and version, with no functions yet.
-    pub fn new(name: &str, version: &str) -> Self { Extension { name: name.into(), version: version.into(), functions: vec![], network: vec![] } }
+    pub fn new(name: &str, version: &str) -> Self { Extension { name: name.into(), version: version.into(), functions: vec![], network: vec![], settings: vec![] } }
 
     /// The hosts its requests reach (`api.example.com`, with `:port` when it isn't 443): it is installed only when its
     /// INSTALL grants each, `WITH (network = 'api.example.com')`.
     pub fn network<const N: usize>(mut self, hosts: [&str; N]) -> Self {
         self.network.extend(hosts.iter().map(|h| h.to_string()));
+        self
+    }
+
+    /// A setting a session sets as `SET <extension>.<name> = …`: of type `kind` (`text`, `int`, `float` or `bool`, checked as
+    /// it is set), `default` where a session didn't set it, `about` in one line for `SHOW ALL`. Read with `setting(name)`.
+    pub fn setting(mut self, name: &str, kind: &'static str, default: Option<&str>, about: &str) -> Self {
+        self.settings.push((name.into(), kind, default.map(str::to_string), about.into()));
         self
     }
 
@@ -358,7 +372,11 @@ impl Extension {
             format!("{{\"name\": {}, \"arguments\": [{arguments}], {shape}, \"volatile\": {}}}", text(&f.name), f.volatile)
         }).collect();
         let network = self.network.iter().map(|h| text(h)).collect::<Vec<_>>().join(", ");
-        format!("{{\"name\": {}, \"version\": {}, \"network\": [{network}], \"functions\": [{}]}}", text(&self.name), text(&self.version), functions.join(", "))
+        let settings: Vec<String> = self.settings.iter().map(|(name, kind, default, about)| {
+            let default = default.as_deref().map_or("null".to_string(), text);
+            format!("{{\"name\": {}, \"type\": {}, \"default\": {default}, \"about\": {}}}", text(name), text(kind), text(about))
+        }).collect();
+        format!("{{\"name\": {}, \"version\": {}, \"network\": [{network}], \"settings\": [{}], \"functions\": [{}]}}", text(&self.name), text(&self.version), settings.join(", "), functions.join(", "))
     }
 }
 

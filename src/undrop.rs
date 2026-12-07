@@ -566,6 +566,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
+    /// UNDROP DATABASE of a name a database is attached under is refused, 42710, and the folder dropped under it stays kept:
+    /// its mark comes off only once the name is free (12-07 A1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_name_taken_here_is_refused_and_its_folder_stays_kept() {
+        let folder = std::env::temp_dir().join(format!("pondra-kept-taken-{}", uuid::Uuid::new_v4().simple()));
+        let at = |n: &str| folder.join(n).to_string_lossy().to_string();
+        let home = Lake::open(&at("home"), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        for n in ["b", "c"] {
+            let other = Lake::open(&at(n), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+            crate::write::create_table(&other, "t", r#"{"columns": [["a", "Int64"]]}"#).await.unwrap();
+            other.cat.close().await.unwrap();
+        }
+        keep_lake(&at("b"), "alice", None).await.unwrap();
+        crate::ddl::attach(&home, "b", &at("c"), false, false).await.unwrap();
+        let refused = run(&home, "UNDROP DATABASE b").await.expect_err("a database is attached as b");
+        assert_eq!(crate::codes::of(&refused), "42710", "{refused:#}");
+        assert!(lake_kept(&at("b"), None).await.unwrap().is_some(), "still kept, its mark not taken off");
+        home.cat.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     /// UNDROP reads each kind whose verbs list it, the longest words first, and names those kinds for any other.
     #[test]
     fn undrop_reads_each_kind_that_keeps_its_drops() {

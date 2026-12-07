@@ -70,6 +70,52 @@ pub struct Installed {
     /// least those its `describe()` asks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network: Vec<String>,
+    /// Its settings, as its `describe()` declared them (`pondra:settings`, step 15-4): a session sets one under the
+    /// extension's name, `SET h3.resolution = 9` (`setting`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<SettingAdded>,
+}
+
+/// One of an extension's settings: its name (a lower-case word, set under the extension's: `h3.resolution`), the type its
+/// values take (`SETTING_TYPES`), what it is where its session didn't set it (none: no value), and one line on it.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct SettingAdded {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub about: String,
+}
+
+/// The types an extension's setting may take.
+pub const SETTING_TYPES: [&str; 4] = ["text", "int", "float", "bool"];
+
+impl SettingAdded {
+    /// `value` as the setting keeps it, the text its part reads: an `int`'s digits, a `float`'s number, a `bool`'s `true` or
+    /// `false` (from `on`, `yes`, `1`, `off`, `no` and `0` too, as Postgres takes them), a `text`'s as written. One that
+    /// isn't of its type is refused as Postgres refuses it (22023). `of`: the extension's name.
+    pub fn taken(&self, of: &str, value: &str) -> Result<String> {
+        let v = value.trim();
+        let taken = match self.kind.as_str() {
+            "int" => v.parse::<i64>().ok().map(|n| n.to_string()),
+            "float" => v.parse::<f64>().ok().filter(|f| f.is_finite()).map(|_| v.to_string()),
+            "bool" => match v.to_ascii_lowercase().as_str() {
+                "true" | "on" | "yes" | "1" => Some("true".to_string()),
+                "false" | "off" | "no" | "0" => Some("false".to_string()),
+                _ => None,
+            },
+            _ => Some(value.to_string()),
+        };
+        let what = match self.kind.as_str() {
+            "int" => "a whole number",
+            "float" => "a number",
+            "bool" => "true or false",
+            _ => "text",
+        };
+        taken.ok_or_else(|| coded("22023", format!("invalid value for parameter \"{of}.{}\": \"{value}\" (it takes {what})", self.name)))
+    }
 }
 
 /// A kind of object an installed extension adds: its name (lower-case words, as the core's kinds are named), one line on
@@ -527,6 +573,7 @@ pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, 
         statements: part.statements.clone(),
         file_formats: part.formats.clone(),
         network,
+        settings: part.settings.clone(),
     })
 }
 
@@ -644,8 +691,8 @@ async fn part(lake: &Lake, name: &str, r: &Installed) -> Result<Arc<crate::wasm:
         Some(p) => p,
         None => part_of(the_file(lake, name, r).await?.to_vec(), &r.sha256, name).await?,
     };
-    if described(&part) != r.functions || part.kinds != r.kinds || part.statements != r.statements || part.formats != r.file_formats {
-        return Err(coded("XX001", format!("the extension {name}'s file doesn't have the functions, kinds, statements and file formats its record names: INSTALL it again")));
+    if described(&part) != r.functions || part.kinds != r.kinds || part.statements != r.statements || part.formats != r.file_formats || part.settings != r.settings {
+        return Err(coded("XX001", format!("the extension {name}'s file doesn't have the functions, kinds, statements, file formats and settings its record names: INSTALL it again")));
     }
     Ok(match r.network.is_empty() {
         true => part,
@@ -665,6 +712,12 @@ pub async fn functions(lake: &Lake, ctx: &datafusion::prelude::SessionContext, c
     }
     for (name, r) in &named(installed, calls) {
         let part = part(lake, name, r).await?;
+        // (its calls read the settings the session has now, as it plans the query: every call of the query reads the same)
+        let set = crate::set::of_extension(name);
+        let part = match set.is_empty() {
+            true => part,
+            false => Arc::new(part.set(&set)),
+        };
         for f in &part.functions {
             if f.is_table() {
                 ctx.register_udtf(&f.name, Arc::new(TableCall { part: part.clone(), function: f.clone() }));
@@ -1301,6 +1354,35 @@ pub async fn listed(lake: &Lake) -> Result<Vec<(String, Installed)>> {
     Ok(all.to_vec())
 }
 
+/// `SET <extension>.<name> = value` (`pondra:settings`, step 15-4), where `n`'s first part names one of the lake's installed
+/// extensions: the value as its setting keeps it (`SettingAdded::taken`), or refused, a name it doesn't declare as
+/// Postgres refuses one (42704, naming those it does). None: no installed extension is named so.
+#[cfg(feature = "lake")]
+pub async fn setting(lake: &Lake, n: &str, value: &str) -> Option<Result<String>> {
+    let (of, name) = n.split_once('.')?;
+    let installed = match listed(lake).await {
+        Ok(installed) => installed,
+        Err(e) => return Some(Err(e)),
+    };
+    let (_, r) = installed.iter().find(|(x, _)| x == of)?;
+    Some(match r.settings.iter().find(|s| s.name == name) {
+        Some(s) => s.taken(of, value),
+        None => {
+            let has = match r.settings.is_empty() {
+                true => "none".to_string(),
+                false => r.settings.iter().map(|s| format!("{of}.{}", s.name)).collect::<Vec<_>>().join(", "),
+            };
+            Err(coded("42704", format!("unrecognized configuration parameter \"{n}\": the extension {of}'s settings are {has}")))
+        }
+    })
+}
+
+/// `setting` as the settings section asks it (`settings::Installed`), the lake as `Any`.
+#[cfg(feature = "lake")]
+fn setting_of<'a>(lake: &'a (dyn std::any::Any + Send + Sync), n: &'a str, value: &'a str) -> futures::future::BoxFuture<'a, Option<Result<String>>> {
+    Box::pin(async move { setting(lake.downcast_ref::<Lake>()?, n, value).await })
+}
+
 /// The file formats the lake's installed extensions add (step 15-6): what `read_<format>(…)` and a path's ending name.
 #[cfg(feature = "lake")]
 pub async fn formats(lake: &Lake) -> Result<Vec<FormatAdded>> {
@@ -1338,6 +1420,8 @@ pub static EXT_HOST: crate::registry::BuiltIn = crate::registry::BuiltIn {
         let lists = r.section_mut::<crate::lists::Mores>();
         lists.add(crate::lists::More { list: "kinds", rows: kind_rows });
         lists.add(crate::lists::More { list: "statements", rows: statement_rows });
+        lists.add(crate::lists::More { list: "settings", rows: setting_rows });
+        r.section_mut::<crate::settings::Installed>().set(setting_of);
         r.section_mut::<crate::records::Prefixes>().add(PREFIXES);
         r.section_mut::<crate::ext_names::FormatHost>().lists(|lake| Box::pin(formats(lake)));
         #[cfg(not(target_arch = "wasm32"))]
@@ -1374,8 +1458,8 @@ mod asked {
     }
 
     /// The statement `sql` is, if a lake's installed extension adds it (`statements::Installs::ask`): the entry whose words
-    /// begin it, the longest where two do. Run on its own, by an admin (until 15-3's grants): the extension's part is asked
-    /// what it means (`Loaded::statement`), and its answer carried out as the caller (`answered`).
+    /// begin it, the longest where two do. Run on its own, by any caller (step 15-3): the extension's part is asked what it
+    /// means (`Loaded::statement`), and its answer carried out as the caller, with the caller's rights (`answered`).
     pub(super) fn ask<'a>(app: &'a crate::app::App, sql: &'a str, who: &'a crate::routines::Who, job: Option<String>) -> futures::future::BoxFuture<'a, Result<Option<crate::answer::Answer>>> {
         Box::pin(async move {
             let installed = listed(&app.lake).await?;
@@ -1383,9 +1467,6 @@ mod asked {
             let words = s.words.join(" ");
             if crate::txn::open() {
                 return Err(coded("0A000", format!("{words} is the extension {name}'s, and runs on its own: not inside BEGIN … COMMIT")));
-            }
-            if who.role < crate::auth::Role::Admin {
-                return Err(coded("42501", format!("{words} is the extension {name}'s: an admin runs it")));
             }
             if who.depth >= 16 {
                 return Err(coded("54001", format!("{words}: statements an extension answered with, 16 deep (a loop?)")));
@@ -1401,7 +1482,8 @@ mod asked {
 /// What an extension's statement answered, carried out as its caller: `{"sql": […]}` run in order through
 /// `routines::one`, one deeper, the last one's answer given, each under a job of its own (`{job}:{i}`, as a script's
 /// statements are: one job for all of them answered every write after the first a duplicate, 12-05 audit H4); `{"put": …}` or `{"drop": …}` of an object of one of its kinds,
-/// sent to the leader (`keep_object`). Anything else is refused in the extension's name (38000).
+/// sent to the leader (`keep_object`) once the caller may define the lake (an admin's right, as CREATE VIEW's: 42501). Anything
+/// else is refused in the extension's name (38000).
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]
 async fn answered(app: &crate::app::App, name: &str, r: &Installed, words: &str, sql: &str, answer: serde_json::Value, who: &crate::routines::Who, job: Option<String>) -> Result<crate::answer::Answer> {
@@ -1427,6 +1509,8 @@ async fn answered(app: &crate::app::App, name: &str, r: &Installed, words: &str,
     if !valid(object) {
         return Err(wrong(&format!("an object named {object:?}: a name is lower-case letters, digits, _ and -")));
     }
+    // (keeping or dropping an object defines the lake, as CREATE VIEW does: the caller's right, step 15-3)
+    crate::rights::may(&who.asker(), crate::rights::Action::Define, crate::rights::Object::Lake)?;
     let tree = serde_json::json!({"extension": name, "kind": kind, "name": object, "definition": if put { of["definition"].clone() } else { serde_json::Value::Null }, "text": sql, "by": who.name()});
     let stmt = crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Entry { words: crate::statements::INSTALLED.to_string(), object: format!("xo/{name}/{kind}/{object}"), tree }]);
     let said = crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?;
@@ -1508,6 +1592,23 @@ fn last_listed(lake: &dyn std::any::Any) -> Vec<(String, Installed)> {
     last.as_ref().map(|(_, all)| all.to_vec()).unwrap_or_default()
 }
 
+/// `pondra.settings`' rows for the lake's installed extensions' settings, in its columns (`settings::rows`): each by its
+/// extension's name and its own (`h3.resolution`), a session's to set, its value what the session reading it set, else its
+/// default.
+#[cfg(feature = "lake")]
+fn setting_rows(lake: &dyn std::any::Any) -> Vec<serde_json::Value> {
+    let mut out = vec![];
+    for (of, r) in last_listed(lake) {
+        for s in &r.settings {
+            let name = format!("{of}.{}", s.name);
+            let value = crate::set::shown(&name).or_else(|| s.default.clone());
+            out.push(serde_json::json!({"name": name, "variable": null, "type": s.kind, "default_value": s.default, "value": value,
+                "scope": "session", "change": "own", "who": "session", "session": true}));
+        }
+    }
+    out
+}
+
 /// `pondra.kinds`' rows for the lake's installed extensions' kinds, in its columns (`objects::rows`): each statement of its
 /// extension whose words end in the kind's name is one of its statements.
 #[cfg(feature = "lake")]
@@ -1534,7 +1635,7 @@ fn statement_rows(lake: &dyn std::any::Any) -> Vec<serde_json::Value> {
         for s in &r.statements {
             let words: Vec<&str> = s.words.iter().map(String::as_str).collect();
             let shadowed = crate::statements::taken_by(&words).map(|by| format!("shadowed: {} has a statement that begins so, read first", if by == crate::statements::CORE { "Pondra" } else { by }));
-            out.push(serde_json::json!({"statement": s.words.join(" "), "extension": name, "about": s.about, "right": "admin", "needs": [], "refused": shadowed, "example": null, "code": null}));
+            out.push(serde_json::json!({"statement": s.words.join(" "), "extension": name, "about": s.about, "right": "what it names", "needs": [], "refused": shadowed, "example": null, "code": null}));
         }
     }
     out
@@ -1847,9 +1948,39 @@ mod tests {
         std::env::set_var("PONDRA_ALLOW_UNSIGNED_EXTENSIONS", "true"); // (a node loads a part only so: `unsigned_allowed`)
         let (_, r) = listed(&lake).await?.into_iter().find(|(n, _)| n == "fetched").unwrap();
         assert_eq!(&*part(&lake, "fetched", &r).await?.network, ["example.com", "api.other.example"], "a lake's record grants its part's calls");
+        // Settings (`pondra:settings`, step 15-4): its record keeps those its describe() declares, and SET checks a value
+        // against its type, by the extension's name and the setting's
+        let tuned = keep(&lake, "tuned", "/data/tuned-0.1.wasm", None, vec![], TUNED.to_vec(), "").await?;
+        assert_eq!(tuned.settings.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["greeting", "times", "loud", "ratio"], "its record keeps its settings");
+        install(&lake, "tuned", tuned).await?;
+        assert_eq!(setting(&lake, "tuned.loud", "on").await.transpose()?, Some("true".to_string()), "a bool as Postgres takes one");
+        assert_eq!(setting(&lake, "tuned.times", " 3 ").await.transpose()?, Some("3".to_string()));
+        let e = setting(&lake, "tuned.times", "often").await.unwrap().unwrap_err();
+        assert_eq!((crate::codes::of(&e), e.to_string().as_str()), ("22023", "invalid value for parameter \"tuned.times\": \"often\" (it takes a whole number)"));
+        let e = setting(&lake, "tuned.volume", "11").await.unwrap().unwrap_err();
+        assert_eq!((crate::codes::of(&e), e.to_string().as_str()), ("42704", "unrecognized configuration parameter \"tuned.volume\": the extension tuned's settings are tuned.greeting, tuned.times, tuned.loud, tuned.ratio"));
+        assert!(setting(&lake, "fetched.x", "1").await.unwrap().is_err(), "an extension with no settings has none to set");
+        assert!(setting(&lake, "other.x", "1").await.is_none() && setting(&lake, "timezone", "UTC").await.is_none(), "no installed extension is named so");
+        let (_, r) = listed(&lake).await?.into_iter().find(|(n, _)| n == "tuned").unwrap();
+        assert_eq!(part(&lake, "tuned", &r).await?.settings, r.settings, "its record's settings are its part's");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// `tests/extensions/tuned` (tools/extension_fixture.sh): settings.
+    #[cfg(feature = "lake")]
+    const TUNED: &[u8] = include_bytes!("../tests/fixtures/extensions/tuned-0.1.wasm");
+
+    /// A setting's value is kept as its part reads it, of its type or refused (`SettingAdded::taken`).
+    #[test]
+    fn a_settings_value_is_taken_in_its_type() {
+        let of = |kind: &str| SettingAdded { name: "s".into(), kind: kind.into(), default: None, about: String::new() };
+        let took = |kind: &str, v: &str| of(kind).taken("x", v).ok();
+        assert_eq!([took("int", "-12"), took("int", "1.5"), took("int", "")], [Some("-12".into()), None, None]);
+        assert_eq!([took("float", "1.5"), took("float", "1e3"), took("float", "NaN"), took("float", "inf")], [Some("1.5".into()), Some("1e3".into()), None, None]);
+        assert_eq!([took("bool", "ON"), took("bool", "no"), took("bool", "1"), took("bool", "maybe")], [Some("true".into()), Some("false".into()), Some("true".into()), None]);
+        assert_eq!(took("text", " as written "), Some(" as written ".into()), "text is kept as written");
     }
 
     /// `tests/extensions/fetched` (tools/extension_fixture.sh): requests, asking to reach example.com.
