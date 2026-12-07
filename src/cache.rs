@@ -2,7 +2,8 @@
 //! new object), so nothing cached can go stale: no invalidation, ever.
 //!
 //! * `Disk`, the local SSD tier: whole objects (Parquet files, log segments) on this node's disk.
-//!   Filled three ways — a node keeps what it writes, fetches whole what it reads, and prefetches
+//!   Filled three ways — a node keeps what it writes, fetches whole what it reads (a statement at most a quarter of it,
+//!   `CachedStore::admit`: a big scan reads through), and prefetches
 //!   what every commit brings in (see `Lake::prefetch`) — so recent data is read from local disk
 //!   on every node, not from the bucket. The bucket stays the only durable copy.
 //! * `CachedStore`, what DataFusion reads through: byte ranges in memory, then the SSD tier, then
@@ -168,14 +169,16 @@ impl Disk {
     }
 
     /// Fetch a whole object into the tier in the background (at most 4 at a time), unless it is already here or on its way.
-    pub fn fetch_later(self: &Arc<Self>, key: String) {
+    /// True when it started a fetch (not there, not on its way).
+    pub fn fetch_later(self: &Arc<Self>, key: String) -> bool {
         if self.get(&key).is_some() || self.busy.lock().unwrap().contains(&key) {
-            return;
+            return false;
         }
         let disk = self.clone();
         self.background(async move {
             disk.fetch_now(key).await;
         });
+        true
     }
 
     /// Fetch a whole object into the tier, one slot of the 4 while it comes, unless it is already here or on its way; the
@@ -259,6 +262,7 @@ pub struct CachedStore {
     id: String, // (this store, in the keys of `OUTSIDE`)
     blocks: Arc<tokio::sync::Semaphore>, // the blocks (and pieces) in flight from it at once (`side_by_side`)
     flights: Mutex<std::collections::HashMap<String, Arc<tokio::sync::OnceCell<Entry>>>>, // a lake file's ranges being fetched, by key (`in_flight`)
+    seen: Mutex<ByteLru<String, usize>>, // files a statement read through without keeping (part of no statement's share): the next read by another statement keeps it (lks1204/L1), by tier key, the statement's `Requests::id`
 }
 
 /// A file outside the lakes is read in blocks of this size (`in_blocks`), and a longer range of a lake's file not on this
@@ -269,6 +273,11 @@ const BLOCK: u64 = 2 << 20;
 /// A range's blocks in flight at once, and a store's.
 const BLOCKS_A_RANGE: usize = 16;
 const BLOCKS_A_STORE: usize = 64;
+/// A statement fills at most a quarter of the SSD tier with files it reads for the first time (lks1204/L1).
+const SHARE: u64 = 4;
+/// The names of files a statement read through without keeping (`CachedStore::seen`): at most this many bytes of them,
+/// about 40,000 names.
+const SEEN_BYTES: usize = 4 << 20;
 
 impl std::fmt::Debug for Disk {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Disk({:?})", self.dir) }
@@ -288,14 +297,14 @@ impl Charged for CachedStore {
 impl CachedStore {
     pub fn new(inner: Arc<dyn object_store::ObjectStore>, max_bytes: usize, disk: Option<(Arc<Disk>, String)>, prefix: &str) -> Self {
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let this = Self { inner, cache: Mutex::new(ByteLru::new(max_bytes)), disk, lakes: Default::default(), id, blocks: Arc::new(tokio::sync::Semaphore::new(BLOCKS_A_STORE)), flights: Default::default() };
+        let this = Self { inner, cache: Mutex::new(ByteLru::new(max_bytes)), disk, lakes: Default::default(), id, blocks: Arc::new(tokio::sync::Semaphore::new(BLOCKS_A_STORE)), flights: Default::default(), seen: Mutex::new(ByteLru::new(SEEN_BYTES)) };
         this.add_lake(prefix);
         this
     }
 
     /// A store of files outside any lake (a bucket `CREATE SECRET` covers, a web server).
     pub fn files(inner: Arc<dyn object_store::ObjectStore>) -> Self {
-        Self { inner, cache: Mutex::new(ByteLru::new(0)), disk: None, lakes: Default::default(), id: uuid::Uuid::new_v4().simple().to_string(), blocks: Arc::new(tokio::sync::Semaphore::new(BLOCKS_A_STORE)), flights: Default::default() }
+        Self { inner, cache: Mutex::new(ByteLru::new(0)), disk: None, lakes: Default::default(), id: uuid::Uuid::new_v4().simple().to_string(), blocks: Arc::new(tokio::sync::Semaphore::new(BLOCKS_A_STORE)), flights: Default::default(), seen: Mutex::new(ByteLru::new(SEEN_BYTES)) }
     }
 
     /// The bytes of objects' ranges held in memory now (at most `max_bytes`).
@@ -431,14 +440,11 @@ impl CachedStore {
         }
     }
 
-    /// Serve from the SSD tier if the object is there; otherwise have it fetched for next time.
+    /// Serve from the SSD tier if the object is there.
     async fn on_disk(&self, location: &Path, options: &GetOptions) -> Option<Entry> {
         let (disk, prefix) = self.disk.as_ref()?;
         let key = location.as_ref().strip_prefix(prefix.as_str())?.trim_start_matches('/').to_string();
-        let Some((file, size)) = disk.get(&key) else {
-            disk.fetch_later(key);
-            return None;
-        };
+        let (file, size) = disk.get(&key)?;
         let range = match options.range.clone() {
             Some(GetRange::Bounded(r)) => r.start..r.end.min(size),
             Some(GetRange::Offset(o)) => o..size,
@@ -448,6 +454,30 @@ impl CachedStore {
         let bytes = if options.head { Bytes::new() } else { disk.read(file, range.clone()).await.ok()? };
         let meta = ObjectMeta { location: location.clone(), last_modified: chrono::DateTime::UNIX_EPOCH, size, e_tag: None, version: None };
         Some((bytes, meta, range))
+    }
+
+    /// A file fetched for a read goes to the SSD tier whole, as the statement's share allows: a statement's fetches stay
+    /// within a quarter of the tier (`SHARE`), past that the file is read through and remembered in `seen`, and the next
+    /// read by ANOTHER statement keeps it, whatever that statement's share. Work with no statement (the node's own) fetches as before.
+    fn admit(&self, location: &Path, size: u64) {
+        let Some((disk, prefix)) = self.disk.as_ref() else { return };
+        let Some(key) = location.as_ref().strip_prefix(prefix.as_str()).map(|k| k.trim_start_matches('/').to_string()) else { return };
+        let Some(statement) = crate::requests::current() else {
+            disk.fetch_later(key); // (the node's own work: as before)
+            return;
+        };
+        let again = self.seen.lock().unwrap().peek(&key).is_some_and(|id| *id != statement.id()); // (another statement read it through)
+        if again {
+            self.seen.lock().unwrap().pop(&key); // (ByteLru::pop keeps its byte count right)
+            disk.fetch_later(key);
+        } else if statement.admit(size, disk.limit() / SHARE) {
+            if !disk.fetch_later(key) {
+                statement.give_back(size); // (there already, or on its way: not this statement's)
+            }
+        } else if disk.get(&key).is_none() {
+            let bytes = key.len() + 8;
+            drop(self.seen.lock().unwrap().put(key, statement.id(), bytes));
+        }
     }
 
     fn keep(&self, key: String, entry: Entry) {
@@ -540,14 +570,18 @@ impl ObjectStore for CachedStore {
         }
         let key = format!("{location}|{:?}|{}", options.range, options.head);
         let hit = self.cache.lock().unwrap().get(&key).cloned();
-        let hit = match hit {
-            Some(entry) => Some(entry),
-            None => self.on_disk(location, &options).await,
+        let (from, entry) = match hit {
+            Some(entry) => (crate::requests::From::Memory, entry),
+            None => match self.on_disk(location, &options).await {
+                Some(entry) => (crate::requests::From::Ssd, entry),
+                None => {
+                    let entry = self.in_flight(key, || self.fetch(location, options.range, options.head)).await?;
+                    self.admit(location, entry.1.size);
+                    (crate::requests::From::Bucket, entry)
+                }
+            },
         };
-        let entry = match hit {
-            Some(entry) => entry,
-            None => self.in_flight(key, || self.fetch(location, options.range, options.head)).await?,
-        };
+        crate::requests::read_from(None, from, entry.0.len() as u64); // (the bytes of the file read, by where they came from)
         Ok(result(entry))
     }
 
@@ -738,5 +772,84 @@ mod tests {
         assert_eq!(store.get_range(&path, footer.clone()).await?, want(&footer), "kept as it was read");
         assert!(store.get_range(&path, size - 9..size).await.is_err(), "no block of b was fetched");
         Ok(())
+    }
+
+    /// A lake file of the test's size (`FILE` bytes), read whole through `store`.
+    const FILE: u64 = 4_000;
+    async fn whole(store: &CachedStore, name: &str) -> Bytes {
+        use object_store_df::ObjectStoreExt as _;
+        store.get_range(&Path::from(format!("lk/data/t/{name}").as_str()), 0..FILE).await.unwrap()
+    }
+
+    /// Waits (5 s at most) until `key` is on the tier; whether it came.
+    async fn on_tier(disk: &Disk, key: &str) -> bool {
+        for _ in 0..500 {
+            if disk.get(key).is_some() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// A statement fills at most a quarter of the SSD tier with the files it reads for the first time (two of 4,000 bytes
+    /// of 40,000); past that it reads them through, and the next read by another statement keeps one. A read with no
+    /// statement fills the tier as before, and memory answers a second read of a file (counted as memory).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_fills_at_most_a_quarter_of_the_tier() {
+        use crate::requests::{counting, Requests};
+        use object_store::ObjectStoreExt as _;
+        let inner = Arc::new(object_store::memory::InMemory::new());
+        for name in (0..10).map(|i| format!("f{i}.parquet")).chain(["h.parquet".to_string()]) {
+            inner.put(&object_store::path::Path::from(format!("lk/data/t/{name}").as_str()), vec![1u8; FILE as usize].into()).await.unwrap();
+        }
+        // (the tier reads the lake's files under its own folder, as `Lake` lays it out: `data/t/…` under `lk/`)
+        let disk_store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::prefix::PrefixStore::new(inner.clone(), "lk"));
+        let dir = std::env::temp_dir().join(format!("pondra-quarter-{}", uuid::Uuid::new_v4().simple()));
+        let disk = Disk::open(dir.clone(), Some(40_000), disk_store, crate::node_state::NodeState::unhosted()).unwrap();
+        let store = CachedStore::new(inner.clone(), 0, Some((disk.clone(), "lk".into())), "lk"); // (no memory: the tier answers)
+
+        // H reads one file whole: its share has room, so it is kept.
+        let h = Requests::within_current();
+        counting(h.clone(), whole(&store, "h.parquet")).await;
+        assert!(on_tier(&disk, "data/t/h.parquet").await, "a statement's first file, within its share: kept");
+
+        // S reads ten: the decisions are made as the reads come, so once the two that fit are on the tier, no more are.
+        let s = Requests::within_current();
+        counting(s.clone(), async {
+            for i in 0..10 {
+                whole(&store, &format!("f{i}.parquet")).await;
+            }
+        })
+        .await;
+        assert!(on_tier(&disk, "data/t/f0.parquet").await && on_tier(&disk, "data/t/f1.parquet").await);
+        let on: Vec<bool> = (0..10).map(|i| disk.get(&format!("data/t/f{i}.parquet")).is_some()).collect();
+        assert_eq!(on, [true, true, false, false, false, false, false, false, false, false], "a quarter of the tier: two files");
+        assert!(disk.get("data/t/h.parquet").is_some(), "H's file is still there");
+        assert_eq!(s.counts().bucket, 10 * FILE, "every read came from the bucket");
+
+        // S reads file 9 again: past its share, so read through, and still not kept.
+        counting(s.clone(), whole(&store, "f9.parquet")).await;
+        assert!(disk.get("data/t/f9.parquet").is_none(), "S's own second read does not keep it");
+
+        // T reads file 9: S read it through, so T's read keeps it.
+        let t = Requests::within_current();
+        counting(t.clone(), whole(&store, "f9.parquet")).await;
+        assert!(on_tier(&disk, "data/t/f9.parquet").await, "read through by S, then read by T: kept");
+
+        // The node's own read (no statement) keeps a file as before.
+        whole(&store, "f8.parquet").await;
+        assert!(on_tier(&disk, "data/t/f8.parquet").await, "a read with no statement fills the tier as before");
+
+        // Memory answers a second read (a store with memory and no tier): the first read is the bucket's, the second memory's.
+        let warm = CachedStore::new(inner.clone(), 64 << 20, None, "lk");
+        let m = Requests::within_current();
+        counting(m.clone(), async {
+            whole(&warm, "f9.parquet").await;
+            whole(&warm, "f9.parquet").await;
+        })
+        .await;
+        assert_eq!((m.counts().bucket, m.counts().memory), (FILE, FILE));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

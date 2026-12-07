@@ -2846,7 +2846,9 @@ impl Lake {
                     self.states.files_gone(&m.garbage); // (the hot columns' old files: `LakeState::files_gone`)
                     // (files a tiering round writes; not a bulk load's big files, which only the queries that need them read)
                     if let Some(disk) = disk {
-                        m.files.into_iter().filter(|f| f.bytes <= 256 << 20 && !f.path.is_empty() && !f.path.starts_with("_base/")).for_each(|f| disk.fetch_later(f.path));
+                        m.files.into_iter().filter(|f| f.bytes <= 256 << 20 && !f.path.is_empty() && !f.path.starts_with("_base/")).for_each(|f| {
+                            disk.fetch_later(f.path); // (started, or there already: nothing to say here)
+                        });
                     }
                 }
                 _ => {} // (keys like "c" and "n" are one character long)
@@ -7124,7 +7126,7 @@ pub(crate) mod tests {
         upload.put_part(Bytes::from_static(b"2").into()).await.unwrap();
         upload.complete().await.unwrap();
         store.get(&Path::from("c")).await.unwrap(); // (the node's own)
-        assert_eq!(mine.counts(), Counts { reads: 2, lists: 2, writes: 5, deletes: 2 });
+        assert_eq!(mine.counts(), Counts { reads: 2, lists: 2, writes: 5, deletes: 2, ..Default::default() });
         let m = &node.metrics;
         let all = [&m.object_reads, &m.object_lists, &m.object_writes, &m.object_deletes].map(|c| c.load(Relaxed));
         assert_eq!(all, [3, 2, 5, 2], "the node's: the statement's and its own");
