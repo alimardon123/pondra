@@ -793,6 +793,27 @@ const EXPOSED: &str = "the lake's own keys are in the clear in its bucket: whoev
 /// sign in as anyone (`EXPOSED`).
 async fn exposed(lake: &Lake) -> bool { any(lake).await && kept(lake).await == "clear" && !crate::ext::shared_master() }
 
+/// The grants of every principal that `f` changes: for each grant of each `u/` principal (`who`: its name), `f` gives the grants
+/// that replace it (none: it goes), or None to keep it. The puts of the principals whose grants change, by one scan.
+pub(crate) async fn regranted(lake: &Lake, f: impl Fn(&str, &Grant) -> Result<Option<Vec<Grant>>>) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut puts = vec![];
+    for (key, mut u) in lake.cat.scan::<User>("u/", "u0").await? {
+        let before = u.grants.clone();
+        let mut grants = vec![];
+        for g in std::mem::take(&mut u.grants) {
+            match f(&key[2..], &g)? {
+                Some(replaced) => grants.extend(replaced),
+                None => grants.push(g),
+            }
+        }
+        u.grants = grants;
+        if u.grants != before {
+            puts.push((key, json(&u)));
+        }
+    }
+    Ok(puts)
+}
+
 /// The grants on `table` (as the catalog names it) that a RENAME of `column` to `to`, or a DROP of it (`to` None), changes,
 /// as the puts of the principals holding them (`u/` records, roles, `public` and SSO principals alike), the labels of the
 /// grants that refuse a DROP (a row filter that reads `column`), and whether any grant changes. A RENAME moves `column` in
@@ -800,50 +821,52 @@ async fn exposed(lake: &Lake) -> bool { any(lake).await && kept(lake).await == "
 /// the old column under the new name. Nothing refuses a RENAME.
 pub(crate) async fn columns_followed(lake: &Lake, table: &str, column: &str, to: Option<&str>) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>, bool)> {
     let on = On::Table(table.to_string());
-    let (mut puts, mut refused, mut any) = (vec![], vec![], false);
-    for (key, mut u) in lake.cat.scan::<User>("u/", "u0").await? {
-        let before = u.grants.clone();
-        let mut grants = vec![];
-        for mut g in std::mem::take(&mut u.grants) {
-            if g.on != on {
-                grants.push(g);
-                continue;
-            }
-            match to {
-                Some(to) => {
-                    if !g.columns.is_empty() {
-                        if !g.without_columns(&[to.to_string()]) {
-                            continue;
-                        }
-                        for c in &mut g.columns {
-                            if *c == column {
-                                *c = to.to_string();
-                            }
+    let refused = std::sync::Mutex::new(vec![]);
+    let puts = regranted(lake, |who, g| {
+        if g.on != on {
+            return Ok(None);
+        }
+        let mut g = g.clone();
+        match to {
+            Some(to) => {
+                if !g.columns.is_empty() {
+                    if !g.without_columns(&[to.to_string()]) {
+                        return Ok(Some(vec![]));
+                    }
+                    for c in &mut g.columns {
+                        if *c == column {
+                            *c = to.to_string();
                         }
                     }
-                    if let Some(rows) = g.rows.as_ref().filter(|r| crate::rules::alter::check_reads(r, column)) {
-                        let renamed = crate::rules::alter::check_renamed(rows, column, to);
-                        g.rows = Some(crate::row_filter::kept(&renamed)?);
-                    }
                 }
-                None => {
-                    if g.rows.as_deref().is_some_and(|r| crate::rules::alter::check_reads(r, column)) {
-                        refused.push(format!("the row filter of {} granted to {}", g.privilege, &key[2..]));
-                    }
-                    if !g.columns.is_empty() && !g.without_columns(&[column.to_string()]) {
-                        continue;
-                    }
+                if let Some(rows) = g.rows.as_ref().filter(|r| crate::rules::alter::check_reads(r, column)) {
+                    let renamed = crate::rules::alter::check_renamed(rows, column, to);
+                    g.rows = Some(crate::row_filter::kept(&renamed)?);
                 }
             }
-            grants.push(g);
+            None => {
+                if g.rows.as_deref().is_some_and(|r| crate::rules::alter::check_reads(r, column)) {
+                    refused.lock().unwrap_or_else(|e| e.into_inner()).push(format!("the row filter of {} granted to {who}", g.privilege));
+                }
+                if !g.columns.is_empty() && !g.without_columns(&[column.to_string()]) {
+                    return Ok(Some(vec![]));
+                }
+            }
         }
-        u.grants = grants;
-        if u.grants != before {
-            any = true;
-            puts.push((key, json(&u)));
-        }
-    }
-    Ok((puts, refused, any))
+        Ok(Some(vec![g]))
+    })
+    .await?;
+    let any = !puts.is_empty();
+    Ok((puts, refused.into_inner().unwrap_or_else(|e| e.into_inner()), any))
+}
+
+/// The grants on the tables that `followed` renames (`from`, `to`, as the catalog names them) move to their new names.
+pub(crate) async fn tables_renamed(lake: &Lake, followed: &[(&str, &str)]) -> Result<Vec<(String, Vec<u8>)>> {
+    regranted(lake, |_, g| {
+        let On::Table(t) = &g.on else { return Ok(None) };
+        Ok(followed.iter().find(|(f, _)| *f == t.as_str()).map(|(_, to)| vec![Grant { on: On::Table(to.to_string()), ..g.clone() }]))
+    })
+    .await
 }
 
 /// Whom a grant goes to: a user, a role, or `public` (every user: made when first granted to).

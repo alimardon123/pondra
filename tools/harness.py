@@ -794,6 +794,7 @@ def loads():
     checks["10c. PATTERN = '…' is refused, saying a glob in the path"] = "a glob in the path" in refused(f"COPY INTO orders FROM '{d}/in/' PATTERN = '*.csv'")
     run("CREATE VIEW vw AS SELECT * FROM orders")
     checks["10d. a view as the target is refused"] = "a view" in refused(f"COPY INTO vw FROM '{d}/in/' (FORMAT csv, HEADER true)")
+    run("DROP VIEW vw")  # (else it follows orders' rename below, and DROP TABLE orders2 would refuse: vw reads it)
     run("CREATE TABLE kt (id BIGINT PRIMARY KEY, amount BIGINT)")
     checks["10e. a keyed table is refused: INSERT INTO … SELECT … upserts each run"] = "upserts each run" in refused(f"COPY INTO kt FROM '{d}/in/' (FORMAT csv, HEADER true)")
 
@@ -12163,10 +12164,11 @@ def renames():
     """ALTER TABLE | VIEW … RENAME TO (ADR-030), on two nodes: rows still in the log stay the
     table's; its files stay in the folder it keeps, and its Delta and Iceberg copies stay there
     for other engines (PyIceberg through the catalog by its new name); the follower reads it by
-    its new name; a stored view reads by name, so it reads whatever takes the name next (dbt's
-    rename-and-replace); a new table under the old name gets a folder of its own. Refused by
-    name: a name that is taken, a table a materialized view or a task follows, a materialized
-    view."""
+    its new name; a stored view reads the table by name, and a rename carries it, so a view that
+    reads the old name reads the table under its new one, unless a transaction's rename-and-replace
+    takes the name (dbt's: the view reads the new table under the old name); a new table under the
+    old name gets a folder of its own. Refused by name: a name that is taken, a table a
+    materialized view or a task follows, a materialized view."""
     import deltalake
     from pyiceberg.catalog import load_catalog
     lake = new_lake()
@@ -12178,12 +12180,11 @@ def renames():
     q("CHECKPOINT")
     q("INSERT INTO events VALUES (3, 'c')")  # (in the log only)
     q("CREATE VIEW recent AS SELECT * FROM events WHERE id > 1")
-    renamed = q("ALTER TABLE events RENAME TO events_old")
+    # (dbt's rename-and-replace in one transaction: the view of the name reads the new table under it)
+    renamed = q("BEGIN; ALTER TABLE events RENAME TO events_old; CREATE TABLE events (id BIGINT, v VARCHAR) WITH (publish = 'delta'); INSERT INTO events VALUES (10, 'z'); COMMIT")
     checks = {"rows in the log before the rename are the renamed table's": q("SELECT count(*) AS n FROM events_old") == [{"n": 3}],
-              "the follower reads it by its new name, and the old one is gone": until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM events_old")), [{"n": 3}], 15) == [{"n": 3}]
-                  and bool(_raises_text(lambda: sql(A.port + 1, "SELECT * FROM events")))}
-    q("CREATE TABLE events (id BIGINT, v VARCHAR) WITH (publish = 'delta')")
-    q("INSERT INTO events VALUES (10, 'z')")
+              "the follower reads it by its new name, and the old name is the new table": until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM events_old")), [{"n": 3}], 15) == [{"n": 3}]
+                  and until(lambda: _try(lambda: sql(A.port + 1, "SELECT id FROM events")), [{"id": 10}], 15) == [{"id": 10}]}
     checks["a view reads by name: the new table under the old name (dbt's rename-and-replace)"] = q("SELECT id FROM recent") == [{"id": 10}]
     q("CHECKPOINT")
     if not A.s3:
@@ -24046,9 +24047,12 @@ def extensions():
             [until(lambda i=i: peek("s3://peek/open/a.txt", i), "hello from a bucket", 15) for i in range(3)] == ["hello from a bucket"] * 3 and \
             peek("s3://peek/open/a.txt", 1, admin) == "hello from a bucket" and \
             (q("SELECT sized('s3://peek/open/a.txt') AS n, peek_at('s3://peek/open/a.txt', 6, 4) AS p") or [{}])[0] == {"n": 19, "p": "from"}
-        checks["it reads no file outside the places granted, nor one its caller may not read (a reader with no use of the secret)"] = \
+        # (a user with no use of the secret: a token of the node's own, as `reader`, reads as the node does)
+        q("CREATE USER filer PASSWORD 'filer-password-1'")
+        filer = {"authorization": "Bearer " + q("CREATE TOKEN files FOR USER filer")["token"]}
+        checks["it reads no file outside the places granted, nor one its caller may not read (a user with no use of the secret)"] = \
             peek("s3://peek/shut/b.txt").startswith("not granted: peeked may read files under s3://peek/open/, s3://nosecret/, not s3://peek/shut/b.txt") and \
-            "no secret covers s3://nosecret/a.txt" in peek("s3://nosecret/a.txt") and "no secret covers s3://peek/open/a.txt" in peek("s3://peek/open/a.txt", 1, reader) and \
+            "no secret covers s3://nosecret/a.txt" in peek("s3://nosecret/a.txt") and "no secret covers s3://peek/open/a.txt" in peek("s3://peek/open/a.txt", 0, filer) and \
             "38000" in (e := refused("SELECT sized('s3://peek/shut/b.txt')")) and "not granted" in e
         q("DROP SECRET peek_s3")
         q("UNINSTALL peeked")
