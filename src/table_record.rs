@@ -141,6 +141,11 @@ pub struct Constraint {
     pub id: String,
 }
 
+impl Constraint {
+    /// A link: a FOREIGN KEY checked on writes, with as many parent keys as columns (`TableMeta::links`).
+    pub fn is_link(&self) -> bool { self.kind == Kind::ForeignKey && self.on.is_some() && self.references.as_ref().is_some_and(|(_, k)| k.len() == self.columns.len()) }
+}
+
 /// Which constraint a `Constraint` is.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]

@@ -963,7 +963,9 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
                     // (one that was there, altered or not: its ALTERs go with it)
                     _ => match lake.cat.get::<TableMeta>(&table_key(&name)).await? {
                         Some(meta) => {
-                            crate::ddl::droppable(lake, &name).await?; // (refused now as at once; met again at COMMIT, `write_changes`)
+                            // (the tables dropped before it, here or in this transaction, go with it: their links to it don't count)
+                            let with: Vec<String> = with_txn(|t| t.kept.dropped.iter().map(|d| d.name.clone()).collect::<Vec<String>>()).unwrap_or_default().into_iter().chain(drops.iter().map(|(n, _)| n.clone())).collect();
+                            crate::ddl::droppable(lake, &name, &with).await?; // (refused now as at once; met again at COMMIT, `write_changes`)
                             Some(Some(Dropped::of(&name, &meta, *purge)))
                         }
                         None => None,
@@ -3270,7 +3272,7 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit, turn
     if out.is_err() && !done.landed {
         for name in &done.made {
             // (only the table this commit made, `made_by`; under the lake's lock still, which `commit_here` holds)
-            if let Err(e) = Box::pin(crate::ddl::drop_table(lake, name, true, true, Some(&mark))).await {
+            if let Err(e) = Box::pin(crate::ddl::drop_table(lake, name, true, true, Some(&mark), &[])).await {
                 eprintln!("{name}: made at once for a COMMIT that failed, and not dropped again: {e:#}");
             }
         }
@@ -3304,9 +3306,10 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
     // drops, new tables and rows land together or not at all. (A transaction a job names runs no DDL, `as_one`: a commit sent
     // again holds no drop.)
     let mut drops: Vec<crate::ddl::Dropping> = vec![];
+    let with: Vec<String> = c.dropped.iter().map(|d| d.name.clone()).collect(); // (all of them go in this commit: their links to each other don't count)
     for d in &c.dropped {
         match lake.cat.get::<TableMeta>(&table_key(&d.name)).await?.filter(|m| d.is(m)) {
-            Some(meta) => drops.push(Box::pin(crate::ddl::dropping(lake, &d.name, &meta, d.purge)).await?),
+            Some(meta) => drops.push(Box::pin(crate::ddl::dropping(lake, &d.name, &meta, d.purge, &with)).await?),
             None => return Err(dropped_meanwhile(&d.name)),
         }
     }

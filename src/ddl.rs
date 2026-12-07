@@ -664,7 +664,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             }
             for t in tables.iter().filter(|t| !views.iter().any(|v| *t == v || **t == format!("{v}_final"))) {
                 let meta = lake.cat.get::<TableMeta>(&table_key(t)).await?;
-                drop_table(lake, t, true, false, None).await?;
+                drop_table(lake, t, true, false, None, &tables).await?;
                 if let Some(m) = meta.filter(|m| keeps(t, m, false)) {
                     keep_ms = keep_ms.max(m.retention_secs.map_or(KEEP_MS, |s| s * 1000));
                     with.push(("table".to_string(), t.clone()));
@@ -679,7 +679,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             }
             Ok(out)
         }
-        Ddl::DropTable { name, if_exists, purge, made_by } => drop_table(lake, &name, if_exists, purge, made_by.as_deref()).await,
+        Ddl::DropTable { name, if_exists, purge, made_by } => drop_table(lake, &name, if_exists, purge, made_by.as_deref(), &[]).await,
         Ddl::Undrop { name } => undrop(lake, &new_name(lake, &name).await?, by).await,
         Ddl::UndropKept { kind, name } if kind == "database" => undrop_database(lake, &name.to_lowercase(), by).await,
         Ddl::UndropKept { kind, name } => crate::undrop::undrop(lake, &kind, &crate::undrop::named(lake, &kind, &name).await?, by).await,
@@ -1422,7 +1422,8 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
 /// (`tier::collect_orphans`). It leaves the shares that hand it out (`shares::tables_moved`).
 /// `made_by` (a failed `CREATE TABLE … AS SELECT`'s undo): only a table that job made is dropped. The leader decides it
 /// here, under the lake's lock: a follower may not see the table yet, and another statement's table under the name stays.
-pub(crate) async fn drop_table(lake: &Lake, name: &str, if_exists: bool, purge: bool, made_by: Option<&str>) -> Result<Value> {
+/// `with`: the tables the same drop also drops (a DROP SCHEMA's, a transaction's), whose links to it go too (`droppable`).
+pub(crate) async fn drop_table(lake: &Lake, name: &str, if_exists: bool, purge: bool, made_by: Option<&str>, with: &[String]) -> Result<Value> {
     if let Some(job) = made_by {
         if lake.cat.get::<TableMeta>(&table_key(name)).await?.and_then(|m| m.made_by).as_deref() != Some(job) {
             return Ok(j!({"table": name, "dropped": false, "kept": true}));
@@ -1441,16 +1442,21 @@ pub(crate) async fn drop_table(lake: &Lake, name: &str, if_exists: bool, purge: 
         ensure!(if_exists, "no table {name}");
         return Ok(j!({"table": name, "dropped": false}));
     };
-    let mut d = dropping(lake, name, &meta, purge).await?;
+    let mut d = dropping(lake, name, &meta, purge, with).await?;
     lake.cat.commit(std::mem::take(&mut d.puts), &std::mem::take(&mut d.gone)).await?;
     d.dropped(lake).await
 }
 
 /// The checks every DROP TABLE meets, as the leader drops the table (`dropping`) and as a transaction's DROP TABLE comes
-/// (`txn::kept_ddl`): not a view's own table or one a topic feeds (`table_only`), and read by no view or task.
-pub(crate) async fn droppable(lake: &Lake, name: &str) -> Result<()> {
+/// (`txn::kept_ddl`): not a view's own table or one a topic feeds (`table_only`), and read by no view or task, nor referenced
+/// by a link (`labelled`) from a table outside `with`: the tables dropped in the same go, whose links go with them.
+pub(crate) async fn droppable(lake: &Lake, name: &str, with: &[String]) -> Result<()> {
     table_only(lake, name, "dropped").await?;
-    ensure_unread(lake, name, "read", Some(format!("DROP TABLE {name} CASCADE"))).await
+    let mut keys = refusing_keys(lake, name).await?;
+    keys.retain(|k| !k.strip_prefix("t/").is_some_and(|child| with.iter().any(|w| w == child)));
+    let readers = labelled(lake, &[name.to_string()], &[], &keys).await?;
+    ensure!(readers.is_empty(), still_used(name, "read", &readers, Some(format!("DROP TABLE {name} CASCADE"))));
+    Ok(())
 }
 
 /// A table's drop worked out by the leader, under the lake's lock, but not written: its checks met (`droppable`), its rows
@@ -1469,8 +1475,8 @@ pub(crate) struct Dropping {
 }
 
 /// `name`'s drop (`Dropping`), its entry `meta` as the leader read it.
-pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: bool) -> Result<Dropping> {
-    droppable(lake, name).await?;
+pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: bool, with: &[String]) -> Result<Dropping> {
+    droppable(lake, name, with).await?;
     let kept = keeps(name, meta, purge);
     let deleted = crate::sys::deleted(name);
     let _held = match kept {
@@ -1531,7 +1537,7 @@ fn kept_by(name: &str, view: &str, doing: &str) -> String {
 /// Refused while a table has followers: a materialized view or a task that reads it (`readers`, but not a stored view, which
 /// reads a table by name). `why` says what the followers keep, as the refusal words it.
 pub(crate) async fn no_followers(lake: &Lake, name: &str, why: &str) -> Result<()> {
-    let followers: Vec<String> = refusing_readers(lake, name).await?.into_iter().filter(|r| !r.starts_with("view ")).collect();
+    let followers: Vec<String> = refusing_readers(lake, name).await?.into_iter().filter(|r| !r.starts_with("view ") && link_of(r).is_none()).collect(); // (a link follows a rename; a swap or a replace keeps it by name)
     ensure!(followers.is_empty(), "{name} is followed by {}: {why}, so drop them first", followers.join(", "));
     Ok(())
 }
@@ -1550,8 +1556,9 @@ pub const PREFIXES: &[crate::records::Prefix] = &[
 pub(crate) const FOLDER_USES: &str = "fu/";
 
 /// Who reads each object: `dep/{to}/{from}`, `to` a name the entry `from` (`q/shop.v`, `v/daily`, `k/feed`, `j/nightly`, `r/f`,
-/// `ix/i`, `sh/s`) reads, escaped as `folder_part`; `dep/%/{from}` for SQL that won't parse. The value says how (`reads`,
-/// `source`, `target`, `writes`, `after`, `indexes`, `shares`, `unparsed`, `calls`).
+/// `ix/i`, `sh/s`, `t/orders`, which reads the parents its links name) reads, escaped as `folder_part`; `dep/%/{from}` for SQL
+/// that won't parse. The value says how (`reads`, `source`, `target`, `writes`, `after`, `indexes`, `shares`, `references`,
+/// `unparsed`, `calls`).
 pub(crate) const DEPENDS: &str = "dep/";
 
 /// Who calls each user function: `dep/%fn/{name}/{from}`, the key `calls` writes (`CALLS`). `folder_part` escapes every `%`, so no
@@ -1562,8 +1569,8 @@ const CALLS: &str = "dep/%fn/";
 /// view (`v/`) that runs after the task `name`. Like `CALLS`, its `%` is no table's.
 const AFTER: &str = "dep/%task/";
 
-/// The entries `depends_hook` reads: the kinds that read a table (`read_by`).
-const READ_KINDS: [&str; 7] = ["q/", "v/", "k/", "j/", "r/", "ix/", "sh/"];
+/// The entries `depends_hook` reads: the kinds that read a table (`read_by`), and a table, which reads its links' parents.
+const READ_KINDS: [&str; 8] = ["q/", "v/", "k/", "j/", "r/", "ix/", "sh/", "t/"];
 
 /// Who reads what, kept with the entries by the catalog (`CatalogHook`): `readers` is one scan of a name's records.
 pub fn depends_hook() -> crate::store::CatalogHook {
@@ -1609,7 +1616,17 @@ impl Reads {
 /// for any other entry, or one that won't decode.
 fn read_by(entry: &str, value: &[u8]) -> Option<Reads> {
     let mut r = Reads::default();
-    if entry.starts_with("k/") {
+    if let Some(child) = entry.strip_prefix("t/") {
+        if crate::sys::hidden(child) || !std::str::from_utf8(value).is_ok_and(|s| s.contains(r#""references":"#)) {
+            return None; // (a hidden table, and most tables: no FOREIGN KEY, no parse)
+        }
+        let l: Linked = serde_json::from_slice(value).ok()?;
+        for (parent, _) in l.constraints.iter().filter(|c| c.is_link()).filter_map(|c| c.references.as_ref()) {
+            if parent != child {
+                r.table(parent, "references");
+            }
+        }
+    } else if entry.starts_with("k/") {
         let t: crate::tasks::Task = serde_json::from_slice(value).ok()?;
         r.names = vec![(t.source, "source"), (t.target, "target")];
     } else if entry.starts_with("v/") {
@@ -1665,6 +1682,13 @@ struct SharedTables {
 #[derive(Deserialize)]
 struct SharedTable {
     table: String, // as the catalog names it
+}
+
+/// A table's constraints as `read_by` needs them: its links name the parents it reads.
+#[derive(Deserialize)]
+struct Linked {
+    #[serde(default)]
+    constraints: Vec<crate::table_record::Constraint>,
 }
 
 /// The SQL an entry runs, as its kind keeps it: a view's, a stored view's, a task's (`j/`, `k/`). None for any other entry.
@@ -1867,6 +1891,13 @@ pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal)
     };
     let at = lake.visible();
     crate::delta::forget(lake, d.meta.folder(name)); // (its Delta log went with the drop: published again from version 0)
+    let mut notes = vec![];
+    for c in d.meta.links() {
+        let Some((parent, _)) = c.references.as_ref() else { continue };
+        if parent != name && lake.cat.get::<TableMeta>(&table_key(parent)).await?.is_none() {
+            notes.push(format!("{name}'s constraint {} references {parent}, which isn't there: no row holds its keys until a table {parent} is made (or ALTER TABLE {name} DROP CONSTRAINT {})", c.name, c.name));
+        }
+    }
     let mut puts = vec![];
     for (t, meta) in [(name.to_string(), Some(d.meta)), (crate::sys::deleted(name), d.deleted)] {
         if let Some(mut meta) = meta {
@@ -1876,7 +1907,10 @@ pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal)
     }
     lake.cat.commit(puts, &[key]).await?;
     crate::delta::publish_all(lake).await?; // (other engines see it again, if it published)
-    Ok(j!({"table": name, "undropped": true}))
+    Ok(match notes.is_empty() {
+        true => j!({"table": name, "undropped": true}),
+        false => j!({"table": name, "undropped": true, "notice": notes.join("; ")}),
+    })
 }
 
 /// `CREATE TABLE c CLONE t`: a table whose files are t's as they are now, none copied. Its rows in
@@ -2221,10 +2255,10 @@ pub(crate) async fn readers(lake: &Lake, name: &str) -> Result<Vec<String>> {
     Ok(labels(&reader_keys(lake, name).await?))
 }
 
-/// The entries a DROP refuses for: views, stored views and streaming tasks (`v/`, `q/`, `k/`). Not refused: scheduled tasks
-/// (`j/`), functions (`r/`), indexes and shares that read a table; they go with it, as they did (a function is refused only
-/// by a view that calls it: `callers`).
-const REFUSING: [&str; 3] = ["v/", "q/", "k/"];
+/// The entries a DROP refuses for: views, stored views and streaming tasks (`v/`, `q/`, `k/`), and the tables whose links name
+/// it (`t/`: a child's, named by `labelled`). Not refused: scheduled tasks (`j/`), functions (`r/`), indexes and shares that
+/// read a table; they go with it, as they did (a function is refused only by a view that calls it: `callers`).
+const REFUSING: [&str; 4] = ["v/", "q/", "k/", "t/"];
 
 /// The entries `refusing_readers` names, by key.
 async fn refusing_keys(lake: &Lake, name: &str) -> Result<std::collections::BTreeSet<String>> {
@@ -2233,7 +2267,7 @@ async fn refusing_keys(lake: &Lake, name: &str) -> Result<std::collections::BTre
 
 /// `readers` for a DROP, an ALTER or a migration that refuses while a reader is there: the entries `REFUSING` names.
 pub(crate) async fn refusing_readers(lake: &Lake, name: &str) -> Result<Vec<String>> {
-    Ok(labels(&refusing_keys(lake, name).await?))
+    labelled(lake, &[name.to_string()], &[], &refusing_keys(lake, name).await?).await
 }
 
 /// The readers `refusing_readers` names that an ALTER of `columns` (a column, and for a RENAME its new name too) of table
@@ -2241,18 +2275,21 @@ pub(crate) async fn refusing_readers(lake: &Lake, name: &str) -> Result<Vec<Stri
 /// counts), and every materialized view and streaming task (their options and kept state name source and target columns
 /// their SQL doesn't: a session's time, a stream join's time, a task's target filled by position, `shard_by`).
 pub(crate) async fn column_readers(lake: &Lake, name: &str, columns: &[&str]) -> Result<Vec<String>> {
-    Ok(labels(&column_reader_keys(lake, name, columns).await?))
+    labelled(lake, &[name.to_string()], columns, &column_reader_keys(lake, name, columns).await?).await
 }
 
 /// The keys `column_readers` names (`REFUSING` entries), so that a RENAME can carry some of them (`carried_views`).
 pub(crate) async fn column_reader_keys(lake: &Lake, name: &str, columns: &[&str]) -> Result<std::collections::BTreeSet<String>> {
     let mut kept = std::collections::BTreeSet::new();
     for key in refusing_keys(lake, name).await? {
-        let reads = match key.starts_with("q/") {
-            false => true,
-            true => match lake.cat.get_raw(&key).await? {
-                Some(raw) => sql_of(&key, &raw).is_none_or(|sql| columns.iter().any(|c| crate::rules::alter::reads_column(&sql, c))),
-                None => true,
+        let reads = match key.strip_prefix("t/") {
+            Some(child) => !links_of(lake, child, &[name.to_string()], columns).await?.is_empty(),
+            None => match key.starts_with("q/") {
+                false => true,
+                true => match lake.cat.get_raw(&key).await? {
+                    Some(raw) => sql_of(&key, &raw).is_none_or(|sql| columns.iter().any(|c| crate::rules::alter::reads_column(&sql, c))),
+                    None => true,
+                },
             },
         };
         if reads {
@@ -2296,7 +2333,7 @@ pub(crate) async fn schema_objects(lake: &Lake, name: &str) -> Result<(Vec<Strin
 /// The readers of schema `name`'s objects that DROP SCHEMA won't drop, as labels (`labels`): the `REFUSING` entries that read
 /// each view and table, and call each routine, less the views and materialized views DROP SCHEMA drops itself (`v/`, `q/` keys
 /// in the schema). A streaming task in the schema is not dropped by it, so one counts as outside. The DROP's own refusal and the
-/// CASCADE's plan (`routines::cascade_steps`) both read this.
+/// CASCADE's plan (`routines::cascade_steps`) both read this. A link from one of the schema's own tables is not outside: it goes with it.
 pub(crate) async fn read_from_outside(lake: &Lake, name: &str) -> Result<Vec<String>> {
     let (views, routines, tables) = schema_objects(lake, name).await?;
     let mut from = std::collections::BTreeSet::new();
@@ -2307,7 +2344,8 @@ pub(crate) async fn read_from_outside(lake: &Lake, name: &str) -> Result<Vec<Str
         from.extend(caller_keys(lake, r).await?);
     }
     from.retain(|k| !((k.starts_with("v/") || k.starts_with("q/")) && views.iter().any(|v| v == &k[2..])));
-    Ok(labels(&from))
+    from.retain(|k| !k.strip_prefix("t/").is_some_and(|child| tables.iter().any(|t| t == child)));
+    labelled(lake, &tables, &[], &from).await
 }
 
 /// The `dep/` records under each of `prefixes` (each a key's start, ending in `/`: `dep/`, `dep/t/`, `dep/%fn/f/`), as (key, how):
@@ -2341,8 +2379,17 @@ pub(crate) async fn waiting(lake: &Lake, task: &str) -> Result<Vec<String>> {
     Ok(labels(&from))
 }
 
-/// A reader's name, from its label (`labels`): `mv` from "materialized view mv", `v` from "view v".
+/// A link's label, as `labelled` names it: `constraint {constraint} on table {table}` (the table is the child that holds the link).
+pub(crate) fn link_label(constraint: &str, table: &str) -> String { format!("constraint {constraint} on table {table}") }
+
+/// A link's label read back (`link_label`): its constraint and its child table. None for any other reader.
+pub(crate) fn link_of(label: &str) -> Option<(&str, &str)> { label.strip_prefix("constraint ")?.split_once(" on table ") }
+
+/// A reader's name, from its label (`labels`): `mv` from "materialized view mv", `v` from "view v", a link's table.
 pub(crate) fn reader_name(label: &str) -> &str {
+    if let Some((_, table)) = link_of(label) {
+        return table;
+    }
     READER_LABELS.iter().find_map(|(_, what)| label.strip_prefix(what).and_then(|rest| rest.strip_prefix(' '))).unwrap_or(label)
 }
 
@@ -2356,13 +2403,20 @@ pub(crate) fn view_label(r: &str) -> Option<(&'static str, &str)> {
 }
 
 /// The 2BP01 refusal (dependent_objects_still_exist) for a drop that `readers` (`how`: read, followed, called) stand in the way
-/// of. `cascade` names the statement that drops them too; it is offered only when every reader is a view or a materialized view.
+/// of: the links among them are said as `referenced by`. `cascade` names the statement that drops them too; it is offered only
+/// when every reader is a view, a materialized view or a link.
 pub(crate) fn still_used(name: &str, how: &str, readers: &[String], cascade: Option<String>) -> anyhow::Error {
+    let (links, rest): (Vec<String>, Vec<String>) = readers.iter().cloned().partition(|r| link_of(r).is_some());
+    let said = match (rest.is_empty(), links.is_empty()) {
+        (_, true) => format!("{how} by {}", rest.join(", ")),
+        (true, false) => format!("referenced by {}", links.join(", ")),
+        (false, false) => format!("{how} by {} and referenced by {}", rest.join(", "), links.join(", ")),
+    };
     let hint = match cascade {
-        Some(c) if readers.iter().all(|r| view_label(r).is_some()) => format!("{c} drops them too, or drop them first"),
+        Some(c) if readers.iter().all(|r| view_label(r).is_some() || link_of(r).is_some()) => format!("{c} drops them too, or drop them first"),
         _ => "drop them first".to_string(),
     };
-    crate::codes::coded("2BP01", format!("{name} is {how} by {}: {hint}", readers.join(", ")))
+    crate::codes::coded("2BP01", format!("{name} is {said}: {hint}"))
 }
 
 /// Refused (`still_used`) while a view, materialized view or streaming task reads `name` (`refusing_readers`).
@@ -2421,8 +2475,25 @@ fn labels(from: &std::collections::BTreeSet<String>) -> Vec<String> {
     out
 }
 
+/// `labels`, but each table among `keys` (`t/{child}`) is named by its links to one of `parents` that use one of `columns` (any,
+/// when empty): `constraint orders_customer_fkey on table orders`, after the other readers. Children by key order, each one's
+/// links in its constraint order (`links_of`).
+async fn labelled(lake: &Lake, parents: &[String], columns: &[&str], keys: &std::collections::BTreeSet<String>) -> Result<Vec<String>> {
+    let mut out = labels(&keys.iter().filter(|k| !k.starts_with("t/")).cloned().collect());
+    for key in keys.iter().filter(|k| k.starts_with("t/")) {
+        out.extend(links_of(lake, &key[2..], parents, columns).await?);
+    }
+    Ok(out)
+}
+
+/// The labels of table `child`'s links that name one of `parents` and use one of `columns` (any, when empty), as `labelled` names them.
+async fn links_of(lake: &Lake, child: &str, parents: &[String], columns: &[&str]) -> Result<Vec<String>> {
+    let Some(meta) = lake.cat.meta(&table_key(child)).await? else { return Ok(vec![]) };
+    Ok(meta.links().filter_map(|c| c.references.as_ref().filter(|(p, keys)| parents.contains(p) && (columns.is_empty() || keys.iter().any(|k| columns.contains(&k.as_str())))).map(|_| link_label(&c.name, child))).collect())
+}
+
 /// What each kind of entry that reads is called (`labels`, `pondra.depends`' `reader_kind`), by its prefix.
-const READER_LABELS: [(&str, &str); 7] = [("v/", "materialized view"), ("q/", "view"), ("k/", "task"), ("j/", "task"), ("r/", "function"), ("ix/", "index"), ("sh/", "share")];
+const READER_LABELS: [(&str, &str); 8] = [("v/", "materialized view"), ("q/", "view"), ("k/", "task"), ("j/", "task"), ("r/", "function"), ("ix/", "index"), ("sh/", "share"), ("t/", "table")];
 
 /// What a `dep/` record's name names: a relation (a table, view or materialized view, or a function a FROM calls), a user
 /// function a SQL text calls (`dep/%fn/`), or a task an entry runs after (`dep/%task/`).
@@ -2535,7 +2606,7 @@ fn depends_seen(lake: &Lake, scope: &crate::rights::Scope, name: Option<&str>, k
         },
     };
     let reader_seen = match reader_kind {
-        "view" | "materialized view" => scope.sees(Object::Table(reader)),
+        "view" | "materialized view" | "table" => scope.sees(Object::Table(reader)),
         "share" => scope.sees(Object::Lake),
         _ => true,
     };
@@ -2625,8 +2696,18 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
     }
     let mut readers = column_reader_keys(lake, name, &columns).await?;
     let carries = carry && matches!(change, Change::Rename(_)); // (the rename refuses for the views it can't carry, after it)
+    // (a link refuses a TYPE as a DROP does, 2BP01: a view alone keeps 0A000)
+    let drop = matches!(change, Change::Drop { .. }) || (matches!(change, Change::Type(_)) && readers.iter().any(|k| k.starts_with("t/")));
     if !carries && !readers.is_empty() {
-        return Err(crate::rules::alter::used_by(name, &labels(&readers), matches!(change, Change::Drop { .. })));
+        return Err(crate::rules::alter::used_by(name, &labelled(lake, &[name.to_string()], &columns, &readers).await?, drop));
+    }
+    // (its own links, the ones naming its own table (a self-reference): a DROP or TYPE of one of their parent keys refuses as
+    // another table's link does; their own columns go as any child's do, `constraints::without_column`)
+    if matches!(change, Change::Drop { .. } | Change::Type(_)) {
+        let own: Vec<String> = m.links().filter(|c| c.references.as_ref().is_some_and(|(p, k)| p == name && k.iter().any(|x| x == column))).map(|c| link_label(&c.name, name)).collect();
+        if !own.is_empty() {
+            return Err(crate::rules::alter::used_by(name, &own, matches!(change, Change::Drop { .. })));
+        }
     }
     let mut puts = vec![];
     // (its own: the edits below take the entry; a spec before it too, `TableMeta::specs`, whose files are read, and published,
@@ -2648,7 +2729,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
             if carry {
                 puts = carried_views(lake, name, m, column, &to, &mut readers).await?;
                 if !readers.is_empty() {
-                    return Err(crate::rules::alter::used_by(name, &labels(&readers), false));
+                    return Err(crate::rules::alter::used_by(name, &labelled(lake, &[name.to_string()], &columns, &readers).await?, false));
                 }
             }
             puts.extend(grant_puts); // (its grants follow the rename: none in a transaction, which refused above)
@@ -3456,8 +3537,37 @@ mod tests {
         assert_eq!(keys("ix/i", j!({"table": "t_i", "keys": [{"expr": "x"}]})), [rec("dep/t_i/ix/i", "indexes")]);
         assert_eq!(keys("sh/s", j!({"id": "s1", "tables": [{"id": "x", "table": "t_s", "schema": "a", "name": "b"}]})), [rec("dep/t_s/sh/s", "shares")]);
         assert_eq!(keys("q/c", j!({"sql": "SELECT my_fn(x), lower(y) FROM t_c"})), [rec("dep/%fn/my_fn/q/c", "calls"), rec("dep/t_c/q/c", "reads")], "a user function's calls; the engine's (lower) none");
-        assert!(keys("t/orders", j!({"folder": "x"})).is_empty(), "a table reads nothing");
+        assert!(keys("t/orders", j!({"folder": "x"})).is_empty(), "a table with no constraint reads nothing");
+        let fact = j!({"constraints": [{"name": "o_fk", "kind": "foreign_key", "columns": ["c"], "references": ["customers", ["id"]], "id": "x"}]});
+        assert!(keys("t/orders", fact).is_empty(), "a fact (no `on`) reads nothing");
+        let own = j!({"constraints": [{"name": "e_fk", "kind": "foreign_key", "columns": ["boss"], "references": ["emp", ["id"]], "on": "keep", "id": "x"}]});
+        assert!(keys("t/emp", own).is_empty(), "a self-reference reads nothing");
+        let hidden = j!({"constraints": [{"name": "o_fk", "kind": "foreign_key", "columns": ["c"], "references": ["customers", ["id"]], "on": "keep", "id": "x"}]});
+        assert!(keys("t/orders$new-1", hidden).is_empty(), "a hidden table reads nothing");
+        let links = j!({"constraints": [
+            {"name": "o_fk", "kind": "foreign_key", "columns": ["c"], "references": ["customers", ["id"]], "on": "keep", "id": "x"},
+            {"name": "o_fk2", "kind": "foreign_key", "columns": ["d"], "references": ["customers", ["id"]], "on": "keep", "id": "y"},
+            {"name": "o_s", "kind": "foreign_key", "columns": ["e"], "references": ["s.p", ["id"]], "on": "keep", "id": "z"},
+            {"name": "o_wide", "kind": "foreign_key", "columns": ["f"], "references": ["w", ["a", "b"]], "on": "keep", "id": "w"}
+        ]});
+        assert_eq!(keys("t/orders", links), [rec("dep/customers/t/orders", "references"), rec("dep/s.p/t/orders", "references")], "a table's links name their parents, once each; keys outnumbering columns make none");
         assert!(keys("q/none", j!({"nope": 1})).is_empty(), "an entry that won't decode");
+    }
+
+    /// A link's label reads back to its constraint and child (`link_of`), and `reader_name` gives the child; `still_used` says links
+    /// as `referenced by`, and offers the CASCADE only for views and links.
+    #[test]
+    fn links_are_named_and_say_what_refuses() {
+        let link = link_label("c", "s.o");
+        assert_eq!(link_of(&link), Some(("c", "s.o")));
+        assert_eq!(reader_name(&link), "s.o");
+        assert_eq!(link_of("view v"), None);
+        let words = |readers: &[&str], cascade: &str| still_used("t", "read", &readers.iter().map(|r| r.to_string()).collect::<Vec<_>>(), Some(cascade.to_string())).to_string();
+        assert_eq!(words(&["view v"], "DROP TABLE t CASCADE"), "t is read by view v: DROP TABLE t CASCADE drops them too, or drop them first");
+        assert_eq!(words(&[link.as_str()], "DROP TABLE t CASCADE"), "t is referenced by constraint c on table s.o: DROP TABLE t CASCADE drops them too, or drop them first");
+        assert_eq!(words(&["view v", link.as_str()], "DROP TABLE t CASCADE"), "t is read by view v and referenced by constraint c on table s.o: DROP TABLE t CASCADE drops them too, or drop them first");
+        let no_cascade = still_used("t", "read", &["task j".to_string(), link.clone()], None).to_string();
+        assert_eq!(no_cascade, "t is read by task j and referenced by constraint c on table s.o: drop them first");
     }
 
     /// `spellings(L, local)` holds exactly the stored names that `local_in` maps back to `local`.

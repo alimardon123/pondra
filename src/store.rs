@@ -1419,9 +1419,7 @@ impl TableMeta {
 
     /// The FOREIGN KEYs checked on writes: kind ForeignKey, `on` set, `references` set with as many columns as the key
     /// has. The one place that says which constraints are checked links.
-    pub fn links(&self) -> impl Iterator<Item = &crate::table_record::Constraint> {
-        self.constraints.iter().filter(|c| c.kind == crate::table_record::Kind::ForeignKey && c.on.is_some() && c.references.as_ref().is_some_and(|(_, k)| k.len() == c.columns.len()))
-    }
+    pub fn links(&self) -> impl Iterator<Item = &crate::table_record::Constraint> { self.constraints.iter().filter(|c| c.is_link()) }
 
     /// The ids of the rules that keep, leave out or count a row: EXPECT's, then each link's (`Table::rule_ids`).
     pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())) }

@@ -445,7 +445,7 @@ pub async fn drop_stale_staged(lake: &Lake, tables: &mut Vec<(String, TableMeta)
         .map(|(key, _)| key[2..].to_string())
         .collect();
     for name in &stale {
-        drop_table(lake, name, true, true, None).await?;
+        drop_table(lake, name, true, true, None, &[]).await?;
     }
     tables.retain(|(key, _)| !stale.iter().any(|name| name.as_str() == &key[2..]));
     Ok(())

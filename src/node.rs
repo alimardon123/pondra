@@ -4343,7 +4343,7 @@ mod tests {
         let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
         let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
         let run = crate::statement::run_rows(app, req, crate::statement::How::NONE, who);
-        crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await.map(|_| ()).map_err(|e| anyhow::anyhow!("{sql}: {e:#}"))
+        crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await.map(|_| ()).map_err(|e| e.context(sql.to_string()))
     }
 
     /// The run of each row left out (`pondra$rejects`' `run`), in the order `findings` reads them.
@@ -4977,6 +4977,160 @@ mod tests {
             assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
             let c8 = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("c8")).await.unwrap().unwrap();
             assert_eq!(c8.constraints.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["c8_x_fkey"]);
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A parent is held by its links (`ddl::labelled`): a DROP, or a DROP or TYPE of a column a link uses, is refused by name; a
+    /// DROP of a column no link uses runs; a self-reference holds nothing. The records say what a scan derives (kept or not).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parent_is_held_by_its_links() {
+        use crate::ddl::{records_under, DEPENDS};
+        crate::auth::as_node(async {
+            for keep in [false, true] {
+                let (app, marks) = lake_app().await;
+                let lake = app.lake.clone();
+                let node = crate::auth::Principal::node();
+                let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+                let query = |sql: &'static str| {
+                    let (app, node) = (app.clone(), node.clone());
+                    async move {
+                        let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                        let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                        let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
+                        anyhow::Ok(crate::statement::whole(ran).await?.rows)
+                    }
+                };
+                if keep {
+                    lake.cat.keep_records().await.unwrap();
+                }
+                run("CREATE TABLE customers (id BIGINT PRIMARY KEY, code INT UNIQUE NOT ENFORCED, name TEXT)").await.unwrap();
+                run("INSERT INTO customers VALUES (1, 5, 'x')").await.unwrap();
+                run("CREATE TABLE orders (a BIGINT, customer BIGINT REFERENCES customers NOT ENFORCED, code INT REFERENCES customers (code) NOT ENFORCED)").await.unwrap();
+                run("CREATE TABLE emp (a BIGINT, id BIGINT PRIMARY KEY, boss BIGINT REFERENCES emp NOT ENFORCED)").await.unwrap();
+                if keep {
+                    let (mut kept, mut scanned) = (records_under(&lake, &[DEPENDS.into()], true).await.unwrap(), records_under(&lake, &[DEPENDS.into()], false).await.unwrap());
+                    kept.sort();
+                    scanned.sort();
+                    assert_eq!(kept, scanned, "the records a scan derives");
+                }
+                let e = run("DROP TABLE customers").await.unwrap_err();
+                assert_eq!(crate::codes::of(&e), "2BP01", "keep {keep}: {e:#}");
+                assert_eq!(format!("{e:#}"), "customers is referenced by constraint orders_customer_fkey on table orders, constraint orders_code_fkey on table orders: DROP TABLE customers CASCADE drops them too, or drop them first", "keep {keep}");
+                for sql in ["ALTER TABLE customers DROP COLUMN code", "ALTER TABLE customers ALTER COLUMN code TYPE BIGINT"] {
+                    let e = run(sql).await.unwrap_err();
+                    assert_eq!(crate::codes::of(&e), "2BP01", "keep {keep}: {sql}: {e:#}");
+                    assert_eq!(format!("{e:#}"), "customers is used by constraint orders_code_fkey on table orders, which names its columns: drop it first", "keep {keep}: {sql}");
+                }
+                run("ALTER TABLE customers DROP COLUMN name").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let said = query("SELECT name, kind, reader, reader_kind, how FROM pondra.depends WHERE how = 'references' ORDER BY reader").await.unwrap();
+                assert_eq!(texts(said), ["customers table orders table references"], "keep {keep}: one row per child and parent");
+                run("TRUNCATE customers").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                run("DROP TABLE emp").await.unwrap_or_else(|e| panic!("keep {keep}: a self-reference holds nothing: {e:#}"));
+                marks.abort();
+            }
+        })
+        .await
+    }
+
+    /// A DROP … CASCADE takes a parent's links with the views that read it (`views_reading`: one step each, the child kept),
+    /// and UNDROP brings no link back with a parent: a child undropped after its parent went answers the notice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cascade_drops_a_parents_links_and_undrop_brings_none_back() {
+        crate::auth::as_node(async {
+            for keep in [false, true] {
+                let (app, marks) = lake_app().await;
+                let lake = app.lake.clone();
+                let node = crate::auth::Principal::node();
+                let make = |sql: &'static str| {
+                    let (app, node) = (app.clone(), node.clone());
+                    async move {
+                        let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                        crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    }
+                };
+                // (through `statement::run`, as a door runs it: CASCADE is taken apart there; EXPLAIN's rows are returned)
+                let run = |sql: &'static str| {
+                    let (app, node) = (app.clone(), node.clone());
+                    async move {
+                        let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                        let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                        let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
+                        anyhow::Ok(crate::statement::whole(ran).await?.rows)
+                    }
+                };
+                if keep {
+                    lake.cat.keep_records().await.unwrap();
+                }
+                make("CREATE TABLE customers (id BIGINT PRIMARY KEY)").await;
+                make("CREATE TABLE orders (a BIGINT, customer BIGINT REFERENCES customers NOT ENFORCED)").await;
+                make("CREATE VIEW v AS SELECT * FROM customers").await;
+                let plan = texts(run("EXPLAIN DROP TABLE customers CASCADE").await.unwrap());
+                assert_eq!(plan, ["drop DROP VIEW \"v\"", "drop ALTER TABLE \"orders\" DROP CONSTRAINT orders_customer_fkey", "drop DROP TABLE customers"], "keep {keep}");
+                run("DROP TABLE customers CASCADE").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let orders = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("orders")).await.unwrap().unwrap();
+                assert!(orders.constraints.is_empty(), "keep {keep}: orders keeps no constraint: {:?}", orders.constraints);
+                run("UNDROP TABLE customers").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                run("DROP TABLE customers").await.unwrap_or_else(|e| panic!("keep {keep}: no link came back: {e:#}"));
+
+                make("CREATE TABLE p2 (id BIGINT PRIMARY KEY)").await;
+                make("CREATE TABLE c2 (a BIGINT, x BIGINT REFERENCES p2 NOT ENFORCED)").await;
+                run("DROP TABLE c2").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                run("DROP TABLE p2").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let answer = crate::write::on_node(&app, crate::write::parse("UNDROP TABLE c2").unwrap(), None, &node).await.unwrap();
+                assert_eq!(answer["notice"], "c2's constraint c2_x_fkey references p2, which isn't there: no row holds its keys until a table p2 is made (or ALTER TABLE c2 DROP CONSTRAINT c2_x_fkey)", "keep {keep}");
+                run("INSERT INTO c2 VALUES (1, 1)").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                assert_eq!(texts(run("SELECT rule, failed_rows FROM pondra.checks WHERE rule = 'c2_x_fkey'").await.unwrap()), ["c2_x_fkey 1"], "keep {keep}: the row is an orphan, counted");
+                run("UNDROP TABLE p2").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let e = run("DROP TABLE p2").await.unwrap_err();
+                assert_eq!(crate::codes::of(&e), "2BP01", "keep {keep}: the link is back: {e:#}");
+
+                make("CREATE SCHEMA s").await;
+                make("CREATE TABLE s.p (id BIGINT PRIMARY KEY)").await;
+                make("CREATE TABLE s.c (x BIGINT REFERENCES s.p NOT ENFORCED)").await;
+                make("CREATE TABLE outside (x BIGINT REFERENCES s.p NOT ENFORCED)").await;
+                let e = crate::write::on_node(&app, crate::write::parse("DROP SCHEMA s CASCADE").unwrap(), None, &node).await.unwrap_err();
+                assert_eq!(format!("{e:#}"), "schema s is referenced by constraint outside_x_fkey on table outside: drop them first", "keep {keep}");
+                run("DROP SCHEMA s CASCADE").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let outside = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("outside")).await.unwrap().unwrap();
+                assert!(outside.constraints.is_empty(), "keep {keep}: outside keeps no constraint");
+                run("UNDROP SCHEMA s").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let e = run("DROP TABLE s.p").await.unwrap_err();
+                assert!(crate::codes::of(&e) == "2BP01" && format!("{e:#}").contains("constraint c_x_fkey on table s.c"), "keep {keep}: in-schema links came back: {e:#}");
+                marks.abort();
+            }
+        })
+        .await
+    }
+
+    /// A parent in a transaction (`txn::kept_ddl`, `write_changes`): a DROP of it while its child is there is refused by name, and
+    /// dropping both in one transaction goes through at COMMIT.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parent_in_a_transaction() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let make = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            make("CREATE TABLE customers (id BIGINT PRIMARY KEY)").await;
+            make("CREATE TABLE orders (a BIGINT, customer BIGINT REFERENCES customers NOT ENFORCED)").await;
+            in_session(&app, "t", "BEGIN").await.unwrap();
+            let e = in_session(&app, "t", "DROP TABLE customers").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "2BP01", "{e:#}");
+            in_session(&app, "t", "ROLLBACK").await.unwrap();
+            in_session(&app, "t", "BEGIN").await.unwrap();
+            in_session(&app, "t", "DROP TABLE orders").await.unwrap();
+            in_session(&app, "t", "DROP TABLE customers").await.unwrap();
+            in_session(&app, "t", "COMMIT").await.unwrap();
+            for name in ["customers", "orders"] {
+                assert!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().is_none(), "{name} is gone");
+            }
             marks.abort();
         })
         .await

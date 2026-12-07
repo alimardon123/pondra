@@ -99,7 +99,7 @@ impl crate::rules::Host for Node<'_> {
     /// probe, one query as this node. A REPEATABLE READ transaction reads at its snapshot, and `query::session_for` lays its
     /// own rows over the table, so a parent it inserted earlier is held.
     async fn held(&self, parent: &str, keys: &[String], values: datafusion::arrow::record_batch::RecordBatch) -> Result<datafusion::arrow::array::BooleanArray> {
-        // (a parent that is gone, or has no such column (dropped or renamed, before 2d), holds nothing: every value is an orphan)
+        // (a parent that is gone (a child undropped after it went: `ddl::undrop`), or has no such column (dropped or renamed, before 2d), holds nothing: every value is an orphan)
         let there = self.lake.cat.get::<TableMeta>(&crate::store::table_key(parent)).await?;
         if !there.is_some_and(|m| keys.iter().all(|k| m.logical_columns().iter().any(|(n, _)| n == k))) {
             return Ok(datafusion::arrow::array::BooleanArray::from(vec![false; values.num_rows()]));

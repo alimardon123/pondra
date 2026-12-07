@@ -1183,7 +1183,7 @@ pub async fn drop_now(app: &crate::app::App, name: &str, purge: bool) -> Result<
         None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(crate::ddl::Ddl::DropTable { name: name.into(), if_exists: false, purge, made_by: None })).await,
         Some(_) => {
             let _guard = app.lock.lock().await;
-            crate::ddl::drop_table(&app.lake, name, false, purge, None).await
+            crate::ddl::drop_table(&app.lake, name, false, purge, None, &[]).await
         }
     }
 }

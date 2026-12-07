@@ -1370,7 +1370,7 @@ pub async fn explained_drop(lake: &Lake, sql: &str, scope: &Scope) -> Result<Opt
         if let Stmt::Ddl(ds) = one_part(part)? {
             for d in &ds {
                 let (name, seen) = match d {
-                    Ddl::DropTable { name, .. } | Ddl::DropView { name, .. } => (name, match crate::ddl::local(lake, name) {
+                    Ddl::DropTable { name, .. } | Ddl::DropView { name, .. } | Ddl::Constraint { table: name, .. } => (name, match crate::ddl::local(lake, name) {
                         Some(local) => scope.sees(crate::rights::Object::Table(&local)), // (each view's name, and the object's)
                         None => scope.sees_named(name),
                     }),
@@ -1394,6 +1394,14 @@ pub async fn explained_drop(lake: &Lake, sql: &str, scope: &Scope) -> Result<Opt
 async fn views_reading(lake: &Lake, name: &str, readers: Vec<String>, how: &str, depth: usize, out: &mut Vec<(String, Option<String>)>) -> Result<()> {
     ensure!(depth < 16, "{name}: views that read views that read it, 16 deep: drop them by hand");
     for r in readers {
+        if let Some((constraint, child)) = crate::ddl::link_of(&r) {
+            // (a link: its child keeps its rows and loses the constraint, once; nothing below it)
+            let drop = format!("ALTER TABLE {} DROP CONSTRAINT {}", crate::write::sql_name(child), crate::objects::ident(constraint));
+            if !out.iter().any(|(s, _)| *s == drop) {
+                out.push((drop, Some(format!("drop cascades to constraint {constraint} on table {child}"))));
+            }
+            continue;
+        }
         let Some((kind, view)) = crate::ddl::view_label(&r) else { return Err(crate::codes::coded("2BP01", format!("{r} {how} {name}: DROP … CASCADE drops views only: drop it first"))) };
         let drop = format!("DROP {kind} {}", crate::write::sql_name(view)); // (quoted as stored: a view named "V" stays V)
         if out.iter().any(|(s, _)| *s == drop) {
