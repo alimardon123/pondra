@@ -182,7 +182,7 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
     let owner = crate::sys::staged_for(name.as_str()).unwrap_or(name.as_str()); // (a staged table takes its folder and sequences' names from the table it replaces)
     ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(name)).await?.is_none(), "{name} is a view");
     let mut kept: (Vec<(String, Vec<u8>)>, Vec<String>) = Default::default(); // (what reads it by position, kept reading it as it did: `shown_as_stored`)
-    let (columns, key, merge, publish, cluster, ttl, partition, order, not_null, mut defaults, properties, checks, mut expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off) = match serde_json::from_str(spec)? {
+    let (columns, key, merge, publish, cluster, ttl, partition, order, not_null, mut defaults, properties, checks, mut expect, retention, identity, mut constraints, enums, sql_types, made_by, shown, file_format, off) = match serde_json::from_str(spec)? {
         TableSpec::Columns(c) => (c, vec![], BTreeMap::new(), None, None, None, None, None, vec![], BTreeMap::new(), None, vec![], vec![], None, BTreeMap::new(), vec![], BTreeMap::new(), BTreeMap::new(), None, None, None, vec![]),
         TableSpec::Full { columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off } => (columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off),
     };
@@ -262,6 +262,15 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
         // in segments that aren't expired yet.)
         None => {
             crate::ddl::unclaimed(lake, owner).await?;
+            // (its FOREIGN KEYs' parents found, and each link its id, before anything is made for it: `constraints::link_to`)
+            let mut own = TableMeta::with_columns(columns.clone());
+            (own.key, own.constraints) = (key.clone(), constraints.clone());
+            for c in constraints.iter_mut() {
+                crate::constraints::link_to(lake, owner, &own, c).await.map_err(definition)?;
+            }
+            if constraints.iter().any(|c| c.on.is_some()) {
+                crate::constraints::links_format(lake).await?; // (an older node would write past them)
+            }
             // (a renamed table may still have this name's folder; a staged table's folder is its table's name, unless taken)
             // (a staged table replacing a live one takes that table's folder: its new files go beside the old one's (uuid
             // names), so the published copies stay where other engines read them)
@@ -408,7 +417,10 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
         return Ok(Def::Later(name.clone(), Box::new(meta), out)); // (written with its files: `in_one_commit`)
     }
     if fresh {
-        puts.extend(crate::views::checked_tables(lake, &meta.expect, meta.retention_secs, Some(&meta.to_rules()?.schema)).await?); // (where its checks' findings go: made with it)
+        // (where its checks' and links' findings go: made with it)
+        let rules = meta.to_rules()?;
+        let found: Vec<crate::rules::Expect> = meta.expect.iter().cloned().chain(rules.links.iter().map(|l| l.rule.clone())).collect();
+        puts.extend(crate::views::checked_tables(lake, &found, meta.retention_secs, Some(&rules.schema)).await?);
     }
     puts.push((table_key(name), json(&meta)));
     lake.cat.commit(puts, &[]).await?;

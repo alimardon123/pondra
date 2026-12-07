@@ -1,9 +1,11 @@
 //! UNIQUE, PRIMARY KEY and FOREIGN KEY as a table declares them (ADR-057). A UNIQUE constraint is
 //! kept: every write to its table is checked on the leader, under the lake's lock, against the
 //! rows the table holds then, so two writers can never both add one value. Said NOT ENFORCED, a
-//! UNIQUE, a PRIMARY KEY (which then makes no key: the table takes rows as they come) and a FOREIGN
-//! KEY (which must say so: nothing checks a reference yet) are facts about the data, kept for the
-//! tools that read them (`pg_constraint`, `information_schema`, `SHOW CREATE`), never checked.
+//! UNIQUE and a PRIMARY KEY (which then makes no key: the table takes rows as they come) said NOT
+//! ENFORCED are facts about the data, kept for the tools that read them (`pg_constraint`,
+//! `information_schema`, `SHOW CREATE`), never checked. A FOREIGN KEY said NOT ENFORCED is a link (step 9
+//! T4): each write's new rows are checked against its parent (`rules::links`): counted, left out (ON
+//! VIOLATION DROP ROW) or refused (ON VIOLATION FAIL); its parent is found when it is made (`link_to`).
 //!
 //! Every loading door (appends, Flight, `COPY`, Kafka) takes such a table's rows the same way: `queue`
 //! sends them to the leader, which checks them under the lake's lock and commits them as one change
@@ -28,6 +30,7 @@ use std::sync::Arc;
 pub use crate::rules::keys::absent;
 // (the statement-side parts: `rules/create.rs`)
 pub use crate::rules::create::{informational, of, Constraint, Kind};
+pub use crate::rules::OnViolation;
 
 /// Does a write to this table have to be checked on the leader (an enforced UNIQUE)?
 pub fn checked(meta: &TableMeta) -> bool { meta.constraints.iter().any(|c| c.enforced) }
@@ -260,6 +263,76 @@ pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Chang
     })
 }
 
+/// The lake format a table's checked FOREIGN KEY needs (`format::LINKS`): asked by the node that reads its words
+/// (`write::create_spec`) and the leader that keeps it (`write::table_def_as`, `apply`), as `rules::whole::format` is.
+pub(crate) async fn links_format(lake: &Lake) -> Result<()> {
+    crate::format::require(lake, crate::format::LINKS, "a table's FOREIGN KEY, checked on each write").await
+}
+
+/// A table's FOREIGN KEY checked on writes (`on` set: `rules::create::constraints_of`) made a link on the leader, before it
+/// is kept: its parent found by its lake name (`ddl::resolve`, invariant 49), the parent's PRIMARY KEY taken where no
+/// columns are named, and checked as Postgres checks it (L6's rules 4 and 5); an id given where it has none (as
+/// `Expect::id`). `table` is the child's lake name and `own` its entry (a self-reference's parent). A fact (`on` None)
+/// is left as it is.
+pub(crate) async fn link_to(lake: &Lake, table: &str, own: &TableMeta, c: &mut Constraint) -> Result<()> {
+    use crate::codes::coded;
+    if c.kind != Kind::ForeignKey || c.on.is_none() {
+        return Ok(());
+    }
+    let Some((written, keys)) = c.references.clone() else { return Ok(()) };
+    let (elsewhere, parent) = crate::ddl::resolve(lake, &written).await?;
+    if elsewhere.is_some() {
+        return Err(coded("0A000", format!("cross-database references are not implemented: \"{written}\"")));
+    }
+    let short = parent.rsplit('.').next().unwrap_or(&parent).to_string();
+    let found: Option<TableMeta>;
+    let p: &TableMeta = match parent == table {
+        true => own,
+        false => {
+            if crate::facts::is_view(lake, &parent).await? {
+                return Err(coded("42809", format!("referenced relation \"{short}\" is not a table")));
+            }
+            found = lake.cat.get::<TableMeta>(&crate::store::table_key(&parent)).await?.filter(|_| !crate::sys::hidden(&parent));
+            found.as_ref().ok_or_else(|| coded("42P01", format!("relation \"{written}\" does not exist (made in this transaction? COMMIT it first)")))?
+        }
+    };
+    let (p, child) = (p.logical_ref(), own.logical_ref()); // (SQL's names)
+    let pk: Vec<String> = match p.key.is_empty() {
+        false => p.key.clone(),
+        true => p.constraints.iter().find(|k| k.kind == Kind::PrimaryKey).map(|k| k.columns.clone()).unwrap_or_default(),
+    };
+    let keys = match keys.is_empty() {
+        true if pk.is_empty() => return Err(coded("42704", format!("there is no primary key for referenced table \"{short}\""))),
+        true => pk.clone(),
+        false => {
+            if let Some(k) = keys.iter().find(|k| !p.columns().any(|(n, _)| n == k.as_str())) {
+                return Err(coded("42703", format!("column \"{k}\" referenced in foreign key constraint does not exist")));
+            }
+            let same = |set: &[String]| set.len() == keys.len() && keys.iter().all(|k| set.contains(k));
+            if !(same(pk.as_slice()) || p.constraints.iter().any(|k| matches!(k.kind, Kind::Unique | Kind::PrimaryKey) && same(k.columns.as_slice()))) {
+                return Err(coded("42830", format!("there is no unique constraint matching given keys for referenced table \"{short}\"")));
+            }
+            keys
+        }
+    };
+    if keys.len() != c.columns.len() {
+        return Err(coded("42830", "number of referencing and referenced columns for foreign key disagree"));
+    }
+    let type_of = |m: &TableMeta, n: &str| m.columns().find(|(col, _)| *col == n).map(|(_, t)| t.to_string()).unwrap_or_default();
+    for (a, b) in c.columns.iter().zip(&keys) {
+        let (ta, tb) = (type_of(&*child, a.as_str()), type_of(&*p, b.as_str()));
+        let (da, db) = (crate::answer::dtype(&ta)?, crate::answer::dtype(&tb)?);
+        if !(da == db || crate::row_scan::widens(&da, &db) || crate::row_scan::widens(&db, &da)) {
+            return Err(coded("42804", format!("foreign key constraint \"{}\" cannot be implemented: Key columns \"{a}\" of the referencing table and \"{b}\" of the referenced table are of incompatible types: {} and {}.", c.name, crate::answer::sql_named(&ta).to_lowercase(), crate::answer::sql_named(&tb).to_lowercase())));
+        }
+    }
+    c.references = Some((parent, keys));
+    if c.id.is_empty() {
+        c.id = uuid::Uuid::new_v4().to_string(); // (dropped and added again, it counts from 0)
+    }
+    Ok(())
+}
+
 /// Leader, under the lake's lock: carry out a change of `table`'s constraints. A UNIQUE or a CHECK
 /// added must hold for every row already there.
 pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_json::Value> {
@@ -282,16 +355,23 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
         other => other,
     };
     let mut gone = vec![]; // (hidden tables the change lets go)
+    let mut puts = vec![]; // (with the entry: a link's findings tables)
     let out = match change {
-        Change::Add(c, if_not_exists) => {
+        Change::Add(mut c, if_not_exists) => {
             if if_not_exists && taken(&m, &c.name) {
                 return Ok(serde_json::json!({"table": table, "constraint": c.name, "exists": true, "notice": format!("relation \"{}\" already exists, skipping", c.name)}));
             }
             ensure!(!taken(&m, &c.name), "constraint \"{}\" for relation \"{table}\" already exists", c.name);
             ensure!(c.kind != Kind::PrimaryKey || (m.key.is_empty() && !m.constraints.iter().any(|k| k.kind == Kind::PrimaryKey)), "multiple primary keys for table \"{table}\" are not allowed");
             let stored = c.columns.iter().map(|n| m.stored(n).map(str::to_string).ok_or_else(|| anyhow::anyhow!("column \"{n}\" of relation \"{table}\" does not exist"))).collect::<Result<Vec<_>>>()?;
+            link_to(lake, table, &m, &mut c).await?; // (a FOREIGN KEY said NOT ENFORCED: its parent found, an id given)
             let (name, before) = (c.name.clone(), m.clone());
             m.constraints.push(Constraint { columns: stored, ..c.clone() });
+            if c.on.is_some() {
+                links_format(lake).await?; // (an older node would write past it)
+                let found: Vec<crate::rules::Expect> = m.to_rules()?.links.into_iter().filter(|l| l.rule.name == name).map(|l| l.rule).collect();
+                puts.extend(crate::views::checked_tables(lake, &found, m.retention_secs, None).await?);
+            }
             if c.enforced {
                 // Kept first, so every write from here on is checked (or refused, from a node
                 // that doesn't know of it yet: `log::commit`); then, once the flushes sequenced
@@ -352,7 +432,8 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             serde_json::json!({"table": table, "constraint": name, "dropped": true})
         }
     };
-    lake.cat.commit(vec![(key, crate::store::json(&m))], &gone).await?;
+    puts.push((key, crate::store::json(&m)));
+    lake.cat.commit(puts, &gone).await?;
     Ok(out)
 }
 
@@ -681,6 +762,68 @@ mod tests {
         assert_eq!(got, also);
         let head = 4 + u32::from_le_bytes(body[..4].try_into()?) as usize;
         assert!(decode(body[..head + 8].to_vec().into()).is_err(), "cut inside the derived rows");
+        Ok(())
+    }
+
+    /// Step 9 T4-2a: a FOREIGN KEY said NOT ENFORCED is a link on the leader: its parent found (the parent's PRIMARY KEY
+    /// where no columns are named), its id given where it has none and kept where it has one, each refusal with Postgres's
+    /// code, and a fact left as it is.
+    #[tokio::test]
+    async fn a_link_finds_its_parent_or_is_refused_with_postgres_codes() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let columns = |c: &[(&str, &str)]| c.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect::<Vec<_>>();
+        let put = |name: &'static str, meta: TableMeta| (crate::store::table_key(name), crate::store::json(&meta));
+        let mut customers = TableMeta::with_columns(columns(&[("id", "Int64"), ("name", "Utf8")]));
+        customers.key = vec!["id".into()];
+        let mut shops = TableMeta::with_columns(columns(&[("id", "Int64")]));
+        shops.constraints = vec![Constraint { name: "shops_pkey".into(), kind: Kind::PrimaryKey, columns: vec!["id".into()], references: None, enforced: false, on: None, id: String::new() }];
+        let plain = TableMeta::with_columns(columns(&[("code", "Utf8")]));
+        lake.cat.commit(vec![put("customers", customers), put("shops", shops), put("plain", plain)], &[]).await?;
+        let child = TableMeta::with_columns(columns(&[("x", "Int64"), ("t", "Utf8")]));
+        let link = |to: &str, cols: &[&str], keys: &[&str]| Constraint {
+            name: "c_fkey".into(),
+            kind: Kind::ForeignKey,
+            columns: cols.iter().map(|c| c.to_string()).collect(),
+            references: Some((to.into(), keys.iter().map(|k| k.to_string()).collect())),
+            enforced: false,
+            on: Some(crate::rules::OnViolation::Keep),
+            id: String::new(),
+        };
+        // (the parent's key taken where none is named, and an id given)
+        let mut c = link("customers", &["x"], &[]);
+        link_to(&lake, "s.orders", &child, &mut c).await?;
+        assert_eq!(c.references, Some(("customers".to_string(), vec!["id".to_string()])));
+        assert!(!c.id.is_empty());
+        // (an id given is kept)
+        let mut kept = link("shops", &["x"], &["id"]);
+        kept.id = "given".into();
+        link_to(&lake, "s.orders", &child, &mut kept).await?;
+        assert_eq!(kept.id, "given");
+        // (a self-reference: the child's own entry is the parent)
+        let mut own = TableMeta::with_columns(columns(&[("id", "Int64"), ("boss", "Int64")]));
+        own.key = vec!["id".into()];
+        let mut boss = link("emp", &["boss"], &[]);
+        link_to(&lake, "emp", &own, &mut boss).await?;
+        assert_eq!(boss.references, Some(("emp".to_string(), vec!["id".to_string()])));
+        // (each refusal, with its SQLSTATE)
+        let cases = [
+            (link("nowhere", &["x"], &[]), "42P01"),
+            (link("plain", &["x"], &[]), "42704"),
+            (link("customers", &["x"], &["nope"]), "42703"),
+            (link("plain", &["x"], &["code"]), "42830"),
+            (link("customers", &["x", "t"], &["id"]), "42830"),
+            (link("customers", &["t"], &[]), "42804"),
+        ];
+        for (mut c, code) in cases {
+            let err = link_to(&lake, "s.orders", &child, &mut c).await.err().unwrap_or_else(|| panic!("{code} refused"));
+            assert_eq!(crate::codes::of(&err), code, "{}", crate::codes::words(&err));
+        }
+        // (a fact, said NOT ENFORCED with no ON VIOLATION kept as one: it is left as it is)
+        let mut fact = Constraint { on: None, ..link("nowhere", &["x"], &[]) };
+        link_to(&lake, "s.orders", &child, &mut fact).await?;
+        assert_eq!((fact.references, fact.id.is_empty()), (Some(("nowhere".to_string(), vec![])), true));
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

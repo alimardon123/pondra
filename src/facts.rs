@@ -277,7 +277,7 @@ async fn expectation_names(lake: &Lake, view: &str) -> Result<Vec<String>> {
 }
 
 /// Is `view` a stored view or a materialized view?
-async fn is_view(lake: &Lake, view: &str) -> Result<bool> {
+pub(crate) async fn is_view(lake: &Lake, view: &str) -> Result<bool> {
     Ok(lake.cat.get::<StoredView>(&query_key(view)).await?.is_some() || is_materialized(lake, view).await?)
 }
 

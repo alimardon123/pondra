@@ -99,6 +99,11 @@ impl crate::rules::Host for Node<'_> {
     /// probe, one query as this node. A REPEATABLE READ transaction reads at its snapshot, and `query::session_for` lays its
     /// own rows over the table, so a parent it inserted earlier is held.
     async fn held(&self, parent: &str, keys: &[String], values: datafusion::arrow::record_batch::RecordBatch) -> Result<datafusion::arrow::array::BooleanArray> {
+        // (a parent that is gone, or has no such column (dropped or renamed, before 2d), holds nothing: every value is an orphan)
+        let there = self.lake.cat.get::<TableMeta>(&crate::store::table_key(parent)).await?;
+        if !there.is_some_and(|m| keys.iter().all(|k| m.logical_columns().iter().any(|(n, _)| n == k))) {
+            return Ok(datafusion::arrow::array::BooleanArray::from(vec![false; values.num_rows()]));
+        }
         crate::constraints::held_of(self.lake, parent, &values, keys, crate::txn::snapshot().unwrap_or_else(|| self.lake.visible())).await
     }
 }
@@ -216,6 +221,25 @@ mod tests {
             ast::Statement::CreateTable(c) => c.columns[0].clone(),
             _ => unreachable!("a CREATE TABLE"),
         }
+    }
+
+    /// A FOREIGN KEY whose parent is gone, or has no such column, holds nothing: each of its values is an orphan (R1).
+    #[tokio::test]
+    async fn a_missing_parent_holds_nothing() -> Result<()> {
+        use crate::rules::Host;
+        let dir = std::env::temp_dir().join(format!("pondra-held-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let mut other = TableMeta::with_columns(vec![("code".into(), "Utf8".into())]);
+        other.key = vec!["code".into()];
+        lake.cat.commit(vec![(crate::store::table_key("other"), crate::store::json(&other))], &[]).await?;
+        let values = RecordBatch::try_from_iter([("id", std::sync::Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef)])?;
+        let node = Node::new(&lake);
+        let all_false = |held: datafusion::arrow::array::BooleanArray| held.len() == 3 && (0..held.len()).all(|i| !held.value(i));
+        assert!(all_false(node.held("gone", &["id".to_string()], values.clone()).await?), "a parent that isn't there");
+        assert!(all_false(node.held("other", &["id".to_string()], values.clone()).await?), "a parent with no such column");
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]

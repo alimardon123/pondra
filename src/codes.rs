@@ -570,7 +570,7 @@ pub fn named(name: &str) -> Option<&'static str> {
         ("undefined_function", "42883"), ("undefined_table", "42P01"), ("invalid_schema_name", "3F000"), ("invalid_catalog_name", "3D000"), ("duplicate_table", "42P07"),
         ("division_by_zero", "22012"), ("numeric_value_out_of_range", "22003"), ("invalid_text_representation", "22P02"),
         ("query_canceled", "57014"), ("out_of_memory", "53200"), ("too_many_connections", "53300"), ("feature_not_supported", "0A000"),
-        ("read_only_sql_transaction", "25006"), ("raise_exception", "P0001"), ("assert_failure", "P0004"), ("internal_error", "XX000"),
+        ("read_only_sql_transaction", "25006"), ("invalid_foreign_key", "42830"), ("raise_exception", "P0001"), ("assert_failure", "P0004"), ("internal_error", "XX000"),
     ];
     NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, c)| *c)
 }
@@ -715,7 +715,7 @@ mod tests {
             ("26000", Missing, 404), ("28000", SignIn, 401), ("28P01", SignIn, 401), ("2BP01", State, 409), ("34000", Missing, 404),
             ("38000", Invalid, 400), ("3B001", Invalid, 400), ("3D000", Missing, 404), ("3F000", Missing, 404),
             ("40001", Retry, 409), ("40P01", Retry, 409), ("42501", Denied, 403), ("42601", Invalid, 400), ("42701", Exists, 409), ("42710", Exists, 409), ("0LP01", Invalid, 400),
-            ("42703", Missing, 404), ("42704", Missing, 404), ("42723", Invalid, 400), ("42883", Missing, 404), ("42P01", Missing, 404),
+            ("42703", Missing, 404), ("42704", Missing, 404), ("42723", Invalid, 400), ("42804", Invalid, 400), ("42809", Invalid, 400), ("42830", Invalid, 400), ("42883", Missing, 404), ("42P01", Missing, 404),
             ("42P07", Exists, 409), ("53000", Exhausted, 503), ("53100", Exhausted, 503), ("53200", Exhausted, 503), ("53300", Busy, 429),
             ("54000", TooBig, 413), ("54001", Internal, 500), ("55000", State, 409), ("55P03", State, 409), ("57014", Timeout, 503),
             ("57P01", Unavailable, 503), ("57P03", Unavailable, 503), ("58000", Internal, 500), ("58030", Unavailable, 503),

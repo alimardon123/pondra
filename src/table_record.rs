@@ -126,7 +126,9 @@ pub struct Constraint {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enforced: bool,
     /// A FOREIGN KEY checked on writes: Keep counts a row whose key no parent row holds, Drop leaves it out, Fail refuses
-    /// its write. None: a fact only, never checked.
+    /// its write. Set where its words are read (`rules::create::constraints_of`: Keep unless ON VIOLATION says otherwise);
+    /// its parent found by the leader (`constraints::link_to`). None: a fact (a view's, or one made before links), never
+    /// checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<OnViolation>,
     /// As `Expect::id`: a key dropped and added again counts from 0.
