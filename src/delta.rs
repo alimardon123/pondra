@@ -7,7 +7,9 @@
 //! versions are kept (`HISTORY`).
 //!
 //! The catalog stays the source of truth: a commit is derived only from what the catalog has
-//! already committed, so a crash can at worst leave the Delta log one step behind.
+//! already committed, so a crash can at worst leave the Delta log one step behind. Nothing else is
+//! kept: each commit says which version of ours it published (`Said`, in its `commitInfo`), and the
+//! next is worked out from it and the table's record (redesign step 14e-3c).
 //! Append tables are published every tiering round. Keyed tables (upsert, merge) hold several
 //! versions of a key between compactions, so they are published whenever a single file holds
 //! exactly one row per key: after each compaction (at most 8 tiering rounds apart).
@@ -26,55 +28,60 @@ use std::sync::Arc;
 const CHECKPOINT_EVERY: u64 = 10; // as Delta itself does: a reader replays at most 9 JSON commits
 const HISTORY: u64 = 100; // versions of the log kept (the files older ones name are gone after --retain-secs)
 
-/// What the Delta log says right now (kept in the catalog under `x/{table}`).
-#[derive(Serialize, Deserialize, Default)]
-struct Published {
-    version: Option<u64>,
+/// What each commit of a table's log says of itself, in its `commitInfo` (`pondra`, a field Delta leaves to the writer), so
+/// the next commit is worked out from the newest one and the table's record alone, with no state kept (redesign step
+/// 14e-3c; `x/{table}` before): the version of ours whose files it published (`stamps::newest`), the Delta table id and
+/// the table it stands for (`made`: one made in place of it, CREATE OR REPLACE, goes on in the same log under an id of its
+/// own, as Delta's own replace keeps its history, so a reader knows the versions before for another table's,
+/// `sharing::log_of`), its schema (a hash: `said`) and protocol, and whether its files may carry deletion vectors.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+struct Said {
+    c: u64,
     id: String,
-    schema: String,
-    /// The sealed manifests whose files are in the log (path -> how many), and the inline files
-    /// (path in the table folder -> (bytes, published at ms)). Both are small: a manifest holds
-    /// up to 4,096 files, and only `INLINE` files are listed inline.
-    #[serde(default)]
-    manifests: BTreeMap<String, u64>,
-    #[serde(default, alias = "files")]
-    inline: BTreeMap<String, (u64, u64)>,
-    /// The files published with a deletion vector (path in the table folder -> its descriptor):
-    /// rows deleted by position (ADR-029 §4). Once there is one, the log's protocol says so.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    dvs: BTreeMap<String, Value>,
-    #[serde(default)]
-    vectors: bool,
-    /// The table's rows as of the last commit (`TableMeta::rows_at`, its last purge): a commit whose
-    /// files changed but not these only rewrote them (`dataChange: false`, which a stream reading
-    /// the table's changes passes over).
-    #[serde(default)]
-    rows: (u64, u64),
-    /// The table's `made` when its log was last written. Another (one made in place of it: CREATE OR REPLACE) goes on
-    /// in the same log, as Delta's own replace keeps its history, but under a Delta table id of its own, so a reader
-    /// knows the versions before for another table's (`sharing::log_of`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     made: Option<(u64, u64)>,
-    /// Each kept Delta version (as many as `HISTORY`) and the version of ours its publish read (`publish_named`'s `at`): the
-    /// table as Pondra held it then, which the version showed up to a tier round behind (redesign step 14a).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    ours: BTreeMap<u64, u64>,
+    schema: String,
+    protocol: Value,
+    #[serde(default)]
+    vectors: bool,
 }
+
+/// A table's log as its newest commit left it: that commit's version and what it said (None: one written before 14e-3c).
+#[derive(Clone, Debug)]
+struct Head {
+    version: u64,
+    said: Option<Said>,
+}
+
+/// Another node wrote the log's next commit first: the log is read again (`publish`).
+#[derive(Debug)]
+struct Taken;
+
+impl std::fmt::Display for Taken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("another node wrote the Delta log's next commit") }
+}
+
+impl std::error::Error for Taken {}
 
 /// What a lake keeps of its publishing (invariant 301): its rounds take turns (`one`), and each table's metadata as it was
 /// last published, by its key (`seen`), so a table that hasn't changed since is skipped without loading its manifests.
-/// Two lakes in one process publish apart: a table of one is never taken as seen by the other's.
-#[derive(Default)]
+/// Two lakes in one process publish apart: a table of one is never taken as seen by the other's. And for Delta: each
+/// table's log as this node last wrote it (`heads`, by folder), read from the log after a restart, another node's
+/// commit, a table made anew there or its log deleted (a drop: `forget`); each sealed manifest's newest file and newest deletes (commits, `marks`, by path), so one older than the log's
+/// last commit, which holds no file changed since (a manifest never changes), isn't read. Neither is needed to be right.
 pub struct Publishing {
     one: tokio::sync::Mutex<()>,
     seen: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    heads: std::sync::Mutex<std::collections::HashMap<String, Head>>,
+    marks: std::sync::Mutex<lru::LruCache<String, (u64, u64)>>,
 }
 
 impl crate::lake_state::LakeState for Publishing {
     const NAME: &'static str = "published";
     const ABOUT: &'static str = "its tables' metadata as last published in Delta and Iceberg, and its publishing's turn";
     fn make() -> Self {
-        Publishing::default()
+        let marks = lru::LruCache::new(std::num::NonZeroUsize::new(1 << 16).expect("not 0"));
+        Publishing { one: Default::default(), seen: Default::default(), heads: Default::default(), marks: std::sync::Mutex::new(marks) }
     }
 }
 
@@ -194,7 +201,7 @@ pub async fn publishable(lake: &Lake, meta: &TableMeta) -> Result<Option<Parts>>
 }
 
 /// The Delta log's records in the catalog (`records`); Iceberg's `i/` is iceberg's.
-pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "x/", owner: "delta", holds: "a table's published Delta log: its version and files (state_key)" }];
+pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "x/", owner: "delta", holds: "a table's published Delta log, as kept before 14e-3c: its version and files (state_key); read no more, it goes with the table" }];
 
 /// The catalog key of a table's published state in `format`: the Delta log's (`x/`) or the Iceberg metadata's (`i/`).
 pub fn state_key(table: &str, format: &str) -> String {
@@ -211,27 +218,34 @@ pub struct Copies {
     table: String,
     folder: String,
     formats: Vec<String>,
+    states: Vec<String>,
 }
 
 impl Copies {
-    /// Those of `formats` whose state the catalog holds for `table`: only those have objects of the table's in `folder` (a
-    /// staged table has none, and its folder is its live table's).
+    /// Those of `formats` with objects of the table's in `folder`: each one whose state the catalog holds for `table`, and
+    /// each of a table published from its record, which keeps none (`iceberg::told`). A staged table has none: its folder is
+    /// its live table's.
     pub async fn of(lake: &Lake, table: &str, folder: &str, formats: &[String]) -> Result<Copies> {
-        let mut found = vec![];
+        let (mut found, mut states) = (vec![], vec![]);
         for format in formats {
-            if lake.cat.get_raw(&state_key(table, format)).await?.is_some() {
+            let kept = lake.cat.get_raw(&state_key(table, format)).await?.is_some();
+            if kept {
+                states.push(format.clone());
+            }
+            if kept || crate::sys::staged_for(table).is_none() {
                 found.push(format.clone());
             }
         }
-        Ok(Copies { table: table.to_string(), folder: folder.to_string(), formats: found })
+        Ok(Copies { table: table.to_string(), folder: folder.to_string(), formats: found, states })
     }
 
     /// Their catalog keys, for the caller's commit to delete.
-    pub fn keys(&self) -> impl Iterator<Item = String> + '_ { self.formats.iter().map(|f| state_key(&self.table, f)) }
+    pub fn keys(&self) -> impl Iterator<Item = String> + '_ { self.states.iter().map(|f| state_key(&self.table, f)) }
 
     /// Deletes their objects (each format's Delta log or Iceberg metadata), once the commit is in. A failure is logged: no
     /// state names them any more, so they are garbage.
     pub async fn delete(&self, lake: &Lake) {
+        forget(lake, &self.folder);
         for format in &self.formats {
             let Some(view) = crate::outside::named(format) else { continue };
             let dir = format!("data/{}/{}", self.folder, view.folder);
@@ -241,6 +255,14 @@ impl Copies {
                 Err(e) => eprintln!("{}: deleting its {format} copy: {e:#}", self.table),
             }
         }
+    }
+}
+
+/// Forgets the Delta log's newest commit this node knows in `folder` (`Publishing::heads`): its log is deleted (a drop), or
+/// is to be read again (an undrop: the drop may have been another node's). The next commit there reads the log.
+pub fn forget(lake: &Lake, folder: &str) {
+    if let Ok(kept) = lake.state::<Publishing>() {
+        kept.heads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&format!("data/{folder}/"));
     }
 }
 
@@ -278,100 +300,210 @@ fn publish_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, _: Opti
     Box::pin(publish(lake, table, meta, at))
 }
 
-/// The table's next Delta commit, if its files changed; returns the new publish state to record. `at`: the version of ours it
-/// stands for (`Published::ours`).
-async fn publish(lake: &Lake, table: &str, meta: &TableMeta, at: u64) -> Result<Option<(String, Vec<u8>)>> {
+/// The table's next Delta commit, if its files changed, worked out from the log's newest commit (`Head`, what it `Said`)
+/// and the table's record: no state is kept, so it returns none to record. Another node's commit first: the log is read
+/// again, once. (`_at`, the version of ours the round read: the commit carries the table's own, `Said::c`.)
+async fn publish(lake: &Lake, table: &str, meta: &TableMeta, _at: u64) -> Result<Option<(String, Vec<u8>)>> {
     let Some(parts) = publishable(lake, meta).await? else { return Ok(None) };
-    let (dir, key) = (format!("data/{}/", meta.folder(table)), state_key(table, "delta"));
-    let mut state: Published = lake.cat.get(&key).await?.unwrap_or_default();
+    let dir = format!("data/{}/", meta.folder(table));
+    let kept = lake.state::<Publishing>()?;
+    for again in [false, true] {
+        let known = kept.heads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&dir).cloned();
+        let head = match known {
+            Some(h) if h.said.as_ref().is_some_and(|s| s.made == meta.made) => Some(h),
+            _ => read_head(lake, &dir).await?, // (a table made anew in the folder: its log may be gone with the one before)
+        };
+        match commit(lake, table, meta, &parts, &dir, head, &kept).await {
+            Ok(head) => {
+                let mut heads = kept.heads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                match head {
+                    Some(h) => drop(heads.insert(dir, h)),
+                    None => drop(heads.remove(&dir)),
+                }
+                return Ok(None);
+            }
+            Err(e) => {
+                kept.heads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&dir);
+                if again || !e.is::<Taken>() {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    unreachable!("the second try returns")
+}
+
+/// The log's newest commit, by a listing of `_delta_log/` (None: no log yet), and what it said.
+async fn read_head(lake: &Lake, dir: &str) -> Result<Option<Head>> {
+    let listed: Vec<_> = futures::TryStreamExt::try_collect(lake.store.list(Some(&Path::from(format!("{dir}_delta_log"))))).await?;
+    let newest = listed.iter().filter_map(|o| o.location.filename()?.strip_suffix(".json")?.parse::<u64>().ok()).max();
+    let Some(version) = newest else { return Ok(None) };
+    let body = lake.object(&format!("{dir}_delta_log/{version:020}.json")).await?;
+    let actions = body.split(|b| *b == b'\n').filter(|l| !l.is_empty()).filter_map(|l| serde_json::from_slice::<Value>(l).ok());
+    let said = actions.filter_map(|a| a["commitInfo"].get("pondra").cloned()).find_map(|p| serde_json::from_value(p).ok());
+    Ok(Some(Head { version, said }))
+}
+
+/// What the log gains (each file with its deletion vector, if rows of it were deleted by position) and loses (each file's
+/// path as the log names it, with the vector it went in with: a remove names the same one).
+#[derive(Default)]
+struct Change {
+    adds: Vec<(String, Option<Value>, DataFile)>,
+    removes: Vec<(String, Option<Value>)>,
+}
+
+/// A file's deletion vector now: the rows deleted from it by position, if any (`f` as of a version: `stamps::as_of`).
+async fn vector_of(lake: &Lake, f: &DataFile) -> Result<Option<Value>> {
+    Ok(match f.deleted {
+        0 => None,
+        _ => Some(vector(&crate::lake_scan::deleted_rows(lake, f).await?)),
+    })
+}
+
+/// The change since version `c` of ours, whose files the log holds: from the record alone (`stamps`), where it tells `c`.
+/// A file in since goes in; one whose rows were deleted since goes out with its vector then and back in with its vector now;
+/// one let go of since goes out. A sealed manifest older than `c` is skipped unread (`Publishing::marks`).
+async fn since(lake: &Lake, meta: &TableMeta, parts: &Parts, dir: &str, c: u64, kept: &Publishing) -> Result<Change> {
+    use crate::stamps::{as_of, held_at};
+    let (mut came, mut redone): (Vec<DataFile>, Vec<DataFile>) = (vec![], vec![]);
+    let mut sort = |f: &DataFile| match () {
+        _ if f.since > c => came.push(f.clone()),
+        _ if f.deletes_added.iter().any(|(at, ..)| *at > c) => redone.push(f.clone()),
+        _ => {}
+    };
+    for m in &parts.manifests {
+        let mark = kept.marks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&m.path).copied();
+        if mark.is_some_and(|(since, deletes)| since <= c && deletes <= c) {
+            continue;
+        }
+        let files = crate::manifest::files(lake, m).await?;
+        let newest = |at: &dyn Fn(&DataFile) -> u64| files.iter().map(at).max().unwrap_or(0);
+        let mark = (newest(&|f| f.since), newest(&|f| f.deletes_added.iter().map(|(at, ..)| *at).max().unwrap_or(0)));
+        kept.marks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(m.path.clone(), mark);
+        files.iter().for_each(&mut sort);
+    }
+    parts.inline.iter().for_each(&mut sort);
+    let mut change = Change::default();
+    for f in came {
+        let dv = vector_of(lake, &f).await?;
+        change.adds.push((name(dir, &f), dv, f));
+    }
+    for f in redone {
+        change.removes.push((name(dir, &f), vector_of(lake, &as_of(&f, c)).await?));
+        let dv = vector_of(lake, &f).await?;
+        change.adds.push((name(dir, &f), dv, f));
+    }
+    for f in meta.replaced.iter().filter(|f| f.gone > c && held_at(f, c)) {
+        change.removes.push((name(dir, f), vector_of(lake, &as_of(f, c)).await?));
+    }
+    Ok(change)
+}
+
+/// The change from what the log holds, replayed (its newest checkpoint and the commits after): for a log whose newest
+/// commit says nothing (written before 14e-3c), or names a version the record no longer tells (its files' records let go
+/// since: `tier::expire`) or another table's (CREATE OR REPLACE). A file whose vector holds as many rows as are deleted from
+/// it now is as it was. Also what the log said: its id, schema and protocol.
+async fn replayed(lake: &Lake, parts: &Parts, dir: &str, made: Option<(u64, u64)>) -> Result<(Change, Said)> {
+    let root = format!("{}/{}", lake.url.trim_end_matches('/'), dir.trim_end_matches('/'));
+    let log = crate::read_delta::replay(&crate::ext::Asking { lake, scope: &crate::rights::Scope::nothing() }, &root, None).await?;
+    let mut live: BTreeMap<String, (String, Option<Value>)> = log.live().map(|a| {
+        let path = a["path"].as_str().unwrap_or_default();
+        (crate::read_delta::unescape(path), (path.to_string(), a.get("deletionVector").filter(|d| !d.is_null()).cloned()))
+    }).collect();
+    let mut change = Change::default();
+    let mut now = load(lake, parts.manifests.clone()).await?;
+    now.extend(parts.inline.iter().cloned());
+    for f in now {
+        let p = name(dir, &f);
+        match live.remove(&p) {
+            Some((_, dv)) if dv.as_ref().map_or(0, |d| d["cardinality"].as_u64().unwrap_or(0)) == f.deleted => {}
+            Some((logged, dv)) => {
+                change.removes.push((logged, dv));
+                let dv = vector_of(lake, &f).await?;
+                change.adds.push((p, dv, f));
+            }
+            None => {
+                let dv = vector_of(lake, &f).await?;
+                change.adds.push((p, dv, f));
+            }
+        }
+    }
+    change.removes.extend(live.into_values());
+    let protocol = json!({"protocol": log.protocol});
+    let vectors = log.protocol["readerFeatures"].as_array().is_some_and(|f| f.iter().any(|x| x == "deletionVectors"));
+    let schema = said(log.metadata["schemaString"].as_str().unwrap_or_default());
+    Ok((change, Said { c: 0, id: log.metadata["id"].as_str().unwrap_or_default().to_string(), made, schema, protocol, vectors }))
+}
+
+/// A schema's hash, as a commit says it (`Said::schema`).
+fn said(schema: &str) -> String { crate::text::hex(&crate::manifest::named_by(schema.as_bytes())[..12]) }
+
+/// The table's next commit to the log at `head` (None: none yet), if its files or schema changed since; the log's newest
+/// commit after. A commit says what it published (`Said`), first, in its `commitInfo`. Written once, never overwritten:
+/// one there already is another node's (`Taken`).
+async fn commit(lake: &Lake, table: &str, meta: &TableMeta, parts: &Parts, dir: &str, head: Option<Head>, kept: &Publishing) -> Result<Option<Head>> {
+    let before = head.as_ref().and_then(|h| h.said.clone());
+    let told = before.as_ref().filter(|s| s.c > 0 && s.made == meta.made && crate::stamps::files_at(meta, s.c).is_some());
+    let (change, was) = match (&head, told) {
+        (None, _) => {
+            let mut all = load(lake, parts.manifests.clone()).await?;
+            all.extend(parts.inline.iter().cloned());
+            let mut change = Change::default();
+            for f in all {
+                let dv = vector_of(lake, &f).await?;
+                change.adds.push((name(dir, &f), dv, f));
+            }
+            (change, Said::default())
+        }
+        (Some(_), Some(s)) => (since(lake, meta, parts, dir, s.c, kept).await?, s.clone()),
+        (Some(_), None) => replayed(lake, parts, dir, before.as_ref().and_then(|s| s.made)).await?,
+    };
     // (once a column was renamed or dropped, Delta's column mapping stays on: it can't be turned off)
-    let mapped = meta.mapped() || state.schema.contains(MAPPING_ID);
-    let Some(schema) = table_schema(meta, mapped) else { return Ok(None) }; // a type Delta can't carry
+    let features = |p: &Value| p["protocol"]["readerFeatures"].as_array().is_some_and(|f| f.iter().any(|x| x == "columnMapping"));
+    let Some(schema) = table_schema(meta, meta.mapped() || features(&was.protocol)) else { return Ok(head) }; // a type Delta can't carry
+    let anew = head.is_some() && was.made.is_some() && was.made != meta.made; // (made in place of the one published)
+    let vectors = was.vectors || change.adds.iter().any(|(_, dv, _)| dv.is_some());
+    let now = Said {
+        c: crate::stamps::newest(meta).unwrap_or(0),
+        id: match was.id.is_empty() || anew {
+            true => crate::table_formats::outside_id(&lake.url, table, meta.made, "delta"),
+            false => was.id.clone(),
+        },
+        made: meta.made,
+        schema: said(&schema),
+        protocol: protocol(&schema, vectors),
+        vectors,
+    };
+    if head.is_some() && change.adds.is_empty() && change.removes.is_empty() && was.schema == now.schema && was.protocol == now.protocol && was.vectors == vectors && !anew {
+        return Ok(head);
+    }
+    change.adds.iter().try_for_each(|(_, _, f)| crate::file_formats::published(f))?; // (other engines read Parquet: a file kept from another format holds the commit back)
+    // (only rewrote files: every version of ours since moved rows between files, `TableMeta::moved`, which a stream
+    // reading the table's changes passes over, Delta's `dataChange: false`)
+    let between: Vec<u64> = meta.moments.iter().map(|(m, _)| *m).filter(|m| *m > was.c).collect();
+    let data = head.is_none() || was.c == 0 || between.is_empty() || !between.iter().all(|m| meta.moved.contains(m));
+    let (version, ms) = (head.as_ref().map_or(0, |h| h.version + 1), crate::log::now_ms());
+    let mut actions = vec![json!({"commitInfo": {"timestamp": ms, "operation": "WRITE", "engineInfo": "pondra", "pondra": now}})];
+    if head.is_none() || was.protocol != now.protocol {
+        actions.push(now.protocol.clone());
+    }
+    if was.schema != now.schema || was.vectors != vectors || anew {
+        actions.push(metadata(&now.id, table, &schema, ms, vectors));
+    }
     let cols = columns(meta);
-    // Only the manifests that came or went are read: their files are what the log gains or loses.
-    let now: BTreeMap<String, u64> = parts.manifests.iter().map(|m| (m.path.clone(), m.files)).collect();
-    let came: Vec<&crate::manifest::Manifest> = parts.manifests.iter().filter(|m| !state.manifests.contains_key(&m.path)).collect();
-    let went: Vec<crate::manifest::Manifest> = state.manifests.keys().filter(|p| !now.contains_key(*p)).map(|p| crate::manifest::Manifest { path: p.clone(), ..Default::default() }).collect();
-    let gained = load(lake, came.into_iter().cloned().collect()).await?;
-    let lost = load(lake, went).await?;
-    let mut want: BTreeMap<String, &DataFile> = gained.iter().map(|f| (name(&dir, f), f)).collect();
-    want.extend(parts.inline.iter().map(|f| (name(&dir, f), f)));
-    let lost: BTreeMap<String, u64> = lost.iter().map(|f| (name(&dir, f), f.bytes)).collect();
-    let mut gone: BTreeMap<String, u64> = lost.iter().map(|(p, b)| (p.clone(), *b)).collect();
-    gone.extend(state.inline.iter().filter(|(p, _)| !want.contains_key(*p)).map(|(p, (b, _))| (p.clone(), *b)));
-    // A file with rows deleted by position goes in with its deletion vector (the same one again,
-    // unless more of its rows were deleted since); one whose vector changed goes out and back in.
-    let mut dvs = BTreeMap::new();
-    for (p, f) in want.iter().filter(|(_, f)| f.deleted > 0) {
-        let same = state.dvs.get(p).filter(|d| d["cardinality"].as_u64() == Some(f.deleted));
-        dvs.insert(p.clone(), match same {
-            Some(d) => d.clone(),
-            None => vector(&crate::lake_scan::deleted_rows(lake, f).await?),
+    actions.extend(change.removes.iter().map(|(p, dv)| remove(p, ms, dv.as_ref(), data)));
+    actions.extend(change.adds.iter().map(|(p, dv, f)| add(p, f, &cols, ms, dv.as_ref(), data)));
+    let body = actions.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    if let Err(e) = lake.put(&format!("{dir}_delta_log/{version:020}.json"), body.into_bytes()).await {
+        return Err(match e.downcast_ref::<object_store::Error>() {
+            Some(object_store::Error::AlreadyExists { .. }) => Taken.into(),
+            _ => e,
         });
     }
-    let was = |p: &String| state.inline.contains_key(p) || lost.contains_key(p);
-    let changed = |p: &String| was(p) && state.dvs.get(p) != dvs.get(p);
-    let adds: Vec<(String, &DataFile)> = want.iter().filter(|(p, _)| !was(p) || changed(p)).map(|(p, f)| (p.clone(), *f)).collect();
-    adds.iter().try_for_each(|(_, f)| crate::file_formats::published(f))?; // (other engines read Parquet: a file kept from another format holds the commit back)
-    let removes: Vec<String> = gone.keys().filter(|p| !want.contains_key(*p)).chain(want.keys().filter(|p| changed(p))).cloned().collect();
-    let anew = state.version.is_some() && state.made.is_some() && state.made != meta.made; // (made in place of the one published)
-    if state.version.is_some() && adds.is_empty() && removes.is_empty() && state.schema == schema && !anew {
-        return Ok(None);
-    }
-    let (mut version, ms) = (state.version.map_or(0, |v| v + 1), crate::log::now_ms());
-    if state.id.is_empty() || anew {
-        state.id = crate::table_formats::outside_id(&lake.url, table, meta.made, "delta");
-    }
-    state.made = meta.made;
-    let vectors = state.vectors || !dvs.is_empty();
-    let rows_now = (meta.rows_at, meta.purged());
-    let change = state.version.is_none() || state.rows != rows_now;
-    let (mut adds, mut removes) = (adds, removes);
-    loop {
-        let mut actions = vec![];
-        if version == 0 || protocol(&state.schema, state.vectors) != protocol(&schema, vectors) {
-            actions.push(protocol(&schema, vectors));
-        }
-        if state.schema != schema || state.vectors != vectors || anew {
-            actions.push(metadata(&state.id, table, &schema, ms, vectors));
-        }
-        actions.extend(removes.iter().map(|p| remove(p, ms, state.dvs.get(p), change)));
-        actions.extend(adds.iter().map(|(p, f)| add(p, f, &cols, ms, dvs.get(p), change)));
-        let body = actions.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
-        // Written once, never overwritten. If it's already there, an earlier attempt wrote it and
-        // crashed before recording it: it was derived from committed state too, so whatever it
-        // published counts, and this commit carries only what is left over (usually nothing).
-        if lake.put(&format!("{dir}_delta_log/{version:020}.json"), body.into_bytes()).await.is_ok() {
-            break;
-        }
-        let earlier = lake.store.get(&Path::from(format!("{dir}_delta_log/{version:020}.json"))).await?.bytes().await?;
-        let (added, removed) = applied(&earlier)?;
-        adds.retain(|(p, _)| !added.contains(p));
-        removes.retain(|p| !removed.contains(p));
-        state.schema = schema.clone();
-        version += 1;
-        if adds.is_empty() && removes.is_empty() {
-            version -= 1; // (nothing left to write: that commit is where the log stands)
-            break;
-        }
-    }
-    // (the vectors of the files in the manifests kept stay as they were)
-    state.dvs.retain(|p, _| !gone.contains_key(p) && !want.contains_key(p));
-    state.dvs.extend(dvs);
-    state.vectors = vectors;
-    state.rows = rows_now;
-    state.version = Some(version);
-    state.ours.insert(version, at);
-    while state.ours.len() as u64 > HISTORY {
-        state.ours.pop_first();
-    }
-    state.schema = schema;
-    state.manifests = now;
-    state.inline = parts.inline.iter().map(|f| (name(&dir, f), (f.bytes, ms))).collect();
     if version > 0 && version % CHECKPOINT_EVERY == 0 {
-        checkpoint(lake, &dir, version, &state, table, meta).await?;
+        checkpoint(lake, dir, version, &now, &schema, table, meta).await?;
     }
-    Ok(Some((key, json(&state))))
+    Ok(Some(Head { version, said: Some(now) }))
 }
 
 /// A file's path inside the table's folder, as Delta lists it.
@@ -386,25 +518,10 @@ pub(crate) async fn load(lake: &Lake, manifests: Vec<crate::manifest::Manifest>)
     Ok(out)
 }
 
-/// What a commit added and removed (paths), to take over one an earlier attempt wrote.
-fn applied(commit: &[u8]) -> Result<(std::collections::HashSet<String>, std::collections::HashSet<String>)> {
-    let (mut added, mut removed) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-    for line in commit.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-        let a: Value = serde_json::from_slice(line)?;
-        if let Some(p) = a["add"]["path"].as_str() {
-            added.insert(p.to_string());
-        }
-        if let Some(p) = a["remove"]["path"].as_str() {
-            removed.insert(p.to_string());
-        }
-    }
-    Ok((added, removed))
-}
-
-/// A Parquet snapshot of the table (protocol, metadata, live files), so a reader starts here
-/// instead of replaying every JSON commit. Arrow's JSON reader builds the nested columns from
+/// A Parquet snapshot of the table (protocol, metadata, live files, as version `version` said them: `said`), so a reader
+/// starts here instead of replaying every JSON commit. Arrow's JSON reader builds the nested columns from
 /// the same action objects the commits use.
-async fn checkpoint(lake: &Lake, dir: &str, version: u64, state: &Published, table: &str, meta: &TableMeta) -> Result<()> {
+async fn checkpoint(lake: &Lake, dir: &str, version: u64, said: &Said, schema: &str, table: &str, meta: &TableMeta) -> Result<()> {
     let cols = columns(meta);
     // The actions are built here, a manifest at a time, and written on a blocking thread: a table
     // of a million files never has all their paths in memory at once.
@@ -424,14 +541,20 @@ async fn checkpoint(lake: &Lake, dir: &str, version: u64, state: &Published, tab
         }
         Ok((buf, rows))
     });
-    tx.send(vec![protocol(&state.schema, state.vectors), metadata(&state.id, table, &state.schema, 0, state.vectors)]).await?;
+    tx.send(vec![said.protocol.clone(), metadata(&said.id, table, schema, 0, said.vectors)]).await?;
+    // (each file with its deletion vector now, and the time of the version that put it in)
+    let added = async |files: &[DataFile]| -> Result<Vec<Value>> {
+        let mut out = Vec::with_capacity(files.len());
+        for f in files {
+            let at = meta.moments.iter().find(|(c, _)| *c == f.since).map_or(0, |(_, ms)| *ms);
+            out.push(add(&name(dir, f), f, &cols, at, vector_of(lake, f).await?.as_ref(), false));
+        }
+        Ok(out)
+    };
     for m in crate::manifest::list(lake, meta).await? {
-        let files = crate::manifest::files(lake, &m).await?;
-        let listed = files.iter().map(|f| (f.path.strip_prefix(dir).unwrap_or(&f.path), f));
-        tx.send(listed.map(|(p, f)| add(p, f, &cols, 0, state.dvs.get(p), false)).collect()).await?;
+        tx.send(added(&crate::manifest::files(lake, &m).await?).await?).await?;
     }
-    let inline = meta.files.iter().map(|f| (f.path.strip_prefix(dir).unwrap_or(&f.path), f)); // (as just published: `state.inline`)
-    tx.send(inline.map(|(p, f)| add(p, f, &cols, state.inline.get(p).map_or(0, |x| x.1), state.dvs.get(p), false)).collect()).await?;
+    tx.send(added(&meta.files).await?).await?;
     drop(tx);
     let (buf, rows) = writing.await??;
     lake.put(&format!("{dir}_delta_log/{version:020}.checkpoint.parquet"), buf).await.ok(); // (a retry may find it written)
@@ -647,5 +770,105 @@ mod tests {
         let s: Value = serde_json::from_str(&table_schema(&meta, true).unwrap()).unwrap();
         let got: Vec<(u64, &str, &str)> = s["fields"].as_array().unwrap().iter().map(|f| (f["metadata"][MAPPING_ID].as_u64().unwrap(), f["name"].as_str().unwrap(), f["metadata"]["delta.columnMapping.physicalName"].as_str().unwrap())).collect();
         assert_eq!(got, [(4, "d", "d"), (1, "a", "a"), (2, "bee", "b")]);
+    }
+
+    /// A table's Delta log keeps no state in the catalog (14e-3c): each commit says what it published (`Said`), and the next
+    /// is worked out from it and the table's record: a file in, files rewritten into one (no data change) after a restart,
+    /// from the log alone; nothing changed, no commit; after a commit that says nothing (one before 14e-3c), the log replayed.
+    #[tokio::test]
+    async fn a_tables_log_says_what_it_published_and_keeps_no_state() {
+        let lake = Lake::open(&format!("memory://delta-said-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped)
+        let file = |n: usize| DataFile { path: format!("data/t/data/f{n}.parquet"), rows: 3, bytes: 100, ord: n as u64, ..Default::default() };
+        let commit = async |meta: &TableMeta| -> TableMeta {
+            lake.cat.commit(vec![(table_key("t"), json(meta))], &[]).await.unwrap();
+            let meta = (*lake.table_meta_if("t").await.unwrap().unwrap()).clone();
+            assert!(publish(&lake, "t", &meta, meta.at).await.unwrap().is_none(), "no state to record");
+            meta
+        };
+        let version = async |v: u64| -> Vec<Value> {
+            let body = lake.object(&format!("data/t/_delta_log/{v:020}.json")).await.map(|b| b.to_vec()).unwrap_or_default();
+            body.split(|x| *x == b'\n').filter(|l| !l.is_empty()).map(|l| serde_json::from_slice(l).unwrap()).collect()
+        };
+        let paths = |actions: &[Value], kind: &str| -> Vec<String> {
+            let mut v: Vec<String> = actions.iter().filter_map(|a| a[kind]["path"].as_str().map(String::from)).collect();
+            v.sort();
+            v
+        };
+        let said = |actions: &[Value]| -> Said { serde_json::from_value(actions[0]["commitInfo"]["pondra"].clone()).unwrap() };
+        let forget = || lake.state::<Publishing>().unwrap().heads.lock().unwrap().clear(); // (a restart)
+        let mut meta = TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+        (meta.publish, meta.files) = (vec!["delta".into()], vec![file(0), file(1)]);
+        let mut meta = commit(&meta).await;
+        let v0 = version(0).await;
+        assert_eq!(paths(&v0, "add"), ["data/f0.parquet", "data/f1.parquet"]);
+        assert_eq!((said(&v0).c, said(&v0).made), (crate::stamps::newest(&meta).unwrap(), meta.made));
+        assert!(v0.iter().any(|a| a.get("protocol").is_some()) && v0.iter().any(|a| a.get("metaData").is_some()));
+        assert!(lake.cat.get_raw(&state_key("t", "delta")).await.unwrap().is_none(), "no state kept");
+        // (a file in: it alone, as data)
+        meta.files.push(file(2));
+        meta.rows_at = meta.at; // (rows in, as a file commit's)
+        let mut meta = commit(&meta).await;
+        let v1 = version(1).await;
+        assert_eq!((paths(&v1, "add"), paths(&v1, "remove")), (vec!["data/f2.parquet".to_string()], vec![]));
+        assert!(v1.iter().all(|a| a.get("metaData").is_none() && a.get("protocol").is_none()), "the same schema and protocol");
+        assert_eq!((v1[1]["add"]["dataChange"].clone(), said(&v1).c), (json!(true), crate::stamps::newest(&meta).unwrap()));
+        // (after a restart, from the log: two files rewritten into one, the rows as they were: no data change)
+        forget();
+        let gone: Vec<DataFile> = meta.files.drain(1..).collect();
+        meta.discard(&gone);
+        meta.files.push(file(3));
+        let mut meta = commit(&meta).await;
+        let v2 = version(2).await;
+        assert_eq!((paths(&v2, "add"), paths(&v2, "remove")), (vec!["data/f3.parquet".to_string()], vec!["data/f1.parquet".to_string(), "data/f2.parquet".to_string()]));
+        assert!(v2[1..].iter().all(|a| a.as_object().unwrap().values().next().unwrap()["dataChange"] == json!(false)), "only rewritten: {v2:?}");
+        // (nothing changed: no commit)
+        assert!(publish(&lake, "t", &meta, meta.at).await.unwrap().is_none() && version(3).await.is_empty());
+        // (a commit that says nothing, as one before 14e-3c, naming a file the table doesn't hold: the log replayed)
+        let old = json!({"add": {"path": "data/old.parquet", "partitionValues": {}, "size": 1, "modificationTime": 0, "dataChange": true}});
+        lake.put("data/t/_delta_log/00000000000000000003.json", old.to_string().into_bytes()).await.unwrap();
+        forget();
+        meta.files.push(file(4));
+        meta.rows_at = meta.at;
+        commit(&meta).await;
+        let v4 = version(4).await;
+        assert_eq!((paths(&v4, "add"), paths(&v4, "remove")), (vec!["data/f4.parquet".to_string()], vec!["data/old.parquet".to_string()]));
+        assert_eq!(said(&v4).id, said(&v0).id, "its Delta id kept");
+        // (the table dropped, its log with it, and one made anew in its folder: a log begun again, not a version 5 after none)
+        for v in 0..=4u64 {
+            lake.store.delete(&Path::from(format!("data/t/_delta_log/{v:020}.json"))).await.unwrap();
+        }
+        let mut anew = TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+        (anew.publish, anew.files, anew.made) = (vec!["delta".into()], vec![file(5)], Some((99, 1)));
+        let anew = commit(&anew).await;
+        assert_eq!((paths(&version(0).await, "add"), version(5).await.len()), (vec!["data/f5.parquet".to_string()], 0));
+        // (that table dropped, its log with it, and undropped as it was: its log begun again, its Delta id kept)
+        let id = said(&version(0).await).id;
+        Copies::of(&lake, "t", "t", &["delta".to_string()]).await.unwrap().delete(&lake).await;
+        assert!(version(0).await.is_empty(), "the log went with the drop");
+        commit(&anew).await;
+        let again = version(0).await;
+        assert_eq!((paths(&again, "add"), said(&again).id, version(1).await.len()), (vec!["data/f5.parquet".to_string()], id, 0));
+    }
+
+    /// A table's copies in other formats go with it, though one published from its record keeps no state for them (its
+    /// Iceberg metadata, `iceberg::told`); a staged table's folder is its live table's, so it takes none; a state there goes.
+    #[tokio::test]
+    async fn a_tables_copies_go_though_it_kept_no_state() {
+        let lake = Lake::open(&format!("memory://copies-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        for f in ["v3.metadata.json", "version-hint.text", "d-snap-1.avro"] {
+            lake.put(&format!("data/u/metadata/{f}"), b"{}".to_vec()).await.unwrap();
+        }
+        lake.put("data/u/_delta_log/00000000000000000000.json", b"{}".to_vec()).await.unwrap();
+        let objects = async |dir: &str| futures::TryStreamExt::try_collect::<Vec<_>>(lake.store.list(Some(&Path::from(dir)))).await.unwrap().len();
+        let formats = ["iceberg".to_string(), "delta".to_string()];
+        let staged = Copies::of(&lake, "u$new-0123abcd", "u", &formats).await.unwrap();
+        staged.delete(&lake).await;
+        assert!(staged.keys().next().is_none() && objects("data/u/metadata").await == 3, "a staged table's: none");
+        lake.cat.commit(vec![(state_key("u", "delta"), json(&json!({"version": 3})))], &[]).await.unwrap(); // (kept before 14e-3c)
+        let copies = Copies::of(&lake, "u", "u", &formats).await.unwrap();
+        assert_eq!(copies.keys().collect::<Vec<_>>(), ["x/u"], "the states it kept, for the caller's commit");
+        copies.delete(&lake).await;
+        assert_eq!((objects("data/u/metadata").await, objects("data/u/_delta_log").await), (0, 0), "both copies gone");
     }
 }

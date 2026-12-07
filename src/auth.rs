@@ -150,9 +150,9 @@ pub fn holder() -> String { current().map_or_else(|| "node".to_string(), |p| for
 /// same user (its grants) and session. A spawned task keeps no task-local, and with no principal a
 /// started procedure ran with its role's every right, past the user's grants.
 pub fn carried<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
-    let Carried { who, node, session } = caller();
+    let Carried { who, node, session, reads } = caller();
     async move {
-        let f = crate::temp::SESSION.scope(session, f);
+        let f = crate::query::with_reads(reads, crate::temp::SESSION.scope(session, f));
         match who {
             Some(p) => WHO.scope(p, f).await,
             None if node => as_node(f).await,
@@ -167,10 +167,11 @@ pub struct Carried {
     who: Option<Principal>,
     node: bool,
     session: Option<crate::temp::Named>,
+    reads: Option<std::sync::Arc<std::sync::Mutex<crate::query::Reads>>>, // the run's recorder, where a run is made (`query::reading`)
 }
 
 /// The caller now, to carry into work it starts ([`Carried`]).
-pub fn caller() -> Carried { Carried { who: current(), node: node_work(), session: crate::temp::here() } }
+pub fn caller() -> Carried { Carried { who: current(), node: node_work(), session: crate::temp::here(), reads: crate::query::READS.try_with(std::sync::Arc::clone).ok() } }
 
 impl crate::spawns::Carry for Carried {
     fn carry<F: std::future::Future + Send + 'static>(self, f: F) -> impl std::future::Future<Output = F::Output> + Send + 'static
@@ -178,7 +179,7 @@ impl crate::spawns::Carry for Carried {
         F::Output: Send,
     {
         async move {
-            let f = crate::temp::SESSION.scope(self.session, f);
+            let f = crate::query::with_reads(self.reads, crate::temp::SESSION.scope(self.session, f));
             match self.who {
                 Some(p) => WHO.scope(p, f).await,
                 None if self.node => as_node(f).await,

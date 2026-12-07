@@ -66,8 +66,9 @@ pub fn operation(m: &TableMeta, c: u64, added: bool) -> &'static str {
 /// another engine is told of.
 pub const MOMENTS: usize = 100;
 
-/// Stamp `new`, the entry commit `c` writes at `now` (ms) over `old` (None: no entry there), and whether its files changed.
-pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, now: u64) -> bool {
+/// Stamp `new`, the entry commit `c` writes at `now` (ms), the log's last commit then `n`, over `old` (None: no entry
+/// there), and whether its files changed.
+pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, n: u64, now: u64) -> bool {
     let old = old.filter(|o| o.made == new.made); // (a table made again under the name: none of the old one's past)
     new.at = c;
     let mut from = old.map_or(0, |o| o.stamped); // (the first version told: `TableMeta::stamped`)
@@ -134,7 +135,7 @@ pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, now: u64) -> 
     changed |= new.named.iter().any(|n| n.c == 0); // (an engine's commit names a version, `name`)
     new.stamped = from;
     new.moments.retain(|(m, _)| *m >= from);
-    let noted = note(new, changed || from == c, c, now);
+    let noted = note(new, changed || from == c, c, n, now);
     if changed {
         new.moved.retain(|m| *m != c);
         new.took.retain(|m| *m != c);
@@ -148,14 +149,18 @@ pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, now: u64) -> 
     new.moved.retain(|m| told.contains(m));
     new.took.retain(|m| told.contains(m));
     new.named.retain(|n| told.contains(&n.c));
+    new.logged.retain(|(m, _)| told.contains(m));
     noted
 }
 
-/// Keep commit `c`'s time when it changed the files, as one of the newest `MOMENTS`; whether it did.
-fn note(new: &mut TableMeta, changed: bool, c: u64, now: u64) -> bool {
+/// Keep commit `c`'s time and place in the log (`n`) when it changed the files, as one of the newest `MOMENTS`; whether
+/// it did.
+fn note(new: &mut TableMeta, changed: bool, c: u64, n: u64, now: u64) -> bool {
     if changed {
         new.moments.retain(|(m, _)| *m < c);
         new.moments.push((c, now));
+        new.logged.retain(|(m, _)| *m < c);
+        new.logged.push((c, n));
         let over = new.moments.len().saturating_sub(MOMENTS);
         new.moments.drain(..over);
     }
@@ -194,6 +199,19 @@ pub fn rewound(mut f: DataFile, c: u64) -> DataFile {
     f
 }
 
+/// Table `m`'s versions told from commit `c` on, when that is later than they were: a version before can't be told whole,
+/// the records of files it held let go (`tier::expire`, with the files; `stamp` does the same at the table's next commit).
+pub fn told_from(m: &mut TableMeta, c: u64) {
+    if m.stamped > 0 && c > m.stamped {
+        m.stamped = c;
+        m.moments.retain(|(x, _)| *x >= c);
+        m.logged.retain(|(x, _)| *x >= c);
+    }
+}
+
+/// Version `c`'s place in the log, the version of ours its rows are as of (`TableMeta::logged`), where its stamp says it.
+pub fn logged_at(m: &TableMeta, c: u64) -> Option<u64> { m.logged.iter().find(|(x, _)| *x == c).map(|(_, n)| *n) }
+
 /// Table `m`'s newest version told: the last commit that changed its files or columns (None: its record isn't stamped yet).
 pub fn newest(m: &TableMeta) -> Option<u64> { (m.stamped > 0).then(|| m.moments.last().map_or(m.at, |(c, _)| *c)) }
 
@@ -229,7 +247,7 @@ mod tests {
         let mut write = |m: &mut TableMeta, c: u64, edit: &dyn Fn(&mut TableMeta)| {
             let old = m.clone();
             edit(m);
-            stamp(Some(&old), m, c, c * 1000);
+            stamp(Some(&old), m, c, c, c * 1000);
             let mut now: Vec<String> = m.files.iter().map(|f| f.path.clone()).collect();
             now.sort();
             seen.push((c, now));
@@ -263,14 +281,17 @@ mod tests {
         let c = m.files.iter_mut().find(|f| f.path == "c").unwrap();
         c.deletes.push(crate::scan::Delete::Positions { path: "c-deletes".into(), file: "c".into(), rows: 5, bytes: 10 });
         c.deleted = 5;
-        stamp(Some(&before), &mut m, 11, 11_000);
+        stamp(Some(&before), &mut m, 11, 11, 11_000);
         let c_at = |v: u64| files_at(&m, v).unwrap().find(|f| f.path == "c").map(|f| (f.deletes.len(), f.deleted));
         assert_eq!((c_at(10), c_at(11)), (Some((0, 0)), Some((1, 5))), "as it was then");
         // (the files compacted at 8 deleted, their records with them: `tier::expire`)
         let before = m.clone();
         m.garbage.retain(|(p, _)| p == "old");
         m.replaced.retain(|f| f.path == "old");
-        stamp(Some(&before), &mut m, 12, 12_000);
+        let mut expired = m.clone(); // (as `tier::expire` leaves it, before the table's next commit)
+        told_from(&mut expired, 8);
+        assert!(expired.stamped == 8 && files_at(&expired, 7).is_none() && expired.moments.iter().all(|(c, _)| *c >= 8), "told from 8 at once");
+        stamp(Some(&before), &mut m, 12, 12, 12_000);
         assert_eq!(m.stamped, 8, "told from the last let-go record's commit on");
         assert!(files_at(&m, 7).is_none());
         assert_eq!(paths_at(&m, 8), ["c", "old"]);
@@ -279,7 +300,7 @@ mod tests {
         // (a column added: a version of its own, its files the same)
         let before = m.clone();
         m.add_column("n", "Int64", None, None);
-        stamp(Some(&before), &mut m, 13, 13_000);
+        stamp(Some(&before), &mut m, 13, 13, 13_000);
         assert_eq!((newest(&m), m.at), (Some(13), 13));
         assert_eq!(paths_at(&m, 13), paths_at(&m, 11));
     }
@@ -291,7 +312,7 @@ mod tests {
         let mut m = TableMeta::default();
         m.files = vec![file("a")];
         let old = m.clone();
-        stamp(Some(&old), &mut m, 3, 0);
+        stamp(Some(&old), &mut m, 3, 3, 0);
         let old = m.clone();
         let back = |deletes: usize| DataFile {
             since: 2,
@@ -301,7 +322,7 @@ mod tests {
             ..file("s")
         };
         m.files.extend([back(2), DataFile { path: "t".into(), ..back(1) }]);
-        stamp(Some(&old), &mut m, 4, 0);
+        stamp(Some(&old), &mut m, 4, 4, 0);
         assert_eq!((m.files[1].deletes_added.clone(), m.files[2].deletes_added.clone()), (vec![(4, 1, 1)], vec![]));
         assert_eq!(as_of(&m.files[1], 3).deletes.len(), 1, "before 4: the one it had");
     }
@@ -318,7 +339,7 @@ mod tests {
         let write = |m: &mut TableMeta, c: u64, edit: &dyn Fn(&mut TableMeta)| {
             let old = m.clone();
             edit(m);
-            stamp(Some(&old), m, c, c);
+            stamp(Some(&old), m, c, c, c);
         };
         let all = |m: &mut TableMeta| m.files.drain(..).collect::<Vec<_>>();
         write(&mut m, 3, &|_| {});
@@ -357,20 +378,20 @@ mod tests {
         let mut m = TableMeta::default();
         (m.files, m.made) = (vec![file("a")], Some((1, 1)));
         let old = m.clone();
-        stamp(Some(&old), &mut m, 4, 0);
+        stamp(Some(&old), &mut m, 4, 4, 0);
         let old = m.clone();
         m.files.push(file("b"));
-        stamp(Some(&old), &mut m, 6, 0);
+        stamp(Some(&old), &mut m, 6, 6, 0);
         assert_eq!((m.stamped, m.files[1].since), (4, 6));
         let old = m.clone();
         m.garbage.push(("data/t/sealed-1.parquet".into(), 0)); // (a sealed file let go, its record not here)
         m.garbage.push(("data/t/_manifests/x.json.zst".into(), 0)); // (a manifest: not a file of the table's)
-        stamp(Some(&old), &mut m, 7, 0);
+        stamp(Some(&old), &mut m, 7, 7, 0);
         assert_eq!((m.stamped, m.moments.len()), (7, 1), "told from 7 on");
         let old = m.clone();
         let mut again = TableMeta::default();
         (again.files, again.made) = (vec![file("x")], Some((9, 9)));
-        stamp(Some(&old), &mut again, 9, 0);
+        stamp(Some(&old), &mut again, 9, 9, 0);
         assert_eq!((again.stamped, again.files[0].since), (9, 9));
     }
 
@@ -395,7 +416,7 @@ mod tests {
         let mut plain = TableMeta::default();
         plain.files = (0..128).map(f).collect();
         let mut stamped = plain.clone();
-        stamp(None, &mut stamped, 100_000, 0);
+        stamp(None, &mut stamped, 100_000, 100_000, 0);
         stamped.moments = (0..MOMENTS as u64).map(|i| (99_901 + i, 1_765_000_000_000 + i)).collect();
         let mut gone = stamped.clone();
         gone.replaced = (128..192).map(|i| DataFile { since: 99_000, gone: 100_000, ..listed(&f(i)) }).collect();
@@ -410,7 +431,7 @@ mod tests {
         let next = serde_json::to_vec(&next).unwrap();
         let step = best(2000, &mut || {
             let mut n: TableMeta = serde_json::from_slice(&next).unwrap();
-            stamp(Some(&old), &mut n, 100_001, 0);
+            stamp(Some(&old), &mut n, 100_001, 100_001, 0);
             std::hint::black_box(serde_json::to_vec(&n).unwrap().len());
         });
         println!("the stamping step at a write of it: {step:.1} µs (parse, stamp, write again), best of 5");

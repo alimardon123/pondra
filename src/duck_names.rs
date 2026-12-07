@@ -5,7 +5,7 @@
 use crate::codes::{coded, for_datafusion};
 use chrono::format::{parse, Parsed, StrftimeItems};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, ListArray, StringArray, TimestampMicrosecondArray};
-use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Int64Type, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Date32Type, Field, Float64Type, Int64Type, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::{plan_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::prelude::SessionContext;
@@ -84,22 +84,44 @@ fn choose(n: i64, k: i64) -> Result<i64> {
 /// step Heckbert's axis labels take for the even width) and bounds at the multiples of it above `min`, up to the first at
 /// or past `max`. A list of INTEGERs when `min` and `max` are whole, where each bound is cut to its whole part and a bound
 /// the same as the one before is dropped (`[0, 0, 1]` is `[0, 1]`), of the wider of their types; otherwise a list of DOUBLEs.
-/// DuckDB's limits: at most 1000000 bins, a max no less than the min.
+/// DuckDB's limits: at most 1000000 bins, a max no less than the min. Bounds that are DATEs or TIMESTAMPs (without a zone)
+/// give a list of DATEs (two DATEs, each bound cut to its day) or of TIMESTAMPs (in whole microseconds), and `nice` is
+/// refused for them.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Bins(Signature);
+
+/// A DATE or a TIMESTAMP without a zone: a bound `equi_width_bins` takes as a moment in time.
+fn moment(t: &DataType) -> bool { matches!(t, DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None)) }
 
 impl ScalarUDFImpl for Bins {
     fn name(&self) -> &str { "equi_width_bins" }
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         let item = match args {
+            [lo, hi, _, _] if [lo, hi].iter().any(|t| matches!(t, DataType::Timestamp(_, Some(_)))) => {
+                return Err(refused("42804", "equi_width_bins takes numbers, dates or timestamps without a zone"));
+            }
             [lo, hi, _, _] if lo.is_integer() && hi.is_integer() => if lo.primitive_width() >= hi.primitive_width() { lo.clone() } else { hi.clone() },
+            [lo, hi, _, _] if [lo, hi].iter().any(|t| moment(t)) => {
+                if ![lo, hi].iter().all(|t| moment(t) || t.is_null()) {
+                    return plan_err!("equi_width_bins takes two DATEs or TIMESTAMPs, or a DATE and a TIMESTAMP, not a date or timestamp and a number");
+                }
+                match [lo, hi].iter().all(|t| matches!(t, DataType::Date32 | DataType::Date64) || t.is_null()) {
+                    true => DataType::Date32,
+                    false => DataType::Timestamp(TimeUnit::Microsecond, None),
+                }
+            }
             [_, _, _, _] => DataType::Float64,
             _ => return plan_err!("equi_width_bins takes a min, a max, a bin count and nice"),
         };
         Ok(DataType::List(Arc::new(Field::new_list_field(item, true))))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if let DataType::List(item) = args.return_field.data_type() {
+            if moment(item.data_type()) {
+                return moment_bins(&args, item.data_type() == &DataType::Date32);
+            }
+        }
         let cols = columns(&args, &DataType::Float64)?;
         let (lo, hi, n, nice) = (cols[0].as_primitive::<Float64Type>(), cols[1].as_primitive::<Float64Type>(), cols[2].as_primitive::<Float64Type>(), cols[3].as_primitive::<Float64Type>());
         let rows = lo.iter().zip(hi.iter()).zip(n.iter()).zip(nice.iter()).map(|(((lo, hi), n), nice)| match (lo, hi, n, nice) {
@@ -123,6 +145,59 @@ impl ScalarUDFImpl for Bins {
         };
         answer(out, &args.args)
     }
+}
+
+/// `equi_width_bins` over DATEs (`dates`, each bound cut to its day) or TIMESTAMPs (see `bins_micros`), a list of them.
+fn moment_bins(args: &ScalarFunctionArgs, dates: bool) -> Result<ColumnarValue> {
+    let n = args.number_rows;
+    let micros = DataType::Timestamp(TimeUnit::Microsecond, None);
+    let lo = args.args[0].cast_to(&micros, None)?.into_array(n)?;
+    let hi = args.args[1].cast_to(&micros, None)?.into_array(n)?;
+    let count = args.args[2].cast_to(&DataType::Float64, None)?.into_array(n)?;
+    let nice = args.args[3].cast_to(&DataType::Float64, None)?.into_array(n)?;
+    let (lo, hi) = (lo.as_primitive::<TimestampMicrosecondType>(), hi.as_primitive::<TimestampMicrosecondType>());
+    let (count, nice) = (count.as_primitive::<Float64Type>(), nice.as_primitive::<Float64Type>());
+    let rows = (0..n)
+        .map(|i| match lo.is_null(i) || hi.is_null(i) || count.is_null(i) || nice.is_null(i) {
+            true => Ok(None),
+            false => bins_micros(lo.value(i), hi.value(i), count.value(i) as i64, nice.value(i) != 0.0).map(Some),
+        })
+        .collect::<Result<Vec<Option<Vec<i64>>>>>()?;
+    let out: ArrayRef = match dates {
+        true => {
+            let day = 86_400_000_000i64;
+            let lists = rows.into_iter().map(|r| r.map(|v| v.into_iter().map(|us| Some(us.div_euclid(day) as i32)).collect::<Vec<_>>()));
+            Arc::new(ListArray::from_iter_primitive::<Date32Type, _, _>(lists))
+        }
+        false => {
+            let lists = rows.into_iter().map(|r| r.map(|v| v.into_iter().map(Some).collect::<Vec<_>>()));
+            Arc::new(ListArray::from_iter_primitive::<TimestampMicrosecondType, _, _>(lists))
+        }
+    };
+    answer(out, &args.args)
+}
+
+/// The upper bounds of `n` bins from `lo` to `hi`, in microseconds: the k-th is `lo + (hi - lo) * k / n` in whole
+/// microseconds (cut toward zero), the last exactly `hi`. A span of none is one bin at `hi`, as for numbers. `nice` is
+/// refused: DuckDB rounds calendar bounds in a way Pondra doesn't.
+fn bins_micros(lo: i64, hi: i64, n: i64, nice: bool) -> Result<Vec<i64>> {
+    if n <= 0 {
+        return Err(refused("22023", "Invalid input for bin function - there must be > 0 bins"));
+    }
+    if n > 1_000_000 {
+        return Err(refused("22023", "Invalid input for bin function - max bin count of 1000000 exceeded"));
+    }
+    if hi < lo {
+        return Err(refused("22023", "Invalid input for bin function - max value is smaller than min value"));
+    }
+    if nice {
+        return Err(refused("0A000", "equi_width_bins(…, true) over dates or timestamps rounds the bounds as DuckDB does, which Pondra doesn't: pass false for even bins"));
+    }
+    if lo == hi {
+        return Ok(vec![hi]);
+    }
+    let (lo, hi, n) = (lo as i128, hi as i128, n as i128);
+    Ok((1..=n).map(|k| if k == n { hi as i64 } else { (lo + (hi - lo) * k / n) as i64 }).collect())
 }
 
 /// The upper bounds of `n` bins from `lo` to `hi` (see `Bins`).
@@ -332,6 +407,26 @@ mod tests {
             let e = row(sql).await.unwrap_err();
             assert!(e.contains(words), "{sql}: {e}");
         }
+    }
+
+    #[tokio::test]
+    async fn equi_width_bins_of_dates_and_timestamps_are_even() {
+        // (DuckDB 2.0: the bins of a span in whole microseconds; DATEs cut to their days; a TIMESTAMP list for a DATE and a
+        // TIMESTAMP; NULL for a NULL bound)
+        assert_eq!(row("SELECT equi_width_bins(TIMESTAMP '2024-01-01 00:00:07', TIMESTAMP '2024-01-03 05:00:00', 3, false)").await.unwrap(), ok(&["[2024-01-01T17:40:04.666666, 2024-01-02T11:20:02.333333, 2024-01-03T05:00:00]"]));
+        assert_eq!(row("SELECT equi_width_bins(DATE '2024-01-01', DATE '2024-03-02', 4, false)").await.unwrap(), ok(&["[2024-01-16, 2024-01-31, 2024-02-15, 2024-03-02]"]));
+        assert_eq!(row("SELECT equi_width_bins(TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-02', 4, false)").await.unwrap(), ok(&["[2024-01-01T06:00:00, 2024-01-01T12:00:00, 2024-01-01T18:00:00, 2024-01-02T00:00:00]"]));
+        assert_eq!(row("SELECT equi_width_bins(DATE '2024-01-01', TIMESTAMP '2024-01-02 06:00:00', 2, false)").await.unwrap(), ok(&["[2024-01-01T15:00:00, 2024-01-02T06:00:00]"]));
+        assert_eq!(row("SELECT equi_width_bins(CAST(NULL AS DATE), DATE '2024-01-02', 4, false)").await.unwrap(), ok(&["NULL"]));
+    }
+
+    #[tokio::test]
+    async fn equi_width_bins_refuses_nice_and_zoned_moments() {
+        // (DuckDB 2.0 refuses both; the message names what to write for the even bins)
+        let nice = row("SELECT equi_width_bins(DATE '2024-01-01', DATE '2024-03-02', 4, true)").await.unwrap_err();
+        assert!(nice.contains("rounds the bounds as DuckDB does"), "{nice}");
+        let zoned = row("SELECT equi_width_bins(CAST(TIMESTAMP '2024-01-01' AS TIMESTAMP WITH TIME ZONE), TIMESTAMP '2024-01-02', 4, false)").await.unwrap_err();
+        assert!(zoned.contains("without a zone"), "{zoned}");
     }
 
     #[tokio::test]

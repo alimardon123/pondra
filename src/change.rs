@@ -593,7 +593,9 @@ async fn session(lake: &Lake, sql: &str, upto: u64, scope: &crate::rights::Scope
 pub(crate) async fn proposed_rows(lake: &Lake, name: &str, meta: &TableMeta, rules: &Arc<crate::rules::Table>, given: &[String], query: &str, at: u64, scope: &crate::rights::Scope) -> Result<RecordBatch> {
     let sql = crate::write::whole_rows_of(lake, name, meta, given, query, scope).await?;
     let files = FILES.try_with(|f| *f).unwrap_or(false); // (as the planned MERGE reads its files: `session`)
-    Ok(crate::write::rows_of(lake, lake, rules, name, &sql, Some(at), files, crate::rules::How::Load, scope).await?.into_rows())
+    let (rows, found) = crate::write::rows_of(lake, lake, rules, name, &sql, Some(at), files, crate::rules::How::Load, scope).await?.into_parts();
+    found.unreached(name)?; // (an upsert's findings: step 9 Q1a-2)
+    Ok(rows)
 }
 
 /// How many keys an upsert's target read is narrowed to at most (`narrowed`): past it, an IN list costs more to plan than
@@ -742,7 +744,8 @@ async fn run_locked(lake: &Lake, seq: &Sequencer, sql: &str, job: &str, scope: &
 /// (`write::rows`, `How::Insert`: no key twice among them), and each held by its writer's INSERT filter (`write::held`).
 async fn inserted(lake: &Lake, table: &str, stored: &std::sync::Arc<TableMeta>, query: &str, upto: u64, scope: &crate::rights::Scope) -> Result<RecordBatch> {
     let rules = stored.rules()?;
-    let rows = crate::write::rows(lake, &session(lake, query, upto, scope).await?, &rules, table, query, crate::rules::How::Insert).await?.into_rows();
+    let (rows, found) = crate::write::rows(lake, &session(lake, query, upto, scope).await?, &rules, table, query, crate::rules::How::Insert).await?.into_parts();
+    found.unreached(table)?; // (the leader's change: step 9 Q1a-2)
     crate::write::held(lake, table, &rows, scope).await?;
     Ok(rows)
 }
@@ -1335,7 +1338,7 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
     let inserted = new.as_ref().and_then(|n| Some(n.column_by_name(ROW_ID)?.null_count())).unwrap_or(0); // (new rows: no id yet)
     let src = |p: &str| Src { producer: format!("{producer}{p}"), seq: 1, prev: None, door: false };
     // (the table's rows a plain INSERT or a by-position MERGE put by its node's order carry it, for the leader: `log::placed_for`)
-    let append = |table: &str, batch: RecordBatch, src: Src| Append { table: table.into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: crate::log::placed_for(table) };
+    let append = |table: &str, batch: RecordBatch, src: Src| Append { table: table.into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: crate::log::placed_for(table), also: vec![] };
     let mut pending = vec![];
     if meta.key.is_empty() {
         if old.is_some() {

@@ -14,10 +14,14 @@ counted under the entry's id instead. The nightly job (fuzz.yml) runs it with se
 
 The tables are made afresh each `--every` queries (a few hundred rows of integers, decimals,
 doubles, text, booleans and dates, NULLs and repeats among them). The queries keep to SQL both
-engines mean the same by: no integer division or modulo, explicit NULLS FIRST/LAST, no functions
-whose names or edges differ. One query in six is a set operation of two (UNION, INTERSECT or EXCEPT, ALL or
-not), drawn apart from the rest so a seed's other queries stay as they were. A disagreement is kept with its query and
-both answers.
+engines mean the same by: no functions whose names or edges differ. Two places where Postgres and DuckDB
+differ are held to Pondra's (Postgres's) answer, and `render` writes DuckDB's text for them: `a / b` of two whole
+numbers (INT, BIGINT) truncates toward zero (DuckDB's `/` gives 3.5, so its text says `//`; `%` is the same in both),
+and ORDER BY without NULLS FIRST/LAST puts NULLs last for ASC and first for DESC (DuckDB's text writes out
+NULLS LAST after an ASC key, NULLS FIRST after a DESC key). Some queries order by all their output columns by
+position with a LIMIT, so their first rows are one bag whatever the ties. One query in six is a set operation of two
+(UNION, INTERSECT or EXCEPT, ALL or not), drawn apart from the rest so a seed's other queries stay as they were, and
+it has no ORDER BY. A disagreement is kept with its query and both answers.
 """
 import argparse, datetime, decimal, io, json, os, random, re, sys, time
 
@@ -35,11 +39,21 @@ KNOWN = [
 
 TYPES = {"i": "INT", "b": "BIGINT", "d": "DECIMAL(10,2)", "f": "DOUBLE", "s": "VARCHAR", "t": "BOOLEAN", "dt": "DATE"}
 WORDS = ["a", "b", "ab", "ba", "", "abc", "Z", "zz"]
+DIV, NULLS = "⁄DIV⁄", "⁄NULLS⁄"  # (markers the generator writes: a whole-number `/`, and a sort key's NULLS placement)
+
+
+def render(sql, engine):
+    """A query's text for an engine: Pondra's (`/` between whole numbers, its NULLS defaults) or DuckDB's (`//`, NULLS written out)."""
+    if engine == "duckdb":
+        sql = sql.replace(f" {DIV} ", " // ")
+        return re.sub(rf"(ASC|DESC) {NULLS}", lambda m: f"{m[1]} NULLS {'LAST' if m[1] == 'ASC' else 'FIRST'}", sql)
+    return sql.replace(f" {DIV} ", " / ").replace(f" {NULLS}", "")
 
 
 class Gen:
-    def __init__(self, rnd):
+    def __init__(self, rnd, extra):
         self.r = rnd
+        self.x = extra  # (its own draws, for the division and ORDER BY choices: the main stream's draws stay as they were)
 
     def literal(self, kind):
         r = self.r
@@ -71,8 +85,11 @@ class Gen:
             return r.choice(here) if here and r.random() < 0.7 else self.literal(kind)
         if kind in ("i", "b", "d", "f"):
             a, b = self.expr(cols, kind, depth + 1), self.expr(cols, kind, depth + 1)
-            return r.choice([f"({a} + {b})", f"({a} - {b})", f"({a} * {b})" if kind in ("d", "f") else f"({a} + {b})", f"abs({a})", f"COALESCE({a}, {b})",
+            pick = r.choice([f"({a} + {b})", f"({a} - {b})", f"({a} * {b})" if kind in ("d", "f") else f"({a} + {b})", f"abs({a})", f"COALESCE({a}, {b})",
                              f"CASE WHEN {self.pred(cols, depth + 1)} THEN {a} ELSE {b} END", f"(- {a})"])
+            if kind in ("i", "b") and self.x.random() < 0.15:  # (a whole division or a modulo, the divisor NULL when 0: refused by both at 0)
+                pick = f"({a} {self.x.choice([DIV, '%'])} NULLIF({b}, 0))"
+            return pick
         if kind == "s":
             a, b = self.expr(cols, "s", depth + 1), self.expr(cols, "s", depth + 1)
             return r.choice([f"({a} || {b})", f"upper({a})", f"lower({a})", f"COALESCE({a}, {b})", f"CASE WHEN {self.pred(cols, depth + 1)} THEN {a} ELSE {b} END"])
@@ -90,8 +107,13 @@ class Gen:
                          f"({self.pred(cols, depth + 1)} AND {self.pred(cols, depth + 1)})", f"({self.pred(cols, depth + 1)} OR {self.pred(cols, depth + 1)})",
                          f"(NOT {self.pred(cols, depth + 1)})", f"({a} IN ({b}, {self.literal(kind)}))", f"({a} IS DISTINCT FROM {b})"])
 
-    def query(self, tables):
-        """A query, and the FROM … WHERE it splits on (for the partitioning oracle)."""
+    def order(self, n):
+        """ORDER BY every one of `n` output columns by position, each ASC or DESC, then LIMIT 1..5 (the first rows one bag)."""
+        keys = [f"{i} {self.x.choice(['ASC', 'DESC'])} {NULLS}" for i in range(1, n + 1)]
+        return f" ORDER BY {', '.join(keys)} LIMIT {self.x.randint(1, 5)}"
+
+    def query(self, tables, ordered=True):
+        """A query, and the FROM … WHERE it splits on (for the partitioning oracle). `ordered`: may end in ORDER BY … LIMIT."""
         r = self.r
         names = r.sample(list(tables), r.randint(1, min(2, len(tables))))
         cols = [(f"{n}.{c}", k) for n in names for c, k in tables[n]]
@@ -117,10 +139,14 @@ class Gen:
             sel = ", ".join([f"{c} AS k{i}" for i, (c, _) in enumerate(keys)] + aggs)
             group = " GROUP BY " + ", ".join(c for c, _ in keys)
             having = f" HAVING count(*) > {r.randint(0, 2)}" if r.random() < 0.3 else ""
-            return f"SELECT {sel} FROM {src}", group + having, cols
+            tail = group + having
+            if ordered and self.x.random() < 0.25:  # (a quarter of the ungrouped and grouped: ordered by all their columns)
+                tail += self.order(len(keys) + len(aggs))
+            return f"SELECT {sel} FROM {src}", tail, cols
         exprs = [f"{self.expr(cols, k)} AS e{i}" for i, k in enumerate(r.choice([[k for _, k in cols]] + [[r.choice(list(TYPES))] * r.randint(1, 3)]))][:4]
         distinct = "DISTINCT " if r.random() < 0.2 else ""
-        return f"SELECT {distinct}{', '.join(exprs)} FROM {src}", "", cols
+        tail = self.order(len(exprs)) if ordered and self.x.random() < 0.25 else ""  # (as above)
+        return f"SELECT {distinct}{', '.join(exprs)} FROM {src}", tail, cols
 
 
 class Sets(Gen):
@@ -146,25 +172,25 @@ def bag(rows):
 
 def pondra(port, sql, spread=False):
     import pyarrow as pa
-    data = harness.call(port, "POST", "/sql?format=arrow" + ("&spread=1" if spread else ""), sql.encode(), timeout=120)
+    data = harness.call(port, "POST", "/sql?format=arrow" + ("&spread=1" if spread else ""), render(sql, "pondra").encode(), timeout=120)
     return [tuple(r.values()) for r in pa.ipc.open_stream(io.BytesIO(data)).read_all().to_pylist()]
 
 
 def main():
     rnd = random.Random(A.seed)
-    g = Gen(rnd)
+    g = Gen(rnd, random.Random(f"extra {A.seed}"))
     if A.texts:  # (the queries' texts alone, a JSON string a line: `parsed::tests::random_queries_print_as_they_mean`)
         made = 0
         while made < A.texts:
             tables, _ = g.tables()
             for _ in range(min(A.every, A.texts - made)):
                 head, tail, cols = g.query(tables)
-                print(json.dumps(head + (f" WHERE {g.pred(cols)}" if rnd.random() < 0.5 else "") + tail))
+                print(json.dumps(render(head + (f" WHERE {g.pred(cols)}" if rnd.random() < 0.5 else "") + tail, "pondra")))
                 made += 1
         return 0
     import duckdb
     harness.A = argparse.Namespace(s3=False, keep=False, port=A.port)
-    sets = Sets(random.Random(f"sets {A.seed}"))  # (its own draws: each seed's other queries are as they were)
+    sets = Sets(random.Random(f"sets {A.seed}"), random.Random(f"extra sets {A.seed}"))  # (its own draws: each seed's other queries are as they were)
     stats = {"queries": 0, "sets": 0, "agree": 0, "both_refused": 0, "pondra_refused": 0, "duckdb_refused": 0, "partitions_checked": 0, "spread_checked": 0}
     for k in KNOWN:  # (each entry whole: an id, a matcher that compiles, its evidence, a real date)
         assert {"id", "match", "evidence", "expires"} <= k.keys() and k["evidence"], k
@@ -189,15 +215,16 @@ def main():
             for _ in range(min(A.every, A.queries - stats["queries"])):
                 if over():
                     break
-                head, tail, cols = g.query(tables)
+                op = sets.op()  # (a set operation takes no ORDER BY: its parts keep only their GROUP BY and HAVING)
+                head, tail, cols = g.query(tables, ordered=op is None)
                 where = f" WHERE {g.pred(cols)}" if rnd.random() < 0.5 else ""
                 sql = head + where + tail
-                if (op := sets.op()) is not None:  # (a set operation: the query, then the same one with another WHERE)
+                if op is not None:  # (a set operation: the query, then the same one with another WHERE)
                     sql = f"({sql}) {op} ({head} WHERE {sets.pred(cols)}{tail})"
                     stats["sets"] += 1
                 stats["queries"] += 1
                 try:
-                    theirs = duck.execute(sql).fetchall()
+                    theirs = duck.execute(render(sql, "duckdb")).fetchall()
                 except Exception as e:
                     theirs = e
                 try:
@@ -205,7 +232,7 @@ def main():
                 except Exception as e:
                     mine = e
                 if isinstance(mine, Exception) and not all(n.alive() for n in nodes):  # (a refusal from a node that stopped is a stop)
-                    found.append({"kind": "stopped", "tables": made, "sql": sql, "pondra": str(mine)[:300],
+                    found.append({"kind": "stopped", "tables": made, "sql": render(sql, "pondra"), "pondra": str(mine)[:300],
                                   "said": [open(n.log, errors="replace").read()[-2000:] for n in nodes if not n.alive()]})
                     break
                 if isinstance(mine, Exception) or isinstance(theirs, Exception):
@@ -215,10 +242,10 @@ def main():
                         if (k := known_as(mine)) is not None:
                             known[k] += 1
                         else:
-                            found.append({"kind": "refused", "oracle": "duckdb", "sql": sql, "pondra": str(mine)[:300]})
+                            found.append({"kind": "refused", "oracle": "duckdb", "sql": render(sql, "pondra"), "pondra": str(mine)[:300]})
                     continue
                 if bag(mine) != bag(theirs):
-                    found.append({"kind": "wrong", "tables": made, "oracle": "duckdb", "sql": sql, "pondra": str(bag(mine)[:5])[:400], "duckdb": str(bag(theirs)[:5])[:400]})
+                    found.append({"kind": "wrong", "tables": made, "oracle": "duckdb", "sql": render(sql, "pondra"), "pondra": str(bag(mine)[:5])[:400], "duckdb": str(bag(theirs)[:5])[:400]})
                     continue
                 stats["agree"] += 1
                 if A.nodes > 1 and stats["queries"] % A.spread_every == 0:
@@ -227,12 +254,12 @@ def main():
                         spread = pondra(A.port, sql, True)
                     except Exception as e:  # (spread, refused where one node answered: listed, as any refusal)
                         stopped = not all(n.alive() for n in nodes)
-                        found.append({"kind": "stopped" if stopped else "refused", "tables": made if stopped else None, "oracle": "three nodes", "sql": sql, "pondra": str(e)[:300]})
+                        found.append({"kind": "stopped" if stopped else "refused", "tables": made if stopped else None, "oracle": "three nodes", "sql": render(sql, "pondra"), "pondra": str(e)[:300]})
                         if stopped:
                             break
                         continue
                     if bag(spread) != bag(mine):
-                        found.append({"kind": "wrong", "tables": made, "oracle": "three nodes", "sql": sql, "one": str(bag(mine)[:5])[:400], "three": str(bag(spread)[:5])[:400]})
+                        found.append({"kind": "wrong", "tables": made, "oracle": "three nodes", "sql": render(sql, "pondra"), "one": str(bag(mine)[:5])[:400], "three": str(bag(spread)[:5])[:400]})
                 if not tail and "DISTINCT" not in head and not sql.startswith("("):  # (ternary logic partitioning: a plain query's rows, split three ways)
                     p = g.pred(cols)
                     glue = " AND " if where else " WHERE "
@@ -243,13 +270,13 @@ def main():
                         if not stopped and (k := known_as(e)) is not None:
                             known[k] += 1
                             continue
-                        found.append({"kind": "stopped" if stopped else "refused", "tables": made if stopped else None, "oracle": "partitions", "sql": head + where + glue + f"({p})", "pondra": str(e)[:300]})
+                        found.append({"kind": "stopped" if stopped else "refused", "tables": made if stopped else None, "oracle": "partitions", "sql": render(head + where + glue + f"({p})", "pondra"), "pondra": str(e)[:300]})
                         if stopped:
                             break
                         continue
                     stats["partitions_checked"] += 1
                     if bag([r for part in parts for r in part]) != bag(mine):
-                        found.append({"kind": "wrong", "tables": made, "oracle": "partitions", "sql": sql, "split_on": p})
+                        found.append({"kind": "wrong", "tables": made, "oracle": "partitions", "sql": render(sql, "pondra"), "split_on": render(p, "pondra")})
         finally:
             [n.kill() for n in nodes]
             harness.clean_up()

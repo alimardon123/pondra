@@ -287,10 +287,7 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
         let _turn = quota.turn().await.map_err(|m| E::refusal("53000", m))?; // (insufficient_resources)
         let flag = Arc::new(AtomicBool::new(false)); // (set if the work is dropped first: a timeout drops it, inside the timeout)
         match quota.timeout {
-            Some(t) => tokio::time::timeout(t, stoppable(flag, f)).await.unwrap_or_else(|_| Err(E::refusal("57014", match quota.by_session {
-                true => "canceling statement due to statement timeout".to_string(), // (Postgres's own words: a client matches them)
-                false => format!("quota: {}'s statements run at most {} s (STATEMENT_TIMEOUT); this one was stopped", quota.user, t.as_secs()),
-            }))),
+            Some(t) => tokio::time::timeout(t, stoppable(flag, f)).await.unwrap_or_else(|_| Err(E::refusal("57014", timed_out(&quota, t)))),
             None => stoppable(flag, f).await,
         }
     })))))
@@ -312,6 +309,87 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
     }
     crate::history::ended(app, by, class, sql, outcome, message, took, note); // (`pondra.history`)
     out
+}
+
+/// What a statement stopped past its timeout `t` says: Postgres's own words for a session's timeout (a client matches them),
+/// else its user's quota.
+fn timed_out(quota: &crate::users::Quota, t: Duration) -> String {
+    match quota.by_session {
+        true => "canceling statement due to statement timeout".to_string(),
+        false => format!("quota: {}'s statements run at most {} s (STATEMENT_TIMEOUT); this one was stopped", quota.user, t.as_secs()),
+    }
+}
+
+/// A statement whose work comes in several messages, held between them as `statement` holds one: a COPY FROM STDIN, whose
+/// rows and end come after it starts. Refused while this node is cut off (57P03); its user's turn taken (53000) and kept
+/// until it ends; past its timeout, it is stopped where it next goes on (`due`: 57014); written once, as it ended (`end`)
+/// or when it is dropped (its client went away), to the audit log by its class and to `pondra.history`.
+pub struct Held {
+    app: App,
+    by: Principal,
+    sql: String,
+    class: &'static str,
+    start: Instant,
+    stop: Option<(Duration, String)>, // (its timeout, and what it says past it)
+    _turn: Option<tokio::sync::OwnedSemaphorePermit>,
+    end: Option<Option<String>>,
+    unseen: bool, // (told that a table it holds no privilege on isn't there: `rights::noting`)
+}
+
+impl Held {
+    /// `sql`, the statement as `by` sent it, begun.
+    pub async fn new<E: Refusal>(app: &App, by: &Principal, sql: &str) -> std::result::Result<Held, E> {
+        if app.members.cut_off() {
+            return Err(E::refusal("57P03", crate::members::CUT_OFF_SAYS.into()));
+        }
+        let quota = crate::users::quota(&app.lake, Some(by));
+        let stop = quota.timeout.map(|t| (t, timed_out(&quota, t)));
+        let mut held = Held { app: app.clone(), by: by.clone(), sql: sql.to_string(), class: class(sql), start: Instant::now(), stop, _turn: None, end: None, unseen: false };
+        match quota.turn().await {
+            Ok(turn) => held._turn = turn,
+            Err(m) => {
+                held.end(Some(m.clone())); // (written as refused as it is dropped, as `statement` writes one)
+                return Err(E::refusal("53000", m));
+            }
+        }
+        Ok(held)
+    }
+
+    /// Whether it may go on: past its timeout it is stopped (57014), as `statement` stops one.
+    pub fn due<E: Refusal>(&self) -> std::result::Result<(), E> {
+        match &self.stop {
+            Some((t, says)) if self.start.elapsed() > *t => Err(E::refusal("57014", says.clone())),
+            _ => Ok(()),
+        }
+    }
+
+    /// It ended, with its first error if it failed: written when it is dropped.
+    pub fn end(&mut self, error: Option<String>) {
+        self.end.get_or_insert(error);
+    }
+
+    /// It was told that a table it holds no privilege on isn't there (`rights::noting`): failed, the audit log writes it
+    /// as refused, as `statement` writes one.
+    pub fn told_unseen(&mut self, unseen: bool) {
+        self.unseen |= unseen;
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let error = self.end.take().unwrap_or_else(|| Some("its client went away".into()));
+        let took = self.start.elapsed();
+        let outcome = match &error {
+            None => "ok",
+            Some(m) if refusal(m) => "refused",
+            Some(_) => "failed",
+        };
+        let logged = if error.is_some() && self.unseen { "refused" } else { outcome };
+        if on() && (written(self.class) || logged == "refused") {
+            log(&self.app, Some(&self.by), self.class, redacted(&self.sql, self.class), logged, error.clone(), Some(took.as_millis() as i64));
+        }
+        crate::history::ended(&self.app, Some(&self.by), self.class, &self.sql, outcome, error, took, Default::default()); // (`pondra.history`)
+    }
 }
 
 /// Rows a door took that takes rows, not SQL (`/append`, `/insert`): a line of the audit log as the

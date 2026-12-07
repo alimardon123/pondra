@@ -4,14 +4,18 @@
 //! a day leaves goes to time (24 hours a day). One that no interval holds is refused (22008), as
 //! Postgres and DuckDB refuse it: it was the largest interval, silently. And `DATE '…' + INTERVAL '1 hour'`: a TIMESTAMP, as
 //! Postgres and DuckDB answer it, where DataFusion kept a DATE and dropped the hour (`on_a_date`).
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float64Array, IntervalMonthDayNanoArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Float64Array, IntervalMonthDayNanoArray};
 use datafusion::arrow::datatypes::{DataType, IntervalMonthDayNano, IntervalUnit};
 use datafusion::arrow::datatypes::TimeUnit;
-use datafusion::common::tree_node::TreeNode;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::ScalarFunction;
+use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
-use datafusion::logical_expr::{cast, lit, ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::utils::merge_schema;
+use datafusion::logical_expr::{cast, lit, ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use std::sync::{Arc, LazyLock};
 
@@ -47,12 +51,11 @@ fn on_a_date(mut e: RawBinaryExpr, schema: &DFSchema, interval: &dyn Fn(&Expr) -
     let date = |x: &Expr| x.get_type(schema).is_ok_and(|t| matches!(t, DataType::Date32 | DataType::Date64));
     let time = |x: &Expr| {
         interval(x)
-            && x.exists(|y| Ok(match y {
+            && crate::optimize::any_in(x, &mut |y| match y {
                 Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(v)), _) => v.nanoseconds != 0,
                 Expr::Literal(ScalarValue::IntervalDayTime(Some(v)), _) => v.milliseconds != 0,
                 _ => false,
-            }))
-            .unwrap_or(false)
+            })
     };
     let at_midnight = |x: Expr| cast(x, DataType::Timestamp(TimeUnit::Microsecond, None)); // (microseconds, as DuckDB keeps them: every DATE has one, where nanoseconds end in 2262)
     match e.op {
@@ -98,9 +101,132 @@ fn scale(i: IntervalMonthDayNano, f: f64) -> Result<IntervalMonthDayNano> {
     }
 }
 
+/// An interval's span: its months as 30 days each, its days as 24 hours each, all in nanoseconds, so that intervals
+/// compare as Postgres and DuckDB compare them (`'1 day' = '24 hours'`, `'1 month' = '30 days'`). Only `IntervalSpans`
+/// makes it, for comparisons and sort keys; a result or a column still shows the interval.
+static SPAN: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(Span(Signature::exact(vec![DataType::Interval(IntervalUnit::MonthDayNano)], Volatility::Immutable)))));
+
+/// `pondra_interval_span(interval)`: the span as a DECIMAL(38, 0), which an i128 holds for any interval; NULL for NULL.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Span(Signature);
+
+impl ScalarUDFImpl for Span {
+    fn name(&self) -> &str { "pondra_interval_span" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Decimal128(38, 0)) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let i: &IntervalMonthDayNanoArray = arrays[0].as_primitive();
+        let out: Decimal128Array = i.iter().map(|v| v.map(span)).collect();
+        Ok(ColumnarValue::Array(Arc::new(out.with_precision_and_scale(38, 0)?) as ArrayRef))
+    }
+}
+
+/// An interval's span in nanoseconds: a month is 30 days, a day is 24 hours.
+fn span(i: IntervalMonthDayNano) -> i128 {
+    const DAY_NS: i128 = 86_400_000_000_000;
+    (i.months as i128 * 30 + i.days as i128) * DAY_NS + i.nanoseconds as i128
+}
+
+/// Comparisons of intervals by their spans, as Postgres and DuckDB make them. Where both sides of `=`, `<>`, `<`, `<=`,
+/// `>`, `>=` or IS [NOT] DISTINCT FROM are intervals, both compare their spans; so do the three expressions of a BETWEEN and
+/// the expression and each item of an IN list, and an ORDER BY key (its ASC or DESC and NULLS stay). Done after type
+/// coercion, which has made both sides one interval type. Not done yet: GROUP BY, DISTINCT, min and max, and joins keep
+/// DataFusion's field-by-field equality (Postgres groups '1 day' with '24 hours'; Pondra doesn't yet).
+#[derive(Debug)]
+pub struct IntervalSpans;
+
+impl AnalyzerRule for IntervalSpans {
+    fn name(&self) -> &str {
+        "pondra_interval_spans"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+        use crate::optimize::{expr_up, exprs_mapped, plans_up};
+        plans_up(plan, &mut |plan| {
+            if !may_interval(&plan) {
+                return Ok(Transformed::no(plan)); // (most steps of most queries: no interval can meet anything there)
+            }
+            let mut schema = merge_schema(&plan.inputs());
+            if let LogicalPlan::TableScan(ts) = &plan {
+                schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?); // (its filters name its own columns)
+            }
+            let sorted = matches!(plan, LogicalPlan::Sort(_));
+            let names = NamePreserver::new(&plan); // (a comparison keeps the name it had; a sort key's name is no output's)
+            exprs_mapped(plan, &mut |e| {
+                let name = names.save(&e);
+                let key = sorted && interval(&e, &schema);
+                let e = if key { span_of(e) } else { e };
+                let t = expr_up(e, &mut |e| spanned(e, &schema))?;
+                let t = if key { Transformed::yes(t.data) } else { t };
+                Ok(t.update_data(|e| if sorted { e } else { name.restore(e) }))
+            })
+        })
+    }
+}
+
+/// Whether `e` is an interval over `schema`.
+fn interval(e: &Expr, schema: &DFSchema) -> bool {
+    matches!(e.get_type(schema), Ok(DataType::Interval(IntervalUnit::MonthDayNano)))
+}
+
+/// `e` as its span.
+fn span_of(e: Expr) -> Expr {
+    Expr::ScalarFunction(ScalarFunction::new_udf(SPAN.clone(), vec![e]))
+}
+
+/// `e` with the interval sides of a comparison, a BETWEEN or an IN list spanned (`IntervalSpans`).
+fn spanned(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    Ok(match e {
+        Expr::BinaryExpr(mut b) if matches!(b.op, Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq | Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) && interval(&b.left, schema) && interval(&b.right, schema) => {
+            b.left = Box::new(span_of(*b.left));
+            b.right = Box::new(span_of(*b.right));
+            Transformed::yes(Expr::BinaryExpr(b))
+        }
+        Expr::Between(mut b) if interval(&b.expr, schema) => {
+            b.expr = Box::new(span_of(*b.expr));
+            b.low = Box::new(span_of(*b.low));
+            b.high = Box::new(span_of(*b.high));
+            Transformed::yes(Expr::Between(b))
+        }
+        Expr::InList(mut l) if interval(&l.expr, schema) => {
+            l.expr = Box::new(span_of(*l.expr));
+            l.list = l.list.into_iter().map(|x| if interval(&x, schema) { span_of(x) } else { x }).collect();
+            Transformed::yes(Expr::InList(l))
+        }
+        e => Transformed::no(e),
+    })
+}
+
+/// Whether a step may compare intervals: an input has an interval column (or a scan's filters read one), or an expression
+/// has an interval literal or cast, or a function's or subquery's answer might be one. A step with none is left as it is
+/// without working out its types, as `FloatsWin` does.
+fn may_interval(plan: &LogicalPlan) -> bool {
+    let intervals = |s: &DFSchema| s.fields().iter().any(|f| matches!(f.data_type(), DataType::Interval(_)));
+    let scanned = match plan {
+        LogicalPlan::TableScan(ts) => !ts.filters.is_empty() && ts.source.schema().fields().iter().any(|f| matches!(f.data_type(), DataType::Interval(_))),
+        _ => false,
+    };
+    if scanned || plan.inputs().into_iter().any(|p| intervals(p.schema())) {
+        return true;
+    }
+    crate::optimize::any_expr(plan, &mut |e| match e {
+        Expr::Literal(v, _) => matches!(v.data_type(), DataType::Interval(_)),
+        Expr::Cast(c) => matches!(c.field.data_type(), DataType::Interval(_)),
+        Expr::TryCast(c) => matches!(c.field.data_type(), DataType::Interval(_)),
+        Expr::ScalarVariable(f, _) => matches!(f.data_type(), DataType::Interval(_)),
+        Expr::ScalarFunction(_) | Expr::AggregateFunction(_) | Expr::WindowFunction(_) | Expr::ScalarSubquery(_) | Expr::Placeholder(_) | Expr::OuterReferenceColumn(..) | Expr::Unnest(_) => true,
+        _ => false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::array::Array;
+    use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::prelude::SessionConfig;
 
     #[test]
     fn scales_as_postgres() {
@@ -120,5 +246,44 @@ mod tests {
             assert!(scale(x, f).unwrap_err().to_string().contains("interval out of range"), "{x:?} * {f}");
         }
         assert_eq!(scale(i(0, 0, 3600), 2e6).unwrap(), i(0, 0, 7_200_000_000)); // 2,000,000 hours: 228 years, held
+    }
+
+    #[test]
+    fn a_span_counts_a_month_as_30_days_and_a_day_as_24_hours() {
+        let i = |m, d, ns| IntervalMonthDayNano::new(m, d, ns);
+        assert_eq!(span(i(0, 1, 0)), span(i(0, 0, 86_400_000_000_000)));
+        assert_eq!(span(i(1, 0, 0)), span(i(0, 30, 0)));
+        assert_eq!(span(i(-1, 1, -5)), -2_505_600_000_000_000 - 5); // -29 days, less 5 ns
+    }
+
+    /// The first row of `sql`'s answer, each cell as text (`NULL` for a NULL).
+    async fn row(sql: &str) -> Vec<String> {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let batches = crate::engine::sql(&ctx, sql).await.unwrap().collect().await.unwrap();
+        batches[0].columns().iter().map(|c| if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() }).collect()
+    }
+
+    /// The first column of `sql`'s answer, every row, as text.
+    async fn column(sql: &str) -> Vec<String> {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let batches = crate::engine::sql(&ctx, sql).await.unwrap().collect().await.unwrap();
+        batches.iter().flat_map(|b| (0..b.num_rows()).map(|r| array_value_to_string(b.column(0), r).unwrap())).collect()
+    }
+
+    /// Intervals compare by span in every comparison form, as Postgres does (tests/forms/intervals_compare.slt).
+    #[tokio::test]
+    async fn intervals_compare_by_their_spans() {
+        assert_eq!(
+            row("SELECT INTERVAL '1 day' = INTERVAL '24 hours', INTERVAL '1 day' < INTERVAL '25 hours', INTERVAL '1 month' = INTERVAL '30 days', INTERVAL '1 month' > INTERVAL '29 days', INTERVAL '24 hours' BETWEEN INTERVAL '1 day' AND INTERVAL '2 days', INTERVAL '1 day' IN (INTERVAL '24 hours'), INTERVAL '1 day' IS NOT DISTINCT FROM INTERVAL '24 hours', INTERVAL '1 day' <> INTERVAL '24 hours', INTERVAL '1 day' >= INTERVAL '25 hours', CAST(NULL AS INTERVAL) = INTERVAL '1 day'").await,
+            ["true", "true", "true", "true", "true", "true", "true", "false", "false", "NULL"]
+        );
+    }
+
+    /// ORDER BY sorts intervals by span, the keys' ASC or DESC and NULLS kept.
+    #[tokio::test]
+    async fn intervals_sort_by_their_spans() {
+        let values = "FROM (VALUES (INTERVAL '1 month', 'a'), (INTERVAL '29 days', 'b'), (INTERVAL '31 days', 'c'), (INTERVAL '24 hours', 'd'), (INTERVAL '1 day 1 hour', 'e'), (CAST(NULL AS INTERVAL), 'f')) v(i, l)";
+        assert_eq!(column(&format!("SELECT l {values} ORDER BY i ASC NULLS LAST")).await, ["d", "e", "b", "a", "c", "f"]);
+        assert_eq!(column(&format!("SELECT l {values} ORDER BY i DESC NULLS FIRST")).await, ["f", "c", "a", "b", "e", "d"]);
     }
 }
