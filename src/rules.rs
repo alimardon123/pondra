@@ -355,6 +355,55 @@ impl Found {
     }
 }
 
+/// A check's name when it is given none (M1), as Postgres names one: its object's name, the one column its condition reads
+/// (when it reads exactly one), and `check`, or `expect` for an EXPECT; a number after it while `taken` says so
+/// (`orders_amount_check`, `orders_check1`). A table's and a view's checks are named by this alone.
+pub fn check_name(object: &str, check: &str, on: OnViolation, taken: &dyn Fn(&str) -> bool) -> String {
+    use datafusion::sql::sqlparser::{ast::Expr, dialect::GenericDialect, parser::Parser};
+    let mut read: Vec<String> = vec![];
+    if let Ok(e) = Parser::new(&GenericDialect {}).try_with_sql(check).and_then(|mut p| p.parse_expr()) {
+        let _ = crate::walk::visit_expressions(&e, |x| {
+            let c = match x {
+                Expr::Identifier(i) => Some(crate::text::ident(i)),
+                Expr::CompoundIdentifier(p) => p.last().map(crate::text::ident),
+                _ => None,
+            };
+            if let Some(c) = c.filter(|c| !read.contains(c)) {
+                read.push(c);
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+    }
+    let word = if on == OnViolation::Keep { "expect" } else { "check" };
+    let column = (read.len() == 1).then(|| read.remove(0));
+    let base = [Some(object.to_string()).filter(|o| !o.is_empty()), column, Some(word.to_string())].into_iter().flatten().collect::<Vec<_>>().join("_");
+    (0..).map(|n| if n == 0 { base.clone() } else { format!("{base}{n}") }).find(|c| !taken(c)).unwrap_or(base)
+}
+
+/// Why a check's condition can't be a row's rule, in Postgres's words and codes: an aggregate (42803; a rule over a whole
+/// table's rows is step 9 Q1b's) or a subquery (0A000; a rule reading another table is Q1c's). None: a row's rule.
+pub fn not_a_row_rule(check: &str) -> Option<anyhow::Error> {
+    use datafusion::sql::sqlparser::{ast::Expr, dialect::GenericDialect, parser::Parser};
+    let e = Parser::new(&GenericDialect {}).try_with_sql(check).and_then(|mut p| p.parse_expr()).ok()?; // (one that doesn't parse is refused by its planning)
+    let aggregate = |n: &datafusion::sql::sqlparser::ast::ObjectName| {
+        use datafusion::execution::FunctionRegistry;
+        let n = n.0.last().map(|p| p.to_string().trim_matches('"').to_lowercase()).unwrap_or_default();
+        crate::defaults::base().udaf(&n).is_ok()
+    };
+    let mut why = None;
+    let _ = crate::walk::visit_expressions(&e, |x| {
+        why = match x {
+            Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => Some(crate::codes::coded("0A000", "cannot use subquery in check constraint (a check reading another table comes with step 9 Q1c)")),
+            Expr::Function(f) if f.over.is_none() && aggregate(&f.name) => Some(crate::codes::coded("42803", "aggregate functions are not allowed in check constraints (a check over a whole table's rows comes with step 9 Q1b)")),
+            Expr::Function(f) if f.over.is_some() => Some(crate::codes::coded("42P20", "window functions are not allowed in check constraints")),
+            _ => None,
+        };
+        if why.is_some() { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+    });
+    why
+}
+
+
 /// `rows` through `rules`, in their order (a table's `expect`, a view's): a row a `Drop` check breaks leaves the batch, and
 /// each check some row breaks is counted (a `Keep` check only counts). A `Fail` check refuses the write (23514), unless
 /// `filling` (a view's rows that were there when it was made: left out and kept instead). A row breaks a check when its
@@ -851,5 +900,32 @@ mod tests {
         let err = with_markers(&t, vec![], vec![gone], Expected::default()).err().expect("a marker's jsonb that is not JSON");
         assert_eq!(crate::codes::of(&err), "22P02");
         assert!(crate::codes::words(&err).contains("(column j holds jsonb)"), "{}", crate::codes::words(&err));
+    }
+
+    /// M1: a check given no name is named as Postgres names one, from the one column its condition reads (none when it reads
+    /// two), `check` or `expect`, numbered past the names taken.
+    #[test]
+    fn a_check_is_named_as_postgres_names_one() {
+        let none = |_: &str| false;
+        assert_eq!(check_name("orders", "amount > 0", OnViolation::Fail, &none), "orders_amount_check");
+        assert_eq!(check_name("orders", "amount > 0", OnViolation::Drop, &none), "orders_amount_check");
+        assert_eq!(check_name("orders", "o.buyer IS NOT NULL", OnViolation::Keep, &none), "orders_buyer_expect");
+        assert_eq!(check_name("orders", "amount > paid", OnViolation::Fail, &none), "orders_check");
+        assert_eq!(check_name("orders", "amount > 0 AND amount < 10", OnViolation::Fail, &none), "orders_amount_check", "one column, read twice");
+        let taken = |n: &str| ["orders_amount_check", "orders_amount_check1"].contains(&n);
+        assert_eq!(check_name("orders", "amount < 9", OnViolation::Fail, &taken), "orders_amount_check2");
+    }
+
+    /// A check holds of one row: an aggregate is refused as Postgres refuses it (42803), a subquery too (0A000), each
+    /// naming the piece that brings it.
+    #[test]
+    fn a_check_over_more_than_its_row_is_refused_with_postgres_codes() {
+        let code = |c: &str| not_a_row_rule(c).map(|e| crate::codes::of(&e).to_string());
+        assert_eq!(code("sum(amount) > 0").as_deref(), Some("42803"));
+        assert_eq!(code("amount > (SELECT max(amount) FROM t)").as_deref(), Some("0A000"));
+        assert_eq!(code("id IN (SELECT id FROM t)").as_deref(), Some("0A000"));
+        assert_eq!(code("EXISTS (SELECT 1)").as_deref(), Some("0A000"));
+        assert_eq!(code("amount > 0 AND lower(code) <> 'x'"), None);
+        assert!(crate::codes::words(&not_a_row_rule("count(*) > 1").expect("refused")).contains("step 9 Q1b"));
     }
 }

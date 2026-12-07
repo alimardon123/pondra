@@ -1,0 +1,7 @@
++110_000
+
+Room above main again, as the README keeps it (128 KB above main's module), on the owner's go-ahead (12-07). Measured on
+CI at brotli 11 as web_check.mjs runs it: main's module at 3f6c24ac (run 47754417918) is 10,689,498 B, 23,074 B under
+the line of 10,712,572. Step 9's checks then went over it: #1358 (Q1a-3, a table's EXPECT and DROP ROW words) alone on
+main, 10,725,226 B (run 47766569138, 71,067 wasm bytes above main's 66,453,330), and #1362 (whole-table rules) on it,
+10,737,554 B. Both stay under the wasm line (66,715,474). +110,000 puts the line 133 KB above main's module.

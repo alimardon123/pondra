@@ -205,6 +205,8 @@ async fn keyable(lake: &Lake, name: &str, key: &[String], at: u64) -> Result<()>
 /// spec gives it (`write::spec_planned`), with `_deleted` for its deletes. Its columns in SQL's order, each with its type as
 /// stored, its NOT NULL, DEFAULT, enum labels and held type; an identity column keeps its sequence, so its numbers go on.
 fn rewrite_spec(m: &TableMeta, key: &[String]) -> String {
+    // (its checks that keep or leave out a row, counted from 0 in the table made again: its rows are written into it again)
+    let fresh = |e: &[crate::rules::Expect]| e.iter().map(|e| crate::rules::Expect { id: String::new(), ..e.clone() }).collect::<Vec<_>>();
     let cols: Vec<&crate::store::Col> = m.star_cols().collect();
     let mut columns: Vec<(&str, &str)> = cols.iter().map(|c| (c.name.as_str(), c.dtype.as_str())).collect();
     columns.push(("_deleted", "Boolean"));
@@ -215,7 +217,7 @@ fn rewrite_spec(m: &TableMeta, key: &[String]) -> String {
     let sql_types: std::collections::BTreeMap<&str, &str> = cols.iter().filter_map(|c| Some((c.name.as_str(), c.held.as_deref()?))).collect();
     let retention = m.retention_secs.map(|s| format!("{s} seconds"));
     j!({"columns": columns, "key": key, "publish": m.publish, "cluster_by": m.cluster, "partition_by": m.partition, "not_null": not_null, "defaults": defaults,
-        "properties": m.properties, "checks": m.checks, "retention": retention, "file_format": (!m.file_format.is_empty()).then_some(&m.file_format),
+        "properties": m.properties, "checks": m.checks, "expect": fresh(&m.expect), "retention": retention, "file_format": (!m.file_format.is_empty()).then_some(&m.file_format),
         "identity": identity, "constraints": m.constraints, "enums": enums, "sql_types": sql_types})
     .to_string()
 }

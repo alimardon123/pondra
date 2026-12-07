@@ -1,0 +1,77 @@
+# A float that meets a DECIMAL where values become one column or one list: the widest float among them, as in Postgres and
+# DuckDB (checked 2026-12-07). DataFusion made a list or a VALUES column a DECIMAL(30, 15): [0.1, 1.5] read
+# [0.100000000000000, 1.500000000000000].
+
+query TT
+SELECT CAST([CAST(0.1 AS DOUBLE), 1.5] AS VARCHAR), typeof([CAST(0.1 AS DOUBLE), 1.5])
+----
+[0.1, 1.5] DOUBLE[]
+
+query TT
+SELECT CAST([1.5, CAST(0.1 AS REAL)] AS VARCHAR), typeof([1.5, CAST(0.1 AS REAL)])
+----
+[1.5, 0.1] FLOAT[]
+
+query TT
+SELECT CAST([[CAST(0.1 AS DOUBLE)], [1.5]] AS VARCHAR), typeof([[CAST(0.1 AS DOUBLE)], [1.5]])
+----
+[[0.1], [1.5]] DOUBLE[][]
+
+query T
+SELECT CAST(MAP {'a': CAST(0.1 AS DOUBLE), 'b': 1.5} AS VARCHAR)
+----
+{a=0.1, b=1.5}
+
+query T
+SELECT CAST(list_concat([CAST(0.1 AS DOUBLE)], [1.5]) AS VARCHAR)
+----
+[0.1, 1.5]
+
+query TT
+SELECT CAST(x AS VARCHAR), typeof(x) FROM (VALUES (CAST(0.1 AS DOUBLE)), (1.5)) v(x) ORDER BY 1
+----
+0.1 DOUBLE
+1.5 DOUBLE
+
+query TT
+SELECT CAST(x AS VARCHAR), typeof(x) FROM (VALUES (1.5), (CAST(0.1 AS REAL)), (NULL)) v(x) ORDER BY 1
+----
+0.1 FLOAT
+1.5 FLOAT
+NULL FLOAT
+
+query T
+SELECT CAST(x AS VARCHAR) FROM (VALUES (1), (CAST(0.5 AS DOUBLE)), (2.25)) v(x) ORDER BY 1
+----
+0.5
+1.0
+2.25
+
+# A REAL stays a REAL where it becomes the value (both bases)
+query TT
+SELECT CAST(coalesce(CAST(0.1 AS REAL), 1.5) AS VARCHAR), typeof(coalesce(CAST(0.1 AS REAL), 1.5))
+----
+0.1 FLOAT
+
+query TT
+SELECT CAST(CASE WHEN true THEN CAST(0.1 AS REAL) ELSE 1.5 END AS VARCHAR), typeof(CASE WHEN true THEN CAST(0.1 AS REAL) ELSE 1.5 END)
+----
+0.1 FLOAT
+
+query TT
+SELECT CAST(x AS VARCHAR), typeof(x) FROM (SELECT CAST(0.1 AS REAL) AS x UNION ALL SELECT 1.5) ORDER BY 1
+----
+0.1 FLOAT
+1.5 FLOAT
+
+# A comparison of a REAL with a DECIMAL compares DOUBLEs, as Postgres does (DuckDB compares FLOATs: true)
+query TT
+SELECT CAST(0.1 AS REAL) = 0.1, CAST(0.1 AS DOUBLE) = 0.1
+----
+false true
+
+# a DECIMAL the query casts a float to is that DECIMAL: no float is in the column
+query T
+SELECT arrow_typeof(x) FROM (VALUES (CAST(1e27 AS DECIMAL(38, 10))), (CAST(5 AS DECIMAL(38, 10)))) v(x) LIMIT 1
+----
+Decimal128(38, 10)

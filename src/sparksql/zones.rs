@@ -23,7 +23,7 @@ use datafusion::arrow::datatypes::{Field, FieldRef};
 use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
-use datafusion::logical_expr::{cast, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{cast, ColumnarValue, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::sql::sqlparser::ast;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -396,7 +396,8 @@ impl ScalarUDFImpl for SparkCompared {
 /// `spark_zoned(x, zone)` is the same mark for a query's types to read (12-06 audit H2): where they cast `x`, text or a date,
 /// to a TIMESTAMP (compared with a TIMESTAMP query's value, `IN` a query's rows of one, or a query's own item compared with
 /// one), that cast reads it in the zone (`Zoned`), as Spark's casts read it. `before` puts it around each side of such a
-/// comparison and the query's item; it is simplified away as the query is planned, as `spark_compared` is.
+/// comparison and the query's item; it is simplified away as the query is planned, as `spark_compared` is. Around TRUE in a
+/// WHERE (pondra.spark's step around what it collects) it names the zone of the query it is in, for every cast there.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkStored {
     signature: Signature,
@@ -453,10 +454,18 @@ impl ScalarUDFImpl for SparkStored {
     }
 }
 
-/// After type coercion: a cast to a TIMESTAMP of text or a date marked with a Spark session's zone (`spark_zoned`,
-/// `spark_stored`: `casts::ZONE_MARK` in its field, a column of a query's that is one too) reads it in that zone,
-/// `spark_timestamp(x, zone)`, as Spark's casts read it, so a comparison with a query's value or `IN` its rows finds what
-/// the session's write in the zone put in (12-06 audit H2). Anything unmarked is as it was; each item keeps its name.
+/// After type coercion: in a Spark session's zone, every cast of text or a date to a TIMESTAMP reads it as wall-clock time
+/// there, `spark_timestamp(x, zone)`, as Spark's casts read it, whatever made the cast: a comparison, `IS [NOT] DISTINCT
+/// FROM`, `IN`, `= ANY`, `coalesce`, `CASE`, `greatest`, a UNION's column, a join's keys (12-07 audit H4: one rule where the
+/// types are known, not a mark for each shape of the text). The zone is a query's:
+/// - a value marked with one (`spark_zoned`, `spark_stored`: `casts::ZONE_MARK` in its field, a column of a query's that is
+///   one too) is read in its own;
+/// - anything else in the zone of the query it is in: the zone one of the query's own expressions names (a call the turn
+///   writes in a zone, `zone_of`; pondra.spark's `WHERE spark_zoned(TRUE, zone)` around what it collects), else the zone of
+///   the query it is in. A query here is the statement, a FROM's subquery, a CTE, a view or a subquery's (each
+///   `SubqueryAlias` and subquery starts one), so a view a Spark session made reads in its zone inside Pondra's statement,
+///   and Pondra's statement around it as it was.
+/// A statement that names no zone, any statement but a Spark session's in one, is as it was; each item keeps its name.
 #[derive(Debug)]
 pub(crate) struct Zoned;
 
@@ -464,47 +473,139 @@ impl datafusion::optimizer::AnalyzerRule for Zoned {
     fn name(&self) -> &str {
         ZONED
     }
-    fn analyze(&self, plan: datafusion::logical_expr::LogicalPlan, _: &datafusion::common::config::ConfigOptions) -> Result<datafusion::logical_expr::LogicalPlan> {
-        use datafusion::common::tree_node::{TransformedResult, TreeNode};
-        use datafusion::common::tree_node::TreeNodeRecursion;
+    fn analyze(&self, plan: LogicalPlan, _: &datafusion::common::config::ConfigOptions) -> Result<LogicalPlan> {
+        use datafusion::common::tree_node::{TransformedResult, TreeNodeRecursion};
         let mut any = false;
         plan.apply_with_subqueries(|p| {
             p.apply_expressions(|e| {
-                any = marked(e);
+                any = named_zone(e).is_some();
                 Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
             })
         })?;
         if !any {
-            return Ok(plan); // (no mark, as in every statement but a Spark session's in a zone: no rewrite)
+            return Ok(plan); // (no zone, as in every statement but a Spark session's in one: no rewrite)
         }
-        plan.transform_up_with_subqueries(|plan| {
-            let schema = datafusion::logical_expr::utils::merge_schema(&plan.inputs());
-            let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
-            plan.map_expressions(|e| {
-                let name = names.save(&e);
-                let e = e.transform_up(|e| read_in_zone(e, &schema))?;
-                Ok(e.update_data(|e| name.restore(e)))
-            })
-        })
-        .data()
+        scoped(plan, None).data()
     }
 }
 
-/// Whether an expression holds a zone's mark (`spark_zoned`, `spark_stored`) anywhere.
-fn marked(e: &Expr) -> bool {
-    use datafusion::common::tree_node::TreeNode;
-    e.exists(|e| Ok(matches!(e, Expr::ScalarFunction(f) if matches!(f.func.name(), ZONED | STORED)))).unwrap_or(false)
+/// The zone an expression names somewhere in it (`zone_of`), the first.
+fn named_zone(e: &Expr) -> Option<String> {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    let mut found = None;
+    let _ = e.apply(|e| {
+        found = zone_of(e).map(str::to_string);
+        Ok(if found.is_some() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    });
+    found
 }
 
-/// `e`, a cast to a TIMESTAMP of text or a date whose field is marked with a zone, as `spark_timestamp(x, zone)`.
-fn read_in_zone(e: Expr, schema: &datafusion::common::DFSchema) -> Result<datafusion::common::tree_node::Transformed<Expr>> {
+/// The zone a call the turn writes in a Spark session's zone names, as a literal: `spark_zoned`, `spark_stored`,
+/// `spark_compared`, `spark_timestamp`, `spark_instant` and `spark_wall`.
+fn zone_of(e: &Expr) -> Option<&str> {
+    let Expr::ScalarFunction(f) = e else { return None };
+    let at = match f.func.name() {
+        ZONED | STORED | "spark_timestamp" | "spark_instant" | "spark_wall" => 1,
+        COMPARED => 2,
+        _ => return None,
+    };
+    match f.args.get(at) {
+        Some(Expr::Literal(z, _)) => z.try_as_str().flatten(),
+        _ => None,
+    }
+}
+
+/// `plan`, a query (`Zoned`'s words), its casts read in its zone: the one its own expressions name, else `outer`.
+fn scoped(plan: LogicalPlan, outer: Option<&str>) -> Result<datafusion::common::tree_node::Transformed<LogicalPlan>> {
+    let own = own_zone(&plan)?;
+    read_in(plan, own.as_deref().or(outer))
+}
+
+/// The zone the first of a query's own expressions names: not those of a query in it (`SubqueryAlias`, a subquery).
+fn own_zone(plan: &LogicalPlan) -> Result<Option<String>> {
+    let mut found = None;
+    plan.apply_expressions(|e| {
+        found = named_zone(e);
+        Ok(match found {
+            Some(_) => datafusion::common::tree_node::TreeNodeRecursion::Stop,
+            None => datafusion::common::tree_node::TreeNodeRecursion::Continue,
+        })
+    })?;
+    for input in plan.inputs() {
+        if found.is_some() {
+            break;
+        }
+        if !matches!(input, LogicalPlan::SubqueryAlias(_)) {
+            found = own_zone(input)?;
+        }
+    }
+    Ok(found)
+}
+
+/// `plan`'s casts in `zone`, a query in it in its own (`scoped`).
+fn read_in(plan: LogicalPlan, zone: Option<&str>) -> Result<datafusion::common::tree_node::Transformed<LogicalPlan>> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+    plan.map_children(|input| match input {
+        LogicalPlan::SubqueryAlias(_) => scoped(input, zone),
+        _ => read_in(input, zone),
+    })?
+    .transform_data(|p| {
+        p.map_subqueries(|q| match q {
+            LogicalPlan::Subquery(mut s) => {
+                let read = scoped(s.subquery.as_ref().clone(), zone)?; // (its inputs shared: a clone is shallow)
+                Ok(read.update_data(|p| {
+                    s.subquery = Arc::new(p);
+                    LogicalPlan::Subquery(s)
+                }))
+            }
+            q => Ok(Transformed::no(q)),
+        })
+    })?
+    .transform_data(|p| {
+        let schema = datafusion::logical_expr::utils::merge_schema(&p.inputs());
+        let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&p);
+        p.map_expressions(|e| {
+            let name = names.save(&e);
+            let e = e.transform_up(|e| read_in_zone(e, &schema, zone))?;
+            Ok(e.update_data(|e| name.restore(e)))
+        })
+    })
+    // (a node whose casts or inputs changed takes its schema again: `spark_timestamp` may be NULL where the cast wasn't)
+    .and_then(|t| match t.transformed {
+        true => t.map_data(reschema),
+        false => Ok(t),
+    })
+}
+
+/// `p` with its schema taken again from its expressions and inputs (`LogicalPlan::recompute_schema`; a UNION's and a
+/// VALUES' too, which that keeps as they were): a column that may now be NULL says so.
+fn reschema(p: LogicalPlan) -> Result<LogicalPlan> {
+    use datafusion::logical_expr::{ExprSchemable, Union, Values};
+    Ok(match p {
+        LogicalPlan::Union(u) => LogicalPlan::Union(Union::try_new(u.inputs)?),
+        LogicalPlan::Values(Values { schema, values }) => {
+            let empty = datafusion::common::DFSchema::empty();
+            let fields = schema.iter().enumerate().map(|(i, (q, f))| {
+                let nullable = f.is_nullable() || values.iter().any(|row| row.get(i).is_none_or(|e| e.nullable(&empty).unwrap_or(true)));
+                (q.cloned(), Arc::new(f.as_ref().clone().with_nullable(nullable)))
+            });
+            let schema = datafusion::common::DFSchema::new_with_metadata(fields.collect(), schema.metadata().clone())?;
+            LogicalPlan::Values(Values { schema: Arc::new(schema), values })
+        }
+        p => p.recompute_schema()?,
+    })
+}
+
+/// `e`, a cast to a TIMESTAMP of text or a date, as `spark_timestamp(x, zone)`: the zone its value is marked with, else
+/// `zone`, the query's.
+fn read_in_zone(e: Expr, schema: &datafusion::common::DFSchema, zone: Option<&str>) -> Result<datafusion::common::tree_node::Transformed<Expr>> {
     use datafusion::common::tree_node::Transformed;
     use datafusion::logical_expr::ExprSchemable;
     let Expr::Cast(c) = &e else { return Ok(Transformed::no(e)) };
     let to = c.field.data_type();
     let DataType::Timestamp(..) = to else { return Ok(Transformed::no(e)) };
     let Ok((_, field)) = c.expr.to_field(schema) else { return Ok(Transformed::no(e)) }; // (a type it can't tell here: as it is)
-    let Some(z) = field.metadata().get(crate::casts::ZONE_MARK) else { return Ok(Transformed::no(e)) };
+    let Some(z) = field.metadata().get(crate::casts::ZONE_MARK).map(String::as_str).or(zone) else { return Ok(Transformed::no(e)) };
     let want = match field.data_type() {
         DataType::Date32 | DataType::Date64 => DataType::Date32,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => DataType::Utf8,
@@ -515,7 +616,7 @@ fn read_in_zone(e: Expr, schema: &datafusion::common::DFSchema) -> Result<datafu
         false => cast((*c.expr).clone(), want),
     };
     let f = Arc::new(ScalarUDF::new_from_impl(SparkZone::new("spark_timestamp", Way::Cast)));
-    let read = Expr::ScalarFunction(ScalarFunction::new_udf(f, vec![x, Expr::Literal(ScalarValue::from(z.as_str()), None)]));
+    let read = Expr::ScalarFunction(ScalarFunction::new_udf(f, vec![x, Expr::Literal(ScalarValue::from(z), None)]));
     Ok(Transformed::yes(match *to == DataType::Timestamp(TimeUnit::Microsecond, None) {
         true => read,
         false => cast(read, to.clone()),

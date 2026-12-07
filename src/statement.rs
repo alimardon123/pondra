@@ -272,7 +272,7 @@ pub(crate) fn in_its_language(language: &str, req: &mut crate::routines::Request
 /// in that one, as each would be sent on its own; one that lets the session's own go, in the node's (`set::node_language`).
 /// A text the language's grammar refuses is refused in its words (42601). Pondra's own statements are read as written in
 /// every language (`pondra_s_own`). None: Pondra's SQL throughout, or the cluster's own call (`auth::operator`), which is.
-/// Not a routine's or a task's body, kept as Pondra's SQL: those run as they are (`routines::one`).
+/// A routine's or a task's body is read too (`carried`), and stored as Pondra's SQL: one body of several statements is refused.
 pub(crate) fn in_language(name: &str, sql: &str) -> Result<Option<String>> {
     in_language_at(name, sql, None)
 }
@@ -298,14 +298,24 @@ pub(crate) fn in_language_at(name: &str, sql: &str, zone: Option<&str>) -> Resul
                 };
             }
             // (what it carries, in the session's language: DECLARE's query, PREPARE's statement, COPY's query, a
-            // variable's value, so a cursor's or a prepared query's answer is the one the query sent alone gives, 11-13 audit H1)
-            let carried = language.zip(carried(one)).map(|(l, (from, to, value))| read_carried(l, &one[from..to], value, zone).map(|c| (from, to, c)));
-            match carried.transpose()? {
-                Some((from, to, c)) if c != one[from..to] => {
-                    read = true;
-                    out.push(format!("{}{c}{}", &one[..from], &one[to..]));
-                }
-                _ => out.push(one.to_string()),
+            // variable's value, a routine's or a task's body, so a cursor's or a prepared query's answer is the one the query
+            // sent alone gives, 11-13 audit H1)
+            let Some(l) = language else {
+                out.push(one.to_string());
+                continue;
+            };
+            match carried(one) {
+                Some(parts) => match read_parts(l, one, &parts, zone)? {
+                    Some(text) => {
+                        read = true;
+                        out.push(text);
+                    }
+                    None => out.push(one.to_string()),
+                },
+                // (a routine or a task whose body can't be placed: as written when it is no valid statement, so its own
+                // message stands when it runs; refused otherwise, as its body can't be read as the language's)
+                None if crate::routines::statement(one).is_none_or(|s| matches!(s, crate::write::Stmt::Invalid(..))) => out.push(one.to_string()),
+                None => return Err(crate::codes::coded("0A000", format!("{about}: this body can't be told apart from the rest of the statement: write it in Pondra's SQL (SET language = 'pondra')", about = l.about))),
             }
             continue;
         }
@@ -323,10 +333,24 @@ pub(crate) fn in_language_at(name: &str, sql: &str, zone: Option<&str>) -> Resul
     Ok(read.then(|| out.join(";\n")))
 }
 
-/// Where the statement or value one of Pondra's own statements carries stands in it (`from..to`), and whether it is a
-/// value: `DECLARE c [options] CURSOR [WITH[OUT] HOLD] FOR query`, `PREPARE p [(types)] AS statement`, `COPY (query) TO …`,
-/// and a variable's value (`$v = …`, `SET [VARIABLE] $v = …`, `DECLARE $v [type] = …`).
-fn carried(one: &str) -> Option<(usize, usize, bool)> {
+/// A part of a statement's text that is SQL in the session's language: where it stands (its first token's start to its
+/// last token's end, no space around), whether it is an expression or statements, and whether it stands inside a '…'
+/// string (its quotes doubled).
+pub(crate) struct Carried {
+    pub(crate) span: std::ops::Range<usize>,
+    pub(crate) expression: bool,
+    pub(crate) quoted: bool,
+}
+
+/// The parts of one of Pondra's own statements that are SQL in the session's language (`in_language_at` reads them):
+/// `DECLARE c [options] CURSOR [WITH[OUT] HOLD] FOR query`, `PREPARE p [(types)] AS statement`, `COPY (query) TO …`, and
+/// a variable's value (`$v = …`, `SET [VARIABLE] $v = …`, `DECLARE $v [type] = …`), each as statements or an expression
+/// as the statement has it; a routine's or a task's body (`routines::carried`). `Some(vec![])`: none to read; None: a
+/// routine or a task whose body can't be placed.
+fn carried(one: &str) -> Option<Vec<Carried>> {
+    if crate::routines::makes_code(one) {
+        return crate::routines::carried(one);
+    }
     use std::sync::LazyLock;
     static DECLARE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?is)^declare\s+(?:"[^"]+"|\w+)\s+(?:\w+\s+)*?cursor\s+(?:with(?:out)?\s+hold\s+)?for\s+"#).expect("a regex"));
     static PREPARE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?is)^prepare\s+(?:"[^"]+"|\w+)\s*(?:\([^)]*\))?\s*as\s+"#).expect("a regex"));
@@ -336,18 +360,17 @@ fn carried(one: &str) -> Option<(usize, usize, bool)> {
     let lead = one.len() - s.len();
     let end = one.trim_end().trim_end_matches(';').trim_end().len();
     let after = |m: regex::Match| lead + m.end();
+    let part = |from: usize, to: usize, expression: bool| (from < to).then_some(Carried { span: from..to, expression, quoted: false }).into_iter().collect::<Vec<_>>();
     if let Some(m) = DECLARE.find(s).or_else(|| PREPARE.find(s)) {
-        return Some((after(m), end, false)).filter(|(from, to, _)| from < to);
+        return Some(part(after(m), end, false));
     }
     if let Some(m) = COPY.find(s) {
-        let close = crate::text::closing(&s[m.end() - 1..])?;
-        return Some((after(m), lead + m.end() - 1 + close, false));
+        let Some(close) = crate::text::closing(&s[m.end() - 1..]) else { return Some(vec![]) };
+        return Some(part(after(m), lead + m.end() - 1 + close, false));
     }
-    VALUE.find(s).map(|m| (after(m), end, true)).filter(|(from, to, _)| from < to)
+    Some(VALUE.find(s).map_or(vec![], |m| part(after(m), end, true)))
 }
 
-/// What one of Pondra's own statements carries (`carried`), read with `l`'s parse and printed as Pondra's SQL: a
-/// statement as it is, a value as the one item of `SELECT value`.
 /// Text in language `l` as Pondra's statements: in `zone` where one is given and `l` reads one.
 fn parse(l: &crate::languages::Language, text: &str, zone: Option<&str>) -> Result<Vec<datafusion::sql::sqlparser::ast::Statement>> {
     match zone.zip(l.zoned) {
@@ -356,15 +379,39 @@ fn parse(l: &crate::languages::Language, text: &str, zone: Option<&str>) -> Resu
     }
 }
 
-fn read_carried(l: &crate::languages::Language, text: &str, value: bool, zone: Option<&str>) -> Result<String> {
+/// One of Pondra's own statements, with the parts it carries (`carried`) read in `l` and spliced in place, last part first
+/// so the places before it stay put. None when nothing changed. A body of several statements is refused (0A000): it
+/// isn't read statement by statement.
+fn read_parts(l: &crate::languages::Language, one: &str, parts: &[Carried], zone: Option<&str>) -> Result<Option<String>> {
+    let mut text = one.to_string();
+    let mut changed = false;
+    for part in parts.iter().rev() {
+        let raw = &one[part.span.clone()];
+        let inner = if part.quoted { raw.replace("''", "'") } else { raw.to_string() };
+        let read = if part.expression {
+            read_carried(l, &inner, zone)?
+        } else {
+            if crate::script::is(&inner) || crate::routines::split(&inner).len() > 1 {
+                return Err(crate::codes::coded("0A000", format!("{a}: a body of several statements (BEGIN … END, IF, a loop) isn't read as {a}: write it in Pondra's SQL (SET language = 'pondra')", a = l.about)));
+            }
+            in_language_at(l.name, &inner, zone)?.unwrap_or_else(|| inner.clone())
+        };
+        let read = if part.quoted { read.replace('\'', "''") } else { read };
+        if read != raw {
+            text.replace_range(part.span.clone(), &read);
+            changed = true;
+        }
+    }
+    Ok(changed.then_some(text))
+}
+
+/// A value (`carried`, an expression) read with `l`'s parse, printed as Pondra's SQL: the one item of `SELECT value`.
+fn read_carried(l: &crate::languages::Language, text: &str, zone: Option<&str>) -> Result<String> {
     use datafusion::sql::sqlparser::ast::{SelectItem, SetExpr, Statement};
     let refused = |e: anyhow::Error| match e.downcast_ref::<datafusion::sql::sqlparser::parser::ParserError>() {
         Some(_) => crate::codes::coded("42601", format!("{e:#}")),
         None => e,
     };
-    if !value {
-        return parse(l, text, zone).map(|stmts| stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n")).map_err(refused);
-    }
     let stmts = parse(l, &format!("SELECT {text}"), zone).map_err(refused)?;
     let item = match &stmts[..] {
         [Statement::Query(q)] => match q.body.as_ref() {
@@ -387,7 +434,8 @@ pub(crate) fn as_pondra(sql: &str) -> Result<Cow<'_, str>> {
 
 /// Pondra's own statements, read as written whatever language a session's SQL is in: a session's (SET, SHOW, RESET,
 /// PREPARE, DISCARD, USE, …, a `$variable`'s), a transaction's, a cursor's (DECLARE … CURSOR, FETCH, MOVE, CLOSE),
-/// CHECKPOINT, and the statements section's (`statements::claims`: COPY, ATTACH, CREATE SEQUENCE, …).
+/// CHECKPOINT, and the statements section's (`statements::claims`: COPY, ATTACH, CREATE SEQUENCE, …). What such a statement
+/// carries is read in the session's language all the same (`carried`); the words stay as written.
 pub(crate) fn pondra_s_own(one: &str) -> bool {
     crate::set::is(one) || crate::text::head(one).eq_ignore_ascii_case("show") || crate::text::control(one).is_some() || crate::vars::change(one).is_some()
         || crate::rerun::refresh_of(one).is_some() || crate::cursors::of(one).is_some() || crate::write::checkpoint(one) || crate::statements::claims(one)
@@ -973,6 +1021,52 @@ mod tests {
         let refused = in_language("spark", "FROM t SELECT a").unwrap_err();
         assert_eq!(crate::codes::of(&refused), "42601", "{refused:#}");
         assert!(format!("{refused:#}").starts_with("Spark SQL: "), "{refused:#}");
+    }
+
+    /// A routine's or a task's body is read in the session's language and stored as Pondra's SQL: each translated text is
+    /// a statement `routines::statement` reads (not refused), and a body it can't read is refused or left as it is.
+    #[test]
+    fn a_routines_and_a_tasks_body_is_read_in_its_language() {
+        let read = |sql: &str| in_language("spark", sql).unwrap();
+        let reads = |sql: &str| matches!(crate::routines::statement(sql), Some(s) if !matches!(s, crate::write::Stmt::Invalid(..)));
+        let f = read("CREATE FUNCTION f(x INT) RETURNS DOUBLE RETURN x / 2").expect("read");
+        assert_eq!(f, "CREATE FUNCTION f(x INT) RETURNS DOUBLE RETURN spark_divide(x, 2)");
+        assert!(reads(&f));
+        let f = read("CREATE OR REPLACE FUNCTION f(x INT) RETURNS BIGINT RETURN x DIV 2 IMMUTABLE").expect("read");
+        assert!(f.starts_with("CREATE OR REPLACE FUNCTION f(x INT) RETURNS BIGINT RETURN CAST(pondra_truncate(") && f.ends_with(") AS BIGINT) IMMUTABLE"), "{f}");
+        assert!(reads(&f));
+        let g = read("CREATE FUNCTION g(x INT) RETURNS TABLE (d BIGINT) AS $$ SELECT x DIV 2 AS d $$").expect("read");
+        assert!(g.starts_with("CREATE FUNCTION g(x INT) RETURNS TABLE (d BIGINT) AS $$ SELECT CAST(pondra_truncate(") && g.ends_with(" AS d $$"), "{g}");
+        assert!(reads(&g));
+        // (a quoted body: its quotes doubled, read, and doubled again)
+        let h = read("CREATE FUNCTION h(x INT) RETURNS STRING AS 'SELECT ''a'' || CAST(x DIV 2 AS STRING) AS s'").expect("read");
+        assert!(h.starts_with("CREATE FUNCTION h(x INT) RETURNS STRING AS 'SELECT ''a'' || CAST(") && h.ends_with(" AS STRING) AS s'") && h.contains("pondra_truncate"), "{h}");
+        assert!(reads(&h));
+        // (Python's body is its own: as written)
+        assert_eq!(read("CREATE FUNCTION p(x INT) RETURNS INT LANGUAGE python AS $$ return x // 2 $$"), None);
+        assert_eq!(read("CREATE FUNCTION p2(x INT) RETURNS INT AS $$ return x // 2 $$ LANGUAGE python"), None);
+        let t = read("CREATE TEMP FUNCTION t(x INT) AS x DIV 2").expect("read");
+        assert!(t.starts_with("CREATE TEMP FUNCTION t(x INT) AS CAST(pondra_truncate(") && t.ends_with(") AS BIGINT)"), "{t}");
+        assert!(matches!(crate::routines::statement(&t), Some(crate::write::Stmt::TempRoutine(..))));
+        let tt = read("CREATE FUNCTION tt(x INT) AS TABLE SELECT x DIV 2 AS d").expect("read");
+        assert!(tt.starts_with("CREATE FUNCTION tt(x INT) AS TABLE SELECT CAST(pondra_truncate(") && reads(&tt), "{tt}");
+        let q = read("CREATE PROCEDURE q() AS INSERT INTO t SELECT a DIV 2 FROM s").expect("read");
+        assert!(q.starts_with("CREATE PROCEDURE q() AS INSERT INTO t SELECT CAST(pondra_truncate(") && reads(&q), "{q}");
+        // (a body of several statements is refused, naming the language)
+        for sql in ["CREATE PROCEDURE q() AS BEGIN INSERT INTO t VALUES (1); END", "CREATE PROCEDURE q() AS IF 1 = 1 THEN INSERT INTO t VALUES (1); END IF"] {
+            let refused = in_language("spark", sql).unwrap_err();
+            assert_eq!(crate::codes::of(&refused), "0A000", "{sql}");
+            assert!(format!("{refused:#}").contains("Spark SQL"), "{refused:#}");
+        }
+        // (a task: its WHEN and its statement read, its head as written; a statement Pondra's own is kept as it is)
+        let k = read("CREATE TASK k SCHEDULE '1 hour' WHEN (SELECT count(*) FROM s) / 2 > 0 AS INSERT INTO t SELECT a DIV 2 FROM s").expect("read");
+        assert!(k.starts_with("CREATE TASK k SCHEDULE '1 hour' WHEN ") && k.contains(" > 0 AS INSERT INTO t SELECT CAST(pondra_truncate(") && reads(&k), "{k}");
+        let k3 = read("CREATE TASK k3 SCHEDULE '1 hour' WITH (retries = 2) AS INSERT INTO t SELECT a DIV 2 FROM s").expect("read");
+        assert!(k3.starts_with("CREATE TASK k3 SCHEDULE '1 hour' WITH (retries = 2) AS INSERT INTO t SELECT CAST(pondra_truncate(") && reads(&k3), "{k3}");
+        assert_eq!(read("CREATE TASK k2 AFTER k AS REFRESH MATERIALIZED VIEW m"), None);
+        assert_eq!(in_language("pondra", "CREATE FUNCTION f(x INT) RETURNS DOUBLE RETURN x / 2").unwrap(), None, "Pondra's own: as written");
+        // (a parameter named `cost` stays in the body; COST after it is an option)
+        assert_eq!(read("CREATE FUNCTION c(cost INT) RETURNS DOUBLE RETURN cost / 2 COST 10").as_deref(), Some("CREATE FUNCTION c(cost INT) RETURNS DOUBLE RETURN spark_divide(cost, 2) COST 10"));
     }
 
     /// A statement refused by its words is that refusal at a read-only door (0A000, in the entry's words), not 25006; a

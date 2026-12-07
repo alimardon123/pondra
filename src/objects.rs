@@ -130,7 +130,7 @@ pub static PARTS: &[Part] = &[
     Part { name: "column", inside: &["table", "view", "materialized view", "external table"], about: "a named, typed field of every row", also: &["field", "attribute"] },
     Part { name: "key", inside: &["table", "view", "materialized view"], about: "PRIMARY KEY or UNIQUE: the columns that name a row", also: &["primary key", "identifier"] },
     Part { name: "link", inside: &["table", "view", "materialized view"], about: "FOREIGN KEY … NOT ENFORCED: a fact that one table's rows name another's", also: &["foreign key", "relationship", "reference"] },
-    Part { name: "check", inside: &["table", "materialized view"], about: "CHECK: a condition every row must hold (its write fails, or a view's ON VIOLATION DROP ROW leaves the row out); a view's EXPECT: one its rows should hold (kept and counted)", also: &["constraint", "expectation", "data quality check", "assertion"] },
+    Part { name: "check", inside: &["table", "materialized view"], about: "CHECK: a condition every row must hold (its write fails, or with ON VIOLATION DROP ROW the row is left out, kept in pondra.rejects); EXPECT: one its rows should hold (kept and counted in pondra.checks)", also: &["constraint", "expectation", "data quality check", "assertion"] },
     Part { name: "parameter", inside: &["function", "macro", "table function", "procedure"], about: "an argument a routine takes, with its type and default", also: &["argument"] },
     Part { name: "label", inside: &["type"], about: "one value an enum type allows", also: &["enum value"] },
     Part { name: "measure", inside: &["view"], about: "an aggregate a view keeps, worked out at each query's own grain: MEASURE(m)", also: &["metric", "KPI", "semantic model", "calculated measure"] },
@@ -716,6 +716,7 @@ pub(crate) fn table_sql(name: &str, m: &TableMeta) -> String {
         parts.push(format!("PRIMARY KEY ({})", list_sql(&m.key)));
     }
     parts.extend(m.checks.iter().map(|(n, c)| format!("CONSTRAINT {} CHECK ({c})", ident(n))));
+    parts.extend(m.expect.iter().map(|e| format!("CONSTRAINT {} {}", ident(&e.name), expect_sql(e)))); // (EXPECT (…), CHECK (…) ON VIOLATION DROP ROW)
     parts.extend(m.constraints.iter().map(|c| c.sql(&ident)));
     let mut s = format!("CREATE TABLE {name} (\n  {}\n)", parts.join(",\n  "));
     if let Some(p) = &m.partition {
@@ -1215,8 +1216,7 @@ async fn or_alter(lake: &Lake, name: &str, sql: &str, scope: &Scope, alter: &Alt
         let had = old.col(c);
         ensure!(not_null.contains(c) == had.is_some_and(|h| h.not_null) && defaults.get(c) == had.and_then(|h| h.default.as_ref()), "{table}.{c}: NOT NULL and DEFAULT of a column there can't change yet");
     }
-    let checks: Vec<(String, String)> = serde_json::from_value(s["checks"].clone()).unwrap_or_default();
-    ensure!(checks == old.checks, "{table}'s CHECK constraints can't change yet");
+    ensure!(old.same_checks(&s), "{table}'s CHECK and EXPECT constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT");
     let constraints: Vec<crate::constraints::Constraint> = serde_json::from_value(s["constraints"].clone()).unwrap_or_default();
     ensure!(constraints == old.constraints, "{table}'s UNIQUE, PRIMARY KEY and FOREIGN KEY constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT");
     let enums: BTreeMap<String, crate::table_record::Enum> = serde_json::from_value(s["enums"].clone()).unwrap_or_default();

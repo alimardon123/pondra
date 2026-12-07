@@ -1353,6 +1353,59 @@ mod tests {
         Ok(())
     }
 
+    /// In a Spark session's zone every cast type coercion makes of a date or text to a TIMESTAMP reads it there, whatever
+    /// makes it (12-07 audit H4): `coalesce`, `CASE`, `greatest`, `IS NOT DISTINCT FROM`, a UNION's column, beside the
+    /// comparisons and `IN` the turn marks. A query's zone is what it names (pondra.spark collects `WHERE spark_zoned(TRUE,
+    /// zone)` around a frame) or the query around it names; Pondra's statement around a Spark view reads as it did. Los
+    /// Angeles's 2024-01-01 and 2024-01-02 midnights are 08:00 UTC. A comparison with a literal keeps it one.
+    #[tokio::test]
+    async fn every_cast_of_a_date_or_text_to_a_timestamp_reads_the_zone() -> anyhow::Result<()> {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        ctx.add_analyzer_rule(std::sync::Arc::new(super::super::zones::Zoned));
+        ctx.sql("CREATE TABLE t AS SELECT * FROM (VALUES (1, TIMESTAMP '2024-01-02 08:00:00'), (2, TIMESTAMP '2024-01-02 00:00:00')) AS v(id, ts)").await?.collect().await?;
+        ctx.sql("CREATE TABLE dates AS SELECT * FROM (VALUES (DATE '2024-01-02', '2024-01-02 00:00:00')) AS v(d, s)").await?.collect().await?;
+        let la = "America/Los_Angeles";
+        // (as pondra.spark collects spark.sql's query in its zone: a CTE of it, and the mark)
+        let spark = |sql: &str, zone: Option<&str>| match zone {
+            Some(z) => {
+                let read = crate::sparksql::statements_in(sql, z).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+                format!("WITH q AS ({read}) SELECT * FROM q WHERE spark_zoned(TRUE, '{z}')")
+            }
+            None => crate::sparksql::statements(sql).unwrap().iter().map(|s| s.to_string()).collect::<String>(),
+        };
+        for (sql, in_la, in_utc) in [
+            ("SELECT coalesce(CAST(NULL AS TIMESTAMP), DATE '2024-01-01') AS x", "2024-01-01T08:00:00", "2024-01-01T00:00:00"),
+            ("SELECT min(id) AS x FROM t, dates WHERE t.ts IS NOT DISTINCT FROM dates.s", "1", "2"),
+            ("SELECT CASE WHEN id = 1 THEN d ELSE ts END AS x FROM t, dates WHERE id = 1", "2024-01-02T08:00:00", "2024-01-02T00:00:00"),
+            ("SELECT greatest(d, TIMESTAMP '2000-01-01 00:00:00') AS x FROM dates", "2024-01-02T08:00:00", "2024-01-02T00:00:00"),
+            ("SELECT max(x) AS x FROM (SELECT ts AS x FROM t WHERE id = 2 UNION ALL SELECT d FROM dates)", "2024-01-02T08:00:00", "2024-01-02T00:00:00"),
+            ("SELECT min(id) AS x FROM t JOIN dates ON t.ts IS NOT DISTINCT FROM dates.d", "1", "2"),
+            ("SELECT min(id) AS x FROM t WHERE ts IS NOT DISTINCT FROM DATE '2024-01-02'", "1", "2"),
+            ("SELECT min(id) AS x FROM t JOIN dates ON coalesce(dates.d, t.ts) = t.ts", "1", "2"),
+        ] {
+            for (zone, want) in [(Some(la), in_la), (None, in_utc)] {
+                let read = spark(sql, zone);
+                assert_eq!(text_of(&ctx, &read).await?, want, "{sql} in {zone:?}: {read}");
+            }
+        }
+        // (a Spark view in Pondra's statement: the view's casts in its zone, the statement's own as they were)
+        let view = spark("SELECT coalesce(CAST(NULL AS TIMESTAMP), DATE '2024-01-01') AS x", Some(la));
+        let both = format!("SELECT arrow_cast(coalesce(CAST(NULL AS TIMESTAMP), DATE '2024-01-01'), 'Utf8') || ' ' || arrow_cast(v.x, 'Utf8') FROM ({view}) AS v");
+        assert_eq!(text_of(&ctx, &both).await?, "2024-01-01T00:00:00 2024-01-01T08:00:00");
+        // (a literal compared stays a literal, which a scan's filter takes)
+        let plan = ctx.sql(&format!("EXPLAIN {}", spark("SELECT min(id) FROM t WHERE ts IS NOT DISTINCT FROM DATE '2024-01-02'", Some(la)))).await?.collect().await?;
+        let mut physical = String::new();
+        for b in &plan {
+            use datafusion::arrow::array::AsArray;
+            let (kinds, plans) = (b.column(0).as_string::<i32>(), b.column(1).as_string::<i32>());
+            for r in (0..b.num_rows()).filter(|&r| kinds.value(r).starts_with("physical_plan")) {
+                physical.push_str(plans.value(r));
+            }
+        }
+        assert!(!physical.is_empty() && !physical.contains("spark_"), "no zone's call left to run: {physical}");
+        Ok(())
+    }
+
     /// `spark_sql_text` reads a Spark statement as Pondra's SQL text in the zone where one is given, so a write's TIMESTAMP
     /// text reads there as its queries do; Pondra's own statements are as written; a zone that isn't one is 22023.
     #[tokio::test]

@@ -29,6 +29,12 @@ pub fn object(n: &ast::ObjectName) -> String {
 /// A name as SQL resolves it (`S` is `s`, `"S"` is `S`), as `nextval('…')`, `ALTER` and `DROP TYPE` give it.
 pub fn object_of(name: &str) -> String { parts(name).join(".") }
 
+/// The table a staged name (`sys::staged`: a replace's `t$new-…`, a transaction's CREATE TABLE … AS) is for, if the name is one.
+pub fn staged_for(name: &str) -> Option<&str> {
+    let (table, h) = name.rsplit_once("$new-")?;
+    (h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit())).then_some(table)
+}
+
 /// A name's parts as SQL reads them, written as text: a quoted part as written (`"My.s"` is one part, `"a""b"` is `a"b`),
 /// an unquoted one in lower case, split at dots and spaces. The one splitter of a name in text. (An unquoted part is
 /// anything but those: `my-db`, as Pondra's names after a statement's head take it, `path::NAME`.)
