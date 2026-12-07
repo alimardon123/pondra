@@ -425,6 +425,7 @@ must say `NOT ENFORCED`, since nothing checks a reference yet. A renamed column 
 constraints; a dropped one takes them with it.
 
 ```sql
+CREATE TABLE teams (id BIGINT PRIMARY KEY);
 CREATE TABLE members (id BIGINT, email VARCHAR UNIQUE, team BIGINT REFERENCES teams (id) NOT ENFORCED);
 ALTER TABLE members ADD CONSTRAINT one_handle UNIQUE (team, id);
 ```

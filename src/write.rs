@@ -777,13 +777,27 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     // leave out a row (step 9 Q1a), which the parser doesn't take: carried on the parsed statement (`rules::create::carry`)
     use crate::rules::create::Listed;
     match crate::rules::create::listed(sql) {
-        Ok(Some(Listed::Text(rest, expect))) => {
+        Ok(Some(Listed::Text(rest, expect, links))) => {
             return Some(match parse(&rest) {
                 Some(Stmt::Create(mut c)) => {
-                    crate::rules::create::carry(&mut c, &expect);
+                    crate::rules::create::carry(&mut c, &expect, &links);
                     Stmt::Create(c)
                 }
-                Some(other) if expect.is_empty() => other, // (ALTER TABLE … ADD CHECK (…) ON VIOLATION FAIL: a plain CHECK)
+                // (ALTER TABLE … ADD … FOREIGN KEY … ON VIOLATION …: the one constraint the change adds, told what it does)
+                Some(Stmt::Ddl(mut d)) if expect.is_empty() && links.len() == 1 => {
+                    let one = match d.as_mut_slice() {
+                        [Ddl::Constraint { change: crate::constraints::Change::Add(k, _), .. }] if k.kind == crate::constraints::Kind::ForeignKey => {
+                            k.on = Some(links[0].1);
+                            true
+                        }
+                        _ => false,
+                    };
+                    match one {
+                        true => Stmt::Ddl(d),
+                        false => Stmt::Invalid("ALTER TABLE t ADD … ON VIOLATION …: a FOREIGN KEY said NOT ENFORCED".into()),
+                    }
+                }
+                Some(other) if expect.is_empty() && links.is_empty() => other, // (ALTER TABLE … ADD CHECK (…) ON VIOLATION FAIL: a plain CHECK)
                 Some(refused @ (Stmt::Invalid(_) | Stmt::Refused(..))) => refused,
                 _ => Stmt::Invalid("a table's EXPECT (…) and CHECK (…) ON VIOLATION DROP ROW are written in its CREATE TABLE t (…) list, or added by ALTER TABLE t ADD".into()), // (never dropped unread)
             });
@@ -942,7 +956,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             }
             [op @ (ast::AlterTableOperation::AddConstraint { .. } | ast::AlterTableOperation::DropConstraint { .. })] => match crate::constraints::change(op, &object(&a.name)) {
                 Some(Ok(change)) => Stmt::Ddl(vec![Ddl::Constraint { table: object(&a.name), change }]),
-                Some(Err(e)) => Stmt::Invalid(format!("{e:#}")),
+                Some(Err(e)) => Stmt::of_error(&e, format!("{e:#}")),
                 None => return None,
             },
             // (a list that says what the table means: its label, synonyms, … (`about.rs`), beside its options)
@@ -1150,6 +1164,9 @@ async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &cr
     if !d.expect.is_empty() && !c.temporary {
         // (asked here too: a leader from before would take the definition without them, and its writes past them)
         crate::format::require(from, crate::rules::whole::format(&d.expect), "a table's EXPECT or ON VIOLATION DROP ROW checks").await?;
+    }
+    if !c.temporary && d.constraints.iter().any(|k| k.on.is_some()) {
+        crate::constraints::links_format(from).await?; // (asked here too: a leader from before would keep them unchecked)
     }
     if d.keyed() && !columns.iter().any(|(c, _)| c == "_deleted") {
         columns.push(("_deleted".into(), "Boolean".into())); // (so DELETE works; writes leave it out)

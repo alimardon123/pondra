@@ -151,7 +151,7 @@ fn fact(k: &TableConstraint, view: &str) -> Result<Constraint> {
     };
     ensure!(informal, "{k} on a view: its rows are its sources', so nothing can check them: write {k} NOT ENFORCED");
     let short = view.rsplit('.').next().unwrap_or(view); // (default names: `{view}_pkey`, …)
-    crate::constraints::of(k, short)?.ok_or_else(|| anyhow!("{k}: a view takes PRIMARY KEY, UNIQUE and FOREIGN KEY, said NOT ENFORCED"))
+    crate::constraints::of(k, short, None)?.ok_or_else(|| anyhow!("{k}: a view takes PRIMARY KEY, UNIQUE and FOREIGN KEY, said NOT ENFORCED"))
 }
 
 /// The statement the rest of the list made, with the facts in its view's definition.

@@ -21982,7 +21982,7 @@ def constraints():
     rows = lambda t, port=ports[0]: [list(r.values()) for r in q(f"SELECT * FROM {t} ORDER BY 1", port)]
     checks, info = {}, {}
     # An append table with a UNIQUE column: every way of writing it
-    q("CREATE TABLE users (id INT, email TEXT UNIQUE, name TEXT)")
+    q("CREATE TABLE users (id INT PRIMARY KEY NOT ENFORCED, email TEXT UNIQUE, name TEXT)")
     q("INSERT INTO users VALUES (1, 'a@x', 'Ann'), (2, 'b@x', 'Bo'), (3, NULL, 'Cy'), (4, NULL, 'Di')")
     refused = [err(x) for x in ("INSERT INTO users VALUES (5, 'a@x', 'Ann again')", "INSERT INTO users VALUES (5, 'c@x', 'C'), (6, 'c@x', 'C again')",
                                 "INSERT INTO users SELECT id + 10, email, name FROM users WHERE id = 2", "UPDATE users SET email = 'a@x' WHERE id = 2",
@@ -22051,7 +22051,7 @@ def constraints():
     checks["the loading doors take a table's rows, checked: an append on every node and COPY FROM STDIN add a new id and email (the rows are there); the same email again is refused by name (23505)"] = \
         all(a[0] == 200 for a in appended) and copied is None and copy_dup == "23505" and \
         all(d[1] == "23505" for d in appended_dup) and new_ids == [700, 701, 702]
-    # NOT ENFORCED: facts, never checked; a reference must say so
+    # NOT ENFORCED: facts; a reference must say so, and is counted (its rows kept)
     q("CREATE TABLE orders (id INT PRIMARY KEY NOT ENFORCED, user_id INT REFERENCES users (id) NOT ENFORCED, code TEXT UNIQUE NOT ENFORCED)")
     q("INSERT INTO orders VALUES (1, 1, 'x'), (1, 99, 'x')")
     facts = rows("orders")
@@ -22063,7 +22063,7 @@ def constraints():
     no.append(err("CREATE TABLE bad9 (a INT, ts TIMESTAMP) WITH (order_by = 'ts')", ports[2]))  # (the leader's refusal, through a follower)
     q("CREATE TEMP TABLE fine (a INT UNIQUE NOT ENFORCED)", hh=temp)
     info["facts"] = [facts, no]
-    checks["NOT ENFORCED keeps a fact and checks nothing (a PRIMARY KEY makes no key); refused, each with its SQLSTATE: a reference, NULLS NOT DISTINCT, DEFERRABLE and a temporary table's UNIQUE (0A000), two keys (42P16, as Postgres: two columns' keys too), a missing column (42703), and the leader's refusal through a follower (42P16)"] = \
+    checks["NOT ENFORCED keeps a fact (a PRIMARY KEY makes no key, a reference counts and keeps its rows); refused, each with its SQLSTATE: a reference, NULLS NOT DISTINCT, DEFERRABLE and a temporary table's UNIQUE (0A000), two keys (42P16, as Postgres: two columns' keys too), a missing column (42703), and the leader's refusal through a follower (42P16)"] = \
         facts == [[1, 1, "x"], [1, 99, "x"]] and all(no[i][:2] == (501, "0A000") for i in (0, 1, 2, 7)) and \
         all(no[i][:2] == (400, "42P16") for i in (3, 5, 6, 8)) and no[4][:2] == (404, "42703")
     # ALTER TABLE … ADD | DROP CONSTRAINT
@@ -22127,7 +22127,7 @@ def constraints():
     checks["information_schema and pg_catalog list them (enforced YES/NO, contype, pg_get_constraintdef, the UNIQUE's index)"] = \
         ["accounts", "one_handle", "UNIQUE", "YES"] in tc and ["orders", "orders_code_key", "UNIQUE", "NO"] in tc and ["orders", "orders_user_id_fkey", "FOREIGN KEY", "NO"] in tc and \
         ["orders_pkey", "p", "PRIMARY KEY (id) NOT ENFORCED"] in pc and ["orders_user_id_fkey", "f", "FOREIGN KEY (user_id) REFERENCES users(id) NOT ENFORCED"] in pc and \
-        ["one_handle", "CREATE UNIQUE INDEX one_handle ON public.accounts USING btree (handle)"] in ix and ["orders_user_id_fkey", None] in rc
+        ["one_handle", "CREATE UNIQUE INDEX one_handle ON public.accounts USING btree (handle)"] in ix and ["orders_user_id_fkey", "users_pkey"] in rc
     for n in nodes:
         n.kill()
     ok = all(checks.values())

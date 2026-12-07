@@ -253,7 +253,8 @@ pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Chang
             Some(n) => Change::AddCheck(crate::text::ident(n), k.expr.to_string()),
             None => Change::AddRule(crate::rules::Expect { name: String::new(), check: k.expr.to_string(), on: crate::rules::OnViolation::Fail, id: String::new() }), // (named by its leader, past the names taken)
         }),
-        ast::AlterTableOperation::AddConstraint { constraint, .. } => match of(constraint, table) {
+        // (a FOREIGN KEY added here is a link, Keep unless `write::parse` gives its ON VIOLATION)
+        ast::AlterTableOperation::AddConstraint { constraint, .. } => match of(constraint, table, Some(&[])) {
             Ok(Some(c)) => Ok(Change::Add(c, false)),
             Ok(None) => Err(anyhow::anyhow!("ALTER TABLE … ADD {constraint}: tables take PRIMARY KEY, UNIQUE, CHECK, and FOREIGN KEY said NOT ENFORCED")),
             Err(e) => Err(e),
@@ -446,6 +447,12 @@ fn taken(m: &TableMeta, n: &str) -> bool {
 /// (`rules::check_name`), as the `AddCheck` every leader reads, one from before step 9 too. A name taken meanwhile is the
 /// leader's to refuse (`apply`); an attached lake's table is named by its own leader.
 pub async fn named_here(lake: &Lake, d: &mut crate::ddl::Ddl) -> Result<()> {
+    // (a link added here asks the format first, as `create_spec` asks for a CREATE's: a leader from before would keep it unchecked)
+    if let crate::ddl::Ddl::Constraint { change: Change::Add(k, _), .. } = &*d {
+        if k.on.is_some() {
+            links_format(lake).await?;
+        }
+    }
     let crate::ddl::Ddl::Constraint { table, change } = d else { return Ok(()) };
     let Change::AddRule(e) = &*change else { return Ok(()) };
     if e.on != crate::rules::OnViolation::Fail || !e.name.is_empty() {

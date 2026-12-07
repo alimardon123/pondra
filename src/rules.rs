@@ -444,7 +444,12 @@ pub fn check_name(object: &str, check: &str, on: OnViolation, taken: &dyn Fn(&st
     let word = if on == OnViolation::Keep { "expect" } else { "check" };
     let column = (read.len() == 1).then(|| read.remove(0));
     let base = [Some(object.to_string()).filter(|o| !o.is_empty()), column, Some(word.to_string())].into_iter().flatten().collect::<Vec<_>>().join("_");
-    (0..).map(|n| if n == 0 { base.clone() } else { format!("{base}{n}") }).find(|c| !taken(c)).unwrap_or(base)
+    free_name(&base, taken)
+}
+
+/// `base`, or the first of `base1`, `base2`, … that `taken` doesn't hold: how Postgres numbers a name it gives on a clash.
+pub fn free_name(base: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    (0u32..).map(|n| if n == 0 { base.to_string() } else { format!("{base}{n}") }).find(|c| !taken(c)).unwrap_or_else(|| base.to_string())
 }
 
 /// Why a check's condition can't be a row's rule, in Postgres's words and codes: an aggregate (42803; a rule over a whole

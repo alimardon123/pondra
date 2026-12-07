@@ -4732,4 +4732,136 @@ mod tests {
         })
         .await
     }
+
+    /// Step 9 T4-2a: a table's FOREIGN KEY said NOT ENFORCED is a link, read from its words: checked on each write (counted, or
+    /// left out with ON VIOLATION DROP ROW), kept with an id that CREATE OR ALTER keeps and SHOW CREATE writes back, and
+    /// refused by name where a temporary table takes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_is_made_checked_and_shown_from_its_words() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let show = |sql: &'static str| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap();
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            let entry = |name: &str| {
+                let (lake, name) = (app.lake.clone(), name.to_string());
+                async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(&name)).await.unwrap().unwrap() }
+            };
+            run("CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT)").await.unwrap();
+            run("INSERT INTO customers VALUES (1, 'a')").await.unwrap();
+            run("CREATE TABLE shops (id INT, CONSTRAINT shops_pkey PRIMARY KEY (id) NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO shops VALUES (1)").await.unwrap();
+            let orders = "CREATE TABLE orders (a BIGINT, customer BIGINT REFERENCES customers NOT ENFORCED, shop INT, CONSTRAINT has_shop FOREIGN KEY (shop) REFERENCES public.shops (id) NOT ENFORCED ON VIOLATION DROP ROW)";
+            run(orders).await.unwrap();
+            assert!(crate::format::of(&app.lake.cat).await.unwrap().format >= crate::format::LINKS, "the lake moved to LINKS");
+            let meta = entry("orders").await;
+            let find = |m: &crate::store::TableMeta, name: &str| m.constraints.iter().find(|c| c.name == name).cloned().unwrap_or_else(|| panic!("{name}"));
+            let (customer, shop) = (find(&meta, "orders_customer_fkey"), find(&meta, "has_shop"));
+            assert_eq!((customer.on, customer.references.clone()), (Some(crate::rules::OnViolation::Keep), Some(("customers".to_string(), vec!["id".to_string()]))));
+            assert_eq!((shop.on, shop.references.clone()), (Some(crate::rules::OnViolation::Drop), Some(("shops".to_string(), vec!["id".to_string()]))));
+            assert!(!customer.id.is_empty() && !shop.id.is_empty() && customer.id != shop.id, "each link is given an id");
+            run("INSERT INTO orders VALUES (1, 1, 1), (2, 9, 1), (3, NULL, 9)").await.unwrap();
+            let (rows, counts, _) = findings(&app, "orders").await;
+            assert_eq!(rows, serde_json::json!([{"a": 1}, {"a": 2}]), "the row whose shop is no shop's is left out; a row with no customer passes");
+            assert_eq!(counts, serde_json::json!([{"expectation": "has_shop", "n": 1}, {"expectation": "orders_customer_fkey", "n": 1}]));
+            let shown = show("SHOW CREATE TABLE orders").await;
+            assert!(shown.contains("CONSTRAINT has_shop FOREIGN KEY (shop) REFERENCES shops(id) NOT ENFORCED ON VIOLATION DROP ROW"), "{shown}");
+            assert_eq!(shown.matches("ON VIOLATION").count(), 1, "{shown}");
+            // (said again the same, the ids stay)
+            run(&orders.replacen("CREATE TABLE", "CREATE OR ALTER TABLE", 1)).await.unwrap();
+            let again = entry("orders").await;
+            assert_eq!((find(&again, "orders_customer_fkey").id, find(&again, "has_shop").id), (customer.id.clone(), shop.id.clone()));
+            run("ALTER TABLE orders ADD CONSTRAINT o_c FOREIGN KEY (customer) REFERENCES customers (id) NOT ENFORCED ON VIOLATION FAIL").await.unwrap();
+            let e = run("INSERT INTO orders VALUES (4, 42, 1)").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            assert!(format!("{e:#}").contains("violates foreign key constraint \"o_c\""), "{e:#}");
+            let shown = show("SHOW CREATE TABLE orders").await;
+            assert!(shown.contains("CONSTRAINT o_c FOREIGN KEY (customer) REFERENCES customers(id) NOT ENFORCED ON VIOLATION FAIL"), "{shown}");
+            // (dropped and added again, it counts from 0: a new id)
+            run("ALTER TABLE orders DROP CONSTRAINT has_shop").await.unwrap();
+            run("ALTER TABLE orders ADD CONSTRAINT has_shop FOREIGN KEY (shop) REFERENCES shops (id) NOT ENFORCED ON VIOLATION DROP ROW").await.unwrap();
+            assert_ne!(find(&entry("orders").await, "has_shop").id, shop.id, "a new id");
+            let temp = in_session(&app, "tmp", "CREATE TEMP TABLE tt (c BIGINT REFERENCES customers (id) NOT ENFORCED ON VIOLATION FAIL)").await.unwrap_err();
+            assert!(format!("{temp:#}").contains("a temporary table's FOREIGN KEY isn't checked"), "{temp:#}");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A link's parent is found by the leader when its table is made: one that isn't there, isn't a table, has no key, has no
+    /// such key or a key of another type is refused with Postgres's SQLSTATE, and nothing is kept for it. One that matches is
+    /// taken (a self-reference too). An ALTER TABLE naming a missing parent leaves the table's constraints as they were.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_links_parent_is_resolved_by_its_leader() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            run("CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT)").await.unwrap();
+            run("CREATE VIEW v AS SELECT 1 AS id").await.unwrap();
+            run("CREATE TABLE plain (id INT, code TEXT UNIQUE NOT ENFORCED)").await.unwrap();
+            for (sql, code) in [
+                ("CREATE TABLE c1 (x INT REFERENCES nowhere NOT ENFORCED)", "42P01"),
+                ("CREATE TABLE c2 (x INT REFERENCES v NOT ENFORCED)", "42809"),
+                ("CREATE TABLE c3 (x INT REFERENCES plain NOT ENFORCED)", "42704"),
+                ("CREATE TABLE c4 (x INT REFERENCES customers (nope) NOT ENFORCED)", "42703"),
+                ("CREATE TABLE c5 (x INT REFERENCES plain (id) NOT ENFORCED)", "42830"),
+                ("CREATE TABLE c6 (x INT, y INT, FOREIGN KEY (x, y) REFERENCES customers (id) NOT ENFORCED)", "42830"),
+                ("CREATE TABLE c7 (x TEXT REFERENCES customers NOT ENFORCED)", "42804"),
+            ] {
+                let e = run(sql).await.unwrap_err();
+                assert_eq!(crate::codes::of(&e), code, "{sql}: {e:#}");
+                let name = sql.split_whitespace().nth(2).unwrap();
+                assert!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().is_none(), "{name} is not made");
+            }
+            for sql in [
+                "CREATE TABLE c8 (x INT REFERENCES customers NOT ENFORCED)",
+                "CREATE TABLE c9 (x TEXT REFERENCES plain (code) NOT ENFORCED)",
+                "CREATE TABLE emp (id INT PRIMARY KEY, boss INT REFERENCES emp NOT ENFORCED)",
+            ] {
+                run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let e = run("ALTER TABLE c8 ADD CONSTRAINT bad FOREIGN KEY (x) REFERENCES nowhere (id) NOT ENFORCED").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
+            let c8 = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("c8")).await.unwrap().unwrap();
+            assert_eq!(c8.constraints.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["c8_x_fkey"]);
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A FOREIGN KEY made before links (a fact: `on` None) said again plainly by CREATE OR ALTER stays a fact; said with ON
+    /// VIOLATION it is refused (0A000), as it would change what the table does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fact_said_again_by_create_or_alter_stays_a_fact() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            run("CREATE TABLE customers (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("CREATE TABLE orders2 (id BIGINT PRIMARY KEY, customer BIGINT REFERENCES customers NOT ENFORCED)").await.unwrap();
+            // (a FOREIGN KEY as a node from before links kept it: its `on` none, its parent as written, no id)
+            let key = crate::store::table_key("orders2");
+            let mut meta = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap();
+            for c in meta.constraints.iter_mut().filter(|c| c.kind == crate::table_record::Kind::ForeignKey) {
+                (c.on, c.references, c.id) = (None, Some(("customers".into(), vec![])), String::new());
+            }
+            app.lake.cat.commit(vec![(key.clone(), crate::store::json(&meta))], &[]).await.unwrap();
+            run("CREATE OR ALTER TABLE orders2 (id BIGINT PRIMARY KEY, customer BIGINT REFERENCES customers NOT ENFORCED)").await.unwrap();
+            let after = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap();
+            assert!(after.constraints.iter().all(|c| c.on.is_none()), "{:?}", after.constraints);
+            let e = run("CREATE OR ALTER TABLE orders2 (id BIGINT PRIMARY KEY, customer BIGINT REFERENCES customers NOT ENFORCED ON VIOLATION FAIL)").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("was made before FOREIGN KEYs were checked"), "{e:#}");
+            marks.abort();
+        })
+        .await
+    }
 }
