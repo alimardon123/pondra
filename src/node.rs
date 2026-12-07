@@ -4666,9 +4666,9 @@ mod tests {
             in_session(&app, "s", "ALTER TABLE t RENAME COLUMN a TO amount").await.unwrap();
             let rules = |m: crate::store::TableMeta| m.expect.iter().map(|e| format!("{} {}", e.name, e.check)).collect::<Vec<_>>();
             let meta = || async { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap() };
-            assert_eq!(rules(meta().await), [r#"small "amount" < 100"#, r#"positive "amount" > 0"#], "renamed with its column (quoted: the name as it is)");
+            assert_eq!(rules(meta().await), ["small amount < 100", "positive amount > 0"], "renamed with its column (bare: as users type it)");
             in_session(&app, "s", "ALTER TABLE t DROP CONSTRAINT small").await.unwrap();
-            assert_eq!(rules(meta().await), [r#"positive "amount" > 0"#]);
+            assert_eq!(rules(meta().await), ["positive amount > 0"]);
             in_session(&app, "s", "ALTER TABLE t DROP COLUMN amount").await.unwrap();
             assert!(rules(meta().await).is_empty(), "the check reading it went with it");
             marks.abort();
