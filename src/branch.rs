@@ -697,10 +697,14 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
         let meta: TableMeta = serde_json::from_slice(v).ok()?;
         Some(format!("ld/{}/", meta.folder(name)))
     }).collect();
-    // (the running totals of the whole-table rules of the tables it takes: hidden tables that come with theirs)
+    // (the running totals of the whole-table rules of the tables and views it takes: hidden tables that come with theirs)
     let totals: std::collections::BTreeSet<String> = snap.iter().filter_map(|(k, v)| {
-        let name = k.strip_prefix("t/").filter(|n| wanted(n) && !n.starts_with("pondra$"))?;
-        Some(crate::rules::whole::tables_of(&serde_json::from_slice::<TableMeta>(v).ok()?.expect)) // (one that won't read fails below)
+        let rules = match k.split_once('/') {
+            Some(("t", name)) if wanted(name) && !name.starts_with("pondra$") => serde_json::from_slice::<TableMeta>(v).ok()?.expect,
+            Some(("v", name)) if wanted(name) => serde_json::from_slice::<View>(v).ok()?.expect,
+            _ => return None,
+        };
+        Some(crate::rules::whole::tables_of(&rules)) // (one that won't read fails below)
     }).flatten().collect();
     let (mut tables, mut tiered) = (0, end);
     for (k, v) in &snap {
@@ -944,7 +948,10 @@ pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
     }
     // (each with its `$deleted` and the running totals of its whole-table rules, as the base has them)
     let totals = |t: &String| -> Vec<String> {
-        let rules = snap.get(&table_key(t)).and_then(|v| serde_json::from_slice::<TableMeta>(v).ok()).map(|m| m.expect).unwrap_or_default();
+        let rules = match theirs.get(t) {
+            Some(v) => v.expect.clone(), // (a view's rules are its own, not its table's)
+            None => snap.get(&table_key(t)).and_then(|v| serde_json::from_slice::<TableMeta>(v).ok()).map(|m| m.expect).unwrap_or_default(),
+        };
         crate::rules::whole::tables_of(&rules).into_iter().filter_map(|k| k.strip_prefix("t/").map(str::to_string)).collect()
     };
     let all: Vec<String> = set.iter().flat_map(|t| [t.clone(), crate::sys::deleted(t)].into_iter().chain(totals(t))).filter(|t| snap.contains_key(&table_key(t))).collect();
