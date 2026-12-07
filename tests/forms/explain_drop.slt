@@ -1,6 +1,6 @@
 # EXPLAIN DROP … CASCADE (M13b): the drops the DROP would make, deepest first and the object last, and none made. A table a
-# view reads, read by a materialized view (the names quoted as the DROP's own text quotes them); a schema's CASCADE is not
-# taken apart, so 0A000 (routines.rs, explained_drop).
+# view reads, read by a materialized view (the names quoted as the DROP's own text quotes them); a schema's CASCADE lists its
+# own DROP, and the views outside it that read it first (routines.rs, explained_drop).
 statement ok
 CREATE TABLE ed_t (x BIGINT)
 
@@ -27,5 +27,26 @@ SELECT count(*) FROM ed_pv
 ----
 0
 
-statement error 0A000
+query TT
 EXPLAIN DROP SCHEMA ed_s CASCADE
+----
+drop DROP SCHEMA ed_s CASCADE
+
+# DROP SCHEMA … CASCADE takes the view outside it that reads it first, then the schema (routines.rs, schema_steps).
+statement ok
+CREATE SCHEMA ed_s2
+
+statement ok
+CREATE TABLE ed_s2.t (x BIGINT)
+
+statement ok
+CREATE VIEW ed_sv AS SELECT * FROM ed_s2.t
+
+query TT
+EXPLAIN DROP SCHEMA ed_s2 CASCADE
+----
+drop DROP VIEW "ed_sv"
+drop DROP SCHEMA ed_s2 CASCADE
+
+statement ok
+DROP SCHEMA ed_s2 CASCADE

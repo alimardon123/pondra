@@ -914,6 +914,12 @@ SELECT count(*) FROM (SELECT * FROM sp LIMIT 0%)
 statement error 22003 from 0% to 100%
 SELECT * FROM sp LIMIT 150%
 
+# a % with an operand after it is a remainder, as DuckDB and Postgres read it: 10 % -3 and 10 % (3) are 1
+query II
+SELECT (SELECT count(*) FROM (SELECT x FROM (VALUES (1), (2), (3), (4), (5)) AS v(x) LIMIT 10 % -3)), (SELECT count(*) FROM (SELECT x FROM (VALUES (1), (2), (3), (4), (5)) AS v(x) LIMIT 10 % (3)))
+----
+1 1
+
 # DuckDB's #n: the FROM's n-th column, named as it is
 query ITI
 SELECT #1, #3, #2 + 1 AS n FROM sp WHERE #1 = 1
