@@ -40,6 +40,11 @@ SELECT json_object('a', 1, 'b', 'x')
 {"a":1,"b":"x"}
 
 query T
+SELECT json_object('{a,1,b,2}')
+----
+{"a" : "1", "b" : "2"}
+
+query T
 SELECT json_array(1, 'x', NULL, true)
 ----
 [1,"x",null,true]

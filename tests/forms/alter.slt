@@ -122,11 +122,17 @@ ALTER TABLE nope ADD COLUMN x INT
 statement ok
 CREATE VIEW atv AS SELECT key, name FROM at2
 
-statement error 0A000
+statement ok
 ALTER TABLE at2 RENAME COLUMN name TO label
 
+statement ok
+SELECT name FROM atv
+
 statement error 2BP01
-ALTER TABLE at2 DROP COLUMN name
+ALTER TABLE at2 DROP COLUMN label
+
+statement ok
+ALTER TABLE at2 RENAME COLUMN label TO name
 
 statement ok
 ALTER TABLE at2 ADD COLUMN later INT
@@ -236,3 +242,48 @@ DROP TABLE sw2
 
 statement ok
 CHECKPOINT
+
+statement ok
+CREATE TABLE gt (id INT, note VARCHAR, other INT)
+
+statement ok
+CREATE ROLE gr
+
+statement ok
+CREATE ROLE gw
+
+statement ok
+GRANT SELECT (id, note) ON gt TO gr
+
+statement ok
+GRANT SELECT ON gt TO gw WHERE note <> 'x'
+
+statement ok
+ALTER TABLE gt RENAME COLUMN note TO remark
+
+query T
+SELECT columns FROM pondra.grants WHERE grantee = 'gr'
+----
+id, remark
+
+query T
+SELECT rows FROM pondra.grants WHERE grantee = 'gw'
+----
+remark <> 'x'
+
+statement error 2BP01
+ALTER TABLE gt DROP COLUMN remark
+
+statement ok
+REVOKE SELECT ON gt FROM gw WHERE remark <> 'x'
+
+statement ok
+ALTER TABLE gt DROP COLUMN remark
+
+query T
+SELECT columns FROM pondra.grants WHERE grantee = 'gr'
+----
+id
+
+statement ok
+DROP TABLE gt

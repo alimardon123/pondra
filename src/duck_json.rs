@@ -9,6 +9,8 @@
 //! another notation than DuckDB's.
 use crate::pg_functions::{function, marked, text_arg, texts_out};
 use crate::pg_json::{checked, is_json, is_text, json_refusal};
+use crate::duck_lists::items_of;
+use crate::pg_text::array_literal;
 use crate::pg_json_edit::position;
 use crate::pg_json_make::{as_text, fail, is_json_field, is_null_at, make, refuse, text_at, Arg};
 use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, BooleanArray, GenericListArray, OffsetSizeTrait};
@@ -141,11 +143,19 @@ fn float(x: f64) -> Value { serde_json::Number::from_f64(x).map_or_else(|| Value
 /// A DECIMAL's text as the number it is (`1.50` as `1.5`).
 fn number_text(s: &str) -> Value { serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.to_string())) }
 
-/// `json_object(k, v, …)`: the pairs as an object, in the order given; a NULL key is refused.
+/// `json_object`: Postgres's forms where it has them (one array, or text that is an array literal, read as pairs; or two
+/// arrays of keys and values), else DuckDB's pairs `json_object(k, v, …)` for an even count of arguments.
 fn object_of(a: &[Arg], n: usize) -> Result<ArrayRef> {
-    if a.len() % 2 == 1 {
-        return Err(refuse("22023", "json_object() requires an even number of arguments"));
+    match a {
+        [one] => one_array(one, n),
+        [k, v] if arrayish(k.values.data_type()) && arrayish(v.values.data_type()) => two_arrays(&k.values, &v.values, n),
+        _ if a.len() % 2 == 1 => Err(refuse("22023", "json_object() requires an even number of arguments")),
+        _ => scalar_pairs(a, n),
     }
+}
+
+/// DuckDB's `json_object(k, v, …)`: the pairs as an object, in the order given; a NULL key is refused.
+fn scalar_pairs(a: &[Arg], n: usize) -> Result<ArrayRef> {
     let keys = a.chunks(2).map(|p| text_arg(&p[0].values)).collect::<Result<Vec<_>>>()?;
     let values = a.chunks(2).map(|p| column(&p[1].values, p[1].json)).collect::<Result<Vec<_>>>()?;
     let answers = (0..n).map(|i| -> Result<Option<String>> {
@@ -157,6 +167,175 @@ fn object_of(a: &[Arg], n: usize) -> Result<ArrayRef> {
         Ok(Some(text(&Value::Object(out))))
     });
     Ok(texts_out(answers.collect::<Result<Vec<_>>>()?))
+}
+
+/// A Postgres array's items: one row (`{a,1}`), or a two-dimensional array's rows (`{{a,1},{b,2}}`).
+enum Items {
+    Flat(Vec<Option<String>>),
+    Grid(Vec<Vec<Option<String>>>),
+}
+
+/// Whether a type is a list, or the untyped NULL that a list argument may be.
+fn arrayish(t: &DataType) -> bool { t.is_null() || is_list(t) }
+
+fn is_list(t: &DataType) -> bool { matches!(t, DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) }
+
+/// Postgres's `json_object(array)`: each row's array, a list or text that is an array literal, read as pairs.
+fn one_array(arg: &Arg, n: usize) -> Result<ArrayRef> {
+    let a = &arg.values;
+    let rows: Vec<Option<Items>> = match a.data_type() {
+        DataType::Null => (0..n).map(|_| None).collect(),
+        t if is_list(t) => (0..n).map(|i| if a.is_null(i) { Ok(None) } else { list_items(a, i).map(Some) }).collect::<Result<_>>()?,
+        t if is_text(t) => text_arg(a)?.iter().map(|v| v.as_deref().map(literal_items).transpose()).collect::<Result<_>>()?,
+        t => return Err(refuse("42883", format!("json_object() takes an array, not {t}"))),
+    };
+    let answers = rows.into_iter().map(|r| r.map(|items| -> Result<String> { Ok(object_text(&pairs_of(items)?)) }).transpose()).collect::<Result<Vec<_>>>()?;
+    Ok(texts_out(answers))
+}
+
+/// Postgres's `json_object(keys, values)`: two arrays, each row's keys with its values in order; NULL where either is.
+fn two_arrays(keys: &ArrayRef, values: &ArrayRef, n: usize) -> Result<ArrayRef> {
+    let answers = (0..n)
+        .map(|i| -> Result<Option<String>> {
+            if is_null_at(keys, i) || is_null_at(values, i) {
+                return Ok(None);
+            }
+            let (k, v) = (flat_row(keys, i)?, flat_row(values, i)?);
+            if k.len() != v.len() {
+                return Err(refuse("2202E", "mismatched array dimensions"));
+            }
+            Ok(Some(object_text(&keyed(k.into_iter().zip(v).collect())?)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(texts_out(answers))
+}
+
+/// The pairs of an array's items, in order: a flat array's taken two at a time, a two-dimensional one's rows (each two long).
+fn pairs_of(items: Items) -> Result<Vec<(String, Option<String>)>> {
+    match items {
+        Items::Flat(items) => {
+            if items.len() % 2 == 1 {
+                return Err(refuse("2202E", "array must have even number of elements"));
+            }
+            keyed(items.chunks_exact(2).map(|p| (p[0].clone(), p[1].clone())).collect())
+        }
+        Items::Grid(rows) => {
+            if rows.iter().any(|r| r.len() != 2) {
+                return Err(refuse("2202E", "array must have two columns"));
+            }
+            keyed(rows.into_iter().map(|r| (r[0].clone(), r[1].clone())).collect())
+        }
+    }
+}
+
+/// Each pair with its key as text, a NULL key refused.
+fn keyed(pairs: Vec<(Option<String>, Option<String>)>) -> Result<Vec<(String, Option<String>)>> {
+    pairs
+        .into_iter()
+        .map(|(k, v)| -> Result<(String, Option<String>)> { Ok((k.ok_or_else(|| refuse("22004", "null value not allowed for object key"))?, v)) })
+        .collect()
+}
+
+/// Postgres's json_object text: `{"a" : "1", "b" : null}`, each key and each value a JSON string, a NULL value `null`.
+fn object_text(pairs: &[(String, Option<String>)]) -> String {
+    let members: Vec<String> = pairs.iter().map(|(k, v)| format!("{} : {}", quoted(k), v.as_deref().map_or_else(|| "null".to_string(), quoted))).collect();
+    format!("{{{}}}", members.join(", "))
+}
+
+/// A string as JSON writes it, escaped as Postgres's escape_json does (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, other
+/// control characters as `\u00XX`, which serde_json writes too).
+fn quoted(s: &str) -> String { serde_json::to_string(s).unwrap_or_default() }
+
+/// A list row's items as text: a flat list's, or for a list of lists each inner list's as a row.
+fn list_items(a: &ArrayRef, row: usize) -> Result<Items> {
+    let items = items_of(a, row);
+    if is_list(items.data_type()) {
+        Ok(Items::Grid((0..items.len()).map(|j| strings(&items_of(&items, j))).collect::<Result<_>>()?))
+    } else {
+        Ok(Items::Flat(strings(&items)?))
+    }
+}
+
+/// One row of an array argument of two arrays: its items as text, a two-dimensional one refused (2202E) as Postgres does.
+fn flat_row(a: &ArrayRef, row: usize) -> Result<Vec<Option<String>>> {
+    let items = items_of(a, row);
+    if is_list(items.data_type()) {
+        return Err(refuse("2202E", "wrong number of array subscripts"));
+    }
+    strings(&items)
+}
+
+/// An array's values as text (each cast to Utf8), a NULL value as None.
+fn strings(a: &ArrayRef) -> Result<Vec<Option<String>>> {
+    let texts = cast(a, &DataType::Utf8)?;
+    Ok(texts.as_string::<i32>().iter().map(|s| s.map(String::from)).collect())
+}
+
+/// Text that is a Postgres array literal, read as its items: `{a,1,b,2}`, or `{{a,1},{b,2}}` (two-dimensional). A third
+/// level is refused (2202E) and any other malformed text is 22P02, as Postgres answers them.
+fn literal_items(s: &str) -> Result<Items> {
+    let malformed = || refuse("22P02", format!("malformed array literal: \"{s}\""));
+    let t = s.trim();
+    let inner = t.strip_prefix('{').and_then(|b| b.strip_suffix('}')).ok_or_else(malformed)?.trim();
+    if !inner.starts_with('{') {
+        return Ok(Items::Flat(array_literal(t).map_err(fail)?));
+    }
+    let mut grid = Vec::new();
+    for row in rows_of(inner).ok_or_else(malformed)? {
+        if row[1..row.len() - 1].trim_start().starts_with('{') {
+            return Err(refuse("2202E", "wrong number of array subscripts"));
+        }
+        grid.push(array_literal(row).map_err(fail)?);
+    }
+    if grid.iter().any(|r| r.len() != grid[0].len()) {
+        return Err(malformed());
+    }
+    Ok(Items::Grid(grid))
+}
+
+/// The rows of a two-dimensional array literal's body (`{a,1},{b,2}`), each with its braces; None where they don't come so.
+fn rows_of(body: &str) -> Option<Vec<&str>> {
+    let mut rows = Vec::new();
+    let mut rest = body;
+    loop {
+        if !rest.starts_with('{') {
+            return None;
+        }
+        let end = close_of(rest)?;
+        rows.push(&rest[..end]);
+        rest = rest[end..].trim_start();
+        if rest.is_empty() {
+            return Some(rows);
+        }
+        rest = rest.strip_prefix(',')?.trim_start();
+    }
+}
+
+/// The byte just past the `}` that closes the `{` at the start of `s`: a quoted item's braces don't count, and `\` escapes
+/// inside quotes.
+fn close_of(s: &str) -> Option<usize> {
+    let (mut depth, mut in_quote, mut escaped) = (0i32, false, false);
+    for (i, c) in s.char_indices() {
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quote = false;
+            }
+        } else if c == '"' {
+            in_quote = true;
+        } else if c == '{' {
+            depth += 1;
+        } else if c == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+    }
+    None
 }
 
 /// `json_array(…)`: the arguments as an array, in the order given (a NULL is `null`).
@@ -877,6 +1056,33 @@ mod tests {
         assert_eq!(row("SELECT json_object('a', 1, 'b', 'x'), json_array(1, 'x', NULL, true), json_quote('x'), json_quote(1.5), array_to_json([1, 2])").await.unwrap(), ok(&["{\"a\":1,\"b\":\"x\"}", "[1,\"x\",null,true]", "\"x\"", "1.5", "[1,2]"]));
         assert_eq!(row("SELECT json_array(DATE '2020-01-02', TIMESTAMP '2020-01-02 03:04:05'), json_array(named_struct('x', 1, 'y', 'z')), json_array([1, NULL])").await.unwrap(), ok(&["[\"2020-01-02\",\"2020-01-02 03:04:05\"]", "[{\"x\":1,\"y\":\"z\"}]", "[[1,null]]"]));
         assert_eq!(row("SELECT json_quote(NULL), json_array(NULL)").await.unwrap(), ok(&["NULL", "[null]"]));
+    }
+
+    #[tokio::test]
+    async fn json_object_takes_postgres_forms_too() {
+        // (psql: {"a" : "1", "b" : "2"} for a text array literal, flat or two-dimensional, for an array and for two arrays; {}
+        // for '{}'; a NULL value null; a NULL array NULL; a quote escaped as JSON does)
+        let ok = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            row("SELECT json_object('{a,1,b,2}'), json_object(make_array('a', '1', 'b', '2')), json_object('{{a,1},{b,2}}'), json_object('{}')").await.unwrap(),
+            ok(&["{\"a\" : \"1\", \"b\" : \"2\"}", "{\"a\" : \"1\", \"b\" : \"2\"}", "{\"a\" : \"1\", \"b\" : \"2\"}", "{}"])
+        );
+        assert_eq!(
+            row("SELECT json_object(make_array('a', 'b'), make_array('1', '2')), json_object(make_array('a', 'b'), make_array('1', NULL)), json_object('{a,\"x\\\"y\"}'), json_object(NULL)").await.unwrap(),
+            ok(&["{\"a\" : \"1\", \"b\" : \"2\"}", "{\"a\" : \"1\", \"b\" : null}", "{\"a\" : \"x\\\"y\"}", "NULL"])
+        );
+        // (psql: an odd count, a NULL key, a two-dimensional array of three columns, and arrays of other lengths are refused)
+        for (sql, words) in [
+            ("SELECT json_object('{a,1,b}')", "array must have even number of elements"),
+            ("SELECT json_object(make_array(NULL, 'a'))", "null value not allowed for object key"),
+            ("SELECT json_object('{{a,1,x},{b,2,y}}')", "array must have two columns"),
+            ("SELECT json_object(make_array('a', 'b'), make_array('1'))", "mismatched array dimensions"),
+            ("SELECT json_object('{{a,1},{b}}')", "malformed array literal"),
+            ("SELECT json_object('x')", "malformed array literal"),
+        ] {
+            let e = row(sql).await.unwrap_err();
+            assert!(e.contains(words), "{sql}: {e}");
+        }
     }
 
     #[tokio::test]

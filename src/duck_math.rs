@@ -1,5 +1,5 @@
 //! DuckDB's math, path and uuid functions that Pondra's session names otherwise or doesn't have: `ceil` (`ceiling`) and
-//! `floor` whole for a DECIMAL, the other names of `lcm` and `gcd`; `lgamma`, `gamma`, `nextafter`, `signbit`, `bit_count`, `round_even` (`roundbankers`); `md5_number_lower`,
+//! `floor` whole for a DECIMAL, the other names of `lcm` and `gcd`; `lgamma`, `gamma`, `nextafter`, `signbit`, `sign` (Postgres's types), `bit_count`, `round_even` (`roundbankers`); `md5_number_lower`,
 //! `md5_number_upper`, `regexp_escape`, `parse_formatted_bytes`; `path_join` and the `parse_path` family; `uuid_extract_version`
 //! and `uuid_extract_timestamp`; `normalized_interval`. And `sqrt` of a negative number: NaN, as DuckDB and Spark answer it, and
 //! as `ln(0)` is -inf and `x / 0.0` inf (Postgres refuses all three; DataFusion refused this one alone).
@@ -35,6 +35,7 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(ScalarUDF::new_from_impl(Gamma { log: true, signature: Signature::numeric(1, Volatility::Immutable) }));
     ctx.register_udf(ScalarUDF::new_from_impl(NextAfter(Signature::user_defined(Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(SignBit(Signature::numeric(1, Volatility::Immutable))));
+    ctx.register_udf(ScalarUDF::new_from_impl(Sign(Signature::user_defined(Volatility::Immutable))));
     if let Ok(inner) = ctx.udf("sqrt") {
         ctx.register_udf(ScalarUDF::new_from_impl(Sqrt { inner }));
     }
@@ -308,6 +309,49 @@ impl ScalarUDFImpl for SignBit {
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Boolean) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         per_row(&args, &[DataType::Float64], &DataType::Boolean, 1, |v| Ok(ScalarValue::Boolean(Some(float(&v[0]).is_sign_negative()))))
+    }
+}
+
+/// `sign(x)`: -1, 0 or 1 as x is below, at or above zero, as Postgres answers it (where DuckDB answers too, Postgres's answer):
+/// a DOUBLE for a float or a whole number (Postgres's `sign(double precision)`), a NUMERIC for a DECIMAL (`sign(-3.70)` is -1),
+/// and 0 for NaN and -0.0, as both give. DuckDB's TINYINT divided as a whole number under Postgres's `/`: `sign(-2.5) / 2`
+/// was 0 where both answer -0.5 (12-07 audit M1).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Sign(Signature);
+
+/// Whether `t` is a DECIMAL of any width.
+fn decimal(t: &DataType) -> bool {
+    matches!(t, DataType::Decimal32(..) | DataType::Decimal64(..) | DataType::Decimal128(..) | DataType::Decimal256(..))
+}
+
+impl ScalarUDFImpl for Sign {
+    fn name(&self) -> &str { "sign" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [t] if t.is_numeric() => Ok(vec![t.clone()]),
+            [DataType::Null] => Ok(vec![DataType::Float64]),
+            [t] => plan_err!("sign takes a number, not {t}"),
+            _ => plan_err!("sign takes one number"),
+        }
+    }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        Ok(if types.first().is_some_and(decimal) { DataType::Decimal128(1, 0) } else { DataType::Float64 })
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        use datafusion::arrow::datatypes::Float64Type;
+        let [x] = &args.args[..] else { return exec_err!("sign takes one number") };
+        let of = |v: f64| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }; // (NaN and -0.0: 0)
+        let a = datafusion::arrow::compute::cast(&x.to_array(args.number_rows)?, &DataType::Float64)?;
+        let a = a.as_primitive::<Float64Type>();
+        let out: ArrayRef = match decimal(&x.data_type()) {
+            true => Arc::new(a.unary::<_, Decimal128Type>(|v| of(v) as i128).with_precision_and_scale(1, 0)?),
+            false => Arc::new(a.unary::<_, Float64Type>(of)),
+        };
+        Ok(match x {
+            ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
+            ColumnarValue::Array(_) => ColumnarValue::Array(out),
+        })
     }
 }
 
