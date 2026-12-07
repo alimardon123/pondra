@@ -95,15 +95,23 @@ impl crate::lake_state::LakeState for Kept {
 /// Whether a streaming task named `name` has read every row of its source up to `at` (the log's end a RENAME of the source
 /// takes), for each shard: no log segment from its mark (or the source's making, `begins`, as `tail` starts) up to `at` holds
 /// rows of the source. Such a task's marks move to `at` when the source is renamed, and it reads the new name from there.
+/// The rename holds the source's appends (`ddl::still`), so a task's next run reads the rest: this waits for it a moment (a
+/// second at most), so a rename under a steady writer goes through, and says false only for a task that runs no sooner.
 pub(crate) async fn caught_up(lake: &Lake, name: &str, task: &Task, at: u64) -> Result<bool> {
     let begins = lake.cat.meta(&table_key(&task.source)).await?.map_or(0, |m| m.begins());
-    for producer in producers(name, task) {
-        let done: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
-        if crate::pins::behind(lake, done.max(begins), at, |s| s.rows_of(&task.source) > 0).await? != at {
-            return Ok(false);
+    let mut tries = 0;
+    loop {
+        let mut behind = false;
+        for producer in producers(name, task) {
+            let done: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
+            behind |= crate::pins::behind(lake, done.max(begins), at, |s| s.rows_of(&task.source) > 0).await? != at;
         }
+        if !behind || tries == 40 {
+            return Ok(!behind);
+        }
+        tries += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    Ok(true)
 }
 
 /// Run this node's shards of every task over whatever arrived since each shard's last run.

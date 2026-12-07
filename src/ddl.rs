@@ -1974,9 +1974,9 @@ async fn to_files(lake: &Lake, tables: &[String]) -> Result<()> {
 /// `ALTER TABLE | VIEW name RENAME TO to` (ADR-030). A stored view's entry moves. A table's
 /// entries move in one commit — its own, its replaced rows' table, its Delta and Iceberg states —
 /// and its files stay where they are: the table keeps its folder (`TableMeta::folder`). Its rows
-/// still in the log go to files first, so none is left under the old name. Refused while a
-/// Refused: a materialized view or a streaming task that would stay on the name, and a materialized view still being filled. A
-/// materialized view or a streaming task that follows the table is carried (`carried_readers`). The plain views and the grants that name it follow
+/// still in the log go to files first, so none is left under the old name. A materialized view or a streaming task that follows
+/// the table is carried (`carried_readers`); refused while one would stay on the name or a view is still being filled. The
+/// plain views and the grants that name it follow
 /// the rename (`carried_readers`, `tables_renamed`), except where `stays` (`readers_follow`); a share
 /// hands out the renamed table, under the name it had there. A materialized view's rename is `rename_view`.
 async fn rename(lake: &Lake, name: &str, to: &str, stays: bool, binding: Option<Binding>) -> Result<Value> {
@@ -2975,7 +2975,8 @@ pub(crate) struct Carried {
 /// its source is renamed, its marks move to the rename's end (`Carried::producers`), which needs it caught up (`tasks::caught_up`).
 /// The grants on the renamed tables that follow come with them. Refused, first that applies: a streaming task or a materialized
 /// view that would stay on its name (`binding = 'name'`, `staying`); one still being filled (`views::unfilled`); a streaming task
-/// whose source is renamed and hasn't read its newest rows (55006: rename it again in a moment); then a reader that can't be
+/// whose source is renamed and hasn't read its newest rows within a second (`tasks::caught_up`; 55006: rename it again in a
+/// moment); then a reader that can't be
 /// rewritten (`renamed_by_views`). Scheduled tasks and functions stay on the name.
 pub(crate) async fn carried_readers(lake: &Lake, renames: &[(&str, &str)], said: &[(&str, Binding)], staying: &[&str], at: u64) -> Result<Carried> {
     let database = lake.cat.get::<Binding>(DEFAULT_KEY).await?;
@@ -3099,7 +3100,7 @@ pub(crate) async fn carried_readers(lake: &Lake, renames: &[(&str, &str)], said:
         return Err(crate::codes::coded("55006", format!("{renamed_names} is followed by {}, still being filled from its rows: rename it once they're filled (pondra.flows says when)", shown(&fills))));
     }
     if !reading.is_empty() {
-        return Err(crate::codes::coded("55006", format!("{renamed_names} is followed by {}, which haven't read its newest rows yet: rename it again in a moment", shown(&reading))));
+        return Err(crate::codes::coded("55006", format!("{renamed_names} is followed by {}, still reading its newest rows: rename it again in a moment", shown(&reading))));
     }
     let mv_labels = named_as(&carried);
     let mut stars: std::collections::BTreeMap<&str, Vec<(String, String)>> = Default::default();

@@ -437,8 +437,8 @@ and its Delta and Iceberg copies stay readable. A stored view reads a table by n
 it reads whatever takes the old name next. A materialized view that follows the table is carried with it:
 it keeps its rows and reads the new name, as a plain view does. A streaming task whose source or target is the
 table is carried too: it goes on reading and writing the new name from the rename on, with no row read twice or
-missed. A task whose source is the table must have read the table's newest rows first, or the rename is refused
-(`55006`, "rename it again in a moment") until it has. Out of scope: a task whose SQL joins a table that is renamed
+missed. A task whose source is the table must have read the table's newest rows first: the rename waits a second at most
+for it, or is refused (`55006`, "rename it again in a moment"). Out of scope: a task whose SQL joins a table that is renamed
 is not found by that rename (only its source and target are), so it breaks after the rename, as before. It is refused, naming them, when the new
 name is taken, for a materialized view or a streaming task that would stay on the
 name (`WITH (binding = 'name')`, or a rename inside a transaction), and for a materialized view still being filled. A view kept by
@@ -1317,7 +1317,7 @@ follow this table, as the node lists them.
 |---|---|
 | `ALTER TABLE t RENAME TO u` when `u` is taken | refused, with the name in the way |
 | `ALTER [MATERIALIZED] VIEW m RENAME TO n` or `ALTER TABLE t RENAME TO u` while a streaming task or a materialized view that follows it would stay on its name (`binding = 'name'`, or a rename inside a transaction), or a materialized view is still being filled | refused, naming the followers (drop them, or wait for the fill) |
-| `ALTER TABLE t RENAME TO u` while a streaming task whose source is `t` hasn't read `t`'s newest rows | refused (`55006`), naming the task: `t is followed by task copy, which haven't read its newest rows yet: rename it again in a moment` |
+| `ALTER TABLE t RENAME TO u` while a streaming task whose source is `t` hasn't read `t`'s newest rows within a second | refused (`55006`), naming the task: `t is followed by task copy, still reading its newest rows: rename it again in a moment` |
 | the same rename, while a view kept by key has changes still to run, on a lake or a cluster with a node from before format 21 | refused, `0A000`, until every node knows format 21: a node from before would run the view by key and lose those changes (`REFRESH MATERIALIZED VIEW` it first, or wait for the upgrade) |
 | `ALTER TABLE t ADD COLUMN c … NOT NULL` or `… DEFAULT` | refused; no file is rewritten, so add the column, then `UPDATE` it |
 | a `NOT NULL` column given no value, or a `DEFAULT` that doesn't cast | refused, naming the column |
