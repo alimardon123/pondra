@@ -2775,7 +2775,7 @@ async fn binding_default(lake: &Lake, database: &str, binding: Option<Binding>) 
 
 /// The about key `binding` of a view (`ALTER VIEW v SET (binding = …)`): what a rename of a table or view it reads does to it.
 /// Tasks and functions stay on the name.
-pub static BINDING: crate::about::Key = crate::about::Key {
+pub const BINDING: crate::about::Key = crate::about::Key {
     name: "binding",
     holds: crate::about::Holds::OneOf(Binding::WORDS),
     about: "what a rename of what this view reads does to it: 'object' follows the object through renames, 'name' stays on the name",

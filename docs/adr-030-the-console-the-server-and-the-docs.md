@@ -126,6 +126,8 @@ every door (psql too).
     name. Inside one transaction, a name another table takes keeps its readers (dbt's
     rename-and-replace reads the new table under the old name), and so does a rename run at once
     inside an open transaction. Materialized views and streaming tasks that read the name still refuse.
+    Three settings come before that rule, the most specific first: the view's own `binding`, the
+    RENAME's `WITH (binding = …)`, and the database's default (M14c: `ddl::readers_follow`).
 - **Transactions stay as they are.** `BEGIN` and `COMMIT` are accepted, and each statement
   commits on its own, as today. dbt's rename-and-replace is three statements, and each one
   holds. The docs say so, and say that `ROLLBACK` undoes nothing.
