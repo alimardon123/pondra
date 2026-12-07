@@ -1,0 +1,62 @@
+# A view and a materialized view replace each other in place (M15): CREATE OR REPLACE MATERIALIZED VIEW over a view, and
+# CREATE OR REPLACE VIEW over a materialized view, keep the name's readers, which read the new object by name. Without OR
+# REPLACE a name taken by the other kind is 42P07, saying which to replace; a question only a view keeps refuses (0A000).
+statement ok
+CREATE TABLE rk_t (id BIGINT, n BIGINT)
+
+statement ok
+INSERT INTO rk_t VALUES (1, 10), (2, 20)
+
+statement ok
+CREATE VIEW rk_v AS SELECT id, n FROM rk_t
+
+statement ok
+CREATE VIEW rk_r AS SELECT n FROM rk_v
+
+statement error 42P07 rk_v is a view
+CREATE MATERIALIZED VIEW rk_v AS SELECT id, n FROM rk_t
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW rk_v AS SELECT id, n FROM rk_t
+
+query I rowsort
+SELECT n FROM rk_r
+----
+10
+20
+
+statement error 42P07 rk_v is a materialized view
+CREATE VIEW rk_v AS SELECT id, n FROM rk_t
+
+statement ok
+CREATE VIEW rk_q AS SELECT id, n, sum(n) AS MEASURE total FROM rk_t
+
+statement ok
+ALTER VIEW rk_q ADD QUESTION rk_qq 'How many?' AS SELECT MEASURE(total) FROM rk_q
+
+statement error 0A000 only a view keeps
+CREATE OR REPLACE MATERIALIZED VIEW rk_q AS SELECT id, n FROM rk_t
+
+statement ok
+ALTER VIEW rk_q DROP QUESTION rk_qq
+
+statement ok
+DROP VIEW rk_q
+
+statement ok
+CREATE OR REPLACE VIEW rk_v AS SELECT id, n FROM rk_t
+
+query I rowsort
+SELECT n FROM rk_r
+----
+10
+20
+
+statement ok
+DROP VIEW rk_r
+
+statement ok
+DROP VIEW rk_v
+
+statement ok
+DROP TABLE rk_t

@@ -399,7 +399,7 @@ pub enum Ddl {
         connection: Option<String>, // (`ATTACH shop`: a connection's tables, its url, type and options read from it)
     }, // another engine's tables (`ext.rs`)
     DropSecret { name: String, if_exists: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] purge: bool }, // (PURGE: not kept, and the copies earlier drops kept go too)
-    FetchExtension { name: String, from: String, version: Option<String> }, // INSTALL name FROM 'file or URL': the node that got it reads the file, then sends the record (`extension.rs`)
+    FetchExtension { name: String, from: String, version: Option<String>, #[serde(default, skip_serializing_if = "Vec::is_empty")] network: Vec<String> }, // INSTALL name FROM 'file or URL' [WITH (network = '…')]: the node that got it reads the file, then sends the record (`extension.rs`)
     InstallExtension { name: String, record: crate::extension::Installed }, // the record of an extension, kept by the leader (ADR-075 §6: `extension.rs`)
     UninstallExtension { name: String, if_exists: bool }, // UNINSTALL name: the leader drops its record (`extension.rs`)
     CreateTask { name: String, task: crate::runs::Task, replace: bool }, // CREATE TASK … SCHEDULE … AS … (ADR-027: `runs.rs`)
@@ -578,9 +578,11 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                     return Ok(kept); // (only its columns' order changes: its rows stay)
                 }
             }
-            let once = crate::views::view_key(&crate::once::open(&here)); // (EMIT FINAL's)
+            if let Some(before) = lake.cat.get::<StoredView>(&query_key(&here)).await?.filter(|v| !v.external) {
+                return view_to_materialized(lake, &here, before, then, said, by).await;
+            }
             let mut meant = None; // (what it and its columns mean, put on the new one: `about.rs`)
-            if lake.cat.get::<Value>(&crate::views::view_key(&here)).await?.is_some() || lake.cat.get::<Value>(&once).await?.is_some() || lake.cat.get::<Value>(&crate::feeds::feed_key(&here)).await?.is_some() {
+            if is_materialized(lake, &here).await? {
                 meant = crate::about::before_replace(lake, &here).await?;
                 drop_view(lake, &name, true, Removal::Replaced).await?; // (refused, saying so, while another view follows it; replaced, not kept)
             }
@@ -698,7 +700,12 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::CreateMaterialized { name, sql, mut options, text } => {
             let name = new_name(lake, &name).await?;
             let (facts, said) = crate::about::said_apart(&mut options)?; // (ALTER VIEW's facts in its list, `facts.rs`; what its outputs say inline, V5)
-            ensure!(lake.cat.get::<StoredView>(&query_key(&name)).await?.is_none(), "{name} is a (stored) view");
+            if let Some(v) = lake.cat.get::<StoredView>(&query_key(&name)).await? {
+                return Err(match v.external {
+                    true => external_table_taken(&name),
+                    false => crate::codes::coded("42P07", format!("{name} is a view: CREATE OR REPLACE MATERIALIZED VIEW {name} replaces it")),
+                });
+            }
             let outside = crate::ext_names::names(&sql);
             if let [topic] = &outside[..] {
                 if crate::ext_names::spec(topic).is_some_and(|s| s.format == "kafka") {
@@ -1382,9 +1389,19 @@ pub async fn settle(lake: &Lake, d: &Ddl) -> Result<()> {
 async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, external: bool, facts: Option<Vec<crate::constraints::Constraint>>, text: Option<String>, inline: Vec<crate::about::Change>, scope: &crate::rights::Scope) -> Result<Value> {
     let name = new_name(lake, name).await?;
     unclaimed(lake, &name).await?;
-    ensure!(lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_none(), "{name} is a table");
-    ensure!(lake.cat.get::<Value>(&crate::views::view_key(&name)).await?.is_none(), "{name} is a materialized view");
+    let mat = is_materialized(lake, &name).await?; // (a materialized view a view replaces in place: it has a table's entry too, so this is first)
+    if mat && !external {
+        if !replace {
+            return Err(crate::codes::coded("42P07", format!("{name} is a materialized view: CREATE OR REPLACE VIEW {name} replaces it")));
+        }
+    } else {
+        ensure!(lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_none(), "{name} is a table");
+        ensure!(!mat, "{name} is a materialized view");
+    }
     let before = lake.cat.get::<StoredView>(&query_key(&name)).await?;
+    if !replace && before.as_ref().is_some_and(|b| b.external) {
+        return Err(external_table_taken(&name));
+    }
     ensure!(replace || before.is_none(), "view {name} already exists (CREATE OR REPLACE VIEW)");
     if before.as_ref().is_some_and(|b| b.sql != sql) {
         made_from(lake, &name, "replace").await?;
@@ -1400,12 +1417,21 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
         None => (None, false),
     };
     let has = |c: &str| df.schema().fields().iter().any(|f| f.name() == c);
-    let (mut about, own, questions) = match before {
-        Some(b) => (b.about.into_iter().filter(|(c, _)| has(c)).collect(), crate::about::kept(b.own, &has), b.questions), // (what it and its columns still there mean, and its questions)
+    // (what it and its columns still there mean, and its questions: a view's, or a materialized view's being replaced in place)
+    let meant = match mat {
+        true => crate::about::before_replace(lake, &name).await?.map(|(own, columns)| (own, columns.into_iter().collect())),
+        false => before.as_ref().map(|b| (b.own.clone(), b.about.clone())),
+    };
+    let questions = before.map(|b| b.questions).unwrap_or_default();
+    let (mut about, own): (std::collections::BTreeMap<String, crate::store::About>, crate::store::About) = match meant {
+        Some((own, about)) => (about.into_iter().filter(|(c, _)| has(c)).collect(), crate::about::kept(own, &has)),
         None => Default::default(),
     };
     let (mut puts, gone) = crate::about::said_inline(&name, &sql, &mut about, inline, &has)?; // (and what its outputs say inline)
     crate::about::kept_on_entry(lake, !about.is_empty() || !own.is_empty() || !questions.is_empty()).await?;
+    if mat {
+        drop_view(lake, &name, true, Removal::Replaced).await?; // (the materialized view goes: every check that can fail has passed, and its meaning is read)
+    }
     puts.push((query_key(&name), json(&StoredView { sql, external, facts, authored, about, own, questions })));
     lake.cat.commit(puts, &gone).await?;
     Ok(match (external, unkept) {
@@ -1480,7 +1506,10 @@ pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: b
     let meta = lake.cat.get::<TableMeta>(&table_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table {name}"))?; // (its rows in files now: the entry as it is)
     let (puts, from, _) = set_aside(lake, name, &meta, kept).await?;
     let copies = Copies::of(lake, name, meta.folder(name), &meta.publish).await?; // (their states go in this commit)
-    let gone: Vec<String> = [table_key(name), table_key(&deleted)].into_iter().chain(copies.keys()).collect(); // (and its replaced rows)
+    let mut gone: Vec<String> = [table_key(name), table_key(&deleted)].into_iter().chain(copies.keys()).collect(); // (and its replaced rows)
+    if !kept {
+        gone.extend(crate::rules::whole::tables_of(&meta.expect)); // (its whole-table rules' totals; kept with it otherwise, `tier::expire`)
+    }
     Ok(Dropping { name: name.to_string(), puts, gone, copies, meta, kept, from, _held })
 }
 
@@ -1909,6 +1938,13 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
         m.marks = Some(crate::log::new_marks()); // (its producers start over: `log::mark_name`)
         if source == from {
             m.past_from = (!crate::tier::upsert(&m)).then_some((at, now)); // (a keyed one's past begins at its first round: `tier::keeps_past`)
+            // (its checks are its own: counted under ids of their own, its whole-table rules' totals from the rows it starts with,
+            // which are t's now, none coming)
+            m.expect.iter_mut().for_each(|e| e.id = uuid::Uuid::new_v4().to_string());
+            let rows = m.to_rules()?.schema;
+            for e in &m.expect {
+                puts.extend(crate::views::rule_table(lake, e, &rows, Some(&from)).await?);
+            }
         }
         puts.push((table_key(&target), json(&m)));
     }
@@ -2580,11 +2616,12 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
     if let Change::Place(place) = change {
         return place_column(lake, &name, m, column, &place).await;
     }
+    let had = m.expect.clone();
     let Some((what, carried)) = column_changed(lake, &name, &mut m, column, change, true).await? else { return Ok(j!({"table": name, "unchanged": true})) };
     let mut puts = vec![(table_key(&name), json(&m))];
     puts.extend(carried);
     puts.extend(deleted_follows(lake, &name, &m).await?);
-    lake.cat.commit(puts, &[]).await?;
+    lake.cat.commit(puts, &crate::rules::whole::gone(&had, &m.expect)).await?; // (a dropped column's whole-table rules' totals go with them)
     if !m.publish.is_empty() {
         crate::delta::publish_all(lake).await?; // (other engines see the new names at once: they write by them)
     }
@@ -2704,6 +2741,10 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                     return Err(crate::codes::coded("42804", format!("{column} is {shown}: a column's type can only widen (a smaller integer to a bigger one, FLOAT to DOUBLE, a DECIMAL to more digits), which every file already written still reads as")));
                 }
                 ensure!(old == new || !partition.contains(&stored), "{column} is {name}'s partition_by column: its type stays");
+                if let Some(e) = m.expect.iter().find(|e| old != new && crate::rules::alter::check_reads(&e.check, column) && crate::rules::whole::is_whole(e)) {
+                    // (its totals' types are the column's: the rows written so far summed as it was)
+                    return Err(crate::codes::coded("0A000", format!("{column} is read by whole-table rule {}, whose running totals keep its type: drop the rule, change the type, then add it again", e.name)));
+                }
                 m.retype_column(&stored, crate::answer::type_name(&new));
                 j!({"column": column, "type": m.col(&stored).map(|c| c.dtype.as_str())})
             }
@@ -3255,6 +3296,61 @@ async fn made_from(lake: &Lake, name: &str, what: &str) -> Result<()> {
     let made = crate::views::made_from(lake, name).await?;
     ensure!(made.is_empty(), "{name} is read by {}, made from its query as it was: drop them first, then {what} {name}", made.join(", "));
     Ok(())
+}
+
+/// Is `name` a materialized view: its entry, EMIT FINAL's, or a topic's feed?
+pub(crate) async fn is_materialized(lake: &Lake, name: &str) -> Result<bool> {
+    Ok(lake.cat.get::<Value>(&crate::views::view_key(name)).await?.is_some()
+        || lake.cat.get::<Value>(&crate::views::view_key(&crate::once::open(name))).await?.is_some()
+        || lake.cat.get::<Value>(&crate::feeds::feed_key(name)).await?.is_some())
+}
+
+/// The refusal of a view's name where an external table is (a view of files): DROP TABLE says how (42809).
+fn external_table_taken(name: &str) -> anyhow::Error {
+    crate::codes::coded("42809", format!("{name} is an external table: DROP TABLE {name} first"))
+}
+
+/// `CREATE OR REPLACE MATERIALIZED VIEW v` over plain view `v` (`before`, its entry as it is): the view goes, the new one is made
+/// under its name, and what the view meant goes on it (`about::carry`), with its key facts unless the statement gives some, so
+/// its readers read the new one by name. If the new one isn't made, or its meaning or outputs' say aren't put on it, the view is
+/// put back as it was. Refused (0A000) for what a materialized view can't keep: questions, and hidden columns.
+async fn view_to_materialized(lake: &Lake, here: &str, before: StoredView, mut then: Box<Ddl>, said: Vec<crate::about::Change>, by: &crate::auth::Principal) -> Result<Value> {
+    made_from(lake, here, "replace").await?;
+    if !before.questions.is_empty() {
+        return Err(crate::about::only_a_view_keeps(here, "questions", &format!("drop them first (ALTER VIEW {here} DROP QUESTION …)")));
+    }
+    if !crate::about::hidden(&before.about).is_empty() {
+        return Err(crate::about::only_a_view_keeps(here, "hidden columns", &format!("show them first (ALTER VIEW {here} ALTER COLUMN … SET (private = false))")));
+    }
+    let meant = (crate::about::kept_by(before.own.clone(), crate::about::Part::Table), before.about.iter().map(|(c, a)| (c.clone(), crate::about::kept_by(a.clone(), crate::about::Part::Column))).collect());
+    if !before.facts.is_empty() && !matches!(&*then, Ddl::CreateMaterialized { options, .. } if options.contains_key("facts")) {
+        crate::facts::keep(&mut then, &before.facts); // (its key facts, as its statement's would be: `facts.rs`)
+    }
+    drop_view(lake, here, true, Removal::Replaced).await?;
+    let made = match Box::pin(apply(lake, *then, by)).await {
+        Ok(made) => made,
+        Err(e) => return Err(view_back(lake, here, &before, e).await),
+    };
+    let kept = match crate::about::carry(lake, here, meant).await {
+        Ok(()) => crate::about::said_on(lake, here, said).await,
+        Err(e) => Err(e),
+    };
+    match kept {
+        Ok(()) => Ok(made),
+        Err(e) => {
+            drop_view(lake, here, true, Removal::Replaced).await?; // (the new one goes: nothing kept)
+            Err(view_back(lake, here, &before, e).await)
+        }
+    }
+}
+
+/// The view `before` put back under its name, as a replace that failed leaves it (`e`, returned: a failure to put it back is
+/// added to it).
+async fn view_back(lake: &Lake, here: &str, before: &StoredView, e: anyhow::Error) -> anyhow::Error {
+    match lake.cat.commit(vec![(query_key(here), json(before))], &[]).await {
+        Ok(()) => e,
+        Err(restore) => restore.context(format!("{e:#} (and the view {here} isn't back)")),
+    }
 }
 
 /// Why a view, function or table goes. A user's DROP refuses while something still reads it (2BP01, `still_used`); a

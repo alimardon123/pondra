@@ -1387,7 +1387,8 @@
    "rule Utf8",
    "condition Utf8",
    "on_violation Utf8",
-   "failed_rows Int64"
+   "failed_rows Int64",
+   "holds Boolean"
   ],
   "pondra.databases": [
    "name Utf8",
