@@ -2016,16 +2016,6 @@ pub(crate) async fn with_reads<T>(reads: Option<Arc<std::sync::Mutex<Reads>>>, w
     }
 }
 
-/// The functions a process's own engine has (lower-cased): a statement that calls only these reads no lake's rows
-/// beyond its tables (`Reads`). The lake's tiers (`files()`, `secrets()`, Python, Flight, extensions) are not among them.
-fn process_functions() -> &'static std::collections::HashSet<String> {
-    static PROCESS: std::sync::LazyLock<std::collections::HashSet<String>> = std::sync::LazyLock::new(|| {
-        let state = crate::engine::session(SessionConfig::new(), Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default())).state();
-        state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys()).chain(state.table_functions().keys()).map(|n| n.to_lowercase()).collect()
-    });
-    &PROCESS
-}
-
 /// `session_for`, every table and view read and their names matched against the text's words when `scan` (as every
 /// statement did before `named_records`: the oracle its test checks against).
 async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>, scan: bool, scope: &crate::rights::Scope) -> Result<SessionContext> {
@@ -2434,7 +2424,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     let other = !named_only || unknown || temp_views || ext_read || past_read || feed_read || ttl || every || system_read
         || !lake.attached.read().unwrap().is_empty()
         || SENT.try_with(|s| !s.is_empty()).unwrap_or(false)
-        || mentioned.as_ref().is_none_or(|m| m.functions.iter().any(|f| !process_functions().contains(f)));
+        || mentioned.as_ref().is_none_or(|m| m.functions.iter().any(|f| !crate::engine::own_functions().contains(f)));
     noted(|r| {
         r.planned += 1;
         r.tables.extend(read);

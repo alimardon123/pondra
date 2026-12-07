@@ -316,31 +316,30 @@ fn summary(path: String, files: &[DataFile], schema: &SchemaRef) -> Manifest {
 /// Leader, in `tier::maintain`: seal the oldest inline files once there are too many, and merge
 /// small manifests. Writes the new objects and changes `meta` (the caller commits it); a replaced
 /// list goes to the garbage. Returns whether anything changed.
-/// The files the next `seal` takes: all but the newest `SEAL`, once there are more than `INLINE`.
+/// The files the next `seal` takes, which it takes by this (12-07 audit L1): the oldest, all but the newest `SEAL`, once
+/// there are more than `INLINE`; in a table its commits stamp, only those a commit has stamped (a file this write puts in is
+/// sealed by a later one, once its commit has stamped it: `stamps::stamp` reads no manifest).
 pub fn to_seal(meta: &TableMeta) -> Vec<&DataFile> {
     if !meta.key.is_empty() || meta.files.len() <= INLINE {
         return vec![];
     }
+    let stamped = meta.stamped > 0;
     let mut by_age: Vec<&DataFile> = meta.files.iter().collect();
-    by_age.sort_by_key(|f| f.ord);
-    by_age.truncate(meta.files.len() - SEAL);
+    by_age.sort_by_key(|f| (stamped && f.since == 0, f.ord));
+    let n = (meta.files.len() - SEAL).min(by_age.iter().take_while(|f| !stamped || f.since > 0).count());
+    by_age.truncate(n);
     by_age
 }
 
 pub async fn seal(lake: &Lake, table: &str, meta: &mut TableMeta) -> Result<bool> {
-    if !meta.key.is_empty() || meta.files.len() <= INLINE {
+    let taking: std::collections::HashSet<String> = to_seal(meta).into_iter().map(|f| f.path.clone()).collect();
+    if taking.is_empty() {
         return Ok(false);
     }
     let (dir, schema) = (format!("data/{}/_manifests", meta.folder(table)), crate::sys::with_sys(meta).schema()?);
-    // (a file this write puts in is sealed by a later one, once its commit has stamped it: `stamps::stamp` reads no manifest)
-    let stamped = meta.stamped > 0;
-    meta.files.sort_by_key(|f| (stamped && f.since == 0, f.ord));
-    let n = (meta.files.len() - SEAL).min(meta.files.iter().take_while(|f| !stamped || f.since > 0).count());
-    let mut sealing: Vec<DataFile> = meta.files.drain(..n).collect();
+    let (mut sealing, kept): (Vec<DataFile>, Vec<DataFile>) = std::mem::take(&mut meta.files).into_iter().partition(|f| taking.contains(&f.path));
+    meta.files = kept;
     meta.files.sort_by_key(|f| f.ord);
-    if sealing.is_empty() {
-        return Ok(false);
-    }
     sealing.sort_by(|a, b| (&a.part, a.ord).cmp(&(&b.part, b.ord))); // (a manifest covers few partitions)
     let mut list = list(lake, meta).await?;
     list.extend(write(lake, &dir, &sealing, &schema).await?);
@@ -440,8 +439,11 @@ mod tests {
             let mut meta = TableMeta::made(Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
             meta.stamped = stamped;
             meta.files = (0..super::INLINE).map(|n| file(n, stamped)).chain((super::INLINE..super::INLINE + 100).map(|n| file(n, 0))).collect();
+            let told: std::collections::BTreeSet<u64> = super::to_seal(&meta).iter().map(|f| f.ord).collect();
+            let all: std::collections::BTreeSet<u64> = meta.files.iter().map(|f| f.ord).collect();
             assert!(super::seal(&lake, &format!("t{stamped}"), &mut meta).await?);
             let inline: Vec<u64> = meta.files.iter().map(|f| f.ord).collect();
+            assert_eq!(told, all.difference(&inline.iter().copied().collect()).copied().collect(), "to_seal tells what seal takes (12-07 audit L1)");
             match stamped {
                 0 => assert_eq!(inline, (super::INLINE + 100 - super::SEAL..super::INLINE + 100).map(|n| n as u64).collect::<Vec<_>>(), "the newest SEAL"),
                 _ => assert_eq!(inline, (super::INLINE..super::INLINE + 100).map(|n| n as u64).collect::<Vec<_>>(), "the new ones, all of them"),
