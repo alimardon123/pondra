@@ -1844,7 +1844,7 @@ impl Files {
     /// when `meta`, the table now, has other checks than the ones its rows went through: one added, dropped or made again while
     /// they were written.
     pub(crate) fn findings(&self, meta: &TableMeta) -> Result<Vec<(String, RecordBatch)>> {
-        if !self.checked.applied.iter().eq(meta.expect.iter().map(|e| &e.id)) {
+        if !self.checked.applied.iter().map(String::as_str).eq(meta.rule_ids()) {
             return Err(crate::codes::coded("40001", format!("could not serialize the INSERT into {}: its checks changed while its rows were written. Run it again", self.table)));
         }
         let found = self.checked.found.as_ref().map(|f| f.expected()).transpose()?.unwrap_or_default();
@@ -1949,7 +1949,7 @@ pub async fn write_rows_as(lake: &Lake, ctx: &SessionContext, table: &str, meta:
     // (files of up to 4M rows, as a merge writes them: `maintain` leaves them alone)
     let mut files = crate::tier::write_streams_as(lake, table, meta.as_deref(), streams.collect::<Result<Vec<_>>>()?, 4_000_000, &key, partition.as_deref()).await?; // (the entry given)
     files.iter_mut().for_each(|f| f.spec = spec); // (split by the spec read with the table: `TableMeta::spec_of`)
-    let applied = rules.as_ref().map(|(t, _)| t.expect.iter().map(|e| e.id.clone()).collect()).unwrap_or_default();
+    let applied = rules.as_ref().map(|(t, _)| t.rule_ids().map(str::to_string).collect()).unwrap_or_default();
     Ok(Written { columns, files, checked: sink.checked(applied)? })
 }
 

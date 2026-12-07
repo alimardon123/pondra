@@ -36,6 +36,20 @@ pub struct Table {
     pub planned: Planned,
     /// `expect`'s conditions planned the same way: its row rules', in its order, and its whole-table rules' partial totals.
     pub planned_expect: PlannedRules,
+    /// The FOREIGN KEYs checked on writes (`rules::links`).
+    pub links: Vec<Link>,
+}
+
+/// A FOREIGN KEY as a write's rules check it (`rules::links`): `rule` is what its counts and dropped rows go under (the
+/// constraint's name, `check` its clause, `on`, `id`); `columns` the child's, in SQL's names; `parent` the parent table's
+/// name in the lake (`schema.table`, or `table` in public: compared with the table's own name for a self-reference);
+/// `keys` the parent's columns, in its SQL names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub rule: Expect,
+    pub columns: Vec<String>,
+    pub parent: String,
+    pub keys: Vec<String>,
 }
 
 /// `Table::planned`: the session the plans were made in (`SessionContext::session_id`), and each CHECK's plan in the order
@@ -111,6 +125,13 @@ pub struct Constraint {
     pub references: Option<(String, Vec<String>)>, // a foreign key's table and its columns, as written
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enforced: bool,
+    /// A FOREIGN KEY checked on writes: Keep counts a row whose key no parent row holds, Drop leaves it out, Fail refuses
+    /// its write. None: a fact only, never checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<OnViolation>,
+    /// As `Expect::id`: a key dropped and added again counts from 0.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
 }
 
 /// Which constraint a `Constraint` is.

@@ -417,7 +417,7 @@ pub fn unique_index(c: &ast::CreateIndex) -> Result<crate::ddl::Ddl> {
     let table = crate::text::object(&c.table_name);
     let short = table.rsplit('.').next().unwrap_or(&table).to_string();
     let name = c.name.as_ref().map(|n| crate::text::object(n).rsplit('.').next().unwrap_or_default().to_string()).unwrap_or_else(|| format!("{short}_{}_idx", columns.join("_")));
-    let constraint = Constraint { name, kind: Kind::Unique, columns, references: None, enforced: true };
+    let constraint = Constraint { name, kind: Kind::Unique, columns, references: None, enforced: true, on: None, id: String::new() };
     Ok(crate::ddl::Ddl::Constraint { table, change: Change::Add(constraint, c.if_not_exists) })
 }
 

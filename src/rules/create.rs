@@ -24,16 +24,20 @@ impl Constraint {
 
     /// Without its name, as Postgres's `pg_get_constraintdef` writes it.
     pub fn def(&self, ident: &dyn Fn(&str) -> String) -> String {
+        format!("{}{}", self.clause(ident), if self.enforced { "" } else { " NOT ENFORCED" })
+    }
+
+    /// The constraint's clause alone (its kind and columns, without NOT ENFORCED).
+    pub fn clause(&self, ident: &dyn Fn(&str) -> String) -> String {
         let list = |c: &[String]| c.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ");
-        let what = match self.kind {
+        match self.kind {
             Kind::Unique => format!("UNIQUE ({})", list(&self.columns)),
             Kind::PrimaryKey => format!("PRIMARY KEY ({})", list(&self.columns)),
             Kind::ForeignKey => {
                 let (t, c) = self.references.clone().unwrap_or_default();
                 format!("FOREIGN KEY ({}) REFERENCES {t}{}", list(&self.columns), if c.is_empty() { String::new() } else { format!("({})", list(&c)) })
             }
-        };
-        format!("{what}{}", if self.enforced { "" } else { " NOT ENFORCED" })
+        }
     }
 }
 
@@ -94,7 +98,7 @@ fn unique(name: Option<String>, columns: Vec<String>, u: &ast::UniqueConstraint,
         return Err(crate::codes::coded("0A000", "UNIQUE NULLS NOT DISTINCT isn't taken yet: a UNIQUE column holds any number of NULLs, as by default"));
     }
     deferred(&u.characteristics)?;
-    Ok(Constraint { name: name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_"))), kind: Kind::Unique, columns, references: None, enforced: !informational(&u.characteristics) })
+    Ok(Constraint { name: name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_"))), kind: Kind::Unique, columns, references: None, enforced: !informational(&u.characteristics), on: None, id: String::new() })
 }
 
 fn foreign(name: Option<String>, columns: Vec<String>, f: &ast::ForeignKeyConstraint, table: &str) -> Result<Constraint> {
@@ -112,7 +116,7 @@ fn fact(name: Option<String>, kind: Kind, columns: Vec<String>, references: Opti
         Kind::PrimaryKey => format!("{table}_pkey"),
         _ => format!("{table}_{}_fkey", columns.join("_")),
     });
-    Constraint { name, kind, columns, references, enforced: false }
+    Constraint { name, kind, columns, references, enforced: false, on: None, id: String::new() }
 }
 
 fn deferred(c: &Option<ast::ConstraintCharacteristics>) -> Result<()> {
@@ -1119,6 +1123,7 @@ impl Table {
             mapped: false,
             planned: Default::default(),
             planned_expect: Default::default(),
+            links: vec![],
         })
     }
 }

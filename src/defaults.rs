@@ -94,6 +94,13 @@ impl crate::rules::Host for Node<'_> {
         let rows: Vec<ArrayRef> = batches.iter().map(|b| b.column(0).clone()).collect();
         crate::rules::fit::strict(&datafusion::arrow::compute::concat(&rows.iter().map(|a| a.as_ref()).collect::<Vec<_>>())?, t)
     }
+
+    /// Which rows of `values` (its columns named as `keys`, the parent's names) a live row of `parent` holds: a FOREIGN KEY's
+    /// probe, one query as this node. A REPEATABLE READ transaction reads at its snapshot, and `query::session_for` lays its
+    /// own rows over the table, so a parent it inserted earlier is held.
+    async fn held(&self, parent: &str, keys: &[String], values: datafusion::arrow::record_batch::RecordBatch) -> Result<datafusion::arrow::array::BooleanArray> {
+        crate::constraints::held_of(self.lake, parent, &values, keys, crate::txn::snapshot().unwrap_or_else(|| self.lake.visible())).await
+    }
 }
 
 /// A default's expression checked when the table is made: it gives one value of the column's type.
