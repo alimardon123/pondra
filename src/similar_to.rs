@@ -109,7 +109,7 @@ fn escape_char(e: &str) -> Result<Option<char>, String> {
 /// is kept, and the rest is a regular expression; the escape makes the next character literal (a trailing one is dropped,
 /// as Postgres drops it). `\b` is a backspace, as Postgres's regex reads it (the `regex` crate reads a word boundary).
 /// A `"` pair groups what is between, as substring's does; here the group is not captured.
-fn similar_regex(pattern: &str, escape: Option<char>) -> Result<String, String> {
+pub(crate) fn similar_regex(pattern: &str, escape: Option<char>) -> Result<String, String> {
     let mut out = String::from("^(?:");
     let (mut after, mut class, mut quotes) = (false, false, 0);
     for c in pattern.chars() {
