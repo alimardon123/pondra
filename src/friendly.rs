@@ -67,19 +67,19 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "alias", "list_unique", "array_unique", "list_reverse_sort", "weekday", "array_intersect",
         "array_reverse_sort", "like_escape", "not_like_escape", "ilike_escape", "not_ilike_escape", "constant_or_null", "datesub", "try_strptime",
         "dayofweek", "dayofyear", "days_in_month", "make_timestamptz", "current_localtime", "current_localtimestamp", "get_current_time", "get_current_timestamp", "transaction_timestamp", "ago", "add", "subtract", "multiply", "fdiv", "fmod", "from_hex", "generate_subscripts", "regexp_split_to_table", "map_contains_value", "map_contains_entry",
-        "sign", "strlen", "even", "prefix", "suffix", "unicode", "ord", "dayofmonth", "weekofyear", "yearweek", "julian",
+        "hive_partition_component", "sign", "strlen", "even", "prefix", "suffix", "unicode", "ord", "dayofmonth", "weekofyear", "yearweek", "julian",
         "to_years", "to_months", "to_weeks", "to_days", "to_hours", "to_minutes", "to_seconds", "to_milliseconds", "to_microseconds", "to_decades", "to_centuries", "to_millennia",
         "geomean", "geometric_mean", "list_sort", "array_sort", "to_base64", "base64", "from_base64", "monthname", "date_part",
         "list_select", "array_select", "list_where", "array_where", "list_grade_up", "array_grade_up", "grade_up", "json_group_structure", "bin", "encode",
     ];
     forms.extend(tables);
     vec![
-        // (a digit group's trigger: a digit and `_` in a row, as every group has, `1_000`, `1.000_5`)
+        // (a digit group's trigger: a digit and `_` in a row, as every group has, `1_000`, `1.000_5`; a radix's, `0x`, `0o`, `0b`)
         Pass {
             name: "friendly.text",
             order: 40,
             words: vec!["for", "asof", "sample", "tablesample", "tblproperties", "top", "positional", "materialized", "filter", "struct", "like", "ilike", "similar", "percent"],
-            marks: vec![&["@@"], &["^"], &[":"], &["%"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
+            marks: vec![&["@@"], &["^"], &[":"], &["%"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
             run: Run::Text(text),
         },
         // (`json_extract…` is a word's start, so a mark; `).a`, Snowflake's `payload:page`)
@@ -192,7 +192,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|try_strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|datesub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|aggregate|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|list_last|list_string_agg|dayofweek|dayofyear|days_in_month|make_timestamptz|current_localtime(?:stamp)?|get_current_time(?:stamp)?|transaction_timestamp|ago|add|subtract|multiply|fdiv|fmod|from_hex|generate_subscripts|regexp_split_to_table|map_contains_(?:value|entry)|sign|strlen|even|prefix|suffix|unicode|ord|dayofmonth|weekofyear|yearweek|julian|to_years|to_months|to_weeks|to_days|to_hours|to_minutes|to_seconds|to_milliseconds|to_microseconds|to_decades|to_centuries|to_millennia|geomean|geometric_mean|list_sort|array_sort|to_base64|base64|from_base64|monthname|date_part|unnest|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|datetrunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|editdist3|alias|list_unique|array_unique|list_reverse_sort|array_reverse_sort|like_escape|not_like_escape|ilike_escape|not_ilike_escape|constant_or_null|to_varchar|div0|dayname|n_unique|list_select|array_select|list_where|array_where|list_grade_up|array_grade_up|grade_up|weekday|array_intersect|bin|encode|grouping_id|xor|try|weighted_avg|wavg|argmax|argmin|arg_max_null|arg_min_null|arg_max_nulls_last|arg_min_nulls_last|listagg|count_star|arbitrary|sum_no_overflow|json_group_structure)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
+        Regex::new(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:columns|filter|list|split|lateral|strftime|strptime|try_strptime|epoch|regexp_extract|date_?diff|date_?add|date_sub|datesub|timestampadd|timeadd|group_concat|array_agg|iff|iif|zeroifnull|decode|array_construct|array_size|object_construct|isnull|charindex|convert|try_convert|getdate|sysdatetime|eomonth|datepart|curdate|unix_timestamp|unix_seconds|timestamp_seconds|str_to_date|date_format|timestampdiff|countif|count_if|first|last|approx_count_distinct|list_value|list_pack|struct_pack|isodow|regexp_full_match|make_timestamp|mode|time_bucket|aggregate|list_aggregate|list_aggr|array_aggregate|array_aggr|list_count|list_min|list_avg|list_product|list_last|list_string_agg|dayofweek|dayofyear|days_in_month|make_timestamptz|current_localtime(?:stamp)?|get_current_time(?:stamp)?|transaction_timestamp|ago|add|subtract|multiply|fdiv|fmod|from_hex|generate_subscripts|regexp_split_to_table|map_contains_(?:value|entry)|hive_partition_component|sign|strlen|even|prefix|suffix|unicode|ord|dayofmonth|weekofyear|yearweek|julian|to_years|to_months|to_weeks|to_days|to_hours|to_minutes|to_seconds|to_milliseconds|to_microseconds|to_decades|to_centuries|to_millennia|geomean|geometric_mean|list_sort|array_sort|to_base64|base64|from_base64|monthname|date_part|unnest|fsum|sumkahan|kahan_sum|favg|age|struct_insert|struct_update|date|date_trunc|datetrunc|timestamp_trunc|datetime_trunc|timestamp_diff|datetime_diff|format_date|format_timestamp|format_datetime|parse_date|parse_timestamp|parse_datetime|transform|format|len|lcase|ucase|mid|locate|replicate|square|truncate|newid|generate_uuid|uuid_string|startswith|endswith|rlike|editdistance|editdist3|alias|list_unique|array_unique|list_reverse_sort|array_reverse_sort|like_escape|not_like_escape|ilike_escape|not_ilike_escape|constant_or_null|to_varchar|div0|dayname|n_unique|list_select|array_select|list_where|array_where|list_grade_up|array_grade_up|grade_up|weekday|array_intersect|bin|encode|grouping_id|xor|try|weighted_avg|wavg|argmax|argmin|arg_max_null|arg_min_null|arg_max_nulls_last|arg_min_nulls_last|listagg|count_star|arbitrary|sum_no_overflow|json_group_structure)\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -273,14 +273,14 @@ fn alias_after_table(sql: &str) -> bool {
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\^|\bstruct\s*\(\s*(?:"[^"]*"|\w+)\s+["\w]|\bas\s+(?:not\s+)?materialized\b|\)\s*filter\s*\(|\basof\b|\bpositional\s+join\b|\busing\s+sample\b|\btablesample\b|\d_\d|\bfor\s+(?:no\s+key\s+update|key\s+share)\b|\btblproperties\b|@@\w|\btop\b|\*\s*(?:not\s+)?(?:i?like|similar\s+to)\s*'|\blimit\s+[\d.]+\s*(?:%|percent\b)|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)\s*:[^:=]"#).expect("a regex"));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\^|\bstruct\s*\(\s*(?:"[^"]*"|\w+)\s+["\w]|\bas\s+(?:not\s+)?materialized\b|\)\s*filter\s*\(|\basof\b|\bpositional\s+join\b|\busing\s+sample\b|\btablesample\b|\d_\d|\bfor\s+(?:no\s+key\s+update|key\s+share)\b|\btblproperties\b|@@\w|\b0[xob][0-9a-f]|\btop\b|\*\s*(?:not\s+)?(?:i?like|similar\s+to)\s*'|\blimit\s+[\d.]+\s*(?:%|percent\b)|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)\s*:[^:=]"#).expect("a regex"));
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
     }
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [prefix_aliases, positional_join, limit_percent, carets, digit_groups, struct_types, materialized, filter_where, asof_on, using_sample, sample_percent, lock_words, at_at_words, property_keys, top_alias, star_patterns];
+    let passes = [prefix_aliases, positional_join, limit_percent, carets, digit_groups, radix_numbers, struct_types, materialized, filter_where, asof_on, using_sample, sample_percent, lock_words, at_at_words, property_keys, top_alias, star_patterns];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -1011,6 +1011,29 @@ fn digit_groups(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
         let (Token::Number(..), Token::Word(w)) = (&t.toks[i], &t.toks[i + 1]) else { continue };
         if w.quote_style.is_none() && t.end(i) == t.start[i + 1] && GROUPS.is_match(&w.value) {
             edits.push((t.start[i], t.end(i + 1), t.sql[t.start[i]..t.end(i + 1)].replace('_', "")));
+        }
+    }
+    Ok(edits)
+}
+
+/// Postgres 16's whole numbers in hexadecimal, octal and binary, `0x1F`, `0o17` and `0b101` (`_` between digit groups too):
+/// written as the decimal number they are (`radix::decimal`). The tokenizer read `0x1F` as MySQL's binary string `X'1F'`,
+/// and `0b101` as `0 AS b101`. A `0` with a word glued to it that isn't such a number is left as it was.
+fn radix_numbers(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    let mut edits = Vec::new();
+    for i in 0..t.toks.len() {
+        let (start, mut end, mut j) = match &t.toks[i] {
+            Token::HexStringLiteral(_) if t.sql[t.start[i]..].starts_with("0x") => (t.start[i], t.end(i), i + 1),
+            Token::Number(n, _) if n == "0" && matches!(t.toks.get(i + 1), Some(Token::Word(w)) if w.quote_style.is_none()) && t.end(i) == t.start[i + 1] => (t.start[i], t.end(i + 1), i + 2),
+            _ => continue,
+        };
+        // (the tokens that touch it go on with its digits: `0xFF_FF` is X'FF' and then the word `_FF`)
+        while j < t.toks.len() && t.start[j] == end && matches!(&t.toks[j], Token::Word(w) if w.quote_style.is_none()) | matches!(&t.toks[j], Token::Number(..)) {
+            end = t.end(j);
+            j += 1;
+        }
+        if let Some(d) = crate::radix::decimal(&t.sql[start + 1..end]) {
+            edits.push((start, end, d));
         }
     }
     Ok(edits)
@@ -3455,8 +3478,8 @@ fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
                 }
                 let t = |i: usize| text(vals[i].clone(), a[i]);
                 match (n.as_str(), vals.len()) {
-                    ("lower" | "lcase", 1) => Held::Text(t(0)?.to_lowercase()),
-                    ("upper" | "ucase", 1) => Held::Text(t(0)?.to_uppercase()),
+                    ("lower" | "lcase", 1) => Held::Text(crate::letter_case::lower_text(&t(0)?)),
+                    ("upper" | "ucase", 1) => Held::Text(crate::letter_case::upper_text(&t(0)?)),
                     ("length" | "len" | "char_length" | "character_length", 1) => Held::Number(t(0)?.chars().count() as f64),
                     ("strlen" | "octet_length", 1) => Held::Number(t(0)?.len() as f64), // (bytes, as DuckDB's strlen counts them)
                     ("starts_with" | "prefix" | "startswith", 2) => Held::Bool(t(0)?.starts_with(&t(1)?)),

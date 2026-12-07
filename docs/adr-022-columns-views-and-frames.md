@@ -44,8 +44,9 @@ calls it now:
 - **`ALTER COLUMN … TYPE` only widens** (a smaller integer to a bigger one, FLOAT to DOUBLE, a
   DECIMAL to more digits at the same scale): every file already written reads as the new type.
 - **Refused:** key, partition, TTL and `order_by` columns can't be dropped; system columns can't
-  be touched; a table a view, stored view or task reads can't change its columns (they name
-  them); `ALTER TABLE … RENAME TO` says how to do it instead (`CREATE TABLE new AS SELECT * FROM
+  be touched; a column a view names can't be renamed, dropped or retyped while that view stands
+  (a view that doesn't name it doesn't stop it), and a materialized view or task over the table
+  stops any of them (their options and state name columns their SQL doesn't); `ALTER TABLE … RENAME TO` says how to do it instead (`CREATE TABLE new AS SELECT * FROM
   old; DROP TABLE old`). A table's name is where its files, log rows, Delta and Iceberg copies
   and Kafka topic live, so renaming a table is a bigger change, left for later.
 - **Delta and Iceberg follow.** Iceberg: each column's field id is its place among the stored

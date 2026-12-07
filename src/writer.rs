@@ -56,9 +56,10 @@ fn load(meta: Option<&TableMeta>, deletes: bool) -> impl Iterator<Item = crate::
     std::iter::once(crate::rights::Action::Insert).chain(keyed.into_iter().flat_map(move |k| crate::rights::changing(k, deletes)))
 }
 
-/// One load at a row door (a COPY FROM STDIN, a DoPut's stream, a produce's partition), as the audit log keeps it: one
-/// line when it ends, the INSERT it stands for (`audit::rows`, as `/append`'s), in its caller's name, with the first
-/// error it met. A load dropped before it ended (its client went away) ends as failed.
+/// One load at a row door that takes rows, not a statement (a DoPut's stream, a produce's partition; a COPY FROM STDIN is
+/// a statement, `audit::Held`), as the audit log keeps it: one line when it ends, the INSERT it stands for (`audit::rows`,
+/// as `/append`'s), in its caller's name, with the first error it met. A load dropped before it ended (its client went
+/// away) ends as failed.
 pub struct Load {
     app: App,
     who: Principal, // (whose load it is: its audit line's)

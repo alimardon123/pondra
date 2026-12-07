@@ -518,6 +518,16 @@ impl Stmt {
         }
     }
 
+    /// The table an INSERT, UPDATE, DELETE, MERGE or CREATE TABLE … AS writes (as the statement names it), and whether it
+    /// is only written (an INSERT's, a CREATE's: not read too). None for any other statement.
+    pub(crate) fn wrote(&self) -> Option<(String, bool)> {
+        match self {
+            Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Create(_) | Stmt::Define(..) => Some((self.table(), true)),
+            Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) => Some((self.table(), false)),
+            _ => None,
+        }
+    }
+
     /// An UPDATE, DELETE, MERGE or checked INSERT as SQL again, for the leader to carry out (`change.rs`).
     fn change_sql(&self) -> Option<String> {
         let w = |cond: &Option<String>| cond.as_ref().map(|c| format!(" WHERE {c}")).unwrap_or_default();

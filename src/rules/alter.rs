@@ -124,6 +124,81 @@ pub fn by_position(sql: &str) -> bool {
     })
 }
 
+/// Whether SQL text `sql` (a view's) may read column `column` of a table it reads: it won't parse (we can't tell), reads
+/// columns by position or takes them all (`by_position`, and what that misses: a wildcard select item under DISTINCT ON,
+/// a join's NATURAL, a table alias with a column list `AS x(a, b)`, PIVOT or UNPIVOT, `TABLE t`), names it in a join's
+/// `USING (…)`, or names it as an identifier or as any part of a compound one (`t.a`, a struct's `a.f`). A name another
+/// table's column has too counts: cautious, so an ALTER is refused rather than a view broken.
+pub fn reads_column(sql: &str, column: &str) -> bool {
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) else { return true };
+    by_position(sql) || statements.iter().any(|s| crate::walk::visit(s, &mut Reads { column }).is_break())
+}
+
+/// What `reads_column` looks for in a parsed statement: the column's name, as SQL resolves the names it is given.
+struct Reads<'a> {
+    column: &'a str,
+}
+
+impl Reads<'_> {
+    /// Whether a join's constraint names the column: NATURAL, or a USING list that has it.
+    fn joins(&self, joins: &[ast::Join]) -> bool {
+        joins.iter().any(|j| match join_constraint(&j.join_operator) {
+            Some(ast::JoinConstraint::Natural) => true,
+            Some(ast::JoinConstraint::Using(names)) => names.iter().any(|n| n.0.iter().any(|p| p.as_ident().is_some_and(|i| ident(i) == self.column))),
+            _ => false,
+        })
+    }
+}
+
+/// The constraint a join holds, if its kind holds one (a CROSS APPLY holds none).
+fn join_constraint(op: &ast::JoinOperator) -> Option<&ast::JoinConstraint> {
+    use ast::JoinOperator::*;
+    match op {
+        Join(c) | Inner(c) | Left(c) | LeftOuter(c) | Right(c) | RightOuter(c) | FullOuter(c) | CrossJoin(c) | Semi(c) | LeftSemi(c)
+        | RightSemi(c) | Anti(c) | LeftAnti(c) | RightAnti(c) | StraightJoin(c) => Some(c),
+        AsOf { constraint, .. } => Some(constraint),
+        CrossApply | OuterApply | ArrayJoin | LeftArrayJoin | InnerArrayJoin => None,
+    }
+}
+
+impl ast::Visitor for Reads<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
+        stop(matches!(*query.body, ast::SetExpr::Table(_))) // (TABLE t: every column)
+    }
+
+    fn pre_visit_select(&mut self, select: &ast::Select) -> ControlFlow<()> {
+        let wildcard = select.projection.iter().any(|i| matches!(i, ast::SelectItem::Wildcard(_) | ast::SelectItem::QualifiedWildcard(..)));
+        stop(wildcard || select.from.iter().any(|t| self.joins(&t.joins)))
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &ast::TableFactor) -> ControlFlow<()> {
+        let names = match factor {
+            ast::TableFactor::Table { alias, .. } => alias.as_ref().is_some_and(|a| !a.columns.is_empty()),
+            ast::TableFactor::Pivot { .. } | ast::TableFactor::Unpivot { .. } => true,
+            ast::TableFactor::NestedJoin { table_with_joins, .. } => self.joins(&table_with_joins.joins),
+            _ => false,
+        };
+        stop(names)
+    }
+
+    fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+        let names = match expr {
+            ast::Expr::Identifier(i) => ident(i) == self.column,
+            ast::Expr::CompoundIdentifier(parts) => parts.iter().any(|p| ident(p) == self.column),
+            _ => false,
+        };
+        stop(names)
+    }
+}
+
+/// `Break` when `hit`: a walk for `reads_column` ends at its first hit.
+fn stop(hit: bool) -> ControlFlow<()> {
+    if hit { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+}
+
 /// Why `column` of view `name` (`kind`: VIEW or MATERIALIZED VIEW) can't move in its query, and the way that always
 /// works: the view made again with its columns listed in the order wanted.
 pub fn cant_move(name: &str, column: &str, why: &str, kind: &str) -> anyhow::Error {
@@ -352,6 +427,37 @@ mod tests {
         for sql in ["SELECT a, b FROM t", "SELECT count(*) FROM t", "SELECT a * b, 2 * a FROM t", "SELECT '*' AS s, a FROM t", "SELECT a FROM t -- *", "SELECT x.columns FROM t x"] {
             assert!(!by_position(sql), "{sql}");
         }
+    }
+
+    #[test]
+    fn a_view_reads_a_column_it_names_or_takes_all_of() {
+        let r = |sql: &str, column: &str| super::reads_column(sql, column);
+        assert!(r("SELECT a FROM t", "a"));
+        assert!(!r("SELECT b FROM t", "a"));
+        assert!(r("SELECT t.a FROM t", "a"));
+        assert!(r("SELECT id FROM t WHERE a > 0", "a"));
+        assert!(r("SELECT id FROM t GROUP BY a", "a"));
+        assert!(r("SELECT id FROM t ORDER BY a", "a"));
+        assert!(r("SELECT abs(a) FROM t", "a"));
+        assert!(r("SELECT * FROM t", "a"));
+        assert!(r("SELECT t.* FROM t", "a"));
+        assert!(!r("SELECT count(*) FROM t", "a"));
+        assert!(r("SELECT COLUMNS('x') FROM t", "a"));
+        assert!(r("SELECT DISTINCT ON (b) * FROM t", "a"));
+        assert!(r("SELECT id FROM t NATURAL JOIN u", "a"));
+        assert!(r("SELECT id FROM t JOIN u USING (a)", "a"));
+        assert!(r("SELECT id FROM t LEFT JOIN u USING (a)", "a"));
+        assert!(r("SELECT id FROM t AS x(p, a)", "a"));
+        assert!(r("SELECT s.f FROM t", "s"));
+        assert!(!r("SELECT id FROM t", "s"));
+        assert!(r("SELECT id FROM t PIVOT (count(id) FOR b IN ('x'))", "a"));
+        assert!(r("TABLE t", "a"));
+        assert!(r("SELECT id FROM t UNION ALL SELECT * FROM u", "a"));
+        assert!(r("SELECT id FROM (SELECT a FROM t) s", "a"));
+        assert!(!r("SELECT \"A\" FROM t", "a"));
+        assert!(r("SELECT \"A\" FROM t", "A"));
+        assert!(!r("SELECT a FROM t", "A"));
+        assert!(r("not sql (", "a"));
     }
 
     use super::*;
