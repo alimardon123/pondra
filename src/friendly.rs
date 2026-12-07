@@ -1022,11 +1022,16 @@ fn digit_groups(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
 fn radix_numbers(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
     let mut edits = Vec::new();
     for i in 0..t.toks.len() {
-        let (start, end) = match &t.toks[i] {
-            Token::HexStringLiteral(_) if t.sql[t.start[i]..].starts_with("0x") => (t.start[i], t.end(i)),
-            Token::Number(n, _) if n == "0" && matches!(t.toks.get(i + 1), Some(Token::Word(w)) if w.quote_style.is_none()) && t.end(i) == t.start[i + 1] => (t.start[i], t.end(i + 1)),
+        let (start, mut end, mut j) = match &t.toks[i] {
+            Token::HexStringLiteral(_) if t.sql[t.start[i]..].starts_with("0x") => (t.start[i], t.end(i), i + 1),
+            Token::Number(n, _) if n == "0" && matches!(t.toks.get(i + 1), Some(Token::Word(w)) if w.quote_style.is_none()) && t.end(i) == t.start[i + 1] => (t.start[i], t.end(i + 1), i + 2),
             _ => continue,
         };
+        // (the tokens that touch it go on with its digits: `0xFF_FF` is X'FF' and then the word `_FF`)
+        while j < t.toks.len() && t.start[j] == end && matches!(&t.toks[j], Token::Word(w) if w.quote_style.is_none()) | matches!(&t.toks[j], Token::Number(..)) {
+            end = t.end(j);
+            j += 1;
+        }
         if let Some(d) = crate::radix::decimal(&t.sql[start + 1..end]) {
             edits.push((start, end, d));
         }

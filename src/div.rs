@@ -126,7 +126,7 @@ mod tests {
 
     #[tokio::test]
     async fn div_is_postgres_s() {
-        let ctx = SessionContext::new();
+        let ctx = SessionContext::new_with_config(datafusion::prelude::SessionConfig::new().set_bool("datafusion.sql_parser.parse_float_as_decimal", true)); // (7.5 is a DECIMAL, as in a Pondra session)
         ctx.register_udf(udf());
         let cases: Vec<(&str, Vec<&str>)> = vec![
             ("SELECT div(7, 2)", vec!["3"]),
