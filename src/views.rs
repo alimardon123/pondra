@@ -3445,7 +3445,10 @@ async fn whole_holds(lake: &Lake, table: &str, e: &Expect, upto: Option<u64>, sc
     let Some(meta) = lake.cat.meta(&table_key(&name)).await? else { return Ok(None) };
     let ctx = lake.session();
     let kept = ctx.read_table(crate::query::table_view(lake, &ctx, &name, &meta, false, upto, scope).await?)?.collect().await?;
-    let picks = whole::of(&e.check, crate::defaults::base())?.is_some_and(|w| w.picks);
+    // (a min or a max can't be taken back, nor a REAL or DOUBLE sum exactly (its rounding): once a row was, the rule is worked
+    // out from the table)
+    let floats = meta.columns().any(|(c, t)| c.starts_with("__sum") && t.starts_with("Float"));
+    let picks = floats || whole::of(&e.check, crate::defaults::base())?.is_some_and(|w| w.picks);
     let taken = first(&kept, whole::TAKEN).and_then(|c| datafusion::arrow::compute::cast(&c, &datafusion::arrow::datatypes::DataType::Int64).ok()).map_or(0, |c| c.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(0));
     if let Some(h) = first(&kept, whole::HOLDS).filter(|_| !picks || taken == 0) {
         return Ok(h.as_boolean_opt().filter(|h| h.is_valid(0)).map(|h| h.value(0)));
