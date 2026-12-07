@@ -1058,9 +1058,7 @@ async fn declared_of(columns: &[ast::ColumnDef]) -> Result<Vec<datafusion::arrow
 /// Columns as a node declares them (`ext_names::declared`), in the node's own session: its config and its settings'
 /// dialect, so DuckDB's `STRUCT(a INT)` reads here as it does in a query.
 pub async fn declared(cols: &str) -> Result<Vec<datafusion::arrow::datatypes::FieldRef>> {
-    let config = crate::optimize::config(datafusion::prelude::SessionConfig::new()); // (TIMESTAMPTZ in UTC)
-    let types = Arc::new(crate::column_types::sql::Named(config.options().clone())); // (DuckDB's MAP(K, V), as a query's cast reads it)
-    let state = datafusion::execution::SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types).build();
+    let state = crate::engine::typed(datafusion::prelude::SessionConfig::new()).build(); // (TIMESTAMPTZ in UTC, DuckDB's MAP(K, V) as a query's cast reads it)
     let ctx = crate::set::apply(SessionContext::new_with_state(state)).await?; // (the session's dialect: DuckDB's STRUCT(a INT), …)
     crate::ext_names::declared(ctx, cols).await
 }

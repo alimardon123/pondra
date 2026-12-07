@@ -3,12 +3,12 @@
 //! constant's the same way. `Checked` marks each `+`, `-` and `*` the plan's nodes work out as checked (`BinaryExpr`'s
 //! `fail_on_overflow`, which DataFusion's planner never sets: a DECIMAL's product, a date's sum too); `Constants` writes a
 //! constant's that overflows as a call that refuses where it is worked out (`CASE WHEN false THEN …` isn't), before the
-//! simplifier folds it; `sum` is DataFusion's (or `fsum`'s) with a BIGINT's added in 128 bits and its answer checked
+//! simplifier folds it; `sum` is DataFusion's (or `fsum`'s) with a BIGINT's and a UBIGINT's added in 128 bits and its answer checked
 //! (`sparksql::sums` is Spark's, in Spark's words).
-use datafusion::arrow::array::{new_null_array, Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Decimal128Array, Int64Array, PrimitiveArray};
+use datafusion::arrow::array::{new_null_array, Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Decimal128Array, Int64Array, PrimitiveArray, UInt64Array};
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::kernels::numeric;
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, Schema};
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, Schema, UInt64Type};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
@@ -490,8 +490,8 @@ impl ScalarUDFImpl for Overflowed {
 }
 
 /// `sum`, a sum (DataFusion's, or `fsum`'s, which adds DOUBLEs as DataFusion's adds the rest), named `name`, with a
-/// BIGINT's sum checked, `sum(DISTINCT …)`'s too: past its range it refuses (22003) in `words`, where DataFusion's wraps
-/// round. A DOUBLE's, a DECIMAL's and an interval's are `sum`'s own.
+/// BIGINT's and a UBIGINT's sum checked, `sum(DISTINCT …)`'s too: past its range it refuses (22003) in `words` (a
+/// UBIGINT's in its own), where DataFusion's wraps round. A DOUBLE's, a DECIMAL's and an interval's are `sum`'s own.
 pub fn sum(name: &'static str, words: &'static str, sum: AggregateUDF) -> AggregateUDF {
     AggregateUDF::new_from_impl(CheckedSum { name, words, sum })
 }
@@ -504,14 +504,14 @@ struct CheckedSum {
 }
 
 impl CheckedSum {
-    /// Whether a sum of this type is checked here: a BIGINT's (each signed integer is summed as one).
+    /// Whether a sum of this type is checked here: a BIGINT's or a UBIGINT's (each integer is summed as one).
     fn checked(args: &AccumulatorArgs) -> bool {
-        !args.is_distinct && args.return_field.data_type() == &DataType::Int64
+        !args.is_distinct && matches!(args.return_field.data_type(), DataType::Int64 | DataType::UInt64)
     }
-    /// Whether a `sum(DISTINCT …)` is checked here (`Distinct`): a BIGINT's. A lone one is planned as a sum over a GROUP
-    /// BY (`Total`); this is one beside another DISTINCT, or in a window's frame. (Its state is DataFusion's: the values.)
+    /// Whether a `sum(DISTINCT …)` is checked here (`Distinct`): a BIGINT's or a UBIGINT's. A lone one is planned as a sum
+    /// over a GROUP BY (`Total`); this is one beside another DISTINCT, or in a window's frame. (Its state is DataFusion's: the values.)
     fn distinct(args: &AccumulatorArgs) -> bool {
-        args.is_distinct && args.return_field.data_type() == &DataType::Int64
+        args.is_distinct && matches!(args.return_field.data_type(), DataType::Int64 | DataType::UInt64)
     }
 }
 
@@ -529,15 +529,15 @@ impl AggregateUDFImpl for CheckedSum {
         self.sum.inner().return_type(types)
     }
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
-        match !args.is_distinct && args.return_type() == &DataType::Int64 {
+        match !args.is_distinct && matches!(args.return_type(), DataType::Int64 | DataType::UInt64) {
             true => Ok(vec![Field::new(format_state_name(args.name, "sum"), WIDE, true).into()]), // (NULL where there is none)
             false => self.sum.inner().state_fields(args),
         }
     }
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         match Self::checked(&args) {
-            true => Ok(Box::new(Total { words: self.words, ..Default::default() })),
-            false if Self::distinct(&args) => Ok(Box::new(Distinct { words: self.words, ..Default::default() })),
+            true => Ok(Box::new(Total { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, ..Default::default() })),
+            false if Self::distinct(&args) => Ok(Box::new(Distinct { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, ..Default::default() })),
             false => self.sum.inner().accumulator(args),
         }
     }
@@ -546,14 +546,14 @@ impl AggregateUDFImpl for CheckedSum {
     }
     fn create_groups_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> {
         match Self::checked(&args) {
-            true => Ok(Box::new(Sums { words: self.words, ..Default::default() })),
+            true => Ok(Box::new(Sums { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, ..Default::default() })),
             false => self.sum.inner().create_groups_accumulator(args),
         }
     }
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         match Self::checked(&args) {
-            true => Ok(Box::new(Total { words: self.words, ..Default::default() })),
-            false if Self::distinct(&args) => Ok(Box::new(Distinct { words: self.words, ..Default::default() })),
+            true => Ok(Box::new(Total { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, ..Default::default() })),
+            false if Self::distinct(&args) => Ok(Box::new(Distinct { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, ..Default::default() })),
             false => self.sum.inner().create_sliding_accumulator(args),
         }
     }
@@ -578,11 +578,29 @@ impl AggregateUDFImpl for CheckedSum {
     }
 }
 
-/// A BIGINT sum's partial state: the sum so far, past BIGINT's range if it must be (only the whole sum is refused).
+/// A BIGINT's or a UBIGINT's sum's partial state: the sum so far, past their range if it must be (only the whole sum is refused).
 const WIDE: DataType = DataType::Decimal128(38, 0);
+
+/// A UBIGINT sum past its range refuses in these words (the way out is a cast).
+const UBIGINT_WORDS: &str = "UBIGINT out of range: a sum past a UBIGINT (cast its values to DECIMAL(38, 0) to sum past it)";
 
 fn over(words: &'static str) -> datafusion::error::DataFusionError {
     crate::codes::for_datafusion(crate::codes::coded("22003", words))
+}
+
+/// `over` for a sum of `unsigned` (a UBIGINT's, in `UBIGINT_WORDS`) or else of `words`.
+fn over_for(unsigned: bool, words: &'static str) -> datafusion::error::DataFusionError {
+    over(if unsigned { UBIGINT_WORDS } else { words })
+}
+
+/// A sum as its column's scalar, a UBIGINT's or a BIGINT's (NULL for none): past the type's range it refuses (22003).
+fn sum_scalar(unsigned: bool, words: &'static str, sum: Option<i128>) -> Result<ScalarValue> {
+    match (unsigned, sum) {
+        (true, None) => Ok(ScalarValue::UInt64(None)),
+        (true, Some(x)) => Ok(ScalarValue::UInt64(Some(u64::try_from(x).map_err(|_| over_for(true, words))?))),
+        (false, None) => Ok(ScalarValue::Int64(None)),
+        (false, Some(x)) => Ok(ScalarValue::Int64(Some(i64::try_from(x).map_err(|_| over_for(false, words))?))),
+    }
 }
 
 /// A BIGINT's values, or partial sums' (`WIDE`), each with whether it is there (not NULL, and kept by the filter).
@@ -593,12 +611,13 @@ where
     (0..xs.len()).map(move |r| (xs.is_valid(r) && filter.is_none_or(|f| f.is_valid(r) && f.value(r))).then(|| xs.value(r).into()))
 }
 
-/// One sum (no GROUP BY, or a window's frame): the BIGINTs added in 128 bits, so only an answer past BIGINT's range is
-/// refused, whatever the rows' order, and how many were added, for a frame whose rows have all left it (NULL then, as a
-/// sum of none is).
+/// One sum (no GROUP BY, or a window's frame): the BIGINTs (or UBIGINTs) added in 128 bits, so only an answer past their
+/// range is refused, whatever the rows' order, and how many were added, for a frame whose rows have all left it (NULL then,
+/// as a sum of none is).
 #[derive(Debug, Default)]
 struct Total {
     words: &'static str,
+    unsigned: bool,
     sum: i128,
     count: u64,
 }
@@ -608,6 +627,10 @@ impl Total {
         let n = (xs.len() - xs.null_count()) as u64;
         let part: i128 = match xs.data_type() {
             DataType::Decimal128(..) => each(xs.as_primitive::<Decimal128Type>(), None).flatten().sum(),
+            DataType::UInt64 => match xs.as_primitive::<UInt64Type>() {
+                xs if xs.null_count() == 0 => xs.values().iter().map(|&x| i128::from(x)).sum(),
+                xs => each(xs, None).flatten().sum(),
+            },
             _ => match xs.as_primitive::<Int64Type>() {
                 // (the common case, in half the time of arrow's `sum_checked`, whose `Result` a value doesn't vectorize)
                 xs if xs.null_count() == 0 => xs.values().iter().map(|&x| i128::from(x)).sum(),
@@ -640,8 +663,8 @@ impl Accumulator for Total {
     }
     fn evaluate(&mut self) -> Result<ScalarValue> {
         match self.count {
-            0 => Ok(ScalarValue::Int64(None)),
-            _ => Ok(ScalarValue::Int64(Some(i64::try_from(self.sum).map_err(|_| over(self.words))?))),
+            0 => sum_scalar(self.unsigned, self.words, None),
+            _ => sum_scalar(self.unsigned, self.words, Some(self.sum)),
         }
     }
     fn size(&self) -> usize {
@@ -649,21 +672,30 @@ impl Accumulator for Total {
     }
 }
 
-/// A `sum(DISTINCT …)` of BIGINTs (one, or a window's frame): each distinct value with how many rows hold it, so a row
-/// leaving the frame takes its value out only with its last, and their sum in 128 bits as `Total`'s.
+/// A `sum(DISTINCT …)` of BIGINTs or UBIGINTs (one, or a window's frame): each distinct value with how many rows hold it,
+/// so a row leaving the frame takes its value out only with its last, and their sum in 128 bits as `Total`'s.
 #[derive(Debug, Default)]
 struct Distinct {
     words: &'static str,
-    held: std::collections::HashMap<i64, usize>,
+    unsigned: bool,
+    held: std::collections::HashMap<i128, usize>,
     sum: i128,
+}
+
+/// A batch's values, a UBIGINT's or a BIGINT's, as 128 bits (NULLs left out).
+fn wide_values(xs: &ArrayRef) -> Vec<i128> {
+    match xs.data_type() {
+        DataType::UInt64 => xs.as_primitive::<UInt64Type>().iter().flatten().map(i128::from).collect(),
+        _ => xs.as_primitive::<Int64Type>().iter().flatten().map(i128::from).collect(),
+    }
 }
 
 impl Accumulator for Distinct {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        for x in values[0].as_primitive::<Int64Type>().iter().flatten() {
+        for x in wide_values(&values[0]) {
             let n = self.held.entry(x).or_default();
             if *n == 0 {
-                self.sum += i128::from(x);
+                self.sum += x;
             }
             *n += 1;
         }
@@ -676,12 +708,12 @@ impl Accumulator for Distinct {
         Ok(())
     }
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        for x in values[0].as_primitive::<Int64Type>().iter().flatten() {
+        for x in wide_values(&values[0]) {
             if let std::collections::hash_map::Entry::Occupied(mut n) = self.held.entry(x) {
                 *n.get_mut() -= 1;
                 if *n.get() == 0 {
                     n.remove();
-                    self.sum -= i128::from(x);
+                    self.sum -= x;
                 }
             }
         }
@@ -691,17 +723,21 @@ impl Accumulator for Distinct {
         true
     }
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let values: Vec<ScalarValue> = self.held.keys().map(|x| ScalarValue::Int64(Some(*x))).collect();
-        Ok(vec![ScalarValue::List(ScalarValue::new_list(&values, &DataType::Int64, true))])
+        let values = self.held.keys().map(|x| sum_scalar(self.unsigned, self.words, Some(*x))).collect::<Result<Vec<ScalarValue>>>()?;
+        let typ = match self.unsigned {
+            true => DataType::UInt64,
+            false => DataType::Int64,
+        };
+        Ok(vec![ScalarValue::List(ScalarValue::new_list(&values, &typ, true))])
     }
     fn evaluate(&mut self) -> Result<ScalarValue> {
         match self.held.is_empty() {
-            true => Ok(ScalarValue::Int64(None)),
-            false => Ok(ScalarValue::Int64(Some(i64::try_from(self.sum).map_err(|_| over(self.words))?))),
+            true => sum_scalar(self.unsigned, self.words, None),
+            false => sum_scalar(self.unsigned, self.words, Some(self.sum)),
         }
     }
     fn size(&self) -> usize {
-        size_of::<Self>() + self.held.capacity() * size_of::<(i64, usize)>()
+        size_of::<Self>() + self.held.capacity() * size_of::<(i128, usize)>()
     }
 }
 
@@ -709,6 +745,7 @@ impl Accumulator for Distinct {
 #[derive(Debug, Default)]
 struct Sums {
     words: &'static str,
+    unsigned: bool,
     sums: Vec<i128>,
     seen: Vec<bool>,
 }
@@ -723,6 +760,10 @@ impl Sums {
         };
         match xs.data_type() {
             DataType::Decimal128(..) => groups.iter().zip(each(xs.as_primitive::<Decimal128Type>(), filter)).for_each(|(&g, x)| x.into_iter().for_each(|x| add(g, x))),
+            DataType::UInt64 => match xs.as_primitive::<UInt64Type>() {
+                xs if xs.null_count() == 0 && filter.is_none() => groups.iter().zip(xs.values().iter()).for_each(|(&g, &x)| add(g, x.into())),
+                xs => groups.iter().zip(each(xs, filter)).for_each(|(&g, x)| x.into_iter().for_each(|x| add(g, x))),
+            },
             _ if xs.null_count() == 0 && filter.is_none() => {
                 groups.iter().zip(xs.as_primitive::<Int64Type>().values().iter()).for_each(|(&g, &x)| add(g, x.into())) // (the common case)
             }
@@ -740,16 +781,28 @@ impl GroupsAccumulator for Sums {
         self.add(&states[0], groups, None, total);
         Ok(())
     }
-    /// Each row its own group's state (a partial aggregate that stops grouping): its BIGINT, NULL where the filter drops it.
+    /// Each row its own group's state (a partial aggregate that stops grouping): its BIGINT (UBIGINT), NULL where the filter drops it.
     fn convert_to_state(&self, values: &[ArrayRef], filter: Option<&BooleanArray>) -> Result<Vec<ArrayRef>> {
-        let wide: Decimal128Array = each(values[0].as_primitive::<Int64Type>(), filter).collect();
+        let wide: Decimal128Array = match self.unsigned {
+            true => each(values[0].as_primitive::<UInt64Type>(), filter).collect(),
+            false => each(values[0].as_primitive::<Int64Type>(), filter).collect(),
+        };
         Ok(vec![Arc::new(wide.with_precision_and_scale(38, 0)?)])
     }
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
         let sums = emit_to.take_needed(&mut self.sums);
         let seen = emit_to.take_needed(&mut self.seen);
-        let sums = sums.into_iter().map(i64::try_from).collect::<std::result::Result<Vec<i64>, _>>().map_err(|_| over(self.words))?;
-        Ok(Arc::new(Int64Array::new(sums.into(), Some(NullBuffer::from(seen)))))
+        let nulls = NullBuffer::from(seen);
+        match self.unsigned {
+            true => {
+                let sums = sums.into_iter().map(u64::try_from).collect::<std::result::Result<Vec<u64>, _>>().map_err(|_| over_for(true, self.words))?;
+                Ok(Arc::new(UInt64Array::new(sums.into(), Some(nulls))))
+            }
+            false => {
+                let sums = sums.into_iter().map(i64::try_from).collect::<std::result::Result<Vec<i64>, _>>().map_err(|_| over_for(false, self.words))?;
+                Ok(Arc::new(Int64Array::new(sums.into(), Some(nulls))))
+            }
+        }
     }
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
         let sums = emit_to.take_needed(&mut self.sums);
@@ -853,6 +906,35 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// A UBIGINT's sum is checked as a BIGINT's (`arrow_cast`: the bare session has no UBIGINT name, the front's passes give it): past its range it refuses (22003), where DataFusion's wrapped round, and its
+    /// answer is a UBIGINT. Its GROUP BY and a `sum(DISTINCT …)` beside another DISTINCT are checked too.
+    #[tokio::test]
+    async fn a_ubigint_sum_refuses_past_its_range() {
+        let ctx = session();
+        let mut wrong = Vec::new(); // (every case's mismatch, at once)
+        for sql in [
+            "SELECT sum(x) FROM (VALUES (arrow_cast(18446744073709551615, 'UInt64')), (arrow_cast(1, 'UInt64'))) v(x)",
+            "SELECT k, sum(x) FROM (VALUES (1, arrow_cast(18446744073709551615, 'UInt64')), (1, arrow_cast(1, 'UInt64'))) v(k, x) GROUP BY k",
+            "SELECT sum(DISTINCT x), count(DISTINCT y) FROM (VALUES (arrow_cast(18446744073709551615, 'UInt64'), 1), (arrow_cast(1, 'UInt64'), 2)) v(x, y)",
+        ] {
+            match rows(&ctx, sql).await {
+                Ok(r) => wrong.push(format!("{sql}: answered {r:?}")),
+                Err(e) if crate::codes::of(&e) != "22003" => wrong.push(format!("{sql}: {e:#}")),
+                Err(_) => {}
+            }
+        }
+        for (sql, want) in [
+            ("SELECT sum(x), arrow_typeof(sum(x)) FROM (VALUES (arrow_cast(18446744073709551614, 'UInt64')), (arrow_cast(1, 'UInt64'))) v(x)", "18446744073709551615,UInt64"),
+            ("SELECT sum(x) FROM (VALUES (arrow_cast(1, 'UInt64'))) v(x) WHERE false", "NULL"),
+        ] {
+            match rows(&ctx, sql).await {
+                Ok(r) if r == [want] => {}
+                got => wrong.push(format!("{sql}: {got:?}, not {want}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// What checking costs: the same sums and products with DataFusion's wrapping ones (its `sum`, no `checked_arithmetic`)
     /// and checked, each the best of three. `[LINEITEM=…] cargo test --release --lib checked_costs -- --ignored --nocapture`.
     #[tokio::test]
@@ -867,6 +949,10 @@ mod tests {
             "SELECT sum(value), sum(-value) FROM range(100000000)",
             "SELECT max(value * 3 + 1), min(value - 7) FROM range(100000000)",
             "SELECT value % 1000 AS k, sum(value * 2) FROM range(100000000) GROUP BY k ORDER BY k LIMIT 1",
+            // (INT and SMALLINT arithmetic, which takes DataFusion's checked kernels, not `Fast`'s loop; a DECIMAL's `+`)
+            "SELECT sum(CAST(value AS INT) * 3 + 1), sum(CAST(value AS INT) - 7) FROM range(100000000)",
+            "SELECT sum(CAST(value % 10000 AS SMALLINT) * 3 + 1) FROM range(100000000)",
+            "SELECT sum(CAST(value AS DECIMAL(15, 2)) + CAST(0.05 AS DECIMAL(15, 2))) FROM range(20000000)",
             "SELECT sum(CAST(value AS DECIMAL(15, 2)) * (1 - CAST(0.05 AS DECIMAL(15, 2))) * (1 + CAST(0.08 AS DECIMAL(15, 2)))) FROM range(20000000)",
         ];
         if let Ok(path) = std::env::var("LINEITEM") {
