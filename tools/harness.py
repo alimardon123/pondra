@@ -27979,6 +27979,20 @@ def whole_rules():
         few == [False, False, True]
     q("ALTER TABLE t DROP CONSTRAINT few")
     checks["DROP CONSTRAINT takes a whole-table rule away"] = "few" not in {r["rule"] for r in state()}
+    # (a clone's rules are its own: totals from the rows it starts with, apart from the table's from then on)
+    q("INSERT INTO t VALUES (5, 100)")  # (balanced: -5 + 100)
+    q("CREATE TABLE t2 CLONE t")
+    of = lambda o: {r["rule"]: r.get("holds") for r in q(f"SELECT rule, holds FROM pondra.checks WHERE object = '{o}'")}
+    cloned = of("t2")
+    q("INSERT INTO t2 VALUES (4, -1000)")
+    info["clone"] = (cloned, of("t"), of("t2"), truth())
+    checks["CREATE TABLE … CLONE: the clone's whole-table rules keep totals of its own, from the rows it starts with"] = \
+        cloned.get("balanced") is True and of("t2").get("balanced") is False and of("t").get("balanced") is truth()["balanced"] is True
+    q("CREATE OR REPLACE TABLE t2 (id BIGINT, amount BIGINT, CONSTRAINT balanced EXPECT (sum(amount) >= 0))")
+    q("INSERT INTO t2 VALUES (1, 5)")
+    info["replaced"] = of("t2")
+    checks["CREATE OR REPLACE TABLE: the new table's whole-table rules start from its own rows, not the old one's totals"] = \
+        of("t2") == {"balanced": True}
     with pg(pga) as ca:
         refused = {
             "keyed": pg_err(ca, "CREATE TABLE k (id BIGINT PRIMARY KEY, a BIGINT, EXPECT (sum(a) > 0))"),

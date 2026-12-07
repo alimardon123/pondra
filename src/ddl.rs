@@ -1905,6 +1905,13 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
         m.marks = Some(crate::log::new_marks()); // (its producers start over: `log::mark_name`)
         if source == from {
             m.past_from = (!crate::tier::upsert(&m)).then_some((at, now)); // (a keyed one's past begins at its first round: `tier::keeps_past`)
+            // (its checks are its own: counted under ids of their own, its whole-table rules' totals from the rows it starts with,
+            // which are t's now, none coming)
+            m.expect.iter_mut().for_each(|e| e.id = uuid::Uuid::new_v4().to_string());
+            let rows = m.to_rules()?.schema;
+            for e in &m.expect {
+                puts.extend(crate::views::rule_table(lake, e, &rows, Some(&from)).await?);
+            }
         }
         puts.push((table_key(&target), json(&m)));
     }

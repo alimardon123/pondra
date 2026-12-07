@@ -697,6 +697,11 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
         let meta: TableMeta = serde_json::from_slice(v).ok()?;
         Some(format!("ld/{}/", meta.folder(name)))
     }).collect();
+    // (the running totals of the whole-table rules of the tables it takes: hidden tables that come with theirs)
+    let totals: std::collections::BTreeSet<String> = snap.iter().filter_map(|(k, v)| {
+        let name = k.strip_prefix("t/").filter(|n| wanted(n) && !n.starts_with("pondra$"))?;
+        Some(crate::rules::whole::tables_of(&serde_json::from_slice::<TableMeta>(v).ok()?.expect)) // (one that won't read fails below)
+    }).flatten().collect();
     let (mut tables, mut tiered) = (0, end);
     for (k, v) in &snap {
         let (prefix, name) = k.split_once('/').map_or((k.as_str(), ""), |(p, n)| (p, n));
@@ -705,7 +710,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
             "u" if away => {}
             "ld" if !m.data || !loads.iter().any(|p| k.starts_with(p.as_str())) => {}
             "c" | "n" | "b" | "m" | BASES | "format" | crate::store::QUIET | crate::backup::KEY => {} // (a clone of a backup is a database of its own)
-            "t" if name.starts_with("pondra$") || !wanted(name) => {} // (the run log, audit, history: the branch's own)
+            "t" if !totals.contains(k) && (name.starts_with("pondra$") || !wanted(name)) => {} // (the run log, audit, history: the branch's own)
             "t" => {
                 let mut meta: TableMeta = serde_json::from_slice(v).with_context(|| k.clone())?;
                 match m.data {
@@ -715,7 +720,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
                 // (what the base deletes, publishes and shares is the base's: never the branch's)
                 (meta.garbage, meta.garbage_deletes, meta.replaced, meta.shares, meta.publish) = Default::default();
                 tiered = tiered.min(meta.tiered);
-                tables += 1;
+                tables += usize::from(!totals.contains(k));
                 puts.push((k.clone(), json(&meta)));
             }
             "v" | "q" | "w" | "k" | "ix" | "ty" if !wanted(name) => {} // (an index and an enum type are their schema's too)
@@ -937,7 +942,12 @@ pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
         ensure!(ours.get(*v).is_none_or(|o| serde_json::to_value(o).ok() == serde_json::to_value(t).ok()), "{v} is defined here otherwise than in {}: drop it, REFRESH, then make it again", me.base);
         ensure!(t.emit.is_none() && t.sessions.is_none() && t.join.is_none(), "{v} keeps state of its own (a window, sessions or a stream join): drop it, REFRESH, then make it again");
     }
-    let all: Vec<String> = set.iter().flat_map(|t| [t.clone(), crate::sys::deleted(t)]).filter(|t| snap.contains_key(&table_key(t))).collect();
+    // (each with its `$deleted` and the running totals of its whole-table rules, as the base has them)
+    let totals = |t: &String| -> Vec<String> {
+        let rules = snap.get(&table_key(t)).and_then(|v| serde_json::from_slice::<TableMeta>(v).ok()).map(|m| m.expect).unwrap_or_default();
+        crate::rules::whole::tables_of(&rules).into_iter().filter_map(|k| k.strip_prefix("t/").map(str::to_string)).collect()
+    };
+    let all: Vec<String> = set.iter().flat_map(|t| [t.clone(), crate::sys::deleted(t)].into_iter().chain(totals(t))).filter(|t| snap.contains_key(&table_key(t))).collect();
     // Each table as the base has it, its rows not yet in files written into files of this lake.
     let id = id_of(&me.base);
     let mut metas = vec![];
@@ -964,10 +974,11 @@ pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
     // The loads of these tables' folders as the base has them (`copy.rs`): a file it loaded since the
     // clone is among the rows this brings, so it isn't loaded here again.
     let loads: Vec<String> = metas.iter().map(|(t, m)| format!("ld/{}/", m.folder(t))).collect();
-    let (mut puts, now_ms) = (vec![], crate::log::now_ms());
+    let (mut puts, mut gone, now_ms) = (vec![], vec![], crate::log::now_ms());
     for (t, mut meta) in metas {
         meta.tiered = mark;
         if let Some(old) = lake.cat.get::<TableMeta>(&table_key(&t)).await? {
+            gone.extend(crate::rules::whole::gone(&old.expect, &meta.expect)); // (the totals of its own rules the base hasn't)
             // (its own files go after the retention period; its bases' are theirs)
             meta.garbage = old.garbage.into_iter().chain(old.files.iter().filter(|f| split(&f.path).is_none()).map(|f| (f.path.clone(), now_ms))).collect();
             let left = crate::tier::backlog(lake, old.tiered, Some(mark)).await?.get(&t).copied().unwrap_or(0);
@@ -985,7 +996,7 @@ pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
             fills.push(format!("fill:{v}"));
         }
     }
-    lake.cat.commit(puts, &[]).await?;
+    lake.cat.commit(puts, &gone).await?;
     crate::views::forget(lake); // (the sequencer's views as they are now: invariant 77)
     crate::log::forget_producers(lake, fills);
     Ok(j!({"refreshed": all, "from": me.base}))
