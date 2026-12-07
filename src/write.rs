@@ -1807,7 +1807,7 @@ impl Sink {
             kept.rows.push(b);
             kept.why.extend(why);
         }
-        kept.counts.add(crate::rules::Expected { counts: e.counts, dropped: None })
+        kept.counts.add(crate::rules::Expected { counts: e.counts, dropped: None, wholes: e.wholes })
     }
 
     /// What every batch found, with the ids of the checks the rows went through (`applied`).
