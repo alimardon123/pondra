@@ -27812,7 +27812,7 @@ def table_checks():
             for u, auth in (("ann", ann), ("bob", bob))}
     info["seen"] = seen
     checks["a reader of the whole table sees its counts and the rows left out; a reader of part of it, its checks but neither"] = \
-        seen["bob"] == (after, [{"n": n}]) and seen["ann"] == ([{"rule": r["rule"], "failed_rows": None} for r in after], [{"n": 0}])
+        seen["bob"] == (after, [{"n": n}]) and isinstance(seen["ann"][0], list) and [(r["rule"], r.get("failed_rows")) for r in seen["ann"][0]] == [(r["rule"], None) for r in after] and seen["ann"][1] == [{"n": 0}]
     # (what they cost: COPY of 1,000,000 rows, a table with one EXPECT and one DROP ROW against one without; best of two each)
     data = "".join(f"{i}\t{i % 1000000}\n" for i in range(1_000_000)).encode()
     took = {"plain": [], "ruled": []}

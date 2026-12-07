@@ -4272,7 +4272,7 @@ mod tests {
             let json = |b: Vec<datafusion::arrow::array::RecordBatch>| serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&b).unwrap()).unwrap();
             let shown = json(app.query("SELECT object, rule, on_violation, failed_rows FROM pondra.checks ORDER BY rule", None, scope).await.unwrap());
             assert_eq!(shown, j!([{"object": "t", "rule": "positive", "on_violation": "drop", "failed_rows": 1}, {"object": "t", "rule": "small", "on_violation": "keep", "failed_rows": 1}]));
-            let made = format!("{}", json(app.query("SHOW CREATE TABLE t", None, scope).await.unwrap()));
+            let made = format!("{}", json(app.query_front(&crate::routines::expand_front(lake, "SHOW CREATE TABLE t", scope).await.unwrap(), &[], Some("0"), scope).await.unwrap()));
             assert!(made.contains("CONSTRAINT small EXPECT (a < 100)") && made.contains("CONSTRAINT positive CHECK (a > 0) ON VIOLATION DROP ROW"), "{made}");
             let e = in_session(&app, "s", "ALTER TABLE t ADD CONSTRAINT small CHECK (a < 1000)").await.expect_err("its name is taken");
             assert!(format!("{e:#}").contains("already exists"), "{e:#}");
