@@ -1519,8 +1519,8 @@ struct Runs {
 pub struct Kept {
     runs: std::sync::Mutex<std::collections::HashMap<String, Runs>>, // (by view)
     slots: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>>,
-    seen: std::sync::Mutex<std::collections::HashMap<String, (u64, BTreeMap<String, i64>)>>, // (by `table|time`)
-    since: std::sync::Mutex<std::collections::HashMap<String, (i64, u64)>>, // (by `table|time|part`)
+    seen: std::sync::Mutex<std::collections::HashMap<String, (u64, BTreeMap<String, i64>)>>, // (by `kept_as|time`)
+    since: std::sync::Mutex<std::collections::HashMap<String, (i64, u64)>>, // (by `kept_as|time|part`)
     inline: std::sync::Mutex<Option<std::sync::Arc<Inline>>>,
     bounded: std::sync::Mutex<Vec<String>>, // (the fills its sequencer set `upto` for)
     next: std::sync::atomic::AtomicUsize, // (the member the next run handed out goes to first: `placed`)
@@ -1905,15 +1905,21 @@ async fn due(lake: &Lake, view: &str, v: &View) -> Result<Option<(i64, u64)>> {
 /// rather than seeing its rows counted late; this is where that goes.
 fn part_of(_producer: Option<&str>) -> &'static str { "" }
 
+/// The name a table's watermark state is kept under (`Kept.seen`, `since`): its own `marks` (new with each table made, and kept by
+/// a RENAME), so a renamed table keeps its state and a table made under a dropped one's name starts afresh; its name for a table
+/// made before marks were kept.
+fn kept_as<'a>(meta: &'a TableMeta, table: &'a str) -> &'a str { meta.marks.as_deref().unwrap_or(table) }
+
 /// The newest event time of each part of `table` in `time` (`part_of`), in µs: what its files' ranges say, then each
 /// log row after them, read once (kept in memory per table; each part only grows, as a watermark does). Empty when the
-/// table has no time yet.
-async fn newest_parts(lake: &Lake, table: &str, time: &str) -> Result<BTreeMap<String, i64>> {
+/// table has no time yet. Also the prefix its state is kept under (`kept_as`), which `watermark` keys `since` by.
+async fn newest_parts(lake: &Lake, table: &str, time: &str) -> Result<(String, BTreeMap<String, i64>)> {
     use datafusion::arrow::{array::AsArray, compute::{cast, max}, datatypes::{DataType, TimeUnit, TimestampMicrosecondType}};
     use datafusion::common::ScalarValue;
     let kept = lake.state::<Kept>()?;
-    let key = format!("{table}|{time}");
     let meta: TableMeta = lake.cat.get(&table_key(table)).await?.with_context(|| format!("no table {table}"))?;
+    let id = kept_as(&meta, table).to_string();
+    let key = format!("{id}|{time}");
     let stored = meta.stored(time).unwrap_or(time).to_string(); // (files' ranges know it by its stored name: ADR-022)
     let upto = lake.visible();
     let (mut seen, mut parts) = kept.seen.lock().unwrap().get(&key).cloned().unwrap_or((0, BTreeMap::new()));
@@ -1948,7 +1954,7 @@ async fn newest_parts(lake: &Lake, table: &str, time: &str) -> Result<BTreeMap<S
     }
     let out = kept.1.clone();
     drop(known);
-    Ok(out)
+    Ok((id, out))
 }
 
 /// The least watermark over `parts` (`newest_parts`), in µs: each part's newest time less the lateness, and with `idle_secs`
@@ -1971,11 +1977,11 @@ fn least_of(parts: &BTreeMap<String, i64>, lateness_secs: u64, idle_secs: Option
 /// moved on by `idle` as above, and the least of them (`least_of`).
 pub(crate) async fn watermark(lake: &Lake, table: &str, time: &str, lateness_secs: u64, idle_secs: Option<u64>) -> Result<Option<i64>> {
     let kept = lake.state::<Kept>()?;
-    let parts = newest_parts(lake, table, time).await?;
+    let (id, parts) = newest_parts(lake, table, time).await?;
     let now = crate::log::now_ms();
     Ok(least_of(&parts, lateness_secs, idle_secs, |part, newest| {
         let mut seen = kept.since.lock().unwrap();
-        let e = seen.entry(format!("{table}|{time}|{part}")).or_insert((newest, now));
+        let e = seen.entry(format!("{id}|{time}|{part}")).or_insert((newest, now));
         if newest > e.0 {
             *e = (newest, now);
         }
@@ -3719,7 +3725,7 @@ mod tests {
             fill: Some(Fill { id: "f1".into(), upto: None }), expect: vec![],
             once: Some(Once { into: "w".into(), column: "ts".into(), time: "ts".into(), bucket: "b".into(), lateness_secs: 0, idle_secs: None, hop: Some(Hop { slide_secs: 60, size_secs: 300, end: "e".into(), written: "SELECT k FROM src_t".into() }) }),
             written: Some(sql.into()),
-            rerun: Some(crate::rerun::Rerun { id: "r1".into(), keys: vec![], full: Some(crate::rerun::Full { reads: vec!["src_t".into()], timed: false }), reason: String::new(), asked: false, lag_secs: None, moves: Default::default(), suspended: false, joins: vec!["src_t".into()], newest: None, versions: None, top: None }),
+            rerun: Some(crate::rerun::Rerun { id: "r1".into(), keys: vec![], full: Some(crate::rerun::Full { reads: vec!["src_t".into()], timed: false }), reason: String::new(), asked: false, lag_secs: None, moves: Default::default(), suspended: false, joins: vec!["src_t".into()], newest: None, versions: None, top: None, renamed: None }),
             matches: None, from: vec![], authored: None, looks_up: vec!["src_t".into()], defined: Some(sql.into()),
         };
         let r = v.tables_renamed(&edit, &name_of).expect("every text is moved");

@@ -82,6 +82,11 @@ pub struct Rerun {
     /// the query for one (`added`). None: a view from before, which plans as it always did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top: Option<bool>,
+    /// The log's end at a RENAME of a table it follows that came while it had changes still to run (`ddl::carried_readers`): those
+    /// changes are in the log under the old name, which its runs don't read, so a run from a commit before it works every key out
+    /// (`ran_before`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<u64>,
 }
 
 /// A view of each key's newest row (SCD type 1, the default once a view has a key: M10a, approved 12-02 02:11): `(PRIMARY
@@ -841,7 +846,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     columns.extend(versions.iter().flat_map(|v| v.columns())); // (a version's times, M10b)
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.tiered = lake.visible(); entry };
     let top = Some(fitting_top(plan, full.is_some(), &keys, &joins).is_some());
-    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins, newest, versions, top };
+    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins, newest, versions, top, renamed: None };
     let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None, looks_up: vec![], defined };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (crate::views::view_key(name), json(&view))], &[]).await
 }
@@ -1308,8 +1313,8 @@ pub(crate) async fn moved_since(lake: &Lake, after: u64, upto: u64, tables: &[St
 }
 
 /// One run: the groups commits (done, now] touched (or every row, run whole), worked out again as
-/// of `now`, in place of theirs. The first run works every group out, and so does one whose
-/// changes its source no longer holds whole (`past::kept_since`). `due`: a timed view runs though
+/// of `now`, in place of theirs. The first run works every group out, and so does one from before a rename it hasn't run since
+/// (`ran_before`), and one whose changes its source no longer holds whole (`past::kept_since`). `due`: a timed view runs though
 /// nothing changed here, and commits only if its answer did. A run with something new to read goes
 /// to a member of the cluster when one takes it (`views::placed`): the member works out what comes
 /// out different (`worked`), and only its commit is here (`commit_away`), so a busy view's reads and
@@ -1341,7 +1346,7 @@ pub(crate) static FROM_CHANGE: std::sync::Mutex<std::collections::BTreeSet<Strin
 
 /// What a run works out.
 enum Work {
-    /// Every group (a first run, a full run, or changes no longer whole).
+    /// Every group (a first run, a full run, changes no longer whole, or a run from before a rename it hasn't run since).
     Every,
     /// The keys commits touched (`touched`).
     Keys(Vec<RecordBatch>),
@@ -1360,10 +1365,10 @@ pub(crate) async fn whole(lake: &Lake, tables: &[String], d: u64) -> Result<bool
     Ok(true)
 }
 
-/// Is a view kept by key behind its changes at `at` (the log's end a RENAME takes): its last run (`done`, its producer's mark)
-/// is below `at` and a table it follows changed since? Its rename waits for a REFRESH then (`ddl::carried_readers`). The next
-/// piece runs every key first, instead.
-pub(crate) async fn behind(lake: &Lake, entry: &str, v: &View, at: u64) -> Result<bool> {
+/// Is a view kept by key behind its changes at `at` (the log's end a RENAME takes) in the tables it reads that `renamed` names
+/// (its old names): its last run (`done`, its producer's mark) is below `at` and one of those tables changed since? Such a view's
+/// rename is carried, and its rewritten view works every key out once (`ran_before`, `Rerun::renamed`).
+pub(crate) async fn behind(lake: &Lake, entry: &str, v: &View, at: u64, renamed: &[&str]) -> Result<bool> {
     if v.rerun.is_none() {
         return Ok(false);
     }
@@ -1371,12 +1376,25 @@ pub(crate) async fn behind(lake: &Lake, entry: &str, v: &View, at: u64) -> Resul
     if done.is_some_and(|d| d >= at) {
         return Ok(false);
     }
-    moved_since(lake, done.unwrap_or(0), at, &follows(v)).await
+    let tables: Vec<String> = follows(v).into_iter().filter(|t| renamed.contains(&t.as_str())).collect();
+    if tables.is_empty() {
+        return Ok(false);
+    }
+    moved_since(lake, done.unwrap_or(0), at, &tables).await
+}
+
+/// Is a run's last `done` before a RENAME it hasn't run since (`Rerun::renamed`)? Its changes then are under the old name, which
+/// it doesn't read, so it works every key out (`to_run`, `versions::run`). A first run (`done` None) works every key out anyway.
+pub(crate) fn ran_before(r: &Rerun, done: Option<u64>) -> bool {
+    r.renamed.is_some_and(|n| done.is_some_and(|d| d < n))
 }
 
 /// What a run as of `now` has to work out, from its last run's `done`: None when nothing (no run, no
 /// commit); else what commits (done, now] call for (`Work`).
 async fn to_run(lake: &Lake, v: &View, r: &Rerun, done: Option<u64>, now: u64, fresh: bool, due: bool) -> Result<Option<Work>> {
+    if ran_before(r, done) {
+        return Ok(Some(Work::Every)); // (its last run came before a rename it hasn't run since: its changes are under the old name)
+    }
     Ok(Some(match (done, &r.full) {
         (Some(d), Some(f)) if !fresh => {
             if !due && !moved_since(lake, d, now, &f.reads).await? {
@@ -2458,11 +2476,22 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_run_from_before_a_rename_it_hasnt_run_since_works_every_key_out() {
+        let r = |renamed: Option<u64>| Rerun { id: "r".into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), suspended: false, joins: vec![], newest: None, versions: None, top: None, renamed };
+        assert!(!ran_before(&r(None), None), "no rename, no first run");
+        assert!(!ran_before(&r(None), Some(5)), "no rename: its runs go by key as they did");
+        assert!(!ran_before(&r(Some(10)), None), "a first run works every key out anyway");
+        assert!(ran_before(&r(Some(10)), Some(5)), "its last run came before the rename");
+        assert!(!ran_before(&r(Some(10)), Some(10)), "a run from the rename's end has seen every change");
+        assert!(!ran_before(&r(Some(10)), Some(12)), "a run after the rename has seen it");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_view_made_again_under_its_name_starts_afresh() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-rerun-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), suspended: false, joins: vec![], newest: None, versions: None, top: None };
+        let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), suspended: false, joins: vec![], newest: None, versions: None, top: None, renamed: None };
         let (a, b) = (made("a"), made("b"));
         let t = turn(&lake, "v", &a, None, None, false).expect("a's first turn");
         assert!(turn(&lake, "v", &b, None, None, false).is_none(), "while a's run is going, b's waits for it to end");
