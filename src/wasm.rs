@@ -80,7 +80,7 @@ mod with_formats {
 
 /// The capabilities this Pondra offers an extension's part, each a package versioned on its own (`wit/deps`). A part that
 /// imports any other is refused by its name (`load`); an import's `@2`, if one comes, is offered beside its `@1`.
-pub const OFFERED: [&str; 6] = ["pondra:log/log@1.0.0", "pondra:clock/clock@1.0.0", HTTP, SETTINGS, SECRET, FILES];
+pub const OFFERED: [&str; 7] = ["pondra:log/log@1.0.0", "pondra:clock/clock@1.0.0", HTTP, SETTINGS, SECRET, FILES, REQUEST];
 
 /// The clock, requests and files: every function of a part that imports one is volatile, whatever its `describe()` says
 /// (ADR-075 §2), so a spread query never takes two nodes' times, or two answers of a server's, as one, and no answer that
@@ -102,6 +102,10 @@ const SECRET: &str = "pondra:secret/secret@1.0.0";
 /// Files outside the lake (step 15-4): a part that imports it may name the places it reads (`describe()`'s `files`), which its
 /// INSTALL grants a prefix of, and reads a file only under a granted place and only as its caller may (`Loaded::called_by`).
 const FILES: &str = "pondra:files/files@1.0.0";
+
+/// The caller's own SQL (step 15-4): a part whose `describe()` names statements may import it, and its `query` answers only
+/// while the part carries one out, as the statement's caller reads (`Loaded::asked_by`).
+const REQUEST: &str = "pondra:request/request@1.0.0";
 
 /// `OFFERED` in words: `a, b and c`.
 fn offered() -> String {
@@ -168,8 +172,8 @@ impl std::fmt::Debug for Loaded {
 /// What a part's calls are given beside their arguments, kept once and shared by every call's store (step 15-4): the hosts
 /// its requests reach (`pondra:http`), the secrets it is lent (`pondra:secret`) and the places its files are read from
 /// (`pondra:files`), each as a lake's record of it grants them (`Loaded::granted`); its settings' values (`pondra:settings`),
-/// each its default as loaded and what a session set over it (`Loaded::set`); and what reads a file as the call's caller may
-/// (`Loaded::called_by`). (No `Debug`: a secret's fields are never written out.)
+/// each its default as loaded and what a session set over it (`Loaded::set`); what reads a file as the call's caller may
+/// (`Loaded::called_by`); and what answers a statement's queries as its caller (`Loaded::asked_by`). (No `Debug`: a secret's fields are never written out.)
 #[derive(Clone, Default)]
 struct Given {
     network: Arc<[String]>,
@@ -177,6 +181,7 @@ struct Given {
     secrets: Arc<[Lent]>,
     files: Arc<[String]>,
     reader: Option<Arc<dyn Reads>>,
+    asker: Option<Arc<dyn Asks>>,
 }
 
 /// What reads a file for a part's calls (`pondra:files`, step 15-4), as the caller of the query or statement that called it
@@ -187,6 +192,13 @@ pub trait Reads: Send + Sync {
     fn size(&self, url: String) -> futures::future::BoxFuture<'static, Result<u64>>;
     /// The file's bytes in `range` (fewer at its end).
     fn read(&self, url: String, range: std::ops::Range<u64>) -> futures::future::BoxFuture<'static, Result<bytes::Bytes>>;
+}
+
+/// What answers a statement's queries (`pondra:request`, step 15-4): read-only SQL as the statement's caller, with the
+/// caller's rights (`extension::Asker`), waited for from the call's own thread.
+pub trait Asks: Send + Sync {
+    /// `sql`'s rows as Arrow IPC stream bytes, by `until`, at most `room` bytes of them; or why not, coded.
+    fn query(&self, sql: String, until: crate::clock::Instant, room: usize) -> Result<Vec<u8>>;
 }
 
 /// A secret a part is lent, by its name: its fields (and `type`) as the lake kept them when its query was planned, or why
@@ -292,6 +304,15 @@ impl Held {
     /// the bytes its memory has room for.
     fn reach(&self) -> files::Reach {
         files::Reach { who: self.who.clone(), files: self.given.files.clone(), reader: self.given.reader.clone(), until: self.until, room: self.max_bytes.saturating_sub(self.memory) }
+    }
+}
+
+impl pondra::request::request::Host for Held {
+    fn query(&mut self, sql: String) -> std::result::Result<Vec<u8>, String> {
+        let Some(asker) = self.given.asker.clone() else {
+            return Err(format!("{}'s query: a query is asked only while the extension carries out a statement (a function takes its rows as arguments)", self.who));
+        };
+        asker.query(sql, self.until, self.max_bytes.saturating_sub(self.memory)).map_err(|e| format!("{e:#}"))
     }
 }
 
@@ -449,6 +470,9 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
     }
     if !secrets.is_empty() && !imports.iter().any(|i| i == SECRET) {
         return Err(coded("22023", format!("{name}'s describe() names secrets it reads (\"secrets\": {}), but it doesn't import {SECRET}", secrets.join(", "))));
+    }
+    if statements.is_empty() && imports.iter().any(|i| i == REQUEST) {
+        return Err(coded("22023", format!("{name} imports {REQUEST}, which a statement asks queries by, but its describe() names no statements: a function takes the rows it needs as its arguments")));
     }
     if !files.is_empty() && !imports.iter().any(|i| i == FILES) {
         return Err(coded("22023", format!("{name}'s describe() names places it reads files from (\"files\": {}), but it doesn't import {FILES}", files.join(", "))));
@@ -618,6 +642,10 @@ impl Loaded {
     /// This part, its calls' file reads made as `reader` reads them: as the caller of the query or statement that calls it
     /// may (`extension::functions`, `asked`).
     pub fn called_by(&self, reader: Arc<dyn Reads>) -> Loaded { Loaded { given: Given { reader: Some(reader), ..self.given.clone() }, ..self.clone() } }
+
+    /// This part, the queries of a statement it carries out asked of `asker`: as that statement's caller reads
+    /// (`extension::statements`). Only a statement's call is given one.
+    pub fn asked_by(&self, asker: Arc<dyn Asks>) -> Loaded { Loaded { given: Given { asker: Some(asker), ..self.given.clone() }, ..self.clone() } }
 
     /// The hosts its calls' requests reach (`granted`).
     pub fn network(&self) -> &[String] { &self.given.network }
@@ -1156,7 +1184,7 @@ mod tests {
         assert_eq!(lines[100], "extension clocked: 50 more lines not written (a call writes at most 100)");
         assert!(!words().functions[0].volatile, "a part without the clock keeps describe()'s word");
         let e = load(NEEDS_LATER, "needs-later-test").unwrap_err();
-        assert_eq!((crate::codes::of(&e), e.to_string().as_str()), ("0A000", format!("needs pondra:http/http@2.0.0, which Pondra {} doesn't offer (it offers pondra:log/log@1.0.0, pondra:clock/clock@1.0.0, pondra:http/http@1.0.0, pondra:settings/settings@1.0.0 and pondra:secret/secret@1.0.0)", env!("CARGO_PKG_VERSION")).as_str()));
+        assert_eq!((crate::codes::of(&e), e.to_string().as_str()), ("0A000", format!("needs pondra:http/http@2.0.0, which Pondra {} doesn't offer (it offers pondra:log/log@1.0.0, pondra:clock/clock@1.0.0, pondra:http/http@1.0.0, pondra:settings/settings@1.0.0, pondra:secret/secret@1.0.0, pondra:files/files@1.0.0 and pondra:request/request@1.0.0)", env!("CARGO_PKG_VERSION")).as_str()));
     }
 
     /// `tests/extensions/tuned`, built by tools/extension_fixture.sh: settings (`pondra:settings`, step 15-4).
@@ -1402,7 +1430,7 @@ mod tests {
         let w = load(WIDGETS, "widgets-test").unwrap();
         assert_eq!(w.kinds.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["widget"]);
         assert_eq!(w.kinds[0].schema["required"], serde_json::json!(["size"]));
-        assert_eq!(w.statements.iter().map(|s| s.words.join(" ")).collect::<Vec<_>>(), ["CREATE WIDGET", "DROP WIDGET", "LOG WIDGET"]);
+        assert_eq!(w.statements.iter().map(|s| s.words.join(" ")).collect::<Vec<_>>(), ["CREATE WIDGET", "DROP WIDGET", "LOG WIDGET", "PEEK WIDGETS"]);
         let put = w.statement("CREATE WIDGET", "create widget W1 size 3 color 'red'", Limits::now()).unwrap();
         assert_eq!(put, serde_json::json!({"put": {"kind": "widget", "name": "w1", "definition": {"size": 3, "color": "red"}}}));
         let sql = w.statement("LOG WIDGET", "LOG WIDGET w1", Limits::now()).unwrap();
@@ -1412,6 +1440,36 @@ mod tests {
         assert!(w.statement("MAKE WIDGET", "MAKE WIDGET x", Limits::now()).unwrap_err().to_string().contains("widgets has no statement MAKE WIDGET"));
         let old = words();
         assert!(old.kinds.is_empty() && old.statements.is_empty(), "a part from before 15-5 adds neither");
+    }
+
+    /// A statement's queries (`pondra:request`, step 15-4): asked of what its call is given, the query's text as written, within
+    /// the call's time and the memory it has left; the answer is the extension's. A call given none (a function's, or a part's
+    /// as loaded) is refused, saying a query is a statement's.
+    #[test]
+    fn a_statement_asks_its_queries_of_what_its_call_is_given() {
+        struct Asked(std::sync::Mutex<Vec<(String, usize)>>);
+        impl Asks for Asked {
+            fn query(&self, sql: String, until: crate::clock::Instant, room: usize) -> Result<Vec<u8>> {
+                assert!(until > crate::clock::now(), "within the call's time");
+                self.0.lock().unwrap().push((sql.clone(), room));
+                match sql.as_str() {
+                    "SELECT 1" => Ok(vec![0xab, 0x01]),
+                    _ => Err(coded("25006", "a statement's query reads")),
+                }
+            }
+        }
+        let w = load(WIDGETS, "widgets-test").unwrap();
+        let asked = Arc::new(Asked(Default::default()));
+        let peek = w.asked_by(asked.clone());
+        assert_eq!(peek.statement("PEEK WIDGETS", "PEEK WIDGETS SELECT 1", Limits::now()).unwrap(), serde_json::json!({"sql": ["SELECT 'ab01' AS ipc"]}));
+        let e = peek.statement("PEEK WIDGETS", "PEEK WIDGETS DELETE FROM t", Limits::now()).unwrap_err();
+        assert_eq!(crate::codes::of(&e), "38000");
+        assert!(e.to_string().contains("a statement's query reads"), "{e}");
+        let said = asked.0.lock().unwrap().clone();
+        assert_eq!(said.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["SELECT 1", "DELETE FROM t"]);
+        assert!(said.iter().all(|(_, room)| *room > 0 && *room <= Limits::now().mb << 20), "the memory it has left: {said:?}");
+        let e = w.statement("PEEK WIDGETS", "PEEK WIDGETS SELECT 1", Limits::now()).unwrap_err();
+        assert!(e.to_string().contains("a query is asked only while the extension carries out a statement"), "{e}");
     }
 
     /// A `describe()` whose kinds or statements aren't well formed is refused, saying which.

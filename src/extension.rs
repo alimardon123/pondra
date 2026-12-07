@@ -996,6 +996,45 @@ mod call {
         }
     }
 
+    /// What answers the queries of a statement an extension carries out (`pondra:request`, step 15-4): read-only SQL as the
+    /// statement's caller, one deeper, on the node's runtime; its rows whole as Arrow IPC, within the call's memory and time.
+    pub(super) struct Asker {
+        pub(super) app: crate::app::App,
+        pub(super) who: crate::routines::Who,
+        pub(super) runtime: tokio::runtime::Handle,
+    }
+
+    impl crate::wasm::Asks for Asker {
+        fn query(&self, sql: String, until: crate::clock::Instant, room: usize) -> Result<Vec<u8>> {
+            if crate::statement::is_write(&sql) {
+                return Err(crate::statement::refused(&sql).unwrap_or_else(|| coded("25006", "a statement's query reads: what it changes goes in its {\"sql\": …} answer, run as its caller")));
+            }
+            let (app, who) = (self.app.clone(), crate::routines::Who { role: crate::auth::Role::Read, ..self.who.clone() });
+            let asked = self.runtime.spawn(async move {
+                use futures::TryStreamExt;
+                let mut rows = Box::pin(crate::routines::deeper(&app, &sql, &who, None)).await?.batches();
+                let (mut batches, mut bytes) = (Vec::new(), 0);
+                while let Some(b) = rows.try_next().await? {
+                    bytes += b.get_array_memory_size();
+                    if bytes > room {
+                        return Err(coded("53200", format!("a statement's query answered more rows than its call has memory for ({} MB left)", room >> 20)));
+                    }
+                    batches.push(b);
+                }
+                crate::answer::ipc(&batches)
+            });
+            let stop = asked.abort_handle();
+            let left = until.saturating_duration_since(crate::clock::now());
+            match self.runtime.block_on(tokio::time::timeout(left, asked)) {
+                Ok(answered) => answered.map_err(|e| anyhow::anyhow!("the query stopped: {e}"))?,
+                Err(_) => {
+                    stop.abort();
+                    Err(coded("57014", "a statement's query ran past its call's time"))
+                }
+            }
+        }
+    }
+
     impl crate::wasm::Reads for Caller {
         fn size(&self, url: String) -> futures::future::BoxFuture<'static, Result<u64>> {
             use object_store_df::ObjectStoreExt as _;
@@ -1615,6 +1654,7 @@ mod asked {
                 return Err(coded("54001", format!("{words}: statements an extension answered with, 16 deep (a loop?)")));
             }
             let part = call::Caller::of(&app.lake, part(&app.lake, name, r).await?, r, who.scope.clone());
+            let part = part.asked_by(Arc::new(call::Asker { app: app.clone(), who: who.clone(), runtime: tokio::runtime::Handle::current() }));
             let (text, w) = (sql.to_string(), words.clone());
             let answer = tokio::task::spawn_blocking(move || part.statement(&w, &text, crate::wasm::Limits::now())).await??;
             answered(app, name, r, &words, sql, answer, who, job).await.map(|a| Some(a.kinded(crate::answer::Kind::new(words.clone()), None)))
