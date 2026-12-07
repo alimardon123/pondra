@@ -7,6 +7,8 @@
 //!
 //! * Postgres (`--pg`): by the startup message's `database`, then the connection is its node's
 //!   (handed to its Postgres door, `pg::Door`);
+//! * Arrow Flight (`--flight`): each call by its `database` header (gRPC metadata), else the default database, handed
+//!   to that database's node's Flight door (`flight::Gate`, which signs it in as the node's own port would: `Flights`);
 //! * HTTP: `/db/{name}/…` is that database's whole API (its node's router, called here), `/databases`
 //!   lists them, `/` is the console, and anything else goes to the default database (`--default`,
 //!   else `lake`, else the only one).
@@ -274,7 +276,7 @@ async fn untiered_rows(router: axum::Router) -> u64 {
 }
 
 /// Run the server until stopped. Each database's node starts with `start` (`pondra serve`'s flags for a lake).
-pub async fn serve(folder: String, addr: String, pg: Option<String>, default: Option<String>, start: crate::node::Start, auth: Arc<Auth>) -> Result<()> {
+pub async fn serve(folder: String, addr: String, pg: Option<String>, flight: Option<String>, default: Option<String>, start: crate::node::Start, auth: Arc<Auth>) -> Result<()> {
     let folder = match folder.contains("://") {
         true => folder.trim_end_matches('/').to_string(), // (a bucket's prefix)
         false => {
@@ -294,20 +296,39 @@ pub async fn serve(folder: String, addr: String, pg: Option<String>, default: Op
             s.reap().await;
         }
     });
-    if let Some(pg) = pg {
-        let (s, listener) = (server.clone(), tokio::net::TcpListener::bind(&pg).await.with_context(|| format!("the Postgres port {pg}"))?);
+    let pg = match pg {
+        Some(pg) => Some(tokio::net::TcpListener::bind(&pg).await.with_context(|| format!("the Postgres port {pg}"))?),
+        None => None,
+    };
+    let flight = match flight {
+        Some(at) => Some(crate::tls::Doors::bind(&at, crate::tls::Door::Flight, &server.tasks, crate::auth::Door).await?), // (TLS too: `tls.rs`)
+        None => None,
+    };
+    if pg.is_some() || flight.is_some() {
+        // (the Postgres door's loop and the Flight door's, side by side in one task: a loop the server can't do without)
+        let s = server.clone();
         server.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
-            loop {
-                let Ok((socket, _)) = listener.accept().await else { continue };
-                let _ = socket.set_nodelay(true);
-                let s2 = s.clone();
-                s.tasks.spawn_as(crate::auth::Door, async move {
-                    let s = s2;
-                    if let Err(e) = postgres(&s, socket).await {
-                        eprintln!("postgres connection: {e:#}");
-                    }
-                });
-            }
+            let postgres = async {
+                let Some(listener) = pg else { return };
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else { continue };
+                    let _ = socket.set_nodelay(true);
+                    let s2 = s.clone();
+                    s.tasks.spawn_as(crate::auth::Door, async move {
+                        let s = s2;
+                        if let Err(e) = postgres(&s, socket).await {
+                            eprintln!("postgres connection: {e:#}");
+                        }
+                    });
+                }
+            };
+            let flights = async {
+                let Some(doors) = flight else { return };
+                if let Err(e) = tonic::transport::Server::builder().add_service(Flights(s.clone())).serve_with_incoming(doors.stream()).await {
+                    eprintln!("flight: {e:#}");
+                }
+            };
+            futures::future::join(postgres, flights).await;
         });
     }
     let app = Router::new()
@@ -422,6 +443,56 @@ async fn route(s: &Server, name: &str, path: &str, req: Request) -> Response {
         chunk
     });
     Response::from_parts(parts, Body::from_stream(answer))
+}
+
+// ---------------------------------------------------------------- Arrow Flight
+
+/// The server's Flight door (`--flight`): a call goes to the node of the database its `database` header names (gRPC
+/// metadata, as `x-pondra-session` rides on HTTP; `FlightCallOptions(headers=[(b"database", b"sales")])` in pyarrow), else
+/// to the default database, as an HTTP request outside `/db/` does. That node's door signs it in (`flight::Gate`): each
+/// database's users, tokens and grants are its own. A database that doesn't exist is refused (3D000); one starting again
+/// in place is unavailable for now (57P03), which a client asks again on.
+#[derive(Clone)]
+struct Flights(Shared);
+
+impl tonic::server::NamedService for Flights {
+    const NAME: &'static str = crate::flight::NAME;
+}
+
+impl tower::Service<axum::http::Request<tonic::body::Body>> for Flights {
+    type Response = axum::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> { std::task::Poll::Ready(Ok(())) }
+
+    fn call(&mut self, req: axum::http::Request<tonic::body::Body>) -> Self::Future {
+        let s = self.0.clone();
+        Box::pin(async move {
+            let default = s.default_db().await;
+            let name = match req.headers().get("database").map(|v| v.to_str()) {
+                Some(Ok(named)) => named.to_lowercase(),
+                Some(Err(_)) => return Ok(crate::flight::refused("22023", "the database header is not text").into_http()),
+                None => default.clone(),
+            };
+            let create = name == default && databases(&s.folder).await.is_empty();
+            let (door, busy) = match s.node(&name, create).await {
+                Ok((Ok(d), busy)) => (d.flight, busy),
+                Ok((Err(why), _)) => return Ok(crate::flight::refused("57P03", why).into_http()), // (starting again in place)
+                Err(e) => {
+                    let text = crate::ext::said(&e); // (as the Postgres door words it: "does not exist" is 3D000)
+                    return Ok(crate::flight::refused(if text.contains("does not exist") { "3D000" } else { "XX000" }, text).into_http());
+                }
+            };
+            let Some(mut door) = door else { return Ok(crate::flight::refused("XX000", "a database's node has a Flight door").into_http()) };
+            let answer = tower::Service::call(&mut door, req).await?;
+            // (in use until the whole answer has gone: a DoGet's stream, for as long as it runs)
+            Ok(answer.map(|body| tonic::body::Body::new(http_body_util::BodyExt::map_frame(body, move |frame| {
+                let _ = &busy;
+                frame
+            }))))
+        })
+    }
 }
 
 // ---------------------------------------------------------------- Postgres

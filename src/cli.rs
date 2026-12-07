@@ -554,7 +554,7 @@ async fn run() -> anyhow::Result<()> {
             if many {
                 anyhow::ensure!(!serving, "--serve-store serves one lake's store: serve a lake (--lake), not a folder of them");
                 anyhow::ensure!(idle_exit.is_none() && env::secs("PONDRA_IDLE_EXIT_SECS").is_zero(), "{dir} holds several lakes, served as databases, and each database's node already stops once idle (PONDRA_DATABASE_IDLE_SECS): --idle-exit is for one lake's node");
-                let one = [(flight.is_some(), "--flight"), (kafka.is_some(), "--kafka"), (kafka_advertise.is_some(), "--kafka-advertise"), (!attached.is_empty(), "--attach"), (advertise.is_some(), "--advertise"), (attach_found.is_some(), "--attach-found")];
+                let one = [(kafka.is_some(), "--kafka"), (kafka_advertise.is_some(), "--kafka-advertise"), (!attached.is_empty(), "--attach"), (advertise.is_some(), "--advertise"), (attach_found.is_some(), "--attach-found")];
                 if let Some((_, flag)) = one.iter().find(|(given, _)| *given) {
                     anyhow::bail!("{dir} holds several lakes, served as databases; {flag} is one lake's (serve that lake: pondra serve {dir}/<name> {flag} …)");
                 }
@@ -569,7 +569,7 @@ async fn run() -> anyhow::Result<()> {
                 let owner = env::get("PONDRA_OWNER_KEY").filter(|k| k.len() >= 16);
                 let node_auth = Arc::new(auth::Auth::new(env::get("PONDRA_READ_TOKEN"), env::get("PONDRA_WRITE_TOKEN"), env::get("PONDRA_ADMIN_TOKEN")).owned_by(owner));
                 let start = node::Start { reader, flush_ms, tier_secs, task_ms, retain_secs, backlog, python, auth: node_auth };
-                return dbserver::serve(dir, addr, pg, default, start, auth).await;
+                return dbserver::serve(dir, addr, pg, flight, default, start, auth).await;
             }
             let owner = env::get("PONDRA_OWNER_KEY").filter(|k| k.len() >= 16); // (16 characters at least, as a library's: `library.rs`)
             if owner.is_some() && !dir.contains("://") && std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none()) {

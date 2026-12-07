@@ -92,14 +92,26 @@ recovery after a crash.
     PGPASSWORD="$TOKEN" psql -h host -p 5432 -U admin -d sales
     ```
   </TabItem>
+  <TabItem label="Arrow Flight">
+    With `--flight 0.0.0.0:8815`, a call names its database in a `database` header:
+
+    ```python norun
+    import json, pyarrow.flight as fl
+    client = fl.FlightClient("grpc://host:8815")
+    options = fl.FlightCallOptions(headers=[(b"authorization", f"Bearer {TOKEN}".encode()), (b"database", b"sales")])
+    ticket = fl.Ticket(json.dumps({"sql": "SELECT sum(amount) AS total FROM orders"}))
+    print(client.do_get(ticket, options).read_all())
+    ```
+  </TabItem>
 </Tabs>
 
 - A request without `/db/` goes to the default database: `--default`, else `lake`, else the only
-  one. So a client written for a node of one lake works unchanged.
+  one, and so does a Flight call with no `database` header. So a client written for a node of one
+  lake works unchanged.
 - The Postgres user says which token the password is (`admin`, `writer`, or any other name for the
   read token), as on [a node of one lake](/pondra/reference/postgres/).
 - An unknown database is an error with Postgres's own code (`3D000`, `database "nope" does not
-  exist`), so tools report it the usual way.
+  exist`), so tools report it the usual way. A Flight call says the same, as a `NOT_FOUND` status.
 
 ## Make and drop databases
 
@@ -196,9 +208,10 @@ The options of `pondra serve` that matter for a folder of lakes.
 | `--lakes FOLDER` | Exactly this folder of lakes, for scripts and services. Nothing is guessed |
 | `--addr` | Where HTTP clients, the console and other nodes reach the server (default `127.0.0.1:8080`) |
 | `--pg` | Speak the Postgres protocol here, such as `0.0.0.0:5432` |
+| `--flight` | Speak Arrow Flight and Flight SQL here, such as `0.0.0.0:8815`. A call's `database` header picks the database |
 | `--default NAME` | The database a client that names none gets (default `lake`, else the only one) |
 | `--read-token`, `--write-token`, `--admin-token` | Tokens, as on a node of one lake. Every database's node gets them |
-| `--tls-cert`, `--tls-key`, `--tls-ca` | TLS on the HTTP and Postgres ports, as on a node of one lake ([TLS](/pondra/guides/security/#tls)) |
+| `--tls-cert`, `--tls-key`, `--tls-ca` | TLS on the HTTP, Postgres and Flight ports, as on a node of one lake ([TLS](/pondra/guides/security/#tls)) |
 | `--python` | Python for functions, procedures and the console's Python cells, as `pondra serve --python` |
 | Every other option | Applies to each database's node: `--reader` (every database read-only), `--tier-secs`, `--memory-gb`, `--cache-dir`, `--cache-gb`, `--ack`, `--replicas`, `--fsync`, `--publish`, `--flush-ms`, `--task-ms`, `--retain-secs`, `--changelog-secs` and `--backlog` |
 
@@ -208,11 +221,10 @@ node, not for all of them together.
 `PONDRA_DATABASE_IDLE_SECS` sets how long an unused database runs (600 seconds by default).
 
 <Aside type="caution" title="What a folder of lakes doesn't do yet">
-- **Flight and Kafka ports.** A Flight or Kafka port speaks for one lake today, so a folder of
-  lakes refuses `--flight`, `--kafka`, `--attach`, `--advertise` and `--attach-found`, each with a
-  message that names the flag. Routing them to many databases (Kafka by topic, such as
-  `sales.orders`, and Flight by the database the client names) is not built yet. Serve such a lake
-  on its own: `pondra serve data/sales --flight 0.0.0.0:8815`.
+- **Kafka ports.** A Kafka port speaks for one lake today, so a folder of lakes refuses `--kafka`,
+  `--attach`, `--advertise` and `--attach-found`, each with a message that names the flag. Routing
+  Kafka to many databases is not built yet. Serve such a lake on its own:
+  `pondra serve data/sales --kafka 0.0.0.0:9092`.
 - **Per-database settings and users made once.** `ALTER DATABASE sales SET …` is planned, and so are
   users made once for every database. Today each database has users of its own, and the tokens are
   the same for every database.

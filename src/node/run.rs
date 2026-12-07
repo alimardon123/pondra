@@ -165,6 +165,8 @@ pub struct Node {
     router: axum::Router,
     /// The Postgres door its host hands the connections to, for a node a host reaches in its process (`Options::database`).
     pg: Option<Arc<pg::Door>>,
+    /// The Flight door its host hands the calls to, as `pg`.
+    flight: Option<flight::Gate>,
     /// The key this node's own calls are signed with (`Auth::owner_key`): `ask` sends it as the owner.
     owner: Option<String>,
     /// A guest's App, for `finish`: what it drains and waits for before it stops.
@@ -422,6 +424,7 @@ impl Node {
             false => None,
         };
         let pg_door = routed.then(|| Arc::new(pg::Door::new(app.clone()))); // (its host hands it the connections: `Node::pg`)
+        let flight_door = routed.then(|| flight::door(app.clone())); // (and the Flight calls naming it: `Node::flight`)
         node::keep(&app, &start);
         let guest_app = (!lives).then(|| app.clone());
         let work = crate::idle::Work::of(&app);
@@ -449,7 +452,7 @@ impl Node {
                 door.drain.door_closed();
             });
         }
-        Ok(Node { held, served, router, pg: pg_door, owner, guest: guest_app, work })
+        Ok(Node { held, served, router, pg: pg_door, flight: flight_door, owner, guest: guest_app, work })
     }
 
     /// The node's state (`node_state.rs`): its lifecycle, its drain and its uses.
@@ -483,6 +486,9 @@ impl Node {
 
     /// The Postgres door its host hands connections to, for a node its host reaches in this process (`Options::database`).
     pub(crate) fn pg(&self) -> Option<Arc<pg::Door>> { self.pg.clone() }
+
+    /// The Flight door its host hands the calls naming this database to, as `pg`.
+    pub(crate) fn flight(&self) -> Option<flight::Gate> { self.flight.clone() }
 
     /// Until the HTTP door stops. An error ends the program, as it did when `serve` ran the door inline. A guest has
     /// no door: nothing ends this, and the program ends with its statement.
