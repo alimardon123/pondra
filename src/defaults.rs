@@ -34,6 +34,9 @@ pub async fn definition(columns: &[(String, String)], defaults: &std::collection
     }
     let empty = RecordBatch::new_empty(crate::answer::schema(columns)?);
     for (n, c) in checks {
+        if let Some(e) = crate::rules::not_a_row_rule(c) {
+            return Err(e.context(format!("CONSTRAINT {n}"))); // (an aggregate, a window, a subquery: in Postgres's codes)
+        }
         crate::rules::fit::breaking(base(), &empty, c).with_context(|| format!("CONSTRAINT {n} CHECK ({c})"))?;
     }
     Ok(())

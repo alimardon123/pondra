@@ -27983,7 +27983,7 @@ def whole_rules():
             "CHECK": pg_err(ca, "CREATE TABLE z (a BIGINT, CHECK (sum(a) > 0))"),
             "outside": pg_err(ca, "CREATE TABLE z2 (a BIGINT, EXPECT (sum(a) > a))"),
             "DISTINCT": pg_err(ca, "CREATE TABLE z3 (a BIGINT, EXPECT (count(DISTINCT a) > 0))"),
-            "type": pg_err(ca, "ALTER TABLE t ALTER COLUMN amount TYPE DECIMAL(30,2)"),
+            "type": pg_err(ca, "CREATE TABLE w (a INT, EXPECT (sum(a) > 0))") or pg_err(ca, "ALTER TABLE w ALTER COLUMN a TYPE BIGINT"),
         }
     info["refused"] = refused
     checks["refused in Postgres's codes: a keyed table's (0A000), an aggregate in a CHECK (42803), a column outside an aggregate (42803), count(DISTINCT) (0A000), a type change of a column one reads (0A000)"] = \

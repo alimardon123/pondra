@@ -2565,7 +2565,7 @@ impl crate::log::Owes for Inline {
         self.by_source.get(table).map_or(&[], |v| v.as_slice())
     }
     fn derives(&self, table: &str) -> bool {
-        self.tables.contains(table)
+        self.tables.contains(table) || table.starts_with(crate::rules::whole::PREFIX) // (a whole-table rule's totals come with its table's appends too)
     }
     fn joins(&self, table: &str) -> Option<(&str, &[String])> {
         self.joins.get(table).map(|(s, j)| (s.as_str(), j.as_slice()))

@@ -29,8 +29,11 @@ pub const HOLDS: &str = "holds";
 /// The partial row's count of the rows a change took back.
 pub const TAKEN: &str = "__taken";
 
+/// What the hidden tables of whole-table rules are named from (`table`).
+pub const PREFIX: &str = "pondra$rule$";
+
 /// The hidden merge table rule `id`'s partial rows add up in (named by the rule's id: a rename moves nothing).
-pub fn table(id: &str) -> String { format!("pondra$rule${id}") }
+pub fn table(id: &str) -> String { format!("{PREFIX}{id}") }
 
 /// A whole-table rule, split (`finish::split`) once from its condition: the partial query over `SOURCE` (its keys, then
 /// what it adds up, `split.columns`) and the finish over the partial table, whose `holds` says whether the rule holds.
@@ -94,6 +97,7 @@ pub fn format(rules: &[Expect]) -> u32 {
 
 /// The aggregates a rule's running total keeps, as a refusal names them.
 const KEPT: &str = "count, sum, avg, min, max, bool_and and bool_or";
+const KEPT_NAMES: [&str; 7] = ["count", "sum", "avg", "min", "max", "bool_and", "bool_or"];
 
 /// The session's aggregate functions' names (`finish::split` takes them as a set).
 fn aggregates(base: &SessionContext) -> HashSet<String> { base.state_ref().read().aggregate_functions().keys().cloned().collect() }
@@ -113,6 +117,12 @@ pub fn of(check: &str, base: &SessionContext) -> Result<Option<Whole>> {
         why = match x {
             ast::Expr::Subquery(_) | ast::Expr::Exists { .. } | ast::Expr::InSubquery { .. } => Some(crate::codes::coded("0A000", "cannot use subquery in a rule (a rule reading another table comes with step 9 Q1c)")),
             ast::Expr::Function(f) if f.over.is_some() => Some(crate::codes::coded("42P20", "window functions are not allowed in a rule")),
+            ast::Expr::Function(f) if is_aggregate(f) && matches!(&f.args, ast::FunctionArguments::List(l) if l.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct)) => {
+                Some(crate::codes::coded("0A000", format!("{}(DISTINCT …) needs every row, not a running total: {KEPT} are kept", lower(&f.name))))
+            }
+            ast::Expr::Function(f) if is_aggregate(f) && !KEPT_NAMES.contains(&lower(&f.name).as_str()) => {
+                Some(crate::codes::coded("0A000", format!("{}() isn't kept as a rule's running total: {KEPT} are", lower(&f.name))))
+            }
             ast::Expr::Function(f) if is_aggregate(f) => {
                 any = true;
                 let mut nested = false;

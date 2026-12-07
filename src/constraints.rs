@@ -388,13 +388,16 @@ async fn added_rule(lake: &Lake, table: &str, mut m: TableMeta, mut e: crate::ru
     crate::rules::create::rules_of(table, &columns, &m.checks, &m.constraints, std::slice::from_mut(&mut e), !m.key.is_empty())?;
     crate::format::require(lake, crate::rules::whole::format(std::slice::from_ref(&e)), "a table's EXPECT or ON VIOLATION DROP ROW checks").await?;
     // (a whole-table rule's totals start at the rows there, read with no write to the table in flight: held to the commit)
-    let _closed = match crate::rules::whole::is_whole(&e) {
+    let closed = match crate::rules::whole::is_whole(&e) {
         true => Some(crate::locks::close(lake, &[table.to_string()]).await?),
         false => None,
     };
     let mut puts = crate::views::checked_tables(lake, std::slice::from_ref(&e), m.retention_secs, None).await?;
     puts.extend(crate::views::rule_table(lake, &e, &m.to_rules()?.schema, Some(table)).await?);
-    let out = serde_json::json!({"table": table, "constraint": e.name, "breaking": format!("({}) IS FALSE", e.check)});
+    let out = match closed.is_some() {
+        true => serde_json::json!({"table": table, "constraint": e.name, "holding": format!("({}) IS NOT FALSE", e.check)}), // (a whole-table rule: does it hold)
+        false => serde_json::json!({"table": table, "constraint": e.name, "breaking": format!("({}) IS FALSE", e.check)}),
+    };
     m.expect.push(e);
     puts.push((crate::store::table_key(table), crate::store::json(&m)));
     lake.cat.commit(puts, &[]).await?;

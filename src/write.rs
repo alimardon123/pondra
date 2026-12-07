@@ -3236,11 +3236,21 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
 /// it, said in a notice to a caller who reads the whole table, counted here, outside the lake's lock. They stay; the table's
 /// checks count the rows written from now on (`pondra.checks`).
 async fn breaking(lake: &Lake, out: &mut Value, scope: &crate::rights::Scope) -> Result<()> {
-    let (Some(cond), Some(table)) = (out["breaking"].as_str(), out["table"].as_str()) else { return Ok(()) };
+    let Some(table) = out["table"].as_str() else { return Ok(()) };
     let (table, constraint) = (table.to_string(), out["constraint"].as_str().unwrap_or_default().to_string());
     if !(scope.whole() || scope.reads_all(&table)) {
         return Ok(());
     }
+    if let Some(holds) = out["holding"].as_str() {
+        // (a whole-table rule: whether the rows already there hold it)
+        let sql = format!("SELECT {holds} AS h FROM {}", sql_name(&table));
+        let found = crate::engine::sql(&crate::constraints::every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await?;
+        if found.first().and_then(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::BooleanArray>().map(|a| a.value(0))) == Some(false) {
+            out["notice"] = j!(format!("constraint \"{constraint}\" of relation \"{table}\" doesn't hold for the rows already there; pondra.checks says when it does"));
+        }
+        return Ok(());
+    }
+    let Some(cond) = out["breaking"].as_str() else { return Ok(()) };
     let sql = format!("SELECT count(*) AS n FROM {} WHERE {cond}", sql_name(&table));
     let found = crate::engine::sql(&crate::constraints::every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await?;
     let n = found.first().and_then(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().map(|a| a.value(0))).unwrap_or(0);
