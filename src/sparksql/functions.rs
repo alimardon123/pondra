@@ -45,6 +45,13 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
             ctx.register_udf(ScalarUDF::new_from_impl(super::round::CeilFloor::new(name, up, Arc::new(ScalarUDF::clone(inner))))); // (with a scale too: `round::CeilFloor`, one argument as before)
         }
     }
+    for (name, op) in [("spark_abs", super::intervals::Op::Abs), ("spark_date_part", super::intervals::Op::Field)] {
+        if let Some(inner) = more.scalar.iter().chain(&more.shared).find(|f| f.name() == name) {
+            ctx.register_udf(ScalarUDF::new_from_impl(super::intervals::IntervalAware::new(name, op, Some(Arc::new(ScalarUDF::clone(inner)))))); // (an interval's answer, else the function's: `intervals.rs`)
+        }
+    }
+    ctx.register_udf(ScalarUDF::new_from_impl(super::intervals::IntervalAware::new("spark_sign", super::intervals::Op::Sign, None))); // (a DOUBLE: `signum` of a number, the sign of an interval)
+    ctx.register_udf(ScalarUDF::new_from_impl(super::intervals::IntervalDiv::new())); // (Spark's `div` of two intervals, as the turn writes it: `intervals::IntervalDiv`)
     for name in ["spark_factorial", "space", "add_months", "date_add", "date_sub"] {
         if let Some(inner) = more.scalar.iter().chain(&more.shared).find(|f| f.name() == name) {
             ctx.register_udf(ScalarUDF::new_from_impl(IntArg { inner: Arc::new(ScalarUDF::clone(inner)), signature: Signature::user_defined(Volatility::Immutable) }));

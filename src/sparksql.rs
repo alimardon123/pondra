@@ -23,6 +23,7 @@ mod functions;
 mod generate;
 mod aes;
 mod hash;
+mod intervals;
 mod raise;
 mod sentences;
 mod moments;
@@ -626,6 +627,10 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
         }
         Expr::UnaryOp { op: UnaryOperator::Minus, expr: x } if !number(x) => {
             Some(crate::text::function(&spark("negative").unwrap_or_else(|| "negative".into()), vec![bare(x)]))
+        }
+        // (DIV of an interval literal: Spark's `div` of two intervals, `intervals::IntervalDiv`; a number's DIV is as it was)
+        Expr::BinaryOp { left, op: BinaryOperator::MyIntegerDivide, right } if matches!(bare(&**left), Expr::Interval(_)) || matches!(bare(&**right), Expr::Interval(_)) => {
+            Some(crate::text::function("spark_interval_div", vec![bare(left), bare(right)]))
         }
         Expr::BinaryOp { left, op: BinaryOperator::MyIntegerDivide, right } => Some(expr(&format!("CAST(pondra_truncate(({left}) / ({right})) AS BIGINT)"))?), // (DIV: a whole number, toward zero: the cut first, as Pondra's cast would round)
         // (Spark's cast to an integer cuts a fraction toward zero; Pondra's would round it, so the cut goes in first)
@@ -1421,6 +1426,23 @@ mod tests {
         assert_eq!(q("SELECT INTERVAL -'1-1' YEAR TO MONTH AS m FROM t"), "SELECT INTERVAL '-1 years -1 months' AS m FROM t");
         assert_eq!(q("SELECT INTERVAL '123 23:55:59.002001' DAY TO SECOND AS s FROM t"), "SELECT INTERVAL '123 days 23 hours 55 minutes 59.002001 seconds' AS s FROM t");
         assert!(q("SELECT sign(INTERVAL -'100' YEAR) AS s FROM t").contains("(INTERVAL '-100' YEAR) AS s FROM t"), "{}", q("SELECT sign(INTERVAL -'100' YEAR) AS s FROM t"));
+    }
+
+    /// Spark's interval functions at Spark SQL's door (`intervals.rs`): `date_part`, `datepart` and `extract` read an
+    /// interval's field as `spark_date_part`, `abs` and `sign` take it, `DIV` of an interval literal is `spark_interval_div`
+    /// (a number's DIV stays as it was), and `sequence` steps dates by the interval.
+    #[test]
+    fn spark_s_interval_functions_at_the_door() {
+        let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        let days = q("SELECT date_part('MINUTE', INTERVAL '123 23:55:59.002001' DAY TO SECOND) AS m, datepart('days', interval 5 days 3 hours 7 minutes) AS d FROM t");
+        assert!(days.contains("spark_date_part('MINUTE', INTERVAL '123 days 23 hours 55 minutes 59.002001 seconds') AS m"), "{days}");
+        assert!(days.contains("spark_date_part('days', INTERVAL '5 days 3 hours 7 minutes') AS d"), "{days}");
+        let extracted = q("SELECT extract(MONTH FROM INTERVAL '2021-11' YEAR TO MONTH) AS e FROM t");
+        assert!(extracted.contains("spark_date_part('MONTH', INTERVAL '2021 years 11 months') AS e"), "{extracted}");
+        assert!(q("SELECT abs(INTERVAL -'1-1' YEAR TO MONTH) AS a, signum(INTERVAL -'100' YEAR) AS s FROM t").contains("spark_abs(") );
+        assert!(q("SELECT signum(INTERVAL -'100' YEAR) AS s FROM t").contains("spark_sign("));
+        assert!(q("SELECT INTERVAL '1-1' YEAR TO MONTH div INTERVAL '-1' MONTH AS d FROM t").starts_with("SELECT spark_interval_div(INTERVAL '1 years 1 months', "));
+        assert!(q("SELECT sequence(to_date('2018-01-01'), to_date('2018-03-01'), interval 1 month) AS s FROM t").contains("spark_sequence("));
     }
 
     /// A column that is an expression is named as Spark names it, the alias the one a reference to it holds: a string as its

@@ -16,7 +16,6 @@ pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
     ("spark_equal_null", &[(2, "($_1 IS NOT DISTINCT FROM $_2)")]),
     ("spark_nullifzero", &[(1, "nullif($_1, 0)")]),
     ("spark_positive", &[(1, "$_1")]),
-    ("spark_sign", &[(1, "signum(CAST($_1 AS DOUBLE))")]), // (a DOUBLE whatever it takes)
     ("spark_e", &[(0, "exp(1.0)")]),
     // (Spark's functions of Pondra's own SQL: `levenshtein` past a threshold is -1, as pondra.spark's F writes it)
     ("spark_levenshtein", &[(2, "levenshtein($_1, $_2)"), (3, "(CASE WHEN levenshtein($_1, $_2) > $_3 THEN -1 ELSE levenshtein($_1, $_2) END)")]),
@@ -102,7 +101,7 @@ pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
 
 /// Spark's other names of a rule's function, as Spark SQL calls it.
 const ALSO: &[(&str, &str)] = &[
-    ("signum", "spark_sign"), ("position", "spark_locate"), ("regexp", "spark_rlike"), ("any", "spark_some"), ("first_value", "spark_first"),
+    ("signum", "spark_sign"), ("sign", "spark_sign"), ("position", "spark_locate"), ("regexp", "spark_rlike"), ("any", "spark_some"), ("first_value", "spark_first"),
     ("last_value", "spark_last"), ("any_value", "spark_first"), // (any_value is the first value, NULL too, as Spark's)
     ("string_agg", "spark_listagg"),
 ];
