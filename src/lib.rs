@@ -82,6 +82,7 @@ mod explain;
 mod multiply;
 mod divide;
 mod div;
+mod interval_text;
 mod letter_case;
 mod radix;
 mod sparksql;

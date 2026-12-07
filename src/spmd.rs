@@ -191,7 +191,7 @@ pub struct Write {
 /// files every member wrote, for one commit.
 enum Out {
     Rows(Vec<RecordBatch>),
-    Written(Columns, Vec<DataFile>),
+    Written(crate::write::Written),
 }
 
 impl Shuffle {
@@ -444,7 +444,7 @@ pub async fn copy_share(lake: &Lake, s: &Slice, target: &crate::copy::Target, sc
 /// latest this node sees. Rows tiered into files after it are in them still: the query keeps them out itself (`WHERE
 /// _version <= …`), as a filling's does.
 #[allow(clippy::too_many_arguments)]
-pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<(crate::log::Reserved, &crate::log::To)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<(Columns, Vec<DataFile>)>> {
+pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<(crate::log::Reserved, &crate::log::To)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<crate::write::Written>> {
     let Some(shares) = writers(lake, over, me, sql, as_of, scope).await? else { return shuffled_insert(lake, over, me, sql, table, stamp, as_of, scope).await };
     let mut stamps = vec![];
     for i in 0..shares.len() {
@@ -462,25 +462,33 @@ pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, 
     gathered(lake, table, futures::future::join_all(runs).await).map(Some)
 }
 
-/// The shares of a write of `table` gathered for its one commit: their columns (every share's the same) and files. One
+/// The shares of a write of `table` gathered for its one commit: their columns (every share's the same), files, and what the
+/// table's checks did with their rows (`write::Checked::joined`: every share's went through the same checks). One
 /// failed, or they wrote different columns: nothing is committed, so the files the others wrote are deleted now, as a
 /// failed write's own are (`tier::Putting`), not left for the sweep a day later (12-02 audit L1).
-fn gathered(lake: &Lake, table: &str, shares: Vec<Result<(Columns, Vec<DataFile>)>>) -> Result<(Columns, Vec<DataFile>)> {
+fn gathered(lake: &Lake, table: &str, shares: Vec<Result<crate::write::Written>>) -> Result<crate::write::Written> {
     let (wrote, failed): (Vec<_>, Vec<_>) = shares.into_iter().partition(Result::is_ok);
-    let wrote: Vec<(Columns, Vec<DataFile>)> = wrote.into_iter().flatten().collect();
+    let mut wrote: Vec<crate::write::Written> = wrote.into_iter().flatten().collect();
     let refused = match failed.into_iter().find_map(Result::err) {
         Some(e) => Some(e),
-        None if !wrote.windows(2).all(|w| w[0].0 == w[1].0) => Some(anyhow::anyhow!("nodes wrote {table} with different columns")),
+        None if !wrote.windows(2).all(|w| w[0].columns == w[1].columns) => Some(anyhow::anyhow!("nodes wrote {table} with different columns")),
         None => None,
     };
-    if let Some(e) = refused {
-        let gone: Vec<(String, u64)> = wrote.into_iter().flat_map(|w| w.1).map(|f| (f.path, f.bytes)).collect();
-        lake.hot().forget(&gone);
-        lake.delete_later(gone.into_iter().map(|(p, _)| p).collect());
-        return Err(e);
-    }
-    let columns = wrote.first().map(|w| w.0.clone()).unwrap_or_default();
-    Ok((columns, wrote.into_iter().flat_map(|w| w.1).collect()))
+    let checked = match refused {
+        Some(e) => Err(e),
+        None => crate::write::Checked::joined(wrote.iter_mut().map(|w| std::mem::take(&mut w.checked)).collect()),
+    };
+    let checked = match checked {
+        Ok(c) => c,
+        Err(e) => {
+            let gone: Vec<(String, u64)> = wrote.into_iter().flat_map(|w| w.files).map(|f| (f.path, f.bytes)).collect();
+            lake.hot().forget(&gone);
+            lake.delete_later(gone.into_iter().map(|(p, _)| p).collect());
+            return Err(e);
+        }
+    };
+    let columns = wrote.first().map(|w| w.columns.clone()).unwrap_or_default();
+    Ok(crate::write::Written { columns, files: wrote.into_iter().flat_map(|w| w.files).collect(), checked })
 }
 
 tokio::task_local! {
@@ -499,7 +507,7 @@ fn forced() -> bool { SPREAD.try_with(|forced| *forced).unwrap_or(false) }
 /// wrote (a final ORDER BY, LIMIT or aggregate: `writable`), or it wouldn't pay (`guard`, as for a query) unless the
 /// statement asked to spread.
 #[allow(clippy::too_many_arguments)]
-async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<(crate::log::Reserved, &crate::log::To)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<(Columns, Vec<DataFile>)>> {
+async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<(crate::log::Reserved, &crate::log::To)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<crate::write::Written>> {
     if over.live < 2 {
         return Ok(None);
     }
@@ -517,7 +525,7 @@ async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &
         },
     };
     match shuffle(lake, nodes, me, sql, false, &tables, &main, guard, Some((table, stamp)), as_of, scope).await? {
-        Some(Out::Written(columns, files)) => Ok(Some((columns, files))),
+        Some(Out::Written(w)) => Ok(Some(w)),
         Some(Out::Rows(_)) => bail!("an INSERT's shuffle answered rows"),
         None => Ok(None),
     }
@@ -530,11 +538,8 @@ fn writable(job: &Job) -> bool {
     !job.whole && job.cut.as_ref().is_none_or(|c| Arc::ptr_eq(c, &job.plan) && c.name() == "CoalescePartitionsExec") // (whole: each would write them all)
 }
 
-/// A table's columns as written: stored names and types.
-pub type Columns = Vec<(String, String)>;
-
 /// This node's share of an `INSERT`, written into the table's folder: its files.
-pub async fn insert_share(lake: &Lake, s: &Slice, table: &str, stamp: Option<crate::log::Reserved>, scope: &crate::rights::Scope) -> Result<(Columns, Vec<DataFile>)> {
+pub async fn insert_share(lake: &Lake, s: &Slice, table: &str, stamp: Option<crate::log::Reserved>, scope: &crate::rights::Scope) -> Result<crate::write::Written> {
     crate::learned::given(lake, &s.learned, crate::ext::scope(true, async {
         crate::ext::prime(lake, &s.ext, scope).await?;
         let (ctx, _) = shared(lake, s, scope).await?;
@@ -1209,7 +1214,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
     let write = slices[mine].shuffle.as_ref().and_then(|sh| sh.write.as_ref()).map(|w| w.table.clone());
     // (the last step's replies and parts: a query's finish runs over the parts, a write's files are in the replies)
     let end = async |last: Last| match &write {
-        Some(table) => written(lake, last, table).map(|(columns, files)| (Out::Written(columns, files), None)),
+        Some(table) => written(lake, last, table).map(|w| (Out::Written(w), None)),
         None => {
             let parts = match job.whole {
                 true => last.into_iter().nth(mine).map(|(_, parts)| parts).unwrap_or_default(), // (every member's are the same)
@@ -1309,8 +1314,8 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
 
 /// The columns and files a write's members wrote (`write_last`), from their last step's replies (`exchange_step`): every
 /// member's columns alike, as a split INSERT's (`insert`).
-fn written(lake: &Lake, last: Last, table: &str) -> Result<(Columns, Vec<DataFile>)> {
-    gathered(lake, table, last.iter().map(|(reply, _)| Ok(serde_json::from_str::<(Columns, Vec<DataFile>)>(answered(reply).1)?)).collect())
+fn written(lake: &Lake, last: Last, table: &str) -> Result<crate::write::Written> {
+    gathered(lake, table, last.iter().map(|(reply, _)| Ok(serde_json::from_str::<crate::write::Written>(answered(reply).1)?)).collect())
 }
 
 /// What step `step`'s joins make of what the steps below sent them (`skew::adapt`), counted: joins gone broadcast after
@@ -3106,7 +3111,7 @@ async fn exchange_step(lake: &Lake, job: &Arc<Job>, sh: &Shuffle, analyze: bool)
 /// defaults, rules and row ids): its columns and files, for its coordinator to record with every member's in one commit.
 /// A hash exchange's partition below it holds each of its keys whole, so a GROUP BY's group is in one partition and one
 /// file (B1c).
-async fn write_last(lake: &Lake, job: &Job, top: &Arc<dyn ExecutionPlan>, w: &Write) -> Result<(Columns, Vec<DataFile>)> {
+async fn write_last(lake: &Lake, job: &Job, top: &Arc<dyn ExecutionPlan>, w: &Write) -> Result<crate::write::Written> {
     let ctx = SessionContext::new_with_state(job.ctx.state());
     crate::write::in_order(&ctx); // (each of `top`'s partitions written as it comes, not dealt out again)
     let task = stage_ctx(&job.ctx);
@@ -3612,15 +3617,16 @@ mod tests {
         };
         let columns = |t: &str| vec![("i".to_string(), t.to_string())];
         let failed = ["t/a.parquet", "t/b.parquet"];
-        let shares = vec![Ok((columns("Int64"), vec![put(failed[0]).await])), Err(anyhow::anyhow!("a node stopped")), Ok((columns("Int64"), vec![put(failed[1]).await]))];
+        let wrote = |columns: Vec<(String, String)>, files: Vec<DataFile>| crate::write::Written { columns, files, checked: Default::default() };
+        let shares = vec![Ok(wrote(columns("Int64"), vec![put(failed[0]).await])), Err(anyhow::anyhow!("a node stopped")), Ok(wrote(columns("Int64"), vec![put(failed[1]).await]))];
         assert!(gathered(&lake, "t", shares).is_err_and(|e| e.to_string() == "a node stopped"), "the failed share's error");
         assert!(settled(&failed, 0).await, "the other shares' files are deleted: {} left", there(&failed).await);
         let unlike = ["t/c.parquet", "t/d.parquet"];
-        let shares = vec![Ok((columns("Int64"), vec![put(unlike[0]).await])), Ok((columns("Utf8"), vec![put(unlike[1]).await]))];
+        let shares = vec![Ok(wrote(columns("Int64"), vec![put(unlike[0]).await])), Ok(wrote(columns("Utf8"), vec![put(unlike[1]).await]))];
         assert!(gathered(&lake, "t", shares).is_err_and(|e| e.to_string().contains("different columns")));
         assert!(settled(&unlike, 0).await, "shares that wrote different columns: none kept");
         let fine = ["t/e.parquet", "t/f.parquet"];
-        let (cols, files) = gathered(&lake, "t", vec![Ok((columns("Int64"), vec![put(fine[0]).await])), Ok((columns("Int64"), vec![put(fine[1]).await]))])?;
+        let crate::write::Written { columns: cols, files, .. } = gathered(&lake, "t", vec![Ok(wrote(columns("Int64"), vec![put(fine[0]).await])), Ok(wrote(columns("Int64"), vec![put(fine[1]).await]))])?;
         assert_eq!((cols, files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>()), (columns("Int64"), fine.to_vec()));
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(there(&fine).await, 2, "a write that ends well keeps its files");
