@@ -348,7 +348,7 @@ async fn pool(w: &Workers, packages: &str) -> Result<Arc<Pool>> {
 async fn install(packages: &str) -> Result<String> {
     static BUSY: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
     let _one = BUSY.lock().await;
-    let dir = crate::scratch::own_dir(&std::env::temp_dir(), "pondra-python").context("the temporary folder's pondra-python isn't this user's alone: packages aren't installed where another user could change them")?.join(format!("{:016x}", fnv(packages)));
+    let dir = crate::scratch::own_dir(&std::env::temp_dir(), "pondra-python").context("the temporary folder's pondra-python isn't this user's alone: packages aren't installed where another user could change them")?.join(format!("{:016x}", crate::text::fnv(packages.as_bytes())));
     let done = dir.join(".installed");
     if !done.exists() {
         std::fs::create_dir_all(&dir)?;
@@ -380,7 +380,6 @@ const LINE: usize = 4096;
 
 /// A short, stable name for a text (FNV-1a).
 #[cfg(not(target_arch = "wasm32"))]
-fn fnv(s: &str) -> u64 { s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)) }
 
 /// A worker lent out, and the slot it holds; back to its pool (or stopped) when done.
 struct Lent {

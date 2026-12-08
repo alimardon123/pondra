@@ -1830,7 +1830,7 @@ pub(crate) fn cache_base() -> std::io::Result<std::path::PathBuf> {
 /// alone) is taken over once, so an upgrade keeps its files warm.
 fn tier_folder(base: &std::path::Path, url: &str) -> std::path::PathBuf {
     let legacy = url.trim_start_matches("s3://").replace(['/', ':', '\\'], "_");
-    let dir = base.join(format!("{legacy}-{}", crate::text::hex(&crate::crypto::sha256(url.as_bytes())[..6])));
+    let dir = base.join(format!("{legacy}-{:016x}", crate::text::fnv(url.as_bytes())));
     let old = base.join(&legacy);
     if !dir.exists() && old.is_dir() {
         let _ = std::fs::rename(&old, &dir); // (two nodes of this machine at once: one moves it, the other finds it moved)

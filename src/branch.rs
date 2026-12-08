@@ -887,7 +887,7 @@ pub(crate) fn definitions<'a>(records: impl Iterator<Item = (&'a str, &'a [u8])>
         bytes.extend((value.len() as u64).to_le_bytes());
         bytes.extend(value);
     }
-    crate::history::fnv(&bytes)
+    crate::text::fnv(&bytes)
 }
 
 /// Does the branch `branch` (attached, as its lake is now) hold writes of its own? `agent::expire` drops one that holds
