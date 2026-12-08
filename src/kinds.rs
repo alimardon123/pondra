@@ -1,5 +1,6 @@
-//! The catalog's kinds table: every kind of object, part, pattern and SHOW CREATE format, in the registry's `kinds`
-//! section, and SQL's way of writing a name (`ident`). Listing objects, SHOW CREATE and COMMENT ON are objects.rs's (engine floor).
+//! The catalog's kinds table: every kind of object (the registry's `kinds` section), the parts and the patterns, and SQL's
+//! way of writing a name (`ident`). Listing objects, SHOW CREATE, its formats (`objects::Publishers`) and COMMENT ON are
+//! objects.rs's, on the engine floor, as they read a user's scope and the engine's kinds (redesign step 16).
 use serde_json::Value;
 
 /// A kind of object, as SQL names it; `family` is the kinds whose names are one namespace (a table
