@@ -29,6 +29,8 @@ from collections import Counter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
+BASE_SRC = os.path.join(ROOT, "base", "src")  # (the base floor's crate: its files are counted by name, as src/'s are)
+BASE_NAMES = {f for f in os.listdir(BASE_SRC) if f.endswith(".rs") and f != "lib.rs"}
 BASELINE = os.path.join(ROOT, "tools", "scope-baseline.txt")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from layers import strip_comments  # noqa: E402
@@ -67,21 +69,22 @@ def code(path):
 
 def counts():
     out = Counter()
-    for dirpath, _, names in os.walk(SRC):
-        for name in names:
-            if not name.endswith(".rs"):
-                continue
-            path = os.path.join(dirpath, name)
-            rel = os.path.relpath(path, SRC).replace(os.sep, "/")
-            text = code(path)
-            for kind, (pattern, skip) in KINDS.items():
-                if rel not in skip:
-                    n = len(pattern.findall(text))
-                    if n:
-                        out[(kind, rel)] += n
-            n = unscoped(rel, text)
-            if n:
-                out[("unscoped", rel)] += n
+    for top in (SRC, BASE_SRC):
+        for dirpath, _, names in os.walk(top):
+            for name in names:
+                if not name.endswith(".rs") or (top == BASE_SRC and name == "lib.rs"):
+                    continue
+                path = os.path.join(dirpath, name)
+                rel = os.path.relpath(path, top).replace(os.sep, "/")
+                text = code(path)
+                for kind, (pattern, skip) in KINDS.items():
+                    if rel not in skip:
+                        n = len(pattern.findall(text))
+                        if n:
+                            out[(kind, rel)] += n
+                n = unscoped(rel, text)
+                if n:
+                    out[("unscoped", rel)] += n
     return out
 
 
@@ -131,7 +134,7 @@ def main():
     base = load()
     rose = [(k, r, n, base.get((k, r), 0)) for (k, r), n in sorted(now.items()) if n > base.get((k, r), 0)]
     for kind, rel, n, was in rose:
-        print(f"src/{rel}: {n} {kind}, the baseline has {was}: {DESCRIBED[kind]} may only fall (tools/scope_check.py)")
+        print(f"{('base/src/' if rel in BASE_NAMES else 'src/')}{rel}: {n} {kind}, the baseline has {was}: {DESCRIBED[kind]} may only fall (tools/scope_check.py)")
     fell = sum(1 for key, n in base.items() if now.get(key, 0) < n)
     if fell:
         print(f"({fell} counts fell below the baseline: --write-baseline records them)")
