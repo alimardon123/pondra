@@ -4,7 +4,6 @@ adopt -> iceberg  5
 ai -> fetch  2
 answer -> xlsx  1
 app -> delta  3
-app -> dial  4
 app -> iceberg  2
 app -> pg_catalog  3
 auth -> crypto  2
@@ -29,23 +28,18 @@ cluster -> write  1
 codes -> ext_names  1
 codes -> wasm32  2
 console -> tls  1
-constraints -> dial  2
 copy -> crypto  1
 copy -> kafka_client  1
 copy -> write_outside  1
 crypto -> wasm32  4
 cursors -> pg_types  2
 ddl -> apply  1
-ddl -> delta  7
-ddl -> dial  1
+ddl -> delta  6
 ddl -> extension  3
 ddl -> feeds  9
 ddl -> matches  2
 ddl -> shares  7
-delta -> iceberg  3
 delta -> write_outside  1
-dial -> store  1
-dial -> users  1
 engine -> pattern  1
 engine -> pg_bytea  1
 engine -> pg_json_make  1
@@ -86,7 +80,6 @@ front -> measures  3
 front -> pg_trace  1
 git -> crypto  1
 git -> fetch  1
-guard -> dial  2
 held -> wasm32  1
 host -> git  1
 host -> measures  1
@@ -98,9 +91,8 @@ inbox -> backup  1
 inbox -> write  1
 jemalloc -> unsafe  3
 joined -> store  1
-kafka -> dial  5
 kafka -> sso  1
-kafka -> tls  5
+kafka -> tls  3
 kafka_client -> crypto  7
 kafka_client -> wasm32  2
 keep_load -> adopt  1
@@ -115,11 +107,9 @@ kv -> fetch  1
 kv -> wasm32  6
 lake_files -> ext_names  1
 lib -> wasm32  2
-locks -> dial  2
 log -> adopt  1
 log -> constraints  3
 log -> defaults  1
-log -> dial  1
 log -> locks  1
 log -> rules  4
 log -> seq  6
@@ -135,7 +125,7 @@ metrics -> jemalloc  1
 net -> wasm32  11
 node -> wasm32  1
 objects -> authored  2
-objects -> branch  2
+objects -> branch  1
 objects -> constraints  1
 objects -> ddl  15
 objects -> engine  1
@@ -168,7 +158,7 @@ oom -> wasm32  5
 optimize -> wasm32  1
 os -> unsafe  3
 page -> wasm32  3
-page_records -> dial  4
+page_records -> dial  2
 panics -> wasm32  3
 pg -> sso  3
 pg -> tls  6
@@ -180,9 +170,8 @@ python -> wasm32  14
 query -> matcher  1
 query -> pattern  1
 read_iceberg -> write_outside  1
-replace -> delta  7
+replace -> delta  6
 replace -> iceberg  1
-replica -> dial  3
 rerun -> matcher  1
 rerun -> pattern  1
 returning -> pg_types  1
@@ -247,7 +236,7 @@ server -> write
 service -> unsafe  2
 set -> extension  2
 shares -> crypto  1
-shares -> delta  2
+shares -> delta  1
 sharing -> audit
 sharing -> byte_range  1
 sharing -> ext
@@ -257,7 +246,6 @@ sharing_client -> byte_range  1
 sharing_client -> fetch  4
 sharing_client -> read_delta  1
 spawns -> wasm32  8
-spmd -> dial  8
 sso -> crypto  6
 sso -> fetch  1
 sso_flow -> crypto  2
@@ -268,16 +256,13 @@ store -> wasm32  15
 store_wire -> store  1
 terms -> wasm32  1
 text -> pg_json_make  1
-tier -> dial  2
 types -> pg_casts  1
 udf -> wasm32  4
 users -> crypto  16
-users -> dial  1
 users -> shares  1
 users -> sso  11
 vars -> workspace  1
 vend -> crypto  1
-views -> delta  1
 views -> matches  4
 views -> measures  1
 views -> pattern  1
@@ -285,8 +270,8 @@ wasm -> unsafe  1
 with_writes -> pg_types  2
 workspace -> python  4
 write -> crypto  1
-write -> delta  5
-write -> dial  13
+write -> delta  2
+write -> dial  1
 write -> extension  2
 write -> iceberg  2
 write -> memory  1
