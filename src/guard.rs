@@ -88,7 +88,7 @@ async fn link(lake: &crate::store::Lake, node: &str) -> Option<Link> {
     }
     let get = |bytes: usize| async move {
         let t = Instant::now();
-        let r = crate::dial::call(&lake.node, node, crate::dial::Call::get(format!("/cluster/probe?bytes={bytes}")).timeout(Duration::from_secs(20))).await.ok()?;
+        let r = crate::calls::call(&lake.node, node, crate::calls::Call::get(format!("/cluster/probe?bytes={bytes}")).timeout(Duration::from_secs(20))).await.ok()?;
         let got = r.bytes().await.ok()?.len();
         (got == bytes).then(|| t.elapsed().as_secs_f64())
     };

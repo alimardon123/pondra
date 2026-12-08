@@ -13,7 +13,7 @@
 #![cfg_attr(not(feature = "doors"), allow(dead_code))] // (the node's half is the doors' route, `server::records`: a page's build has none of it)
 use crate::app::App;
 use crate::auth::Principal;
-use crate::dial::Dial;
+use crate::calls::Dial;
 use crate::store::Lake;
 use crate::{audit, history};
 use serde::{Deserialize, Serialize};
@@ -156,8 +156,8 @@ enum Sent {
 }
 
 async fn send(to: &crate::dial::Joined<'_>, from: &crate::node_state::NodeState, unsent: &Unsent, batch: Batch) -> Sent {
-    let Ok(call) = crate::dial::Call::json("/cluster/records", &batch) else { return Sent::Kept(batch) };
-    // (the page's own dial and not `dial::call`: a build with doors dials with the nodes' key, which the node refuses here)
+    let Ok(call) = crate::calls::Call::json("/cluster/records", &batch) else { return Sent::Kept(batch) };
+    // (the page's own dial and not `calls::call`: a build with doors dials with the nodes' key, which the node refuses here)
     match to.call(from, to.node, call.timeout(Duration::from_secs(5))).await {
         Ok(reply) => match reply.status {
             200..=299 => Sent::Took,

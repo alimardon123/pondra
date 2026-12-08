@@ -387,7 +387,7 @@ impl App {
     /// Record an INSERT's files: here on the leader, or forwarded to it.
     pub async fn record_files(&self, f: crate::write::Files) -> anyhow::Result<Value> {
         let Some(seq) = &self.seq else {
-            let r = crate::dial::call(&self.lake.node, &self.members.leader().addr, crate::dial::Call::json("/cluster/files", &f)?).await?;
+            let r = crate::calls::call(&self.lake.node, &self.members.leader().addr, crate::calls::Call::json("/cluster/files", &f)?).await?;
             anyhow::ensure!(r.ok(), "leader: {}", r.text().await?);
             return Ok(r.json().await?);
         };
@@ -401,7 +401,7 @@ impl App {
     /// (`/cluster/durable`), whose commits its own writes are.
     pub async fn durable(&self) -> anyhow::Result<()> {
         if self.seq.is_none() {
-            let node = &self.lake.node; // (through the node's own dial, `calls::Dial`, as `dial::call` is)
+            let node = &self.lake.node; // (through the node's own dial, `calls::Dial`, as `calls::call` is)
             let r = node.dial.call(node, &self.members.leader().addr, crate::calls::Call::post("/cluster/durable", bytes::Bytes::new())).await?;
             anyhow::ensure!(r.ok(), "leader: {}", r.text().await?);
             return Ok(());
@@ -542,7 +542,7 @@ impl App {
     /// work: a follower asks it).
     pub async fn checkpoint(&self) -> anyhow::Result<Value> {
         if self.seq.is_none() {
-            let r = crate::dial::call(&self.lake.node, &self.members.leader().addr, crate::dial::Call::post("/sql", "CHECKPOINT")).await?;
+            let r = crate::calls::call(&self.lake.node, &self.members.leader().addr, crate::calls::Call::post("/sql", "CHECKPOINT")).await?;
             anyhow::ensure!(r.ok(), "the leader: {}", r.text().await?);
             return Ok(r.json().await?);
         }

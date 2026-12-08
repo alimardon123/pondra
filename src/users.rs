@@ -1214,7 +1214,7 @@ pub async fn seal_keys(lake: &Lake) -> Result<()> {
             if let Some(s) = sign_ins(lake) {
                 *s.keys.lock().unwrap() = Some(k.clone());
             }
-            crate::dial::set_node_key(&lake.node, k.node);
+            crate::calls::set_node_key(&lake.node, k.node);
             eprintln!("the lake's own keys are sealed by its master key now, made new (the ones in the clear could be read from the bucket): everyone signs in again, and its other nodes take them from the bucket within {} s", NODE_KEY_LOOK.as_secs());
         }
         Some(Kept::Sealed { sealed, key }) => {
@@ -1286,6 +1286,24 @@ pub async fn kept(lake: &Lake) -> &'static str {
 
 /// The key nodes call each other with when no admin token is set (`cluster::http`).
 pub async fn node_key(lake: &Lake) -> Result<String> { Ok(keys(lake).await?.node) }
+
+/// The nodes' key in hand before this node calls its leader for a caller (`write::on_node_as`): a
+/// follower that just started may sign a user in, its catalog holding the users, a moment before the
+/// loop that reads the key (`cli.rs`) has it, and a call sent without it is refused as unsigned (CI's
+/// `harness.py guarded`, "a change a follower forwards…"). It waits 10 s at most, and not at all for a
+/// key sealed by a master key this node doesn't have: waiting won't help that one.
+pub async fn node_key_in_hand(lake: &Lake) {
+    if crate::env::is_set("PONDRA_TOKEN") || crate::env::is_set("PONDRA_ADMIN_TOKEN") || crate::calls::node_key(&lake.node).is_some() {
+        return;
+    }
+    for _ in 0..40 {
+        match node_key(lake).await {
+            Ok(k) => return crate::calls::set_node_key(&lake.node, k),
+            Err(e) if format!("{e:#}").contains("master key") => return,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+        }
+    }
+}
 
 /// The nodes' key if the lake's keys are made, never making them: a new leader asks its members
 /// what they hold before it writes anything (`replica::recover`).

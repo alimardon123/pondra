@@ -591,7 +591,7 @@ async fn post_within(node: &NodeState, addr: &str, req: &Req, limit: Duration, s
 }
 
 async fn send(node: &NodeState, addr: &str, r: &Req) -> Result<u64> {
-    let res = crate::dial::call(node, addr, crate::dial::Call::json("/cluster/lock", r)?).await?;
+    let res = crate::calls::call(node, addr, crate::calls::Call::json("/cluster/lock", r)?).await?;
     if !res.ok() {
         let code = res.sqlstate.as_deref().and_then(|c| ANSWERS.iter().find(|a| **a == c).copied());
         let text = res.text().await?;

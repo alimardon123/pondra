@@ -229,7 +229,7 @@ impl NodeState {
 }
 
 /// How a node calls its lake's other nodes (`cluster::http`): the key they call each other with when no admin token is set
-/// (`users::node_key`, known once its lake is open: `dial::set_node_key`), and the client made with its token (`token`),
+/// (`users::node_key`, known once its lake is open: `calls::set_node_key`), and the client made with its token (`token`),
 /// made again when the token or the certificate shown changes (`cluster::held`).
 #[cfg(feature = "lake")]
 #[derive(Default)]

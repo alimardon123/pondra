@@ -389,7 +389,7 @@ impl Node {
         if !leader {
             if streamed {
                 if !lives {
-                    crate::dial::signed(&lake).await; // (a guest's calls to its leader are signed with the nodes' key, which it waits for, 10 s at most)
+                    crate::users::node_key_in_hand(&lake).await; // (a guest's calls to its leader are signed with the nodes' key, which it waits for, 10 s at most)
                 }
                 cluster::catch_up(lake.clone(), store.clone(), cluster.leader.clone()); // (answers wait until this node holds what the leader had; a view that replays the WAL has it)
             }
@@ -597,7 +597,7 @@ pub(crate) async fn attach(home: &store::Lake, spec: &str, me: &str, follow: boo
     ddl::database_name(name)?; // (the names the catalog attached keep working; a new `--attach _x=` is refused)
     let leader = crate::terms::latest(&crate::store::open_store(dir, Some(&home.node.reaches))?.1).await?.map(|t| t.addr).filter(|a| !a.is_empty());
     let live = match (&leader, follow) {
-        (Some(a), true) => crate::dial::call(&home.node, a, crate::dial::Call::get("/cluster/leader").timeout(Duration::from_secs(2))).await.is_ok(),
+        (Some(a), true) => crate::calls::call(&home.node, a, crate::calls::Call::get("/cluster/leader").timeout(Duration::from_secs(2))).await.is_ok(),
         _ => false,
     };
     let other = ddl::attach(home, name, dir, follow, live).await?;
