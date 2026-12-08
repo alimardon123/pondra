@@ -7,7 +7,7 @@
 //! `Lifecycle` every lake it opens is handed), the program's own path (`exe`) and the lead of a lake nobody leads
 //! (`lead_once`).
 //! The doors half is `node/run.rs`.
-use crate::{app, backup, branch, ddl, ext, feeds, format, learned, log, python, replica, runs, spmd, store, terms, users, views};
+use crate::{app, backup, branch, ddl, ext, feeds, format, learned, log, python, replica, runs, spmd, store, terms, users};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, Ordering::SeqCst}};
@@ -548,17 +548,6 @@ pub fn keep(app: &crate::app::App, s: &Start) {
     if lives && app.log.is_some() {
         feeds::start(app.clone()); // (other clusters' topics feeding views: none, no work)
     }
-    if let (true, Some(_), Some(_)) = (lives, &app.seq, &app.log) {
-        let a = app.clone(); // windows, sessions and matches past the watermark, emitted once (windows and sessions on any node: `views::placed`)
-        app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                if let Err(e) = views::emit_all(&a).await {
-                    eprintln!("emission: {e:#}");
-                }
-            }
-        });
-    }
     // Finished shuffles are forgotten here, and what they spilled deleted.
     if lives {
         let l = lake.clone();
@@ -640,18 +629,8 @@ pub fn keep(app: &crate::app::App, s: &Start) {
             every(&app.lake.node, Duration::from_millis(250), move || { let l = l.clone(); async move { l.refresh().await } });
         }
     }
-    if !reader && lives {
-        let (a, max_wait) = (app.clone(), Duration::from_millis(s.task_ms));
-        app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
-            let mut commits = a.lake.hwm.subscribe();
-            loop {
-                let _ = tokio::time::timeout(max_wait, commits.changed()).await; // new rows, or time's up
-                if let Err(e) = a.run_tasks().await {
-                    eprintln!("streaming tasks failed: {e:#}");
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-            }
-        });
+    if lives {
+        crate::jobs::start(app, leader && app.log.is_some(), reader, Duration::from_millis(s.task_ms)); // (streaming tasks and the leader's views: `app::KINDS`)
     }
     if lives {
         app.lake.node.serving.send_replace(true); // (the catalog's compactor and garbage collector start now: C5)
@@ -1773,6 +1752,56 @@ mod tests {
             for name in ["cust", "dim", "cur", "last"] {
                 run(format!("DROP MATERIALIZED VIEW {name}")).await;
             }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// The node's runner (`jobs::start`) runs each kind of job it is due: a view `cust` is kept by it, and a backup
+    /// (`frozen`) runs none, so a row written meanwhile is kept only once the lake is a lake again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_runner_runs_each_kind_and_a_backup_runs_none() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE customers (id BIGINT, name VARCHAR)".into()).await;
+            run("CREATE TABLE addresses (customer_id BIGINT, city VARCHAR)".into()).await;
+            run("INSERT INTO customers VALUES (1, 'ann'), (2, 'bo')".into()).await;
+            run("INSERT INTO addresses VALUES (1, 'oslo')".into()).await;
+            run("CREATE MATERIALIZED VIEW cust (PRIMARY KEY (id)) AS SELECT c.id, c.name, a.city FROM customers c JOIN addresses a ON a.customer_id = c.id".into()).await;
+            run("INSERT INTO addresses VALUES (2, 'rome')".into()).await; // (a row the view doesn't have yet: no runner has run since)
+            lake.cat.frozen.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::jobs::start(&app, true, false, std::time::Duration::from_millis(50));
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(!rows("SELECT id, city FROM cust ORDER BY id".into()).await.contains("rome"), "a backup runs no job");
+            lake.cat.frozen.store(false, std::sync::atomic::Ordering::Relaxed);
+            let mut kept = false;
+            for _ in 0..400 {
+                if rows("SELECT id, city FROM cust ORDER BY id".into()).await.contains("rome") {
+                    kept = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(kept, "the runner keeps the view once the lake is no backup: {}", rows("SELECT id, city FROM cust ORDER BY id".into()).await);
+            run("DROP MATERIALIZED VIEW cust".into()).await;
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })

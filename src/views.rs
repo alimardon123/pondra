@@ -1730,9 +1730,6 @@ fn aside(lake: &Arc<Lake>, turn: Turn, run: impl std::future::Future<Output = Re
 /// another node with a free slot where there is one (`hand_out_away`).
 pub async fn emit_all(app: &crate::app::App) -> Result<()> {
     let (lake, Some(log), Some(seq)) = (&app.lake, &app.log, &app.seq) else { return Ok(()) };
-    if crate::backup::frozen(lake) {
-        return Ok(()); // (a backup emits nothing: ADR-070)
-    }
     let views = lake.cat.scan::<View>("v/", "v0").await?;
     forget_runs(lake, &views);
     crate::matches::forget(lake, &views);
