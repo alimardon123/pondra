@@ -306,6 +306,7 @@ mod table_record;
 #[cfg(feature = "doors")] mod origins;
 #[cfg(feature = "lake")] mod metrics;
 #[cfg(feature = "lake")] mod pace; // (R1: one pacer for background work)
+#[cfg(feature = "lake")] mod jobs; // (J1: one turn and one backoff for background jobs)
 #[cfg(feature = "lake")] mod requests; // (the bucket requests a statement makes: `store::Counted` counts them)
 #[cfg(feature = "lake")] mod node_metrics;
 #[cfg(feature = "lake")] mod each_node; // (a list read now, `pondra.metrics`: every member's rows, rst1204/N1)
