@@ -4200,7 +4200,7 @@ mod tests {
 
     /// 11-30 audit M2: a table made in place of one that publishes Delta goes on in the same log, as Delta's own replace
     /// keeps its history, under a Delta table id of its own, by which a share knows the versions before for another
-    /// table's (`sharing::log_of`). The same table keeps its id from version to version.
+    /// table's (`read_delta::shared_version`). The same table keeps its id from version to version.
     #[tokio::test]
     async fn a_table_made_in_place_of_a_published_one_is_another_delta_table() {
         crate::auth::as_node(async {

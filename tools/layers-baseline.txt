@@ -208,10 +208,7 @@ service -> unsafe  2
 set -> extension  2
 shares -> crypto  1
 shares -> delta  2
-sharing -> audit
 sharing -> byte_range  1
-sharing -> ext
-sharing -> read_delta  3
 sharing -> tls  2
 sharing_client -> byte_range  1
 sharing_client -> fetch  4
