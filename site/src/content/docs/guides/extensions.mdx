@@ -269,6 +269,12 @@ inside `BEGIN` … `COMMIT`), and it runs as its caller: its `sql` has the calle
 nothing, and keeping or dropping an object of its kind is an admin's, as defining any other object of the lake is.
 `UNINSTALL` is refused while objects of its kinds remain.
 
+While it carries out a statement, an extension can ask read-only queries of its own through `request@1`
+(`pondra:request/request`'s `query(sql)`), answered as Arrow IPC stream bytes: a statement that sums a table before it
+answers, or reads the rows it reports on. A query runs as the statement's caller, so it sees only the rows they may
+read, and a write is refused: what a statement changes goes in its `{"sql": …}` answer. Only an extension that names
+statements imports it, and only `statement` may call it: a function takes the rows it needs as its arguments.
+
 ## Aggregates
 
 An extension can add an aggregate, such as a geometric mean. Its `describe()` names the columns each group's state is

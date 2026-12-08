@@ -1462,7 +1462,10 @@
    "object_reads Int64",
    "object_lists Int64",
    "object_writes Int64",
-   "object_deletes Int64"
+   "object_deletes Int64",
+   "memory_bytes Int64",
+   "ssd_bytes Int64",
+   "bucket_bytes Int64"
   ],
   "pondra.kinds": [
    "kind Utf8",
