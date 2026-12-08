@@ -439,6 +439,8 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         #[cfg(feature = "lake")]
         &hosted::HOSTED,
         #[cfg(feature = "doors")]
+        &find::FIND,
+        #[cfg(feature = "doors")]
         &console::CONSOLE,
         #[cfg(feature = "doors")]
         &peers::PEERS,

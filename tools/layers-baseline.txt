@@ -78,13 +78,6 @@ host -> pg_trace  1
 hot -> unsafe  3
 iceberg -> delta  9
 iceberg -> write_outside  1
-iceberg_rest -> ddl
-iceberg_rest -> front
-iceberg_rest -> host
-iceberg_rest -> replace
-iceberg_rest -> rights
-iceberg_rest -> store
-iceberg_rest -> write
 inbox -> backup  1
 inbox -> write  1
 jemalloc -> unsafe  3
@@ -117,10 +110,6 @@ machine -> wasm32  2
 manifest -> branch  4
 manifest -> crypto  1
 manifest -> sys  1
-mcp -> expander
-mcp -> find
-mcp -> routines
-mcp -> store
 memory_lake -> wasm32  10
 metrics -> jemalloc  1
 net -> wasm32  11
@@ -240,12 +229,8 @@ shares -> crypto  1
 shares -> delta  1
 sharing -> audit
 sharing -> ext
-sharing -> manifest
-sharing -> partition
 sharing -> read_delta  3
-sharing -> store
 sharing -> tls  2
-sharing -> users
 sharing_client -> read_delta  1
 spawns -> wasm32  8
 sso -> crypto  6

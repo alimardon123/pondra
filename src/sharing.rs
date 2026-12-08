@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 
 /// This node's address as where recipients reach the lake's door, unless `PONDRA_SHARING_URL` names another
 /// (`sharing_client::endpoint`).
-pub fn set_endpoint(lake: &crate::store::Lake, addr: &str) {
+pub fn set_endpoint(lake: &crate::statement::Lake, addr: &str) {
     if let Ok(at) = lake.state::<crate::sharing_client::Endpoint>() {
         let _ = at.0.set(crate::tls::url(&format!("{}/delta-sharing", addr.trim_end_matches('/'))));
     }
@@ -184,10 +184,10 @@ async fn all_tables(State(app): State<App>, c: Caller, Path(share): Path<String>
 
 /// The table's folder and its Delta log at a version (the newest if none).
 async fn log_of(app: &App, t: &Shared, version: Option<i64>) -> Result<(String, Arc<Log>), Fail> {
-    let lake: &crate::store::Lake = &app.lake;
+    let lake: &crate::statement::Lake = &app.lake;
     // (a recipient is no one here: a share's tables are the lake's own, whose files its own store reads, no secret asked)
     let reach = crate::ext::Asking { lake, scope: &crate::auth::Scope::nothing() };
-    let meta = lake.cat.meta(&crate::store::table_key(&t.table)).await.map_err(internal)?.ok_or_else(|| missing(format!("{}.{} is gone from the lake", t.schema, t.name)))?;
+    let meta = crate::objects::table_entry(lake, &t.table).await.map_err(internal)?.ok_or_else(|| missing(format!("{}.{} is gone from the lake", t.schema, t.name)))?;
     let folder = format!("data/{}", meta.folder(&t.table));
     let root = format!("{}/{folder}", lake.url.trim_end_matches('/'));
     // (a table that publishes no Delta log is served from its record as a recipient asks, nothing written: its newest
@@ -215,12 +215,12 @@ async fn log_of(app: &App, t: &Shared, version: Option<i64>) -> Result<(String, 
 }
 
 /// Is a shared table served from its record (`read_delta::served`), not from a Delta log it publishes?
-fn from_record(meta: &crate::store::TableMeta) -> bool { !meta.publish.iter().any(|f| f == "delta") }
+fn from_record(meta: &crate::objects::TableMeta) -> bool { !meta.publish.iter().any(|f| f == "delta") }
 
 /// The versions of a table and when each was written (ms), oldest first: those its record's stamps tell
 /// (`TableMeta::moments`; before it is stamped, its one version), or its Delta log's.
 async fn times(app: &App, t: &Shared) -> Result<Vec<(i64, u64)>, Fail> {
-    let meta = app.lake.cat.meta(&crate::store::table_key(&t.table)).await.map_err(internal)?.ok_or_else(|| missing(format!("{}.{} is gone", t.schema, t.name)))?;
+    let meta = crate::objects::table_entry(&app.lake, &t.table).await.map_err(internal)?.ok_or_else(|| missing(format!("{}.{} is gone", t.schema, t.name)))?;
     if from_record(&meta) {
         return Ok(match meta.moments.is_empty() {
             false => meta.moments.iter().map(|(c, ms)| (*c as i64, *ms)).collect(),
@@ -357,7 +357,7 @@ async fn changes(State(app): State<App>, c: Caller, Path((share, schema, table))
 /// The version's files a recipient may have (a shared partition's only), each with its link.
 #[allow(clippy::too_many_arguments)]
 async fn files(app: &App, c: &Caller, t: &Shared, folder: &str, log: &Log, delta: bool, limit: Option<u64>, hint: Option<&Value>) -> Result<Vec<Value>, Fail> {
-    let parts = if t.partitions.is_empty() { None } else { Some(partitions(app, t).await.map_err(internal)?) };
+    let parts = if t.partitions.is_empty() { None } else { Some(crate::shares::file_partitions(&app.lake, &t.table).await.map_err(internal)?) };
     let named = physical_names(&log.metadata);
     let mut adds: Vec<&Value> = log.live().collect();
     adds.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str())); // (one order, every time)
@@ -383,7 +383,7 @@ async fn files(app: &App, c: &Caller, t: &Shared, folder: &str, log: &Log, delta
     quota(&app.lake, &c.name, keys.len())?;
     let (links, until) = crate::vend::links(&app.lake, &endpoint(&app.lake), &keys, &c.name).await.map_err(internal)?;
     Ok(kept.into_iter().zip(links).map(|(add, url)| {
-        let id = crate::users::sha256(add["path"].as_str().unwrap_or_default())[..32].to_string();
+        let id = crate::vend::file_id(add["path"].as_str().unwrap_or_default());
         match delta {
             true => {
                 let mut a = add.clone();
@@ -395,7 +395,6 @@ async fn files(app: &App, c: &Caller, t: &Shared, folder: &str, log: &Log, delta
     }).collect())
 }
 
-/// Every file of the table (current, and replaced but kept), by key, with its partition value.
 /// A column's name in the files and their statistics, by the name a client knows it by: its physical name where the
 /// table maps its columns (Delta's column mapping), else the same.
 fn physical_names(metadata: &Value) -> HashMap<String, String> {
@@ -494,27 +493,6 @@ fn compare(kind: &str, v: &Value, lit: &Value) -> Option<std::cmp::Ordering> {
     }
 }
 
-async fn partitions(app: &App, t: &Shared) -> anyhow::Result<HashMap<String, String>> {
-    let meta = app.lake.cat.meta(&crate::store::table_key(&t.table)).await?.unwrap_or_default();
-    let mut all: Vec<crate::store::DataFile> = meta.files.iter().chain(&meta.replaced).cloned().collect();
-    for m in crate::manifest::list(&app.lake, &meta).await? {
-        all.extend(crate::manifest::files(&app.lake, &m).await?);
-    }
-    // (a share takes partitions of a table partitioned by one column, before any ALTER of its partition_by: `shares::partitions_of`,
-    // so spec 0's; a file split by a later spec is in them by that column's value under its own, and left out if it has none)
-    let first = if meta.spec == 0 { meta.partition.clone() } else { meta.specs.get(&0).cloned() };
-    let column = first.and_then(|p| crate::partition::Spec::parse(&p).ok()).and_then(|s| match &s.fields[..] {
-        [f] if f.transform == crate::partition::Transform::Identity => Some(f.column.clone()),
-        _ => None,
-    });
-    Ok(all.into_iter().filter_map(|f| {
-        let spec = crate::partition::Spec::parse(meta.spec_of(&f)?).ok()?;
-        let i = spec.fields.iter().position(|s| s.transform == crate::partition::Transform::Identity && Some(&s.column) == column.as_ref())?;
-        let value = crate::partition::values(&f.part, spec.fields.len()).into_iter().nth(i)?;
-        Some((f.path, value))
-    }).collect())
-}
-
 /// What a lake keeps for its door's recipients (invariant 301): the links each was given this minute, by recipient (`quota`).
 #[derive(Default)]
 pub struct Used(Mutex<HashMap<String, (u64, usize)>>);
@@ -529,7 +507,7 @@ impl crate::lake_state::LakeState for Used {
 
 /// At most `PONDRA_SHARE_FILES_PER_MINUTE` (10,000) links a minute for each recipient, on each
 /// node: their reads are GETs on the lake's bucket that no node's request budget sees (principle 7).
-fn quota(lake: &crate::store::Lake, who: &str, n: usize) -> Result<(), Fail> {
+fn quota(lake: &crate::statement::Lake, who: &str, n: usize) -> Result<(), Fail> {
     let most: usize = crate::env::value("PONDRA_SHARE_FILES_PER_MINUTE");
     let minute = crate::clock::wall_ms() / 60_000;
     let kept = lake.state::<Used>().map_err(internal)?;
