@@ -378,9 +378,6 @@ fn which(name: &str) -> Option<std::path::PathBuf> {
 #[cfg(not(target_arch = "wasm32"))]
 const LINE: usize = 4096;
 
-/// A short, stable name for a text (FNV-1a).
-#[cfg(not(target_arch = "wasm32"))]
-
 /// A worker lent out, and the slot it holds; back to its pool (or stopped) when done.
 struct Lent {
     pool: Arc<Pool>,
