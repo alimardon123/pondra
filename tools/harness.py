@@ -28622,7 +28622,7 @@ def listings():
             checks["POST /insert of hr, by a user who may write another table but not make one, is answered as of a table that isn't there (42P01)"] = \
                 same(a, b) and "42P01" in a and "permission denied" not in a and "may not" not in a
     # (Kafka: its topics are the tables it knows of; a record for one it doesn't is for a topic that isn't there)
-    import confluent_kafka as ck
+    import confluent_kafka as ck, confluent_kafka.admin
     sasl = lambda u, p: {"bootstrap.servers": f"127.0.0.1:{A.port + 31}", "security.protocol": "SASL_PLAINTEXT", "sasl.mechanisms": "PLAIN", "sasl.username": u, "sasl.password": p}
     topics = {u: set(ck.admin.AdminClient(sasl(u, p)).list_topics(timeout=15).topics) for u, p in [("ann", "ann-password-1"), ("boss", "boss-password-1")]}
     unseen["Kafka's topics"] = {u: sorted(t) for u, t in topics.items()}
