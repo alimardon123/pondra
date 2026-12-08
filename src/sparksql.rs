@@ -486,6 +486,18 @@ impl VisitorMut for Turn<'_> {
     /// Before its parts are turned, while they are Spark's words: the values Spark's array, map and if give one type, an
     /// interval's range and sign, a date's text and assert_true's message.
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+        // (a minus over a number's cast folds into the cast of the negative number before the number is turned, which would
+        // write `128` past its cast's reach: `-128Y` is TINYINT -128, not `-CAST(128 AS TINYINT)`, which overflows first)
+        let folded = match &*e {
+            Expr::UnaryOp { op: UnaryOperator::Minus, expr: x } => folded_minus(x),
+            _ => None,
+        };
+        if let Some(sql) = folded {
+            match expr(&sql) {
+                Ok(to) => *e = to,
+                Err(err) => return ControlFlow::Break(err),
+            }
+        }
         // (an interval's text before its minus is turned: `-'1-1'` is read here, as its sign)
         match interval(e) {
             Ok(Some(to)) => *e = to,
@@ -883,6 +895,22 @@ fn widen(values: Vec<&mut Expr>) {
         if kind(e) == Kind::Decimal {
             *e = Expr::Cast { kind: CastKind::Cast, expr: Box::new(e.clone()), data_type: DataType::Double(ast::ExactNumberInfo::None), array: false, format: None };
         }
+    }
+}
+
+/// The SQL for a minus over a suffixed number's cast (`number_suffix`'s `CAST(128 AS TINYINT)`): the cast of the negative
+/// number, `CAST(-128 AS TINYINT)`.
+fn folded_minus(x: &Expr) -> Option<String> {
+    let digits = |e: &Expr| match e {
+        Expr::Value(v) => match &v.value {
+            ast::Value::Number(n, false) if n.bytes().all(|b| b.is_ascii_digit()) => Some(n.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    match x {
+        Expr::Cast { expr: inner, data_type, array: false, format: None, .. } if whole_number(data_type) => Some(format!("CAST(-{} AS {data_type})", digits(&**inner)?)),
+        _ => None,
     }
 }
 
@@ -1557,6 +1585,9 @@ mod tests {
         assert_eq!(q("SELECT 0.5d AS a, 1F AS b, 1.5BD AS c, 2D AS e FROM t"), "SELECT CAST(0.5 AS DOUBLE) AS a, CAST(1 AS FLOAT) AS b, CAST(1.5 AS DECIMAL(2,1)) AS c, CAST(2 AS DOUBLE) AS e FROM t");
         assert_eq!(q("SELECT 1Y AS y, 1S AS s FROM t"), "SELECT CAST(1 AS TINYINT) AS y, CAST(1 AS SMALLINT) AS s FROM t");
         assert_eq!(q("SELECT 1L AS l FROM t"), "SELECT CAST(1 AS BIGINT) AS l FROM t");
+        // (a minus over a suffixed number folds into the cast of the negative: Spark's `-128Y` is TINYINT -128, not an overflow)
+        assert_eq!(q("SELECT -128Y AS y, -32768S AS s, -9223372036854775808L AS l, -1Y AS one, - 5L AS five FROM t"), "SELECT CAST(-128 AS TINYINT) AS y, CAST(-32768 AS SMALLINT) AS s, CAST(-9223372036854775808 AS BIGINT) AS l, CAST(-1 AS TINYINT) AS one, CAST(-5 AS BIGINT) AS five FROM t");
+        assert_eq!(q("SELECT -(1Y) AS n FROM t"), "SELECT -(CAST(1 AS TINYINT)) AS n FROM t");
         assert_eq!(q("SELECT 1 d, 1 AS e FROM t"), "SELECT 1 AS d, 1 AS e FROM t");
     }
 
