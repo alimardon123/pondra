@@ -76,6 +76,8 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     [TryOp::Add, TryOp::Subtract, TryOp::Multiply].into_iter().for_each(|op| { ctx.register_udf(ScalarUDF::new_from_impl(TryArith::strict(op))); }); // (Spark's `+`, `-`, `*`)
     ctx.register_udaf(super::sums::udaf()); // (Spark's `sum`, `sums.rs`)
     ctx.register_udaf(TryAvg::udaf());
+    ctx.register_udaf(super::intervals::Percentile::udaf(datafusion::functions_aggregate::percentile_cont::percentile_cont_udaf().as_ref().clone())); // (Spark's `percentile_cont`, `spark_percentile_cont`: of an interval column too, `intervals::Percentile`)
+    ctx.register_udaf(super::intervals::Percentile::udaf(datafusion::functions_aggregate::median::median_udaf().as_ref().clone())); // (and `median`, `spark_median`)
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkArrayInsert::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::arrays::SparkSequence::new(cap)));
     ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMonthsBetween::new()));
@@ -158,6 +160,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend([("upper", "spark_upper"), ("ucase", "spark_upper"), ("lower", "spark_lower"), ("lcase", "spark_lower"), ("initcap", "spark_initcap")].map(|(n, s)| (n.to_string(), s.to_string()))); // (and these: `letter_case::originals`)
     names.insert("sentences".into(), "spark_sentences".into()); // (and this: `sentences::SparkSentences`)
     names.insert("array_intersect".into(), "spark_array_intersect".into()); // (and this: DataFusion's, `add`)
+    names.extend(["percentile_cont", "median"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `intervals::Percentile`)
     names.insert("instr".into(), "strpos".into()); // (and this: strpos, an INTEGER as Spark's is; DuckDB's `instr` is a BIGINT)
     names.extend(["reverse", "decode", "encode", "validate_utf8", "try_validate_utf8", "conv", "lpad", "rpad"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`, `SparkPad`)
     names.extend(super::moments::MOMENTS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `moments::SparkMoment`)
@@ -1137,18 +1140,25 @@ impl datafusion::logical_expr::AggregateUDFImpl for TryAvg {
         use DataType::*;
         match types {
             [Null | Float32 | Float64 | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64] => Ok(vec![Float64]),
+            [Interval(IntervalUnit::MonthDayNano)] => Ok(vec![Interval(IntervalUnit::MonthDayNano)]),
             [d] if decimal128(d).is_some() => Ok(decimal128(d).map(|(p, s)| vec![Decimal128(p, s)]).unwrap_or_default()),
             [other] => datafusion::common::plan_err!("try_avg(x) takes a number, not {}", spark_type(other)),
             _ => datafusion::common::plan_err!("try_avg takes one argument: try_avg(x)"),
         }
     }
     fn return_type(&self, types: &[DataType]) -> datafusion::common::Result<DataType> {
+        if types.first().is_some_and(super::intervals::is_interval) {
+            return Ok(DataType::Interval(IntervalUnit::MonthDayNano));
+        }
         Ok(match types.first().and_then(decimal128) {
             Some((p, s)) => DataType::Decimal128((p + 4).min(38), (s + 4).min(38)),
             None => DataType::Float64,
         })
     }
     fn accumulator(&self, args: datafusion::logical_expr::function::AccumulatorArgs) -> datafusion::common::Result<Box<dyn datafusion::logical_expr::Accumulator>> {
+        if args.expr_fields.first().is_some_and(|f| super::intervals::is_interval(f.data_type())) {
+            return Ok(Box::new(super::intervals::Gathered::new(super::intervals::Of::Mean)));
+        }
         match (args.expr_fields.first().and_then(|f| decimal128(f.data_type())), args.return_field.data_type()) {
             (Some((p, s)), DataType::Decimal128(rp, rs)) => Ok(Box::new(DecimalMean::new(p, s, (*rp, *rs)))),
             _ => self.inner.accumulator(args),
@@ -1156,6 +1166,9 @@ impl datafusion::logical_expr::AggregateUDFImpl for TryAvg {
     }
     fn state_fields(&self, args: datafusion::logical_expr::function::StateFieldsArgs) -> datafusion::common::Result<Vec<FieldRef>> {
         use datafusion::arrow::datatypes::Field;
+        if args.input_fields.first().is_some_and(|f| super::intervals::is_interval(f.data_type())) {
+            return Ok(super::intervals::gathered_fields(args.name, super::intervals::Of::Mean));
+        }
         match args.input_fields.first().and_then(|f| decimal128(f.data_type())) {
             Some((_, s)) => Ok(vec![
                 Arc::new(Field::new(datafusion::logical_expr::utils::format_state_name(args.name, "sum"), DataType::Decimal128(38, s), true)),
@@ -1165,7 +1178,7 @@ impl datafusion::logical_expr::AggregateUDFImpl for TryAvg {
         }
     }
     fn groups_accumulator_supported(&self, args: datafusion::logical_expr::function::AccumulatorArgs) -> bool {
-        args.expr_fields.first().and_then(|f| decimal128(f.data_type())).is_none() && self.inner.groups_accumulator_supported(args)
+        args.expr_fields.first().and_then(|f| decimal128(f.data_type())).is_none() && !args.expr_fields.first().is_some_and(|f| super::intervals::is_interval(f.data_type())) && self.inner.groups_accumulator_supported(args)
     }
     fn create_groups_accumulator(&self, args: datafusion::logical_expr::function::AccumulatorArgs) -> datafusion::common::Result<Box<dyn datafusion::logical_expr::GroupsAccumulator>> {
         self.inner.create_groups_accumulator(args)

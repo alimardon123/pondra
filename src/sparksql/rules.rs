@@ -109,7 +109,7 @@ pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
     ("spark_first", &[(1, "first_value($_1)"), (2, "first_value($_1)")]),
     ("spark_last", &[(1, "last_value($_1)"), (2, "last_value($_1)")]),
     // (the exact percentile, between two values where it falls between them)
-    ("spark_percentile", &[(2, "percentile_cont($_2) WITHIN GROUP (ORDER BY $_1)")]),
+    ("spark_percentile", &[(2, "spark_percentile_cont($_2) WITHIN GROUP (ORDER BY $_1)")]),
     // (the values joined, by nothing or by $_2, NULLs left out; its WITHIN GROUP (ORDER BY …) is string_agg's ORDER BY)
     ("spark_listagg", &[(1, "string_agg($_1, '')"), (2, "string_agg($_1, $_2)")]),
 ];
@@ -199,11 +199,17 @@ fn out(e: &Expr) -> Result<Option<Expr>> {
         }
         FunctionArguments::Subquery(_) => bail!("{shown}: its arguments are values, not a query"),
     };
-    if HIGHER.contains(&name) {
+    if HIGHER.contains(&name) || (name == "spark_array_sort" && given.len() == 2) {
         let plain = f.over.is_none() && f.filter.is_none() && f.null_treatment.is_none() && f.within_group.is_empty()
             && list.is_none_or(|l| l.duplicate_treatment.is_none() && l.clauses.is_empty());
         anyhow::ensure!(plain, "{shown}(…) takes no OVER, FILTER, DISTINCT, ORDER BY or IGNORE NULLS");
         return higher(name, &given).map(Some);
+    }
+    if name == "spark_percentile" && given.len() == 2 {
+        if let Some(each) = percentiles(shown, &given)? {
+            anyhow::ensure!(f.over.is_none() && f.filter.is_none() && f.null_treatment.is_none() && f.within_group.is_empty(), "{shown}(…, array(…)) takes no OVER, FILTER, IGNORE NULLS or WITHIN GROUP");
+            return Ok(Some(each));
+        }
     }
     let Some((_, sql)) = forms.iter().find(|(n, _)| *n == given.len()) else {
         let takes = forms.iter().map(|(n, _)| n.to_string()).collect::<Vec<_>>().join(" or ");
@@ -239,6 +245,9 @@ fn higher(name: &str, given: &[Expr]) -> Result<Expr> {
     let shown = name.trim_start_matches("spark_");
     if matches!(name, "spark_aggregate" | "spark_reduce") {
         return aggregated(shown, given);
+    }
+    if name == "spark_array_sort" {
+        return sorted_by(shown, given);
     }
     let takes = if matches!(name, "spark_zip_with" | "spark_map_zip_with") { 3 } else { 2 };
     anyhow::ensure!(given.len() == takes, "{shown} takes {takes} arguments, the last a function (x -> …), not {}", given.len());
@@ -310,6 +319,46 @@ fn aggregated(shown: &str, given: &[Expr]) -> Result<Expr> {
         }
     };
     crate::expander::parse_expr(&format!("CASE WHEN {} IS NULL THEN NULL ELSE ({answer}) END", given[0]))
+}
+
+/// Spark's `array_sort(array, (left, right) -> …)`: each element's rank is 1 plus the number of elements the comparator puts
+/// before it (an equal one before it too, by its place), and the answer is the element of each rank in turn: n² calls of the
+/// comparator (Spark's sort makes n log n), so a long array sorts slower than Spark's. The body has
+/// `left` and `right` bound to two elements of the array, so its NULLs and its types are its own.
+fn sorted_by(shown: &str, given: &[Expr]) -> Result<Expr> {
+    let (params, body) = lambda_of(shown, &given[1])?;
+    anyhow::ensure!(params.len() == 2, "{shown}: its comparator takes two elements ((left, right) -> …), not {} parameters", params.len());
+    let z = fresh(&body);
+    let (i, j, k) = (format!("{z}i"), format!("{z}j"), format!("{z}k"));
+    let elem = |x: &str| crate::expander::parse_expr(&format!("array_element({}, {x})", given[0]));
+    let cmp = bound(&body, &[(params[0].clone(), elem(&j)?), (params[1].clone(), elem(&i)?)]);
+    let n = "range(1, cardinality($_1) + 1)";
+    let rank = format!("1 + cardinality(array_filter({n}, {j} -> ($_2 < 0 OR ({j} < {i} AND $_2 = 0))))");
+    let (ranks, r) = (format!("array_transform({n}, {i} -> {rank})"), format!("{z}r"));
+    // (the ranks worked out once, bound to `r` by a one-element array's transform: n² comparisons, not n³)
+    crate::expander::filled(&format!("CASE WHEN $_1 IS NULL THEN NULL ELSE array_element(array_transform(make_array({ranks}), {r} -> array_transform({n}, {k} -> array_element($_1, array_position({r}, {k})))), 1) END"), &[given[0].clone(), cmp], crate::expander::grouped)
+}
+
+/// Spark's `percentile(col, array(p, …))`: one exact percentile of the column per p written in the array, as an array of them
+/// (`make_array` of each `spark_percentile_cont`, so its answers are DOUBLEs). None where the second argument isn't an array
+/// written out; its elements are then as many as they are written.
+fn percentiles(shown: &str, given: &[Expr]) -> Result<Option<Expr>> {
+    let Expr::Function(f) = &given[1] else { return Ok(None) };
+    if !matches!(crate::text::object(&f.name).as_str(), "array" | "make_array") {
+        return Ok(None);
+    }
+    let FunctionArguments::List(l) = &f.args else { return Ok(None) };
+    let ps = l
+        .args
+        .iter()
+        .map(|a| match a {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(p)) => Ok(p.clone()),
+            _ => bail!("{shown}: its percentiles are values in the array, by position"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    anyhow::ensure!(!ps.is_empty(), "{shown}: its array of percentiles has none");
+    let each = ps.iter().map(|p| -> Result<String> { Ok(crate::expander::filled("spark_percentile_cont($_2) WITHIN GROUP (ORDER BY $_1)", &[given[0].clone(), p.clone()], crate::expander::grouped)?.to_string()) }).collect::<Result<Vec<_>>>()?;
+    crate::expander::parse_expr(&format!("make_array({})", each.join(", "))).map(Some)
 }
 
 /// A function argument as a lambda's parameters and body: Spark's grammar reads `x -> …` as one, Pondra's as JSON's arrow
@@ -427,6 +476,32 @@ mod tests {
         assert!(finished.contains("list_reduce(a, (acc, x) -> (acc + x), 0)") && finished.contains("* 10"), "{finished}");
     }
 
+    /// Spark's `percentile` of an array of percentiles is the array of each one's exact percentile of DOUBLEs (of numbers).
+    #[tokio::test]
+    async fn percentile_of_an_array_is_an_array_of_doubles() {
+        let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
+        let sql = crate::sparksql::statements("SELECT percentile(col, array(0.25, 0.75)) AS p FROM VALUES (0), (5), (10) AS tab(col)").unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        assert!(matches!(batches[0].schema().field(0).data_type(), datafusion::arrow::datatypes::DataType::List(f) if f.data_type() == &datafusion::arrow::datatypes::DataType::Float64));
+        assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(), "[2.5, 7.5]");
+    }
+
+    /// Spark's `array_sort` with a comparator sorts by the comparator's answers (a NULL first, a descending one), each run
+    /// through Pondra's SQL; a one-argument `array_sort` is the ascending sort it was.
+    #[tokio::test]
+    async fn array_sort_by_a_comparator_is_spark_s() {
+        let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
+        for (spark, want) in [
+            ("SELECT array_sort(array(5, 6, 1), (left, right) -> case when left < right then -1 when left > right then 1 else 0 end) AS s", "[1, 5, 6]"),
+            ("SELECT array_sort(array('bc', 'ab', 'dc'), (x, y) -> case when x is null then -1 when y is null then 1 when x < y then 1 when x > y then -1 else 0 end) AS s", "[dc, bc, ab]"),
+            ("SELECT array_sort(array(3, NULL, 1)) AS s", "[1, 3, NULL]"),
+        ] {
+            let sql = crate::sparksql::statements(spark).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+            let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(), want, "{spark}");
+        }
+    }
+
     #[test]
     fn rules_are_written_out() {
         assert_eq!(w("SELECT spark_lcase(a) FROM t"), "SELECT lower(CAST(a AS VARCHAR)) FROM t");
@@ -447,7 +522,7 @@ mod tests {
         assert_eq!(w("SELECT spark_zip_with(a, b, (x, y) -> (y, x)) FROM t"),
                    "SELECT CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE array_transform(arrays_zip(a, b), __spark0 -> named_struct('y', __spark0['2'], 'x', __spark0['1'])) END FROM t");
         assert_eq!(w("SELECT spark_listagg(a) WITHIN GROUP (ORDER BY a DESC) FROM t"), "SELECT string_agg(a, '' ORDER BY a DESC) FROM t");
-        assert_eq!(w("SELECT spark_percentile(a, 0.3) OVER () FROM t"), "SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY a) OVER () FROM t");
+        assert_eq!(w("SELECT spark_percentile(a, 0.3) OVER () FROM t"), "SELECT spark_percentile_cont(0.3) WITHIN GROUP (ORDER BY a) OVER () FROM t");
         assert_eq!(w("SELECT spark_max_by(a, b) FILTER (WHERE a > 0) FROM t"), "SELECT first_value(CASE WHEN b IS NOT NULL THEN a END ORDER BY b DESC NULLS LAST) FILTER (WHERE a > 0) FROM t");
         // (a view keeps its text: it is written out where it is read)
         assert_eq!(w("CREATE VIEW v AS SELECT spark_lcase(a) FROM t"), "CREATE VIEW v AS SELECT spark_lcase(a) FROM t");
@@ -465,6 +540,8 @@ mod tests {
         assert!(refused("SELECT spark_isnull(a) OVER () FROM t").contains("takes no OVER"));
         assert!(refused("SELECT spark_exists(a, (x, i) -> x > i) FROM t").contains("one element"));
         assert!(refused("SELECT spark_transform(a, 1) FROM t").contains("a function (x -> …)"));
+        assert!(refused("SELECT spark_array_sort(a, (x) -> x) FROM t").contains("two elements"));
+        assert!(refused("SELECT spark_percentile(a, array()) FROM t").contains("has none"));
     }
 
     #[test]

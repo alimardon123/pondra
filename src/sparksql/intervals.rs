@@ -4,11 +4,15 @@
 //! turn). An interval is Arrow's MonthDayNano: its months, days and nanoseconds. Spark's YEAR TO MONTH intervals are its
 //! months, its DAY TO SECOND ones its days and nanoseconds, and a calendar interval has all three.
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Float64Array, Int32Array, Int64Array, IntervalMonthDayNanoArray};
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit};
 use datafusion::common::{exec_err, internal_err, plan_err, DataFusionError, Result, ScalarValue};
+use datafusion::logical_expr::function::{AccumulatorArgs, AggregateFunctionSimplification, StateFieldsArgs};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
-use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
-use datafusion::logical_expr::{ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::type_coercion::functions::{fields_with_aggregate_udf, fields_with_udf};
+use datafusion::logical_expr::utils::{format_state_name, AggregateOrderSensitivity};
+use datafusion::logical_expr::expr::AggregateFunction;
+use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, GroupsAccumulator, ColumnarValue, Expr, ReturnFieldArgs, ReversedUDAF, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use std::sync::Arc;
 
 /// The type of an interval.
@@ -281,6 +285,242 @@ impl ScalarUDFImpl for IntervalDiv {
     }
 }
 
+/// Spark's percentile and median of an interval column, where DataFusion's `percentile_cont` and `median` take numbers
+/// only: `Percentile` wraps DataFusion's as `spark_percentile_cont` and `spark_median` (the Spark door's names for them,
+/// `functions::names`, so Pondra's own SQL keeps DataFusion's untouched) and answers an interval column with `Gathered`,
+/// the rest as DataFusion does (its grouped accumulators and its simplification at 0 and 1 too). A column of month-only
+/// intervals (YEAR TO MONTH) interpolates their months, toward zero; one of day-time intervals (DAY TO SECOND) its span in
+/// microseconds. A column mixing the two kinds is refused by name.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct Percentile {
+    name: String,
+    inner: AggregateUDF,
+    signature: Signature,
+}
+
+impl Percentile {
+    /// DataFusion's `percentile_cont` or `median` (`inner`) as `spark_` and its name, with its interval values answered here.
+    pub(super) fn udaf(inner: AggregateUDF) -> AggregateUDF {
+        AggregateUDF::new_from_impl(Percentile { name: format!("spark_{}", inner.name()), inner, signature: Signature::user_defined(Volatility::Immutable) })
+    }
+}
+
+/// Whether a type is an interval (Arrow's MonthDayNano, Pondra's one).
+pub(super) fn is_interval(t: &DataType) -> bool {
+    *t == INTERVAL
+}
+
+/// What an interval column's `Gathered` answers for a percentile of it: `percentile_cont`'s with two arguments, `median`'s
+/// with one; DISTINCT's values once each, and `ORDER BY … DESC`'s percentile from the other end (as DataFusion's is).
+fn gathered(args: &AccumulatorArgs) -> Gathered {
+    let mut g = Gathered::new(if args.expr_fields.len() == 1 { Of::Median } else { Of::Percentile });
+    g.distinct = args.is_distinct;
+    g.descending = args.order_bys.first().is_some_and(|s| s.options.descending);
+    g
+}
+
+impl AggregateUDFImpl for Percentile {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types.first() {
+            Some(t) if is_interval(t) => Ok(std::iter::once(INTERVAL).chain(types[1..].iter().map(|_| DataType::Float64)).collect()),
+            _ => {
+                let fields = types.iter().map(|t| Arc::new(Field::new("", t.clone(), true))).collect::<Vec<FieldRef>>();
+                Ok(fields_with_aggregate_udf(&fields, &self.inner)?.iter().map(|f| f.data_type().clone()).collect())
+            }
+        }
+    }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        match types.first() {
+            Some(t) if is_interval(t) => Ok(INTERVAL),
+            _ => self.inner.inner().return_type(types),
+        }
+    }
+    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        match args.expr_fields.first().is_some_and(|f| is_interval(f.data_type())) {
+            true => Ok(Box::new(gathered(&args))),
+            false => self.inner.inner().accumulator(args),
+        }
+    }
+    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        match args.input_fields.first().is_some_and(|f| is_interval(f.data_type())) {
+            true => Ok(gathered_fields(args.name, if args.input_fields.len() == 1 { Of::Median } else { Of::Percentile })),
+            false => self.inner.inner().state_fields(args),
+        }
+    }
+    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
+        !args.expr_fields.first().is_some_and(|f| is_interval(f.data_type())) && self.inner.inner().groups_accumulator_supported(args)
+    }
+    fn create_groups_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> {
+        self.inner.inner().create_groups_accumulator(args)
+    }
+    fn simplify(&self) -> Option<AggregateFunctionSimplification> {
+        // (DataFusion's turns a percentile at 0 or 1 into min or max: kept for numbers, not for intervals, whose min would
+        // answer a column of both kinds that `Gathered` refuses)
+        let inner = self.inner.inner().simplify()?;
+        Some(Box::new(move |f: AggregateFunction, info: &SimplifyContext| match f.params.args.first().map(|x| info.get_data_type(x)).transpose()? {
+            Some(t) if is_interval(&t) => Ok(Expr::AggregateFunction(f)),
+            _ => inner(f, info),
+        }))
+    }
+    fn order_sensitivity(&self) -> AggregateOrderSensitivity {
+        self.inner.inner().order_sensitivity()
+    }
+    fn supports_within_group_clause(&self) -> bool {
+        self.inner.inner().supports_within_group_clause()
+    }
+    fn reverse_expr(&self) -> ReversedUDAF {
+        self.inner.inner().reverse_expr()
+    }
+}
+
+/// What `Gathered` answers: the percentile of its values at `p` (`percentile_cont`'s, or 0.5 for `median`), or their mean
+/// (`try_avg`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Of {
+    Percentile,
+    Median,
+    Mean,
+}
+
+/// An interval column's values, kept whole (as a list of intervals in the state, and `p` for a percentile), answered as `Of`
+/// says: a percentile interpolated between the two values nearest, a mean summed part by part.
+#[derive(Debug)]
+pub(super) struct Gathered {
+    of: Of,
+    p: Option<f64>,
+    distinct: bool,
+    descending: bool,
+    values: Vec<IntervalMonthDayNano>,
+}
+
+impl Gathered {
+    pub(super) fn new(of: Of) -> Self {
+        Gathered { of, p: (of == Of::Median).then_some(0.5), distinct: false, descending: false, values: vec![] }
+    }
+
+    /// Whether the values are day-time intervals (else year-month ones, months alone): a calendar interval among them, or
+    /// values of both kinds, are refused by name (`what` they'd be: "a percentile", "an average").
+    fn day_time(&self, what: &str) -> Result<bool> {
+        let (mut months, mut day_time) = (false, false);
+        for i in &self.values {
+            match (i.months != 0, i.days != 0 || i.nanoseconds != 0) {
+                (true, false) => months = true,
+                (false, true) => day_time = true,
+                (true, true) => return exec_err!("[NOT_SUPPORTED] {what} of a calendar interval (months with days or time) isn't matched: give the column year-month or day-time intervals"),
+                (false, false) => {}
+            }
+        }
+        if months && day_time {
+            return exec_err!("[NOT_SUPPORTED] {what} of a column mixing year-month and day-time intervals isn't matched: give the column one kind");
+        }
+        Ok(day_time)
+    }
+
+    /// The percentile: NULL where there are no values or no p. Months, or a day-time span in microseconds, interpolated
+    /// toward zero, as Spark's are.
+    fn percentile(&mut self) -> Result<ScalarValue> {
+        let Some(p) = self.p.filter(|_| !self.values.is_empty()) else { return Ok(ScalarValue::IntervalMonthDayNano(None)) };
+        if !(0.0..=1.0).contains(&p) {
+            return exec_err!("[INVALID_PERCENTILE_VALUE] the percentile must be between 0.0 and 1.0, not {p}");
+        }
+        let p = if self.descending { 1.0 - p } else { p };
+        let day_time = self.day_time("a percentile")?;
+        let key = |i: &IntervalMonthDayNano| if day_time { micros(i) } else { i128::from(i.months) };
+        self.values.sort_by_key(|i| key(i));
+        if self.distinct {
+            self.values.dedup_by_key(|i| key(i));
+        }
+        let pos = p * (self.values.len() - 1) as f64;
+        let (lo, hi) = (key(&self.values[pos.floor() as usize]) as f64, key(&self.values[pos.ceil() as usize]) as f64);
+        Ok(ScalarValue::IntervalMonthDayNano(Some(made(day_time, (lo + (pos - pos.floor()) * (hi - lo)).trunc() as i128))))
+    }
+
+    /// The mean, as Spark's average of intervals is: the months', or the day-time spans' in microseconds, sum divided by the
+    /// count and rounded half away from zero (Spark's `DivideYMInterval`, `DivideDTInterval`); NULL where the sum passes its
+    /// INT months or BIGINT microseconds (`try_avg`'s overflow).
+    fn mean(&self) -> Result<ScalarValue> {
+        if self.values.is_empty() {
+            return Ok(ScalarValue::IntervalMonthDayNano(None));
+        }
+        let day_time = self.day_time("an average")?;
+        let sum = match day_time {
+            true => self.values.iter().try_fold(0i64, |t, i| t.checked_add(i64::try_from(micros(i)).ok()?)).map(i128::from),
+            false => self.values.iter().try_fold(0i32, |m, i| m.checked_add(i.months)).map(i128::from),
+        };
+        let n = self.values.len() as i128;
+        Ok(ScalarValue::IntervalMonthDayNano(sum.map(|s| {
+            let (q, r) = (s / n, s % n);
+            made(day_time, if 2 * r.abs() >= n { q + s.signum() } else { q })
+        })))
+    }
+}
+
+/// An interval's day-time span in microseconds (its days and nanoseconds; its months are left out).
+fn micros(i: &IntervalMonthDayNano) -> i128 {
+    (i128::from(i.days) * 86_400_000_000_000 + i128::from(i.nanoseconds)) / 1000
+}
+
+/// An interval of `v` months, or of `v` microseconds as days and nanoseconds (a span too long for nanoseconds alone).
+fn made(day_time: bool, v: i128) -> IntervalMonthDayNano {
+    const DAY: i128 = 86_400_000_000;
+    match day_time {
+        true => IntervalMonthDayNano::new(0, (v / DAY) as i32, ((v % DAY) * 1000) as i64),
+        false => IntervalMonthDayNano::new(v as i32, 0, 0),
+    }
+}
+
+/// The state fields of `Gathered`: the values, and for a percentile its `p`.
+pub(super) fn gathered_fields(name: &str, of: Of) -> Vec<FieldRef> {
+    let mut fields: Vec<FieldRef> = vec![Field::new(format_state_name(name, "values"), DataType::List(Arc::new(Field::new("item", INTERVAL, true))), true).into()];
+    if of == Of::Percentile {
+        fields.push(Field::new(format_state_name(name, "p"), DataType::Float64, true).into());
+    }
+    fields
+}
+
+impl Accumulator for Gathered {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if self.of == Of::Percentile && self.p.is_none() {
+            let p = cast(&values[1], &DataType::Float64)?;
+            self.p = p.as_primitive::<Float64Type>().iter().flatten().next();
+        }
+        self.values.extend(values[0].as_primitive::<IntervalMonthDayNanoType>().iter().flatten());
+        Ok(())
+    }
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        for list in states[0].as_list::<i32>().iter().flatten() {
+            self.values.extend(list.as_primitive::<IntervalMonthDayNanoType>().iter().flatten());
+        }
+        if self.of == Of::Percentile {
+            self.p = self.p.or(states[1].as_primitive::<Float64Type>().iter().flatten().next());
+        }
+        Ok(())
+    }
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        let items: Vec<ScalarValue> = self.values.iter().map(|i| ScalarValue::IntervalMonthDayNano(Some(*i))).collect();
+        let mut out = vec![ScalarValue::List(ScalarValue::new_list_nullable(&items, &INTERVAL))];
+        if self.of == Of::Percentile {
+            out.push(ScalarValue::Float64(self.p));
+        }
+        Ok(out)
+    }
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        match self.of {
+            Of::Mean => self.mean(),
+            Of::Percentile | Of::Median => self.percentile(),
+        }
+    }
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self) + self.values.len() * std::mem::size_of::<IntervalMonthDayNano>()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use datafusion::prelude::SessionContext;
@@ -291,6 +531,53 @@ mod tests {
         let batches = ctx.sql(sql).await?.collect().await?;
         let c = batches[0].column(0);
         Ok(if c.is_null(0) { "NULL".into() } else { datafusion::arrow::util::display::array_value_to_string(c, 0)? })
+    }
+
+    /// A Spark SQL query's first value as its Spark text (`CAST(… AS STRING)` in the query): the interval answers as Spark writes them.
+    async fn spark_text(ctx: &SessionContext, spark: &str) -> datafusion::common::Result<String> {
+        let sql = crate::sparksql::statements(spark).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        text_of(ctx, &sql).await
+    }
+
+    /// Spark's median, percentile and percentile_cont of intervals interpolate a year-month column's months toward zero and a
+    /// day-time one's microseconds; try_avg of them sums each part and is NULL where a sum passes its INT. A column of both
+    /// kinds is refused by name, and numbers keep DataFusion's answers.
+    #[tokio::test]
+    async fn a_percentile_or_mean_of_intervals_is_spark_s() {
+        let ctx = super::super::functions::add(SessionContext::new());
+        for (spark, want) in [
+            ("SELECT CAST(median(col) AS STRING) AS s FROM VALUES (INTERVAL '0' MONTH), (INTERVAL '10' MONTH) AS tab(col)", "INTERVAL '0-5' YEAR TO MONTH"),
+            ("SELECT CAST(percentile(col, 0.5) AS STRING) AS s FROM VALUES (INTERVAL '0' MONTH), (INTERVAL '10' MONTH) AS tab(col)", "INTERVAL '0-5' YEAR TO MONTH"),
+            ("SELECT CAST(percentile_cont(0.25) WITHIN GROUP (ORDER BY col) AS STRING) AS s FROM VALUES (INTERVAL '0' MONTH), (INTERVAL '10' MONTH) AS tab(col)", "INTERVAL '0-2' YEAR TO MONTH"),
+            ("SELECT CAST(percentile(col, 0.5) AS STRING) AS s FROM VALUES (INTERVAL '0' SECOND), (INTERVAL '10' SECOND) AS tab(col)", "INTERVAL '0 00:00:05' DAY TO SECOND"),
+            ("SELECT CAST(percentile(col, array(0.2, 0.5)) AS STRING) AS s FROM VALUES (INTERVAL '0' SECOND), (INTERVAL '10' SECOND) AS tab(col)", "[INTERVAL '0 00:00:02' DAY TO SECOND, INTERVAL '0 00:00:05' DAY TO SECOND]"),
+            ("SELECT CAST(try_avg(col) AS STRING) AS s FROM VALUES (interval '2147483647 months'), (interval '1 months') AS tab(col)", "NULL"),
+            ("SELECT CAST(try_avg(col) AS STRING) AS s FROM VALUES (interval '1 months'), (interval '3 months') AS tab(col)", "INTERVAL '0-2' YEAR TO MONTH"),
+        ] {
+            assert_eq!(spark_text(&ctx, spark).await.unwrap(), want, "{spark}");
+        }
+        let mixed = spark_text(&ctx, "SELECT median(col) AS s FROM VALUES (INTERVAL '1' MONTH), (INTERVAL '1' SECOND) AS tab(col)").await.unwrap_err().to_string();
+        assert!(mixed.contains("mixing year-month and day-time intervals"), "{mixed}");
+        // (DESC takes the percentile from the other end, DISTINCT each value once; an average rounds half away from zero, a
+        // day-time one by its span: a day and none are 12 hours)
+        for (spark, want) in [
+            ("SELECT CAST(percentile_cont(0.25) WITHIN GROUP (ORDER BY col DESC) AS STRING) AS s FROM VALUES (INTERVAL '0' MONTH), (INTERVAL '10' MONTH) AS tab(col)", "INTERVAL '0-7' YEAR TO MONTH"),
+            ("SELECT CAST(median(DISTINCT col) AS STRING) AS s FROM VALUES (INTERVAL '0' MONTH), (INTERVAL '0' MONTH), (INTERVAL '10' MONTH) AS tab(col)", "INTERVAL '0-5' YEAR TO MONTH"),
+            ("SELECT CAST(try_avg(col) AS STRING) AS s FROM VALUES (interval '1 months'), (interval '2 months') AS tab(col)", "INTERVAL '0-2' YEAR TO MONTH"),
+            ("SELECT CAST(try_avg(col) AS STRING) AS s FROM VALUES (interval '-1 months'), (interval '-2 months') AS tab(col)", "INTERVAL '-0-2' YEAR TO MONTH"),
+            ("SELECT CAST(try_avg(col) AS STRING) AS s FROM VALUES (INTERVAL '1' DAY), (INTERVAL '0' DAY) AS tab(col)", "INTERVAL '0 12:00:00' DAY TO SECOND"),
+        ] {
+            assert_eq!(spark_text(&ctx, spark).await.unwrap(), want, "{spark}");
+        }
+        // (numbers are DataFusion's, through Spark's names and grouped too; Pondra's own `median` and `percentile_cont` are
+        // DataFusion's functions themselves, untouched)
+        assert_eq!(text_of(&ctx, "SELECT spark_median(col) FROM VALUES (1.0), (2.0), (4.0) AS tab(col)").await.unwrap(), "2.0");
+        assert_eq!(text_of(&ctx, "SELECT spark_percentile_cont(0.5) WITHIN GROUP (ORDER BY col) FROM VALUES (0.0), (10.0) AS tab(col)").await.unwrap(), "5.0");
+        assert_eq!(text_of(&ctx, "SELECT spark_percentile_cont(1.0) WITHIN GROUP (ORDER BY col) FROM VALUES (0.0), (10.0) AS tab(col)").await.unwrap(), "10.0");
+        assert_eq!(text_of(&ctx, "SELECT max(m) FROM (SELECT g, spark_median(col) AS m FROM VALUES (1, 1.0), (1, 3.0), (2, 7.0) AS tab(g, col) GROUP BY g)").await.unwrap(), "7.0");
+        for name in ["median", "percentile_cont"] {
+            assert_eq!(ctx.udaf(name).unwrap().name(), name, "{name}");
+        }
     }
 
     /// Spark's fields of an interval, by `date_part`, `datepart` and `extract`'s name (`spark_date_part`): the examples'
