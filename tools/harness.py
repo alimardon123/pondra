@@ -12330,6 +12330,17 @@ def server():
     seen["dim_rows"] = at("lake", "SELECT count(*) AS n FROM dim")
     checks["a row door's rows into another database's table a GROUP BY view joins are refused by name (0A000), not committed around its view (12-06 audit H3)"] = \
         "GROUP BY views that join it" in seen["dim_append"] and seen["dim_rows"] == [{"n": 1}]
+    # (12-07: a change of another database's table is carried out by that database's leader, which reads the rows it changes
+    # as the node does, every row. Ann's UPDATE and DELETE under grants here filtering lake.notes' rows to none changed and
+    # deleted every row, and so did cy's UPDATE under a SELECT grant filtering them: refused by name now, as an INSERT is)
+    for q in ["GRANT UPDATE ON lake.notes TO ann WHERE text = 'none'", "GRANT DELETE ON lake.notes TO ann WHERE text = 'none'",
+              "CREATE USER cy PASSWORD 'cy-password-1'", "GRANT SELECT ON lake.notes TO cy WHERE text = 'none'", "GRANT UPDATE ON lake.notes TO cy"]:
+        at("hr", q, boss)
+    cy = "cy:cy-password-1"
+    seen["filtered_changes"] = [at("hr", "UPDATE lake.notes SET text = 'changed'", ann), at("hr", "DELETE FROM lake.notes", ann), at("hr", "UPDATE lake.notes SET text = 'changed'", cy)]
+    seen["notes_kept"] = at("lake", "SELECT text FROM notes WHERE text IN ('hi', 'changed')")
+    checks["a change of another database's table under a grant here filtering its rows is refused (0A000), not carried out on every row there (UPDATE, DELETE; a SELECT filter too)"] = \
+        all(str(r).startswith("ERROR 501") and "isn't checked" in str(r) for r in seen["filtered_changes"]) and seen["notes_kept"] == [{"text": "hi"}]
     at("sales", "CREATE USER sam PASSWORD 'sam-password-1' SUPERUSER")
     until(lambda: str(at("sales", "SELECT 1 AS x")).startswith("ERROR 401"), True, 15)
     seen["boss_locked"] = until(lambda: str(at("hr", "SELECT amount FROM sales.orders", boss)).startswith("ERROR"), True, 15) and at("hr", "SELECT amount FROM sales.orders", boss)
@@ -23946,7 +23957,8 @@ def extensions():
     its UNINSTALL refused while its objects remain. A part that reaches hosts is installed only when its INSTALL grants each
     (step 15-4), and its requests reach only those, over HTTPS, at public addresses; a session sets a part's settings under
     its name, and its calls read them; the secrets its INSTALL lends it are read as the lake keeps them, by any caller; and
-    it reads files only under the places its INSTALL grants, and of those only what its caller may read."""
+    it reads files only under the places its INSTALL grants, and of those only what its caller may read; a statement asks
+    read-only queries as its caller."""
     fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tests/fixtures/extensions/words-0.1.wasm")
     lake, owner_key = new_lake(), uuid.uuid4().hex
     cache = tempfile.mkdtemp(prefix="pondra-ext-cache-")
@@ -24113,11 +24125,12 @@ def extensions():
         # schema; the SQL it answers with runs as its caller.
         q(f"INSTALL widgets FROM '{fixtures}/widgets-0.1.wasm'")
         kinds = lambda: q("SELECT kind, statements FROM pondra.kinds WHERE kind = 'widget'", 1)
+        # (a kind's statements are those that name it: PEEK WIDGETS asks a query, it keeps no widget)
         checks["an installed extension's kind is in pondra.kinds, with its statements, on every node"] = \
             until(kinds, [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}], 15) == [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}]
         listed = q("SELECT statement, extension, \"right\" FROM pondra.statements WHERE extension = 'widgets' ORDER BY 1", 2)
         checks["its statements are in pondra.statements, each needing what it names (run as its caller)"] = \
-            [(r["statement"], r["right"]) for r in listed] == [("CREATE WIDGET", "what it names"), ("DROP WIDGET", "what it names"), ("LOG WIDGET", "what it names")]
+            [(r["statement"], r["right"]) for r in listed] == [("CREATE WIDGET", "what it names"), ("DROP WIDGET", "what it names"), ("LOG WIDGET", "what it names"), ("PEEK WIDGETS", "what it names")]
         made, e = q("CREATE WIDGET w1 SIZE 3 COLOR red", 1), refused("CREATE WIDGET w2 SIZE big", 2)
         checks["CREATE WIDGET keeps a widget, asked of any node; one whose definition doesn't fit the kind's schema is refused (22023)"] = \
             "w1" in json.dumps(made) and "22023" in e and "widget w2: size: not an integer" in e
@@ -24134,6 +24147,16 @@ def extensions():
         checks["a reader's extension statement has a reader's rights: it keeps no object of the kind, and its SQL writes nothing (42501)"] = \
             "42501" in kept and "42501" in wrote and names() == [{"name": "w0"}, {"name": "w1"}]
         checks["an extension's statement runs on its own, not inside BEGIN … COMMIT (0A000)"] = "0A000" in refused("BEGIN; CREATE WIDGET w4 SIZE 1; COMMIT")
+        # (step 15-4, request@1: a statement asks read-only queries as its caller, whose grant's filter leaves its own rows)
+        import pyarrow.ipc
+        q("CREATE USER peeker PASSWORD 'peeker-password-1'")
+        q("GRANT SELECT ON notes TO peeker WHERE id < 3")
+        peeker = {"authorization": "Bearer " + q("CREATE TOKEN peek FOR USER peeker")["token"]}
+        peeked = lambda i, headers=None: pyarrow.ipc.open_stream(bytes.fromhex(q("PEEK WIDGETS SELECT count(*) AS n FROM notes", i, headers=headers)[0]["ipc"])).read_all().to_pylist()
+        wrote = refused("PEEK WIDGETS DELETE FROM notes", 2)
+        checks["an extension's statement asks read-only queries as its caller, on any node: a user's sees the rows its grant leaves, and a write is refused"] = \
+            peeked(0) == [{"n": 200_000}] and peeked(2) == [{"n": 200_000}] and peeked(0, peeker) == [{"n": 3}] \
+            and "38000" in wrote and "a statement's query reads" in wrote and q("SELECT count(*) AS n FROM notes") == [{"n": 200_000}]
         e = refused("UNINSTALL widgets")
         checks["UNINSTALL is refused while its kinds have objects, naming them (2BP01)"] = "2BP01" in e and "widget w1" in e
         q("DROP WIDGET w1", 2)

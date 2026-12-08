@@ -1056,6 +1056,52 @@ mod tests {
         .await;
     }
 
+    /// An extension's statement asks queries as its caller (`pondra:request`, step 15-4): the node's sees every row, a user's
+    /// only the rows its grant's filter leaves, and a write is refused, nothing written.
+    #[cfg(feature = "doors")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_extensions_statement_queries_as_its_caller() {
+        use futures::TryStreamExt;
+        std::env::set_var("PONDRA_ALLOW_UNSIGNED_EXTENSIONS", "true");
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            // (one statement as `by`: its JSON rows, or its refusal's words)
+            let run = |sql: String, by: crate::auth::Principal| {
+                let app = &app;
+                async move {
+                    let req = crate::routines::Request { sql, ..Default::default() };
+                    let who = crate::routines::Who::signed(by.clone(), by.role, false);
+                    let answer = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None }).await;
+                    let bytes: Vec<bytes::Bytes> = answer.map_err(|e| format!("{e:#}"))?.expect("an answer").encoded().try_collect().await.map_err(|e| format!("{e:#}"))?;
+                    Ok::<_, String>(serde_json::from_slice::<serde_json::Value>(&bytes.concat()).unwrap_or_default())
+                }
+            };
+            let widgets = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/extensions/widgets-0.1.wasm");
+            // (a file on this machine's disk: the node's owner's to install from, as the shell's statements are, `ext::owner`)
+            let install = format!("INSTALL widgets FROM '{widgets}'");
+            crate::ext::scope(true, run(install.clone(), node.clone())).await.unwrap_or_else(|e| panic!("{install}: {e}"));
+            for sql in ["CREATE TABLE m (region TEXT, v BIGINT)", "INSERT INTO m VALUES ('eu', 1), ('us', 2)", "CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON m TO ann WHERE region = 'eu'"] {
+                run(sql.into(), node.clone()).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+            // (the rows the extension was given: its answer's `ipc`, Arrow IPC in hex)
+            let given = |answer: serde_json::Value| {
+                let hex = answer[0]["ipc"].as_str().unwrap_or_default().to_string();
+                let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+                let batches = crate::answer::read_ipc(&bytes).unwrap();
+                batches.iter().map(|b| b.num_rows()).sum::<usize>()
+            };
+            const PEEK: &str = "PEEK WIDGETS SELECT region, v FROM m ORDER BY region";
+            assert_eq!(given(run(PEEK.into(), node.clone()).await.unwrap()), 2, "the node's own: every row");
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+            assert_eq!(given(run(PEEK.into(), ann).await.unwrap()), 1, "ann's: the rows its grant's filter leaves");
+            let e = run("PEEK WIDGETS INSERT INTO m VALUES ('asia', 9)".into(), node.clone()).await.unwrap_err();
+            assert!(e.contains("a statement's query reads"), "a write is refused: {e}");
+            assert_eq!(run("SELECT count(*) AS n FROM m".into(), node.clone()).await.unwrap()[0]["n"], 2, "and nothing written");
+        })
+        .await;
+    }
+
     /// Live screens asking the same text under the same grants share one run a commit (review pick fapp1207/L1): 50 asking
     /// at once, one runs and the rest are given its bytes; asked again before a commit, none runs; after a commit to what it
     /// reads, one. Each reader whose grants filter its rows runs once, and that reader's screens share its run (another
