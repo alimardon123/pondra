@@ -118,6 +118,20 @@ pub async fn whole(answer: Option<crate::answer::Answer>) -> Result<crate::answe
     }
 }
 
+/// A write a door answers with how many rows it wrote (Flight SQL's update, and a write sent as its query: DB-API's
+/// `execute`): `run`, its answer taken whole (`Takes::Rows`), and the count it said; for a write with RETURNING, which says
+/// none, the rows it returned. A CALL says none either, and its rows are its own: 0.
+#[cfg(feature = "doors")]
+pub async fn run_count(app: &App, req: Request, how: How<'_>, who: Who) -> Result<i64> {
+    let returning = crate::returning::of(&req.sql).is_some();
+    let done = whole(run(app, req, how, who, Takes::Rows).await?).await?;
+    Ok(match done.status.said {
+        Some(v) => v["rows"].as_i64().unwrap_or(0),
+        None if returning => done.rows.iter().map(|b| b.num_rows() as i64).sum(),
+        None => 0,
+    })
+}
+
 /// What a request ran as: one plain statement, its answer as its door takes it (`run`); or a script, its last answer whole.
 enum Ran {
     Plain(Option<crate::answer::Answer>),
@@ -661,6 +675,11 @@ pub(crate) fn is_write(sql: &str) -> bool {
     routines::split(sql).iter().any(|one| crate::seq::calls(one) || !(plain_statement(one) || crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some()))
 }
 
+/// Does `sql` move a sequence (`nextval`, `setval`: `seq::calls`)? Such a query is a write (`is_write`): a read door that
+/// answers a query from its plan alone, without running it (Flight's info for a JSON ticket), asks this first.
+#[cfg(feature = "doors")]
+pub fn moves_sequence(sql: &str) -> bool { crate::seq::calls(sql) }
+
 /// The refusal a statement of `sql` gets at every door that runs it, if one is refused by its words (`write::parse`'s
 /// `Refused`, as `routines::one_of` raises it: its code and its words). A read-only door asks it of a text `is_write`
 /// says writes, so EXPORT DATABASE or ALTER TOKEN answers why it is refused, not "use the write tool" (25006).
@@ -1044,6 +1063,28 @@ pub async fn in_session<F: std::future::Future>(session: Option<Session>, f: F) 
     }
 }
 
+/// A door's statement work (`f`, boxed where it is made: a statement's future is big), as a request's: in `session`
+/// (`in_session`), as its caller (`auth::carried`, which a spawned task would lose), and through `panics::work` on `node`,
+/// where a panic is its error and the node stays up, the memory watch (`oom.rs`) may stop it, and a long one moves to the
+/// queries' runtime (invariant 231). A statement the node stopped for memory fails its session's transaction, as on HTTP
+/// and Postgres (`Session::failed`). Err: the panic's or the stop's words. (Not `routines::guarded`, a statement's gate.)
+#[cfg(feature = "doors")]
+pub fn guarded_work<T: Send + 'static>(node: &crate::node_state::NodeState, session: Option<Session>, f: impl std::future::Future<Output = T> + Send + 'static) -> impl std::future::Future<Output = std::result::Result<T, String>> + Send + 'static {
+    let failing = session.clone();
+    let work = crate::panics::work(node, true, crate::auth::carried(in_session(session, f))); // (counted, and its caller taken, as it comes)
+    async move {
+        let out = work.await;
+        if let Err(m) = &out {
+            if m == crate::oom::OOM {
+                if let Some(s) = failing {
+                    s.failed(m);
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Runs `f` and collects the notices its statements say (`routines::with_notices`): a door that answers them beside its
 /// statement's answer (MCP's tools) runs the statement in it.
 #[cfg(feature = "doors")]
@@ -1135,6 +1176,31 @@ pub(crate) fn ended<T>(out: Result<anyhow::Result<T>, String>) -> anyhow::Result
         Ok(Err(e)) => Err(e), // (its code with it: a door that can say one does)
         Err(panicked) => Err(anyhow::anyhow!(panicked)),
     }
+}
+
+/// A door's statement whose answer may go to the door in pieces as its plan makes them (`query::told`, its rest's end
+/// said by `ended`): its answer, whole or handed over, and what it said before its first row (what it says later goes
+/// with the handed answer's `End`). Its error stays an error, its code with it, for the door to say.
+#[cfg(feature = "doors")]
+pub async fn told_answer<F>(node: &Arc<crate::node_state::NodeState>, statement: std::pin::Pin<Box<F>>) -> (Result<crate::answer::Answer>, Vec<crate::answer::Notice>)
+where
+    F: std::future::Future<Output = Result<crate::answer::Answer>> + Send + 'static,
+{
+    match crate::query::told(node, statement, true, ended).await {
+        (crate::query::Told::Done(done), said) => (done, said),
+        (crate::query::Told::Handed(answer), said) => (Ok(answer), said),
+    }
+}
+
+/// For a door's tests: a statement whose rows go to its door in pieces as `plan` makes them (`query::arm`'s Arrow,
+/// `collect_or_send`: a plan past `stream_bytes`), and that then fails with `error`, as one whose commit fails after its rows.
+#[cfg(all(test, feature = "doors"))]
+pub(crate) async fn handed_then_failed(plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, task: Arc<datafusion::execution::TaskContext>, error: anyhow::Error) -> Result<crate::answer::Answer> {
+    let armed = crate::query::arm(Some("arrow"));
+    let kept = crate::query::collect_or_send(plan, task).await?;
+    drop(armed);
+    anyhow::ensure!(kept.is_empty() && crate::query::handed().is_some(), "its rows went to the door in pieces");
+    Err(error)
 }
 
 /// `sql`'s statement, as HTTP asks it: its text as its content type says (`routines::Request`), how it asks (`How`), and who.

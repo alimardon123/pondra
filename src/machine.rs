@@ -34,6 +34,30 @@ pub trait Machine: Send + Sync {
 /// A machine as a node's state holds it.
 pub type Mach = Arc<dyn Machine>;
 
+/// The process's allocator's own counts and controls, where it keeps them: jemalloc's on Linux with glibc, which the
+/// hosts register (`hosted.rs`, `jemalloc.rs`). Each is None where the allocator keeps none (another OS, a page, a
+/// program embedding the library with its own allocator).
+#[derive(Default)]
+pub struct Allocator {
+    /// Bytes this thread has allocated less the bytes it has freed: what a future's poll kept, as the difference across
+    /// it (`oom::Meter`).
+    pub thread_net: Option<fn() -> i64>,
+    /// Hands the allocator's free pages back to the OS now (`oom::purge`).
+    pub purge: Option<fn()>,
+    /// Its own counts of what it holds, for /metrics (`metrics::allocator`).
+    pub stats: Option<fn() -> Vec<(&'static str, u64)>>,
+}
+
+impl crate::registry::Section for Allocator {
+    const NAME: &'static str = "allocator";
+}
+
+/// The process's allocator (`Allocator`): none of its counts where no host registered one.
+pub fn allocator() -> &'static Allocator {
+    static NONE: Allocator = Allocator { thread_net: None, purge: None, stats: None };
+    crate::registry::get().find::<Allocator>().unwrap_or(&NONE)
+}
+
 /// The machine of a process whose host installed none (a unit test's lakes): it reads nothing but the cores the
 /// standard library sees. Memory then has its defaults for a machine that doesn't say (`store::memory_limit`).
 struct Unknown;

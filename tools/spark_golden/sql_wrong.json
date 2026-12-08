@@ -1,21 +1,9 @@
 {
- "abs:1": "rows [[\"1 year 1 mon\"]] against [[\"INTERVAL '1-1' YEAR TO MONTH\"]]",
  "collect_set:0": "rows [[[2, 1]]] against [[[1, 2]]]",
  "make_dt_interval:0": "rows [[\"1 days 12 hours 30 mins 1.001001 secs\"]] against [[\"INTERVAL '1 12:30:01.001001' DAY TO SECOND\"]]",
  "make_dt_interval:1": "rows [[\"2 days 0 hours 0 mins 0.000000 secs\"]] against [[\"INTERVAL '2 00:00:00' DAY TO SECOND\"]]",
- "make_interval:0": "rows [[\"100 years 11 mons 8 days 12:30:01.001001\"]] against [[\"100 years 11 months 8 days 12 hours 30 minutes 1.001001 seconds\"]]",
- "make_interval:2": "rows [[\"1 mon 1 day 00:01:40.000001\"]] against [[\"1 months 1 days 1 minutes 40.000001 seconds\"]]",
- "make_ym_interval:0": "rows [[\"1 year 2 mons\"]] against [[\"INTERVAL '1-2' YEAR TO MONTH\"]]",
- "make_ym_interval:1": "rows [[\"1 year\"]] against [[\"INTERVAL '1-0' YEAR TO MONTH\"]]",
- "make_ym_interval:2": "rows [[\"-11 mons\"]] against [[\"INTERVAL '-0-11' YEAR TO MONTH\"]]",
- "make_ym_interval:3": "rows [[\"2 years\"]] against [[\"INTERVAL '2-0' YEAR TO MONTH\"]]",
  "mode:1": "rows [[\"10 mons\"]] against [[\"INTERVAL '10' MONTH\"]]",
  "mode:3": "rows [[-10]] against [[0]]",
- "percentile_disc:1": "rows [[\"0 secs\"]] against [[\"INTERVAL '0-0' YEAR TO MONTH\"]]",
  "try_add:5": "rows [[\"3 years\"]] against [[\"INTERVAL '3' YEAR\"]]",
- "try_divide:3": "rows [[\"1 mon\"]] against [[\"INTERVAL '0-1' YEAR TO MONTH\"]]",
- "try_make_interval:0": "rows [[\"100 years 11 mons 8 days 12:30:01.001001\"]] against [[\"100 years 11 months 8 days 12 hours 30 minutes 1.001001 seconds\"]]",
- "try_make_interval:2": "rows [[\"1 mon 1 day 00:01:40.000001\"]] against [[\"1 months 1 days 1 minutes 40.000001 seconds\"]]",
- "try_multiply:2": "rows [[\"6 years\"]] against [[\"INTERVAL '6-0' YEAR TO MONTH\"]]",
  "try_subtract:5": "rows [[\"1 year\"]] against [[\"INTERVAL '1' YEAR\"]]"
 }

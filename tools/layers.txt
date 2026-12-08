@@ -38,20 +38,19 @@ lists base
 registry base
 settings base
 text base
+ext_spec base
+byte_range base
+fetch base
 words base
 walk base
 spawns base
 
 # platform
-bridge platform
 budget platform
-byte_range platform
 crypto platform
 dial platform
-fetch platform
 jemalloc platform
 joined platform
-origins platform
 os platform
 served platform
 store_wire platform
@@ -60,6 +59,7 @@ tls platform
 # catalog: objects, commits, the log, files and their formats, the lake format
 bounds catalog
 cache catalog
+bridge catalog
 data_file catalog
 format catalog
 hilbert catalog
@@ -97,6 +97,7 @@ app engine
 asof engine
 audit engine
 auth engine
+origins engine
 rights engine
 row_filter engine
 row_scan engine
