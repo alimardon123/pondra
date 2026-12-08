@@ -26,6 +26,8 @@ pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
     ("spark_rint", &[(1, "rint(CAST($_1 AS DOUBLE))")]), // (of a DECIMAL, its DOUBLE)
     // (text that is no JSON is NULL, as Spark's answer is; DuckDB's json_array_length refuses it)
     ("spark_json_array_length", &[(1, "(CASE WHEN json_valid($_1) THEN json_array_length($_1) END)")]),
+    // (the value at a path, as Spark's JSON writer gives it: `json_object` writes the path's keys)
+    ("spark_get_json_object", &[(2, "spark_json_text(json_get_json($_1, $_2))")]),
     // (`timestamp_seconds` with a fraction: its microseconds, a DECIMAL's exact)
     ("spark_timestamp_seconds", &[(1, "to_timestamp_micros(CAST(($_1) * 1000000 AS BIGINT))")]),
     ("spark_array_prepend", &[(2, "(CASE WHEN $_1 IS NULL THEN NULL ELSE array_prepend($_2, $_1) END)")]), // (Spark's order: the array, then the element)
@@ -211,6 +213,9 @@ fn out(e: &Expr) -> Result<Option<Expr>> {
             return Ok(Some(each));
         }
     }
+    if name == "spark_get_json_object" && given.len() == 2 {
+        return json_object(shown, &given).map(Some);
+    }
     let Some((_, sql)) = forms.iter().find(|(n, _)| *n == given.len()) else {
         let takes = forms.iter().map(|(n, _)| n.to_string()).collect::<Vec<_>>().join(" or ");
         bail!("{shown} takes {takes} argument{}, not {}", if takes == "1" { "" } else { "s" }, given.len())
@@ -361,6 +366,18 @@ fn percentiles(shown: &str, given: &[Expr]) -> Result<Option<Expr>> {
     crate::expander::parse_expr(&format!("make_array({})", each.join(", "))).map(Some)
 }
 
+/// Spark's `get_json_object(json, path)`: the value at the path (a literal, `$.a.b`, `$.a[0]`; `crate::friendly::json_path`
+/// reads it as Pondra's `get_json_object` does), as Spark's JSON writer gives it (`spark_json_text`: a string unquoted, a
+/// number re-written, an object compact), NULL where it isn't there.
+fn json_object(shown: &str, given: &[Expr]) -> Result<Expr> {
+    let Expr::Value(ast::ValueWithSpan { value: ast::Value::SingleQuotedString(path), .. }) = &given[1] else {
+        bail!("{shown}(json, path): the path is a literal, such as '$.a.b'")
+    };
+    let keys = crate::friendly::json_path(path)?;
+    let at = if keys.is_empty() { "$_1".to_string() } else { format!("json_get_json($_1, {})", keys.join(", ")) };
+    crate::expander::filled(&format!("spark_json_text({at})"), &given[..1], crate::expander::grouped)
+}
+
 /// A function argument as a lambda's parameters and body: Spark's grammar reads `x -> …` as one, Pondra's as JSON's arrow
 /// (`friendly::lambda`).
 fn lambda_of(shown: &str, e: &Expr) -> Result<(Vec<String>, Expr)> {
@@ -505,6 +522,9 @@ mod tests {
     #[test]
     fn rules_are_written_out() {
         assert_eq!(w("SELECT spark_lcase(a) FROM t"), "SELECT lower(CAST(a AS VARCHAR)) FROM t");
+        // (Spark's get_json_object: the path's keys, the value as Spark's writer gives it; `$` is the whole text)
+        assert_eq!(w("SELECT spark_get_json_object(j, '$.a.b[0]') FROM t"), "SELECT spark_json_text(json_get_json(j, 'a', 'b', 0)) FROM t");
+        assert_eq!(w("SELECT spark_get_json_object(j, '$') FROM t"), "SELECT spark_json_text(j) FROM t");
         assert_eq!(w("SELECT spark_count_if(a > 1) FROM t"), "SELECT count(CASE WHEN (a > 1) THEN 1 END) FROM t");
         // (an argument's own call first; an OVER on the call goes on the SQL's call)
         assert_eq!(w("SELECT spark_lcase(spark_ucase(a)) FROM t"), "SELECT lower(CAST(upper(CAST(a AS VARCHAR)) AS VARCHAR)) FROM t");
@@ -542,6 +562,7 @@ mod tests {
         assert!(refused("SELECT spark_transform(a, 1) FROM t").contains("a function (x -> …)"));
         assert!(refused("SELECT spark_array_sort(a, (x) -> x) FROM t").contains("two elements"));
         assert!(refused("SELECT spark_percentile(a, array()) FROM t").contains("has none"));
+        assert!(refused("SELECT spark_get_json_object(j, p) FROM t").contains("the path is a literal"));
     }
 
     #[test]
