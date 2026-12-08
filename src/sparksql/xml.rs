@@ -38,11 +38,13 @@ struct Options {
     row_tag: String,
     /// The `timeZone` option: wall-clock text and TIMESTAMPs are read and written in it (None: UTC).
     zone: Option<Tz>,
+    /// The `timestampFormat` option, a chrono pattern: a TIMESTAMP is read and written in it.
+    pattern: Option<String>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { prefix: "_".into(), value_tag: "_VALUE".into(), exclude_attributes: false, trim: true, infer: true, row_tag: "ROW".into(), zone: None }
+        Options { prefix: "_".into(), value_tag: "_VALUE".into(), exclude_attributes: false, trim: true, infer: true, row_tag: "ROW".into(), zone: None, pattern: None }
     }
 }
 
@@ -64,7 +66,8 @@ impl Options {
                 "inferschema" => o.infer = flag()?,
                 "rowtag" => o.row_tag = v.clone(),
                 "timezone" => o.zone = Some(super::zones::zone(v).map_err(|_| format!("the option timeZone is a zone, not {v}"))?),
-                _ => return Err(format!("the option {k} isn't read here (attributePrefix, valueTag, excludeAttribute, ignoreSurroundingSpaces, inferSchema, rowTag and timeZone are)")),
+                "timestampformat" => o.pattern = Some(crate::dialect_fns::java_format(v).map_err(|e| format!("the option timestampFormat: {e}"))?),
+                _ => return Err(format!("the option {k} isn't read here (attributePrefix, valueTag, excludeAttribute, ignoreSurroundingSpaces, inferSchema, rowTag, timestampFormat and timeZone are)")),
             }
         }
         Ok(o)
@@ -530,8 +533,8 @@ pub(super) fn typed_null(t: &DataType) -> ScalarValue {
 /// A text as a value of `t`, NULL where it is empty or isn't one (Spark's PERMISSIVE mode).
 fn value_of(o: &Options, text: &str, t: &DataType) -> ScalarValue {
     let v = o.text(text);
-    if let (DataType::Timestamp(..), Some(tz)) = (t, &o.zone) {
-        return super::zones::field_timestamp(v, tz).unwrap_or_else(|| typed_null(t));
+    if let (DataType::Timestamp(..), true) = (t, o.zone.is_some() || o.pattern.is_some()) {
+        return super::zones::field_timestamp(v, &o.zone.unwrap_or_else(super::zones::utc), o.pattern.as_deref()).unwrap_or_else(|| typed_null(t));
     }
     match t {
         _ if v.is_empty() => typed_null(t),
@@ -652,6 +655,11 @@ fn escaped(s: &str, attribute: bool) -> String {
 
 /// A value's text in XML, as Spark writes it.
 fn text_of(o: &Options, a: &ArrayRef, r: usize) -> Result<String> {
+    if let (DataType::Timestamp(..), Some(pattern)) = (a.data_type(), &o.pattern) {
+        let micros = datafusion::arrow::compute::cast(a, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
+        let micros = micros.as_primitive::<TimestampMicrosecondType>().value(r);
+        return super::zones::pattern_text(micros, &o.zone.unwrap_or_else(super::zones::utc), pattern).ok_or_else(|| exec_datafusion_err!("to_xml: {micros} microseconds since 1970 is no timestamp"));
+    }
     if let DataType::Timestamp(TimeUnit::Microsecond, None) = a.data_type() {
         return timestamp_text(a.as_primitive::<TimestampMicrosecondType>().value(r), o.zone.as_ref());
     }
@@ -664,10 +672,10 @@ fn text_of(o: &Options, a: &ArrayRef, r: usize) -> Result<String> {
 
 /// A TIMESTAMP's text as Spark's XML writes it, `yyyy-MM-dd'T'HH:mm:ss.SSSXXX`: its wall-clock time in the zone (UTC where
 /// there is none) and the zone's offset there, `Z` where it is UTC's.
-fn timestamp_text(micros: i64, zone: Option<&Tz>) -> Result<String> {
+pub(super) fn timestamp_text(micros: i64, zone: Option<&Tz>) -> Result<String> {
     use chrono::Offset;
     let utc = chrono::DateTime::from_timestamp_micros(micros).ok_or_else(|| exec_datafusion_err!("to_xml: {micros} microseconds since 1970 is no timestamp"))?;
-    let tz = zone.copied().unwrap_or_else(|| "UTC".parse().expect("UTC is a zone"));
+    let tz = zone.copied().unwrap_or_else(super::zones::utc);
     let local = utc.with_timezone(&tz);
     let off = local.offset().fix().local_minus_utc();
     let xxx = match off {
@@ -1060,6 +1068,17 @@ mod tests {
         };
         // (as Spark 4.0.1 writes it under America/Los_Angeles, and under UTC)
         assert_eq!(written(&opts(&[("timeZone", "America/Los_Angeles")])), "<ROW>\n    <t>2024-01-01T10:00:00.000-08:00</t>\n</ROW>");
+        // (a timestampFormat reads and writes the pattern: from_xml's `26/08/2015` is 2015-08-26, to_xml writes it back)
+        let dated = Ddl::parse("t TIMESTAMP").unwrap();
+        let day = match from_one(&opts(&[("timestampFormat", "dd/MM/yyyy")]), "<a><t>26/08/2015</t></a>", &dated, usize::MAX).unwrap() {
+            ScalarValue::Struct(s) => ScalarValue::try_from_array(s.column(0), 0).unwrap(),
+            _ => unreachable!("a struct"),
+        };
+        assert_eq!(day, ts(micros("2015-08-26 00:00:00")));
+        let sum = StructArray::from(vec![(Arc::new(Field::new("t", DataType::Timestamp(TimeUnit::Microsecond, None), true)), Arc::new(datafusion::arrow::array::TimestampMicrosecondArray::from(vec![micros("2015-08-26 00:00:00")])) as ArrayRef)]);
+        let mut out = String::new();
+        write_struct(&opts(&[("timestampFormat", "dd/MM/yyyy")]), &mut out, "ROW", &sum, 0, 0).unwrap();
+        assert_eq!(out, "<ROW>\n    <t>26/08/2015</t>\n</ROW>"); // (to_xml(named_struct('time', to_timestamp('2015-08-26', 'yyyy-MM-dd')), map('timestampFormat', 'dd/MM/yyyy')))
         assert_eq!(written(&opts(&[])), "<ROW>\n    <t>2024-01-01T18:00:00.000Z</t>\n</ROW>");
     }
 

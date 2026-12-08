@@ -1,6 +1,6 @@
 //! Spark's `hash(…)` and `regexp_extract_all(…)`, as `spark_hash` and `spark_regexp_extract_all` (Pondra's own SQL keeps
 //! the names free; Spark SQL's `hash` and `F.hash` are these, through `Spark::names`).
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Array, ListBuilder, StringBuilder};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Array, ListBuilder, StringBuilder, UInt32Array};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
 use std::sync::Arc;
@@ -60,10 +60,13 @@ fn big_integer_bytes(v: i128) -> Vec<u8> {
     b[at..].to_vec()
 }
 
-/// Whether Spark's `hash` takes a value of this type here.
+/// Whether Spark's `hash` takes a value of this type here: an array of one that it takes, too.
 fn hashable(t: &DataType) -> bool {
     use DataType::*;
-    matches!(t, Null | Boolean | Int8 | Int16 | Int32 | Int64 | Float32 | Float64 | Utf8 | LargeUtf8 | Utf8View | Binary | LargeBinary | BinaryView | Date32 | Timestamp(..) | Decimal128(..))
+    match t {
+        List(f) => hashable(f.data_type()),
+        t => matches!(t, Null | Boolean | Int8 | Int16 | Int32 | Int64 | Float32 | Float64 | Utf8 | LargeUtf8 | Utf8View | Binary | LargeBinary | BinaryView | Date32 | Timestamp(..) | Decimal128(..)),
+    }
 }
 
 /// Each row's `seeds` hashed on by the column's value, as Spark's `Murmur3Hash` does a column: a NULL leaves the seed.
@@ -116,6 +119,26 @@ fn hash_column(a: &ArrayRef, seeds: &mut [u32]) -> datafusion::common::Result<()
         DataType::Binary => rows.filter(|&r| live(r)).for_each(|r| seeds[r] = hash_bytes(a.as_binary::<i32>().value(r), seeds[r])),
         DataType::LargeBinary => rows.filter(|&r| live(r)).for_each(|r| seeds[r] = hash_bytes(a.as_binary::<i64>().value(r), seeds[r])),
         DataType::BinaryView => rows.filter(|&r| live(r)).for_each(|r| seeds[r] = hash_bytes(a.as_binary_view().value(r), seeds[r])),
+        // (an array's elements in turn, each hashed from the hash so far, a NULL passed over: one step of each row's
+        // elements at a time, so the rows that have one hash it together)
+        DataType::List(_) => {
+            let l = a.as_list::<i32>();
+            let (offsets, values) = (l.value_offsets(), l.values());
+            let len = |r: usize| (offsets[r + 1] - offsets[r]) as usize;
+            for k in 0..rows.clone().filter(|&r| live(r)).map(len).max().unwrap_or(0) {
+                let at: Vec<usize> = rows.clone().filter(|&r| live(r) && len(r) > k && !values.is_null(offsets[r] as usize + k)).collect();
+                if at.is_empty() {
+                    continue;
+                }
+                let idx = UInt32Array::from_iter_values(at.iter().map(|&r| (offsets[r] as usize + k) as u32));
+                let elements = datafusion::arrow::compute::take(values, &idx, None)?;
+                let mut hashed: Vec<u32> = at.iter().map(|&r| seeds[r]).collect();
+                hash_column(&elements, &mut hashed)?;
+                for (h, &r) in hashed.into_iter().zip(&at) {
+                    seeds[r] = h;
+                }
+            }
+        }
         other => return datafusion::common::exec_err!("hash of {other} isn't written here"),
     }
     Ok(())
@@ -123,8 +146,8 @@ fn hash_column(a: &ArrayRef, seeds: &mut [u32]) -> datafusion::common::Result<()
 
 /// Spark's `hash(col, …)` as `spark_hash`: a 32-bit Murmur3 of the values in turn, from seed 42, each column's value
 /// hashed on from the hash so far and a NULL passed over, so the INT is the one Spark gives the same row (a partition or a
-/// bucket that agrees with Spark's). Numbers, booleans, text, bytes, dates, timestamps and DECIMALs; nested values are
-/// refused by name.
+/// bucket that agrees with Spark's). Numbers, booleans, text, bytes, dates, timestamps and DECIMALs, and arrays of them
+/// (each element in turn); a struct or a map is refused by name.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkHash {
     signature: Signature,
@@ -148,7 +171,7 @@ impl ScalarUDFImpl for SparkHash {
             return datafusion::common::plan_err!("hash takes one value or more: hash(col, …)");
         }
         match types.iter().find(|t| !hashable(t)) {
-            Some(t) => datafusion::common::plan_err!("hash of {} isn't written here: hash takes numbers, booleans, text, bytes, dates, timestamps and DECIMALs", super::functions::spark_type(t)),
+            Some(t) => datafusion::common::plan_err!("hash of {} isn't written here: hash takes numbers, booleans, text, bytes, dates, timestamps, DECIMALs and arrays of them", super::functions::spark_type(t)),
             None => Ok(types.to_vec()),
         }
     }
@@ -232,6 +255,14 @@ impl ScalarUDFImpl for RegexpExtractAll {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hash_of_an_array_chains_its_elements_from_the_hash_so_far() {
+        // (hash('Spark', array(123), 2) = -1321691492, as PySpark's docstring: the INTs 123 and 2 each hashed from the last)
+        let h = hash_bytes(b"Spark", SEED);
+        let h = hash_int(123, h);
+        assert_eq!(hash_int(2, h) as i32, -1_321_691_492);
+    }
 
     #[test]
     fn a_hash_is_spark_s() {
