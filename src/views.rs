@@ -1121,7 +1121,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     // (the tables a GROUP BY view joins, or a row view over inner joins: a write to one works the groups, or the source
     // rows, it touches out again, M18b, M18c)
     let rows = meta.merge.is_empty() && match crate::rerun::shape(lake, &planned, &source, None, scope).await? {
-        Some(p) => crate::rerun::plain_joins(&p, Some(&source)),
+        Some(p) => crate::rules_of_change::plain_joins(&p, Some(&source)),
         None => false,
     };
     // (a row view's checks test the rows a change works out again too, as they test its new ones: `derive`'s `by_source`)
