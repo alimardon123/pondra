@@ -2019,13 +2019,6 @@ impl TempFileFactory for Spills {
 /// `gb` gibibytes, in bytes.
 fn gb_bytes(gb: f64) -> u64 { (gb * (1u64 << 30) as f64) as u64 }
 
-/// A lake's query spill disk holds room on the process's spill disk (`ledger::room`), and takes its cap from it (`set_room`).
-impl crate::ledger::Holds for DiskManager {
-    fn held(&self) -> u64 { self.used_disk_space() }
-    fn cap(&self, bytes: u64) { let _ = self.set_max_temp_directory_size(bytes); } // (a disabled manager refuses: none is on the list)
-    fn capped(&self) -> bool { true }
-}
-
 /// The cap of one disk manager that holds `used` bytes of spills, given the setting and what shuffles hold
 /// (`shuffled`) or the folder's disk (`disk`: free and total bytes, where the platform says). With the setting,
 /// the shuffles and the spills together stay within it; without, a spill may take the disk's free room beyond
@@ -3901,15 +3894,6 @@ pub fn trace_since(what: &str, since: Instant) {
 /// DataFusion's caches of Parquet footers and of files' statistics (`Lake::kept`).
 type Footers = datafusion::execution::cache::default_cache::DefaultCache<object_store_df::path::Path, datafusion::execution::cache::cache_manager::CachedFileMetadataEntry>;
 type FileStatistics = datafusion::execution::cache::default_cache::DefaultCache<datafusion::execution::cache::TableScopedPath, datafusion::execution::cache::cache_manager::CachedFileMetadata>;
-
-/// DataFusion's caches keep what they hold at their own limits, and are counted.
-impl crate::ledger::Charged for Footers {
-    fn held(&self) -> usize { self.memory_used() }
-}
-
-impl crate::ledger::Charged for FileStatistics {
-    fn held(&self) -> usize { self.memory_used() }
-}
 
 /// A catalog let go stops what its store runs for it: a reader's polling, a writer's flushing and its
 /// upkeep. SlateDB's tasks outlive its handles, so a lake opened for a moment (a branch's base, a
