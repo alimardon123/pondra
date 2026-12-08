@@ -269,6 +269,9 @@ def run(ex, ns, assigned=frozenset(), api=""):
         if isinstance(last, ast.Expr):
             exec(compile(ast.Module(tree.body[:-1], []), "<example>", "exec"), ns)
             value = eval(compile(ast.Expression(last.value), "<example>", "eval"), ns)
+        elif isinstance(last, (ast.With, ast.For, ast.If, ast.Try)):  # (doctest's "single" mode: a value inside it is printed too)
+            exec(compile(ast.Module(tree.body[:-1], []), "<example>", "exec"), ns)
+            exec(compile(ast.Interactive([last]), "<example>", "single"), ns)
         else:
             exec(compile(tree, "<example>", "exec"), ns)
     if value is None:

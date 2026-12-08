@@ -2543,7 +2543,8 @@ class _Writer:
         opts = [f"FORMAT {self.fmt}"] + [f"PARTITION_BY ({cols})"] * bool(self.parts) + [f"{k.upper()} {_literal(v)}" for k, v in given.items()]
         f = self.df._f
         try:
-            return self.df.spark.con._run(f"COPY ({f.sql}) TO {_literal(folder)} ({', '.join(opts)})", f._params, f._sent)
+            self.df.spark.con._run(f"COPY ({f.sql}) TO {_literal(folder)} ({', '.join(opts)})", f._params, f._sent)
+            return None  # (PySpark's writer answers nothing)
         except RuntimeError as e:
             if self.how == "ignore" and "holds files already" in str(e):
                 return None
