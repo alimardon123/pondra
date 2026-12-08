@@ -292,15 +292,16 @@ SELECT kind, statements FROM pondra.kinds WHERE kind IN ('table', 'task');
 ## What reads what
 
 `pondra.depends` has a row per edge the catalog keeps: a view, materialized view, task, function, index or
-share that reads a table, view or function, or a view that calls a user function, by name.
+share that reads a table, view or function, a view that calls a user function, by name, or a table whose
+`FOREIGN KEY` names another table (one row per child and parent).
 
 | Column | Meaning |
 |---|---|
 | `name` | what is read, written or called, as the record keeps it: `t`, `s.t` or `lake.s.t`; a task it follows, by its name; null for SQL that won't parse |
 | `kind` | `table`, `view`, `materialized view`, `function` or `task` where this lake has an object of that name, else null |
-| `reader` | the entry that reads or calls it, by its name: a view, a materialized view, a task, a function, an index or a share |
-| `reader_kind` | that entry's kind: `materialized view`, `view`, `task`, `function`, `index` or `share` |
-| `how` | how it reads: `reads` (in its SQL), `writes` (the table a task's or procedure's statement writes), `source` or `target` (a materialized view's or task's source, a task's target), `after` (a task it follows, or a task a materialized view follows), `indexes`, `shares`, `calls` (a user function its SQL calls) or `unparsed` (SQL that won't parse, or a statement whose relations can't be read, with no name) |
+| `reader` | the entry that reads or calls it, by its name: a view, a materialized view, a task, a function, an index, a share or a table |
+| `reader_kind` | that entry's kind: `materialized view`, `view`, `task`, `function`, `index`, `share` or `table` |
+| `how` | how it reads: `reads` (in its SQL), `writes` (the table a task's or procedure's statement writes), `source` or `target` (a materialized view's or task's source, a task's target), `after` (a task it follows, or a task a materialized view follows), `indexes`, `shares`, `references` (a table its `FOREIGN KEY` checks against), `calls` (a user function its SQL calls) or `unparsed` (SQL that won't parse, or a statement whose relations can't be read, with no name) |
 
 A row is shown where you may see both of its ends: a table, view or materialized view you may read, a view or
 materialized view you may read as the reader, a function or task to anyone, and a share to the lake's admin only. A
@@ -543,7 +544,9 @@ Databricks' `SHOW TABLES DROPPED`, `SHOW VOLUMES …` and `UNDROP … WITH ID`, 
 `pondra.checks` is the scoreboard of every rule, a `CHECK`'s and an `EXPECT`'s alike: one row per rule of each table
 and view, with how many rows broke it. `pondra.rejects` (below) keeps the rows themselves that a `DROP ROW` took out.
 Its columns: `object` (the view or table), `rule` (the check's name),
-`condition`, `on_violation` (`keep` for an `EXPECT`, `drop` or `fail` for a `CHECK`), `failed_rows`, the
+`condition`, `on_violation` (`keep` for an `EXPECT`, `drop` or `fail` for a `CHECK`; a table's `FOREIGN KEY` is a row too,
+its condition its clause, `keep`, `drop` or `fail` as its `ON VIOLATION` says, and `unchecked` for one an earlier release
+made, which counts nothing), `failed_rows`, the
 rows that broke it, counted in the commits that wrote the rows, and `holds`: whether a whole-table rule
 (`EXPECT (sum(amount) >= 0)`, a condition over the table's or the view's aggregates) holds now, from the running totals
 each commit keeps (null for a rule of rows, whose `failed_rows` counts, and for a reader of only part of the table). A

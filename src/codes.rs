@@ -499,6 +499,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("is not a variable which can be viewed with 'show'") => "42704",                // undefined_object (Postgres: unrecognized configuration parameter)
         _ if has("is a session's:") => "55000",                                                 // (a SET, BEGIN or TEMP table sent with no session: send x-pondra-session)
         _ if has("violates check constraint") => "23514",                                       // check_violation
+        _ if has("violates foreign key constraint") => "23503",                                 // foreign_key_violation (a link's FAIL, carried in words: an INSERT … SELECT's)
         _ if has("is not null, and a row gives it no value") || has("violates not-null") || has("has null but schema specifies non-nullable") || has("declared as non-nullable but contains null") => "23502", // not_null_violation (a page's INSERT and UPDATE: DataFusion's and Arrow's words)
         _ if has("duplicate key") => "23505",                                                   // unique_violation
         _ if has("permission denied") || has("may not ") && (has("this user") || has("this token")) => "42501", // insufficient_privilege
@@ -565,12 +566,12 @@ fn nan_into_decimal(t: &str) -> bool { t.contains("cannot cast string 'nan' to v
 /// The SQLSTATE of one of Postgres's condition names (a script's `EXCEPTION WHEN unique_violation`).
 pub fn named(name: &str) -> Option<&'static str> {
     const NAMES: &[(&str, &str)] = &[
-        ("serialization_failure", "40001"), ("check_violation", "23514"), ("not_null_violation", "23502"), ("unique_violation", "23505"),
+        ("serialization_failure", "40001"), ("check_violation", "23514"), ("foreign_key_violation", "23503"), ("not_null_violation", "23502"), ("unique_violation", "23505"),
         ("insufficient_privilege", "42501"), ("invalid_password", "28P01"), ("syntax_error", "42601"), ("undefined_column", "42703"),
         ("undefined_function", "42883"), ("undefined_table", "42P01"), ("invalid_schema_name", "3F000"), ("invalid_catalog_name", "3D000"), ("duplicate_table", "42P07"),
         ("division_by_zero", "22012"), ("numeric_value_out_of_range", "22003"), ("invalid_text_representation", "22P02"),
         ("query_canceled", "57014"), ("out_of_memory", "53200"), ("too_many_connections", "53300"), ("feature_not_supported", "0A000"),
-        ("read_only_sql_transaction", "25006"), ("raise_exception", "P0001"), ("assert_failure", "P0004"), ("internal_error", "XX000"),
+        ("read_only_sql_transaction", "25006"), ("invalid_foreign_key", "42830"), ("raise_exception", "P0001"), ("assert_failure", "P0004"), ("internal_error", "XX000"),
     ];
     NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, c)| *c)
 }
@@ -711,11 +712,11 @@ mod tests {
         let cases = [
             ("08001", Unavailable, 503), ("08P01", Unavailable, 503), ("0A000", Unsupported, 501), ("20000", Internal, 500),
             ("21000", Invalid, 400), ("22003", Invalid, 400), ("22P02", Invalid, 400), ("2202E", Invalid, 400),
-            ("23502", Refused, 400), ("23514", Refused, 400), ("23505", Exists, 409), ("25006", Refused, 400), ("25P02", Refused, 400),
+            ("23502", Refused, 400), ("23514", Refused, 400), ("23503", Refused, 400), ("23505", Exists, 409), ("25006", Refused, 400), ("25P02", Refused, 400),
             ("26000", Missing, 404), ("28000", SignIn, 401), ("28P01", SignIn, 401), ("2BP01", State, 409), ("34000", Missing, 404),
             ("38000", Invalid, 400), ("3B001", Invalid, 400), ("3D000", Missing, 404), ("3F000", Missing, 404),
             ("40001", Retry, 409), ("40P01", Retry, 409), ("42501", Denied, 403), ("42601", Invalid, 400), ("42701", Exists, 409), ("42710", Exists, 409), ("0LP01", Invalid, 400),
-            ("42703", Missing, 404), ("42704", Missing, 404), ("42723", Invalid, 400), ("42883", Missing, 404), ("42P01", Missing, 404),
+            ("42703", Missing, 404), ("42704", Missing, 404), ("42723", Invalid, 400), ("42804", Invalid, 400), ("42809", Invalid, 400), ("42830", Invalid, 400), ("42883", Missing, 404), ("42P01", Missing, 404),
             ("42P07", Exists, 409), ("53000", Exhausted, 503), ("53100", Exhausted, 503), ("53200", Exhausted, 503), ("53300", Busy, 429),
             ("54000", TooBig, 413), ("54001", Internal, 500), ("55000", State, 409), ("55P03", State, 409), ("57014", Timeout, 503),
             ("57P01", Unavailable, 503), ("57P03", Unavailable, 503), ("58000", Internal, 500), ("58030", Unavailable, 503),

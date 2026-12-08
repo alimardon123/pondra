@@ -1217,8 +1217,23 @@ async fn or_alter(lake: &Lake, name: &str, sql: &str, scope: &Scope, alter: &Alt
         ensure!(not_null.contains(c) == had.is_some_and(|h| h.not_null) && defaults.get(c) == had.and_then(|h| h.default.as_ref()), "{table}.{c}: NOT NULL and DEFAULT of a column there can't change yet");
     }
     ensure!(old.same_checks(&s), "{table}'s CHECK and EXPECT constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT");
-    let constraints: Vec<crate::constraints::Constraint> = serde_json::from_value(s["constraints"].clone()).unwrap_or_default();
-    ensure!(constraints == old.constraints, "{table}'s UNIQUE, PRIMARY KEY and FOREIGN KEY constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT");
+    use crate::constraints::{link_to, Constraint, OnViolation};
+    let mut constraints: Vec<Constraint> = serde_json::from_value(s["constraints"].clone()).unwrap_or_default();
+    for c in constraints.iter_mut() {
+        // (an FK made before links, said again, stays the fact it was: Q1, drop and add it again to check it; said with
+        // ON VIOLATION it is refused, as it would change what the table does)
+        if old.constraints.iter().any(|o| o.name == c.name && o.on.is_none()) {
+            match c.on {
+                Some(OnViolation::Keep) => c.on = None,
+                Some(_) => return Err(crate::codes::coded("0A000", format!("{0} was made before FOREIGN KEYs were checked: ALTER TABLE {table} DROP CONSTRAINT {0}, then ADD it again with ON VIOLATION …", c.name))),
+                None => {}
+            }
+        }
+        link_to(lake, &table, &old, c).await?;
+    }
+    // (a link's id is the leader's: said again, it is the same link)
+    let blank = |k: &[Constraint]| k.iter().map(|c| Constraint { id: String::new(), ..c.clone() }).collect::<Vec<_>>();
+    ensure!(blank(&constraints) == blank(&old.constraints), "{table}'s UNIQUE, PRIMARY KEY and FOREIGN KEY constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT");
     let enums: BTreeMap<String, crate::table_record::Enum> = serde_json::from_value(s["enums"].clone()).unwrap_or_default();
     if let Some((c, _)) = was.iter().find(|(c, _)| enums.get(c) != old.col(c).and_then(|h| h.labels.as_ref())) {
         bail!("{table}.{c}: a column's enum can't change here (a type takes a new label with ALTER TYPE … ADD VALUE)");

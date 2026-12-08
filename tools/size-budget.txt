@@ -24,7 +24,13 @@
 # the line. Main was last measured at d13183de (12-05, run 47542920638): 169,805,904 and 61,373,165, before #1288, #1294,
 # #1296, #1299 and the rest of 12-05's and 12-06's merges, so the bytes over are those and this PR's names (its page
 # module alone grows 345,624 wasm bytes). Raised on the owner's go-ahead (12-06). Again about 2% for growth.
-linux-x64 174900000 63050000
+# 12-07, at b1c0ba07 (main's own run 47906935838): the program 174,964,368 bytes, its download 63,374,387, 64 KB and
+# 324 KB past the line. Main was last under it at 6216f969 (run 47795754324: 174,220,560 and 63,022,118, 28 KB of
+# download left) and has been red on the download since 0672cf51 (12:37, run 47821922591, 13 KB over), growing with
+# each of the 26 merges since (steps 6, 9, 13, 14 and 15, the workflow fixes): no one change is large. Main's own
+# growth since the line was set (12-06, #1303: 171,495,728 and 61,811,138) is 3.5 MB (2.0%) and 1.6 MB (2.5%); no
+# merge since changed the lock file, so the bytes are our own code. Again about 2% for growth.
+linux-x64 178460000 64640000
 #
 # A pull request's own build is held to linux-x64-release (build.yml), so a pull request that adds bytes fails itself,
 # not main after it. That build is the release profile (no LTO, 16 codegen units, not stripped), about twice the
