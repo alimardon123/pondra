@@ -11,7 +11,7 @@
 //!   reads the old rows as `t`;
 //! - a staged table a node left behind is let go once older than `PONDRA_STAGED_SECS` (`drop_stale_staged`).
 
-use crate::ddl::{drop_table, keeps, left_shares, mark, move_entry, no_followers, publishes_alone, query_key, set_aside, still, table_only, StoredView};
+use crate::ddl::{drop_table, keeps, left_shares, links_kept, mark, move_entry, no_followers, publishes_alone, query_key, set_aside, still, table_only, StoredView};
 use crate::store::{table_key, Lake, TableMeta};
 use crate::write::{create_spec, made_by_job, undo_made, Stmt};
 use anyhow::{ensure, Result};
@@ -205,7 +205,9 @@ async fn keyable(lake: &Lake, name: &str, key: &[String], at: u64) -> Result<()>
 /// spec gives it (`write::spec_planned`), with `_deleted` for its deletes. Its columns in SQL's order, each with its type as
 /// stored, its NOT NULL, DEFAULT, enum labels and held type; an identity column keeps its sequence, so its numbers go on.
 fn rewrite_spec(m: &TableMeta, key: &[String]) -> String {
-    // (its checks that keep or leave out a row, counted from 0 in the table made again: its rows are written into it again)
+    // (its checks that keep or leave out a row, counted from 0 in the table made again: its rows are written into it again;
+    // its links likewise, each given a new id (`constraints::link_to`), and the copy (`copy_rows`, How::Load) runs the table's
+    // rules again, links included, as it does a DROP ROW check's: the same rows, the same answer)
     let fresh = |e: &[crate::rules::Expect]| e.iter().map(|e| crate::rules::Expect { id: String::new(), ..e.clone() }).collect::<Vec<_>>();
     let cols: Vec<&crate::store::Col> = m.star_cols().collect();
     let mut columns: Vec<(&str, &str)> = cols.iter().map(|c| (c.name.as_str(), c.dtype.as_str())).collect();
@@ -218,7 +220,7 @@ fn rewrite_spec(m: &TableMeta, key: &[String]) -> String {
     let retention = m.retention_secs.map(|s| format!("{s} seconds"));
     j!({"columns": columns, "key": key, "publish": m.publish, "cluster_by": m.cluster, "partition_by": m.partition, "not_null": not_null, "defaults": defaults,
         "properties": m.properties, "checks": m.checks, "expect": fresh(&m.expect), "retention": retention, "file_format": (!m.file_format.is_empty()).then_some(&m.file_format),
-        "identity": identity, "constraints": m.constraints, "enums": enums, "sql_types": sql_types})
+        "identity": identity, "constraints": m.constraints.iter().map(|c| crate::constraints::Constraint { id: String::new(), ..c.clone() }).collect::<Vec<_>>(), "enums": enums, "sql_types": sql_types})
     .to_string()
 }
 
@@ -311,6 +313,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     let old_del = lake.cat.get::<TableMeta>(&table_key(&old_deleted)).await?;
     let new_del = lake.cat.get::<TableMeta>(&table_key(&staged_deleted)).await?;
     let new = lake.cat.get::<TableMeta>(&table_key(staged)).await?.ok_or_else(|| anyhow::anyhow!("no table {staged}"))?;
+    links_kept(lake, name, old.as_ref(), &new).await?;
     if let Some(r) = rewrite {
         // (after `still`: what was on its way into the table is in, and what comes now waits for this commit)
         let changed = match &old {
@@ -443,7 +446,7 @@ pub async fn drop_stale_staged(lake: &Lake, tables: &mut Vec<(String, TableMeta)
         .map(|(key, _)| key[2..].to_string())
         .collect();
     for name in &stale {
-        drop_table(lake, name, true, true, None).await?;
+        drop_table(lake, name, true, true, None, &[]).await?;
     }
     tables.retain(|(key, _)| !stale.iter().any(|name| name.as_str() == &key[2..]));
     Ok(())

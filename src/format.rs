@@ -60,7 +60,9 @@ use std::time::Duration;
 /// step 14e-3), which a node from before drops when it writes the entry again (`TOLD`, 12-07 audit M3).
 /// 21: a table's whole-table rules, each kept as running totals in a hidden table every write commits a row to (step 9 Q1b),
 /// which a node from before writes past (`WHOLE_RULES`).
-pub const FORMAT: u32 = 21;
+/// 22: a table's FOREIGN KEY checked on each write (`Constraint::on`, step 9 T4: counted, or left out or refused by its ON
+/// VIOLATION), which a node from before would write past (`LINKS`).
+pub const FORMAT: u32 = 22;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -147,6 +149,11 @@ pub const TOLD: u32 = 20;
 /// (`rules::whole::table`) that every write of the table commits a row to, which a node from before would write past;
 /// moves only by `require`, as its first such rule is made.
 pub const WHOLE_RULES: u32 = 21;
+
+/// A table's FOREIGN KEY checked on each write (`Constraint::on`, step 9 T4: counted, or ON VIOLATION DROP ROW | FAIL), which a
+/// node from before would write past; moves only by `require`, as its first such key is made (`constraints::links_format`).
+/// (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
+pub const LINKS: u32 = 22;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it

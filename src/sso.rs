@@ -321,12 +321,19 @@ pub async fn oauth_for(lake: &Lake, listed: bool) -> Option<(String, String)> {
 /// `\x01auth=Bearer <token>\x01\x01`. None: not that message, or one with no `auth` (psql 18 asks with
 /// `auth=` empty first, to be told where the provider is).
 pub fn bearer(message: &[u8]) -> Option<String> {
+    let value = sasl_pair(message, "auth")?;
+    crate::auth::Credential::of_header(Some(value)).token().map(String::from) // (as an Authorization header is read)
+}
+
+/// The value of `key=` in an RFC 7628 first message (`n,`/`y,` first, then `\x01`-separated `key=value` pairs, UTF-8):
+/// `bearer` reads `auth` this way, and a database server reads OAUTHBEARER's `database` extension (Kafka's
+/// `extension_database`, librdkafka's `sasl.oauthbearer.extensions`). The key must match exactly. An empty value is Some("").
+pub fn sasl_pair<'a>(message: &'a [u8], key: &str) -> Option<&'a str> {
     if !(message.starts_with(b"n,") || message.starts_with(b"y,")) {
         return None;
     }
     let text = std::str::from_utf8(message).ok()?;
-    let value = text.split('\x01').find_map(|kv| kv.strip_prefix("auth="))?;
-    crate::auth::Credential::of_header(Some(value)).token().map(String::from) // (as an Authorization header is read)
+    text.split('\x01').find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
 }
 
 // ---------------------------------------------------------------- a token checked
@@ -753,5 +760,14 @@ mod tests {
         assert_eq!(bearer(b"n,,\x01auth=\x01\x01"), None);
         assert_eq!(bearer(b"\0ana\0secret"), None); // (PLAIN's)
         assert_eq!(bearer(b"n,,\x01auth=Basic YQ==\x01\x01"), None);
+    }
+
+    #[test]
+    fn sasl_pairs() {
+        assert_eq!(sasl_pair(b"n,,\x01auth=x\x01database=Sales\x01\x01", "database"), Some("Sales"));
+        assert_eq!(sasl_pair(b"n,,\x01databases=x\x01\x01", "database"), None); // (the key matches exactly)
+        assert_eq!(sasl_pair(b"n,,\x01database=\x01\x01", "database"), Some(""));
+        assert_eq!(sasl_pair(b"n,,\x01auth=x\x01\x01", "database"), None);
+        assert_eq!(sasl_pair(b"\0ana\0database=x", "database"), None); // (PLAIN's: not an RFC 7628 message)
     }
 }

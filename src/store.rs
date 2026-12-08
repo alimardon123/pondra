@@ -1417,6 +1417,13 @@ impl TableMeta {
     /// key's rows by design, so it has no such refusal.
     pub fn key_checked(&self) -> bool { !self.key.is_empty() && self.merge.is_empty() }
 
+    /// The FOREIGN KEYs checked on writes: kind ForeignKey, `on` set, `references` set with as many columns as the key
+    /// has. The one place that says which constraints are checked links.
+    pub fn links(&self) -> impl Iterator<Item = &crate::table_record::Constraint> { self.constraints.iter().filter(|c| c.is_link()) }
+
+    /// The ids of the rules that keep, leave out or count a row: EXPECT's, then each link's (`Table::rule_ids`).
+    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())) }
+
     /// The table a write's rules see (`table_record::Table`), made from the rule fields alone: never `files` or the
     /// statistics. Each column SQL sees (`live`, the one mapping of stored names to SQL's) takes its rules by its
     /// stored name, as the entry keeps them.
@@ -1455,8 +1462,26 @@ impl TableMeta {
             order: self.sql_order(),
             planned: Default::default(),
             planned_expect: Default::default(),
+            links: self
+                .links()
+                .filter_map(|c| {
+                    let named = c.named(&|s: &String| self.name_of(s).to_string());
+                    let (parent, keys) = c.references.clone()?;
+                    Some(crate::table_record::Link {
+                        rule: crate::table_record::Expect { name: c.name.clone(), check: self.clause_of(c), on: c.on?, id: c.id.clone() },
+                        columns: named.columns.clone(),
+                        parent,
+                        keys,
+                        full: c.full,
+                    })
+                })
+                .collect(),
         })
     }
+
+    /// One of its constraints' clause under SQL's names (`Constraint::clause`): a link's rule's `check` (`to_rules`), and a
+    /// FOREIGN KEY no write checks as `pondra.checks` lists it.
+    pub fn clause_of(&self, c: &crate::table_record::Constraint) -> String { c.named(&|s: &String| self.name_of(s).to_string()).clause(&crate::objects::ident) }
 
     /// The rules of this entry, made once per parse and kept beside it: `Catalog::parsed` hands out one `Arc` per
     /// entry's bytes, so a write takes them with no lookup. An owned or changed entry calls `to_rules` instead.
@@ -1783,7 +1808,8 @@ pub(crate) fn cache_base() -> std::io::Result<std::path::PathBuf> {
 /// The local SSD tier for a lake on object storage (`serve --cache-dir/--cache-gb`, or env
 /// PONDRA_CACHE_DIR / PONDRA_CACHE_GB): under `cache_base`, sized to the disk's room, up to 80% of
 /// the disk (`cache::tier_most`), which spills and other files take back as they grow. PONDRA_CACHE_GB
-/// caps it. 0 GB turns it off.
+/// caps it. 0 GB turns it off. One per folder on a node (`NodeState::tiers`): a lake and the branches that read it as
+/// their base share it, and so do the nodes on one machine, each finding the files the others keep when it opens it.
 fn disk_tier(url: &str, store: &Store, node: &Arc<NodeState>) -> Option<Arc<crate::cache::Disk>> {
     let dir = match cache_base() {
         Ok(dir) => dir,
@@ -1800,8 +1826,14 @@ fn disk_tier(url: &str, store: &Store, node: &Arc<NodeState>) -> Option<Arc<crat
         return None;
     }
     let dir = dir.join(url.trim_start_matches("s3://").replace(['/', ':', '\\'], "_")); // one folder per lake
-    let disk = crate::cache::Disk::open(dir, cap, store.clone(), node.clone()).ok()?;
+    let mut tiers = node.tiers.lock().unwrap();
+    if let Some(open) = tiers.get(&dir).and_then(std::sync::Weak::upgrade).and_then(|t| t.downcast::<crate::cache::Disk>().ok()) {
+        return Some(open); // (this node has it open already: another lake, or a branch's base, reads these files)
+    }
+    let disk = crate::cache::Disk::open(dir.clone(), cap, store.clone(), node.clone()).ok()?;
     disk.watch(); // (re-sized every second: the room spills leave it)
+    let any: Arc<dyn std::any::Any + Send + Sync> = disk.clone();
+    tiers.insert(dir, Arc::downgrade(&any)); // (the lock is let go at the end: two lakes opening at once get one tier)
     Some(disk)
 }
 
@@ -2873,7 +2905,9 @@ impl Lake {
                     self.states.files_gone(&m.garbage); // (the hot columns' old files: `LakeState::files_gone`)
                     // (files a tiering round writes; not a bulk load's big files, which only the queries that need them read)
                     if let Some(disk) = disk {
-                        m.files.into_iter().filter(|f| f.bytes <= 256 << 20 && !f.path.is_empty() && !f.path.starts_with("_base/")).for_each(|f| disk.fetch_later(f.path));
+                        m.files.into_iter().filter(|f| f.bytes <= 256 << 20 && !f.path.is_empty() && !f.path.starts_with("_base/")).for_each(|f| {
+                            disk.fetch_later(f.path); // (started, or there already: nothing to say here)
+                        });
                     }
                 }
                 _ => {} // (keys like "c" and "n" are one character long)
@@ -2986,7 +3020,7 @@ impl Lake {
         crate::naming::check(name)?;
         anyhow::ensure!(*name != crate::naming::lake_name(self), "this lake is called {name} already: attach the other under another name");
         match (bucket_url(&other.url), &self.cached) {
-            (Some(bucket), Some(ours)) if bucket_url(&self.url).as_ref() == Some(&bucket) => ours.add_lake(other.url[bucket.len()..].trim_start_matches('/')), // (one bucket: our reader, its files cached too)
+            (Some(bucket), Some(ours)) if bucket_url(&self.url).as_ref() == Some(&bucket) => ours.add_lake(other.url[bucket.len()..].trim_start_matches('/'), other.disk.clone()), // (one bucket: our reader, its files cached too, on its own SSD tier)
             (Some(bucket), _) => {
                 let url = url::Url::parse(&bucket)?;
                 self.rt.register_object_store(&url, other.rt.object_store(datafusion::execution::object_store::ObjectStoreUrl::parse(&bucket)?)?);
@@ -3089,7 +3123,8 @@ impl Lake {
     }
 
     /// A branch's base (ADR-047), so the paths it lists there resolve: DataFusion reads its files
-    /// through this lake's bucket reader when they share a bucket, or one of its own.
+    /// through this lake's bucket reader when they share a bucket, or one of its own. Its files go through its own SSD tier
+    /// on this node (N2), the one its own lake uses when that is open here too.
     pub fn add_base(&self, id: &str, url: &str) -> Result<()> {
         if self.bases.read().unwrap().contains_key(id) {
             return Ok(());
@@ -3098,18 +3133,29 @@ impl Lake {
             share(url); // (its objects read with a share of the bucket's turns: prod's own nodes come first)
         }
         match (bucket_url(url), &self.cached) {
-            (Some(bucket), Some(ours)) if bucket_url(&self.url).as_ref() == Some(&bucket) => ours.add_lake(url[bucket.len()..].trim_start_matches('/')),
+            (Some(bucket), Some(ours)) if bucket_url(&self.url).as_ref() == Some(&bucket) => ours.add_lake(url[bucket.len()..].trim_start_matches('/'), self.base_tier(url)),
             (Some(bucket), _) => {
                 if let Ok((_, _, Some((root, whole)))) = open_store(url, Some(&self.node.reaches)) {
                     let prefix = url[root.len()..].trim_start_matches('/').to_string();
                     let whole = counted(whole, &self.node.metrics);
-                    self.rt.register_object_store(&url::Url::parse(&bucket)?, Arc::new(crate::cache::CachedStore::new(whole, cache_mb() << 20, None, &prefix)));
+                    let tier = self.base_tier(url).map(|d| (d, prefix.clone()));
+                    self.rt.register_object_store(&url::Url::parse(&bucket)?, Arc::new(crate::cache::CachedStore::new(whole, cache_mb() << 20, tier, &prefix)));
                 }
             }
             _ => {}
         }
         self.bases.write().unwrap().insert(id.to_string(), (url.to_string(), None));
         Ok(())
+    }
+
+    /// A base's SSD tier on this node, opened by its url as its own lake's is, shared with it when it is open here (`disk_tier`).
+    /// None for a base in memory: a lake in memory has no tier either.
+    fn base_tier(&self, url: &str) -> Option<Arc<crate::cache::Disk>> {
+        if in_memory(url) {
+            return None;
+        }
+        let store = open_store(url, Some(&self.node.reaches)).ok()?.1;
+        disk_tier(url, &counted(store, &self.node.metrics), &self.node)
     }
 
     /// A branch's base's store, for the objects of the base it reads whole (manifests, segments).
@@ -5211,6 +5257,30 @@ impl Drop for Sending {
 pub(crate) mod tests {
     use super::*;
 
+    /// A node opens one SSD tier per folder (`disk_tier`): a second call for a url gets the first's, another url gets another,
+    /// and once both are gone a call opens a new one. No cache folder on this machine: the test says nothing (returns early).
+    #[tokio::test]
+    async fn a_node_opens_one_tier_per_folder() {
+        let node = NodeState::unhosted();
+        let store: Store = Arc::new(object_store::memory::InMemory::new());
+        let url = format!("s3://pondra-test-{}/lake", uuid::Uuid::new_v4().simple());
+        let other = format!("s3://pondra-test-{}/lake", uuid::Uuid::new_v4().simple());
+        let Some(first) = disk_tier(&url, &store, &node) else { return }; // (no cache folder here: no tier to share)
+        let again = disk_tier(&url, &store, &node).expect("a second lake of this url gets a tier");
+        assert!(Arc::ptr_eq(&first, &again), "one tier per folder");
+        let second = disk_tier(&other, &store, &node).expect("another folder gets another tier");
+        assert!(!Arc::ptr_eq(&first, &second), "another folder, another tier");
+        let (dir_first, dir_second) = (first.dir.clone(), second.dir.clone());
+        let old = Arc::downgrade(&first); // (a weak pointer keeps the old tier's address from being reused)
+        drop((first, again));
+        assert!(old.upgrade().is_none(), "the tier goes with the last lake that reads it");
+        let third = disk_tier(&url, &store, &node).expect("a new tier once both are gone");
+        assert!(!std::ptr::eq(Arc::as_ptr(&third), old.as_ptr()), "a new tier, not the old one");
+        for dir in [dir_first, dir_second, third.dir.clone()] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     /// The warm-up fetches a prefix of its objects, in order, and stops once the bytes it fetched reach the cap; no cap, none.
     #[tokio::test]
     async fn warming_takes_the_objects_up_to_the_cap() {
@@ -6350,7 +6420,7 @@ pub(crate) mod tests {
         let col = |c: &str, t: &str| (c.to_string(), t.to_string());
         let set = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<String, String>>();
         let id = |always: bool, seq: &str| Identity { always, declared: vec![], sequence: seq.into() };
-        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced };
+        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, id: String::new() };
         let mut t = TableMeta::made(Made {
             columns: vec![col("id", "Int64"), col("seq_no", "Int64"), col("c_code", "Utf8"), col("c_status", "Utf8"), col("owner", "Utf8"), col("total", "Int64"), col("doc", "Utf8"), col("gone", "Utf8"), col("_deleted", "Boolean")],
             names: set(&[("c_code", "code"), ("c_status", "status")]),
@@ -6366,6 +6436,37 @@ pub(crate) mod tests {
         t.checks = vec![("orders_total_check".into(), "total >= 0".into())];
         t.constraints = vec![unique("orders_code_key", "c_code", true), unique("orders_owner_key", "owner", false)];
         t
+    }
+
+    /// A FOREIGN KEY checked on writes (`on`) round-trips through the catalog's JSON with its id; one that isn't checked
+    /// writes neither key, and `to_rules` makes a link only from the checked one, its columns in SQL's names.
+    #[test]
+    fn a_constraint_link_round_trips() -> Result<()> {
+        use crate::table_record::{Constraint, Kind, OnViolation};
+        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, id: id.into() };
+        let linked = fk(Some(OnViolation::Drop), "fk_1");
+        assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&linked)?)?, linked);
+        let plain = serde_json::to_value(fk(None, ""))?;
+        assert!(plain.get("on").is_none() && plain.get("id").is_none() && plain.get("full").is_none(), "{plain}");
+        let full = Constraint { full: true, ..linked.clone() };
+        assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&full)?)?, full);
+
+        let mut m = with_rules();
+        m.constraints.push(fk(None, ""));
+        m.constraints.push(linked.clone());
+        let t = m.to_rules()?;
+        assert_eq!(t.links.len(), 1, "only the checked FOREIGN KEY is a link");
+        let link = &t.links[0];
+        assert_eq!(link.columns, ["code"], "SQL's name, after the rename");
+        assert_eq!((link.parent.as_str(), link.keys.as_slice()), ("customers", &["code".to_string()][..]));
+        assert_eq!(link.rule.name, "orders_c_code_fkey");
+        assert_eq!(link.rule.check, "FOREIGN KEY (code) REFERENCES customers(code)");
+        assert_eq!((link.rule.on, link.rule.id.as_str()), (OnViolation::Drop, "fk_1"));
+        assert!(!link.full, "MATCH SIMPLE by default");
+        m.constraints.last_mut().expect("the linked FOREIGN KEY").full = true; // (after the two UNIQUEs of `with_rules`)
+        let t = m.to_rules()?;
+        assert!(t.links[0].full && t.links[0].rule.check.ends_with("REFERENCES customers(code) MATCH FULL"), "{}", t.links[0].rule.check);
+        Ok(())
     }
 
     /// `logical()` of `with_rules`, as JSON: the golden is the unchanged code's.
@@ -7179,7 +7280,7 @@ pub(crate) mod tests {
         upload.put_part(Bytes::from_static(b"2").into()).await.unwrap();
         upload.complete().await.unwrap();
         store.get(&Path::from("c")).await.unwrap(); // (the node's own)
-        assert_eq!(mine.counts(), Counts { reads: 2, lists: 2, writes: 5, deletes: 2 });
+        assert_eq!(mine.counts(), Counts { reads: 2, lists: 2, writes: 5, deletes: 2, ..Default::default() });
         let m = &node.metrics;
         let all = [&m.object_reads, &m.object_lists, &m.object_writes, &m.object_deletes].map(|c| c.load(Relaxed));
         assert_eq!(all, [3, 2, 5, 2], "the node's: the statement's and its own");

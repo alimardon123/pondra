@@ -23,6 +23,8 @@ use crate::auth::Role;
 use crate::log::{Ack, Src};
 use crate::answer::schema;
 use crate::app::App;
+use crate::sso;
+use crate::tls::{Conn, Peer};
 use crate::store::{seg_key, table_key, Segment, TableMeta};
 use crate::kafka_wire::{MOST, decompress, Rd, put_str, put_nstr, put_len, put_varint, crc32c};
 use anyhow::{anyhow, bail, ensure, Result};
@@ -40,7 +42,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use crate::clock::Instant;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 /// The requests we answer and their version ranges (none needs the "flexible" encoding, except
@@ -86,6 +88,9 @@ const UNSUPPORTED_VERSION: i16 = 35;
 const OUT_OF_ORDER_SEQUENCE: i16 = 45;
 const TRANSACTIONS_UNSUPPORTED: i16 = 53; // (TRANSACTIONAL_ID_AUTHORIZATION_FAILED: not retried)
 const SASL_FAILED: i16 = 58;
+/// The largest request taken before a client signs in: ApiVersions, SaslHandshake and Metadata are all small. A
+/// bigger one is a sign-in's or a produce's only once signed in, and a database server hands it over by its size.
+const BEFORE_SIGN_IN: i32 = 1 << 20;
 /// What a password sent in the clear from another machine is told (`tls::may_send_password`).
 const PASSWORD_PLAIN: &str = "a password crosses only TLS from another machine: connect with SASL_SSL, or sign in with a token";
 const INVALID_RECORD: i16 = 87;
@@ -103,22 +108,72 @@ struct Broker {
 /// Answer Kafka clients on `addr`; tell them to come back to `advertise` (host:port).
 pub async fn serve(app: App, addr: String, advertise: String) -> Result<()> {
     let mut doors = crate::tls::Doors::bind(&addr, crate::tls::Door::Kafka, &app.lake.node.tasks, crate::auth::Door).await?; // (TLS too: `tls.rs`)
-    let (host, port) = advertise.rsplit_once(':').ok_or_else(|| anyhow!("--kafka-advertise is host:port"))?;
-    let id = (advertise.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) & 0x7fff_ffff) as i32; // stable per address
-    let me = Arc::new(Broker { id, host: host.into(), port: port.parse()? });
-    let _ = app.lake.state::<Brokers>()?.me.set(serde_json::json!({"id": me.id, "host": me.host, "port": me.port})); // (the first `--kafka` door says who this node is)
+    let door = Door::new(app, &advertise)?;
     while let Some((socket, _)) = doors.next().await {
-        if app.lake.node.drain.draining() {
-            continue; // (a node stopping takes no new client: the socket closes, and the client tries another broker)
-        }
-        let (app, me, used) = (app.clone(), me.clone(), app.lake.node.idle.begin()); // (an open connection is a use of the node: `idle.rs`)
-        let node = app.lake.node.clone();
-        node.tasks.spawn_as(crate::auth::Door, async move {
-            let _used = used;
-            conn(app, me, socket).await.map_err(|e| eprintln!("kafka client: {e:#}"))
-        });
+        door.take(socket, None); // (the handle is not waited on here: the connection ends on its own)
     }
     Ok(())
+}
+
+/// The Kafka door of one node: who the node says it is (`Broker`) and the app it answers for. `serve` makes one for
+/// the node it starts; a database server (`dbserver.rs`) makes one per database's node and hands it each connection
+/// that signs in to that database.
+pub(crate) struct Door {
+    app: App,
+    me: Arc<Broker>,
+}
+
+impl Door {
+    /// The door of the node that advertises itself as `advertise` (host:port: the address clients are told to use).
+    pub(crate) fn new(app: App, advertise: &str) -> Result<Door> {
+        let (host, port) = split_advertised(advertise)?;
+        let id = (advertise.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) & 0x7fff_ffff) as i32; // stable per address
+        let me = Arc::new(Broker { id, host: host.into(), port });
+        let _ = app.lake.state::<Brokers>()?.me.set(serde_json::json!({"id": me.id, "host": me.host, "port": me.port})); // (the first `--kafka` door says who this node is)
+        Ok(Door { app, me })
+    }
+
+    /// Takes one connection, whose first request a database server may have read already (`first`). A node stopping
+    /// takes none (the socket closes, and the client tries another broker). An open connection is a use of the node
+    /// (`idle.rs`). The handle lets a host wait for the connection to end.
+    pub(crate) fn take(&self, socket: Conn, first: Option<First>) -> Option<tokio::task::JoinHandle<()>> {
+        if self.app.lake.node.drain.draining() {
+            return None; // (a node stopping takes no new client: the socket closes, and the client tries another broker)
+        }
+        let (app, me, used) = (self.app.clone(), self.me.clone(), self.app.lake.node.idle.begin());
+        let node = self.app.lake.node.clone();
+        Some(node.tasks.spawn_as(crate::auth::Door, async move {
+            let _used = used;
+            if let Err(e) = conn(app, me, socket, first).await {
+                eprintln!("kafka client: {e:#}");
+            }
+        }))
+    }
+}
+
+/// The host and port a node advertises: `host:port`, the port numeric. Used by `advertised` and `Door::new`.
+fn split_advertised(advertise: &str) -> Result<(&str, i32)> {
+    let bad = || anyhow!("--kafka-advertise is host:port");
+    let (host, port) = advertise.rsplit_once(':').ok_or_else(bad)?;
+    Ok((host, port.parse::<i32>().map_err(|_| bad())?))
+}
+
+/// The address a Kafka door tells clients to use: `given` (`--kafka-advertise`), else the host `addr` listens on with
+/// the port `kafka` listens on (9092 if it names none), as a node started without one has always told them.
+pub(crate) fn advertised(kafka: &str, addr: &str, given: Option<String>) -> Result<String> {
+    let advertise = given.unwrap_or_else(|| {
+        let port = kafka.rsplit_once(':').map_or("9092", |(_, p)| p);
+        format!("{}:{port}", addr.rsplit_once(':').map_or("127.0.0.1", |(h, _)| h))
+    });
+    split_advertised(&advertise)?;
+    Ok(advertise)
+}
+
+/// The request a host read from a connection before handing it over: whole, or only its size when it is too big to be
+/// a sign-in (`hello`). Its body is then read by `conn`, under its own limit.
+pub(crate) enum First {
+    Frame(Bytes),
+    Size(i32),
 }
 
 type Reply = BoxFuture<'static, Option<Vec<u8>>>; // a response frame, or None (acks=0 produce)
@@ -132,7 +187,7 @@ type Reply = BoxFuture<'static, Option<Vec<u8>>>; // a response frame, or None (
 /// commit) holds the drain (`Drain::busy`) until its answer is written, so an acknowledged write is never cut off
 /// before its client hears of it and sends it again. A fetch's long poll and a group's join wait on others, not on
 /// the node, and aren't held: cut off, they lose nothing, and held they would hold the drain for their whole wait.
-async fn conn(app: App, me: Arc<Broker>, socket: crate::tls::Conn) -> Result<()> {
+async fn conn(app: App, me: Arc<Broker>, socket: Conn, first: Option<First>) -> Result<()> {
     let peer = socket.peer();
     let from = Some(peer.addr);
     let (mut rd, mut wr) = tokio::io::split(socket);
@@ -150,22 +205,34 @@ async fn conn(app: App, me: Arc<Broker>, socket: crate::tls::Conn) -> Result<()>
     let mut who = crate::auth::Principal { epoch, ..crate::auth::Principal::of(if app.open().await { Role::Admin } else { Role::None }) }.at("kafka", from);
     let mut said = (who.role > Role::None).then_some(Said::Open); // (how it signed in, to check again: `again`)
     let took = Arc::new(std::sync::Mutex::new(Vec::new())); // (the fetch steps the last fetch took, held until the next)
-    while let Ok(size) = rd.read_i32().await {
+    let mut first = first;
+    loop {
+        // (a request a host read already comes first: its whole frame, or its size; else the next one from the socket,
+        // whose size failing to read is the client closing, and ends the loop)
+        let (whole, size) = match first.take() {
+            Some(First::Frame(b)) => (Some(b), 0),
+            Some(First::Size(n)) => (None, n),
+            None => match rd.read_i32().await {
+                Ok(n) => (None, n),
+                Err(_) => break,
+            },
+        };
         if let Some(s) = said.as_ref() {
             if let Some(now) = who.again(&app, || again(&app, s)).await {
                 who = now.unwrap_or_else(|_| crate::auth::Principal::of(Role::None)).at("kafka", from); // (signed out: its next request is refused)
             }
         }
-        let most = if who.role == Role::None { 1 << 20 } else { 128 << 20 }; // (before signing in: ApiVersions, SASL and Metadata, all small)
-        ensure!((0..=most).contains(&size), "request of {size} bytes");
-        let mut buf = vec![0; size as usize];
-        rd.read_exact(&mut buf).await?;
+        let most = if who.role == Role::None { BEFORE_SIGN_IN } else { 128 << 20 }; // (before signing in: ApiVersions, SASL and Metadata, all small)
+        let buf = match whole {
+            Some(b) => b,
+            None => read_frame(&mut rd, size, most).await?,
+        };
         let key = buf.get(..2).map_or(-1, |k| i16::from_be_bytes([k[0], k[1]]));
         let busy = matches!(key, PRODUCE | OFFSET_COMMIT).then(|| app.lake.node.drain.busy());
         if app.lake.node.drain.draining() || busy.as_ref().is_some_and(|b| !b.counted()) {
             break; // (stopping: not taken, see above)
         }
-        let reply = request(&app, &me, &mut who, &mut said, &peer, Bytes::from(buf), &took).await?;
+        let reply = request(&app, &me, &mut who, &mut said, &peer, buf, &took).await?;
         if tx.send((reply, busy)).await.is_err() {
             break;
         }
@@ -195,20 +262,32 @@ async fn again(app: &App, said: &Said) -> std::result::Result<crate::auth::Princ
     }
 }
 
-async fn request(app: &App, me: &Broker, who: &mut crate::auth::Principal, said: &mut Option<Said>, peer: &crate::tls::Peer, buf: Bytes, took: &Arc<std::sync::Mutex<Vec<crate::follow::Held>>>) -> Result<Reply> {
-    let mut r = Rd { b: buf, at: 0 };
+/// A request's key, version and correlation id, past its client id (and, for ApiVersions v3, its tags: the request
+/// header v2 that ApiVersions' flexible encoding uses).
+fn header(r: &mut Rd) -> Result<(i16, i16, i32)> {
     let (key, ver, corr) = (r.i16()?, r.i16()?, r.i32()?);
     r.nstr()?; // client id
     if key == API_VERSIONS && ver >= 3 {
         r.tags()?; // (request header v2)
     }
+    Ok((key, ver, corr))
+}
+
+/// Is `key` at version `ver` one we answer (`APIS`)?
+fn supported(key: i16, ver: i16) -> bool {
+    APIS.iter().any(|&(k, lo, hi)| k == key && (lo..=hi).contains(&ver))
+}
+
+async fn request(app: &App, me: &Broker, who: &mut crate::auth::Principal, said: &mut Option<Said>, peer: &Peer, buf: Bytes, took: &Arc<std::sync::Mutex<Vec<crate::follow::Held>>>) -> Result<Reply> {
+    let mut r = Rd { b: buf, at: 0 };
+    let (key, ver, corr) = header(&mut r)?;
     let login = matches!(key, API_VERSIONS | SASL_HANDSHAKE | SASL_AUTHENTICATE);
     ensure!(login || who.role >= Role::Read, "not logged in (api {key})"); // (a read token can't produce: see `produce`)
-    let supported = APIS.iter().any(|&(k, lo, hi)| k == key && (lo..=hi).contains(&ver));
-    ensure!(supported || key == API_VERSIONS, "unsupported request: api {key} v{ver}");
+    let known = supported(key, ver);
+    ensure!(known || key == API_VERSIONS, "unsupported request: api {key} v{ver}");
     let done = |body: Vec<u8>| -> Reply { async move { Some(frame(corr, body)) }.boxed() };
     Ok(match key {
-        API_VERSIONS => done(api_versions(if supported { ver } else { 0 }, supported)),
+        API_VERSIONS => done(api_versions(if known { ver } else { 0 }, known)),
         METADATA => done(metadata(app, me, ver, &mut r, who).await?),
         SASL_HANDSHAKE => done(sasl_handshake(&mut r)?),
         SASL_AUTHENTICATE => done(sasl_authenticate(app, who, said, peer, ver, &mut r).await?),
@@ -355,12 +434,12 @@ fn sasl_handshake(r: &mut Rd) -> Result<Vec<u8>> {
 /// token's principal (`signin::Attempt`, as every door signs in). As on HTTP, a password crosses
 /// only TLS from another machine, a token may under `PONDRA_TLS=optional` (`tls::may_send_password`), and
 /// past ten failures a minute for a user from one address, that pair is refused (`auth::guessing`).
-async fn sasl_authenticate(app: &App, who: &mut crate::auth::Principal, said: &mut Option<Said>, peer: &crate::tls::Peer, ver: i16, r: &mut Rd) -> Result<Vec<u8>> {
+async fn sasl_authenticate(app: &App, who: &mut crate::auth::Principal, said: &mut Option<Said>, peer: &Peer, ver: i16, r: &mut Rd) -> Result<Vec<u8>> {
     let auth = r.nbytes()?.unwrap_or_default();
     let epoch = app.lake.cat.rights_version(); // (before it is asked: a change after it moves the version past it)
     let made = |p: crate::auth::Principal| crate::auth::Principal { epoch: p.epoch.max(epoch), ..p };
     // (read alike at every door: `auth::Credential`. OAUTHBEARER's token, else PLAIN's name and password)
-    let credential = match crate::sso::bearer(&auth) {
+    let credential = match sso::bearer(&auth) {
         Some(token) => crate::auth::Credential::Token(token),
         None => crate::auth::Credential::of_sasl_plain(&auth),
     };
@@ -393,14 +472,101 @@ async fn sasl_authenticate(app: &App, who: &mut crate::auth::Principal, said: &m
             Err(r) => Some(r.words),
         }
     };
+    Ok(sasl_answer(ver, refused.as_deref()))
+}
+
+/// SaslAuthenticate's answer: signed in (`refused` None), or refused with its words (SASL_AUTHENTICATION_FAILED).
+fn sasl_answer(ver: i16, refused: Option<&str>) -> Vec<u8> {
     let mut w = vec![];
     w.put_i16(if refused.is_none() { 0 } else { SASL_FAILED });
-    put_nstr(&mut w, refused.as_deref());
+    put_nstr(&mut w, refused);
     w.put_i32(0); // auth bytes
     if ver >= 1 {
         w.put_i64(0); // session lifetime: unlimited
     }
-    Ok(w)
+    w
+}
+
+/// Reads a request's body of `size` bytes, if the size is one `most` allows (checked before any of it is read).
+async fn read_frame<R: AsyncRead + Unpin>(rd: &mut R, size: i32, most: i32) -> Result<Bytes> {
+    ensure!((0..=most).contains(&size), "request of {size} bytes");
+    let mut buf = vec![0; size as usize];
+    rd.read_exact(&mut buf).await?;
+    Ok(buf.into())
+}
+
+/// A database server's half of a connection, before the database is known (`dbserver.rs`). The requests that need no
+/// database are answered here (ApiVersions and SaslHandshake, `early`), and the first other request is returned with
+/// the database its sign-in names (`database_of`). A size too big to be a sign-in is returned as it is, unread: `conn`
+/// reads its body under its own limit. The socket is read directly, never through a buffer: what a client sent ahead
+/// of the hand-over must stay in it for `conn`.
+pub(crate) async fn hello(client: &mut Conn) -> Result<(Option<String>, First)> {
+    loop {
+        let size = client.read_i32().await?;
+        if size > BEFORE_SIGN_IN {
+            return Ok((None, First::Size(size)));
+        }
+        let buf = read_frame(client, size, BEFORE_SIGN_IN).await?;
+        match early(&buf) {
+            Some(answer) => client.write_all(&answer).await?,
+            None => return Ok(database_of(buf)),
+        }
+    }
+}
+
+/// The whole response to an ApiVersions or SaslHandshake request, for `hello` to write before any database is chosen.
+/// None for any other request, one we don't answer, or one that can't be read (`request` answers those once `conn` runs).
+fn early(buf: &Bytes) -> Option<Vec<u8>> {
+    let mut r = Rd { b: buf.clone(), at: 0 };
+    let (key, ver, corr) = header(&mut r).ok()?;
+    let known = supported(key, ver);
+    match key {
+        API_VERSIONS => Some(frame(corr, api_versions(if known { ver } else { 0 }, known))),
+        SASL_HANDSHAKE if known => Some(frame(corr, sasl_handshake(&mut r).ok()?)),
+        _ => None,
+    }
+}
+
+/// The database a request names and the request to hand on. For a SaslAuthenticate: with OAUTHBEARER (an RFC 7628
+/// message), the `database` extension (`sso::sasl_pair`), the frame unchanged; with PLAIN, the user name's part before
+/// its first `/` (`sales/ann` signs in as `ann` in `sales`), and the frame rebuilt with the rest of the name. Anything
+/// else, or a sign-in naming no database, is `None` and the frame as it was.
+fn database_of(buf: Bytes) -> (Option<String>, First) {
+    let mut r = Rd { b: buf.clone(), at: 0 };
+    let Ok((key, ver, _)) = header(&mut r) else { return (None, First::Frame(buf)) };
+    if key != SASL_AUTHENTICATE || !supported(key, ver) {
+        return (None, First::Frame(buf));
+    }
+    let body = r.at;
+    let Ok(Some(auth)) = r.nbytes() else { return (None, First::Frame(buf)) };
+    if r.at != buf.len() {
+        return (None, First::Frame(buf)); // (SaslAuthenticate's body is one bytes field, and nothing after it)
+    }
+    if auth.starts_with(b"n,") || auth.starts_with(b"y,") {
+        let db = sso::sasl_pair(&auth, "database").map(crate::text::database).filter(|d| !d.is_empty());
+        return (db, First::Frame(buf));
+    }
+    let crate::auth::Credential::Password { user, password } = crate::auth::Credential::of_sasl_plain(&auth) else {
+        return (None, First::Frame(buf));
+    };
+    let Some((db, rest)) = user.split_once('/') else { return (None, First::Frame(buf)) };
+    if db.is_empty() {
+        return (None, First::Frame(buf));
+    }
+    let mut out = buf[..body].to_vec();
+    let auth = format!("\0{rest}\0{password}");
+    out.put_i32(auth.len() as i32);
+    out.extend_from_slice(auth.as_bytes());
+    (Some(crate::text::database(db)), First::Frame(Bytes::from(out)))
+}
+
+/// The response refusing a SaslAuthenticate request with `words` (SASL_AUTHENTICATION_FAILED), for a database that
+/// doesn't exist. None unless `first` is a whole SaslAuthenticate request.
+pub(crate) fn sasl_refused(first: &First, words: &str) -> Option<Vec<u8>> {
+    let First::Frame(buf) = first else { return None };
+    let mut r = Rd { b: buf.clone(), at: 0 };
+    let (key, ver, corr) = header(&mut r).ok()?;
+    (key == SASL_AUTHENTICATE && supported(key, ver)).then(|| frame(corr, sasl_answer(ver, Some(words))))
 }
 
 /// Idempotent producers get a fresh id; transactions aren't supported.
@@ -1943,7 +2109,7 @@ mod tests {
                           Field::new("amounts", DataType::List(Arc::new(Field::new("item", DataType::Decimal128(38, 18), true))), true)];
         let t = crate::rules::Table {
             schema: Arc::new(Schema::new(fields)), columns: ["id", "amount", "big", "ms", "_deleted", "line", "amounts"].map(column).to_vec(), key: vec!["id".into()], key_checked: true,
-            unique: vec![], checks: vec![], expect: vec![], mapped: false, order: ["id", "amount", "big", "ms", "_deleted", "line", "amounts"].map(String::from).to_vec(), planned: Default::default(), planned_expect: Default::default(),
+            unique: vec![], checks: vec![], expect: vec![], mapped: false, order: ["id", "amount", "big", "ms", "_deleted", "line", "amounts"].map(String::from).to_vec(), planned: Default::default(), planned_expect: Default::default(), links: vec![],
         };
         let rec = |key: Option<&str>, value: Option<&str>| Rec { key: key.map(|k| Bytes::from(k.to_string())), value: value.map(|v| Bytes::from(v.to_string())), ts: 0 };
         let decimal = r#"{"type": "bytes", "name": "org.apache.kafka.connect.data.Decimal", "parameters": {"scale": "18"}, "field": "amount"}"#;
@@ -2096,5 +2262,111 @@ mod tests {
         let mut odd = serde_json::json!({"name": 1000});
         typed(&serde_json::json!({"fields": [{"type": "int64", "name": "io.debezium.time.Timestamp", "field": "name"}]}), &mut odd, &target).unwrap();
         assert_eq!(odd, serde_json::json!({"name": 1000}));
+    }
+
+    /// A request as a client sends it, without its size: key, version, correlation id, the client id, then `body`.
+    fn req(key: i16, ver: i16, corr: i32, body: &[u8]) -> Vec<u8> {
+        let mut h = vec![];
+        h.put_i16(key);
+        h.put_i16(ver);
+        h.put_i32(corr);
+        put_nstr(&mut h, Some("test"));
+        h.extend_from_slice(body);
+        h
+    }
+
+    /// A SaslAuthenticate body: its bytes field.
+    fn sasl_body(auth: &[u8]) -> Vec<u8> {
+        let mut b = vec![];
+        b.put_i32(auth.len() as i32);
+        b.extend_from_slice(auth);
+        b
+    }
+
+    fn be32(b: &[u8]) -> i32 {
+        i32::from_be_bytes(b.try_into().unwrap())
+    }
+
+    fn frame_of(first: First) -> Bytes {
+        match first {
+            First::Frame(b) => b,
+            First::Size(n) => panic!("a whole frame, not its size {n}"),
+        }
+    }
+
+    #[test]
+    fn a_plain_sign_in_names_its_database_and_is_handed_on_without_it() {
+        let sent = req(SASL_AUTHENTICATE, 1, 7, &sasl_body(b"\0sales/ann\0pw"));
+        let (db, first) = database_of(Bytes::from(sent));
+        assert_eq!(db.as_deref(), Some("sales"));
+        assert_eq!(&frame_of(first)[..], &req(SASL_AUTHENTICATE, 1, 7, &sasl_body(b"\0ann\0pw"))[..]); // (header and correlation id kept)
+        let (db, first) = database_of(Bytes::from(req(SASL_AUTHENTICATE, 1, 7, &sasl_body(b"\0a/b/c\0pw"))));
+        assert_eq!(db.as_deref(), Some("a"));
+        assert_eq!(&frame_of(first)[..], &req(SASL_AUTHENTICATE, 1, 7, &sasl_body(b"\0b/c\0pw"))[..]); // (the rest of the name, every later '/')
+        let (db, first) = database_of(Bytes::from(req(SASL_AUTHENTICATE, 1, 7, &sasl_body(b"\0SALES/ann\0pw"))));
+        assert_eq!(db.as_deref(), Some("sales"));
+        assert_eq!(&frame_of(first)[..], &req(SASL_AUTHENTICATE, 1, 7, &sasl_body(b"\0ann\0pw"))[..]);
+    }
+
+    #[test]
+    fn a_sign_in_with_no_database_names_none_and_is_unchanged() {
+        let cases: [&[u8]; 3] = [b"\0ann\0pw", b"\0/ann\0pw", b"\0ann\0\xff"]; // (no name before a '/'; a name that isn't UTF-8)
+        for auth in cases {
+            let sent = req(SASL_AUTHENTICATE, 1, 7, &sasl_body(auth));
+            let (db, first) = database_of(Bytes::from(sent.clone()));
+            assert_eq!(db, None, "{auth:?}");
+            assert_eq!(&frame_of(first)[..], &sent[..], "{auth:?}");
+        }
+    }
+
+    #[test]
+    fn oauthbearer_names_its_database_by_the_extension() {
+        let auth = b"n,,\x01auth=Bearer eyJ.a.b\x01database=Sales\x01\x01";
+        let sent = req(SASL_AUTHENTICATE, 1, 7, &sasl_body(auth));
+        let (db, first) = database_of(Bytes::from(sent.clone()));
+        assert_eq!(db.as_deref(), Some("sales"));
+        assert_eq!(&frame_of(first)[..], &sent[..]);
+        let (db, _) = database_of(Bytes::from(req(SASL_AUTHENTICATE, 1, 7, &sasl_body(b"n,,\x01auth=Bearer eyJ.a.b\x01\x01"))));
+        assert_eq!(db, None);
+    }
+
+    #[test]
+    fn other_requests_name_no_database() {
+        let metadata = req(METADATA, 1, 3, &(-1i32).to_be_bytes());
+        let (db, first) = database_of(Bytes::from(metadata.clone()));
+        assert_eq!(db, None);
+        assert_eq!(&frame_of(first)[..], &metadata[..]);
+    }
+
+    #[test]
+    fn early_answers_what_needs_no_database() {
+        let answer = early(&Bytes::from(req(API_VERSIONS, 3, 42, &[0]))).expect("ApiVersions is answered before a sign-in");
+        assert_eq!(be32(&answer[..4]) as usize, answer.len() - 4);
+        assert_eq!(be32(&answer[4..8]), 42);
+        assert_eq!(&answer[8..10], &[0u8, 0]); // (error code 0)
+        assert!(early(&Bytes::from(req(SASL_HANDSHAKE, 1, 5, &[0, 5, b'P', b'L', b'A', b'I', b'N'][..]))).is_some());
+        assert_eq!(early(&Bytes::from(req(METADATA, 1, 3, &(-1i32).to_be_bytes()))), None);
+        assert_eq!(early(&Bytes::from(req(SASL_AUTHENTICATE, 1, 7, &sasl_body(b"\0a\0b")))), None);
+    }
+
+    #[test]
+    fn a_refused_sign_in_is_answered_with_its_words() {
+        let first = First::Frame(Bytes::from(req(SASL_AUTHENTICATE, 1, 9, &sasl_body(b"\0ann\0pw"))));
+        let out = sasl_refused(&first, "no database named nosuch").expect("a sign-in is refused");
+        assert_eq!(be32(&out[4..8]), 9);
+        assert_eq!(i16::from_be_bytes([out[8], out[9]]), SASL_FAILED);
+        assert!(String::from_utf8_lossy(&out).contains("no database named nosuch"));
+        let metadata = First::Frame(Bytes::from(req(METADATA, 1, 3, &(-1i32).to_be_bytes())));
+        assert_eq!(sasl_refused(&metadata, "x"), None);
+        assert_eq!(sasl_refused(&First::Size(5), "x"), None);
+    }
+
+    #[test]
+    fn advertised_is_given_or_derived_and_must_be_host_and_port() {
+        assert_eq!(advertised("0.0.0.0:9092", "0.0.0.0:9092", Some("pondra.example:9093".into())).unwrap(), "pondra.example:9093");
+        assert_eq!(advertised("0.0.0.0:9092", "db1.internal:7000", None).unwrap(), "db1.internal:9092");
+        assert_eq!(advertised("127.0.0.1:19092", "10.0.0.5:7000", None).unwrap(), "10.0.0.5:19092");
+        assert!(advertised("0.0.0.0:9092", "0.0.0.0:9092", Some("nohost".into())).is_err());
+        assert!(advertised("0.0.0.0:9092", "0.0.0.0:9092", Some("host:port".into())).is_err());
     }
 }

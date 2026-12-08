@@ -12168,7 +12168,8 @@ def renames():
     reads the old name reads the table under its new one, unless a transaction's rename-and-replace
     takes the name (dbt's: the view reads the new table under the old name); a new table under the
     old name gets a folder of its own. Refused by name: a name that is taken, a table a
-    materialized view or a task follows, a materialized view."""
+    materialized view or a task follows. A materialized view is renamed in place (its rows and its
+    place in the flow stay), with rows still going in through the follower."""
     import deltalake
     from pyiceberg.catalog import load_catalog
     lake = new_lake()
@@ -12198,10 +12199,33 @@ def renames():
     checks["ALTER VIEW … RENAME TO"] = q("SELECT id FROM recent_events") == [{"id": 10}] and bool(_raises_text(lambda: q("SELECT * FROM recent")))
     q("CREATE MATERIALIZED VIEW per_v AS SELECT v, count(*) AS n FROM events GROUP BY v")
     refused = {"a taken name": _raises_text(lambda: q("ALTER TABLE events RENAME TO events_old")),
-               "a table a materialized view follows": _raises_text(lambda: q("ALTER TABLE events RENAME TO events_new")),
-               "a materialized view": _raises_text(lambda: q("ALTER VIEW per_v RENAME TO per_v2"))}
+               "a table a materialized view follows": _raises_text(lambda: q("ALTER TABLE events RENAME TO events_new"))}
     checks["refused by name: " + ", ".join(refused)] = "exists already" in refused["a taken name"] and "materialized view per_v" in refused["a table a materialized view follows"] \
-        and "materialized view" in refused["a materialized view"] and q("SELECT count(*) AS n FROM events") == [{"n": 1}]
+        and q("SELECT count(*) AS n FROM events") == [{"n": 1}]
+    # (a materialized view is renamed in place while rows go in through the follower: each row is counted once, on both nodes,
+    # and the old name is gone. Appends the rename holds are refused or wait, and are written or not, as the table says)
+    stop = threading.Event()
+    def writes():
+        i = 100
+        while not stop.is_set():
+            try:
+                sql(A.port + 1, f"INSERT INTO events VALUES ({i}, 'w')")
+            except Exception:
+                pass  # (not written: refused while the table moves)
+            i += 1
+            time.sleep(0.02)
+    writer = threading.Thread(target=writes, daemon=True)
+    writer.start()
+    time.sleep(0.5)
+    q("ALTER VIEW per_v RENAME TO per_v2")
+    time.sleep(0.5)
+    stop.set()
+    writer.join(30)
+    total = q("SELECT count(*) AS n FROM events")
+    checks["a materialized view renames while rows go in through the follower: per_v2 counts each row once, on both nodes, and per_v is gone"] = \
+        until(lambda: _try(lambda: q("SELECT sum(n) AS n FROM per_v2")), total, 30) == total \
+        and until(lambda: _try(lambda: sql(A.port + 1, "SELECT sum(n) AS n FROM per_v2")), total, 30) == total \
+        and bool(_raises_text(lambda: q("SELECT * FROM per_v")))
     a.kill(); b.kill()
     ok = all(checks.values())
     print(json.dumps({"renames": checks, "ok": ok}, indent=1))
@@ -12221,7 +12245,10 @@ def server():
     keeps its database's node running; another node joins a database's cluster through
     the server; the server killed and started again serves the same databases; each database signs
     in on its own (a grant in one covers none of the others, an open one opens nothing of another); the whole process's metrics
-    go to whoever runs the nodes, not to a database's superuser; `--flight` is refused, and a folder that holds other things than lakes isn't made one."""
+    go to whoever runs the nodes, not to a database's superuser; a Kafka port (`--kafka`) takes each connection to the database
+    its sign-in names (`hr/bob`; a name with no `/` the default, and a database that doesn't exist refused by name), and a
+    produce or a consume there is that database's table; `--flight` is refused, and a folder that holds other things than
+    lakes isn't made one."""
     import base64, psycopg
     folder = new_lake()  # (a folder of lakes, here)
     for name, q in [("sales", "CREATE TABLE orders AS SELECT 1 AS id, 10.5 AS amount UNION ALL SELECT 2, 20.0"),
@@ -12233,7 +12260,8 @@ def server():
         log = open(f"/tmp/pondra-{port}-server-{uuid.uuid4().hex[:6]}.stderr", "w")  # (its databases' nodes write here too: CI keeps it when a check fails)
         # (a database stops once its log is tiered, and a node's own records — the history, the audit log — commit
         # quietly, tiered at the latest every 4 × --tier-secs: 4 s here, not the default's 40)
-        p = subprocess.Popen([BIN, "serve", *(how or [folder]), "--addr", f"127.0.0.1:{port}", "--pg", f"127.0.0.1:{pg}", "--memory-gb", "1.5", "--tier-secs", "1"], env=env, stdout=subprocess.DEVNULL, stderr=log)
+        # (a Kafka port too, at port + 1: nothing else of this check listens there)
+        p = subprocess.Popen([BIN, "serve", *(how or [folder]), "--addr", f"127.0.0.1:{port}", "--pg", f"127.0.0.1:{pg}", "--kafka", f"127.0.0.1:{port + 1}", "--memory-gb", "1.5", "--tier-secs", "1"], env=env, stdout=subprocess.DEVNULL, stderr=log)
         until(lambda: _try(lambda: call(port, "GET", "/databases") is not None), True, 30)
         return p
     srv = start()
@@ -12330,6 +12358,17 @@ def server():
     seen["dim_rows"] = at("lake", "SELECT count(*) AS n FROM dim")
     checks["a row door's rows into another database's table a GROUP BY view joins are refused by name (0A000), not committed around its view (12-06 audit H3)"] = \
         "GROUP BY views that join it" in seen["dim_append"] and seen["dim_rows"] == [{"n": 1}]
+    # (12-07: a change of another database's table is carried out by that database's leader, which reads the rows it changes
+    # as the node does, every row. Ann's UPDATE and DELETE under grants here filtering lake.notes' rows to none changed and
+    # deleted every row, and so did cy's UPDATE under a SELECT grant filtering them: refused by name now, as an INSERT is)
+    for q in ["GRANT UPDATE ON lake.notes TO ann WHERE text = 'none'", "GRANT DELETE ON lake.notes TO ann WHERE text = 'none'",
+              "CREATE USER cy PASSWORD 'cy-password-1'", "GRANT SELECT ON lake.notes TO cy WHERE text = 'none'", "GRANT UPDATE ON lake.notes TO cy"]:
+        at("hr", q, boss)
+    cy = "cy:cy-password-1"
+    seen["filtered_changes"] = [at("hr", "UPDATE lake.notes SET text = 'changed'", ann), at("hr", "DELETE FROM lake.notes", ann), at("hr", "UPDATE lake.notes SET text = 'changed'", cy)]
+    seen["notes_kept"] = at("lake", "SELECT text FROM notes WHERE text IN ('hi', 'changed')")
+    checks["a change of another database's table under a grant here filtering its rows is refused (0A000), not carried out on every row there (UPDATE, DELETE; a SELECT filter too)"] = \
+        all(str(r).startswith("ERROR 501") and "isn't checked" in str(r) for r in seen["filtered_changes"]) and seen["notes_kept"] == [{"text": "hi"}]
     at("sales", "CREATE USER sam PASSWORD 'sam-password-1' SUPERUSER")
     until(lambda: str(at("sales", "SELECT 1 AS x")).startswith("ERROR 401"), True, 15)
     seen["boss_locked"] = until(lambda: str(at("hr", "SELECT amount FROM sales.orders", boss)).startswith("ERROR"), True, 15) and at("hr", "SELECT amount FROM sales.orders", boss)
@@ -12407,6 +12446,39 @@ def server():
     tables_ned = _try(lambda: call(port + 3, "GET", "/metrics/tables", headers=ned).decode())
     checks["12-01 audit M10: GET /metrics/tables has pondra_table_rows{table=\"t\"} for a node's token, and for a user with no grant on t it has no line naming t"] = \
         tables_tk is True and isinstance(tables_ned, str) and "# HELP pondra_table_rows" in tables_ned and 'table="t"' not in tables_ned
+    # Kafka on this server (`--kafka`, in start()): a connection's sign-in names its database, `hr/bob` split at the first `/`;
+    # a user name with no `/` signs in to the default (`lake`, open here); a database that doesn't exist is refused by name.
+    # Last of the checks: an open Kafka client keeps its database's node running (librdkafka never closes an idle connection),
+    # which the idle checks above would have seen. Every client here is closed (flushed, or closed) before the server stops.
+    import confluent_kafka as ck
+    ksasl = lambda u, p: {"bootstrap.servers": f"127.0.0.1:{port + 1}", "security.protocol": "SASL_PLAINTEXT", "sasl.mechanisms": "PLAIN", "sasl.username": u, "sasl.password": p}
+    sql(port, "CREATE TABLE kin (id BIGINT, v VARCHAR)")  # (a topic is a table: new ones, so the checks above see none of them)
+    at("hr", "CREATE TABLE kin (id BIGINT, v VARCHAR)", boss)
+    at("hr", "GRANT SELECT, INSERT ON kin TO bob", boss)  # (named, so this check is about the sign-in, not about ALL TABLES)
+    open_p = ck.Producer({"bootstrap.servers": f"127.0.0.1:{port + 1}"})  # (no sign-in: the default database)
+    for i in range(3):
+        open_p.produce("kin", key=str(i), value=json.dumps({"id": i, "v": f"open{i}"}))
+    open_left = open_p.flush(30)
+    bob_p = ck.Producer(ksasl("hr/bob", "bob-password-1"))
+    bob_p.produce("kin", value=json.dumps({"id": 1, "v": "bob"}))
+    bob_left = bob_p.flush(30)
+    bob_c = ck.Consumer({**ksasl("hr/bob", "bob-password-1"), "group.id": f"kin-{uuid.uuid4().hex[:8]}", "auto.offset.reset": "earliest", "enable.auto.commit": False})
+    bob_c.subscribe(["kin"])
+    bob_read, deadline = [], time.time() + 60
+    while not bob_read and time.time() < deadline:
+        m = bob_c.poll(1.0)
+        if m is not None and m.error() is None:
+            bob_read.append(json.loads(m.value()))
+    bob_c.close()
+    # (the server's answers to a sign-in, by hand: librdkafka reports a refused one as a broker it can't reach)
+    right, wrong, missing = (kafka_sign_in(port + 1, u, p) for u, p in [("hr/bob", "bob-password-1"), ("hr/bob", "wrong"), ("nosuch/x", "x")])
+    seen["kafka"] = {"open_left": open_left, "bob_left": bob_left, "bob_read": bob_read, "right": right, "wrong": wrong, "missing": missing}
+    checks["Kafka on the server: no sign-in writes the default database's table (psql reads the three rows back)"] = \
+        open_left == 0 and pq("lake", "SELECT id, v FROM kin ORDER BY id") == [(0, "open0"), (1, "open1"), (2, "open2")]
+    checks["Kafka sign-in hr/bob writes hr's table, read back by a consumer with the same sign-in; hr holds that row only"] = \
+        bob_left == 0 and bob_read == [{"id": 1, "v": "bob"}] and at("hr", "SELECT id, v FROM kin ORDER BY id", boss) == [{"id": 1, "v": "bob"}]
+    checks["Kafka: the same name with a wrong password is refused; nosuch/x is refused, saying the database does not exist"] = \
+        right == (0, None) and wrong[0] == 58 and missing[0] == 58 and 'database "nosuch" does not exist' in (missing[1] or "")
     tokened.kill()
     refused = subprocess.run([BIN, "serve", folder, "--addr", f"127.0.0.1:{port + 5}", "--flight", "127.0.0.1:1"], capture_output=True, text=True, timeout=30)
     checks["--flight is refused by name (a Flight port is one lake's)"] = refused.returncode != 0 and "one lake" in refused.stderr
@@ -13327,6 +13399,26 @@ def row_filters():
     checks["a filter is read in its own dialect, not its reader's: in a MySQL session its quoted name is still a column (11-20 audit H2)"] = \
         said["mysql"] == [(1,)]
     c.close()
+    # A filter names its reader's roles (R1): `current_roles()`, direct and inherited, so one grant serves every group. On an
+    # open connection a role granted or taken away moves the reader's rows at its next statement, at Postgres and HTTP alike
+    for q in ["CREATE TABLE docs (id BIGINT, groups VARCHAR[])",
+              "INSERT INTO docs VALUES (1, ARRAY['finance']), (2, ARRAY['hr']), (3, ARRAY['finance', 'hr']), (4, ARRAY['ops'])",
+              "CREATE ROLE finance", "CREATE ROLE hr", "CREATE ROLE ops", "GRANT ops TO finance", "GRANT finance TO ann",
+              "GRANT SELECT ON docs TO staff WHERE array_has_any(groups, current_roles())"]:
+        r = as_(boss, q)
+        assert "ERROR" not in str(r), (q, r)
+    roles = {}
+    with pg("ann", "ann-password-1") as rc:
+        seen = lambda: (pg_said(rc, "SELECT id FROM docs ORDER BY id"), ids(as_(ann, "SELECT id FROM docs ORDER BY id")))
+        roles["first"] = seen()
+        as_(boss, "GRANT hr TO ann")
+        roles["granted"] = seen()
+        as_(boss, "REVOKE finance FROM ann")
+        roles["revoked"] = seen()
+    roles["bob"] = ids(as_(bob, "SELECT id FROM docs ORDER BY id"))
+    pair = lambda want: ([(i,) for i in want], want)
+    checks["a filter's current_roles() is the reader's roles, inherited too; a role granted or revoked moves its rows at the next statement, at Postgres and HTTP (R1)"] = \
+        roles["first"] == pair([1, 3, 4]) and roles["granted"] == pair([1, 2, 3, 4]) and roles["revoked"] == pair([2, 3]) and roles["bob"] == []
     # A writer a filter holds changes the rows it reads only: a one-key UPDATE of a key it can't read changes nothing (it
     # would be read without planning, so without the filter: `txn::point_change`)
     for q in ["CREATE TABLE k (id BIGINT PRIMARY KEY, region VARCHAR, v BIGINT)", "INSERT INTO k VALUES (1, 'eu', 0), (2, 'us', 0)",
@@ -13489,7 +13581,7 @@ def row_filters():
     checks["under a search path a grant's table is the path's, and its current_user is whoever reads, not whoever grants"] = \
         placed["bob"] == [2] and placed["grants"] == [{"on_name": "crm.orders", "rows": "owner = current_user"}]
     b.close()
-    info = {"said": said, "pg": [before, widened, narrowed, counted], "objects": counts, "keyed": keyed, "wrote": wrote, "inserted": inserted, "refused": refused, "pathed": pathed, "placed": placed}
+    info = {"said": said, "pg": [before, widened, narrowed, counted], "objects": counts, "keyed": keyed, "wrote": wrote, "inserted": inserted, "refused": refused, "pathed": pathed, "placed": placed, "roles": roles}
     a.kill()
     ok = all(v is True for v in checks.values())
     print(json.dumps({"row_filters": checks, "ok": ok, "info": info}, indent=1, default=str))
@@ -15412,6 +15504,23 @@ def safety():
         and not has(statement="SELECT id FROM t") and "ana-password-1" not in text and "very-secret-value" not in text and "boss-password-1" not in text \
         and all(r["from"] and r["from"].startswith("127.0.0.1:") for r in rows if r["door"] == "http")
     checks["...a superuser's only"] = "permission denied: pondra.audit" in q(ana, "SELECT * FROM pondra.audit")
+    # A protected database writes its row writes to the audit log whatever PONDRA_AUDIT's classes (T15): an INSERT and rows
+    # through /append; once its protection is lifted, neither.
+    db = (q(boss, "SELECT current_database() AS d") or [{}])[0].get("d")
+    q(boss, f"ALTER DATABASE {db} SET (protected = true)")
+    q(boss, "INSERT INTO t VALUES (2, '4242')")
+    appended = call(P + 5, "POST", "/append/t", b'{"id": 3, "card": "x"}\n', headers={"Authorization": boss})
+    q(boss, f"ALTER DATABASE {db} SET (protected = false)")
+    q(boss, "INSERT INTO t VALUES (4, 'y')")
+    wlog = lambda: [r["statement"] for r in q(boss, "SELECT statement FROM pondra.audit WHERE class = 'write' ORDER BY at") or []]
+    for _ in range(40):
+        if len(wlog()) >= 2:
+            break
+        time.sleep(0.25)
+    time.sleep(0.5)  # (a line for the last INSERT would come by now)
+    info["protected writes"] = {"appended": appended, "lines": wlog()}
+    checks["a protected database writes its row writes (an INSERT, rows through /append), and once lifted, none"] = \
+        wlog() == ["INSERT INTO t VALUES (2, '4242')", "INSERT INTO t (rows through /append)"]
     q(boss, "ALTER USER ana MAX_QUERIES 1 STATEMENT_TIMEOUT '2 seconds'")
     listed = q(boss, "SELECT max_queries, statement_timeout FROM pondra.users WHERE name = 'ana'")
     slow = "SELECT sum(v) AS s FROM generate_series(1, 4000000000) g(v)"
@@ -21989,7 +22098,8 @@ def constraints():
     enforced UNIQUE refuses a value twice (23505) from INSERT, INSERT … SELECT, UPDATE, MERGE, a keyed
     table's upserts, a transaction and `pondra sql`, on three nodes at once; NULLs are distinct; the
     doors that skip the leader's check refuse its table; NOT ENFORCED keeps a fact and checks nothing;
-    ALTER TABLE … ADD | DROP CONSTRAINT, DROP COLUMN, SHOW CREATE and the Postgres catalog."""
+    ALTER TABLE … ADD | DROP CONSTRAINT, DROP COLUMN, SHOW CREATE and the Postgres catalog. MATCH FULL (a key part NULL
+    refused, 23503; pg_get_constraintdef, confmatchtype and match_option say it)."""
     import psycopg, concurrent.futures as cf
     lake = new_lake()
     ports = [A.port + 1 + i for i in range(3)]
@@ -22017,7 +22127,7 @@ def constraints():
     rows = lambda t, port=ports[0]: [list(r.values()) for r in q(f"SELECT * FROM {t} ORDER BY 1", port)]
     checks, info = {}, {}
     # An append table with a UNIQUE column: every way of writing it
-    q("CREATE TABLE users (id INT, email TEXT UNIQUE, name TEXT)")
+    q("CREATE TABLE users (id INT PRIMARY KEY NOT ENFORCED, email TEXT UNIQUE, name TEXT)")
     q("INSERT INTO users VALUES (1, 'a@x', 'Ann'), (2, 'b@x', 'Bo'), (3, NULL, 'Cy'), (4, NULL, 'Di')")
     refused = [err(x) for x in ("INSERT INTO users VALUES (5, 'a@x', 'Ann again')", "INSERT INTO users VALUES (5, 'c@x', 'C'), (6, 'c@x', 'C again')",
                                 "INSERT INTO users SELECT id + 10, email, name FROM users WHERE id = 2", "UPDATE users SET email = 'a@x' WHERE id = 2",
@@ -22086,10 +22196,19 @@ def constraints():
     checks["the loading doors take a table's rows, checked: an append on every node and COPY FROM STDIN add a new id and email (the rows are there); the same email again is refused by name (23505)"] = \
         all(a[0] == 200 for a in appended) and copied is None and copy_dup == "23505" and \
         all(d[1] == "23505" for d in appended_dup) and new_ids == [700, 701, 702]
-    # NOT ENFORCED: facts, never checked; a reference must say so
+    # NOT ENFORCED: facts; a reference must say so, and is counted (its rows kept)
     q("CREATE TABLE orders (id INT PRIMARY KEY NOT ENFORCED, user_id INT REFERENCES users (id) NOT ENFORCED, code TEXT UNIQUE NOT ENFORCED)")
     q("INSERT INTO orders VALUES (1, 1, 'x'), (1, 99, 'x')")
     facts = rows("orders")
+    # MATCH FULL: a key part NULL breaks it, all NULL passes
+    q("CREATE TABLE spots (x INT, y INT, PRIMARY KEY (x, y) NOT ENFORCED)")
+    q("INSERT INTO spots VALUES (1, 1)")
+    q("CREATE TABLE marks (id INT, x INT, y INT, CONSTRAINT marks_spot_fkey FOREIGN KEY (x, y) REFERENCES spots (x, y) MATCH FULL NOT ENFORCED ON VIOLATION FAIL)")
+    q("INSERT INTO marks VALUES (1, 1, 1), (2, NULL, NULL)")
+    mixed = err("INSERT INTO marks VALUES (3, 1, NULL)")
+    info["full"] = [mixed, rows("marks")]
+    checks["MATCH FULL: a key part NULL refused (23503, Postgres's words); a held key and an all-NULL one taken"] = \
+        mixed[1] == "23503" and "MATCH FULL does not allow mixing of null and nonnull key values" in mixed[2] and [r[0] for r in rows("marks")] == [1, 2]
     no = [err(x) for x in ("CREATE TABLE bad1 (a INT REFERENCES users (id))", "CREATE TABLE bad2 (a INT, UNIQUE NULLS NOT DISTINCT (a))",
                            "CREATE TABLE bad3 (a INT UNIQUE DEFERRABLE)", "CREATE TABLE bad4 (a INT PRIMARY KEY, b INT, PRIMARY KEY (b) NOT ENFORCED)",
                            "CREATE TABLE bad6 (a INT, UNIQUE (b))", "CREATE TABLE bad7 (a INT PRIMARY KEY, b INT PRIMARY KEY)",
@@ -22098,7 +22217,7 @@ def constraints():
     no.append(err("CREATE TABLE bad9 (a INT, ts TIMESTAMP) WITH (order_by = 'ts')", ports[2]))  # (the leader's refusal, through a follower)
     q("CREATE TEMP TABLE fine (a INT UNIQUE NOT ENFORCED)", hh=temp)
     info["facts"] = [facts, no]
-    checks["NOT ENFORCED keeps a fact and checks nothing (a PRIMARY KEY makes no key); refused, each with its SQLSTATE: a reference, NULLS NOT DISTINCT, DEFERRABLE and a temporary table's UNIQUE (0A000), two keys (42P16, as Postgres: two columns' keys too), a missing column (42703), and the leader's refusal through a follower (42P16)"] = \
+    checks["NOT ENFORCED keeps a fact (a PRIMARY KEY makes no key, a reference counts and keeps its rows); refused, each with its SQLSTATE: a reference, NULLS NOT DISTINCT, DEFERRABLE and a temporary table's UNIQUE (0A000), two keys (42P16, as Postgres: two columns' keys too), a missing column (42703), and the leader's refusal through a follower (42P16)"] = \
         facts == [[1, 1, "x"], [1, 99, "x"]] and all(no[i][:2] == (501, "0A000") for i in (0, 1, 2, 7)) and \
         all(no[i][:2] == (400, "42P16") for i in (3, 5, 6, 8)) and no[4][:2] == (404, "42703")
     # ALTER TABLE … ADD | DROP CONSTRAINT
@@ -22156,13 +22275,18 @@ def constraints():
         pc = [list(r) for r in cur.fetchall()]
         cur.execute("SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'accounts' ORDER BY 1")
         ix = [list(r) for r in cur.fetchall()]
-        cur.execute("SELECT constraint_name, unique_constraint_name FROM information_schema.referential_constraints")
+        cur.execute("SELECT constraint_name, unique_constraint_name, match_option FROM information_schema.referential_constraints")
         rc = [list(r) for r in cur.fetchall()]
-    info["catalog"] = [tc, pc, ix, rc]
-    checks["information_schema and pg_catalog list them (enforced YES/NO, contype, pg_get_constraintdef, the UNIQUE's index)"] = \
+        cur.execute("SELECT conname, confmatchtype, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f' ORDER BY 1")
+        fk = [list(r) for r in cur.fetchall()]
+    info["catalog"] = [tc, pc, ix, rc, fk]
+    checks["information_schema and pg_catalog list them (enforced YES/NO, contype, pg_get_constraintdef, the UNIQUE's index, MATCH FULL in pg_get_constraintdef, confmatchtype, match_option)"] = \
         ["accounts", "one_handle", "UNIQUE", "YES"] in tc and ["orders", "orders_code_key", "UNIQUE", "NO"] in tc and ["orders", "orders_user_id_fkey", "FOREIGN KEY", "NO"] in tc and \
         ["orders_pkey", "p", "PRIMARY KEY (id) NOT ENFORCED"] in pc and ["orders_user_id_fkey", "f", "FOREIGN KEY (user_id) REFERENCES users(id) NOT ENFORCED"] in pc and \
-        ["one_handle", "CREATE UNIQUE INDEX one_handle ON public.accounts USING btree (handle)"] in ix and ["orders_user_id_fkey", None] in rc
+        ["one_handle", "CREATE UNIQUE INDEX one_handle ON public.accounts USING btree (handle)"] in ix and \
+        ["orders_user_id_fkey", "users_pkey", "NONE"] in rc and ["marks_spot_fkey", "spots_pkey", "FULL"] in rc and \
+        ["marks_spot_fkey", "f", "FOREIGN KEY (x, y) REFERENCES spots(x, y) MATCH FULL NOT ENFORCED"] in fk and \
+        ["orders_user_id_fkey", "s", "FOREIGN KEY (user_id) REFERENCES users(id) NOT ENFORCED"] in fk
     for n in nodes:
         n.kill()
     ok = all(checks.values())
@@ -23894,7 +24018,8 @@ def extensions():
     its UNINSTALL refused while its objects remain. A part that reaches hosts is installed only when its INSTALL grants each
     (step 15-4), and its requests reach only those, over HTTPS, at public addresses; a session sets a part's settings under
     its name, and its calls read them; the secrets its INSTALL lends it are read as the lake keeps them, by any caller; and
-    it reads files only under the places its INSTALL grants, and of those only what its caller may read."""
+    it reads files only under the places its INSTALL grants, and of those only what its caller may read; a statement asks
+    read-only queries as its caller."""
     fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tests/fixtures/extensions/words-0.1.wasm")
     lake, owner_key = new_lake(), uuid.uuid4().hex
     cache = tempfile.mkdtemp(prefix="pondra-ext-cache-")
@@ -24061,11 +24186,12 @@ def extensions():
         # schema; the SQL it answers with runs as its caller.
         q(f"INSTALL widgets FROM '{fixtures}/widgets-0.1.wasm'")
         kinds = lambda: q("SELECT kind, statements FROM pondra.kinds WHERE kind = 'widget'", 1)
+        # (a kind's statements are those that name it: PEEK WIDGETS asks a query, it keeps no widget)
         checks["an installed extension's kind is in pondra.kinds, with its statements, on every node"] = \
             until(kinds, [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}], 15) == [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}]
         listed = q("SELECT statement, extension, \"right\" FROM pondra.statements WHERE extension = 'widgets' ORDER BY 1", 2)
         checks["its statements are in pondra.statements, each needing what it names (run as its caller)"] = \
-            [(r["statement"], r["right"]) for r in listed] == [("CREATE WIDGET", "what it names"), ("DROP WIDGET", "what it names"), ("LOG WIDGET", "what it names")]
+            [(r["statement"], r["right"]) for r in listed] == [("CREATE WIDGET", "what it names"), ("DROP WIDGET", "what it names"), ("LOG WIDGET", "what it names"), ("PEEK WIDGETS", "what it names")]
         made, e = q("CREATE WIDGET w1 SIZE 3 COLOR red", 1), refused("CREATE WIDGET w2 SIZE big", 2)
         checks["CREATE WIDGET keeps a widget, asked of any node; one whose definition doesn't fit the kind's schema is refused (22023)"] = \
             "w1" in json.dumps(made) and "22023" in e and "widget w2: size: not an integer" in e
@@ -24082,6 +24208,16 @@ def extensions():
         checks["a reader's extension statement has a reader's rights: it keeps no object of the kind, and its SQL writes nothing (42501)"] = \
             "42501" in kept and "42501" in wrote and names() == [{"name": "w0"}, {"name": "w1"}]
         checks["an extension's statement runs on its own, not inside BEGIN … COMMIT (0A000)"] = "0A000" in refused("BEGIN; CREATE WIDGET w4 SIZE 1; COMMIT")
+        # (step 15-4, request@1: a statement asks read-only queries as its caller, whose grant's filter leaves its own rows)
+        import pyarrow.ipc
+        q("CREATE USER peeker PASSWORD 'peeker-password-1'")
+        q("GRANT SELECT ON notes TO peeker WHERE id < 3")
+        peeker = {"authorization": "Bearer " + q("CREATE TOKEN peek FOR USER peeker")["token"]}
+        peeked = lambda i, headers=None: pyarrow.ipc.open_stream(bytes.fromhex(q("PEEK WIDGETS SELECT count(*) AS n FROM notes", i, headers=headers)[0]["ipc"])).read_all().to_pylist()
+        wrote = refused("PEEK WIDGETS DELETE FROM notes", 2)
+        checks["an extension's statement asks read-only queries as its caller, on any node: a user's sees the rows its grant leaves, and a write is refused"] = \
+            peeked(0) == [{"n": 200_000}] and peeked(2) == [{"n": 200_000}] and peeked(0, peeker) == [{"n": 3}] \
+            and "38000" in wrote and "a statement's query reads" in wrote and q("SELECT count(*) AS n FROM notes") == [{"n": 200_000}]
         e = refused("UNINSTALL widgets")
         checks["UNINSTALL is refused while its kinds have objects, naming them (2BP01)"] = "2BP01" in e and "widget w1" in e
         q("DROP WIDGET w1", 2)
@@ -27554,7 +27690,7 @@ def connections():
     (ATTACH shop AS sales), read where the connection says, and kept while a database is attached over it."""
     import base64
     lake, drop, later = new_lake(), new_lake(), new_lake()
-    kind = "s3" if A.s3 else "folder"  # (a folder's for a lake in a folder; in a bucket, the node's own credentials, lent)
+    kind = "s3" if A.s3 else "folder"  # (a folder's for a lake in a folder; in a bucket, the node's own credentials, lent by a secret that says so)
     key = uuid.uuid4().hex
     node = Node(lake, A.port, admin_token="adm", env={"PONDRA_OWNER_KEY": key}).start()
     def as_(auth, q, more=None):
@@ -27565,7 +27701,11 @@ def connections():
     adm = lambda q: as_("Bearer adm", q)
     own = lambda q: as_("Bearer adm", q, {"x-pondra-owner": key})  # (another engine's tables in a folder here are the node's owner's to read, as ATTACH's are)
     checks = {}
-    made = adm(f"CREATE CONNECTION drop TYPE {kind} WITH (url = '{drop}')")
+    lent = ""
+    if kind == "s3":  # (a connection with no secret reads anonymously: T2)
+        adm(f"CREATE SECRET drop_key (TYPE s3, PROVIDER credential_chain, SCOPE '{'/'.join(drop.split('/')[:3])}')")
+        lent = ", secret = drop_key"
+    made = adm(f"CREATE CONNECTION drop TYPE {kind} WITH (url = '{drop}'{lent})")
     wrote = [adm("COPY (SELECT 1 AS id, 'a' AS name UNION ALL SELECT 2, 'b') TO '@drop/out/rows.parquet'"),
              adm("COPY (SELECT 3 AS id, 'c' AS name) TO '@drop/in.csv' (FORMAT csv, HEADER true)")]
     read = adm("SELECT id, name FROM '@drop/out/rows.parquet' ORDER BY id")
@@ -28296,6 +28436,224 @@ def whole_rules():
     a.kill(); b.kill()
     ok = all(checks.values())
     print(json.dumps({"whole_rules": checks, "ok": ok, "cost_s": best, **({} if ok else {"info": info})}, indent=1, default=str))
+    sys.exit(0 if ok else 1)
+
+
+def references():
+    """Step 9 T4-2e: a foreign key on every door (`REFERENCES p (k) NOT ENFORCED [MATCH FULL] [ON VIOLATION DROP ROW | FAIL]`).
+    A write whose key no row of p holds is counted under the link's name (pondra.checks); DROP ROW also leaves that row out
+    (kept in pondra.rejects) and FAIL refuses the write (23503). A NULL key passes; UPDATE, MERGE, upserts, transactions and a
+    self-reference are checked; a link added over rows already there is refused or noticed. The parent's DROP is refused
+    while a link names it, its RENAMEs carry the links, DROP … CASCADE drops the links and keeps the children. The counts
+    survive a restart. And what a link costs: a COPY of 1,000,000 rows, and one-row INSERTs."""
+    import psycopg, confluent_kafka as ck, pyarrow as pa, pyarrow.flight as fl
+    lake = new_lake()
+    port, pga, pgb, fport, kport = A.port, A.port + 10, A.port + 11, A.port + 30, A.port + 20
+    node_a = lambda: Node(lake, port, tier_secs=0.5, pg=f"127.0.0.1:{pga}", flight=f"127.0.0.1:{fport}", kafka=f"127.0.0.1:{kport}").start()
+    node_b = lambda: Node(lake, port + 1, tier_secs=0.5, pg=f"127.0.0.1:{pgb}").start()
+    a, b = node_a(), node_b()
+    checks, info = {}, {}
+    q = lambda s, p=port: sql(p, s)
+    pg = lambda p: psycopg.connect(f"host=127.0.0.1 port={p} dbname=pondra user=u", autocommit=True)
+    ca, cb = pg(pga), pg(pgb)
+    counts = lambda t: {r["rule"]: r.get("failed_rows") for r in q(f"SELECT rule, failed_rows FROM pondra.checks WHERE object = '{t}' ORDER BY rule")}
+    def must(failed):  # (a door's answer that says it failed, raised, as `_raises_text` takes it)
+        if failed:
+            raise RuntimeError(failed)
+    def refusal(f):  # ("" when it went in; else the SQLSTATE and the words)
+        try:
+            f()
+            return ""
+        except psycopg.Error as e:
+            return f"{e.sqlstate} {e}"
+        except Exception as e:
+            return str(e)
+    NULL_TEXT = "\\N"  # (COPY's text for NULL)
+    vals = lambda r: ", ".join(f"({i}, {'NULL' if p is None else p})" for i, p in r)
+    lines = lambda r: "".join(f"{i}\t{NULL_TEXT if p is None else p}\n" for i, p in r)
+    jsonl = lambda r: "".join(json.dumps({"id": i, "pid": p}) + "\n" for i, p in r).encode()
+    def copy(c, t, text):
+        with c.cursor().copy(f"COPY {t} FROM STDIN") as cp:
+            cp.write(text.encode())
+    def txn(c, stmts):
+        c.execute("BEGIN")
+        try:
+            for s in stmts:
+                c.execute(s)
+            c.execute("COMMIT")
+        except Exception:
+            c.execute("ROLLBACK")  # (a refused write leaves the session's transaction aborted: end it, as a client does)
+            raise
+    client = fl.FlightClient(f"grpc://127.0.0.1:{fport}")
+    def put(t, r):
+        rows = pa.table({"id": pa.array([i for i, _ in r], pa.int64()), "pid": pa.array([p for _, p in r], pa.int64())})
+        w, rd = client.do_put(fl.FlightDescriptor.for_path(t), rows.schema)
+        w.write_table(rows)
+        w.done_writing()
+        while rd.read() is not None:
+            pass
+        w.close()
+    def kafka(t, r, keep):  # (keep: the rows of r the table keeps, once they have landed)
+        errs = []
+        kp = ck.Producer({"bootstrap.servers": f"127.0.0.1:{kport}", "enable.idempotence": True, "message.timeout.ms": 20000})
+        for i, p in r:
+            kp.produce(t, key=str(i).encode(), value=json.dumps({"id": i, "pid": p}), on_delivery=lambda err, msg: errs.append(str(err)) if err else None)
+        must(kp.flush(30))  # (messages not delivered)
+        lo, hi = min(i for i, _ in r), max(i for i, _ in r)
+        if until(lambda: q(f"SELECT count(*) AS n FROM {t} WHERE id BETWEEN {lo} AND {hi}"), [{"n": keep}], 30) != [{"n": keep}]:
+            raise RuntimeError(f"the Kafka rows of {t} did not land")
+        must("; ".join(errs))
+    seq = itertools.count(1)
+    doors = {
+        "HTTP, leader": lambda t, r, k: call(port, "POST", f"/sql?job=ref-{next(seq)}", f"INSERT INTO {t} VALUES {vals(r)}".encode()),
+        "HTTP, follower": lambda t, r, k: call(port + 1, "POST", f"/sql?job=ref-{next(seq)}", f"INSERT INTO {t} VALUES {vals(r)}".encode()),
+        "Postgres, leader": lambda t, r, k: ca.execute(f"INSERT INTO {t} VALUES {vals(r)}"),
+        "Postgres, follower": lambda t, r, k: cb.execute(f"INSERT INTO {t} VALUES {vals(r)}"),
+        "COPY, leader": lambda t, r, k: copy(ca, t, lines(r)),
+        "COPY, follower": lambda t, r, k: copy(cb, t, lines(r)),
+        "/append, leader": lambda t, r, k: call(port, "POST", f"/append/{t}?producer=ref-{next(seq)}&seq=1", jsonl(r)),
+        "Flight, leader": lambda t, r, k: put(t, r),
+        "Kafka, leader": lambda t, r, k: kafka(t, r, k),
+        "a transaction's COMMIT, leader": lambda t, r, k: txn(ca, [f"INSERT INTO {t} VALUES {vals(r)}"]),
+        "a transaction's COMMIT, follower": lambda t, r, k: txn(cb, [f"INSERT INTO {t} VALUES {vals(r)}"]),
+        "INSERT ... SELECT, leader": lambda t, r, k: ca.execute(f"INSERT INTO {t} SELECT id, pid FROM (VALUES {vals(r)}) AS v (id, pid)"),
+    }
+    q("CREATE TABLE p (id BIGINT PRIMARY KEY, name TEXT)")
+    q("INSERT INTO p VALUES (1, 'a'), (2, 'b')")
+    q("CREATE TABLE c (id BIGINT, pid BIGINT, CONSTRAINT keep_p FOREIGN KEY (pid) REFERENCES p (id) NOT ENFORCED)")
+    q("CREATE TABLE d (id BIGINT, pid BIGINT, CONSTRAINT drop_p FOREIGN KEY (pid) REFERENCES p NOT ENFORCED ON VIOLATION DROP ROW)")
+    q("CREATE TABLE f (id BIGINT, pid BIGINT, CONSTRAINT fail_p FOREIGN KEY (pid) REFERENCES p NOT ENFORCED ON VIOLATION FAIL)")
+    # (door k writes a held row (pid 1) and an orphan (pid 9), ids of its own: 100 * (k + 1) + 1 and + 2)
+    pair = lambda k: [(100 * (k + 1) + 1, 1), (100 * (k + 1) + 2, 9)]
+    info["errors"] = {}
+    for k, (name, go) in enumerate(doors.items()):
+        for t in ("c", "d"):
+            if (err := refusal(lambda: go(t, pair(k), 2 if t == "c" else 1))):
+                info["errors"][f"{name}, {t}"] = err
+    doors_n = len(doors)
+    rejects = q("SELECT rule, reason, row FROM pondra.rejects WHERE object = 'd'")
+    info["counts"] = {"c": counts("c"), "d": counts("d"), "rejects": len(rejects)}
+    checks["every door writes to c and d (HTTP, Postgres, COPY, /append, Flight, Kafka, a transaction's COMMIT on either node, INSERT ... SELECT): keep_p and drop_p count one orphan per door, c keeps both rows of each door, d only the held one, and pondra.rejects has one row per door for drop_p with reason FOREIGN KEY (pid) REFERENCES p(id)"] = \
+        counts("c").get("keep_p") == doors_n and counts("d").get("drop_p") == doors_n and \
+        q("SELECT count(*) AS n FROM c") == [{"n": 2 * doors_n}] and q("SELECT count(*) AS n FROM d") == [{"n": doors_n}] and \
+        sum(1 for r in rejects if r["rule"] == "drop_p" and r["reason"] == "FOREIGN KEY (pid) REFERENCES p(id)") == doors_n and not info["errors"]
+    # f (FAIL): a batch with an orphan is refused whole, by every door; then its held row goes in alone
+    f_refused, f_held = {}, {}
+    for k, (name, go) in enumerate(doors.items()):
+        base = 100 * (k + 1)
+        f_refused[name] = refusal(lambda: go("f", [(base + 3, 1), (base + 4, 9)], 0))
+        f_held[name] = refusal(lambda: go("f", [(base + 5, 1)], 1))
+    info["f"] = {"refused": f_refused, "held": f_held}
+    checks["a FAIL link refuses each door's orphan (23503 on Postgres, its name in the words elsewhere, Kafka's INVALID_RECORD), a refused batch lands none of its rows, and each door's held row lands"] = \
+        all("23503" in f_refused[n] or 'violates foreign key constraint "fail_p"' in f_refused[n] or (n.startswith("Kafka") and "INVALID_RECORD" in f_refused[n]) for n in doors) \
+        and all(f_held[n] == "" for n in doors) and \
+        sorted(r["id"] for r in q("SELECT id FROM f")) == sorted(100 * (k + 1) + 5 for k in range(doors_n))
+    # a NULL key passes all three links: no count, kept, not refused
+    before_null = (counts("c"), counts("d"), counts("f"))
+    nulls = {t: refusal(lambda: ca.execute(f"INSERT INTO {t} VALUES (9001, NULL)")) for t in ("c", "d", "f")}
+    checks["a NULL key passes all three links: no count, kept in c, d and f, not refused"] = \
+        not any(nulls.values()) and before_null == (counts("c"), counts("d"), counts("f")) and \
+        all(q(f"SELECT count(*) AS n FROM {t} WHERE id = 9001") == [{"n": 1}] for t in ("c", "d", "f"))
+    # UPDATE and MERGE are checked too (door 0's held rows: 101 in c, 105 in f)
+    keep_before = counts("c").get("keep_p")
+    upd_c = refusal(lambda: ca.execute("UPDATE c SET pid = 9 WHERE id = 101"))
+    upd_f = refusal(lambda: ca.execute("UPDATE f SET pid = 9 WHERE id = 105"))
+    mrg = refusal(lambda: ca.execute("MERGE INTO c t USING (SELECT 5001 AS id, 9 AS pid) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.pid)"))
+    checks["UPDATE and MERGE are checked: an UPDATE of c to an orphan and a MERGE of one count one each for keep_p; an UPDATE of f to an orphan is refused 23503 and leaves its row"] = \
+        upd_c == "" and mrg == "" and counts("c").get("keep_p") == keep_before + 2 and "23503" in upd_f and \
+        q("SELECT pid FROM f WHERE id = 105") == [{"pid": 1}]
+    # a keyed upsert: each write is checked
+    q("CREATE TABLE k (id BIGINT PRIMARY KEY, pid BIGINT, CONSTRAINT k_p FOREIGN KEY (pid) REFERENCES p NOT ENFORCED)")
+    ups = [refusal(lambda: q("INSERT INTO k VALUES (1, 9) ON CONFLICT (id) DO UPDATE SET pid = excluded.pid")) for _ in range(2)]
+    checks["a keyed upsert of an orphan counts each write: twice, twice"] = ups == ["", ""] and counts("k").get("k_p") == 2
+    # a transaction that adds a parent and a child referencing it commits with no orphan
+    t6 = refusal(lambda: txn(ca, ["INSERT INTO p VALUES (3, 'c')", "INSERT INTO f VALUES (500, 3)"]))
+    checks["a transaction on the leader's Postgres that inserts a parent row and then its child lands both, with no refusal"] = \
+        t6 == "" and q("SELECT count(*) AS n FROM f WHERE id = 500") == [{"n": 1}] and q("SELECT count(*) AS n FROM p WHERE id = 3") == [{"n": 1}]
+    # a self-reference: a row's parent written in the same statement holds it
+    q("CREATE TABLE e (id BIGINT PRIMARY KEY, boss BIGINT REFERENCES e NOT ENFORCED ON VIOLATION FAIL)")
+    e_ok = refusal(lambda: ca.execute("INSERT INTO e VALUES (1, NULL), (2, 1)"))
+    e_bad = refusal(lambda: ca.execute("INSERT INTO e VALUES (3, 9)"))
+    checks["a self-reference: (1, NULL), (2, 1) in one INSERT lands; (3, 9) is refused 23503"] = \
+        e_ok == "" and "23503" in e_bad and q("SELECT count(*) AS n FROM e") == [{"n": 2}]
+    # MATCH FULL: a key with a NULL part breaks it, an all-NULL key passes
+    q("CREATE TABLE pp (a BIGINT, b BIGINT, PRIMARY KEY (a, b))")
+    q("INSERT INTO pp VALUES (1, 1)")
+    q("CREATE TABLE m (x BIGINT, y BIGINT, CONSTRAINT full_pp FOREIGN KEY (x, y) REFERENCES pp MATCH FULL NOT ENFORCED)")
+    q("INSERT INTO m VALUES (1, 1), (1, NULL), (NULL, NULL), (2, 2)")
+    definition = ca.execute("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'full_pp'").fetchone()[0]
+    checks["MATCH FULL: a key with a NULL part breaks it (counted), an all-NULL key passes, and pg_get_constraintdef says MATCH FULL"] = \
+        counts("m").get("full_pp") == 2 and "MATCH FULL" in definition
+    # a link added over rows already there: refused with FAIL (noticed without it)
+    q("CREATE TABLE late (id BIGINT, pid BIGINT)")
+    q("INSERT INTO late VALUES (1, 1), (2, 9), (3, 9)")
+    notes = []
+    ca.add_notice_handler(lambda n: notes.append(getattr(n, "message_primary", None) or str(n)))
+    late_fail = refusal(lambda: ca.execute("ALTER TABLE late ADD CONSTRAINT late_p FOREIGN KEY (pid) REFERENCES p NOT ENFORCED ON VIOLATION FAIL"))
+    late_plain = refusal(lambda: ca.execute("ALTER TABLE late ADD CONSTRAINT late_p FOREIGN KEY (pid) REFERENCES p NOT ENFORCED"))
+    checks["a link added over rows already there: with FAIL it is refused 23503 naming the rows; without FAIL it is added, with a notice that the rows break it"] = \
+        "23503" in late_fail and "2 rows already there" in late_fail and late_plain == "" and \
+        any("2 rows already there break it" in n for n in notes)
+    # restart: kill both nodes, start them on the same lake: the counts are kept
+    before_restart = (counts("c"), counts("d"))
+    ca.close(); cb.close()
+    a.kill(); b.kill()
+    a, b = node_a(), node_b()
+    ca, cb = pg(pga), pg(pgb)
+    checks["killed and opened again on the same lake: pondra.checks' counts for keep_p and drop_p are what they were"] = \
+        until(lambda: (counts("c"), counts("d")), before_restart, 60) == before_restart
+    # the parent: DROP refused, RENAME carries the links, CASCADE drops the links and keeps the children
+    drop_p = refusal(lambda: ca.execute("DROP TABLE p"))
+    q("ALTER TABLE p RENAME TO parent")
+    q("INSERT INTO c VALUES (7001, 9)")
+    renamed_orphan = counts("c").get("keep_p")
+    q("INSERT INTO c VALUES (7002, 1)")
+    renamed_held = counts("c").get("keep_p")
+    q("ALTER TABLE parent RENAME COLUMN id TO pid_key")
+    q("INSERT INTO c VALUES (7003, 9)")
+    column_orphan = counts("c").get("keep_p")
+    q("INSERT INTO c VALUES (7004, 1)")
+    column_held = counts("c").get("keep_p")
+    rows_before = {t: q(f"SELECT count(*) AS n FROM {t}") for t in ("c", "d", "f")}
+    cascade = refusal(lambda: ca.execute("DROP TABLE parent CASCADE"))
+    rows_after = {t: q(f"SELECT count(*) AS n FROM {t}") for t in ("c", "d", "f")}
+    links = {r[0] for r in ca.execute("SELECT conname FROM pg_constraint WHERE contype = 'f'").fetchall()}
+    write_after = refusal(lambda: ca.execute("INSERT INTO f VALUES (8001, 9)"))
+    info["parent"] = {"drop": drop_p, "cascade": cascade, "links": sorted(links), "rows": [rows_before, rows_after]}
+    base_keep = before_restart[0].get("keep_p")
+    checks["the parent: DROP TABLE is refused 2BP01 while a link names it; RENAME TO and RENAME COLUMN carry the links (a new orphan counts, a held row doesn't); DROP ... CASCADE succeeds, keeps c, d and f with their rows, drops the links, and a write of pid 9 into f lands"] = \
+        drop_p.startswith("2BP01") and renamed_orphan == base_keep + 1 and renamed_held == renamed_orphan and \
+        column_orphan == renamed_held + 1 and column_held == column_orphan and cascade == "" and rows_before == rows_after and \
+        not ({"keep_p", "drop_p", "fail_p"} & links) and write_after == ""
+    # what a link costs: a COPY of 1,000,000 rows, and 300 one-row INSERTs, with and without a link (best of two)
+    q("CREATE TABLE p2 (id BIGINT PRIMARY KEY, name TEXT)")
+    q("INSERT INTO p2 VALUES (1, 'a'), (2, 'b')")
+    q("CREATE TABLE cost_plain (id BIGINT, pid BIGINT)")
+    q("CREATE TABLE cost_link (id BIGINT, pid BIGINT, CONSTRAINT cost_p FOREIGN KEY (pid) REFERENCES p2 (id) NOT ENFORCED)")
+    data = "".join(f"{i}\t{i % 2 + 1}\n" for i in range(1_000_000)).encode()
+    took = {"plain": [], "link": []}
+    for _ in range(2):
+        for name in ("plain", "link"):
+            t0 = time.time()
+            with ca.cursor().copy(f"COPY cost_{name} FROM STDIN") as cp:
+                cp.write(data)
+            took[name].append(round(time.time() - t0, 2))
+    best = {k: min(v) for k, v in took.items()}
+    rows_ms = {"plain": [], "link": []}
+    for _ in range(2):
+        for name in ("plain", "link"):
+            t0 = time.time()
+            for i in range(300):
+                ca.execute(f"INSERT INTO cost_{name} VALUES ({2_000_000 + i}, {i % 2 + 1})")
+            rows_ms[name].append(round((time.time() - t0) / 300 * 1000, 3))
+    row_best = {k: min(v) for k, v in rows_ms.items()}
+    link_count = counts("cost_link").get("cost_p") or 0
+    info["cost"] = {"copy_s": took, "row_ms": rows_ms, "link_count": link_count}
+    checks["a link costs little: a COPY of 1,000,000 rows into a table with a link takes at most 1.5 times the plain one (and 1 s more), with no count; one-row INSERTs take at most 1.5 times as long per row"] = \
+        best["link"] <= max(1.5 * best["plain"], best["plain"] + 1.0) and link_count == 0 and row_best["link"] <= 1.5 * row_best["plain"]
+    a.kill(); b.kill()
+    ok = all(checks.values())
+    print(json.dumps({"references": checks, "ok": ok, "cost_s": best, **({} if ok else {"info": info})}, indent=1, default=str))
     sys.exit(0 if ok else 1)
 
 
@@ -32342,7 +32700,7 @@ def tasks():
     from a follower; WHEN false skips a task and what follows it still runs; retries with the same
     job (what a try wrote lands once), refused while a run is under way; a timeout, on_failure and
     nothing after a failure; ALTER TASK SUSPEND and RESUME; a run's values worked out once at its claim (a scheduled
-    run's, and a retry's); EXECUTE TASK runs a suspended follower too, a scheduled run doesn't; refusals (a loop, two
+    run's, and a retry's); EXECUTE TASK runs a suspended task it names, never a suspended follower, and a scheduled run neither; refusals (a loop, two
     schedules, a missing task, DROP of a followed one, a schedule too long to count or that never comes); a graph through a leader failover, each write once."""
     lake = new_lake()
     py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python")
@@ -32498,11 +32856,15 @@ console.log("done"); await db.close();"""
     checks["a retry, and EXECUTE TASK with no values: every try of the follower sees the first task's $t, as it was claimed"] = (
         status("rnext") == "ok" and len(first_said) == 1 and len(tries_said) >= 2 and "try 1 failed" in notes.get("rnext", "")
         and all(v == first_said[0] for v in tries_said))
-    # F2: EXECUTE TASK runs the whole graph, a suspended follower too (as on a branch).
+    # F2: EXECUTE TASK runs the task it names, suspended or not; a suspended follower of a run waits until it is named.
     q("CREATE TASK sroot SCHEDULE '1 hour' AS SELECT 1")
     q("CREATE TASK snext AFTER sroot AS INSERT INTO glog VALUES ('snext', 0, NULL)")
     q("ALTER TASK snext SUSPEND")
     q("EXECUTE TASK sroot")
+    until(lambda: status("sroot"), "ok", 30)
+    time.sleep(3)
+    got["snext after sroot"] = status("snext")
+    q("EXECUTE TASK snext")
     until(lambda: status("snext"), "ok", 30)
     # A scheduled run doesn't run a suspended follower. s1 is made suspended and s2 after it, suspended, and s1 is
     # resumed last: no tick of s1 comes before s2 is suspended.
@@ -32516,8 +32878,8 @@ console.log("done"); await db.close();"""
     got["suspended follower"] = {"snext": q("SELECT count(*) AS n FROM glog WHERE task = 'snext'")[0]["n"],
                                  "s2 runs": q("SELECT count(*) AS n FROM sbeat WHERE task = 's2'")[0]["n"], "s2 status": status("s2")}
     q("ALTER TASK s1 SUSPEND")
-    checks["EXECUTE TASK runs its whole graph, a suspended follower too (once); a scheduled run doesn't run a suspended follower"] = (
-        status("snext") == "ok" and got["suspended follower"]["snext"] == 1 and got["suspended follower"]["s2 runs"] == 0
+    checks["EXECUTE TASK runs a suspended task it names, never a suspended follower; a scheduled run neither"] = (
+        got["snext after sroot"] is None and status("snext") == "ok" and got["suspended follower"]["snext"] == 1 and got["suspended follower"]["s2 runs"] == 0
         and got["suspended follower"]["s2 status"] is None)
     # Refusals.
     got["refused"] = refused = {
@@ -38679,7 +39041,7 @@ SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, 
         "waits": 72, "serverless": 70, "compacting": 70, "kafkas": 50, "crash": 40, "guarded": 39, "answers_big": 38, "kafka": 38,
         "served": 38, "functions": 36, "backpressure": 35, "server": 35, "copies": 32, "finals": 32, "behind": 30,
         "users": 29, "pace": 25, "found": 24, "doors": 23, "objects": 22, "tails": 21, "fence": 20, "flows": 20,
-        "load": 20, "table_checks": 20, "whole_rules": 20, "begin": 18, "live": 17, "refreshed": 16, "fills": 15, "secrets": 15, "history": 14, "lateral": 14,
+        "load": 20, "table_checks": 20, "whole_rules": 20, "references": 20, "begin": 18, "live": 17, "refreshed": 16, "fills": 15, "secrets": 15, "history": 14, "lateral": 14,
         "reader": 14, "workspace": 14, "listings": 13, "clients": 12, "publishing": 12, "clusters": 11, "columns": 11,
         "followers": 11, "measures": 11, "sessions": 11, "alter": 10, "catalogs": 10, "files": 10, "procedures": 10,
         "extensions": 9, "formats": 6, "temps": 9, "cursors": 8, "fills_big": 7, "loads": 7, "outside": 7, "pkey": 7, "recursive": 7,
@@ -38904,7 +39266,7 @@ def shard(sections, k, n):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "measure_checks", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "table_checks", "whole_rules", "measures", "facts", "sequences", "constraints", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost", "formats", "every_table", "files_asked"])
+    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "measure_checks", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "table_checks", "whole_rules", "measures", "facts", "sequences", "constraints", "references", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost", "formats", "every_table", "files_asked"])
     ap.add_argument("--s3", action="store_true", help="use s3://$PONDRA_BUCKET/test-… instead of a temp dir")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--runs", type=int, default=20)
@@ -38917,7 +39279,7 @@ if __name__ == "__main__":
     ap.add_argument("--shard", default="1/1", help="all: only the K-th of N shares of its sections, each about as long (CI runs them side by side)")
     A = ap.parse_args()
     try:
-        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "table_checks": table_checks, "whole_rules": whole_rules, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked}[A.mode]()
+        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "table_checks": table_checks, "whole_rules": whole_rules, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "references": references, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked}[A.mode]()
         if result is False:
             sys.exit(1)  # (a section that answers False failed: its checks are printed above)
     except BaseException as e:  # a failure ends the run, though threads may still wait on a node (crash's producers retry for ever)

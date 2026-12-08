@@ -19,6 +19,10 @@ pub const KEY: &str = "z/protect";
 /// The protection's record in the catalog (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: KEY, owner: "protect", holds: "what the lake is protected against, and until when" }];
 
+/// The protection says who may change what (only an apply a project's objects), and a protected database writes its row
+/// writes to the audit log (`audit::writes`): a change to it moves the catalog's rights version (`records::Rights`).
+pub const RIGHTS: &[&str] = &[KEY];
+
 /// A database's protection, and its last change: when, and by whom.
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Protection {
