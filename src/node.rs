@@ -6263,4 +6263,90 @@ mod tests {
         })
         .await
     }
+
+    /// The run log's first column as text (null: None), read as a query reads it.
+    async fn run_log_texts(app: &crate::app::App, sql: &str) -> anyhow::Result<Vec<Option<String>>> {
+        use datafusion::arrow::array::{Array, StringArray};
+        let mut out = vec![];
+        for b in app.query(sql, None, &crate::auth::Principal::node().scope).await? {
+            let c = datafusion::arrow::compute::cast(b.column(0), &datafusion::arrow::datatypes::DataType::Utf8)?;
+            let c = c.as_any().downcast_ref::<StringArray>().ok_or_else(|| anyhow::anyhow!("not text"))?;
+            out.extend((0..c.len()).map(|i| c.is_valid(i).then(|| c.value(i).to_string())));
+        }
+        Ok(out)
+    }
+
+    /// A run log made by a build before step 11 J4 (twelve columns) gets the new ones once, at its end: its old rows keep
+    /// them null, a run written now fills them, and a run marked stopped by this build keeps its kind and try (`stopped`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_old_run_log_gets_the_new_columns() -> anyhow::Result<()> {
+        use crate::runs::{columns, stopped, Run, Started, TABLE};
+        use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+        use std::sync::Arc;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let me = app.members.me().to_string();
+            let old: Vec<(String, String)> = columns()[..12].to_vec();
+            anyhow::ensure!(old.last().is_some_and(|(c, _)| c == "_deleted"), "the old columns end at _deleted");
+            // (the entry as a build before step 11 J4 made it)
+            let mut entry = crate::store::TableMeta::with_columns(old.clone());
+            entry.key = vec!["id".into()];
+            entry.ttl = Some(("started".into(), 30 * 86400));
+            entry.tiered = app.lake.visible();
+            entry.ids = true;
+            app.lake.cat.commit(vec![(crate::store::table_key(TABLE), crate::store::json(&entry))], &[]).await?;
+            // (a row as that build wrote it: its twelve columns)
+            let now = crate::log::now_ms();
+            let arrays: Vec<ArrayRef> = old
+                .iter()
+                .map(|(name, ty)| -> ArrayRef {
+                    match ty.as_str() {
+                        "Utf8" => Arc::new(StringArray::from(vec![Some(match name.as_str() { "id" => "old-run", "status" => "ok", _ => "x" })])),
+                        "Boolean" => Arc::new(BooleanArray::from(vec![None::<bool>])),
+                        _ => Arc::new(TimestampMicrosecondArray::from(vec![Some(now as i64 * 1000)]).with_timezone("UTC")),
+                    }
+                })
+                .collect();
+            let batch = RecordBatch::try_new(crate::answer::schema(&old)?, arrays)?;
+            app.log()?.append(TABLE.into(), crate::log::Src { producer: "old-node".into(), seq: 1, prev: None, door: false }, batch).await?;
+            // (a view's filling as this build runs it: its first line makes the log grow, and its row is written)
+            let run = Run::job(&app, "test", "v", "j", serde_json::json!({}), Started::of("view.rerun"));
+            tokio::time::timeout(std::time::Duration::from_secs(10), run.ended(&app, "ok", None, vec![])).await??;
+            // (a task's second try, running when its node stopped under it: twenty columns, started a second ago)
+            let started = now - 1000;
+            let text = |v: Option<&str>| Arc::new(StringArray::from(vec![v])) as ArrayRef;
+            let time = |ms: u64| Arc::new(TimestampMicrosecondArray::from(vec![Some(ms as i64 * 1000)]).with_timezone("UTC")) as ArrayRef;
+            let int = |v: Option<i64>| Arc::new(Int64Array::from(vec![v])) as ArrayRef;
+            let arrays = vec![
+                text(Some("task-row")), text(Some("t")), text(Some("schedule")), text(Some(me.as_str())), text(Some("task:t:1")), text(Some("{}")),
+                time(started), Arc::new(TimestampMicrosecondArray::from(vec![None::<i64>]).with_timezone("UTC")) as ArrayRef,
+                text(Some("running")), text(None), text(None), Arc::new(BooleanArray::from(vec![None::<bool>])) as ArrayRef,
+                text(Some("task")), text(None), int(Some(2)), text(None), text(None), text(None), text(None), int(None),
+            ];
+            let batch = RecordBatch::try_new(crate::answer::schema(&columns())?, arrays)?;
+            app.log()?.append(TABLE.into(), crate::log::Src { producer: "new-node".into(), seq: 1, prev: None, door: false }, batch).await?;
+            stopped(&app, crate::log::now_ms(), Some(me.as_str())).await?;
+            let want = Some("stopped task 2".to_string());
+            let mut got = vec![];
+            for _ in 0..34 {
+                got = run_log_texts(&app, "SELECT status || ' ' || kind || ' ' || CAST(attempt AS VARCHAR) FROM pondra.runs WHERE id = 'task-row'").await?;
+                if got == [want.clone()] {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            assert_eq!(got, vec![want], "the stopped run keeps its kind and try");
+            // (the entry: its new columns at the end, and none added twice)
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(TABLE)).await?.ok_or_else(|| anyhow::anyhow!("no run log"))?;
+            assert_eq!(meta.to_columns(), columns(), "the new columns, at the end");
+            crate::runs::create_log(&app.lake).await?;
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(TABLE)).await?.ok_or_else(|| anyhow::anyhow!("no run log"))?;
+            assert_eq!(meta.to_columns(), columns(), "asked again: none added twice");
+            assert_eq!(run_log_texts(&app, "SELECT kind FROM pondra.runs WHERE id = 'old-run'").await?, vec![None], "the old row stays, its new columns null");
+            assert_eq!(run_log_texts(&app, "SELECT kind FROM pondra.runs WHERE routine = 'v'").await?, vec![Some("view.rerun".to_string())], "a run written now says its kind");
+            marks.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+    }
 }

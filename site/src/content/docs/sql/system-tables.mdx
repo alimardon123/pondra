@@ -146,6 +146,14 @@ again, a row each time).
 | `status` | `VARCHAR` | `running`, `ok`, `failed`, or `stopped`: its node stopped while it ran (killed, restarted, or gone from the cluster a minute), and `error` says which |
 | `notices` | `VARCHAR` | what it printed, up to 64 KB; a filling's, what it wrote: `8000000 rows, 4 files, 812345678 bytes` |
 | `error` | `VARCHAR` | why it failed, up to 64 KB |
+| `kind` | `VARCHAR` | what ran: `call` (a procedure, a DO block or a file), `task` (a task's tick), `view.fill` (a view's filling); null on rows written before it was kept |
+| `step` | `VARCHAR` | null for now: a pipeline's step |
+| `attempt` | `BIGINT` | a task's try, from 1 (`retries`); null for the rest |
+| `parent` | `VARCHAR` | a task that runs `AFTER` others: its graph's first run (that row's `id`); null for the rest |
+| `started_by` | `VARCHAR` | what started it: `asked` (a call, `EXECUTE TASK`), `tick 1733616000000` (a schedule's tick, in ms), `after task-load-…` (the runs it followed), `commit 412` (the commit a filling is as of) |
+| `place` | `VARCHAR` | null for now |
+| `why` | `VARCHAR` | null for now |
+| `peak_memory` | `BIGINT` | null for now |
 
 ```sql
 CREATE PROCEDURE report(day VARCHAR) LANGUAGE sql AS $$

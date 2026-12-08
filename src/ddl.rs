@@ -419,7 +419,7 @@ pub enum Ddl {
     ExecuteTask { name: String, params: std::collections::HashMap<String, Value> }, // EXECUTE TASK name (…): a tick claimed now (ADR-045)
     AlterTask { name: String, suspended: bool },                  // ALTER TASK name SUSPEND | RESUME
     RefreshView { name: String }, // REFRESH MATERIALIZED VIEW name: a view that runs its query again runs now, and this waits for it (M17)
-    RunLog, // the run log's table (`pondra.runs`), made when a node first has a line for it
+    RunLog, // the run log's table (`pondra.runs`), made when a node first has a line for it, or given the columns a newer build adds
     AuditLog, // the audit log's (`pondra.audit`), the same way (`audit.rs`)
     HistoryLog, // the query history's (`pondra.history`, `history.rs`)
     Users(crate::users::Change), // CREATE USER and ROLE, GRANT, REVOKE, CREATE TOKEN (ADR-035: `users.rs`)

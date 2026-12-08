@@ -462,14 +462,24 @@ pub async fn create_log(lake: &Lake) -> Result<serde_json::Value> {
             (meta.ttl, meta.tiered) = (Some(("at".into(), days * 86400)), lake.visible());
             lake.cat.commit(vec![(table_key(TABLE), json(&meta))], &[]).await?;
         }
-        Some(mut meta) if meta.columns().len() < columns().len() && columns().starts_with(&meta.to_columns()) => {
-            let more = columns()[meta.columns().len()..].to_vec();
-            meta.append_columns(more);
-            lake.cat.commit(vec![(table_key(TABLE), json(&meta))], &[]).await?;
+        Some(mut meta) => {
+            if grown(&mut meta, &columns()) {
+                lake.cat.commit(vec![(table_key(TABLE), json(&meta))], &[]).await?;
+            }
         }
-        Some(_) => {}
     }
     Ok(serde_json::json!({"table": "pondra.history"}))
+}
+
+/// A log table's entry given the columns its build adds, at the end (stored columns only grow): whether it was. One whose
+/// columns aren't a start of these (another build's) is left as it is. (`pondra.history`'s and the run log's.)
+pub(crate) fn grown(meta: &mut TableMeta, columns: &[(String, String)]) -> bool {
+    let n = meta.columns().len();
+    let grows = n < columns.len() && columns.starts_with(&meta.to_columns());
+    if grows {
+        meta.append_columns(columns[n..].to_vec());
+    }
+    grows
 }
 
 /// The note whose cost columns are kept: a read that ran here. A write, a DDL, a CALL or a DO has none (their

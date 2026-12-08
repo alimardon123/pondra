@@ -2742,7 +2742,8 @@ async fn fill_pass(app: &crate::app::App) -> Result<()> {
         // (a filling that fails is tried again after its backoff, and its error is the view's in `pondra.flows`, and
         // `ddl::settle`'s: CREATE says so instead of waiting for it; the views after it are filled meanwhile)
         let Some(turn) = turn(lake, name, identity(&v), "filling materialized view") else { continue };
-        let run = crate::runs::Run::job(app, "fill", name, &producer, serde_json::json!({"upto": upto}));
+        let run = crate::runs::Run::job(app, "fill", name, &producer, serde_json::json!({"upto": upto}),
+            crate::runs::Started { by: Some(format!("commit {upto}")), ..crate::runs::Started::of("view.fill") });
         match fill_one(lake, log, name, &v, upto, producer).await {
             // (a long one: the leader's loop goes on, and tiering, DDL and writes take the lock meanwhile. One at a time
             // per view (its turn), in a view run's slot, with no time limit: a filling takes as long as its source)
