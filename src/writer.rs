@@ -1,7 +1,8 @@
 //! The write path (design v2.1 §"The write path"; step 9, `l3/write-path-prep.md`). A door that takes rows opens a
 //! [`Writer`] on its table and gives it the rows a batch at a time. The steps and their order are kept here, not at the
 //! doors: the caller's rights first, then the columns a batch leaves out, the casts and the checks (`rules::shape`),
-//! then the log. A door reads its own wire (COPY's text, Kafka's records, Flight's and HTTP's batches) and nothing else.
+//! then the log. A door reads its own wire (COPY's text, Kafka's records, Flight's batches) and nothing else; HTTP's
+//! `/append` body, an Arrow stream or NDJSON, is read by the table's columns, so the writer reads it (`Writer::read_sent`).
 //! COPY, Kafka, Flight's DoPut and HTTP's `/append` write through it, and each load leaves its line in the audit log
 //! ([`Load`]). So do SQL's writes of rows worked out on this node: an INSERT's (`write::run_listed`), and a keyed
 //! table's INSERT, UPDATE, DELETE and one-key upsert, whose rows are shaped by one and, outside a transaction, queued by
@@ -48,6 +49,82 @@ impl From<Refused> for anyhow::Error {
 /// `_deleted`, or a COPY that names that column). `who` None is the request being served's.
 pub fn may(who: Option<&Principal>, table: &str, meta: Option<&TableMeta>, deletes: bool) -> Result<()> {
     load(meta, deletes).try_for_each(|action| crate::rights::may_via(who, action, crate::rights::Object::Table(table), crate::rights::Via::Writer))
+}
+
+/// May `who` (None: the request being served's) commit another engine's files to `table`: an Iceberg engine's commit
+/// through the REST catalog (ADR-029), whose rows go in as the engine wrote them, unread. INSERT, as a door that hands over
+/// files asks it (`Ask::Files`, `Via::Door`), so a filter on the rows its caller may insert refuses it.
+#[cfg(feature = "doors")]
+pub fn may_commit(who: Option<&Principal>, table: &str) -> Result<()> { Ask::Files.asked(who, table, None, false) }
+
+/// May `who` make `table` for its rows, or drop it to make it again (ADBC's ingest, modes create and replace): DEFINE on it
+/// (`rights::may`). A door that makes the table a load goes into asks it before it reads a row (`define_for_load`,
+/// `drop_for_load`).
+#[cfg(feature = "doors")]
+pub fn may_define(who: &Principal, table: &str) -> Result<()> { Ok(crate::rights::may(who, crate::rights::Action::Define, crate::rights::Object::Table(table))?) }
+
+/// Drops `table` as `who`, on this node (`write::on_node`), for a load that replaces it (ADBC's ingest, mode replace),
+/// once `may_define` said yes.
+#[cfg(feature = "doors")]
+pub async fn drop_for_load(app: &App, who: &Principal, table: &str) -> Result<()> {
+    let drop = crate::write::parse(&format!("DROP TABLE {}", crate::text::sql_name(table))).ok_or_else(|| crate::codes::coded("XX000", "DROP TABLE"))?;
+    crate::write::on_node(app, drop, None, who).await?;
+    Ok(())
+}
+
+/// Makes `table` for a load from the columns of its first batch (ADBC's ingest, modes create and create_append), once
+/// `may_define` said yes: each column under its name, of its Arrow type as the lake records one (`answer::type_name`:
+/// strings as Utf8, times in µs).
+#[cfg(feature = "doors")]
+pub async fn define_for_load(app: &App, table: &str, schema: &datafusion::arrow::datatypes::Schema) -> Result<()> {
+    let columns: Vec<(String, String)> = schema.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect();
+    crate::write::define(app, table, &serde_json::json!(columns).to_string()).await?;
+    Ok(())
+}
+
+/// A table's name as a row door is sent it (`/append`'s, a DoPut's, COPY FROM STDIN's), placed by its caller's search
+/// path as SQL's names are (`path::table`): an agent's `t` is its branch's. What the door opens its writer on.
+#[cfg(feature = "doors")]
+pub async fn place(lake: &crate::store::Lake, name: &str) -> Result<String> { crate::path::table(lake, name).await }
+
+/// The first seq a door's producer sends (`/append`'s, a DoPut's): batches count from 1, as the log keeps them (0 is
+/// "nothing yet", and its batch would be taken for a retry: `log::SEQ_FROM_1`). No producer (""): any. Refused 22023.
+#[cfg(feature = "doors")]
+pub fn first_seq(producer: &str, first: u64) -> Result<()> {
+    match !producer.is_empty() && first == 0 {
+        true => Err(crate::codes::coded("22023", crate::log::SEQ_FROM_1)),
+        false => Ok(()),
+    }
+}
+
+/// A door's rows taken for `who` (`work`: `/append`'s, `/insert`'s), as the audit log keeps them: one line when it ends, the
+/// INSERT it stands for (`audit::rows`, S23), through `door` into `table` as it was sent, with the words its caller was told
+/// of its error (`told`), and whether it was told that a table it holds no privilege on isn't there (`rights::noting`).
+#[cfg(feature = "doors")]
+pub async fn audited<T, E>(app: &App, who: &Principal, door: &str, table: &str, told: impl FnOnce(&E) -> String, work: impl Future<Output = Result<T, E>>) -> Result<T, E> {
+    let start = crate::clock::Instant::now();
+    let (out, unseen) = crate::rights::noting(work).await;
+    crate::audit::rows(app, who, door, table, out.as_ref().err().map(told), unseen, start.elapsed());
+    out
+}
+
+/// A table made, or its definition sent again, from its JSON (`write::TableSpec`): HTTP's `POST /tables/{name}`, which a
+/// follower's `write::define` sends its leader too, under the lock that serialises table rewrites. A hidden table is
+/// Pondra's own: a replace's staged table is made here by the node its statement runs on, a follower too
+/// (`replace::replacing_with`), under the name its job gives it (`sys::staged`), and by no other. A caller that isn't the
+/// cluster's own (`cluster` false: a user's sign-in) is refused a protected database's table (`protect::check_table`),
+/// since it may add columns to one.
+#[cfg(feature = "doors")]
+pub async fn define_table(app: &App, name: &str, body: &str, cluster: bool) -> Result<serde_json::Value> {
+    let staged = crate::sys::staged_for(name).is_some_and(|t| serde_json::from_str::<serde_json::Value>(body).ok().and_then(|s| s["made_by"].as_str().map(|job| crate::sys::staged(t, job) == name)).unwrap_or(false));
+    if crate::sys::hidden(name) && !staged {
+        anyhow::bail!("{name} is written by Pondra alone");
+    }
+    if !cluster {
+        crate::protect::check_table(&app.lake, name).await?; // (it may add columns to a project's table)
+    }
+    let _guard = app.lock.lock().await;
+    crate::write::create_table(&app.lake, name, body).await
 }
 
 /// What a load asks (`may`), in order: INSERT, then with the table's entry what its rows change (`rights::changing`).
@@ -206,6 +283,16 @@ impl Writer {
         Ok(Writer { app: app.clone(), who, table: table.to_string(), there: None, meta, rules, how, ask })
     }
 
+    /// `open`, for a row door's load (Flight's DoPut, `/append`): its rows by name (`How::Load`), and a load's rights
+    /// (`Ask::Load`: DELETE asked of a batch that marks a row `_deleted`).
+    #[cfg(feature = "doors")]
+    pub async fn open_load(app: &App, who: Option<Principal>, table: &str) -> Result<Writer, Refused> { Self::open(app, who, table, How::Load, Ask::Load { deletes: false }).await }
+
+    /// `open`, for a door that hands over a query whose rows are written as files (`/insert`, `stage`): its rows by name
+    /// (`How::Load`), and a door's INSERT (`Ask::Files`).
+    #[cfg(feature = "doors")]
+    pub async fn open_files(app: &App, who: Option<Principal>, table: &str) -> Result<Writer, Refused> { Self::open(app, who, table, How::Load, Ask::Files).await }
+
     /// The table's entry, for a door that reads its wire against it (Kafka's and JSON's rows without a key).
     pub fn meta(&self) -> &Arc<TableMeta> { &self.meta }
 
@@ -224,6 +311,42 @@ impl Writer {
     pub async fn put(&self, rows: Rows, src: Src) -> Result<Queued, Refused> {
         let shaped = self.shape(rows).await?;
         self.queue(shaped, src).await
+    }
+
+    /// A batch a door was sent (`/append`'s body), read as the table's rows: an Arrow IPC stream (`arrow`), its columns by
+    /// name, cast to the table's types (pandas, Polars and Arrow differ in string types), or NDJSON (integers round as SQL
+    /// writes them: invariant 293); and the columns it leaves out, which take their DEFAULT, or are null (as in JSON), e.g.
+    /// `_deleted`, or one added since: an Arrow batch's by its columns (`rules().left_out`), a JSON row's key by row. Rows
+    /// that can't be read as the table's are the sender's: 22P02, never the node's 500. What `put_sent` takes.
+    #[cfg(feature = "doors")]
+    pub fn read_sent(&self, body: &[u8], arrow: bool) -> Result<(datafusion::arrow::record_batch::RecordBatch, crate::rules::LeftOut)> {
+        let schema = self.rules.schema.clone(); // (rows come under SQL's names; the log keeps stored ones: ADR-022)
+        let read = || -> Result<_> {
+            Ok(if arrow {
+                let ipc = datafusion::arrow::ipc::reader::StreamReader::try_new(body, None)?;
+                let given: Vec<String> = ipc.schema().fields().iter().map(|f| f.name().clone()).collect();
+                let ipc = ipc.collect::<Result<Vec<_>, _>>()?;
+                (ipc.iter().map(|b| crate::query::conform(b, &schema)).collect::<Result<Vec<_>>>()?, Some(given))
+            } else {
+                (vec![crate::json_rows::from_json(body, &schema)?], None)
+            })
+        };
+        let (batches, given) = read().map_err(|e| crate::codes::coded("22P02", format!("the rows can't be read as {}'s: {}", self.table, crate::codes::said(&e))))?;
+        let batch = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
+        let left_out = match given {
+            Some(given) => self.rules.left_out(&given),
+            None if self.rules.fills() => crate::rules::LeftOut::PerRow(crate::rules::absent_keys(&self.meta, body)?), // (a JSON row without the key)
+            None => crate::rules::LeftOut::None,
+        };
+        Ok((batch, left_out))
+    }
+
+    /// `put`, for a batch a door was sent (Flight's DoPut, `/append`): its columns by name, those it leaves out
+    /// (`left_out`, as `rules().left_out` finds them) taking their DEFAULT, as seq `seq` of its client's producer (none:
+    /// ""), after `prev`: a door's producer, whose mark is the table's (`log::Src::door`).
+    #[cfg(feature = "doors")]
+    pub async fn put_sent(&self, batch: datafusion::arrow::record_batch::RecordBatch, left_out: crate::rules::LeftOut, producer: String, seq: u64, prev: Option<u64>) -> Result<Queued, Refused> {
+        self.put(Rows::Named(batch, left_out), Src { producer, seq, prev, door: true }).await
     }
 
     /// One batch shaped for the table. First `rules::shape`: the columns it leaves out take their DEFAULT, the rest are

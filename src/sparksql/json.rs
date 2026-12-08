@@ -471,6 +471,107 @@ impl ScalarUDFImpl for SparkSchemaOfJson {
     }
 }
 
+/// A JSON number as Spark's JSON writer writes it: a whole number as its integer (`-0` is `0`, a BIGINT-range one as is, a
+/// longer one as its digits); a number with a fraction or an exponent as Java's `Double.toString` of its value (`1.10` is
+/// `1.1`, `1e2` is `100.0`, `1E7` is `1.0E7`).
+fn json_number(n: &str) -> String {
+    if n.contains(['.', 'e', 'E']) {
+        return n.parse::<f64>().map_or_else(|_| n.to_string(), |x| java(x));
+    }
+    n.parse::<i64>().map_or_else(|_| n.to_string(), |i| i.to_string())
+}
+
+/// A JSON text without the white space outside its strings, each number in it written as `json_number` writes it; a string
+/// is as it is, escapes and all.
+fn compact(doc: &str) -> String {
+    let mut out = String::with_capacity(doc.len());
+    let mut chars = doc.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                out.push(c);
+                let mut escaped = false;
+                for d in chars.by_ref() {
+                    out.push(d);
+                    if escaped {
+                        escaped = false;
+                    } else if d == '\\' {
+                        escaped = true;
+                    } else if d == '"' {
+                        break;
+                    }
+                }
+            }
+            c if c.is_whitespace() => {}
+            '-' | '0'..='9' => {
+                let mut token = String::from(c);
+                while let Some(&d) = chars.peek() {
+                    if !(d.is_ascii_digit() || matches!(d, '+' | '-' | '.' | 'e' | 'E')) {
+                        break;
+                    }
+                    token.push(d);
+                    chars.next();
+                }
+                out.push_str(&json_number(&token));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Spark's text of a JSON value (`json_tuple`'s and `get_json_object`'s): a string unquoted, JSON's null NULL, and any other
+/// value as Spark's writer writes it (`compact`: true and false as they are, a number re-written, an object or an array
+/// compact). Text that is no JSON value of this shape is as it is.
+fn spark_text(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t == "null" {
+        return None;
+    }
+    if t.starts_with('"') {
+        return Some(serde_json::from_str::<String>(t).unwrap_or_else(|_| t.to_string()));
+    }
+    Some(compact(t))
+}
+
+/// `spark_json_text(raw)`: a JSON value's text as Spark gives it (`spark_text`), NULL for NULL. Pondra's `json_tuple` and
+/// `get_json_object` read a value with it, so a number is Spark's, not the text as written.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SparkJsonText {
+    signature: Signature,
+}
+
+impl SparkJsonText {
+    pub(super) fn new() -> Self {
+        SparkJsonText { signature: signature() }
+    }
+}
+
+impl ScalarUDFImpl for SparkJsonText {
+    fn name(&self) -> &str {
+        "spark_json_text"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [x] if text(x) => Ok(vec![DataType::Utf8]),
+            _ => plan_err!("spark_json_text(json) takes one JSON text"),
+        }
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let n = args.number_rows;
+        let array = args.args[0].to_array(n)?;
+        let raw = array.as_string::<i32>();
+        let out: StringArray = (0..n).map(|r| if raw.is_null(r) { None } else { spark_text(raw.value(r)) }).collect();
+        Ok(ColumnarValue::Array(Arc::new(out)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,5 +627,35 @@ mod tests {
         // (a map key that is a struct is its fields in brackets: to_json(map(named_struct('a', 1), named_struct('b', 2))) is {"[1]":{"b":2}})
         let key = StructArray::from(vec![(Arc::new(Field::new("a", DataType::Int32, true)), Arc::new(Int32Array::from(vec![1])) as ArrayRef)]);
         assert_eq!(key_text(&(Arc::new(key) as ArrayRef), 0).unwrap(), "[1]");
+    }
+
+    /// A value's text as Spark's JSON writer gives it (`json_tuple`, `get_json_object`): a number re-written (a fraction as
+    /// Java's double, a whole one as its integer), an object or an array compact with its numbers so, a string unquoted,
+    /// JSON's null NULL. A look-alike, a string field, is its text, and a text that is no value is as it is.
+    #[test]
+    fn a_json_value_s_text_is_as_spark_s_writer_gives_it() {
+        assert_eq!(spark_text("1.10").as_deref(), Some("1.1"));
+        assert_eq!(spark_text("1e2").as_deref(), Some("100.0"));
+        assert_eq!(spark_text("1E7").as_deref(), Some("1.0E7"));
+        assert_eq!(spark_text("-0.0").as_deref(), Some("-0.0"));
+        assert_eq!(spark_text("10").as_deref(), Some("10"));
+        assert_eq!(spark_text("-0").as_deref(), Some("0"));
+        assert_eq!(spark_text("12345678901234567890").as_deref(), Some("12345678901234567890"));
+        assert_eq!(spark_text(r#" { "a" : 1.10, "b": [1e2, "x y", true, null] } "#).as_deref(), Some(r#"{"a":1.1,"b":[100.0,"x y",true,null]}"#));
+        assert_eq!(spark_text(r#""a \"b\" c""#).as_deref(), Some(r#"a "b" c"#));
+        assert_eq!(spark_text("true").as_deref(), Some("true"));
+        assert_eq!(spark_text("null"), None);
+    }
+
+    /// `spark_json_text` of a column of values, as the door's `json_tuple` reads them: a text, NULL for NULL and for JSON's null.
+    #[tokio::test]
+    async fn spark_json_text_reads_a_value_as_spark_does() {
+        let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
+        for (sql, want) in [("SELECT spark_json_text('{\"a\":1.10}')", r#"{"a":1.1}"#), ("SELECT spark_json_text('1e2')", "100.0"), ("SELECT spark_json_text('\"x\"')", "x")] {
+            let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(), want, "{sql}");
+        }
+        let batches = ctx.sql("SELECT spark_json_text(CAST(NULL AS VARCHAR)), spark_json_text('null')").await.unwrap().collect().await.unwrap();
+        assert!(batches[0].column(0).is_null(0) && batches[0].column(1).is_null(0));
     }
 }

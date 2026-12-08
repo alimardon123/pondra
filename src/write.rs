@@ -381,6 +381,11 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
             if ttl_off {
                 m.ttl = None;
             }
+            if (rettl || ttl_off || republish) && crate::tier::upsert(&m) {
+                // (a keyed table with a ttl, or published, keeps no past, and one whose ttl or publishing goes keeps one from
+                // its next round on, `tier::keeps_past`: until then, its merges would let versions go unkept)
+                m.past_from = None;
+            }
             if order_off {
                 m.order = None;
             }
@@ -660,10 +665,8 @@ pub fn cluster_names(e: &ast::Expr) -> Vec<String> {
     }
 }
 
-/// A name in SQL, each part quoted as it is: `"t"`, `"schema"."t"`, `"lake"."schema"."t"`.
-pub fn sql_name(name: &str) -> String {
-    name.split('.').map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(".")
-}
+/// A name in SQL, each part quoted as it is (`text::sql_name`: a name's text is text's, where a door names one too).
+pub use crate::text::sql_name;
 
 /// `d`, or with IF NOT EXISTS nothing when a `kind` of that name is there (`Ddl::Unless`).
 pub fn unless(if_not_exists: bool, name: &str, kind: &str, d: crate::ddl::Ddl) -> crate::ddl::Ddl {
@@ -2387,7 +2390,7 @@ pub async fn seen_here(app: &crate::app::App) {
         return; // (a joined page's member: its node keeps the records, and answers its writes once its own view holds them)
     }
     let leader = &app.members.leader().addr;
-    let ask = |path: &'static str| async move { crate::dial::call(&app.lake.node, leader, crate::dial::Call::get(path).timeout(std::time::Duration::from_secs(2))).await };
+    let ask = |path: &'static str| async move { crate::calls::call(&app.lake.node, leader, crate::calls::Call::get(path).timeout(std::time::Duration::from_secs(2))).await };
     let cap = std::time::Duration::from_secs(5);
     let Ok(r) = ask("/cluster/committed").await else { return };
     match r.status {
@@ -2746,7 +2749,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
         let target = other.clone().unwrap_or_else(|| lake.arc());
         let (sql, sent) = crate::change::for_leader(lake, &target, &stmt.table(), &local, &sql, files, &by.scope).await?;
         let Some(o) = other else {
-            crate::dial::signed(lake).await; // (the nodes' key, before a user's change goes to the leader)
+            crate::users::node_key_in_hand(lake).await; // (the nodes' key, before a user's change goes to the leader)
             return post_as(&lake.node, &app.members.leader().addr, &Request::Change(sql, job, sent), crate::auth::as_user()).await;
         };
         let out = deliver(&o.url, Some(Request::Change(sql, job.clone(), sent)), &job, false, &lake.node).await?;
@@ -2951,9 +2954,9 @@ async fn stage_insert(app: &crate::app::App, table: &str, names: &[String], quer
         Ok((None, name)) => crate::log::placed_for(&name),
         _ => None,
     };
-    let call = crate::dial::Call::json(format!("/insert/{}?job={stage}&staged=1", percent_encoding::utf8_percent_encode(table, percent_encoding::NON_ALPHANUMERIC)), &j!({"columns": names, "files": files, "placed": placed}))?;
+    let call = crate::calls::Call::json(format!("/insert/{}?job={stage}&staged=1", percent_encoding::utf8_percent_encode(table, percent_encoding::NON_ALPHANUMERIC)), &j!({"columns": names, "files": files, "placed": placed}))?;
     // (the page's own dial, with its own sign-in: a node's carries the nodes' key)
-    let reply = crate::dial::Dial::call(&crate::dial::Joined { node: joined.node(), auth: joined.auth() }, &app.lake.node, joined.node(), call).await?;
+    let reply = crate::calls::joined(joined.node(), joined.auth()).call(&app.lake.node, joined.node(), call).await?;
     if reply.ok() {
         return reply.json().await;
     }
@@ -3010,7 +3013,7 @@ async fn stage_put(lake: &Lake, dir: &str, w: Box<dyn TableWriter>, next: &std::
     let create = || object_store::PutOptions { mode: object_store::PutMode::Create, ..Default::default() };
     for _ in 1..STAGE_TRIES {
         match lake.store.put_opts(&at, bytes.clone().into(), create()).await {
-            Err(object_store::Error::Generic { source, .. }) if source.downcast_ref::<crate::store_wire::Busy>().is_some() => {
+            Err(object_store::Error::Generic { source, .. }) if source.downcast_ref::<crate::calls::Busy>().is_some() => {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await; // (the node's busy answer asks for a second: `served::busy`)
             }
             done => return done.map(|_| ()).map_err(|e| staged_refusal(e.into())),
@@ -3361,14 +3364,14 @@ pub(crate) fn already_breaking(constraint: &str, table: &str, n: u64) -> String 
 
 /// One request of a statement, sent as `by_inbox` describes: to the lake it writes (an attached lake's leader, if the name is
 /// one), under the statement's own part of the job (`statement_job`), so a retry of it is answered as a duplicate. The node key
-/// set is the target lake's (each lake has its own), before its leader is called (`dial::signed`: a key set already is kept).
+/// set is the target lake's (each lake has its own), before its leader is called (`users::node_key_in_hand`: a key set already is kept).
 /// Once the leader has answered, the statement after it reads what it wrote: this view waits for the request's mark, as
 /// `run_listed`'s attached-lake path does, since this guest has no view that follows the leader.
 async fn through_bucket_one(lake: &Arc<Lake>, stmt: Stmt, statement_job: &str, files: bool, scope: &crate::rights::Scope) -> Result<Value> {
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
     let named = other.is_some().then(|| crate::auth::catalog_name(&stmt.table())); // (another database's, as its grants here name it)
     let (stmt, target) = (stmt.on(table.clone()), other.unwrap_or_else(|| lake.clone())); // (a write to an attached lake goes to its leader)
-    crate::dial::signed(&target).await;
+    crate::users::node_key_in_hand(&target).await;
     let Some(req) = prepare(lake, &target, &table, named.as_deref(), &stmt, statement_job, files, scope).await? else {
         return Ok(j!({"duplicate": true})); // (a retry: the write it asks is recorded already)
     };
@@ -3442,7 +3445,7 @@ async fn deliver(dir: &str, mut req: Option<Request>, job: &str, one_off: bool, 
                 let direct = !crate::env::is_set("PONDRA_NO_DIRECT") && BUCKET.try_with(|_| ()).is_err();
                 match if direct { Some(post(node, &t.addr, r).await) } else { None } {
                     Some(Ok(v)) => return summary(matches!(r, Request::Flush(_)), v),
-                    Some(Err(e)) if !crate::dial::unreached(node, &e) => return Err(e),
+                    Some(Err(e)) if !crate::calls::unreached(node, &e) => return Err(e),
                     _ => {} // this machine can't reach the leader: through the bucket
                 }
                 if let Some(v) = crate::inbox::send(&store, r, None, Some(&t), Some(node.at(dir))).await? {
@@ -3604,14 +3607,14 @@ async fn across(dir: &str, r: &crate::reaches::Reach, req: Option<Request>, node
         None => {
             let store = open_store(dir, Some(&node.reaches))?.1; // (with its read-only key: `r`, the node's for it)
             match latest(&store).await? {
-                Some(t) if !t.addr.is_empty() && alive(&store, &t, Some(node.at(dir))).await => crate::dial::url(node, &t.addr),
+                Some(t) if !t.addr.is_empty() && alive(&store, &t, Some(node.at(dir))).await => crate::calls::url(node, &t.addr),
                 _ => bail!("nobody leads {dir}"),
             }
         }
     };
     let (path, body) = req.http()?;
-    let call = crate::dial::Call::post(path, body).as_json().bearer(token);
-    let res = crate::dial::call(node, &at, call).await
+    let call = crate::calls::Call::post(path, body).as_json().bearer(token);
+    let res = crate::calls::call(node, &at, call).await
         .with_context(|| format!("{dir}'s leader doesn't answer at {at}: a branch is pinned while its base's server is up"))?;
     if !res.ok() {
         bail!("{dir}'s leader at {at}: {}", res.text().await?);
@@ -3625,14 +3628,14 @@ pub async fn post(node: &NodeState, addr: &str, r: &Request) -> Result<Value> { 
 /// (`auth::AS_USER`). Never to another lake's: it has users of its own.
 async fn post_as(node: &NodeState, addr: &str, r: &Request, user: Option<String>) -> Result<Value> {
     let (path, body) = r.http()?;
-    let mut call = crate::dial::Call::post(path.clone(), body).as_json();
+    let mut call = crate::calls::Call::post(path.clone(), body).as_json();
     if let Ok(k) = BEARER.try_with(|k| k.clone()) {
         call = call.bearer(k); // (a branch's key, sent as this request's own Authorization)
     }
     if let Some(user) = user {
         call = call.as_user(user);
     }
-    let res = crate::dial::call(node, addr, call).await?;
+    let res = crate::calls::call(node, addr, call).await?;
     if res.status == 401 {
         bail!("the leader at {addr} asks for a sign-in: set PONDRA_TOKEN to one of the lake's tokens ({})", res.text().await?);
     }

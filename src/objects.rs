@@ -1078,6 +1078,20 @@ pub async fn own_comment(lake: &Lake) -> Result<Option<String>> {
     lake.cat.get::<String>(&format!("cm/database/{}", crate::naming::lake_name(lake))).await
 }
 
+/// What COMMENT ON says of each object of `family` in `lake` (`comment_key`'s `cm/{family}/{name}`), by the object's name:
+/// MCP's procedure tools describe their procedures with theirs (`routine`).
+#[cfg(feature = "doors")]
+pub async fn comments(lake: &Lake, family: &str) -> Result<HashMap<String, String>> {
+    let (from, to) = (format!("cm/{family}/"), format!("cm/{family}0"));
+    Ok(lake.cat.scan::<String>(&from, &to).await?.into_iter().map(|(k, v)| (k[from.len()..].to_string(), v)).collect())
+}
+
+/// Table `name`'s entry as the catalog holds it now, parsed (`Catalog::meta`), or None: read at once, as a request reads
+/// one (`Lake::table_meta_if` waits for a follower to catch up first). The Delta Sharing door reads a shared table's, and
+/// Flight a table's it streams, describes or ingests into.
+#[cfg(feature = "doors")]
+pub async fn table_entry(lake: &Lake, name: &str) -> Result<Option<Arc<TableMeta>>> { lake.cat.meta(&table_key(name)).await }
+
 /// A (stored) view's columns as its query names them now, or None for no such view, planned for `scope` (the statement's
 /// asker). (Boxed: planning
 /// it expands SQL, which may show a SHOW CREATE, which comes back here.)

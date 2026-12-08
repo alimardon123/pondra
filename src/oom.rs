@@ -50,6 +50,8 @@ struct Stops {
     /// The last stop, or the last look that found a stopped request still winding down: the watch purges for [`SETTLE`]
     /// after it.
     wound: Option<Instant>,
+    /// When the watch last handed freed pages back (`purge`): at most every [`PURGE_EVERY`] while a stop settles.
+    purged: Option<Instant>,
 }
 
 impl Stops {
@@ -70,7 +72,18 @@ impl Stops {
         }
         self.wound.is_some_and(|at| now.duration_since(at) < SETTLE)
     }
+
+    /// Does a look now that wants freed pages handed back (a stop holding or settling) hand them back: [`PURGE_EVERY`]
+    /// after the last time, or at once when it may stop a query (`stopping`), which it stops by what the process holds.
+    fn purge_due(&self, stopping: bool, now: Instant) -> bool {
+        stopping || self.purged.is_none_or(|at| now.duration_since(at) >= PURGE_EVERY)
+    }
 }
+
+/// While a stop settles, the watch hands freed pages back at most this often (`Stops::purge_due`), though it looks
+/// every 5 ms near the line: each purge hands back what the stopped query let go, and a query running then (the stopped
+/// one's frugal try) would fault its own freed pages in again.
+const PURGE_EVERY: Duration = Duration::from_millis(20);
 
 /// How long a request must have run to be stopped: one that has only just started did not grow the
 /// memory the watch sees, and its own cost is still arriving. (A second let `array_agg` of 30M values
@@ -78,8 +91,7 @@ impl Stops {
 const FIRST: Duration = Duration::from_millis(200);
 
 /// How fast the watch takes a query to grow, at most: it looks again before memory growing at this
-/// rate could pass the line, every 5 ms near it (20 ms while a stop it made settles) and every second at most far
-/// below it.
+/// rate could pass the line, every 5 ms near it and every second at most far below it.
 const RATE: f64 = 8.0 * (1u64 << 30) as f64;
 
 /// The process's memory watch (redesign step 2): one a process, as the memory it reads is and the line it holds the
@@ -263,7 +275,6 @@ fn watch() {
         let mut stops = Stops::default();
         let mut said = false; // the line for this stretch over the line, said once
         loop {
-            let mut settling = false; // (a stop this watch made still holds, or its request is still ending)
             let resident = crate::machine::process().resident().unwrap_or(0);
             WATCH.seen.store(resident, Relaxed); // (what the OS says: `noted` and `pick` compare it)
             for ledger in crate::store::ledgers() {
@@ -288,11 +299,12 @@ fn watch() {
                 // (a request stopped and not gone yet is still letting its memory go: no other is stopped for that memory)
                 let winding = crate::panics::stopping();
                 let after = stops.settling(winding, now); // (winding, or just stopped or done)
-                if pending(stops.last, felt, line, now) || after {
+                if (pending(stops.last, felt, line, now) || after) && stops.purge_due(due(stops.last, felt, line, now), now) {
                     // A stopped query's memory goes back to the allocator as its tasks drop, and from there to the system
                     // over ten seconds: handed back now, the node is under its line again before the next query comes
                     // (stopped median, then string_agg at once: killed with the stop's memory still resident, B50 10-31).
                     purge();
+                    stops.purged = Some(now);
                     felt = crate::machine::process().resident().unwrap_or(felt);
                     WATCH.seen.store(felt, Relaxed);
                     crate::panics::note(felt);
@@ -315,7 +327,6 @@ fn watch() {
                         eprintln!("the node holds {} MB, past its line {} MB, and no query grew it", mb(felt), mb(line));
                     }
                 }
-                settling = after || stops.last.is_some();
             }
             // The wait: as often as the trim and the stop need while a request runs (a plain sleep, since a wake on every
             // request would look on every statement); otherwise until a request starts, a lake opens, the hot columns
@@ -324,7 +335,7 @@ fn watch() {
             // catalog's blocks are never empty, and keep what they hold: counted, an idle node looked every 2 s.)
             match line {
                 // (and for SETTLE after a stopped request leaves, though none runs: its last frees are purged)
-                Some(line) if crate::panics::running() || stops.wound.is_some_and(|at| at.elapsed() < SETTLE) => tokio::time::sleep(every(felt, trim, line, settling)).await,
+                Some(line) if crate::panics::running() || stops.wound.is_some_and(|at| at.elapsed() < SETTLE) => tokio::time::sleep(every(felt, trim, line)).await,
                 _ => {
                     let timer = if crate::store::ledgers().iter().any(|l| l.givable()) { Duration::from_secs(2) } else { Duration::from_secs(30) };
                     WATCH.idle.store(true, Relaxed);
@@ -343,10 +354,11 @@ fn watch() {
 /// half the line, a query that grew from there in that second passed a 1 GB line by 0.75 GB before the watch saw it.)
 /// No sooner than 5 ms: near the line a GROUP BY's `array_agg` grows the node 1-6 GB/s, and at 20 ms at least the watch
 /// stopped one up to 17 MB past a 1 GB line (its peak 1,031-1,041 MB, harness `hot`), at 5 ms 3 MB (1,029-1,033 MB:
-/// `logs/round36/memory-line-check.json`). While a stop it made settles (`settling`), 20 ms: the stop's memory is going,
-/// and each look then hands freed pages back (`purge`).
-fn every(resident: usize, trim: usize, line: usize, settling: bool) -> Duration {
-    let soonest = Duration::from_millis(if settling { 20 } else { 5 });
+/// `logs/round36/memory-line-check.json`). While a stop it made settles too: it looked every 20 ms then, and a stopped
+/// query's frugal try, growing 5.5 GB/s, passed the line by 86 MB before the next look (harness `hot` on CI, 12-07 and
+/// 12-08); the purges of a settling stop are what wait 20 ms (`PURGE_EVERY`).
+fn every(resident: usize, trim: usize, line: usize) -> Duration {
+    let soonest = Duration::from_millis(5);
     let until = |mark: usize| mark.saturating_sub(resident) as f64 / RATE;
     let secs = match resident < trim {
         true => until(line).min(until(trim).max(until(line) / 2.0)),
@@ -366,73 +378,27 @@ fn pending(last_stop: Option<Instant>, resident: usize, line: usize, now: Instan
     resident >= line && last_stop.is_some_and(|at| now.duration_since(at) < HOLD)
 }
 
-// The request's memory. Each thread of jemalloc keeps two counters, the bytes it has allocated and the
-// bytes it has freed (`thread.allocatedp`, `thread.deallocatedp`: no stats build needed). A poll of a future
-// runs on one thread, so the difference of the two counters across the poll is what that poll did, and a
-// request charged each poll's difference is charged its own memory, less what it gave back. jemalloc
-// is the node's allocator on Linux with glibc (`main.rs`); a program with another allocator, and every
-// other OS, has no counters: `thread_net` is then 0, and every request counts 0, so `pick` goes by age.
-#[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))]
-mod counters {
-    use std::cell::Cell;
-
-    thread_local! {
-        // This thread's two counters' addresses, read on its first poll (null where jemalloc has none).
-        static POINTERS: Cell<Option<(*const u64, *const u64)>> = const { Cell::new(None) };
-    }
-
-    // The address jemalloc keeps for the counter `name` (null where it keeps none).
-    fn address(name: &std::ffi::CStr) -> *const u64 {
-        crate::jemalloc::read(name).unwrap_or(std::ptr::null())
-    }
-
-    pub fn net() -> i64 {
-        let (allocated, freed) = POINTERS.with(|c| match c.get() {
-            Some(p) => p,
-            None => {
-                let p = (address(c"thread.allocatedp"), address(c"thread.deallocatedp"));
-                c.set(Some(p));
-                p
-            }
-        });
-        if allocated.is_null() || freed.is_null() {
-            return 0;
-        }
-        // SAFETY: both are this thread's own counters, which jemalloc keeps for the thread's life.
-        unsafe { (*allocated as i64).wrapping_sub(*freed as i64) }
-    }
-
-    // Every arena's free pages go back to the OS (4096 is `MALLCTL_ARENAS_ALL`); the command takes no value, and a
-    // failed purge leaves the pages where they were, so its return code is ignored.
-    pub fn purge() {
-        crate::jemalloc::write(c"arena.4096.purge", ());
-    }
-}
-
-/// Bytes this thread has allocated less the bytes it has freed (see above); 0 where there are no counters.
-#[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))]
+// The request's memory. The allocator counts, for each thread, the bytes it has allocated less the bytes it has freed
+// (`machine::Allocator`: jemalloc's thread counters). A poll of a future runs on one thread, so the difference of that
+// count across the poll is what that poll did, and a request charged each poll's difference is charged its own memory,
+// less what it gave back. jemalloc is the node's allocator on Linux with glibc (`main.rs`); a program with another
+// allocator, and every other OS, has no counters: `thread_net` is then 0, and every request counts 0, so `pick` goes by
+// age.
 fn thread_net() -> i64 {
-    counters::net()
-}
-
-/// Bytes this thread has allocated less the bytes it has freed; 0 where there are no counters.
-#[cfg(not(all(feature = "doors", target_os = "linux", target_env = "gnu")))]
-fn thread_net() -> i64 {
-    0
+    // (the allocator's counter, looked up once: this runs twice a poll)
+    static NET: std::sync::OnceLock<Option<fn() -> i64>> = std::sync::OnceLock::new();
+    NET.get_or_init(|| crate::machine::allocator().thread_net).map_or(0, |net| net())
 }
 
 /// Hands the allocator's free pages back to the OS now. jemalloc keeps freed pages about ten seconds (`main.rs`):
 /// purged, resident memory read after this says what the process holds, and the watch goes by that. Where jemalloc
 /// isn't the allocator (another OS, or a program embedding the library), there is nothing to purge, and a big free
 /// goes back at once.
-#[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))]
 fn purge() {
-    counters::purge()
+    if let Some(purge) = crate::machine::allocator().purge {
+        purge();
+    }
 }
-
-// (no jemalloc to purge here: see the version above)
-#[cfg(not(all(feature = "doors", target_os = "linux", target_env = "gnu")))]
-fn purge() {}
 
 // The tests run on jemalloc too, as the node does, so the meter has counters to read there.
 #[cfg(all(test, feature = "doors", target_os = "linux", target_env = "gnu"))]
@@ -647,14 +613,13 @@ mod tests {
     #[test]
     fn the_watch_looks_sooner_the_nearer_the_line() {
         let trim = of_line(LINE);
-        assert_eq!(every(0, of_line(64 << 30), 64 << 30, false), Duration::from_secs(1), "far below a big line: a look a second");
-        assert_eq!(every(LINE - (1 << 20), trim, LINE, false), Duration::from_millis(5), "near it: every 5 ms");
-        assert_eq!(every(2 * LINE, trim, LINE, false), Duration::from_millis(5), "past it too");
-        assert_eq!(every(2 * LINE, trim, LINE, true), Duration::from_millis(20), "past it, a stop settling: every 20 ms");
-        let half = every(LINE / 2, trim, LINE, false);
+        assert_eq!(every(0, of_line(64 << 30), 64 << 30), Duration::from_secs(1), "far below a big line: a look a second");
+        assert_eq!(every(LINE - (1 << 20), trim, LINE), Duration::from_millis(5), "near it: every 5 ms, a stop settling or not");
+        assert_eq!(every(2 * LINE, trim, LINE), Duration::from_millis(5), "past it too");
+        let half = every(LINE / 2, trim, LINE);
         assert!(half > Duration::from_millis(20) && half < Duration::from_millis(35), "half a 1 GB line: before 8 GB/s could pass its trim line ({half:?})");
         // Just under the trim line, where a full cache holds the node: half the time to the line, not 5 ms (11-03 audit L12).
-        let parked = every(trim - (1 << 20), trim, LINE, false);
+        let parked = every(trim - (1 << 20), trim, LINE);
         let to_line = (LINE - trim + (1 << 20)) as f64 / RATE;
         assert!(parked >= Duration::from_secs_f64(to_line / 2.0 - 1e-6) && parked < Duration::from_secs_f64(to_line), "{parked:?}");
         assert!(parked > Duration::from_millis(15), "a 1 GB line's trim line is 300 MB under it: ~18 ms ({parked:?})");
@@ -752,6 +717,23 @@ mod tests {
         assert!(stops.settling(true, stop + Duration::from_millis(1_500)), "a stopped request still winding down");
         assert!(stops.settling(false, stop + Duration::from_millis(2_400)), "a second after it was last seen winding down");
         assert!(!stops.settling(false, stop + Duration::from_millis(2_600)));
+    }
+
+    /// While a stop settles, the watch looks every 5 ms near the line but hands freed pages back every 20 ms, and at once
+    /// where its look may stop a query. (It looked every 20 ms then: a stopped query's frugal try, growing 5.5 GB/s, passed
+    /// a 1 GB line by 86 MB before the next look, harness `hot` on CI, 12-07 and 12-08.)
+    #[test]
+    fn a_settling_stop_spaces_its_purges_not_its_looks() {
+        let stop = at(100);
+        let mut stops = Stops::default();
+        stops.stopped(stop);
+        let ms = |n: u64| stop + Duration::from_millis(n);
+        assert!(stops.purge_due(false, ms(5)), "the first purge after the stop");
+        stops.purged = Some(ms(5));
+        assert!(!stops.purge_due(false, ms(10)) && !stops.purge_due(false, ms(20)), "the next looks don't purge");
+        assert!(stops.purge_due(true, ms(10)), "but a look that may stop a query purges first");
+        assert!(stops.purge_due(false, ms(25)), "20 ms on, the next purge");
+        assert!(stops.settling(false, ms(25)) && every(LINE - MB, of_line(LINE), LINE) == Duration::from_millis(5), "and it looks every 5 ms meanwhile");
     }
 
     #[test]

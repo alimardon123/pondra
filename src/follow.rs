@@ -18,7 +18,8 @@ pub enum Kind {
 
 /// May `who` (None: the request being served's) follow `table`: its rows come whole, so it needs SELECT on every column and
 /// every row of it (`Action::SelectAll`, as a filter on a grant's rows can't be kept on a stream of whole rows). One rule for
-/// every door that hands a table's rows on (`/watch`, Flight's table stream and its schema, MCP's `changes`), asked before
+/// every door that hands a table's rows on (`/watch`, Flight's table stream and its schema, MCP's `changes`) or its files
+/// whole (Iceberg REST's load, HEAD and scan planning: an engine reads them all), asked before
 /// anything is read, so a table it may not read isn't told apart from one that isn't there.
 pub fn may(who: Option<&crate::auth::Principal>, table: &str) -> anyhow::Result<()> {
     crate::rights::may_via(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(table), crate::rights::Via::Door)
@@ -285,6 +286,31 @@ pub async fn some(lake: &Lake, table: &str, after: Option<u64>, kind: Kind, abou
         (at, step) = (upto, step * 2);
     }
     Ok((got, at))
+}
+
+/// `some`, of a table as a door's caller names it (MCP's `changes`): this lake's, or an attached lake's as `lake.table`
+/// (the last attached lake whose name and a dot start it), once `who` may follow it (`may`, before anything is read) and,
+/// on an attached lake that signs in on its own, has signed in there (`signin::across`, as queries do). A name that is no
+/// table there is 42P01.
+#[cfg(feature = "doors")]
+pub async fn some_named(app: &crate::app::App, who: &crate::auth::Principal, table: &str, after: Option<u64>, kind: Kind, about: usize) -> anyhow::Result<(Vec<RecordBatch>, u64)> {
+    let found = lakes(app).into_iter().rev().find_map(|(p, l)| Some((table.strip_prefix(p.as_str())?.to_string(), p, l)));
+    let (name, prefix, lake) = found.ok_or_else(|| crate::codes::coded("42P01", format!("no table {table}")))?;
+    may(Some(who), table)?; // (a user's: every column of the rows, as `/watch` and Kafka need, before anything is read)
+    if !prefix.is_empty() {
+        crate::signin::across(&app.lake, &lake, prefix.trim_end_matches('.'), &who.scope).await?; // (an attached lake that signs in on its own: its own sign-in, as queries use)
+    }
+    if lake.cat.meta(&crate::store::table_key(&name)).await?.is_none() {
+        return Err(crate::codes::coded("42P01", format!("no table {table}")));
+    }
+    some(&lake, &name, after, kind, about).await
+}
+
+/// This lake and the attached ones, with the prefix their tables go by (`some_named`).
+#[cfg(feature = "doors")]
+fn lakes(app: &crate::app::App) -> Vec<(String, Arc<Lake>)> {
+    let attached = app.lake.attached.read().unwrap().iter().map(|(n, l)| (format!("{n}."), l.clone())).collect::<Vec<_>>();
+    [(String::new(), app.lake.clone())].into_iter().chain(attached).collect()
 }
 
 #[cfg(test)]

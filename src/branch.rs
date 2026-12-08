@@ -538,7 +538,7 @@ pub async fn door(lake: &Lake, d: &mut Ddl, asker: &crate::auth::Principal) -> R
     if let Ddl::CreateDatabase { name, .. } | Ddl::Attach { name, .. } | Ddl::AttachAt { name, .. } | Ddl::AttachOutside { name, .. } | Ddl::RestoreDatabase { name, .. } | Ddl::CreateSchema { name, .. } = &*d {
         crate::agent::reserved(lake, name).await?; // (an agent branch's name is the node's to make)
     }
-    places(d)?;
+    places(lake, d, &asker.scope).await?;
     match asker.scope.whole() {
         true => may(lake, d, &asker.scope).await?,
         false => user_door(lake, d, asker).await?,
@@ -548,8 +548,9 @@ pub async fn door(lake: &Lake, d: &mut Ddl, asker: &crate::auth::Principal) -> R
 }
 
 /// A node's lake (`pondra://host:port`) is opened with this node's admin token, so ATTACH and CREATE DATABASE name one only
-/// for the node's owner (`ext::owners_only`). A folder's and a bucket's are not decided here.
-fn places(d: &Ddl) -> Result<()> {
+/// for the node's owner (`ext::owners_only`); in a database made by CLONE, a bucket only with a secret of its own keys
+/// (`ext::not_lent`). A folder is not decided here.
+async fn places(lake: &Lake, d: &Ddl, scope: &crate::rights::Scope) -> Result<()> {
     let dir = match d {
         Ddl::Attach { dir, .. } | Ddl::CreateDatabase { dir: Some(dir), .. } => dir,
         _ => return Ok(()),
@@ -557,7 +558,8 @@ fn places(d: &Ddl) -> Result<()> {
     if matches!(crate::store::place(dir), Ok(crate::store::Place::Served)) {
         crate::ext::owners_only(dir, format!("ATTACH/CREATE DATABASE … '{dir}': a node's lake (pondra://) is opened with this node's admin token, so only the node's owner names it (the shell, `pondra sql`, connect())"))?;
     }
-    Ok(())
+    let covered = crate::ext::covering(&crate::ext::list(lake).await?, dir, scope).is_some();
+    crate::ext::not_lent(lake, dir, covered).await
 }
 
 /// A user who isn't a superuser: its grants decide a branch or a drop (`rights::may_run` lets nothing

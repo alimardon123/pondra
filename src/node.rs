@@ -345,9 +345,9 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
         (true, Some(own)) => {
             // (the members are asked with the nodes' key: one that just restarted holds an
             // unsigned call until it has caught up, and it catches up from this leader)
-            if crate::dial::node_key(&lake.node).is_none() {
+            if crate::calls::node_key(&lake.node).is_none() {
                 if let Some(k) = users::node_key_made(&lake).await {
-                    crate::dial::set_node_key(&lake.node, k);
+                    crate::calls::set_node_key(&lake.node, k);
                 }
             }
             Some(replica::recover(&lake, &addr, term, Some(own)).await)
@@ -502,7 +502,7 @@ pub fn keep(app: &crate::app::App, s: &Start) {
             for _ in 0..600 {
                 match users::node_key(&l).await {
                     Ok(k) => {
-                        crate::dial::set_node_key(&node, k); // (nodes call each other with it when no admin token is set: cluster::http)
+                        crate::calls::set_node_key(&node, k); // (nodes call each other with it when no admin token is set: cluster::http)
                         // (and a new one when a leader seals keys that were in the clear: `users::seal_keys`)
                         tokio::pin!(closing);
                         loop {
@@ -510,8 +510,8 @@ pub fn keep(app: &crate::app::App, s: &Start) {
                                 () = &mut closing => return,
                                 () = tokio::time::sleep(users::NODE_KEY_LOOK) => {}
                             }
-                            if let Some(k) = users::sealed_node_key(&l).await.filter(|k| crate::dial::node_key(&node).as_deref() != Some(k)) {
-                                crate::dial::set_node_key(&node, k);
+                            if let Some(k) = users::sealed_node_key(&l).await.filter(|k| crate::calls::node_key(&node).as_deref() != Some(k)) {
+                                crate::calls::set_node_key(&node, k);
                                 eprintln!("this node took the lake's new keys from the bucket");
                             }
                         }
@@ -807,11 +807,11 @@ pub async fn open_joined(node: &str, auth: &str, store: crate::store::Store, lif
             let (from, auth) = (app.lake.node.clone(), auth.to_string()); // (the join's sign-in alone, no token of ours: `dial::Joined`)
             let ended = Arc::new(AtomicBool::new(false)); // (the sign-in ended: neither loop asks again)
             let (said, refreshed) = (ended.clone(), ended.clone());
-            let open = move || -> futures::future::BoxFuture<'static, Result<crate::dial::Reply, crate::members::Open>> {
+            let open = move || -> futures::future::BoxFuture<'static, Result<crate::calls::Reply, crate::members::Open>> {
                 let (from, node, auth, said) = (from.clone(), node.clone(), auth.clone(), said.clone());
                 Box::pin(async move {
-                    let page = crate::dial::Joined { node: &node, auth: &auth };
-                    match crate::dial::Dial::call(&page, &from, &node, crate::dial::Call::get("/cluster/log")).await {
+                    let page = crate::calls::joined(&node, &auth);
+                    match crate::calls::Dial::call(&*page, &from, &node, crate::calls::Call::get("/cluster/log")).await {
                         Ok(r) if r.ok() => Ok(r),
                         // (the sign-in ended: the stream is not followed again)
                         Ok(r) if matches!(r.status, 401 | 403) => {
@@ -4056,6 +4056,128 @@ mod tests {
             crate::statement::run_rows(&app, req, crate::statement::How::NONE, who).await.unwrap_or_else(|e| panic!("RESTORE: {e:#}"));
             assert_eq!(rows("SELECT id, v FROM k ORDER BY id".into()).await, want, "restored to version {at}");
             assert_eq!(rows(format!("SELECT id, v FROM k AT (VERSION => {last}) ORDER BY id")).await, model, "and its past before the restore stays");
+        })
+        .await
+    }
+
+    /// G1: a keyed table keeping its past merges outside the lake's lock as every table does (`tier::maintain`, R1b), its
+    /// history with it. Read as of any version before the merge, it answers the same once the merge is swapped in beside a
+    /// fold that landed meanwhile (the versions the merge let go are in its history); a merge whose files changed meanwhile
+    /// (a compaction under the lock, as CHECKPOINT's) is let go, its files and its history deleted, the table as that left
+    /// it. (Run under the lock, the merge would wait for the commit holding it here, and never run.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_keyed_tables_merge_beside_the_writes_keeps_its_past() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        use futures::TryStreamExt;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::auth::as_node(async {
+            let url = format!("memory://keyed-beside-{}", uuid::Uuid::new_v4().simple());
+            let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = super::start_app(lake.clone(), alone, None, &super::Start::default()).await.unwrap();
+            let (node, me) = (crate::auth::Principal::node(), app.members.me().to_string());
+            crate::write::create_table(&lake, "k", r#"{"columns": [["id", "Int64"], ["v", "Int64"], ["_deleted", "Boolean"]], "key": ["id"]}"#).await.unwrap();
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move {
+                    crate::write::on_node(app, crate::write::parse(&sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            let rows = |at: u64| {
+                let (app, scope) = (&app, node.scope.clone());
+                async move {
+                    let sql = format!("SELECT id, v FROM k AT (VERSION => {at}) ORDER BY id");
+                    let b = app.query_front(&crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap(), &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    b.iter().flat_map(|b| (0..b.num_rows()).map(|i| (b.column(0).as_primitive::<Int64Type>().value(i), b.column(1).as_primitive::<Int64Type>().value(i))).collect::<Vec<_>>()).collect::<BTreeMap<i64, i64>>()
+                }
+            };
+            let entry = || async { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap() };
+            // (the table's files its entry doesn't name: a file, its deletes, its history or garbage)
+            let unnamed = || async {
+                let m = entry().await;
+                let named: std::collections::HashSet<&String> = m.files.iter().chain(&m.versions).flat_map(|f| std::iter::once(&f.path).chain(f.delete_files())).chain(m.garbage.iter().chain(&m.garbage_deletes).map(|(p, _)| p)).collect();
+                let all: Vec<String> = lake.store.list(Some(&object_store::path::Path::from(format!("data/{}", m.folder("k"))))).map_ok(|o| o.location.to_string()).try_collect().await.unwrap();
+                all.into_iter().filter(|p| p.ends_with(".parquet") && !named.contains(p)).collect::<Vec<_>>()
+            };
+            let merged = || lake.node.pacer.times().iter().filter(|(k, _, _)| matches!(*k, "squash" | "compact")).map(|t| t.1).sum::<f64>();
+            let counts = || { let m = &lake.node.metrics; [&m.merges_swapped, &m.merges_let_go, &m.merges_under_lock].map(|c| c.load(Relaxed)) };
+            let (mut model, mut seen) = (BTreeMap::from([(1, 10), (2, 20), (3, 30)]), vec![]);
+            run("INSERT INTO k (id, v) VALUES (1, 10), (2, 20), (3, 30)".into()).await;
+            app.tier_all(0).await.unwrap(); // (its first round: its past is kept from here on)
+            seen.push((lake.visible(), model.clone()));
+            for let_go in [false, true] {
+                // (eight rounds' folds, their merge held back by the pacer's rest; a key changed twice in a round leaves a
+                // version in its history at once)
+                lake.node.pacer.hold(std::time::Duration::from_secs(600));
+                for round in 0..8i64 {
+                    let (id, v) = (1 + round % 3, 100 * i64::from(let_go) + round);
+                    for v in if round == 0 { vec![v + 50, v] } else { vec![v] } {
+                        run(format!("UPDATE k SET v = {v} WHERE id = {id}")).await;
+                        model.insert(id, v);
+                        seen.push((lake.visible(), model.clone()));
+                    }
+                    app.tier_all(0).await.unwrap();
+                }
+                let was = entry().await;
+                let generations = was.files.iter().map(|f| f.ord).collect::<std::collections::BTreeSet<_>>().len();
+                assert!(!was.versions.is_empty() && generations >= 8, "a history, and eight generations to merge: {generations}");
+                run(format!("UPDATE k SET v = {} WHERE id = 2", 1000 + i64::from(let_go))).await; // (in the log: folded meanwhile)
+                model.insert(2, 1000 + i64::from(let_go));
+                seen.push((lake.visible(), model.clone()));
+                let (ran, [swapped, let_gone, under]) = (merged(), counts());
+                lake.node.pacer.hold(std::time::Duration::ZERO);
+                let held = app.lock.lock().await; // (a commit holds the lock)
+                let task = {
+                    let (lake, lock, me) = (lake.clone(), app.lock.clone(), me.clone());
+                    tokio::spawn(async move { crate::tier::maintain(&lake, "k", std::slice::from_ref(&me), &me, false, Some(&lock)).await })
+                };
+                for i in 0.. {
+                    if merged() > ran {
+                        break;
+                    }
+                    assert!(i < 6000, "the merge never ran beside the commit holding the lock");
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                // (meanwhile, under the lock: the change's fold, as a round's; or a compaction of the files it read, as
+                // CHECKPOINT's)
+                match let_go {
+                    false => drop(crate::tier::tier_table(&lake, "k", *lake.hwm.borrow(), std::slice::from_ref(&me), &me).await.unwrap()),
+                    true => assert!(crate::tier::maintain(&lake, "k", std::slice::from_ref(&me), &me, true, None).await.unwrap()),
+                }
+                let before = entry().await;
+                drop(held);
+                let done = task.await.unwrap().unwrap();
+                let after = entry().await;
+                match let_go {
+                    false => {
+                        assert!(done && counts() == [swapped + 1, let_gone, under], "swapped in, not under the lock: {:?}", counts());
+                        let newest = before.files.iter().map(|f| f.ord).max();
+                        assert!(after.files.len() < before.files.len() && after.files.iter().map(|f| f.ord).max() == newest, "merged, beside the file folded meanwhile");
+                        let kept = |m: &crate::store::TableMeta| m.versions.iter().map(|f| f.path.clone()).collect::<std::collections::BTreeSet<_>>();
+                        assert!(kept(&after).is_superset(&kept(&before)) && after.versions.len() > before.versions.len(), "the versions it let go in its history");
+                    }
+                    true => {
+                        assert!(!done && counts() == [swapped, let_gone + 1, under + 1], "let go: {:?}", counts());
+                        let paths = |fs: &[crate::store::DataFile]| fs.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+                        assert_eq!((paths(&after.files), paths(&after.versions)), (paths(&before.files), paths(&before.versions)), "the table as the compaction left it");
+                    }
+                }
+                assert_eq!(unnamed().await, Vec::<String>::new(), "no file the merge wrote is left unnamed");
+                for (v, want) in &seen {
+                    assert_eq!(&rows(*v).await, want, "as of version {v}");
+                }
+            }
+            // (published, it keeps no past from then on, before any round: a merge meanwhile would let versions go unkept)
+            run("ALTER TABLE k SET (publish = 'delta')".into()).await;
+            let sql = format!("SELECT * FROM k AT (VERSION => {})", seen[1].0);
+            let then = match crate::routines::expand_front(&app.lake, &sql, &node.scope).await {
+                Ok(front) => app.query_front(&front, &[], Some("0"), &node.scope).await,
+                Err(e) => Err(e),
+            };
+            assert!(entry().await.past_from.is_none() && format!("{:#}", then.unwrap_err()).contains("keeps only each key's newest version"));
         })
         .await
     }

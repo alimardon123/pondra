@@ -17,35 +17,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-pub use crate::table_record::Spec;
-
-const PREFIX: &str = "ext:";
-
-pub fn is(name: &str) -> bool { name.starts_with(PREFIX) }
-
-pub(crate) fn name(spec: &Spec) -> String { format!("{PREFIX}{}", B64.encode(serde_json::to_vec(spec).expect("a spec"))) }
-
-pub fn spec(name: &str) -> Option<Spec> { serde_json::from_slice(&B64.decode(name.strip_prefix(PREFIX)?).ok()?).ok() }
+pub use crate::ext_spec::{is, readable, spec, Spec};
+pub(crate) use crate::ext_spec::name;
 
 /// The `version` option as a number: the Delta version a read asks for, or None for its latest. Refused by name when it
 /// is not a number, so a node and a page say the same words.
 pub fn version(spec: &Spec) -> Result<Option<i64>> {
     spec.options.get("version").map(|v| v.parse::<i64>().with_context(|| format!("version is a number, not {v}"))).transpose()
-}
-
-/// Text (an error, a plan) with each table of files named as SQL named it: `'s3://…'`, or
-/// `read_csv('…', delim => ';')`, not its internal name.
-pub fn readable(text: &str) -> String {
-    static NAMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#""?(ext:[A-Za-z0-9_-]+)"?"#).expect("a regex"));
-    NAMES.replace_all(text, |c: &regex::Captures| {
-        let Some(s) = spec(&c[1]) else { return c[0].to_string() };
-        let urls = s.urls.iter().map(|u| format!("'{u}'")).collect::<Vec<_>>();
-        let urls = if urls.len() == 1 { urls[0].clone() } else { format!("[{}]", urls.join(", ")) };
-        match s.options.is_empty() {
-            true if s.urls.len() == 1 => urls,
-            _ => format!("read_{}({urls}{})", s.format, s.options.iter().map(|(k, v)| format!(", {k} => '{v}'")).collect::<String>()),
-        }
-    }).into_owned()
 }
 
 /// Might `sql` name files? (A cheap test, before anything is parsed.)

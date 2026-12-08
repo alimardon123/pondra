@@ -190,14 +190,7 @@ impl OnViolation {
     }
 }
 
-/// Files a query reads as one table (an `ext:` name, `ext_names.rs`): where, in which format, with which options.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Spec {
-    pub urls: Vec<String>,
-    pub format: String, // parquet, csv, json (one object a line)
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub options: BTreeMap<String, String>,
-}
+pub use crate::ext_spec::Spec; // (files a query reads as one table: base's words, `ext_spec.rs`)
 
 /// History kept per key (SCD type 2, ADR-036 §8): `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = ts
 /// [, delete_when = 'op = ''D'''])`. The view keeps every version of each key as it arrives (an

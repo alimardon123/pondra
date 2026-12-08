@@ -1015,7 +1015,7 @@ pub async fn let_go(dir: &str, name: &str, reaches: Option<&crate::reaches::Reac
 /// A call to the server that serves this folder's databases (`DROP DATABASE`, a DELETE; `UNDROP DATABASE`, a POST): its
 /// answer, or its refusal as the error.
 async fn databases_call(node: &crate::node_state::NodeState, server: &str, delete: bool, path: String) -> Result<Value> {
-    use crate::dial::{call, Call};
+    use crate::calls::{call, Call};
     let r = call(node, server, if delete { Call::delete(path) } else { Call::post(path, Vec::new()) }).await?;
     let (ok, text) = (r.ok(), r.text().await?);
     ensure!(ok, "{text}");

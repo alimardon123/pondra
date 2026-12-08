@@ -76,7 +76,9 @@ impl AnalyzerRule for Lifted {
                                 }
                             };
                             if let Some(when) = f.params.filter.take().map(|w| *w) {
-                                let only = |a: Expr| match plain(&a) {
+                                // (a volatile FILTER is drawn once, in its own column; its arguments aren't wrapped in it, so a row it drops may overflow: a smaller fault than a wrong answer)
+                                let steady = !when.is_volatile();
+                                let only = |a: Expr| match plain(&a) || !steady {
                                     true => a,
                                     false => Expr::Case(Case { expr: None, when_then_expr: vec![(Box::new(when.clone()), Box::new(a))], else_expr: None }),
                                 };
@@ -279,5 +281,16 @@ mod tests {
         let planned = df.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
         let ran = df.collect().await.unwrap().first().map(|b| b.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>()).unwrap_or_default();
         assert!(planned == ran && ran.len() == 2 && ran.iter().all(|n| !n.contains("__pondra")), "{sql}: planned {planned:?}, ran as {ran:?}");
+    }
+
+    /// A volatile FILTER is drawn once, in its own column below the window (audit L9): its arguments aren't wrapped in a CASE
+    /// over it, where a steady FILTER's are (`CASE WHEN x < 10 THEN x * 2 END`), as the plan's text shows.
+    #[tokio::test]
+    async fn a_volatile_filter_is_drawn_once() {
+        let ctx = session().await;
+        let volatile = rows(&ctx, "EXPLAIN SELECT sum(x * 2) FILTER (WHERE random() < 2) OVER () FROM (VALUES (1), (2)) v(x)").await.unwrap().join("\n");
+        assert!(!volatile.contains("CASE WHEN"), "{volatile}");
+        let steady = rows(&ctx, "EXPLAIN SELECT sum(x * 2) FILTER (WHERE x < 10) OVER () FROM (VALUES (1), (2)) v(x)").await.unwrap().join("\n");
+        assert!(steady.contains("CASE WHEN"), "{steady}");
     }
 }
