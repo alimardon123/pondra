@@ -261,6 +261,13 @@ def environments_check(bin, work, port, root):
     checks["dev's task starts suspended, and no secret, share or recipient came with it"] = rows(dev, "SELECT name, state FROM pondra.tasks") == [("nightly", "suspended")] \
         and rows(dev, "SELECT count(*) FROM secrets()") == [(0,)] and rows(prod, "SELECT count(*) FROM secrets()") == [(1,)] \
         and rows(dev, shared) == [(0, 0)] and rows(prod, shared) == [(1, 1)]
+    # A database keeps the environment its first apply names: dev's, a clone of prod's, never prod's or test's.
+    dev.call("PUT", "/files/envs/pondra.toml", '[project]\nname = "envs"\n\n[env.prod]\n\n[env.dev]\n\n[env.test]\n')
+    as_prod = refused(dev, "CALL apply('envs', env => 'prod')")
+    checks["a clone never takes its base's env: dev's apply naming prod is refused (403, permission denied)"] = "403" in as_prod and "permission denied" in as_prod
+    dev.q("CALL apply('envs', env => 'dev')")
+    as_test = refused(dev, "CALL apply('envs', env => 'test')")
+    checks["dev's first apply named dev, so test is refused the same way"] = "403" in as_test and "permission denied" in as_test
     deleted = "SELECT name FROM pondra.dropped WHERE kind = 'file'"
     checks["dev has prod's workspace files, and none prod deleted: pondra.dropped lists those in prod alone"] = \
         dev.get("/files/etl/orders.sql") == b"SELECT count(*) FROM sales.orders" and rows(dev, deleted) == [] and rows(prod, deleted) == [("etl/old.sql",)]

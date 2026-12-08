@@ -19,21 +19,35 @@ impl Constraint {
     /// The same constraint with its columns named another way (stored names to SQL's, or back).
     pub fn named(&self, n: &dyn Fn(&String) -> String) -> Constraint { Constraint { columns: self.columns.iter().map(n).collect(), ..self.clone() } }
 
-    /// As `CREATE TABLE` and `ALTER TABLE … ADD` write it.
-    pub fn sql(&self, ident: &dyn Fn(&str) -> String) -> String { format!("CONSTRAINT {} {}", ident(&self.name), self.def(ident)) }
+    /// As `CREATE TABLE` and `ALTER TABLE … ADD` write it: a link's ON VIOLATION after it (Keep, and a fact, say none).
+    pub fn sql(&self, ident: &dyn Fn(&str) -> String) -> String {
+        let on = match self.on {
+            Some(crate::rules::OnViolation::Drop) => " ON VIOLATION DROP ROW",
+            Some(crate::rules::OnViolation::Fail) => " ON VIOLATION FAIL",
+            _ => "",
+        };
+        format!("CONSTRAINT {} {}{on}", ident(&self.name), self.def(ident))
+    }
 
     /// Without its name, as Postgres's `pg_get_constraintdef` writes it.
     pub fn def(&self, ident: &dyn Fn(&str) -> String) -> String {
+        format!("{}{}", self.clause(ident), if self.enforced { "" } else { " NOT ENFORCED" })
+    }
+
+    /// The constraint's clause alone (its kind and columns, without NOT ENFORCED): a FOREIGN KEY's parent named part by part
+    /// through `ident`, and MATCH FULL after its key list, as `pg_get_constraintdef` writes it.
+    pub fn clause(&self, ident: &dyn Fn(&str) -> String) -> String {
         let list = |c: &[String]| c.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ");
-        let what = match self.kind {
+        match self.kind {
             Kind::Unique => format!("UNIQUE ({})", list(&self.columns)),
             Kind::PrimaryKey => format!("PRIMARY KEY ({})", list(&self.columns)),
             Kind::ForeignKey => {
                 let (t, c) = self.references.clone().unwrap_or_default();
-                format!("FOREIGN KEY ({}) REFERENCES {t}{}", list(&self.columns), if c.is_empty() { String::new() } else { format!("({})", list(&c)) })
+                let parent = t.split('.').map(|p| ident(p)).collect::<Vec<_>>().join(".");
+                let keys = if c.is_empty() { String::new() } else { format!("({})", list(&c)) };
+                format!("FOREIGN KEY ({}) REFERENCES {parent}{keys}{}", list(&self.columns), if self.full { " MATCH FULL" } else { "" })
             }
-        };
-        format!("{what}{}", if self.enforced { "" } else { " NOT ENFORCED" })
+        }
     }
 }
 
@@ -42,8 +56,9 @@ pub fn informational(c: &Option<ast::ConstraintCharacteristics>) -> bool { match
 
 /// The UNIQUE, NOT ENFORCED PRIMARY KEY and FOREIGN KEY constraints a `CREATE TABLE` declares
 /// (columns by SQL's names), named as Postgres names them when they aren't: `{table}_{columns}_key`,
-/// `{table}_pkey`, `{table}_{columns}_fkey`.
-pub fn constraints_of(c: &ast::CreateTable, table: &str) -> Result<Vec<Constraint>> {
+/// `{table}_pkey`, `{table}_{columns}_fkey`. `links`: each FOREIGN KEY's ON VIOLATION by its name, as `listed` read it
+/// (`carried`); one not among them is Keep (counted).
+pub fn constraints_of(c: &ast::CreateTable, table: &str, links: &[(String, crate::rules::OnViolation)]) -> Result<Vec<Constraint>> {
     let mut out: Vec<Constraint> = vec![];
     for col in &c.columns {
         let one = vec![crate::text::ident(&col.name)];
@@ -52,30 +67,30 @@ pub fn constraints_of(c: &ast::CreateTable, table: &str) -> Result<Vec<Constrain
             match &o.option {
                 ast::ColumnOption::Unique(u) => out.push(unique(named(&u.name), one.clone(), u, table)?),
                 ast::ColumnOption::PrimaryKey(p) if informational(&p.characteristics) => out.push(fact(named(&p.name), Kind::PrimaryKey, one.clone(), None, table)),
-                ast::ColumnOption::ForeignKey(f) => out.push(foreign(named(&f.name), one.clone(), f, table)?),
+                ast::ColumnOption::ForeignKey(f) => out.push(foreign(named(&f.name), one.clone(), f, table, Some(links))?),
                 _ => {}
             }
         }
     }
     for k in &c.constraints {
-        if let Some(k) = of(k, table)? {
+        if let Some(k) = of(k, table, Some(links))? {
             out.push(k);
         }
     }
     let keys = c.columns.iter().flat_map(|c| &c.options).filter(|o| matches!(o.option, ast::ColumnOption::PrimaryKey(_))).count() + c.constraints.iter().filter(|k| matches!(k, ast::TableConstraint::PrimaryKey(_))).count();
     ensure!(keys <= 1, "multiple primary keys for table \"{table}\" are not allowed"); // (two columns' PRIMARY KEYs made one key of both)
-    let mut names = std::collections::HashSet::new();
+    let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for k in out.iter_mut() {
-        let base = k.name.clone();
-        k.name = (1..).map(|i| if i == 1 { base.clone() } else { format!("{base}{}", i - 1) }).find(|n| names.insert(n.clone())).expect("a free name");
+        k.name = crate::rules::free_name(&k.name, &|n| names.contains(n));
+        names.insert(k.name.clone());
     }
     Ok(out)
 }
 
 /// A table constraint (`CONSTRAINT … UNIQUE (a, b)`, `… FOREIGN KEY …`, a NOT ENFORCED PRIMARY
 /// KEY) as kept; None for the others (an enforced PRIMARY KEY is the table's key, a CHECK is a
-/// check).
-pub fn of(k: &ast::TableConstraint, table: &str) -> Result<Option<Constraint>> {
+/// check). `links`: Some for a table's (each FOREIGN KEY checked, `said`), None for a view's facts (never checked).
+pub fn of(k: &ast::TableConstraint, table: &str, links: Option<&[(String, crate::rules::OnViolation)]>) -> Result<Option<Constraint>> {
     let cols = |c: &[ast::IndexColumn]| c.iter().map(|i| match &i.column.expr {
         ast::Expr::Identifier(i) => Ok(crate::text::ident(i)),
         e => bail!("{e}: a constraint is on columns"),
@@ -84,7 +99,7 @@ pub fn of(k: &ast::TableConstraint, table: &str) -> Result<Option<Constraint>> {
     Ok(match k {
         ast::TableConstraint::Unique(u) => Some(unique(name(&u.name), cols(&u.columns)?, u, table)?),
         ast::TableConstraint::PrimaryKey(p) if informational(&p.characteristics) => Some(fact(name(&p.name), Kind::PrimaryKey, cols(&p.columns)?, None, table)),
-        ast::TableConstraint::ForeignKey(f) => Some(foreign(name(&f.name), f.columns.iter().map(crate::text::ident).collect(), f, table)?),
+        ast::TableConstraint::ForeignKey(f) => Some(foreign(name(&f.name), f.columns.iter().map(crate::text::ident).collect(), f, table, links)?),
         _ => None,
     })
 }
@@ -94,30 +109,60 @@ fn unique(name: Option<String>, columns: Vec<String>, u: &ast::UniqueConstraint,
         return Err(crate::codes::coded("0A000", "UNIQUE NULLS NOT DISTINCT isn't taken yet: a UNIQUE column holds any number of NULLs, as by default"));
     }
     deferred(&u.characteristics)?;
-    Ok(Constraint { name: name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_"))), kind: Kind::Unique, columns, references: None, enforced: !informational(&u.characteristics) })
+    Ok(Constraint { name: name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_"))), kind: Kind::Unique, columns, references: None, enforced: !informational(&u.characteristics), on: None, full: false, id: String::new() })
 }
 
-fn foreign(name: Option<String>, columns: Vec<String>, f: &ast::ForeignKeyConstraint, table: &str) -> Result<Constraint> {
+/// A FOREIGN KEY as its statement says it. Said NOT ENFORCED, it is a link on a table (`links` Some: checked on each write,
+/// Keep unless its ON VIOLATION says otherwise: `said`) and a fact on a view (`links` None).
+fn foreign(name: Option<String>, columns: Vec<String>, f: &ast::ForeignKeyConstraint, table: &str, links: Option<&[(String, crate::rules::OnViolation)]>) -> Result<Constraint> {
+    use crate::codes::coded;
     let refs = format!("REFERENCES {}", f.foreign_table);
     if !informational(&f.characteristics) {
         // (a feature not taken yet, not a fault: SQLSTATE 0A000, as the other "not taken" refusals)
-        return Err(crate::codes::coded("0A000", format!("{} {refs}: a reference isn't checked yet; say NOT ENFORCED to keep it as a fact about the data (BI tools and the planner read it)", columns.join(", "))));
+        let words = match links {
+            Some(_) => "a FOREIGN KEY is taken NOT ENFORCED: say so, and each write's new rows are checked against it (counted; ON VIOLATION DROP ROW leaves such a row out, ON VIOLATION FAIL refuses its write)",
+            None => "a view's FOREIGN KEY is a fact: say NOT ENFORCED",
+        };
+        return Err(coded("0A000", format!("{} {refs}: {words}", columns.join(", "))));
     }
+    deferred(&f.characteristics)?;
+    // (nothing cascades from a key Pondra doesn't enforce; Postgres takes these and never runs them: L6's rule 2)
+    for (when, action) in [("DELETE", &f.on_delete), ("UPDATE", &f.on_update)] {
+        if let Some(a) = action.as_ref().filter(|a| !matches!(a, ast::ReferentialAction::NoAction | ast::ReferentialAction::Restrict)) {
+            return Err(coded("0A000", format!("ON {when} {a}: nothing cascades from a key Pondra doesn't enforce; write ON {when} NO ACTION, or leave it out")));
+        }
+    }
+    if matches!(f.match_kind, Some(ast::ConstraintReferenceMatchKind::Partial)) {
+        return Err(coded("0A000", "MATCH PARTIAL not yet implemented"));
+    }
+    let full = matches!(f.match_kind, Some(ast::ConstraintReferenceMatchKind::Full)); // (L6's rule 3)
+    // (its ON VIOLATION by the name its text gives, before any default name is made: another FOREIGN KEY's can't take it, D2)
+    let on = links.map(|l| said(name.as_deref(), l));
     let to = (crate::text::object(&f.foreign_table), f.referred_columns.iter().map(crate::text::ident).collect());
-    Ok(fact(name, Kind::ForeignKey, columns, Some(to), table))
+    Ok(Constraint { on, full, ..fact(name, Kind::ForeignKey, columns, Some(to), table) })
 }
+
+/// What the FOREIGN KEY named `name` (as its text names it) does with a row that breaks it: what its ON VIOLATION said
+/// (`listed`), else Keep (counted).
+fn said(name: Option<&str>, links: &[(String, crate::rules::OnViolation)]) -> crate::rules::OnViolation {
+    name.and_then(|n| links.iter().find(|(l, _)| l == n)).map_or(crate::rules::OnViolation::Keep, |(_, on)| *on)
+}
+
+/// A FOREIGN KEY's name when it is given none, as Postgres names it: `{table}_{columns}_fkey`.
+pub(crate) fn fk_name(table: &str, columns: &[String]) -> String { format!("{table}_{}_fkey", columns.join("_")) }
 
 fn fact(name: Option<String>, kind: Kind, columns: Vec<String>, references: Option<(String, Vec<String>)>, table: &str) -> Constraint {
     let name = name.unwrap_or_else(|| match kind {
         Kind::PrimaryKey => format!("{table}_pkey"),
-        _ => format!("{table}_{}_fkey", columns.join("_")),
+        _ => fk_name(table, &columns),
     });
-    Constraint { name, kind, columns, references, enforced: false }
+    Constraint { name, kind, columns, references, enforced: false, on: None, full: false, id: String::new() }
 }
 
 fn deferred(c: &Option<ast::ConstraintCharacteristics>) -> Result<()> {
     match c {
         Some(c) if c.deferrable == Some(true) => Err(crate::codes::coded("0A000", "DEFERRABLE: a constraint is checked at each statement")),
+        Some(c) if c.initially == Some(ast::DeferrableInitial::Deferred) => Err(crate::codes::coded("0A000", "INITIALLY DEFERRED: a constraint is checked at each statement")),
         _ => Ok(()),
     }
 }
@@ -600,7 +645,7 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
     // CHECKs, named as Postgres names them when they aren't (`rules::check_name`: `{table}_{column}_check`, `{table}_check`),
     // past the names its rules that keep or leave out a row took
     let table = object(&c.name).rsplit('.').next().unwrap_or_default().to_string();
-    let expect = carried(c)?;
+    let (expect, links) = carried(c)?;
     let mut checks: Vec<(String, String)> = vec![];
     let mut check = |name: Option<&ast::Ident>, expr: &ast::Expr| {
         let cond = expr.to_string();
@@ -649,7 +694,7 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
     }
     let mut d = Declared { key, identity, not_null, defaults, checks, expect, options: opts, merge: BTreeMap::new(), constraints: vec![] };
     d.merge = d.list("merge").unwrap_or_default().iter().filter_map(|m| m.split_once(':')).map(|(c, f)| (c.into(), f.into())).collect();
-    d.constraints = constraints_of(c, &table).map_err(definition)?;
+    d.constraints = constraints_of(c, &table, &links).map_err(definition)?;
     Ok(d)
 }
 
@@ -671,24 +716,39 @@ pub fn required(column: &str, not_null: &[String], key: &[String], identity: &BT
 /// there from their words (`listed`), and refuses a statement that writes it itself.
 pub const CARRIED: &str = "expect";
 
-/// `c` carries `expect`, its checks that keep or leave out a row, to `declared` (`CARRIED`).
-pub fn carry(c: &mut ast::CreateTable, expect: &[crate::rules::Expect]) {
-    let o = ast::SqlOption::KeyValue { key: ast::Ident::new(CARRIED), value: ast::Expr::value(ast::Value::SingleQuotedString(serde_json::to_string(expect).unwrap_or_default())) };
+/// What `carry` puts on a parse (JSON, under `CARRIED`): its checks that keep or leave out a row, and each FOREIGN KEY's
+/// ON VIOLATION by its name.
+#[derive(serde::Deserialize)]
+struct Carried {
+    #[serde(default)]
+    expect: Vec<crate::rules::Expect>,
+    #[serde(default)]
+    links: Vec<(String, crate::rules::OnViolation)>,
+}
+
+/// `c` carries `expect`, its checks that keep or leave out a row, and `links`, each FOREIGN KEY's ON VIOLATION, to `declared`
+/// (`CARRIED`).
+pub fn carry(c: &mut ast::CreateTable, expect: &[crate::rules::Expect], links: &[(String, crate::rules::OnViolation)]) {
+    let j = serde_json::json!({"expect": expect, "links": links}).to_string();
+    let o = ast::SqlOption::KeyValue { key: ast::Ident::new(CARRIED), value: ast::Expr::value(ast::Value::SingleQuotedString(j)) };
     match &mut c.table_options {
         ast::CreateTableOptions::With(v) | ast::CreateTableOptions::Options(v) => v.push(o),
         other => *other = ast::CreateTableOptions::With(vec![o]),
     }
 }
 
-/// The checks that keep or leave out a row `c` carries (`carry`).
-pub fn carried(c: &ast::CreateTable) -> Result<Vec<crate::rules::Expect>> {
-    let (ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o)) = &c.table_options else { return Ok(vec![]) };
+/// The checks that keep or leave out a row `c` carries (`carry`), and its FOREIGN KEYs' ON VIOLATION by name.
+pub fn carried(c: &ast::CreateTable) -> Result<(Vec<crate::rules::Expect>, Vec<(String, crate::rules::OnViolation)>)> {
+    let (ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o)) = &c.table_options else { return Ok((vec![], vec![])) };
     match o.iter().find_map(|o| match o {
         ast::SqlOption::KeyValue { key, value } if key.value == CARRIED => Some(option_text(value)),
         _ => None,
     }) {
-        Some(j) => serde_json::from_str(&j).context("a CREATE TABLE's checks"),
-        None => Ok(vec![]),
+        Some(j) => {
+            let c: Carried = serde_json::from_str(&j).context("a CREATE TABLE's checks")?;
+            Ok((c.expect, c.links))
+        }
+        None => Ok((vec![], vec![])),
     }
 }
 
@@ -701,8 +761,9 @@ pub fn carries(c: &ast::CreateTable) -> bool {
 #[derive(Debug, PartialEq)]
 pub enum Listed {
     /// A CREATE TABLE (or an ALTER TABLE … ADD CHECK (…) ON VIOLATION FAIL): the text to parse instead, without them (each
-    /// CHECK given no name named where it stands, so names follow the written order), and them.
-    Text(String, Vec<crate::rules::Expect>),
+    /// CHECK given no name named where it stands, so names follow the written order), them, and each FOREIGN KEY said
+    /// ON VIOLATION, by its name (an ALTER's: its one, named or not).
+    Text(String, Vec<crate::rules::Expect>, Vec<(String, crate::rules::OnViolation)>),
     /// `ALTER TABLE t ADD [CONSTRAINT n] EXPECT (…) | CHECK (…) ON VIOLATION DROP ROW`: its table as written, and
     /// the check (an empty name: its leader names it among the table's, `rules::check_name`).
     Add { table: String, rule: crate::rules::Expect },
@@ -816,13 +877,59 @@ pub(crate) fn rule_at(w: &Words, k: usize) -> Result<Option<Rule>> {
     if on == OnViolation::Keep {
         return Err(crate::codes::coded("42601", "EXPECT (…) should hold: a row that breaks it is kept and counted, and takes no ON VIOLATION. CHECK (…) must hold: write CHECK (…) ON VIOLATION DROP ROW to leave such a row out, or CHECK (…) to fail its write"));
     }
-    let (on, end) = match (w.word(close + 3).as_str(), w.word(close + 4).as_str()) {
-        ("DROP", "ROW") => (OnViolation::Drop, close + 4),
-        ("FAIL", "UPDATE") => (OnViolation::Fail, close + 4),
-        ("FAIL", _) => (OnViolation::Fail, close + 3),
-        _ => bail!("after {said} (…): ON VIOLATION DROP ROW, or ON VIOLATION FAIL"),
-    };
+    let Some((on, end)) = violation(w, close + 1) else { bail!("after {said} (…): ON VIOLATION DROP ROW, or ON VIOLATION FAIL") };
     Ok(Some(Rule { name, on, check, span: (k, end), open: at, said: true }))
+}
+
+/// The words after `ON VIOLATION` (`ON` at `k`): what a row that breaks the rule does, and the clause's last token. One
+/// grammar for a CHECK's (`rule_at`) and a FOREIGN KEY's (`link_at`, which takes FAIL bare).
+fn violation(w: &Words, k: usize) -> Option<(crate::rules::OnViolation, usize)> {
+    use crate::rules::OnViolation;
+    match (w.word(k + 2).as_str(), w.word(k + 3).as_str()) {
+        ("DROP", "ROW") => Some((OnViolation::Drop, k + 3)),
+        ("FAIL", "UPDATE") => Some((OnViolation::Fail, k + 3)),
+        ("FAIL", _) => Some((OnViolation::Fail, k + 2)),
+        _ => None,
+    }
+}
+
+/// A FOREIGN KEY's `ON VIOLATION …` as `link_at` reads it: the key's name if written, the token its definition starts at
+/// (where a name is written for one given none), its columns, what it does, and the clause's tokens (`ON` to its last).
+struct LinkWords {
+    name: Option<String>,
+    at: usize,
+    columns: Vec<String>,
+    on: crate::rules::OnViolation,
+    clause: (usize, usize),
+}
+
+/// The FOREIGN KEY whose `ON VIOLATION` starts at token `k` (`ON`), in the item (or ALTER change) that starts at `from`: a
+/// table's `[CONSTRAINT n] FOREIGN KEY (…) REFERENCES …`, or a column's `… [CONSTRAINT n] REFERENCES …`, the last of its
+/// constraints before the clause. The clause stands right after NOT ENFORCED and says DROP ROW or a bare FAIL (L6's rule
+/// 1); anywhere else it is refused (42601), saying where it goes.
+fn link_at(w: &Words, from: usize, k: usize) -> Result<LinkWords> {
+    let place = || crate::codes::coded("42601", "ON VIOLATION is said right after a FOREIGN KEY's NOT ENFORCED (… REFERENCES t (…) NOT ENFORCED ON VIOLATION DROP ROW | FAIL), or after a CHECK (…)");
+    if k < 2 || w.word(k - 2) != "NOT" || w.word(k - 1) != "ENFORCED" {
+        return Err(place());
+    }
+    // (FAIL bare: a FOREIGN KEY takes no FAIL UPDATE)
+    let Some((on, end)) = violation(w, k).filter(|_| w.word(k + 3) != "UPDATE") else {
+        return Err(crate::codes::coded("42601", "after … NOT ENFORCED: ON VIOLATION DROP ROW, or ON VIOLATION FAIL"));
+    };
+    let head = if w.word(from) == "CONSTRAINT" { from + 2 } else { from };
+    let (at, columns) = if w.word(head) == "FOREIGN" && w.word(head + 1) == "KEY" {
+        if !w.is(head + 2, datafusion::sql::sqlparser::tokenizer::Token::LParen) {
+            return Err(place());
+        }
+        let (items, _) = w.items(head + 2).ok_or_else(place)?;
+        (from, items.iter().map(|&(a, _)| w.name(a).unwrap_or_default()).collect())
+    } else {
+        let last = (from + 1..k).rev().find(|&j| matches!(w.word(j).as_str(), "REFERENCES" | "PRIMARY" | "UNIQUE" | "CHECK")).filter(|&j| w.word(j) == "REFERENCES").ok_or_else(place)?;
+        let at = if last >= 2 && w.word(last - 2) == "CONSTRAINT" { last - 2 } else { last };
+        (at, vec![w.name(from).unwrap_or_default()])
+    };
+    let name = if w.word(at) == "CONSTRAINT" { w.name(at + 1) } else { None };
+    Ok(LinkWords { name, at, columns, on, clause: (k, end) })
 }
 
 /// A CREATE TABLE's or an ALTER TABLE … ADD's checks that keep (`EXPECT (…)`) or leave out (`CHECK (…) ON VIOLATION DROP
@@ -837,6 +944,7 @@ pub fn listed(sql: &str) -> Result<Option<Listed>> {
         return Ok(None);
     }
     let Some(w) = Words::of(sql) else { return Ok(None) };
+    let on_at = |k: usize| w.word(k) == "ON" && w.word(k + 1) == "VIOLATION";
     let mut i;
     let skip = |words: &[&str], i: &mut usize| {
         while words.contains(&w.word(*i).as_str()) {
@@ -864,13 +972,23 @@ pub fn listed(sql: &str) -> Result<Option<Listed>> {
         if w.word(i) != "ADD" {
             return Ok(None);
         }
+        // ALTER TABLE t ADD [CONSTRAINT n] FOREIGN KEY (…) REFERENCES … NOT ENFORCED ON VIOLATION …: the clause taken out and
+        // given back (`write::parse` sets it on the one constraint the change adds)
+        let head = if w.word(i + 1) == "CONSTRAINT" { i + 3 } else { i + 1 };
+        if w.word(head) == "FOREIGN" {
+            let Some(k) = (head..w.len()).find(|&k| on_at(k)) else { return Ok(None) };
+            let l = link_at(&w, i + 1, k)?;
+            ensure!((l.clause.1 + 1..w.len()).all(|j| w.is(j, Token::SemiColon)), "ALTER TABLE {table} ADD … FOREIGN KEY … ON VIOLATION …: one change, the statement's last");
+            let rest = format!("{}{}", &sql[..w.end(l.clause.0 - 1)], &sql[w.end(l.clause.1)..]);
+            return Ok(Some(Listed::Text(rest, vec![], vec![(l.name.unwrap_or_default(), l.on)])));
+        }
         let Some(r) = rule_at(&w, i + 1)? else { return Ok(None) };
         if r.on == OnViolation::Fail && !r.said {
             return Ok(None); // (sqlparser's own: a plain ADD CHECK)
         }
         ensure!((r.span.1 + 1..w.len()).all(|j| w.is(j, Token::SemiColon)), "ALTER TABLE {table} ADD … {} (…): one change, the statement's last", w.word(r.open));
         return Ok(Some(match r.on {
-            OnViolation::Fail => Listed::Text(format!("{}{}", &sql[..w.end(w.close(r.open + 1).unwrap_or(r.span.1))], &sql[w.end(r.span.1)..]), vec![]), // (ON VIOLATION FAIL: a plain CHECK)
+            OnViolation::Fail => Listed::Text(format!("{}{}", &sql[..w.end(w.close(r.open + 1).unwrap_or(r.span.1))], &sql[w.end(r.span.1)..]), vec![], vec![]), // (ON VIOLATION FAIL: a plain CHECK)
             on => Listed::Add { table, rule: Expect { name: r.name.unwrap_or_default(), check: r.check, on, id: String::new() } },
         }));
     }
@@ -898,6 +1016,7 @@ pub fn listed(sql: &str) -> Result<Option<Listed>> {
     // Every check in the list, where it stands: a table's item, or within a column's definition (past its name and type)
     let mut found: Vec<(usize, Rule)> = vec![]; // (its item, the check)
     let mut given: Vec<String> = vec![]; // (every name a constraint is given: a check given none is named past them)
+    let mut links: Vec<(usize, LinkWords)> = vec![]; // (its item, a FOREIGN KEY said ON VIOLATION)
     for (n, &(a, b)) in items.iter().enumerate() {
         if w.word(a) == "CONSTRAINT" {
             given.extend(w.name(a + 1));
@@ -910,12 +1029,23 @@ pub fn listed(sql: &str) -> Result<Option<Listed>> {
             continue;
         }
         if matches!(w.word(a).as_str(), "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "FOREIGN" | "EXCLUDE" | "LIKE" | "INDEX" | "KEY") {
-            continue; // (a table's constraint of another kind)
+            // (a table's constraint of another kind; a FOREIGN KEY's ON VIOLATION is read here, `link_at`)
+            if let Some(k) = (a..=b).find(|&k| on_at(k)) {
+                links.push((n, link_at(&w, a, k)?));
+            }
+            continue;
         }
         let mut k = a + 1;
         while k <= b {
             if w.word(k) == "CONSTRAINT" {
                 given.extend(w.name(k + 1));
+            }
+            if on_at(k) {
+                // (a column's FOREIGN KEY's ON VIOLATION, after its NOT ENFORCED: a CHECK's was taken with its CHECK, by `rule_at`)
+                let l = link_at(&w, a, k)?;
+                k = l.clause.1 + 1;
+                links.push((n, l));
+                continue;
             }
             match rule_at(&w, k)? {
                 Some(r) if r.span.1 <= b => {
@@ -926,7 +1056,7 @@ pub fn listed(sql: &str) -> Result<Option<Listed>> {
             }
         }
     }
-    if !found.iter().any(|(_, r)| r.on != OnViolation::Fail || r.said) {
+    if links.is_empty() && !found.iter().any(|(_, r)| r.on != OnViolation::Fail || r.said) {
         return Ok(None); // (plain CHECKs only: sqlparser's, named by `declared` as here)
     }
     // Names, in written order (`rules::check_name`); then each item written again: a check that keeps or leaves out a row
@@ -957,6 +1087,26 @@ pub fn listed(sql: &str) -> Result<Option<Listed>> {
             }
         }
     }
+    // Each FOREIGN KEY said ON VIOLATION by its name, as the parse carries it (`carry`, `said`): one given none is named where
+    // it stands, as Postgres names it (`fk_name`), past every name written or given above (D2); its clause taken out
+    let mut said: Vec<(String, OnViolation)> = vec![];
+    for (n, l) in links {
+        let name = match l.name {
+            Some(name) if given.iter().filter(|g| **g == name).count() > 1 => {
+                return Err(crate::codes::coded("42710", format!("constraint \"{name}\" for relation \"{table}\" already exists")));
+            }
+            Some(name) => name,
+            None => {
+                let taken = |c: &str| given.iter().any(|g| g == c) || named.iter().any(|g| g == c);
+                let name = crate::rules::free_name(&fk_name(&table, &l.columns), &taken);
+                edits[n].push((w.start(l.at), w.start(l.at), format!("CONSTRAINT \"{}\" ", name.replace('"', "\"\""))));
+                named.push(name.clone());
+                name
+            }
+        };
+        edits[n].push((w.end(l.clause.0 - 1), w.end(l.clause.1), String::new())); // (from the end of NOT ENFORCED)
+        said.push((name, l.on));
+    }
     let kept: Vec<String> = items.iter().enumerate().filter(|(n, _)| !gone[*n]).map(|(n, &(a, b))| {
         let (at, mut text) = (w.start(a), w.text(a, b).to_string());
         let mut e = std::mem::take(&mut edits[n]);
@@ -967,7 +1117,7 @@ pub fn listed(sql: &str) -> Result<Option<Listed>> {
         text
     }).collect();
     let rest = format!("{}{}{}", &sql[..w.end(i)], kept.join(", "), &sql[w.start(close)..]);
-    Ok(Some(Listed::Text(rest, expect)))
+    Ok(Some(Listed::Text(rest, expect, said)))
 }
 
 /// A new table's checks as its leader takes them (`table_def`, whatever door sent its definition): each must hold of one row
@@ -1070,6 +1220,10 @@ impl Table {
             // (a page's table: its writes don't yet carry what such checks find, so nothing would count or keep their rows)
             return Err(crate::codes::coded("0A000", format!("{}: EXPECT and ON VIOLATION DROP ROW checks are a node's table's for now", c.name)));
         }
+        if let Some(k) = d.constraints.iter().find(|k| matches!(k.on, Some(crate::rules::OnViolation::Drop | crate::rules::OnViolation::Fail))) {
+            // (a page's writes check no link: `links` stays empty below; NOT ENFORCED alone is a fact a page takes)
+            return Err(crate::codes::coded("0A000", format!("{}: a FOREIGN KEY's ON VIOLATION is a node's table's for now (NOT ENFORCED alone keeps {} as a fact)", c.name, k.name)));
+        }
         // The columns as the node's table holds them: each type as `create_spec` and `create_table` write it, the delete marker last.
         let mut fields: Vec<(String, String)> = schema
             .fields()
@@ -1119,6 +1273,7 @@ impl Table {
             mapped: false,
             planned: Default::default(),
             planned_expect: Default::default(),
+            links: vec![],
         })
     }
 }
@@ -1162,8 +1317,8 @@ mod tests {
     }
 
     /// Statements the node refuses, each with the SQLSTATE and the words its refusal has.
-    const REFUSED: [(&str, &str, &str); 12] = [
-        ("CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES s (x))", "0A000", "a reference isn't checked yet"),
+    const REFUSED: [(&str, &str, &str); 17] = [
+        ("CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES s (x))", "0A000", "a FOREIGN KEY is taken NOT ENFORCED"),
         ("CREATE TABLE t (a INT GENERATED ALWAYS AS (a * 2) STORED)", "0A000", "generated columns come after 1.0"),
         ("CREATE TABLE t (a INT, UNIQUE (a) DEFERRABLE)", "0A000", "DEFERRABLE: a constraint is checked at each statement"),
         ("CREATE TABLE t (a INT, UNIQUE NULLS NOT DISTINCT (a))", "0A000", "UNIQUE NULLS NOT DISTINCT isn't taken yet"),
@@ -1175,6 +1330,11 @@ mod tests {
         ("CREATE TABLE t (a INT, UNIQUE (zz))", "42703", "column \"zz\" named in a constraint does not exist"),
         ("CREATE TABLE t (a INT PRIMARY KEY, b INT, FOREIGN KEY (zz) REFERENCES s (x) NOT ENFORCED)", "42703", "named in a constraint does not exist"),
         ("CREATE TABLE t (id TEXT GENERATED ALWAYS AS IDENTITY)", "42P16", "is an identity column: it counts in smallint, integer or bigint, not Utf8"),
+        ("CREATE TABLE t (a INT REFERENCES s (x) ON DELETE CASCADE NOT ENFORCED)", "0A000", "ON DELETE CASCADE: nothing cascades"),
+        ("CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES s (x) ON UPDATE SET NULL NOT ENFORCED)", "0A000", "ON UPDATE SET NULL: nothing cascades"),
+        ("CREATE TABLE t (a INT REFERENCES s (x) MATCH PARTIAL NOT ENFORCED)", "0A000", "MATCH PARTIAL not yet implemented"),
+        ("CREATE TABLE t (a INT REFERENCES s (x) NOT ENFORCED DEFERRABLE)", "0A000", "DEFERRABLE: a constraint is checked at each statement"),
+        ("CREATE TABLE t (a INT UNIQUE INITIALLY DEFERRED)", "0A000", "INITIALLY DEFERRED: a constraint is checked at each statement"),
     ];
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1257,6 +1417,7 @@ mod tests {
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         let _sequencer = crate::log::Sequencer::start(lake.clone(), None).await?;
         for sql in [
+            "CREATE TABLE s (x INT PRIMARY KEY)", // (t's FOREIGN KEY's parent)
             "CREATE TABLE t (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, a TEXT NOT NULL DEFAULT 'x', u UUID, v VARCHAR(5), j JSONB, m ENUM('a','b'), n INT CHECK (n > 0), o INT UNIQUE, p INT, CONSTRAINT pq UNIQUE (p, o), CHECK (n < 100), CHECK (p <> 0), r INT REFERENCES s(x) NOT ENFORCED)",
             "CREATE TABLE t2 (a INT, b TEXT)",
             "CREATE TABLE t3 (k INT PRIMARY KEY, v BIGINT) WITH (merge = 'v:sum')",
@@ -1271,7 +1432,9 @@ mod tests {
             let spec = crate::write::create_spec(&c, &lake, false, &crate::auth::Principal::node().scope).await?;
             crate::write::create_table(&lake, &name, &spec).await?;
             let node = lake.cat.get::<TableMeta>(&table_key(&name)).await?.expect("the table is made").to_rules()?;
-            assert_eq!(page, node, "{sql}");
+            // (t's FOREIGN KEY is a link the node checks; a page keeps no links, and is otherwise the node's table)
+            assert_eq!(node.links.len(), usize::from(name == "t"), "{sql}");
+            assert_eq!(page, Table { links: vec![], ..node }, "{sql}");
             if name.ends_with("t5") {
                 assert_eq!(page.key, ["id"], "{sql}");
                 assert!(page.column("Name").is_some_and(|c| c.not_null && c.default.is_some()), "{sql}");
@@ -1347,9 +1510,10 @@ mod tests {
         use crate::rules::{Expect, OnViolation::{Drop, Keep}};
         let rule = |name: &str, check: &str, on| Expect { name: name.into(), check: check.into(), on, id: String::new() };
         let sql = "CREATE TABLE sales.orders (id BIGINT, amount NUMERIC(12,2) CHECK (amount > 0), customer BIGINT,\n  CONSTRAINT has_customer CHECK (customer IS NOT NULL) ON VIOLATION DROP ROW, EXPECT (amount < 10000))";
-        let Some(Listed::Text(rest, expect)) = listed(sql).unwrap() else { panic!("read") };
+        let Some(Listed::Text(rest, expect, links)) = listed(sql).unwrap() else { panic!("read") };
         assert_eq!(rest, r#"CREATE TABLE sales.orders (id BIGINT, amount NUMERIC(12,2) CONSTRAINT "orders_amount_check" CHECK (amount > 0), customer BIGINT)"#);
         assert_eq!(expect, [rule("has_customer", "customer IS NOT NULL", Drop), rule("orders_amount_expect", "amount < 10000", Keep)]);
+        assert!(links.is_empty(), "no FOREIGN KEY said ON VIOLATION");
         let d = declared(&create(sql)).unwrap();
         assert_eq!(d.checks, [("orders_amount_check".to_string(), "amount > 0".to_string())]);
         assert_eq!(d.expect, expect, "carried on the parse");
@@ -1375,13 +1539,6 @@ mod tests {
         use crate::constraints::Change;
         use crate::rules::{Expect, OnViolation::{Drop, Fail, Keep}};
         let rule = |name: &str, check: &str, on| Expect { name: name.into(), check: check.into(), on, id: String::new() };
-        let change = |sql: &str| match crate::write::parse(sql) {
-            Some(Stmt::Ddl(d)) => match &d[..] {
-                [crate::ddl::Ddl::Constraint { table, change }] => (table.clone(), change.clone()),
-                _ => panic!("{sql}: not one constraint's change"),
-            },
-            _ => panic!("{sql}: not a DDL"),
-        };
         assert_eq!(listed("ALTER TABLE s.t ADD CONSTRAINT big EXPECT (a < 50);").unwrap(), Some(Listed::Add { table: "s.t".into(), rule: rule("big", "a < 50", Keep) }));
         let (table, c) = change(r#"ALTER TABLE s."T" ADD CHECK (a < 1e6) ON VIOLATION DROP ROW"#);
         assert_eq!(table, "s.T");
@@ -1390,5 +1547,140 @@ mod tests {
         assert!(matches!(change("ALTER TABLE t ADD CHECK (a > 0)").1, Change::AddRule(e) if e == rule("", "a > 0", Fail)));
         assert_eq!(listed("ALTER TABLE t ADD CHECK (a > 0)").unwrap(), None, "sqlparser's own");
         assert!(listed("ALTER TABLE t ADD EXPECT (a > 0), ADD COLUMN b INT").is_err(), "one change, the last");
+    }
+
+    /// The change one ALTER TABLE statement makes (`write::parse`'s), with its table as written.
+    fn change(sql: &str) -> (String, crate::constraints::Change) {
+        match crate::write::parse(sql) {
+            Some(Stmt::Ddl(d)) => match &d[..] {
+                [crate::ddl::Ddl::Constraint { table, change }] => (table.clone(), change.clone()),
+                _ => panic!("{sql}: not one constraint's change"),
+            },
+            _ => panic!("{sql}: not a DDL"),
+        }
+    }
+
+    /// A table's FOREIGN KEYs said ON VIOLATION, from their words (`listed`): each taken out of the text (a FOREIGN KEY given
+    /// no name named where it stands, as Postgres names it), its ON VIOLATION carried by its name, and each constraint's `on`
+    /// read where the words are (`declared`): DROP ROW or FAIL where said, else Keep (a link, its id empty until the leader).
+    #[test]
+    fn a_links_on_violation_is_read_from_its_words() {
+        use crate::rules::OnViolation::{Drop, Fail, Keep};
+        let sql = "CREATE TABLE shop.orders (a INT, customer BIGINT REFERENCES customers NOT ENFORCED ON VIOLATION DROP ROW UNIQUE, shop INT, CONSTRAINT has_shop FOREIGN KEY (shop) REFERENCES shops (id) NOT ENFORCED ON VIOLATION FAIL, FOREIGN KEY (a) REFERENCES things (id) NOT ENFORCED, CHECK (a > 0) ON VIOLATION DROP ROW)";
+        let Some(Listed::Text(rest, expect, links)) = listed(sql).unwrap() else { panic!("read") };
+        assert_eq!(rest, r#"CREATE TABLE shop.orders (a INT, customer BIGINT CONSTRAINT "orders_customer_fkey" REFERENCES customers NOT ENFORCED UNIQUE, shop INT, CONSTRAINT has_shop FOREIGN KEY (shop) REFERENCES shops (id) NOT ENFORCED, FOREIGN KEY (a) REFERENCES things (id) NOT ENFORCED)"#);
+        assert_eq!((expect.len(), expect[0].name.as_str(), expect[0].on), (1, "orders_a_check", Drop));
+        assert_eq!(links, [("orders_customer_fkey".to_string(), Drop), ("has_shop".to_string(), Fail)]);
+        let d = declared(&create(sql)).unwrap();
+        let fk = |name: &str, on: crate::rules::OnViolation, to: &str, keys: &[&str]| (name.to_string(), Kind::ForeignKey, Some(on), Some((to.to_string(), keys.iter().map(|k| k.to_string()).collect::<Vec<_>>())));
+        let read: Vec<_> = d.constraints.iter().map(|c| (c.name.clone(), c.kind, c.on, c.references.clone())).collect();
+        assert_eq!(read, [fk("orders_customer_fkey", Drop, "customers", &[]), ("orders_customer_key".to_string(), Kind::Unique, None, None), fk("has_shop", Fail, "shops", &["id"]), fk("orders_a_fkey", Keep, "things", &["id"])]);
+        assert!(d.constraints.iter().all(|c| c.id.is_empty()), "the leader gives the ids");
+        // (no ON VIOLATION said: each FOREIGN KEY a link that keeps its rows; two unnamed on one column numbered as Postgres)
+        assert_eq!(listed("CREATE TABLE t (a INT REFERENCES p (id) NOT ENFORCED)").unwrap(), None);
+        assert_eq!(declared(&create("CREATE TABLE t (a INT REFERENCES p (id) NOT ENFORCED)")).unwrap().constraints[0].on, Some(Keep));
+        let d = declared(&create("CREATE TABLE t (a INT REFERENCES p (id) NOT ENFORCED, FOREIGN KEY (a) REFERENCES q (id) NOT ENFORCED ON VIOLATION FAIL)")).unwrap();
+        let read: Vec<_> = d.constraints.iter().map(|c| (c.name.as_str(), c.on, c.references.clone().map(|r| r.0))).collect();
+        assert_eq!(read, [("t_a_fkey", Some(Keep), Some("p".to_string())), ("t_a_fkey1", Some(Fail), Some("q".to_string()))]);
+    }
+
+    /// `ON VIOLATION` is said only right after a FOREIGN KEY's NOT ENFORCED (42601, where it goes), and a name written twice
+    /// is refused as Postgres refuses it (42710).
+    #[test]
+    fn on_violation_is_said_only_after_a_links_not_enforced() {
+        for sql in [
+            "CREATE TABLE t (a INT REFERENCES p (id) ON VIOLATION FAIL)",
+            "CREATE TABLE t (a INT UNIQUE NOT ENFORCED ON VIOLATION FAIL)",
+            "CREATE TABLE t (a INT, PRIMARY KEY (a) NOT ENFORCED ON VIOLATION DROP ROW)",
+            "CREATE TABLE t (a INT REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL UPDATE)",
+            "CREATE TABLE t (a INT REFERENCES p (id) NOT ENFORCED ON VIOLATION SKIP)",
+        ] {
+            let e = listed(sql).unwrap_err();
+            assert_eq!(crate::codes::of(&e), "42601", "{sql}: {e:#}");
+        }
+        let e = listed("CREATE TABLE t (a INT CONSTRAINT k REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL, b INT CONSTRAINT k UNIQUE)").unwrap_err();
+        assert_eq!(crate::codes::of(&e), "42710", "{e:#}");
+    }
+
+    /// `ALTER TABLE t ADD … FOREIGN KEY … NOT ENFORCED ON VIOLATION …` is the change itself, its ON VIOLATION on the one
+    /// constraint it adds; without one it is a link that keeps its rows; ON DELETE CASCADE is refused (0A000).
+    #[test]
+    fn an_alter_adds_a_link_as_its_words_say() {
+        use crate::constraints::Change;
+        use crate::rules::OnViolation::{Drop, Fail, Keep};
+        assert_eq!(listed("ALTER TABLE t ADD FOREIGN KEY (c) REFERENCES p (id) NOT ENFORCED ON VIOLATION DROP ROW").unwrap(), Some(Listed::Text("ALTER TABLE t ADD FOREIGN KEY (c) REFERENCES p (id) NOT ENFORCED".into(), vec![], vec![("".to_string(), Drop)])));
+        let (table, c) = change("ALTER TABLE s.orders ADD CONSTRAINT o_c FOREIGN KEY (c) REFERENCES customers (id) NOT ENFORCED ON VIOLATION FAIL;");
+        assert_eq!(table, "s.orders");
+        let Change::Add(k, false) = c else { panic!("an ADD") };
+        assert_eq!((k.name.as_str(), k.on, k.references.clone()), ("o_c", Some(Fail), Some(("customers".to_string(), vec!["id".to_string()]))));
+        let (_, c) = change("ALTER TABLE t ADD FOREIGN KEY (c) REFERENCES p (id) NOT ENFORCED");
+        assert!(matches!(c, Change::Add(k, false) if k.name == "t_c_fkey" && k.on == Some(Keep)));
+        let Some(Stmt::Refused(code, _)) = crate::write::parse("ALTER TABLE t ADD FOREIGN KEY (c) REFERENCES p (id) ON DELETE CASCADE NOT ENFORCED") else { panic!("refused") };
+        assert_eq!(code, "0A000");
+        let e = listed("ALTER TABLE t ADD FOREIGN KEY (c) REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL, ADD COLUMN b INT").unwrap_err();
+        assert!(format!("{e:#}").contains("one change"), "{e:#}");
+    }
+
+    /// A link's clause is written back by `sql` (after NOT ENFORCED, as `SHOW CREATE` gives it) and read again the same: Drop
+    /// and Fail said, Keep and a fact (None) read back as Keep; `def` (the catalog's) never says it.
+    #[test]
+    fn a_links_clause_is_written_back_and_read_again() {
+        use crate::rules::OnViolation::{Drop, Fail, Keep};
+        let link = |on| Constraint { name: "has_shop".into(), kind: Kind::ForeignKey, columns: vec!["shop".into()], references: Some(("shops".into(), vec!["id".into()])), enforced: false, on, full: false, id: "x".into() };
+        let k = link(Some(Drop));
+        assert_eq!(k.sql(&crate::objects::ident), "CONSTRAINT has_shop FOREIGN KEY (shop) REFERENCES shops(id) NOT ENFORCED ON VIOLATION DROP ROW");
+        assert_eq!(k.def(&crate::objects::ident), "FOREIGN KEY (shop) REFERENCES shops(id) NOT ENFORCED");
+        for on in [Some(Drop), Some(Fail), Some(Keep), None] {
+            let k = link(on);
+            let written = k.sql(&crate::objects::ident);
+            let read = declared(&create(&format!("CREATE TABLE t (shop INT, {written})"))).unwrap().constraints;
+            assert_eq!(read, [Constraint { id: String::new(), on: on.or(Some(Keep)), ..k }], "{written}");
+        }
+    }
+
+    /// MATCH FULL is taken: said, it is written back by `def` and `sql` (MATCH FULL after the key list, the parent quoted part
+    /// by part) and read again the same; MATCH SIMPLE and no MATCH are not full; an ALTER's MATCH FULL adds a full link.
+    #[test]
+    fn a_match_full_link_is_read_written_back_and_read_again() {
+        use crate::constraints::Change;
+        use crate::rules::OnViolation::Fail;
+        let said = declared(&create(r#"CREATE TABLE t (a INT, b INT, CONSTRAINT k FOREIGN KEY (a, b) REFERENCES s."Spots" (x, y) MATCH FULL NOT ENFORCED ON VIOLATION FAIL)"#)).unwrap().constraints;
+        let k = &said[0];
+        assert_eq!((k.full, k.on, k.references.clone()), (true, Some(Fail), Some(("s.Spots".to_string(), vec!["x".to_string(), "y".to_string()]))));
+        assert_eq!(k.def(&crate::objects::ident), r#"FOREIGN KEY (a, b) REFERENCES s."Spots"(x, y) MATCH FULL NOT ENFORCED"#);
+        let written = k.sql(&crate::objects::ident);
+        assert_eq!(written, r#"CONSTRAINT k FOREIGN KEY (a, b) REFERENCES s."Spots"(x, y) MATCH FULL NOT ENFORCED ON VIOLATION FAIL"#);
+        let read = declared(&create(&format!("CREATE TABLE t (a INT, b INT, {written})"))).unwrap().constraints;
+        assert_eq!(read, said, "{written}");
+        for tail in ["MATCH SIMPLE NOT ENFORCED", "NOT ENFORCED"] {
+            let plain = declared(&create(&format!("CREATE TABLE t (a INT, b INT, CONSTRAINT k FOREIGN KEY (a, b) REFERENCES p (x, y) {tail})"))).unwrap().constraints;
+            assert!(!plain[0].full && !plain[0].def(&crate::objects::ident).contains("MATCH"), "{tail}");
+        }
+        let (_, c) = change("ALTER TABLE t ADD CONSTRAINT k FOREIGN KEY (a, b) REFERENCES p (x, y) MATCH FULL NOT ENFORCED");
+        assert!(matches!(c, Change::Add(k, false) if k.full));
+    }
+
+    /// A page takes a bare NOT ENFORCED FOREIGN KEY as a fact and keeps no link, and refuses one that checks its writes (0A000).
+    #[test]
+    fn a_page_takes_a_bare_link_and_refuses_one_that_checks() {
+        for sql in ["CREATE TABLE t (a INT, CONSTRAINT k FOREIGN KEY (a) REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL)", "CREATE TABLE t (a INT REFERENCES p (id) NOT ENFORCED ON VIOLATION DROP ROW)"] {
+            let c = create(sql);
+            let Err(e) = Table::of_create(&c, &text_schema(&c), &|_| None) else { panic!("a page takes {sql}") };
+            assert_eq!(crate::codes::of(&e), "0A000", "{sql}");
+            assert!(crate::codes::words(&e).contains("a FOREIGN KEY's ON VIOLATION is a node's table's for now"), "{sql}: {e:#}");
+        }
+        let c = create("CREATE TABLE t (a INT REFERENCES p (id) NOT ENFORCED)");
+        assert!(Table::of_create(&c, &text_schema(&c), &|_| None).unwrap().links.is_empty());
+    }
+
+    /// A view's FOREIGN KEY is a fact: ON DELETE CASCADE is refused for it as for a table's (0A000), and NOT ENFORCED alone is taken.
+    #[test]
+    fn a_views_foreign_key_is_a_fact_and_takes_no_cascade() {
+        let c = create("CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES p (id) ON DELETE CASCADE NOT ENFORCED)");
+        let e = crate::constraints::of(&c.constraints[0], "t", None).unwrap_err();
+        assert_eq!(crate::codes::of(&e), "0A000");
+        assert!(crate::codes::words(&e).contains("ON DELETE CASCADE: nothing cascades"), "{e:#}");
+        let c = create("CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES p (id) NOT ENFORCED)");
+        assert_eq!(crate::constraints::of(&c.constraints[0], "t", None).unwrap().unwrap().on, None);
     }
 }

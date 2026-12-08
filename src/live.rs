@@ -97,13 +97,14 @@ pub async fn live(State(app): State<App>, Query(p): Query<Params>, who: Option<a
             let (tag, shows) = (format!("\"id\":{},", serde_json::Value::from(q.id)), who.scope.shows_code());
             all.push(match watch(&app, &who, signed, &h, None, "application/json", &one, every, tag.clone()).await {
                 Ok(w) => lines(w).boxed(),
-                Err(e) => futures::stream::once(async move { Ok(error(e, &tag, shows)) }).boxed(),
+                Err(e) => futures::stream::once(async move { vec![error(e, &tag, shows)] }).boxed(),
             });
         }
-        return ([("content-type", "application/x-ndjson")], Body::from_stream(app.lake.node.drain.endless(futures::stream::select_all(all).take_until(revoked)))).into_response();
+        // (merged by whole lines: a line's parts never interleave with another query's)
+        return ([("content-type", "application/x-ndjson")], Body::from_stream(sent(app.lake.node.drain.endless(futures::stream::select_all(all).take_until(revoked))))).into_response();
     }
     match watch(&app, &who, signed, &headers, p.sql.as_deref(), &kind, &body, every, String::new()).await {
-        Ok(w) => ([("content-type", "application/x-ndjson")], Body::from_stream(app.lake.node.drain.endless(lines(w).take_until(revoked)))).into_response(),
+        Ok(w) => ([("content-type", "application/x-ndjson")], Body::from_stream(sent(app.lake.node.drain.endless(lines(w).take_until(revoked))))).into_response(),
         Err(e) => (axum::http::StatusCode::BAD_REQUEST, crate::codes::told(&e, who.scope.shows_code())).into_response(),
     }
 }
@@ -129,8 +130,8 @@ async fn watch(app: &App, who: &crate::auth::Principal, (current, follows): (&to
 }
 
 /// Its answers as lines: the first at once, then one each time it changes; a line now and then
-/// while nothing does, so a client gone is noticed.
-fn lines(w: Watch) -> impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send {
+/// while nothing does, so a client gone is noticed. Each item is one whole line, in parts (`sent` writes them).
+fn lines(w: Watch) -> impl futures::Stream<Item = Vec<bytes::Bytes>> + Send {
     futures::stream::unfold(Some(w), |state| async move {
         let mut w = state?;
         let (mut hwm, mut temp) = (w.app.lake.hwm.subscribe(), crate::temp::sessions(&w.app.lake).map_or_else(|| tokio::sync::watch::channel(0u64).1, |at| at.changes()));
@@ -140,14 +141,14 @@ fn lines(w: Watch) -> impl futures::Stream<Item = Result<bytes::Bytes, std::io::
                 if w.app.lake.visible() == w.seen && crate::temp::sessions(&w.app.lake).map_or(0, |at| at.version(w.session.as_deref())) == w.temps {
                     let changed = async { tokio::select! { _ = hwm.changed() => {}, _ = temp.changed() => {} } };
                     if tokio::time::timeout(Duration::from_secs(15), changed).await.is_err() {
-                        return Some((Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"\n")), Some(w))); // (a line now and then: a client gone is noticed)
+                        return Some((vec![bytes::Bytes::from_static(b"\n")], Some(w))); // (a line now and then: a client gone is noticed)
                     }
                     continue;
                 }
             }
             let print = match print(&mut w).await {
                 Ok(p) => p,
-                Err(e) => return Some((Ok(error(e, &w.tag, w.who.scope.shows_code())), None)),
+                Err(e) => return Some((vec![error(e, &w.tag, w.who.scope.shows_code())], None)),
             };
             if w.print == Some(print) {
                 continue; // (commits to other tables)
@@ -165,23 +166,51 @@ fn lines(w: Watch) -> impl futures::Stream<Item = Result<bytes::Bytes, std::io::
                 false => w.who.clone(),
             };
             let scope = who.scope.clone();
-            // (its rows are the answer this door sends, which MAX_ROWS cuts as every door's: 11-22 audit M1; the line says where)
-            let answer = crate::app::answering(w.app.query(&w.sql, None, &scope));
-            let batches = crate::temp::SESSION.scope(crate::temp::named(&w.app.lake, w.session.clone()), crate::auth::WHO.scope(who, crate::context::carried(w.context.clone(), answer))).await;
-            let cut = batches.as_ref().ok().and_then(|b| b.first()).and_then(|b| crate::answer::cut_at(b.schema_ref())).map_or(String::new(), |n| format!(",\"cut\":{n}"));
-            let rows = batches.and_then(|b| crate::answer::render(&b, None, &|rows| crate::pages::keep(&w.app.lake, rows)));
-            let rows = match rows {
+            let asked = answer(&w.app, &w.sql, &scope);
+            let answered = crate::temp::SESSION.scope(crate::temp::named(&w.app.lake, w.session.clone()), crate::auth::WHO.scope(who, crate::context::carried(w.context.clone(), asked))).await;
+            let (rows, cut) = match answered {
                 Ok(r) => r,
-                Err(e) => return Some((Ok(error(e, &w.tag, scope.shows_code())), None)),
+                Err(e) => return Some((vec![error(e, &w.tag, scope.shows_code())], None)),
             };
             let hash = std::hash::BuildHasher::hash_one(&std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default(), &rows);
             if w.answer == Some(hash) {
                 continue; // (the same answer: nothing to send)
             }
             w.answer = Some(hash);
-            let line = [format!("{{{}\"at\":{}{cut},\"rows\":", w.tag, w.seen).as_bytes(), &rows, b"}\n"].concat();
-            return Some((Ok(line.into()), Some(w)));
+            // (the rows' bytes are the ones every screen sharing the run sends: written around, never copied)
+            let head = bytes::Bytes::from(format!("{{{}\"at\":{}{cut},\"rows\":", w.tag, w.seen));
+            return Some((vec![head, rows, bytes::Bytes::from_static(b"}\n")], Some(w)));
         }
+    })
+}
+
+/// Whole lines (`lines`), merged and cut only between lines, as the answer's bytes: each line's parts one after another.
+fn sent(lines: impl futures::Stream<Item = Vec<bytes::Bytes>> + Send) -> impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send {
+    lines.flat_map(|parts| futures::stream::iter(parts.into_iter().map(Ok::<_, std::io::Error>)))
+}
+
+/// The query's answer now, as `lines` sends it: its rows as JSON, and where MAX_ROWS cut them (`,"cut":n`, or none), as every
+/// door's answer is cut (11-22 audit M1). Screens asking the same text under the same grants (`Scope::key`) share one run and
+/// its bytes (review pick fapp1207/L1): 1,000 screens of one measure ran it 1,000 times a commit. They share it through the
+/// results cache, as /sql's answers are shared (`App::remembered`: made once for every screen asking at the same moment, and
+/// kept by what it read). An answer the cache keeps nothing of is run for its screen alone: one that `App::remembers` says
+/// moves without a commit (the clock, the session's temporary tables or settings, whoever asks), or one cut or too big to keep.
+pub(crate) async fn answer(app: &App, sql: &str, scope: &crate::rights::Scope) -> anyhow::Result<(bytes::Bytes, String)> {
+    let run = || async {
+        let batches = crate::app::answering(app.query(sql, None, scope)).await?;
+        let cut = batches.first().and_then(|b| crate::answer::cut_at(b.schema_ref())).map_or(String::new(), |n| format!(",\"cut\":{n}"));
+        let rows = crate::answer::render(&batches, None, &|rows| crate::pages::keep(&app.lake, rows))?;
+        let keep = (cut.is_empty() && !crate::statement::big(&batches)).then(|| rows.clone());
+        anyhow::Ok((keep, (rows, cut)))
+    };
+    let version = match scope.max_rows() {
+        Some(_) => None, // (a role's own cut: said each time it is asked, as /sql's)
+        None => app.remembers(sql, scope).await,
+    };
+    let Some(version) = version else { return Ok(run().await?.1) };
+    Ok(match app.remembered(format!("live|{}|{sql}", scope.key()), sql, version, None, scope, run).await? {
+        crate::app::Kept::Bytes(rows) => (rows, String::new()),
+        crate::app::Kept::Own(own) => own,
     })
 }
 

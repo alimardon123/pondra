@@ -486,7 +486,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
         }
         Stmt::TempSecret(name, params, replace, quiet) => {
             let s = session.context("a temporary secret is a session's: a Postgres connection's, or the Python or JavaScript client's (over HTTP, send x-pondra-session: <id>, 8 to 128 letters, digits, - or _)")?;
-            let secret = crate::ext::temporary(name, params.clone(), by)?;
+            let secret = crate::ext::temporary(&app.lake, name, params.clone(), by).await?;
             let kept = with(&s, true, |x| {
                 if *quiet && x.secrets.contains_key(name) {
                     return Ok(false); // (IF NOT EXISTS)
@@ -551,6 +551,9 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
     if spec["expect"].as_array().is_some_and(|e| !e.is_empty()) {
         // (its writes don't carry what such checks find: nothing would count or keep their rows)
         return Err(crate::codes::coded("0A000", format!("{name}: a temporary table's EXPECT and ON VIOLATION DROP ROW checks aren't taken yet (a lake table's are; CHECK (…) is)")));
+    }
+    if spec["constraints"].as_array().is_some_and(|k| k.iter().any(|k| k["on"] == "drop" || k["on"] == "fail")) {
+        return Err(crate::codes::coded("0A000", format!("{name}: a temporary table's FOREIGN KEY isn't checked: ON VIOLATION DROP ROW or FAIL is a lake table's (NOT ENFORCED alone is taken, and kept nowhere)")));
     }
     if spec["constraints"].as_array().is_some_and(|k| k.iter().any(|k| k["enforced"] == true)) {
         return Err(crate::codes::coded("0A000", format!("{name}: a temporary table keeps its rows as they come (UNIQUE is a lake table's; NOT ENFORCED keeps none)")));

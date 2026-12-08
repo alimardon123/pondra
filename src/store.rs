@@ -1417,6 +1417,13 @@ impl TableMeta {
     /// key's rows by design, so it has no such refusal.
     pub fn key_checked(&self) -> bool { !self.key.is_empty() && self.merge.is_empty() }
 
+    /// The FOREIGN KEYs checked on writes: kind ForeignKey, `on` set, `references` set with as many columns as the key
+    /// has. The one place that says which constraints are checked links.
+    pub fn links(&self) -> impl Iterator<Item = &crate::table_record::Constraint> { self.constraints.iter().filter(|c| c.is_link()) }
+
+    /// The ids of the rules that keep, leave out or count a row: EXPECT's, then each link's (`Table::rule_ids`).
+    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())) }
+
     /// The table a write's rules see (`table_record::Table`), made from the rule fields alone: never `files` or the
     /// statistics. Each column SQL sees (`live`, the one mapping of stored names to SQL's) takes its rules by its
     /// stored name, as the entry keeps them.
@@ -1455,8 +1462,26 @@ impl TableMeta {
             order: self.sql_order(),
             planned: Default::default(),
             planned_expect: Default::default(),
+            links: self
+                .links()
+                .filter_map(|c| {
+                    let named = c.named(&|s: &String| self.name_of(s).to_string());
+                    let (parent, keys) = c.references.clone()?;
+                    Some(crate::table_record::Link {
+                        rule: crate::table_record::Expect { name: c.name.clone(), check: self.clause_of(c), on: c.on?, id: c.id.clone() },
+                        columns: named.columns.clone(),
+                        parent,
+                        keys,
+                        full: c.full,
+                    })
+                })
+                .collect(),
         })
     }
+
+    /// One of its constraints' clause under SQL's names (`Constraint::clause`): a link's rule's `check` (`to_rules`), and a
+    /// FOREIGN KEY no write checks as `pondra.checks` lists it.
+    pub fn clause_of(&self, c: &crate::table_record::Constraint) -> String { c.named(&|s: &String| self.name_of(s).to_string()).clause(&crate::objects::ident) }
 
     /// The rules of this entry, made once per parse and kept beside it: `Catalog::parsed` hands out one `Arc` per
     /// entry's bytes, so a write takes them with no lookup. An owned or changed entry calls `to_rules` instead.
@@ -6350,7 +6375,7 @@ pub(crate) mod tests {
         let col = |c: &str, t: &str| (c.to_string(), t.to_string());
         let set = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<String, String>>();
         let id = |always: bool, seq: &str| Identity { always, declared: vec![], sequence: seq.into() };
-        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced };
+        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, id: String::new() };
         let mut t = TableMeta::made(Made {
             columns: vec![col("id", "Int64"), col("seq_no", "Int64"), col("c_code", "Utf8"), col("c_status", "Utf8"), col("owner", "Utf8"), col("total", "Int64"), col("doc", "Utf8"), col("gone", "Utf8"), col("_deleted", "Boolean")],
             names: set(&[("c_code", "code"), ("c_status", "status")]),
@@ -6366,6 +6391,37 @@ pub(crate) mod tests {
         t.checks = vec![("orders_total_check".into(), "total >= 0".into())];
         t.constraints = vec![unique("orders_code_key", "c_code", true), unique("orders_owner_key", "owner", false)];
         t
+    }
+
+    /// A FOREIGN KEY checked on writes (`on`) round-trips through the catalog's JSON with its id; one that isn't checked
+    /// writes neither key, and `to_rules` makes a link only from the checked one, its columns in SQL's names.
+    #[test]
+    fn a_constraint_link_round_trips() -> Result<()> {
+        use crate::table_record::{Constraint, Kind, OnViolation};
+        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, id: id.into() };
+        let linked = fk(Some(OnViolation::Drop), "fk_1");
+        assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&linked)?)?, linked);
+        let plain = serde_json::to_value(fk(None, ""))?;
+        assert!(plain.get("on").is_none() && plain.get("id").is_none() && plain.get("full").is_none(), "{plain}");
+        let full = Constraint { full: true, ..linked.clone() };
+        assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&full)?)?, full);
+
+        let mut m = with_rules();
+        m.constraints.push(fk(None, ""));
+        m.constraints.push(linked.clone());
+        let t = m.to_rules()?;
+        assert_eq!(t.links.len(), 1, "only the checked FOREIGN KEY is a link");
+        let link = &t.links[0];
+        assert_eq!(link.columns, ["code"], "SQL's name, after the rename");
+        assert_eq!((link.parent.as_str(), link.keys.as_slice()), ("customers", &["code".to_string()][..]));
+        assert_eq!(link.rule.name, "orders_c_code_fkey");
+        assert_eq!(link.rule.check, "FOREIGN KEY (code) REFERENCES customers(code)");
+        assert_eq!((link.rule.on, link.rule.id.as_str()), (OnViolation::Drop, "fk_1"));
+        assert!(!link.full, "MATCH SIMPLE by default");
+        m.constraints.last_mut().expect("the linked FOREIGN KEY").full = true; // (after the two UNIQUEs of `with_rules`)
+        let t = m.to_rules()?;
+        assert!(t.links[0].full && t.links[0].rule.check.ends_with("REFERENCES customers(code) MATCH FULL"), "{}", t.links[0].rule.check);
+        Ok(())
     }
 
     /// `logical()` of `with_rules`, as JSON: the golden is the unchanged code's.

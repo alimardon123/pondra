@@ -123,7 +123,7 @@ time while it takes writes. What follows is what you may have to change.
   work, with a warning, until 1.0.
 - `from pondra import *` no longer replaces Python's `sum`, `len`, `max`, `min` and `all`. JavaScript's
   `local()` takes `timeout` in seconds.
-- `EXECUTE TASK` runs the task's whole graph, suspended tasks too. A scheduled run still skips a suspended
+- `EXECUTE TASK` runs the task it names, even when suspended, and the tasks after it that aren't. A scheduled run still skips a suspended
   task and what follows it.
 
 ### Memory, disks and metrics
