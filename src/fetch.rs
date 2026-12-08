@@ -38,7 +38,7 @@ impl Response {
         self.0.error_for_status().map(Response)
     }
 
-    /// reqwest's error for a 4xx or 5xx status, the body still unread (a `dial::Reply` keeps its failure this way).
+    /// reqwest's error for a 4xx or 5xx status, the body still unread (a `calls::Reply` keeps its failure this way).
     pub fn error_for_status_ref(&self) -> Option<reqwest::Error> {
         self.0.error_for_status_ref().err()
     }

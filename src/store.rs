@@ -2979,7 +2979,7 @@ impl Lake {
     /// made was "not found"). A node its leader refuses (a `pondra sql` without the cluster's token) is told why, not that
     /// it is still catching up: after the same wait, or at once when the leader has refused it for that long already. Not
     /// at its first refusal: a follower that just started is refused until the loop that reads the nodes' key has it
-    /// (`dial::signed`), and its statements wait for that as before (`cluster::catch_up`).
+    /// (`users::node_key_in_hand`), and its statements wait for that as before (`cluster::catch_up`).
     pub async fn caught_up(&self) -> Result<()> {
         let refused = |stood: std::time::Duration| {
             let held = self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
