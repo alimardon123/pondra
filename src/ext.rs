@@ -750,7 +750,7 @@ pub(crate) fn build(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: Fo
     // (the store's client, by its policy: a reader's own temporary secret's is `Public`'s, any other the admin's)
     let policy = if public { crate::net::Policy::Public } else { crate::net::Policy::ENDPOINT };
     let connector = |headers: object_store::HeaderMap| crate::net::process().connector(policy, headers);
-    let chain = p.is_none() || get("provider").as_deref() == Some("credential_chain");
+    let chain = p.is_none_or(lends_node);
     let bucket = url.host_str().context("no bucket in the URL")?.to_string();
     let home = format!("{}://{bucket}", url.scheme());
     let s3 = |endpoint: Option<String>| -> Result<Arc<dyn object_store::ObjectStore>> {
@@ -812,7 +812,15 @@ pub(crate) fn build(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: Fo
             let endpoint = get("endpoint").or(conn.get("blobendpoint").cloned());
             endpoint.as_deref().map(reach).transpose()?;
             let http = endpoint.as_ref().map(|e| e.starts_with("http://").to_string());
-            for (key, found) in [(K::AccountName, get("account_name").or(conn.get("accountname").cloned())), (K::AccessKey, get("account_key").or(conn.get("accountkey").cloned())),
+            let key = get("account_key").or(conn.get("accountkey").cloned());
+            // (a secret without a key, a SAS token or a client's own secret is anonymous, a public container's: the builder
+            // would otherwise sign with the machine's managed identity, which only PROVIDER credential_chain lends)
+            let signed = key.is_some() || get("sas_token").is_some() || ["tenant_id", "client_id", "client_secret"].iter().all(|k| get(k).is_some())
+                || get("use_emulator").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            if !chain && !signed {
+                b = b.with_skip_signature(true);
+            }
+            for (key, found) in [(K::AccountName, get("account_name").or(conn.get("accountname").cloned())), (K::AccessKey, key),
                                  (K::SasKey, get("sas_token")), (K::AuthorityId, get("tenant_id")), (K::ClientId, get("client_id")), (K::ClientSecret, get("client_secret")),
                                  (K::Endpoint, endpoint), (K::Client(object_store::ClientConfigKey::AllowHttp), http), (K::UseEmulator, get("use_emulator"))] {
                 if let Some(v) = found {
@@ -1572,22 +1580,40 @@ fn made(name: &str, mut params: BTreeMap<String, String>) -> Result<Secret> {
     Ok(Secret { kind: t, scope, sealed, key: Some(key), temporary: false, trusted: false, lent: false })
 }
 
+/// Whether a secret's settings lend the node's own cloud identity (`PROVIDER credential_chain`): its environment's keys, or
+/// the machine's role. Only a secret that says so does: one without keys is anonymous (`build`), and so is a connection
+/// with no secret (`connect::bucket`).
+pub(crate) fn lends_node(params: &BTreeMap<String, String>) -> bool {
+    params.get("provider").is_some_and(|p| p.eq_ignore_ascii_case("credential_chain"))
+}
+
+/// A database made by CLONE keeps only what signs in as itself, never the server's own cloud identity: its maker is its
+/// superuser, but a secret made there, lasting or temporary, brings its own keys (T3; a base's secrets stay behind too,
+/// `branch::make`). Asked before anything else of the secret is read.
+async fn not_in_clone(lake: &Lake, name: &str, params: &BTreeMap<String, String>) -> Result<()> {
+    if lends_node(params) && crate::branch::is_clone(lake).await? {
+        return Err(crate::codes::coded("42501", format!("secret {name}: PROVIDER credential_chain lends this server's own cloud identity, which a database made by CLONE never holds: give the secret its own keys (KEY_ID and SECRET, SERVICE_ACCOUNT_KEY, ACCOUNT_KEY or SAS_TOKEN)")));
+    }
+    Ok(())
+}
+
 /// `CREATE TEMPORARY SECRET`: a session's own, in this node's memory only (`temp.rs`), used by its
 /// queries before the lake's of the same scope, never written anywhere. One made by anyone but an
 /// admin or the node's owner reads with its own keys, on the public internet: not with the node's
 /// credentials (S37), not a topic (its brokers name others to connect to), and not an address of
 /// the node's own network (`net::Policy::Public`, S6).
-pub fn temporary(name: &str, params: BTreeMap<String, String>, by: &crate::auth::Principal) -> Result<Secret> {
+pub async fn temporary(lake: &Lake, name: &str, params: BTreeMap<String, String>, by: &crate::auth::Principal) -> Result<Secret> {
+    not_in_clone(lake, name, &params).await?;
     let trusted = owner() || by.role >= crate::auth::Role::Admin;
     if !trusted {
-        let chain = params.get("provider").is_some_and(|p| p.eq_ignore_ascii_case("credential_chain"));
-        ensure!(!chain, "PROVIDER credential_chain reads with the node's own credentials, which only an admin lends: CREATE SECRET {name} (…, PROVIDER credential_chain, SCOPE '…') and GRANT USAGE ON SECRET {name}");
+        ensure!(!lends_node(&params), "PROVIDER credential_chain reads with the node's own credentials, which only an admin lends: CREATE SECRET {name} (…, PROVIDER credential_chain, SCOPE '…') and GRANT USAGE ON SECRET {name}");
         ensure!(!params.get("type").is_some_and(|t| t.eq_ignore_ascii_case("kafka")), "a temporary secret of TYPE kafka is an admin's: a topic's brokers name others to connect to, anywhere");
     }
     Ok(Secret { temporary: true, trusted, ..made(name, params)? })
 }
 
 pub async fn create(lake: &Lake, name: &str, params: BTreeMap<String, String>, replace: bool, if_not_exists: bool) -> Result<serde_json::Value> {
+    not_in_clone(lake, name, &params).await?;
     let secret = made(name, params)?;
     let scope = secret.scope.clone();
     if lake.cat.get::<Secret>(&secret_key(name)).await?.is_some() {
@@ -2292,5 +2318,78 @@ mod tests {
             assert!(retyped_meta(&typed).await.unwrap().is_none(), "no files: resolve reads it");
         })
         .await;
+    }
+
+    /// No secret means anonymous, never the machine's identity (T2): a secret without keys signs nothing, and an Azure one
+    /// with only an account, or a client's id without its secret, signs nothing either (its builder would sign with the
+    /// machine's managed identity). A connection with no secret reads as one without keys (`connect::bucket`).
+    #[tokio::test]
+    async fn a_secret_without_keys_signs_nothing() -> Result<()> {
+        use object_store::ObjectStoreExt as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ears = heard.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut c, _)) = listener.accept().await {
+                let mut got = Vec::new();
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut buf = [0; 4096];
+                    match c.read(&mut buf).await {
+                        Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                ears.lock().unwrap().push(String::from_utf8_lossy(&got).to_lowercase());
+                let _ = c.write_all(b"HTTP/1.1 201 Created\r\nETag: \"e\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+        });
+        let p = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> { pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let e = endpoint.as_str();
+        let put = |url: &str, secret: BTreeMap<String, String>| {
+            let store = build(&url::Url::parse(url).unwrap(), Some(&secret), For::Files);
+            async move { store?.put(&object_store::path::Path::from("o"), b"x".to_vec().into()).await.map_err(anyhow::Error::from) }
+        };
+        let _ = put("s3://b", p(&[("endpoint", e)])).await;
+        let _ = put("az://c", p(&[("account_name", "acct"), ("endpoint", e)])).await;
+        let _ = put("az://c", p(&[("account_name", "acct"), ("tenant_id", "t"), ("client_id", "i"), ("endpoint", e)])).await;
+        put("s3://b", p(&[("key_id", "k"), ("secret", "s"), ("endpoint", e)])).await?;
+        server.abort();
+        let said = heard.lock().unwrap().clone();
+        assert_eq!(said.len(), 4, "one request each: {said:?}");
+        for s in &said[..3] {
+            assert!(s.starts_with("put ") && !s.contains("authorization:"), "anonymous: {s}");
+        }
+        assert!(said[3].contains("authorization:"), "keys sign: {}", said[3]);
+        Ok(())
+    }
+
+    /// A database made by CLONE never holds the server's own cloud identity (T3): its maker is its superuser there, yet a
+    /// secret made in it with PROVIDER credential_chain, lasting or temporary, is refused; one with its own keys is made,
+    /// and a database that isn't a clone makes either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clone_never_lends_the_servers_identity() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-clone-chain-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let s3 = |scope: &str, extra: &[(&str, &str)]| -> BTreeMap<String, String> {
+            [("type", "s3"), ("scope", scope)].iter().chain(extra).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let node = crate::auth::Principal::node();
+        create(&lake, "chain", s3("s3://partner", &[("provider", "credential_chain")]), false, false).await?;
+        temporary(&lake, "t", s3("s3://partner", &[("provider", "credential_chain")]), &node).await?;
+        assert!(!crate::branch::is_clone(&lake).await?);
+        lake.cat.commit(vec![(crate::branch::BASES.to_string(), json(&crate::branch::Bases::default()))], &[]).await?; // (now a clone)
+        for case in ["credential_chain", "CREDENTIAL_CHAIN"] {
+            let e = create(&lake, "k", s3("s3://other", &[("provider", case)]), false, false).await.expect_err("refused in a clone");
+            assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
+            assert!(e.to_string().contains("a database made by CLONE never holds"), "{e:#}");
+            let Err(e) = temporary(&lake, "t", s3("s3://other", &[("provider", case)]), &node).await else { panic!("a temporary one too, even an admin's") };
+            assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
+        }
+        create(&lake, "own", s3("s3://own", &[("key_id", "k"), ("secret", "s")]), false, false).await?; // (its own keys)
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

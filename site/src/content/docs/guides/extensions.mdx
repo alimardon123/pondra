@@ -224,6 +224,32 @@ secret made again is read by the next query, and a dropped one answers why not. 
 secret of that name, never a session's temporary one, and whoever calls the extension's functions needs
 no right on the secret: its value goes to the extension, not to them.
 
+## Files
+
+An extension can read files outside the lake by URL, a byte range at a time: name the places it reads
+from, and read with `file_size` and `read_file`:
+
+```rust
+Extension::new("tiles", "0.1")
+    .files(["s3://maps/tiles/"])
+    .scalar("tile_bytes", |z: i64, x: i64, y: i64| -> Result<i64, String> {
+        Ok(pondra_extension::file_size(&format!("s3://maps/tiles/{z}/{x}/{y}.png"))? as i64)
+    })
+```
+
+```sql norun
+INSTALL tiles FROM '/path/tiles-0.1.wasm' WITH (files = 's3://maps/');
+SHOW EXTENSIONS;   -- its files column says s3://maps/
+```
+
+A place is a URL prefix (`s3://`, `gs://`, `az://`, `https://`, …) or a connection's (`@tiles/…`),
+never a path on the node's own disk, and an `INSTALL` that doesn't grant a prefix of each place the
+extension names is refused, saying the `WITH` to write. A read must pass two checks: the file is under
+a granted place, and whoever's query calls the function may read it, as their own `read_parquet` would
+(a secret that covers it for them, or a connection granted to them). Each read has what is left of its
+call's time and memory. Every function of an extension that reads files is volatile, and a query that
+calls one runs on the node it was asked of.
+
 ## Kinds of object and statements
 
 An extension can add a kind of object and the statements that keep it. Its `describe()` names them:

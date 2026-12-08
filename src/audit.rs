@@ -5,7 +5,9 @@
 //! What is written is chosen by class, as pgaudit does (`PONDRA_AUDIT`, a list): `role` (users,
 //! roles, grants, tokens, secrets), `ddl` (the rest of `CREATE`, `ALTER`, `DROP`, `ATTACH`…),
 //! `write` (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`), `function` (`CALL`, `DO`), `read`
-//! (queries), `misc` (`SET`, `BEGIN`…), `all`, or `off`. The default is `role,ddl,function`.
+//! (queries), `misc` (`SET`, `BEGIN`…), `all`, or `off`. The default is `role,ddl,function`; a protected database
+//! (`protect`) writes its row writes too, whatever the classes, unless the log is `off` (T15): its rows change outside an
+//! apply, so each change is kept.
 //! Refusals are always written (class `access`, or the statement's): a sign-in that failed, a
 //! request its rights or its quota didn't cover.
 //!
@@ -67,6 +69,43 @@ fn classes() -> &'static [String] {
 fn on() -> bool { !classes().iter().any(|c| c == "off") }
 
 fn written(class: &str) -> bool { on() && classes().iter().any(|c| c == class || c == "all") }
+
+/// Are row writes written in `app`'s lake? When the `write` class is, and in a protected database always, unless the log
+/// is off (T15). Its protection is read once per rights version, which a protection change moves (`protect::RIGHTS`).
+async fn writes(app: &App) -> bool {
+    if !on() || written("write") {
+        return on();
+    }
+    let Ok(audit) = app.lake.state::<Audit>() else { return true };
+    let at = app.lake.cat.rights_version();
+    if let Some(p) = audit.protected_at(at) {
+        return p;
+    }
+    match crate::protect::protected(&app.lake).await {
+        Ok(p) => {
+            *audit.protected.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, p));
+            p
+        }
+        Err(_) => true, // (unread: written, as a refusal is, and read again next time)
+    }
+}
+
+/// The same where the caller can't wait (a load's line, written as it is dropped): as last read, and when the rights
+/// version moved since, written, with the protection read again on a task of its own for the next line.
+fn writes_known(app: &App) -> bool {
+    if !on() || written("write") {
+        return on();
+    }
+    let Ok(audit) = app.lake.state::<Audit>() else { return true };
+    if let Some(p) = audit.protected_at(app.lake.cat.rights_version()) {
+        return p;
+    }
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let app = app.clone();
+        rt.spawn(async move { writes(&app).await });
+    }
+    true
+}
 
 
 /// A statement's class, by its first words. A text with MySQL's `/*! … */` in it (`text::hint`) has the most telling class
@@ -304,7 +343,7 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
     // (told that a table it holds no privilege on isn't there: refused in the audit log, which a superuser reads, and
     // failed in its own history, as for a table that isn't: `rights::noting`)
     let logged = if out.is_err() && unseen { "refused" } else { outcome };
-    if on() && (written(class) || logged == "refused") {
+    if on() && (written(class) || logged == "refused" || (class == "write" && Box::pin(writes(app)).await)) { // (boxed: the statement's future stays small)
         log(app, by, class, redacted(sql, class), logged, message.clone(), Some(took.as_millis() as i64));
     }
     crate::history::ended(app, by, class, sql, outcome, message, took, note); // (`pondra.history`)
@@ -335,6 +374,7 @@ pub struct Held {
     _turn: Option<tokio::sync::OwnedSemaphorePermit>,
     end: Option<Option<String>>,
     unseen: bool, // (told that a table it holds no privilege on isn't there: `rights::noting`)
+    written: bool, // (its class is written: a COPY's in a protected database too, `writes`)
 }
 
 impl Held {
@@ -345,7 +385,9 @@ impl Held {
         }
         let quota = crate::users::quota(&app.lake, Some(by));
         let stop = quota.timeout.map(|t| (t, timed_out(&quota, t)));
-        let mut held = Held { app: app.clone(), by: by.clone(), sql: sql.to_string(), class: class(sql), start: Instant::now(), stop, _turn: None, end: None, unseen: false };
+        let class = class(sql);
+        let written = written(class) || (class == "write" && Box::pin(writes(app)).await);
+        let mut held = Held { app: app.clone(), by: by.clone(), sql: sql.to_string(), class, start: Instant::now(), stop, _turn: None, end: None, unseen: false, written };
         match quota.turn().await {
             Ok(turn) => held._turn = turn,
             Err(m) => {
@@ -389,7 +431,7 @@ impl Drop for Held {
             Some(_) => "failed",
         };
         let logged = if error.is_some() && self.unseen { "refused" } else { outcome };
-        if on() && (written(self.class) || logged == "refused") {
+        if on() && (self.written || logged == "refused") {
             log(&self.app, Some(&self.by), self.class, redacted(&self.sql, self.class), logged, error.clone(), Some(took.as_millis() as i64));
         }
         crate::history::ended(&self.app, Some(&self.by), self.class, &self.sql, outcome, error, took, Default::default()); // (`pondra.history`)
@@ -397,7 +439,8 @@ impl Drop for Held {
 }
 
 /// Rows a door took that takes rows, not SQL (`/append`, `/insert`): a line of the audit log as the
-/// INSERT it stands for, when writes are written (`PONDRA_AUDIT=…,write`), and always when refused.
+/// INSERT it stands for, when writes are written (`PONDRA_AUDIT=…,write`, or a protected database: `writes_known`), and
+/// always when refused.
 /// Not a statement, so not in `pondra.history` (an append can come thousands of times a second).
 /// Rows for a table its sender (`by`) holds no privilege on, or reading one (`unseen`: `rights::noting`), told it isn't
 /// there, are refused too.
@@ -408,7 +451,7 @@ pub fn rows(app: &App, by: &Principal, door: &str, table: &str, error: Option<St
         (_, true) => "refused",
         _ => "failed",
     };
-    if on() && (written("write") || refused) {
+    if on() && (refused || writes_known(app)) {
         log(app, Some(by), "write", format!("INSERT INTO {table} (rows through {door})"), outcome, error, Some(took.as_millis() as i64));
     }
 }
@@ -489,11 +532,19 @@ pub struct Audit {
     knocked: std::sync::Mutex<Knocks>,
     signed_as: std::sync::Mutex<SignedAs>,
     writer: RwLock<Option<tokio::sync::mpsc::UnboundedSender<Line>>>,
+    protected: std::sync::Mutex<Option<(u64, bool)>>, // (whether the lake is protected, as read at a rights version: `writes`)
+}
+
+impl Audit {
+    /// Whether the lake is protected, as read at rights version `at` (None: not read at it).
+    fn protected_at(&self, at: u64) -> Option<bool> {
+        self.protected.lock().unwrap_or_else(|e| e.into_inner()).filter(|(v, _)| *v == at).map(|(_, p)| p)
+    }
 }
 
 impl crate::lake_state::LakeState for Audit {
     const NAME: &'static str = "audit";
-    const ABOUT: &'static str = "its audit log's writer, the refusals it counted by client, and the tokens it saw signed in under another name";
+    const ABOUT: &'static str = "its audit log's writer, the refusals it counted by client, the tokens it saw signed in under another name, and whether the lake is protected (its row writes kept)";
     fn make() -> Self { Audit::default() }
 }
 

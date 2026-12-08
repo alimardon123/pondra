@@ -1417,6 +1417,13 @@ impl TableMeta {
     /// key's rows by design, so it has no such refusal.
     pub fn key_checked(&self) -> bool { !self.key.is_empty() && self.merge.is_empty() }
 
+    /// The FOREIGN KEYs checked on writes: kind ForeignKey, `on` set, `references` set with as many columns as the key
+    /// has. The one place that says which constraints are checked links.
+    pub fn links(&self) -> impl Iterator<Item = &crate::table_record::Constraint> { self.constraints.iter().filter(|c| c.is_link()) }
+
+    /// The ids of the rules that keep, leave out or count a row: EXPECT's, then each link's (`Table::rule_ids`).
+    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())) }
+
     /// The table a write's rules see (`table_record::Table`), made from the rule fields alone: never `files` or the
     /// statistics. Each column SQL sees (`live`, the one mapping of stored names to SQL's) takes its rules by its
     /// stored name, as the entry keeps them.
@@ -1455,8 +1462,26 @@ impl TableMeta {
             order: self.sql_order(),
             planned: Default::default(),
             planned_expect: Default::default(),
+            links: self
+                .links()
+                .filter_map(|c| {
+                    let named = c.named(&|s: &String| self.name_of(s).to_string());
+                    let (parent, keys) = c.references.clone()?;
+                    Some(crate::table_record::Link {
+                        rule: crate::table_record::Expect { name: c.name.clone(), check: self.clause_of(c), on: c.on?, id: c.id.clone() },
+                        columns: named.columns.clone(),
+                        parent,
+                        keys,
+                        full: c.full,
+                    })
+                })
+                .collect(),
         })
     }
+
+    /// One of its constraints' clause under SQL's names (`Constraint::clause`): a link's rule's `check` (`to_rules`), and a
+    /// FOREIGN KEY no write checks as `pondra.checks` lists it.
+    pub fn clause_of(&self, c: &crate::table_record::Constraint) -> String { c.named(&|s: &String| self.name_of(s).to_string()).clause(&crate::objects::ident) }
 
     /// The rules of this entry, made once per parse and kept beside it: `Catalog::parsed` hands out one `Arc` per
     /// entry's bytes, so a write takes them with no lookup. An owned or changed entry calls `to_rules` instead.
@@ -2559,8 +2584,35 @@ impl std::fmt::Display for Local {
 #[async_trait::async_trait]
 impl ObjectStore for Local {
     async fn put_opts(&self, at: &Path, body: object_store::PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
+        /// Processes sharing a folder (nodes on one NFS, EFS or Filestore share, the chart's `sharedStorage`) take their
+        /// turns through a lock on this file in its root (`flock`, which an NFS client takes on the server): any node saves
+        /// a user's file with `if_match` (`Lake::replace`), and two saves through two nodes both passed the check (T13,
+        /// 12-05). Its name ends `#0`, the form of object_store's own files in flight, which a folder's listing leaves out.
+        const TURNS: &str = ".pondra-updates#0";
+        /// This process's turn among the processes that share the folder, held until the file is dropped. None where the
+        /// file system takes no locks (an NFS share mounted `nolock`): said once, and one process's turns (`UPDATES`) are
+        /// all there is, as before.
+        async fn turn(at: std::path::PathBuf) -> Option<std::fs::File> {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            let file = at.clone();
+            let locked = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+                let f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&file)?;
+                f.lock()?;
+                Ok(f)
+            })
+            .await;
+            match locked {
+                Ok(Ok(f)) => Some(f),
+                Ok(Err(e)) => {
+                    SAID.call_once(|| eprintln!("no lock on {} ({e}): only one process may write this folder", at.display()));
+                    None
+                }
+                Err(_) => None,
+            }
+        }
         let PutMode::Update(version) = &opts.mode else { return self.0.put_opts(at, body, opts).await };
         let _turn = UPDATES.lock().await;
+        let _shared = turn(self.0.path_to_filesystem(&Path::from("_"))?.with_file_name(TURNS)).await; // (the other processes')
         let refused = |why: String| object_store::Error::Precondition { path: at.to_string(), source: why.into() };
         let current = match self.0.head(at).await {
             Ok(meta) => meta.e_tag,
@@ -5779,6 +5831,34 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Processes sharing a folder take turns at its conditional updates (T13): while another holds the folder's turn
+    /// (`TURNS` in `Local::put_opts`; here a second open of its file, which `flock` tells apart as it tells another
+    /// process's), an update waits and changes nothing, and goes through once that turn ends. The turns' file isn't in
+    /// the folder's listing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_folders_update_waits_for_another_processs_turn() -> Result<()> {
+        use futures::TryStreamExt;
+        let dir = std::env::temp_dir().join(format!("pondra-turns-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let store: Store = Arc::new(Local(LocalFileSystem::new_with_prefix(&dir)?));
+        let at = Path::from("files/a.sql");
+        let first = store.put_opts(&at, object_store::PutPayload::from_static(b"1"), PutOptions::default()).await?.e_tag.expect("an e-tag");
+        let other = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join(".pondra-updates#0"))?;
+        other.lock()?;
+        let update = PutOptions { mode: PutMode::Update(object_store::UpdateVersion { e_tag: Some(first), version: None }), ..Default::default() };
+        let (s, a) = (store.clone(), at.clone());
+        let mut pending = tokio::spawn(async move { s.put_opts(&a, object_store::PutPayload::from_static(b"2"), update).await });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(300), &mut pending).await.is_err(), "the update waits for the other process's turn");
+        assert_eq!(store.get(&at).await?.bytes().await?, Bytes::from_static(b"1"), "and has changed nothing meanwhile");
+        other.unlock()?;
+        pending.await??;
+        assert_eq!(store.get(&at).await?.bytes().await?, Bytes::from_static(b"2"), "the update went through once that turn ended");
+        let listed: Vec<String> = store.list(None).map_ok(|m| m.location.to_string()).try_collect().await?;
+        assert_eq!(listed, vec!["files/a.sql".to_string()], "the turns' file isn't listed");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
     /// A table entry is parsed once for its bytes: the same bytes (in the same buffer or another) give the
     /// same parse, changed bytes a new one, and what is kept stays under its count and byte bounds.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6340,7 +6420,7 @@ pub(crate) mod tests {
         let col = |c: &str, t: &str| (c.to_string(), t.to_string());
         let set = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<String, String>>();
         let id = |always: bool, seq: &str| Identity { always, declared: vec![], sequence: seq.into() };
-        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced };
+        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, id: String::new() };
         let mut t = TableMeta::made(Made {
             columns: vec![col("id", "Int64"), col("seq_no", "Int64"), col("c_code", "Utf8"), col("c_status", "Utf8"), col("owner", "Utf8"), col("total", "Int64"), col("doc", "Utf8"), col("gone", "Utf8"), col("_deleted", "Boolean")],
             names: set(&[("c_code", "code"), ("c_status", "status")]),
@@ -6356,6 +6436,37 @@ pub(crate) mod tests {
         t.checks = vec![("orders_total_check".into(), "total >= 0".into())];
         t.constraints = vec![unique("orders_code_key", "c_code", true), unique("orders_owner_key", "owner", false)];
         t
+    }
+
+    /// A FOREIGN KEY checked on writes (`on`) round-trips through the catalog's JSON with its id; one that isn't checked
+    /// writes neither key, and `to_rules` makes a link only from the checked one, its columns in SQL's names.
+    #[test]
+    fn a_constraint_link_round_trips() -> Result<()> {
+        use crate::table_record::{Constraint, Kind, OnViolation};
+        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, id: id.into() };
+        let linked = fk(Some(OnViolation::Drop), "fk_1");
+        assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&linked)?)?, linked);
+        let plain = serde_json::to_value(fk(None, ""))?;
+        assert!(plain.get("on").is_none() && plain.get("id").is_none() && plain.get("full").is_none(), "{plain}");
+        let full = Constraint { full: true, ..linked.clone() };
+        assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&full)?)?, full);
+
+        let mut m = with_rules();
+        m.constraints.push(fk(None, ""));
+        m.constraints.push(linked.clone());
+        let t = m.to_rules()?;
+        assert_eq!(t.links.len(), 1, "only the checked FOREIGN KEY is a link");
+        let link = &t.links[0];
+        assert_eq!(link.columns, ["code"], "SQL's name, after the rename");
+        assert_eq!((link.parent.as_str(), link.keys.as_slice()), ("customers", &["code".to_string()][..]));
+        assert_eq!(link.rule.name, "orders_c_code_fkey");
+        assert_eq!(link.rule.check, "FOREIGN KEY (code) REFERENCES customers(code)");
+        assert_eq!((link.rule.on, link.rule.id.as_str()), (OnViolation::Drop, "fk_1"));
+        assert!(!link.full, "MATCH SIMPLE by default");
+        m.constraints.last_mut().expect("the linked FOREIGN KEY").full = true; // (after the two UNIQUEs of `with_rules`)
+        let t = m.to_rules()?;
+        assert!(t.links[0].full && t.links[0].rule.check.ends_with("REFERENCES customers(code) MATCH FULL"), "{}", t.links[0].rule.check);
+        Ok(())
     }
 
     /// `logical()` of `with_rules`, as JSON: the golden is the unchanged code's.
