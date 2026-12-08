@@ -34,16 +34,23 @@ struct Record {
     branch: String,
     commit: String,
     files: BTreeMap<String, String>,
+    /// The tag its files were checked out at (`git_checkout('sales', tag => 'v1.4.0')`): its commit, which no commit or
+    /// pull moves. None on a branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag: Option<String>,
 }
 
 // ---------------------------------------------------------------- the host
 
-/// What the procedures ask of a host. Each call is one or two REST requests (`GitHub`).
+/// What the procedures ask of Git itself, which every host and a bare repository have (layer 1 of three: review pick
+/// ezs1207/Z8). Each call is one or two REST requests (`GitHub`); a plain Git remote would answer the same.
 #[async_trait::async_trait]
-pub trait Host: Send + Sync {
+pub trait Git: Send + Sync {
     async fn default_branch(&self) -> Result<String>;
     /// The commit a branch points at; None when the repository has no such branch.
     async fn head(&self, branch: &str) -> Result<Option<String>>;
+    /// The commit a tag names (an annotated tag's own commit); None when the repository has no such tag.
+    async fn tag(&self, name: &str) -> Result<Option<String>>;
     /// Every file of a commit: path → blob id.
     async fn files(&self, commit: &str) -> Result<BTreeMap<String, String>>;
     async fn blob(&self, id: &str) -> Result<Vec<u8>>;
@@ -51,8 +58,19 @@ pub trait Host: Send + Sync {
     /// None when the branch moved on since `parent` (GitHub's refusal to fast-forward).
     async fn commit_on(&self, branch: &str, parent: &str, message: &str, changes: &[(String, Option<Vec<u8>>)]) -> Result<Option<String>>;
     async fn make_branch(&self, name: &str, commit: &str) -> Result<()>;
+}
+
+/// What only a host offers beside Git (layer 3, Z8): one small entry per host, and optional, so a repository a host
+/// offers none for still checks out, commits and pulls.
+#[async_trait::async_trait]
+pub trait Extras: Send + Sync {
     /// Opens a pull request; its number and its web address.
     async fn pull_request(&self, title: &str, head: &str, base: &str, body: &str) -> Result<(u64, String)>;
+}
+
+/// A repository as the procedures reach it: Git, and its host's extras where it has them.
+pub trait Host: Git {
+    fn extras(&self) -> Option<&dyn Extras> { None }
 }
 
 /// The host a provider's repositories are reached through: one arm per provider. `http`: the client it is reached with.
@@ -117,8 +135,12 @@ fn refused(status: StatusCode, v: &Value, what: &str) -> anyhow::Error {
     anyhow!("GitHub: {} {} ({what})", status.as_u16(), v["message"].as_str().or(status.canonical_reason()).unwrap_or("no answer"))
 }
 
-#[async_trait::async_trait]
 impl Host for GitHub {
+    fn extras(&self) -> Option<&dyn Extras> { Some(self) }
+}
+
+#[async_trait::async_trait]
+impl Git for GitHub {
     async fn default_branch(&self) -> Result<String> {
         let v = self.ok(&format!("reading {}", self.repo), Method::GET, "", None).await?;
         Ok(v["default_branch"].as_str().context("GitHub: a repository without a default branch")?.to_string())
@@ -133,6 +155,24 @@ impl Host for GitHub {
             return Err(refused(status, &v, &format!("reading {branch} of {}", self.repo)));
         }
         Ok(v["object"]["sha"].as_str().map(String::from))
+    }
+
+    async fn tag(&self, name: &str) -> Result<Option<String>> {
+        let (status, v) = self.send(Method::GET, &format!("/git/ref/tags/{name}"), None).await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let what = format!("reading the tag {name} of {}", self.repo);
+        if !status.is_success() {
+            return Err(refused(status, &v, &what));
+        }
+        let sha = v["object"]["sha"].as_str().context("GitHub: a tag without its object")?;
+        if v["object"]["type"] != "tag" {
+            return Ok(Some(sha.to_string()));
+        }
+        // (an annotated tag names a tag object, which names the commit)
+        let t = self.ok(&what, Method::GET, &format!("/git/tags/{sha}"), None).await?;
+        Ok(t["object"]["sha"].as_str().map(String::from))
     }
 
     async fn files(&self, commit: &str) -> Result<BTreeMap<String, String>> {
@@ -175,7 +215,10 @@ impl Host for GitHub {
         let body = json!({"ref": format!("refs/heads/{name}"), "sha": commit});
         self.ok(&format!("making {name} in {}", self.repo), Method::POST, "/git/refs", Some(body)).await.map(drop)
     }
+}
 
+#[async_trait::async_trait]
+impl Extras for GitHub {
     async fn pull_request(&self, title: &str, head: &str, base: &str, body: &str) -> Result<(u64, String)> {
         let b = json!({"title": title, "head": head, "base": base, "body": body});
         let v = self.ok(&format!("opening a pull request in {}", self.repo), Method::POST, "/pulls", Some(b)).await?;
@@ -321,7 +364,8 @@ fn changes(recorded: &BTreeMap<String, String>, here: &BTreeMap<String, String>)
 async fn status(lake: &Lake, folder: &str) -> Result<Vec<[String; 4]>> {
     let (record, _) = need_record(lake, folder).await?;
     let here = ids_of(lake, folder).await?;
-    Ok(changes(&record.files, &here).into_iter().map(|(p, c)| [p, c.to_string(), record.branch.clone(), record.commit.clone()]).collect())
+    let at = record.tag.as_ref().map_or_else(|| record.branch.clone(), |t| format!("tags/{t}")); // (a tag's checkout: where it is, as git describes it)
+    Ok(changes(&record.files, &here).into_iter().map(|(p, c)| [p, c.to_string(), at.clone(), record.commit.clone()]).collect())
 }
 
 /// The rows as a batch of four string columns (empty, with its columns, when there are none).
@@ -461,7 +505,7 @@ pub fn is_own(name: &str) -> bool {
 /// The named arguments each procedure takes (`secret` is every one's).
 fn named_by(verb: &str) -> &'static [&'static str] {
     match verb {
-        "git_checkout" => &["repository", "branch", "secret"],
+        "git_checkout" => &["repository", "branch", "tag", "secret"],
         "git_commit" => &["message", "paths", "secret"],
         "git_pull_request" => &["title", "base", "body", "secret"],
         _ => &["secret"],
@@ -494,28 +538,74 @@ pub async fn call(app: &App, name: &str, args: &[FunctionArg], who: Who) -> Resu
     let (lake, secret) = (&app.lake, text(&v, "secret"));
     Ok(match verb {
         "git_status" => Answer::rows(vec![batch(&status(lake, &folder).await?)?]),
-        "git_checkout" => Answer::done(checkout(lake, &folder, &v, secret, who.name(), &who.scope).await?),
+        "git_checkout" => Answer::done(checkout(&Maker { app, who: &who }, &folder, &v, secret).await?),
         "git_commit" => Answer::done(commit(lake, &folder, &v, secret, who.name(), &who.scope).await?),
         "git_pull" => Answer::done(pull(lake, &folder, secret, who.name(), &who.scope).await?),
         _ => Answer::done(pull_request(lake, &folder, &v, secret, &who.scope).await?),
     })
 }
 
-/// `git_checkout`: the first checkout of a folder, or (a Git folder) its switch to another branch.
-async fn checkout(lake: &Lake, folder: &str, v: &Value, secret: Option<String>, by: &str, scope: &crate::rights::Scope) -> Result<Value> {
-    let repository = text(v, "repository").map(|r| normal(&r));
-    let branch = text(v, "branch");
-    if let Some(b) = &branch {
-        ensure!(branch_ok(b), "{b}: a branch's name is letters, digits and - _ . /");
-    }
-    match record_of(lake, folder).await? {
-        None => first(lake, folder, repository, branch, secret, by, scope).await,
-        Some((record, read_at)) => switch(lake, folder, record, &read_at, repository, branch, secret, by, scope).await,
+/// Who checks a folder out: the node, and the caller, whose rights read the repository and make a branch's database.
+struct Maker<'a> {
+    app: &'a App,
+    who: &'a Who,
+}
+
+impl Maker<'_> {
+    /// The database a checkout of `branch` goes with (W24: every door ends in the same pair, files on a Git branch and a
+    /// database branch), made before any file moves as `pondra branch` makes it (`envs::branch_database`): `CREATE
+    /// DATABASE IF NOT EXISTS name CLONE from`, run as the caller, whose rights decide. None for a folder that is no
+    /// project's (`toml`, the pondra.toml it will hold: none, or one that doesn't parse, which `CALL plan` names) and for a
+    /// name that is no branch's (git's main lines, prod and the declared environments, which an apply changes).
+    async fn branch_database(&self, folder: &str, toml: Option<Vec<u8>>, branch: &str) -> Result<Option<String>> {
+        let toml = toml.and_then(|b| String::from_utf8(b).ok()).and_then(|t| toml::from_str::<crate::envs::Toml>(&t).ok());
+        let Some((db, from)) = toml.and_then(|t| crate::envs::branch_database(&t, branch)) else { return Ok(None) };
+        let sql = crate::envs::made_from(&db, &from);
+        let req = crate::routines::Request { sql: sql.clone(), ..Default::default() };
+        Box::pin(crate::statement::run_rows(self.app, req, crate::statement::How::NONE, self.who.clone()))
+            .await
+            .with_context(|| format!("{folder} is left as it was: the branch {branch} goes with the database {db}, made by {sql}"))?;
+        Ok(Some(db))
     }
 }
 
-/// The first checkout: the branch's files, then the record (written last).
-async fn first(lake: &Lake, folder: &str, repository: Option<String>, branch: Option<String>, secret: Option<String>, by: &str, scope: &crate::rights::Scope) -> Result<Value> {
+/// The pondra.toml a commit's files hold, from the repository: what a checkout of it will put in the folder.
+async fn toml_of(host: &dyn Host, files: &BTreeMap<String, String>) -> Result<Option<Vec<u8>>> {
+    match files.get("pondra.toml") {
+        Some(id) => Ok(Some(host.blob(id).await?)),
+        None => Ok(None),
+    }
+}
+
+/// `git_checkout`: the first checkout of a folder, or (a Git folder) its switch to another branch, or to a tag's files.
+async fn checkout(maker: &Maker<'_>, folder: &str, v: &Value, secret: Option<String>) -> Result<Value> {
+    let (lake, by, scope) = (&maker.app.lake, maker.who.name(), &maker.who.scope);
+    let repository = text(v, "repository").map(|r| normal(&r));
+    let (branch, tag) = (text(v, "branch"), text(v, "tag"));
+    ensure!(branch.is_none() || tag.is_none(), "git_checkout('{}', …) takes a branch or a tag, not both", short(folder));
+    for (name, what) in [(&branch, "branch"), (&tag, "tag")] {
+        if let Some(n) = name {
+            ensure!(branch_ok(n), "{n}: a {what}'s name is letters, digits and - _ . /");
+        }
+    }
+    match record_of(lake, folder).await? {
+        None => first(maker, folder, repository, branch, tag, secret).await,
+        Some((record, read_at)) => match tag {
+            Some(tag) => to_tag(lake, folder, record, &read_at, repository, tag, secret, by, scope).await,
+            None => switch(maker, folder, record, &read_at, repository, branch, secret).await,
+        },
+    }
+}
+
+/// A tag's commit, or refused by its name.
+async fn tagged(host: &dyn Host, repository: &str, tag: &str) -> Result<String> {
+    host.tag(tag).await?.with_context(|| format!("{repository} has no tag {tag}"))
+}
+
+/// The first checkout: a branch's database (`branch_database`), the branch's files (or the tag's, the branch then the
+/// repository's default), then the record (written last).
+async fn first(maker: &Maker<'_>, folder: &str, repository: Option<String>, branch: Option<String>, tag: Option<String>, secret: Option<String>) -> Result<Value> {
+    let (lake, by, scope) = (&maker.app.lake, maker.who.name(), &maker.who.scope);
     let repository = repository.context("the first checkout names its repository: git_checkout('sales', repository => 'https://github.com/acme/sales')")?;
     ensure!(listed(lake, folder).await?.is_empty(), "{folder} holds files already: check a repository out into an empty folder");
     let host = host_for(lake, &repository, secret.as_deref(), scope).await?;
@@ -523,45 +613,94 @@ async fn first(lake: &Lake, folder: &str, repository: Option<String>, branch: Op
         Some(b) => b,
         None => host.default_branch().await?,
     };
-    let commit = host.head(&branch).await?.with_context(|| format!("{repository} has no branch {branch}"))?;
+    let commit = match &tag {
+        Some(t) => tagged(host.as_ref(), &repository, t).await?,
+        None => host.head(&branch).await?.with_context(|| format!("{repository} has no branch {branch}"))?,
+    };
     let files = host.files(&commit).await?;
+    let database = match tag {
+        Some(_) => None,
+        None => maker.branch_database(folder, toml_of(host.as_ref(), &files).await?, &branch).await?,
+    };
     move_files(lake, host.as_ref(), folder, &BTreeMap::new(), &files, by).await?;
     let n = files.len();
-    let record = Record { repository: repository.clone(), branch: branch.clone(), commit: commit.clone(), files };
+    let record = Record { repository: repository.clone(), branch: branch.clone(), commit: commit.clone(), files, tag: tag.clone() };
     save_record(lake, folder, &record, None, by).await?;
-    Ok(json!({"folder": folder, "repository": repository, "branch": branch, "commit": commit, "files": n}))
+    Ok(match tag {
+        Some(tag) => json!({"folder": folder, "repository": repository, "tag": tag, "commit": commit, "files": n}),
+        None => json!({"folder": folder, "repository": repository, "branch": branch, "commit": commit, "files": n, "database": database}),
+    })
+}
+
+/// A Git folder's checkout of a tag: the tag's files over the folder (refused with local changes, as a branch's are),
+/// its record then at the tag's commit, which `git_commit` and `git_pull` leave alone until a branch is checked out.
+#[allow(clippy::too_many_arguments)]
+async fn to_tag(lake: &Lake, folder: &str, mut record: Record, read_at: &str, repository: Option<String>, tag: String, secret: Option<String>, by: &str, scope: &crate::rights::Scope) -> Result<Value> {
+    if let Some(r) = &repository {
+        ensure!(*r == record.repository, "{folder} is a Git folder of {}: check {r} out into another folder", record.repository);
+    }
+    if record.tag.as_deref() == Some(tag.as_str()) {
+        return Ok(json!({"folder": folder, "tag": tag, "unchanged": true}));
+    }
+    let host = host_for(lake, &record.repository, secret.as_deref(), scope).await?;
+    let commit = tagged(host.as_ref(), &record.repository, &tag).await?;
+    let local = changes(&record.files, &ids_of(lake, folder).await?);
+    ensure!(local.is_empty(), "{folder} has changes not committed: {}: git_commit them or put them back first", names(&local));
+    let files = host.files(&commit).await?;
+    move_files(lake, host.as_ref(), folder, &record.files, &files, by).await?;
+    (record.files, record.commit, record.tag) = (files, commit, Some(tag));
+    save_record(lake, folder, &record, Some(read_at), by).await?;
+    Ok(json!({"folder": folder, "repository": record.repository, "tag": record.tag, "commit": record.commit, "files": record.files.len()}))
+}
+
+/// Refused on a folder checked out at a tag: to `what` (commit, pull) needs a branch, and a tag's commit never moves.
+fn on_branch(record: &Record, folder: &str, what: &str) -> Result<()> {
+    match &record.tag {
+        Some(t) => bail!("{folder} is checked out at the tag {t}, not a branch: git_checkout('{}', branch => '…') to {what}", short(folder)),
+        None => Ok(()),
+    }
 }
 
 /// A Git folder's checkout: the same branch answers unchanged; another repository is refused; another
 /// branch is checked out over the folder (refused with local changes), or made at the record's commit
-/// when the repository lacks it, the local changes carried over as `git switch -c` does.
-async fn switch(lake: &Lake, folder: &str, mut record: Record, read_at: &str, repository: Option<String>, branch: Option<String>, secret: Option<String>, by: &str, scope: &crate::rights::Scope) -> Result<Value> {
+/// when the repository lacks it, the local changes carried over as `git switch -c` does. Either way its database
+/// (`branch_database`) is made first, from the pondra.toml the folder will hold.
+async fn switch(maker: &Maker<'_>, folder: &str, mut record: Record, read_at: &str, repository: Option<String>, branch: Option<String>, secret: Option<String>) -> Result<Value> {
+    let (lake, by, scope) = (&maker.app.lake, maker.who.name(), &maker.who.scope);
     if let Some(r) = &repository {
         ensure!(*r == record.repository, "{folder} is a Git folder of {}: check {r} out into another folder", record.repository);
     }
     let branch = branch.unwrap_or_else(|| record.branch.clone());
-    if branch == record.branch {
+    if branch == record.branch && record.tag.is_none() {
         return Ok(json!({"folder": folder, "branch": branch, "unchanged": true}));
     }
     let host = host_for(lake, &record.repository, secret.as_deref(), scope).await?;
-    let made = match host.head(&branch).await? {
+    let (made, database) = match host.head(&branch).await? {
         Some(commit) => {
             let local = changes(&record.files, &ids_of(lake, folder).await?);
             ensure!(local.is_empty(), "{folder} has changes not committed: {}: git_commit them or put them back first", names(&local));
             let files = host.files(&commit).await?;
+            let database = maker.branch_database(folder, toml_of(host.as_ref(), &files).await?, &branch).await?;
             move_files(lake, host.as_ref(), folder, &record.files, &files, by).await?;
             record.files = files;
             record.commit = commit;
-            false
+            (false, database)
         }
         None => {
+            // (the folder's own pondra.toml, local changes and all: what the new branch holds)
+            let toml = match lake.file(&format!("{folder}/pondra.toml")).await {
+                Ok((bytes, _)) => Some(bytes.to_vec()),
+                Err(e) if missing(&e) => None,
+                Err(e) => return Err(e),
+            };
+            let database = maker.branch_database(folder, toml, &branch).await?;
             host.make_branch(&branch, &record.commit).await?;
-            true
+            (true, database)
         }
     };
-    record.branch = branch;
+    (record.branch, record.tag) = (branch, None);
     save_record(lake, folder, &record, Some(read_at), by).await?;
-    Ok(json!({"folder": folder, "repository": record.repository, "branch": record.branch, "commit": record.commit, "files": record.files.len(), "made": made}))
+    Ok(json!({"folder": folder, "repository": record.repository, "branch": record.branch, "commit": record.commit, "files": record.files.len(), "made": made, "database": database}))
 }
 
 /// `git_commit`: the folder's local changes (or only `paths`) on top of the record's commit, moved
@@ -569,6 +708,7 @@ async fn switch(lake: &Lake, folder: &str, mut record: Record, read_at: &str, re
 async fn commit(lake: &Lake, folder: &str, v: &Value, secret: Option<String>, by: &str, scope: &crate::rights::Scope) -> Result<Value> {
     let message = text(v, "message").context("git_commit('sales', 'what changed'): the message")?;
     let (mut record, read_at) = need_record(lake, folder).await?;
+    on_branch(&record, folder, "commit")?;
     let local = changes(&record.files, &ids_of(lake, folder).await?);
     let picked = match paths_of(v) {
         None => local,
@@ -609,6 +749,7 @@ async fn commit(lake: &Lake, folder: &str, v: &Value, secret: Option<String>, by
 /// branch (to different things) is refused by name, and nothing changes.
 async fn pull(lake: &Lake, folder: &str, secret: Option<String>, by: &str, scope: &crate::rights::Scope) -> Result<Value> {
     let (mut record, read_at) = need_record(lake, folder).await?;
+    on_branch(&record, folder, "pull")?;
     let host = host_for(lake, &record.repository, secret.as_deref(), scope).await?;
     let head = host.head(&record.branch).await?.with_context(|| format!("{} has no branch {}", record.repository, record.branch))?;
     if head == record.commit {
@@ -640,13 +781,15 @@ async fn pull(lake: &Lake, folder: &str, secret: Option<String>, by: &str, scope
 async fn pull_request(lake: &Lake, folder: &str, v: &Value, secret: Option<String>, scope: &crate::rights::Scope) -> Result<Value> {
     let title = text(v, "title").context("git_pull_request('sales', title => '…')")?;
     let (record, _) = need_record(lake, folder).await?;
+    on_branch(&record, folder, "open a pull request")?;
     let host = host_for(lake, &record.repository, secret.as_deref(), scope).await?;
+    let extras = host.extras().with_context(|| format!("{}'s host opens no pull requests from here: open it on the host", record.repository))?;
     let base = match text(v, "base") {
         Some(b) => b,
         None => host.default_branch().await?,
     };
     let body = text(v, "body").unwrap_or_default();
-    let (number, url) = host.pull_request(&title, &record.branch, &base, &body).await?;
+    let (number, url) = extras.pull_request(&title, &record.branch, &base, &body).await?;
     Ok(json!({"number": number, "url": url}))
 }
 

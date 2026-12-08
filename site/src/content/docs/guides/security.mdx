@@ -384,6 +384,12 @@ print(ann.sql("SELECT id FROM regional ORDER BY id").rows())
   it, or the statement is refused (42501) and writes nothing, as Postgres's `WITH CHECK`. Such an INSERT's rows are
   worked out where it runs, to be checked. A load (COPY FROM STDIN, Flight, Kafka, an Iceberg engine's commit, the
   HTTP `/insert`) doesn't check them, so it is refused to that writer, naming SQL's INSERT.
+- Another database's table (`lake.notes`, attached or on the same server) is written by that database's leader, which
+  reads the rows an UPDATE, DELETE or MERGE changes as itself, where this database's grants aren't checked. So a
+  write of it under a grant here that filters its rows (its INSERT, UPDATE or DELETE filter, or for a change its
+  SELECT filter) is refused (`0A000`), and nothing is written: grant the writer in that database instead. An
+  agent's INSERT into its own branch is the exception: its grants here are its grants there, and each row is checked
+  here (`WRITES TO BRANCH`, [below](#quotas)).
 - `REVOKE … WHERE condition` takes back the grant of that filter only; `REVOKE` without one, every grant of the
   privilege.
 - `CREATE POLICY` and `ALTER TABLE … ROW LEVEL SECURITY` are refused, naming this: a table no grant filters is read
@@ -542,7 +548,10 @@ the branch with the grants it holds here. A write it sends to this database by n
 42501) and the refusal names the branch. The doors that write rows straight to a table write its branch
 too: `/append`, Flight's DoPut, and `COPY … FROM STDIN`. A Kafka topic is this database's table, so a
 produce is refused. In a transaction, a write to its branch runs at once, as a commit of its own, and a
-notice says that `ROLLBACK` won't undo it: the branch is the member's sandbox already. Its branch is read
+notice says that `ROLLBACK` won't undo it: the branch is the member's sandbox already. A filter on the rows its
+grants here let it insert holds on its branch too: an INSERT's rows (SQL's, `/append`'s, DoPut's, COPY's) are worked
+out here and each must meet it (42501). An UPDATE, DELETE or MERGE of its branch's table under a filter is refused
+(0A000), as for any other database's table ([above](#a-grants-rows)). Its branch is read
 like any database, `ann_agent.public.notes`, by the member and by this database's superusers, who review
 its work from here. **`EXPIRING '1 day'`** drops the branch once that long has passed since its last use (the
 leader checks hourly): with its files when it holds no writes of its own, else kept for 7 days, so
@@ -640,6 +649,13 @@ print(pondra.connect("https://127.0.0.1:8096", ca="node.pem").sql("SELECT 'from 
 ```text
 [{'hello': 'from Python'}]
 ```
+
+**A renewed certificate needs no restart** when the nodes trust an authority (`--tls-ca`, below). The
+node looks at the two files when a connection comes, once a second at most. When they change
+(certbot's renewal, a Kubernetes Secret mounted again), it shows the new certificate from then, and its calls to the other
+nodes show it too. A pair whose key isn't the certificate's is refused, the node says so in its log
+once, and it keeps showing the one before. Without an authority, each node trusts the certificate it
+shows, so a new one takes a restart of every node.
 
 The nodes of a cluster share the certificate, and call each other over HTTPS. Give them an
 authority too (`--tls-ca` or `PONDRA_TLS_CA`, a PEM file) and they show their certificates to each

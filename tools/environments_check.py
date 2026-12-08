@@ -629,7 +629,10 @@ def across_check(bin, work, port):
         checks["ali's writes are its own: dev has them, prod's rows and files don't change"] = \
             (9, 9.0) in ali_before and (1, 0.0) in ali_before and rows(prod, "SELECT id, amount FROM sales.orders ORDER BY id") == before and parquet(prod_lake) == files_before
 
-        ali = Anon(bin, ali_lake, port + 2, work, env={**s3_env(env_url, key_dev), "PONDRA_PIN_RENEW_SECS": "3"}, token=False).start()
+        # (its own SSD tier folder, as another machine's: this machine's tier of prod's files, which dev and prod read
+        # through, would answer every read of them, and ali would use none of its turns at prod's bucket)
+        ali_env = {**s3_env(env_url, key_dev), "PONDRA_PIN_RENEW_SECS": "3", "PONDRA_CACHE_DIR": os.path.join(work, "ali-cache")}
+        ali = Anon(bin, ali_lake, port + 2, work, env=ali_env, token=False).start()
         checks["a node on ali's folder that never saw the attachment answers as dev did: it reads prod with the key it kept"] = \
             rows(ali, "SELECT id, amount FROM sales.orders ORDER BY id") == ali_before
         metrics = ali.get("/metrics").decode()

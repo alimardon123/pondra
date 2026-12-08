@@ -3,7 +3,7 @@
 //! commit. They are no door's (step 13-10a): the node's port serves them beside the doors' (`statement::Routes`), under
 //! the one sign-in, which lets a user's reach none of them but a branch's pin (`server::guard`, `Auth::users_reach`).
 use crate::log::decode_flush;
-use crate::server::{cluster_call, error_response, nodes_own, scope_of, signed_of, to_leader, E};
+use crate::server::{cluster_call, error_response, scope_of, signed_of, to_leader, E};
 use crate::statement::App;
 use crate::store::*;
 use axum::body::{Body, Bytes};
@@ -258,6 +258,11 @@ async fn records(State(app): State<App>, headers: axum::http::HeaderMap, who: Op
     StatusCode::OK.into_response()
 }
 
+/// Is the request being served one of the nodes' own: their tokens, their key, the program that started this node
+/// (`auth::operator`), or anyone at an open node, as `guard` lets the cluster's routes through. A node that follows its
+/// leader on an open lake sends no token, and must get every key.
+async fn nodes_own(app: &App) -> bool { crate::auth::operator() || app.open().await }
+
 /// What a caller sees of one frame: a change with only the keys it may hold (`objects::readable`). The frame stays, so
 /// the ids run on without a gap.
 fn for_caller(f: Frame, operator: bool) -> Frame {
@@ -406,6 +411,7 @@ async fn ddl(State(app): State<App>, headers: HeaderMap, role: Option<axum::Exte
         crate::protect::check_ddl(&app.lake, &d).await?;
     }
     crate::protect::stamp(&mut d, &by.name); // (who lifts a protection, when the statement doesn't say)
+    crate::branch::said_release(&mut d, crate::format::said(&headers).0); // (who pins: the release its server runs, N1)
     let out = match &app.seq {
         Some(seq) => crate::write::ddl_here(&app.lake, seq, &app.lock, d.clone(), by).await?,
         None if !app.members.is_leader() => Box::pin(crate::write::send_as(&app.lake.url, crate::write::Request::Ddl(d.clone()), credential.token(), &app.lake.node)).await?, // (the leader makes it)

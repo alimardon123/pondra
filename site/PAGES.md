@@ -82,7 +82,7 @@ Pages marked *(planned)* aren't written yet.
 | `clusters.mdx` | several nodes on one lake, the leader, failover, `--ack replicated`, readers, spread queries and the guard, `pondra sql` with no node | ADR-004, ADR-005, ADR-015, ADR-020 |
 | `object-storage.mdx` | lakes on S3, R2, MinIO, GCS, Azure: credentials, the SSD cache, costs, freshness | ADR-006, ADR-009 |
 | `server.mdx` | `pondra serve --lakes`: a folder of lakes as databases, local or in a bucket | ADR-030, ADR-032 |
-| `deploy.mdx` | the container image, Compose, the Helm chart, `pondra service` | ADR-041, `deploy/` |
+| `deploy.mdx` | the container image, Compose, the Helm chart, `pondra server` | ADR-041, `deploy/` |
 | `upgrades.mdx` | stopping without dropping work, `/healthz` and `/ready`, rolling upgrades, the lake's format | ADR-039 |
 | `backups.mdx` | `BACKUP DATABASE`, `RESTORE DATABASE`, `pondra backup` and `restore`, runs and their retention, reading and cloning a backup, what a backup holds | ADR-070, `src/backup.rs` |
 | `observability.mdx` | `pondra.history`, slow statements and their plans, `/metrics`, `/stats` | ADR-048, ADR-050 |

@@ -485,7 +485,7 @@ pub(crate) async fn to_leader(State(app): State<App>, req: Request, next: Next) 
     let as_caller = match req.headers().get(axum::http::header::AUTHORIZATION) {
         _ if operator => None, // (the cluster itself: the node's own credential)
         Some(v) => Some(v.clone()),
-        None if app.open().await => None, // (an open node: as `nodes_own` says)
+        None if app.open().await => None, // (an open node: as `peers::nodes_own` says)
         None => return (StatusCode::UNAUTHORIZED, "the leader checks the caller's own sign-in: send an Authorization header").into_response(),
     };
     // (the node's own credential is its token, its lake's key when this process has none, which the process's client lacks)
@@ -524,11 +524,6 @@ async fn proxy(http: &reqwest::Client, addr: &str, req: Request, as_caller: Opti
 fn caller(headers: &HeaderMap) -> (bool, Option<String>) {
     (crate::auth::operator(), headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from))
 }
-
-/// Is the request being served one of the nodes' own: their tokens, their key, the program that started this node
-/// (`auth::operator`), or anyone at an open node, as `guard` lets the cluster's routes through. A node that follows its
-/// leader on an open lake sends no token, and must get every key.
-pub(crate) async fn nodes_own(app: &App) -> bool { crate::auth::operator() || app.open().await }
 
 // ---------------------------------------------------------------- the API
 

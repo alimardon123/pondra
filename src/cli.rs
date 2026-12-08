@@ -23,7 +23,8 @@ pub(crate) enum Cmd {
     /// if the leader dies. `--reader`: SQL only, never leads.
     ///
     /// A folder whose subfolders hold lakes: each is a database by its folder's name. Postgres
-    /// clients pick one by name (`psql -d sales`), HTTP clients by `/db/sales/…`, and the console
+    /// clients pick one by name (`psql -d sales`), HTTP clients by `/db/sales/…`, Kafka clients by
+    /// their sign-in name (`sales/ann`) or OAUTHBEARER's `database=` extension, and the console
     /// at `/` lists them. Each runs as a node of its own, started when first used and stopped when
     /// idle (PONDRA_DATABASE_IDLE_SECS, 600); `CREATE DATABASE` makes another.
     Serve {
@@ -136,7 +137,8 @@ pub(crate) enum Cmd {
         python: Option<String>,
     },
     /// Keep a node running on this machine: started at boot and again if it stops (systemd,
-    /// launchd or Windows's service manager). `pondra service install --lake s3://bucket/lake`.
+    /// launchd or Windows's service manager). `pondra server install --lake s3://bucket/lake`.
+    #[command(name = "server", alias = "service")]
     Service {
         #[command(subcommand)]
         cmd: service::Command,
@@ -311,7 +313,7 @@ pub(crate) fn command() -> clap::Command {
     })
 }
 
-/// `args` parsed as `run` parses its command line (`pondra service install` checks a service's options with it).
+/// `args` parsed as `run` parses its command line (`pondra server install` checks a service's options with it).
 pub(crate) fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Cli, clap::Error> {
     let m = command().try_get_matches_from(args)?;
     <Cli as clap::FromArgMatches>::from_arg_matches(&m).map_err(|e| e.format(&mut command()))
@@ -435,7 +437,7 @@ pub fn main() {
     if ::log::set_logger(&ERROR_LINES).is_ok() {
         ::log::set_max_level(::log::LevelFilter::Error);
     }
-    if std::env::args().nth(1).as_deref() == Some("service") && std::env::args().nth(2).as_deref() == Some("run") {
+    if matches!(std::env::args().nth(1).as_deref(), Some("server" | "service")) && std::env::args().nth(2).as_deref() == Some("run") {
         service::run_from_manager(); // (what a service manager starts: becomes the node)
     }
     // The work runs on threads with Linux's main stack, 8 MB: Windows gives its main thread 1 MB,
@@ -554,7 +556,7 @@ async fn run() -> anyhow::Result<()> {
             if many {
                 anyhow::ensure!(!serving, "--serve-store serves one lake's store: serve a lake (--lake), not a folder of them");
                 anyhow::ensure!(idle_exit.is_none() && env::secs("PONDRA_IDLE_EXIT_SECS").is_zero(), "{dir} holds several lakes, served as databases, and each database's node already stops once idle (PONDRA_DATABASE_IDLE_SECS): --idle-exit is for one lake's node");
-                let one = [(flight.is_some(), "--flight"), (kafka.is_some(), "--kafka"), (kafka_advertise.is_some(), "--kafka-advertise"), (!attached.is_empty(), "--attach"), (advertise.is_some(), "--advertise"), (attach_found.is_some(), "--attach-found")];
+                let one = [(flight.is_some(), "--flight"), (!attached.is_empty(), "--attach"), (advertise.is_some(), "--advertise"), (attach_found.is_some(), "--attach-found")];
                 if let Some((_, flag)) = one.iter().find(|(given, _)| *given) {
                     anyhow::bail!("{dir} holds several lakes, served as databases; {flag} is one lake's (serve that lake: pondra serve {dir}/<name> {flag} …)");
                 }
@@ -569,7 +571,7 @@ async fn run() -> anyhow::Result<()> {
                 let owner = env::get("PONDRA_OWNER_KEY").filter(|k| k.len() >= 16);
                 let node_auth = Arc::new(auth::Auth::new(env::get("PONDRA_READ_TOKEN"), env::get("PONDRA_WRITE_TOKEN"), env::get("PONDRA_ADMIN_TOKEN")).owned_by(owner));
                 let start = node::Start { reader, flush_ms, tier_secs, task_ms, retain_secs, backlog, python, auth: node_auth };
-                return dbserver::serve(dir, addr, pg, default, start, auth).await;
+                return dbserver::serve(dir, addr, pg, kafka, kafka_advertise, default, start, auth).await;
             }
             let owner = env::get("PONDRA_OWNER_KEY").filter(|k| k.len() >= 16); // (16 characters at least, as a library's: `library.rs`)
             if owner.is_some() && !dir.contains("://") && std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none()) {

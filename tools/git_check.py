@@ -18,6 +18,7 @@ GitHub. Checks, each a key in the output:
 - git_checkout of a new branch: made at the folder's commit, local changes carried over; a commit on it;
   git_pull_request opens a pull request from it into main;
 - git_checkout back to main: refused with local changes, naming the file; without, main's files replace it;
+- git_checkout of a tag: its commit's files; git_commit and git_pull refused on it; back to main, main's newest;
 - a file deleted here and on main: git_pull takes it;
 - refused by name, without a request to the repository: a procedure of their names, a git secret with no
   SCOPE, a secret named that doesn't cover the repository, a token over plain http to another machine,
@@ -110,6 +111,14 @@ def push(port, files, message, branch="main"):
         return json.loads(r.read())["sha"]
 
 
+def tag(port, name, branch="main"):
+    """An annotated tag of the fake's branch's commit (`/_test/tag`)."""
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/_test/tag", method="POST",
+                                 data=json.dumps({"repo": REPO, "tag": name, "branch": branch}).encode())
+    with OPEN.open(req, timeout=30) as r:
+        return json.loads(r.read())["commit"]
+
+
 def fake_state(port):
     with OPEN.open(f"http://127.0.0.1:{port}/_test/state?repo={REPO}", timeout=30) as r:
         return json.loads(r.read())
@@ -122,7 +131,7 @@ def api_calls(port):
 
 
 def git_check(bin, work, port):
-    lake = os.path.join(work, "lake")
+    lake = os.path.join(work, "prod")  # (prod: what a branch's database is made from when pondra.toml names no other)
     fp = port + 1  # (the fake's port)
     fake = fake_github.start(fp, GH_TOKEN)
     repo_url, scope = f"http://127.0.0.1:{fp}/acme/sales", f"http://127.0.0.1:{fp}/acme"
@@ -134,6 +143,8 @@ def git_check(bin, work, port):
         c["refused without a git secret covering the repository"] = "no git secret covers" in refusal(lambda: q(f"CALL git_checkout('sales', repository => '{repo_url}', branch => 'main')"))
         c["git_status of a folder that isn't a Git folder is refused"] = "not a Git folder" in refusal(lambda: q("CALL git_status('nothere')"))
         q(f"CREATE SECRET ann_git (TYPE git, TOKEN '{GH_TOKEN}', SCOPE '{scope}')")
+        # (the branches' databases made beside this one: W24)
+        branches = lambda: sorted(r["name"] for r in rows(q("SELECT name FROM pondra.databases WHERE base IS NOT NULL")))
 
         out = q(f"CALL git_checkout('sales', repository => '{repo_url}', branch => 'main')")
         record = json.loads(text(n, "sales/.pondra-git.json"))
@@ -141,6 +152,7 @@ def git_check(bin, work, port):
         c["checkout: the branch's files and the record are in the workspace"] = (
             out.get("files") == 3 and text(n, "sales/pondra.toml") == PONDRA_TOML and text(n, "sales/objects/sales/orders.sql") == ORDERS
             and text(n, "sales/objects/sales/old.sql") == OLD and record["branch"] == "main" and record["commit"] == head)
+        c["main is git's main line: its checkout makes no database"] = out.get("database") is None and branches() == []
         c["git_status has no rows (CALL and pondra.git_status)"] = rows(q("CALL git_status('sales')")) == [] and rows(q("SELECT * FROM pondra.git_status('sales')")) == []
         c["CALL plan lists the project's tables"] = any("sales.orders" in json.dumps(r) for r in rows(q("CALL plan('files/sales')")))
 
@@ -186,6 +198,7 @@ def git_check(bin, work, port):
         out = q("CALL git_checkout('sales', branch => 'dev')")
         dev_at = fake_state(fp)["refs"].get("dev")
         c["a branch the repository lacks is made at the folder's commit"] = out.get("made") is True and dev_at == json.loads(before)["commit"]
+        c["W24: and its database, dev, made from prod as pondra branch makes it"] = out.get("database") == "dev" and branches() == ["dev"]
         c["local changes carry over to it"] = changes(q("CALL git_status('sales')")) == [("objects/sales/orders.sql", "modified")]
         put(n, "sales/objects/sales/dev_only.sql", DEV_ONLY)
         q("CALL git_commit('sales', 'A file only on dev', paths => ['objects/sales/dev_only.sql'])")
@@ -200,6 +213,32 @@ def git_check(bin, work, port):
         c["back on main with none: main's files, and dev's own file is gone"] = (
             fetch(n, "GET", "/files/sales/objects/sales/dev_only.sql")[0] == 404 and text(n, "sales/objects/sales/orders.sql") == ORDERS_THEIRS
             and text(n, "sales/objects/sales/from_them.sql") == FROM_THEM and json.loads(text(n, "sales/.pondra-git.json"))["branch"] == "main")
+
+        # A release's tag (T14): its commit's files, which commits and pulls leave alone until a branch is checked out
+        push(fp, {"objects/sales/released.sql": "SELECT 1 AS released;\n"}, "a release")
+        at = tag(fp, "v1.4.0")
+        push(fp, {"objects/sales/after.sql": "SELECT 2 AS after;\n"}, "after the release")
+        out = q("CALL git_checkout('sales', tag => 'v1.4.0')")
+        record = json.loads(text(n, "sales/.pondra-git.json"))
+        c["a checkout of a tag: the files of its commit, not the branch's newer ones"] = (
+            rows(out)[0].get("tag") == "v1.4.0" and record.get("tag") == "v1.4.0" and record["commit"] == at
+            and text(n, "sales/objects/sales/released.sql").startswith("SELECT 1") and fetch(n, "GET", "/files/sales/objects/sales/after.sql")[0] == 404)
+        on_tag = [refusal(lambda sql=sql: q(sql)) for sql in ("CALL git_commit('sales', 'on a tag')", "CALL git_pull('sales')")]
+        c["on a tag, git_commit and git_pull are refused, naming the checkout to make"] = all("checked out at the tag v1.4.0, not a branch: git_checkout('sales', branch => " in e for e in on_tag) or on_tag
+        c["a branch and a tag at once are refused"] = "a branch or a tag, not both" in refusal(lambda: q("CALL git_checkout('sales', branch => 'main', tag => 'v1.4.0')"))
+        c["a tag the repository lacks is refused by its name"] = "has no tag v9" in refusal(lambda: q("CALL git_checkout('sales', tag => 'v9')"))
+        q("CALL git_checkout('sales', branch => 'main')")
+        record = json.loads(text(n, "sales/.pondra-git.json"))
+        c["from a tag back to its branch: the branch's newest files"] = record["branch"] == "main" and "tag" not in record and text(n, "sales/objects/sales/after.sql").startswith("SELECT 2")
+
+        # A branch whose database can't be made (W24): refused before anything moves, naming the statement
+        put(n, "sales/pondra.toml", PONDRA_TOML + '[env.dev]\nclone = "nowhere"\n', version(n, "sales/pondra.toml"))
+        before, refs = text(n, "sales/.pondra-git.json"), fake_state(fp)["refs"]
+        msg = refusal(lambda: q("CALL git_checkout('sales', branch => 'try-it')"))
+        c["W24: a branch whose database can't be made is refused, naming its statement, and nothing changed"] = (
+            "CREATE DATABASE IF NOT EXISTS try_it CLONE nowhere" in msg and text(n, "sales/.pondra-git.json") == before
+            and fake_state(fp)["refs"] == refs and branches() == ["dev"]) or msg
+        put(n, "sales/pondra.toml", PONDRA_TOML, version(n, "sales/pondra.toml"))
 
         q(f"CREATE SECRET other_git (TYPE git, TOKEN '{GH_TOKEN}', SCOPE 'http://127.0.0.1:{fp}/other')")
         q("CREATE SECRET far_git (TYPE git, TOKEN 'x', SCOPE 'http://127.0.0.1.example.com')")

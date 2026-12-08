@@ -566,7 +566,7 @@ fn float_plain(v: f64, places: usize, of: &str) -> Result<(bool, String)> {
 }
 
 /// A DECIMAL's plain text (no sign) at its scale.
-fn decimal_plain(v: i128, scale: i8) -> String {
+pub(super) fn decimal_plain(v: i128, scale: i8) -> String {
     let digits = v.unsigned_abs().to_string();
     if scale <= 0 {
         return format!("{digits}{}", "0".repeat((-scale) as usize));

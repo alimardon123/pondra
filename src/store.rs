@@ -982,6 +982,12 @@ pub struct TableMeta {
     /// refused (`past::table`); None for a table made before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<(u64, u64)>,
+    /// When it took the name it has, after it was made (a rename, a clone, an UNDROP: `takes_name`): the log's end then. The log
+    /// below it holds, under this name, another table's rows (a dropped one's, or the old owner's of a swapped name), so its
+    /// readers start after it (`begins`). None: it has the name it was made with. (A node from before this that writes the
+    /// entry again drops it, and the log's readers start at `made` again, as they did.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_since: Option<u64>,
     /// Its own name for its door producers' marks (`log::mark_name`), new with each table made, a clone too: a producer's
     /// sequence starts over in it. None: a table made before 12-01, whose producers' marks are the lake's, by name alone.
     /// (A node from before that writes the entry again drops it, and the table's producers go back to the lake's marks: in
@@ -1058,9 +1064,17 @@ impl TableMeta {
 
     /// The changes whose old rows are out of the table's files: reads skip their `{t}$deleted` rows.
     pub fn purged(&self) -> u64 { self.purges.last().map_or(0, |p| p.0) }
-    /// The log's last commit before the table was made: a segment at or below it that holds rows under this name holds
-    /// another table's (one this replaced, or a dropped one of the same name), so the log's readers start after it.
-    pub fn begins(&self) -> u64 { self.made.map_or(0, |(n, _)| n) }
+    /// The log's last commit before the table was made or took its name (`name_since`): a segment at or below it that holds rows
+    /// under this name holds another table's (one this replaced, a dropped one of the same name, the name's owner before a
+    /// rename), so the log's readers start after it. A renamed table's own rows before then are under its old name.
+    pub fn begins(&self) -> u64 { self.made.map_or(0, |(n, _)| n).max(self.name_since.unwrap_or(0)) }
+
+    /// The entry under a name it takes at `at`, the log's end, its rows before then all in files (a rename, a clone, an UNDROP):
+    /// it reads its log rows after `at` (`tiered`), and so do the log's readers (`begins`).
+    pub fn takes_name(&mut self, at: u64) {
+        self.tiered = self.tiered.max(at);
+        self.name_since = Some(at);
+    }
 
     /// Its columns as its rows are read and folded: a merge table with markers (`resets`) with `_reset` (`RESET`) last, as
     /// its log rows and files hold it (NULL on a row a marker didn't write).
@@ -1808,7 +1822,8 @@ pub(crate) fn cache_base() -> std::io::Result<std::path::PathBuf> {
 /// The local SSD tier for a lake on object storage (`serve --cache-dir/--cache-gb`, or env
 /// PONDRA_CACHE_DIR / PONDRA_CACHE_GB): under `cache_base`, sized to the disk's room, up to 80% of
 /// the disk (`cache::tier_most`), which spills and other files take back as they grow. PONDRA_CACHE_GB
-/// caps it. 0 GB turns it off.
+/// caps it. 0 GB turns it off. One per folder on a node (`NodeState::tiers`): a lake and the branches that read it as
+/// their base share it, and so do the nodes on one machine, each finding the files the others keep when it opens it.
 fn disk_tier(url: &str, store: &Store, node: &Arc<NodeState>) -> Option<Arc<crate::cache::Disk>> {
     let dir = match cache_base() {
         Ok(dir) => dir,
@@ -1825,8 +1840,14 @@ fn disk_tier(url: &str, store: &Store, node: &Arc<NodeState>) -> Option<Arc<crat
         return None;
     }
     let dir = dir.join(url.trim_start_matches("s3://").replace(['/', ':', '\\'], "_")); // one folder per lake
-    let disk = crate::cache::Disk::open(dir, cap, store.clone(), node.clone()).ok()?;
+    let mut tiers = node.tiers.lock().unwrap();
+    if let Some(open) = tiers.get(&dir).and_then(std::sync::Weak::upgrade).and_then(|t| t.downcast::<crate::cache::Disk>().ok()) {
+        return Some(open); // (this node has it open already: another lake, or a branch's base, reads these files)
+    }
+    let disk = crate::cache::Disk::open(dir.clone(), cap, store.clone(), node.clone()).ok()?;
     disk.watch(); // (re-sized every second: the room spills leave it)
+    let any: Arc<dyn std::any::Any + Send + Sync> = disk.clone();
+    tiers.insert(dir, Arc::downgrade(&any)); // (the lock is let go at the end: two lakes opening at once get one tier)
     Some(disk)
 }
 
@@ -2898,7 +2919,9 @@ impl Lake {
                     self.states.files_gone(&m.garbage); // (the hot columns' old files: `LakeState::files_gone`)
                     // (files a tiering round writes; not a bulk load's big files, which only the queries that need them read)
                     if let Some(disk) = disk {
-                        m.files.into_iter().filter(|f| f.bytes <= 256 << 20 && !f.path.is_empty() && !f.path.starts_with("_base/")).for_each(|f| disk.fetch_later(f.path));
+                        m.files.into_iter().filter(|f| f.bytes <= 256 << 20 && !f.path.is_empty() && !f.path.starts_with("_base/")).for_each(|f| {
+                            disk.fetch_later(f.path); // (started, or there already: nothing to say here)
+                        });
                     }
                 }
                 _ => {} // (keys like "c" and "n" are one character long)
@@ -3011,7 +3034,7 @@ impl Lake {
         crate::naming::check(name)?;
         anyhow::ensure!(*name != crate::naming::lake_name(self), "this lake is called {name} already: attach the other under another name");
         match (bucket_url(&other.url), &self.cached) {
-            (Some(bucket), Some(ours)) if bucket_url(&self.url).as_ref() == Some(&bucket) => ours.add_lake(other.url[bucket.len()..].trim_start_matches('/')), // (one bucket: our reader, its files cached too)
+            (Some(bucket), Some(ours)) if bucket_url(&self.url).as_ref() == Some(&bucket) => ours.add_lake(other.url[bucket.len()..].trim_start_matches('/'), other.disk.clone()), // (one bucket: our reader, its files cached too, on its own SSD tier)
             (Some(bucket), _) => {
                 let url = url::Url::parse(&bucket)?;
                 self.rt.register_object_store(&url, other.rt.object_store(datafusion::execution::object_store::ObjectStoreUrl::parse(&bucket)?)?);
@@ -3114,7 +3137,8 @@ impl Lake {
     }
 
     /// A branch's base (ADR-047), so the paths it lists there resolve: DataFusion reads its files
-    /// through this lake's bucket reader when they share a bucket, or one of its own.
+    /// through this lake's bucket reader when they share a bucket, or one of its own. Its files go through its own SSD tier
+    /// on this node (N2), the one its own lake uses when that is open here too.
     pub fn add_base(&self, id: &str, url: &str) -> Result<()> {
         if self.bases.read().unwrap().contains_key(id) {
             return Ok(());
@@ -3123,18 +3147,29 @@ impl Lake {
             share(url); // (its objects read with a share of the bucket's turns: prod's own nodes come first)
         }
         match (bucket_url(url), &self.cached) {
-            (Some(bucket), Some(ours)) if bucket_url(&self.url).as_ref() == Some(&bucket) => ours.add_lake(url[bucket.len()..].trim_start_matches('/')),
+            (Some(bucket), Some(ours)) if bucket_url(&self.url).as_ref() == Some(&bucket) => ours.add_lake(url[bucket.len()..].trim_start_matches('/'), self.base_tier(url)),
             (Some(bucket), _) => {
                 if let Ok((_, _, Some((root, whole)))) = open_store(url, Some(&self.node.reaches)) {
                     let prefix = url[root.len()..].trim_start_matches('/').to_string();
                     let whole = counted(whole, &self.node.metrics);
-                    self.rt.register_object_store(&url::Url::parse(&bucket)?, Arc::new(crate::cache::CachedStore::new(whole, cache_mb() << 20, None, &prefix)));
+                    let tier = self.base_tier(url).map(|d| (d, prefix.clone()));
+                    self.rt.register_object_store(&url::Url::parse(&bucket)?, Arc::new(crate::cache::CachedStore::new(whole, cache_mb() << 20, tier, &prefix)));
                 }
             }
             _ => {}
         }
         self.bases.write().unwrap().insert(id.to_string(), (url.to_string(), None));
         Ok(())
+    }
+
+    /// A base's SSD tier on this node, opened by its url as its own lake's is, shared with it when it is open here (`disk_tier`).
+    /// None for a base in memory: a lake in memory has no tier either.
+    fn base_tier(&self, url: &str) -> Option<Arc<crate::cache::Disk>> {
+        if in_memory(url) {
+            return None;
+        }
+        let store = open_store(url, Some(&self.node.reaches)).ok()?.1;
+        disk_tier(url, &counted(store, &self.node.metrics), &self.node)
     }
 
     /// A branch's base's store, for the objects of the base it reads whole (manifests, segments).
@@ -3644,7 +3679,7 @@ impl Delta {
     fn bytes(&self) -> usize { self.puts.iter().map(|(k, v)| k.len() + v.len()).sum() }
 
     /// The same change with only the puts and deletes `keep` names. The id stays, so a stream that filters
-    /// its changes shows no gap (`server::feed`, `objects::readable`).
+    /// its changes shows no gap (`peers::feed`, `objects::readable`).
     pub fn only(&self, keep: impl Fn(&str) -> bool) -> Delta {
         Delta { id: self.id, puts: self.puts.iter().filter(|(k, _)| keep(k)).cloned().collect(), deletes: self.deletes.iter().filter(|k| keep(k)).cloned().collect() }
     }
@@ -5235,6 +5270,30 @@ impl Drop for Sending {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A node opens one SSD tier per folder (`disk_tier`): a second call for a url gets the first's, another url gets another,
+    /// and once both are gone a call opens a new one. No cache folder on this machine: the test says nothing (returns early).
+    #[tokio::test]
+    async fn a_node_opens_one_tier_per_folder() {
+        let node = NodeState::unhosted();
+        let store: Store = Arc::new(object_store::memory::InMemory::new());
+        let url = format!("s3://pondra-test-{}/lake", uuid::Uuid::new_v4().simple());
+        let other = format!("s3://pondra-test-{}/lake", uuid::Uuid::new_v4().simple());
+        let Some(first) = disk_tier(&url, &store, &node) else { return }; // (no cache folder here: no tier to share)
+        let again = disk_tier(&url, &store, &node).expect("a second lake of this url gets a tier");
+        assert!(Arc::ptr_eq(&first, &again), "one tier per folder");
+        let second = disk_tier(&other, &store, &node).expect("another folder gets another tier");
+        assert!(!Arc::ptr_eq(&first, &second), "another folder, another tier");
+        let (dir_first, dir_second) = (first.dir.clone(), second.dir.clone());
+        let old = Arc::downgrade(&first); // (a weak pointer keeps the old tier's address from being reused)
+        drop((first, again));
+        assert!(old.upgrade().is_none(), "the tier goes with the last lake that reads it");
+        let third = disk_tier(&url, &store, &node).expect("a new tier once both are gone");
+        assert!(!std::ptr::eq(Arc::as_ptr(&third), old.as_ptr()), "a new tier, not the old one");
+        for dir in [dir_first, dir_second, third.dir.clone()] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 
     /// The warm-up fetches a prefix of its objects, in order, and stops once the bytes it fetched reach the cap; no cap, none.
     #[tokio::test]
@@ -7235,7 +7294,7 @@ pub(crate) mod tests {
         upload.put_part(Bytes::from_static(b"2").into()).await.unwrap();
         upload.complete().await.unwrap();
         store.get(&Path::from("c")).await.unwrap(); // (the node's own)
-        assert_eq!(mine.counts(), Counts { reads: 2, lists: 2, writes: 5, deletes: 2 });
+        assert_eq!(mine.counts(), Counts { reads: 2, lists: 2, writes: 5, deletes: 2, ..Default::default() });
         let m = &node.metrics;
         let all = [&m.object_reads, &m.object_lists, &m.object_writes, &m.object_deletes].map(|c| c.load(Relaxed));
         assert_eq!(all, [3, 2, 5, 2], "the node's: the statement's and its own");

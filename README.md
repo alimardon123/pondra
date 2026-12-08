@@ -63,9 +63,9 @@ new rows as they commit, a point-in-time join, frames and `%%sql` cells, functio
 in SQL and Python, another engine appending, and a live answer. The shell and `pondra.connect("lake")` start a node that stops when the shell or program that
 started it exits, or is killed, and hands the lake on at once, so the next one opens it straight away.
 
-To keep a node running on a machine, starting at boot and again if it stops: `pondra service
+To keep a node running on a machine, starting at boot and again if it stops: `pondra server
 install --lake s3://bucket/lake --addr 0.0.0.0:8080` (systemd, launchd or a Windows service;
-`pondra service status`, `pondra service uninstall`). Kubernetes, compose and the image are in
+`pondra server status`, `pondra server uninstall`). Kubernetes, compose and the image are in
 the site's deploy guide (`site/src/content/docs/guides/deploy.mdx`, ADR-041).
 
 ## Run it

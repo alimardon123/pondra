@@ -116,10 +116,10 @@ pondra serve s3://my-bucket/lake --addr 10.0.0.3:8080 --reader
 ```
 
 ### Containers, Helm and system services
-`pondra service install` keeps a node running on a machine: systemd, launchd or the Windows service manager starts it at boot and stops it cleanly. The same guide covers the container image and the Helm chart. [Deploy](/pondra/guides/deploy/)
+`pondra server install` keeps a node running on a machine: systemd, launchd or the Windows service manager starts it at boot and stops it cleanly. The same guide covers the container image and the Helm chart. [Deploy](/pondra/guides/deploy/)
 
 ```bash norun
-sudo pondra service install --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
+sudo pondra server install --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
 ```
 
 ### Stopping and upgrading without losing work
