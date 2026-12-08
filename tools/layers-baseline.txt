@@ -137,10 +137,6 @@ machine -> wasm32  2
 manifest -> branch  4
 manifest -> crypto  1
 manifest -> sys  1
-mcp -> expander
-mcp -> find
-mcp -> routines
-mcp -> store
 memory_lake -> wasm32  10
 metrics -> jemalloc  1
 net -> wasm32  11

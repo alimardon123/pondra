@@ -575,6 +575,28 @@ pub fn mcp_sql(name: &str, args: &Value) -> Result<String> {
     }
 }
 
+/// The catalog's tools for agents (`mcp_tools`), added to the tools a door offers (`statement::Tools`): MCP lists and calls
+/// them without naming this module (step 13-10's gate).
+#[cfg(feature = "doors")]
+pub static FIND: crate::registry::BuiltIn = crate::registry::BuiltIn {
+    name: "find",
+    requires: &[],
+    register: |r| r.section_mut::<crate::statement::Tools>().add(crate::statement::ToolSet { listed: mcp_tools, has: is_tool, asks }),
+};
+
+/// What a catalog tool asks: the questions tool, the verified questions read from their objects' entries (`questions`: no
+/// view planned, 12-02 audit M4); each other, the query its arguments make (`mcp_sql`), shown in its answer for `measures`
+/// (the query it wrote beside its rows, for the agent to read and to run changed) and `rows_behind` (the call it ran).
+#[cfg(feature = "doors")]
+fn asks<'a>(app: &'a crate::statement::App, scope: &'a crate::rights::Scope, name: &'a str, args: &'a Value) -> BoxFuture<'a, Result<crate::statement::Asked>> {
+    Box::pin(async move {
+        Ok(match name {
+            "questions" => crate::statement::Asked::Rows(questions(&app.lake, scope, args["object"].as_str()).await?),
+            _ => crate::statement::Asked::Query { sql: mcp_sql(name, args)?, shown: matches!(name, "measures" | "rows_behind") },
+        })
+    })
+}
+
 /// `find`'s arguments as its call, with the words and the kind quoted as SQL reads them.
 fn find_call(args: &Value) -> Result<String> {
     let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
@@ -791,6 +813,15 @@ mod tests {
         assert_eq!(sql(j!({"text": "it's", "kind": "column"})), Ok("SELECT * FROM pondra.find('it''s', kind => 'column')".to_string()));
         assert!(sql(j!({})).is_err());
         assert!(is_tool("find") && !is_tool("query"));
+    }
+
+    /// The catalog's tools are the registry's (`FIND`, `statement::Tools`): a door lists every one and knows each by name.
+    #[cfg(feature = "doors")]
+    #[test]
+    fn the_catalog_tools_are_the_registrys() {
+        assert_eq!(crate::statement::tools_listed(), mcp_tools());
+        assert!(["find", "questions", "values", "describe", "measures", "rows_behind"].iter().all(|t| crate::statement::is_tool(t)));
+        assert!(!crate::statement::is_tool("query") && !crate::statement::is_tool("list_tables"));
     }
 
     #[test]
