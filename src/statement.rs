@@ -4,9 +4,13 @@
 //! run; anything else is a script. The steps every `/sql` takes are here too (`sql`), for every door that reads one.
 
 use crate::audit;
-use crate::routines::{self, Request, Who};
+use crate::routines::{self};
+/// What a door asks a statement with, and the node handle it asks: re-exported here so a door names the path's own input,
+/// not the modules behind it (step 13-10's gate, `tools/layers.py`).
+pub use crate::routines::{Request, Who};
 use crate::answer::Takes;
-use crate::app::{App, Kept};
+pub use crate::app::App;
+use crate::app::Kept;
 use crate::temp;
 use anyhow::Result;
 use bytes::Bytes;
@@ -775,9 +779,129 @@ pub const HELD_SESSION: (&str, &str) = ("x-pondra-session", "held");
 /// A statement the node stopped for memory fails its session's transaction, as an error does (`txn::failed`): the session is
 /// found as `sql` finds it, for the caller that asked. Each door that stops one calls it (HTTP's `guard`, a page's `lake_sql`).
 pub fn failed_for_memory(who: crate::auth::Principal, headers: &http::HeaderMap, lake: &crate::store::Lake) {
-    let session = crate::temp::of(lake, headers, &who.name).ok().flatten();
-    if let Some(s) = session {
-        crate::temp::SESSION.sync_scope(crate::temp::named(lake, Some(s)), || crate::txn::failed(crate::oom::OOM));
+    if let Some(s) = crate::temp::of(lake, headers, &who.name).ok().flatten() {
+        Session { name: s, at: temp::sessions(lake) }.failed(crate::oom::OOM);
+    }
+}
+
+/// A client's session on this node, as a door names it on its wire (`/live`'s `x-pondra-session`, a Flight SQL transaction's
+/// id, MCP's `Mcp-Session-Id`): its temporary tables, views, settings and open transaction, which the node keeps while the
+/// session is used (`temp::reap` ends an idle one, its transaction rolled back). It is its user's: another user naming the
+/// same id has a session of its own. A door asks the session these things, and runs a statement in it (`in_session`).
+#[derive(Clone)]
+pub struct Session {
+    name: String,
+    at: Option<Arc<temp::Sessions>>, // (the node's sessions: none only in a build that keeps none)
+}
+
+impl Session {
+    /// The session `id` names for `user`, on this node.
+    pub fn of(app: &App, user: &str, id: &str) -> Session { Session { name: temp::id(user, id), at: temp::sessions(&app.lake) } }
+
+    /// The session a request's headers name for `user` (`x-pondra-session`, or that of the caller whose procedure sent it),
+    /// if any. A name that isn't one is refused, saying what one is (22023): never ignored, which would run the request in no session.
+    pub fn of_headers(app: &App, headers: &http::HeaderMap, user: &str) -> Result<Option<Session>> {
+        Ok(temp::of(&app.lake, headers, user)?.map(|name| Session { name, at: temp::sessions(&app.lake) }))
+    }
+
+    /// The session the current work runs in (`in_session`), if any.
+    pub fn current() -> Option<Session> { temp::here().map(|n| Session { name: n.name, at: Some(n.at) }) }
+
+    /// Kept from now: until it is ended (`end`) or idle too long (`temp::reap`).
+    pub fn open(&self) -> Result<()> { self.at.as_ref().map_or(Ok(()), |at| at.with(&self.name, false, |_| Ok(()))) }
+
+    /// Is it kept here: opened, used within the idle time, and not ended?
+    pub fn live(&self) -> bool { self.at.as_ref().is_some_and(|at| at.live(&self.name)) }
+
+    /// It was used now: its idle time starts again.
+    pub fn touch(&self) {
+        if let Some(at) = &self.at {
+            at.touch(&self.name);
+        }
+    }
+
+    /// Ends it: its transaction rolled back, its temporary tables gone. False when it wasn't kept here.
+    pub fn end(&self) -> bool { self.at.as_ref().is_some_and(|at| at.end(&self.name)) }
+
+    /// Has it a transaction open (begun, not yet ended)?
+    pub fn in_transaction(&self) -> bool { self.at.as_ref().is_some_and(|at| crate::txn::held(at, &self.name)) }
+
+    /// How many times its temporary tables, views and settings have changed (0 for one that holds none): a query that reads
+    /// them may answer otherwise once this moves.
+    pub fn version(&self) -> u64 { self.at.as_ref().map_or(0, |at| at.version(Some(&self.name))) }
+
+    /// A statement of its stopped (the node stopped it for memory, or it panicked): its open transaction fails, as an
+    /// error's does (`txn::failed`), and takes nothing more but a rollback.
+    pub fn failed(&self, why: &str) {
+        if let Some(n) = self.named() {
+            temp::SESSION.sync_scope(Some(n), || crate::txn::failed(why));
+        }
+    }
+
+    /// Begins its transaction as a protocol's own action (Flight SQL's BeginTransaction): BEGIN, COMMIT and ROLLBACK sent
+    /// as SQL in it are then refused (`no_sql_transaction`).
+    pub async fn begin(&self, app: &App) -> Result<()> { in_session(Some(self.clone()), crate::txn::protocol(app, "BEGIN")).await.map(|_| ()) }
+
+    fn named(&self) -> Option<temp::Named> { Some(temp::Named { name: self.name.clone(), at: self.at.clone()? }) }
+}
+
+/// Ends the current session's transaction as a protocol's own action (Flight SQL's EndTransaction): `word` is COMMIT or
+/// ROLLBACK, run in the session (`in_session`). Says how it ended: a failed transaction's COMMIT rolls back (ROLLBACK).
+pub async fn end_transaction(app: &App, word: &str) -> Result<&'static str> { crate::txn::protocol(app, word).await.map(|(tag, _)| tag) }
+
+/// Refuses transaction control sent as SQL (BEGIN, COMMIT, ROLLBACK, SAVEPOINT, in any statement of the text) to a door
+/// whose transactions are its protocol's own actions (Flight SQL's): `SELECT 1; COMMIT` would commit (0A000).
+pub fn no_sql_transaction(sql: &str) -> Result<()> {
+    match routines::split(sql).iter().any(|one| crate::text::control(one).is_some()) {
+        true => Err(crate::codes::coded("0A000", crate::txn::PROTOCOL_OWN)),
+        false => Ok(()),
+    }
+}
+
+/// Every session's changes on this node, as they are counted (`Session::version`): a door that watches what a session
+/// holds (`/live`) wakes on each.
+pub fn session_changes(app: &App) -> tokio::sync::watch::Receiver<u64> {
+    temp::sessions(&app.lake).map_or_else(|| tokio::sync::watch::channel(0).1, |at| at.changes())
+}
+
+/// The HTTP routes a node's port serves beside its own, each added to the registry by what serves it: the doors' (MCP's
+/// `/mcp`, the console's pages, Iceberg's REST catalog, …: step 13-10b) and the nodes' own (`/cluster/…`, `peers.rs`:
+/// 13-10a). The node's router mounts them all (`server::router`), under one sign-in and one set of limits, so no door
+/// names another's routes.
+#[cfg(feature = "doors")]
+#[derive(Default)]
+pub struct Routes(Vec<(&'static str, fn(&App) -> axum::Router<App>)>);
+
+#[cfg(feature = "doors")]
+impl Routes {
+    /// `door`'s routes (by its name, for what is said when two clash).
+    pub fn add(&mut self, door: &'static str, routes: fn(&App) -> axum::Router<App>) { self.0.push((door, routes)); }
+}
+
+#[cfg(feature = "doors")]
+impl crate::registry::Section for Routes {
+    const NAME: &'static str = "routes";
+    fn check(&self, _: &crate::registry::Registry) -> Result<(), String> {
+        let mut seen = std::collections::BTreeSet::new();
+        match self.0.iter().find(|(door, _)| !seen.insert(*door)) {
+            Some((door, _)) => Err(format!("two doors are named {door}")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Every door's routes and the nodes' own (`Routes`), as one router for the node's port to mount.
+#[cfg(feature = "doors")]
+pub fn door_routes(app: &App) -> axum::Router<App> {
+    let all = crate::registry::get().find::<Routes>().map_or(&[][..], |r| &r.0[..]);
+    all.iter().fold(axum::Router::new(), |router, (_, routes)| router.merge(routes(app)))
+}
+
+/// `f` in `session` (its temporary tables, settings and transaction, `Session`), or as it is when there is none.
+pub async fn in_session<F: std::future::Future>(session: Option<Session>, f: F) -> F::Output {
+    match session.and_then(|s| s.named()) {
+        Some(n) => temp::SESSION.scope(Some(n), f).await,
+        None => f.await,
     }
 }
 
@@ -879,6 +1003,42 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
     let who = Who { depth, ..Who::signed(by, role, owner(&app.lake, &app.auth, &headers)) };
     let how = How { job: p.job.as_deref(), spread: p.spread.as_deref(), after: p.after, stale: p.stale_ms.map(Duration::from_millis), read: None, placed: false };
     crate::statement::run(&app, req, how, who, Takes::Format { format: p.format.as_deref(), rows: p.rows }).await
+}
+
+/// A read a door asks again and again (`/live`): its text in the session's language (as `run` reads it), its parameters
+/// bound and its macros expanded (`routines::prepare`); refused unless it is one query that writes nothing, and reads the
+/// lake rather than rows sent with it, which would never change.
+pub(crate) async fn one_read(app: &App, mut req: Request, scope: &crate::rights::Scope) -> Result<String> {
+    in_its_language(crate::set::language(), &mut req)?; // (the session's, as `run`)
+    anyhow::ensure!(req.tables.is_empty(), "a live query reads the lake: rows sent with it would never change");
+    let sql = routines::prepare(&app.lake, &req.sql, &req.params, &req.views, scope).await?;
+    anyhow::ensure!(routines::split(&sql).len() == 1 && crate::write::parse(&sql).is_none(), "a live query is one query");
+    Ok(sql)
+}
+
+/// A query's answer now, as /live sends it (`live::lines`): its rows as JSON, and where MAX_ROWS cut them (`,"cut":n`, or none), as every
+/// door's answer is cut (11-22 audit M1). Screens asking the same text under the same grants (`Scope::key`) share one run and
+/// its bytes (review pick fapp1207/L1): 1,000 screens of one measure ran it 1,000 times a commit. They share it through the
+/// results cache, as /sql's answers are shared (`App::remembered`: made once for every screen asking at the same moment, and
+/// kept by what it read). An answer the cache keeps nothing of is run for its screen alone: one that `App::remembers` says
+/// moves without a commit (the clock, the session's temporary tables or settings, whoever asks), or one cut or too big to keep.
+pub(crate) async fn shared_json(app: &App, sql: &str, scope: &crate::rights::Scope) -> anyhow::Result<(bytes::Bytes, String)> {
+    let run = || async {
+        let batches = crate::app::answering(app.query(sql, None, scope)).await?;
+        let cut = batches.first().and_then(|b| crate::answer::cut_at(b.schema_ref())).map_or(String::new(), |n| format!(",\"cut\":{n}"));
+        let rows = crate::answer::render(&batches, None, &|rows| crate::pages::keep(&app.lake, rows))?;
+        let keep = (cut.is_empty() && !big(&batches)).then(|| rows.clone());
+        anyhow::Ok((keep, (rows, cut)))
+    };
+    let version = match scope.max_rows() {
+        Some(_) => None, // (a role's own cut: said each time it is asked, as /sql's)
+        None => app.remembers(sql, scope).await,
+    };
+    let Some(version) = version else { return Ok(run().await?.1) };
+    Ok(match app.remembered(format!("live|{}|{sql}", scope.key()), sql, version, None, scope, run).await? {
+        Kept::Bytes(rows) => (rows, String::new()),
+        Kept::Own(own) => own,
+    })
 }
 
 /// Is an answer too big for the results cache to keep (`Results::BIGGEST` of Arrow), or past `PONDRA_STREAM_MB` when that

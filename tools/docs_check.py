@@ -582,7 +582,7 @@ def _shape(path):
 def _routes():
     """Every route a node or a folder of lakes answers, but the nodes' own (`/cluster/…`)."""
     out = set()
-    for f in ["server.rs", "dbserver.rs", "iceberg.rs", "sharing.rs"]:
+    for f in ["server.rs", "dbserver.rs", "iceberg.rs", "sharing.rs", "console.rs", "live.rs", "mcp.rs", "sso_flow.rs"]:  # (each door's own: `statement::Routes`)
         for m in re.finditer(r'\.route\(\s*"([^"]+)"', open(os.path.join(ROOT, "src", f), encoding="utf-8").read()):
             if not m.group(1).startswith("/cluster/"):
                 out.add(m.group(1))
