@@ -85,6 +85,71 @@ async function bodyOf(body, file) {
   return body;
 }
 
+/** A project folder's files, as the command line reads them: pondra.toml, the `.sql` files under objects/ at any
+ * depth, and those at the top of migrations/, seeds/ and tests/. Dot names are skipped. Node only: a browser has no folder. */
+async function projectFiles(folder) {
+  if (!files) throw new Error("plan and apply read a project folder: use Node, Bun or Deno (a browser has no folder)");
+  const [fs, , path] = files;
+  const toml = path.join(folder, "pondra.toml");
+  if (!fs.existsSync(toml)) throw new Error(`${folder} holds no pondra.toml: pondra init starts a project, pondra export writes one from a database`);
+  const out = { "pondra.toml": fs.readFileSync(toml, "utf8") };
+  const walk = (at, rel, deep) => {
+    let names;
+    try { names = fs.readdirSync(at).sort(); } catch { return; } // (no such folder: nothing in it)
+    for (const name of names) {
+      if (name.startsWith(".")) continue;
+      const p = path.join(at, name);
+      if (fs.statSync(p).isDirectory()) { if (deep) walk(p, `${rel}/${name}`, deep); }
+      else if (name.endsWith(".sql")) out[`${rel}/${name}`] = fs.readFileSync(p, "utf8");
+    }
+  };
+  for (const [sub, deep] of [["objects", true], ["migrations", false], ["seeds", false], ["tests", false]]) walk(path.join(folder, sub), sub, deep);
+  return out;
+}
+
+/** pondra.toml's `[secrets]`: each name's value, from the environment variable its `"env:VARIABLE"` names. Read here
+ * and sent with the files, never kept. A value that isn't `env:…`, or a variable that isn't set, is an error. */
+function secretsOf(toml) {
+  const table = {};
+  let inside = false;
+  for (const line of toml.split("\n")) {
+    const text = line.replace(/#.*$/, "").trim();
+    if (text.startsWith("[")) inside = text.replace(/^\[+|\]+$/g, "").trim() === "secrets";
+    const pair = inside && text.match(/^([\w-]+)\s*=\s*"([^"]*)"$/);
+    if (pair) table[pair[1]] = pair[2];
+  }
+  const env = globalThis.process.env;
+  const out = {};
+  for (const [name, source] of Object.entries(table)) {
+    if (!source.startsWith("env:")) throw new Error(`[secrets] ${name} = "env:VARIABLE": its value comes from this machine's environment`);
+    const variable = source.slice("env:".length);
+    if (env[variable] === undefined) throw new Error(`secret ${name}: set ${variable}`);
+    out[name] = env[variable];
+  }
+  return out;
+}
+
+/** The commit an apply is of, as `pondra apply` says it: git's short id, `-dirty` when files changed since. null where
+ * the folder isn't in git (or git isn't installed). */
+async function commitOf(folder) {
+  const { execFileSync } = await import("node:child_process");
+  const git = (...args) => {
+    try {
+      return execFileSync("git", ["-C", folder, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || null;
+    } catch {
+      return null;
+    }
+  };
+  const head = git("rev-parse", "--short", "HEAD");
+  return head && (git("status", "--porcelain") ? `${head}-dirty` : head);
+}
+
+/** The body a plan or an apply takes (`apply::Ask`): the folder's files, its environment, git's commit and its secrets. */
+async function askOf(folder, env, prune) {
+  const read = await projectFiles(folder);
+  return { files: read, env: env ?? null, commit: await commitOf(folder), secrets: secretsOf(read["pondra.toml"]), prune, test: false, plan: null };
+}
+
 // `name TYPE [DEFAULT value], …` from { name: "TYPE" } or { name: ["TYPE", default] } (Python's `_params`).
 const paramsSql = (params = {}) => Object.entries(params).map(([name, spec]) => {
   const [type, ...rest] = Array.isArray(spec) ? spec : [spec];
@@ -315,6 +380,23 @@ export class Pondra {
     const names = Object.keys(params);
     const given = names.map((n, i) => `, "${n.replace(/"/g, '""')}" => $p${i}`).join("");
     return this.sql(`CALL run($file${given})`, { file, ...Object.fromEntries(names.map((n, i) => [`p${i}`, params[n]])) });
+  }
+
+  /** A project folder's plan in an environment (`pondra plan`): `plan.steps` is what an apply would do, `plan.refused`
+   * what it won't do, and `plan.id` names the plan an apply is made from. The folder is read here (Node only). */
+  async plan(folder, { env, prune = false } = {}) {
+    const ask = await askOf(folder, env, prune);
+    return (await this.request("POST", "/plan", JSON.stringify(ask), "application/json", true)).json();
+  }
+
+  /** A project folder applied to an environment (`pondra apply`): its plan first, then the apply of that plan, so what
+   * runs is what was shown. A plan that refuses anything throws, and nothing is applied. `test` runs tests/ after.
+   * Returns the node's answer: `ok`, `steps`, and `tests` when asked. */
+  async apply(folder, { env, test = false, prune = false } = {}) {
+    const ask = await askOf(folder, env, prune);
+    const { plan } = await (await this.request("POST", "/plan", JSON.stringify(ask), "application/json", true)).json();
+    if (plan.refused.length) throw new Error(`the plan refuses: ${plan.refused.join("; ")}`);
+    return (await this.request("POST", "/apply", JSON.stringify({ ...ask, test, plan: plan.id }), "application/json")).json();
   }
 
   /** This connection's SQL variables (`DECLARE $day DATE = …`, `$day = …`: ADR-037), as an object

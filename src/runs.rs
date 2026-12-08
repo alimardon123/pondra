@@ -15,7 +15,8 @@
 //!   same run of their graph (the first task's tick, which its tick is too), claimed and marked done
 //!   as a scheduled one is. `WHEN` false is a run `skipped`, which counts as done; `RETURN`'s value
 //!   is the run's result (`pondra.result('load')`); `EXECUTE TASK nightly (day => …)` claims a tick
-//!   now, and its run is the whole graph, suspended tasks too. A run's values are worked out once,
+//!   now: `EXECUTE TASK` runs the task it names, suspended or not, and the tasks after it that aren't
+//!   suspended; a suspended task's followers wait. A run's values are worked out once,
 //!   when its tick is claimed: what `EXECUTE TASK` gave, and the first task's `DECLARE PARAMETER`
 //!   defaults for the rest, so every task in the run sees the same `$day`. A suspended task takes
 //!   no tick of its own, and in a scheduled run neither does what follows it.
@@ -398,8 +399,8 @@ pub struct Task {
     pub when: Option<String>,
     #[serde(default, skip_serializing_if = "TaskOptions::plain")]
     pub with: TaskOptions,
-    /// `ALTER TASK … SUSPEND`: no tick of its own until `RESUME`, and a scheduled run doesn't run what
-    /// follows it (`EXECUTE TASK` runs it, and its whole graph).
+    /// `ALTER TASK … SUSPEND`: no tick of its own until `RESUME`, and a run doesn't run what follows it
+    /// (`EXECUTE TASK` runs it, suspended or not, and the tasks after it that aren't suspended).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suspended: bool,
     /// Made by the owner of the process that led (`ext::owner()` where `CREATE TASK` ran): `Task::what` signed with that
@@ -456,7 +457,7 @@ struct Tick {
     /// gave, then the first task's `DECLARE PARAMETER` defaults. Every task in the run gets them.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     params: HashMap<String, serde_json::Value>,
-    /// Claimed by `EXECUTE TASK`: the tasks after it run in its run, suspended ones too.
+    /// Claimed by `EXECUTE TASK`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     asked: bool,
     /// The owner's: `Tick::what` signed (`signed`) by `EXECUTE TASK` from the owner's door, by the scheduler for its owner's
@@ -1002,8 +1003,8 @@ async fn results(lake: &Lake, sql: &str, at: u64) -> String {
 /// The tick to run now, claimed (committed before it runs), if one is due: one claimed and not
 /// finished (a leader died in it, or `EXECUTE TASK` claimed it); for a scheduled task, the latest
 /// that has come since the last; for one that follows others, the latest run of their graph that
-/// every one of them ended well in, and it hasn't run in. A suspended task runs only in a run that
-/// `EXECUTE TASK` asked for.
+/// every one of them ended well in, and it hasn't run in. A suspended task runs only when
+/// `EXECUTE TASK` named it (its own tick, above); its followers wait.
 async fn due(app: &App, name: &str, task: &Task) -> Result<Option<Tick>> {
     let lake = &app.lake;
     let mine = owners(lake, task.owner.as_deref(), &task.what(name)); // (the owner's task: its runs are the owner's, `Tick::as_owner`)
@@ -1035,7 +1036,7 @@ async fn due(app: &App, name: &str, task: &Task) -> Result<Option<Tick>> {
                 }
             }
             let Some(b) = before.filter(|b| b.at > task.created_ms && last.as_ref().is_none_or(|l| l.at < b.at)) else { return Ok(None) };
-            if task.suspended && !b.asked {
+            if task.suspended {
                 return Ok(None);
             }
             let mut tick = Tick { at: b.at, params: b.params, asked: b.asked, ..Default::default() };

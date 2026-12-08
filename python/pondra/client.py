@@ -223,6 +223,82 @@ class _Read:
         return self.body
 
 
+def _project_files(folder):
+    """A project folder's files, as the command line reads them (`files` in src/project.rs): pondra.toml, the `.sql`
+    files under objects/ at any depth, and those at the top of migrations/, seeds/ and tests/. Dot names are skipped."""
+    toml = os.path.join(folder, "pondra.toml")
+    if not os.path.exists(toml):
+        raise ValueError(f"{folder} holds no pondra.toml: pondra init starts a project, pondra export writes one from a database")
+
+    def read(path):
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    out = {"pondra.toml": read(toml)}
+
+    def walk(at, rel, deep):
+        try:
+            names = sorted(os.listdir(at))
+        except OSError:
+            return  # (no such folder: nothing in it)
+        for name in names:
+            if name.startswith("."):
+                continue
+            path = os.path.join(at, name)
+            if os.path.isdir(path):
+                if deep:
+                    walk(path, f"{rel}/{name}", deep)
+            elif name.endswith(".sql"):
+                out[f"{rel}/{name}"] = read(path)
+
+    for sub, deep in (("objects", True), ("migrations", False), ("seeds", False), ("tests", False)):
+        walk(os.path.join(folder, sub), sub, deep)
+    return out
+
+
+def _secrets(toml):
+    """pondra.toml's `[secrets]`: each name's value, from the environment variable its `"env:VARIABLE"` names. Read
+    here and sent with the files, never kept. A value that isn't `env:…`, or a variable that isn't set, is an error."""
+    if sys.version_info >= (3, 11):
+        import tomllib
+        table = tomllib.loads(toml).get("secrets", {})
+    else:  # (no tomllib before 3.11: `[secrets]` is only `name = "value"` lines, read here)
+        table, inside = {}, False
+        for line in toml.splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line.startswith("["):
+                inside = line.strip("[] ") == "secrets"
+            elif inside:
+                pair = re.fullmatch(r'([\w-]+)\s*=\s*"([^"]*)"', line)
+                if pair:
+                    table[pair.group(1)] = pair.group(2)
+    out = {}
+    for name, source in table.items():
+        if not str(source).startswith("env:"):
+            raise ValueError(f'[secrets] {name} = "env:VARIABLE": its value comes from this machine\'s environment')
+        var = str(source)[len("env:"):]
+        if var not in os.environ:
+            raise ValueError(f"secret {name}: set {var}")
+        out[name] = os.environ[var]
+    return out
+
+
+def _commit(folder):
+    """The commit an apply is of, as `pondra apply` says it: git's short id, `-dirty` when files changed since. None
+    where the folder isn't in git (or git isn't installed)."""
+    import subprocess
+
+    def git(*args):
+        try:
+            r = subprocess.run(["git", "-C", folder, *args], capture_output=True, text=True)
+        except OSError:
+            return None
+        return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+    head = git("rev-parse", "--short", "HEAD")
+    return head and (f"{head}-dirty" if git("status", "--porcelain") else head)
+
+
 class Pondra:
     def __init__(self, url="http://127.0.0.1:8080", token=None, producer=None, timeout=300, headers=None, job=None, echo=True, user=None, password=None, ca=None, retry_secs=60):
         """`url`: a node, or several (a list, or separated by commas): any of a cluster's nodes
@@ -489,6 +565,31 @@ class Pondra:
         if wait:
             return self._run(f"CALL run({_literal(where)}{given})", job=job)
         return Run(self, self._run(f"SELECT pondra.start('run', {_literal(where)}{given})", job=job).rows()[0]["run"])
+
+    def plan(self, folder, env=None, prune=False):
+        """A project folder's plan in an environment (`pondra plan`): `["plan"]["steps"]` is what an apply would do,
+        `["plan"]["refused"]` what it won't, and `["plan"]["id"]` names the plan an apply is made from. The folder's
+        files are read here: pondra.toml, and the `.sql` files under objects/, migrations/, seeds/ and tests/."""
+        return self._json_post("/plan", self._ask(folder, env, prune), again=True)
+
+    def apply(self, folder, env=None, test=False, prune=False):
+        """A project folder applied to an environment (`pondra apply`): its plan first, then the apply of that plan, so
+        what runs is what was shown. A plan that refuses anything raises, and nothing is applied. `test` runs tests/
+        after. Returns the node's answer: `ok`, `steps`, and `tests` when asked."""
+        ask = self._ask(folder, env, prune)
+        plan = self._json_post("/plan", ask, again=True)["plan"]
+        if plan["refused"]:
+            raise RuntimeError("the plan refuses: " + "; ".join(plan["refused"]))
+        return self._json_post("/apply", {**ask, "test": test, "plan": plan["id"]})
+
+    def _ask(self, folder, env, prune):
+        """The body a plan or an apply takes (`apply::Ask`): the folder's files, its environment, git's commit and secrets."""
+        files = _project_files(folder)
+        return {"files": files, "env": env, "commit": _commit(folder), "secrets": _secrets(files["pondra.toml"]), "prune": prune, "test": False, "plan": None}
+
+    def _json_post(self, path, body, again=False):
+        """A JSON body posted to the node, its answer as a dict."""
+        return json.loads(self._call("POST", path, json.dumps(body).encode(), {"content-type": "application/json"}, again=again))
 
     @property
     def console_url(self):

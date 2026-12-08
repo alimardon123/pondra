@@ -1200,6 +1200,7 @@ async fn ddl(State(app): State<App>, headers: HeaderMap, role: Option<axum::Exte
         crate::protect::check_ddl(&app.lake, &d).await?;
     }
     crate::protect::stamp(&mut d, &by.name); // (who lifts a protection, when the statement doesn't say)
+    crate::branch::said_release(&mut d, crate::format::said(&headers).0); // (who pins: the release its server runs, N1)
     let out = match &app.seq {
         Some(seq) => crate::write::ddl_here(&app.lake, seq, &app.lock, d.clone(), by).await?,
         None if !app.members.is_leader() => Box::pin(crate::write::send_as(&app.lake.url, crate::write::Request::Ddl(d.clone()), credential.token(), &app.lake.node)).await?, // (the leader makes it)

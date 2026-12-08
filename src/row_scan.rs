@@ -122,7 +122,7 @@ fn type_of(e: &Expr, schema: &Schema) -> Option<DataType> {
 /// Does a cast from `from` to `to` hold every value it is given, so it fails on none: an integer to a wider one (or a signed
 /// one wider than an unsigned), to a float64 or to a decimal with room for its digits; a float to a float64; a decimal
 /// to one with as many digits before the point and after; text to text with longer offsets; a dictionary to its values.
-fn widens(from: &DataType, to: &DataType) -> bool {
+pub(crate) fn widens(from: &DataType, to: &DataType) -> bool {
     use DataType::*;
     // (an integer: signed, its bytes, its decimal digits)
     let int = |t: &DataType| match t {
