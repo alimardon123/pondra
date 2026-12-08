@@ -19750,7 +19750,7 @@ def begin():
     t8 = {}
     tables_now = lambda: metrics_of(A.port).get("pondra_tables")
     def settled(n):  # (the hidden table goes after the answer: a moment)
-        for _ in range(50):
+        for _ in range(150):  # (15 s: a busy runner's follower took past 5)
             if tables_now() == n:
                 return True
             time.sleep(0.1)
