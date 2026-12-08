@@ -1092,8 +1092,8 @@ mod tests {
         let before = stmt.to_string();
         assert!(!sets(&mut stmt, None).unwrap());
         assert_eq!(stmt.to_string(), before);
-        assert!(!crate::text::names_a_type("SELECT json_keys(doc) FROM t"));
-        assert!(crate::text::names_a_type("SELECT * FROM JSONB_EACH(doc)"));
+        assert!(!crate::pg_casts::names_a_type("SELECT json_keys(doc) FROM t"));
+        assert!(crate::pg_casts::names_a_type("SELECT * FROM JSONB_EACH(doc)"));
     }
 
     /// `text.rs` keeps its own pattern of these names (it is in every build, and this module is the server's): a name added
@@ -1101,7 +1101,7 @@ mod tests {
     #[test]
     fn the_gate_names_every_set_function() {
         for set in SETS.iter() {
-            assert!(crate::text::names_a_type(&format!("SELECT * FROM {}('[]')", set.name)), "{}", set.name);
+            assert!(crate::pg_casts::names_a_type(&format!("SELECT * FROM {}('[]')", set.name)), "{}", set.name);
         }
     }
 

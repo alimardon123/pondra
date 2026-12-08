@@ -70,6 +70,7 @@ mod kept;
 mod refusals;
 pub mod extension;
 pub mod ext_names;
+mod ext_spec;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its entries are the lake's extensions')
 mod table_formats;
 mod column_types;
@@ -402,6 +403,7 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &settings::SETTINGS,
         &kept::KEPT,
         &dialect_stmts::DIALECT_STMTS,
+        &xlsx::XLSX,
         #[cfg(feature = "lake")]
         &objects::CATALOG,
         #[cfg(feature = "lake")]
