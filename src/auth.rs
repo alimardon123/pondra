@@ -329,7 +329,7 @@ pub fn slug(p: &Principal) -> Option<String> { (!p.operator && !p.name.is_empty(
 /// An object a joined page may make in the lake (through its node's `/store`, once: `served::lake_files_only`): a file of its
 /// own staged rows, `stage/<slug>/<job>/<n>.parquet`, where `<slug>` is the caller's own (`slug`: another's is refused, and a
 /// caller with none stages nothing), `<job>` is `[A-Za-z0-9-]{1,64}` and `<n>` is at most six digits. The node's INSERT reads
-/// those files and then deletes them (`server::insert`).
+/// those files and then deletes them (`writer::insert_staged`).
 pub fn page_creates(key: &str) -> bool {
     let Some(me) = current().and_then(|p| slug(&p)) else { return false };
     let mut parts = key.split('/');

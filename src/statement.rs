@@ -605,6 +605,51 @@ impl Lookup {
     }
 }
 
+/// `name`'s current row of one key, for serving reads (HTTP's `GET /lookup/{table}/{key}`), as `SELECT … WHERE key = …`
+/// answers it for `scope`: `key` is the key's values, comma-separated, in its columns' order. The request being served needs
+/// SELECT on the whole row. An upsert table's row is read with no SQL (`serve::lookup`); a merge table's partial rows of the
+/// key are combined with a filter and a GROUP BY on one thread. Its columns as `SELECT *` shows them. No rows: no such key.
+#[cfg(feature = "doors")]
+pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
+    crate::rights::may_here(crate::rights::Action::SelectAll, crate::rights::Object::Table(name))?; // (a user's: the whole row)
+    let meta = lake.table_meta(name).await?;
+    anyhow::ensure!(!meta.key.is_empty(), "{name} has no key: use /sql");
+    // (SQL's order, for a table that moved a column: as `SELECT *` lists them)
+    let in_order = |b: RecordBatch| meta.in_sql_order(&b);
+    if meta.merge.is_empty() && meta.ttl.is_none() && meta.order.is_none() {
+        let shown = crate::answer::schema_of(meta.columns().filter(|(c, _)| *c != "_deleted"))?; // (as `SELECT *` shows it)
+        let row = crate::serve::lookup(lake, name, &meta, key).await?.map(|r| crate::query::conform(&r, &shown)).transpose()?; // (by name: a row from before an ADD COLUMN lacks it)
+        let row = row.map(|r| meta.to_logical(&r).and_then(in_order)).transpose()?;
+        return Ok(row.into_iter().collect());
+    }
+    let mut where_ = vec![];
+    for (col, val) in meta.key.iter().zip(key.split(',')) {
+        let text = meta.columns().any(|(c, t)| c == col && (t == "Utf8" || t == "LargeUtf8"));
+        anyhow::ensure!(!val.contains('\''), "quote in key");
+        where_.push(match text {
+            true => format!("\"{col}\" = '{val}'"),
+            false => format!("\"{col}\" = {val}"),
+        });
+    }
+    let (ctx, where_) = (lake.session_with(1), where_.join(" AND "));
+    ctx.register_table("__raw", crate::query::raw(lake, &ctx, name, &meta, None, scope).await?.into_view())?;
+    let cols = meta.columns().map(|(c, _)| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
+    let sql = match meta.merge.is_empty() {
+        // Upsert table: the newest version of the key wins (no window over the whole table).
+        true => format!("SELECT * FROM (SELECT {cols} FROM __raw WHERE {where_} ORDER BY {}\"_ord\" DESC LIMIT 1){}", meta.order.as_ref().map(|o| format!("\"{o}\" DESC NULLS LAST, ")).unwrap_or_default(), crate::query::live(&meta)),
+        // Merge table: combine that key's partial rows.
+        false if !meta.resets => format!("{} ", crate::query::latest_sql(&meta, "__raw", false, false)).replace(" GROUP BY ", &format!(" WHERE {where_} GROUP BY ")),
+        // (one with markers, `_reset`: the key's rows, then combined as every read combines them)
+        false => {
+            ctx.register_table("__key", ctx.sql(&format!("SELECT * FROM __raw WHERE {where_}")).await?.into_view())?;
+            crate::query::latest_sql(&meta, "__key", false, false)
+        }
+    };
+    let shown = |b: &RecordBatch| b.project(&(0..b.num_columns()).filter(|&i| b.schema().field(i).name() != "_deleted").collect::<Vec<_>>());
+    let batches = ctx.sql(&sql).await?.collect().await?.iter().map(|b| meta.to_logical(&shown(b)?).and_then(in_order)).collect::<Result<Vec<_>>>()?;
+    Ok(batches)
+}
+
 /// A plain query's text as sent, and the statement it runs as (its `$name`s and macros expanded, `vars::bound` and
 /// `expand`): the pair when `sql` is one plain statement (`single_statement`, `plain_statement`); None for a script, a
 /// change or a write, which `run` runs whole. Flight plans a query from the second half without running it.
@@ -915,6 +960,22 @@ pub fn lone_transaction(sql: &str) -> bool { routines::split(sql).len() == 1 && 
 #[cfg(feature = "doors")]
 pub async fn procedures(app: &App) -> Result<Vec<(String, crate::expander::Routine)>> {
     Ok(routines::listed(&app.lake).await?.iter().filter(|(_, r)| r.kind == crate::expander::Kind::Procedure).map(|(n, r)| (n.clone(), r.clone())).collect())
+}
+
+/// Every routine of this lake as a door lists them (HTTP's `GET /routines`): each one's name, parameters and result, and its
+/// code only to whoever `scope` shows code (a user granted some tables needs the first three to call one, never the body:
+/// S27).
+#[cfg(feature = "doors")]
+pub async fn routines_shown(app: &App, scope: &crate::rights::Scope) -> Result<serde_json::Value> {
+    let all = routines::listed(&app.lake).await?;
+    if scope.shows_code() {
+        return Ok(serde_json::json!(*all));
+    }
+    let mut hidden = (*all).clone();
+    for r in hidden.values_mut() {
+        r.body.clear();
+    }
+    Ok(serde_json::json!(hidden))
 }
 
 /// The CALL of procedure `name` (as `procedures` names it) with `args`, a JSON object of its arguments by parameter name,
