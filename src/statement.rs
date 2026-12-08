@@ -1015,6 +1015,31 @@ pub fn door_routes(app: &App) -> axum::Router<App> {
     all.iter().fold(axum::Router::new(), |router, (_, routes)| router.merge(routes(app)))
 }
 
+/// What a node's port wears around every route, outside its sign-in and its limits, each added to the registry by what it
+/// does: the CORS door for the origins its operator names (`origins::WEB_ORIGINS`). The node's router puts each around the
+/// rest in the order they were added, so the last is the outermost (`server::router`), and no door names them.
+#[cfg(feature = "doors")]
+#[derive(Default)]
+pub struct Wraps(Vec<fn(axum::Router<App>) -> axum::Router<App>>);
+
+#[cfg(feature = "doors")]
+impl Wraps {
+    /// A layer around the node's routes, outside the ones added before it.
+    pub fn add(&mut self, wrap: fn(axum::Router<App>) -> axum::Router<App>) { self.0.push(wrap); }
+}
+
+#[cfg(feature = "doors")]
+impl crate::registry::Section for Wraps {
+    const NAME: &'static str = "wraps";
+}
+
+/// The node's routes inside every layer added to `Wraps`, as its port serves them.
+#[cfg(feature = "doors")]
+pub fn wrapped(routes: axum::Router<App>) -> axum::Router<App> {
+    let all = crate::registry::get().find::<Wraps>().map_or(&[][..], |w| &w.0[..]);
+    all.iter().fold(routes, |routes, wrap| wrap(routes))
+}
+
 /// The tools an agent may call beyond a door's own (MCP's `tools/list` and `tools/call`), each set added to the registry by
 /// what answers it (`find::FIND`: the catalog's), so a door lists and calls them without naming what answers them (step
 /// 13-10's gate; ADR-075 §1: the MCP tools are one of the registries the core uses).

@@ -176,7 +176,6 @@ server -> kept
 server -> lake_files
 server -> log
 server -> once
-server -> origins
 server -> python  9
 server -> query
 server -> rights
