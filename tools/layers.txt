@@ -46,7 +46,6 @@ spawns base
 bridge platform
 budget platform
 byte_range platform
-cluster platform
 crypto platform
 dial platform
 fetch platform
@@ -109,6 +108,7 @@ casts engine
 change engine
 chosen engine
 change_feed engine
+cluster engine
 follow engine
 constraints engine
 copy engine

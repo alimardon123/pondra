@@ -222,10 +222,7 @@ pub fn operator() -> bool { current().is_some_and(|p| p.operator) }
 /// Does node `node` take tokens? (Then nothing it serves is open, attached lakes included.)
 pub fn tokens_on(node: &crate::node_state::NodeState) -> bool { node.tokens.load(std::sync::atomic::Ordering::Relaxed) }
 
-/// The header that carries, with a change a node sends its leader, the user it is for: the leader
-/// runs it as that user, so its subqueries read with the user's grants, as where it came in. Only the
-/// cluster's own calls may say it (the nodes' key or the admin token, to `/cluster/*`), and it only narrows what they may do.
-pub const AS_USER: &str = "x-pondra-as";
+pub use crate::calls::AS_USER;
 
 /// The user the request being served is for, when its work goes on elsewhere (None: not a user's).
 pub fn as_user() -> Option<String> { current().filter(|p| !p.scope.whole()).map(|p| p.name) }

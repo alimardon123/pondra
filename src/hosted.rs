@@ -26,9 +26,11 @@ pub static HOSTED: crate::registry::BuiltIn = crate::registry::BuiltIn {
             b.served = Some(|at| Arc::new(crate::served::Served::new(at)) as Store);
         }
         b.share = Some(crate::budget::share);
+        b.answered = Some(crate::budget::answered);
         b.reader = Some(|s| Arc::new(crate::bridge::Bridge(s)) as Arc<dyn object_store_df::ObjectStore>);
         r.section_mut::<crate::calls::Dials>().native = Some(crate::dial::native); // (HTTP between nodes, or a page's)
         r.section_mut::<crate::calls::Dials>().joined = Some(crate::dial::joined); // (a joined page's, to its node)
+        r.section_mut::<crate::calls::Dials>().who = Some(crate::format::headers); // (who calls: ADR-039)
         let metrics = r.section_mut::<crate::node_metrics::Entries>();
         metrics.add(&TURNS);
         metrics.add(&TURNS_MOST);
@@ -85,6 +87,7 @@ mod tests {
         assert!(b.open.is_some() && b.share.is_some() && b.reader.is_some());
         assert!(crate::registry::get().section::<crate::calls::Dials>().native.is_some(), "and a node's dial");
         assert!(crate::registry::get().section::<crate::calls::Dials>().joined.is_some(), "and a joined page's");
+        assert!(crate::registry::get().section::<crate::calls::Dials>().who.is_some(), "and who calls");
         #[cfg(feature = "doors")]
         assert!(b.served.is_some());
     }

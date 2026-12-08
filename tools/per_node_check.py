@@ -36,7 +36,7 @@ trait, or a call of `visit_expressions`, `visit_expressions_mut`, `visit_relatio
 
 And every call between members goes through the calling node's dial (`dial::call`, `NodeState::dial`), so the sim's
 members reach each other in its process and none of their calls goes around it (redesign step 3, piece 3c): the nodes'
-HTTP client (`cluster::http`) is sent with in one place, `cluster::send_call` (the `Http` dial), and named nowhere else.
+HTTP client (`dial::http`) is sent with in one place, `dial::send_call` (the `Http` dial), and named nowhere else.
 
 Only the standard library; it reads the source, not a build.
 """
@@ -421,11 +421,11 @@ def walks():
     return bad
 
 
-DIALED = re.compile(r"(?<!fn )(?<![\w:])http\((?:&|node\b)|\bcluster::http\(")
+DIALED = re.compile(r"(?<!fn )(?<![\w:])http\((?:&|node\b)|\bdial::http\(")
 
 
 def dialed():
-    """A call between members around the node's dial: the nodes' HTTP client used outside `cluster::send_call`."""
+    """A call between members around the node's dial: the nodes' HTTP client used outside `dial::send_call`."""
     bad = []
     for base, _, files in os.walk(SRC):
         for f in sorted(files):
@@ -434,8 +434,8 @@ def dialed():
             path = os.path.join(base, f)
             rel = os.path.relpath(path, SRC).replace(os.sep, "/")
             text = tests_cut(open(path, encoding="utf-8").read())
-            # (cluster.rs's own `send_call`, the `Http` dial, is the one place that sends with it)
-            allowed = range(*span(text, "async fn send_call(")) if rel == "cluster.rs" else range(0)
+            # (dial.rs's own `send_call`, the `Http` dial, is the one place that sends with it)
+            allowed = range(*span(text, "async fn send_call(")) if rel == "dial.rs" else range(0)
             for n, line in enumerate(text.split("\n"), 1):
                 if DIALED.search(line.split("//", 1)[0]) and n not in allowed:
                     bad.append(f"src/{rel}:{n}: a call between members goes through the node's dial (crate::dial::call), not the nodes' HTTP client: the sim's members reach each other only by their dial")

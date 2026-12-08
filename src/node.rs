@@ -502,7 +502,7 @@ pub fn keep(app: &crate::app::App, s: &Start) {
             for _ in 0..600 {
                 match users::node_key(&l).await {
                     Ok(k) => {
-                        crate::calls::set_node_key(&node, k); // (nodes call each other with it when no admin token is set: cluster::http)
+                        crate::calls::set_node_key(&node, k); // (nodes call each other with it when no admin token is set: dial::http)
                         // (and a new one when a leader seals keys that were in the clear: `users::seal_keys`)
                         tokio::pin!(closing);
                         loop {

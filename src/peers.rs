@@ -216,7 +216,7 @@ async fn feed(State(app): State<App>, who: Option<axum::Extension<crate::auth::P
     let revoked = crate::rights::follow_until(app.clone(), who.map(|w| w.0), operator, header, move |p| p.role >= need && p.scope.whole());
     let cat = &app.lake.cat;
     let streamed = operator.then(|| crate::format::Streamed::to(&app.lake, crate::format::said(&headers).1)); // (held while the stream is open: `format::raise`; a page's tab doesn't count)
-    // (a joined page's tab, which says no format as the nodes' own client does (`cluster::http`), is a use of the node while it
+    // (a joined page's tab, which says no format as the nodes' own client does (`dial::http`), is a use of the node while it
     // follows, as its other requests are; the nodes' streams never end while a cluster runs, so they aren't: `idle.rs`, 11-03 audit M7)
     let page = (!headers.contains_key("x-pondra-format")).then(|| app.lake.node.idle.begin());
     let start = Frame::Start { term: app.members.leader().n, replicated: cat.replicas > 1 };
