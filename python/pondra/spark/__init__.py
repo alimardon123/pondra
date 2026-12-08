@@ -68,6 +68,79 @@ def _typed(x, t):
     return _cast_sql(x, _type(t))
 
 
+def _nests(t):
+    """Whether a schema's type needs the Arrow path: a struct or a map, or a list of one or of an element `_typed` doesn't cast.
+    Text types (`"int"`, `"array<int>"`) keep the cast path."""
+    if isinstance(t, (types.StructType, types.MapType)):
+        return True
+    if isinstance(t, types.ArrayType):
+        e = t.elementType
+        return _nests(e) or isinstance(e, str) or e.simpleString().lower() not in _LIST_ITEMS
+    return False
+
+
+def _arrow_type(t):
+    """A PySpark type as pyarrow's: a struct of its fields (nullable as given), a list, a map, or a simple type by its name."""
+    import pyarrow as pa
+    if isinstance(t, types.StructType):
+        return pa.struct([pa.field(f.name, _arrow_type(f.dataType), f.nullable) for f in t.fields])
+    if isinstance(t, types.ArrayType):
+        return pa.list_(_arrow_type(t.elementType))
+    if isinstance(t, types.MapType):
+        return pa.map_(_arrow_type(t.keyType), _arrow_type(t.valueType))
+    key = t.lower() if isinstance(t, str) else t.simpleString().lower()  # (a text type's name, or the one a PySpark type writes)
+    if m := re.fullmatch(r"decimal(?:\((\d+),\s*(\d+)\))?", key):  # (Spark's bare decimal is (10, 0))
+        return pa.decimal128(int(m.group(1) or 10), int(m.group(2) or 0))
+    simple = {"int": pa.int32(), "integer": pa.int32(), "bigint": pa.int64(), "long": pa.int64(), "smallint": pa.int16(),
+              "short": pa.int16(), "tinyint": pa.int8(), "byte": pa.int8(), "double": pa.float64(), "float": pa.float32(),
+              "boolean": pa.bool_(), "bool": pa.bool_(), "string": pa.string(), "binary": pa.binary(), "date": pa.date32(),
+              "timestamp": pa.timestamp("us")}  # (no zone: the node's TIMESTAMP, as the cast path reads it back)
+    if key not in simple:
+        raise NotImplementedError(f"a {key} inside a nested schema isn't pondra.spark's yet: give it as a PySpark type")
+    return simple[key]
+
+
+def _arrow_value(v, t):
+    """A value of PySpark type `t` as pyarrow builds it: a struct from a Row or tuple (by position) or a dict (by name),
+    a map from a dict (or pairs), a list from a list, nested at any depth; a simple value as it is."""
+    if v is None:
+        return None
+    if isinstance(t, types.StructType):
+        if isinstance(v, dict):
+            return {f.name: _arrow_value(v.get(f.name), f.dataType) for f in t.fields}
+        return {f.name: _arrow_value(x, f.dataType) for f, x in zip(t.fields, v)}
+    if isinstance(t, types.ArrayType):
+        return [_arrow_value(x, t.elementType) for x in v]
+    if isinstance(t, types.MapType):
+        items = v.items() if isinstance(v, dict) else v
+        return [(_arrow_value(k, t.keyType), _arrow_value(x, t.valueType)) for k, x in items]
+    return v
+
+
+def _nested_frame(con, rows, names, kinds):
+    """Rows whose schema holds structs, maps or lists of them, as an Arrow table of the schema's types (a row is a
+    tuple, a Row or a dict; a value alone is a row of one column)."""
+    import pyarrow as pa
+    schema = pa.schema([pa.field(n, _arrow_type(t)) for n, t in zip(names, kinds)])
+    cells = []
+    for r in rows:
+        if isinstance(r, dict):
+            vals = [r.get(n) for n in names]
+        elif isinstance(r, (list, tuple)):
+            vals = list(r)
+        else:
+            vals = [r]
+        cells.append({n: _arrow_value(x, t) for n, t, x in zip(names, kinds, vals)})
+    if not cells:  # (a zero-row Arrow table loses its columns on the node: one row of NULLs, filtered out, keeps them and their types)
+        return con.from_arrow(pa.Table.from_pylist([{}], schema=schema)).filter("FALSE")
+    try:
+        table = pa.Table.from_pylist(cells, schema=schema)
+    except (pa.ArrowInvalid, pa.ArrowTypeError) as e:  # (PySpark converts some values to their field's type, e.g. an int under a string: not here yet)
+        raise NotImplementedError(f"a value in a nested schema isn't its field's type ({e}): pondra.spark doesn't convert it yet; "
+                                  "cast it in Python first") from e
+    return con.from_arrow(table)
+
+
 def _ticked(name):
     """A name in backticks, as PySpark writes a column whose name has dots: `a.b` is one column."""
     return len(name) > 2 and name[0] == name[-1] == "`"
@@ -294,6 +367,16 @@ class Column:
         if isinstance(key, int):
             return Column(f"spark_subscript({self.sql}, {key})", f"{self._name}[{key}]")
         return Column(f"{self.sql}[{_literal(key)}]", f"{self._name}[{key}]")
+
+    def getField(self, name):
+        # (a struct's field, as PySpark names it: `s.a`)
+        return Column(f"{self.sql}[{_literal(name)}]", f"{self._name}.{name}")
+
+    def __getattr__(self, name):
+        # (PySpark's `c.field`, a struct's field; a name with `_` before it is Python's or this class's own, never a field)
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return self.getField(name)
 
 
 # A plain name a column reference names is marked until a step takes it (`_bound`): the frame's column is then the one
@@ -645,6 +728,8 @@ class SparkSession:
         names, types = _schema(schema)
         if isinstance(data, collections.abc.Iterator):  # (zip(…), a generator: its rows, as PySpark reads them)
             data = list(data)
+        if types and any(_nests(t) for t in types) and isinstance(data, (list, tuple)):  # (structs, maps, lists of them: typed in Arrow)
+            return DataFrame(self, _nested_frame(self.con, data, names, types))
         empty = False
         if isinstance(data, (list, tuple)):
             rows = [r.asDict() if isinstance(r, Row) and r.__fields__ else r for r in data]
@@ -1162,6 +1247,7 @@ class DataFrame:
         self._named = alias is not None  # (a name `alias()` gave: the steps after it keep the name)
         self._join = join  # (just joined: FROM clause, WHERE, SELECT — the aliases still in scope)
         self._lineage = {self._alias, *lineage}  # (the DataFrames joined into this one: `orders.o_orderkey` still means its column)
+        self._names_shown = None  # (two columns of one name, as PySpark keeps them: the names they show, where the node's differ)
 
     def __repr__(self):
         return f"DataFrame[{self._f.sql}]"
@@ -1202,6 +1288,13 @@ class DataFrame:
         return DataFrame(self.spark, frame, alias=self._alias if self._named else None, lineage=self._lineage)
 
     def _step(self, select, where="", tail="", order=None, gone=False):
+        """The next step (`_stepped`); a step that keeps every column (`*`: a filter, a sort, a limit) keeps the names they show."""
+        out = self._stepped(select, where, tail, order, gone)
+        if self._names_shown and select.strip() == "*":
+            out._names_shown = self._names_shown
+        return out
+
+    def _stepped(self, select, where="", tail="", order=None, gone=False):
         """The next step: over the join's FROM if one was just made (its aliases in scope). Otherwise
         the columns are this frame's own, so the alias in their names goes (`_strip`). `gone`: the step leaves out a
         column the frame is sorted by, and its rows stay in that sort (`_sorted_by_gone`)."""
@@ -1298,7 +1391,7 @@ class DataFrame:
     # what it is
     @property
     def columns(self):
-        return self._f.columns
+        return self._names_shown or self._f.columns
 
     @property
     def dtypes(self):
@@ -1356,9 +1449,19 @@ class DataFrame:
     # columns
     def select(self, *cols):
         cs = self._expand(self._bound(_cols(cols)))
-        _distinct(cs, self._names(), lambda c: [f.name for f in self._step(c.sql)._f.schema])
+        generated = lambda c: [f.name for f in self._step(c.sql)._f.schema]
+        want = _names_of(cs, self._names(), generated)
         order = self._sort_after(cs)
-        return self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))
+        out = self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))
+        if want and len(set(want)) < len(want):  # (two of one name, as PySpark keeps them: the node names the later `a_1`, shown as `a`)
+            try:  # (after a join, a later step names them by their tables, `l.name`, which the step's columns no longer have: refused)
+                got = [] if self._join else out._f.columns
+            except Exception:  # (a list the node can't name apart: refused by name below)
+                got = []
+            if len(got) != len(want) or any(g != w and not re.fullmatch(re.escape(w) + r"_\d+", g) for g, w in zip(got, want)):
+                _distinct(cs, self._names(), generated)
+            out._names_shown = want
+        return out
 
     def selectExpr(self, *exprs):
         from .functions import expr
@@ -1462,6 +1565,12 @@ class DataFrame:
     def _ordinal(self, n):
         """A sort by position, as PySpark takes an int: 1 is the first column, -1 the first one descending."""
         return _col(self.columns[n - 1]) if n > 0 else _col(self.columns[-n - 1]).desc()
+
+    def _position(self, n):
+        """The column at a position from 1, as PySpark's groupBy takes an int."""
+        if n < 1:
+            raise IndexError(f"[INDEX_NOT_POSITIVE] Index must be positive, got '{n}'.")
+        return _col(self.columns[n - 1])
 
     def orderBy(self, *cols, ascending=True):
         cs = self._bound(_cols([self._ordinal(c) if isinstance(c, int) and not isinstance(c, bool) else c for c in cols]))
@@ -1808,7 +1917,8 @@ class DataFrame:
 
     # aggregations
     def groupBy(self, *cols):
-        keys = self._bound(_cols(cols))
+        """Grouped by columns, names, or positions as PySpark takes an int: 1 is the first column."""
+        keys = self._bound(_cols([self._position(c) if isinstance(c, int) and not isinstance(c, bool) else c for c in _flat(cols)]))
         windows = [k for k in keys if k.sql.startswith(_TIME_WINDOWS)]
         if len(windows) > 1:
             raise errors.AnalysisException("Multiple time/session window expressions would result in a cartesian product of rows, "
@@ -1876,14 +1986,16 @@ class DataFrame:
 
     def collect(self):
         t = self.toArrow()
-        names = t.column_names
+        names = self._names_shown or t.column_names
         convert = [_converts(f.type) for f in t.schema]
         out = []
         for r in t.to_pylist():
             vals = list(r.values())
             if any(convert):
                 vals = [_py(v, f.type) if c else v for v, f, c in zip(vals, t.schema, convert)]
-            out.append(Row(**dict(zip(names, vals))) if len(set(names)) == len(names) else Row(*vals))
+            row = Row(*vals)
+            row.__fields__ = list(names)  # (two of one name kept, as PySpark's Row keeps them)
+            out.append(row)
         return out
 
     def count(self):
@@ -2019,10 +2131,9 @@ def _strip(sql, alias=None):
     return re.sub(rf"""('(?:[^']|'')*')|"((?:[^"]|"")*)"(\.)?|\b(?:{names})\.""", cut, sql)
 
 
-def _distinct(cs, columns, generated=None):
-    """A select's columns must have distinct names: the node refuses two of one name, which PySpark keeps (`columns`: the frame's,
-    for `*`). Whether two names are the same is found in the text, and a generator's names from the node (`generated`, beside
-    other columns); a `t.*` whose names aren't known isn't checked."""
+def _names_of(cs, columns, generated=None):
+    """A select's columns' names, as PySpark names them (`columns`: the frame's, for `*`; a generator's from the node,
+    `generated`, beside other columns); None where the node gives them (a `t.*`)."""
     out = []
     for c in cs:
         if c.sql == "*":
@@ -2030,9 +2141,16 @@ def _distinct(cs, columns, generated=None):
         elif c.sql.startswith("spark_generator(") and generated and len(cs) > 1:
             out += generated(c)
         elif c.sql.endswith(".*") or c.sql.startswith("spark_generator("):  # (names the node gives)
-            return
+            return None
         else:
             out.append(c._name)
+    return out
+
+
+def _distinct(cs, columns, generated=None):
+    """Columns that must have distinct names (an aggregate's, or a select the node can't name apart): two of one name, which
+    PySpark keeps, are refused. Whether two names are the same is found in the text (`_names_of`)."""
+    out = _names_of(cs, columns, generated) or []
     dup = sorted({n for n in out if out.count(n) > 1})
     if dup:
         raise NotImplementedError(f"two columns named {', '.join(dup)}: the node keeps one column of each name, and PySpark keeps both; "

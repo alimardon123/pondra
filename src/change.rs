@@ -774,9 +774,21 @@ async fn inserted(lake: &Lake, table: &str, stored: &std::sync::Arc<TableMeta>, 
 /// `txn::point_change`, not shaped), when the table has such checks: their rows are then not checked again (`appends`' `made_for`).
 async fn decide_change(lake: &Lake, table: &str, meta: &TableMeta, rules: &crate::rules::Table, old: Vec<RecordBatch>, new: Vec<RecordBatch>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>, Expected)> {
     let (mut kept, mut found) = (Vec::with_capacity(new.len()), Expected::default());
+    // (a self-reference's parent may be in another batch of these rows: those are decided as one batch, after each is checked)
+    let linked = rules.self_linked(table);
+    let mut checked = vec![];
     for b in new.into_iter().filter(|b| b.num_rows() > 0) {
         let rows = crate::rules::checked(rules, table, b, true, crate::defaults::base())?; // (an UPDATE may not empty a NOT NULL column; jsonb in its own form)
+        if linked {
+            checked.push(rows);
+            continue;
+        }
         let (rows, f) = crate::rules::decided(rules, table, rows, &crate::defaults::Node::new(lake)).await?;
+        kept.push(rows);
+        found.add(f)?;
+    }
+    if let Some(one) = crate::rules::concat_conformed(&checked)? {
+        let (rows, f) = crate::rules::decided(rules, table, one, &crate::defaults::Node::new(lake)).await?;
         kept.push(rows);
         found.add(f)?;
     }
@@ -1758,6 +1770,30 @@ mod tests {
     fn merge(sql: &str) -> Merge {
         let ast::Statement::Merge(m) = Parser::parse_sql(&GenericDialect {}, sql).expect("parses").pop().expect("a statement") else { panic!("not a MERGE") };
         merge_of(&m).expect("a MERGE Pondra takes")
+    }
+
+    /// A self-referencing change decides its new rows as one batch: a child in the first batch and its parent in the second pass
+    /// a FAIL link, as they would in one batch. Batch by batch, the parent is in no committed row, so the child is refused.
+    #[tokio::test]
+    async fn a_self_linked_changes_new_rows_are_decided_as_one_batch() {
+        use crate::table_record::{Constraint, Kind, OnViolation};
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        let lake = Lake::open(&format!("memory://self-linked-change-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        crate::write::create_table(&lake, "s", r#"{"columns": [["id", "Int64"], ["boss", "Int64"]]}"#).await.unwrap();
+        let key = crate::store::table_key("s");
+        let mut m = lake.cat.get::<TableMeta>(&key).await.unwrap().unwrap();
+        let references = Some(("s".to_string(), vec!["id".to_string()]));
+        m.constraints = vec![Constraint { name: "up".into(), kind: Kind::ForeignKey, columns: vec!["boss".into()], references, full: false, enforced: false, on: Some(OnViolation::Fail), id: "up1".into() }];
+        lake.cat.commit(vec![(key.clone(), crate::store::json(&m))], &[]).await.unwrap();
+        let meta = Arc::new(lake.cat.get::<TableMeta>(&key).await.unwrap().unwrap());
+        let rules = meta.rules().unwrap();
+        let batch = |id: i64, boss: Option<i64>| {
+            let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![id])), Arc::new(Int64Array::from(vec![boss]))];
+            datafusion::arrow::array::RecordBatch::try_from_iter(vec![("id", columns[0].clone()), ("boss", columns[1].clone())]).unwrap()
+        };
+        let (_, kept, found) = decide_change(&lake, "s", &meta, &rules, vec![], vec![batch(2, Some(1)), batch(1, None)]).await.unwrap();
+        assert_eq!(kept.iter().map(|b| b.num_rows()).sum::<usize>(), 2, "both rows are kept");
+        assert!(found.is_empty(), "nothing found");
     }
 
     fn table(key: &[&str], columns: &[&str]) -> TableMeta {

@@ -183,7 +183,7 @@ fn carried(
     .boxed()
 }
 
-/// A member's request as a node's HTTP client would send it (`cluster::send_call`, `cluster::client`): signed with its
+/// A member's request as a node's HTTP client would send it (`dial::send_call`, `dial::client`): signed with its
 /// token, saying who calls, from its own address.
 #[allow(clippy::too_many_arguments)]
 fn request(

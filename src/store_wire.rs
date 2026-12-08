@@ -1,7 +1,7 @@
 //! The store's wire (ADR-072 §8): what a node's store door (`served.rs`) answers, and what a store client reads back. A
 //! listing is one `Meta` JSON line per object, or one `Delimited` with `delimiter`; a failure ends it as a `Failed` line.
 //! An object's size and time are headers the door sends (`object_meta`, `content_span`), the time in nanoseconds so it
-//! comes back exactly, and an answer that isn't a success is `error`. `Served` (a node's client) and `joined.rs` (a
+//! comes back exactly, and an answer that isn't a success is `error`. `Served` (`served_store.rs`, a node's client) and `joined.rs` (a
 //! page's, over `fetch`) read through here, so the two sides can't drift apart.
 
 use crate::byte_range;
@@ -53,10 +53,14 @@ pub struct Delimited { pub objects: Vec<Meta>, pub prefixes: Vec<String> }
 /// exactly (no store reports a time past 2262, the last one that has none).
 pub fn nanos(t: DateTime<Utc>) -> i64 { t.timestamp_nanos_opt().unwrap_or_default() }
 
+/// A lake's files and its log: the objects that may go to disk, and that a page may read through its node. The
+/// catalog's objects are not among them, since they hold what a page must not.
+pub fn lake_file(key: &str) -> bool { key.starts_with("data/") || key.starts_with("log/") }
+
 /// Whether a listing's prefix is one of the lake's folders. `Path::parse` takes the trailing slash off a prefix, so
 /// the folder is checked with it back on, the way the lake's files are named. No prefix is the whole store: refused.
 pub fn folder_of_lake(prefix: &str) -> bool {
-    Path::parse(prefix).is_ok_and(|at| crate::store::lake_file(&format!("{at}/")))
+    Path::parse(prefix).is_ok_and(|at| lake_file(&format!("{at}/")))
 }
 
 pub fn text_of(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -86,17 +90,6 @@ pub fn error(at: &str, status: StatusCode, headers: &HeaderMap, body: &str, path
         _ => generic(at, format!("answered {status}: {body}")),
     }
 }
-
-/// A door that answered 503 (`served::busy`: as many staged files as it takes at once), as the source of a generic failure: its
-/// sender may send again after a moment (`write::stage_put`).
-#[derive(Debug)]
-pub struct Busy(pub String);
-
-impl std::fmt::Display for Busy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
-}
-
-impl std::error::Error for Busy {}
 
 /// A failure of this store that no variant of its own says: `pondra://host:port`, then what happened.
 pub fn generic(at: &str, what: impl std::fmt::Display) -> E {

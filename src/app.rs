@@ -626,7 +626,7 @@ impl App {
     }
 
     pub async fn run_tasks(&self) -> anyhow::Result<()> {
-        if crate::backup::frozen(&self.lake) {
+        if crate::jobs::gated(&self.lake) {
             return Ok(()); // (a backup's views and tasks follow nothing: ADR-070)
         }
         crate::tasks::run_all(&self.lake, &*self.members, self.log()?).await?;
@@ -662,7 +662,7 @@ impl App {
         }
         let tasks = async {
             // (a failing turn backs off as a node's view runs do, 1 s doubling to 30 s, and its error is logged once)
-            let mut failed = crate::views::Failures::default();
+            let mut failed = crate::jobs::Failures::default();
             loop {
                 failed.note("keeping views", self.keep_views().await.err().map(|e| format!("{e:#}")));
                 tokio::time::sleep(failed.backoff().max(std::time::Duration::from_millis(20))).await;
@@ -674,6 +674,22 @@ impl App {
         }
     }
 }
+
+/// The core's job kinds (`jobs::Kinds`, added by the engine): streaming tasks on every node that writes, and the
+/// leader's views: filled from the rows already there, stream joins, kept by key, and windows emitted once. A wake
+/// starts the due ones in this order.
+pub(crate) static KINDS: &[crate::jobs::Kind] = &[
+    crate::jobs::Kind { name: "streaming tasks", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", extension: "engine",
+        run: |a| Box::pin(async move { crate::tasks::run_all(&a.lake, &*a.members, a.log()?).await }) },
+    crate::jobs::Kind { name: "filling views", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine",
+        run: |a| Box::pin(async move { crate::views::fill_all(&a).await }) },
+    crate::jobs::Kind { name: "stream joins", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine",
+        run: |a| Box::pin(async move { crate::views::join_all(&a.lake, a.log.as_ref().ok_or_else(|| anyhow::anyhow!("read-only node"))?).await }) },
+    crate::jobs::Kind { name: "views kept by key", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine",
+        run: |a| Box::pin(async move { match &a.seq { Some(seq) => crate::rerun::run_all(&a, seq).await, None => Ok(()) } }) },
+    crate::jobs::Kind { name: "emission", wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "emission", extension: "engine",
+        run: |a| Box::pin(async move { crate::views::emit_all(&a).await }) },
+];
 
 /// An answer `App::remembered` gives: the bytes another run kept (remembered, or shared by the
 /// identical queries asking at the same moment), or the answer this caller's own run made.

@@ -113,7 +113,7 @@ fn bucket_of(lake: &str) -> String {
 }
 
 /// This build's release: what a node says it runs unless told another (`NodeState::release`), and what a client no node
-/// makes says (`cluster::process_http`).
+/// makes says (`dial::process_http`).
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
 /// A node's lifecycle and its doors' state, shared by every lake it opens.
@@ -228,9 +228,9 @@ impl NodeState {
     }
 }
 
-/// How a node calls its lake's other nodes (`cluster::http`): the key they call each other with when no admin token is set
+/// How a node calls its lake's other nodes (`dial::http`): the key they call each other with when no admin token is set
 /// (`users::node_key`, known once its lake is open: `calls::set_node_key`), and the client made with its token (`token`),
-/// made again when the token or the certificate shown changes (`cluster::held`).
+/// made again when the token or the certificate shown changes (`dial::held`).
 #[cfg(feature = "lake")]
 #[derive(Default)]
 pub struct Calls {

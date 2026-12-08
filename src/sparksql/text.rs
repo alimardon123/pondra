@@ -445,7 +445,8 @@ impl ScalarUDFImpl for SparkConv {
 
 /// Spark's `lpad(x, len[, pad])` and `rpad`, as `spark_lpad` and `spark_rpad`: of bytes, `x` padded on the left (or the
 /// right) to `len` with `pad`'s bytes repeated, the zero byte where none is given, or cut to `len` where longer. Of text it
-/// is DataFusion's `lpad` and `rpad`, as it was, which answers for it.
+/// is DataFusion's `lpad` and `rpad`, as it was, which answers for it. Either is refused (54000) past 1 GB, all a call's
+/// rows together, before it is built (`duck_lists::fits`).
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkPad {
     name: &'static str,
@@ -488,6 +489,7 @@ impl ScalarUDFImpl for SparkPad {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         use datafusion::arrow::array::BinaryBuilder;
         use datafusion::arrow::datatypes::Int64Type;
+        crate::duck_lists::fits(self.name, &args.args, args.number_rows)?; // (held to 1 GB before anything is built)
         if !binary(&args.args[0].data_type()) {
             let native = if self.left { datafusion::functions::unicode::lpad() } else { datafusion::functions::unicode::rpad() };
             return native.invoke_with_args(args);
@@ -544,6 +546,21 @@ mod tests {
         let batch = ctx.sql("SELECT spark_lpad('abc', 5, '*') AS a, spark_rpad('abc', 5) AS b").await?.collect().await?.remove(0);
         let text = |c: usize| batch.column(c).as_string::<i32>().value(0).to_string();
         assert_eq!((text(0), text(1)), ("**abc".to_string(), "abc  ".to_string()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pads_and_spaces_past_1_gb_are_refused_before_they_are_built() -> anyhow::Result<()> {
+        // (12-08 audit H2: 5e18 bytes once aborted the node; 54000, as `repeat`'s, all a call's rows together; Spark's
+        // array_repeat is datafusion-spark's, beside DataFusion's)
+        let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
+        for sql in ["SELECT spark_lpad(X'00', 5000000000000000000)", "SELECT spark_rpad(X'00', 3000000000, X'01')", "SELECT spark_rpad('a', 300000000)", "SELECT space(2000000000)", "SELECT spark_array_repeat(1, 200000000)"] {
+            let e = match ctx.sql(sql).await { Ok(df) => df.collect().await.map(|_| ()), Err(e) => Err(e) };
+            assert_eq!(crate::codes::of(&anyhow::Error::from(e.expect_err(sql))), "54000", "{sql}");
+        }
+        let batch = ctx.sql("SELECT spark_lpad(X'aabb', 5) AS a, length(space(3)) AS b").await?.collect().await?.remove(0);
+        assert_eq!(batch.column(0).as_binary::<i32>().value(0), [0, 0, 0, 0xaa, 0xbb]);
+        assert_eq!(datafusion::arrow::compute::cast(batch.column(1), &DataType::Int64)?.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(0), 3);
         Ok(())
     }
 

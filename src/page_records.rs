@@ -13,7 +13,6 @@
 #![cfg_attr(not(feature = "doors"), allow(dead_code))] // (the node's half is the doors' route, `peers::records`: a page's build has none of it)
 use crate::app::App;
 use crate::auth::Principal;
-use crate::calls::Dial;
 use crate::store::Lake;
 use crate::{audit, history};
 use serde::{Deserialize, Serialize};
@@ -155,10 +154,10 @@ enum Sent {
     Ended,
 }
 
-async fn send(to: &crate::dial::Joined<'_>, from: &crate::node_state::NodeState, unsent: &Unsent, batch: Batch) -> Sent {
+async fn send(to: &dyn crate::calls::Dial, node: &str, from: &crate::node_state::NodeState, unsent: &Unsent, batch: Batch) -> Sent {
     let Ok(call) = crate::calls::Call::json("/cluster/records", &batch) else { return Sent::Kept(batch) };
     // (the page's own dial and not `calls::call`: a build with doors dials with the nodes' key, which the node refuses here)
-    match to.call(from, to.node, call.timeout(Duration::from_secs(5))).await {
+    match to.call(from, node, call.timeout(Duration::from_secs(5))).await {
         Ok(reply) => match reply.status {
             200..=299 => Sent::Took,
             401 | 403 => Sent::Ended,
@@ -177,11 +176,11 @@ async fn send(to: &crate::dial::Joined<'_>, from: &crate::node_state::NodeState,
 /// and the sweep ends; false when the sign-in ended.
 async fn sweep(members: &dyn crate::members::Members, lake: &Lake) -> bool {
     let (Some(joined), Ok(unsent)) = (members.joined(), lake.state::<Unsent>()) else { return true };
-    let to = crate::dial::Joined { node: joined.node(), auth: joined.auth() };
+    let to = crate::calls::joined(joined.node(), joined.auth());
     loop {
         let next = unsent.buffer().take();
         let Some(batch) = next else { return true };
-        match send(&to, &lake.node, &unsent, batch).await {
+        match send(&*to, joined.node(), &lake.node, &unsent, batch).await {
             Sent::Took => {}
             Sent::Kept(batch) => {
                 unsent.buffer().give_back(batch);

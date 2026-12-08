@@ -12340,10 +12340,11 @@ def renames():
     its new name; a stored view reads the table by name, and a rename carries it, so a view that
     reads the old name reads the table under its new one, unless a transaction's rename-and-replace
     takes the name (dbt's: the view reads the new table under the old name); a new table under the
-    old name gets a folder of its own. Refused by name: a name that is taken, a table a
-    task follows, or a table a materialized view would keep on its name ('name'). A materialized view is renamed in place (its rows
-    and its place in the flow stay), and a table a materialized view follows is renamed with it (the view is carried), with rows still
-    going in through the follower."""
+    old name gets a folder of its own. Refused by name: a name that is taken, or a table a materialized view or a streaming
+    task would keep on its name ('name'). A materialized view is renamed in place (its rows and its place in the flow stay), and a
+    table a materialized view follows is renamed with it (the view is carried), with rows still going in through the follower.
+    A streaming task whose source or target is the table is carried (it reads and writes the new name from the rename on), and
+    refused 55006 "in a moment" while it hasn't read the table's newest rows (the test retries it)."""
     import deltalake
     from pyiceberg.catalog import load_catalog
     lake = new_lake()
@@ -12405,11 +12406,23 @@ def renames():
         and bool(_raises_text(lambda: q("SELECT * FROM per_v")))
     # (a table a materialized view follows is renamed while rows go in through the follower: per_v2 is carried by the rename, and
     # it counts each row once, on both nodes, the same as the renamed table does)
+    # (a streaming task over events, made before it moves: the rename carries it, and its target counts each row once, on both nodes.
+    # A task that hasn't read events' newest rows refuses the rename "in a moment": the rename is retried)
+    call(A.port, "POST", "/tasks/ev_copy", json.dumps({"source": "events", "target": "ev_mirror", "sql": "SELECT id, v FROM events"}).encode())
+    def rename_in_a_moment():
+        for _ in range(20):
+            try:
+                return q("ALTER TABLE events RENAME TO events2")
+            except Exception as e:
+                if "in a moment" not in str(e):
+                    raise
+                time.sleep(0.2)
+        return q("ALTER TABLE events RENAME TO events2")
     stop = threading.Event()
     writer = threading.Thread(target=writes, daemon=True)
     writer.start()
     time.sleep(0.5)
-    q("ALTER TABLE events RENAME TO events2")
+    rename_in_a_moment()
     time.sleep(0.5)
     stop.set()
     writer.join(30)
@@ -12419,6 +12432,9 @@ def renames():
         and until(lambda: _try(lambda: sql(A.port + 1, "SELECT sum(n) AS n FROM per_v2")), total, 30) == total \
         and until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM events2")), total, 30) == total \
         and bool(_raises_text(lambda: q("SELECT * FROM events")))
+    checks["a streaming task over the renamed table is carried: its target counts each row once, on both nodes"] = \
+        until(lambda: _try(lambda: q("SELECT count(*) AS n FROM ev_mirror")), total, 30) == total \
+        and until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM ev_mirror")), total, 30) == total
     a.kill(); b.kill()
     ok = all(checks.values())
     print(json.dumps({"renames": checks, "ok": ok}, indent=1))
@@ -20064,6 +20080,9 @@ def begin():
                 return True
             time.sleep(0.1)
         return False
+    def counted(n):  # (the lake's table count once it is n, or as it is after 15 s: a follower's CREATE reaches the leader's count a moment after its answer)
+        settled(n)
+        return tables_now()
     for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
         d, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}8_{door}_{tag}"
         for n, made, values in (("y", "(id INT, v TEXT)", "(1, 'old')"), ("ex", "(id INT)", "(5)"), ("dm", "(id INT)", "(1)")):
@@ -20076,9 +20095,9 @@ def begin():
             n0 = tables_now()
             c.execute("BEGIN")
             c.execute(f"CREATE TABLE {t('m')} AS SELECT 1 AS id UNION ALL SELECT 2")
-            inside = (rows(c, t("m")), rows(o, t("m")), tables_now() - n0)
+            inside = (rows(c, t("m")), rows(o, t("m")), counted(n0 + 1) - n0)
             c.execute("COMMIT")
-            r["made"] = (inside, rows(o, t("m")), tables_now() - n0, notes == [])
+            r["made"] = (inside, rows(o, t("m")), counted(n0 + 1) - n0, notes == [])
             n0 = tables_now()
             c.execute("BEGIN")
             c.execute(f"CREATE TABLE {t('rb')} AS SELECT 1 AS id")
@@ -20170,7 +20189,7 @@ def begin():
             n0 = tables_now()
             c.execute("BEGIN")
             c.execute(f"CREATE TABLE {t('u')} (id bigserial PRIMARY KEY, name TEXT NOT NULL)")
-            inside = (rows(c, t("u")), rows(o, t("u")), tables_now() - n0)
+            inside = (rows(c, t("u")), rows(o, t("u")), counted(n0 + 1) - n0)
             c.execute("COMMIT")
             seen = rows(o, t("u"))
             o.execute(f"INSERT INTO {t('u')} (name) VALUES ('a')")
@@ -22060,17 +22079,18 @@ def objects():
         first == [{"n": 10}] and again == [{"n": 10, "s": 90}] and detached == [{"n": 11, "s": 1090}]
     # A session's settings and prepared statements; a script's own session
     s = f"objects-{uuid.uuid4().hex[:8]}"
-    http("SET TIME ZONE '+08:00'", s)
+    http("SET TIME ZONE 8", s)  # (hours east, as Postgres's SET reads a number; its '+08:00' is POSIX's, west, and refused here)
     zoned = http("SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t", s)[2]
     other = q("SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t")
     shown = http("SHOW datafusion.execution.time_zone", s)[2]
     http("RESET ALL", s)
     http("PREPARE big (BIGINT) AS SELECT id FROM orders WHERE amount > $1 ORDER BY id", s)
     executed = http("EXECUTE big (25)", s)[2]
-    script = q("SET TIME ZONE '+02:00'; SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t")
+    script = q("SET TIME ZONE 2; SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t")
     checks["SET, SHOW, RESET, PREPARE, EXECUTE: the session's; a script is a session of its own; an unknown dotted setting is 42704"] = zoned == [{"t": "2026-10-01T08:00:00+08:00"}] \
         and other == [{"t": "2026-10-01T00:00:00Z"}] and shown == [{"name": "datafusion.execution.time_zone", "value": "+08:00"}] \
-        and executed == [{"id": 3}, {"id": 4}] and script == [{"t": "2026-10-01T02:00:00+02:00"}] and http("SET aa.bb = 1", s)[1] == "42704"
+        and executed == [{"id": 3}, {"id": 4}] and script == [{"t": "2026-10-01T02:00:00+02:00"}] and http("SET aa.bb = 1", s)[1] == "42704" \
+        and http("SET TIME ZONE '+08:00'", s)[1] == "22023"
     spark = q("SELECT format_string('%s x %d', 'tea', 3) AS f, pmod(-7, 3) AS m, arrow_typeof(floor(CAST(1.5 AS DOUBLE))) AS fl")
     http("SET datafusion.sql_parser.dialect = 'spark'", s)
     floor_spark = http("SELECT arrow_typeof(floor(CAST(1.5 AS DOUBLE))) AS t, arrow_typeof(floor(1.5)) AS d", s)[2]  # (Spark's: a DOUBLE's floor a BIGINT, a DECIMAL's a DECIMAL of scale 0)
@@ -22931,7 +22951,7 @@ def sqla():
     checks["INSERT … DEFAULT VALUES over Postgres: the identity goes on from the last row"] = \
         pg_state(conn, "INSERT INTO dv DEFAULT VALUES") is None and [r[0] for r in conn.execute("SELECT id FROM dv ORDER BY id").fetchall()] == [1, 2, 3]
 
-    # LIKE … ESCAPE '/': a/% is a literal %, a// a literal /; ILIKE and NOT LIKE alike; a pattern not written out refused
+    # LIKE … ESCAPE '/': a/% is a literal %, a// a literal /; ILIKE and NOT LIKE alike; a pattern from a column read row by row
     lk = q("SELECT 'a%b' LIKE 'a/%b' ESCAPE '/' AS t, 'axb' LIKE 'a/%b' ESCAPE '/' AS f, 'A%B' ILIKE 'a/%b' ESCAPE '/' AS ci, "
            "'a%b' NOT LIKE 'a/%b' ESCAPE '/' AS nl, 'a/b' LIKE 'a//b' ESCAPE '/' AS sl")[0]
     info["like"] = lk
@@ -22939,10 +22959,10 @@ def sqla():
         lk == {"t": True, "f": False, "ci": True, "nl": False, "sl": True}
     q("CREATE TABLE lk (p TEXT)")
     q("INSERT INTO lk VALUES ('a/%b')")
-    nonlit = err("SELECT count(*) AS n FROM lk WHERE 'a%b' LIKE p ESCAPE '/'")
-    info["like_column"] = nonlit[1:]
-    checks["LIKE … ESCAPE '/' with a pattern that isn't written out: refused 0A000, saying to use \\"] = \
-        nonlit[1] == "0A000" and "isn't written out" in nonlit[2]
+    by_row = q("SELECT count(*) FILTER (WHERE 'a%b' LIKE p ESCAPE '/') AS hit, count(*) FILTER (WHERE 'axb' LIKE p ESCAPE '/') AS miss FROM lk")[0]
+    info["like_column"] = by_row
+    checks["LIKE … ESCAPE '/' with a pattern from a column: read row by row, as Postgres reads it (/% a literal %)"] = \
+        by_row == {"hit": 1, "miss": 0}
     # SQLAlchemy's startswith (get_schema_names): a parameter joined to '%', its value bound in place, over Postgres too
     joined = q("SELECT 'pg_x' NOT LIKE 'pg/_' || '%' ESCAPE '/' AS a, 'pgxx' NOT LIKE CAST('pg/_' AS VARCHAR) || '%' ESCAPE '/' AS b")[0]
     bound = conn.execute("SELECT %s::VARCHAR || '%%' AS p, 'pg_toast' LIKE %s::VARCHAR || '%%' ESCAPE '/' AS m", ("pg/_", "pg/_")).fetchone()
@@ -24466,6 +24486,14 @@ def extensions():
         checks["an extension's statement asks read-only queries as its caller, on any node: a user's sees the rows its grant leaves, and a write is refused"] = \
             peeked(0) == [{"n": 200_000}] and peeked(2) == [{"n": 200_000}] and peeked(0, peeker) == [{"n": 3}] \
             and "38000" in wrote and "a statement's query reads" in wrote and q("SELECT count(*) AS n FROM notes") == [{"n": 200_000}]
+        # (audit 12-08 L1: its queries run in its caller's session, whose temporary tables they see; one that would change
+        # that session, a setting, is refused as a write is)
+        mine = {**signed, "x-pondra-session": "peek-own"}
+        q("CREATE TEMP TABLE peek_mine AS SELECT 7 AS n", headers=mine)
+        seen = pyarrow.ipc.open_stream(bytes.fromhex(q("PEEK WIDGETS SELECT n FROM peek_mine", headers=mine)[0]["ipc"])).read_all().to_pylist()
+        setting = refused("PEEK WIDGETS SET search_path = nowhere", headers=mine)
+        checks["an extension's statement asks its queries in its caller's session (its temporary table), and refuses one that sets something there (audit 12-08 L1)"] = \
+            seen == [{"n": 7}] and "38000" in setting and "a statement's query reads" in setting
         e = refused("UNINSTALL widgets")
         checks["UNINSTALL is refused while its kinds have objects, naming them (2BP01)"] = "2BP01" in e and "widget w1" in e
         q("DROP WIDGET w1", 2)
@@ -31192,7 +31220,7 @@ def sparksql():
         and gn["inline of structs"] == [["i", "a", "b"], [1, 1, "x"], [1, None, None], [2, None, None]] and gn["struct star"] == [["a", "b"], [1, "x"]] \
         and gn["empty map"] == [[{}, []], [1, {1: 2}], [2, {}], [{}]]
     # (the lambda functions as PySpark's docstrings: transform takes the index, exists and forall are three-valued over a NULL
-    # element, map_filter and zip_with walk their maps and arrays, a NULL array is NULL; aggregate is refused by name)
+    # element, map_filter and zip_with walk their maps and arrays, aggregate folds an array, a NULL array is NULL)
     lam = spark.createDataFrame([(1, [1, 2, 3, 4], [1, None], {"a": 10, "b": 20}), (2, None, [-1], {"a": 1})], ["k", "a", "n", "m"])  # (the node's VALUES
     # lists don't take a lambda over a column, so the frame is built from rows)
     got["lambdas"] = tried(lambda: {
@@ -31201,13 +31229,13 @@ def sparksql():
         "forall with NULL": [r[0] for r in lam.select(F.forall("n", lambda x: x > 0)).collect()],
         "map_filter": [dict(r[0]) for r in lam.select(F.map_filter("m", lambda k, v: v > 5)).collect()],
         "zip_with": [r[0] for r in lam.select(F.zip_with("a", "n", lambda x, y: x * y)).collect()],
-        "aggregate": tried(lambda: F.aggregate("a", F.lit(0), lambda acc, x: acc + x)),
+        "aggregate": [r[0] for r in lam.select(F.aggregate("a", F.lit(0), lambda acc, x: acc + x)).collect()],
     })
     gl = got["lambdas"]
-    checks["transform takes an element's index (a NULL array is NULL), exists and forall are NULL where a NULL element leaves the answer open, map_filter keeps the entries its function is true for, zip_with pads the shorter array with NULLs; aggregate is refused by name"] = \
+    checks["transform takes an element's index (a NULL array is NULL), exists and forall are NULL where a NULL element leaves the answer open, map_filter keeps the entries its function is true for, zip_with pads the shorter array with NULLs, aggregate folds an array"] = \
         isinstance(gl, dict) and gl["transform with index"] == [[1, -2, 3, -4], None] and gl["exists with NULL"] == [None, False] \
         and gl["forall with NULL"] == [None, False] and gl["map_filter"] == [{"a": 10, "b": 20}, {}] \
-        and gl["zip_with"] == [[1, None, None, None], None] and gl["aggregate"].startswith("error: ") and "no fold" in gl["aggregate"]
+        and gl["zip_with"] == [[1, None, None, None], None] and gl["aggregate"] == [10, None]
     # (months_between as PySpark's rules: a same-day or last-day pair is whole months, else the days and seconds over 31 days, rounded
     # to 8 digits unless roundOff is False; stack spreads the values over rows, and its columns take .alias; to_csv writes a struct
     # as Spark's writer does (NULL empty, a comma quoted, a quote escaped \", a DOUBLE as Java prints it), of a struct built in the call or a

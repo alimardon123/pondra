@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 mod arrays;
+mod bitmaps;
 mod csv;
 mod dates;
 mod functions;
@@ -487,6 +488,18 @@ impl VisitorMut for Turn<'_> {
     /// Before its parts are turned, while they are Spark's words: the values Spark's array, map and if give one type, an
     /// interval's range and sign, a date's text and assert_true's message.
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+        // (a minus over a number's cast folds into the cast of the negative number before the number is turned, which would
+        // write `128` past its cast's reach: `-128Y` is TINYINT -128, not `-CAST(128 AS TINYINT)`, which overflows first)
+        let folded = match &*e {
+            Expr::UnaryOp { op: UnaryOperator::Minus, expr: x } => folded_minus(x),
+            _ => None,
+        };
+        if let Some(sql) = folded {
+            match expr(&sql) {
+                Ok(to) => *e = to,
+                Err(err) => return ControlFlow::Break(err),
+            }
+        }
         // (an interval's text before its minus is turned: `-'1-1'` is read here, as its sign)
         match interval(e) {
             Ok(Some(to)) => *e = to,
@@ -890,6 +903,26 @@ fn widen(values: Vec<&mut Expr>) {
     }
 }
 
+/// The SQL for a minus over a suffixed number's cast (`number_suffix`'s `CAST(128 AS TINYINT)`, or `1L`, which the tokenizer
+/// reads as a long number and `post_visit_expr` casts later): the cast of the negative number, `CAST(-128 AS TINYINT)`.
+fn folded_minus(x: &Expr) -> Option<String> {
+    let digits = |e: &Expr| match e {
+        Expr::Value(v) => match &v.value {
+            ast::Value::Number(n, false) if n.bytes().all(|b| b.is_ascii_digit()) => Some(n.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    match x {
+        Expr::Cast { expr: inner, data_type, array: false, format: None, .. } if whole_number(data_type) => Some(format!("CAST(-{} AS {data_type})", digits(&**inner)?)),
+        Expr::Value(v) => match &v.value {
+            ast::Value::Number(n, true) if n.bytes().all(|b| b.is_ascii_digit()) => Some(format!("CAST(-{n} AS BIGINT)")),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// A whole number without a suffix that fits an INT, as Spark's literal is one: Pondra's default is a BIGINT.
 fn int_literal(e: &Expr) -> bool {
     kind(e) == Kind::Whole && e.to_string().parse::<i32>().is_ok()
@@ -1024,7 +1057,7 @@ fn interval(e: &Expr) -> Result<Option<Expr>> {
 /// The name Spark gives a column that is an expression: its printed form as Spark prints it, where sqlparser's differs. A
 /// string is its text, a decimal its digits without leading zeros, an interval's number quoted (`INTERVAL '2' MONTH`);
 /// `make_dt_interval`, `make_interval`, `try_make_interval` and `make_ym_interval` have the parts left out as 0
-/// (`make_dt_interval(2, 0, 0, 0.000000)`), and
+/// (`make_dt_interval(2, 0, 0, 0.000000)`), `percentile` has its default frequency (`percentile(x, 0.5, 1)`), and
 /// `from_csv` and `from_xml` are named by their text alone (`from_csv(26/08/2015)`).
 fn spark_name(e: &Expr) -> String {
     // (a cast of a column is named the column, as Spark's analyzer names it: `CAST(id AS STRING)` is `id`)
@@ -1079,6 +1112,10 @@ fn spark_name(e: &Expr) -> String {
                 // (`from_unixtime(x)` is named with Spark's default format, which the call does not give)
                 if name == "from_unixtime" && l.args.len() == 1 {
                     l.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(ast::Ident::new("yyyy-MM-dd HH:mm:ss")))));
+                }
+                // (`percentile(col, 0.5)` is named with its default frequency, 1: `percentile(col, 0.5, 1)`)
+                if name == "percentile" && l.args.len() == 2 {
+                    l.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(ast::Ident::new("1")))));
                 }
                 let (parts, seconds) = match name.as_str() {
                     "make_dt_interval" => (4, true),
@@ -1566,6 +1603,9 @@ mod tests {
         assert_eq!(q("SELECT 0.5d AS a, 1F AS b, 1.5BD AS c, 2D AS e FROM t"), "SELECT CAST(0.5 AS DOUBLE) AS a, CAST(1 AS FLOAT) AS b, CAST(1.5 AS DECIMAL(2,1)) AS c, CAST(2 AS DOUBLE) AS e FROM t");
         assert_eq!(q("SELECT 1Y AS y, 1S AS s FROM t"), "SELECT CAST(1 AS TINYINT) AS y, CAST(1 AS SMALLINT) AS s FROM t");
         assert_eq!(q("SELECT 1L AS l FROM t"), "SELECT CAST(1 AS BIGINT) AS l FROM t");
+        // (a minus over a suffixed number folds into the cast of the negative: Spark's `-128Y` is TINYINT -128, not an overflow)
+        assert_eq!(q("SELECT -128Y AS y, -32768S AS s, -9223372036854775808L AS l, -1Y AS one, - 5L AS five FROM t"), "SELECT CAST(-128 AS TINYINT) AS y, CAST(-32768 AS SMALLINT) AS s, CAST(-9223372036854775808 AS BIGINT) AS l, CAST(-1 AS TINYINT) AS one, CAST(-5 AS BIGINT) AS five FROM t");
+        assert_eq!(q("SELECT -(1Y) AS n FROM t"), "SELECT -(CAST(1 AS TINYINT)) AS n FROM t");
         assert_eq!(q("SELECT 1 d, 1 AS e FROM t"), "SELECT 1 AS d, 1 AS e FROM t");
     }
 
@@ -1715,6 +1755,9 @@ mod tests {
         }
         let added = q("SELECT try_add(interval 1 year, interval 2 year) FROM t");
         assert!(added.contains("AS \"try_add(INTERVAL '1' YEAR, INTERVAL '2' YEAR)\""), "{added}");
+        // (percentile with its default frequency, as Spark names it; a frequency given is named as written)
+        let pct = q("SELECT percentile(x, 0.5), percentile(x, 0.5, 2) FROM t");
+        assert!(pct.contains("AS \"percentile(x, 0.5, 1)\"") && pct.contains("AS \"percentile(x, 0.5, 2)\""), "{pct}");
         assert_eq!(q("SELECT x FROM t"), "SELECT x FROM t");
     }
 

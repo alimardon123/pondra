@@ -585,7 +585,7 @@ async fn run() -> anyhow::Result<()> {
             // (on the network a node is never open: with no token, its leader makes the lake's first user before it serves, `node.rs`)
             let on_network = on_network(&addr, [&pg, &kafka, &flight]);
             let auth = auth::Auth::new(env::get("PONDRA_READ_TOKEN"), env::get("PONDRA_WRITE_TOKEN"), env::get("PONDRA_ADMIN_TOKEN"));
-            let auth = Arc::new(auth.on_network(on_network).owned_by(owner)); // (nodes call each other with the admin one: cluster::http)
+            let auth = Arc::new(auth.on_network(on_network).owned_by(owner)); // (nodes call each other with the admin one: dial::http)
             tls::init()?; // (a certificate that can't be read: said now)
             anyhow::ensure!(python.is_none() || auth.on() || !on_network, "--python lets whoever makes a procedure run code on this machine: set --admin-token, or listen on 127.0.0.1");
             // Stopped (Ctrl-C, SIGTERM from a scheduler scaling down, or the program that started

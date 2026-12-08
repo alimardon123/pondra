@@ -70,6 +70,10 @@ impl Table {
     /// a write's rows decided (`decided`).
     pub fn decides(&self) -> bool { !self.expect.is_empty() || !self.links.is_empty() }
 
+    /// Does `name` (this table's name) reference itself through a FOREIGN KEY: then a write's rows of its own are checked
+    /// together, or, for a bulk write, at its end (`write::settled`).
+    pub fn self_linked(&self, name: &str) -> bool { self.links.iter().any(|l| l.parent == name) }
+
     /// The ids of the rules that keep, leave out or count a row, as a write's rows went through them: EXPECT's, then each
     /// link's (`TableMeta::rule_ids` says the same over the catalog's record).
     pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links.iter().map(|l| l.rule.id.as_str())) }
@@ -194,6 +198,25 @@ pub trait Host: Sync {
         let parent = parent.to_string();
         async move { Err(crate::codes::coded("0A000", format!("a reference to {parent} is checked on a node"))) }
     }
+
+    /// Whether the write this host serves spans more batches than the one being decided (a bulk write's streams): then a
+    /// self-reference's rows are checked at the statement's end, over all of them (`write::settled`), not batch by batch
+    /// (`links::check`). False: each batch is the whole write (a door's batch, a change's rows: one batch each).
+    fn spans(&self) -> bool { false }
+}
+
+/// `batches` as one batch, each conformed to the first one's schema (a bare concat fails when nullability differs). None: no
+/// batches. A self-referencing table's rows are decided as one batch, so a parent in another batch of them is held.
+pub(crate) fn concat_conformed(batches: &[RecordBatch]) -> Result<Option<RecordBatch>> {
+    let Some(first) = batches.first().map(|b| b.schema()) else { return Ok(None) };
+    // (a column is nullable in the one schema when any batch's is: the batches' nullability can differ, as a bare concat fails on)
+    let fields = first.fields().iter().map(|f| {
+        let nullable = batches.iter().any(|b| b.schema().field_with_name(f.name()).map_or(true, |x| x.is_nullable()));
+        datafusion::arrow::datatypes::Field::new(f.name(), f.data_type().clone(), nullable)
+    }).collect::<Vec<_>>();
+    let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
+    let conformed = batches.iter().map(|b| fit::conform(b, &schema)).collect::<Result<Vec<_>>>()?;
+    Ok(Some(datafusion::arrow::compute::concat_batches(&schema, &conformed)?))
 }
 
 /// A write's rows through the table's rules that keep, leave out or count a row, in order: row rules, then its links (each
@@ -830,6 +853,44 @@ mod tests {
         assert_eq!(kept.num_rows(), 3);
         assert_eq!(*host.asked.lock().unwrap(), vec![vec![Some(4)]], "only 4 is asked: 1 is a key of this batch");
         assert_eq!(counted(&found), [("c_fk".to_string(), 1)]);
+    }
+
+    /// A host of a write that spans batches (`Host::spans`), answering as `inner` does: a self-reference's rows are not checked
+    /// here, but at the statement's end (`write::settled`).
+    struct Spanning<H>(H);
+
+    impl<H: Host> Host for Spanning<H> {
+        fn base(&self) -> &SessionContext { self.0.base() }
+
+        async fn values(&self, expr: &str, n: usize, t: &DataType) -> Result<ArrayRef> { self.0.values(expr, n, t).await }
+
+        async fn held(&self, parent: &str, keys: &[String], values: RecordBatch) -> Result<BooleanArray> { self.0.held(parent, keys, values).await }
+
+        fn spans(&self) -> bool { true }
+    }
+
+    /// A spanning write leaves a self-reference to `write::settled`: a child whose parent no row of its batch holds is neither
+    /// asked for nor counted, nor refused, while a MATCH FULL link's part-NULL row is still judged in its batch.
+    #[tokio::test]
+    async fn a_spanning_write_leaves_a_self_reference_to_settle() {
+        let mut t = linked(OnViolation::Fail);
+        t.links[0].parent = "s.t".into();
+        let host = Spanning(parents(vec![1, 2]));
+        let (kept, found) = decided(&t, "s.t", child_rows(), &host).await.unwrap();
+        assert_eq!(kept.num_rows(), 5, "the 9 is not refused here");
+        assert!(found.counts.is_empty() && found.dropped.is_none(), "nor counted or left out");
+        assert!(host.0.asked.lock().unwrap().is_empty(), "and no parent is asked");
+
+        let mut t = linked_pair(OnViolation::Keep, true);
+        t.links[0].parent = "s.t".into();
+        let host = Spanning(pairs(vec![(1, 1)]));
+        let (kept, found) = decided(&t, "s.t", pair_rows(), &host).await.unwrap();
+        assert_eq!(kept.num_rows(), 5);
+        assert_eq!(counted(&found), [("ab_fk".to_string(), 2)], "rows 2 and 3 break MATCH FULL in their batch; 1 and 5 wait");
+        let mut t = linked_pair(OnViolation::Fail, true);
+        t.links[0].parent = "s.t".into();
+        let e = decided(&t, "s.t", pair_rows(), &Spanning(pairs(vec![(1, 1)]))).await.err().expect("refused");
+        assert!(e.to_string().contains("MATCH FULL does not allow mixing"), "{e}");
     }
 
     /// A link's rows are left out before the whole-table rules add up: the totals are those of the rows kept.

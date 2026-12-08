@@ -29,6 +29,21 @@ pub use crate::users::is_token;
 /// on (Flight's handshake).
 #[cfg(feature = "doors")]
 pub use crate::users::{session, session_of};
+/// Has the lake been served with tokens (`users::signed`)? A node with none of its own then refuses a request that signs
+/// nothing in, saying so (HTTP's guard).
+#[cfg(feature = "doors")]
+pub use crate::users::signed;
+/// The principal a user signs in as (`users::principal`), as SCRAM's last message signs one in: what a change a node sends
+/// its leader for that user runs as (HTTP's `auth::AS_USER`).
+#[cfg(feature = "doors")]
+pub use crate::users::principal;
+
+/// Does the lake's key for its nodes (`pn_`) sign a request in at a node with no admin token (`users::nodes_key`): always
+/// with a master key every node shares (`ext::shared_master`), which seals the lake's keys; else only from this machine or
+/// with a certificate the nodes' authority signed (`vouched`)? A door that takes the key refuses it otherwise, saying why
+/// (HTTP's guard).
+#[cfg(feature = "doors")]
+pub fn nodes_key_taken(vouched: bool) -> bool { crate::users::nodes_key(false, crate::ext::shared_master(), vouched) }
 use crate::auth::{Credential, Principal};
 
 /// What a refusal costs, at every door.
@@ -237,6 +252,14 @@ impl Attempt<'_> {
         tokio::time::sleep(PAUSE).await;
         Refusal { kind: Kind::Token, words }
     }
+
+    /// One this attempt signed in (`user`, its name), refused what it asked (`why`, what it is told: HTTP's guard, a route
+    /// that needs more rights than its role's, or one of the nodes' own): audited, as every refusal is. Not paused: a
+    /// sign-in that worked is no guess. A door whose callers aren't the lake's users audits its sign-in's refusals here
+    /// too, naming no user (`user` ""): Delta Sharing's recipients (`sharing.rs`, which pauses where a refusal answers
+    /// a guess).
+    #[cfg(feature = "doors")]
+    pub async fn denied(&self, user: &str, why: &str) { crate::audit::refused_by(self.app, user, self.door, self.from, self.client, &self.what, why).await }
 
     /// A credential that signed nobody in, refused: counted against its name from this address when it was checked as the
     /// name's password: any password, and a token's form too for a user who has one (`users::sign_in` tries it as theirs,

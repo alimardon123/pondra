@@ -64,19 +64,25 @@ fn alone(expr: &str) -> Option<datafusion::logical_expr::Expr> {
 pub struct Node<'a> {
     lake: &'a crate::store::Lake,
     at: Option<chrono::DateTime<chrono::Utc>>,
+    spans: bool,
 }
 
 impl<'a> Node<'a> {
     /// The host of a write on `lake`: `now()` in a DEFAULT is the time its values are worked out.
-    pub fn new(lake: &'a crate::store::Lake) -> Self { Node { lake, at: None } }
+    pub fn new(lake: &'a crate::store::Lake) -> Self { Node { lake, at: None, spans: false } }
 
     /// `new`, with `now()` in a DEFAULT `at` (when given): an INSERT … SELECT's query's start, so a left-out column's
     /// `DEFAULT now()` is the `now()` its SELECT gives, as in Postgres, where both are the statement's.
-    pub fn at(lake: &'a crate::store::Lake, at: Option<chrono::DateTime<chrono::Utc>>) -> Self { Node { lake, at } }
+    pub fn at(lake: &'a crate::store::Lake, at: Option<chrono::DateTime<chrono::Utc>>) -> Self { Node { lake, at, spans: false } }
+
+    /// `at`'s, for a bulk write's batches: `rules::Host::spans`.
+    pub fn spanning(self) -> Self { Node { spans: true, ..self } }
 }
 
 impl crate::rules::Host for Node<'_> {
     fn base(&self) -> &SessionContext { &BASE }
+
+    fn spans(&self) -> bool { self.spans }
 
     async fn values(&self, expr: &str, n: usize, t: &datafusion::arrow::datatypes::DataType) -> Result<ArrayRef> {
         let calls = crate::seq::calls(expr);

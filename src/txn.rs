@@ -2203,9 +2203,19 @@ async fn change(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<Tabl
 }
 
 /// A change's new rows as the table holds them: each batch with rows through its writer (`Writer::shape`, `Change`), once; and
-/// what their checks that keep or leave out a row found.
-async fn shape_new(writer: &crate::writer::Writer, new: &mut [RecordBatch]) -> Result<crate::rules::Expected> {
+/// what their checks that keep or leave out a row found. A self-referencing table's rows go through as one batch (`new` is then
+/// that one batch), so a parent in another batch of them is held.
+async fn shape_new(writer: &crate::writer::Writer, new: &mut Vec<RecordBatch>) -> Result<crate::rules::Expected> {
     let mut found = crate::rules::Expected::default();
+    if writer.self_linked() {
+        let live: Vec<RecordBatch> = new.iter().filter(|b| b.num_rows() > 0).cloned().collect();
+        if let Some(one) = crate::rules::concat_conformed(&live)? {
+            let (rows, f) = writer.shape(crate::rules::Rows::Whole(one)).await?.into_parts();
+            found.add(f)?;
+            *new = vec![rows];
+        }
+        return Ok(found);
+    }
     for b in new.iter_mut().filter(|b| b.num_rows() > 0) {
         let (rows, f) = writer.shape(crate::rules::Rows::Whole(b.clone())).await?.into_parts();
         found.add(f)?;
@@ -3364,7 +3374,7 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
         crate::ddl::renamed_alone(lake, &r.from).await?;
         held.push(crate::ddl::still(lake, &[r.from.clone(), crate::sys::deleted(&r.from)]).await?);
     }
-    let (moved, moved_gone, _) = match c.renamed.is_empty() {
+    let (moved, moved_gone, _, _) = match c.renamed.is_empty() {
         true => Default::default(),
         false => {
             let renames: Vec<(&str, &str)> = c.renamed.iter().map(|r| (r.from.as_str(), r.to.as_str())).collect();

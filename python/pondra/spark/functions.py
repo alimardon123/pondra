@@ -576,9 +576,10 @@ def log10(c):
 
 
 def array_sort(c, comparator=None):
-    """PySpark's array_sort: ascending, the nulls last. A comparator is a function of two elements: SQL's."""
+    """PySpark's array_sort: ascending, the nulls last; with a comparator of two elements ((left, right) -> …), in its order
+    (`spark_array_sort` takes the comparator as Spark SQL's does)."""
     if comparator is not None:
-        raise NotImplementedError("array_sort(col, comparator): write the comparator in SQL (F.expr or spark.sql)")
+        return _spark_lambda("array_sort", [_col(c)], comparator, 2)
     x = _col(c)
     return Column(f"spark_array_sort({x.sql})", f"array_sort({x._name})")  # (the node's Spark rule)
 
@@ -715,12 +716,15 @@ def regexp_extract(c, pattern, idx):
 
 def split(c, pattern, limit=-1):
     """PySpark's split: `pattern` is a regular expression, and a `limit` above 0 keeps that many parts,
-    the last one holding the rest of the text: `spark_split`, Spark SQL's own (src/sparksql/rules.rs)."""
-    if not isinstance(limit, int) or isinstance(limit, bool):
-        raise NotImplementedError("split(s, pattern, limit): the limit is a number here, not a column")
+    the last one holding the rest of the text: `spark_split`, Spark SQL's own (src/sparksql/rules.rs). The limit is a number or a column."""
     x = _col(c)
-    n = int(limit)
-    return Column(f"spark_split({x.sql}, {_lit(pattern).sql}, {n})", f"split({x._name}, {_name_of(pattern)}, {n})")
+    if isinstance(limit, int) and not isinstance(limit, bool):
+        n = _lit(int(limit))
+    elif isinstance(limit, (Column, str)):
+        n = _arg(limit)
+    else:
+        raise NotImplementedError("split(s, pattern, limit): the limit is a number or a column")
+    return Column(f"spark_split({x.sql}, {_lit(pattern).sql}, {n.sql})", f"split({x._name}, {_name_of(pattern)}, {n._name})")
 
 
 _TRUNC = {"yyyy": "year", "yy": "year", "mm": "month", "mon": "month", "dd": "day"}  # (Spark's granularity names for SQL's)
@@ -1667,10 +1671,8 @@ def string_agg_distinct(col, delimiter=None):
 
 
 def _distinct_agg(label, col, delimiter):
-    """`string_agg_distinct` and `listagg_distinct`: the distinct values joined by `delimiter`, in their order. Bytes are
-    refused, as listagg refuses them: the node joins text."""
-    if isinstance(delimiter, (bytes, bytearray)) or (isinstance(delimiter, Column) and delimiter._name.startswith("X'")):
-        raise NotImplementedError(f"{label}_distinct(col, bytes): the node joins text, not bytes; write the bytes in spark.sql")
+    """`string_agg_distinct` and `listagg_distinct`: the distinct values joined by `delimiter`, in their order; bytes joined
+    by bytes are bytes."""
     x = _col(col)
     d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
     return Column(f"spark_listagg(DISTINCT {x.sql}, {d.sql} ORDER BY {x.sql})",
@@ -1688,10 +1690,14 @@ def levenshtein(left, right, threshold=None):
 
 
 def _like(op, name, src, pattern, escape):
-    if escape is not None:  # (the node takes an ESCAPE only with the pattern written out, not a column)
-        raise NotImplementedError(f"{name}(s, pattern, escape): the node takes an escape only with the pattern written out; write the LIKE in spark.sql")
+    """`src LIKE pattern`, with `escape` (one character, or `lit` of one) as the pattern's escape where it is given."""
     s, p = _col(src), _col(pattern)
-    return Column(f"({s.sql} {op} {p.sql})", f"{name}({s._name}, {p._name})")
+    if escape is None:
+        return Column(f"({s.sql} {op} {p.sql})", f"{name}({s._name}, {p._name})")
+    e = escape if isinstance(escape, Column) else _lit(escape)
+    if not re.fullmatch(r"'([^']|'')'", e.sql):  # (SQL's ESCAPE is written out: one character)
+        raise NotImplementedError(f"{name}(s, pattern, escape): the escape is one character written out ('/' or lit('/')), not a column")
+    return Column(f"({s.sql} {op} {p.sql} ESCAPE {e.sql})", f"{name}({s._name}, {p._name}, {e._name})")
 
 
 def like(src, pattern, escapeChar=None):
@@ -1823,14 +1829,40 @@ def map_concat(*cols):
                   f"map_concat({', '.join(m._name for m in ms)})")
 
 
+def _fold(name, col, initialValue, merge, finish):
+    """PySpark's aggregate (and reduce): merge of the accumulator, from initialValue, and each element, ((acc, x) -> …), and
+    finish of the answer when there is one (acc -> …). The node's `spark_<name>`; PySpark names it
+    `name(col, zero, lambdafunction(body, acc, x), lambdafunction(body, acc))`."""
+    x, zero = _col(col), _arg(initialValue)
+    names = _lambda_names(merge, 2)
+    body = _apply(merge, [Column(n, n) for n in names])
+    params = f"({', '.join(names)})"
+    sql = f"spark_{name}({x.sql}, {zero.sql}, {params} -> {body.sql}"
+    shown = f"{name}({x._name}, {zero._name}, lambdafunction({body._name}, {', '.join(names)})"
+    if finish is not None:
+        (acc,) = _lambda_names(finish, 1)
+        answer = _apply(finish, [Column(acc, acc)])
+        sql += f", {acc} -> {answer.sql}"
+        shown += f", lambdafunction({answer._name}, {acc})"
+    return Column(sql + ")", shown + ")")
+
+
 def aggregate(col, initialValue, merge, finish=None):
-    raise NotImplementedError("aggregate(col, zero, merge): the node has no fold, so no accumulator runs over the elements; "
-                              "write the fold in spark.sql, or explode the array and group it")
+    """PySpark's aggregate: the merge of an accumulator (from initialValue) and each element, ((acc, x) -> …), the answer
+    finished by finish(acc) when given. NULL for a NULL array."""
+    return _fold("aggregate", col, initialValue, merge, finish)
 
 
 def reduce(col, initialValue, merge, finish=None):
-    raise NotImplementedError("reduce(col, zero, merge): the node has no fold, so no accumulator runs over the elements; "
-                              "write the fold in spark.sql, or explode the array and group it")
+    """PySpark's reduce: as aggregate, which it is the same as."""
+    return _fold("reduce", col, initialValue, merge, finish)
+
+
+def make_ym_interval(years=None, months=None):
+    """PySpark's make_ym_interval: the year-month interval of years and months, a missing one 0 (`spark_make_ym_interval`)."""
+    y = _arg(years) if years is not None else _lit(0)
+    m = _arg(months) if months is not None else _lit(0)
+    return Column(f"spark_make_ym_interval({y.sql}, {m.sql})", f"make_ym_interval({y._name}, {m._name})")
 
 
 def struct(*cols):
@@ -2214,22 +2246,20 @@ def timestamp_millis(col):
 
 
 def timestamp_micros(col):
-    raise NotImplementedError("timestamp_micros: the node shows a timestamp's sub-second digits as six, where Spark trims them; "
-                              "write to_timestamp_micros in spark.sql")
+    x = _col(col)
+    return Column(f"spark_timestamp_micros({x.sql})", f"timestamp_micros({x._name})")
 
 
 def listagg(col, delimiter=None):
-    """The values joined by `delimiter` (none: joined by nothing), NULLs left out, as string_agg. Bytes are refused: the
-    node joins text only."""
-    if isinstance(delimiter, (bytes, bytearray)) or (isinstance(delimiter, Column) and delimiter._name.startswith("X'")):
-        raise NotImplementedError("listagg(col, bytes): the node joins text, not bytes; write the bytes in spark.sql")
+    """The values joined by `delimiter` (none: joined by nothing), NULLs left out, as string_agg; bytes joined by bytes
+    are bytes."""
     x = _col(col)
     d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
     return Column(f"spark_listagg({x.sql}, {d.sql})", f"listagg({x._name}, {'NULL' if delimiter is None else _name_of(delimiter)})")
 
 
 def listagg_distinct(col, delimiter=None):
-    """As listagg, of the distinct values, in their order. Bytes are refused, as listagg refuses them."""
+    """As listagg, of the distinct values, in their order."""
     return _distinct_agg("listagg", col, delimiter)
 
 
@@ -2268,6 +2298,20 @@ def product(col):
     """The values multiplied, as a DOUBLE (NULLs passed over), as Spark's: the node's `spark_product`."""
     x = _col(col)
     return Column(f"spark_product({x.sql})", f"product({x._name})")
+
+
+def bitmap_construct_agg(col):
+    """PySpark's bitmap_construct_agg: the bitmap (a BINARY of 4096 bytes) of the positions, each one's bit set; NULLs are passed
+    over, and a position outside 0 to 32767 raises. The node's `spark_bitmap_construct_agg`."""
+    x = _col(col)
+    return Column(f"spark_bitmap_construct_agg({x.sql})", f"bitmap_construct_agg({x._name})")
+
+
+def bitmap_or_agg(col):
+    """PySpark's bitmap_or_agg: the bitmaps of the column ORed into one (a BINARY of 4096 bytes); NULLs are passed over. The node's
+    `spark_bitmap_or_agg`."""
+    x = _col(col)
+    return Column(f"spark_bitmap_or_agg({x.sql})", f"bitmap_or_agg({x._name})")
 
 
 def conv(col, fromBase, toBase):

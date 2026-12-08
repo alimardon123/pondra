@@ -1565,7 +1565,7 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
     // since, purged): it stays while that reader reads (`pins`, ADR-047).
     let pinned = crate::pins::held(lake).await?.map_or(0, |p| p.1) as i64;
     use object_store::path::Path;
-    // A joined page's staged files (`stage/<slug>/<job>/`, taken by their INSERT as it runs: `server::insert_staged`) go a job
+    // A joined page's staged files (`stage/<slug>/<job>/`, taken by their INSERT as it runs: `writer::insert_staged`) go a job
     // folder at a time, once its newest file is an hour old: a page that never sent its INSERT. Never a file at a time, so a long
     // staging loses no early file while its last ones are still coming (the INSERT also counts them: `insert_staged`).
     let mut jobs: std::collections::HashMap<String, (i64, Vec<Path>)> = Default::default();
@@ -2003,11 +2003,18 @@ impl<'a> Putting<'a> {
 impl Drop for Putting<'_> {
     fn drop(&mut self) {
         let gone: Vec<(String, u64)> = std::mem::take(&mut *self.files.lock().unwrap()).into_iter().map(|f| (f.path, f.bytes)).collect();
-        if !gone.is_empty() {
-            self.lake.hot().forget(&gone);
-            self.lake.delete_later(gone.into_iter().map(|(p, _)| p).collect());
-        }
+        let_files_go(self.lake, gone);
     }
+}
+
+/// Lets go of files no commit names (a write that failed, a file a bulk write's check rewrote): the hot cache forgets them, and
+/// the sweep deletes them later. `files`: each one's path and bytes.
+pub(crate) fn let_files_go(lake: &Lake, files: Vec<(String, u64)>) {
+    if files.is_empty() {
+        return;
+    }
+    lake.hot().forget(&files);
+    lake.delete_later(files.into_iter().map(|(p, _)| p).collect());
 }
 
 /// `batches` with each column of a type whose storage isn't its text marked as that type (`column_types::parsing`), so

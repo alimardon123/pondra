@@ -57,8 +57,12 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::intervals::IntervalDiv::new())); // (Spark's `div` of two intervals, as the turn writes it: `intervals::IntervalDiv`)
     for name in ["spark_factorial", "space", "add_months", "date_add", "date_sub"] {
         if let Some(inner) = more.scalar.iter().chain(&more.shared).find(|f| f.name() == name) {
-            ctx.register_udf(ScalarUDF::new_from_impl(IntArg { inner: Arc::new(ScalarUDF::clone(inner)), signature: Signature::user_defined(Volatility::Immutable) }));
+            let inner = if name == "space" { crate::duck_lists::sized(ScalarUDF::clone(inner)) } else { ScalarUDF::clone(inner) }; // (its spaces held to 1 GB before they are built)
+            ctx.register_udf(ScalarUDF::new_from_impl(IntArg { inner: Arc::new(inner), signature: Signature::user_defined(Volatility::Immutable) }));
         }
+    }
+    if let Some(inner) = more.shared.iter().find(|f| f.name() == "spark_array_repeat") {
+        ctx.register_udf(crate::duck_lists::sized(ScalarUDF::clone(inner))); // (its lists held to 1 GB before they are built)
     }
     more.aggregate.iter().for_each(|f| { ctx.register_udaf(f.clone()); });
     ctx.register_udf(crate::divide::spark().as_ref().clone()); // (Spark SQL's `/`, as the turn writes it)
@@ -116,6 +120,7 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkConv::new()));
     [true, false].into_iter().for_each(|left| { ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkPad::new(left))); }); // (lpad and rpad of bytes; of text, DataFusion's)
     super::moments::MOMENTS.iter().for_each(|&(_, m)| ctx.register_udaf(super::moments::SparkMoment::udaf(m)));
+    super::bitmaps::NAMES.iter().for_each(|&(_, a)| { ctx.register_udaf(super::bitmaps::BitmapAgg::udaf(a)); }); // (Spark's bitmap aggregates: `bitmaps.rs`)
     ctx.register_udaf(super::moments::SparkProduct::udaf());
     super::xpath::XPATHS.iter().for_each(|&(n, a)| { ctx.register_udf(ScalarUDF::new_from_impl(super::xpath::SparkXPath::new(n, a, cap))); });
     ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkFromXml::new(cap)));
@@ -165,6 +170,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.insert("instr".into(), "strpos".into()); // (and this: strpos, an INTEGER as Spark's is; DuckDB's `instr` is a BIGINT)
     names.extend(["reverse", "decode", "encode", "validate_utf8", "try_validate_utf8", "conv", "lpad", "rpad"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`, `SparkPad`)
     names.extend(super::moments::MOMENTS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `moments::SparkMoment`)
+    names.extend(super::bitmaps::NAMES.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `bitmaps::BitmapAgg`)
     names.insert("product".into(), "spark_product".into()); // (and this: `moments::SparkProduct`)
     names.insert("percentile_disc".into(), "spark_percentile_disc".into()); // (and this: a DOUBLE of a number, `quantiles`)
     names.insert("sum".into(), super::sums::NAME.into()); // (and this: `sums`, `checked::sum` in Spark's words)

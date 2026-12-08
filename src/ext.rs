@@ -360,7 +360,7 @@ fn own_file(lake: &Lake, u: &str) -> bool {
 }
 
 /// Is `u` in the caller's own staged rows (`stage/<its slug>/`, `auth::page_creates`): the folder a joined page stages its
-/// INSERT's files in, which only its own user's staged INSERT reads (`server::insert_staged`)? Nobody else's slug is read, and
+/// INSERT's files in, which only its own user's staged INSERT reads (`writer::insert_staged`)? Nobody else's slug is read, and
 /// no `..` either. A caller with no slug reads none (`Scope::slug`).
 fn own_stage(lake: &Lake, u: &str, scope: &crate::rights::Scope) -> bool {
     let Some(me) = scope.slug() else { return false };
@@ -672,7 +672,26 @@ async fn register_blob(_: &Lake, url: &str) -> Result<()> { off_page(url) }
 
 /// The store `url` is read through (made as `register` makes it), and its path there.
 pub async fn store(lake: &Lake, url: &str, scope: &crate::rights::Scope) -> Result<(Arc<dyn object_store_df::ObjectStore>, object_store_df::path::Path)> {
+    store_following(lake, url, scope, true).await
+}
+
+/// `store`, a web address's redirects followed or not. An extension's read of a web address (`pondra:files`, `extension::Caller`)
+/// follows none (audit 12-08 M3): its grant names the place it reads, and a redirect could lead anywhere, with the secret
+/// covering the URL. Its web address's store is made for the read alone, with that secret as `register` chooses it, and
+/// never registered: SQL's own reads keep theirs.
+/// (A bucket's store signs each request for its own host and path, so a redirect carries nothing: it is made as `store` makes it.)
+pub async fn store_following(lake: &Lake, url: &str, scope: &crate::rights::Scope, follow: bool) -> Result<(Arc<dyn object_store_df::ObjectStore>, object_store_df::path::Path)> {
     if let Some(found) = crate::catalogs::scoped(url) { return Ok(found); } // (a catalog's table's location, while it is read or written: its delegated store)
+    if !follow && url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
+        let secrets = list(lake).await?;
+        let secret = covering(&secrets, url, scope);
+        let params = secret.as_ref().map(|(n, s)| open(n, s)).transpose()?;
+        let to = if secret.as_ref().is_some_and(|(_, s)| s.temporary && !s.trusted) { For::Public } else { For::Files };
+        let root = root(url).context("no host in the URL")?;
+        let made = build_following(&url::Url::parse(&root)?, params.as_ref(), to, false)?;
+        let reader = crate::buckets::get().reader.context("this form gives DataFusion no reader of a store")?;
+        return Ok((reader(made), ListingTableUrl::parse(url)?.prefix().clone()));
+    }
     register(lake, url, scope).await?;
     let u = ListingTableUrl::parse(url)?;
     Ok((lake.rt.object_store(&u)?, u.prefix().clone()))
@@ -708,11 +727,11 @@ pub(crate) fn table_meta(found: crate::read_delta::Found) -> TableMeta {
 }
 
 /// Whom a store `build` makes is for.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone)]
 pub(crate) enum For {
     /// A lake's own bucket, read as `store::open_store` reads it: idle connections dropped, and every
-    /// request a turn of the bucket's budget (invariant 182).
-    Lake,
+    /// request through the connector the host gives, a turn of the bucket's budget (invariant 182).
+    Lake(crate::net::StoreConnector),
     /// Files outside the lakes, with an admin's secret, a catalog's, or the node's own credentials.
     Files,
     /// Files read with a temporary secret its maker brought: the public internet only (`net::Connector`).
@@ -737,25 +756,31 @@ fn kms_key(given: Option<String>, lakes: bool, from_env: impl FnOnce() -> Option
 }
 
 /// A store for a bucket, container or host, with a secret's settings or the environment's.
-pub(crate) fn build(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For) -> Result<Arc<dyn object_store::ObjectStore>> {
+pub(crate) fn build(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For) -> Result<Arc<dyn object_store::ObjectStore>> { build_following(url, p, to, true) }
+
+/// `build`, its client following redirects as its policy does, or none (`Net::unfollowed`: an extension's read, `store_following`).
+fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For, follow: bool) -> Result<Arc<dyn object_store::ObjectStore>> {
     use object_store::{aws::{AmazonS3Builder, AmazonS3ConfigKey}, azure::MicrosoftAzureBuilder, gcp::GoogleCloudStorageBuilder, http::HttpBuilder};
-    let lake = to == For::Lake;
-    let public = to == For::Public;
+    let turns = match &to { For::Lake(c) => Some(c.clone()), _ => None };
+    let lake = turns.is_some();
+    let public = matches!(to, For::Public);
     let get = |k: &str| p.and_then(|p| p.get(k)).cloned();
     // (an endpoint or host written as an address is refused here; a name, as it resolves)
     let reach = |u: &str| if public { crate::net::check(&url::Url::parse(u).with_context(|| format!("endpoint {u}"))?) } else { Ok(()) };
     reach(url.as_str())?;
     // (the store's client, by its policy: a reader's own temporary secret's is `Public`'s, any other the admin's)
     let policy = if public { crate::net::Policy::Public } else { crate::net::Policy::ENDPOINT };
-    let connector = |headers: object_store::HeaderMap| crate::net::process().connector(policy, headers);
+    let connector = |headers: object_store::HeaderMap| match follow {
+        true => crate::net::process().connector(policy, headers),
+        false => crate::net::process().unfollowed(policy, headers),
+    };
     let chain = p.is_none_or(lends_node);
     let bucket = url.host_str().context("no bucket in the URL")?.to_string();
-    let home = format!("{}://{bucket}", url.scheme());
     let s3 = |endpoint: Option<String>| -> Result<Arc<dyn object_store::ObjectStore>> {
         let mut b = if chain { AmazonS3Builder::from_env() } else { AmazonS3Builder::new().with_region(get("region").unwrap_or_else(|| "us-east-1".into())) };
         b = b.with_bucket_name(&bucket);
-        if lake {
-            b = b.with_config(AmazonS3ConfigKey::Client(object_store::ClientConfigKey::PoolIdleTimeout), "15s").with_http_connector(crate::budget::Budget::of(&home));
+        if let Some(turns) = &turns {
+            b = b.with_config(AmazonS3ConfigKey::Client(object_store::ClientConfigKey::PoolIdleTimeout), "15s").with_http_connector(turns.clone());
         }
         if let Some(e) = endpoint.or_else(|| get("endpoint")) {
             let e = if e.contains("://") { e } else if get("use_ssl").as_deref() == Some("false") { format!("http://{e}") } else { format!("https://{e}") };
@@ -797,9 +822,9 @@ pub(crate) fn build(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: Fo
                 reach(&e)?;
                 b = b.with_config(K::Client(object_store::ClientConfigKey::AllowHttp), e.starts_with("http://").to_string()).with_base_url(&e);
             }
-            b = match lake {
-                true => b.with_config(K::Client(object_store::ClientConfigKey::PoolIdleTimeout), "15s").with_http_connector(crate::budget::Budget::of(&home)),
-                false => b.with_http_connector(connector(Default::default())),
+            b = match &turns {
+                Some(turns) => b.with_config(K::Client(object_store::ClientConfigKey::PoolIdleTimeout), "15s").with_http_connector(turns.clone()),
+                None => b.with_http_connector(connector(Default::default())),
             };
             Arc::new(b.build()?)
         }
@@ -825,9 +850,9 @@ pub(crate) fn build(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: Fo
                     b = b.with_config(key, v);
                 }
             }
-            b = match lake {
-                true => b.with_config(K::Client(object_store::ClientConfigKey::PoolIdleTimeout), "15s").with_http_connector(crate::budget::Budget::of(&home)),
-                false => b.with_http_connector(connector(Default::default())),
+            b = match &turns {
+                Some(turns) => b.with_config(K::Client(object_store::ClientConfigKey::PoolIdleTimeout), "15s").with_http_connector(turns.clone()),
+                None => b.with_http_connector(connector(Default::default())),
             };
             Arc::new(b.build()?)
         }
@@ -1707,7 +1732,7 @@ fn within(url: &str, scope: &str) -> bool {
     url.strip_prefix(scope).is_some_and(|rest| scope.ends_with('/') || rest.is_empty() || rest.starts_with(['/', '?', '#']))
 }
 
-/// A secret's values by its name, for a procedure's code (`server::secret`): its settings, and
+/// A secret's values by its name, for a procedure's code (`auth::lent_secret`): its settings, and
 /// `type` and `scope`.
 pub async fn reveal(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Result<BTreeMap<String, String>> {
     let (name, s) = list(lake).await?.into_iter().find(|(n, _)| n == name).with_context(|| format!("no secret {name} (CREATE SECRET {name} (TYPE generic, …))"))?;
@@ -2146,6 +2171,52 @@ mod tests {
         for name in ["a/b.csv", "d/**/*.parquet", "x..y.csv"] {
             assert!(!crate::lake_files::leaves(name), "{name}");
         }
+    }
+
+    /// An extension's read of a web address follows no redirect (audit 12-08 M3): its store, made for the read and never
+    /// registered, answers a 302 with an error naming where it led, while SQL's store of the same URL still follows it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_extensions_file_read_follows_no_redirect() -> Result<()> {
+        use object_store_df::ObjectStoreExt as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let root = format!("http://{}", listener.local_addr()?);
+        let here = format!("{root}/here");
+        let to = here.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut c, _)) = listener.accept().await {
+                let mut got = Vec::new();
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut buf = [0; 4096];
+                    match c.read(&mut buf).await {
+                        Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let away = String::from_utf8_lossy(&got).split_whitespace().nth(1) == Some("/away");
+                let answer = match away {
+                    true => format!("HTTP/1.1 302 Found\r\nLocation: {to}?X-Amz-Signature=sealed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                    false => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                let _ = c.write_all(answer.as_bytes()).await;
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("pondra-unfollowed-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let (url, everyone) = (format!("{root}/away"), crate::rights::Scope::everything());
+        let (unfollowed, at) = store_following(&lake, &url, &everyone, false).await?;
+        let e = unfollowed.head(&at).await.expect_err("an extension's read stops at the redirect");
+        let said = format!("{:#}", anyhow::Error::from(e));
+        assert!(said.contains(&format!("redirected to {here}:")), "names where it led: {said}");
+        assert!(!said.contains("sealed"), "not its query: {said}");
+        assert!(lake.state::<Stores>()?.with(&root).is_none(), "made for the read alone: SQL's stores untouched");
+        assert!(lake.rt.object_store(&ListingTableUrl::parse(&url)?).is_err(), "and never registered in the lake's runtime");
+        let (followed, at) = store(&lake, &url, &everyone).await?;
+        assert_eq!(followed.head(&at).await?.size, 2, "SQL's store of the same URL still follows it");
+        server.abort();
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// Two lakes in one process each make a bucket's store in their own runtime (`Stores` is the lake's): the second is not
