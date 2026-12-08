@@ -3084,8 +3084,8 @@ mod tests {
     /// rows and goes on following under the new name. A group-by view, a row-by-row view, a view that joins a second table, and a
     /// stream join made before its rows are carried. Refused, naming them: a streaming task that follows t, a view that would stay
     /// on the name (`binding = 'name'`, the database's default, a rename in a transaction). One kept by key with changes it hasn't
-    /// run, and a view of versions, are carried, marked so their next run works every key out (`Rerun::renamed`), and a node from
-    /// before that doesn't know the mark refuses the rename (format 22). A view behind only on a table that keeps its name is not
+    /// run, and a view of versions, are carried, marked so their next run works every key out (`Rerun::renamed`), and (a node from
+    /// before is refused a table's rename first, `format::NAMED`). A view behind only on a table that keeps its name is not
     /// marked. A swap is still refused.
     #[tokio::test]
     async fn a_table_rename_carries_its_materialized_views() {
@@ -3183,12 +3183,6 @@ mod tests {
             ] {
                 run_sql(&app, &node, sql).await.unwrap();
             }
-            // (a node from before the mark is refused the rename, and it waits for one that knows it)
-            crate::format::as_if_a_node_knew(&lake, crate::format::RENAMED - 1);
-            let e = run_sql(&app, &node, "ALTER TABLE src_rk RENAME TO src_rk2").await.expect_err("a node from before the mark can't run src_rkm");
-            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
-            assert!(format!("{e:#}").contains("format 22"), "{e:#}");
-            crate::format::as_if_a_node_knew(&lake, crate::format::RENAMED);
             run_sql(&app, &node, "ALTER TABLE src_rk RENAME TO src_rk2").await.expect("src_rkm is carried, not refused");
             assert!(renamed_mark(&app, "src_rkm").await, "src_rkm has changes it hasn't run: the rename marks it");
             run_sql(&app, &node, "REFRESH MATERIALIZED VIEW src_rkm").await.unwrap();
@@ -3698,6 +3692,7 @@ mod tests {
             app.tier_all(0).await.unwrap();
             assert!(meta("k").await.past_from.is_some(), "every node knows the format: the past is kept from this round");
             assert_eq!(crate::format::of(&lake.cat).await.unwrap().format, crate::format::HISTORY);
+            crate::format::as_if_a_node_knew(&lake, crate::format::NAMED); // (a clone takes its name: format::NAMED)
             run("CREATE TABLE c CLONE k".into()).await;
             assert!(meta("c").await.past_from.is_none(), "a clone's past begins at its own first round");
         })
@@ -3806,6 +3801,29 @@ mod tests {
                 let view = lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await.unwrap().unwrap();
                 assert_eq!(view.rerun.unwrap().top, Some(fits), "{name}: whether a Top fits its run, as CREATE found it");
             }
+        })
+        .await
+    }
+
+    /// 12-08 audit L2: a table that takes a name after it was made keeps the mark (`TableMeta::takes_name`), which a node from
+    /// before drops when it writes the entry again, so the rename waits for every node to know format 24 (`NAMED`).
+    #[tokio::test]
+    async fn a_tables_new_name_waits_for_every_node_to_know_its_format() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let lake = app.lake.clone();
+            run_sql(&app, &node, "CREATE TABLE a (v VARCHAR)").await.unwrap();
+            crate::format::as_if_a_node_knew(&lake, crate::format::NAMED - 1);
+            let e = run_sql(&app, &node, "ALTER TABLE a RENAME TO b").await.expect_err("a node from before drops the mark");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("a table that takes a name after it was made"), "{e:#}");
+            assert!(lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("a")).await.unwrap().is_some(), "refused: a is still there");
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::NAMED, "and the lake stays where that node reads it");
+            crate::format::as_if_a_node_knew(&lake, crate::format::NAMED);
+            run_sql(&app, &node, "ALTER TABLE a RENAME TO b").await.expect("every node knows the format: the rename goes through");
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::NAMED, "and the format is NAMED's");
+            marks.abort();
         })
         .await
     }
