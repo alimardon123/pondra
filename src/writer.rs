@@ -139,6 +139,18 @@ impl Ask {
     }
 }
 
+/// Another database's table: a grant here filtering the rows of what a batch asks (`actions`) refuses it, since its rows are
+/// written there, where the filter isn't checked (`write::filtered_there`), but for INSERT's on an agent's own branch's table,
+/// its grant here (`Scope::own`), which `shape` checks.
+fn unfiltered_there(scope: &crate::rights::Scope, table: &str, actions: &[crate::rights::Action]) -> Result<(), Refused> {
+    let name = crate::auth::catalog_name(table);
+    let own = scope.own(&name).is_some();
+    match actions.iter().filter_map(|a| a.privilege()).any(|p| !(own && p == crate::rights::Privilege::Insert) && scope.rows_named(&p, &name).is_some()) {
+        true => Err(Refused::Rights(crate::write::filtered_there(table))),
+        false => Ok(()),
+    }
+}
+
 /// A writer's caller: `who`, or the request being served's (this file's one read of it: `tools/scope_check.py`).
 fn caller(who: Option<&Principal>) -> Option<std::borrow::Cow<'_, Principal>> {
     who.map(std::borrow::Cow::Borrowed).or_else(|| crate::auth::current().map(std::borrow::Cow::Owned))
@@ -165,7 +177,7 @@ impl Writer {
     ///
     /// Another database's table, named in full (a door places its name by the session's path, `path::table`: an agent's
     /// `t` is its branch's), is written there, through its own leader (`queue`), when that database opens to the caller
-    /// (`users::across`: its own branch to an agent) and no grant here filters its rows (checked here, not there).
+    /// (`users::across`: its own branch to an agent) and no grant here filters the rows it asks for (`unfiltered_there`).
     pub async fn open(app: &App, who: Option<Principal>, table: &str, how: How, ask: Ask) -> Result<Writer, Refused> {
         let name = crate::auth::catalog_name(table);
         ask.asked(who.as_ref(), &name, None, false).map_err(Refused::Rights)?;
@@ -178,14 +190,10 @@ impl Writer {
         let scope = caller(who.as_ref()).map_or_else(crate::rights::Scope::nothing, |p| p.scope.clone());
         let ns = table.split('.').next().unwrap_or_default();
         crate::users::across(&app.lake, &other, ns, &scope).await.map_err(Refused::Rights)?;
-        use crate::rights::Privilege::{Delete, Insert, Update};
-        // (its own branch's table: INSERT's filter is its grant's here, checked as `shape` checks this database's)
-        let own = scope.own(&name).is_some();
-        if [Insert, Update, Delete].iter().any(|p| !(own && *p == Insert) && scope.rows_named(p, &name).is_some()) {
-            return Err(Refused::Rights(crate::write::filtered_there(table)));
-        }
         let meta = other.table_meta(&local).await.map_err(Refused::Table)?;
-        crate::users::named_there(ns, &local, &ask.actions(&meta, false), &scope).map_err(Refused::Rights)?; // (as SQL's: `users::across_write`)
+        let actions = ask.actions(&meta, false);
+        crate::users::named_there(ns, &local, &actions, &scope).map_err(Refused::Rights)?; // (as SQL's: `users::across_write`)
+        unfiltered_there(&scope, table, &actions)?;
         let rules = meta.rules().map_err(Refused::Table)?;
         let mut w = Self::with(app, who, table, meta, rules, how, ask)?;
         w.there = Some((other, local));
@@ -245,7 +253,9 @@ impl Writer {
                 // (another database's table: DELETE named there too, as `open` asked the rest)
                 let (who, nothing) = (caller(self.who.as_ref()), crate::rights::Scope::nothing());
                 let ns = self.table.split('.').next().unwrap_or_default();
-                crate::users::named_there(ns, local, &self.ask.actions(&self.meta, true), who.as_ref().map_or(&nothing, |p| &p.scope)).map_err(Refused::Rights)?;
+                let (scope, actions) = (who.as_ref().map_or(&nothing, |p| &p.scope), self.ask.actions(&self.meta, true));
+                crate::users::named_there(ns, local, &actions, scope).map_err(Refused::Rights)?;
+                unfiltered_there(scope, &self.table, &actions)?;
             }
         }
         // (the caller's, or the request's being served: a door's COPY between its messages holds its caller in hand)
