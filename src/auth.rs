@@ -539,6 +539,20 @@ pub fn revealed(home: &crate::store::Lake, token: Option<&str>, values: impl Int
     true
 }
 
+/// A secret's values (`CREATE SECRET`: `ext::reveal`, its settings and its `type` and `scope`) for the code of the Python
+/// procedure whose lent `token` asks (`pondra.secret(name)`), as `scope` sees it, and for nothing else: refused (42501)
+/// unless `token` is lent to a procedure while it runs. From then on its values are kept out of what that procedure says
+/// (`revealed`). HTTP's `GET /secrets/{name}`.
+#[cfg(feature = "doors")]
+pub async fn lent_secret(home: &crate::store::Lake, token: Option<&str>, name: &str, scope: &Scope) -> Result<std::collections::BTreeMap<String, String>> {
+    if lent(home, token).is_none() {
+        return Err(crate::codes::coded("42501", "only a procedure's code reads a secret: pondra.secret(name), in a Python procedure"));
+    }
+    let values = crate::ext::reveal(home, &name.to_lowercase(), scope).await?;
+    revealed(home, token, values.iter().filter(|(k, _)| *k != "type" && *k != "scope").map(|(_, v)| v.clone()));
+    Ok(values)
+}
+
 impl Lease {
     /// `text` with every secret this procedure read replaced by `***`.
     pub fn redact(&self, text: &str) -> String {

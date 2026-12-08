@@ -161,41 +161,23 @@ served -> auth  7
 served -> memory_lake  1
 served -> store  4
 server -> apply  5
-server -> audit
-server -> cluster
 server -> ddl
-server -> ext
 server -> files
-server -> format
-server -> json_rows
 server -> kept
 server -> lake_files
-server -> locks
 server -> log
-server -> members
-server -> node_metrics
 server -> once
-server -> oom
 server -> origins
-server -> panics
-server -> path
-server -> protect
-server -> python  10
+server -> python  9
 server -> query
-server -> replica
 server -> rights
 server -> routines
-server -> rules
 server -> serve
 server -> served  1
 server -> sso  3
-server -> store
-server -> sys
 server -> tasks
-server -> temp
 server -> tls  12
 server -> udf  6
-server -> users
 server -> views
 server -> write
 service -> unsafe  2
