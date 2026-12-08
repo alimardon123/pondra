@@ -770,17 +770,10 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
     let Some(mut m) = lake.cat.get::<TableMeta>(&table_key(&name)).await? else {
         return Err(crate::codes::coded("42P01", format!("no {} {name}", c.on.sql().to_lowercase())));
     };
-    let format = crate::format::of(&lake.cat).await?.format;
-    if format < crate::format::LISTS {
-        return Err(crate::codes::coded("0A000", format!("what a table means is kept from lake format {}, and this lake is format {format}: it rises once every node runs this release", crate::format::LISTS)));
-    }
+    lists_kept(lake).await?;
     let (about, noted) = match &c.column {
         Some(col) => {
-            // (a column as SQL reads it: a finished view's answers, a renamed key or a sum answered as `total` its own)
-            let Some(was) = m.output_about(col) else { return Err(crate::codes::coded("42703", crate::rules::alter::no_column(&name, col))) };
-            measure_keys(&c, &name, col, false)?; // (a table's columns, and a materialized view's, are none of a view's measures)
-            let about = changed(was, &c);
-            m.set_output_about(col, about.clone());
+            let about = column_set(&mut m, &name, &c, col)?;
             let stored = m.stored(col).unwrap_or(col).to_string();
             (about, crate::objects::comment_key("column", &format!("{name}/{stored}"))) // (a table's columns by their stored names)
         }
@@ -790,7 +783,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
             (m.about.clone(), crate::objects::comment_key("relation", &name))
         }
     };
-    kept_on_entry(lake, !m.about.is_empty() || m.finish.as_ref().is_some_and(|f| !f.about.is_empty())).await?; // (its columns' is on their records: format 6 keeps it whole)
+    kept_on_entry(lake, keeps(&m)).await?; // (its columns' is on their records: format 6 keeps it whole)
     commit(lake, (table_key(&name), crate::store::json(&m)), (noted, &comment), c.tags()).await?;
     Ok(answer(&c, &name, &about, &comment))
 }
@@ -802,6 +795,32 @@ fn measure_keys(c: &Change, name: &str, column: &str, measure: bool) -> Result<(
         Some((k, _)) => Err(crate::codes::coded("42809", format!("{k} is said of a view's measure (… AS MEASURE {}), and {name}.{} is none", crate::objects::ident(column), crate::objects::ident(column)))),
         None => Ok(()),
     }
+}
+
+/// The lake at `format::LISTS`, which a table's meaning needs: refused below it (0A000).
+async fn lists_kept(lake: &Lake) -> Result<()> {
+    let format = crate::format::of(&lake.cat).await?.format;
+    if format < crate::format::LISTS {
+        return Err(crate::codes::coded("0A000", format!("what a table means is kept from lake format {}, and this lake is format {format}: it rises once every node runs this release", crate::format::LISTS)));
+    }
+    Ok(())
+}
+
+/// Column `col` of table or materialized view `name` (its entry `m`) as `c` changes it, set where `output_about` reads it:
+/// refused for a column SQL doesn't read there (42703) or a measure's key (42809). `apply`'s, and `said_fits`'.
+fn column_set(m: &mut TableMeta, name: &str, c: &Change, col: &str) -> Result<About> {
+    // (a column as SQL reads it: a finished view's answers, a renamed key or a sum answered as `total` its own)
+    let Some(was) = m.output_about(col) else { return Err(crate::codes::coded("42703", crate::rules::alter::no_column(name, col))) };
+    measure_keys(c, name, col, false)?; // (a table's columns, and a materialized view's, are none of a view's measures)
+    let about = changed(was, c);
+    m.set_output_about(col, about.clone());
+    Ok(about)
+}
+
+/// Does entry `m` keep a meaning a node from before `format::MEANING` drops: its own, or a finished view's answers'? (Its
+/// columns' is on their records: format 6 keeps it whole.)
+fn keeps(m: &TableMeta) -> bool {
+    !m.about.is_empty() || m.finish.as_ref().is_some_and(|f| !f.about.is_empty())
 }
 
 /// The columns a view's meaning hides (`Holds::Hides`: `private = true`), which its reads and listings leave out.
@@ -1107,6 +1126,22 @@ pub(crate) async fn said_on(lake: &Lake, name: &str, said: Vec<Change>) -> Resul
         apply(lake, Change { name: name.to_string(), ..c }).await?;
     }
     Ok(())
+}
+
+/// What `said_on` would refuse of materialized view `name`'s inline settings (`said`), asked of the entry its replace's
+/// trial made (`m`, `explain_view::plans`) while the view it replaces stands: `apply`'s own checks (12-08 audit H3).
+pub(crate) async fn said_fits(lake: &Lake, name: &str, mut m: TableMeta, said: &[Change]) -> Result<()> {
+    if said.is_empty() {
+        return Ok(());
+    }
+    lists_kept(lake).await?;
+    for c in said {
+        let mut c = c.clone();
+        comment_of(&mut c); // (as `apply` takes it out first: never a key of the meaning's map)
+        let col = c.column.clone().context("an output's setting")?;
+        column_set(&mut m, name, &c, &col)?;
+    }
+    kept_on_entry(lake, keeps(&m)).await
 }
 
 /// Refuses `WITH (…)` after an output anywhere but where `inline` takes it, a view's or a materialized view's own SELECT.

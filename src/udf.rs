@@ -81,6 +81,29 @@ pub fn forget(lake: &Lake) {
     }
 }
 
+/// A function this lake has, made (or made again) from its definition (`Udf`, as JSON): HTTP's `POST /functions/{name}`,
+/// on the leader. A name 1.1 keeps free is refused as SQL refuses it (0A000, `kept::function_named`), and so is a name
+/// that isn't one plain word (42602); each type is one a column has (`answer::dtype`). It is kept in the catalog, so every
+/// node has it, and this node's next query sees it (`forget`).
+#[cfg(feature = "doors")]
+pub async fn define(lake: &Lake, name: &str, body: &[u8]) -> Result<serde_json::Value> {
+    if let Some(says) = crate::kept::function_named(name) {
+        return Err(crate::codes::coded("0A000", says)); // (a name kept free for 1.1, as SQL refuses it: `kept.rs`)
+    }
+    // (one word, as an extension's function: `s.caption(x)` is a dot call, `caption(s, x)`, so a dotted name would never be
+    // called; 12-06 audit L13)
+    if !crate::text::plain(name) {
+        return Err(crate::codes::coded("42602", format!("{name}: a function's name is lower-case letters, digits and _")));
+    }
+    let udf: Udf = serde_json::from_slice(body).map_err(|e| anyhow::anyhow!("{e}: {{\"flight\": \"http://host:port\", \"args\": [\"Binary\"], \"returns\": \"Utf8\"}}"))?;
+    for t in udf.args.iter().chain([&udf.returns]) {
+        crate::answer::dtype(t)?;
+    }
+    lake.cat.commit(vec![(key(name), serde_json::to_vec(&udf)?)], &[]).await?;
+    forget(lake);
+    Ok(serde_json::json!({"function": name}))
+}
+
 /// The lake's functions, as of a moment ago.
 async fn listed(lake: &Lake, kept: &Kept) -> Result<Arc<Vec<(String, Udf)>>> {
     if let Some((at, fns)) = &*kept.seen.lock().unwrap() {

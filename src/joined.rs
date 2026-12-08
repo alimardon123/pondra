@@ -1,12 +1,12 @@
 //! A joined lake's store: the lake's files and log, read through the node a page joined (ADR-072 §8; the page joins a
 //! cluster, J4). The node serves them at `/store` to an admin's sign-in (`served::files_door`, which passes only what
-//! `store::lake_file` names), and this reads them there with the page's `Authorization`: no bucket credential reaches the
+//! `store_wire::lake_file` names), and this reads them there with the page's `Authorization`: no bucket credential reaches the
 //! page, and nothing is written here (a write goes to the node's `/sql`). Its requests go through `fetch`, so it builds for
 //! a page as well as a node.
 
 use crate::byte_range;
 use crate::fetch;
-use crate::store::lake_file;
+use crate::store_wire::lake_file;
 use crate::store_wire::{chunks, content_span, folder_of_lake, generic, listing_query, lines, object_meta, text_of, Delimited, Meta};
 use bytes::{Bytes, BytesMut};
 use futures::stream::BoxStream;
@@ -44,7 +44,7 @@ impl Joined {
         Joined { node: node.to_string(), auth: auth.to_string(), http: crate::net::process().client(crate::net::Policy::ENDPOINT) }
     }
 
-    /// The node's address as a message names it, `host:port` with no scheme, as `Served` names its node.
+    /// The node's address as a message names it, `host:port` with no scheme, as `served_store::Served` names its node.
     fn at(&self) -> &str {
         let rest = self.node.split_once("://").map_or(self.node.as_str(), |(_, rest)| rest);
         rest.trim_end_matches('/')
@@ -57,7 +57,7 @@ impl Joined {
         Ok(url)
     }
 
-    /// The URL of the object at `at`: the node's `/store`, then each part of its path, percent-encoded on its own (as `Served`).
+    /// The URL of the object at `at`: the node's `/store`, then each part of its path, percent-encoded on its own (as `served_store::Served`).
     fn object_url(&self, at: &Path) -> StoreResult<Url> {
         let mut url = self.store_url()?;
         url.path_segments_mut().map_err(|()| generic(self.at(), "has no path to add an object to"))?.extend(at.parts());

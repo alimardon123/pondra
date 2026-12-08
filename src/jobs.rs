@@ -60,6 +60,11 @@ pub(crate) struct Runs<P> {
     pub(crate) own: P,
 }
 
+impl<P> Runs<P> {
+    /// Which job of its name these runs are (its identity: one made again under the name has another).
+    pub(crate) fn of(&self) -> &str { &self.of }
+}
+
 /// The turns of a lake's jobs here, by job name (part of a caller's lake state: views' `Kept`, rerun's `Kept`). A
 /// caller's `carry`, `ready` and `f` run under its lock, so none of them takes a turn.
 #[derive(Default)]

@@ -889,7 +889,7 @@ pub(crate) fn definitions<'a>(records: impl Iterator<Item = (&'a str, &'a [u8])>
         bytes.extend((value.len() as u64).to_le_bytes());
         bytes.extend(value);
     }
-    crate::history::fnv(&bytes)
+    crate::text::fnv(&bytes)
 }
 
 /// Does the branch `branch` (attached, as its lake is now) hold writes of its own? `agent::expire` drops one that holds
@@ -1090,6 +1090,9 @@ pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
         crate::rules::whole::tables_of(&rules).into_iter().filter_map(|k| k.strip_prefix("t/").map(str::to_string)).collect()
     };
     let all: Vec<String> = set.iter().flat_map(|t| [t.clone(), crate::sys::deleted(t)].into_iter().chain(totals(t))).filter(|t| snap.contains_key(&table_key(t))).collect();
+    if !all.is_empty() {
+        crate::ddl::names_kept(lake).await?; // (a REFRESH takes each table's name again: format::NAMED)
+    }
     // Each table as the base has it, its rows not yet in files written into files of this lake.
     let id = me.own().map_or_else(|| id_of(&me.base), |(id, _)| id.to_string()); // (a branch from before keeps it as id_of)
     let mut metas = vec![];
