@@ -116,6 +116,7 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkConv::new()));
     [true, false].into_iter().for_each(|left| { ctx.register_udf(ScalarUDF::new_from_impl(super::text::SparkPad::new(left))); }); // (lpad and rpad of bytes; of text, DataFusion's)
     super::moments::MOMENTS.iter().for_each(|&(_, m)| ctx.register_udaf(super::moments::SparkMoment::udaf(m)));
+    super::bitmaps::NAMES.iter().for_each(|&(_, a)| { ctx.register_udaf(super::bitmaps::BitmapAgg::udaf(a)); }); // (Spark's bitmap aggregates: `bitmaps.rs`)
     ctx.register_udaf(super::moments::SparkProduct::udaf());
     super::xpath::XPATHS.iter().for_each(|&(n, a)| { ctx.register_udf(ScalarUDF::new_from_impl(super::xpath::SparkXPath::new(n, a, cap))); });
     ctx.register_udf(ScalarUDF::new_from_impl(super::xml::SparkFromXml::new(cap)));
@@ -165,6 +166,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.insert("instr".into(), "strpos".into()); // (and this: strpos, an INTEGER as Spark's is; DuckDB's `instr` is a BIGINT)
     names.extend(["reverse", "decode", "encode", "validate_utf8", "try_validate_utf8", "conv", "lpad", "rpad"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `text`, `SparkPad`)
     names.extend(super::moments::MOMENTS.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `moments::SparkMoment`)
+    names.extend(super::bitmaps::NAMES.map(|(n, _)| (n.to_string(), format!("spark_{n}")))); // (and these: `bitmaps::BitmapAgg`)
     names.insert("product".into(), "spark_product".into()); // (and this: `moments::SparkProduct`)
     names.insert("percentile_disc".into(), "spark_percentile_disc".into()); // (and this: a DOUBLE of a number, `quantiles`)
     names.insert("sum".into(), super::sums::NAME.into()); // (and this: `sums`, `checked::sum` in Spark's words)

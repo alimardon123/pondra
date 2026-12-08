@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 mod arrays;
+mod bitmaps;
 mod csv;
 mod dates;
 mod functions;
