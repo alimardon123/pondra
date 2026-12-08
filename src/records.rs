@@ -201,9 +201,9 @@ mod tests {
         let r = crate::registry::get();
         let mut marked = r.section::<Rights>().0.clone();
         marked.sort();
-        assert_eq!(marked, ["ip/", "tg/", "u/", "z/auth", "z/signed"], "users and roles, identity providers, tags (which rules on tagged columns read), the lake's keys and its signed mark");
+        assert_eq!(marked, ["ip/", "tg/", "u/", "z/auth", "z/protect", "z/signed"], "users and roles, identity providers, tags (which rules on tagged columns read), the lake's keys, its protection and its signed mark");
         let rights = r.section::<Rights>();
-        for (key, moves) in [("u/ann", true), ("ip/acme", true), ("z/auth", true), ("z/signed", true), ("tg/at", true), ("z/authx", false), ("t/orders", false), ("c", false)] {
+        for (key, moves) in [("u/ann", true), ("ip/acme", true), ("z/auth", true), ("z/signed", true), ("tg/at", true), ("z/protect", true), ("z/authx", false), ("t/orders", false), ("c", false)] {
             assert_eq!(rights.moves(key), moves, "{key}");
         }
     }

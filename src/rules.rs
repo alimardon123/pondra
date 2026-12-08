@@ -6,6 +6,7 @@ pub mod alter;
 pub mod create;
 pub mod fit;
 pub mod keys;
+pub mod links;
 pub mod rows;
 pub mod txn;
 pub mod typed;
@@ -24,7 +25,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
-pub use crate::table_record::{Column, Expect, OnViolation, Planned, PlannedRules, Table};
+pub use crate::table_record::{Column, Expect, Link, OnViolation, Planned, PlannedRules, Table};
 
 impl Planned {
     /// The plans of `checks` (in this order) for `schema`, made in `base` at the first call. None for a CHECK planned at each
@@ -55,8 +56,8 @@ impl Table {
     /// Does any column have a DEFAULT? Only then does a loading door work out which rows left a column out.
     pub fn fills(&self) -> bool { self.columns.iter().any(|c| c.default.is_some()) }
 
-    /// Does a write's rows meet a rule of this table: NOT NULL, a CHECK, an enum or a held type? Otherwise `checked` has nothing to do.
-    pub fn ruled(&self) -> bool { !self.checks.is_empty() || !self.expect.is_empty() || self.columns.iter().any(|c| c.not_null || c.held.is_some() || c.labels.is_some()) }
+    /// Does a write's rows meet a rule of this table: NOT NULL, a CHECK, an enum, a held type or a FOREIGN KEY (`links`)? Otherwise `checked` has nothing to do.
+    pub fn ruled(&self) -> bool { !self.checks.is_empty() || !self.expect.is_empty() || !self.links.is_empty() || self.columns.iter().any(|c| c.not_null || c.held.is_some() || c.labels.is_some()) }
 
     /// `rows`, as the table holds them, through its checks that keep or leave out a row (`expected`, planned once): the rows
     /// kept, and what the checks found. `shape` decides with it, and so does a change whose new rows were shaped as an
@@ -64,6 +65,14 @@ impl Table {
     pub fn decide(&self, name: &str, rows: RecordBatch, base: &SessionContext) -> Result<(RecordBatch, Expected)> {
         expected(&self.expect, name, rows, false, base, Some((&self.planned_expect, &self.schema)))
     }
+
+    /// Does the table have rules that keep, leave out or count a row (EXPECT, DROP ROW, a checked FOREIGN KEY): only then are
+    /// a write's rows decided (`decided`).
+    pub fn decides(&self) -> bool { !self.expect.is_empty() || !self.links.is_empty() }
+
+    /// The ids of the rules that keep, leave out or count a row, as a write's rows went through them: EXPECT's, then each
+    /// link's (`TableMeta::rule_ids` says the same over the catalog's record).
+    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links.iter().map(|l| l.rule.id.as_str())) }
 
     /// What a change's old rows (`old`, under SQL's names) take back from the totals of the table's whole-table rules
     /// (`whole::Partials::taken`), added to `found`: committed with the change, as its new rows' are.
@@ -177,6 +186,41 @@ pub trait Host: Sync {
     /// `n` values of a DEFAULT, `expr` as SQL writes it, each row its own (`uuid()`, `nextval('t_id_seq')`), as type `t`, the
     /// column's: cast as `fit::strict` casts a write's values, refusing what won't go.
     fn values(&self, expr: &str, n: usize, t: &datafusion::arrow::datatypes::DataType) -> impl Future<Output = Result<ArrayRef>> + Send;
+
+    /// Which rows of `values` (one per key, its columns named as `keys`, the parent's names) a live row of `parent` holds:
+    /// a FOREIGN KEY's probe (`links`). Only a lake's tables have links (their leader sets them), so a host without a lake
+    /// (a page) refuses.
+    fn held(&self, parent: &str, _keys: &[String], _values: RecordBatch) -> impl Future<Output = Result<BooleanArray>> + Send {
+        let parent = parent.to_string();
+        async move { Err(crate::codes::coded("0A000", format!("a reference to {parent} is checked on a node"))) }
+    }
+}
+
+/// A write's rows through the table's rules that keep, leave out or count a row, in order: row rules, then its links (each
+/// asks `host` once), then whole-table totals over the rows kept. A table with no links is `decide`, as it was.
+pub async fn decided<H: Host>(t: &Table, name: &str, rows: RecordBatch, host: &H) -> Result<(RecordBatch, Expected)> {
+    if t.links.is_empty() {
+        return t.decide(name, rows, host.base());
+    }
+    let base = host.base();
+    let wholes = match t.expect.is_empty() {
+        true => Arc::new(vec![]),
+        false => whole::planned(&t.expect, base, &t.schema, &t.planned_expect.whole)?,
+    };
+    let (rows, mut found) = row_rules(&t.expect, name, rows, false, base, Some((&t.planned_expect, &t.schema)), &wholes)?;
+    let rows = Box::pin(links::check(t, name, rows, &mut found, host)).await?;
+    add_wholes(&mut found, &t.expect, &wholes, &rows, Some((&t.planned_expect, &t.schema)))?;
+    Ok((rows, found))
+}
+
+/// A rule as a row it left out gives its reason (`pondra.rejects`' `reason`), the one writer of it: a link's rule's check is
+/// its clause (`Constraint::clause`, `FOREIGN KEY (…) REFERENCES …`), given as it is; a check's condition as `CHECK (…)`.
+/// (No condition starts with FOREIGN KEY: FOREIGN is a word SQL reserves.)
+pub fn reason(e: &Expect) -> String {
+    match e.check.starts_with("FOREIGN KEY (") {
+        true => e.check.clone(),
+        false => format!("CHECK ({})", e.check),
+    }
 }
 
 /// `rows` with each column's DEFAULT in the rows a write left the column out of: `left_out(column)` says which (None: none).
@@ -410,7 +454,12 @@ pub fn check_name(object: &str, check: &str, on: OnViolation, taken: &dyn Fn(&st
     let word = if on == OnViolation::Keep { "expect" } else { "check" };
     let column = (read.len() == 1).then(|| read.remove(0));
     let base = [Some(object.to_string()).filter(|o| !o.is_empty()), column, Some(word.to_string())].into_iter().flatten().collect::<Vec<_>>().join("_");
-    (0..).map(|n| if n == 0 { base.clone() } else { format!("{base}{n}") }).find(|c| !taken(c)).unwrap_or(base)
+    free_name(&base, taken)
+}
+
+/// `base`, or the first of `base1`, `base2`, … that `taken` doesn't hold: how Postgres numbers a name it gives on a clash.
+pub fn free_name(base: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    (0u32..).map(|n| if n == 0 { base.to_string() } else { format!("{base}{n}") }).find(|c| !taken(c)).unwrap_or_else(|| base.to_string())
 }
 
 /// Why a check's condition can't be a row's rule, in Postgres's words and codes: an aggregate (42803; a rule over a whole
@@ -443,9 +492,8 @@ pub fn not_a_row_rule(check: &str) -> Option<anyhow::Error> {
 /// condition is false (NULL passes, as with a CHECK); a row marked `_deleted` breaks none, as `checks` has it. `planned`:
 /// the checks' plans over `schema`, made once (a table's `planned_expect`); None plans each one now (a view's).
 pub fn expected(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, base: &SessionContext, planned: Option<(&PlannedRules, &SchemaRef)>) -> Result<(RecordBatch, Expected)> {
-    let mut found = Expected::default();
     if rules.is_empty() || rows.num_rows() == 0 {
-        return Ok((rows, found));
+        return Ok((rows, Expected::default()));
     }
     // (a whole-table rule adds the rows it keeps to its totals, after the row rules: `whole`)
     let wholes = match planned {
@@ -454,7 +502,19 @@ pub fn expected(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, 
         None if rules.iter().any(|e| !e.id.is_empty()) => whole::planned(rules, base, &rows.schema(), &Default::default())?,
         None => Arc::new(vec![None; rules.len()]),
     };
+    let (kept, mut found) = row_rules(rules, name, rows, filling, base, planned, &wholes)?;
+    add_wholes(&mut found, rules, &wholes, &kept, planned)?;
+    Ok((kept, found))
+}
+
+/// The row rules of `rules` (those that no whole-table rule is, `wholes`) over `rows`, in their order: the rows kept, and what
+/// their checks found. See `expected`.
+fn row_rules(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, base: &SessionContext, planned: Option<(&PlannedRules, &SchemaRef)>, wholes: &[Option<Arc<whole::Partials>>]) -> Result<(RecordBatch, Expected)> {
+    let mut found = Expected::default();
     let row_rules: Vec<usize> = (0..rules.len()).filter(|&r| wholes[r].is_none()).collect();
+    if row_rules.is_empty() || rows.num_rows() == 0 {
+        return Ok((rows, found)); // (a table with links and no row rule: nothing to plan or conform)
+    }
     // (a delete marker breaks no check, as `checks` has it; a NULL marker is none)
     let markers = rows.column_by_name("_deleted").and_then(|d| d.as_boolean_opt()).map(|d| match d.null_count() {
         0 => d.clone(),
@@ -484,7 +544,7 @@ pub fn expected(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, 
             continue;
         }
         if e.on == OnViolation::Fail && !filling {
-            return Err(anyhow::Error::new(crate::codes::Violation(format!("new row for relation \"{name}\" violates check constraint \"{}\": CHECK ({})", e.name, e.check), "23514")));
+            return Err(anyhow::Error::new(crate::codes::Violation(format!("new row for relation \"{name}\" violates check constraint \"{}\": {}", e.name, reason(e)), "23514")));
         }
         if e.on != OnViolation::Keep {
             for i in bad.values().set_indices() {
@@ -503,14 +563,19 @@ pub fn expected(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, 
             datafusion::arrow::compute::filter_record_batch(&rows, &keep.into())?
         }
     };
+    Ok((kept, found))
+}
+
+/// Adds the whole-table rules' totals over `kept` (the rows the row rules kept) to `found`; nothing when no rule is one.
+fn add_wholes(found: &mut Expected, rules: &[Expect], wholes: &[Option<Arc<whole::Partials>>], kept: &RecordBatch, planned: Option<(&PlannedRules, &SchemaRef)>) -> Result<()> {
     if wholes.iter().any(Option::is_some) {
         let rows = match planned {
-            Some((_, schema)) => fit::conform(&kept, schema)?, // (as its totals were planned: the table's columns)
+            Some((_, schema)) => fit::conform(kept, schema)?, // (as its totals were planned: the table's columns)
             None => kept.clone(),
         };
-        whole::add(&mut found, rules, &wholes, &rows, false)?;
+        whole::add(found, rules, wholes, &rows, false)?;
     }
-    Ok((kept, found))
+    Ok(())
 }
 
 /// A write's rows, shaped for the table they go into, in the order every door runs them (§3 of the design, steps 1 to 8):
@@ -554,7 +619,7 @@ pub async fn shape<H: Host>(t: &Arc<Table>, name: &str, rows: Rows, how: How, ho
     let rows = checked(t, name, rows, true, host.base())?;
     let (rows, expected) = match how {
         How::Proposed => (rows, Expected::default()),
-        _ => t.decide(name, rows, host.base())?,
+        _ => decided(t, name, rows, host).await?,
     };
     if matches!(how, How::Insert) && t.key_checked {
         keys::once(name, &t.key, &rows)?;
@@ -612,6 +677,7 @@ mod tests {
             mapped: false,
             planned: Default::default(),
             planned_expect: Default::default(),
+            links: vec![],
         }
     }
 
@@ -670,6 +736,219 @@ mod tests {
 
     /// A check of `name` over `check`, doing `on`.
     fn rule(name: &str, check: &str, on: OnViolation) -> Expect { Expect { name: name.into(), check: check.into(), on, id: format!("id-{name}") } }
+
+    /// A host with a parent table: `held` answers which of the values (the first column, Int64) the parent holds, a NULL
+    /// as not held, and records what it was asked. It has no DEFAULTs.
+    struct Parents {
+        base: SessionContext,
+        held: Vec<i64>,
+        asked: std::sync::Mutex<Vec<Vec<Option<i64>>>>,
+    }
+
+    impl Host for Parents {
+        fn base(&self) -> &SessionContext { &self.base }
+
+        async fn values(&self, _expr: &str, _n: usize, _t: &DataType) -> Result<ArrayRef> { bail!("no DEFAULTs in this test") }
+
+        async fn held(&self, _parent: &str, _keys: &[String], values: RecordBatch) -> Result<BooleanArray> {
+            let asked: Vec<Option<i64>> = values.column(0).as_any().downcast_ref::<Int64Array>().expect("Int64").iter().collect();
+            let answer: BooleanArray = asked.iter().map(|v| v.map(|v| self.held.contains(&v))).collect();
+            self.asked.lock().unwrap().push(asked);
+            Ok(answer)
+        }
+    }
+
+    fn parents(held: Vec<i64>) -> Parents { Parents { base: SessionContext::new(), held, asked: Default::default() } }
+
+    /// `t (id, c)`, not keyed, with one FOREIGN KEY on `c` to `p (id)`, checked as `on` says.
+    fn linked(on: OnViolation) -> Table {
+        let mut t = table(&[], vec![(plain("id"), DataType::Int64), (plain("c"), DataType::Int64)], &[]);
+        t.links = vec![Link { rule: rule("c_fk", "FOREIGN KEY (c) REFERENCES p(id)", on), columns: vec!["c".into()], parent: "p".into(), keys: vec!["id".into()], full: false }];
+        t
+    }
+
+    /// The rows `id 1..5` with `c` 1, 2, 2, NULL, 9: against parents [1, 2], the 9 is the one no parent holds.
+    fn child_rows() -> RecordBatch { batch(vec![("id", ints(&[Some(1), Some(2), Some(3), Some(4), Some(5)])), ("c", ints(&[Some(1), Some(2), Some(2), None, Some(9)]))]) }
+
+    /// A batch as its text, for comparing batches (`RecordBatch` has no `PartialEq` to lean on here).
+    fn pretty(b: &RecordBatch) -> String { datafusion::arrow::util::pretty::pretty_format_batches(&[b.clone()]).expect("a batch prints").to_string() }
+
+    /// A FOREIGN KEY's findings: each rule with its count, in order.
+    fn counted(found: &Expected) -> Vec<(String, i64)> { found.counts.iter().map(|(e, n)| (e.name.clone(), *n)).collect() }
+
+    /// The rows of a FOREIGN KEY: Keep counts the one row no parent holds, and asks the parent once with the distinct values.
+    #[tokio::test]
+    async fn a_link_keeps_counts_drops_and_refuses() {
+        let host = parents(vec![1, 2]);
+        let (kept, found) = decided(&linked(OnViolation::Keep), "s.t", child_rows(), &host).await.unwrap();
+        assert_eq!(kept.num_rows(), 5, "Keep leaves every row in");
+        assert_eq!(counted(&found), [("c_fk".to_string(), 1)]);
+        assert_eq!(*host.asked.lock().unwrap(), vec![vec![Some(1), Some(2), Some(9)]], "asked once, the distinct non-NULL values");
+
+        let (kept, found) = decided(&linked(OnViolation::Drop), "s.t", child_rows(), &parents(vec![1, 2])).await.unwrap();
+        assert_eq!(column_ints(&kept, "id"), vec![Some(1), Some(2), Some(3), Some(4)], "the row with 9 is left out");
+        let (dropped, why) = found.dropped.as_ref().expect("a row left out");
+        assert_eq!(column_ints(dropped, "id"), vec![Some(5)]);
+        assert_eq!(why.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["c_fk"]);
+
+        let err = decided(&linked(OnViolation::Fail), "s.t", child_rows(), &parents(vec![1, 2])).await.err().expect("refused");
+        assert_eq!(crate::codes::of(&err), "23503");
+        let message = err.to_string();
+        assert!(message.contains("\"c_fk\"") && message.contains("Key (c)=(9)") && message.contains("\"p\""), "{message}");
+    }
+
+    /// A row marked deleted is neither asked nor counted, and a row a CHECK left out is never asked either.
+    #[tokio::test]
+    async fn a_link_skips_markers_and_rows_a_check_left_out() {
+        let mut t = table(&["id"], vec![(plain("id"), DataType::Int64), (plain("c"), DataType::Int64)], &[]);
+        t.links = linked(OnViolation::Keep).links;
+        let host = parents(vec![1]);
+        let marked = batch(vec![("id", ints(&[Some(1), Some(2)])), ("c", ints(&[Some(1), Some(9)])), ("_deleted", bools(&[false, true]))]);
+        let (kept, found) = decided(&t, "s.t", marked, &host).await.unwrap();
+        assert_eq!(kept.num_rows(), 2);
+        assert!(found.counts.is_empty(), "the marked 9 is neither asked nor counted");
+        assert_eq!(*host.asked.lock().unwrap(), vec![vec![Some(1)]]);
+
+        t.expect = vec![rule("small", "c < 5", OnViolation::Drop)];
+        let host = parents(vec![1]);
+        let checked = batch(vec![("id", ints(&[Some(1), Some(2)])), ("c", ints(&[Some(1), Some(9)])), ("_deleted", bools(&[false, false]))]);
+        let (kept, found) = decided(&t, "s.t", checked, &host).await.unwrap();
+        assert_eq!(column_ints(&kept, "id"), vec![Some(1)], "the CHECK leaves the 9 out");
+        assert_eq!(*host.asked.lock().unwrap(), vec![vec![Some(1)]], "and the link never asks for it");
+        assert_eq!(found.dropped.as_ref().map(|(b, _)| column_ints(b, "id")), Some(vec![Some(2)]));
+    }
+
+    /// A self-reference takes its own batch first: a key a row of the batch holds is held without a probe, and only the
+    /// others are asked.
+    #[tokio::test]
+    async fn a_self_link_takes_its_own_batch() {
+        let mut t = table(&["id"], vec![(plain("id"), DataType::Int64), (plain("c"), DataType::Int64)], &[]);
+        t.links = vec![Link { rule: rule("c_fk", "FOREIGN KEY (c) REFERENCES s.t(id)", OnViolation::Keep), columns: vec!["c".into()], parent: "s.t".into(), keys: vec!["id".into()], full: false }];
+        let rows = batch(vec![("id", ints(&[Some(1), Some(2), Some(3)])), ("c", ints(&[None, Some(1), Some(4)])), ("_deleted", bools(&[false, false, false]))]);
+        let host = parents(vec![]);
+        let (kept, found) = decided(&t, "s.t", rows, &host).await.unwrap();
+        assert_eq!(kept.num_rows(), 3);
+        assert_eq!(*host.asked.lock().unwrap(), vec![vec![Some(4)]], "only 4 is asked: 1 is a key of this batch");
+        assert_eq!(counted(&found), [("c_fk".to_string(), 1)]);
+    }
+
+    /// A link's rows are left out before the whole-table rules add up: the totals are those of the rows kept.
+    #[cfg(feature = "lake")]
+    #[tokio::test]
+    async fn a_link_leaves_whole_totals_to_kept_rows() {
+        let mut t = linked(OnViolation::Drop);
+        t.expect = vec![rule("sum_c", "sum(c) < 100", OnViolation::Keep)];
+        let rows = batch(vec![("id", ints(&[Some(1), Some(2), Some(3)])), ("c", ints(&[Some(1), Some(2), Some(90)]))]);
+        let host = Parents { base: crate::defaults::base().clone(), held: vec![1, 2], asked: Default::default() };
+        let (kept, found) = decided(&t, "s.t", rows, &host).await.unwrap();
+        assert_eq!(column_ints(&kept, "id"), vec![Some(1), Some(2)]);
+        let mut alone = t.clone();
+        alone.links = vec![];
+        let (_, plain_found) = alone.decide("s.t", kept, crate::defaults::base()).unwrap();
+        let totals = |f: &Expected| f.wholes.iter().map(|(e, b)| (e.name.clone(), pretty(b))).collect::<Vec<_>>();
+        assert!(!found.wholes.is_empty(), "the whole-table rule has totals");
+        assert_eq!(totals(&found), totals(&plain_found), "the totals of the kept rows alone");
+    }
+
+    /// `t (id, a, b)`, not keyed, with one FOREIGN KEY `ab_fk` on (a, b) to `p (x, y)`, MATCH FULL or not, checked as `on` says.
+    fn linked_pair(on: OnViolation, full: bool) -> Table {
+        let mut t = table(&[], vec![(plain("id"), DataType::Int64), (plain("a"), DataType::Int64), (plain("b"), DataType::Int64)], &[]);
+        let clause = format!("FOREIGN KEY (a, b) REFERENCES p(x, y){}", if full { " MATCH FULL" } else { "" });
+        t.links = vec![Link { rule: rule("ab_fk", &clause, on), columns: vec!["a".into(), "b".into()], parent: "p".into(), keys: vec!["x".into(), "y".into()], full }];
+        t
+    }
+
+    /// The rows `id 1..5` with (a, b) (1, 1), (1, NULL), (NULL, 2), (NULL, NULL), (9, 9).
+    fn pair_rows() -> RecordBatch {
+        batch(vec![("id", ints(&[Some(1), Some(2), Some(3), Some(4), Some(5)])), ("a", ints(&[Some(1), Some(1), None, None, Some(9)])), ("b", ints(&[Some(1), None, Some(2), None, Some(9)]))])
+    }
+
+    /// A parent `p (x, y)` holding `held` pairs: a link's probe is answered per pair (a pair with a NULL is not held), and
+    /// what it was asked is recorded.
+    struct Pairs {
+        base: SessionContext,
+        held: Vec<(i64, i64)>,
+        asked: std::sync::Mutex<Vec<Vec<(Option<i64>, Option<i64>)>>>,
+    }
+
+    impl Host for Pairs {
+        fn base(&self) -> &SessionContext { &self.base }
+
+        async fn values(&self, _expr: &str, _n: usize, _t: &DataType) -> Result<ArrayRef> { bail!("no DEFAULTs in this test") }
+
+        async fn held(&self, _parent: &str, _keys: &[String], values: RecordBatch) -> Result<BooleanArray> {
+            let x = values.column(0).as_any().downcast_ref::<Int64Array>().expect("Int64");
+            let y = values.column(1).as_any().downcast_ref::<Int64Array>().expect("Int64");
+            let asked: Vec<(Option<i64>, Option<i64>)> = x.iter().zip(y.iter()).collect();
+            let answer: BooleanArray = asked.iter().map(|pair| match pair {
+                (Some(a), Some(b)) => Some(self.held.contains(&(*a, *b))),
+                _ => None,
+            }).collect();
+            self.asked.lock().unwrap().push(asked);
+            Ok(answer)
+        }
+    }
+
+    fn pairs(held: Vec<(i64, i64)>) -> Pairs { Pairs { base: SessionContext::new(), held, asked: Default::default() } }
+
+    /// MATCH FULL: a live row whose key is part NULL breaks the link without a probe, and an all-NULL key passes.
+    #[tokio::test]
+    async fn a_full_link_breaks_a_key_part_null_and_passes_one_all_null() {
+        let host = pairs(vec![(1, 1)]);
+        let (kept, found) = decided(&linked_pair(OnViolation::Keep, true), "s.t", pair_rows(), &host).await.unwrap();
+        assert_eq!(kept.num_rows(), 5, "Keep leaves every row in");
+        assert_eq!(counted(&found), [("ab_fk".to_string(), 3)], "rows 2 and 3 break it, row 4 passes, row 5 is no parent's");
+        assert_eq!(*host.asked.lock().unwrap(), vec![vec![(Some(1), Some(1)), (Some(9), Some(9))]], "asked only the whole keys");
+
+        let (kept, found) = decided(&linked_pair(OnViolation::Drop, true), "s.t", pair_rows(), &pairs(vec![(1, 1)])).await.unwrap();
+        assert_eq!(column_ints(&kept, "id"), vec![Some(1), Some(4)], "the rows with a key part NULL and the 9 are left out");
+        let (dropped, why) = found.dropped.as_ref().expect("rows left out");
+        assert_eq!(column_ints(dropped, "id"), vec![Some(2), Some(3), Some(5)]);
+        assert_eq!(why.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["ab_fk", "ab_fk", "ab_fk"]);
+
+        let host = pairs(vec![(1, 1)]);
+        let err = decided(&linked_pair(OnViolation::Fail, true), "s.t", pair_rows(), &host).await.err().expect("refused");
+        assert_eq!(crate::codes::of(&err), "23503");
+        assert_eq!(
+            crate::codes::words(&err),
+            "insert or update on table \"s.t\" violates foreign key constraint \"ab_fk\": MATCH FULL does not allow mixing of null and nonnull key values."
+        );
+        assert!(host.asked.lock().unwrap().is_empty(), "refused before any probe");
+
+        let err = decided(&linked_pair(OnViolation::Fail, true), "s.t", pair_rows().slice(3, 2), &pairs(vec![(1, 1)])).await.err().expect("refused");
+        assert!(crate::codes::words(&err).contains("Key (a, b)=(9, 9) is not present in table \"p\""), "{}", crate::codes::words(&err));
+
+        let (_, found) = decided(&linked_pair(OnViolation::Keep, false), "s.t", pair_rows(), &pairs(vec![(1, 1)])).await.unwrap();
+        assert_eq!(counted(&found), [("ab_fk".to_string(), 1)], "MATCH SIMPLE: a row with a key part NULL passes");
+
+        let mut keyed_t = table(&["id"], vec![(plain("id"), DataType::Int64), (plain("a"), DataType::Int64), (plain("b"), DataType::Int64)], &[]);
+        keyed_t.links = linked_pair(OnViolation::Fail, true).links;
+        let marked = batch(vec![("id", ints(&[Some(1)])), ("a", ints(&[Some(1)])), ("b", ints(&[None])), ("_deleted", bools(&[true]))]);
+        let (_, found) = decided(&keyed_t, "s.t", marked, &pairs(vec![])).await.unwrap();
+        assert!(found.counts.is_empty(), "a marked row (1, 1, NULL) passes and counts nothing");
+    }
+
+    /// A rule's reason is its check's condition as CHECK (…), or a link's clause as it is.
+    #[test]
+    fn a_rules_reason_is_a_checks_condition_or_a_links_clause() {
+        assert_eq!(reason(&rule("p", "a > 0", OnViolation::Drop)), "CHECK (a > 0)");
+        assert_eq!(reason(&rule("c_fk", "FOREIGN KEY (c) REFERENCES p(id) MATCH FULL", OnViolation::Keep)), "FOREIGN KEY (c) REFERENCES p(id) MATCH FULL");
+    }
+
+    /// A table with no links is decided as `decide` decides it, and asks no parent.
+    #[tokio::test]
+    async fn no_link_asks_nothing() {
+        let mut t = keyed();
+        t.expect = vec![rule("small", "v < 100", OnViolation::Keep)];
+        let rows = batch(vec![("id", ints(&[Some(1), Some(2)])), ("v", ints(&[Some(500), Some(5)])), ("_deleted", bools(&[false, false]))]);
+        let host = parents(vec![]);
+        let (a, fa) = decided(&t, "s.t", rows.clone(), &host).await.unwrap();
+        let (b, fb) = t.decide("s.t", rows, &SessionContext::new()).unwrap();
+        assert!(host.asked.lock().unwrap().is_empty(), "no link, nothing asked");
+        assert_eq!(pretty(&a), pretty(&b));
+        assert_eq!(counted(&fa), counted(&fb));
+        assert_eq!(counted(&fa), [("small".to_string(), 1)]);
+    }
 
     /// Step 9 Q1: a table's EXPECT keeps its row and counts it, a CHECK … ON VIOLATION DROP ROW leaves it out (each row with the
     /// first check that did), NULL passes, a delete marker breaks none, and a write no row of which breaks one finds nothing.
