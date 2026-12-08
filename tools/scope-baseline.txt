@@ -20,12 +20,13 @@ node history.rs 2
 node hot.rs 1
 node iceberg_rest.rs 1
 node inbox.rs 2
+node jobs.rs 2
 node kafka.rs 1
 node kv/slate.rs 3
 node learned.rs 2
 node log.rs 4
 node matches.rs 4
-node node.rs 14
+node node.rs 12
 node node/kept.rs 1
 node node/run.rs 4
 node once.rs 2
@@ -48,15 +49,14 @@ reads git.rs 1
 reads iceberg.rs 1
 reads iceberg_rest.rs 1
 reads path.rs 1
-reads pg.rs 1
 reads python.rs 1  # (python::ask: a Python function's error, its lines cut, raised in DataFusion's batches, where only the task carries its caller)
-reads returning.rs 2
 reads rerun.rs 1  # (REFRESH MATERIALIZED VIEW: its run is asked with its caller's role, Define on the view, as EXECUTE TASK's tick is in runs.rs)
+reads returning.rs 2
 reads routines.rs 4
 reads runs.rs 1
 reads seq.rs 1
-reads statement.rs 2
 reads server.rs 1
+reads statement.rs 2
 reads txn.rs 1
 reads workspace.rs 1
 reads writer.rs 5

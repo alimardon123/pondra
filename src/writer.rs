@@ -525,6 +525,9 @@ impl Writer {
     /// The table's rules: its columns under SQL's names (ADR-022), for a door's decoding.
     pub fn rules(&self) -> &Arc<crate::rules::Table> { &self.rules }
 
+    /// Does the table reference itself through a FOREIGN KEY (`rules::Table::self_linked`, by the name it has where the rows go)?
+    pub fn self_linked(&self) -> bool { self.rules.self_linked(self.placed().1) }
+
     /// The lake the table is in and its name there: another database's by its own name (an agent's branch's), else this one's.
     fn placed(&self) -> (&crate::store::Lake, &str) {
         match &self.there {

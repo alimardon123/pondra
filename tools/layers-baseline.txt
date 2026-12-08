@@ -158,7 +158,6 @@ serve -> pg_casts  1
 serve -> pg_types  2
 server -> apply  5
 server -> python  9
-server -> served
 server -> sso  3
 server -> tls  12
 server -> udf  4

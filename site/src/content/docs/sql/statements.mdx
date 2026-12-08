@@ -432,6 +432,12 @@ FAIL` its write is refused (`23503`). A key with a `NULL` in it is held; with `M
 all-`NULL` key is, and one with some `NULL`s and some values breaks it. The parent is read as the
 write sees it: a transaction that inserts the parent row and then the child row commits.
 
+A `FOREIGN KEY` of a table to itself (a `boss` that is an `id` of the same table) is checked over all the rows of the
+statement, as Postgres checks a statement's keys after the statement: a parent may come in any of its rows, a bulk
+`INSERT … SELECT` included. A stream that writes in batches on its own, such as a Kafka topic, `/append`, Flight's
+`DoPut`, or a `COPY` past 32 MB outside a transaction (which commits chunk by chunk), checks each batch as its own
+write: there a parent comes in the same batch or before it.
+
 Added to a table with rows, a `FOREIGN KEY` counts the rows already there that break it: with `ON
 VIOLATION FAIL` it is refused (`23503`, with their count) while any does, and otherwise it is added
 and a notice says how many; they stay, and the rows written from then on are counted. While a
