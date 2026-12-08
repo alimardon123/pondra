@@ -24293,6 +24293,14 @@ def extensions():
         checks["an extension's statement asks read-only queries as its caller, on any node: a user's sees the rows its grant leaves, and a write is refused"] = \
             peeked(0) == [{"n": 200_000}] and peeked(2) == [{"n": 200_000}] and peeked(0, peeker) == [{"n": 3}] \
             and "38000" in wrote and "a statement's query reads" in wrote and q("SELECT count(*) AS n FROM notes") == [{"n": 200_000}]
+        # (audit 12-08 L1: its queries run in its caller's session, whose temporary tables they see; one that would change
+        # that session, a setting, is refused as a write is)
+        mine = {**signed, "x-pondra-session": "peek-own"}
+        q("CREATE TEMP TABLE peek_mine AS SELECT 7 AS n", headers=mine)
+        seen = pyarrow.ipc.open_stream(bytes.fromhex(q("PEEK WIDGETS SELECT n FROM peek_mine", headers=mine)[0]["ipc"])).read_all().to_pylist()
+        setting = refused("PEEK WIDGETS SET search_path = nowhere", headers=mine)
+        checks["an extension's statement asks its queries in its caller's session (its temporary table), and refuses one that sets something there (audit 12-08 L1)"] = \
+            seen == [{"n": 7}] and "38000" in setting and "a statement's query reads" in setting
         e = refused("UNINSTALL widgets")
         checks["UNINSTALL is refused while its kinds have objects, naming them (2BP01)"] = "2BP01" in e and "widget w1" in e
         q("DROP WIDGET w1", 2)
