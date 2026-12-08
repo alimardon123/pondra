@@ -2279,7 +2279,7 @@ async fn exchange(lake: &Lake, a: &str, b: &str) -> Result<()> {
         match from {
             Some(mut m) => {
                 m.folder = Some(m.folder(from_name).to_string());
-                m.tiered = mark;
+                m.takes_name(mark);
                 puts.push((table_key(to), json(&m)));
             }
             None => gone.push(table_key(to)), // (the other had no changed rows: none is left under this name)

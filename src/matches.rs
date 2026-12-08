@@ -112,7 +112,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
         false => part.iter().map(|(c, _)| c.clone()).collect(),
     };
     let resume_meta = { let mut entry = TableMeta::with_columns(resume_cols); entry.key = resume_key; entry.tiered = lake.visible(); entry.ids = true; entry };
-    let view_meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.tiered = lake.visible(); entry };
+    let view_meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry };
     let view = View {
         source: source.clone(),
         sql: sql.into(),
