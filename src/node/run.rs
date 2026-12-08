@@ -629,7 +629,7 @@ pub(crate) fn exec_again(guest: bool, carried: &[(&str, String)]) -> ! {
     }
     #[cfg(not(unix))]
     if crate::env::is_set("PONDRA_SUPERVISED") {
-        std::process::exit(75); // (`pondra service`'s supervisor starts it again: one node, as exec keeps it elsewhere)
+        std::process::exit(75); // (`pondra server`'s supervisor starts it again: one node, as exec keeps it elsewhere)
     }
     #[cfg(not(unix))]
     match cmd.spawn() {

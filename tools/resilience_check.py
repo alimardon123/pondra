@@ -486,7 +486,7 @@ def catalog(a):
 
 
 def restart(a):
-    """The leader killed and started again on its address 2 s later, as `pondra service` starts it
+    """The leader killed and started again on its address 2 s later, as `pondra server` starts it
     (Restart=always, RestartSec=2), on a bucket as slow as R2; then again with a temp folder of its
     own, as a container starts again. The process that ended can't still be leading, so the node
     takes the next term as it starts (`cluster::coming_back`). Taking its old term back, it opened

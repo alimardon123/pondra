@@ -645,6 +645,13 @@ print(pondra.connect("https://127.0.0.1:8096", ca="node.pem").sql("SELECT 'from 
 [{'hello': 'from Python'}]
 ```
 
+**A renewed certificate needs no restart** when the nodes trust an authority (`--tls-ca`, below). The
+node looks at the two files when a connection comes, once a second at most. When they change
+(certbot's renewal, a Kubernetes Secret mounted again), it shows the new certificate from then, and its calls to the other
+nodes show it too. A pair whose key isn't the certificate's is refused, the node says so in its log
+once, and it keeps showing the one before. Without an authority, each node trusts the certificate it
+shows, so a new one takes a restart of every node.
+
 The nodes of a cluster share the certificate, and call each other over HTTPS. Give them an
 authority too (`--tls-ca` or `PONDRA_TLS_CA`, a PEM file) and they show their certificates to each
 other: **mutual TLS**. A request made with the nodes' own key is then taken only over a connection
