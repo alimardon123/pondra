@@ -754,13 +754,14 @@ mod tests {
     async fn what_is_built_from_a_number_is_refused_past_1_gb_before_it_is_built() {
         // (1 GB all a call's rows together, as Postgres refuses lpad and repeat past it, 54000: a text pad counts 4 bytes a
         // character; the 2,000 rows of 1 MB each are one call's)
-        // (one part, so the 2,000 rows below are one batch, one call: more parts would split them under the line)
+        // (one part, so the 2,000 rows below are one batch, one call: more parts would split them under the line; a count
+        // that is each row's own, as `g % 1` was folded to one 1 MB value built once)
         let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(1), Arc::new(RuntimeEnv::default()));
         for sql in [
             "SELECT lpad('x', 300000000)",
             "SELECT rpad('x', 5000000000000000000, 'ab')",
             "SELECT repeat('ab', 600000000)",
-            "SELECT max(length(repeat('x', 1000000 + g % 1))) FROM generate_series(1, 2000) AS s(g)",
+            "SELECT max(length(repeat('x', 1000000 + g))) FROM generate_series(1, 2000) AS s(g)",
             "SELECT cardinality(repeat(make_array(1, 2), 100000000))",
             "SELECT cardinality(array_repeat(1, 200000000))",
             "SELECT cardinality(list_resize(make_array(1), 300000000))",
