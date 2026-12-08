@@ -666,7 +666,6 @@ class SparkSession:
         self.catalog = _Catalog(self)
         self.version = "4.0.0 (pondra)"
         self._conf = {}
-        self._refused_conf = set()  # (the keys whose settings were asked for and refused: see functions._dedup_asked)
 
     @property
     def conf(self):
@@ -975,12 +974,12 @@ def _schema(schema):
 
 
 _CONF_DEFAULTS = {"spark.sql.ansi.enabled": "true", "spark.sql.mapKeyDedupPolicy": "EXCEPTION", "spark.sql.session.timeZone": "UTC"}  # (pondra's timestamps are UTC)
-_CONF_ANSWERS = {"spark.sql.ansi.enabled": {"true"}, "spark.sql.mapKeyDedupPolicy": {"exception"}}  # (the values the node's answers keep)
+_CONF_ANSWERS = {"spark.sql.ansi.enabled": {"true"}, "spark.sql.mapKeyDedupPolicy": {"exception", "last_win"}}  # (the values the node's answers keep)
 
 
 class _Conf:
-    """PySpark's RuntimeConfig. A key the node's answers don't follow (ANSI mode, the map key policy) is refused
-    with a value that would change them; the others are kept, for the functions that read them."""
+    """PySpark's RuntimeConfig. A key the node's answers don't follow (ANSI mode off) is refused with a value that would
+    change them; the others are kept, for the functions that read them (the time zone, the map key policy)."""
 
     def __init__(self, spark):
         self._spark = spark
@@ -988,10 +987,8 @@ class _Conf:
     def set(self, key, value):
         value = ("true" if value else "false") if isinstance(value, bool) else str(value)
         if key in _CONF_ANSWERS and value.lower() not in _CONF_ANSWERS[key]:
-            self._spark._refused_conf.add(key)
             raise NotImplementedError(f"spark.conf.set({key}, {value}): the node's answers don't follow this setting, so it is refused; "
                                       "write the answer in spark.sql, or leave the setting as it is")
-        self._spark._refused_conf.discard(key)  # (set back to a value the node follows)
         self._spark._conf[key] = value
 
     def get(self, key, default=None):
@@ -1004,7 +1001,6 @@ class _Conf:
         raise KeyError(f"spark.conf: {key} is not set")
 
     def unset(self, key):
-        self._spark._refused_conf.discard(key)
         self._spark._conf.pop(key, None)
 
 

@@ -353,12 +353,12 @@ pub(crate) fn in_its_language(language: &str, req: &mut crate::routines::Request
 /// every language (`pondra_s_own`). None: Pondra's SQL throughout, or the cluster's own call (`auth::operator`), which is.
 /// A routine's or a task's body is read too (`carried`), and stored as Pondra's SQL: one body of several statements is refused.
 pub(crate) fn in_language(name: &str, sql: &str) -> Result<Option<String>> {
-    in_language_at(name, sql, None)
+    in_language_at(name, sql, &[])
 }
 
-/// `in_language`, in the time zone `zone` where one is given (a language that reads one: Spark's session zone, as
-/// `spark_sql_text('…', zone)` asks for it; 12-04 audit H3).
-pub(crate) fn in_language_at(name: &str, sql: &str, zone: Option<&str>) -> Result<Option<String>> {
+/// `in_language`, in the session's settings where some are given (a language that reads them, `Language::settled`: Spark's
+/// session zone and map key policy, as `spark_sql_text('…', zone, policy)` asks for them; 12-04 audit H3).
+pub(crate) fn in_language_at(name: &str, sql: &str, settings: &[Option<&str>]) -> Result<Option<String>> {
     let languages = crate::languages::get();
     let other = |name: &str| languages.named(name).filter(|l| !std::ptr::eq(*l, &crate::parsed::LANGUAGE));
     let mut language = other(name);
@@ -384,7 +384,7 @@ pub(crate) fn in_language_at(name: &str, sql: &str, zone: Option<&str>) -> Resul
                 continue;
             };
             match carried(one) {
-                Some(parts) => match read_parts(l, one, &parts, zone)? {
+                Some(parts) => match read_parts(l, one, &parts, settings)? {
                     Some(text) => {
                         read = true;
                         out.push(text);
@@ -403,7 +403,7 @@ pub(crate) fn in_language_at(name: &str, sql: &str, zone: Option<&str>) -> Resul
             continue;
         };
         read = true;
-        out.push(match parse(l, one, zone) {
+        out.push(match parse(l, one, settings) {
             Ok(stmts) => crate::text::text_kept(stmts),
             Err(e) if e.downcast_ref::<datafusion::sql::sqlparser::parser::ParserError>().is_some() => return Err(crate::codes::coded("42601", format!("{e:#}"))),
             Err(e) => return Err(e),
@@ -450,30 +450,30 @@ fn carried(one: &str) -> Option<Vec<Carried>> {
     Some(VALUE.find(s).map_or(vec![], |m| part(after(m), end, true)))
 }
 
-/// Text in language `l` as Pondra's statements: in `zone` where one is given and `l` reads one.
-fn parse(l: &crate::languages::Language, text: &str, zone: Option<&str>) -> Result<Vec<datafusion::sql::sqlparser::ast::Statement>> {
-    match zone.zip(l.zoned) {
-        Some((z, zoned)) => zoned(text, z),
-        None => (l.parse)(text),
+/// Text in language `l` as Pondra's statements: in the session's `settings` where some are given and `l` reads them.
+fn parse(l: &crate::languages::Language, text: &str, settings: &[Option<&str>]) -> Result<Vec<datafusion::sql::sqlparser::ast::Statement>> {
+    match l.settled {
+        Some(settled) if settings.iter().any(Option::is_some) => settled(text, settings),
+        _ => (l.parse)(text),
     }
 }
 
 /// One of Pondra's own statements, with the parts it carries (`carried`) read in `l` and spliced in place, last part first
 /// so the places before it stay put. None when nothing changed. A body of several statements is refused (0A000): it
 /// isn't read statement by statement.
-fn read_parts(l: &crate::languages::Language, one: &str, parts: &[Carried], zone: Option<&str>) -> Result<Option<String>> {
+fn read_parts(l: &crate::languages::Language, one: &str, parts: &[Carried], settings: &[Option<&str>]) -> Result<Option<String>> {
     let mut text = one.to_string();
     let mut changed = false;
     for part in parts.iter().rev() {
         let raw = &one[part.span.clone()];
         let inner = if part.quoted { raw.replace("''", "'") } else { raw.to_string() };
         let read = if part.expression {
-            read_carried(l, &inner, zone)?
+            read_carried(l, &inner, settings)?
         } else {
             if crate::script::is(&inner) || crate::routines::split(&inner).len() > 1 {
                 return Err(crate::codes::coded("0A000", format!("{a}: a body of several statements (BEGIN … END, IF, a loop) isn't read as {a}: write it in Pondra's SQL (SET language = 'pondra')", a = l.about)));
             }
-            in_language_at(l.name, &inner, zone)?.unwrap_or_else(|| inner.clone())
+            in_language_at(l.name, &inner, settings)?.unwrap_or_else(|| inner.clone())
         };
         let read = if part.quoted { read.replace('\'', "''") } else { read };
         if read != raw {
@@ -485,13 +485,13 @@ fn read_parts(l: &crate::languages::Language, one: &str, parts: &[Carried], zone
 }
 
 /// A value (`carried`, an expression) read with `l`'s parse, printed as Pondra's SQL: the one item of `SELECT value`.
-fn read_carried(l: &crate::languages::Language, text: &str, zone: Option<&str>) -> Result<String> {
+fn read_carried(l: &crate::languages::Language, text: &str, settings: &[Option<&str>]) -> Result<String> {
     use datafusion::sql::sqlparser::ast::{SelectItem, SetExpr, Statement};
     let refused = |e: anyhow::Error| match e.downcast_ref::<datafusion::sql::sqlparser::parser::ParserError>() {
         Some(_) => crate::codes::coded("42601", format!("{e:#}")),
         None => e,
     };
-    let stmts = parse(l, &format!("SELECT {text}"), zone).map_err(refused)?;
+    let stmts = parse(l, &format!("SELECT {text}"), settings).map_err(refused)?;
     let item = match &stmts[..] {
         [Statement::Query(q)] => match q.body.as_ref() {
             SetExpr::Select(s) if s.projection.len() == 1 => match &s.projection[0] {
