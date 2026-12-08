@@ -72,21 +72,7 @@ pub fn router(app: App) -> Router {
 /// `DELETE /functions/<name>` takes it away; `GET /functions` lists them. The name is a plain word, as an extension's
 /// function's (`text::plain`).
 async fn create_function(State(app): State<App>, Path(name): Path<String>, body: Bytes) -> Result<Json<Value>, E> {
-    if let Some(says) = crate::kept::function_named(&name) {
-        return Err(E(crate::codes::coded("0A000", says))); // (a name kept free for 1.1, as SQL refuses it: `kept.rs`)
-    }
-    // (one word, as an extension's function: `s.caption(x)` is a dot call, `caption(s, x)`, so a dotted name would never be
-    // called; 12-06 audit L13)
-    if !crate::text::plain(&name) {
-        return Err(E(crate::codes::coded("42602", format!("{name}: a function's name is lower-case letters, digits and _"))));
-    }
-    let udf: crate::udf::Udf = serde_json::from_slice(&body).map_err(|e| E(anyhow::anyhow!("{e}: {{\"flight\": \"http://host:port\", \"args\": [\"Binary\"], \"returns\": \"Utf8\"}}")))?;
-    for t in udf.args.iter().chain([&udf.returns]) {
-        crate::answer::dtype(t)?;
-    }
-    app.lake.cat.commit(vec![(crate::udf::key(&name), serde_json::to_vec(&udf)?)], &[]).await?;
-    crate::udf::forget(&app.lake);
-    Ok(Json(j!({"function": name})))
+    Ok(Json(crate::udf::define(&app.lake, &name, &body).await?))
 }
 
 async fn drop_function(State(app): State<App>, Path(name): Path<String>) -> Result<Json<Value>, E> {
@@ -102,22 +88,12 @@ async fn drop_function(State(app): State<App>, Path(name): Path<String>) -> Resu
 /// (`files::keep`, ADR-035 §8).
 async fn put_file(State(app): State<App>, Path(path): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap, body: Bytes) -> Result<Response, E> {
     let if_match = headers.get("if-match").and_then(|v| v.to_str().ok());
-    Ok(filed(crate::files::put(&app.lake, &path, if_match, body, &file_changer(who)?).await?))
-}
-
-/// Whoever changes the lake's files here (`PUT`, `POST ?restore`, `DELETE`), if it may: a write to the lake where no
-/// table is named (`rights::Action::Write`), refused as every write is at every door, to a READ ONLY role and to one
-/// whose writes go to its branch (WRITES TO BRANCH), since the files are the main database's (12-05 audit H1). The
-/// page's door runs as the lake's owner (`page::lake_principal`), whom it never refuses.
-fn file_changer(who: Option<axum::Extension<crate::auth::Principal>>) -> Result<crate::auth::Principal, E> {
-    let by = signed_of(who);
-    crate::writer::may_change_files(&by)?;
-    Ok(by)
+    Ok(filed(crate::writer::put_file(&app.lake, &path, if_match, body, &signed_of(who)).await?))
 }
 
 /// A `Filed` as the node's HTTP answer: its status, its content type and, when it is the file's bytes, its version as
 /// `etag` (quoted) with `cache-control: no-store`.
-fn filed(f: crate::lake_files::Filed) -> Response {
+fn filed(f: crate::objects::Filed) -> Response {
     let status = StatusCode::from_u16(f.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     match f.etag {
         Some(version) => {
@@ -131,17 +107,17 @@ fn filed(f: crate::lake_files::Filed) -> Response {
 /// `GET /files/<path>`: that object's bytes, its version (`etag`, for `If-Match`) and a content
 /// type by its name. `?versions`: the versions it keeps, newest first; `?version=<id>`: one's bytes.
 async fn get_file(State(app): State<App>, Path(path): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Response, E> {
-    Ok(filed(crate::files::get(&app.lake, &path, &q).await?))
+    Ok(filed(crate::objects::file(&app.lake, &path, &q).await?))
 }
 
 /// `POST /files/<path>?restore=<id>`: that version made the file again (itself kept as the newest).
 async fn restore_file(State(app): State<App>, Path(path): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>, Query(q): Query<HashMap<String, String>>) -> Result<Response, E> {
-    Ok(filed(crate::files::restore(&app.lake, &path, &q, &file_changer(who)?).await?))
+    Ok(filed(crate::writer::restore_file(&app.lake, &path, &q, &signed_of(who)).await?))
 }
 
 /// `DELETE /files/<path>`: that object gone (a writer's, as `PUT`); its versions stay. A path no file is at: 404.
 async fn delete_file(State(app): State<App>, Path(path): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>) -> Result<Response, E> {
-    Ok(filed(crate::files::remove(&app.lake, &path, &file_changer(who)?.name).await?))
+    Ok(filed(crate::writer::remove_file(&app.lake, &path, &signed_of(who)).await?))
 }
 
 /// `GET /sessions/{id}/python`: the variables a session's Python holds, as the console's panel
