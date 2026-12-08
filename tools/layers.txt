@@ -182,6 +182,8 @@ list_reduce engine
 late_rows engine
 layout engine
 learned engine
+lineage engine
+usage engine
 lifted engine
 type_names engine
 literals engine
