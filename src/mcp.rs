@@ -7,7 +7,8 @@
 //! back share one session, so a `write` of `BEGIN` is a transaction the next calls are in, until
 //! `COMMIT`, `ROLLBACK`, or `DELETE /mcp` with the id (`txn.rs`, `temp.rs`).
 use crate::statement::App;
-use crate::store::{Lake, TableMeta};
+use crate::objects::TableMeta;
+use crate::store::Lake;
 use anyhow::Result;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -341,18 +342,18 @@ fn lakes(app: &App) -> Vec<(String, Arc<Lake>)> {
 fn sql_type(m: &TableMeta, column: &str, t: &str) -> String { m.col(column).map_or_else(|| crate::objects::sql_type(t), crate::types::shown) }
 
 /// The tables and views `scope` may read, here and in the attached lakes (`list_tables`): the catalog's one listing
-/// (`ddl::listed_for`), which keeps to what it may read, and of a table granted in part to the columns granted.
+/// (`objects::listed_for`), which keeps to what it may read, and of a table granted in part to the columns granted.
 async fn list(app: &App, scope: &crate::auth::Scope) -> Result<Value> {
-    let here = crate::ddl::lake_name(&app.lake);
+    let here = crate::objects::lake_name(&app.lake);
     let (mut tables, mut schemas) = (vec![], std::collections::HashSet::new());
-    for o in crate::ddl::listed_for(&app.lake, scope).await? {
+    for o in crate::objects::listed_for(&app.lake, scope).await? {
         if o.lake == here {
             schemas.insert(o.schema.clone());
         }
         let table = o.named(&here);
         // (a column with what it means, `about.rs`: its label, synonyms, format, unit and instructions beside its name, and
         // its tags under `tags` (`store::TAGS`) as they are kept, each with its value or null: given on purpose, S1-5b)
-        let meant = |mut column: Value, about: Option<&crate::store::About>| {
+        let meant = |mut column: Value, about: Option<&crate::objects::About>| {
             about.into_iter().flatten().for_each(|(k, v)| column[k] = v.clone());
             column
         };
@@ -373,11 +374,10 @@ async fn list(app: &App, scope: &crate::auth::Scope) -> Result<Value> {
     }
     // (what the schemas of the tables listed mean: their instructions are an agent's to read before it asks)
     let mut meant_schemas = vec![];
-    for (k, s) in app.lake.cat.scan::<crate::ddl::Schema>("ns/", "ns0").await? {
-        let name = &k["ns/".len()..];
-        if !s.about.is_empty() && schemas.contains(name) {
+    for (name, about) in crate::objects::schemas_about(&app.lake).await? {
+        if schemas.contains(&name) {
             let mut said = json!({"schema": name});
-            s.about.into_iter().for_each(|(k, v)| said[k] = v);
+            about.into_iter().for_each(|(k, v)| said[k] = v);
             meant_schemas.push(said);
         }
     }

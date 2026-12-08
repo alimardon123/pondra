@@ -1038,7 +1038,7 @@ impl FlightSqlService for Sql {
     async fn do_get_catalogs(&self, q: CommandGetCatalogs, req: Request<Ticket>) -> Result<Response<Out<FlightData>>, Status> {
         allowed(&self.0, &req, Role::Read)?;
         let (mut b, w) = (q.into_builder(), worded(&req));
-        b.append(crate::ddl::lake_name(&self.0.lake));
+        b.append(crate::objects::lake_name(&self.0.lake));
         Ok(Response::new(send(w, b.schema(), vec![b.build().map_err(w.err())?])))
     }
 
@@ -1049,8 +1049,8 @@ impl FlightSqlService for Sql {
     async fn do_get_schemas(&self, q: CommandGetDbSchemas, req: Request<Ticket>) -> Result<Response<Out<FlightData>>, Status> {
         allowed(&self.0, &req, Role::Read)?;
         let (mut b, w) = (q.into_builder(), worded(&req));
-        for schema in crate::ddl::schemas(&self.0.lake).await.map_err(w.err())? {
-            b.append(crate::ddl::lake_name(&self.0.lake), schema);
+        for schema in crate::objects::schema_names(&self.0.lake).await.map_err(w.err())? {
+            b.append(crate::objects::lake_name(&self.0.lake), schema);
         }
         Ok(Response::new(send(w, b.schema(), vec![b.build().map_err(w.err())?])))
     }
@@ -1074,8 +1074,8 @@ impl FlightSqlService for Sql {
         let (mut b, lake, scope) = (q.into_builder(), &self.0.lake, caller(&req).scope);
         let w = Worded::of(&scope);
         // (the catalog's one listing: the tables and views it may read, and of one granted in part those columns, S27)
-        let here = crate::ddl::lake_name(lake);
-        for o in crate::ddl::listed_for(lake, &scope).await.map_err(w.err())?.into_iter().filter(|o| o.lake == here) {
+        let here = crate::objects::lake_name(lake);
+        for o in crate::objects::listed_for(lake, &scope).await.map_err(w.err())?.into_iter().filter(|o| o.lake == here) {
             match o.meta.is_some() {
                 true => {
                     let columns = crate::answer::schema(&o.columns()).map_err(w.err())?; // (SQL's order)
@@ -1126,8 +1126,8 @@ impl FlightService for Door {
             let (w, mut infos) = (Worded::of(&who.scope), vec![]);
             // (each a flight of `SELECT *`: listed for a table it may read every column and row of (`Listed::whole`), as its
             // ticket would be refused naming none for one granted in part, and its info would be: 11-08 audit M6)
-            let here = crate::ddl::lake_name(&app.lake);
-            for o in crate::ddl::listed_for(&app.lake, &who.scope).await.map_err(w.err())?.into_iter().filter(|o| o.lake == here && o.meta.is_some() && o.whole) {
+            let here = crate::objects::lake_name(&app.lake);
+            for o in crate::objects::listed_for(&app.lake, &who.scope).await.map_err(w.err())?.into_iter().filter(|o| o.lake == here && o.meta.is_some() && o.whole) {
                 let table = o.named(&here);
                 // (the schema its ticket streams, planned as DoGet runs it: a table's strings are Utf8View, not the table's Utf8)
                 let sql = format!("SELECT * FROM {}", crate::write::sql_name(&table));

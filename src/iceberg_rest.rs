@@ -70,7 +70,7 @@ fn missing(what: &str, kind: &str) -> (axum::http::StatusCode, axum::Json<Value>
 
 /// Every namespace: its parts, its lake, and the schema in it.
 async fn spaces(app: &crate::statement::App) -> Vec<(Vec<String>, std::sync::Arc<Lake>, String)> {
-    use crate::ddl::schemas;
+    use crate::objects::schema_names as schemas;
     use crate::text::PUBLIC;
     let attached = app.lake.attached.read().unwrap().clone();
     let mut out = vec![];
@@ -161,7 +161,7 @@ async fn tables(axum::extract::State(app): axum::extract::State<crate::statement
     let (parts, lake, schema) = space(&app, &ns, &who.scope).await?;
     let published = lake.cat.scan::<Published>("i/", "i0").await.unwrap_or_default();
     let catalog = if std::sync::Arc::ptr_eq(&lake, &app.lake) { crate::naming::lake_name(&app.lake) } else { parts[0].clone() };
-    let listed = crate::ddl::listed_for(&app.lake, &who.scope).await.map_err(|e| refused(500, "ServiceFailureException", crate::ext::said(&e)))?;
+    let listed = crate::objects::listed_for(&app.lake, &who.scope).await.map_err(|e| refused(500, "ServiceFailureException", crate::ext::said(&e)))?;
     let shown: std::collections::HashSet<&str> = listed.iter().filter(|o| o.lake == catalog && o.schema == schema).map(|o| o.name.as_str()).collect();
     let served = served_in(&lake, &schema, &shown).await;
     let names: std::collections::BTreeSet<String> = published.iter().filter(|(_, p)| p.version > 0).map(|(k, _)| crate::text::split(&k[2..]))

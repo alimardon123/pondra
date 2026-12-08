@@ -260,6 +260,12 @@ pub async fn schemas(lake: &Lake) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// What each schema made here means (`ALTER SCHEMA s SET (instructions = …)`, `about.rs`), by its name: the schemas that
+/// say nothing are left out (public says nothing).
+pub async fn schemas_about(lake: &Lake) -> Result<Vec<(String, crate::store::About)>> {
+    Ok(lake.cat.scan::<Schema>("ns/", "ns0").await?.into_iter().filter(|(_, s)| !s.about.is_empty()).map(|(k, s)| (k[3..].to_string(), s.about)).collect())
+}
+
 pub async fn has_schema(lake: &Lake, s: &str) -> Result<bool> {
     Ok(s == PUBLIC || lake.cat.get::<Schema>(&schema_key(s)).await?.is_some())
 }

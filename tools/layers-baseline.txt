@@ -67,7 +67,6 @@ fetch -> wasm32  15
 files -> auth  4
 files -> ext  1
 find -> measures  1
-flight -> ddl
 flight -> log
 flight -> oom
 flight -> pages
@@ -156,7 +155,6 @@ machine -> wasm32  2
 manifest -> branch  4
 manifest -> crypto  1
 manifest -> sys  1
-mcp -> ddl
 mcp -> expander
 mcp -> find
 mcp -> pages
@@ -172,7 +170,7 @@ node -> wasm32  1
 objects -> authored  2
 objects -> branch  2
 objects -> constraints  1
-objects -> ddl  17
+objects -> ddl  15
 objects -> engine  1
 objects -> expander  2
 objects -> ext  2
