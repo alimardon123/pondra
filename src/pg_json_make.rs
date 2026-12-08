@@ -777,7 +777,7 @@ fn as_jsonb(texts: ArrayRef) -> Result<ArrayRef> {
 }
 
 /// `jsonb_text`, or None where `json` isn't JSON (or nests past `MAX_DEPTH`): what a look at a statement's strings asks
-/// (`text::names_a_type`), which makes no error to drop.
+/// (`pg_casts::names_a_type`), which makes no error to drop.
 pub(crate) fn jsonb_text_if(json: &str) -> Option<String> {
     depth_check(json).ok()?;
     let mut out = String::new();

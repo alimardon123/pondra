@@ -1284,7 +1284,7 @@ pub async fn kept(lake: &Lake) -> &'static str {
     }
 }
 
-/// The key nodes call each other with when no admin token is set (`cluster::http`).
+/// The key nodes call each other with when no admin token is set (`dial::http`).
 pub async fn node_key(lake: &Lake) -> Result<String> { Ok(keys(lake).await?.node) }
 
 /// The nodes' key in hand before this node calls its leader for a caller (`write::on_node_as`): a

@@ -35,7 +35,7 @@ use datafusion::common::{Column, DFSchema, ScalarValue, TableReference};
 use datafusion::logical_expr::{Aggregate, Expr, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, Volatility};
 use datafusion::prelude::{cast, ident, lit, DataFrame, SessionContext};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use crate::clock::Instant;
 use std::time::Duration;
@@ -900,11 +900,7 @@ pub(crate) async fn read_through(lake: &Lake, sql: &str) -> Result<Option<ReadTh
 /// windows were still being emitted, and its answer then came four seconds after it.
 #[derive(Default)]
 struct Pace {
-    of: String, // (the run's view: its rerun's id, so a view made again starts afresh)
-    running: bool,
     started: Option<Instant>,
-    took: Duration,
-    failed: crate::views::Failures,
     /// When a timed view last ran whatever changed.
     timed: Option<Instant>,
     /// The commit its last run that worked was as of, whether that run came early (its tables still
@@ -930,7 +926,7 @@ const STILL: Duration = Duration::from_secs(1);
 /// while no view runs again).
 #[derive(Default)]
 pub struct Kept {
-    pace: Mutex<BTreeMap<String, Pace>>, // (by view)
+    pace: crate::jobs::Turns<Pace>, // (by view)
     changed: Mutex<Option<(u64, HashMap<String, (u64, u64)>)>>,
 }
 
@@ -946,8 +942,7 @@ impl crate::lake_state::LakeState for Kept {
 /// A view's turn to run, given back when the run ends (or panics). `due`: a timed view's time to
 /// run though nothing it reads here changed.
 struct Turn {
-    kept: Arc<Kept>,
-    view: String,
+    job: crate::jobs::Turn<Pace>,
     due: bool,
     waited: std::sync::atomic::AtomicU64, // µs: the run's waits (`waiting`), left out of what it took
     upto: std::sync::atomic::AtomicU64, // the commit the run is as of
@@ -957,11 +952,12 @@ struct Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        if let Some(p) = self.kept.pace.lock().unwrap().get_mut(&self.view) {
-            let waited = Duration::from_micros(self.waited.load(std::sync::atomic::Ordering::Relaxed));
-            (p.running, p.took) = (false, p.started.map_or(Duration::ZERO, |s| s.elapsed().saturating_sub(waited)));
-            p.ended = crate::log::now_ms();
-        }
+        let waited = Duration::from_micros(self.waited.load(std::sync::atomic::Ordering::Relaxed));
+        self.job.end(|runs| {
+            // (what it took, its waits left out; no failure noted: a panic's REFRESHes hear it stopped)
+            runs.took = runs.own.started.map_or(Duration::ZERO, |s| s.elapsed().saturating_sub(waited));
+            runs.own.ended = crate::log::now_ms();
+        });
     }
 }
 
@@ -976,15 +972,16 @@ pub(crate) async fn waiting<T>(waited: &std::sync::atomic::AtomicU64, f: impl st
 impl Turn {
     /// How the run went: an error is logged when it is new, not at every try.
     fn ended(&self, r: &Result<()>) {
-        let mut pace = self.kept.pace.lock().unwrap();
-        let Some(p) = pace.get_mut(&self.view) else { return };
-        p.failed.note(&format!("materialized view {}", self.view), r.as_ref().err().map(|e| format!("{e:#}")));
-        if r.is_ok() {
-            p.upto = p.upto.max(self.upto.load(std::sync::atomic::Ordering::Relaxed));
-        }
-        for asked in std::mem::take(&mut *self.asked.lock().unwrap()) {
-            let _ = asked.send(r.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
-        }
+        let what = format!("materialized view {}", self.job.job());
+        self.job.with(|runs| {
+            runs.failed.note(&what, r.as_ref().err().map(|e| format!("{e:#}")));
+            if r.is_ok() {
+                runs.own.upto = runs.own.upto.max(self.upto.load(std::sync::atomic::Ordering::Relaxed));
+            }
+            for asked in std::mem::take(&mut *self.asked.lock().unwrap()) {
+                let _ = asked.send(r.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
+            }
+        });
     }
 }
 
@@ -993,58 +990,51 @@ impl Turn {
 /// such a view has never run, so it runs now, filling it as CREATE waits for (`ddl::filled`), with every tick up to now.
 fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>, tick: Option<u64>, first: bool) -> Option<Turn> {
     let kept = lake.state::<Kept>().ok()?;
-    let mut pace = kept.pace.lock().unwrap();
-    let p = pace.entry(view.to_string()).or_default();
-    if p.of != r.id {
-        if p.running {
-            return None; // (the old view's run is still going: the new one waits for it to end)
+    let (mut due, mut took, mut asks) = (false, Duration::ZERO, Vec::new());
+    let job = kept.pace.take(view, &r.id, |p| Pace { asked: std::mem::take(&mut p.asked), ..Default::default() }, |runs| {
+        let p = &mut runs.own;
+        let least = Duration::from_secs(r.lag_secs.unwrap_or(0)).max(runs.failed.backoff());
+        let spaced = if r.full.is_some() { runs.took * 10 } else { runs.took * 2 }; // (from its start; a full run reads everything)
+        let since = p.started.map(|s| s.elapsed());
+        let paced = since.is_none_or(|s| s >= spaced.max(least));
+        let overtaken = |ms: u64| !p.early || ms <= p.ended; // (after an early run, a change made while it ran)
+        let still = changed.is_some_and(|(n, ms)| n > p.upto && crate::log::now_ms().saturating_sub(ms) >= STILL.as_millis() as u64 && overtaken(ms));
+        p.asked.retain(|a| !a.is_closed()); // (a REFRESH that stopped waiting asks nothing)
+        let asked = !p.asked.is_empty(); // (REFRESH: now, past its lag, its pace and its schedule)
+        let ticked = tick.filter(|&t| t > p.tick); // (a tick, or a run of the graph it follows, it hasn't moved for)
+        let moves = match r.moves.is_empty() {
+            _ if r.suspended => asked, // (held still: only a REFRESH runs it)
+            true => asked || paced || still && since.is_none_or(|s| s >= (runs.took * 2).max(least)),
+            false => asked || ticked.is_some() || first, // (then only: never as its tables change)
+        };
+        if !moves {
+            return false;
         }
-        *p = Pace { of: r.id.clone(), asked: std::mem::take(&mut p.asked), ..Default::default() };
-    }
-    let least = Duration::from_secs(r.lag_secs.unwrap_or(0)).max(p.failed.backoff());
-    let spaced = if r.full.is_some() { p.took * 10 } else { p.took * 2 }; // (from its start; a full run reads everything)
-    let since = p.started.map(|s| s.elapsed());
-    let paced = since.is_none_or(|s| s >= spaced.max(least));
-    let overtaken = |ms: u64| !p.early || ms <= p.ended; // (after an early run, a change made while it ran)
-    let still = changed.is_some_and(|(n, ms)| n > p.upto && crate::log::now_ms().saturating_sub(ms) >= STILL.as_millis() as u64 && overtaken(ms));
-    p.asked.retain(|a| !a.is_closed()); // (a REFRESH that stopped waiting asks nothing)
-    let asked = !p.asked.is_empty(); // (REFRESH: now, past its lag, its pace and its schedule)
-    let ticked = tick.filter(|&t| t > p.tick); // (a tick, or a run of the graph it follows, it hasn't moved for)
-    let moves = match r.moves.is_empty() {
-        _ if r.suspended => asked, // (held still: only a REFRESH runs it)
-        true => asked || paced || still && since.is_none_or(|s| s >= (p.took * 2).max(least)),
-        false => asked || ticked.is_some() || first, // (then only: never as its tables change)
-    };
-    if p.running || !moves {
-        return None;
-    }
-    p.early = !paced;
-    p.tick = match first {
-        true => tick.map_or(p.tick, |t| t.max(p.tick)), // (its first run reads every tick's rows there are now)
-        false => ticked.unwrap_or(p.tick),
-    };
-    let every = r.lag_secs.map_or(TIMED, Duration::from_secs);
-    let timely = match r.moves.is_empty() {
-        true => p.timed.is_none_or(|t| t.elapsed() >= every),
-        false => ticked.is_some(),
-    };
-    let due = r.full.as_ref().is_some_and(|f| f.timed) && (asked || timely);
-    (p.running, p.started) = (true, Some(Instant::now()));
-    if due {
-        p.timed = p.started;
-    }
-    let took = p.took;
-    let asked = Mutex::new(std::mem::take(&mut p.asked));
-    drop(pace);
-    Some(Turn { kept, view: view.to_string(), due, waited: Default::default(), upto: Default::default(), took, asked })
+        p.early = !paced;
+        p.tick = match first {
+            true => tick.map_or(p.tick, |t| t.max(p.tick)), // (its first run reads every tick's rows there are now)
+            false => ticked.unwrap_or(p.tick),
+        };
+        let every = r.lag_secs.map_or(TIMED, Duration::from_secs);
+        let timely = match r.moves.is_empty() {
+            true => p.timed.is_none_or(|t| t.elapsed() >= every),
+            false => ticked.is_some(),
+        };
+        due = r.full.as_ref().is_some_and(|f| f.timed) && (asked || timely);
+        p.started = Some(Instant::now());
+        if due {
+            p.timed = p.started;
+        }
+        (took, asks) = (runs.took, std::mem::take(&mut p.asked));
+        true
+    })?;
+    Some(Turn { job, due, waited: Default::default(), upto: Default::default(), took, asked: Mutex::new(asks) })
 }
 
 /// Why a view's runs keep failing on this node (two in a row), if they do: making it says so
 /// instead of waiting for a first run that won't come. `of`: the view's `identity`.
 pub fn failing(lake: &Lake, view: &str, of: &str) -> Option<String> {
-    let kept = lake.state::<Kept>().ok()?;
-    let pace = kept.pace.lock().unwrap();
-    pace.get(view).filter(|p| p.of == of).and_then(|p| p.failed.failing())
+    lake.state::<Kept>().ok()?.pace.failing(view, of)
 }
 
 /// Leader: start a run of every view that runs its query again whose turn it is, each in a task of
@@ -1058,7 +1048,7 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
     {
         // (a dropped view's pace goes too, before the early return below)
         let names: std::collections::HashSet<&str> = views.iter().map(|(name, _)| name.as_str()).collect();
-        kept.pace.lock().unwrap_or_else(|e| e.into_inner()).retain(|view, _| names.contains(view.as_str()));
+        kept.pace.retain(|view| names.contains(view));
     }
     if views.is_empty() {
         *kept.changed.lock().unwrap() = None;
@@ -1159,7 +1149,7 @@ pub async fn refresh_here(lake: &Lake, name: &str) -> Result<serde_json::Value> 
         return Ok(serde_json::json!({"view": name}));
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
-    lake.state::<Kept>()?.pace.lock().unwrap().entry(name.clone()).or_default().asked.push(tx);
+    lake.state::<Kept>()?.pace.with_new(&name, |runs| runs.own.asked.push(tx));
     match rx.await {
         Ok(Ok(())) => Ok(serde_json::json!({"view": name})),
         Ok(Err(why)) => bail!("REFRESH MATERIALIZED VIEW {name}: its run failed: {why}"),
@@ -1171,7 +1161,7 @@ pub async fn refresh_here(lake: &Lake, name: &str) -> Result<serde_json::Value> 
 /// here (made, or led here since), after the commit its last run was as of, so a tick that fell as the leader changed
 /// is run late rather than lost.
 async fn cron_tick(lake: &Lake, view: &str, cron: &str) -> Result<Option<u64>> {
-    let seen = lake.state::<Kept>()?.pace.lock().unwrap().get(view).map_or(0, |p| p.tick);
+    let seen = lake.state::<Kept>()?.pace.with(view, |runs| runs.own.tick).unwrap_or(0);
     let since = match seen {
         0 => match lake.cat.get::<u64>(&producer_key(&producer(view))).await? {
             Some(d) => lake.cat.segments(&seg_key(d), &seg_key(d + 1)).await?.first().map_or(0, |(_, s)| s.ts_ms),
@@ -1187,7 +1177,7 @@ async fn cron_tick(lake: &Lake, view: &str, cron: &str) -> Result<Option<u64>> {
 /// than: it moved for that run already. `runs::Tick` keeps no end time, so the run's start (`at`) is compared.
 async fn after_tick(lake: &Lake, view: &str, after: &[String]) -> Result<Option<u64>> {
     let Some(at) = crate::runs::ended_well(lake, after).await? else { return Ok(None) };
-    let seen = lake.state::<Kept>()?.pace.lock().unwrap().get(view).map_or(0, |p| p.tick);
+    let seen = lake.state::<Kept>()?.pace.with(view, |runs| runs.own.tick).unwrap_or(0);
     if seen == 0 {
         if let Some(d) = lake.cat.get::<u64>(&producer_key(&producer(view))).await? {
             let committed = lake.cat.segments(&seg_key(d), &seg_key(d + 1)).await?.first().map_or(0, |(_, s)| s.ts_ms);
@@ -2452,7 +2442,7 @@ mod tests {
         assert!(turn(&lake, "v", &b, None, None, false).is_none(), "while a's run is going, b's waits for it to end");
         t.ended(&Err(anyhow::anyhow!("boom")));
         drop(t);
-        lake.state::<Kept>()?.pace.lock().unwrap().get_mut("v").expect("a's pace").started = None; // (past a's pace)
+        lake.state::<Kept>()?.pace.with("v", |runs| runs.own.started = None).expect("a's pace"); // (past a's pace)
         let t = turn(&lake, "v", &a, None, None, false).expect("a's next turn");
         t.ended(&Err(anyhow::anyhow!("boom")));
         drop(t);
@@ -2460,6 +2450,7 @@ mod tests {
         let t = turn(&lake, "v", &b, None, None, false).expect("b's first turn, with none of a's backoff");
         assert_eq!(failing(&lake, "v", "a"), None, "a is gone: its failures went with it");
         drop(t);
+        assert_eq!(lake.state::<Kept>()?.pace.with("v", |runs| (runs.running, runs.failed.failures)), Some((false, 0)), "dropped unfinished: freed, and no failure noted");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

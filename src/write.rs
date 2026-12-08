@@ -2905,7 +2905,7 @@ fn stage_job(job: &str) -> String {
 
 /// A joined page's query INSERT, staged: its query's rows are written as Parquet files in the page's own `stage/<slug>/<job>/`,
 /// named `c0…cn` by position and with no default, rule or cast (the node runs those, as it runs any INSERT's), and then its node
-/// writes them into the table: `POST /insert/{table}?job=…&staged=1` with the columns (`server::insert_staged`). The answer is the
+/// writes them into the table: `POST /insert/{table}?job=…&staged=1` with the columns (`writer::insert_staged`). The answer is the
 /// node's. A refusal keeps its SQLSTATE: the node's own for the rows, and 28000 or 42501 for the sign-in and the staged files.
 async fn stage_insert(app: &crate::app::App, table: &str, names: &[String], query: &str, job: &str, files: bool, scope: &crate::rights::Scope) -> Result<Value> {
     let lake = &app.lake;
@@ -2956,7 +2956,7 @@ async fn stage_insert(app: &crate::app::App, table: &str, names: &[String], quer
     };
     let call = crate::calls::Call::json(format!("/insert/{}?job={stage}&staged=1", percent_encoding::utf8_percent_encode(table, percent_encoding::NON_ALPHANUMERIC)), &j!({"columns": names, "files": files, "placed": placed}))?;
     // (the page's own dial, with its own sign-in: a node's carries the nodes' key)
-    let reply = crate::calls::Dial::call(&crate::dial::Joined { node: joined.node(), auth: joined.auth() }, &app.lake.node, joined.node(), call).await?;
+    let reply = crate::calls::joined(joined.node(), joined.auth()).call(&app.lake.node, joined.node(), call).await?;
     if reply.ok() {
         return reply.json().await;
     }
@@ -2995,7 +2995,7 @@ async fn stage_stream(lake: &Lake, dir: &str, schema: SchemaRef, mut rows: dataf
     Ok(())
 }
 
-/// The most files one staged INSERT takes (`stage_put`), and the most its node believes a page staged (`server::insert_staged`).
+/// The most files one staged INSERT takes (`stage_put`), and the most its node believes a page staged (`writer::insert_staged`).
 pub(crate) const STAGED_FILES_MOST: u64 = 1_000_000;
 
 /// One staged file, finished, put as the next `<n>.parquet` of `dir`: a create, so a file that is there is an earlier try's and is
@@ -3013,7 +3013,7 @@ async fn stage_put(lake: &Lake, dir: &str, w: Box<dyn TableWriter>, next: &std::
     let create = || object_store::PutOptions { mode: object_store::PutMode::Create, ..Default::default() };
     for _ in 1..STAGE_TRIES {
         match lake.store.put_opts(&at, bytes.clone().into(), create()).await {
-            Err(object_store::Error::Generic { source, .. }) if source.downcast_ref::<crate::store_wire::Busy>().is_some() => {
+            Err(object_store::Error::Generic { source, .. }) if source.downcast_ref::<crate::calls::Busy>().is_some() => {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await; // (the node's busy answer asks for a second: `served::busy`)
             }
             done => return done.map(|_| ()).map_err(|e| staged_refusal(e.into())),

@@ -5,7 +5,7 @@
 //!
 //! - **Plain connections** are then taken only from this machine (loopback), unless
 //!   `PONDRA_TLS=optional`: a password or a token never crosses a network in the clear.
-//! - **Nodes call each other over HTTPS** (`url`, `cluster::http`), trusting `PONDRA_TLS_CA` (or,
+//! - **Nodes call each other over HTTPS** (`url`, `dial::http`), trusting `PONDRA_TLS_CA` (or,
 //!   without one, the node's own certificate: every node of a lake has the same) beside the
 //!   system's authorities.
 //! - **Mutual TLS between nodes**: with `PONDRA_TLS_CA`, a node shows its certificate when it calls
@@ -76,7 +76,7 @@ fn stamps(files: &(String, String)) -> Option<Stamp> {
 const LOOK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The certificate shown now: made for the doors, its PEM files for the calls out, and how many times it changed (a
-/// node's kept client is made again when it does: `cluster::held`).
+/// node's kept client is made again when it does: `dial::held`).
 #[derive(Debug)]
 struct Now {
     certified: Arc<rustls::sign::CertifiedKey>,
