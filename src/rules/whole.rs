@@ -214,6 +214,16 @@ impl Partials {
         let schema = Arc::new(DFSchema::try_from(rows.as_ref().clone())?);
         let options = Arc::new(datafusion::config::ConfigOptions::clone(base.state_ref().read().config_options()));
         let simplifier = ExprSimplifier::new(SimplifyContext::builder().with_schema(schema.clone()).with_config_options(options).build());
+        // (each aggregate's arguments and FILTER planned as a query's are: analyzed, and `+ - *` checked, so a running
+        // total's argument past BIGINT is refused, not wrapped round: `checked::physical`, 12-08 audit M4)
+        let planned_expr = |e: &Expr| -> Result<Arc<dyn PhysicalExpr>> {
+            let e = match crate::optimize::analyzed_alone(e, &schema) {
+                true => e.clone(),
+                false => super::fit::analyzed(base, e.clone(), &schema)?,
+            };
+            let e = crate::zeros_in::alone(e, &schema)?;
+            Ok(crate::checked::physical(&*base.state_ref().read(), e, &schema)?)
+        };
         let mut aggs = vec![];
         let mut fields = vec![Field::new(KEY, DataType::Boolean, false)];
         for (call, name, kind) in &w.split.columns {
@@ -223,8 +233,8 @@ impl Partials {
             if f.params.args.iter().chain(f.params.filter.as_deref()).map(changing).collect::<datafusion::error::Result<Vec<bool>>>()?.into_iter().any(|c| c) {
                 return Err(crate::codes::coded("0A000", format!("{call}: a value that changes as time goes (now(), random()) can't be inside a running total; compare the aggregate with it instead, as in max(placed_at) > now() - INTERVAL '1 hour'")));
             }
-            let args = f.params.args.iter().map(|a| base.create_physical_expr(a.clone(), &schema)).collect::<datafusion::error::Result<Vec<_>>>()?;
-            let filter = f.params.filter.as_deref().map(|x| base.create_physical_expr(x.clone(), &schema)).transpose()?;
+            let args = f.params.args.iter().map(planned_expr).collect::<Result<Vec<_>>>()?;
+            let filter = f.params.filter.as_deref().map(planned_expr).transpose()?;
             let built = datafusion::physical_expr::aggregate::AggregateExprBuilder::new(f.func.clone(), args).schema(rows.clone()).alias(name).build()?;
             let field = built.field();
             fields.push(Field::new(name, field.data_type().clone(), true));
@@ -431,5 +441,18 @@ mod tests {
         assert!(by(&both, "max").contains(&"4.0".to_string()), "the greatest pick stays: {both:?}");
         let err = Partials::plan(base(), &b.schema(), &of("count(*) FILTER (WHERE price > random()) > 0", base()).unwrap().unwrap()).err().expect("refused");
         assert_eq!(crate::codes::of(&err), "0A000", "{err:#}");
+    }
+
+    /// A rule's running totals plan their arguments as a query does (12-08 audit M4): a `*` past BIGINT inside one is
+    /// refused as an overflow, as its query's is, not wrapped round into a total that still passes.
+    #[test]
+    fn a_rules_running_totals_are_planned_as_a_query_is() {
+        let schema = Arc::new(Schema::new(vec![Field::new("amount", DataType::Int64, true)]));
+        let b = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![Some(i64::MAX / 2 + 1)]))]).unwrap();
+        let p = Partials::plan(base(), &schema, &of("sum(amount * 2) >= 0", base()).unwrap().unwrap()).unwrap();
+        let err = p.of(&b).err().expect("an overflow refused, not wrapped round");
+        assert!(format!("{err:#}").to_lowercase().contains("overflow"), "{err:#}");
+        let fine = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![Some(5), None]))]).unwrap();
+        assert_eq!(p.of(&fine).unwrap().num_rows(), 1, "and a batch within BIGINT adds up as before");
     }
 }

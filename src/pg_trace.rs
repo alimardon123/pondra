@@ -16,11 +16,18 @@ use crate::text::{at, ident, names_kept, object};
 
 // The JSON makers: the functions that make JSON from values (`pg_json_make.rs`). A statement that calls one has its
 // arguments changed where SQL comes in (`rewritten`): a JSON argument is marked as its type prints it, a whole row is
-// made of its columns, and an aggregate is `pondra_json_agg` over `array_agg`. `text::makes_json` is the check that lets
+// made of its columns, and an aggregate is `pondra_json_agg` over `array_agg`. `makes_json` is the check that lets
 // a statement without one pass.
-use crate::text::JSON_MAKERS as MAKERS;
-#[cfg(test)]
-use crate::text::makes_json;
+/// The functions that make JSON: the Postgres port traces their arguments, so a JSON or
+/// whole-row argument is written as JSON.
+pub(crate) const JSON_MAKERS: &[&str] = &["to_json", "to_jsonb", "row_to_json", "json_build_object", "jsonb_build_object", "json_build_array",
+    "jsonb_build_array", "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg"];
+
+/// Whether `sql` calls a JSON maker (`JSON_MAKERS`), as a name followed by `(`. Only a statement with one has its arguments traced.
+pub(crate) fn makes_json(sql: &str) -> bool {
+    static CALL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(&format!(r"(?i)\b(?:{})\s*\(", JSON_MAKERS.join("|"))).expect("a regex"));
+    CALL.is_match(sql)
+}
 
 /// What a maker's argument is, for the JSON it writes. A whole row is `Row`, a JSON value `Json` (wrapped as its type prints
 /// it), anything else `Value`. An aggregate's elements are written by it: `json` and `row` elements are JSON text already.
@@ -107,7 +114,7 @@ pub async fn rewrite<H: Host + ?Sized>(host: &H, stmt: &mut Statement) -> anyhow
         Expr::Case { operand: Some(_), conditions, .. } => conditions.iter().any(|w| string(&w.condition).is_some()),
         _ => false,
     };
-    let maker = |e: &Expr| matches!(e, Expr::Function(f) if MAKERS.contains(&object(&f.name).as_str()));
+    let maker = |e: &Expr| matches!(e, Expr::Function(f) if JSON_MAKERS.contains(&object(&f.name).as_str()));
     let is_concat = |e: &Expr| matches!(e, Expr::BinaryOp { op: ast::BinaryOperator::StringConcat, .. });
     // (a `||` is read as jsonb's when JSON is in its text, or when a relation it names has a json or jsonb column: plain
     // text concatenation over other columns reads nothing more than the names it has)
@@ -820,7 +827,7 @@ impl<'a> Trace<'a> {
     fn maker(&self, e: &Expr, rels: &[Rel]) {
         let Expr::Function(f) = e else { return };
         let name = object(&f.name);
-        if !MAKERS.contains(&name.as_str()) {
+        if !JSON_MAKERS.contains(&name.as_str()) {
             return;
         }
         let Some(args) = args(f) else { return };

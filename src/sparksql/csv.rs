@@ -19,7 +19,7 @@ use super::xpath::Fallible;
 use chrono::NaiveDate;
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, StringArray, StructArray};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalMonthDayNano, IntervalUnit};
 use datafusion::common::{exec_datafusion_err, exec_err, internal_err, plan_err, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature};
 use std::sync::Arc;
@@ -115,14 +115,16 @@ pub(super) fn java<F: std::fmt::Display + std::fmt::LowerExp + Into<f64> + Copy>
     format!("{}E{p}", dotted(m.to_string()))
 }
 
-/// The first type in `t` Spark's writer writes its own way, not matched here: a binary, an interval. A timestamp is written
-/// in its `timestampFormat` (`texts` refuses one without it).
-fn unwritable(t: &DataType) -> Option<&DataType> {
+/// The first type in `t` Spark's writer writes its own way, not matched here: a binary, an interval (unless `cast`, the
+/// cast to text, which writes an interval as `interval_text` does). A timestamp is written in its `timestampFormat`
+/// (`texts` refuses one without it).
+fn unwritable(t: &DataType, cast: bool) -> Option<&DataType> {
     use DataType::*;
     match t {
-        List(f) => unwritable(f.data_type()),
-        Map(e, _) => unwritable(e.data_type()),
-        Struct(fs) => fs.iter().find_map(|f| unwritable(f.data_type())),
+        List(f) => unwritable(f.data_type(), cast),
+        Map(e, _) => unwritable(e.data_type(), cast),
+        Struct(fs) => fs.iter().find_map(|f| unwritable(f.data_type(), cast)),
+        Interval(IntervalUnit::MonthDayNano) if cast => None,
         Null | Boolean | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Float32 | Float64 | Decimal128(..) | Date32 | Timestamp(..) | Utf8 | LargeUtf8 | Utf8View => None,
         t => Some(t),
     }
@@ -133,6 +135,47 @@ type Text<'a> = Box<dyn Fn(usize) -> Option<String> + 'a>;
 /// A value's text inside an array, a struct or a map: `null` where it is NULL.
 fn inner(t: &Text<'_>, i: usize) -> String {
     t(i).unwrap_or_else(|| "null".into())
+}
+
+/// Spark's text of an interval, as a cast to STRING writes it, and as it writes one inside a struct, an array or a map:
+/// `INTERVAL 'y-m' YEAR TO MONTH` of its months alone, `INTERVAL 'd hh:mm:ss[.ffffff]' DAY TO SECOND` of its days and time
+/// alone, else Spark's calendar text (`1 months 1 days 1 minutes 40.000001 seconds`), each part that isn't 0.
+fn interval_text(i: IntervalMonthDayNano) -> String {
+    const DAY: i128 = 86_400_000_000_000;
+    const HOUR: i128 = 3_600_000_000_000;
+    const MINUTE: i128 = 60_000_000_000;
+    let (months, days, nanos) = (i64::from(i.months), i64::from(i.days), i64::from(i.nanoseconds));
+    if days == 0 && nanos == 0 {
+        let sign = if months < 0 { "-" } else { "" };
+        return format!("INTERVAL '{sign}{}-{}' YEAR TO MONTH", months.abs() / 12, months.abs() % 12);
+    }
+    if months == 0 {
+        let span = i128::from(days) * DAY + i128::from(nanos);
+        let (sign, span) = (if span < 0 { "-" } else { "" }, span.abs());
+        let rest = span % DAY;
+        return format!("INTERVAL '{sign}{} {:02}:{:02}:{:02}{}' DAY TO SECOND", span / DAY, rest / HOUR, rest / MINUTE % 60, rest / 1_000_000_000 % 60, fraction(rest / 1000 % 1_000_000));
+    }
+    let micros = nanos / 1000;
+    let mut out: Vec<String> = [(months / 12, "years"), (months % 12, "months"), (days, "days"), (micros / 3_600_000_000, "hours"), (micros / 60_000_000 % 60, "minutes")]
+        .into_iter()
+        .filter(|(v, _)| *v != 0)
+        .map(|(v, unit)| format!("{v} {unit}"))
+        .collect();
+    let secs = micros % 60_000_000;
+    if secs != 0 {
+        let sign = if secs < 0 { "-" } else { "" };
+        out.push(format!("{sign}{}{} seconds", secs.abs() / 1_000_000, fraction(i128::from(secs.abs() % 1_000_000))));
+    }
+    out.join(" ")
+}
+
+/// The fraction of a second in micro-seconds, as a text: `.001001`, `.5` (its trailing zeros dropped), or nothing for a whole
+/// second.
+fn fraction(micros: i128) -> String {
+    match micros {
+        0 => String::new(),
+        m => format!(".{m:06}").trim_end_matches('0').to_string(),
+    }
 }
 
 /// Each row's text of an array, as Spark's CSV writer has it (None where it is NULL; inside an array, a struct or a map,
@@ -195,6 +238,10 @@ fn texts<'a>(a: &'a ArrayRef, o: &Options) -> Result<Text<'a>> {
             let p = micros.as_primitive::<TimestampMicrosecondType>().clone();
             let tz = o.zone.unwrap_or_else(super::zones::utc);
             Box::new(move |r| p.is_valid(r).then(|| super::zones::pattern_text(p.value(r), &tz, &pattern)).flatten())
+        }
+        DataType::Interval(IntervalUnit::MonthDayNano) => {
+            let p = a.as_primitive::<IntervalMonthDayNanoType>();
+            Box::new(move |r| p.is_valid(r).then(|| interval_text(p.value(r))))
         }
         DataType::List(_) => {
             let l = a.as_list::<i32>();
@@ -264,7 +311,7 @@ impl ScalarUDFImpl for SparkToCsv {
             [t, ..] if types.len() <= 2 => return plan_err!("to_csv(struct[, options]) takes a struct (named_struct(…), F.struct(…)), not {}", super::functions::spark_type(t)),
             _ => return plan_err!("to_csv takes one or two arguments: to_csv(struct[, options])"),
         };
-        if let Some(t) = unwritable(&types[0]) {
+        if let Some(t) = unwritable(&types[0], false) {
             return plan_err!("to_csv of a {} field: Spark writes it its own way, not matched here; cast it to text first", super::functions::spark_type(t));
         }
         Ok(types)
@@ -284,10 +331,10 @@ impl ScalarUDFImpl for SparkToCsv {
     }
 }
 
-/// Spark's `CAST(x AS STRING)` of a nested value, as `spark_cast_text` inside the cast (`CAST(spark_cast_text(x) AS
-/// STRING)`, the turn's): a struct, an array or a map is Spark's text (`texts`, the writer `to_csv` uses: `{1, a}`, `[1,
-/// null]`, `{k -> v}`, a timestamp as `2015-08-26 00:00:00`); anything else is `x` itself, which `simplify` hands back, so
-/// the cast around it is Pondra's own as before (its text casts, its name, its TRY_).
+/// Spark's `CAST(x AS STRING)` of a nested value or an interval, as `spark_cast_text` inside the cast (`CAST(spark_cast_text(x)
+/// AS STRING)`, the turn's): a struct, an array or a map is Spark's text (`texts`, the writer `to_csv` uses: `{1, a}`, `[1,
+/// null]`, `{k -> v}`, a timestamp as `2015-08-26 00:00:00`), an interval its `interval_text`; anything else is `x` itself,
+/// which `simplify` hands back, so the cast around it is Pondra's own as before (its text casts, its name, its TRY_).
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkCastText {
     signature: Signature,
@@ -299,10 +346,10 @@ impl SparkCastText {
     }
 }
 
-/// Whether a type is one Spark's cast writes as text of its own (`SparkCastText`): a struct, an array or a map that
-/// `unwritable` takes.
+/// Whether a type is one Spark's cast writes as text of its own (`SparkCastText`): an interval, or a struct, an array or a
+/// map that `unwritable` takes.
 fn nested_text(t: &DataType) -> bool {
-    matches!(t, DataType::Struct(_) | DataType::List(_) | DataType::Map(..)) && unwritable(t).is_none()
+    matches!(t, DataType::Struct(_) | DataType::List(_) | DataType::Map(..) | DataType::Interval(IntervalUnit::MonthDayNano)) && unwritable(t, true).is_none()
 }
 
 impl ScalarUDFImpl for SparkCastText {
@@ -629,6 +676,30 @@ mod tests {
             let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
             assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(), want, "{sql}");
         }
+    }
+
+    /// Spark's text of an interval as a cast writes it: the year-month form, the day-time one and the calendar text, a
+    /// negative one with its sign (the INTERVAL forms' sign in front of the years, or of the days), and the same inside an array.
+    #[test]
+    fn a_cast_of_an_interval_to_text_is_spark_s() {
+        let i = |m, d, n| IntervalMonthDayNano::new(m, d, n);
+        let sec = 1_000_000_000;
+        assert_eq!(interval_text(i(15, 0, 0)), "INTERVAL '1-3' YEAR TO MONTH");
+        assert_eq!(interval_text(i(0, 0, 0)), "INTERVAL '0-0' YEAR TO MONTH");
+        assert_eq!(interval_text(i(-11, 0, 0)), "INTERVAL '-0-11' YEAR TO MONTH");
+        assert_eq!(interval_text(i(-15, 0, 0)), "INTERVAL '-1-3' YEAR TO MONTH");
+        assert_eq!(interval_text(i(0, 1, 45_001_001_001_000)), "INTERVAL '1 12:30:01.001001' DAY TO SECOND");
+        assert_eq!(interval_text(i(0, 2, 0)), "INTERVAL '2 00:00:00' DAY TO SECOND");
+        assert_eq!(interval_text(i(0, -1, -45_001 * sec)), "INTERVAL '-1 12:30:01' DAY TO SECOND");
+        assert_eq!(interval_text(i(0, 0, 500 * 1_000_000)), "INTERVAL '0 00:00:00.5' DAY TO SECOND");
+        assert_eq!(interval_text(i(1211, 8, 45_001_001_001_000)), "100 years 11 months 8 days 12 hours 30 minutes 1.001001 seconds");
+        assert_eq!(interval_text(i(1, 1, 100_000_001_000)), "1 months 1 days 1 minutes 40.000001 seconds");
+        assert_eq!(interval_text(i(-1, 0, 0)), "INTERVAL '-0-1' YEAR TO MONTH");
+        let list = ScalarValue::List(ScalarValue::new_list_nullable(&[ScalarValue::IntervalMonthDayNano(Some(i(0, 2, 0)))], &DataType::Interval(IntervalUnit::MonthDayNano))).to_array().unwrap();
+        assert_eq!(texts(&list, &Options::default()).unwrap()(0).as_deref(), Some("[INTERVAL '2 00:00:00' DAY TO SECOND]"));
+        // (a year-month or a day-time interval, and an interval a writer writes, stay as they were)
+        assert!(unwritable(&DataType::Interval(IntervalUnit::MonthDayNano), false).is_some() && unwritable(&DataType::Interval(IntervalUnit::MonthDayNano), true).is_none());
+        assert!(unwritable(&DataType::Interval(IntervalUnit::YearMonth), true).is_some());
     }
 
     #[test]

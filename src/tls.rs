@@ -14,9 +14,10 @@
 //! - **A renewed certificate is shown without a restart**: every door shows the certificate through one source
 //!   (`Shown`), which `set` replaces (the seam for a certificate Pondra fetches and renews itself, G1) and, where nodes
 //!   trust an authority (`PONDRA_TLS_CA`, which signs the renewed one too), `look` reads again from its files when
-//!   they change (certbot's renewal, a Kubernetes Secret mounted again), looking at most once a second, on a handshake. A node's calls to another show the new one
-//!   from then (`changes`: the clients kept are made again). Without an authority each node trusts the certificate it
-//!   shows, so a new one there takes a restart of every node.
+//!   they change (certbot's renewal, a Kubernetes Secret mounted again), looking at most once a second, on a handshake.
+//!   A renewal that authority didn't sign, or that isn't valid now, is refused and the one shown kept: the other nodes
+//!   would refuse it. A node's calls to another show the new one from then (`changes`: the clients kept are made again).
+//!   Without an authority each node trusts the certificate it shows, so a new one there takes a restart of every node.
 //! - **Behind your own proxy** (`PONDRA_TRUSTED_PROXIES`): a request from one of its addresses is
 //!   counted by the client it names in `X-Forwarded-For` (`Peer::client`), so one client's failed
 //!   sign-ins don't lock a user out for everyone behind it.
@@ -47,6 +48,9 @@ struct Shown {
     now: std::sync::RwLock<Now>,
     files: Option<(String, String)>,
     read: std::sync::Mutex<(Option<Stamp>, crate::clock::Instant)>,
+    /// The lake's authority, as the other nodes check this node's certificate (`PONDRA_TLS_CA`): a renewal is shown only
+    /// when it passes. None without an authority.
+    trust: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
 }
 
 /// Each certificate file's last change (since the Unix epoch), length and, on Unix, change time: moved by every write and
@@ -107,7 +111,8 @@ impl Shown {
     /// Reads the files again if either changed since they were last read, and shows what they hold from the next
     /// handshake. Ok(true) when it changed. A pair that doesn't make a certificate and its key (a renewal half
     /// written, a key that isn't the certificate's) is refused once, the one shown stays, and the files' next change
-    /// is read again (a renewal's second file, written after the first).
+    /// is read again (a renewal's second file, written after the first). Where nodes trust an authority, a pair it did not
+    /// sign, or that is not valid now, is refused the same way.
     fn reread(&self) -> Result<bool> {
         let stamps = self.stamps();
         let mut read = self.read.lock().unwrap();
@@ -125,6 +130,11 @@ impl Shown {
     /// Shows `pem` and `key_pem` from the next handshake and call, when the key is the certificate's.
     fn show(&self, pem: Vec<u8>, key_pem: Vec<u8>, cert: &str, key: &str) -> Result<()> {
         let certified = Arc::new(certified(&pem, &key_pem, cert, key)?);
+        if let Some(trust) = &self.trust {
+            trust
+                .verify_client_cert(&certified.cert[0], &certified.cert[1..], rustls::pki_types::UnixTime::now())
+                .map_err(|e| anyhow::anyhow!("{cert} isn't a certificate the lake's authority (PONDRA_TLS_CA) signed and that is valid now: {e}"))?;
+        }
         let mut now = self.now.write().unwrap();
         *now = Now { certified, pem, key: key_pem, changes: now.changes + 1 };
         Ok(())
@@ -141,7 +151,8 @@ fn certified(pem: &[u8], key_pem: &[u8], cert: &str, key: &str) -> Result<rustls
 }
 
 /// Shows `cert_pem` and `key_pem` at every door from the next handshake (G1: a certificate fetched and renewed while
-/// the node runs). Refused, and the one shown kept, when the key isn't the certificate's or TLS is off.
+/// the node runs). Refused, and the one shown kept, when the key isn't the certificate's, when nodes trust an authority
+/// and it did not sign the certificate or it is not valid now, or when TLS is off.
 #[allow(dead_code)] // (the seam: `pondra server init`'s renewals call it)
 pub fn set(cert_pem: &[u8], key_pem: &[u8]) -> Result<()> {
     let t = tls().context("this node takes no TLS: start it with --tls-cert and --tls-key")?;
@@ -189,18 +200,27 @@ fn load() -> Result<Option<Tls>> {
     // (the files are read again when they change only where nodes trust an authority, which signs the renewed certificate
     // too: without one, each node trusts the certificate it shows, and a node that took a new one first would be refused by
     // the others until they did)
-    let shown = Arc::new(Shown { now: std::sync::RwLock::new(now), files: ca.is_some().then_some((cert, key)), read: std::sync::Mutex::new((stamp, crate::clock::now())) });
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let roots = match &ca {
+        Some(ca) => {
+            let mut roots = rustls::RootCertStore::empty();
+            for c in CertificateDer::pem_slice_iter(ca) {
+                roots.add(c?)?;
+            }
+            Some(roots)
+        }
+        None => None,
+    };
+    // (a renewal is checked as the other nodes check this node's certificate when it calls them: a client's, signed, valid now)
+    let trust: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>> = match &roots {
+        Some(roots) => Some(rustls::server::WebPkiClientVerifier::builder_with_provider(roots.clone().into(), provider.clone()).build()?),
+        None => None,
+    };
+    let shown = Arc::new(Shown { now: std::sync::RwLock::new(now), files: ca.is_some().then_some((cert, key)), read: std::sync::Mutex::new((stamp, crate::clock::now())), trust });
     let config = |alpn: &[&[u8]]| -> Result<tokio_rustls::TlsAcceptor> {
         let builder = ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?;
-        let builder = match &ca {
-            Some(ca) => {
-                let mut roots = rustls::RootCertStore::empty();
-                for c in CertificateDer::pem_slice_iter(ca) {
-                    roots.add(c?)?;
-                }
-                builder.with_client_cert_verifier(rustls::server::WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone()).allow_unauthenticated().build()?)
-            }
+        let builder = match &roots {
+            Some(roots) => builder.with_client_cert_verifier(rustls::server::WebPkiClientVerifier::builder_with_provider(roots.clone().into(), provider.clone()).allow_unauthenticated().build()?),
             None => builder.with_no_client_auth(),
         };
         let mut c = builder.with_cert_resolver(shown.clone());
@@ -381,6 +401,15 @@ mod tests {
     const A_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQ9COmKPSsr/SSp7/\nFlepjkjfkznB9fqqmQZzr0Ih5ryhRANCAARs/jWVuxU7Hjiqrqj5XNad5RYvfYBy\n7Oh6xyE0rME/0wk3fK3ntwraWDRl4KW935sBWELdptcPdrysTs15c8cS\n-----END PRIVATE KEY-----";
     const B_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBvTCCAWKgAwIBAgIUfk/CMcBXhgZqFEpr+mmyrmrNrFswCgYIKoZIzj0EAwIw\nGDEWMBQGA1UEAwwNcG9uZHJhIHRlc3QgYjAgFw0yNjEyMDcyMDU1MTNaGA8yMTI2\nMTExMzIwNTUxM1owGDEWMBQGA1UEAwwNcG9uZHJhIHRlc3QgYjBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABBV/ZhIWBcIPtpCMN+KM9qDPBNJDbvoHTiFJy67oyN3x\n05OfV1Av8sz0dbCisjzLjwaIXL9wtnGQvhg2EpGM/L2jgYcwgYQwHQYDVR0OBBYE\nFAn8xaO+8ePunMoeJ+AXbuOuGkiiMB8GA1UdIwQYMBaAFAn8xaO+8ePunMoeJ+AX\nbuOuGkiiMA8GA1UdEQQIMAaHBH8AAAEwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8E\nBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwCgYIKoZIzj0EAwIDSQAwRgIhAN7I\n3xZepqIySkDr8K09MNdWKHU0bQgUj3FtkqKFULbcAiEA28svooATn7o+tmwY8R3c\nIKAuXgRe0DWPjKqYl2oeNSE=\n-----END CERTIFICATE-----";
     const B_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgONL7qmlzpnqm8c4s\nF0b+SfMUJkq5YISYIbvNcwJyiEOhRANCAAQVf2YSFgXCD7aQjDfijPagzwTSQ276\nB04hScuu6Mjd8dOTn1dQL/LM9HWworI8y48GiFy/cLZxkL4YNhKRjPy9\n-----END PRIVATE KEY-----";
+    // Certificates and keys for 127.0.0.1 (P-256, made for these tests alone with Python's cryptography): an authority, a
+    // certificate it signed, one another authority signed, and one it signed that expired in 2021: they guard nothing.
+    const CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBeDCCAR6gAwIBAgIURYmN15FWlcbWk2PkhzkyIosoTPswCgYIKoZIzj0EAwIw\nGTEXMBUGA1UEAwwOcG9uZHJhIHRlc3QgY2EwIBcNMjYwMTAxMDAwMDAwWhgPMjEy\nNjAxMDEwMDAwMDBaMBkxFzAVBgNVBAMMDnBvbmRyYSB0ZXN0IGNhMFkwEwYHKoZI\nzj0CAQYIKoZIzj0DAQcDQgAEMqaQKsXPkXYt89hYbreerjOkIk98rlBKggp8Tag5\nFUinLUUyQ5A9k+DqVkWPdpxiAWN4H1v8TNhbUwRs4URRZ6NCMEAwDwYDVR0TAQH/\nBAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFBLLFmPPkOYbVRIim0DY\neIST/rLwMAoGCCqGSM49BAMCA0gAMEUCIFJFn6ycDjhzQcGdxhbeD0l/XK1qho2j\naiOTVSidB8uSAiEAs24WnAh2weP9P5nK4vqyI65KB1k/82vDmGMNOtmPtnk=\n-----END CERTIFICATE-----";
+    const C_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBxzCCAW2gAwIBAgIUE6jU9zit3VEaoVCMuWbuuL5MTFUwCgYIKoZIzj0EAwIw\nGTEXMBUGA1UEAwwOcG9uZHJhIHRlc3QgY2EwIBcNMjYwMTAxMDAwMDAwWhgPMjEy\nNjAxMDEwMDAwMDBaMBgxFjAUBgNVBAMMDXBvbmRyYSB0ZXN0IGMwWTATBgcqhkjO\nPQIBBggqhkjOPQMBBwNCAARtQZcM2j5MAhh6u8Hnl6qtIyF8W1aI33nyE0TFGmOg\nL7M6CwTyuLPMJ/+6x/bT0ZHQwyEbYLELx1jGUGD35nybo4GRMIGOMAwGA1UdEwEB\n/wQCMAAwDgYDVR0PAQH/BAQDAgeAMB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEF\nBQcDAjAPBgNVHREECDAGhwR/AAABMB8GA1UdIwQYMBaAFBLLFmPPkOYbVRIim0DY\neIST/rLwMB0GA1UdDgQWBBSqNavbVxKhgHUxztXiJ9iBBSsEFzAKBggqhkjOPQQD\nAgNIADBFAiBin8Vo9tc205EvHtr5rz8ebNJYBr6S2CCfK4cl9l+sRQIhALPYy6E3\n1iKqlVi1mZ28p0BMzDXFgR+Bk1Fh/Hurljky\n-----END CERTIFICATE-----";
+    const C_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgdBtyietPwG4oTbIM\n5/GBYtkaEEMbps2clny52kdcmSChRANCAARtQZcM2j5MAhh6u8Hnl6qtIyF8W1aI\n33nyE0TFGmOgL7M6CwTyuLPMJ/+6x/bT0ZHQwyEbYLELx1jGUGD35nyb\n-----END PRIVATE KEY-----";
+    const D_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIByDCCAW6gAwIBAgIUZnt2BugBFVGE3BcbP0AjF36gbAUwCgYIKoZIzj0EAwIw\nGjEYMBYGA1UEAwwPcG9uZHJhIG90aGVyIGNhMCAXDTI2MDEwMTAwMDAwMFoYDzIx\nMjYwMTAxMDAwMDAwWjAYMRYwFAYDVQQDDA1wb25kcmEgdGVzdCBkMFkwEwYHKoZI\nzj0CAQYIKoZIzj0DAQcDQgAE26POuF7+8L2jPzprL0ENlA+ep9jDk8xgoEfBnOT4\nU2anM2Tq6JLkhz56TuGmjYvBu8nYCjF69SJPFyaap+LLSqOBkTCBjjAMBgNVHRMB\nAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDAdBgNVHSUEFjAUBggrBgEFBQcDAQYIKwYB\nBQUHAwIwDwYDVR0RBAgwBocEfwAAATAfBgNVHSMEGDAWgBRa85KSUh4mAvrXX9ok\npqAn9FwtATAdBgNVHQ4EFgQUv2883wiM89dzHZ41bPn59sSixM8wCgYIKoZIzj0E\nAwIDSAAwRQIhAJpeuRyp1XpNfaHOHaihsakfEy91RVoGy0sONJ8UPyucAiAK6gKG\nVB9ymAKY0HpWw5u1n3ZKDE+yCUlU+YGczg+5oQ==\n-----END CERTIFICATE-----";
+    const D_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgx5e3wB37xI4/L03n\n7OR1pcvMA6Zcy/cgbJ4GrQuB12ChRANCAATbo864Xv7wvaM/OmsvQQ2UD56n2MOT\nzGCgR8Gc5PhTZqczZOrokuSHPnpO4aaNi8G7ydgKMXr1Ik8XJpqn4stK\n-----END PRIVATE KEY-----";
+    const E_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBxTCCAWugAwIBAgIUXv6vpXUCGsGbB6D+rW0DvRzsBZUwCgYIKoZIzj0EAwIw\nGTEXMBUGA1UEAwwOcG9uZHJhIHRlc3QgY2EwHhcNMjAwMTAxMDAwMDAwWhcNMjEw\nMTAxMDAwMDAwWjAYMRYwFAYDVQQDDA1wb25kcmEgdGVzdCBlMFkwEwYHKoZIzj0C\nAQYIKoZIzj0DAQcDQgAEuH3PKolwdIDe6c18MIiGrWBTjnDu2bwl8SriN0ODq3wO\nTc/yuWV/5wPQ4sP3OTDBIOVFawy/MhvkBXUheFXbEKOBkTCBjjAMBgNVHRMBAf8E\nAjAAMA4GA1UdDwEB/wQEAwIHgDAdBgNVHSUEFjAUBggrBgEFBQcDAQYIKwYBBQUH\nAwIwDwYDVR0RBAgwBocEfwAAATAfBgNVHSMEGDAWgBQSyxZjz5DmG1USIptA2HiE\nk/6y8DAdBgNVHQ4EFgQUAI5SwAtrR3qQoZLHft7Q6Grv+twwCgYIKoZIzj0EAwID\nSAAwRQIgT4jqBqmN2cYSgFH9DIkthBJYz3E/je5eBy1/uo9gyR8CIQCn6SljZMUH\noMmm8QRSlUNmElFrh1xi1dNsgKf43jwJPw==\n-----END CERTIFICATE-----";
+    const E_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgzWcGaxHQcc9fB1ct\nDZb7KIQu1lNx9p1WanpphqbhQ1yhRANCAAS4fc8qiXB0gN7pzXwwiIatYFOOcO7Z\nvCXxKuI3Q4OrfA5Nz/K5ZX/nA9Diw/c5MMEg5UVrDL8yG+QFdSF4VdsQ\n-----END PRIVATE KEY-----";
 
     /// A renewed certificate is shown from the next handshake, through the acceptor the door already has (G1). Its
     /// files rewritten, a look (`Shown::reread`) shows the new one, and a client that trusts only the new one connects;
@@ -402,7 +431,7 @@ mod tests {
         write(A_PEM, A_KEY, at)?;
         let files = (cert.to_string_lossy().into_owned(), key.to_string_lossy().into_owned());
         let now = Now { certified: Arc::new(certified(A_PEM.as_bytes(), A_KEY.as_bytes(), "a", "a")?), pem: A_PEM.into(), key: A_KEY.into(), changes: 0 };
-        let shown = Arc::new(Shown { now: std::sync::RwLock::new(now), files: Some(files.clone()), read: std::sync::Mutex::new((stamps(&files), crate::clock::now())) });
+        let shown = Arc::new(Shown { now: std::sync::RwLock::new(now), files: Some(files.clone()), read: std::sync::Mutex::new((stamps(&files), crate::clock::now())), trust: None });
         let calls = || { let now = shown.now.read().unwrap(); (now.pem.clone(), now.changes) }; // (what a node's calls out show)
         let looked_long_ago = || shown.read.lock().unwrap().1 = crate::clock::now().checked_sub(LOOK * 2).expect("a time before"); // (the next handshake looks)
 
@@ -457,6 +486,27 @@ mod tests {
             assert_eq!(calls(), (A_PEM.as_bytes().to_vec(), 2), "and shown");
         }
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A renewal the lake's authority did not sign, or that is not valid now, is refused and the one shown kept (`show`,
+    /// with `trust` as `load` makes it); a pair the authority signed, valid now, is shown.
+    #[test]
+    fn a_renewal_the_authority_did_not_sign_or_that_is_not_valid_now_is_refused() -> Result<()> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from_pem_slice(CA_PEM.as_bytes())?)?;
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let trust = rustls::server::WebPkiClientVerifier::builder_with_provider(roots.into(), provider).build()?;
+        let now = Now { certified: Arc::new(certified(C_PEM.as_bytes(), C_KEY.as_bytes(), "c", "c")?), pem: C_PEM.into(), key: C_KEY.into(), changes: 0 };
+        let shown = Shown { now: std::sync::RwLock::new(now), files: None, read: std::sync::Mutex::new((None, crate::clock::now())), trust: Some(trust) };
+        let state = || { let now = shown.now.read().unwrap(); (now.pem.clone(), now.changes) }; // (what a node's calls out show, and how often it changed)
+        for (pem, key, name) in [(D_PEM, D_KEY, "d"), (E_PEM, E_KEY, "e")] {
+            let refused = shown.show(pem.as_bytes().to_vec(), key.as_bytes().to_vec(), name, name).expect_err("a pair the authority did not sign, or not valid now");
+            assert!(format!("{refused:#}").contains("authority"), "it says why: {refused:#}");
+            assert_eq!(state(), (C_PEM.as_bytes().to_vec(), 0), "the one shown stays");
+        }
+        shown.show(C_PEM.as_bytes().to_vec(), C_KEY.as_bytes().to_vec(), "c", "c")?;
+        assert_eq!(state(), (C_PEM.as_bytes().to_vec(), 1), "a pair the authority signed, valid now, is shown");
         Ok(())
     }
 
