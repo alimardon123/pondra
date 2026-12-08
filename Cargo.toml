@@ -197,6 +197,12 @@ getrandom = "0.3"
 codegen-units = 16
 incremental = true
 
+# The base floor's crate in one codegen unit: an inline function (a derived `eq`, `clone`, drop glue of sqlparser's tree)
+# is copied into each unit that uses it, so base's own 16 units added 4.8 MB to the program (#1465, measured: 277.2 MB to
+# 281.9 MB stripped). Base is 14,000 lines; its one unit builds while the root crate's front end still runs.
+[profile.release.package.pondra-base]
+codegen-units = 1
+
 # Size-optimized build used for the binary-size / idle-memory measurements.
 [profile.dist]
 inherits = "release"
