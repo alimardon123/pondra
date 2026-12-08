@@ -6,7 +6,7 @@
 //! runs for it. `POST /live` with `{"queries": [{"id", "sql", "params"?, "session"?}]}` watches
 //! several on one connection, each line naming its query's `id` (a page's: a browser opens six
 //! connections to a host at most, and live answers each holding one left nothing for the rest).
-use crate::statement::App;
+use crate::statement::{App, Session};
 use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
@@ -48,7 +48,7 @@ struct Watch {
     answer: Option<u64>,   // the last answer sent
     next: Instant,         // not queried again before this
     every: Duration,
-    session: Option<String>, // its temporary tables' session (`temp.rs`)
+    session: Option<Session>, // the session whose temporary tables it may read
     who: crate::auth::Principal, // whose it is, as its door signed it in
     current: tokio::sync::watch::Receiver<crate::auth::Principal>, // and as `follow_until` last signed it in (`rights::followed`)
     follows: bool,               // (false for the nodes' own, which `follow_until` never signs in again)
@@ -109,9 +109,9 @@ pub async fn live(State(app): State<App>, Query(p): Query<Params>, who: Option<a
 
 /// A live query made ready: its SQL prepared, the tables it reads found, as its session and caller.
 async fn watch(app: &App, who: &crate::auth::Principal, (current, follows): (&tokio::sync::watch::Receiver<crate::auth::Principal>, bool), headers: &axum::http::HeaderMap, sql: Option<&str>, kind: &str, body: &[u8], every: Duration, tag: String) -> anyhow::Result<Watch> {
-    let session = crate::temp::of(&app.lake, headers, &who.name)?;
+    let session = Session::of_headers(app, headers, &who.name)?;
     let context = crate::context::Context::new();
-    crate::temp::SESSION.scope(crate::temp::named(&app.lake, session.clone()), crate::context::carried(context.clone(), async {
+    crate::statement::in_session(session.clone(), crate::context::carried(context.clone(), async {
         let req = match sql {
             Some(sql) => crate::statement::Request::read("", sql.as_bytes())?,
             None => crate::statement::Request::read(kind, body)?,
@@ -129,11 +129,11 @@ async fn watch(app: &App, who: &crate::auth::Principal, (current, follows): (&to
 fn lines(w: Watch) -> impl futures::Stream<Item = Vec<bytes::Bytes>> + Send {
     futures::stream::unfold(Some(w), |state| async move {
         let mut w = state?;
-        let (mut hwm, mut temp) = (w.app.lake.hwm.subscribe(), crate::temp::sessions(&w.app.lake).map_or_else(|| tokio::sync::watch::channel(0u64).1, |at| at.changes()));
+        let (mut hwm, mut temp) = (w.app.lake.hwm.subscribe(), crate::statement::session_changes(&w.app));
         loop {
             if w.print.is_some() {
                 tokio::time::sleep_until(w.next.into()).await; // (at most every `every_ms`)
-                if w.app.lake.visible() == w.seen && crate::temp::sessions(&w.app.lake).map_or(0, |at| at.version(w.session.as_deref())) == w.temps {
+                if w.app.lake.visible() == w.seen && w.session.as_ref().map_or(0, Session::version) == w.temps {
                     let changed = async { tokio::select! { _ = hwm.changed() => {}, _ = temp.changed() => {} } };
                     if tokio::time::timeout(Duration::from_secs(15), changed).await.is_err() {
                         return Some((vec![bytes::Bytes::from_static(b"\n")], Some(w))); // (a line now and then: a client gone is noticed)
@@ -141,9 +141,10 @@ fn lines(w: Watch) -> impl futures::Stream<Item = Vec<bytes::Bytes>> + Send {
                     continue;
                 }
             }
-            let print = match crate::follow::print(&w.app.lake, &w.sources, w.seen, w.session.as_deref()).await {
+            let temps = w.session.as_ref().map_or(0, Session::version);
+            let print = match crate::follow::print(&w.app.lake, &w.sources, w.seen, temps).await {
                 Ok(p) => {
-                    (w.seen, w.temps) = (p.seen, p.temps);
+                    (w.seen, w.temps) = (p.seen, temps);
                     p.print
                 }
                 Err(e) => return Some((vec![error(e, &w.tag, w.who.scope.shows_code())], None)),
@@ -165,7 +166,7 @@ fn lines(w: Watch) -> impl futures::Stream<Item = Vec<bytes::Bytes>> + Send {
             };
             let scope = who.scope.clone();
             let asked = crate::statement::shared_json(&w.app, &w.sql, &scope);
-            let answered = crate::temp::SESSION.scope(crate::temp::named(&w.app.lake, w.session.clone()), crate::auth::WHO.scope(who, crate::context::carried(w.context.clone(), asked))).await;
+            let answered = crate::statement::in_session(w.session.clone(), crate::auth::WHO.scope(who, crate::context::carried(w.context.clone(), asked))).await;
             let (rows, cut) = match answered {
                 Ok(r) => r,
                 Err(e) => return Some((vec![error(e, &w.tag, scope.shows_code())], None)),

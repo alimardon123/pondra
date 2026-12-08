@@ -21,7 +21,7 @@
 //!   the token (what ADBC and pyarrow's `authenticate_basic_token` send).
 use crate::auth::Role;
 use crate::statement::App;
-use crate::statement::{self, How};
+use crate::statement::{self, How, Session};
 use crate::store::table_key;
 use crate::tls::Peer;
 use arrow_flight::encode::FlightDataEncoderBuilder;
@@ -392,11 +392,11 @@ async fn rows_of(got: Option<crate::answer::Answer>) -> anyhow::Result<Vec<Recor
 /// A script, a CALL or a write with RETURNING, as a statement's info: run now, as every door runs a statement, and its
 /// answer held for the ticket to read back once (`kept:`, `pages::hold`). The answer counts in the query memory while it
 /// is held. The info's schema is the answer's.
-async fn kept(app: &App, sql: &str, who: crate::statement::Who, txn: Option<String>, descriptor: FlightDescriptor) -> Result<Response<FlightInfo>, Status> {
+async fn kept(app: &App, sql: &str, who: crate::statement::Who, txn: Option<Session>, descriptor: FlightDescriptor) -> Result<Response<FlightInfo>, Status> {
     let pool = app.lake.rt.memory_pool.clone();
     let (app, sql, w) = (app.clone(), sql.to_string(), Worded::of(&who.scope));
     let lake = app.lake.clone(); // (the answer is kept in this lake: its ticket is read at this lake's doors)
-    let batches = worked(w, lake.clone(), crate::temp::named(&app.lake, txn), Box::pin(async move {
+    let batches = worked(w, lake.clone(), txn, Box::pin(async move {
         let req = crate::statement::Request { sql, ..Default::default() };
         let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
         rows_of(statement::run(&app, req, how, who, crate::answer::Takes::Rows).await.map_err(w.err())?).await.map_err(w.err())
@@ -449,16 +449,16 @@ type Work<T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, Stat
 /// copied whole at each wrapper here and in `panics::work`, and again in each caller's future. A JSON command's
 /// GetFlightInfo of a script, on a node with a follower (its query planned for `spmd` too), took over 8 MB of one
 /// worker's stack in those copies and the node died of a stack overflow (CI, PR #1100; `harness.py flight`).
-async fn worked<T: Send + 'static>(w: Worded, lake: Arc<crate::store::Lake>, session: Option<crate::temp::Named>, f: Work<T>) -> Result<T, Status> {
+async fn worked<T: Send + 'static>(w: Worded, lake: Arc<crate::store::Lake>, session: Option<Session>, f: Work<T>) -> Result<T, Status> {
     crate::pages::expire(&lake); // (every Flight call that runs work lets go of the held answers that expired, not only a script's)
     let failing = session.clone();
-    let f = crate::auth::carried(in_session(session, f));
+    let f = crate::auth::carried(statement::in_session(session, f));
     match crate::panics::work(&lake.node, true, f).await {
         Ok(out) => out,
         Err(m) => {
             if m == crate::oom::OOM {
                 if let Some(s) = failing {
-                    crate::temp::SESSION.sync_scope(Some(s), || crate::txn::failed(&m));
+                    s.failed(&m);
                 }
             }
             Err(w.status(anyhow::anyhow!(m)))
@@ -470,7 +470,7 @@ async fn worked<T: Send + 'static>(w: Worded, lake: Arc<crate::store::Lake>, ses
 /// stream in pieces as its plan makes them) is `worked` as every statement is, and the answer is then its whole form
 /// (`rows_answer`, or `kept_bytes` for the bytes the results cache keeps) or its pieces, each sent the one way (`flown`). What it said before
 /// its first row is in the response's `x-pondra-notices` header, as HTTP's (`statement::notices`).
-async fn answered<F>(w: Worded, lake: Arc<crate::store::Lake>, session: Option<crate::temp::Named>, f: F) -> Result<Response<Out<FlightData>>, Status>
+async fn answered<F>(w: Worded, lake: Arc<crate::store::Lake>, session: Option<Session>, f: F) -> Result<Response<Out<FlightData>>, Status>
 where
     F: std::future::Future<Output = anyhow::Result<crate::answer::Answer>> + Send + 'static,
 {
@@ -478,8 +478,7 @@ where
     let (sent, said) = worked(w, lake, session, Box::pin(async move {
         // (`worked` gives this future its transaction's session and who asked, once for the statement. When its answer is handed
         // over, the rest runs aside: then those two go on it, as an HTTP request's do: its session here, who asked by `told`)
-        let session = crate::temp::SESSION.try_with(Clone::clone).ok().flatten();
-        let statement = Box::pin(in_session(session, f));
+        let statement = Box::pin(statement::in_session(Session::current(), f));
         // (its error stays an error, its code with it, until the door says it, here or in the End: a 40001 at its commit
         // reaches the client as 40001, which it retries: 11-30 audit L3)
         Ok(match crate::query::told(&held, statement, true, statement::ended).await {
@@ -579,31 +578,19 @@ async fn write(app: &App, who: crate::statement::Who, sql: &str) -> Result<i64, 
 /// BEGIN, COMMIT, ROLLBACK and SAVEPOINT in SQL are refused, with or without a transaction id: a
 /// Flight SQL transaction is begun and ended by its own actions, as the protocol has it. Every statement of
 /// the text is checked (`SELECT 1; COMMIT` is a script, and running it would commit).
-fn no_sql_transaction(sql: &str) -> Result<(), Status> {
-    match crate::routines::split(sql).iter().any(|one| crate::text::control(one).is_some()) {
-        true => Err(refused("0A000", crate::txn::PROTOCOL_OWN)),
-        false => Ok(()),
-    }
-}
+fn no_sql_transaction(sql: &str) -> Result<(), Status> { statement::no_sql_transaction(sql).map_err(|e| PLAIN.status(e)) }
 
 /// The session of a transaction a Flight SQL call names (`transaction_id`, from BeginTransaction), its caller's
 /// (`user`, as BeginTransaction named it). One with no transaction open (ended, timed out, or never begun) is refused by
-/// name, never run outside a transaction. `at` is the node's sessions, whose book holds the transactions (none: none is open).
-fn in_txn(at: Option<&crate::temp::Sessions>, user: &str, id: Option<&[u8]>) -> Result<Option<String>, Status> {
-    let Some(id) = id else { return Ok(None) };
-    let session = crate::temp::id(user, &String::from_utf8_lossy(id));
-    match at.is_some_and(|at| crate::txn::held(at, &session)) {
-        true => Ok(Some(session)),
-        false => Err(refused("25P01", "no transaction is open under that transaction_id: it was ended, or never begun")),
-    }
-}
+/// name, never run outside a transaction.
+fn in_txn(app: &App, user: &str, id: Option<&[u8]>) -> Result<Option<Session>, Status> { id.map(|id| txn_of(app, user, id)).transpose() }
 
-/// `f` in the session of the transaction the call names, when it names one (`in_txn`): its reads see the transaction's
-/// snapshot and its own writes, as a POST /sql statement sent with its session does. Without one, `f` runs as it always has.
-async fn in_session<F: std::future::Future>(session: Option<crate::temp::Named>, f: F) -> F::Output {
-    match session {
-        Some(s) => crate::temp::SESSION.scope(Some(s), f).await,
-        None => f.await,
+/// The session of the transaction `id` names for `user` (`in_txn`): refused when it has none open.
+fn txn_of(app: &App, user: &str, id: &[u8]) -> Result<Session, Status> {
+    let session = Session::of(app, user, &String::from_utf8_lossy(id));
+    match session.in_transaction() {
+        true => Ok(session),
+        false => Err(refused("25P01", "no transaction is open under that transaction_id: it was ended, or never begun")),
     }
 }
 
@@ -859,11 +846,11 @@ impl FlightSqlService for Sql {
         no_sql_transaction(&q.query)?;
         let txn = q.transaction_id.as_deref(); // (the transaction the statement runs in, if it names one)
         let who = crate::statement::Who::signed(caller(&req), role, false); // (planned for its sign-in)
-        let session = in_txn(crate::temp::sessions(&self.0.lake).as_deref(), who.name(), txn)?;
+        let session = in_txn(&self.0, who.name(), txn)?;
         let w = Worded::of(&who.scope);
         // (what its answer will be, read in the language of the session it runs in, as its stream is: 11-13 audit L3; the
         // ticket keeps the text as sent, which `statement::run` reads)
-        let described = in_session(crate::temp::named(&self.0.lake, session.clone()), async { statement::describe(&self.0, &q.query, &who.scope).await.map_err(w.err()) }).await?;
+        let described = statement::in_session(session.clone(), async { statement::describe(&self.0, &q.query, &who.scope).await.map_err(w.err()) }).await?;
         match described {
             // A CALL (or DO), a write with RETURNING, or a script (several statements can't be planned): run now, as every
             // door runs one; the ticket reads back what it answered.
@@ -871,7 +858,7 @@ impl FlightSqlService for Sql {
             statement::Described::Count => {
                 // A write sent as a query (DB-API's `execute`): done now; the ticket reads back the count.
                 let (app, sql) = (self.0.clone(), q.query.clone());
-                let rows = worked(w, app.lake.clone(), crate::temp::named(&app.lake, session), Box::pin(async move { write(&app, who, &sql).await })).await?;
+                let rows = worked(w, app.lake.clone(), session, Box::pin(async move { write(&app, who, &sql).await })).await?;
                 let ticket = TicketStatementQuery { statement_handle: format!("rows:{rows}").into_bytes().into() };
                 info(w, &crate::answer::arrow_schema(&rows_schema()), ticket.as_any().encode_to_vec(), req.into_inner())
             }
@@ -889,20 +876,18 @@ impl FlightSqlService for Sql {
         let sql = String::from_utf8(sql.to_vec()).map_err(w.err())?;
         let app = self.0.clone();
         let who = crate::statement::Who::signed(caller(&req), role, false);
-        let session = in_txn(crate::temp::sessions(&self.0.lake).as_deref(), who.name(), txn)?;
+        let session = in_txn(&self.0, who.name(), txn)?;
         // (boxed: a statement's future is large, and each layer of `answered`'s and `worked`'s would copy it by value)
-        answered(w, app.lake.clone(), crate::temp::named(&app.lake, session), Box::pin(async move { answer(&app, &sql, who).await })).await
+        answered(w, app.lake.clone(), session, Box::pin(async move { answer(&app, &sql, who).await })).await
     }
 
     async fn do_action_begin_transaction(&self, _: ActionBeginTransactionRequest, req: Request<Action>) -> Result<ActionBeginTransactionResult, Status> {
         allowed(&self.0, &req, Role::Read)?;
         let w = worded(&req);
         let id = format!("fl-{}", uuid::Uuid::new_v4().simple()); // (the client's handle; its session is the caller's own, named by it)
-        let session = crate::temp::id(&caller(&req).name, &id);
-        if let Some(at) = crate::temp::sessions(&self.0.lake) {
-            at.with(&session, false, |_| Ok(())).map_err(w.err())?; // (held as a session: an idle one ends, its transaction rolled back, as `temp::reap` does)
-        }
-        crate::temp::SESSION.scope(crate::temp::named(&self.0.lake, Some(session)), crate::txn::protocol(&self.0, "BEGIN")).await.map_err(w.err())?;
+        let session = Session::of(&self.0, &caller(&req).name, &id);
+        session.open().map_err(w.err())?; // (held as a session: an idle one ends, its transaction rolled back, as `temp::reap` does)
+        session.begin(&self.0).await.map_err(w.err())?;
         Ok(ActionBeginTransactionResult { transaction_id: id.into_bytes().into() })
     }
 
@@ -913,23 +898,19 @@ impl FlightSqlService for Sql {
             Ok(EndTransaction::Rollback) => "ROLLBACK",
             _ => return Err(refused("22023", "EndTransaction: commit or rollback")),
         };
-        let session = in_txn(crate::temp::sessions(&self.0.lake).as_deref(), &caller(&req).name, Some(&q.transaction_id))?.unwrap_or_default();
+        let session = txn_of(&self.0, &caller(&req).name, &q.transaction_id)?;
         // (no statement text: COMMIT and ROLLBACK take none, only BEGIN's modes do)
         let (app, w) = (self.0.clone(), worded(&req));
-        let home = crate::temp::named(&app.lake, Some(session));
-        let out = worked(w, app.lake.clone(), home.clone(), Box::pin(async move {
-            let ended = crate::txn::protocol(&app, word).await.map_err(w.err())?;
+        let out = worked(w, app.lake.clone(), Some(session.clone()), Box::pin(async move {
+            let ended = statement::end_transaction(&app, word).await.map_err(w.err())?;
             if word == "COMMIT" {
                 crate::statement::durably(&app).await.map_err(w.err())?; // (a session that asked for durable acks)
             }
             Ok(ended)
         }))
         .await;
-        // (the session ends with its transaction, committed or not)
-        if let Some(n) = &home {
-            n.at.end(&n.name);
-        }
-        let (tag, _) = out?;
+        session.end(); // (the session ends with its transaction, committed or not)
+        let tag = out?;
         if word == "COMMIT" && tag == "ROLLBACK" {
             // (a failed transaction's COMMIT rolls back, as in Postgres: a client must learn it did not commit)
             return Err(refused("25P02", "the transaction had failed, so it was rolled back, not committed"));
@@ -941,8 +922,8 @@ impl FlightSqlService for Sql {
         let role = allowed(&self.0, &req, Role::Write)?;
         let (app, sql) = (self.0.clone(), cmd.query.clone());
         let who = crate::statement::Who::signed(caller(&req), role, false);
-        let session = in_txn(crate::temp::sessions(&app.lake).as_deref(), who.name(), cmd.transaction_id.as_deref())?;
-        worked(Worded::of(&who.scope), app.lake.clone(), crate::temp::named(&app.lake, session), Box::pin(async move { write(&app, who, &sql).await })).await
+        let session = in_txn(&app, who.name(), cmd.transaction_id.as_deref())?;
+        worked(Worded::of(&who.scope), app.lake.clone(), session, Box::pin(async move { write(&app, who, &sql).await })).await
     }
 
     async fn do_put_statement_ingest(&self, cmd: CommandStatementIngest, req: Request<PeekableFlightDataStream>) -> Result<i64, Status> {

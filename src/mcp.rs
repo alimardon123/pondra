@@ -6,7 +6,7 @@
 //! A session: `initialize` gives the client an `Mcp-Session-Id`, and the tool calls that send it
 //! back share one session, so a `write` of `BEGIN` is a transaction the next calls are in, until
 //! `COMMIT`, `ROLLBACK`, or `DELETE /mcp` with the id (`txn.rs`, `temp.rs`).
-use crate::statement::App;
+use crate::statement::{App, Session};
 use crate::store::Lake;
 use anyhow::Result;
 use axum::body::Bytes;
@@ -24,7 +24,7 @@ pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::aut
         return Json(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "not JSON"}})).into_response();
     };
     let Some(id) = req.get("id").cloned() else { return StatusCode::ACCEPTED.into_response() }; // a notification
-    let session = match named(&headers, &who.name) {
+    let session = match named(&app, &headers, &who.name) {
         Ok(session) => session,
         Err(refused) => return refused,
     };
@@ -33,20 +33,16 @@ pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::aut
     // the idle time, not ended): otherwise 404, and the client initializes again (the Streamable HTTP
     // spec). A request with no session header is stateless, as before.
     if let (Some(s), false) = (&session, method == "initialize") {
-        if !crate::temp::sessions(&app.lake).is_some_and(|at| at.live(s)) {
+        if !s.live() {
             return gone(&id);
         }
-        if let Some(at) = crate::temp::sessions(&app.lake) {
-            at.touch(s);
-        }
+        s.touch();
     }
     let mut minted = None; // (`initialize` gives the client its session)
     let result = match method {
         "initialize" => {
             let raw = format!("mcp-{}", uuid::Uuid::new_v4().simple());
-            if let Some(at) = crate::temp::sessions(&app.lake) {
-                let _ = at.with(&crate::temp::id(&who.name, &raw), false, |_| Ok(())); // (held from now: idle ends it, `reap`)
-            }
+            let _ = Session::of(&app, &who.name, &raw).open(); // (held from now: idle ends it, `temp::reap`)
             minted = Some(raw);
             // (then what the lake's owners wrote of it, `COMMENT ON DATABASE`: the domain an agent is about to read, A2)
             let mut instructions = INSTRUCTIONS.to_string();
@@ -64,7 +60,7 @@ pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::aut
             let all = [tools().as_array().cloned().unwrap_or_default(), crate::find::mcp_tools(), procedures(&app, &who.scope).await].concat();
             json!({"tools": all})
         }
-        "tools/call" => match crate::temp::SESSION.scope(crate::temp::named(&app.lake, session), call(&app, &who, params)).await {
+        "tools/call" => match crate::statement::in_session(session, call(&app, &who, params)).await {
             Ok(result) => result,
             Err(error) => return Json(json!({"jsonrpc": "2.0", "id": id, "error": error})).into_response(), // (no such tool: a protocol error)
         },
@@ -81,10 +77,10 @@ pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::aut
 /// 64 characters) that `initialize` gave. Any other value is a 400. Whether this node still holds
 /// it is `handle`'s check (404). Keyed by the user, as `/sessions/{id}` is, so another user's id is
 /// another session.
-fn named(headers: &HeaderMap, user: &str) -> Result<Option<String>, Response> {
+fn named(app: &App, headers: &HeaderMap, user: &str) -> Result<Option<Session>, Response> {
     let Some(h) = headers.get("mcp-session-id") else { return Ok(None) };
     match h.to_str().ok().filter(|id| valid(id)) {
-        Some(id) => Ok(Some(crate::temp::id(user, id))),
+        Some(id) => Ok(Some(Session::of(app, user, id))),
         None => Err(refused("Mcp-Session-Id: the id initialize gave (mcp- and letters and digits)")),
     }
 }
@@ -102,11 +98,9 @@ fn valid(id: &str) -> bool {
 /// `DELETE /mcp` with its `Mcp-Session-Id`: the session ends, its transaction rolled back and its
 /// temporary tables gone, as an MCP client does when it closes. One this node doesn't hold is 404.
 pub async fn end(State(app): State<App>, Extension(who): Extension<crate::auth::Principal>, headers: HeaderMap) -> Response {
-    match named(&headers, &who.name) {
-        Ok(Some(session)) if crate::temp::sessions(&app.lake).is_some_and(|at| at.live(&session)) => {
-            if let Some(at) = crate::temp::sessions(&app.lake) {
-                at.end(&session);
-            }
+    match named(&app, &headers, &who.name) {
+        Ok(Some(session)) if session.live() => {
+            session.end();
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(Some(_)) => gone(&Value::Null),
@@ -473,7 +467,7 @@ async fn write(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&
 async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<String>) -> Result<crate::answer::Whole> {
     // A transaction word alone, with no session, has nothing to hold it: refused by name. Several statements in one call
     // (BEGIN; …; COMMIT) run as one script, in a session of their own (`statement::run`), so they are a transaction.
-    if crate::temp::current().is_none() && crate::routines::split(sql).len() == 1 && crate::text::control(sql).is_some() {
+    if Session::current().is_none() && crate::routines::split(sql).len() == 1 && crate::text::control(sql).is_some() {
         return Err(crate::codes::coded("0A000", "a transaction needs a session: send initialize and keep the Mcp-Session-Id it gives"));
     }
     let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };

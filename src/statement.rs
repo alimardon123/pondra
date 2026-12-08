@@ -779,9 +779,96 @@ pub const HELD_SESSION: (&str, &str) = ("x-pondra-session", "held");
 /// A statement the node stopped for memory fails its session's transaction, as an error does (`txn::failed`): the session is
 /// found as `sql` finds it, for the caller that asked. Each door that stops one calls it (HTTP's `guard`, a page's `lake_sql`).
 pub fn failed_for_memory(who: crate::auth::Principal, headers: &http::HeaderMap, lake: &crate::store::Lake) {
-    let session = crate::temp::of(lake, headers, &who.name).ok().flatten();
-    if let Some(s) = session {
-        crate::temp::SESSION.sync_scope(crate::temp::named(lake, Some(s)), || crate::txn::failed(crate::oom::OOM));
+    if let Some(s) = crate::temp::of(lake, headers, &who.name).ok().flatten() {
+        Session { name: s, at: temp::sessions(lake) }.failed(crate::oom::OOM);
+    }
+}
+
+/// A client's session on this node, as a door names it on its wire (`/live`'s `x-pondra-session`, a Flight SQL transaction's
+/// id, MCP's `Mcp-Session-Id`): its temporary tables, views, settings and open transaction, which the node keeps while the
+/// session is used (`temp::reap` ends an idle one, its transaction rolled back). It is its user's: another user naming the
+/// same id has a session of its own. A door asks the session these things, and runs a statement in it (`in_session`).
+#[derive(Clone)]
+pub struct Session {
+    name: String,
+    at: Option<Arc<temp::Sessions>>, // (the node's sessions: none only in a build that keeps none)
+}
+
+impl Session {
+    /// The session `id` names for `user`, on this node.
+    pub fn of(app: &App, user: &str, id: &str) -> Session { Session { name: temp::id(user, id), at: temp::sessions(&app.lake) } }
+
+    /// The session a request's headers name for `user` (`x-pondra-session`, or that of the caller whose procedure sent it),
+    /// if any. A name that isn't one is refused, saying what one is (22023): never ignored, which would run the request in no session.
+    pub fn of_headers(app: &App, headers: &http::HeaderMap, user: &str) -> Result<Option<Session>> {
+        Ok(temp::of(&app.lake, headers, user)?.map(|name| Session { name, at: temp::sessions(&app.lake) }))
+    }
+
+    /// The session the current work runs in (`in_session`), if any.
+    pub fn current() -> Option<Session> { temp::here().map(|n| Session { name: n.name, at: Some(n.at) }) }
+
+    /// Kept from now: until it is ended (`end`) or idle too long (`temp::reap`).
+    pub fn open(&self) -> Result<()> { self.at.as_ref().map_or(Ok(()), |at| at.with(&self.name, false, |_| Ok(()))) }
+
+    /// Is it kept here: opened, used within the idle time, and not ended?
+    pub fn live(&self) -> bool { self.at.as_ref().is_some_and(|at| at.live(&self.name)) }
+
+    /// It was used now: its idle time starts again.
+    pub fn touch(&self) {
+        if let Some(at) = &self.at {
+            at.touch(&self.name);
+        }
+    }
+
+    /// Ends it: its transaction rolled back, its temporary tables gone. False when it wasn't kept here.
+    pub fn end(&self) -> bool { self.at.as_ref().is_some_and(|at| at.end(&self.name)) }
+
+    /// Has it a transaction open (begun, not yet ended)?
+    pub fn in_transaction(&self) -> bool { self.at.as_ref().is_some_and(|at| crate::txn::held(at, &self.name)) }
+
+    /// How many times its temporary tables, views and settings have changed (0 for one that holds none): a query that reads
+    /// them may answer otherwise once this moves.
+    pub fn version(&self) -> u64 { self.at.as_ref().map_or(0, |at| at.version(Some(&self.name))) }
+
+    /// A statement of its stopped (the node stopped it for memory, or it panicked): its open transaction fails, as an
+    /// error's does (`txn::failed`), and takes nothing more but a rollback.
+    pub fn failed(&self, why: &str) {
+        if let Some(n) = self.named() {
+            temp::SESSION.sync_scope(Some(n), || crate::txn::failed(why));
+        }
+    }
+
+    /// Begins its transaction as a protocol's own action (Flight SQL's BeginTransaction): BEGIN, COMMIT and ROLLBACK sent
+    /// as SQL in it are then refused (`no_sql_transaction`).
+    pub async fn begin(&self, app: &App) -> Result<()> { in_session(Some(self.clone()), crate::txn::protocol(app, "BEGIN")).await.map(|_| ()) }
+
+    fn named(&self) -> Option<temp::Named> { Some(temp::Named { name: self.name.clone(), at: self.at.clone()? }) }
+}
+
+/// Ends the current session's transaction as a protocol's own action (Flight SQL's EndTransaction): `word` is COMMIT or
+/// ROLLBACK, run in the session (`in_session`). Says how it ended: a failed transaction's COMMIT rolls back (ROLLBACK).
+pub async fn end_transaction(app: &App, word: &str) -> Result<&'static str> { crate::txn::protocol(app, word).await.map(|(tag, _)| tag) }
+
+/// Refuses transaction control sent as SQL (BEGIN, COMMIT, ROLLBACK, SAVEPOINT, in any statement of the text) to a door
+/// whose transactions are its protocol's own actions (Flight SQL's): `SELECT 1; COMMIT` would commit (0A000).
+pub fn no_sql_transaction(sql: &str) -> Result<()> {
+    match routines::split(sql).iter().any(|one| crate::text::control(one).is_some()) {
+        true => Err(crate::codes::coded("0A000", crate::txn::PROTOCOL_OWN)),
+        false => Ok(()),
+    }
+}
+
+/// Every session's changes on this node, as they are counted (`Session::version`): a door that watches what a session
+/// holds (`/live`) wakes on each.
+pub fn session_changes(app: &App) -> tokio::sync::watch::Receiver<u64> {
+    temp::sessions(&app.lake).map_or_else(|| tokio::sync::watch::channel(0).1, |at| at.changes())
+}
+
+/// `f` in `session` (its temporary tables, settings and transaction, `Session`), or as it is when there is none.
+pub async fn in_session<F: std::future::Future>(session: Option<Session>, f: F) -> F::Output {
+    match session.and_then(|s| s.named()) {
+        Some(n) => temp::SESSION.scope(Some(n), f).await,
+        None => f.await,
     }
 }
 

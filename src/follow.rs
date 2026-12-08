@@ -53,16 +53,16 @@ pub async fn sources(app: &crate::app::App, sql: &str, scope: &crate::rights::Sc
     Ok(Sources { tables, others })
 }
 
-/// What `print` found: the print, the last commit it looked at, and the session's temporary tables' version then.
+/// What `print` found: the print, and the last commit it looked at.
 pub struct Printed {
     pub print: u64,
     pub seen: u64,
-    pub temps: u64,
 }
 
 /// What a query's tables are now (`sources`): a print of their definitions and files, of the commits since `seen` that
-/// touched them, of the attached lakes' catalogs, and of `session`'s temporary tables. The same print, the same answer.
-pub async fn print(lake: &Lake, r: &Sources, seen: u64, session: Option<&str>) -> anyhow::Result<Printed> {
+/// touched them, of the attached lakes' catalogs, and of its session's temporary tables (their version, `temps`). The same
+/// print, the same answer.
+pub async fn print(lake: &Lake, r: &Sources, seen: u64, temps: u64) -> anyhow::Result<Printed> {
     use std::hash::{Hash, Hasher};
     let now = lake.visible();
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -79,9 +79,8 @@ pub async fn print(lake: &Lake, r: &Sources, seen: u64, session: Option<&str>) -
     for (name, other) in lake.attached.read().unwrap().iter().filter(|(n, _)| r.others.contains(n)) {
         (name, other.cat.version()).hash(&mut h);
     }
-    let temps = crate::temp::sessions(lake).map_or(0, |at| at.version(session));
     temps.hash(&mut h);
-    Ok(Printed { print: h.finish(), seen: now, temps })
+    Ok(Printed { print: h.finish(), seen: now })
 }
 
 /// The rows of `table` committed after `after`, up to and with `upto`, as `kind` reads them.
