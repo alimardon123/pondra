@@ -52,7 +52,9 @@ impl Default for Start {
 /// why: the process is the host program's. Elsewhere (a guest, a command of the command line's) the process ends here
 /// with status 1, as a supervisor expects of a stop and with no core: what it made goes first (an exit runs no destructor).
 fn stop(why: String, host: Option<&Host>) {
-    eprintln!("stopping: {why}");
+    // (to the process's stderr itself, not `eprintln!`: a test binary keeps the macro's lines for the test that printed
+    // them, and an exit below drops them unsaid. CI's unit tests then ended with status 1 and no reason, 12-07)
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("stopping: {why}\n").as_bytes());
     match host {
         Some(h) if !h.events.is_closed() => drop(h.events.send(Event::Failed(why))),
         _ if hosted() => {}
@@ -231,7 +233,7 @@ impl crate::lifecycle::Lifecycle for PageLife {
 /// answer in the design).
 fn restart_with(guest: bool, claims: &crate::node_state::Claims, why: &str, carried: &[(&str, String)], host: Option<&Host>, node: Option<&crate::node_state::NodeState>) -> ! {
     if guest && crate::write::tries() >= 5 {
-        eprintln!("gave up after 5 restarts: {why}"); // (a guest that is sent back five times is a statement that fails: it says why)
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("gave up after 5 restarts: {why}\n").as_bytes()); // (a guest that is sent back five times is a statement that fails: it says why, past a test's capture as `stop`)
         crate::memory::leave();
         std::process::exit(1);
     }

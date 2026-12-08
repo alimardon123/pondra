@@ -49,9 +49,24 @@ struct Shown {
     read: std::sync::Mutex<(Option<Stamp>, crate::clock::Instant)>,
 }
 
-/// Each certificate file's last change (since the Unix epoch) and length (a renewal within the clock's second still changes
-/// one).
-type Stamp = [(std::time::Duration, u64); 2];
+/// Each certificate file's last change (since the Unix epoch), length and, on Unix, change time: moved by every write and
+/// by a change of owner or mode, and set by nobody, it tells a pair written again within the second at the same lengths
+/// (a renewal's second write), or a key given to the node's user after it was copied in, from the pair read last.
+type Stamp = [(std::time::Duration, u64, i128); 2];
+
+/// The files' stamp, when both can be looked at.
+fn stamps(files: &(String, String)) -> Option<Stamp> {
+    let changed = |m: &std::fs::Metadata| m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
+    #[cfg(unix)]
+    let owned = |m: &std::fs::Metadata| {
+        use std::os::unix::fs::MetadataExt;
+        i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let owned = |_: &std::fs::Metadata| 0;
+    let at = |p: &str| std::fs::metadata(p).ok().map(|m| (changed(&m), m.len(), owned(&m)));
+    Some([at(&files.0)?, at(&files.1)?])
+}
 
 /// How often the files are looked at, at most (on a handshake, or a call out: `changes`).
 const LOOK: std::time::Duration = std::time::Duration::from_secs(1);
@@ -74,13 +89,8 @@ impl rustls::server::ResolvesServerCert for Shown {
 }
 
 impl Shown {
-    /// The certificate files' stamp, when both can be read.
-    fn stamps(&self) -> Option<Stamp> {
-        let (cert, key) = self.files.as_ref()?;
-        let changed = |m: &std::fs::Metadata| m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
-        let at = |p: &str| std::fs::metadata(p).ok().map(|m| (changed(&m), m.len()));
-        Some([at(cert)?, at(key)?])
-    }
+    /// The certificate files' stamp, when both can be looked at.
+    fn stamps(&self) -> Option<Stamp> { stamps(self.files.as_ref()?) }
 
     /// Reads the files again when they changed, at most once a `LOOK`, saying in the log what it found.
     fn look(&self) {
@@ -173,14 +183,13 @@ fn load() -> Result<Option<Tls>> {
         return Ok(None);
     };
     let read = |p: &str| std::fs::read(p).with_context(|| format!("reading {p}"));
+    let stamp = stamps(&(cert.clone(), key.clone())); // (before the files are read: a renewal landing as they are is read again)
     let (pem, key_pem, ca) = (read(&cert)?, read(&key)?, crate::env::get("PONDRA_TLS_CA").map(|p| read(&p)).transpose()?);
     let now = Now { certified: Arc::new(certified(&pem, &key_pem, &cert, &key)?), pem, key: key_pem, changes: 0 };
     // (the files are read again when they change only where nodes trust an authority, which signs the renewed certificate
     // too: without one, each node trusts the certificate it shows, and a node that took a new one first would be refused by
     // the others until they did)
-    let shown = Shown { now: std::sync::RwLock::new(now), files: ca.is_some().then_some((cert, key)), read: std::sync::Mutex::new((None, crate::clock::now())) };
-    *shown.read.lock().unwrap() = (shown.stamps(), crate::clock::now()); // (as read now: `look` looks for a change from here)
-    let shown = Arc::new(shown);
+    let shown = Arc::new(Shown { now: std::sync::RwLock::new(now), files: ca.is_some().then_some((cert, key)), read: std::sync::Mutex::new((stamp, crate::clock::now())) });
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = |alpn: &[&[u8]]| -> Result<tokio_rustls::TlsAcceptor> {
         let builder = ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?;
@@ -393,9 +402,9 @@ mod tests {
         write(A_PEM, A_KEY, at)?;
         let files = (cert.to_string_lossy().into_owned(), key.to_string_lossy().into_owned());
         let now = Now { certified: Arc::new(certified(A_PEM.as_bytes(), A_KEY.as_bytes(), "a", "a")?), pem: A_PEM.into(), key: A_KEY.into(), changes: 0 };
-        let shown = Arc::new(Shown { now: std::sync::RwLock::new(now), files: Some(files), read: std::sync::Mutex::new((None, crate::clock::now())) });
+        let shown = Arc::new(Shown { now: std::sync::RwLock::new(now), files: Some(files.clone()), read: std::sync::Mutex::new((stamps(&files), crate::clock::now())) });
         let calls = || { let now = shown.now.read().unwrap(); (now.pem.clone(), now.changes) }; // (what a node's calls out show)
-        *shown.read.lock().unwrap() = (shown.stamps(), crate::clock::now());
+        let looked_long_ago = || shown.read.lock().unwrap().1 = crate::clock::now().checked_sub(LOOK * 2).expect("a time before"); // (the next handshake looks)
 
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let server = ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?.with_no_client_auth().with_cert_resolver(shown.clone());
@@ -425,17 +434,28 @@ mod tests {
 
         at += std::time::Duration::from_secs(2);
         write(B_PEM, B_KEY, at)?;
-        assert!(shown.reread()?, "the renewed files are read");
-        assert!(trusts(B_PEM).await && !trusts(A_PEM).await, "and the renewed certificate is shown from the next handshake");
-        assert_eq!(calls(), (B_PEM.as_bytes().to_vec(), 1), "and by the node's calls out, made again");
+        looked_long_ago();
+        assert!(trusts(B_PEM).await && !trusts(A_PEM).await, "a handshake reads the renewed files and shows them, from that handshake");
+        assert_eq!(calls(), (B_PEM.as_bytes().to_vec(), 1), "and the node's calls out show them, made again");
 
         at += std::time::Duration::from_secs(2);
         write(A_PEM, B_KEY, at)?;
-        let refused = shown.reread().expect_err("a key that isn't the certificate's");
-        assert!(format!("{refused:#}").contains("is not"), "said: {refused:#}");
-        assert!(trusts(B_PEM).await, "the one shown stays");
+        looked_long_ago();
+        assert!(trusts(B_PEM).await, "a key that isn't the certificate's is refused at the handshake, and the one shown stays");
         assert_eq!(calls(), (B_PEM.as_bytes().to_vec(), 1), "for the calls out too");
         assert!(!shown.reread()?, "and the refused pair isn't read again until it changes");
+        at += std::time::Duration::from_secs(2);
+        write(A_PEM, B_KEY, at)?;
+        let refused = shown.reread().expect_err("a key that isn't the certificate's");
+        assert!(format!("{refused:#}").contains("is not"), "it says why: {refused:#}");
+        if cfg!(unix) {
+            // Written again in the same second with the same lengths (a renewal's second write, a key put right): the
+            // times and lengths are the ones read last, and only the change time, which nobody sets, says so.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await; // (past the coarse clock a change time keeps)
+            write(A_PEM, A_KEY, at)?;
+            assert!(shown.reread()?, "files written again with the times and lengths they had are read");
+            assert_eq!(calls(), (A_PEM.as_bytes().to_vec(), 2), "and shown");
+        }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
