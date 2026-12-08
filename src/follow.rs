@@ -16,6 +16,73 @@ pub enum Kind {
     Changes,
 }
 
+/// May `who` (None: the request being served's) follow `table`: its rows come whole, so it needs SELECT on every column and
+/// every row of it (`Action::SelectAll`, as a filter on a grant's rows can't be kept on a stream of whole rows). One rule for
+/// every door that hands a table's rows on (`/watch`, Flight's table stream and its schema, MCP's `changes`), asked before
+/// anything is read, so a table it may not read isn't told apart from one that isn't there.
+pub fn may(who: Option<&crate::auth::Principal>, table: &str) -> anyhow::Result<()> {
+    crate::rights::may_via(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(table), crate::rights::Via::Door)
+}
+
+/// When `who`'s follow of `table` ends (`rights::follow_until`): at the commit that takes `may` away from it (a REVOKE, a
+/// DROP USER, a session's end), or its credential's end. Its rows come after its request's scope has ended, so its sign-in
+/// is checked again with each commit that moves the rights, the door's way (`header`, `operator`: 11-02 audit H3, 11-03 H1).
+pub fn until(app: crate::app::App, who: Option<crate::auth::Principal>, operator: bool, header: Option<String>, table: &str) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let table = table.to_string();
+    crate::rights::follow_until(app, who, operator, header, move |p| may(Some(p), &table).is_ok())
+}
+
+/// `rights::followed`, for a stream that answers as its caller asks it rather than a table's rows (`/live`): when it ends
+/// (as `until`), and whom it last signed in.
+pub use crate::rights::followed;
+
+/// What a query reads, to know when its answer may move (`/live`): this lake's tables it names, itself and through its
+/// views (the session's temporary views too), and the attached lakes it names.
+pub struct Sources {
+    tables: Vec<String>,
+    others: Vec<String>,
+}
+
+/// The tables `sql` reads here (itself and through its views, the session's too) and the attached lakes it names.
+pub async fn sources(app: &crate::app::App, sql: &str, scope: &crate::rights::Scope) -> anyhow::Result<Sources> {
+    let temps = crate::temp::views(sql).into_iter().fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
+    let views = crate::query::stored_views(&app.lake, &temps, false, scope).await?;
+    let text = views.iter().fold(temps, |t, (_, s)| format!("{t} {s}"));
+    let tables = app.lake.cat.scan::<crate::store::TableMeta>("t/", "t0").await?.into_iter().map(|(k, _)| k[2..].to_string()).filter(|t| crate::text::mentions(&text, t)).collect();
+    let others = app.lake.attached.read().unwrap().iter().map(|(n, _)| n.clone()).filter(|n| crate::text::mentions(&text, n)).collect();
+    Ok(Sources { tables, others })
+}
+
+/// What `print` found: the print, and the last commit it looked at.
+pub struct Printed {
+    pub print: u64,
+    pub seen: u64,
+}
+
+/// What a query's tables are now (`sources`): a print of their definitions and files, of the commits since `seen` that
+/// touched them, of the attached lakes' catalogs, and of its session's temporary tables (their version, `temps`). The same
+/// print, the same answer.
+pub async fn print(lake: &Lake, r: &Sources, seen: u64, temps: u64) -> anyhow::Result<Printed> {
+    use std::hash::{Hash, Hasher};
+    let now = lake.visible();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for t in &r.tables {
+        lake.cat.get_raw(&crate::store::table_key(t)).await?.hash(&mut h);
+    }
+    let mut touched = false;
+    if now > seen {
+        for (_, seg) in lake.cat.segments(&crate::store::seg_key(seen + 1), &crate::store::seg_key(now + 1)).await? {
+            touched |= r.tables.iter().any(|t| seg.parts.contains_key(t) || seg.parts.contains_key(&crate::sys::deleted(t)));
+        }
+    }
+    (touched.then_some(now)).hash(&mut h); // (a commit to its tables: a new print)
+    for (name, other) in lake.attached.read().unwrap().iter().filter(|(n, _)| r.others.contains(n)) {
+        (name, other.cat.version()).hash(&mut h);
+    }
+    temps.hash(&mut h);
+    Ok(Printed { print: h.finish(), seen: now })
+}
+
 /// The rows of `table` committed after `after`, up to and with `upto`, as `kind` reads them.
 pub async fn read(lake: &Lake, table: &str, after: u64, upto: u64, kind: Kind) -> anyhow::Result<Vec<RecordBatch>> {
     match kind {

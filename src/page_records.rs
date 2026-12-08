@@ -10,7 +10,7 @@
 //! Bounds: a page holds `MAX_LINES` unsent lines, and past that the oldest go and are counted; a batch is at most `BATCH_LINES`
 //! lines and `BATCH_BYTES`; a node records `CAP` lines a minute per sign-in and counts the rest. What is counted is written by the
 //! node as one line a minute (`audit::page_note`), at the first batch that comes after the minute has ended.
-#![cfg_attr(not(feature = "doors"), allow(dead_code))] // (the node's half is the doors' route, `server::records`: a page's build has none of it)
+#![cfg_attr(not(feature = "doors"), allow(dead_code))] // (the node's half is the doors' route, `peers::records`: a page's build has none of it)
 use crate::app::App;
 use crate::auth::Principal;
 use crate::calls::Dial;

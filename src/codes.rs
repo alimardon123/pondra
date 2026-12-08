@@ -128,6 +128,10 @@ fn parser_said(c: &str) -> Option<String> {
     Some(format!("syntax error: {said}"))
 }
 
+/// An error in words for a client not shown code (`told`): a Python routine's quoted lines cut. A door that knows its
+/// caller and may answer a routine's error words it for that caller instead (`told(e, scope.shows_code())`).
+pub fn said(e: &anyhow::Error) -> String { told(e, false) }
+
 /// An error in words for whoever sent the statement (`words`), a Python routine's quoted lines cut when the caller
 /// may not see its code (S27: `unquoted`).
 pub fn told(e: &anyhow::Error, shows_code: bool) -> String {

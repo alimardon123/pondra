@@ -12,10 +12,15 @@
 //! `cm/column/{table}/{stored column}`, a view's column by its name), and follow a rename or go with a drop (`follow`, from
 //! `ddl::apply`).
 use crate::branch::{Bases, BASES};
+/// The catalog's one listing (step 13-1): every table and view of a lake and those attached to it, as a scope may see them,
+/// with the lake each is in and what each holds. A door serves it from here (step 13-10's gate, `tools/layers.py`).
+pub use crate::ddl::{column_sql_type, listed_for, schemas as schema_names, schemas_about};
+pub use crate::naming::lake_name;
+pub use crate::store::{About, TableMeta};
 use crate::ddl::Ddl;
 use crate::rights::Scope;
 use crate::text::{join, split, PUBLIC};
-use crate::store::{json, table_key, About, Lake, TableMeta};
+use crate::store::{json, table_key, Lake};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::{dialect::GenericDialect, keywords::Keyword, parser::Parser, tokenizer::Token};
 use futures::future::BoxFuture;
@@ -365,7 +370,7 @@ fn schemas<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Obj
                     meant.insert(k[prefix.len()..].to_string(), a);
                 }
             }
-            for s in crate::ddl::schemas(&l).await? {
+            for s in schema_names(&l).await? {
                 let def = (s != PUBLIC && name == here).then(|| format!("CREATE SCHEMA {}", ident(&s)));
                 all.push(Object { about: meant.remove(&s), ..Object::new("schema", &name, &s, def) });
             }
@@ -389,7 +394,7 @@ fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
             }
         }
         let here = crate::naming::lake_name(lake);
-        let all = crate::ddl::listed_for(lake, scope).await?;
+        let all = listed_for(lake, scope).await?;
         Ok(all.into_iter().map(|o| {
             let local = join(&o.schema, &o.name);
             let named = if o.lake == here { name_sql(&local) } else { format!("{}.{}.{}", ident(&o.lake), ident(&o.schema), ident(&o.name)) };
@@ -1575,7 +1580,7 @@ pub fn kinds() -> Value { Value::Array(rows(crate::registry::get())) }
 /// `read_csv('…/files/x.csv')`. Columns come from `information_schema`, as every client reads them.
 pub async fn listed(lake: &crate::store::Lake, scope: &Scope) -> anyhow::Result<serde_json::Value> {
     let mut all = vec![];
-    for o in crate::ddl::listed_for(lake, scope).await? {
+    for o in listed_for(lake, scope).await? {
         let (catalog, schema, name) = (&o.lake, &o.schema, &o.name);
         let Some(m) = o.meta.as_ref() else {
             all.push(serde_json::json!({"catalog": catalog, "schema": schema, "name": name, "kind": if o.kind == "external table" { "files" } else { o.kind }, "sql": o.sql}));
