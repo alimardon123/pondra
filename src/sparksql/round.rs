@@ -4,7 +4,7 @@ use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, ListArr
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int64Type};
 use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-use datafusion::logical_expr::{Accumulator, AggregateUDFImpl, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{Accumulator, AggregateUDFImpl, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -221,6 +221,155 @@ impl ScalarUDFImpl for SparkBround {
     }
 }
 
+/// A whole DECIMAL's unscaled `v` at `s` places, rounded up (or down) to `scale` places, as Spark's `ceil(x, scale)` and
+/// `floor(x, scale)` round it: `v` itself where `scale` is `s` or more, else the places kept (0 at a negative scale, the
+/// tens or hundreds it rounds to), unscaled as `bround_type` types it. None where it passes an i128.
+fn rounded_unscaled(v: i128, s: i64, scale: i64, up: bool) -> Option<i128> {
+    if scale >= s {
+        return Some(v);
+    }
+    // (`q` the floor of `v` in places of 10^(s - scale), `r` the rest: a remainder makes a ceiling one more)
+    let (q, r) = match u32::try_from(s - scale).ok().and_then(|k| 10i128.checked_pow(k)) {
+        Some(d) => (v.div_euclid(d), v.rem_euclid(d)),
+        None => (if v < 0 { -1 } else { 0 }, i128::from(v != 0)), // (a place past i128's digits: |v| is below it)
+    };
+    let k = if up && r != 0 { q + 1 } else { q };
+    if scale >= 0 {
+        Some(k)
+    } else {
+        k.checked_mul(10i128.checked_pow(u32::try_from(-scale).ok()?)?)
+    }
+}
+
+/// A DOUBLE rounded up (or down) to `scale` places, as Spark's `ceil(x, scale)` and `floor(x, scale)` answer it (0 never -0).
+fn rounded_f64(v: f64, scale: i64, up: bool) -> f64 {
+    if !v.is_finite() {
+        return v;
+    }
+    let round = |x: f64| if up { x.ceil() } else { x.floor() };
+    let out = if scale >= 0 {
+        let f = 10f64.powi(scale as i32);
+        round(v * f) / f
+    } else {
+        let g = 10f64.powi((-scale) as i32);
+        round(v / g) * g
+    };
+    if out == 0.0 { 0.0 } else { out }
+}
+
+/// Spark's `ceil(x[, scale])`, `ceiling(x, scale)` and `floor(x[, scale])` with a scale, as `spark_ceil` and `spark_floor`:
+/// `x` rounded up (or down) to `scale` places (a negative one to tens, hundreds, …), its type as `bround_type` gives a
+/// DECIMAL's. One argument is the one-argument function it wraps (`inner`), as it was: `functions::add` registers this
+/// in its place.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct CeilFloor {
+    name: String,
+    up: bool,
+    inner: Arc<datafusion::logical_expr::ScalarUDF>,
+    signature: Signature,
+}
+
+impl CeilFloor {
+    pub(super) fn new(name: &str, up: bool, inner: Arc<datafusion::logical_expr::ScalarUDF>) -> CeilFloor {
+        let signature = Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Immutable);
+        CeilFloor { name: name.to_string(), up, inner, signature }
+    }
+}
+
+impl ScalarUDFImpl for CeilFloor {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        use DataType::*;
+        match types {
+            [_] => self.inner.coerce_types(types),
+            [x, s] => {
+                let x = match x {
+                    Int8 | Int16 | Int32 | Int64 | Float32 | Float64 | Decimal128(..) => x.clone(),
+                    UInt8 | UInt16 | UInt32 => Int64,
+                    Null | Utf8 | LargeUtf8 | Utf8View => Float64, // (Spark reads text as a DOUBLE here)
+                    Decimal256(p, s) if *p <= 38 => Decimal128(*p, *s),
+                    other => return plan_err!("{}(x, scale) takes a number, not {}", self.name, super::functions::spark_type(other)),
+                };
+                match s {
+                    Null | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 => Ok(vec![x, s.clone()]),
+                    _ => plan_err!("{}(x, scale): the scale is a whole number, not {}", self.name, super::functions::spark_type(s)),
+                }
+            }
+            _ => plan_err!("{} takes 1 or 2 arguments: {}(x[, scale])", self.name, self.name),
+        }
+    }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        match types {
+            [_] => self.inner.return_type(types),
+            _ => Ok(types[0].clone()), // (`return_field_from_args` has the scale's)
+        }
+    }
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        if args.arg_fields.len() == 1 {
+            return self.inner.return_field_from_args(args);
+        }
+        let scale = match args.scalar_arguments.get(1) {
+            Some(v) => scale_of(*v)?.unwrap_or(0),
+            None => 0,
+        };
+        Ok(Arc::new(Field::new(self.name(), bround_type(args.arg_fields[0].data_type(), scale), true)))
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if args.args.len() == 1 {
+            return self.inner.invoke_with_args(args);
+        }
+        let n = args.number_rows;
+        let to = args.return_field.data_type().clone();
+        let scale = match args.args.get(1) {
+            Some(ColumnarValue::Scalar(v)) => scale_of(Some(v))?,
+            Some(_) => return exec_err!("{}(x, scale): the scale is a whole number written in the call, not a column", self.name),
+            None => Some(0),
+        };
+        let Some(scale) = scale else {
+            return Ok(ColumnarValue::Array(new_null_array(&to, n))); // (a NULL scale: NULL, as Spark's)
+        };
+        let (up, name) = (self.up, self.name.as_str());
+        let x = args.args[0].to_array(n)?;
+        let out: ArrayRef = match x.data_type() {
+            DataType::Float64 => Arc::new(x.as_primitive::<Float64Type>().unary::<_, Float64Type>(|v| rounded_f64(v, scale, up))),
+            DataType::Float32 => Arc::new(x.as_primitive::<Float32Type>().unary::<_, Float32Type>(|v| rounded_f64(f64::from(v), scale, up) as f32)),
+            DataType::Decimal128(_, s) => {
+                let (s, DataType::Decimal128(p2, s2)) = (i64::from(*s), &to) else { return exec_err!("{name}: a DECIMAL's answer is a DECIMAL") };
+                let limit = 10i128.pow(u32::from(*p2));
+                let d = x.as_primitive::<Decimal128Type>().try_unary::<_, Decimal128Type, datafusion::arrow::error::ArrowError>(|v| {
+                    rounded_unscaled(v, s, scale, up)
+                        .filter(|r| r.unsigned_abs() < limit as u128)
+                        .ok_or_else(|| datafusion::arrow::error::ArrowError::ComputeError(format!("{name} of a DECIMAL passes DECIMAL({p2}, {s2})")))
+                })?;
+                Arc::new(d.with_precision_and_scale(*p2, *s2)?)
+            }
+            whole @ (DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64) => {
+                let (lo, hi): (i128, i128) = match whole {
+                    DataType::Int8 => (i8::MIN.into(), i8::MAX.into()),
+                    DataType::Int16 => (i16::MIN.into(), i16::MAX.into()),
+                    DataType::Int32 => (i32::MIN.into(), i32::MAX.into()),
+                    _ => (i64::MIN.into(), i64::MAX.into()),
+                };
+                let wide = datafusion::arrow::compute::cast(&x, &DataType::Int64)?;
+                let r = wide.as_primitive::<Int64Type>().try_unary::<_, Int64Type, datafusion::arrow::error::ArrowError>(|v| {
+                    rounded_unscaled(i128::from(v), 0, scale, up)
+                        .filter(|r| (lo..=hi).contains(r))
+                        .map(|r| r as i64)
+                        .ok_or_else(|| datafusion::arrow::error::ArrowError::ComputeError(format!("{name}({v}, {scale}) passes {}", super::functions::spark_type(whole))))
+                })?;
+                datafusion::arrow::compute::cast(&r, whole)?
+            }
+            other => return exec_err!("{name} of {other} with a scale isn't written here"),
+        };
+        Ok(ColumnarValue::Array(out))
+    }
+}
+
 /// The most places `format_number` writes: past them a call would only fill memory.
 const MOST_PLACES: i64 = 10_000;
 
@@ -351,7 +500,8 @@ impl ScalarUDFImpl for SparkFormatNumber {
 
 /// Spark's `mode(x)` as `spark_mode`: the most frequent value of the group, NULLs passed over (NULL where there is none);
 /// a tie goes to the smallest of the tied values, as Spark's `mode(x, true)` picks (its `mode(x)` may pick any of them, so
-/// this one is an answer it may give too).
+/// this one is an answer it may give too). Spark's `mode() WITHIN GROUP (ORDER BY x [DESC])` too: x is its value, and a
+/// tie goes to the largest with DESC (the order is read, not sorted by: `order_sensitivity`).
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkMode {
     signature: Signature,
@@ -382,7 +532,14 @@ impl AggregateUDFImpl for SparkMode {
         Ok(types[0].clone())
     }
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        Ok(Box::new(Counts { of: args.return_field.data_type().clone(), counts: HashMap::new() }))
+        let largest = args.order_bys.first().is_some_and(|o| o.options.descending);
+        Ok(Box::new(Counts { of: args.return_field.data_type().clone(), counts: HashMap::new(), largest }))
+    }
+    fn supports_within_group_clause(&self) -> bool {
+        true
+    }
+    fn order_sensitivity(&self) -> datafusion::logical_expr::utils::AggregateOrderSensitivity {
+        datafusion::logical_expr::utils::AggregateOrderSensitivity::Insensitive
     }
     // (the state is the values seen and how often, as two lists)
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -395,11 +552,12 @@ impl AggregateUDFImpl for SparkMode {
     }
 }
 
-/// Each value seen and how often.
+/// Each value seen and how often; `largest`: whether a tie goes to the largest (WITHIN GROUP's DESC), else the smallest.
 #[derive(Debug)]
 struct Counts {
     of: DataType,
     counts: HashMap<ScalarValue, i64>,
+    largest: bool,
 }
 
 impl Counts {
@@ -434,7 +592,8 @@ impl Accumulator for Counts {
     fn evaluate(&mut self) -> Result<ScalarValue> {
         let most = self.counts.values().copied().max();
         let tied = self.counts.iter().filter(|(_, c)| Some(**c) == most).map(|(v, _)| v);
-        match tied.min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)) {
+        let order = |a: &&ScalarValue, b: &&ScalarValue| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+        match if self.largest { tied.max_by(order) } else { tied.min_by(order) } {
             Some(v) => Ok(v.clone()),
             None => ScalarValue::try_from(&self.of),
         }
@@ -482,6 +641,26 @@ mod tests {
         assert_eq!(bround_type(&DataType::Decimal128(5, 3), 2), DataType::Decimal128(5, 2));
         assert_eq!(bround_type(&DataType::Decimal128(5, 3), -1), DataType::Decimal128(3, 0));
         assert_eq!(bround_type(&DataType::Decimal128(5, 3), 4), DataType::Decimal128(6, 3));
+    }
+
+    #[test]
+    fn ceil_and_floor_with_a_scale_are_spark_s() {
+        // (ceil(3.1411, 3) is 3.142 and floor(3.1411, 3) 3.141, DECIMAL(5, 3); at -3 they are 1000 and 0, DECIMAL(4, 0))
+        assert_eq!(rounded_unscaled(31411, 4, 3, true), Some(3142));
+        assert_eq!(rounded_unscaled(31411, 4, 3, false), Some(3141));
+        assert_eq!(rounded_unscaled(31411, 4, -3, true), Some(1000));
+        assert_eq!(rounded_unscaled(31411, 4, -3, false), Some(0));
+        assert_eq!(rounded_unscaled(-31411, 4, 3, true), Some(-3141)); // (ceil(-3.1411, 3) is -3.141)
+        assert_eq!(rounded_unscaled(-31411, 4, 3, false), Some(-3142));
+        assert_eq!(rounded_unscaled(31411, 4, 4, true), Some(31411)); // (a scale past the DECIMAL's keeps it)
+        assert_eq!(rounded_unscaled(1, 4, -36, true), Some(10i128.pow(36))); // (a place past i128's digits: a ceiling's one, not 0)
+        assert_eq!(bround_type(&DataType::Decimal128(5, 4), 3), DataType::Decimal128(5, 3));
+        assert_eq!(bround_type(&DataType::Decimal128(5, 4), -3), DataType::Decimal128(4, 0));
+        assert_eq!(rounded_f64(3.1411, 3, true), 3.142);
+        assert_eq!(rounded_f64(3.1411, 3, false), 3.141);
+        assert_eq!(rounded_f64(3.1411, -3, true), 1000.0);
+        assert_eq!(rounded_f64(3.1411, -3, false), 0.0);
+        assert_eq!(rounded_f64(-0.5, 0, true).to_bits(), 0.0f64.to_bits()); // (never -0)
     }
 
     #[test]

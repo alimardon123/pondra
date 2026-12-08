@@ -324,7 +324,7 @@ def project_check(bin, work, port, checks):
     # A second project in the database: its first apply is new to it, so its seed loads (another project's applies
     # made it look old before), and a materialized view over a topic is one there (it was a table to the plan, and
     # made again, refused, at every apply), so applied again it has nothing to change.
-    events = {"pondra.toml": '[project]\nname = "events"\n', "seeds/001-kinds.sql": "INSERT INTO events.kinds VALUES ('click'), ('view');\n",
+    events = {"pondra.toml": '[project]\nname = "events"\n\n[env.prod]\n', "seeds/001-kinds.sql": "INSERT INTO events.kinds VALUES ('click'), ('view');\n",
               "objects/events.sql": "CREATE SCHEMA events;\nCREATE TABLE events.kinds (k VARCHAR);\n"
               "CREATE MATERIALIZED VIEW events.clicks AS SELECT key, value FROM 'kafka://127.0.0.1:9/clicks';\n"}
     try:

@@ -40,6 +40,16 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     let cap = crate::string_agg::cap(ctx.state_ref().read().config());
     let more = spark_functions();
     more.scalar.iter().chain(&more.shared).for_each(|f| { ctx.register_udf(f.clone()); });
+    for (name, up) in [("spark_ceil", true), ("spark_floor", false)] {
+        if let Some(inner) = more.scalar.iter().chain(&more.shared).find(|f| f.name() == name) {
+            ctx.register_udf(ScalarUDF::new_from_impl(super::round::CeilFloor::new(name, up, Arc::new(ScalarUDF::clone(inner))))); // (with a scale too: `round::CeilFloor`, one argument as before)
+        }
+    }
+    for name in ["spark_factorial", "space", "add_months", "date_add", "date_sub"] {
+        if let Some(inner) = more.scalar.iter().chain(&more.shared).find(|f| f.name() == name) {
+            ctx.register_udf(ScalarUDF::new_from_impl(IntArg { inner: Arc::new(ScalarUDF::clone(inner)), signature: Signature::user_defined(Volatility::Immutable) }));
+        }
+    }
     more.aggregate.iter().for_each(|f| { ctx.register_udaf(f.clone()); });
     ctx.register_udf(crate::divide::spark().as_ref().clone()); // (Spark SQL's `/`, as the turn writes it)
     ctx.register_udf(ScalarUDF::new_from_impl(TypeOf { signature: Signature::any(1, Volatility::Immutable) }));
@@ -240,6 +250,42 @@ impl ScalarUDFImpl for Renamed {
     }
     fn documentation(&self) -> Option<&Documentation> {
         self.inner.documentation()
+    }
+}
+
+/// Spark's `factorial`, `space`, `add_months`, `date_add` and `date_sub`, which take an INT: an integer of any width given
+/// them is cast to it (`factorial(5)`'s BIGINT literal, `add_months(d, 1)`'s), as Spark casts it; the rest as they are.
+/// `inner` is the function as it was, which runs as it is.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct IntArg {
+    inner: Arc<ScalarUDF>,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for IntArg {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn aliases(&self) -> &[String] {
+        self.inner.aliases() // (each name the function was reached by is this one's: `dateadd` too, so a session built again keeps it)
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
+        Ok(types.iter().map(|t| if t.is_integer() { DataType::Int32 } else { t.clone() }).collect())
+    }
+    fn return_type(&self, types: &[DataType]) -> datafusion::common::Result<DataType> {
+        self.inner.return_type(types)
+    }
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> datafusion::common::Result<FieldRef> {
+        self.inner.return_field_from_args(args)
+    }
+    fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> datafusion::common::Result<ExprSimplifyResult> {
+        self.inner.simplify(args, info) // (`add_months` is written out as the date plus months there)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
+        self.inner.invoke_with_args(args)
     }
 }
 

@@ -40,10 +40,12 @@ pub enum Action {
 /// `objects::Kind::privileges`). A grant keeps it as its lower-case word, as grants always were (`word`, serde), and SQL
 /// shows it in upper case (`Display`).
 ///
-/// Room is kept for two more of the core's (the connections design, designs/etl-and-bi-tools.md §3.7, approved 12-02, built
-/// after 1.0): a secret's REVEAL beside its USAGE (USAGE lends it to a connection, REVEAL shows its value: C22), and a
-/// role's RUN AS (a pipeline or job works as that role: C26). Each comes as a variant here, so no kind may take their
-/// words as its own (`RESERVED`).
+/// Room is kept for more of the core's. From the connections design (designs/etl-and-bi-tools.md §3.7, approved 12-02,
+/// built after 1.0): a secret's REVEAL beside its USAGE (USAGE lends it to a connection, REVEAL shows its value: C22), and
+/// a role's RUN AS (a pipeline or job works as that role: C26). From the team workflow design
+/// (designs/team-workflow-design.md, approved 12-07, built after the redesign): a database's APPROVE apart from its APPLY
+/// (who approves a plan isn't who applies it: W1), and PLAN, a user who may only plan against it (X8). Each comes as a
+/// variant here, so no kind may take their words as its own (`RESERVED`).
 #[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub enum Privilege {
     Select,
@@ -60,8 +62,9 @@ impl Privilege {
     /// A table's privileges: what `ALL` gives on one, and those a filter on rows may hold.
     pub const TABLE: [Privilege; 4] = [Privilege::Select, Privilege::Insert, Privilege::Update, Privilege::Delete];
 
-    /// The words kept for the core's privileges to come (REVEAL on a secret, RUN AS on a role): no kind's own.
-    pub const RESERVED: [&'static str; 3] = ["reveal", "run", "run as"];
+    /// The words kept for the core's privileges to come (APPROVE and PLAN on a database, REVEAL on a secret, RUN AS on a
+    /// role): no kind's own.
+    pub const RESERVED: [&'static str; 5] = ["approve", "plan", "reveal", "run", "run as"];
 
     /// The privilege a word names, in any case: a core one, else an extension kind's own.
     pub fn of(word: &str) -> Privilege {
@@ -440,6 +443,7 @@ pub struct Scope {
 /// values.
 struct Asker {
     name: String,
+    roles: Vec<String>, // (its roles, direct and inherited, sorted: a filter's `current_roles()`, `row_filter::Reader`)
     admin: bool,    // (its role is Admin: with a whole scope, a superuser's, `Scope::superuser`)
     operator: bool, // (whoever runs the nodes: `Principal::operator`, `Scope::operator`)
 }
@@ -497,10 +501,13 @@ impl Scope {
     /// The same scope, for `p` (`Principal::asking`): its name, whether it is an admin, and whether it runs the nodes, for
     /// planning to ask (`superuser`, `asker`, `operator`). The only way a scope learns who it is for.
     pub(crate) fn asked_by(&self, p: &Principal) -> Scope {
-        let asker = Asker { name: p.name.clone(), admin: p.role == Role::Admin, operator: p.operator };
+        let mut roles: Vec<String> = self.names().map_or(vec![], |n| n.iter().filter(|r| **r != p.name && *r != "public").cloned().collect());
+        roles.sort();
+        let asker = Asker { name: p.name.clone(), roles, admin: p.role == Role::Admin, operator: p.operator };
+        let reader = crate::row_filter::Reader { name: &asker.name, roles: &asker.roles };
         // (a filter that names its reader answers per reader: its filled-in text goes in the key, step 6 piece 5)
         let key = self.access.as_ref().filter(|a| a.filters().next().is_some()).map(|a| {
-            let mut filled: Vec<String> = a.filters().map(|f| crate::row_filter::filled(f, Some(&asker.name))).collect();
+            let mut filled: Vec<String> = a.filters().map(|f| crate::row_filter::filled(f, Some(&reader))).collect();
             filled.sort();
             filled.dedup();
             crate::users::sha256(&serde_json::to_string(&(a.key(), filled)).unwrap_or_default())[..32].into()
@@ -588,8 +595,8 @@ impl Scope {
 
     fn granted_rows(&self, privilege: &Privilege, table: &str, named: bool) -> Option<String> {
         let filters = self.access.as_ref()?.rows(privilege, table, named)?;
-        let reader = self.asker.as_ref().map(|a| a.name.as_str());
-        let filled: Vec<String> = filters.iter().map(|f| crate::row_filter::filled(f, reader)).collect();
+        let reader = self.asker.as_ref().map(|a| crate::row_filter::Reader { name: &a.name, roles: &a.roles });
+        let filled: Vec<String> = filters.iter().map(|f| crate::row_filter::filled(f, reader.as_ref())).collect();
         Some(match filled.as_slice() {
             [one] => one.clone(),
             many => many.iter().map(|f| format!("({f})")).collect::<Vec<_>>().join(" OR "),
@@ -1034,6 +1041,27 @@ mod tests {
         let read = |s: &Scope, table: &str, cols: &[&str]| s.reads(table, cols.iter().copied());
         assert!(read(&ann, "t", &["a", "b"]) && read(&ann, "u", &["x", "y"]) && read(&Scope::everything(), "v", &["z"]));
         assert!(!read(&ann, "t", &["a", "c"]) && !read(&ann, "v", &[]), "a column not granted, or a table: SQL answers it, refusing");
+    }
+
+    /// A filter naming `current_roles()` is filled in with its reader's roles, direct and inherited (its names but its own
+    /// and public's), sorted (R1): readers with the same roles and grants keep one key, and a role more is another.
+    #[test]
+    fn a_filter_on_rows_names_its_readers_roles() {
+        let access = |names: &[&str]| {
+            let mut a = Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: Some("array_has_any(groups, current_roles())".into()) }]);
+            a.names = names.iter().map(|n| n.to_string()).collect();
+            Arc::new(a)
+        };
+        let as_ = |name: &str, a: &Arc<Access>| Principal { name: name.into(), scope: Scope::granted(a.clone()), ..Principal::of(Role::Read) }.asking();
+        let both = access(&["ann", "public", "staff", "finance"]);
+        let ann = as_("ann", &both);
+        assert_eq!(ann.scope.rows(&Privilege::Select, "t").as_deref(), Some("array_has_any(groups, ARRAY['finance', 'staff'])"));
+        assert_eq!(ann.scope.key(), as_("ann", &both).scope.key());
+        let one = as_("ann", &access(&["ann", "public", "staff"]));
+        assert_eq!(one.scope.rows(&Privilege::Select, "t").as_deref(), Some("array_has_any(groups, ARRAY['staff'])"), "a role taken away: its rows go");
+        assert_ne!(one.scope.key(), ann.scope.key());
+        let none = as_("ann", &access(&["ann", "public"]));
+        assert_eq!(none.scope.rows(&Privilege::Select, "t").as_deref(), Some("array_has_any(groups, CAST(ARRAY[] AS VARCHAR[]))"));
     }
 
     /// A grant's filter on rows (step 6 piece 5): its grants' filters join with OR, one with none shows every row, and each

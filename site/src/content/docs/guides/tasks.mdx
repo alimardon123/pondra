@@ -82,7 +82,7 @@ of the graph that declares `$day`, so `load_counts` above loads 2026-09-29, not 
 - **`pondra.result('t')`** is what task `t` answered in this run of the graph: its `RETURN`, or the
   first value of its last query. It is NULL when `t` gave nothing.
 - **`EXECUTE TASK name (…)`** starts a graph now, from its first task, with values for the `$name`s its
-  tasks declare. It runs the whole graph, suspended tasks too. A run's values are worked out once, as it
+  tasks declare. It runs the task it names, even when suspended, and the tasks after it that aren't suspended. A run's values are worked out once, as it
   starts, from what `EXECUTE TASK` gave and the first task's `DECLARE PARAMETER` defaults, so every task in
   the run sees the same `$day`, through retries and a failover, even when the run crosses midnight. A later
   task's own `DECLARE PARAMETER` of a name the first task doesn't declare still takes its own default. It
@@ -99,7 +99,7 @@ of the graph that declares `$day`, so `load_counts` above loads 2026-09-29, not 
 
 `ALTER TASK name SUSPEND` stops a task, and `ALTER TASK name RESUME` starts it again. A suspended task
 has no ticks of its own. In a graph's scheduled runs, neither it nor the tasks after it run. A run that
-`EXECUTE TASK` starts runs the whole graph, suspended tasks too.
+`EXECUTE TASK` starts runs the task it names, and the tasks after it that aren't suspended.
 
 ```sql
 ALTER TASK count_orders SUSPEND;
