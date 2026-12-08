@@ -3013,6 +3013,7 @@ async fn spread(app: &crate::app::App, name: &str, v: &View, upto: u64, node: &c
     }
     let text = crate::sys::planned(&spread_text(&v.sql, &v.source, upto)?).ok()?.into_owned(); // (it names `_version`: read with the system columns)
     let over = crate::spmd::Over::of(&*app.members);
+    // (not `write::settled`'s: a view's table has no links, so no self-reference to check over the nodes' rows)
     let insert = crate::spmd::insert(&app.lake, &over, app.members.me(), &text, name, None, Some(upto), node);
     // (spread where it pays, as an INSERT … SELECT is; a test's however small: `harness.py fills`' `fill_spread`)
     let forced = crate::env::is_set("PONDRA_TEST_FILL_SPREAD");
