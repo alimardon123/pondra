@@ -1221,6 +1221,9 @@ async fn rename_kept(lake: &Lake, name: &str, to: &str, binding: Option<crate::d
         return Ok(None);
     }
     let (name, to) = crate::ddl::rename_names(lake, &name, to).await?;
+    if crate::ddl::materialized_entry(lake, &name).await?.is_some() {
+        return Ok(None); // (a materialized view's rename runs at once, as a stored view's does: `ddl::rename_view`)
+    }
     if with_txn(|t| t.kept.indexes.iter().any(|i| i.index.table == name)).unwrap_or(false) {
         return Ok(None); // (a table an index it kept is on: that index is made at once first, `made_at_once`, and this RENAME's followers move it)
     }

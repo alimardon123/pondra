@@ -22,12 +22,13 @@ pub enum State {
     Closed,
 }
 
-/// What a host reaches a kept node through while it runs: its router (`Node::router`), and its Postgres door when its host
-/// hands it the connections (`Node::pg`).
+/// What a host reaches a kept node through while it runs: its router (`Node::router`), and its Postgres and Kafka doors when
+/// its host hands it the connections (`Node::pg`, `Node::kafka`).
 #[derive(Clone)]
 pub(crate) struct Running {
     pub(crate) router: axum::Router,
     pub(crate) pg: Option<Arc<crate::pg::Door>>,
+    pub(crate) kafka: Option<Arc<crate::kafka::Door>>,
 }
 
 /// A kept node's doors, there while it runs.
@@ -72,7 +73,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
         let why = tokio::select! {
             started = start => match started {
                 Ok(Ok(node)) => {
-                    *running.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running { router: node.router(), pg: node.pg() });
+                    *running.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running { router: node.router(), pg: node.pg(), kafka: node.kafka() });
                     set(State::Running);
                     if let Some(f) = first.take() {
                         let _ = f.send(Ok(()));

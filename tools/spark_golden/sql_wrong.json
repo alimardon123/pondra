@@ -8,7 +8,9 @@
  "date_part:3": "rows [[1]] against [[{\"d\": \"1.000001\"}]]",
  "datepart:3": "rows [[1]] against [[{\"d\": \"1.000001\"}]]",
  "extract:3": "rows [[1]] against [[{\"d\": \"1.000001\"}]]",
+ "from_csv:1": "rows [[\"{'time': '2015-08-26 00:00:00'}\"]] against [[\"{2015-08-26 00:00:00}\"]]",
  "from_unixtime:1": "rows [[{\"ts\": \"1970-01-01T00:00:00\"}]] against [[\"1970-01-01 00:00:00\"]]",
+ "from_xml:1": "rows [[\"{'time': '2015-08-26 00:00:00'}\"]] against [[\"{2015-08-26 00:00:00}\"]]",
  "ifnull:0": "rows [[\"[2]\"]] against [[[\"2\"]]]",
  "ilike:3": "rows [[true]] where Spark raises INVALID_FORMAT.ESC_IN_THE_MIDDLE",
  "json_object_keys:0": "rows [] against [[[]]]",
@@ -39,6 +41,5 @@
  "try_subtract:1": "rows [[-2147483649]] against [[null]]",
  "try_subtract:5": "rows [[\"1 year\"]] against [[\"INTERVAL '1' YEAR\"]]",
  "typeof:0": "rows [[\"bigint\"]] against [[\"int\"]]",
- "typeof:1": "rows [[\"array<bigint>\"]] against [[\"array<int>\"]]",
  "xxhash64:0": "rows [[723522175245749216]] against [[5602566077635097486]]"
 }

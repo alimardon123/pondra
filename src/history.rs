@@ -15,7 +15,8 @@
 //! many times its joins' rows were off what the planner expected, at the worst of them, and what it
 //! `learned`: each filter on a table that kept 2× or more of its rows more or fewer than expected
 //! (`learned.rs`, which adds them up as `pondra.learned`). And the bucket requests it made on its node, by kind
-//! (`object_reads`, `object_lists`, `object_writes`, `object_deletes`: `requests.rs`).
+//! (`object_reads`, `object_lists`, `object_writes`, `object_deletes`: `requests.rs`), and the bytes of the lake's files it
+//! read, by where they came from (`memory_bytes`, `ssd_bytes`, `bucket_bytes`).
 //!
 //! Nothing waits for any of it. Rows go to a writer on each node, which appends what came in a
 //! second. At most `PONDRA_HISTORY_RATE` (500) rows a second are written a node: past that, the
@@ -442,7 +443,8 @@ impl History {
 /// The history's columns. The cost of a read: `cpu_ms` is its operators' compute time, and `bytes_read` the bytes
 /// read from files (its Parquet scans; rows still in the log and hot columns held in memory count none). `peak_memory`
 /// is the most its statement's own memory pool held at once, in bytes. `object_reads`, `object_lists`, `object_writes` and
-/// `object_deletes` are the bucket requests it made on this node (`requests.rs`): not its commit's log flush, which is the
+/// `object_deletes` are the bucket requests it made on this node (`requests.rs`), and `memory_bytes`, `ssd_bytes` and
+/// `bucket_bytes` the bytes of the lake's files it read, by where they came from: not its commit's log flush, which is the
 /// node's (a group commit is many statements'), and none for a read spread over the nodes, whose members' are their own.
 fn columns() -> Vec<(String, String)> {
     use datafusion::arrow::datatypes::{DataType, TimeUnit};
@@ -452,7 +454,8 @@ fn columns() -> Vec<(String, String)> {
     // (stored columns only grow, at the end: a lake's history made before keeps its rows, `create_log`)
     vec![("at".into(), ts), text("id"), text("user"), text("door"), text("from"), text("node"), text("session"), text("class"), text("statement"), text("outcome"), text("error"), int("ms"), int("rows"), int("nodes"), text("plan"), text("trace"),
          text("fingerprint"), text("plan_id"), int("version"), ("reads".into(), "Utf8[]".into()), ("misestimate".into(), "Float64".into()), ("writes".into(), "Utf8[]".into()), text("learned"),
-         int("cpu_ms"), int("bytes_read"), int("peak_memory"), int("object_reads"), int("object_lists"), int("object_writes"), int("object_deletes")]
+         int("cpu_ms"), int("bytes_read"), int("peak_memory"), int("object_reads"), int("object_lists"), int("object_writes"), int("object_deletes"),
+         int("memory_bytes"), int("ssd_bytes"), int("bucket_bytes")]
 }
 
 /// Leader: the table, made the first time a node has a row for it (`Ddl::HistoryLog`), or given
@@ -518,7 +521,7 @@ fn batch(app: &App, lines: &[Line]) -> Result<RecordBatch> {
     let bytes_read = Arc::new(costs.iter().map(|c| c.1).collect::<Int64Array>()) as ArrayRef;
     let peak_memory = int(&|l| costed(l).and_then(|n| n.peak_memory));
     let requests = |kind: fn(&crate::requests::Counts) -> u64| int(&|l| l.note.requests.filter(|_| l.note.nodes.is_none()).map(|c| kind(&c) as i64));
-    let objects = vec![requests(|c| c.reads), requests(|c| c.lists), requests(|c| c.writes), requests(|c| c.deletes)];
+    let objects = vec![requests(|c| c.reads), requests(|c| c.lists), requests(|c| c.writes), requests(|c| c.deletes), requests(|c| c.memory), requests(|c| c.ssd), requests(|c| c.bucket)];
     let arrays = [arrays, vec![reads, misestimate, writes, learned, cpu_ms, bytes_read, peak_memory], objects].concat();
     Ok(RecordBatch::try_new(crate::answer::schema(&columns())?, arrays)?)
 }

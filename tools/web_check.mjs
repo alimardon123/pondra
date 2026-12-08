@@ -1472,6 +1472,39 @@ if (copied) judge('arrow PUT as a file', copied, { status: 200, sqlstate: null }
 const counted = await ask('count of the copy', 'POST', '/sql?format=csv', undefined, "SELECT count(*) AS n FROM 'copy.arrow'");
 if (counted) judge('count of the copy', counted, { status: 200, sqlstate: null, out: 'n\n3\n' });
 
+// A project kept in the page's files, planned and applied by CALL as a node does it (`CALL plan`, `CALL apply`): the plan
+// names its objects and refuses nothing, the apply makes them and loads the seed, and a second plan has nothing to change.
+// Its objects are in a schema of their own: a seed loads only into a new database, one whose schemas hold nothing yet, and
+// the page's own schema holds the tables above. Its objects and files are dropped after, so the checks below find the page
+// as it was.
+const PROJECT = {
+  'pondra.toml': '[project]\nname = "web"\n',
+  'objects/web.sql': 'CREATE SCHEMA web;\nCREATE TABLE web.made (id BIGINT);\nCREATE VIEW web.two AS SELECT count(*) AS n FROM web.made;\n',
+  'seeds/001-made.sql': 'INSERT INTO web.made VALUES (1), (2);\n',
+};
+for (const [rel, text] of Object.entries(PROJECT)) {
+  const put = await ask(`project: PUT /files/web/${rel}`, 'PUT', `/files/web/${rel}`, undefined, text);
+  if (put) judge(`project: PUT /files/web/${rel}`, put, { status: 200, sqlstate: null });
+}
+const named = (j, want) => {
+  const names = j.map((s) => s.name);
+  const refused = j.filter((s) => s.mark === '!');
+  return want.every((w) => names.some((n) => n.endsWith(w))) && !refused.length ? [] : [`steps ${JSON.stringify(j)}`];
+};
+for (const [name, sql, want] of [
+  ["project: CALL plan('web')", "CALL plan('web')", (j) => named(j, ['web.made', 'web.two', '001-made.sql'])],
+  ["project: CALL apply('web')", "CALL apply('web')", (j) => named(j, ['web.made', 'web.two', '001-made.sql'])],
+  ['project: the view applied, over the seed', 'SELECT n FROM web.two', (j) => (j.length === 1 && j[0].n === 2 ? [] : [`rows ${JSON.stringify(j)}`])],
+  ["project: CALL plan('web') again: nothing to change", "CALL plan('web')", (j) => (j.length === 0 ? [] : [`steps ${JSON.stringify(j)}`])],
+  ['project: DROP VIEW web.two', 'DROP VIEW web.two', undefined],
+  ['project: DROP TABLE web.made', 'DROP TABLE web.made', undefined],
+  ['project: DROP SCHEMA web', 'DROP SCHEMA web', undefined],
+]) {
+  const answer = await ask(name, 'POST', '/sql', undefined, sql);
+  if (answer) judge(name, answer, { status: 200, sqlstate: null, json: want });
+}
+for (const rel of Object.keys(PROJECT)) await ask(`project: DELETE /files/web/${rel}`, 'DELETE', `/files/web/${rel}`);
+
 // Ten million rows generated and summed, timed.
 const t1 = performance.now();
 const series = await ask('generate_series of 10M rows', 'POST', '/sql?format=csv', undefined,

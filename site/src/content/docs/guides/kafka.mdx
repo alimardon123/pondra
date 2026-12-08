@@ -196,6 +196,50 @@ With a certificate (`--tls-cert` and `--tls-key`), the Kafka port takes TLS too:
 `security.protocol` `SSL` or `SASL_SSL` ([TLS](/pondra/guides/security/#tls)). Without one, the port
 speaks plain text, so keep it on a private network.
 
+## On a database server
+
+On a folder of lakes ([Many databases](/pondra/guides/server/)), each database is a node of its own,
+and a Kafka client names its database in its sign-in:
+
+- SASL/PLAIN: the user name `sales/ann` signs in as `ann` in the database `sales`. The name is split
+  at the first `/`. A user name with no `/` signs in to the default database.
+- SASL/OAUTHBEARER: the SASL extension `database=sales`. With none, the default database.
+- No sign-in (a server open on 127.0.0.1): the default database.
+
+Every connection the client opens signs in the same way, so its consumer's coordinator and fetch
+connections reach the same database. Topics stay table names inside it: a Debezium topic
+`sales.inventory.customers` names that database's own table by its three-part name.
+
+A sign-in to a database that doesn't exist is refused, and the error says so. A database that is
+starting again closes the connection, and the client connects again.
+
+```properties
+# Java: the user name names the database
+security.protocol=SASL_PLAINTEXT
+sasl.mechanism=PLAIN
+sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="sales/ann" password="<ann's password>";
+```
+
+```properties
+# librdkafka: the same user name
+security.protocol=SASL_PLAINTEXT
+sasl.mechanisms=PLAIN
+sasl.username=sales/ann
+sasl.password=<ann's password>
+```
+
+With OAUTHBEARER, the database goes in the token's extension instead:
+
+```properties
+# Java: an extension in the JAAS options
+sasl.mechanism=OAUTHBEARER
+sasl.jaas.config=org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required extension_database="sales";
+
+# librdkafka, with the provider's token by OIDC
+sasl.oauthbearer.method=oidc
+sasl.oauthbearer.extensions=database=sales
+```
+
 ## Other Kafka clusters
 
 Pondra is also a Kafka *client*. A topic on any cluster is a table:

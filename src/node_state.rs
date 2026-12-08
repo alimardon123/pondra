@@ -149,6 +149,10 @@ pub struct NodeState {
     /// are judged, on its own bucket's time (`At::bucket_us`). One reading for the node, which each lake's claim
     /// overwrote, set a lake in a bucket on a folder's time once the node claimed one there (11-29 audit M2).
     clocks: std::sync::Mutex<std::collections::HashMap<String, Reading>>,
+    /// The SSD tiers its lakes have open, by folder (`store::disk_tier`): a lake and a branch's base that read the same
+    /// files share one, so neither evicts what the other indexes. Held weakly: a tier goes with the last lake that reads it.
+    /// (`Any`, since `cache::Disk` is above this layer: tools/layers.txt)
+    pub tiers: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::Weak<dyn std::any::Any + Send + Sync>>>,
     /// The space it spills into past its memory: its process's host's (`scratch::install`), or this machine's folders.
     #[cfg(feature = "lake")]
     pub scratch: std::sync::Arc<dyn crate::scratch::Scratch>,
@@ -209,7 +213,7 @@ impl NodeState {
 
     fn made(life: Life, machine: crate::machine::Mach, settings: crate::settings::Values, claims: Arc<Claims>, given: &Given) -> Arc<NodeState> {
         let reaches = crate::reaches::Reaches::inherited(settings.get(crate::reaches::REACH_VAR));
-        Arc::new(NodeState { reaches, #[cfg(feature = "lake")] tasks: crate::spawns::Tasks::new(life.clone()).kept_on_one_runtime(given.one_runtime), life, machine, #[cfg(feature = "lake")] net: crate::net::installed(), #[cfg(feature = "lake")] calls: Default::default(), #[cfg(feature = "lake")] dial: given.dial.clone().unwrap_or_else(crate::calls::native), stops: given.stops.clone(), one_runtime: given.one_runtime, clock_off_ms: given.clock_off_ms, release: given.release.clone().unwrap_or_else(|| BUILD.into()), pieces_in_store: given.pieces_in_store, shuffles_stepped: given.shuffles_stepped || crate::env::is_set("PONDRA_DEBUG_STEPPED"), clocks: Default::default(), #[cfg(feature = "lake")] scratch: crate::scratch::installed(), settings, metrics: Default::default(), move_failed: Default::default(), drain: Drain::default(), idle: Idle::default(), line: Default::default(), jobs: Default::default(), pacer: Default::default(), id: uuid::Uuid::new_v4().as_simple().to_string()[..8].to_string(), claims, tokens: Default::default(), serving: tokio::sync::watch::Sender::new(false), began: crate::clock::Instant::now() })
+        Arc::new(NodeState { reaches, #[cfg(feature = "lake")] tasks: crate::spawns::Tasks::new(life.clone()).kept_on_one_runtime(given.one_runtime), life, machine, #[cfg(feature = "lake")] net: crate::net::installed(), #[cfg(feature = "lake")] calls: Default::default(), #[cfg(feature = "lake")] dial: given.dial.clone().unwrap_or_else(crate::calls::native), stops: given.stops.clone(), one_runtime: given.one_runtime, clock_off_ms: given.clock_off_ms, release: given.release.clone().unwrap_or_else(|| BUILD.into()), pieces_in_store: given.pieces_in_store, shuffles_stepped: given.shuffles_stepped || crate::env::is_set("PONDRA_DEBUG_STEPPED"), clocks: Default::default(), tiers: Default::default(), #[cfg(feature = "lake")] scratch: crate::scratch::installed(), settings, metrics: Default::default(), move_failed: Default::default(), drain: Drain::default(), idle: Idle::default(), line: Default::default(), jobs: Default::default(), pacer: Default::default(), id: uuid::Uuid::new_v4().as_simple().to_string()[..8].to_string(), claims, tokens: Default::default(), serving: tokio::sync::watch::Sender::new(false), began: crate::clock::Instant::now() })
     }
 
     /// The state of a lake a test opens, with no node around it (`lifecycle::Unhosted`).
@@ -226,13 +230,13 @@ impl NodeState {
 
 /// How a node calls its lake's other nodes (`cluster::http`): the key they call each other with when no admin token is set
 /// (`users::node_key`, known once its lake is open: `dial::set_node_key`), and the client made with its token (`token`),
-/// made again when the token changes.
+/// made again when the token or the certificate shown changes (`cluster::held`).
 #[cfg(feature = "lake")]
 #[derive(Default)]
 pub struct Calls {
     pub(crate) key: std::sync::RwLock<Option<String>>,
     #[cfg(feature = "doors")]
-    pub(crate) client: Mutex<Option<(Option<String>, reqwest::Client)>>,
+    pub(crate) client: Mutex<Option<(Option<String>, u64, reqwest::Client)>>,
 }
 
 /// This process's own token for calls between nodes: `PONDRA_TOKEN` (a `pondra sql` writer's), else `PONDRA_ADMIN_TOKEN` (a

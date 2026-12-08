@@ -88,7 +88,7 @@ src/      82,000 lines of Rust in 131 files, one per concern (see the table in R
           tabs.js (the tabs' and the panes' menus), live.js (live queries), share.js (sharing a
           table with another company)), xlsx.rs (a download as an Excel workbook); round 32 fresh.rs (a view's plan kept from one write to
           the next); round 33 format.rs (the lake's format, ADR-039), drain.rs (stopping without
-          dropping work), service.rs (`pondra service`: systemd, launchd, a Windows service;
+          dropping work), service.rs (`pondra server`: systemd, launchd, a Windows service;
           ADR-041), past.rs (a table's past: `AT (…)`, `RESTORE`, ADR-043; a view's, a subquery's and a CTE's, their tables' at one moment: invariant 482), attach_at.rs (a database as it was at a moment, `ATTACH shop AS nov1 AT (…)`: invariant 483), past_names.rs (its syntax, in every build) and history.rs (every
           statement a row of `pondra.history`, slow ones with plans and traces, ADR-048; requests.rs its bucket requests,
           invariant 484); round 34
@@ -186,7 +186,7 @@ tools/    harness.py, cluster.py (tests), open_check.py (Delta + Iceberg readers
           the packages, the notebook; old Linux in docker), bench/repeat.py (one query many times),
           cloud/gcp.sh, cloud/tpch_parts.sh, cloud/spark.sh and cloud/scale.py (VMs on Google Cloud,
           SF100 in parts, Spark beside, 1/3/6 nodes into scale.json), deploy_check.py (the image,
-          compose, the chart on kind, pondra service), ci_artifact.sh (a platform's packages from a
+          compose, the chart on kind, pondra server), ci_artifact.sh (a platform's packages from a
           commit's build run), distribute.py (Homebrew's formula, Scoop's and winget's manifests from
           a release), sign.py (macOS and Windows signing once the certificates are set),
           upgrade_check.py (every release's lake opens, formats, the drain, rolling upgrades),
@@ -3363,7 +3363,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    statement that began them, wherever they are polled. Work the node does on its own is the node's alone: a commit's
    log flush (the sequencer's, one write for many statements' commits), the disk tier's fetches, the catalog store's
    flushes and compactions, a follower's poll. A read spread over the nodes says none (NULL, no row): each member's are
-   its own. `cargo test --lib requests:: store::tests::a_request explain::tests::explain_analyze node::tests::explain_analyze`
+   its own. It also counts the bytes of the lake's files the statement read, by where they came from (`requests::From`: memory, the SSD tier, the bucket; `CachedStore::get_opts`): `pondra.history`'s `memory_bytes`, `ssd_bytes`, `bucket_bytes`, `EXPLAIN ANALYZE`'s `Bytes read` row. A statement fills at most a quarter of the SSD tier with files it reads for the first time (`CachedStore::admit`, lks1204/L1): past it they are read through and named in `seen`, and kept when another statement reads one; the node's own reads fill it as before. `cargo test --lib requests:: store::tests::a_request cache::tests::a_statement_fills explain::tests::explain_analyze node::tests::explain_analyze`
 
 485. **A `pondra sql` read opens the catalog from its snapshot only while the bucket shows nothing newer** (`kv::snapshot`,
    l1-wip/catalog-plan.md piece 2). A leader writes `catalog/snapshot/{commit}-{term}-{mark}` (every record a read of the

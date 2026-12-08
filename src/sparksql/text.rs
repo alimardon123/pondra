@@ -443,9 +443,109 @@ impl ScalarUDFImpl for SparkConv {
     }
 }
 
+/// Spark's `lpad(x, len[, pad])` and `rpad`, as `spark_lpad` and `spark_rpad`: of bytes, `x` padded on the left (or the
+/// right) to `len` with `pad`'s bytes repeated, the zero byte where none is given, or cut to `len` where longer. Of text it
+/// is DataFusion's `lpad` and `rpad`, as it was, which answers for it.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SparkPad {
+    name: &'static str,
+    left: bool,
+    signature: Signature,
+}
+
+impl SparkPad {
+    pub(super) fn new(left: bool) -> Self {
+        SparkPad { name: if left { "spark_lpad" } else { "spark_rpad" }, left, signature: signature() }
+    }
+}
+
+fn binary(t: &DataType) -> bool {
+    matches!(t, DataType::Binary | DataType::LargeBinary | DataType::BinaryView)
+}
+
+impl ScalarUDFImpl for SparkPad {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        let short = &self.name["spark_".len()..];
+        if !matches!(types.len(), 2 | 3) {
+            return plan_err!("{short} takes two or three arguments: {short}(x, len[, pad])");
+        }
+        let bytes = binary(&types[0]);
+        Ok(types.iter().enumerate().map(|(i, _)| match i {
+            1 => DataType::Int64,
+            _ if bytes => DataType::Binary,
+            _ => DataType::Utf8,
+        }).collect())
+    }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        Ok(if binary(&types[0]) { DataType::Binary } else { DataType::Utf8 })
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        use datafusion::arrow::array::BinaryBuilder;
+        use datafusion::arrow::datatypes::Int64Type;
+        if !binary(&args.args[0].data_type()) {
+            let native = if self.left { datafusion::functions::unicode::lpad() } else { datafusion::functions::unicode::rpad() };
+            return native.invoke_with_args(args);
+        }
+        let n = args.number_rows;
+        let arrays = args.args.iter().map(|a| a.to_array(n)).collect::<Result<Vec<_>>>()?;
+        let x = arrays[0].as_binary::<i32>();
+        let len = datafusion::arrow::compute::cast(&arrays[1], &DataType::Int64)?;
+        let len = len.as_primitive::<Int64Type>();
+        let pad = arrays.get(2).map(|p| p.as_binary::<i32>());
+        let mut out = BinaryBuilder::new();
+        for r in 0..n {
+            if x.is_null(r) || len.is_null(r) || pad.is_some_and(|p| p.is_null(r)) {
+                out.append_null();
+                continue;
+            }
+            let fill: &[u8] = pad.map_or(&[0u8][..], |p| p.value(r));
+            out.append_value(pad_bytes(x.value(r), usize::try_from(len.value(r)).unwrap_or(0), fill, self.left));
+        }
+        Ok(ColumnarValue::Array(Arc::new(out.finish())))
+    }
+}
+
+/// `bytes` cut to `want` bytes where longer, else padded to it on the left (or the right) with `fill` repeated; a `fill` of
+/// no bytes adds none.
+fn pad_bytes(bytes: &[u8], want: usize, fill: &[u8], left: bool) -> Vec<u8> {
+    if want <= bytes.len() {
+        return bytes[..want].to_vec();
+    }
+    if fill.is_empty() {
+        return bytes.to_vec();
+    }
+    let pad: Vec<u8> = fill.iter().cycle().take(want - bytes.len()).copied().collect();
+    if left { [pad, bytes.to_vec()].concat() } else { [bytes.to_vec(), pad].concat() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lpad_and_rpad_of_bytes_pad_with_the_zero_byte_or_the_fill() {
+        assert_eq!(pad_bytes(&[0xaa, 0xbb], 5, &[0], true), vec![0, 0, 0, 0xaa, 0xbb]); // (hex(lpad(unhex('aabb'), 5)) = 000000AABB)
+        assert_eq!(pad_bytes(&[0xaa, 0xbb], 5, &[0x11, 0x22], true), vec![0x11, 0x22, 0x11, 0xaa, 0xbb]); // (112211AABB)
+        assert_eq!(pad_bytes(&[0xaa, 0xbb], 5, &[0x11, 0x22], false), vec![0xaa, 0xbb, 0x11, 0x22, 0x11]); // (rpad: AABB112211)
+        assert_eq!(pad_bytes(&[0xaa, 0xbb], 5, &[0], false), vec![0xaa, 0xbb, 0, 0, 0]);
+        assert_eq!(pad_bytes(&[0xaa, 0xbb], 1, &[0], true), vec![0xaa]); // (longer: cut)
+        assert_eq!(pad_bytes(&[0xaa, 0xbb], 0, &[0], true), Vec::<u8>::new());
+    }
+
+    #[tokio::test]
+    async fn lpad_of_text_is_datafusion_s_as_it_was() -> anyhow::Result<()> {
+        let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
+        let batch = ctx.sql("SELECT spark_lpad('abc', 5, '*') AS a, spark_rpad('abc', 5) AS b").await?.collect().await?.remove(0);
+        let text = |c: usize| batch.column(c).as_string::<i32>().value(0).to_string();
+        assert_eq!((text(0), text(1)), ("**abc".to_string(), "abc  ".to_string()));
+        Ok(())
+    }
 
     #[test]
     fn conv_as_spark_writes_it() {
