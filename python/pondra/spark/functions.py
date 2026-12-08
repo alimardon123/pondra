@@ -257,17 +257,19 @@ unix_seconds, unix_millis, unix_micros = (_unix(n) for n in ("unix_seconds", "un
 
 def json_tuple(json, *fields):
     """PySpark's json_tuple: each field's text of a JSON object, as columns c0, c1, … (a generator: select takes them, and
-    `.alias` names them). A string is its text unquoted, a number or true or false is its text, and NULL where the field is
-    missing or null; a text that isn't an object gives NULLs. The fields are text literals ('f1', 'f2')."""
+    `.alias` names them). A string is its text unquoted, any other value as Spark's JSON writer writes it (a number re-written),
+    and NULL where the field is missing or null; a text that isn't an object gives NULLs. The fields are text literals ('f1', 'f2')."""
     x = _col(json)
     if not fields or not all(isinstance(f, str) for f in fields):
         raise NotImplementedError("json_tuple(col, *fields): the fields are text literals, as 'f1', 'f2'")
     gate = _json_object_gate(x.sql)
+    quote = _lit('"').sql  # (Python before 3.12 takes no backslash in an f-string's braces)
     cols = []
     for j, f in enumerate(fields):
         k = _lit(f).sql
-        cols.append(_generated(f"unnest(make_array(CAST((CASE WHEN {gate} THEN {_json_value('string', x.sql, k)} END) AS VARCHAR)))",
-                               f"c{j}", x._name))
+        raw = f"json_get_json({x.sql}, {k})"
+        value = f"(CASE WHEN left({raw}, 1) = {quote} THEN json_get_str({x.sql}, {k}) ELSE spark_json_text({raw}) END)"
+        cols.append(_generated(f"unnest(make_array(CAST((CASE WHEN {gate} THEN {value} END) AS VARCHAR)))", f"c{j}", x._name))
     return _Columns(cols)
 
 
@@ -1506,9 +1508,9 @@ def try_parse_json(json):
 
 
 def get_json_object(json, path):
-    """The text at `path` (`$.a.b`), NULL where it isn't there."""
+    """The text at `path` (`$.a.b`), NULL where it isn't there: a string unquoted, any other value as Spark's JSON writer writes it."""
     x = _col(json)
-    return Column(f"json_extract_string({x.sql}, {_lit(path).sql})", f"get_json_object({x._name}, {path})")
+    return Column(f"spark_get_json_object({x.sql}, {_lit(path).sql})", f"get_json_object({x._name}, {path})")
 
 
 def try_to_timestamp(c, fmt=None):
