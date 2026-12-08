@@ -664,9 +664,9 @@ fn prepared_in(app: &App, user: &str, txn: Option<&[u8]>) -> Result<Option<Sessi
     in_txn(app, user, txn).map_err(|_| refused("25P01", "this statement was prepared in a transaction that has ended: prepare it again"))
 }
 
-/// The rows a DoPut binds to a prepared statement, decoded; a schema with no rows after it is a batch of none, so its
-/// columns are seen (an update sent no rows binds none). A message with no data is passed over: arrow-rs's client sends
-/// its update's command alone, once it has bound its values (`PreparedStatement::execute_update`).
+/// The rows a DoPut binds to a prepared statement, decoded; a schema with no rows after it is a batch of none, so it is
+/// seen (an update sent no rows binds none). A message with no data is passed over: arrow-rs's client sends its update's
+/// command alone, once it has bound its values (`PreparedStatement::execute_update`).
 fn bound(w: Worded, sent: impl Stream<Item = Result<FlightData, Status>> + Send + 'static) -> Out<RecordBatch> {
     use arrow_flight::decode::{DecodedPayload, FlightDataDecoder};
     let data = sent.try_filter(|d| futures::future::ready(!d.data_header.is_empty())).map_err(Into::into);
@@ -680,12 +680,13 @@ fn bound(w: Worded, sent: impl Stream<Item = Result<FlightData, Status>> + Send 
     Box::pin(batches.map_err(move |e| w.stream(e)))
 }
 
-/// The values of each row a DoPut binds (`bound`), read whole, at most `ROWS_MAX`, and whether it sent any columns.
+/// The values of each row a DoPut binds (`bound`), read whole, at most `ROWS_MAX`, and whether it sent a schema at all
+/// (arrow-go's client sends one with no columns and no rows for an `executemany` of none: it binds no rows).
 async fn rows_bound(w: Worded, sent: PeekableFlightDataStream) -> Result<(Vec<Given>, bool), Status> {
-    let (mut sent, mut rows, mut columns) = (bound(w, sent), vec![], false);
+    let (mut sent, mut rows, mut schema) = (bound(w, sent), vec![], false);
     while let Some(b) = sent.next().await {
         let b = b?;
-        columns |= b.num_columns() > 0;
+        schema = true;
         if rows.len() + b.num_rows() > ROWS_MAX {
             return Err(refused("54000", format!("a prepared statement takes at most {ROWS_MAX} rows of values at once: send them in parts, or load them as a table (ingest)")));
         }
@@ -693,7 +694,7 @@ async fn rows_bound(w: Worded, sent: PeekableFlightDataStream) -> Result<(Vec<Gi
             rows.push(statement::arrow_params(&b, at).map_err(w.err())?);
         }
     }
-    Ok((rows, columns))
+    Ok((rows, schema))
 }
 
 /// A statement's info, sent alone (`CommandStatementQuery`, `params` None) or prepared (`CommandPreparedStatementQuery`,
@@ -1066,8 +1067,9 @@ impl FlightSqlService for Sql {
         let (prepared, w) = (Prepared::of(&q.prepared_statement_handle)?, worded(&req));
         let who = crate::statement::Who::signed(caller(&req), role, false);
         let session = prepared_in(&self.0, who.name(), prepared.txn())?;
-        // (each row sent is one run of the write, as `executemany` asks, and a schema with no rows runs none; with no columns
-        // sent, the rows bound before (arrow-rs's client binds them first), else its one row of values. Read whole here,
+        // (each row sent is one run of the write, as `executemany` asks, and a schema with no rows runs none, whatever was
+        // bound before; with no schema sent, the rows bound before (arrow-rs's client binds them first, with its query's
+        // DoPut, then sends the update's command alone), else its one row of values. Read whole here,
         // before the work, which runs aside from this call. With autocommit on, each row commits as it runs, as autocommit
         // means; ADBC's DB-API starts with it off, and then the rows are its transaction's)
         let rows = match rows_bound(w, req.into_inner()).await? {
