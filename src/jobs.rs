@@ -95,6 +95,9 @@ impl<P: Default> Turns<P> {
         runs.running = true;
         Some(Turn { turns: Turns(self.0.clone()), job: job.to_string(), of: of.to_string(), ended: false })
     }
+
+    /// `f` on `job`'s runs, made if it has none (a job yet to take its first turn here: rerun's REFRESH asks).
+    pub(crate) fn with_new<R>(&self, job: &str, f: impl FnOnce(&mut Runs<P>) -> R) -> R { f(self.lock().entry(job.to_string()).or_default()) }
 }
 
 /// A job's turn to run here, given back once (`end`) as its run ends, or as it is dropped unfinished (a panic, or its
