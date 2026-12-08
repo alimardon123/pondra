@@ -68,7 +68,7 @@ impl Blocks for Parquet {
 }
 
 /// A file's footer, as a lookup keeps it; and with its page index, read the first time a row is read by its place
-/// (`read_row`), so a lookup that keeps its blocks whole never holds one.
+/// (`read_rows`), so a lookup that keeps its blocks whole never holds one.
 struct Footer(ArrowReaderMetadata, tokio::sync::OnceCell<ArrowReaderMetadata>);
 
 impl BlockIndex for Footer {
@@ -91,13 +91,16 @@ impl BlockIndex for Footer {
         .boxed()
     }
 
-    fn read_row<'a>(&'a self, file: &'a Stored, b: usize, row: usize) -> BoxFuture<'a, Result<RecordBatch>> {
+    fn rows(&self, b: usize) -> Option<usize> { usize::try_from(self.0.metadata().row_group(b).num_rows()).ok() }
+
+    fn read_rows<'a>(&'a self, file: &'a Stored, b: usize, from: usize, n: usize) -> BoxFuture<'a, Result<RecordBatch>> {
         async move {
             let paged = self.1.get_or_try_init(|| async {
                 let options = ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional); // (where its pages are)
                 ArrowReaderMetadata::load_async(&mut Reader::of(file), options).await
             });
-            let only = RowSelection::from(vec![RowSelector::skip(row), RowSelector::select(1)]);
+            let n = n.min(self.rows(b).unwrap_or(usize::MAX).saturating_sub(from));
+            let only = RowSelection::from(vec![RowSelector::skip(from), RowSelector::select(n)]);
             rows_of(paged.await?, file, b, ProjectionMask::all(), Some(only)).await
         }
         .boxed()
@@ -144,7 +147,7 @@ impl AsyncFileReader for Reader {
     }
 
     /// The footer as `options` ask for it, with the page index they name, as Parquet's own readers read it: without it a
-    /// row read by its place (`read_row`) reads its row group's every column whole.
+    /// row read by its place (`read_rows`) reads its row group's every column whole.
     fn get_metadata<'a>(&'a mut self, options: Option<&'a ArrowReaderOptions>) -> BoxFuture<'a, datafusion::parquet::errors::Result<Arc<ParquetMetaData>>> {
         let size = self.2;
         let read = datafusion::parquet::file::metadata::ParquetMetaDataReader::new();
@@ -313,7 +316,7 @@ impl FileStats for ParquetMetaData {
 pub(crate) const ROW_GROUP_BYTES: usize = 64 << 20;
 
 /// A keyed table's data and dictionary pages at most, as the writer counts them (encoded, before the codec). A lookup
-/// reads its row's page of each column and that column's dictionary page (`BlockIndex::read_row`): at Parquet's 1 MB
+/// reads its row's page of each column and that column's dictionary page (`BlockIndex::read_rows`): at Parquet's 1 MB
 /// each, P1's 26-column spans decoded about 5 MB for one row, 17.5 ms P50; at 64 KB, 8.3 ms, with the bench's scans,
 /// the write cost and the files' size within 1% (16 KB: 7.1 ms, files 4.5% bigger).
 const KEYED_PAGE: usize = 64 << 10;
@@ -463,7 +466,7 @@ mod tests {
         let file = Stored { store, path, bytes: bytes.len() as u64 };
         let footer = Footer(ArrowReaderMetadata::load_async(&mut Reader::of(&file), ArrowReaderOptions::new()).await?, Default::default());
         assert!(footer.0.metadata().offset_index().is_none(), "a lookup's index is the footer alone");
-        let row = footer.read_row(&file, 0, 637).await?;
+        let row = footer.read_rows(&file, 0, 637, 1).await?;
         assert_eq!((row.num_rows(), row.column(0).as_primitive::<Int64Type>().value(0)), (1, 637));
         assert_eq!(row.column(1).as_string::<i32>().value(0), format!("{:0500}", 637));
         let paged = footer.1.get().expect("read again for its pages");

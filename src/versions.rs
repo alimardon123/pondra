@@ -241,9 +241,10 @@ async fn time_of(lake: &Lake, n: u64) -> Result<i64> {
 
 /// A run of view `view`'s versions (`rerun::here`) as of commit `now`, following its last run's `done`: one step for each
 /// commit since that moved its tables (at most `STEPS`), each the answer as of it for the keys it touched (every key's for
-/// a view run whole; for one whose tables no longer hold whole what changed, one step, as of `now`), folded into the
-/// view's open versions of those keys, and committed with its progress as far as it got. The first run opens every key's
-/// version as of `now`. Returns the commit the run went up to, None when nothing moved.
+/// a view run whole; for one whose tables no longer hold whole what changed, or one that came before a rename it hasn't run
+/// since (`rerun::ran_before`), one step, as of `now`), folded into the view's open versions of those keys, and committed with
+/// its progress as far as it got. The first run opens every key's version as of `now`. Returns the commit the run went up to,
+/// None when nothing moved.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, view: &str, v: &View, r: &Rerun, vs: &Versions, done: Option<u64>, now: u64, waited: &std::sync::atomic::AtomicU64) -> Result<Option<u64>> {
     let n = r.newest.as_ref().context("a view of versions keeps type 1's answer")?;
@@ -251,8 +252,7 @@ pub(crate) async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::
     // (commit, its time, the keys it touched: None, every key)
     let mut steps: Vec<(u64, i64, Option<Vec<RecordBatch>>)> = vec![];
     match done {
-        None => steps.push((now, time_of(lake, now).await?, None)),
-        Some(d) => {
+        Some(d) if !rerun::ran_before(r, done) => {
             let mut commits = vec![];
             for (k, s) in lake.cat.segments(&seg_key(d + 1), &seg_key(now + 1)).await? {
                 if follows.iter().any(|t| rerun::moved(&s, t)) {
@@ -278,6 +278,7 @@ pub(crate) async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::
                 }
             }
         }
+        _ => steps.push((now, time_of(lake, now).await?, None)), // (a first run, or one from before a rename it hasn't run since)
     }
     let upto = steps.last().map_or(now, |s| s.0);
     // (the view's open versions of every key a step touches, read once: each step goes on from the last)

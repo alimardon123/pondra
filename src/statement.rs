@@ -10,6 +10,10 @@ use crate::routines::{self};
 pub use crate::routines::{Request, Who};
 use crate::answer::Takes;
 pub use crate::app::App;
+/// The node's lake as a door is handed it (`App::lake`), and each lake attached to it (`Lake::attached`): a door that says
+/// which lake a name is in names the type from here (step 13-10's gate, `tools/layers.py`).
+#[cfg(feature = "doors")]
+pub use crate::store::Lake;
 use crate::app::Kept;
 use crate::temp;
 use anyhow::Result;
@@ -112,6 +116,20 @@ pub async fn whole(answer: Option<crate::answer::Answer>) -> Result<crate::answe
         Some(answer) => answer.whole().await,
         None => anyhow::bail!("an answer sent in pieces, which a caller of rows never asks for"),
     }
+}
+
+/// A write a door answers with how many rows it wrote (Flight SQL's update, and a write sent as its query: DB-API's
+/// `execute`): `run`, its answer taken whole (`Takes::Rows`), and the count it said; for a write with RETURNING, which says
+/// none, the rows it returned. A CALL says none either, and its rows are its own: 0.
+#[cfg(feature = "doors")]
+pub async fn run_count(app: &App, req: Request, how: How<'_>, who: Who) -> Result<i64> {
+    let returning = crate::returning::of(&req.sql).is_some();
+    let done = whole(run(app, req, how, who, Takes::Rows).await?).await?;
+    Ok(match done.status.said {
+        Some(v) => v["rows"].as_i64().unwrap_or(0),
+        None if returning => done.rows.iter().map(|b| b.num_rows() as i64).sum(),
+        None => 0,
+    })
 }
 
 /// What a request ran as: one plain statement, its answer as its door takes it (`run`); or a script, its last answer whole.
@@ -657,6 +675,11 @@ pub(crate) fn is_write(sql: &str) -> bool {
     routines::split(sql).iter().any(|one| crate::seq::calls(one) || !(plain_statement(one) || crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some()))
 }
 
+/// Does `sql` move a sequence (`nextval`, `setval`: `seq::calls`)? Such a query is a write (`is_write`): a read door that
+/// answers a query from its plan alone, without running it (Flight's info for a JSON ticket), asks this first.
+#[cfg(feature = "doors")]
+pub fn moves_sequence(sql: &str) -> bool { crate::seq::calls(sql) }
+
 /// The refusal a statement of `sql` gets at every door that runs it, if one is refused by its words (`write::parse`'s
 /// `Refused`, as `routines::one_of` raises it: its code and its words). A read-only door asks it of a text `is_write`
 /// says writes, so EXPORT DATABASE or ALTER TOKEN answers why it is refused, not "use the write tool" (25006).
@@ -858,6 +881,78 @@ pub fn no_sql_transaction(sql: &str) -> Result<()> {
     }
 }
 
+/// Is `sql` one statement, and that one transaction control (BEGIN, COMMIT, ROLLBACK, SAVEPOINT, …)? A door with no
+/// session to hold a transaction refuses it by name (MCP's write tool sent with no `Mcp-Session-Id`); several statements
+/// (BEGIN; …; COMMIT) run as one script, in a session of their own (`run`), so they are a transaction.
+#[cfg(feature = "doors")]
+pub fn lone_transaction(sql: &str) -> bool { routines::split(sql).len() == 1 && crate::text::control(sql).is_some() }
+
+/// This lake's stored procedures, each by name with its parameters, language and body (`routines::listed`'s of kind
+/// PROCEDURE, in its order): what a door offers to be called with CALL (MCP's tools, ADR-023).
+#[cfg(feature = "doors")]
+pub async fn procedures(app: &App) -> Result<Vec<(String, crate::expander::Routine)>> {
+    Ok(routines::listed(&app.lake).await?.iter().filter(|(_, r)| r.kind == crate::expander::Kind::Procedure).map(|(n, r)| (n.clone(), r.clone())).collect())
+}
+
+/// The CALL of procedure `name` (as `procedures` names it) with `args`, a JSON object of its arguments by parameter name,
+/// each written as SQL (`routines::literal`: JSON's strings, numbers, booleans, null and lists as literals, `{"sql": "…"}`
+/// as the expression it is): Pondra's SQL, which a door runs with `run_rows` (MCP's procedure tools).
+#[cfg(feature = "doors")]
+pub fn call_sql(name: &str, args: &serde_json::Value) -> Result<String> {
+    let given = args.as_object().into_iter().flatten().map(|(k, v)| Ok(format!("{k} => {}", routines::literal(v)?))).collect::<Result<Vec<_>>>()?;
+    Ok(format!("CALL {name}({})", given.join(", ")))
+}
+
+/// The folder under `data/` that CREATE TABLE gives a new table `name` in `lake` now: its name's, or a free one beside it
+/// (`ddl::free_folder`). Where a door that stages a create tells its engine to write (Iceberg REST's `stage-create`), so the
+/// files it writes are where the table's go once it is made.
+#[cfg(feature = "doors")]
+pub async fn table_folder(lake: &crate::store::Lake, name: &str) -> Result<String> {
+    Ok(crate::ddl::free_folder(lake, name).await?.unwrap_or_else(|| name.to_string()))
+}
+
+/// `sql` as the host reads it for `scope` in `lake` (`front::expand`: RESTORE as the MERGE from the table AT (…) it is,
+/// `past.rs`): for a door that runs what a statement comes to (Iceberg REST's rollback of main, run as the caller).
+#[cfg(feature = "doors")]
+pub async fn expanded(lake: &crate::store::Lake, scope: &crate::rights::Scope, sql: &str) -> Result<String> {
+    crate::front::expand(&crate::host::Asking::of(lake, scope), sql, &HashMap::new()).await
+}
+
+/// `DROP TABLE IF EXISTS {target}` (`target` as SQL names it, so an attached lake's table too), as a statement drops the
+/// table it made (`write::made_drop`): purged, and only while it is the one job `job` made (`made_by`), run as `who`. What
+/// a door's staged create leaves when its commit is refused (Iceberg REST's `stage-create`: all or nothing, as a CREATE
+/// TABLE … AS SELECT). None: the text isn't one DROP TABLE, and nothing is run.
+#[cfg(feature = "doors")]
+pub async fn drop_made(app: &App, who: &crate::auth::Principal, target: &str, job: &str) -> Option<Result<serde_json::Value>> {
+    let Some(crate::write::Stmt::Ddl(mut ddl)) = crate::write::parse(&format!("DROP TABLE IF EXISTS {target}")) else { return None };
+    let [crate::ddl::Ddl::DropTable { purge, made_by, .. }] = ddl.as_mut_slice() else { return None };
+    (*purge, *made_by) = (true, Some(job.to_string()));
+    Some(crate::write::on_node_as(app, crate::write::Stmt::Ddl(ddl), None, false, who).await)
+}
+
+/// `sql`, a CREATE OR REPLACE TABLE of table `name` in `lake`, run as `who` with `job`: its new table is filled by `fill`
+/// (given the staged table's name; None from it: no rows) before it takes the old one's place in one commit
+/// (`replace::replacing_with`). For a door whose rows are another engine's files, which it commits itself (Iceberg REST's
+/// replace through the catalog). Its rights are asked first, as SQL asks a statement's (`rights::may_run`), and each of its
+/// steps runs as `who`'s statement would (`write::on_node_as`). None: `sql` isn't one CREATE TABLE, and nothing is asked.
+#[cfg(feature = "doors")]
+pub async fn replace_filled<G>(app: &App, who: &crate::auth::Principal, sql: &str, lake: &crate::store::Lake, name: &str, job: &str, fill: G) -> Option<Result<serde_json::Value>>
+where
+    G: FnOnce(String) -> futures::future::BoxFuture<'static, Option<Result<serde_json::Value>>>,
+{
+    use crate::write::Stmt;
+    let Some(Stmt::Create(c)) = crate::write::parse(sql) else { return None };
+    if let Err(e) = crate::rights::may_run(who.role, &Stmt::Create(c.clone())) {
+        return Some(Err(e));
+    }
+    let (app_, who_, job_) = (app.clone(), who.clone(), job.to_string());
+    let run = move |stmt: Stmt| -> futures::future::BoxFuture<'static, Result<serde_json::Value>> {
+        let (app, who, job) = (app_.clone(), who_.clone(), job_.clone());
+        Box::pin(async move { crate::write::on_node_as(&app, stmt, Some(job), false, &who).await })
+    };
+    Some(crate::replace::replacing_with(&run, lake, crate::replace::New::Create(&c), name, job, false, &mut |_: &str| {}, &who.scope, fill).await)
+}
+
 /// Every session's changes on this node, as they are counted (`Session::version`): a door that watches what a session
 /// holds (`/live`) wakes on each.
 pub fn session_changes(app: &App) -> tokio::sync::watch::Receiver<u64> {
@@ -897,6 +992,69 @@ pub fn door_routes(app: &App) -> axum::Router<App> {
     all.iter().fold(axum::Router::new(), |router, (_, routes)| router.merge(routes(app)))
 }
 
+/// The tools an agent may call beyond a door's own (MCP's `tools/list` and `tools/call`), each set added to the registry by
+/// what answers it (`find::FIND`: the catalog's), so a door lists and calls them without naming what answers them (step
+/// 13-10's gate; ADR-075 §1: the MCP tools are one of the registries the core uses).
+#[cfg(feature = "doors")]
+#[derive(Default)]
+pub struct Tools(Vec<ToolSet>);
+
+#[cfg(feature = "doors")]
+impl Tools {
+    /// A set of tools, listed after the sets added before it.
+    pub fn add(&mut self, set: ToolSet) { self.0.push(set); }
+}
+
+#[cfg(feature = "doors")]
+impl crate::registry::Section for Tools {
+    const NAME: &'static str = "tools";
+}
+
+/// Some tools an agent may call (`Tools`), as what answers them adds them.
+#[cfg(feature = "doors")]
+pub struct ToolSet {
+    /// Each tool as `tools/list` gives it (MCP's form: name, annotations, inputSchema, description), in order.
+    pub listed: fn() -> Vec<serde_json::Value>,
+    /// Is `name` one of them?
+    pub has: fn(&str) -> bool,
+    /// What the tool `name` asks, from its arguments `args`, for a caller of `scope`.
+    pub asks: for<'a> fn(&'a App, &'a crate::rights::Scope, &'a str, &'a serde_json::Value) -> futures::future::BoxFuture<'a, Result<Asked>>,
+}
+
+/// What a tool of `Tools` asks (`ToolSet::asks`).
+#[cfg(feature = "doors")]
+pub enum Asked {
+    /// A query, run as the door runs its own query tool's; `shown`: its answer carries the query too.
+    Query { sql: String, shown: bool },
+    /// Rows it read itself, answered as a query's rows are.
+    Rows(RecordBatch),
+}
+
+/// The set of `Tools` that has the tool `name`, if one has.
+#[cfg(feature = "doors")]
+fn tool_set(name: &str) -> Option<&'static ToolSet> {
+    crate::registry::get().find::<Tools>().and_then(|t| t.0.iter().find(|s| (s.has)(name)))
+}
+
+/// Every tool of `Tools`, as `tools/list` gives them, in the order their sets were added.
+#[cfg(feature = "doors")]
+pub fn tools_listed() -> Vec<serde_json::Value> {
+    crate::registry::get().find::<Tools>().map_or(vec![], |t| t.0.iter().flat_map(|s| (s.listed)()).collect())
+}
+
+/// Is `name` a tool of `Tools`?
+#[cfg(feature = "doors")]
+pub fn is_tool(name: &str) -> bool { tool_set(name).is_some() }
+
+/// What the tool `name` of `Tools` asks with `args`, for a caller of `scope`.
+#[cfg(feature = "doors")]
+pub async fn ask_tool(app: &App, scope: &crate::rights::Scope, name: &str, args: &serde_json::Value) -> Result<Asked> {
+    match tool_set(name) {
+        Some(set) => (set.asks)(app, scope, name, args).await,
+        None => anyhow::bail!("no tool {name}"),
+    }
+}
+
 /// `f` in `session` (its temporary tables, settings and transaction, `Session`), or as it is when there is none.
 pub async fn in_session<F: std::future::Future>(session: Option<Session>, f: F) -> F::Output {
     match session.and_then(|s| s.named()) {
@@ -904,6 +1062,33 @@ pub async fn in_session<F: std::future::Future>(session: Option<Session>, f: F) 
         None => f.await,
     }
 }
+
+/// A door's statement work (`f`, boxed where it is made: a statement's future is big), as a request's: in `session`
+/// (`in_session`), as its caller (`auth::carried`, which a spawned task would lose), and through `panics::work` on `node`,
+/// where a panic is its error and the node stays up, the memory watch (`oom.rs`) may stop it, and a long one moves to the
+/// queries' runtime (invariant 231). A statement the node stopped for memory fails its session's transaction, as on HTTP
+/// and Postgres (`Session::failed`). Err: the panic's or the stop's words. (Not `routines::guarded`, a statement's gate.)
+#[cfg(feature = "doors")]
+pub fn guarded_work<T: Send + 'static>(node: &crate::node_state::NodeState, session: Option<Session>, f: impl std::future::Future<Output = T> + Send + 'static) -> impl std::future::Future<Output = std::result::Result<T, String>> + Send + 'static {
+    let failing = session.clone();
+    let work = crate::panics::work(node, true, crate::auth::carried(in_session(session, f))); // (counted, and its caller taken, as it comes)
+    async move {
+        let out = work.await;
+        if let Err(m) = &out {
+            if m == crate::oom::OOM {
+                if let Some(s) = failing {
+                    s.failed(m);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Runs `f` and collects the notices its statements say (`routines::with_notices`): a door that answers them beside its
+/// statement's answer (MCP's tools) runs the statement in it.
+#[cfg(feature = "doors")]
+pub use crate::routines::with_notices;
 
 /// What the statement's procedures printed, for the caller: a JSON list of lines (all of it in ASCII, the first 32 KB of
 /// it; the run log has the rest), as the text of the `x-pondra-notices` header. None when nothing was said.
@@ -991,6 +1176,31 @@ pub(crate) fn ended<T>(out: Result<anyhow::Result<T>, String>) -> anyhow::Result
         Ok(Err(e)) => Err(e), // (its code with it: a door that can say one does)
         Err(panicked) => Err(anyhow::anyhow!(panicked)),
     }
+}
+
+/// A door's statement whose answer may go to the door in pieces as its plan makes them (`query::told`, its rest's end
+/// said by `ended`): its answer, whole or handed over, and what it said before its first row (what it says later goes
+/// with the handed answer's `End`). Its error stays an error, its code with it, for the door to say.
+#[cfg(feature = "doors")]
+pub async fn told_answer<F>(node: &Arc<crate::node_state::NodeState>, statement: std::pin::Pin<Box<F>>) -> (Result<crate::answer::Answer>, Vec<crate::answer::Notice>)
+where
+    F: std::future::Future<Output = Result<crate::answer::Answer>> + Send + 'static,
+{
+    match crate::query::told(node, statement, true, ended).await {
+        (crate::query::Told::Done(done), said) => (done, said),
+        (crate::query::Told::Handed(answer), said) => (Ok(answer), said),
+    }
+}
+
+/// For a door's tests: a statement whose rows go to its door in pieces as `plan` makes them (`query::arm`'s Arrow,
+/// `collect_or_send`: a plan past `stream_bytes`), and that then fails with `error`, as one whose commit fails after its rows.
+#[cfg(all(test, feature = "doors"))]
+pub(crate) async fn handed_then_failed(plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, task: Arc<datafusion::execution::TaskContext>, error: anyhow::Error) -> Result<crate::answer::Answer> {
+    let armed = crate::query::arm(Some("arrow"));
+    let kept = crate::query::collect_or_send(plan, task).await?;
+    drop(armed);
+    anyhow::ensure!(kept.is_empty() && crate::query::handed().is_some(), "its rows went to the door in pieces");
+    Err(error)
 }
 
 /// `sql`'s statement, as HTTP asks it: its text as its content type says (`routines::Request`), how it asks (`How`), and who.
