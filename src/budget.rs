@@ -57,7 +57,7 @@ impl Gate {
 
     /// The store said slow down: half the turns, once a second at most.
     fn slow_down(&self) {
-        let now = crate::log::now_ms();
+        let now = crate::clock::wall_ms();
         if now.saturating_sub(self.shrunk.load(Relaxed)) < 1000 {
             return;
         }
@@ -201,7 +201,7 @@ impl Budget {
     }
 }
 
-/// An HTTP client of the store at `root` that takes its turns (a lake a node serves: `served.rs`).
+/// An HTTP client of the store at `root` that takes its turns (a lake a node serves: `served_store.rs`).
 pub fn client(root: &str, inner: reqwest::Client) -> HttpClient {
     HttpClient::new(Turns { root: root.to_string(), gate: gate(root), urgent: urgent_gate(root), inner: HttpClient::new(inner) })
 }
@@ -241,7 +241,7 @@ impl HttpService for Turns {
         let (method, path) = (req.method().to_string(), req.uri().path().to_string());
         let began = crate::clock::Instant::now(); // (web-time in a page)
         let answer = self.inner.execute(req).await;
-        let now = crate::log::now_ms();
+        let now = crate::clock::wall_ms();
         gate.slow(&self.root, &method, &path, began.elapsed(), &answer, now);
         gate.heard(&answer);
         if answer.as_ref().is_ok_and(|r| !matches!(r.status().as_u16(), 500 | 502 | 504)) {

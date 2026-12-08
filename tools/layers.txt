@@ -44,6 +44,7 @@ fetch base
 words base
 walk base
 spawns base
+store_wire base
 
 # platform
 budget platform
@@ -52,8 +53,7 @@ dial platform
 jemalloc platform
 joined platform
 os platform
-served platform
-store_wire platform
+served_store platform
 tls platform
 
 # catalog: objects, commits, the log, files and their formats, the lake format
@@ -219,6 +219,7 @@ runs engine
 script engine
 seq engine
 serve engine
+served engine
 set engine
 set_all engine
 join_filters engine
@@ -345,3 +346,4 @@ reset hosts
 service hosts
 shell hosts
 sync hosts
+served_tests hosts
