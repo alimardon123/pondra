@@ -160,15 +160,12 @@ served -> auth  7
 served -> memory_lake  1
 served -> store  4
 server -> apply  5
-server -> files
-server -> kept
-server -> lake_files
 server -> origins
 server -> python  9
 server -> served  1
 server -> sso  3
 server -> tls  12
-server -> udf  6
+server -> udf  4
 service -> unsafe  2
 set -> extension  2
 shares -> crypto  1
