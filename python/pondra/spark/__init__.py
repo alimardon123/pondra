@@ -1298,8 +1298,12 @@ class DataFrame:
         if self._join and not select.startswith(("*", "DISTINCT")):
             src, conds, _ = self._join
             w = " AND ".join([*conds, *([where] if where else [])])
-            by = f" ORDER BY {', '.join(o for o, _ in order)}" if order else ""
-            return self._new(self._f._with(f"SELECT {select} FROM {src}" + (f" WHERE {w}" if w else "") + by + tail, self._f._ctes, order=order))
+            sort = order or (self._f._order if gone and not tail else None)  # (the join's own sort, by a column the step leaves out)
+            query = f"SELECT {select} FROM {src}" + (f" WHERE {w}" if w else "") + (f" ORDER BY {', '.join(o for o, _ in sort)}" if sort else "")
+            out = self._new(self._f._with(query + tail, self._f._ctes, order=order))
+            if sort and not order:
+                out._cut = (query, None, 0)  # (as `_sorted_by_gone` keeps it: a LIMIT after it goes on this sorted query)
+            return out
         select, where = _strip(select, self._alias), _strip(where, self._alias)
         rel, (select, where) = self._correlated(select, where)
         build = lambda r: f"SELECT {select} FROM {r}" + (f" AS {rel}" if rel else "") + (f" WHERE {where}" if where else "")
@@ -1369,6 +1373,8 @@ class DataFrame:
             own = [c for c in explicit if c._name.lower() == name.lower()]
             if own and _is_column(own[0].sql, name):
                 kept.append((sql, name))
+            elif own and sql.lower().startswith(own[0].sql.lower() + " "):  # (the sorted column itself, as a join names it: `a.name`)
+                kept.append((_name_sql(name) + sql[len(own[0].sql):], name))
             elif own:
                 raise NotImplementedError(f"orderBy({name}), then a step that replaces {name}: sort after the replacement. "
                                           "PySpark sorts by the old values, which this step no longer has")
@@ -1577,6 +1583,10 @@ class DataFrame:
             if _SIMPLE.match(name) and name.lower() not in have:
                 raise NotImplementedError(f"orderBy({name}): no column {name} here, a select before this dropped it. "
                                           "Sort before the select, or keep the column in it")
+        if self._join:  # (just joined: the sort is the join's own, and the next step may still name `a.x`, as after a filter)
+            src, conds, sel = self._join
+            query = f"SELECT {sel} FROM {src}" + (f" WHERE {' AND '.join(conds)}" if conds else "") + f" ORDER BY {', '.join(o for o, _ in order)}"
+            return DataFrame(self.spark, self._f._with(query, self._f._ctes, order=order), join=self._join, lineage=self._lineage)
         return self._step("*", order=[(_strip(o, self._alias), n) for o, n in order])
 
     sort = orderBy
@@ -1978,7 +1988,10 @@ class DataFrame:
         return frame._step(lambda r: f"SELECT {cols} FROM {r} WHERE spark_zoned(TRUE, {z})", frame._kept())
 
     def toPandas(self):
-        return self.toArrow().to_pandas()
+        t = self.toArrow().to_pandas()
+        if self._names_shown:  # (two columns of one name, as PySpark's pandas frame keeps them; show() prints these)
+            t.columns = list(self._names_shown)
+        return t
 
     def collect(self):
         t = self.toArrow()
