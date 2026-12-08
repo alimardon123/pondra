@@ -396,6 +396,9 @@ impl VisitorMut for Turn<'_> {
             windowed.iter().for_each(|name| quote_window(order, name)); // (`ORDER BY window.start`: the window column's field)
         }
         widen_values(&mut q.body);
+        if let Err(e) = selects(&mut q.body, &mut json_tuples) {
+            return ControlFlow::Break(e);
+        }
         if let Err(e) = selects(&mut q.body, &mut generators) {
             return ControlFlow::Break(e);
         }
@@ -404,13 +407,23 @@ impl VisitorMut for Turn<'_> {
         }
         let (names, zone) = (self.names, self.zone);
         let _ = selects(&mut q.body, &mut |s| {
+            // (the names the select's columns and aliases hold: a cast of a column named the column where none holds it already)
+            let taken: std::collections::HashSet<String> = s.projection.iter().filter_map(|item| match item {
+                SelectItem::UnnamedExpr(Expr::Identifier(id)) | SelectItem::ExprWithAlias { alias: id, .. } => Some(id.value.clone()),
+                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ids)) => ids.last().map(|id| id.value.clone()),
+                _ => None,
+            }).collect();
             for item in s.projection.iter_mut() {
                 let SelectItem::UnnamedExpr(e) = item else { continue };
                 if matches!(&*e, Expr::Function(f) if crate::text::object(&f.name) == generate::MARKER) {
                     continue; // (a generator: its columns are named as it is written out)
                 }
                 let was = e.to_string();
-                let named = spark_name(e); // (the column's name, as Spark prints it: sqlparser's print is not that for every form)
+                // (the column's name, as Spark prints it: sqlparser's print is not that for every form)
+                let named = match spark_name(e) {
+                    n if matches!(e, Expr::Cast { .. }) && taken.contains(&n) => was.clone(), // (Pondra's columns take one name once)
+                    n => n,
+                };
                 let mut now = e.clone();
                 if let ControlFlow::Break(_) = crate::walk::visit_mut(&mut now, &mut Turn { names, zone, as_written: 0 }) {
                     continue; // (said when the walk reaches it)
@@ -494,7 +507,8 @@ impl VisitorMut for Turn<'_> {
             // (Spark's whole-number literal is an INT where it fits one: an array of those is an ARRAY<INT>, and hash's)
             ("array", _) if args.iter().all(|e| int_literal(e)) => int_literals(args),
             ("array", _) => widen(args),
-            ("hash", _) => int_literals(args),
+            // (`typeof`, `xxhash64` and the `try_` forms of + - * read a whole-number literal as an INT too, as Spark's do)
+            ("hash" | "xxhash64" | "typeof" | "try_add" | "try_subtract" | "try_multiply", _) => int_literals(args),
             ("map", n) if n % 2 == 0 => {
                 let (keys, values): (Vec<_>, Vec<_>) = args.into_iter().enumerate().partition(|(i, _)| i % 2 == 0);
                 widen(keys.into_iter().map(|(_, k)| k).collect());
@@ -646,6 +660,20 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
             };
             Some(expr(&format!("{cast}(pondra_truncate({x}) AS {data_type})"))?)
         }
+        // (Spark's cast to text writes a struct, an array or a map as its values, `csv::SparkCastText` inside the cast; anything
+        // else passes through it to the cast as it was, TRY_ kept)
+        Expr::Cast { kind, expr: x, data_type: data_type @ DataType::String(_), array: false, format: None } if !matches!(&**x, Expr::Function(f) if crate::text::object(&f.name) == "spark_cast_text") => {
+            let cast = match kind {
+                CastKind::TryCast | CastKind::SafeCast => "TRY_CAST",
+                _ => "CAST",
+            };
+            Some(expr(&format!("{cast}(spark_cast_text({x}) AS {data_type})"))?)
+        }
+        // (Spark's LIKE and ILIKE: a literal pattern's escape must come before `_`, `%` or `\`, else Spark raises, `esc_in_middle`)
+        Expr::Like { pattern, escape_char: None, .. } | Expr::ILike { pattern, escape_char: None, .. } => {
+            esc_in_middle(&**pattern)?;
+            None
+        }
         // (Spark's `/` is always fractional, and two DECIMALs have Spark's places: `spark_divide`, `divide.rs`)
         Expr::BinaryOp { left, op: BinaryOperator::Divide, right } => Some(expr(&format!("{}({left}, {right})", crate::divide::SPARK_NAME))?),
         Expr::BinaryOp { left, op: BinaryOperator::Spaceship, right } => Some(expr(&format!("({left}) IS NOT DISTINCT FROM ({right})"))?),
@@ -704,8 +732,16 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
                     return Ok(Some(expr(&cast)?));
                 }
             }
+            // (`arrays_zip`: its fields named as Spark names them, a column's name or its place from 0; `zipped`)
+            if let (true, "arrays_zip", FunctionArguments::List(l)) = (plain, name.as_str(), &f.args) {
+                if !args.is_empty() {
+                    return Ok(Some(zipped(&l.args, &args)?));
+                }
+            }
             match (name.as_str(), &args[..]) {
                 ("map", []) => Some(expr("map(make_array(), make_array())")?), // (Spark's map(): no entries, which Pondra's map takes as two empty lists)
+                // (`ifnull` and `nvl` are a coalesce, of any type: DataFusion's nvl takes scalars only, and made an array text)
+                ("ifnull" | "nvl", [a, b]) if plain => Some(expr(&format!("coalesce({a}, {b})"))?),
                 ("explode", [a]) => Some(expr(&format!("unnest({a})"))?), // (a row for each of an array's values; none for an empty or NULL one)
                 ("grouping_id", []) => bail!("grouping_id(): a select grouped by columns (GROUP BY, CUBE, ROLLUP, GROUPING SETS) gives them"),
                 ("grouping_id", columns) => Some(expr(&crate::dialect_fns::grouping_id(&columns.join(", ")))?), // (Spark's bits, DuckDB's too)
@@ -985,6 +1021,14 @@ fn interval(e: &Expr) -> Result<Option<Expr>> {
 /// (`make_dt_interval(2, 0, 0, 0.000000)`), and
 /// `from_csv` and `from_xml` are named by their text alone (`from_csv(26/08/2015)`).
 fn spark_name(e: &Expr) -> String {
+    // (a cast of a column is named the column, as Spark's analyzer names it: `CAST(id AS STRING)` is `id`)
+    if let Expr::Cast { expr: x, .. } = e {
+        match &**x {
+            Expr::Identifier(id) => return id.value.clone(),
+            Expr::CompoundIdentifier(ids) => return ids.last().map(|id| id.value.clone()).unwrap_or_default(),
+            _ => {}
+        }
+    }
     let mut named = e.clone();
     let _ = crate::walk::visit_expressions_mut(&mut named, |x| {
         let bare = match &*x {
@@ -1005,6 +1049,15 @@ fn spark_name(e: &Expr) -> String {
                     ast::Value::Number(n, _) => Some(n.clone()),
                     _ => None,
                 },
+                // (`-'1-1'`: the sign goes into the text, as Spark prints it; the text is read by now, post-order)
+                Expr::UnaryOp { op: UnaryOperator::Minus, expr: inner } => match &**inner {
+                    Expr::Identifier(id) => Some(format!("-{}", id.value)),
+                    Expr::Value(v) => match &v.value {
+                        ast::Value::Number(n, _) => Some(format!("-{n}")),
+                        _ => None,
+                    },
+                    _ => None,
+                },
                 _ => None,
             };
             if let Some(text) = text {
@@ -1014,7 +1067,7 @@ fn spark_name(e: &Expr) -> String {
         if let Expr::Function(f) = x {
             let name = crate::text::object(&f.name);
             if let FunctionArguments::List(l) = &mut f.args {
-                if matches!(name.as_str(), "from_csv" | "from_xml") {
+                if matches!(name.as_str(), "from_csv" | "from_xml" | "from_json") {
                     l.args.truncate(1);
                 }
                 let (parts, seconds) = match name.as_str() {
@@ -1039,6 +1092,90 @@ fn decimal(n: &str) -> String {
     let (whole, places) = n.split_at(n.find('.').unwrap_or(n.len()));
     let whole = whole.trim_start_matches('0');
     format!("{}{places}", if whole.is_empty() { "0" } else { whole })
+}
+
+/// Spark's LIKE and ILIKE pattern as a literal, with the escape `\` (its default): an escape before a character other than
+/// `_`, `%` or `\` is Spark's error, `[INVALID_FORMAT.ESC_IN_THE_MIDDLE]`. A pattern from a column is not read here.
+fn esc_in_middle(pattern: &Expr) -> Result<()> {
+    let Expr::Value(v) = pattern else { return Ok(()) };
+    let ast::Value::SingleQuotedString(s) = &v.value else { return Ok(()) };
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            continue;
+        }
+        if let Some(next) = chars.next() {
+            if !matches!(next, '_' | '%' | '\\') {
+                bail!(crate::codes::coded("42601", format!("[INVALID_FORMAT.ESC_IN_THE_MIDDLE] The format is invalid: '{s}'. The escape character is not allowed to precede '{next}'.")))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Spark's `json_tuple(json, 'f1', 'f2', …)` in a select's list: one column each, `c0`, `c1`, … (Spark's generator, as
+/// pondra.spark's `F.json_tuple` writes it).
+fn json_tuples(s: &mut ast::Select) -> Result<()> {
+    let mut items = Vec::with_capacity(s.projection.len());
+    for item in std::mem::take(&mut s.projection) {
+        match tuple_columns(&item)? {
+            Some(columns) => items.extend(columns),
+            None => items.push(item),
+        }
+    }
+    s.projection = items;
+    Ok(())
+}
+
+/// The columns of a `json_tuple` item (None where the item is none): each field's text, a string unquoted, a number, true or
+/// false as its text, an object or an array as its text without the spaces outside its strings, and NULL where the field is
+/// missing or null, or the JSON is no object.
+fn tuple_columns(item: &SelectItem) -> Result<Option<Vec<SelectItem>>> {
+    let SelectItem::UnnamedExpr(Expr::Function(f)) = item else { return Ok(None) };
+    let FunctionArguments::List(l) = &f.args else { return Ok(None) };
+    if f.name.0.len() != 1 || crate::text::object(&f.name) != "json_tuple" {
+        return Ok(None);
+    }
+    let texts: Vec<String> = l.args.iter().map(|a| a.to_string()).collect();
+    let [json, fields @ ..] = &texts[..] else { bail!("json_tuple(json, 'f1', …): a JSON text and its fields") };
+    if fields.is_empty() {
+        bail!("json_tuple(json, 'f1', …): at least one field, as a text literal");
+    }
+    let gate = format!("(json_length({json}) IS NOT NULL AND left(ltrim({json}), 1) = '{{')"); // (an object, not a scalar or text that is no JSON)
+    let spaces = r#"'("(?:[^"\\]|\\.)*")|\s+'"#; // (a string, kept by the replacement's ${1}, or spaces outside one, dropped)
+    let mut columns = vec![];
+    for (i, field) in fields.iter().enumerate() {
+        let raw = format!("json_get_json({json}, {field})");
+        let value = format!(
+            "(CASE WHEN {raw} IS NULL OR {raw} = 'null' THEN NULL WHEN left({raw}, 1) = '\"' THEN json_get_str({json}, {field}) \
+             WHEN left({raw}, 1) IN ('{{', '[') THEN spark_regexp_replace({raw}, {spaces}, '${{1}}') ELSE {raw} END)"
+        );
+        let column = expr(&format!("CAST((CASE WHEN {gate} THEN {value} END) AS VARCHAR)"))?;
+        columns.push(SelectItem::ExprWithAlias { expr: column, alias: ast::Ident::new(format!("c{i}")) });
+    }
+    Ok(Some(columns))
+}
+
+/// Spark's `arrays_zip(a, b, …)` as its SQL: each position's struct, its field named by its argument where that is a column,
+/// else by its place from 0 (`'0'`, `'1'`, …); NULL where any array is, as Spark's is.
+fn zipped(args: &[FunctionArg], texts: &[String]) -> Result<Expr> {
+    let names: Vec<String> = args
+        .iter()
+        .enumerate()
+        .map(|(i, a)| match a {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(id))) => id.value.clone(),
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::CompoundIdentifier(parts))) => parts.last().map_or_else(|| i.to_string(), |p| p.value.clone()),
+            _ => i.to_string(),
+        })
+        .collect();
+    let fields: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("'{}', __zipped['{}']", n.replace('\'', "''"), i + 1)).collect();
+    let nulls: Vec<String> = texts.iter().map(|t| format!("({t}) IS NULL")).collect();
+    expr(&format!(
+        "(CASE WHEN {} THEN NULL ELSE array_transform(arrays_zip({}), __zipped -> named_struct({})) END)",
+        nulls.join(" OR "),
+        texts.join(", "),
+        fields.join(", ")
+    ))
 }
 
 /// Spark's integer types, the unsigned forms too (sqlparser reads them): what a cast to an integer names.
@@ -1351,7 +1488,7 @@ mod tests {
             "SELECT array(CAST(0.5 AS DOUBLE), CAST('1e300' AS DOUBLE)) AS a, map(1, CAST(0.5 AS DOUBLE), 2.5, CAST(1 AS DOUBLE)) AS m, if(c, CAST(0.5 AS DOUBLE), spark_divide(1, 2)) AS i, array(1, 0.5) AS w FROM t");
         assert_eq!(q("SELECT a / 2, CAST(a / b AS INT) AS i FROM t"), r#"SELECT spark_divide(a, 2) AS "a / 2", CAST(pondra_truncate(spark_divide(a, b)) AS INT) AS i FROM t"#); // (its column keeps the name Pondra's gave it)
         assert_eq!(q("SELECT CAST(a AS INT) AS i, a::BIGINT AS j, TRY_CAST(a AS SMALLINT) AS k, CAST(a AS DOUBLE) AS d, CAST(a AS STRING) AS s FROM t"),
-            "SELECT CAST(pondra_truncate(a) AS INT) AS i, CAST(pondra_truncate(a) AS BIGINT) AS j, TRY_CAST(pondra_truncate(a) AS SMALLINT) AS k, CAST(a AS DOUBLE) AS d, CAST(a AS STRING) AS s FROM t");
+            "SELECT CAST(pondra_truncate(a) AS INT) AS i, CAST(pondra_truncate(a) AS BIGINT) AS j, TRY_CAST(pondra_truncate(a) AS SMALLINT) AS k, CAST(a AS DOUBLE) AS d, CAST(spark_cast_text(a) AS STRING) AS s FROM t");
         assert_eq!(q("SELECT floor(d) AS f, CEIL(d) FROM t"), r#"SELECT spark_floor(d) AS f, spark_ceil(d) AS "CEIL(d)" FROM t"#);
         assert_eq!(q("SELECT year(d) AS y, dayofweek(d) AS w, DayName(d) AS n FROM t"), "SELECT spark_year(d) AS y, spark_dayofweek(d) AS w, spark_dayname(d) AS n FROM t"); // (Spark's date fields)
         assert_eq!(q("SELECT mask(a) AS m, try_element_at(a, 1) AS e FROM t"), "SELECT spark_mask(a) AS m, spark_try_element_at(a, 1) AS e FROM t"); // (Spark's functions of DataFusion-less names)
@@ -1478,6 +1615,45 @@ mod tests {
         assert!(q("SELECT signum(INTERVAL -'100' YEAR) AS s FROM t").contains("spark_sign("));
         assert!(q("SELECT INTERVAL '1-1' YEAR TO MONTH div INTERVAL '-1' MONTH AS d FROM t").starts_with("SELECT spark_interval_div(INTERVAL '1 years 1 months', "));
         assert!(q("SELECT sequence(to_date('2018-01-01'), to_date('2018-03-01'), interval 1 month) AS s FROM t").contains("spark_sequence("));
+    }
+
+    /// Spark's answers at this door, each one's SQL as the turn writes it (the rules' own SQL is written in the front's pass,
+    /// tested in `rules.rs`): an interval's sign goes into its quoted text and `from_json` is named by its text alone, so a
+    /// reference by that name finds the column (the `"`s in it doubled); `ifnull` and `nvl` are a coalesce; a cast of a
+    /// nested value to STRING is `spark_cast_text`; `typeof` and `try_add` read a whole-number literal as an INT; `arrays_zip`
+    /// names its fields by column; `json_tuple` is a column per field, `c0`, `c1`. A LIKE's literal escape is checked.
+    #[test]
+    fn spark_s_answers_at_the_door() {
+        let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        assert!(q("SELECT abs(INTERVAL -'1-1' YEAR TO MONTH) FROM t").contains(r#"AS "abs(INTERVAL '-1-1' YEAR TO MONTH)""#), "{}", q("SELECT abs(INTERVAL -'1-1' YEAR TO MONTH) FROM t"));
+        let json = q("SELECT from_json('{\"time\":\"26/08/2015\"}', 'time Timestamp', map('timestampFormat', 'dd/MM/yyyy')) FROM t");
+        assert!(json.contains(r#"AS "from_json({""time"":""26/08/2015""})""#), "{json}");
+        assert!(q("SELECT nvl(x, 1) FROM t").contains("coalesce(x, 1)"), "{}", q("SELECT nvl(x, 1) FROM t"));
+        assert!(q("SELECT CAST(s AS STRING) AS t FROM t2").contains("CAST(spark_cast_text(s) AS STRING) AS t"), "{}", q("SELECT CAST(s AS STRING) AS t FROM t2"));
+        // (TRY_ kept; a cast of a column with no alias is named the column, as Spark names it)
+        assert_eq!(q("SELECT TRY_CAST(b AS STRING), CAST(t2.s AS STRING) FROM t2"), r#"SELECT TRY_CAST(spark_cast_text(b) AS STRING) AS "b", CAST(spark_cast_text(t2.s) AS STRING) AS "s" FROM t2"#);
+        let typed = q("SELECT typeof(1) AS a, try_add(2147483647, 1) AS b FROM t");
+        assert!(typed.contains("spark_typeof(CAST(1 AS INT)) AS a") && typed.contains("CAST(2147483647 AS INT)"), "{typed}");
+        let zip = q("SELECT arrays_zip(a, b) FROM t");
+        assert!(zip.contains("arrays_zip(a, b)") && zip.contains("named_struct('a', __zipped['1'], 'b', __zipped['2'])"), "{zip}");
+        let tuple = q("SELECT json_tuple(j, 'a', 'b') FROM t");
+        assert!(tuple.contains("AS c0") && tuple.contains("AS c1") && !tuple.contains("json_tuple"), "{tuple}");
+        // (a look-alike: a plain column's name and a plain cast, as they were)
+        assert_eq!(q("SELECT a, CAST(a AS INT) FROM t"), r#"SELECT a, CAST(pondra_truncate(a) AS INT) AS "CAST(a AS INT)" FROM t"#);
+    }
+
+    /// Spark's LIKE and ILIKE: a literal pattern whose escape (`\`) comes before a character other than `_`, `%` or `\` raises
+    /// `[INVALID_FORMAT.ESC_IN_THE_MIDDLE]`, as Spark's `'%SystemDrive%\Users\John' like '\%SystemDrive\%\\Users%'` does; the
+    /// valid escapes stay as they are, and a pattern from a column is not read here.
+    #[test]
+    fn a_like_pattern_s_escape_is_checked_where_it_is_written() {
+        use datafusion::sql::sqlparser::ast::{Expr, Value};
+        let lit = |s: &str| Expr::Value(Value::SingleQuotedString(s.into()).with_empty_span());
+        let refused = super::esc_in_middle(&lit(r"\%SystemDrive\%\Users%")).unwrap_err().to_string();
+        assert!(refused.contains("[INVALID_FORMAT.ESC_IN_THE_MIDDLE]"), "{refused}");
+        assert!(super::esc_in_middle(&lit(r"\%a\_b\\c\%%")).is_ok());
+        assert!(super::esc_in_middle(&lit("a plain pattern%")).is_ok());
+        assert!(super::esc_in_middle(&Expr::Identifier(datafusion::sql::sqlparser::ast::Ident::new("p"))).is_ok()); // (a column's pattern: as it is)
     }
 
     /// A column that is an expression is named as Spark names it, the alias the one a reference to it holds: a string as its
