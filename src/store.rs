@@ -1430,6 +1430,9 @@ impl TableMeta {
     /// The table of `of`'s replaced rows (`sys::deleted`) takes its columns: the same list, `_old_version` after it.
     pub fn follow_columns(&mut self, of: &TableMeta) { self.set_list(Stored::replaced(of.list()), self.record.listed) }
 
+    /// Does a write to this table have to be checked on the leader (an enforced UNIQUE)?
+    pub fn enforced(&self) -> bool { self.constraints.iter().any(|c| c.enforced) }
+
     /// Does a plain INSERT into this table have its key checked on the leader (`constraints.rs`)? A keyed table's key is
     /// its PRIMARY KEY: a plain INSERT of a key the table holds is refused. A GROUP BY view's table (`merge`) combines a
     /// key's rows by design, so it has no such refusal.

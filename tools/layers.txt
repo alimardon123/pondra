@@ -90,6 +90,8 @@ pins catalog
 table_record catalog
 terms catalog
 files catalog
+sequencer catalog
+row_stamps catalog
 
 # engine: request, statements, rights, planning and running, writes, follow, the runner and its jobs
 adopt engine

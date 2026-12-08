@@ -41,42 +41,12 @@ impl Planned {
 }
 
 impl Table {
-    /// The columns but the delete marker, as `write::by_position` counts them: the values a row fills.
-    pub fn width(&self) -> usize { self.columns.iter().filter(|c| c.name != "_deleted").count() }
-
-    /// The column SQL calls `name`, if the table has one.
-    pub fn column(&self, name: &str) -> Option<&Column> { self.columns.iter().find(|c| c.name == name) }
-
-    /// Is `name` a keyed table's delete marker (`_deleted`, as `TableMeta::marker` says)?
-    pub fn marker(&self, name: &str) -> bool { name == "_deleted" && !self.key.is_empty() }
-
-    /// Does the table enforce a UNIQUE constraint (`constraints::checked`)?
-    pub fn checked(&self) -> bool { !self.unique.is_empty() }
-
-    /// Does any column have a DEFAULT? Only then does a loading door work out which rows left a column out.
-    pub fn fills(&self) -> bool { self.columns.iter().any(|c| c.default.is_some()) }
-
-    /// Does a write's rows meet a rule of this table: NOT NULL, a CHECK, an enum, a held type or a FOREIGN KEY (`links`)? Otherwise `checked` has nothing to do.
-    pub fn ruled(&self) -> bool { !self.checks.is_empty() || !self.expect.is_empty() || !self.links.is_empty() || self.columns.iter().any(|c| c.not_null || c.held.is_some() || c.labels.is_some()) }
-
     /// `rows`, as the table holds them, through its checks that keep or leave out a row (`expected`, planned once): the rows
     /// kept, and what the checks found. `shape` decides with it, and so does a change whose new rows were shaped as an
     /// upsert's proposal (`How::Proposed`).
     pub fn decide(&self, name: &str, rows: RecordBatch, base: &SessionContext) -> Result<(RecordBatch, Expected)> {
         expected(&self.expect, name, rows, false, base, Some((&self.planned_expect, &self.schema)))
     }
-
-    /// Does the table have rules that keep, leave out or count a row (EXPECT, DROP ROW, a checked FOREIGN KEY): only then are
-    /// a write's rows decided (`decided`).
-    pub fn decides(&self) -> bool { !self.expect.is_empty() || !self.links.is_empty() }
-
-    /// Does `name` (this table's name) reference itself through a FOREIGN KEY: then a write's rows of its own are checked
-    /// together, or, for a bulk write, at its end (`write::settled`).
-    pub fn self_linked(&self, name: &str) -> bool { self.links.iter().any(|l| l.parent == name) }
-
-    /// The ids of the rules that keep, leave out or count a row, as a write's rows went through them: EXPECT's, then each
-    /// link's (`TableMeta::rule_ids` says the same over the catalog's record).
-    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links.iter().map(|l| l.rule.id.as_str())) }
 
     /// What a change's old rows (`old`, under SQL's names) take back from the totals of the table's whole-table rules
     /// (`whole::Partials::taken`), added to `found`: committed with the change, as its new rows' are.
@@ -100,9 +70,6 @@ impl Table {
         }
     }
 
-    /// Do rows `shape` made for `a` meet `b`'s rules as they are? The same `Arc` does, and so does an equal `Table` built
-    /// apart. `Table` is `PartialEq`, not `Eq`, so the pointer test is explicit.
-    pub fn same(a: &Arc<Table>, b: &Arc<Table>) -> bool { Arc::ptr_eq(a, b) || **a == **b }
 }
 
 /// A write's rows as they come: by position (`INSERT INTO t VALUES …`), by name with the columns or rows that left a column
@@ -180,6 +147,13 @@ impl Shaped {
 
     /// The table the rows were shaped for.
     pub fn table(&self) -> &Arc<Table> { &self.table }
+}
+
+#[cfg(feature = "lake")] // (the log takes shaped rows: `log::ShapedRows`)
+impl crate::log::ShapedRows for Shaped {
+    fn made_for(&self) -> &Arc<Table> { &self.table }
+    fn derived(&self) -> &[(String, RecordBatch)] { &self.derived }
+    fn into_rows(self) -> (RecordBatch, bool) { (self.rows, !self.expected.is_empty()) }
 }
 
 /// What a form gives the rules that only it has: the session a CHECK is planned in, and a DEFAULT's values.
@@ -347,6 +321,10 @@ pub fn checked(t: &Table, name: &str, rows: RecordBatch, sql_names: bool, base: 
     checks(t, name, &rows, sql_names, base)?;
     Ok(rows)
 }
+
+/// `checked`, as the log checks a door's rows (`log::Checks::rows`): by SQL's names, in the base session.
+#[cfg(feature = "lake")]
+pub fn logged(t: &Table, name: &str, rows: RecordBatch) -> Result<RecordBatch> { checked(t, name, rows, true, crate::defaults::base()) }
 
 /// What a write's checks that keep or leave out a row found (`expected`): plain data, no storage, so the rules run alike in
 /// every form. The caller that knows the write's producer makes it the rows `pondra$expectations` and `pondra$rejects`

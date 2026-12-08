@@ -33,12 +33,9 @@ pub use crate::rules::keys::absent;
 pub use crate::rules::create::{informational, of, Constraint, Kind};
 pub use crate::rules::OnViolation;
 
-/// Does a write to this table have to be checked on the leader (an enforced UNIQUE)?
-pub fn checked(meta: &TableMeta) -> bool { meta.constraints.iter().any(|c| c.enforced) }
-
 /// Does `check` have to see this write? Every write to a table with an enforced UNIQUE does; a plain
 /// INSERT does too when its table's key is checked (`key_checked`). Loaders and views pass `plain` false.
-pub fn needs_check(meta: &TableMeta, plain: bool) -> bool { checked(meta) || (plain && meta.key_checked()) }
+pub fn needs_check(meta: &TableMeta, plain: bool) -> bool { meta.enforced() || (plain && meta.key_checked()) }
 
 /// Refused at a door that writes rows without the leader's check: another engine's file commit into
 /// a table with an enforced UNIQUE (`adopt.rs`). The loading doors take such rows through `queue`,
@@ -711,6 +708,9 @@ fn lock_of(lake: &Arc<Lake>) -> Option<Arc<crate::lake_lock::LakeLock>> {
 /// committed the rows (`leader`), or refused them. The guard of `TURN` is taken when the future is first polled: a
 /// producer that awaits its batches in order (Flight, Kafka) sends them in order, one answered before the next goes.
 /// `also`: the rows its checks derived (`log::Append::also`), committed with it.
+/// `queue`, as the log hands it a routed write (`log::Checks::routed`).
+pub fn routed(lake: Arc<Lake>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>) -> Result<futures::future::BoxFuture<'static, Result<Ack>>> { Ok(Box::pin(queue(lake, table, src, batch, also)?)) }
+
 pub fn queue(lake: Arc<Lake>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>) -> Result<impl Future<Output = Result<Ack>> + use<>> {
     crate::metrics::add(&lake.node.metrics.rows_in, batch.num_rows() as u64);
     let to = lake.to.get().cloned().ok_or_else(|| anyhow::anyhow!("no leader for {table} yet"))?;

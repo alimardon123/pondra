@@ -270,6 +270,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         #[cfg(feature = "lake")] // (a lake's sessions, and the memory watch it tells of its caches: `store::EngineHooks`)
         {
             *r.section_mut::<crate::store::EngineHooks>() = crate::store::EngineHooks { session: Some(session), on_a_page: Some(crate::in_task::planned), roots: Some(crate::oom::roots), wake: Some(crate::oom::wake) };
+            *r.section_mut::<crate::log::Checks>() = crate::log::Checks { rows: Some(crate::rules::logged), routed: Some(crate::constraints::routed) };
         }
         #[cfg(feature = "lake")] // (what a lake keeps for the engine's modules, `lake_state.rs`: each says what its state holds, `LakeState::ABOUT`)
         {

@@ -3278,7 +3278,7 @@ async fn changes_in(lake: &Lake, here: bool, table: &str, stmt: &Stmt, scope: &c
     }
     // (a table with an enforced UNIQUE: every write is checked on the leader, `constraints.rs`; a
     // keyed table's plain INSERT too, since its key must be new)
-    let checked = meta.as_ref().is_some_and(|m| crate::constraints::checked(m));
+    let checked = meta.as_ref().is_some_and(|m| m.enforced());
     let append = meta.as_ref().is_some_and(|m| m.key.is_empty());
     Ok(match stmt {
         // (a plain INSERT into a keyed table is no change here: `on_node_listed` sends it to `txn::autocommit`, under its locks)

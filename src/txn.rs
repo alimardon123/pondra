@@ -709,7 +709,7 @@ pub async fn copy_kept(lake: &Lake, table: &str) -> Result<Option<String>> {
             None => return Ok(None), // (no table: the COPY's own refusal says so)
         },
     };
-    let kept = stored.ids && stored.merge.is_empty() && !crate::constraints::checked(&stored);
+    let kept = stored.ids && stored.merge.is_empty() && !stored.enforced();
     Ok(kept.then_some(id))
 }
 
@@ -2354,7 +2354,7 @@ pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cra
     }
     // (an enforced UNIQUE takes no row locks: its COMMIT's check refuses a row changed since it was read. A MERGE and an
     // INSERT … ON CONFLICT lock their rows as an UPDATE does: a counter's upsert waits for the one holding it, as Postgres's does)
-    let locking = rc && !crate::constraints::checked(&stored);
+    let locking = rc && !stored.enforced();
     let taken = AtomicBool::new(false);
     let l = Locks { app, name: &name, meta: &meta, owner: id.clone(), txn: true, locking, committed: rc, wait: lock_wait(), taken: &taken, scope };
     let writer = statement_writer(app, by, &name, &stored, stmt, insert.is_some())?;
@@ -3487,7 +3487,7 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
         if let Some(turn) = turn.as_deref() {
             // (its checks read more of the table than its own rows' keys, which the commits in flight may write: a UNIQUE's
             // values, an ON CONFLICT's targets, a keyed COPY's rows)
-            if loading || crate::constraints::checked(&stored) || c.reads.get(name).is_some_and(|r| r.keys.keys().any(|k| is_on(k))) {
+            if loading || stored.enforced() || c.reads.get(name).is_some_and(|r| r.keys.keys().any(|k| is_on(k))) {
                 turn.wait_table(name).await;
             }
         }

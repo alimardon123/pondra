@@ -336,7 +336,7 @@ pub async fn seal(lake: &Lake, table: &str, meta: &mut TableMeta) -> Result<bool
     if taking.is_empty() {
         return Ok(false);
     }
-    let (dir, schema) = (format!("data/{}/_manifests", meta.folder(table)), crate::sys::with_sys(meta).schema()?);
+    let (dir, schema) = (format!("data/{}/_manifests", meta.folder(table)), crate::row_stamps::with_sys(meta).schema()?);
     let (mut sealing, kept): (Vec<DataFile>, Vec<DataFile>) = std::mem::take(&mut meta.files).into_iter().partition(|f| taking.contains(&f.path));
     meta.files = kept;
     meta.files.sort_by_key(|f| f.ord);

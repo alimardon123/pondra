@@ -40,6 +40,42 @@ pub struct Table {
     pub links: Vec<Link>,
 }
 
+impl Table {
+    /// The columns but the delete marker, as `write::by_position` counts them: the values a row fills.
+    pub fn width(&self) -> usize { self.columns.iter().filter(|c| c.name != "_deleted").count() }
+
+    /// The column SQL calls `name`, if the table has one.
+    pub fn column(&self, name: &str) -> Option<&Column> { self.columns.iter().find(|c| c.name == name) }
+
+    /// Is `name` a keyed table's delete marker (`_deleted`, as `TableMeta::marker` says)?
+    pub fn marker(&self, name: &str) -> bool { name == "_deleted" && !self.key.is_empty() }
+
+    /// Does the table enforce a UNIQUE constraint (`TableMeta::enforced`)?
+    pub fn checked(&self) -> bool { !self.unique.is_empty() }
+
+    /// Does any column have a DEFAULT? Only then does a loading door work out which rows left a column out.
+    pub fn fills(&self) -> bool { self.columns.iter().any(|c| c.default.is_some()) }
+
+    /// Does a write's rows meet a rule of this table: NOT NULL, a CHECK, an enum, a held type or a FOREIGN KEY (`links`)? Otherwise `checked` has nothing to do.
+    pub fn ruled(&self) -> bool { !self.checks.is_empty() || !self.expect.is_empty() || !self.links.is_empty() || self.columns.iter().any(|c| c.not_null || c.held.is_some() || c.labels.is_some()) }
+
+    /// Does the table have rules that keep, leave out or count a row (EXPECT, DROP ROW, a checked FOREIGN KEY): only then are
+    /// a write's rows decided (`decided`).
+    pub fn decides(&self) -> bool { !self.expect.is_empty() || !self.links.is_empty() }
+
+    /// Does `name` (this table's name) reference itself through a FOREIGN KEY: then a write's rows of its own are checked
+    /// together, or, for a bulk write, at its end (`write::settled`).
+    pub fn self_linked(&self, name: &str) -> bool { self.links.iter().any(|l| l.parent == name) }
+
+    /// The ids of the rules that keep, leave out or count a row, as a write's rows went through them: EXPECT's, then each
+    /// link's (`TableMeta::rule_ids` says the same over the catalog's record).
+    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links.iter().map(|l| l.rule.id.as_str())) }
+
+    /// Do rows `shape` made for `a` meet `b`'s rules as they are? The same `Arc` does, and so does an equal `Table` built
+    /// apart. `Table` is `PartialEq`, not `Eq`, so the pointer test is explicit.
+    pub fn same(a: &Arc<Table>, b: &Arc<Table>) -> bool { Arc::ptr_eq(a, b) || **a == **b }
+}
+
 /// A FOREIGN KEY as a write's rules check it (`rules::links`): `rule` is what its counts and dropped rows go under (the
 /// constraint's name, `check` its clause, `on`, `id`); `columns` the child's, in SQL's names; `parent` the parent table's
 /// name in the lake (`schema.table`, or `table` in public: compared with the table's own name for a self-reference);

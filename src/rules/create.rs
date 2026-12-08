@@ -170,69 +170,7 @@ fn deferred(c: &Option<ast::ConstraintCharacteristics>) -> Result<()> {
 // ---------------------------------------------------------------- identity columns (`seq.rs`)
 
 pub use crate::table_record::{Identity, Opt};
-
-impl Opt {
-    pub fn rank(&self) -> usize { [matches!(self, Opt::As(_)), matches!(self, Opt::Increment(_)), matches!(self, Opt::Min(_)), matches!(self, Opt::Max(_)), matches!(self, Opt::Start(_)), matches!(self, Opt::Cache(_)), matches!(self, Opt::Cycle(_))].iter().position(|m| *m).unwrap_or(0) }
-    fn sql(&self) -> String {
-        match self {
-            Opt::As(t) => format!("AS {t}"),
-            Opt::Increment(n) => format!("INCREMENT BY {n}"),
-            Opt::Min(Some(n)) => format!("MINVALUE {n}"),
-            Opt::Min(None) => "NO MINVALUE".into(),
-            Opt::Max(Some(n)) => format!("MAXVALUE {n}"),
-            Opt::Max(None) => "NO MAXVALUE".into(),
-            Opt::Start(n) => format!("START WITH {n}"),
-            Opt::Cache(n) => format!("CACHE {n}"),
-            Opt::Cycle(true) => "CYCLE".into(),
-            Opt::Cycle(false) => "NO CYCLE".into(),
-        }
-    }
-}
-
-/// The options as SQL, each kind once (the last written), in Postgres's order.
-pub fn options_sql(declared: &[Opt]) -> String {
-    let last: Vec<&Opt> = (0..7).filter_map(|r| declared.iter().rev().find(|o| o.rank() == r)).collect();
-    last.iter().map(|o| o.sql()).collect::<Vec<_>>().join(" ")
-}
-
-/// What a sequence's options come to.
-pub struct Shape {
-    pub start: i64,
-    pub increment: i64,
-    pub min: i64,
-    pub max: i64,
-    pub cache: i64,
-    pub cycle: bool,
-    pub as_type: &'static str, // its type: BIGINT, INTEGER or SMALLINT (the catalog's `seqtypid`)
-}
-
-/// The options worked out, Postgres's defaults where none is given, and checked.
-pub fn shape(declared: &[Opt]) -> Result<Shape> {
-    let last = |f: fn(&Opt) -> Option<Option<i64>>| declared.iter().rev().find_map(f);
-    let as_type = match declared.iter().rev().find_map(|o| if let Opt::As(t) = o { Some(t.to_lowercase()) } else { None }).as_deref() {
-        None | Some("bigint" | "int8" | "long") => "BIGINT",
-        Some("integer" | "int" | "int4") => "INTEGER",
-        Some("smallint" | "int2" | "short") => "SMALLINT",
-        Some(t) => bail!("a sequence counts in smallint, integer or bigint, not {t}"),
-    };
-    let (lo, hi) = match as_type {
-        "SMALLINT" => (i16::MIN as i64, i16::MAX as i64),
-        "INTEGER" => (i32::MIN as i64, i32::MAX as i64),
-        _ => (i64::MIN, i64::MAX),
-    };
-    let increment = last(|o| if let Opt::Increment(n) = o { Some(Some(*n)) } else { None }).flatten().unwrap_or(1);
-    ensure!(increment != 0, "INCREMENT must not be zero");
-    let min = last(|o| if let Opt::Min(n) = o { Some(*n) } else { None }).flatten().unwrap_or(if increment > 0 { 1 } else { lo });
-    let max = last(|o| if let Opt::Max(n) = o { Some(*n) } else { None }).flatten().unwrap_or(if increment > 0 { hi } else { -1 });
-    ensure!(lo <= min && max <= hi, "MINVALUE ({min}) and MAXVALUE ({max}) must be within {as_type}'s range");
-    ensure!(min < max, "MINVALUE ({min}) must be less than MAXVALUE ({max})");
-    let start = last(|o| if let Opt::Start(n) = o { Some(Some(*n)) } else { None }).flatten().unwrap_or(if increment > 0 { min } else { max });
-    ensure!((min..=max).contains(&start), "START value ({start}) must be between MINVALUE ({min}) and MAXVALUE ({max})");
-    let cache = last(|o| if let Opt::Cache(n) = o { Some(Some(*n)) } else { None }).flatten().unwrap_or(1);
-    ensure!(cache >= 1, "CACHE ({cache}) must be greater than zero");
-    let cycle = declared.iter().rev().find_map(|o| if let Opt::Cycle(c) = o { Some(*c) } else { None }).unwrap_or(false);
-    Ok(Shape { start, increment, min, max, cache, cycle, as_type })
-}
+pub use crate::sequencer::{options_sql, shape, Shape};
 
 /// The parser's options (an identity column's), checked.
 pub fn options(given: &[ast::SequenceOptions]) -> Result<Vec<Opt>> {
