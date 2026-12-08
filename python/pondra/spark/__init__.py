@@ -9,7 +9,7 @@ A DataFrame is a `pondra.Frame`: one SQL statement, run by the node. Where PySpa
 differs from SQL's, the SQL says PySpark's: ascending sorts put nulls first, `/` divides as
 doubles, columns are named as PySpark names them (`sum(amount)`, `count(1)`). What isn't here
 raises `NotImplementedError` with the way round it (usually `spark.sql`), never a different answer:
-RDDs, Python UDFs on the nodes, and Structured Streaming (a materialized view does that).
+RDDs, and Structured Streaming (a materialized view does that). Python udfs and udtfs run on the nodes.
 """
 import collections.abc
 import copy
@@ -23,6 +23,7 @@ import weakref
 from .. import client as _client
 from ..frame import Frame, _literal, _quote, _cast_sql, _table_name, sql_expr, trailing_order
 from . import errors, types
+from .udtf import AnalyzeArgument
 
 _ids = itertools.count(1)
 _SIMPLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
@@ -768,7 +769,8 @@ class SparkSession:
 
     @property
     def udtf(self):
-        raise NotImplementedError("spark.udtf.register: Python table functions aren't on the node; write a SQL table function, or a udf (F.udf) for each row")
+        """`spark.udtf.register(name, f)`: a Python table function for SQL (`SELECT * FROM name(…)`)."""
+        return _UDTFs(self)
 
     @property
     def read(self):
@@ -791,6 +793,114 @@ class _UDFs:
         u = UserDefinedFunction(u.func, returnType or u.returnType, name=name, pandas=u.pandas)
         u._make(self.spark.con)
         return u
+
+
+class _UDTFs:
+    def __init__(self, spark):
+        self.spark = spark
+
+    def register(self, name, f):
+        """PySpark's `spark.udtf.register`: a table function (a `udtf`, or its class) as the lake's function `name`, for
+        `spark.sql`. It needs its schema, a returnType, since SQL's RETURNS TABLE has one; its `eval` takes positional
+        parameters, by their own names (no `*args`, keyword-only or `**kwargs`). The function, for frames."""
+        u = f if isinstance(f, UserDefinedTableFunction) else UserDefinedTableFunction(f)
+        if u.returnType is None:
+            raise NotImplementedError(f"spark.udtf.register({name!r}, …): a table function registered for SQL needs a returnType: "
+                                      "its columns are the lake function's RETURNS TABLE, and an analyze's depend on each call's arguments")
+        params = list(inspect.signature(u.cls.eval).parameters.values())[1:]  # (without self)
+        if any(p.kind in (p.VAR_POSITIONAL, p.KEYWORD_ONLY, p.VAR_KEYWORD) for p in params):
+            raise NotImplementedError(f"spark.udtf.register({name!r}, …): eval's *args, keyword-only and **kwargs parameters can't be "
+                                      "the SQL function's; give eval its positional parameters, or call the table function from frames")
+        names, types_ = _schema(u.returnType)
+        body = _client._module_of(u.cls) + "\n" + _udtf_entry(u.cls.__name__, [p.name for p in params], {})
+        self.spark.con.create_function(name, body, params={p.name: "ANY" for p in params}, returns={n: _type(t) for n, t in zip(names, types_)},
+                                       entry="udtf_entry")
+        return u
+
+
+class UserDefinedTableFunction:
+    """PySpark's UDTF (`F.udtf`): a class whose `eval` yields the rows of each call. A call (values as arguments) is a
+    DataFrame of those rows, answered by the node as a table function (`CREATE FUNCTION … RETURNS TABLE … LANGUAGE python`),
+    made the first time a call of that shape is made. Its columns are `returnType`'s, or those of its static `analyze`."""
+
+    def __init__(self, cls, returnType=None):
+        if returnType is None and not hasattr(cls, "analyze"):
+            raise TypeError(f"{cls.__name__}: a table function needs a returnType, or a static analyze that answers its schema")
+        self.cls, self.returnType, self.deterministic = cls, returnType, False
+        self.__name__ = cls.__name__
+
+    def asDeterministic(self):
+        """PySpark's flag, kept on the function (the node's table function doesn't use it)."""
+        self.deterministic = True
+        return self
+
+    def __call__(self, *args, **named):
+        import hashlib
+        spark = SparkSession._active
+        con = spark.con if spark else _client.current()
+        if any(isinstance(v, DataFrame) for v in [*args, *named.values()]):
+            raise NotImplementedError(f"{self.__name__}(…) with a DataFrame: a table argument (df.asTable()) isn't here; "
+                                      "a table function's arguments are values")
+        cols = [_as_val(a) for a in args]
+        kws = {k: _as_val(v) for k, v in named.items()}
+        planned = {id(c): _udtf_value(c, con) for c in [*cols, *kws.values()]}  # (each planned as a value, its frame and Spark type)
+        # the eval's parameters: a named argument that names a positional one goes in its place, the rest go to eval as keywords
+        sig = inspect.signature(self.cls.eval)
+        params = list(sig.parameters.values())[1:]  # (without self)
+        positional = [p.name for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        pos = list(cols)
+        for k in sorted((k for k in kws if k in positional), key=positional.index):
+            i = positional.index(k)
+            if i < len(pos):
+                raise TypeError(f"{self.__name__}() got multiple values for argument '{k}'")
+            if i > len(pos):
+                raise TypeError(f"{self.__name__}() is missing the argument '{positional[len(pos)]}'")
+            pos.append(kws[k])
+        extra = {k: v for k, v in kws.items() if k not in positional}  # (the keywords eval takes)
+        sig.bind(None, *pos, **extra)  # (Python's own check of the call's shape: a missing or unknown argument is its TypeError)
+        if self.returnType is None:  # (the columns are analyze's, given the call's arguments as the analyze sees them)
+            def arg(c):
+                frame, dtype = planned[id(c)]
+                return AnalyzeArgument(dataType=dtype, value=frame.rows()[0]["v"], isTable=False, isConstantExpression=True)
+            schema = self.cls.analyze(*[arg(c) for c in cols], **{k: arg(c) for k, c in kws.items()}).schema
+        else:
+            schema = self.returnType
+        names, types_ = _schema(schema)
+        keys = list(extra)
+        body = _client._module_of(self.cls) + "\n" + _udtf_entry(self.cls.__name__, [f"p{i + 1}" for i in range(len(pos))],
+                                                        {k: f"k{i + 1}" for i, k in enumerate(keys)})
+        name = "udtf_" + hashlib.sha1(f"{body}{list(zip(names, types_))!r}".encode()).hexdigest()[:10]  # (the class, the call's shape and its columns)
+        made = con.__dict__.setdefault("_udtfs", set())  # (made once per connection and shape)
+        if name not in made:
+            con.create_function(name, body, params={f"p{i + 1}": "ANY" for i in range(len(pos))} | {f"k{i + 1}": "ANY" for i in range(len(keys))},
+                                returns={n: _type(t) for n, t in zip(names, types_)}, entry="udtf_entry")
+            made.add(name)
+        argsql = ", ".join([c.sql for c in pos] + [kws[k].sql for k in keys])
+        frame = con.sql(f"SELECT * FROM {name}({argsql})")
+        return DataFrame(spark or SparkSession(con), frame)
+
+
+def _udtf_value(c, con):
+    """A table function's argument, planned as a value: `SELECT <its SQL>` on the connection, its frame and its Spark
+    type. A column (of a table) doesn't plan without its table, so it is refused: the arguments are values."""
+    try:
+        frame = con.sql(f"SELECT {c.sql} AS v")
+        return frame, _spark_type(frame.schema.field(0).type)
+    except Exception as e:  # (the planner's words say which part isn't a value)
+        raise NotImplementedError(f"a table function's arguments are values (literals, or expressions of them), and {c._name} isn't one "
+                                  f"({e}): a table's column in a call (Spark's lateral call, or TABLE(…)) isn't here; write the query in SQL") from e
+
+
+def _udtf_entry(cls_name, positional, keywords):
+    """The node's entry generator of a table function: a new instance's `eval` on the call's arguments (`positional`, then
+    `keywords`, a dict of keyword to parameter), then the rows of its `terminate`, if it has one."""
+    args = ", ".join(positional + [f"{k}={v}" for k, v in keywords.items()])
+    params = ", ".join(positional + list(keywords.values()))
+    return (f"def udtf_entry({params}):\n"
+            f"    obj = {cls_name}()\n"
+            f"    yield from obj.eval({args})\n"
+            f"    if hasattr(obj, 'terminate'):\n"
+            f"        yield from (obj.terminate() or ())\n")
 
 
 class UserDefinedFunction:

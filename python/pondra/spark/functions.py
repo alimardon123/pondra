@@ -9,8 +9,9 @@ import itertools
 import json as _json_mod
 import re
 
-from . import Column, UserDefinedFunction, _col, _lit, _value_name
+from . import Column, UserDefinedFunction, UserDefinedTableFunction, _col, _lit, _value_name
 from .errors import FALLBACK
+from .types import StructType  # (a table function's analyze builds its schema with it, as PySpark's doctests see it)
 
 
 def col(name):
@@ -1740,7 +1741,11 @@ def replace(src, search, replace=None):
 
 
 def udtf(cls=None, returnType=None, *, useArrow=None):
-    raise NotImplementedError("udtf: Python table functions aren't on the node; write a SQL table function, or a udf (F.udf) for each row")
+    """PySpark's `udtf`: a class whose `eval` yields rows, as a table function (`udtf(C, returnType=…)`, `@udtf(…)`, `@udtf`).
+    Its call takes values and answers a DataFrame of the rows; `useArrow` changes nothing here."""
+    if cls is None:
+        return lambda c: UserDefinedTableFunction(c, returnType)
+    return UserDefinedTableFunction(cls, returnType)
 
 
 # The node's lambdas take one parameter (array_transform, array_filter, array_any_match), so a Python function of two is
