@@ -34,7 +34,7 @@ pub static ICEBERG_REST: crate::registry::BuiltIn = crate::registry::BuiltIn {
 /// and `l.s` (`["l", "s"]`) for its others. Every table appears: one that publishes no Iceberg is served from its record
 /// (`iceberg::derived`, step 14d-4), and takes no commit. Tokens work
 /// as elsewhere (`Authorization: Bearer …`; a commit needs a writer's).
-fn rest() -> axum::Router<crate::statement::App> {
+fn rest(_: &crate::statement::App) -> axum::Router<crate::statement::App> {
     use axum::routing::{get, post};
     let endpoints = ["GET /v1/{prefix}/namespaces", "POST /v1/{prefix}/namespaces", "GET /v1/{prefix}/namespaces/{namespace}", "HEAD /v1/{prefix}/namespaces/{namespace}", "DELETE /v1/{prefix}/namespaces/{namespace}",
         "GET /v1/{prefix}/namespaces/{namespace}/tables", "POST /v1/{prefix}/namespaces/{namespace}/tables", "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",

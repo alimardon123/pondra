@@ -42,7 +42,7 @@ pub static SHARING_DOOR: crate::registry::BuiltIn = crate::registry::BuiltIn {
     register: |r| r.section_mut::<crate::statement::Routes>().add("delta sharing", routes),
 };
 
-fn routes() -> Router<App> {
+fn routes(_: &App) -> Router<App> {
     let t = "/delta-sharing/shares/{share}/schemas/{schema}/tables/{table}";
     Router::new()
         .route("/delta-sharing/shares", get(list_shares))

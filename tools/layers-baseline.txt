@@ -219,21 +219,12 @@ served -> memory_lake  1
 served -> store  4
 server -> apply  5
 server -> audit
-server -> backup
-server -> branch
-server -> change
-server -> cluster  5
-server -> constraints
-server -> copy
+server -> cluster  1
 server -> ddl
 server -> ext
 server -> files
 server -> format
-server -> guard
-server -> iceberg  1
-server -> join_filters
 server -> json_rows
-server -> kafka  1
 server -> kept
 server -> lake_files
 server -> locks
@@ -243,29 +234,23 @@ server -> node_metrics
 server -> once
 server -> oom
 server -> origins  2
-server -> page_records
 server -> panics
 server -> path
 server -> protect
 server -> python  10
 server -> query
-server -> readings
 server -> replica
 server -> rights
 server -> routines
 server -> rules
 server -> serve
-server -> served  2
-server -> spill
-server -> spmd
+server -> served  1
 server -> sso  3
 server -> store
 server -> sys
 server -> tasks
 server -> temp
-server -> tier
 server -> tls  12
-server -> txn
 server -> udf  6
 server -> users
 server -> views

@@ -19,7 +19,7 @@ use crate::clock::Instant;
 pub static LIVE: crate::registry::BuiltIn = crate::registry::BuiltIn {
     name: "live",
     requires: &[],
-    register: |r| r.section_mut::<crate::statement::Routes>().add("live", || axum::Router::new().route("/live", axum::routing::get(live).post(live))),
+    register: |r| r.section_mut::<crate::statement::Routes>().add("live", |_| axum::Router::new().route("/live", axum::routing::get(live).post(live))),
 };
 
 #[derive(Deserialize)]

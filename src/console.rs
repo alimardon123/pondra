@@ -174,7 +174,7 @@ fn from_dir(name: &str) -> Option<Asset> {
 pub static CONSOLE: crate::registry::BuiltIn = crate::registry::BuiltIn {
     name: "console",
     requires: &[],
-    register: |r| r.section_mut::<crate::statement::Routes>().add("console", || {
+    register: |r| r.section_mut::<crate::statement::Routes>().add("console", |_| {
         use axum::routing::get;
         axum::Router::new()
             .route("/", get(page))

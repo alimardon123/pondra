@@ -26,7 +26,7 @@ use std::time::Duration;
 pub static SSO_FLOW: crate::registry::BuiltIn = crate::registry::BuiltIn {
     name: "sso sign-in",
     requires: &[],
-    register: |r| r.section_mut::<crate::statement::Routes>().add("sso sign-in", || {
+    register: |r| r.section_mut::<crate::statement::Routes>().add("sso sign-in", |_| {
         use axum::routing::{get, post};
         axum::Router::new()
             .route("/sso/{provider}/start", get(start)) // (the browser's way in: ADR-074 §5)

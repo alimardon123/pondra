@@ -864,17 +864,18 @@ pub fn session_changes(app: &App) -> tokio::sync::watch::Receiver<u64> {
     temp::sessions(&app.lake).map_or_else(|| tokio::sync::watch::channel(0).1, |at| at.changes())
 }
 
-/// The HTTP routes the doors serve at a node's port, each added to the registry by the door that serves it (MCP's `/mcp`,
-/// the console's pages, Iceberg's REST catalog, …: step 13-10b). The node's router mounts them all beside its own
-/// (`server::router`), under one sign-in and one set of limits, so no door names another's routes.
+/// The HTTP routes a node's port serves beside its own, each added to the registry by what serves it: the doors' (MCP's
+/// `/mcp`, the console's pages, Iceberg's REST catalog, …: step 13-10b) and the nodes' own (`/cluster/…`, `peers.rs`:
+/// 13-10a). The node's router mounts them all (`server::router`), under one sign-in and one set of limits, so no door
+/// names another's routes.
 #[cfg(feature = "doors")]
 #[derive(Default)]
-pub struct Routes(Vec<(&'static str, fn() -> axum::Router<App>)>);
+pub struct Routes(Vec<(&'static str, fn(&App) -> axum::Router<App>)>);
 
 #[cfg(feature = "doors")]
 impl Routes {
     /// `door`'s routes (by its name, for what is said when two clash).
-    pub fn add(&mut self, door: &'static str, routes: fn() -> axum::Router<App>) { self.0.push((door, routes)); }
+    pub fn add(&mut self, door: &'static str, routes: fn(&App) -> axum::Router<App>) { self.0.push((door, routes)); }
 }
 
 #[cfg(feature = "doors")]
@@ -889,11 +890,11 @@ impl crate::registry::Section for Routes {
     }
 }
 
-/// Every door's routes (`Routes`), as one router for the node's port to mount.
+/// Every door's routes and the nodes' own (`Routes`), as one router for the node's port to mount.
 #[cfg(feature = "doors")]
-pub fn door_routes() -> axum::Router<App> {
+pub fn door_routes(app: &App) -> axum::Router<App> {
     let all = crate::registry::get().find::<Routes>().map_or(&[][..], |r| &r.0[..]);
-    all.iter().fold(axum::Router::new(), |router, (_, routes)| router.merge(routes()))
+    all.iter().fold(axum::Router::new(), |router, (_, routes)| router.merge(routes(app)))
 }
 
 /// `f` in `session` (its temporary tables, settings and transaction, `Session`), or as it is when there is none.

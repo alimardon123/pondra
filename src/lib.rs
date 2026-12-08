@@ -347,6 +347,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod script;
 #[cfg(feature = "lake")] mod seq;
 #[cfg(feature = "doors")] mod server;
+#[cfg(feature = "doors")] mod peers;
 #[cfg(feature = "doors")] mod prometheus;
 #[cfg(feature = "doors")] mod service;
 #[cfg(feature = "lake")] mod spill;
@@ -436,6 +437,8 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &hosted::HOSTED,
         #[cfg(feature = "doors")]
         &console::CONSOLE,
+        #[cfg(feature = "doors")]
+        &peers::PEERS,
         #[cfg(feature = "doors")]
         &mcp::MCP,
         #[cfg(feature = "doors")]
