@@ -477,9 +477,9 @@ impl Log {
                 let batch = match &made_for {
                     Some(t) if crate::rules::Table::same(t, &rules) => batch,
                     // (checks that keep or leave out a row changed: what they found is the old ones'. Sent again, they are shaped anew)
-                    Some(t) if t.expect != rules.expect => return Err(crate::codes::coded("40001", format!("could not serialize the write into {table}: its checks changed while its rows were on their way. Send them again"))),
+                    Some(t) if t.expect != rules.expect || t.links != rules.links => return Err(crate::codes::coded("40001", format!("could not serialize the write into {table}: its checks changed while its rows were on their way. Send them again"))),
                     // (rows nothing shaped, as a door and a streaming task shape theirs: what checks that keep or leave out a row find has no commit to go with here)
-                    None if !rules.expect.is_empty() => return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT and ON VIOLATION DROP ROW checks don't reach this way of writing yet"))),
+                    None if rules.decides() => return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach this way of writing yet"))),
                     _ => crate::rules::checked(&rules, &table, batch, true, crate::defaults::base())?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
                 };
                 if routed(&m) {
@@ -852,8 +852,9 @@ impl Sequencer {
     pub async fn block(&self) -> Result<u64> { Ok(reserved(self.submit(Flush { block: true, ..Default::default() }).await?)?.block) }
 
     /// Hold `tables`' appends while a DDL moves their entries (`ddl::still`): from now on a flush with
-    /// rows for one goes back to its node, which sends it again, until the hold is dropped. Answered
-    /// once every flush sequenced before it is committed, so nothing more for them is on its way.
+    /// rows for one goes back to its node, which sends it again, until the hold is dropped (a flush's rows derived for a held
+    /// table go back too: step 1 of `commit`). Answered once every flush sequenced before it is committed, so nothing more for
+    /// them is on its way.
     pub async fn hold(&self, tables: &[String]) -> Result<Hold> {
         let hold = Hold { held: self.held.clone(), tables: tables.to_vec() };
         {
@@ -1236,7 +1237,10 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         let written = |p: &&Part| p.src.is_some() && p.rows > 0;
         let made_here = |p: &&Part| f.defined.iter().any(|(n, _)| *n == p.table);
         let others = |t: &str| held.lock().unwrap().get(t).is_some_and(|n| *n > f.hold.as_ref().is_some_and(|h| h.tables.iter().any(|h| h == t)) as usize); // (its own hold lets it through)
-        if f.parts.iter().filter(written).filter(|p| !made_here(p)).any(|p| others(&p.table)) {
+        // (a held table's rows go back whether written or derived from another table's, as a plain view's rows derived from its
+        // source's flush are: a materialized view's rename holds its tables, `ddl::rename_view`. The source's flush goes back whole,
+        // and is packed again with the views as they are then; a row that met the old name would be lost to the renamed view)
+        if f.parts.iter().filter(|p| p.rows > 0).filter(|p| !made_here(p)).any(|p| others(&p.table)) {
             replies.push((reply, Outcome::Retry(vec![])));
             continue;
         }

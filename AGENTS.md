@@ -3363,7 +3363,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    statement that began them, wherever they are polled. Work the node does on its own is the node's alone: a commit's
    log flush (the sequencer's, one write for many statements' commits), the disk tier's fetches, the catalog store's
    flushes and compactions, a follower's poll. A read spread over the nodes says none (NULL, no row): each member's are
-   its own. `cargo test --lib requests:: store::tests::a_request explain::tests::explain_analyze node::tests::explain_analyze`
+   its own. It also counts the bytes of the lake's files the statement read, by where they came from (`requests::From`: memory, the SSD tier, the bucket; `CachedStore::get_opts`): `pondra.history`'s `memory_bytes`, `ssd_bytes`, `bucket_bytes`, `EXPLAIN ANALYZE`'s `Bytes read` row. A statement fills at most a quarter of the SSD tier with files it reads for the first time (`CachedStore::admit`, lks1204/L1): past it they are read through and named in `seen`, and kept when another statement reads one; the node's own reads fill it as before. `cargo test --lib requests:: store::tests::a_request cache::tests::a_statement_fills explain::tests::explain_analyze node::tests::explain_analyze`
 
 485. **A `pondra sql` read opens the catalog from its snapshot only while the bucket shows nothing newer** (`kv::snapshot`,
    l1-wip/catalog-plan.md piece 2). A leader writes `catalog/snapshot/{commit}-{term}-{mark}` (every record a read of the

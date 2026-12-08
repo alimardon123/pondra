@@ -1,6 +1,6 @@
 ---
 title: Many databases
-description: pondra serve on a folder of lakes serves each lake as a database. Postgres clients pick one by name, HTTP clients by /db/name, and each starts when first used.
+description: pondra serve on a folder of lakes serves each lake as a database. Postgres clients pick one by name, HTTP clients by /db/name, Kafka clients by their sign-in, and each starts when first used.
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
@@ -54,6 +54,7 @@ The process that serves the folder holds no lake itself. Each database runs as a
 or a request names it. The process passes that database's traffic through to its node:
 
 - Postgres connections by the database in their startup message;
+- Kafka connections by the database their sign-in names ([Kafka](#kafka));
 - HTTP requests under `/db/{name}/…`, which is that database's whole API.
 
 A database stops once no connection to it is open, no request is on its way, nothing has come for
@@ -112,6 +113,21 @@ recovery after a crash.
   read token), as on [a node of one lake](/pondra/reference/postgres/).
 - An unknown database is an error with Postgres's own code (`3D000`, `database "nope" does not
   exist`), so tools report it the usual way. A Flight call says the same, as a `NOT_FOUND` status.
+
+## Kafka
+
+Start the Kafka port with `--kafka`, and say where clients reach it with `--kafka-advertise`:
+
+```bash norun
+pondra serve data --addr 0.0.0.0:8080 --kafka 0.0.0.0:9092 --kafka-advertise 10.0.0.5:9092 --admin-token "$TOKEN"
+```
+
+A Kafka client has no database field, so its sign-in names one. The user name `sales/ann` signs in
+as `ann` in `sales`, and a user name with no `/` signs in to the default database. Under
+SASL/OAUTHBEARER, the SASL extension `database=sales` names it instead. Every connection the client
+opens signs in the same way, so its consumer reaches one database throughout. Topics are the
+database's tables, as on a node of one lake. The settings for each client are in
+[Kafka](/pondra/guides/kafka/#on-a-database-server).
 
 ## Make and drop databases
 
@@ -209,9 +225,10 @@ The options of `pondra serve` that matter for a folder of lakes.
 | `--addr` | Where HTTP clients, the console and other nodes reach the server (default `127.0.0.1:8080`) |
 | `--pg` | Speak the Postgres protocol here, such as `0.0.0.0:5432` |
 | `--flight` | Speak Arrow Flight and Flight SQL here, such as `0.0.0.0:8815`. A call's `database` header picks the database |
+| `--kafka`, `--kafka-advertise` | Speak the Kafka protocol here, such as `0.0.0.0:9092`, and the address clients are told to connect to. A client's sign-in picks the database ([Kafka](#kafka)) |
 | `--default NAME` | The database a client that names none gets (default `lake`, else the only one) |
 | `--read-token`, `--write-token`, `--admin-token` | Tokens, as on a node of one lake. Every database's node gets them |
-| `--tls-cert`, `--tls-key`, `--tls-ca` | TLS on the HTTP, Postgres and Flight ports, as on a node of one lake ([TLS](/pondra/guides/security/#tls)) |
+| `--tls-cert`, `--tls-key`, `--tls-ca` | TLS on the HTTP, Postgres, Kafka and Flight ports, as on a node of one lake ([TLS](/pondra/guides/security/#tls)) |
 | `--python` | Python for functions, procedures and the console's Python cells, as `pondra serve --python` |
 | Every other option | Applies to each database's node: `--reader` (every database read-only), `--tier-secs`, `--memory-gb`, `--cache-dir`, `--cache-gb`, `--ack`, `--replicas`, `--fsync`, `--publish`, `--flush-ms`, `--task-ms`, `--retain-secs`, `--changelog-secs` and `--backlog` |
 
@@ -221,10 +238,9 @@ node, not for all of them together.
 `PONDRA_DATABASE_IDLE_SECS` sets how long an unused database runs (600 seconds by default).
 
 <Aside type="caution" title="What a folder of lakes doesn't do yet">
-- **Kafka ports.** A Kafka port speaks for one lake today, so a folder of lakes refuses `--kafka`,
-  `--attach`, `--advertise` and `--attach-found`, each with a message that names the flag. Routing
-  Kafka to many databases is not built yet. Serve such a lake on its own:
-  `pondra serve data/sales --kafka 0.0.0.0:9092`.
+- **Flags for one lake.** A folder of lakes refuses `--attach`, `--advertise` and `--attach-found`,
+  each with a message that names the flag: they belong to one lake. Serve such a lake on its own:
+  `pondra serve data/sales --attach …`.
 - **Per-database settings and users made once.** `ALTER DATABASE sales SET …` is planned, and so are
   users made once for every database. Today each database has users of its own, and the tokens are
   the same for every database.

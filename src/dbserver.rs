@@ -7,6 +7,8 @@
 //!
 //! * Postgres (`--pg`): by the startup message's `database`, then the connection is its node's
 //!   (handed to its Postgres door, `pg::Door`);
+//! * Kafka (`--kafka`): by the sign-in's database (`sales/ann` as the user name, or OAUTHBEARER's `database=`
+//!   extension), else the default; then the connection is its node's, handed whole to its Kafka door (`kafka::Door`);
 //! * Arrow Flight (`--flight`): each call by its `database` header (gRPC metadata), else the default database, handed
 //!   to that database's node's Flight door (`flight::Gate`, which signs it in as the node's own port would: `Flights`);
 //! * HTTP: `/db/{name}/…` is that database's whole API (its node's router, called here), `/databases`
@@ -106,6 +108,7 @@ struct Server {
     default: Option<String>,
     start: crate::node::Start, // (what each database's node starts with: `pondra serve`'s flags for a lake)
     auth: Arc<Auth>,
+    kafka: Option<String>, // (the Kafka address clients are told, if the server serves Kafka: each database's node is given it)
     nodes: Mutex<HashMap<String, Node>>,
     starting: Mutex<()>, // (one database's node started at a time: two requests don't start two)
     tasks: crate::spawns::Tasks, // (the server's own loops and connections, ended as it stops; a database's node has its own)
@@ -161,6 +164,12 @@ impl Server {
         self.default.clone().or_else(|| all.iter().find(|d| *d == "lake").cloned()).or_else(|| (all.len() == 1).then(|| all[0].clone())).unwrap_or_else(|| "lake".into())
     }
 
+    /// Is database `name` made when a client names it and it isn't there: the default database, on first use of a folder
+    /// that holds no lake (`CREATE DATABASE` makes the others).
+    async fn makes(&self, name: &str) -> bool {
+        name == self.default.as_deref().unwrap_or("lake") && databases(&self.folder).await.is_empty() // (with none there, `default_db`'s answer)
+    }
+
     /// The node of database `name`, started if it isn't running: its doors (or why it has none for now: it is starting
     /// again in place), and the mark of this use (it isn't stopped until that is dropped).
     /// `create`: make the lake if there is none (the default database, on first use).
@@ -192,7 +201,7 @@ impl Server {
             bail!("database \"{name}\" does not exist (CREATE DATABASE {name})");
         }
         let (host, told) = crate::node::Host::beside();
-        let options = crate::node::Options::database(&dir, format!("{}/db/{name}", self.addr), &self.folder, self.start.clone(), &self.addr, host.clone());
+        let options = crate::node::Options::database(&dir, format!("{}/db/{name}", self.addr), &self.folder, self.start.clone(), &self.addr, host.clone(), self.kafka.clone());
         let (state, running) = (Arc::new(std::sync::Mutex::new(crate::node::State::Starting)), crate::node::kept::Slot::default());
         let (first, started) = std::sync::mpsc::channel();
         // (its own task, not the server's: the server's end with its doors, before its databases are closed)
@@ -275,8 +284,11 @@ async fn untiered_rows(router: axum::Router) -> u64 {
     serde_json::from_slice::<Value>(&body).ok().and_then(|s| s["untiered_rows"].as_u64()).unwrap_or(0)
 }
 
-/// Run the server until stopped. Each database's node starts with `start` (`pondra serve`'s flags for a lake).
-pub async fn serve(folder: String, addr: String, pg: Option<String>, flight: Option<String>, default: Option<String>, start: crate::node::Start, auth: Arc<Auth>) -> Result<()> {
+/// Run the server until stopped. Each database's node starts with `start` (`pondra serve`'s flags for a lake). `flight` is
+/// the Flight address to listen on, if it serves Flight; `kafka_addr` the Kafka address, if it serves Kafka, and
+/// `kafka_advertise` the address clients are told (`kafka::advertised`).
+pub async fn serve(folder: String, addr: String, pg: Option<String>, flight: Option<String>, kafka_addr: Option<String>, kafka_advertise: Option<String>, default: Option<String>, start: crate::node::Start, auth: Arc<Auth>) -> Result<()> {
+    let kafka_at = kafka_addr.as_deref().map(|k| crate::kafka::advertised(k, &addr, kafka_advertise)).transpose()?; // (a bad address fails the start, once)
     let folder = match folder.contains("://") {
         true => folder.trim_end_matches('/').to_string(), // (a bucket's prefix)
         false => {
@@ -285,7 +297,7 @@ pub async fn serve(folder: String, addr: String, pg: Option<String>, flight: Opt
         }
     };
     let tasks = crate::spawns::Tasks::new(crate::node::native(false).life.clone()); // (a panic in a loop of its own stops the process, as a node's)
-    let server: Shared = Arc::new(Server { folder: folder.clone(), addr: addr.clone(), default, start, auth, nodes: Default::default(), starting: Default::default(), tasks });
+    let server: Shared = Arc::new(Server { folder: folder.clone(), addr: addr.clone(), default, start, auth, kafka: kafka_at, nodes: Default::default(), starting: Default::default(), tasks });
     let s = server.clone();
     server.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
         for round in 0u64.. {
@@ -296,41 +308,54 @@ pub async fn serve(folder: String, addr: String, pg: Option<String>, flight: Opt
             s.reap().await;
         }
     });
-    let pg = match pg {
-        Some(pg) => Some(tokio::net::TcpListener::bind(&pg).await.with_context(|| format!("the Postgres port {pg}"))?),
+    // (the Postgres, Kafka and Flight doors' loops are one task, each doing nothing when its port isn't given: a port taken fails the start)
+    let pg_listener = match &pg {
+        Some(p) => Some(tokio::net::TcpListener::bind(p).await.with_context(|| format!("the Postgres port {p}"))?),
         None => None,
     };
-    let flight = match flight {
-        Some(at) => Some(crate::tls::Doors::bind(&at, crate::tls::Door::Flight, &server.tasks, crate::auth::Door).await?), // (TLS too: `tls.rs`)
+    let mut kafka_doors = match &kafka_addr {
+        Some(k) => Some(crate::tls::Doors::bind(k, crate::tls::Door::Kafka, &server.tasks, crate::auth::Door).await.with_context(|| format!("the Kafka port {k}"))?),
         None => None,
     };
-    if pg.is_some() || flight.is_some() {
-        // (the Postgres door's loop and the Flight door's, side by side in one task: a loop the server can't do without)
-        let s = server.clone();
-        server.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
-            let postgres = async {
-                let Some(listener) = pg else { return };
-                loop {
-                    let Ok((socket, _)) = listener.accept().await else { continue };
-                    let _ = socket.set_nodelay(true);
-                    let s2 = s.clone();
-                    s.tasks.spawn_as(crate::auth::Door, async move {
-                        let s = s2;
-                        if let Err(e) = postgres(&s, socket).await {
-                            eprintln!("postgres connection: {e:#}");
-                        }
-                    });
-                }
-            };
-            let flights = async {
-                let Some(doors) = flight else { return };
-                if let Err(e) = tonic::transport::Server::builder().add_service(Flights(s.clone())).serve_with_incoming(doors.stream()).await {
-                    eprintln!("flight: {e:#}");
-                }
-            };
-            futures::future::join(postgres, flights).await;
-        });
-    }
+    let flight_doors = match &flight {
+        Some(at) => Some(crate::tls::Doors::bind(at, crate::tls::Door::Flight, &server.tasks, crate::auth::Door).await.with_context(|| format!("the Flight port {at}"))?), // (TLS too: `tls.rs`)
+        None => None,
+    };
+    let s = server.clone();
+    server.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
+        let postgres_accepts = async {
+            let Some(listener) = pg_listener else { return std::future::pending::<()>().await };
+            loop {
+                let Ok((socket, _)) = listener.accept().await else { continue };
+                let _ = socket.set_nodelay(true);
+                let s2 = s.clone();
+                s.tasks.spawn_as(crate::auth::Door, async move {
+                    let s = s2;
+                    if let Err(e) = postgres(&s, socket).await {
+                        eprintln!("postgres connection: {e:#}");
+                    }
+                });
+            }
+        };
+        let kafka_connections = async {
+            let Some(doors) = kafka_doors.as_mut() else { return std::future::pending::<()>().await };
+            while let Some((client, _)) = doors.next().await {
+                let s2 = s.clone();
+                s.tasks.spawn_as(crate::auth::Door, async move {
+                    if let Err(e) = kafka(&s2, client).await {
+                        eprintln!("kafka connection: {e:#}");
+                    }
+                });
+            }
+        };
+        let flight_calls = async {
+            let Some(doors) = flight_doors else { return std::future::pending::<()>().await };
+            if let Err(e) = tonic::transport::Server::builder().add_service(Flights(s.clone())).serve_with_incoming(doors.stream()).await {
+                eprintln!("flight: {e:#}");
+            }
+        };
+        futures::join!(postgres_accepts, kafka_connections, flight_calls);
+    });
     let app = Router::new()
         .route("/", get(crate::console::server_page))
         .route("/console/settings", get(crate::console::settings).put(crate::console::save_settings))
@@ -417,7 +442,7 @@ async fn undrop_db(State(s): State<Shared>, Path(name): Path<String>, req: Reque
 async fn route(s: &Server, name: &str, path: &str, req: Request) -> Response {
     use tower::ServiceExt;
     let name = name.to_lowercase();
-    let create = name == s.default_db().await && databases(&s.folder).await.is_empty();
+    let create = s.makes(&name).await;
     let (doors, busy) = match s.node(&name, create).await {
         Ok(p) => p,
         Err(e) => return error(StatusCode::NOT_FOUND, e),
@@ -566,14 +591,12 @@ async fn postgres(s: &Server, tcp: tokio::net::TcpStream) -> Result<()> {
     let param = |k: &str| params.chunks(2).find(|p| p.len() == 2 && p[0] == k).map(|p| p[1].clone());
     let fallback = s.default_db().await;
     let name = param("database").or_else(|| param("user")).unwrap_or_else(|| fallback.clone()).to_lowercase();
-    let known = databases(&s.folder).await;
-    let create = name == fallback && known.is_empty();
     let fatal = |code: &str, text: &str| {
         let fields = [("S", "FATAL"), ("V", "FATAL"), ("C", code), ("M", text)];
         let body: Vec<u8> = fields.iter().flat_map(|(k, v)| [k.as_bytes(), v.as_bytes(), b"\0"].concat()).chain([0u8]).collect();
         [b"E".to_vec(), ((body.len() + 4) as i32).to_be_bytes().to_vec(), body].concat()
     };
-    let (door, _busy) = match s.node(&name, create).await {
+    let (door, _busy) = match s.node(&name, s.makes(&name).await).await {
         Ok((Ok(d), busy)) => (d.pg, busy),
         Ok((Err(why), _)) => {
             client.write_all(&fatal("57P03", &why)).await?; // (starting again in place: the client connects again)
@@ -591,6 +614,34 @@ async fn postgres(s: &Server, tcp: tokio::net::TcpStream) -> Result<()> {
     let mut ours = handed(&door, (addr, client.is_tls())).await?;
     ours.write_all(&startup).await?;
     tokio::io::copy_bidirectional(&mut client, &mut ours).await?;
+    Ok(())
+}
+
+/// A Kafka connection: its sign-in names its database (`sales/ann`, or OAUTHBEARER's `database=` extension), else the default.
+/// The node's Kafka door takes the connection whole, from the request that named the database on (`kafka::hello` reads
+/// up to it). The node is kept busy until the connection closes, as a Postgres connection keeps its own.
+async fn kafka(s: &Server, mut client: crate::tls::Conn) -> Result<()> {
+    let (named, first) = crate::kafka::hello(&mut client).await?;
+    let name = match named {
+        Some(n) => n, // (lowercased, as a database's name is: `kafka::hello`)
+        None => s.default_db().await,
+    };
+    let (door, _busy) = match s.node(&name, s.makes(&name).await).await {
+        Ok((Ok(d), busy)) => (d.kafka, busy),
+        Ok((Err(_), _)) => return Ok(()), // (starting again in place: the connection closes, and the client connects again)
+        Err(e) => {
+            // (the words a client is sent: "does not exist" survives said, as Postgres's do)
+            let words = crate::ext::said(&e);
+            if let Some(refused) = crate::kafka::sasl_refused(&first, &words) {
+                client.write_all(&refused).await?;
+            }
+            return Ok(());
+        }
+    };
+    let door = door.context("a database's node has a Kafka door")?;
+    if let Some(done) = door.take(client, Some(first)) {
+        let _ = done.await;
+    }
     Ok(())
 }
 

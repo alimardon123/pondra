@@ -215,8 +215,9 @@ pondra serve s3://my-bucket/lake --addr 10.0.0.5:8080 \
 ### A folder of lakes
 
 `pondra serve data` serves every lake in the folder as a database, behind one HTTP port and one
-Postgres port. Postgres clients pick a database by name, HTTP clients add `/db/{name}` to the URL,
-and the console at `/` lists them all. Each database runs as a node of its own, started when first
+Postgres port, and a Kafka port with `--kafka`. Postgres clients pick a database by name, HTTP
+clients add `/db/{name}` to the URL, Kafka clients name theirs in their sign-in
+([Kafka](/pondra/guides/server/#kafka)), and the console at `/` lists them all. Each database runs as a node of its own, started when first
 used and stopped when idle (`PONDRA_DATABASE_IDLE_SECS`, 600). See
 [Many databases](/pondra/guides/server/).
 
@@ -232,13 +233,13 @@ read-only), `--tier-secs`, `--memory-gb`, `--cache-dir`, `--cache-gb`, `--ack`, 
 database's node, not for all of them together.
 
 A Flight call picks its database by its `database` header (gRPC metadata), as a Postgres client
-does by name; a call with none gets the default database.
+does by name; a call with none gets the default database. A Kafka client picks it by its sign-in.
 
-`--kafka`, `--attach`, `--advertise` and `--attach-found` are refused, and the message names the
-flag. A Kafka port speaks for one lake today. Serve such a lake on its own:
+`--attach`, `--advertise` and `--attach-found` are refused, and the message names the flag: they
+belong to one lake. Serve such a lake on its own:
 
 ```bash norun
-pondra serve data/sales --kafka 0.0.0.0:9092
+pondra serve data/sales --attach other=s3://my-bucket/other
 ```
 
 ## pondra sql

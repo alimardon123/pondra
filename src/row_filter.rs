@@ -1,7 +1,8 @@
 //! A grant's filter on its rows (step 6 piece 5, `users::Grant::rows`): checked when it is set (`check`), and filled in
 //! for whoever reads (`filled`), as `rights::Scope::rows` gives it to planning. It may use the table's own columns,
 //! literals, `current_user` (and `current_role` and `session_user`, the same name here, as in Postgres with no SET ROLE),
-//! `current_claim('x')` (a claim of the token signed in with: until sign-in carries claims, step 7, a filter naming one
+//! `current_roles()` (the reader's roles, direct and inherited, an array of their names: one grant's
+//! `array_has_any(groups, current_roles())` serves every group, R1), `current_claim('x')` (a claim of the token signed in with: until sign-in carries claims, step 7, a filter naming one
 //! shows no row) and immutable functions. So one reader's filter answers alike for every reading of a row, and planning may push
 //! it into a scan.
 
@@ -45,12 +46,19 @@ pub fn check(ctx: &SessionContext, table: &str, schema: &Schema, text: &str) -> 
     Ok(e.to_string())
 }
 
+/// Who reads, as a filter names them (`filled`): its name (`current_user`), and its roles, direct and inherited, sorted
+/// (`current_roles()`; never its own name or public).
+pub struct Reader<'a> {
+    pub name: &'a str,
+    pub roles: &'a [String],
+}
+
 /// The filter `text` (as `check` keeps it) for `reader` (None: a scope made without a principal, which names no one): its
 /// reader's words as literals. One that no longer parses shows no row (`FALSE`), and so does one that names a reader
 /// when no one reads, or a claim, which sign-in doesn't carry yet (`unknowable`).
-pub fn filled(text: &str, reader: Option<&str>) -> String {
+pub fn filled(text: &str, reader: Option<&Reader>) -> String {
     match parsed(text) {
-        Ok(e) if unknowable(&e, reader) => "FALSE".into(),
+        Ok(e) if unknowable(&e, reader.is_some()) => "FALSE".into(),
         Ok(e) => filled_expr(e, reader).to_string(),
         Err(_) => "FALSE".into(),
     }
@@ -59,8 +67,8 @@ pub fn filled(text: &str, reader: Option<&str>) -> String {
 /// Does `e` name what isn't known of its reader: a reader when no one reads, or any claim? It shows no row then, as a
 /// whole: filled in as NULL, `owner IS DISTINCT FROM current_user` or `current_claim('dept') IS NULL` would show every
 /// row (11-20 audit L2).
-fn unknowable(e: &Expr, reader: Option<&str>) -> bool {
-    let unknown = |x: &Expr| (reader.is_none() && names_reader(x)) || is_claim(x);
+fn unknowable(e: &Expr, known: bool) -> bool {
+    let unknown = |x: &Expr| (!known && (names_reader(x) || names_roles(x))) || is_claim(x);
     crate::walk::visit_expressions(e, |x: &Expr| if unknown(x) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
 
@@ -155,7 +163,7 @@ fn why_not(x: &Expr, table: &str, schema: &Schema, state: &datafusion::execution
     match x {
         Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => Some(coded("0A000", "a filter on rows reads its own row only: no subquery")),
         Expr::Value(ValueWithSpan { value: Value::Placeholder(p), .. }) => Some(coded("0A000", format!("a filter on rows takes no parameter ({p})"))),
-        _ if names_reader(x) => None,
+        _ if names_reader(x) || names_roles(x) => None,
         Expr::Identifier(i) => {
             let name = if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
             schema.field_with_name(&name).is_err().then(|| coded("42703", format!("{table} has no column {name}")))
@@ -194,6 +202,30 @@ fn names_reader(x: &Expr) -> bool {
     }
 }
 
+/// `current_roles` or `current_roles()`: the reader's roles, an array of their names.
+fn names_roles(x: &Expr) -> bool {
+    let word = |w: &str| w.eq_ignore_ascii_case("current_roles");
+    match x {
+        Expr::Identifier(i) => i.quote_style.is_none() && word(&i.value),
+        Expr::Function(f) => word(&f.name.to_string()) && match &f.args {
+            FunctionArguments::None => true,
+            FunctionArguments::List(l) => l.args.is_empty() && l.clauses.is_empty(),
+            FunctionArguments::Subquery(_) => false,
+        },
+        _ => false,
+    }
+}
+
+/// `roles` as a literal: an array of their names, an empty one typed as names, so a filter plans alike for every reader
+/// (NULL, no row, if it ever failed to parse).
+fn roles_literal(roles: &[String]) -> Expr {
+    let text = match roles {
+        [] => "CAST(ARRAY[] AS VARCHAR[])".to_string(),
+        r => format!("ARRAY[{}]", r.iter().map(|n| format!("'{}'", n.replace('\'', "''"))).collect::<Vec<_>>().join(", ")),
+    };
+    parsed(&text).unwrap_or_else(|_| Expr::Value(Value::Null.into()))
+}
+
 /// `current_claim('x')`'s claim's name.
 fn claim(x: &Expr) -> Option<&str> {
     let Expr::Function(f) = x else { return None };
@@ -204,12 +236,14 @@ fn claim(x: &Expr) -> Option<&str> {
     }
 }
 
-/// `e` with its reader's words as literals: the reader's name (NULL for no one's), and NULL for every claim, which `check`
-/// plans to see its type (`filled` shows no row for either: `unknowable`).
-fn filled_expr(mut e: Expr, reader: Option<&str>) -> Expr {
+/// `e` with its reader's words as literals: the reader's name (NULL for no one's), its roles (none for no one), and NULL
+/// for every claim, which `check` plans to see its type (`filled` shows no row for any: `unknowable`).
+fn filled_expr(mut e: Expr, reader: Option<&Reader>) -> Expr {
     let _ = crate::walk::visit_expressions_mut(&mut e, |x: &mut Expr| {
         if names_reader(x) {
-            *x = Expr::Value(reader.map_or(Value::Null, |r| Value::SingleQuotedString(r.to_string())).into());
+            *x = Expr::Value(reader.map_or(Value::Null, |r| Value::SingleQuotedString(r.name.to_string())).into());
+        } else if names_roles(x) {
+            *x = roles_literal(reader.map_or(&[], |r| r.roles));
         } else if is_claim(x) {
             *x = Expr::Value(Value::Null.into());
         }
@@ -267,7 +301,10 @@ mod tests {
         assert_eq!(format!("{}", crate::codes::of(&e)), "42501");
     }
 
-    fn t() -> Schema { Schema::new(vec![Field::new("dept", DataType::Utf8, true), Field::new("owner", DataType::Utf8, true), Field::new("n", DataType::Int64, true)]) }
+    fn t() -> Schema {
+        let groups = DataType::List(std::sync::Arc::new(Field::new("item", DataType::Utf8, true)));
+        Schema::new(vec![Field::new("dept", DataType::Utf8, true), Field::new("owner", DataType::Utf8, true), Field::new("n", DataType::Int64, true), Field::new("groups", groups, true)])
+    }
 
     fn said(text: &str) -> String {
         match check(&SessionContext::new(), "t", &t(), text) {
@@ -282,6 +319,8 @@ mod tests {
         assert_eq!(said("owner = current_user OR n > 3"), "ok: owner = current_user OR n > 3");
         assert_eq!(said("owner = current_role"), "ok: owner = current_role");
         assert_eq!(said("dept = current_claim('dept')"), "ok: dept = current_claim('dept')");
+        assert_eq!(said("array_has_any(groups, current_roles())"), "ok: array_has_any(groups, current_roles())");
+        assert_eq!(said("'finance' = ANY(CURRENT_ROLES) OR dept = ANY(current_roles())"), "ok: 'finance' = ANY(current_roles) OR dept = ANY(current_roles())");
         assert_eq!(said("lower(dept) IN ('a', 'b') AND n BETWEEN 1 AND 9"), "ok: lower(dept) IN ('a', 'b') AND n BETWEEN 1 AND 9");
         assert_eq!(said("\"dept\" IS NOT NULL"), "ok: \"dept\" IS NOT NULL");
     }
@@ -300,20 +339,36 @@ mod tests {
         assert_eq!(said("t.dept = 'x'"), "42601: a filter on rows names t's columns by themselves: t.dept");
         assert_eq!(said("no_such(n)"), "42883: no function no_such");
         assert_eq!(said("current_claim(dept)"), "42601: current_claim takes the claim's name, as current_claim('dept')");
+        assert_eq!(said("dept = ANY(current_roles('x'))"), "42883: no function current_roles", "the reader's roles take no argument");
         assert_eq!(said("n + 1"), "42804: a filter on rows is a condition: n + 1 is a Int64");
         assert!(said("dept = 'x'; DROP TABLE t").starts_with("42601: a filter on rows is one SQL condition"));
         assert!(said("").starts_with("42601: a filter on rows is one SQL condition"));
     }
 
+    fn named(name: &'static str) -> Reader<'static> { Reader { name, roles: &[] } }
+
     #[test]
     fn a_filter_is_filled_in_for_whoever_reads() {
-        assert_eq!(filled("owner = CURRENT_USER OR owner = current_role", Some("ann")), "owner = 'ann' OR owner = 'ann'");
-        assert_eq!(filled("owner = current_user", Some("o'brien")), "owner = 'o''brien'");
+        assert_eq!(filled("owner = CURRENT_USER OR owner = current_role", Some(&named("ann"))), "owner = 'ann' OR owner = 'ann'");
+        assert_eq!(filled("owner = current_user", Some(&named("o'brien"))), "owner = 'o''brien'");
         assert_eq!(filled("owner = current_user", None), "FALSE", "no one's reading names no one: no row");
         assert_eq!(filled("owner IS DISTINCT FROM current_user", None), "FALSE", "not every row (11-20 audit L2)");
         assert_eq!(filled("dept = 'x'", None), "dept = 'x'", "a filter that names no reader is the same for no one");
-        assert_eq!(filled("dept = current_claim('dept')", Some("ann")), "FALSE", "no claim is carried yet: no row");
-        assert_eq!(filled("current_claim('dept') IS NULL OR owner = current_user", Some("ann")), "FALSE", "not every row");
-        assert_eq!(filled("not sql (", Some("ann")), "FALSE", "a filter that no longer parses shows no row");
+        assert_eq!(filled("dept = current_claim('dept')", Some(&named("ann"))), "FALSE", "no claim is carried yet: no row");
+        assert_eq!(filled("current_claim('dept') IS NULL OR owner = current_user", Some(&named("ann"))), "FALSE", "not every row");
+        assert_eq!(filled("not sql (", Some(&named("ann"))), "FALSE", "a filter that no longer parses shows no row");
+    }
+
+    /// `current_roles()` is the reader's roles, an array of their names (R1): one grant's filter serves every group. A
+    /// reader with none has an empty one, typed as names, so the filter plans alike and holds for no row of a group; no
+    /// one's reading shows no row.
+    #[test]
+    fn a_filter_names_its_readers_roles() {
+        let roles = ["finance".to_string(), "o'neil".to_string()];
+        let ann = Reader { name: "ann", roles: &roles };
+        assert_eq!(filled("array_has_any(groups, current_roles())", Some(&ann)), "array_has_any(groups, ARRAY['finance', 'o''neil'])");
+        assert_eq!(filled("'finance' = ANY(current_roles) AND owner = current_user", Some(&ann)), "'finance' = ANY(ARRAY['finance', 'o''neil']) AND owner = 'ann'");
+        assert_eq!(filled("array_has_any(groups, current_roles())", Some(&named("bob"))), "array_has_any(groups, CAST(ARRAY[] AS VARCHAR[]))");
+        assert_eq!(filled("NOT array_has_any(groups, current_roles())", None), "FALSE", "no one reads: no row, not every row");
     }
 }

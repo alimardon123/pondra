@@ -151,7 +151,7 @@ fn fact(k: &TableConstraint, view: &str) -> Result<Constraint> {
     };
     ensure!(informal, "{k} on a view: its rows are its sources', so nothing can check them: write {k} NOT ENFORCED");
     let short = view.rsplit('.').next().unwrap_or(view); // (default names: `{view}_pkey`, …)
-    crate::constraints::of(k, short)?.ok_or_else(|| anyhow!("{k}: a view takes PRIMARY KEY, UNIQUE and FOREIGN KEY, said NOT ENFORCED"))
+    crate::constraints::of(k, short, None)?.ok_or_else(|| anyhow!("{k}: a view takes PRIMARY KEY, UNIQUE and FOREIGN KEY, said NOT ENFORCED"))
 }
 
 /// The statement the rest of the list made, with the facts in its view's definition.
@@ -272,7 +272,7 @@ async fn expectation_names(lake: &Lake, view: &str) -> Result<Vec<String>> {
 }
 
 /// Is `view` a stored view or a materialized view?
-async fn is_view(lake: &Lake, view: &str) -> Result<bool> {
+pub(crate) async fn is_view(lake: &Lake, view: &str) -> Result<bool> {
     Ok(lake.cat.get::<StoredView>(&query_key(view)).await?.is_some() || crate::ddl::is_materialized(lake, view).await?)
 }
 
@@ -445,7 +445,7 @@ pub async fn key_facts_in(lake: &Lake, local: &str) -> Result<Option<Vec<crate::
         let meta = meta.logical_ref();
         let mut facts = meta.constraints.clone();
         if !meta.key.is_empty() && !facts.iter().any(|c| c.kind == Kind::PrimaryKey && c.columns == meta.key) {
-            facts.insert(0, crate::table_record::Constraint { name: format!("{}_pkey", local.rsplit('.').next().unwrap_or(local)), kind: Kind::PrimaryKey, columns: meta.key.clone(), references: None, enforced: true });
+            facts.insert(0, crate::table_record::Constraint { name: format!("{}_pkey", local.rsplit('.').next().unwrap_or(local)), kind: Kind::PrimaryKey, columns: meta.key.clone(), references: None, enforced: true, on: None, full: false, id: String::new() });
         }
         return Ok(Some(facts));
     }
@@ -473,7 +473,7 @@ mod tests {
     }
 
     fn key_fact(name: &str, kind: Kind, columns: &[&str]) -> Constraint {
-        Constraint { name: name.into(), kind, columns: columns.iter().map(|c| c.to_string()).collect(), references: None, enforced: false }
+        Constraint { name: name.into(), kind, columns: columns.iter().map(|c| c.to_string()).collect(), references: None, enforced: false, on: None, full: false, id: String::new() }
     }
 
     #[test]

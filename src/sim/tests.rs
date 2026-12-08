@@ -904,7 +904,8 @@ async fn a_task_graph_through_a_leader_stop_writes_each_row_once() {
         c.until("every member knows the three", Duration::from_secs(30), || async { c.known(1).await == 3 && c.known(2).await == 3 }).await.unwrap();
         c.sql(0, "CREATE TABLE flog (task VARCHAR, v BIGINT)").await.unwrap();
         // (suspended: its own ticks fall on the clock's hours, and over many seeds the sim's clock passes one mid-graph,
-        // a second run of the graph that wrote `fload`'s row again. `EXECUTE TASK` runs the whole graph all the same)
+        // a second run of the graph that wrote `fload`'s row again. `EXECUTE TASK froot` runs froot, and the tasks after it
+        // that aren't suspended, all the same)
         c.sql(0, "CREATE TASK froot SCHEDULE '1 hour' AS SELECT 1").await.unwrap();
         c.sql(0, "ALTER TASK froot SUSPEND").await.unwrap();
         c.sql(0, "CREATE TASK fload AFTER froot AS BEGIN INSERT INTO flog VALUES ('fload', 1); RETURN 7; END").await.unwrap();

@@ -703,10 +703,10 @@ async fn run_locked(lake: &Lake, seq: &Sequencer, sql: &str, job: &str, scope: &
                 Some(p) => p,
                 None => rows_of(lake, &table, &meta, &rules, &stmt, upto, scope).await?,
             };
-            match rules.expect.is_empty() {
-                true => (old, new, Expected::default(), None),
-                false => {
-                    let (old, new, found) = decided(&table, &stored, &rules, old, new)?;
+            match rules.decides() {
+                false => (old, new, Expected::default(), None),
+                true => {
+                    let (old, new, found) = decide_change(lake, &table, &stored, &rules, old, new).await?;
                     (old, new, found, Some(&rules))
                 }
             }
@@ -769,14 +769,14 @@ async fn inserted(lake: &Lake, table: &str, stored: &std::sync::Arc<TableMeta>, 
 
 /// A change's new rows (`new`: new versions, with their `_row_id`, and new rows) as `rules::shape` makes a change's (rows the
 /// table holds): each batch checked (`rules::checked`), then through the checks that keep or leave out a row
-/// (`rules::Table::decide`); with the change's old rows less those whose change was left out (`kept_back`), and what the checks
+/// (`rules::decided`, which asks the lake for a FOREIGN KEY's parents); with the change's old rows less those whose change was left out (`kept_back`), and what the checks
 /// found. The leader's UPDATE and MERGE come here (their new versions are worked out from SQL, `rows_of`,
 /// `txn::point_change`, not shaped), when the table has such checks: their rows are then not checked again (`appends`' `made_for`).
-fn decided(table: &str, meta: &TableMeta, rules: &crate::rules::Table, old: Vec<RecordBatch>, new: Vec<RecordBatch>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>, Expected)> {
+async fn decide_change(lake: &Lake, table: &str, meta: &TableMeta, rules: &crate::rules::Table, old: Vec<RecordBatch>, new: Vec<RecordBatch>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>, Expected)> {
     let (mut kept, mut found) = (Vec::with_capacity(new.len()), Expected::default());
     for b in new.into_iter().filter(|b| b.num_rows() > 0) {
         let rows = crate::rules::checked(rules, table, b, true, crate::defaults::base())?; // (an UPDATE may not empty a NOT NULL column; jsonb in its own form)
-        let (rows, f) = rules.decide(table, rows, crate::defaults::base())?;
+        let (rows, f) = crate::rules::decided(rules, table, rows, &crate::defaults::Node::new(lake)).await?;
         kept.push(rows);
         found.add(f)?;
     }

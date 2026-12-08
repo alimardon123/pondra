@@ -15,8 +15,8 @@ removes or changes one of these fails.
   and `finish`, and in `extension-with-file-formats` `infer`, `read-open`, `read-chunk`, `read-close`, `write-open`,
   `write-batch` and `write-finish`. A later world adds exports and keeps these.
 - **Each import at `@1`:** `pondra:log/log@1.0.0`, `pondra:clock/clock@1.0.0`, `pondra:http/http@1.0.0`,
-  `pondra:settings/settings@1.0.0`, `pondra:secret/secret@1.0.0` and `pondra:files/files@1.0.0` today; `request` as step
-  15 adds it (`wit/deps/`).
+  `pondra:settings/settings@1.0.0`, `pondra:secret/secret@1.0.0`, `pondra:files/files@1.0.0` and
+  `pondra:request/request@1.0.0` (`wit/deps/`).
 - **`describe()`'s JSON:** `name`, `version`, each function's `name`, `arguments`, `returns`, `volatile` and `columns`
   (each `name` and `type`), a type written as Arrow's `DataType` displays it; each aggregate's `name`, `arguments`,
   `returns` and `state` (the types of the columns a group's state is kept in); each kind's `name`, `about` and `schema`
@@ -52,6 +52,14 @@ removes or changes one of these fails.
   or the caller's refusal). Never a path on the node's own disk. A read has what is left of its call's time, less a tenth,
   and at most the bytes left of its call's memory (`too big`). Every function of a part that imports it is volatile, and a
   query that calls one runs on the node it was asked of, the one that knows its caller.
+- **How a statement asks a query** (`request@1`): `query(sql)` answers the rows of a read-only query run as the caller
+  of the statement the extension is carrying out, with the caller's rights and nothing more (a grant's filter leaves the
+  caller's rows), as Arrow IPC stream bytes; or why not, as text. A write is refused (25006): what a statement changes goes
+  in its `{"sql": …}` answer, run as its caller. Only a part whose `describe()` names statements imports it (a part that
+  imports it and names none is refused at load, 22023), and it answers only during `statement`: a function takes the rows
+  it needs as its arguments, so a query never waits inside another query's call. A query has what is left of its call's
+  time and at most the bytes left of its call's memory, and counts one deeper among the statements a statement answers
+  with (16 at most).
 - **How an aggregate is called:** the host keeps each group's state, a row of the `state` columns, NULL in every column
   for a new group, and the extension keeps nothing between calls. `update(name, states, rows)` is given the states of the
   groups a batch touches (numbered 0 to n-1) and the batch's rows, a column per argument and a last `UInt32` column naming
@@ -128,5 +136,6 @@ extension that uses it gets a notice at `INSTALL` and in `SHOW EXTENSIONS`. It i
 extension's record, a part whose `describe()` names a host, a secret or a place the `WITH` doesn't grant is refused at
 INSTALL (42501, with the `WITH` to write, every grant in it), and `SHOW EXTENSIONS` shows each one's `network`, `secrets`
 and `files`. A call reads a lent secret as the lake keeps it when its query is planned, never a session's temporary one,
-and its caller needs no right on it; it reads a file only as its caller may. Statements run as their caller (step 15-3).
-`request@1` is step 15's still to build.
+and its caller needs no right on it; it reads a file only as its caller may. Statements run as their caller (step 15-3),
+and so do the read-only queries a statement asks through `request@1` (step 15-4), which needs no grant: it reaches only
+what its caller could have read.

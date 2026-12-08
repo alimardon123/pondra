@@ -350,8 +350,11 @@ print(ann.sql("SELECT id FROM regional ORDER BY id").rows())
 [{'id': 2}]
 ```
 
-- The condition reads its own row only: the table's columns, literals, immutable functions, and `current_user`
-  (or `current_role`, `session_user`), which is whoever reads. No subquery, aggregate, window, parameter or function
+- The condition reads its own row only: the table's columns, literals, immutable functions, `current_user`
+  (or `current_role`, `session_user`), which is whoever reads, and `current_roles()`, the reader's roles, direct
+  and inherited, as an array of their names. One grant then serves every group:
+  `GRANT SELECT ON docs TO staff WHERE array_has_any(groups, current_roles())`, or `'finance' = ANY(current_roles())`
+  for one; a role granted or taken away counts at the reader's next statement. No subquery, aggregate, window, parameter or function
   that may answer otherwise each time (`random()`, `now()`). It is checked when it is granted, and kept as written
   again from its parse (`pondra.grants` shows it, in the `rows` column).
 - It is a table's: on a view, a schema or every table it is refused. `GRANT ALL ON t TO r WHERE condition` gives
@@ -381,6 +384,10 @@ print(ann.sql("SELECT id FROM regional ORDER BY id").rows())
   it, or the statement is refused (42501) and writes nothing, as Postgres's `WITH CHECK`. Such an INSERT's rows are
   worked out where it runs, to be checked. A load (COPY FROM STDIN, Flight, Kafka, an Iceberg engine's commit, the
   HTTP `/insert`) doesn't check them, so it is refused to that writer, naming SQL's INSERT.
+- Another database's table (`lake.notes`, attached or on the same server) is written by that database's leader, which
+  reads the rows an UPDATE, DELETE or MERGE changes as itself, where this database's grants aren't checked. So a
+  write of it under a grant here that filters its rows (its INSERT, UPDATE or DELETE filter, or for a change its
+  SELECT filter) is refused (`0A000`), and nothing is written: grant the writer in that database instead.
 - `REVOKE … WHERE condition` takes back the grant of that filter only; `REVOKE` without one, every grant of the
   privilege.
 - `CREATE POLICY` and `ALTER TABLE … ROW LEVEL SECURITY` are refused, naming this: a table no grant filters is read
@@ -419,6 +426,11 @@ node's machine or network, whether it is written in the URL, given as an `ENDPOI
 resolves there. What lives on your own network is reached through an admin's `CREATE SECRET … SCOPE '…'`,
 granted with `USAGE`. A secret's `SCOPE` covers a URL only whole or followed by a path: `s3://data` doesn't
 cover `s3://data-other`.
+
+The node's own cloud identity (its environment's keys, or the machine's role) is lent only by a secret that says
+so, `PROVIDER credential_chain`. A secret without keys, and a connection with no secret, read anonymously, as a
+public bucket is read. A database made by `CLONE` never holds that identity: a secret made in one, lasting or
+temporary, brings its own keys, even its maker's, who is its superuser.
 
 The master key is `PONDRA_SECRET_KEY`, and **every node of a cluster needs the same one**: a node
 with another key stops with `was sealed with another master key`. Without it a node makes a key for its
@@ -574,7 +586,9 @@ secrets (`role`), every other change to what exists (`ddl`), every procedure cal
 cover. A refusal that names one of the lake's users is always written. One that names none of them,
 or no user at all, is written up to 60 a minute from one client (an IPv6 one's /64); past that a row
 says how many weren't, once the minute has ended. `PONDRA_AUDIT` chooses the classes, as pgaudit does: `role`, `ddl`, `function`, `write` (rows
-written), `read` (queries), `misc` (`SET`, `BEGIN`), `all` or `off`. Rows are kept 90 days
+written), `read` (queries), `misc` (`SET`, `BEGIN`), `all` or `off`. A protected database
+(`ALTER DATABASE … SET (protected = true)`) also keeps every row write, whatever the classes, unless the log is
+`off`: its rows change outside an apply, so each change is kept. Rows are kept 90 days
 (`PONDRA_AUDIT_DAYS`). A statement that makes a user, a token or a secret is kept with its quoted
 values as `'***'`:
 
