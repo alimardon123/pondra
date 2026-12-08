@@ -118,6 +118,20 @@ pub async fn whole(answer: Option<crate::answer::Answer>) -> Result<crate::answe
     }
 }
 
+/// A write a door answers with how many rows it wrote (Flight SQL's update, and a write sent as its query: DB-API's
+/// `execute`): `run`, its answer taken whole (`Takes::Rows`), and the count it said; for a write with RETURNING, which says
+/// none, the rows it returned. A CALL says none either, and its rows are its own: 0.
+#[cfg(feature = "doors")]
+pub async fn run_count(app: &App, req: Request, how: How<'_>, who: Who) -> Result<i64> {
+    let returning = crate::returning::of(&req.sql).is_some();
+    let done = whole(run(app, req, how, who, Takes::Rows).await?).await?;
+    Ok(match done.status.said {
+        Some(v) => v["rows"].as_i64().unwrap_or(0),
+        None if returning => done.rows.iter().map(|b| b.num_rows() as i64).sum(),
+        None => 0,
+    })
+}
+
 /// What a request ran as: one plain statement, its answer as its door takes it (`run`); or a script, its last answer whole.
 enum Ran {
     Plain(Option<crate::answer::Answer>),
@@ -591,6 +605,51 @@ impl Lookup {
     }
 }
 
+/// `name`'s current row of one key, for serving reads (HTTP's `GET /lookup/{table}/{key}`), as `SELECT … WHERE key = …`
+/// answers it for `scope`: `key` is the key's values, comma-separated, in its columns' order. The request being served needs
+/// SELECT on the whole row. An upsert table's row is read with no SQL (`serve::lookup`); a merge table's partial rows of the
+/// key are combined with a filter and a GROUP BY on one thread. Its columns as `SELECT *` shows them. No rows: no such key.
+#[cfg(feature = "doors")]
+pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
+    crate::rights::may_here(crate::rights::Action::SelectAll, crate::rights::Object::Table(name))?; // (a user's: the whole row)
+    let meta = lake.table_meta(name).await?;
+    anyhow::ensure!(!meta.key.is_empty(), "{name} has no key: use /sql");
+    // (SQL's order, for a table that moved a column: as `SELECT *` lists them)
+    let in_order = |b: RecordBatch| meta.in_sql_order(&b);
+    if meta.merge.is_empty() && meta.ttl.is_none() && meta.order.is_none() {
+        let shown = crate::answer::schema_of(meta.columns().filter(|(c, _)| *c != "_deleted"))?; // (as `SELECT *` shows it)
+        let row = crate::serve::lookup(lake, name, &meta, key).await?.map(|r| crate::query::conform(&r, &shown)).transpose()?; // (by name: a row from before an ADD COLUMN lacks it)
+        let row = row.map(|r| meta.to_logical(&r).and_then(in_order)).transpose()?;
+        return Ok(row.into_iter().collect());
+    }
+    let mut where_ = vec![];
+    for (col, val) in meta.key.iter().zip(key.split(',')) {
+        let text = meta.columns().any(|(c, t)| c == col && (t == "Utf8" || t == "LargeUtf8"));
+        anyhow::ensure!(!val.contains('\''), "quote in key");
+        where_.push(match text {
+            true => format!("\"{col}\" = '{val}'"),
+            false => format!("\"{col}\" = {val}"),
+        });
+    }
+    let (ctx, where_) = (lake.session_with(1), where_.join(" AND "));
+    ctx.register_table("__raw", crate::query::raw(lake, &ctx, name, &meta, None, scope).await?.into_view())?;
+    let cols = meta.columns().map(|(c, _)| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
+    let sql = match meta.merge.is_empty() {
+        // Upsert table: the newest version of the key wins (no window over the whole table).
+        true => format!("SELECT * FROM (SELECT {cols} FROM __raw WHERE {where_} ORDER BY {}\"_ord\" DESC LIMIT 1){}", meta.order.as_ref().map(|o| format!("\"{o}\" DESC NULLS LAST, ")).unwrap_or_default(), crate::query::live(&meta)),
+        // Merge table: combine that key's partial rows.
+        false if !meta.resets => format!("{} ", crate::query::latest_sql(&meta, "__raw", false, false)).replace(" GROUP BY ", &format!(" WHERE {where_} GROUP BY ")),
+        // (one with markers, `_reset`: the key's rows, then combined as every read combines them)
+        false => {
+            ctx.register_table("__key", ctx.sql(&format!("SELECT * FROM __raw WHERE {where_}")).await?.into_view())?;
+            crate::query::latest_sql(&meta, "__key", false, false)
+        }
+    };
+    let shown = |b: &RecordBatch| b.project(&(0..b.num_columns()).filter(|&i| b.schema().field(i).name() != "_deleted").collect::<Vec<_>>());
+    let batches = ctx.sql(&sql).await?.collect().await?.iter().map(|b| meta.to_logical(&shown(b)?).and_then(in_order)).collect::<Result<Vec<_>>>()?;
+    Ok(batches)
+}
+
 /// A plain query's text as sent, and the statement it runs as (its `$name`s and macros expanded, `vars::bound` and
 /// `expand`): the pair when `sql` is one plain statement (`single_statement`, `plain_statement`); None for a script, a
 /// change or a write, which `run` runs whole. Flight plans a query from the second half without running it.
@@ -661,6 +720,11 @@ pub(crate) fn is_write(sql: &str) -> bool {
     routines::split(sql).iter().any(|one| crate::seq::calls(one) || !(plain_statement(one) || crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some()))
 }
 
+/// Does `sql` move a sequence (`nextval`, `setval`: `seq::calls`)? Such a query is a write (`is_write`): a read door that
+/// answers a query from its plan alone, without running it (Flight's info for a JSON ticket), asks this first.
+#[cfg(feature = "doors")]
+pub fn moves_sequence(sql: &str) -> bool { crate::seq::calls(sql) }
+
 /// The refusal a statement of `sql` gets at every door that runs it, if one is refused by its words (`write::parse`'s
 /// `Refused`, as `routines::one_of` raises it: its code and its words). A read-only door asks it of a text `is_write`
 /// says writes, so EXPORT DATABASE or ALTER TOKEN answers why it is refused, not "use the write tool" (25006).
@@ -669,6 +733,13 @@ pub(crate) fn refused(sql: &str) -> Option<anyhow::Error> {
         Some(crate::write::Stmt::Refused(code, why)) => Some(crate::codes::coded(code, why)),
         _ => None,
     })
+}
+
+/// Changes the session it runs in, in any of `sql`'s statements: a setting (SET, RESET, USE, DISCARD, PREPARE…), a
+/// `$name`'s value or a cursor's statement. `is_write` lets each through, as a read door runs them in its own session; a
+/// statement's query (an extension's `request@1`) runs in its caller's, so it refuses them too (audit 12-08 L1's review).
+pub(crate) fn changes_session(sql: &str) -> bool {
+    routines::split(sql).iter().any(|one| crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some())
 }
 
 /// Step 2's inside, on a statement already expanded (`run` makes it, inside `audit::statement`, or in a transaction inside
@@ -780,6 +851,17 @@ pub(crate) fn owner(home: &crate::store::Lake, auth: &crate::auth::Auth, headers
 /// node meanwhile. Each door adds it (HTTP's `held_session`, a page's `lake_sql`).
 pub const HELD_SESSION: (&str, &str) = ("x-pondra-session", "held");
 
+/// What a node says to every request but the cluster's own while it leads but can't reach the bucket
+/// (`members::CUT_OFF_SAYS`, 57P03): it can't commit, and another node leads in a moment. A door that turns requests away
+/// before they run says it (HTTP's `guard`).
+#[cfg(feature = "doors")]
+pub use crate::members::CUT_OFF_SAYS;
+
+/// What a node that just started says while it still catches up with its leader (`store::CATCHING_UP`, 57P03): its catalog
+/// may not hold its leader's users yet, so a caller it can't sign in isn't let in as an open node's (HTTP's `guard`).
+#[cfg(feature = "doors")]
+pub use crate::store::CATCHING_UP;
+
 /// A statement the node stopped for memory fails its session's transaction, as an error does (`txn::failed`): the session is
 /// found as `sql` finds it, for the caller that asked. Each door that stops one calls it (HTTP's `guard`, a page's `lake_sql`).
 pub fn failed_for_memory(who: crate::auth::Principal, headers: &http::HeaderMap, lake: &crate::store::Lake) {
@@ -801,6 +883,11 @@ pub struct Session {
 impl Session {
     /// The session `id` names for `user`, on this node.
     pub fn of(app: &App, user: &str, id: &str) -> Session { Session { name: temp::id(user, id), at: temp::sessions(&app.lake) } }
+
+    /// Its name on this node (its user's and its id: `temp::id`), which what the session keeps beside its tables is kept
+    /// under (its Python's variables: HTTP's `/sessions/{id}/python`).
+    #[cfg(feature = "doors")]
+    pub fn name(&self) -> &str { &self.name }
 
     /// The session a request's headers name for `user` (`x-pondra-session`, or that of the caller whose procedure sent it),
     /// if any. A name that isn't one is refused, saying what one is (22023): never ignored, which would run the request in no session.
@@ -873,6 +960,22 @@ pub fn lone_transaction(sql: &str) -> bool { routines::split(sql).len() == 1 && 
 #[cfg(feature = "doors")]
 pub async fn procedures(app: &App) -> Result<Vec<(String, crate::expander::Routine)>> {
     Ok(routines::listed(&app.lake).await?.iter().filter(|(_, r)| r.kind == crate::expander::Kind::Procedure).map(|(n, r)| (n.clone(), r.clone())).collect())
+}
+
+/// Every routine of this lake as a door lists them (HTTP's `GET /routines`): each one's name, parameters and result, and its
+/// code only to whoever `scope` shows code (a user granted some tables needs the first three to call one, never the body:
+/// S27).
+#[cfg(feature = "doors")]
+pub async fn routines_shown(app: &App, scope: &crate::rights::Scope) -> Result<serde_json::Value> {
+    let all = routines::listed(&app.lake).await?;
+    if scope.shows_code() {
+        return Ok(serde_json::json!(*all));
+    }
+    let mut hidden = (*all).clone();
+    for r in hidden.values_mut() {
+        r.body.clear();
+    }
+    Ok(serde_json::json!(hidden))
 }
 
 /// The CALL of procedure `name` (as `procedures` names it) with `args`, a JSON object of its arguments by parameter name,
@@ -1044,6 +1147,59 @@ pub async fn in_session<F: std::future::Future>(session: Option<Session>, f: F) 
     }
 }
 
+/// `f`, now, in `session` (`in_session`, for what doesn't wait), or in none: what a door reads of a session as it answers
+/// (HTTP's agent page, in the answer budget its session sets).
+#[cfg(feature = "doors")]
+pub fn in_session_now<T>(session: Option<Session>, f: impl FnOnce() -> T) -> T { temp::SESSION.sync_scope(session.and_then(|s| s.named()), f) }
+
+/// A door's statement work (`f`, boxed where it is made: a statement's future is big), as a request's: in `session`
+/// (`in_session`), as its caller (`auth::carried`, which a spawned task would lose), and through `panics::work` on `node`,
+/// where a panic is its error and the node stays up, the memory watch (`oom.rs`) may stop it, and a long one moves to the
+/// queries' runtime (invariant 231). A statement the node stopped for memory fails its session's transaction, as on HTTP
+/// and Postgres (`Session::failed`). Err: the panic's or the stop's words. (Not `routines::guarded`, a statement's gate.)
+#[cfg(feature = "doors")]
+pub fn guarded_work<T: Send + 'static>(node: &crate::node_state::NodeState, session: Option<Session>, f: impl std::future::Future<Output = T> + Send + 'static) -> impl std::future::Future<Output = std::result::Result<T, String>> + Send + 'static {
+    let failing = session.clone();
+    let work = crate::panics::work(node, true, crate::auth::carried(in_session(session, f))); // (counted, and its caller taken, as it comes)
+    async move {
+        let out = work.await;
+        if let Err(m) = &out {
+            if m == crate::oom::OOM {
+                if let Some(s) = failing {
+                    s.failed(m);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A door's request (`f`: its handler's work, as its caller) under the node's guards, as HTTP's `guard` runs each: the
+/// work of a project's apply when `applying` (a Python procedure of an apply calls back with its lent token, and those
+/// calls are the apply's, as its statements are: `protect::APPLYING`); through `panics::work` when it is queries' work
+/// (`work`: on their runtime), where the memory watch (`oom.rs`) may stop it when it names who asked and its headers
+/// (`asked`), else through `panics::door`. A panic is its error, and the node stays up. One the node stopped for memory
+/// fails the transaction of the session its headers name (`failed_for_memory`). Err: the panic's or the stop's words.
+#[cfg(feature = "doors")]
+pub async fn guarded_request<T: Send + 'static>(lake: &crate::store::Lake, work: bool, applying: bool, asked: Option<(crate::auth::Principal, http::HeaderMap)>, f: impl std::future::Future<Output = T> + Send + 'static) -> std::result::Result<T, String> {
+    let f = async move {
+        match applying {
+            true => crate::protect::APPLYING.scope((), f).await,
+            false => f.await,
+        }
+    };
+    let out = match work {
+        true => crate::panics::work(&lake.node, asked.is_some(), f).await,
+        false => crate::panics::door(&lake.node, f).await,
+    };
+    if let (Err(m), Some((who, headers))) = (&out, asked) {
+        if m == crate::oom::OOM {
+            failed_for_memory(who, &headers, lake); // (the node stopped the statement: its transaction fails, as an error's does)
+        }
+    }
+    out
+}
+
 /// Runs `f` and collects the notices its statements say (`routines::with_notices`): a door that answers them beside its
 /// statement's answer (MCP's tools) runs the statement in it.
 #[cfg(feature = "doors")]
@@ -1078,6 +1234,13 @@ pub struct Said {
     pub reply: anyhow::Result<crate::answer::Settled>,
     pub heard: Vec<crate::answer::Notice>,
     pub session: Option<String>,
+}
+
+#[cfg(feature = "doors")]
+impl Said {
+    /// Does its session hold anything on `lake`'s node now (`temp::Sessions::holds`: temporary tables, views, settings, a
+    /// transaction)? Its door then says so (`HELD_SESSION`), and the client keeps to this node meanwhile.
+    pub fn held(&self, lake: &crate::store::Lake) -> bool { self.session.as_deref().is_some_and(|s| temp::sessions(lake).is_some_and(|at| at.holds(s))) }
 }
 
 /// `f` in the scope a `/sql` request's statement runs in: its session's temporary tables, views and variables (`session`), and
@@ -1135,6 +1298,31 @@ pub(crate) fn ended<T>(out: Result<anyhow::Result<T>, String>) -> anyhow::Result
         Ok(Err(e)) => Err(e), // (its code with it: a door that can say one does)
         Err(panicked) => Err(anyhow::anyhow!(panicked)),
     }
+}
+
+/// A door's statement whose answer may go to the door in pieces as its plan makes them (`query::told`, its rest's end
+/// said by `ended`): its answer, whole or handed over, and what it said before its first row (what it says later goes
+/// with the handed answer's `End`). Its error stays an error, its code with it, for the door to say.
+#[cfg(feature = "doors")]
+pub async fn told_answer<F>(node: &Arc<crate::node_state::NodeState>, statement: std::pin::Pin<Box<F>>) -> (Result<crate::answer::Answer>, Vec<crate::answer::Notice>)
+where
+    F: std::future::Future<Output = Result<crate::answer::Answer>> + Send + 'static,
+{
+    match crate::query::told(node, statement, true, ended).await {
+        (crate::query::Told::Done(done), said) => (done, said),
+        (crate::query::Told::Handed(answer), said) => (Ok(answer), said),
+    }
+}
+
+/// For a door's tests: a statement whose rows go to its door in pieces as `plan` makes them (`query::arm`'s Arrow,
+/// `collect_or_send`: a plan past `stream_bytes`), and that then fails with `error`, as one whose commit fails after its rows.
+#[cfg(all(test, feature = "doors"))]
+pub(crate) async fn handed_then_failed(plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, task: Arc<datafusion::execution::TaskContext>, error: anyhow::Error) -> Result<crate::answer::Answer> {
+    let armed = crate::query::arm(Some("arrow"));
+    let kept = crate::query::collect_or_send(plan, task).await?;
+    drop(armed);
+    anyhow::ensure!(kept.is_empty() && crate::query::handed().is_some(), "its rows went to the door in pieces");
+    Err(error)
 }
 
 /// `sql`'s statement, as HTTP asks it: its text as its content type says (`routines::Request`), how it asks (`How`), and who.

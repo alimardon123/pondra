@@ -2,6 +2,9 @@
 //! and its leader's commit stream, a distributed query's shares and shuffles, replica acks, beats, locks, a transaction's
 //! commit. They are no door's (step 13-10a): the node's port serves them beside the doors' (`statement::Routes`), under
 //! the one sign-in, which lets a user's reach none of them but a branch's pin (`server::guard`, `Auth::users_reach`).
+//! The node's own probes are here too (`/healthz`, `/ready`, `/stats`, `/metrics`): what a load balancer, a monitor or the
+//! shell asks of this node about itself, which is no door's protocol either (step 13-10). Each needs the sign-in its route
+//! does (`Auth::needed`), and a node that is stopping or cut off still answers them (`node_state::still_taken`).
 use crate::log::decode_flush;
 use crate::server::{cluster_call, error_response, scope_of, signed_of, to_leader, E};
 use crate::statement::App;
@@ -68,6 +71,16 @@ fn routes(app: &App) -> Router<App> {
         .route("/cluster/committed", get(committed))
         .route("/cluster/kafka", get(|State(app): State<App>| async move { Json(crate::kafka::me(&app.lake)) }))
         .route("/cluster/list", get(list_here)) // (a list read now, as this member answers it: `each_node`)
+        .route("/healthz", get(|| async { "ok" })) // (the process answers: a liveness probe)
+        .route("/ready", get(ready))
+        .route("/stats", get(stats))
+        .route("/metrics", get(|State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>| async move {
+            let process = crate::node_metrics::sees_process(&app.lake, &scope_of(who)).await; // (the process's samples: whoever runs the nodes')
+            crate::prometheus::render(&app, process).await.map_err(E)
+        }))
+        .route("/metrics/tables", get(|State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>| async move {
+            crate::prometheus::tables(&app, &scope_of(who)).await.map_err(E)
+        }))
 }
 
 /// `GET /cluster/list?name=metrics&process=true`: a list read now as this member answers it, its rows as JSON, for the
@@ -76,6 +89,60 @@ async fn list_here(State(app): State<App>, Query(p): Query<HashMap<String, Strin
     let name = p.get("name").map(String::as_str).unwrap_or_default();
     let list = crate::lists::all().iter().find(|l| l.name == name && matches!(l.rows, crate::lists::Rows::Now(_))).ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(crate::lists::rows_on(list, app.lake.as_ref(), p.get("process").is_some_and(|v| v == "true"))))
+}
+
+/// `GET /ready`: 200 once this node answers as it should (it holds what its leader had: invariant
+/// 197), 503 while it catches up or drains (`drain.rs`): a load balancer's readiness probe.
+async fn ready(State(app): State<App>) -> Response {
+    match (app.lake.node.drain.draining(), *app.lake.caught.borrow()) {
+        (true, _) => (StatusCode::SERVICE_UNAVAILABLE, "stopping").into_response(),
+        (_, false) => (StatusCode::SERVICE_UNAVAILABLE, "catching up with the leader").into_response(),
+        _ if app.members.cut_off() => (StatusCode::SERVICE_UNAVAILABLE, "can't reach the bucket: another node leads").into_response(),
+        _ => "ready".into_response(),
+    }
+}
+
+/// `GET /stats`: what this node is and does now: its role, its leader and term, the lake's format and keys, its backlog,
+/// commit times and row locks, and what an ack promises. The cluster's names and addresses are a signed-in caller's only.
+async fn stats(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, headers: axum::http::HeaderMap) -> Json<Value> {
+    let members = &app.members;
+    let role = if members.reader() { "reader" } else if app.seq.is_some() { "leader" } else { "follower" };
+    let mut s = j!({"lake": crate::ddl::lake_name(&app.lake), "role": role, "leader": members.leader().addr, "term": members.leader().n, "nodes": members.nodes(),
+                    "hwm": *app.lake.hwm.borrow(), "shard_runs": app.lake.state::<crate::tasks::Kept>().map_or(0, |k| k.shard_runs.load(std::sync::atomic::Ordering::Relaxed)), "python_workers": crate::python::workers(&app.lake),
+                    "live_queries": crate::live::OPEN.load(std::sync::atomic::Ordering::Relaxed)});
+    s["version"] = j!(crate::format::VERSION);
+    s["owner"] = j!(crate::statement::owner(&app.lake, &app.auth, &headers)); // (asked with its key: is this the node the asker started? `local()` on a port another node holds)
+    s["format"] = j!(crate::format::of(&app.lake.cat).await.map(|f| f.format).unwrap_or_default()); // (the lake's: ADR-039)
+    s["keys"] = j!(crate::users::kept(&app.lake).await); // (the lake's own keys: sealed by its master key, or in the clear)
+    // Background jobs that failed, by kind: a rising count is a stall (tiering, publishing, …) that
+    // otherwise shows only on this node's stderr.
+    s["background_failures"] = j!(app.lake.node.metrics.failures().into_iter().filter(|(_, n)| *n > 0).collect::<std::collections::BTreeMap<_, _>>());
+    s["signed"] = j!(crate::users::signed(&app.lake).await); // (served with tokens once: a node without them answers no one unsigned)
+    s["move_failed"] = j!(app.lake.node.move_failed.get()); // (a move that failed: the lake stays in memory, and why)
+    let (ack, copies) = (crate::replica::Ack::given(), app.lake.log.copies());
+    s["ack"] = j!({"mode": ack.word(), "copies": copies, "promise": ack.promise(copies)}); // (what an ack promises now: `SHOW ack`)
+    if let (true, Some(node)) = (members.is_leader(), crate::cluster::of(&app)) {
+        s["releases"] = j!(node.releases()); // (each live node's: a rolling upgrade's progress)
+    }
+    s["row_locks"] = j!(crate::locks::count(&app.lake)); // (ADR-067 §3: the row locks this lake's leader holds now)
+    if let Some(seq) = &app.seq {
+        s["untiered_rows"] = j!(app.lake.backlog.load(std::sync::atomic::Ordering::Relaxed));
+        let mut ms = seq.commit_ms.lock().unwrap().clone();
+        ms.sort_by(f64::total_cmp);
+        let pct = |p: f64| ms.get(((ms.len() as f64 * p) as usize).min(ms.len().saturating_sub(1))).copied();
+        s["commits"] = j!(ms.len());
+        s["commit_ms_p50"] = j!(pct(0.5));
+        s["commit_ms_p95"] = j!(pct(0.95));
+    }
+    if who.is_none_or(|w| w.0.role == crate::auth::Role::None) {
+        // (the cluster's names and addresses are a signed-in caller's; the rest is a probe's)
+        if let Some(o) = s.as_object_mut() {
+            for k in ["lake", "leader", "nodes", "releases"] {
+                o.remove(k);
+            }
+        }
+    }
+    Json(s)
 }
 
 /// The leader's last commit (`write::seen_here`, `cluster::catch_up`). Asked for a term's (`?term=`), by a node catching up
@@ -216,7 +283,7 @@ async fn feed(State(app): State<App>, who: Option<axum::Extension<crate::auth::P
     let revoked = crate::rights::follow_until(app.clone(), who.map(|w| w.0), operator, header, move |p| p.role >= need && p.scope.whole());
     let cat = &app.lake.cat;
     let streamed = operator.then(|| crate::format::Streamed::to(&app.lake, crate::format::said(&headers).1)); // (held while the stream is open: `format::raise`; a page's tab doesn't count)
-    // (a joined page's tab, which says no format as the nodes' own client does (`cluster::http`), is a use of the node while it
+    // (a joined page's tab, which says no format as the nodes' own client does (`dial::http`), is a use of the node while it
     // follows, as its other requests are; the nodes' streams never end while a cluster runs, so they aren't: `idle.rs`, 11-03 audit M7)
     let page = (!headers.contains_key("x-pondra-format")).then(|| app.lake.node.idle.begin());
     let start = Frame::Start { term: app.members.leader().n, replicated: cat.replicas > 1 };

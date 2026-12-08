@@ -79,3 +79,12 @@ query I
 SELECT a FROM ock
 ----
 49
+
+# (a plain aggregate's FILTER: the row it drops never refuses; a kept row still does, audit M5)
+query I
+SELECT sum(b * 2) FILTER (WHERE b < 10) FROM o
+----
+2
+
+statement error 22003
+SELECT sum(b * 2) FILTER (WHERE b > 0) FROM o

@@ -502,7 +502,7 @@ pub fn keep(app: &crate::app::App, s: &Start) {
             for _ in 0..600 {
                 match users::node_key(&l).await {
                     Ok(k) => {
-                        crate::calls::set_node_key(&node, k); // (nodes call each other with it when no admin token is set: cluster::http)
+                        crate::calls::set_node_key(&node, k); // (nodes call each other with it when no admin token is set: dial::http)
                         // (and a new one when a leader seals keys that were in the clear: `users::seal_keys`)
                         tokio::pin!(closing);
                         loop {
@@ -789,8 +789,8 @@ pub async fn open_joined(node: &str, auth: &str, store: crate::store::Store, lif
             let open = move || -> futures::future::BoxFuture<'static, Result<crate::calls::Reply, crate::members::Open>> {
                 let (from, node, auth, said) = (from.clone(), node.clone(), auth.clone(), said.clone());
                 Box::pin(async move {
-                    let page = crate::dial::Joined { node: &node, auth: &auth };
-                    match crate::calls::Dial::call(&page, &from, &node, crate::calls::Call::get("/cluster/log")).await {
+                    let page = crate::calls::joined(&node, &auth);
+                    match crate::calls::Dial::call(&*page, &from, &node, crate::calls::Call::get("/cluster/log")).await {
                         Ok(r) if r.ok() => Ok(r),
                         // (the sign-in ended: the stream is not followed again)
                         Ok(r) if matches!(r.status, 401 | 403) => {
@@ -3096,6 +3096,12 @@ mod tests {
         }
     }
 
+    /// Whether a view's rerun is marked by a rename it hasn't run since (`Rerun::renamed`).
+    async fn renamed_mark(app: &crate::app::App, view: &str) -> bool {
+        let v = app.lake.cat.get::<crate::views::View>(&crate::views::view_key(view)).await.unwrap().unwrap();
+        v.rerun.unwrap().renamed.is_some()
+    }
+
     /// No `v/` value names `old` any more: each materialized view's sources, joins and query (`rerun::follows`, `text::mentions`).
     async fn views_name_no(app: &crate::app::App, old: &str) {
         for (key, v) in app.lake.cat.scan::<crate::views::View>("v/", "v0").await.unwrap() {
@@ -3106,8 +3112,10 @@ mod tests {
     /// `ALTER TABLE t RENAME TO u` carries the materialized views that follow t (`ddl::rename`, `ddl::carried_readers`): each keeps its
     /// rows and goes on following under the new name. A group-by view, a row-by-row view, a view that joins a second table, and a
     /// stream join made before its rows are carried. Refused, naming them: a streaming task that follows t, a view that would stay
-    /// on the name (`binding = 'name'`, the database's default, a rename in a transaction), and one kept by key with changes it
-    /// hasn't run (REFRESH it first). A swap is still refused.
+    /// on the name (`binding = 'name'`, the database's default, a rename in a transaction). One kept by key with changes it hasn't
+    /// run, and a view of versions, are carried, marked so their next run works every key out (`Rerun::renamed`), and a node from
+    /// before that doesn't know the mark refuses the rename (format 22). A view behind only on a table that keeps its name is not
+    /// marked. A swap is still refused.
     #[tokio::test]
     async fn a_table_rename_carries_its_materialized_views() {
         crate::auth::as_node(async {
@@ -3194,19 +3202,100 @@ mod tests {
             crate::tasks::create(&lake, "feed_tk", &serde_json::from_value(serde_json::json!({"source": "src_tk", "target": "src_tk_out", "sql": "SELECT * FROM src_tk"})).unwrap(), &node.scope).await.unwrap();
             let e = run_sql(&app, &node, "ALTER TABLE src_tk RENAME TO src_tk2").await.expect_err("a streaming task follows src_tk");
             assert!(format!("{e:#}").contains("task feed_tk"), "{e:#}");
+            // (a view kept by key with changes it hasn't run, made as it is suspended, so the changes come after its last run: the
+            // rename carries it, marked, and its next run works every key out, and the run after goes on by key)
             for sql in [
-                "CREATE TABLE src_rk (v VARCHAR)", "INSERT INTO src_rk VALUES ('a')",
+                "CREATE TABLE src_rk (id INT, v VARCHAR)", "INSERT INTO src_rk VALUES (1, 'a'), (2, 'a'), (3, 'b')",
                 "CREATE MATERIALIZED VIEW src_rkm WITH (refresh = 'by key') AS SELECT v, count(*) AS n FROM src_rk GROUP BY v",
-                "INSERT INTO src_rk VALUES ('a')",
+                "ALTER MATERIALIZED VIEW src_rkm SUSPEND", "REFRESH MATERIALIZED VIEW src_rkm",
+                "INSERT INTO src_rk VALUES (4, 'c')", "DELETE FROM src_rk WHERE id = 2",
             ] {
                 run_sql(&app, &node, sql).await.unwrap();
             }
-            let e = run_sql(&app, &node, "ALTER TABLE src_rk RENAME TO src_rk2").await.expect_err("src_rkm has changes it hasn't run");
-            assert_eq!(crate::codes::of(&e), "55006");
+            // (a node from before the mark is refused the rename, and it waits for one that knows it)
+            crate::format::as_if_a_node_knew(&lake, crate::format::RENAMED - 1);
+            let e = run_sql(&app, &node, "ALTER TABLE src_rk RENAME TO src_rk2").await.expect_err("a node from before the mark can't run src_rkm");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("format 22"), "{e:#}");
+            crate::format::as_if_a_node_knew(&lake, crate::format::RENAMED);
+            run_sql(&app, &node, "ALTER TABLE src_rk RENAME TO src_rk2").await.expect("src_rkm is carried, not refused");
+            assert!(renamed_mark(&app, "src_rkm").await, "src_rkm has changes it hasn't run: the rename marks it");
             run_sql(&app, &node, "REFRESH MATERIALIZED VIEW src_rkm").await.unwrap();
-            run_sql(&app, &node, "ALTER TABLE src_rk RENAME TO src_rk2").await.unwrap();
-            assert_eq!(run_sql(&app, &node, "SELECT v, n FROM src_rkm ORDER BY v").await.unwrap(), "a 2", "src_rkm is refreshed and follows src_rk2");
+            let want = run_sql(&app, &node, "SELECT v, count(*) AS n FROM src_rk2 GROUP BY v ORDER BY v").await.unwrap();
+            assert_eq!(want, "a 1\nb 1\nc 1", "the groups as src_rk2 has them");
+            assert_eq!(run_sql(&app, &node, "SELECT v, n FROM src_rkm ORDER BY v").await.unwrap(), want, "src_rkm's rows are src_rk2's, the changed key too");
+            run_sql(&app, &node, "INSERT INTO src_rk2 VALUES (5, 'a')").await.unwrap();
+            run_sql(&app, &node, "REFRESH MATERIALIZED VIEW src_rkm").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT v, n FROM src_rkm ORDER BY v").await.unwrap(), "a 2\nb 1\nc 1", "and the next run goes on by key");
             views_name_no(&app, "src_rk").await;
+
+            // (a view of versions, suspended with a change to a key it hasn't run: carried, marked, and the key has its new version)
+            for sql in [
+                "CREATE TABLE src_vc (id BIGINT, name VARCHAR)", "INSERT INTO src_vc VALUES (1, 'ann'), (2, 'bo')",
+                "CREATE MATERIALIZED VIEW src_vh (PRIMARY KEY (id)) WITH (scd = 2) AS SELECT id, name FROM src_vc",
+                "ALTER MATERIALIZED VIEW src_vh SUSPEND", "REFRESH MATERIALIZED VIEW src_vh",
+                "UPDATE src_vc SET name = 'ann2' WHERE id = 1",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            run_sql(&app, &node, "ALTER TABLE src_vc RENAME TO src_vc2").await.unwrap();
+            assert!(renamed_mark(&app, "src_vh").await, "src_vh has a change it hasn't run: the rename marks it");
+            run_sql(&app, &node, "REFRESH MATERIALIZED VIEW src_vh").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM src_vh WHERE id = 1").await.unwrap(), "2", "key 1 has two versions");
+            assert_eq!(run_sql(&app, &node, "SELECT name FROM src_vh WHERE id = 1 AND __end_at IS NULL").await.unwrap(), "ann2", "and its open one has the new name");
+            views_name_no(&app, "src_vc").await;
+
+            // (a view that joins two tables (run whole, as a join is: `refresh = 'full'`), behind only on the one that keeps its name, and one up to
+            // date, are carried without the mark)
+            for sql in [
+                "CREATE TABLE src_jo (cust VARCHAR, amt BIGINT)", "INSERT INTO src_jo VALUES ('c1', 5)",
+                "CREATE TABLE src_jc (id VARCHAR, city VARCHAR)", "INSERT INTO src_jc VALUES ('c1', 'x')",
+                "CREATE MATERIALIZED VIEW src_jm WITH (refresh = 'full') AS SELECT c.city, sum(o.amt) AS s FROM src_jo o JOIN src_jc c ON o.cust = c.id GROUP BY c.city",
+                "ALTER MATERIALIZED VIEW src_jm SUSPEND", "REFRESH MATERIALIZED VIEW src_jm",
+                "INSERT INTO src_jc VALUES ('c2', 'y')",
+                "CREATE TABLE src_ub (v VARCHAR)", "INSERT INTO src_ub VALUES ('a')",
+                "CREATE MATERIALIZED VIEW src_ubm WITH (refresh = 'by key') AS SELECT v, count(*) AS n FROM src_ub GROUP BY v",
+                "REFRESH MATERIALIZED VIEW src_ubm",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            run_sql(&app, &node, "ALTER TABLE src_jo RENAME TO src_jo2").await.unwrap();
+            assert!(!renamed_mark(&app, "src_jm").await, "src_jm changed only on src_jc, which keeps its name");
+            run_sql(&app, &node, "ALTER TABLE src_ub RENAME TO src_ub2").await.unwrap();
+            assert!(!renamed_mark(&app, "src_ubm").await, "src_ubm is up to date");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A view's watermark is kept by its table's identity, not its name (`views::kept_as`): a table made under a dropped table's
+    /// name starts afresh, and a renamed table keeps its state (its newest time, read again from its files).
+    #[tokio::test]
+    async fn a_watermark_follows_its_table_not_its_name() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let lake = app.lake.clone();
+            // (µs since the epoch: 2099-01-01, 2026-01-01, 2030-01-01)
+            const Y2099: i64 = 4_070_908_800_000_000;
+            const Y2026: i64 = 1_767_225_600_000_000;
+            const Y2030: i64 = 1_893_456_000_000_000;
+            run_sql(&app, &node, "CREATE TABLE w1 (k INT, ts TIMESTAMP)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO w1 VALUES (1, '2099-01-01 00:00:00')").await.unwrap();
+            assert_eq!(crate::views::watermark(&lake, "w1", "ts", 0, None).await.unwrap(), Some(Y2099));
+            run_sql(&app, &node, "DROP TABLE w1").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE w1 (k INT, ts TIMESTAMP)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO w1 VALUES (1, '2026-01-01 00:00:00')").await.unwrap();
+            assert_eq!(crate::views::watermark(&lake, "w1", "ts", 0, None).await.unwrap(), Some(Y2026), "a table made under a dropped one's name starts afresh");
+            // (a rename keeps the state: the renamed table's watermark is its own, and a table made under the old name starts afresh)
+            run_sql(&app, &node, "CREATE TABLE w2 (k INT, ts TIMESTAMP)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO w2 VALUES (1, '2030-01-01 00:00:00')").await.unwrap();
+            assert_eq!(crate::views::watermark(&lake, "w2", "ts", 0, None).await.unwrap(), Some(Y2030));
+            run_sql(&app, &node, "ALTER TABLE w2 RENAME TO w3").await.unwrap();
+            assert_eq!(crate::views::watermark(&lake, "w3", "ts", 0, None).await.unwrap(), Some(Y2030), "a renamed table keeps its watermark");
+            run_sql(&app, &node, "CREATE TABLE w2 (k INT, ts TIMESTAMP)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO w2 VALUES (1, '2026-01-01 00:00:00')").await.unwrap();
+            assert_eq!(crate::views::watermark(&lake, "w2", "ts", 0, None).await.unwrap(), Some(Y2026), "a table made under a renamed one's old name starts afresh");
             marks.abort();
         })
         .await
