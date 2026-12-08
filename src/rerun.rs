@@ -648,18 +648,14 @@ fn group_keys(plan: &LogicalPlan) -> Vec<String> {
     }
 }
 
-/// What the rows alone can't keep: the first aggregate that needs every row of its group
-/// (`median`, a DISTINCT, an ordered `string_agg`, …), as "median() needs every row of a group".
+/// What the rows alone can't keep: the first aggregate that needs every row of its group (`median`, a DISTINCT, an
+/// ordered `string_agg`, …: `rules_of_change::ChangeRules::needs_every_row`), as "median() needs every row of a group".
 pub fn needs(plan: &LogicalPlan) -> Option<String> {
-    const KEPT: [&str; 15] = ["count", "sum", "min", "max", "avg", "stddev", "stddev_pop", "var", "var_pop", "variance", "bool_and", "bool_or", crate::finish::MOMENTS, crate::fvar::MEAN_PARTS, crate::fvar::VAR_PARTS];
+    let rules = crate::registry::get().section::<crate::rules_of_change::ChangeRules>();
     let mut found = None;
     let _ = plan.apply_with_subqueries(|node| {
         if let LogicalPlan::Aggregate(a) = node {
-            found = a.aggr_expr.iter().find_map(|e| match e.clone().unalias_nested().data {
-                Expr::AggregateFunction(a) if a.params.distinct => Some(format!("{}(DISTINCT …) needs every row of a group", a.func.name())),
-                Expr::AggregateFunction(a) if !KEPT.contains(&a.func.name()) || !a.params.order_by.is_empty() => Some(format!("{}() needs every row of a group", a.func.name())),
-                _ => None,
-            });
+            found = rules.needs_every_row(a);
         }
         Ok(if found.is_some() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
@@ -671,48 +667,7 @@ pub fn needs(plan: &LogicalPlan) -> Option<String> {
 /// or a subquery over it, or reading it twice. None: it is row by row (filters, projections and
 /// joins with other tables).
 pub fn across(plan: &LogicalPlan, source: &str) -> Option<String> {
-    let source = table_ref(source);
-    let reads = |p: &LogicalPlan| {
-        let mut found = false;
-        let _ = p.apply_with_subqueries(|n| {
-            found = matches!(n, LogicalPlan::TableScan(t) if t.table_name.resolved_eq(&source));
-            Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-        });
-        found
-    };
-    let mut scans = 0;
-    let _ = plan.apply_with_subqueries(|n| {
-        scans += matches!(n, LogicalPlan::TableScan(t) if t.table_name.resolved_eq(&source)) as usize;
-        Ok(TreeNodeRecursion::Continue)
-    });
-    if scans > 1 {
-        return Some(format!("it reads {source} twice"));
-    }
-    // (a GROUP BY at the top is the view's own, kept from the rows or by key: what is below it)
-    fn below(p: &LogicalPlan) -> Option<&LogicalPlan> {
-        match p {
-            LogicalPlan::Aggregate(a) => Some(&a.input),
-            LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::Sort(_) | LogicalPlan::Limit(_) => below(p.inputs()[0]),
-            _ => None,
-        }
-    }
-    let mut found = None;
-    let _ = below(plan).unwrap_or(plan).apply_with_subqueries(|n| {
-        let what = match n {
-            LogicalPlan::Sort(_) | LogicalPlan::Limit(_) => "ORDER BY or LIMIT",
-            LogicalPlan::Window(_) => "a window function",
-            LogicalPlan::Distinct(_) => "DISTINCT",
-            LogicalPlan::Aggregate(_) => "a GROUP BY under it",
-            LogicalPlan::Subquery(_) => "a subquery",
-            _ => return Ok(TreeNodeRecursion::Continue),
-        };
-        if reads(n) {
-            found = Some(format!("{what} over {source} looks across its rows"));
-            return Ok(TreeNodeRecursion::Stop);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    found
+    crate::rules_of_change::across(plan, &table_ref(source))
 }
 
 /// The query's own `GROUP BY`, under its projection and `HAVING`.

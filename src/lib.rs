@@ -216,6 +216,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod rerun;
 #[cfg(feature = "lake")] mod view_when;
 #[cfg(feature = "lake")] mod top;
+#[cfg(feature = "lake")] mod rules_of_change; // (how each kind of plan node takes a change, and a view's way from its plan: step 11, G1)
 #[cfg(feature = "lake")] mod versions; // (each key's versions from commits, or its first row: SCD types 2 and 0, M10b)
 #[cfg(feature = "lake")] mod replica;
 #[cfg(feature = "lake")] mod records; // (the catalog's record scheme: every prefix, and whose it is)
