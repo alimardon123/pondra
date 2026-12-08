@@ -810,8 +810,8 @@ pub async fn open_joined(node: &str, auth: &str, store: crate::store::Store, lif
             let open = move || -> futures::future::BoxFuture<'static, Result<crate::calls::Reply, crate::members::Open>> {
                 let (from, node, auth, said) = (from.clone(), node.clone(), auth.clone(), said.clone());
                 Box::pin(async move {
-                    let page = crate::dial::Joined { node: &node, auth: &auth };
-                    match crate::calls::Dial::call(&page, &from, &node, crate::calls::Call::get("/cluster/log")).await {
+                    let page = crate::calls::joined(&node, &auth);
+                    match crate::calls::Dial::call(&*page, &from, &node, crate::calls::Call::get("/cluster/log")).await {
                         Ok(r) if r.ok() => Ok(r),
                         // (the sign-in ended: the stream is not followed again)
                         Ok(r) if matches!(r.status, 401 | 403) => {

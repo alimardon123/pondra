@@ -2956,7 +2956,7 @@ async fn stage_insert(app: &crate::app::App, table: &str, names: &[String], quer
     };
     let call = crate::calls::Call::json(format!("/insert/{}?job={stage}&staged=1", percent_encoding::utf8_percent_encode(table, percent_encoding::NON_ALPHANUMERIC)), &j!({"columns": names, "files": files, "placed": placed}))?;
     // (the page's own dial, with its own sign-in: a node's carries the nodes' key)
-    let reply = crate::calls::Dial::call(&crate::dial::Joined { node: joined.node(), auth: joined.auth() }, &app.lake.node, joined.node(), call).await?;
+    let reply = crate::calls::joined(joined.node(), joined.auth()).call(&app.lake.node, joined.node(), call).await?;
     if reply.ok() {
         return reply.json().await;
     }
@@ -3013,7 +3013,7 @@ async fn stage_put(lake: &Lake, dir: &str, w: Box<dyn TableWriter>, next: &std::
     let create = || object_store::PutOptions { mode: object_store::PutMode::Create, ..Default::default() };
     for _ in 1..STAGE_TRIES {
         match lake.store.put_opts(&at, bytes.clone().into(), create()).await {
-            Err(object_store::Error::Generic { source, .. }) if source.downcast_ref::<crate::store_wire::Busy>().is_some() => {
+            Err(object_store::Error::Generic { source, .. }) if source.downcast_ref::<crate::calls::Busy>().is_some() => {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await; // (the node's busy answer asks for a second: `served::busy`)
             }
             done => return done.map(|_| ()).map_err(|e| staged_refusal(e.into())),

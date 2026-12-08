@@ -143,6 +143,8 @@ pub trait Dial: Send + Sync {
 pub struct Dials {
     /// A node's: HTTP between nodes, or a page's, which reaches no other member, in a build with no doors.
     pub native: Option<fn() -> std::sync::Arc<dyn Dial>>,
+    /// A joined page's, to its node with the page's own sign-in (`dial::Joined`): never a node's, which carries the nodes' key.
+    pub joined: Option<fn(&str, &str) -> std::sync::Arc<dyn Dial>>,
 }
 
 impl crate::registry::Section for Dials {
@@ -153,6 +155,13 @@ impl crate::registry::Section for Dials {
 pub fn native() -> std::sync::Arc<dyn Dial> {
     let native = crate::registry::get().section::<Dials>().native.expect("the hosts register a dial (`hosted`)");
     native()
+}
+
+/// A joined page's dial to its node `node`, with the page's sign-in `auth` (`Dials::joined`): how a page calls its node
+/// (`write::stage_insert`, `page_records`), in either build.
+pub fn joined(node: &str, auth: &str) -> std::sync::Arc<dyn Dial> {
+    let joined = crate::registry::get().section::<Dials>().joined.expect("the hosts register a page's dial (`hosted`)");
+    joined(node, auth)
 }
 
 /// The URL `to` is reached at, by node `node`'s dial.
@@ -181,6 +190,17 @@ impl std::fmt::Display for NoAnswer {
 }
 
 impl std::error::Error for NoAnswer {}
+
+/// A member's door that answered 503 (`served::busy`: as many staged files as it takes at once), as the source of a generic store
+/// failure (`joined.rs`): its sender may send again after a moment (`write::stage_put`).
+#[derive(Debug)]
+pub struct Busy(pub String);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for Busy {}
 
 /// The key node `node` calls the others with: `PONDRA_NODE_KEY` as set, else the lake's own, once known (`Calls`: the node's,
 /// not the process's, so the next node in a process (another lake) is never sent it).
