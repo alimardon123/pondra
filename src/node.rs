@@ -5241,7 +5241,8 @@ mod tests {
     }
 
     /// Step 9 T4-2c: `violations` counts a key fact's broken rows once, as the node reads them: a FOREIGN KEY's orphans (a NULL
-    /// key part is no orphan), MATCH FULL's partial NULLs, a view's own rows only, a self-reference, and None for the keys.
+    /// key part is no orphan), MATCH FULL's partial NULLs, a view's own rows only, a self-reference; and a UNIQUE's and a PRIMARY KEY's
+    /// duplicates (K1), with a PRIMARY KEY's NULL keys.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_key_facts_broken_rows_are_counted_once() {
         use crate::constraints::{violations, Constraint, Kind};
@@ -5279,10 +5280,22 @@ mod tests {
             run("INSERT INTO emp VALUES (1, NULL), (2, 1), (3, 9)").await.unwrap();
             assert_eq!(violations(&app.lake, "emp", &fk(&["boss"], "emp", &["id"], false), app.lake.visible()).await.unwrap(), Some(1), "a self-reference");
 
-            let unique = Constraint { name: "u".into(), kind: Kind::Unique, columns: vec!["id".into()], references: None, full: false, enforced: true, on: None, id: String::new() };
-            let key = Constraint { kind: Kind::PrimaryKey, ..unique.clone() };
-            assert_eq!(violations(&app.lake, "customers", &unique, app.lake.visible()).await.unwrap(), None);
-            assert_eq!(violations(&app.lake, "customers", &key, app.lake.visible()).await.unwrap(), None);
+            // (K1: a UNIQUE's rows past each key's first, a key with a NULL passed over; a PRIMARY KEY's those and its NULL keys)
+            let unique = |columns: &[&str]| Constraint { name: "u".into(), kind: Kind::Unique, columns: columns.iter().map(|c| c.to_string()).collect(), references: None, full: false, enforced: false, on: None, id: String::new() };
+            let key = |columns: &[&str]| Constraint { kind: Kind::PrimaryKey, ..unique(columns) };
+            let lake = &app.lake;
+            let count = move |object: &'static str, c: Constraint| async move { violations(lake, object, &c, lake.visible()).await.unwrap() };
+            assert_eq!(count("customers", unique(&["id"])).await, Some(0), "a key that holds");
+            assert_eq!(count("orders", unique(&["customer"])).await, Some(1), "3, 3, NULL, 1: one row past its key's first");
+            assert_eq!(count("orders", key(&["customer"])).await, Some(2), "and the NULL key, which a PRIMARY KEY doesn't take");
+            assert_eq!(count("v", unique(&["customer"])).await, Some(0), "a view counts its own rows: 3, NULL, 1");
+            assert_eq!(count("v", key(&["customer"])).await, Some(1));
+            assert_eq!(count("cc", unique(&["x", "y"])).await, Some(0), "(1, 1), (1, NULL), (NULL, NULL), (2, 2)");
+            assert_eq!(count("cc", key(&["x", "y"])).await, Some(2), "a NULL in any part of the key");
+            run("INSERT INTO cc VALUES (1, 1), (1, 1), (1, NULL)").await.unwrap();
+            assert_eq!(count("cc", unique(&["x", "y"])).await, Some(2), "a key's every row past its first");
+            assert_eq!(count("cc", key(&["x", "y"])).await, Some(5));
+            assert_eq!(count("cc", unique(&[])).await, None, "a fact with no columns isn't counted");
             marks.abort();
         })
         .await
