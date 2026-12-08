@@ -384,7 +384,7 @@ impl Served {
             return link.clone();
         }
         let base = Url::parse(&crate::tls::url(&format!("{}/cluster/store", self.at))).map_err(|e| e.to_string());
-        let link = base.map(|base| Link { at: self.at.clone(), base, client: crate::budget::client(&format!("pondra://{}", self.at), crate::cluster::process_http()) });
+        let link = base.map(|base| Link { at: self.at.clone(), base, client: crate::budget::client(&format!("pondra://{}", self.at), crate::dial::process_http()) });
         *made = Some((shown, link.clone()));
         link
     }

@@ -11,15 +11,6 @@ branch -> extension  1
 budget -> log  2
 catalogs -> crypto  2
 clock -> wasm32  4
-cluster -> app  1
-cluster -> auth  1
-cluster -> format  2
-cluster -> log  1
-cluster -> members  1
-cluster -> replica  1
-cluster -> store  2
-cluster -> terms  1
-cluster -> write  1
 codes -> wasm32  2
 console -> tls  1
 copy -> crypto  1
