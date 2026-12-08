@@ -10,6 +10,10 @@ use crate::routines::{self};
 pub use crate::routines::{Request, Who};
 use crate::answer::Takes;
 pub use crate::app::App;
+/// The node's lake as a door is handed it (`App::lake`), and each lake attached to it (`Lake::attached`): a door that says
+/// which lake a name is in names the type from here (step 13-10's gate, `tools/layers.py`).
+#[cfg(feature = "doors")]
+pub use crate::store::Lake;
 use crate::app::Kept;
 use crate::temp;
 use anyhow::Result;
@@ -865,6 +869,78 @@ pub fn no_sql_transaction(sql: &str) -> Result<()> {
     }
 }
 
+/// Is `sql` one statement, and that one transaction control (BEGIN, COMMIT, ROLLBACK, SAVEPOINT, …)? A door with no
+/// session to hold a transaction refuses it by name (MCP's write tool sent with no `Mcp-Session-Id`); several statements
+/// (BEGIN; …; COMMIT) run as one script, in a session of their own (`run`), so they are a transaction.
+#[cfg(feature = "doors")]
+pub fn lone_transaction(sql: &str) -> bool { routines::split(sql).len() == 1 && crate::text::control(sql).is_some() }
+
+/// This lake's stored procedures, each by name with its parameters, language and body (`routines::listed`'s of kind
+/// PROCEDURE, in its order): what a door offers to be called with CALL (MCP's tools, ADR-023).
+#[cfg(feature = "doors")]
+pub async fn procedures(app: &App) -> Result<Vec<(String, crate::expander::Routine)>> {
+    Ok(routines::listed(&app.lake).await?.iter().filter(|(_, r)| r.kind == crate::expander::Kind::Procedure).map(|(n, r)| (n.clone(), r.clone())).collect())
+}
+
+/// The CALL of procedure `name` (as `procedures` names it) with `args`, a JSON object of its arguments by parameter name,
+/// each written as SQL (`routines::literal`: JSON's strings, numbers, booleans, null and lists as literals, `{"sql": "…"}`
+/// as the expression it is): Pondra's SQL, which a door runs with `run_rows` (MCP's procedure tools).
+#[cfg(feature = "doors")]
+pub fn call_sql(name: &str, args: &serde_json::Value) -> Result<String> {
+    let given = args.as_object().into_iter().flatten().map(|(k, v)| Ok(format!("{k} => {}", routines::literal(v)?))).collect::<Result<Vec<_>>>()?;
+    Ok(format!("CALL {name}({})", given.join(", ")))
+}
+
+/// The folder under `data/` that CREATE TABLE gives a new table `name` in `lake` now: its name's, or a free one beside it
+/// (`ddl::free_folder`). Where a door that stages a create tells its engine to write (Iceberg REST's `stage-create`), so the
+/// files it writes are where the table's go once it is made.
+#[cfg(feature = "doors")]
+pub async fn table_folder(lake: &crate::store::Lake, name: &str) -> Result<String> {
+    Ok(crate::ddl::free_folder(lake, name).await?.unwrap_or_else(|| name.to_string()))
+}
+
+/// `sql` as the host reads it for `scope` in `lake` (`front::expand`: RESTORE as the MERGE from the table AT (…) it is,
+/// `past.rs`): for a door that runs what a statement comes to (Iceberg REST's rollback of main, run as the caller).
+#[cfg(feature = "doors")]
+pub async fn expanded(lake: &crate::store::Lake, scope: &crate::rights::Scope, sql: &str) -> Result<String> {
+    crate::front::expand(&crate::host::Asking::of(lake, scope), sql, &HashMap::new()).await
+}
+
+/// `DROP TABLE IF EXISTS {target}` (`target` as SQL names it, so an attached lake's table too), as a statement drops the
+/// table it made (`write::made_drop`): purged, and only while it is the one job `job` made (`made_by`), run as `who`. What
+/// a door's staged create leaves when its commit is refused (Iceberg REST's `stage-create`: all or nothing, as a CREATE
+/// TABLE … AS SELECT). None: the text isn't one DROP TABLE, and nothing is run.
+#[cfg(feature = "doors")]
+pub async fn drop_made(app: &App, who: &crate::auth::Principal, target: &str, job: &str) -> Option<Result<serde_json::Value>> {
+    let Some(crate::write::Stmt::Ddl(mut ddl)) = crate::write::parse(&format!("DROP TABLE IF EXISTS {target}")) else { return None };
+    let [crate::ddl::Ddl::DropTable { purge, made_by, .. }] = ddl.as_mut_slice() else { return None };
+    (*purge, *made_by) = (true, Some(job.to_string()));
+    Some(crate::write::on_node_as(app, crate::write::Stmt::Ddl(ddl), None, false, who).await)
+}
+
+/// `sql`, a CREATE OR REPLACE TABLE of table `name` in `lake`, run as `who` with `job`: its new table is filled by `fill`
+/// (given the staged table's name; None from it: no rows) before it takes the old one's place in one commit
+/// (`replace::replacing_with`). For a door whose rows are another engine's files, which it commits itself (Iceberg REST's
+/// replace through the catalog). Its rights are asked first, as SQL asks a statement's (`rights::may_run`), and each of its
+/// steps runs as `who`'s statement would (`write::on_node_as`). None: `sql` isn't one CREATE TABLE, and nothing is asked.
+#[cfg(feature = "doors")]
+pub async fn replace_filled<G>(app: &App, who: &crate::auth::Principal, sql: &str, lake: &crate::store::Lake, name: &str, job: &str, fill: G) -> Option<Result<serde_json::Value>>
+where
+    G: FnOnce(String) -> futures::future::BoxFuture<'static, Option<Result<serde_json::Value>>>,
+{
+    use crate::write::Stmt;
+    let Some(Stmt::Create(c)) = crate::write::parse(sql) else { return None };
+    if let Err(e) = crate::rights::may_run(who.role, &Stmt::Create(c.clone())) {
+        return Some(Err(e));
+    }
+    let (app_, who_, job_) = (app.clone(), who.clone(), job.to_string());
+    let run = move |stmt: Stmt| -> futures::future::BoxFuture<'static, Result<serde_json::Value>> {
+        let (app, who, job) = (app_.clone(), who_.clone(), job_.clone());
+        Box::pin(async move { crate::write::on_node_as(&app, stmt, Some(job), false, &who).await })
+    };
+    Some(crate::replace::replacing_with(&run, lake, crate::replace::New::Create(&c), name, job, false, &mut |_: &str| {}, &who.scope, fill).await)
+}
+
 /// Every session's changes on this node, as they are counted (`Session::version`): a door that watches what a session
 /// holds (`/live`) wakes on each.
 pub fn session_changes(app: &App) -> tokio::sync::watch::Receiver<u64> {
@@ -904,6 +980,69 @@ pub fn door_routes(app: &App) -> axum::Router<App> {
     all.iter().fold(axum::Router::new(), |router, (_, routes)| router.merge(routes(app)))
 }
 
+/// The tools an agent may call beyond a door's own (MCP's `tools/list` and `tools/call`), each set added to the registry by
+/// what answers it (`find::FIND`: the catalog's), so a door lists and calls them without naming what answers them (step
+/// 13-10's gate; ADR-075 §1: the MCP tools are one of the registries the core uses).
+#[cfg(feature = "doors")]
+#[derive(Default)]
+pub struct Tools(Vec<ToolSet>);
+
+#[cfg(feature = "doors")]
+impl Tools {
+    /// A set of tools, listed after the sets added before it.
+    pub fn add(&mut self, set: ToolSet) { self.0.push(set); }
+}
+
+#[cfg(feature = "doors")]
+impl crate::registry::Section for Tools {
+    const NAME: &'static str = "tools";
+}
+
+/// Some tools an agent may call (`Tools`), as what answers them adds them.
+#[cfg(feature = "doors")]
+pub struct ToolSet {
+    /// Each tool as `tools/list` gives it (MCP's form: name, annotations, inputSchema, description), in order.
+    pub listed: fn() -> Vec<serde_json::Value>,
+    /// Is `name` one of them?
+    pub has: fn(&str) -> bool,
+    /// What the tool `name` asks, from its arguments `args`, for a caller of `scope`.
+    pub asks: for<'a> fn(&'a App, &'a crate::rights::Scope, &'a str, &'a serde_json::Value) -> futures::future::BoxFuture<'a, Result<Asked>>,
+}
+
+/// What a tool of `Tools` asks (`ToolSet::asks`).
+#[cfg(feature = "doors")]
+pub enum Asked {
+    /// A query, run as the door runs its own query tool's; `shown`: its answer carries the query too.
+    Query { sql: String, shown: bool },
+    /// Rows it read itself, answered as a query's rows are.
+    Rows(RecordBatch),
+}
+
+/// The set of `Tools` that has the tool `name`, if one has.
+#[cfg(feature = "doors")]
+fn tool_set(name: &str) -> Option<&'static ToolSet> {
+    crate::registry::get().find::<Tools>().and_then(|t| t.0.iter().find(|s| (s.has)(name)))
+}
+
+/// Every tool of `Tools`, as `tools/list` gives them, in the order their sets were added.
+#[cfg(feature = "doors")]
+pub fn tools_listed() -> Vec<serde_json::Value> {
+    crate::registry::get().find::<Tools>().map_or(vec![], |t| t.0.iter().flat_map(|s| (s.listed)()).collect())
+}
+
+/// Is `name` a tool of `Tools`?
+#[cfg(feature = "doors")]
+pub fn is_tool(name: &str) -> bool { tool_set(name).is_some() }
+
+/// What the tool `name` of `Tools` asks with `args`, for a caller of `scope`.
+#[cfg(feature = "doors")]
+pub async fn ask_tool(app: &App, scope: &crate::rights::Scope, name: &str, args: &serde_json::Value) -> Result<Asked> {
+    match tool_set(name) {
+        Some(set) => (set.asks)(app, scope, name, args).await,
+        None => anyhow::bail!("no tool {name}"),
+    }
+}
+
 /// `f` in `session` (its temporary tables, settings and transaction, `Session`), or as it is when there is none.
 pub async fn in_session<F: std::future::Future>(session: Option<Session>, f: F) -> F::Output {
     match session.and_then(|s| s.named()) {
@@ -911,6 +1050,11 @@ pub async fn in_session<F: std::future::Future>(session: Option<Session>, f: F) 
         None => f.await,
     }
 }
+
+/// Runs `f` and collects the notices its statements say (`routines::with_notices`): a door that answers them beside its
+/// statement's answer (MCP's tools) runs the statement in it.
+#[cfg(feature = "doors")]
+pub use crate::routines::with_notices;
 
 /// What the statement's procedures printed, for the caller: a JSON list of lines (all of it in ASCII, the first 32 KB of
 /// it; the run log has the rest), as the text of the `x-pondra-notices` header. None when nothing was said.
