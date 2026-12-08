@@ -20,7 +20,7 @@
 //! - **Tokens:** `authorization: Bearer <token>`, or a handshake with basic auth whose password is
 //!   the token (what ADBC and pyarrow's `authenticate_basic_token` send).
 use crate::auth::Role;
-use crate::app::App;
+use crate::statement::App;
 use crate::statement::{self, How};
 use crate::store::table_key;
 use crate::tls::Peer;
@@ -179,7 +179,7 @@ const PLAIN: Worded = Worded(false);
 fn worded<T>(req: &Request<T>) -> Worded { Worded::of(&caller(req).scope) }
 
 impl Worded {
-    fn of(scope: &crate::rights::Scope) -> Self { Worded(scope.shows_code()) }
+    fn of(scope: &crate::auth::Scope) -> Self { Worded(scope.shows_code()) }
 
     /// An error as a gRPC status: the nearest code to its SQLSTATE, which rides along in `x-pondra-sqlstate`, where it stood in
     /// its statement (`x-pondra-position`, if it says), and its words as every door tells them (`codes::answer`).
@@ -331,9 +331,9 @@ fn first_announced(batches: &[RecordBatch]) -> Schema { crate::answer::arrow_sch
 /// them), which carry their own schema and are sent as their messages are, never decoded; or, past `stream_bytes`
 /// collected (an EXPLAIN's, a script's), in pieces (`query::hand_out`). A statement that isn't a query answers one row
 /// of `rows` 0, as a CALL's answer is.
-async fn query(app: &App, sql: &str, who: crate::routines::Who) -> anyhow::Result<crate::answer::Answer> {
+async fn query(app: &App, sql: &str, who: crate::statement::Who) -> anyhow::Result<crate::answer::Answer> {
     reads_only(sql)?;
-    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+    let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
     let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
     let got = crate::auth::reading(statement::run(app, req, how, who, ARROW)).await?; // (nothing it runs moves a sequence: a view's nextval neither)
     let Some(answer) = got else { return Ok(crate::answer::Answer::rows(vec![])) }; // (its answer went to the stream in pieces: `answered` takes those)
@@ -392,12 +392,12 @@ async fn rows_of(got: Option<crate::answer::Answer>) -> anyhow::Result<Vec<Recor
 /// A script, a CALL or a write with RETURNING, as a statement's info: run now, as every door runs a statement, and its
 /// answer held for the ticket to read back once (`kept:`, `pages::hold`). The answer counts in the query memory while it
 /// is held. The info's schema is the answer's.
-async fn kept(app: &App, sql: &str, who: crate::routines::Who, txn: Option<String>, descriptor: FlightDescriptor) -> Result<Response<FlightInfo>, Status> {
+async fn kept(app: &App, sql: &str, who: crate::statement::Who, txn: Option<String>, descriptor: FlightDescriptor) -> Result<Response<FlightInfo>, Status> {
     let pool = app.lake.rt.memory_pool.clone();
     let (app, sql, w) = (app.clone(), sql.to_string(), Worded::of(&who.scope));
     let lake = app.lake.clone(); // (the answer is kept in this lake: its ticket is read at this lake's doors)
     let batches = worked(w, lake.clone(), crate::temp::named(&app.lake, txn), Box::pin(async move {
-        let req = crate::routines::Request { sql, ..Default::default() };
+        let req = crate::statement::Request { sql, ..Default::default() };
         let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
         rows_of(statement::run(&app, req, how, who, crate::answer::Takes::Rows).await.map_err(w.err())?).await.map_err(w.err())
     }))
@@ -410,7 +410,7 @@ async fn kept(app: &App, sql: &str, who: crate::routines::Who, txn: Option<Strin
 
 /// The columns a table's `SELECT *` will answer with, for its flight's info: as `statement::describe` finds a query's,
 /// planned, not run.
-async fn plan_schema(app: &App, sql: &str, scope: &crate::rights::Scope) -> anyhow::Result<Schema> {
+async fn plan_schema(app: &App, sql: &str, scope: &crate::auth::Scope) -> anyhow::Result<Schema> {
     match statement::describe(app, sql, scope).await? {
         statement::Described::Rows(schema) => Ok(schema.as_ref().clone()),
         _ => Err(crate::codes::coded("42809", "not a query")), // (a table's or view's `SELECT *` always is)
@@ -422,7 +422,7 @@ fn rows_schema() -> Schema { Schema::new(vec![Field::new("rows", DataType::Int64
 
 /// A statement's answer, as its ticket names it: a script's or CALL's kept answer, a write's row count, or a
 /// query run now, as `who`.
-async fn answer(app: &App, sql: &str, who: crate::routines::Who) -> anyhow::Result<crate::answer::Answer> {
+async fn answer(app: &App, sql: &str, who: crate::statement::Who) -> anyhow::Result<crate::answer::Answer> {
     if let Some(id) = sql.strip_prefix("kept:") {
         // (its memory goes as it is taken: the batches stream out from here, as a query's answer does once it is returned)
         // (another lake's answers are not this lake's, nor another asker's: a ticket read there finds none)
@@ -558,12 +558,12 @@ fn unlike(piece: &RecordBatch, schema: &Schema) -> Option<String> {
 /// A write sent as SQL: a CREATE, INSERT, UPDATE, DELETE or ALTER (or a CALL). Returns the rows written. It runs as every
 /// door runs a statement (`statement::run`): its `$name`s bound from the session (a Flight transaction's `DECLARE $x` is
 /// one: audit 10-31 L9), its macros expanded, audited, checked against the caller's role.
-async fn write(app: &App, who: crate::routines::Who, sql: &str) -> Result<i64, Status> {
+async fn write(app: &App, who: crate::statement::Who, sql: &str) -> Result<i64, Status> {
     no_sql_transaction(sql)?;
     if !statement::is_write(sql) {
         return Err(refused("22023", "not a write statement"));
     }
-    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+    let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
     let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
     let (returning, w) = (crate::returning::of(sql).is_some(), Worded::of(&who.scope));
     let got = statement::run(app, req, how, who, crate::answer::Takes::Rows).await.map_err(w.err())?;
@@ -858,7 +858,7 @@ impl FlightSqlService for Sql {
         let role = allowed(&self.0, &req, Role::Read)?;
         no_sql_transaction(&q.query)?;
         let txn = q.transaction_id.as_deref(); // (the transaction the statement runs in, if it names one)
-        let who = crate::routines::Who::signed(caller(&req), role, false); // (planned for its sign-in)
+        let who = crate::statement::Who::signed(caller(&req), role, false); // (planned for its sign-in)
         let session = in_txn(crate::temp::sessions(&self.0.lake).as_deref(), who.name(), txn)?;
         let w = Worded::of(&who.scope);
         // (what its answer will be, read in the language of the session it runs in, as its stream is: 11-13 audit L3; the
@@ -888,7 +888,7 @@ impl FlightSqlService for Sql {
         let ((txn, sql), w) = (unhandle(&t.statement_handle), worded(&req));
         let sql = String::from_utf8(sql.to_vec()).map_err(w.err())?;
         let app = self.0.clone();
-        let who = crate::routines::Who::signed(caller(&req), role, false);
+        let who = crate::statement::Who::signed(caller(&req), role, false);
         let session = in_txn(crate::temp::sessions(&self.0.lake).as_deref(), who.name(), txn)?;
         // (boxed: a statement's future is large, and each layer of `answered`'s and `worked`'s would copy it by value)
         answered(w, app.lake.clone(), crate::temp::named(&app.lake, session), Box::pin(async move { answer(&app, &sql, who).await })).await
@@ -940,7 +940,7 @@ impl FlightSqlService for Sql {
     async fn do_put_statement_update(&self, cmd: CommandStatementUpdate, req: Request<PeekableFlightDataStream>) -> Result<i64, Status> {
         let role = allowed(&self.0, &req, Role::Write)?;
         let (app, sql) = (self.0.clone(), cmd.query.clone());
-        let who = crate::routines::Who::signed(caller(&req), role, false);
+        let who = crate::statement::Who::signed(caller(&req), role, false);
         let session = in_txn(crate::temp::sessions(&app.lake).as_deref(), who.name(), cmd.transaction_id.as_deref())?;
         worked(Worded::of(&who.scope), app.lake.clone(), crate::temp::named(&app.lake, session), Box::pin(async move { write(&app, who, &sql).await })).await
     }
@@ -1159,7 +1159,7 @@ impl FlightService for Door {
                             statement::Described::Rows(schema) => schema.as_ref().clone(),
                             // several statements, a SET, a SHOW: known only by running it, so run now, read only, as Flight
                             // SQL's info runs one (`kept`); its info's ticket reads back that answer, and the JSON ticket isn't run again
-                            _ => return Box::pin(crate::auth::reading(kept(app, sql, crate::routines::Who::signed(who, role, false), None, req.into_inner()))).await,
+                            _ => return Box::pin(crate::auth::reading(kept(app, sql, crate::statement::Who::signed(who, role, false), None, req.into_inner()))).await,
                         }
                     }
                 },
@@ -1198,7 +1198,7 @@ impl FlightService for Door {
             match (json.sql, json.table) {
                 (Some(sql), _) => {
                     let app = app.clone();
-                    let who = crate::routines::Who::signed(signed, role, false);
+                    let who = crate::statement::Who::signed(signed, role, false);
                     answered(w, app.lake.clone(), None, Box::pin(async move { query(&app, &sql, who).await })).await
                 }
                 (None, Some(table)) => {
@@ -1407,8 +1407,8 @@ mod tests {
     #[test]
     fn a_calls_errors_are_worded_for_its_caller() {
         let e = || anyhow::anyhow!("ValueError: bad row\n  line 3: rate = 42");
-        assert_eq!(Worded::of(&crate::rights::Scope::everything()).status(e()).message(), "ValueError: bad row\n  line 3: rate = 42");
-        assert_eq!(Worded::of(&crate::rights::Scope::nothing()).status(e()).message(), "ValueError: bad row\n  line 3");
+        assert_eq!(Worded::of(&crate::auth::Scope::everything()).status(e()).message(), "ValueError: bad row\n  line 3: rate = 42");
+        assert_eq!(Worded::of(&crate::auth::Scope::nothing()).status(e()).message(), "ValueError: bad row\n  line 3");
         assert_eq!(PLAIN.status(e()).message(), "ValueError: bad row\n  line 3");
         assert_eq!(PLAIN.status(e()).metadata().get("x-pondra-sqlstate").unwrap(), crate::codes::of(&e()));
     }

@@ -6,7 +6,7 @@
 //! runs for it. `POST /live` with `{"queries": [{"id", "sql", "params"?, "session"?}]}` watches
 //! several on one connection, each line naming its query's `id` (a page's: a browser opens six
 //! connections to a host at most, and live answers each holding one left nothing for the rest).
-use crate::app::App;
+use crate::statement::App;
 use crate::store::{seg_key, TableMeta};
 use axum::body::Body;
 use axum::extract::{Query, State};
@@ -115,8 +115,8 @@ async fn watch(app: &App, who: &crate::auth::Principal, (current, follows): (&to
     let context = crate::context::Context::new();
     crate::temp::SESSION.scope(crate::temp::named(&app.lake, session.clone()), crate::context::carried(context.clone(), async {
         let mut req = match sql {
-            Some(sql) => crate::routines::Request::read("", sql.as_bytes())?,
-            None => crate::routines::Request::read(kind, body)?,
+            Some(sql) => crate::statement::Request::read("", sql.as_bytes())?,
+            None => crate::statement::Request::read(kind, body)?,
         };
         crate::statement::in_its_language(crate::set::language(), &mut req)?; // (the session's, as `statement::run`)
         anyhow::ensure!(req.tables.is_empty(), "a live query reads the lake: rows sent with it would never change");
@@ -195,7 +195,7 @@ fn sent(lines: impl futures::Stream<Item = Vec<bytes::Bytes>> + Send) -> impl fu
 /// results cache, as /sql's answers are shared (`App::remembered`: made once for every screen asking at the same moment, and
 /// kept by what it read). An answer the cache keeps nothing of is run for its screen alone: one that `App::remembers` says
 /// moves without a commit (the clock, the session's temporary tables or settings, whoever asks), or one cut or too big to keep.
-pub(crate) async fn answer(app: &App, sql: &str, scope: &crate::rights::Scope) -> anyhow::Result<(bytes::Bytes, String)> {
+pub(crate) async fn answer(app: &App, sql: &str, scope: &crate::auth::Scope) -> anyhow::Result<(bytes::Bytes, String)> {
     let run = || async {
         let batches = crate::app::answering(app.query(sql, None, scope)).await?;
         let cut = batches.first().and_then(|b| crate::answer::cut_at(b.schema_ref())).map_or(String::new(), |n| format!(",\"cut\":{n}"));
@@ -221,7 +221,7 @@ fn error(e: anyhow::Error, tag: &str, shows: bool) -> bytes::Bytes { format!("{{
 
 /// The tables `sql` reads here (itself and through its views, the session's too) and the attached
 /// lakes it names.
-async fn reads(app: &App, sql: &str, scope: &crate::rights::Scope) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+async fn reads(app: &App, sql: &str, scope: &crate::auth::Scope) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     let temps = crate::temp::views(sql).into_iter().fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
     let views = crate::query::stored_views(&app.lake, &temps, false, scope).await?;
     let text = views.iter().fold(temps, |t, (_, s)| format!("{t} {s}"));

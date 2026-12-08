@@ -4,9 +4,13 @@
 //! run; anything else is a script. The steps every `/sql` takes are here too (`sql`), for every door that reads one.
 
 use crate::audit;
-use crate::routines::{self, Request, Who};
+use crate::routines::{self};
+/// What a door asks a statement with, and the node handle it asks: re-exported here so a door names the path's own input,
+/// not the modules behind it (step 13-10's gate, `tools/layers.py`).
+pub use crate::routines::{Request, Who};
 use crate::answer::Takes;
-use crate::app::{App, Kept};
+pub use crate::app::App;
+use crate::app::Kept;
 use crate::temp;
 use anyhow::Result;
 use bytes::Bytes;

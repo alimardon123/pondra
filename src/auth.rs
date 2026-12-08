@@ -10,6 +10,8 @@
 //! Every door (HTTP, Postgres, Kafka, Flight) works out a `Principal` and runs the request inside
 //! `WHO.scope(…)`, so one check (`rights::may`, the query's tables in `query.rs`) sees it.
 use anyhow::{bail, ensure, Result};
+/// What a principal may reach, as a door passes it along (step 13-10's gate: a door names it here, not in `rights`).
+pub use crate::rights::Scope;
 
 /// Who a request is: a name, the most it may do (`role`), and what it may see (`scope`: for a user who isn't a
 /// superuser, what it is granted; whole: everything its role allows).

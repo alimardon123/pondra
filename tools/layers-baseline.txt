@@ -68,7 +68,6 @@ fetch -> wasm32  15
 files -> auth  4
 files -> ext  1
 find -> measures  1
-flight -> app
 flight -> ddl
 flight -> log
 flight -> oom
@@ -101,7 +100,6 @@ host -> pg_trace  1
 hot -> unsafe  3
 iceberg -> delta  9
 iceberg -> write_outside  1
-iceberg_rest -> app
 iceberg_rest -> ddl
 iceberg_rest -> ext
 iceberg_rest -> front
@@ -110,7 +108,6 @@ iceberg_rest -> log
 iceberg_rest -> naming
 iceberg_rest -> replace
 iceberg_rest -> rights
-iceberg_rest -> routines
 iceberg_rest -> store
 iceberg_rest -> users
 iceberg_rest -> write
@@ -160,7 +157,6 @@ machine -> wasm32  2
 manifest -> branch  4
 manifest -> crypto  1
 manifest -> sys  1
-mcp -> app
 mcp -> ddl
 mcp -> expander
 mcp -> find
@@ -247,7 +243,6 @@ serve -> pg_types  2
 served -> auth  7
 served -> memory_lake  1
 served -> store  4
-server -> app
 server -> apply  5
 server -> audit
 server -> backup
@@ -311,7 +306,6 @@ service -> unsafe  2
 set -> extension  2
 shares -> crypto  1
 shares -> delta  2
-sharing -> app
 sharing -> audit
 sharing -> byte_range  1
 sharing -> ext
@@ -319,7 +313,6 @@ sharing -> log
 sharing -> manifest
 sharing -> partition
 sharing -> read_delta  3
-sharing -> rights
 sharing -> store
 sharing -> tls  2
 sharing -> users

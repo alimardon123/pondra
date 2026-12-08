@@ -1,6 +1,6 @@
 //! HTTP API. Every node ingests (`/append`), answers SQL and streams changes (`/watch`); metadata
 //! writes (tables, views, tasks, bulk inserts, tiering) go to the leader (followers forward them).
-use crate::app::App;
+use crate::statement::App;
 use crate::log::{decode_flush, Ack, Src};
 use crate::query::{latest_sql, raw};
 use crate::store::*;
@@ -350,7 +350,7 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
             return (StatusCode::UNAUTHORIZED, "a branch's key renews its pin, and opens nothing else").into_response();
         }
         // (no role, and a whole scope: `ddl` lets nothing but its own pin through, and asks it no grant)
-        let who = crate::auth::Principal { scope: crate::rights::Scope::everything(), ..crate::auth::Principal::of(crate::auth::Role::None) }.at("http", from);
+        let who = crate::auth::Principal { scope: crate::auth::Scope::everything(), ..crate::auth::Principal::of(crate::auth::Role::None) }.at("http", from);
         req.extensions_mut().insert(who.role);
         req.extensions_mut().insert(who.clone()); // (`ddl`'s asker, as for any sign-in: whole, so `branch::pin` takes its renewal as no CLONE grant's)
         return match crate::panics::door(&app.lake.node, crate::auth::WHO.scope(who, next.run(req))).await {
@@ -1114,7 +1114,7 @@ async fn unstage(lake: &crate::store::Lake, dir: &str) {
 }
 
 /// Whom a request plans for: the principal its guard signed in (`guard`), or nobody when none did (it sees nothing).
-fn scope_of(who: Option<axum::Extension<crate::auth::Principal>>) -> crate::rights::Scope { who.map_or_else(crate::rights::Scope::nothing, |w| w.0.scope) }
+fn scope_of(who: Option<axum::Extension<crate::auth::Principal>>) -> crate::auth::Scope { who.map_or_else(crate::auth::Scope::nothing, |w| w.0.scope) }
 
 /// Who a request asks as: the principal it signed in, or nobody's (`Principal::of(Role::None)`, whose scope is nothing).
 fn signed_of(who: Option<axum::Extension<crate::auth::Principal>>) -> crate::auth::Principal { who.map_or_else(|| crate::auth::Principal::of(crate::auth::Role::None), |w| w.0) }
@@ -1324,7 +1324,7 @@ async fn apply(State(app): State<App>, uri: axum::http::Uri, role: axum::Extensi
         Some("capture") => Verb::Capture,
         _ => Verb::Apply,
     };
-    let who = crate::routines::Who::signed(who.0, role.0, crate::statement::owner(&app.lake, &app.auth, &headers));
+    let who = crate::statement::Who::signed(who.0, role.0, crate::statement::owner(&app.lake, &app.auth, &headers));
     Ok(Json(crate::apply::ask(&app, verb, ask, who).await?))
 }
 
@@ -1568,7 +1568,7 @@ impl<T: Into<anyhow::Error>> From<T> for E {
 }
 impl E {
     /// The words its caller is told (`codes::told`), so the audit log says what the client was told.
-    fn told(&self, scope: &crate::rights::Scope) -> String { crate::codes::told(&self.0, scope.shows_code()) }
+    fn told(&self, scope: &crate::auth::Scope) -> String { crate::codes::told(&self.0, scope.shows_code()) }
 }
 impl std::fmt::Display for E {
     // (as told a client not shown code: `ext::said`)

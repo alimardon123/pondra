@@ -35,8 +35,10 @@ MAP = os.path.join(ROOT, "tools", "layers.txt")
 BASELINE = os.path.join(ROOT, "tools", "layers-baseline.txt")
 ORDER = {"base": 0, "catalog": 1, "engine": 2, "extensions": 3, "hosts": 4}
 # What a door may call (§7): run and describe, write, follow, the listing, sign-in and its principal, answers and the answers
-# it holds for later reads, codes, the registry; and the base floor's shared words, and its own extension's modules.
-DOOR_CALLS = {"statement", "writer", "follow", "objects", "signin", "auth", "answer", "held", "codes", "registry"}
+# it holds for later reads, codes, the registry, and its listener's TLS (the wire's own); and the base floor's shared words,
+# and its own extension's modules. The types a door is handed come re-exported from these (`statement::App`, `Who` and
+# `Request`, `auth::Scope`: 13-10c), so a door that calls past them still shows.
+DOOR_CALLS = {"statement", "writer", "follow", "objects", "signin", "auth", "answer", "held", "codes", "registry", "tls"}
 
 
 def load_map():

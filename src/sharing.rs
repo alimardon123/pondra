@@ -12,7 +12,7 @@
 //! Delta's (`responseformat=delta`): never handed out as files that would show deleted rows.
 use crate::byte_range;
 use crate::read_delta::Log;
-use crate::app::App;
+use crate::statement::App;
 use crate::shares::{Share, Shared};
 use crate::sharing_client::endpoint;
 use axum::extract::{FromRequestParts, Path, Query, State};
@@ -178,7 +178,7 @@ async fn all_tables(State(app): State<App>, c: Caller, Path(share): Path<String>
 async fn log_of(app: &App, t: &Shared, version: Option<i64>) -> Result<(String, Arc<Log>), Fail> {
     let lake: &crate::store::Lake = &app.lake;
     // (a recipient is no one here: a share's tables are the lake's own, whose files its own store reads, no secret asked)
-    let reach = crate::ext::Asking { lake, scope: &crate::rights::Scope::nothing() };
+    let reach = crate::ext::Asking { lake, scope: &crate::auth::Scope::nothing() };
     let meta = lake.cat.meta(&crate::store::table_key(&t.table)).await.map_err(internal)?.ok_or_else(|| missing(format!("{}.{} is gone from the lake", t.schema, t.name)))?;
     let folder = format!("data/{}", meta.folder(&t.table));
     let root = format!("{}/{folder}", lake.url.trim_end_matches('/'));

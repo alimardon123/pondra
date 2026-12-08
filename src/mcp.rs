@@ -6,7 +6,7 @@
 //! A session: `initialize` gives the client an `Mcp-Session-Id`, and the tool calls that send it
 //! back share one session, so a `write` of `BEGIN` is a transaction the next calls are in, until
 //! `COMMIT`, `ROLLBACK`, or `DELETE /mcp` with the id (`txn.rs`, `temp.rs`).
-use crate::app::App;
+use crate::statement::App;
 use crate::store::{Lake, TableMeta};
 use anyhow::Result;
 use axum::body::Bytes;
@@ -282,7 +282,7 @@ async fn call(app: &App, who: &crate::auth::Principal, params: &Value) -> Result
 
 /// Each stored procedure is a tool too, its parameters the tool's (ADR-023): what a lake's owner
 /// wrote for a job becomes something an agent can do, with the agent's token's rights. Described as `scope` is shown them.
-async fn procedures(app: &App, scope: &crate::rights::Scope) -> Vec<Value> {
+async fn procedures(app: &App, scope: &crate::auth::Scope) -> Vec<Value> {
     let Ok(all) = crate::routines::listed(&app.lake).await else { return vec![] };
     // (what COMMENT ON PROCEDURE says of it; else its body's first line, if a comment, to a caller who may see its code:
     // a user with grants isn't shown a routine's body, so not its first line either)
@@ -342,7 +342,7 @@ fn sql_type(m: &TableMeta, column: &str, t: &str) -> String { m.col(column).map_
 
 /// The tables and views `scope` may read, here and in the attached lakes (`list_tables`): the catalog's one listing
 /// (`ddl::listed_for`), which keeps to what it may read, and of a table granted in part to the columns granted.
-async fn list(app: &App, scope: &crate::rights::Scope) -> Result<Value> {
+async fn list(app: &App, scope: &crate::auth::Scope) -> Result<Value> {
     let here = crate::ddl::lake_name(&app.lake);
     let (mut tables, mut schemas) = (vec![], std::collections::HashSet::new());
     for o in crate::ddl::listed_for(&app.lake, scope).await? {
@@ -422,9 +422,9 @@ async fn query_shown(app: &App, who: &crate::auth::Principal, sql: &str, shown: 
         // (a read-only tool: Postgres's read_only_sql_transaction; one the door refuses by name gets its own refusal)
         return Err(crate::statement::refused(sql).unwrap_or_else(|| crate::codes::coded("25006", "this changes data or a transaction: use the write tool")));
     }
-    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+    let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
     let how = crate::statement::How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
-    let who = crate::routines::Who::signed(who.clone(), who.role, false);
+    let who = crate::statement::Who::signed(who.clone(), who.role, false);
     // (its rows, kept nowhere: no results cache for a tool's answer, and none streamed; written as an agent reads them once
     // what it printed is known)
     let ran = async { crate::statement::whole(crate::statement::run(app, req, how, who, crate::answer::Takes::Rows).await?).await };
@@ -481,18 +481,18 @@ async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<Str
     if crate::temp::current().is_none() && crate::routines::split(sql).len() == 1 && crate::text::control(sql).is_some() {
         return Err(crate::codes::coded("0A000", "a transaction needs a session: send initialize and keep the Mcp-Session-Id it gives"));
     }
-    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+    let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
     let how = crate::statement::How { job: job.as_deref(), spread: None, after: None, stale: None, read: None, placed: false };
-    let who = crate::routines::Who::signed(who.clone(), who.role, false);
+    let who = crate::statement::Who::signed(who.clone(), who.role, false);
     crate::statement::whole(crate::statement::run(app, req, how, who, crate::answer::Takes::Rows).await?).await
 }
 
 /// A procedure's answer, as a tool's: its rows or outcome, and what it printed (`notices`). Its `CALL` is the tool's own
 /// Pondra SQL, so no session's language reads it (`statement::run_rows`).
 async fn called(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>) -> Result<String> {
-    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+    let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
     let how = crate::statement::How { job, spread: None, after: None, stale: None, read: None, placed: false };
-    let who = crate::routines::Who::signed(who.clone(), who.role, false);
+    let who = crate::statement::Who::signed(who.clone(), who.role, false);
     let (out, heard) = crate::routines::with_notices(crate::statement::run_rows(app, req, how, who)).await;
     answer(app, out, heard)
 }
