@@ -68,7 +68,7 @@ iceberg -> delta  9
 iceberg -> write_outside  1
 inbox -> backup  1
 inbox -> write  1
-jemalloc -> unsafe  3
+jemalloc -> unsafe  4
 joined -> store  1
 kafka -> sso  1
 kafka -> tls  3
@@ -99,7 +99,6 @@ manifest -> branch  4
 manifest -> crypto  1
 manifest -> sys  1
 memory_lake -> wasm32  10
-metrics -> jemalloc  1
 net -> wasm32  11
 node -> wasm32  1
 objects -> authored  2
@@ -130,8 +129,6 @@ objects -> views  5
 objects -> write  4
 once -> matches  1
 once -> pattern  1
-oom -> jemalloc  2
-oom -> unsafe  1
 oom -> wasm32  5
 optimize -> wasm32  1
 os -> unsafe  3
