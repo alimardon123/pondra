@@ -128,7 +128,7 @@ pg_json_sets -> measures  1
 protect -> apply  4
 python -> node  1
 python -> unsafe  1
-python -> wasm32  14
+python -> wasm32  13
 query -> matcher  1
 query -> pattern  1
 read_iceberg -> write_outside  1

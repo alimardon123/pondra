@@ -304,11 +304,23 @@ fn most_rows() -> u64 { crate::env::value::<u64>("PONDRA_MATCH_RUN_ROWS").max(1)
 fn most_held() -> u64 { crate::env::value::<u64>("PONDRA_MATCH_HELD_ROWS").max(1) }
 
 /// One run of a matches view (leader only, `views::emit_all`): steps of about `most_rows()` new rows each, back to back
-/// for `STEPS_FOR` while a step has more to do.
-pub async fn run(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::LakeLock>, view: &str, v: &View, m: &Matches) -> Result<()> {
+/// for `STEPS_FOR` while a step has more to do. `Ran` when its steps committed (whether they did is the producers' marks':
+/// a step that finds nothing new commits nothing and leaves them as they were), else `Nothing`.
+pub async fn run(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::LakeLock>, view: &str, v: &View, m: &Matches) -> Result<crate::runs::Did> {
+    let marks = || async move {
+        let mut marks = vec![];
+        for p in producers(view) {
+            marks.push(lake.cat.get::<u64>(&producer_key(&p)).await?);
+        }
+        anyhow::Ok(marks)
+    };
+    let before = marks().await?;
     let started = crate::clock::Instant::now(); // (a page's clock too: std's Instant has none there)
     while step(lake, _log, seq, lock, view, v, m).await? && started.elapsed() < STEPS_FOR {}
-    Ok(())
+    Ok(match marks().await? != before {
+        true => crate::runs::Did::Ran,
+        false => crate::runs::Did::Nothing,
+    })
 }
 
 /// One step of a run: the watermark's new span, cut to about `most_rows()` rows (`next_cut`), read at the snapshot; the keys it

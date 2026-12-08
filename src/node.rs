@@ -3060,7 +3060,7 @@ mod tests {
     async fn join_until(app: &crate::app::App, node: &crate::auth::Principal, sql: &str, want: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
-            crate::views::join_all(&app.lake, app.log.as_ref().unwrap()).await.unwrap();
+            crate::views::join_all(app).await.unwrap();
             let got = run_sql(app, node, sql).await.unwrap();
             if got == want {
                 return;
@@ -6344,6 +6344,66 @@ mod tests {
             assert_eq!(meta.to_columns(), columns(), "asked again: none added twice");
             assert_eq!(run_log_texts(&app, "SELECT kind FROM pondra.runs WHERE id = 'old-run'").await?, vec![None], "the old row stays, its new columns null");
             assert_eq!(run_log_texts(&app, "SELECT kind FROM pondra.runs WHERE routine = 'v'").await?, vec![Some("view.rerun".to_string())], "a run written now says its kind");
+            marks.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+    }
+
+    /// A job kind's run that found nothing to do has no row; one that committed says what it wrote, and one that failed its
+    /// error (`runs::ran`; asked, so each is written as it ends).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_run_is_a_row_only_when_it_did_something_or_failed() -> anyhow::Result<()> {
+        use crate::runs::{ran, Did, Started};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let how = || Started { by: Some("asked".into()), ..Started::of("view.rerun") };
+            let began = crate::log::now_ms();
+            ran(&app, how(), "idle", "rerun:idle", began, &Ok(Did::Nothing));
+            ran(&app, how(), "busy", "rerun:busy", began, &Ok(Did::Wrote(5)));
+            ran(&app, how(), "broken", "rerun:broken", began, &Err(anyhow::anyhow!("boom")));
+            let sql = "SELECT routine || ' ' || status || ' ' || job || ' ' || coalesce(notices, error) FROM pondra.runs WHERE kind = 'view.rerun' ORDER BY routine";
+            let want = vec![Some("broken failed rerun:broken boom".to_string()), Some("busy ok rerun:busy 5 rows written".to_string())];
+            let mut got = vec![];
+            for _ in 0..34 {
+                got = run_log_texts(&app, sql).await?;
+                if got == want {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            assert_eq!(got, want, "a run that found nothing to do has no row");
+            marks.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+    }
+
+    /// A job's ok runs that a commit started fold into one row (its notices say how many runs and rows), written when the
+    /// writers end here; its failed run is a row of its own at once (`runs::ran`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_jobs_ok_runs_fold_into_a_row_a_minute() -> anyhow::Result<()> {
+        use crate::runs::{ran, Did, Started};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let how = || Started { by: Some("commit 1".into()), ..Started::of("view.rerun") };
+            let began = crate::log::now_ms();
+            ran(&app, how(), "folded", "rerun:folded", began, &Ok(Did::Wrote(2)));
+            ran(&app, how(), "folded", "rerun:folded", began, &Ok(Did::Ran));
+            ran(&app, how(), "folded", "rerun:folded", began, &Ok(Did::Wrote(3)));
+            ran(&app, how(), "folded", "rerun:folded", began, &Err(anyhow::anyhow!("boom")));
+            crate::history::end_writers(&app.lake).await;
+            let sql = "SELECT status || ' ' || job || ' ' || coalesce(notices, error) FROM pondra.runs WHERE kind = 'view.rerun' AND routine = 'folded' ORDER BY status";
+            let want = vec![Some("failed rerun:folded boom".to_string()), Some("ok rerun:folded 3 runs, 5 rows written".to_string())];
+            let mut got = vec![];
+            for _ in 0..34 {
+                got = run_log_texts(&app, sql).await?;
+                if got == want {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            assert_eq!(got, want, "the minute's ok runs are one row");
             marks.abort();
             Ok::<(), anyhow::Error>(())
         })

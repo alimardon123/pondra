@@ -414,20 +414,21 @@ fn marks(p: &Planned, us: &[i64]) -> Result<Vec<ScalarValue>> {
 /// Leader: the groups of `view` (`{into}$open`) the watermark is now past, appended to `into`
 /// with the watermark as the producer's seq (`prev`: the last one), so each is kept once. A
 /// round whose watermark moved within the same bucket commits nothing.
-pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &Once) -> Result<()> {
+pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &Once) -> Result<crate::runs::Did> {
+    use crate::runs::Did;
     if v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{view}"))).await?.is_none() {
-        return Ok(()); // (a view made over rows has its groups only once its fill commits: kept before, they'd be empty, and never again)
+        return Ok(Did::Nothing); // (a view made over rows has its groups only once its fill commits: kept before, they'd be empty, and never again)
     }
-    let Some(wm) = crate::views::watermark(lake, &v.source, &o.time, o.lateness_secs, o.idle_secs).await? else { return Ok(()) };
+    let Some(wm) = crate::views::watermark(lake, &v.source, &o.time, o.lateness_secs, o.idle_secs).await? else { return Ok(Did::Nothing) };
     let producer = format!("emit:{view}");
     let done: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
     if wm <= done as i64 {
-        return Ok(());
+        return Ok(Did::Nothing);
     }
     let p = planned(lake, &v.source, o).await?;
     let [lo, hi] = <[ScalarValue; 2]>::try_from(marks(&p, &[done as i64, wm])?).map_err(|_| anyhow::anyhow!("two marks"))?;
     if hi.is_null() || (done > 0 && lo == hi) {
-        return Ok(());
+        return Ok(Did::Nothing);
     }
     let node = crate::auth::Principal::node().scope; // (the node's own work)
     let ctx = crate::query::session_for(lake, "", "", None, &node).await?;
@@ -436,7 +437,9 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
     ctx.register_table("__open", crate::query::named(&ctx, open, &meta, false)?)?;
     if let Some(h) = &o.hop {
         let rows = crate::engine::sql(&ctx, &windows(&meta, o, h, (done > 0).then_some(&lo), &hi)?).await?.collect().await?;
-        return crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, rows).await;
+        let n = rows.iter().map(RecordBatch::num_rows).sum::<usize>() as u64;
+        let ack = crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, rows).await?;
+        return Ok(Did::of(&ack, n));
     }
     use datafusion::prelude::{ident, lit};
     let g = ident(&o.column);
@@ -445,7 +448,9 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
         rows = rows.filter(g.clone().gt_eq(lit(lo)))?;
     }
     let rows = rows.sort(vec![g.sort(true, true)])?.collect().await?;
-    crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, rows).await
+    let n = rows.iter().map(RecordBatch::num_rows).sum::<usize>() as u64;
+    let ack = crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, rows).await?;
+    Ok(Did::of(&ack, n))
 }
 
 /// A sliding window's query (`Once::hop`) over its panes (`__open`): each window that starts on a pane is the panes it

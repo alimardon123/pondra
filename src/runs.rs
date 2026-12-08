@@ -7,6 +7,10 @@
 //!   (`pondra$runs`, hidden), so every node's calls are there, and outlive the nodes. A call's row
 //!   is written as it starts (`running`) and again as it ends, by a writer on each node that sends
 //!   them in batches: a call never waits for its log. Rows go after `PONDRA_RUNS_DAYS` (30).
+//! - **A job kind's run** (a view kept by key, a stream join, an emission, a streaming task's shard) is a row too, written as
+//!   it ends, when it committed something or failed (`ran`): its `kind` is the kind (`view.rerun`, `stream_task`, …), its job
+//!   its producer. Its ok runs that a commit started fold into one row per job per minute (`Fold`); a run that found nothing
+//!   to do writes none.
 //! - **Tasks**: `CREATE TASK nightly SCHEDULE 'cron 0 2 * * * UTC' AS CALL report(current_date -
 //!   1)`, or `SCHEDULE '5 minutes'`. The leader runs each tick once: it commits the tick it is
 //!   about to run (`jt/`), then runs it with the job `task:{name}:{tick}`, then marks it done. A
@@ -119,6 +123,65 @@ impl Started {
     }
 }
 
+/// What a job kind's run did (`ran`, `recorded`): `Nothing`, which found nothing to do and committed nothing (no row); `Ran`,
+/// which committed (its rows not counted); `Wrote(n)`, which committed n rows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Did {
+    Nothing,
+    Ran,
+    Wrote(u64),
+}
+
+impl Did {
+    /// What an append's ack says it did: `rows` rows, unless the lake refused them or another run committed first (Nothing).
+    pub(crate) fn of(ack: &crate::log::Ack, rows: u64) -> Did {
+        if ack.conflict || ack.duplicate || ack.gone || ack.refused { Did::Nothing } else { Did::Wrote(rows) }
+    }
+
+    fn rows(self) -> Option<u64> {
+        match self {
+            Did::Wrote(n) => Some(n),
+            _ => None,
+        }
+    }
+}
+
+/// The row of a job kind's run (a view's, a streaming task's shard's) that began at `began` (`now_ms`) and ended as `out`
+/// says: `ok` with what it did, or `failed` with its error; none for one that found nothing to do, so a kind looked at every
+/// 500 ms writes no row for a look with nothing in it. A failure is written as it ends; an ok run that a commit started folds
+/// into its job's row for the minute (`Fold`). `routine`: the object it ran for; `job`: its producer.
+pub(crate) fn ran(app: &App, how: Started, routine: &str, job: &str, began: u64, out: &Result<Did>) {
+    let foldable = how.by.as_deref().is_some_and(|by| by.starts_with("commit "));
+    let mut line = Line::new(app, routine, how.kind.to_string(), Some(job), "{}".into(), None, how);
+    (line.started, line.ended) = (began, Some(now_ms()));
+    match out {
+        Ok(Did::Nothing) => {}
+        Ok(did) => {
+            line.status = "ok";
+            match foldable {
+                true => send(app, (line, None, Some(*did))),
+                false => {
+                    line.notices = said(1, did.rows()).map(cut);
+                    log(app, line, None);
+                }
+            }
+        }
+        Err(e) => {
+            line.status = "failed";
+            line.error = Some(cut(format!("{e:#}")));
+            log(app, line, None);
+        }
+    }
+}
+
+/// A job kind's run (`ran`) as `run` ends, its row written as it ends; how it went stays its caller's.
+pub(crate) async fn recorded(app: &App, how: Started, routine: &str, job: &str, run: impl std::future::Future<Output = Result<Did>>) -> Result<()> {
+    let began = now_ms();
+    let out = run.await;
+    ran(app, how, routine, job, began, &out);
+    out.map(|_| ())
+}
+
 impl Line {
     /// A run's line as it starts (`running`), on this node: `id` given, or a new one.
     fn new(app: &App, routine: &str, caller: String, job: Option<&str>, args: String, id: Option<String>, how: Started) -> Line {
@@ -220,7 +283,9 @@ fn args_text(args: &RecordBatch) -> String {
     crate::answer::json_each(args).map(|rows| String::from_utf8_lossy(&rows.join(&b',')).into_owned()).unwrap_or_default()
 }
 
-type Sent = (Line, Option<tokio::sync::oneshot::Sender<()>>);
+/// A line for the writer, its `done` told when it is in the log, and (a job kind's ok run that a commit started) the run's
+/// `Did`, which folds it into its job's row for the minute (`Fold`).
+type Sent = (Line, Option<tokio::sync::oneshot::Sender<()>>, Option<Did>);
 
 /// What a lake keeps for its runs (invariant 301): its run log's writer, made on the first line, and its tasks as of the
 /// catalog's version they were read at (`tasks`).
@@ -240,6 +305,10 @@ impl crate::lake_state::LakeState for Kept {
 }
 
 fn log(app: &App, line: Line, done: Option<tokio::sync::oneshot::Sender<()>>) {
+    send(app, (line, done, None));
+}
+
+fn send(app: &App, sent: Sent) {
     if app.log.is_none() || !app.members.keeps_records() {
         return; // (a read-only node writes nothing; a joined page's node keeps the records)
     }
@@ -249,7 +318,89 @@ fn log(app: &App, line: Line, done: Option<tokio::sync::oneshot::Sender<()>>) {
         crate::history::keep(&app.lake, write(app.clone(), rx));
         tx
     });
-    let _ = tx.send((line, done));
+    let _ = tx.send(sent);
+}
+
+/// What the rows of job runs say (`ran`, `Fold`): one run's rows, or a fold's runs and rows (none for a run that wrote nothing).
+fn said(runs: u64, rows: Option<u64>) -> Option<String> {
+    match (runs, rows) {
+        (1, Some(n)) => Some(format!("{n} rows written")),
+        (1, None) => None,
+        (r, Some(n)) => Some(format!("{r} runs, {n} rows written")),
+        (r, None) => Some(format!("{r} runs")),
+    }
+}
+
+/// A job's ok runs that a commit started, of one UTC minute (of their `ended`): one row for them, written when the minute is
+/// over (`fold_due`), so a job's commits at commit rate are a row a minute. `line` is the first run's (its id, start and kind),
+/// `ended` the last run's; `last_by` the last run's `started_by`.
+struct Fold {
+    line: Line,
+    runs: u64,
+    rows: Option<u64>,
+    last_by: Option<String>,
+}
+
+impl Fold {
+    fn new(line: Line, did: Did) -> Fold {
+        Fold { runs: 1, rows: did.rows(), last_by: line.started_by.clone(), line }
+    }
+
+    fn add(&mut self, line: Line, did: Did) {
+        self.runs += 1;
+        self.rows = match (self.rows, did.rows()) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+        };
+        self.line.ended = self.line.ended.max(line.ended);
+        self.last_by = line.started_by;
+    }
+
+    /// The fold's row: `ok`, its notices, and (for more than one run) the commits it was over, `commits {first}..{last}`.
+    fn close(self) -> Line {
+        let Fold { mut line, runs, rows, last_by } = self;
+        if runs > 1 {
+            let number = |by: &str| by.trim_start_matches("commit ").to_string();
+            let first = line.started_by.as_deref().map(number).unwrap_or_default();
+            let last = last_by.as_deref().map(number).unwrap_or_else(|| first.clone());
+            line.started_by = Some(format!("commits {first}..{last}"));
+        }
+        line.notices = said(runs, rows).map(cut);
+        line
+    }
+}
+
+/// When a fold may close: the end of the minute its runs ended in, and a second more (a run just in is still counted).
+fn fold_due(fold: &Fold) -> u64 { (fold.line.ended.unwrap_or(0) / 60_000 + 1) * 60_000 + 1000 }
+
+/// The folds `now` has passed, closed (each once, removed from `folds`): their rows, to be written.
+fn close(folds: &mut HashMap<String, Fold>, now: u64) -> Vec<Line> {
+    let past: Vec<String> = folds.iter().filter(|(_, f)| fold_due(f) <= now).map(|(job, _)| job.clone()).collect();
+    past.iter().filter_map(|job| folds.remove(job)).map(Fold::close).collect()
+}
+
+/// Takes a line the writer was sent: an ok run a commit started joins its job's open fold (one of another minute closes first,
+/// into `lines`); any other line is a row of its own, as the writer has always taken them.
+fn take(folds: &mut HashMap<String, Fold>, lines: &mut Vec<Line>, dones: &mut Vec<Option<tokio::sync::oneshot::Sender<()>>>, (line, done, did): Sent) {
+    let Some(did) = did else {
+        lines.retain(|x: &Line| x.id != line.id);
+        lines.push(line);
+        dones.push(done);
+        return;
+    };
+    let minute = |l: &Line| l.ended.unwrap_or(0) / 60_000;
+    let key = line.job.clone().unwrap_or_default();
+    if folds.get(&key).is_some_and(|f| minute(&f.line) != minute(&line)) {
+        if let Some(f) = folds.remove(&key) {
+            lines.push(f.close());
+        }
+    }
+    match folds.get_mut(&key) {
+        Some(f) => f.add(line, did),
+        None => {
+            folds.insert(key, Fold::new(line, did));
+        }
+    }
 }
 
 /// This node's lines are in the log (`wait` looks again).
@@ -291,30 +442,62 @@ pub async fn wait(app: &App, id: &str, scope: &crate::rights::Scope) -> Result<(
 async fn write(app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<Sent>) {
     let producer = format!("runs-{}", new_id());
     let (mut seq, mut made) = (0, false);
-    while let Some((first, done)) = crate::history::next(&app.lake, &mut rx).await {
-        if !crate::history::ending(&app.lake) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let (mut lines, mut dones) = (vec![first], vec![done]);
-        while let Ok((l, done)) = rx.try_recv() {
-            lines.retain(|x: &Line| x.id != l.id);
-            lines.push(l);
-            dones.push(done);
-        }
-        seq += 1;
-        for attempt in 0.. {
-            match append(&app, &producer, seq, &lines, &mut made).await {
-                Ok(()) => {
-                    dones.into_iter().flatten().for_each(|d| { let _ = d.send(()); });
-                    WRITTEN.notify_waiters();
-                    break;
+    let mut folds: HashMap<String, Fold> = HashMap::new(); // (each job's ok runs of the minute they ended in: `take`)
+    loop {
+        // (the next line, or the time an open fold may close: no timer when none is open)
+        let woke = match folds.values().map(fold_due).min() {
+            None => crate::history::next(&app.lake, &mut rx).await.map(Some),
+            Some(at) => tokio::select! {
+                got = crate::history::next(&app.lake, &mut rx) => got.map(Some),
+                _ = tokio::time::sleep(Duration::from_millis(at.saturating_sub(now_ms()))) => Some(None),
+            },
+        };
+        let Some(woke) = woke else {
+            // (the node is stopping, and every line sent before is taken: the open folds are written, then the writer ends)
+            if !app.lake.cat.closed() {
+                let lines = close(&mut folds, u64::MAX);
+                if !lines.is_empty() {
+                    flush(&app, &producer, &mut seq, &mut made, &lines, vec![]).await;
                 }
-                Err(e) if attempt >= 30 => {
-                    eprintln!("the run log lost {} rows: {e:#}", lines.len());
-                    break;
-                }
-                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
             }
+            return;
+        };
+        let (mut lines, mut dones) = (vec![], vec![]);
+        if let Some(first) = woke {
+            if !crate::history::ending(&app.lake) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            take(&mut folds, &mut lines, &mut dones, first);
+            while let Ok(sent) = rx.try_recv() {
+                take(&mut folds, &mut lines, &mut dones, sent);
+            }
+        }
+        if app.lake.cat.closed() {
+            folds.clear(); // (a node its own stop closed writes nothing more: its open folds' runs go with it, as a killed node's do)
+        } else {
+            lines.extend(close(&mut folds, now_ms())); // (closed folds ride this pass's batch; a pass with only folded lines writes nothing)
+        }
+        if !lines.is_empty() {
+            flush(&app, &producer, &mut seq, &mut made, &lines, dones).await;
+        }
+    }
+}
+
+/// Appends `lines` as the writer's next batch, retried as it was (its seq), and tells the `dones` once they are in.
+async fn flush(app: &App, producer: &str, seq: &mut u64, made: &mut bool, lines: &[Line], dones: Vec<Option<tokio::sync::oneshot::Sender<()>>>) {
+    *seq += 1;
+    for attempt in 0.. {
+        match append(app, producer, *seq, lines, made).await {
+            Ok(()) => {
+                dones.into_iter().flatten().for_each(|d| { let _ = d.send(()); });
+                WRITTEN.notify_waiters();
+                break;
+            }
+            Err(e) if attempt >= 30 => {
+                eprintln!("the run log lost {} rows: {e:#}", lines.len());
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
         }
     }
 }
@@ -1430,6 +1613,32 @@ pub fn no_runs() -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fold_of_a_minute_closes_once_past_it() {
+        let run = |at: u64, by: &str| Line {
+            id: new_id(), routine: "v".into(), caller: "view.rerun".into(), node: "n".into(), job: Some("rerun:v".into()), args: "{}".into(),
+            started: at, ended: Some(at + 5), status: "ok", notices: None, error: None, kind: Some("view.rerun".into()),
+            started_by: Some(by.into()), attempt: None, parent: None,
+        };
+        let (mut folds, mut lines, mut dones) = (HashMap::new(), vec![], vec![]);
+        let base = 120_000; // (the minute from 120 s to 180 s)
+        for (at, by, did) in [(base, "commit 1", Did::Wrote(2)), (base + 100, "commit 2", Did::Ran), (base + 200, "commit 3", Did::Wrote(3))] {
+            take(&mut folds, &mut lines, &mut dones, (run(at, by), None, Some(did)));
+        }
+        assert!(lines.is_empty() && folds.len() == 1, "ok runs of a commit wait in their fold");
+        assert!(close(&mut folds, 180_999).is_empty(), "the minute is not over until a second after it");
+        let closed = close(&mut folds, 181_000);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].notices.as_deref(), Some("3 runs, 5 rows written"));
+        assert_eq!(closed[0].started_by.as_deref(), Some("commits 1..3"));
+        assert!(close(&mut folds, u64::MAX).is_empty(), "closed once");
+        let mut out = vec![];
+        take(&mut folds, &mut out, &mut dones, (run(base, "commit 1"), None, Some(Did::Ran)));
+        take(&mut folds, &mut out, &mut dones, (run(base + 60_000, "commit 9"), None, Some(Did::Wrote(1))));
+        assert_eq!(out.len(), 1, "a run of another minute closes the open fold first");
+        assert_eq!(out[0].notices.as_deref(), None, "a fold of one run that wrote nothing says nothing");
+    }
 
     #[test]
     fn pipeline_heads_are_refused_by_name() {

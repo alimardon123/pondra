@@ -629,7 +629,7 @@ impl App {
         if crate::jobs::gated(&self.lake) {
             return Ok(()); // (a backup's views and tasks follow nothing: ADR-070)
         }
-        crate::tasks::run_all(&self.lake, &*self.members, self.log()?).await?;
+        crate::tasks::run_all(self).await?;
         self.keep_views().await
     }
 
@@ -638,7 +638,7 @@ impl App {
         match &self.seq {
             Some(seq) => {
                 crate::views::fill_all(self).await?; // (the leader: views filled from the rows already there)
-                crate::views::join_all(&self.lake, self.log.as_ref().ok_or_else(|| anyhow::anyhow!("read-only node"))?).await?; // (and stream joins)
+                crate::views::join_all(self).await?; // (and stream joins)
                 crate::rerun::run_all(self, seq).await // (and views kept by key: each in a task of its own)
             }
             None => Ok(()),
@@ -681,11 +681,11 @@ impl App {
 /// (`App::tier_all`). A wake starts the due ones in this order.
 pub(crate) static KINDS: &[crate::jobs::Kind] = &[
     crate::jobs::Kind { name: "streaming tasks", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", extension: "engine", backups: false, vital: false,
-        run: |a| Box::pin(async move { crate::tasks::run_all(&a.lake, &*a.members, a.log()?).await }) },
+        run: |a| Box::pin(async move { crate::tasks::run_all(&a).await }) },
     crate::jobs::Kind { name: "filling views", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false,
         run: |a| Box::pin(async move { crate::views::fill_all(&a).await }) },
     crate::jobs::Kind { name: "stream joins", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false,
-        run: |a| Box::pin(async move { crate::views::join_all(&a.lake, a.log.as_ref().ok_or_else(|| anyhow::anyhow!("read-only node"))?).await }) },
+        run: |a| Box::pin(async move { crate::views::join_all(&a).await }) },
     crate::jobs::Kind { name: "views kept by key", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false,
         run: |a| Box::pin(async move { match &a.seq { Some(seq) => crate::rerun::run_all(&a, seq).await, None => Ok(()) } }) },
     crate::jobs::Kind { name: crate::runs::TICKS, wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false,
