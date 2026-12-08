@@ -37,7 +37,7 @@ pub struct App {
     pub auth: Arc<crate::auth::Auth>,
     pub tables: Arc<tokio::sync::Mutex<crate::tier::Tables>>, // what this node knows of each table: for the leader's tiering rounds and /metrics (`tier::refresh`)
     pub log_pass: Arc<tokio::sync::Mutex<crate::tier::LogPass>>, // the log as far as the leader's last round read it (`tier::LogPass`)
-    pub merging: Arc<tokio::sync::Mutex<()>>, // held by a round's merges, run outside the lake's lock: one round's at a time (`tier_all`)
+    pub merging: Arc<tokio::sync::Mutex<()>>, // held by a compaction step's merges, run outside the lake's lock: one step's at a time (`App::compact_step`)
 }
 
 /// Recent query results. By default a result is reused only while what it was made from is as it was (`KeptBy`: the
@@ -414,7 +414,7 @@ impl App {
     pub async fn record_iceberg(&self, c: Vec<crate::iceberg::Commit>) -> anyhow::Result<Value> {
         let Some(seq) = &self.seq else { return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Iceberg(c)).await };
         let _guard = self.lock.lock().await;
-        let nodes = if self.members.nodes().is_empty() { vec![self.members.me().to_string()] } else { self.members.nodes() };
+        let nodes = self.workers();
         crate::iceberg::record(&self.lake, seq, c, &nodes, self.members.me(), self.retain_ms).await
     }
 
@@ -434,8 +434,8 @@ impl App {
         Ok((tables.len(), crate::tier::metric_lines(&tables, per_table)))
     }
 
-    /// Retention (`tier::expire_with`) over the round's briefs, every 10 s at most: plenty, and its deletes stay off the
-    /// path to fresh Delta versions. A round with nothing to tier runs it too, so the log an idle lake kept goes (its
+    /// Retention (`tier::expire_with`) over the briefs, every 10 s at most: plenty, and its deletes stay off the
+    /// path to fresh Delta versions. A step with nothing to merge runs it too, so the log an idle lake kept goes (its
     /// first read of a table with an old mark read every segment kept since: 15,400 records at 20,000 tables).
     async fn retain(&self) -> anyhow::Result<()> {
         let retention = self.lake.state::<Retention>()?;
@@ -449,11 +449,23 @@ impl App {
         crate::tier::expire_with(&self.lake, self.retain_ms, &briefs, Some(&mut *self.log_pass.lock().await)).await
     }
 
-    /// Tier the tables with at least `min_rows` rows in the log (0: all of them), publish them
-    /// for other engines, then expire what everything has consumed (leader).
-    pub async fn tier_all(&self, min_rows: u64) -> anyhow::Result<u64> {
+    /// What changed published for other engines (`delta::publish_all`), under the lake's lock its caller holds
+    /// (`iceberg::record`). A table whose publish fails is named by `publish_all`; it mustn't stop the step's other work
+    /// (storage would grow with no way out), so its error joins `failed` and the step carries on.
+    async fn publish(&self, failed: &mut Vec<String>) {
+        if let Err(e) = crate::delta::publish_all(&self.lake).await {
+            failed.push(format!("publish: {e:#}"));
+            self.lake.node.metrics.job_failed("publish");
+        }
+    }
+
+    /// The tier step (`tier_all`'s first): the tables with at least `min_rows` rows in the log (0: all of them) tiered,
+    /// the changed rows of those whose purge is due out of their files, and what changed published for other engines,
+    /// under one hold of the lake's lock. A backup tends its clones' pins instead (`backup::tend`). Returns the rows
+    /// tiered, and how long the tiering and purges took and then the publish, for `tier_all`'s slow line.
+    async fn tier_step(&self, min_rows: u64, failed: &mut Vec<String>) -> anyhow::Result<(u64, Duration, Duration)> {
         if crate::backup::frozen(&self.lake) {
-            return crate::backup::tend(&self.lake).await.map(|_| 0); // (its tables never change: only its clones' pins are kept)
+            return crate::backup::tend(&self.lake).await.map(|_| (0, Duration::ZERO, Duration::ZERO)); // (its tables never change: only its clones' pins are kept)
         }
         crate::tier::refresh(&self.lake, &self.tables).await?; // (what changed since the last round, before the lock: `tier::refresh`)
         let _guard = self.lock.lock().await;
@@ -466,20 +478,17 @@ impl App {
             let tables = self.tables.lock().await;
             self.log_pass.lock().await.waiting(&self.lake, &tables, hwm).await?
         };
-        let nodes = if self.members.nodes().is_empty() { vec![self.members.me().to_string()] } else { self.members.nodes() };
-        let (busy, untidy, changed) = {
+        let nodes = &self.workers();
+        let (busy, changed) = {
             let tables = self.tables.lock().await;
             // Up to 4 tables at once: on object storage each round is a few storage round trips, so
             // tables side by side finish in the time of one (memory stays bounded: ≤4M rows a job).
             let busy: Vec<String> = backlog.iter().filter(|(t, rows)| **rows >= min_rows && tables.contains_key(*t)).map(|(t, _)| t.clone()).collect();
-            // Tables with files to merge or seal, busy or not (bulk INSERTs don't go through the log), or history to let go.
-            let now = crate::log::now_ms();
-            let untidy = tables.iter().filter(|(t, b)| (b.untidy || b.past_until.is_some_and(|at| now > at)) && !busy.contains(*t)).map(|(t, _)| t.clone());
-            let untidy: Vec<String> = busy.iter().cloned().chain(untidy).collect();
             // (tables whose changed rows may wait in files: `tier::purge` says whether it's time. Those whose tombstones were
             // tiered since their last purge, or are this round; one whose purges settle (`tier::Brief::settles`), or whose
             // purged tombstones' files are past its retention while it has some (`kept_until`). Not every changed table every
             // round: an idle one's mark stays, `tier::expire`)
+            let now = crate::log::now_ms();
             let due = |t: &str, b: &crate::tier::Brief| {
                 let d = tables.get(&crate::sys::deleted(t));
                 busy.contains(&crate::sys::deleted(t))
@@ -488,51 +497,71 @@ impl App {
                     || b.kept_until.is_some_and(|at| now >= at) && d.is_some_and(|d| d.inline + d.sealed > 0)
             };
             let changed: Vec<String> = tables.iter().filter(|(t, b)| b.changed && due(t, b)).map(|(t, _)| t.clone()).collect();
-            (busy, untidy, changed)
+            (busy, changed)
         };
-        if untidy.is_empty() && changed.is_empty() {
-            self.retain().await?; // (on its own clock: what an idle lake's log and files hold goes too)
-            return Ok(0); // (the pressure check, most of the time: don't hold the lock for nothing)
+        if busy.is_empty() && changed.is_empty() {
+            return Ok((0, Duration::ZERO, Duration::ZERO)); // (the pressure check, most of the time: don't hold the lock for nothing)
         }
         // Each table's work is its own: one that fails (rows its files can't hold, say) is named
-        // once the round is done, and stops no other table's.
-        let (nodes, mut failed) = (&nodes, vec![]);
+        // once the step is done, and stops no other table's.
         let per_table: Vec<_> = busy.iter().map(|t| async move { (t, self.tier_one(t, hwm, nodes).await) }).collect();
-        let rows: u64 = each(per_table, &mut failed).await.iter().sum();
+        let rows: u64 = each(per_table, failed).await.iter().sum();
         // Changed rows out of the files (published tables: before they are published).
         let purge: Vec<_> = changed.iter().map(|t| async move { (t, crate::tier::purge(&self.lake, t, nodes, self.members.me(), self.retain_ms, false).await) }).collect();
-        each(purge, &mut failed).await;
+        each(purge, failed).await;
         let tiered = start.elapsed();
-        // A table whose publish fails is named by `publish_all`; it mustn't stop the merges and the
-        // retention below (storage would grow with no way out), so its error joins `failed` and the
-        // round carries on.
-        if let Err(e) = crate::delta::publish_all(&self.lake).await { // what other engines read, as soon as it's tiered
-            failed.push(format!("publish: {e:#}"));
-            self.lake.node.metrics.job_failed("publish");
+        self.publish(failed).await; // what other engines read, as soon as it's tiered
+        Ok((rows, tiered, start.elapsed() - tiered))
+    }
+
+    /// The compaction step (`tier_all`'s second): the tables whose briefs, brought up to date (`tier::refresh`: a tier
+    /// step's folds too), ask for merges, sealing, or their history let go, each merged outside the lake's lock, which
+    /// it takes only to swap its files in (`tier::maintain`, R1b), so a commit never waits for a big compaction. One
+    /// step's at a time (`merging`): a step waits for another's to finish, then finds the tables as that one left them.
+    /// What they changed is published once done, under the lock; then retention (`retain`, on its own clock). Never on
+    /// a backup. Returns how long the merges took (their publish included) and how long the retention took.
+    async fn compact_step(&self, failed: &mut Vec<String>) -> anyhow::Result<(Duration, Duration)> {
+        if crate::backup::frozen(&self.lake) {
+            return Ok((Duration::ZERO, Duration::ZERO)); // (its tables never change: the tier step tends its clones' pins)
         }
-        let first_publish = start.elapsed();
-        // Then merges and compactions, outside the lake's lock: each takes it only to swap its files in (`tier::maintain`,
-        // R1b), so a commit never waits for a big compaction. One round's at a time: a round waits for another's to finish
-        // (its own lock let go), then finds the tables as that one left them. Published too, once done, under the lock.
-        drop((_tiering, _guard));
+        crate::tier::refresh(&self.lake, &self.tables).await?; // (what changed since: a tier step's folds too)
+        let untidy: Vec<String> = {
+            // Tables with files to merge or seal (bulk INSERTs don't go through the log), or history to let go.
+            let now = crate::log::now_ms();
+            self.tables.lock().await.iter().filter(|(_, b)| b.untidy || b.past_until.is_some_and(|at| now > at)).map(|(t, _)| t.clone()).collect()
+        };
+        let start = crate::clock::Instant::now();
+        if untidy.is_empty() {
+            let _guard = self.lock.lock().await;
+            self.retain().await?; // (on its own clock: what an idle lake's log and files hold goes too)
+            return Ok((Duration::ZERO, start.elapsed()));
+        }
+        let nodes = &self.workers();
         let merged = {
             let _merging = self.merging.lock().await;
             let maintain: Vec<_> = untidy.iter().map(|t| async move { (t, crate::tier::maintain(&self.lake, t, nodes, self.members.me(), false, Some(&self.lock)).await) }).collect();
-            each(maintain, &mut failed).await.contains(&true)
+            each(maintain, failed).await.contains(&true)
         };
         let _guard = self.lock.lock().await;
         if merged {
-            if let Err(e) = crate::delta::publish_all(&self.lake).await {
-                failed.push(format!("publish: {e:#}"));
-                self.lake.node.metrics.job_failed("publish");
-            }
+            self.publish(failed).await;
         }
-        let published = start.elapsed();
+        let merges = start.elapsed();
         self.retain().await?;
-        if start.elapsed() >= Duration::from_secs(5) {
+        Ok((merges, start.elapsed() - merges))
+    }
+
+    /// Tier the tables with at least `min_rows` rows in the log (0: all of them), publish them
+    /// for other engines, then merge and expire what everything has consumed (leader): the tier step, then the
+    /// compaction step (`tier_step`, `compact_step`). A tier step that fails outright ends the round, as it always has.
+    pub async fn tier_all(&self, min_rows: u64) -> anyhow::Result<u64> {
+        let mut failed = vec![];
+        let (rows, tiered, publish) = self.tier_step(min_rows, &mut failed).await?;
+        let (merges, expire) = self.compact_step(&mut failed).await?;
+        let total = tiered + publish + merges + expire;
+        if total >= Duration::from_secs(5) {
             // one line when it drags
-            let (publish, merges, expire) = (first_publish - tiered, published - first_publish, start.elapsed() - published);
-            eprintln!("slow tiering: {rows} rows in {:?} (tables {tiered:?}, publish {publish:?}, merges {merges:?}, expire {expire:?})", start.elapsed());
+            eprintln!("slow tiering: {rows} rows in {total:?} (tables {tiered:?}, publish {publish:?}, merges {merges:?}, expire {expire:?})");
         }
         anyhow::ensure!(failed.is_empty(), "{}", failed.join("; "));
         Ok(rows)
@@ -553,7 +582,7 @@ impl App {
             self.lake.cat.tidy(8, Duration::from_secs(60), false).await?;
         }
         let rows = self.tier_all(0).await?;
-        let (mut purged, mut skipped, nodes) = (vec![], vec![], if self.members.nodes().is_empty() { vec![self.members.me().to_string()] } else { self.members.nodes() });
+        let (mut purged, mut skipped, nodes) = (vec![], vec![], self.workers());
         {
             let _guard = self.lock.lock().await;
             for (k, m) in self.lake.cat.scan::<TableMeta>("t/", "t0").await? {
@@ -611,6 +640,11 @@ impl App {
             return Ok(0);
         }
         self.tier_all(0).await
+    }
+
+    /// The nodes a leader deals its tiering jobs out to (`tier::deal`): its members, or itself alone where it knows none.
+    fn workers(&self) -> Vec<String> {
+        if self.members.nodes().is_empty() { vec![self.members.me().to_string()] } else { self.members.nodes() }
     }
 
     /// One table's log up to `hwm`, a chunk at a time.
