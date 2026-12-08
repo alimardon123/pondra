@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 /// and files' indexes, per node.
 pub struct Groups {
     rows: Mutex<ByteLru<(String, usize), (RecordBatch, bool, bool)>>, // (rows, sorted by key, whole: else its key alone), each charged its rows' memory
-    found: Mutex<ByteLru<(String, usize, usize), RecordBatch>>,      // (by file, block and place: a key looked up again is one probe)
+    found: Mutex<ByteLru<(String, usize, usize), RecordBatch>>,      // (by file, block and first place: rows read around a key, `SLAB`)
     indexes: Mutex<HashMap<String, Arc<dyn BlockIndex>>>,
 }
 
@@ -541,7 +541,7 @@ async fn newest_in_files(lake: &Lake, meta: &TableMeta, keys: &[(&str, ScalarVal
 }
 
 /// A block a lookup keeps whole, decoded, at most (about): one bigger is kept as its key alone, and the row a lookup finds
-/// in it is read by its place (`BlockIndex::read_row`: Parquet reads the pages that hold it), so a lookup of a wide table
+/// in it is read by its place with the rows around it (`row_at`, `BlockIndex::read_rows`: Parquet reads the pages that hold them), so a lookup of a wide table
 /// doesn't decode a row group's every column (P1's spans: 135 MB row groups, 170 ms a lookup that missed) nor fill the
 /// cache with them.
 const WHOLE: u64 = 8 << 20;
@@ -617,19 +617,33 @@ async fn block(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, key:
     Ok((batch, sorted, whole))
 }
 
-/// Block `g`'s row at place `i` of a file whose block is too big to keep whole (`block`): read by its place, and kept.
+/// About the bytes of a big block's rows `row_at` reads around the one it looks for, decoded: read at once and kept, so a
+/// lookup of a key near another is a probe of what is kept. A row read alone kept only a key asked for again, and a
+/// compacted table's lookups of other keys read pages every time: 4x a lookup of it before its compaction, which kept its
+/// small blocks whole (G1, step 11's gate). Small beside `WHOLE`, so a lookup that misses decodes little.
+const SLAB: u64 = 256 << 10;
+
+/// Block `g`'s row at place `i` of a file whose block is too big to keep whole (`block`): read by its place with the rows
+/// around it (`SLAB`'s bytes, a whole number of them a block, so a place has one slab), which are kept.
 async fn row_at(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, i: usize) -> Result<RecordBatch> {
-    let id = (f.path.clone(), g, i);
-    if let Some(r) = lake.groups().found.lock().unwrap().get(&id) {
-        return Ok(r.clone());
-    }
-    let row = index.read_row(&stored(lake, f)?, g, i).await?;
-    // (in buffers of its own: a row decoded from its pages holds theirs, a MB a column of P1's spans)
-    let row = datafusion::arrow::compute::take_record_batch(&row, &datafusion::arrow::array::UInt32Array::from_iter_values(0..row.num_rows().min(1) as u32))?;
-    let bytes = row.get_array_memory_size();
-    let left = lake.groups().found.lock().unwrap().put(id, row.clone(), bytes);
-    drop(left); // (let go of outside the lock)
-    Ok(row)
+    let n = index.rows(g).zip(index.decoded(g)).map_or(1, |(rows, bytes)| (SLAB * rows as u64 / bytes.max(1)).clamp(1, rows.max(1) as u64) as usize);
+    let from = i - i % n;
+    let id = (f.path.clone(), g, from);
+    let kept = lake.groups().found.lock().unwrap().get(&id).cloned();
+    let slab = match kept {
+        Some(slab) => slab,
+        None => {
+            let read = index.read_rows(&stored(lake, f)?, g, from, n).await?;
+            // (in buffers of its own: rows decoded from their pages hold theirs, a MB a column of P1's spans)
+            let slab = datafusion::arrow::compute::take_record_batch(&read, &datafusion::arrow::array::UInt32Array::from_iter_values(0..read.num_rows() as u32))?;
+            let bytes = slab.get_array_memory_size();
+            let left = lake.groups().found.lock().unwrap().put(id, slab.clone(), bytes);
+            drop(left); // (let go of outside the lock)
+            slab
+        }
+    };
+    anyhow::ensure!(i - from < slab.num_rows(), "{}: block {g} has no row {i}", f.path);
+    Ok(slab.slice(i - from, 1))
 }
 
 /// A file where it is, read through the store DataFusion uses for it.
@@ -719,10 +733,12 @@ mod tests {
             let (kept, sorted, kept_whole) = lake.groups().rows.lock().unwrap().get(&(f.path.clone(), 0)).cloned().expect("its block kept");
             assert!(sorted && kept_whole == whole, "{}: whole {kept_whole}", f.path);
             assert_eq!(kept.num_columns(), if whole { 2 } else { 1 }, "{}: a big block's key alone is kept", f.path);
-            let found = lake.groups().found.lock().unwrap().get(&(f.path.clone(), 0, 37)).cloned();
-            assert_eq!(found.is_some(), !whole, "{}: a row read by its place is kept, a whole block's isn't", f.path);
-            if let Some(row) = found {
-                assert!(row.get_array_memory_size() < 64 << 10, "a kept row holds its own values, not its pages': {}", row.get_array_memory_size());
+            // (a big block's rows around one read by its place are kept: about SLAB's bytes, 52 of these 5 KB rows)
+            let found = lake.groups().found.lock().unwrap().get(&(f.path.clone(), 0, 0)).cloned();
+            assert_eq!(found.is_some(), !whole, "{}: rows read by their place are kept, a whole block's aren't", f.path);
+            if let Some(slab) = found {
+                assert_eq!(slab.num_rows(), 52, "the rows around 37, from the first: about SLAB's bytes");
+                assert!(slab.get_array_memory_size() < (SLAB as usize) + (64 << 10), "kept rows hold their own values, not their pages': {}", slab.get_array_memory_size());
             }
         }
         lake.cat.close().await?;

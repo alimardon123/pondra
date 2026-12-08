@@ -2,14 +2,17 @@
 //! it, so `engine::session` can register those functions in every session (a page's too).
 
 use crate::pg_json::json_of;
-use crate::text::function;
+use crate::pg_trace::{makes_json, JSON_MAKERS};
+use crate::text::{function, is_uuid, tokens, Tokens};
 use anyhow::Result;
 use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::sql::sqlparser::ast::{self, Statement, VisitorMut};
+use datafusion::sql::sqlparser::tokenizer::Token;
 use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::sync::LazyLock;
 
 pub(crate) fn quoted(labels: &[String]) -> String { labels.iter().map(|l| format!("'{}'", l.replace('\'', "''"))).collect::<Vec<_>>().join(", ") }
 
@@ -136,7 +139,7 @@ impl VisitorMut for Casts {
 
 /// The front's tree pass (`front::Trees`): JSON's set functions, uuid and json casts, `pg_typeof`, a lateral
 /// `generate_series` (and DuckDB's LATERAL without the word: `lateral::implicit`), array literals and an enum's casts as text (`rewrite`).
-pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "pg_casts.rewrite", order: 50, looks: &["text.names_a_type", "lateral.implicit"], run: tree } }
+pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "pg_casts.rewrite", order: 50, looks: &["pg_casts.names_a_type", "lateral.implicit"], run: tree } }
 
 fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> { Box::pin(rewrite(front, stmts)) }
 
@@ -318,6 +321,124 @@ fn cast_each(a: &[datafusion::arrow::array::ArrayRef], of: fn(&str) -> datafusio
     Ok(std::sync::Arc::new(out))
 }
 
+/// The front's pass for `names_a_type` (`passes.rs`): triggered by an array type's `[]`, a set function, a JSON maker, `||`,
+/// a string, `::`, a cast, and the enum functions.
+pub(crate) fn types_pass() -> crate::passes::Pass {
+    let mut words = vec!["generate_series", "range", "unnest", "enum_range", "enum_first", "enum_last", "pg_typeof", "cast", "try_cast", "safe_cast"];
+    for j in ["json", "jsonb"] {
+        for f in ["array_elements", "array_elements_text", "each", "each_text", "object_keys", "to_record", "to_recordset"] {
+            words.push(Box::leak(format!("{j}_{f}").into_boxed_str()));
+        }
+    }
+    words.extend(JSON_MAKERS.iter().copied());
+    crate::passes::Pass { name: "pg_casts.names_a_type", order: 80, words, marks: vec![&["[]"], &["||"], &["'"], &["::"]], run: crate::passes::Run::Wants(names_a_type) }
+}
+
+/// Could `sql` name a type of one's own, in a cast or one of the enum functions? (Only then is
+/// it parsed for one: the built-in types' names are left alone.) A cast to uuid, json or jsonb,
+/// an array type, a set function (which may read a column: `lateral::functions`), a JSON maker's
+/// call, a `||` that may meet a jsonb document, and a string compared with a column that reads it as jsonb (a document, or JSON
+/// written otherwise than jsonb writes it) are parsed too.
+pub fn names_a_type(sql: &str) -> bool {
+    // (an array type: a string cast to one reads as a Postgres array literal, `pg_text::array_literals`; one of a size,
+    // `FLOAT[3]`, and `VECTOR(3)`, which is one, where a string may be cast to it)
+    static SIZED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\[\s*\d+\s*\]|\bvector\s*\(").expect("a regex"));
+    if sql.contains("[]") || (sql.contains('\'') && SIZED.is_match(sql)) {
+        return true;
+    }
+    // (a set function: one in a FROM that reads a column is LATERAL's, `lateral::functions`; JSON's give a document's
+    // rows, `pg_json_sets::sets`)
+    static SET_FUNCTION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:generate_series|range|unnest|jsonb?_(?:array_elements(?:_text)?|each(?:_text)?|object_keys|to_record(?:set)?))\s*\(").expect("a regex")
+    });
+    if SET_FUNCTION.is_match(sql) || makes_json(sql) {
+        return true;
+    }
+    // (`||` merges two jsonb documents: a statement with one is read when it may name a table or JSON, since a
+    // `SELECT 'n' || 5` has no document in it and is text's)
+    static TABLE_OR_JSON: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:from|update|into)\b|json").expect("a regex"));
+    if sql.contains("||") && TABLE_OR_JSON.is_match(sql) {
+        return true;
+    }
+    // (a string compared with a column, `doc = '…'`, `'…' <> doc`, `doc IN ('…', …)`, `CASE doc WHEN '…'`, `doc IS DISTINCT FROM '…'`:
+    // a jsonb column reads it as jsonb's text (`pg_trace::rewrite`) when it is a document, or JSON jsonb writes otherwise than
+    // as written: `doc = '1e2'` finds 100, `doc = ' 100 '` too. A canonical scalar (`'100'`, `'"x"'`, `'true'`) compares as it is
+    // written, and a string that isn't JSON (`'x'`, `'alice'`) is not read at all, so a statement with only those is not parsed
+    // for it. A document written into a column isn't read: `VALUES (1, '{…}')` stays unparsed)
+    static COMPARED: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:=|<>|!=|\bdistinct\s+from|\bwhen)\s*'((?:[^']|'')*)'|'((?:[^']|'')*)'\s*(?:=|<>|!=)|\bin\s*\(((?:\s*'(?:[^']|'')*'\s*,?)*)\s*\)").expect("a regex")
+    });
+    static STRING: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"'((?:[^']|'')*)'").expect("a regex"));
+    let read_as_jsonb = |written: &str| {
+        let v = if written.contains("''") { std::borrow::Cow::Owned(written.replace("''", "'")) } else { std::borrow::Cow::Borrowed(written) };
+        v.trim_start().starts_with(['{', '[']) || crate::pg_json_make::jsonb_text_if(&v).is_some_and(|text| text != v.as_ref())
+    };
+    let compared = COMPARED.captures_iter(sql).any(|c| match c.get(3) {
+        Some(list) => STRING.captures_iter(list.as_str()).any(|s| read_as_jsonb(&s[1])),
+        None => c.get(1).or(c.get(2)).is_some_and(|s| read_as_jsonb(s.as_str())),
+    });
+    if compared {
+        return true;
+    }
+    static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?i)(?:::|\bas)\s*"?([a-z_][a-z0-9_]*)"?\s*(?:[.]\s*"?([a-z_][a-z0-9_]*))?|\b(?:enum_(?:range|first|last)|pg_typeof)\s*\(|'(\{?[0-9a-fA-F]{8}-?(?:[0-9a-fA-F]{4}-?){3}[0-9a-fA-F]{12}\}?)'"#).expect("a regex"));
+    const BUILT_IN: &[&str] = &["int", "integer", "bigint", "smallint", "tinyint", "int2", "int4", "int8", "hugeint", "ubigint", "uinteger", "usmallint", "utinyint", "float", "float4",
+        "float8", "real", "double", "decimal", "numeric", "dec", "text", "varchar", "char", "character", "string", "bpchar", "bool", "boolean", "date", "time", "timestamp", "timestamptz",
+        "datetime", "interval", "json", "jsonb", "uuid", "bytea", "blob", "binary", "varbinary", "bytes", "regclass", "regtype", "regproc", "regnamespace", "oid", "name", "variant", "bit"];
+    // (a name after AS is a type only in a cast's parentheses: `SELECT x AS mood` names a column, `CAST(x AS mood)` a type)
+    // (and only a text with a cast's call is tokenized to tell, once for all its AS: most have none)
+    static CAST_CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:try_|safe_)?cast\s*\(").expect("a regex"));
+    let calls = std::cell::OnceCell::new();
+    let mut casts: Option<CastAses> = None;
+    let mut a_type = |c: &regex::Captures| c.get(0).is_some_and(|m| m.as_str().starts_with("::") || (*calls.get_or_init(|| CAST_CALL.is_match(sql)) && casts.get_or_insert_with(|| CastAses::of(sql)).as_at(m.start())));
+    NAMED.captures_iter(sql).any(|c| match (c.get(1), c.get(2)) {
+        _ if c.get(3).is_some() => c.get(3).is_some_and(|s| !is_uuid(s.as_str())), // (`'A0EE…'`: read as a uuid where one is compared with it or written into one)
+        (None, _) => true, // (enum_range(…), pg_typeof(…))
+        (Some(_), Some(_)) => a_type(&c),
+        // (a built-in type's name is looked at first: `CAST(x AS VARCHAR)` asks nothing more; uuid, json and jsonb are written as text)
+        (Some(n), None) => (["uuid", "json", "jsonb"].iter().any(|t| n.as_str().eq_ignore_ascii_case(t)) || !BUILT_IN.contains(&n.as_str().to_lowercase().as_str())) && a_type(&c),
+    })
+}
+
+/// Whether each `AS` of a text, asked in the order they come, is a cast's (`CAST(x AS t)`, `TRY_CAST`, `SAFE_CAST`): the
+/// innermost parenthesis open there follows one of those words. Not an alias's, a CREATE's or a WITH query's. The tokens are
+/// walked once for all of them: walked from the start for each, a `pondra.find` over 1,000 tables (a VALUES of nine casts a
+/// row, past `parsed::LONGEST` so tokenized for each too) took minutes. When the tokenizer refuses the text, yes, so the
+/// parser is the one to say.
+struct CastAses {
+    tokens: Option<std::sync::Arc<Tokens>>,
+    next: usize,     // (the first token not walked yet)
+    open: Vec<bool>, // (each open parenthesis: a cast's?)
+    after_cast: bool, // (the last token walked, whitespace aside, is the word cast, try_cast or safe_cast)
+}
+
+impl CastAses {
+    fn of(sql: &str) -> CastAses {
+        CastAses { tokens: tokens(sql), next: 0, open: vec![], after_cast: false }
+    }
+
+    /// Whether the `AS` at byte `at` is a cast's: `at` comes after every place asked before.
+    fn as_at(&mut self, at: usize) -> bool {
+        let Some(t) = &self.tokens else { return true };
+        while self.next < t.toks.len() && t.start[self.next] < at {
+            match &t.toks[self.next] {
+                Token::Whitespace(_) => {}
+                Token::LParen => {
+                    self.open.push(self.after_cast);
+                    self.after_cast = false;
+                }
+                Token::RParen => {
+                    self.open.pop();
+                    self.after_cast = false;
+                }
+                Token::Word(w) => self.after_cast = w.quote_style.is_none() && ["cast", "try_cast", "safe_cast"].iter().any(|k| w.value.eq_ignore_ascii_case(k)),
+                _ => self.after_cast = false,
+            }
+            self.next += 1;
+        }
+        self.open.last().copied().unwrap_or(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +464,66 @@ mod tests {
             assert_eq!(uuid_spelled(s), uuid_of(s).ok(), "{s}");
         }
         assert_eq!(uuid_spelled("A0EEBC999C0B4EF8BB6D6BB9BD380A11").as_deref(), Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"));
+    }
+
+    #[test]
+    fn a_concatenation_is_parsed_only_when_it_may_meet_a_document() {
+        for sql in ["SELECT 'n' || 5", "SELECT 'a' || 'b' || 'c'", "SELECT name || 'x'"] {
+            assert!(!names_a_type(sql), "{sql}");
+        }
+        for sql in ["SELECT 'n' || name FROM t", "UPDATE t SET doc = doc || '{}'", "INSERT INTO t SELECT 'a' || 'b'", "SELECT '{}' || '{}'::jsonb", "SELECT to_jsonb(1) || '{}'"] {
+            assert!(names_a_type(sql), "{sql}");
+        }
+        assert!(names_a_type("SELECT json_agg(x) FROM t") && names_a_type("SELECT * FROM generate_series(1, t.n)") && names_a_type("SELECT * FROM jsonb_each(t.doc)") && names_a_type("SELECT '{a}'::text[]"));
+        assert!(names_a_type("SELECT '[1,2,3]'::vector(3)") && names_a_type("SELECT CAST('{1,2}' AS FLOAT[2])"), "a string cast to a VECTOR or a sized array");
+        assert!(!names_a_type("CREATE TABLE t (v VECTOR(3), f FLOAT[2])"), "no string to cast");
+    }
+
+    #[test]
+    fn a_name_after_as_is_a_type_only_in_a_cast() {
+        // (a column's or a table's alias, a CREATE's AS and a WITH query's name send no statement through the parser)
+        for sql in ["SELECT 77 AS k", "SELECT g AS mood, count(*) AS n FROM t AS a GROUP BY g", "SELECT x AS uuid FROM t", "CREATE TABLE c AS SELECT 1",
+            "WITH q AS MATERIALIZED (SELECT 1) SELECT * FROM q", "SELECT CAST(x AS INT) AS mood FROM t", "SELECT f(x) AS mood FROM t", "SELECT 'cast(x as mood)' AS a"] {
+            assert!(!names_a_type(sql), "{sql}");
+        }
+        for sql in ["SELECT CAST(x AS mood) FROM t", "SELECT try_cast(x AS mood)", "SELECT SAFE_CAST(x AS s.mood)", "SELECT CAST((x) AS mood)", "SELECT CAST(f(x, y) AS mood) AS m",
+            "SELECT upper(CAST(CAST(x AS mood) AS TEXT))", "SELECT x::mood AS m", "SELECT CAST(x AS uuid) AS id", "SELECT CAST(x AS jsonb)"] {
+            assert!(names_a_type(sql), "{sql}");
+        }
+        assert!(names_a_type("SELECT CAST(x AS mood), 'open"), "the tokenizer refuses an unclosed string: the parser is the one to say");
+        assert!(names_a_type("SELECT CAST(a AS INT) AS m1, f(CAST(b AS s.mood)) AS m2"), "the second cast, after an alias");
+        assert!(!names_a_type("SELECT CAST(CAST(a AS INT) AS TEXT) AS mood, (b) AS m, CAST((c) AS VARCHAR) AS t"));
+        // (a long text with an AS in each of thousands of items, as `pondra.find`'s rows are: its tokens walked once, not once an AS)
+        let items: Vec<String> = (0..6000).map(|i| format!("CAST(f(a, '{i}') AS VARCHAR) AS c{i}")).collect();
+        let long = format!("SELECT {} FROM t", items.join(", "));
+        assert!(long.len() > crate::parsed::LONGEST);
+        let started = std::time::Instant::now();
+        assert!(!names_a_type(&long), "built-in types and aliases only");
+        assert!(names_a_type(&format!("{long} WHERE CAST(x AS mood) = 'happy'")), "and a type of one's own at its end");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_document_compared_with_a_column_is_parsed_and_one_written_into_a_column_is_not() {
+        for sql in [r#"SELECT 1 FROM t WHERE doc = '{ "a" : 1 }'"#, r#"DELETE FROM t WHERE doc <> '[1]'"#, r#"SELECT 1 FROM t WHERE doc IN ('{"a":1}', 'x')"#,
+            r#"SELECT 1 FROM t WHERE '{"a": 1}' = doc"#, r#"SELECT 1 FROM t WHERE doc IS DISTINCT FROM '{}'"#] {
+            assert!(names_a_type(sql), "{sql}");
+        }
+        for sql in [r#"INSERT INTO t VALUES (1, '{"a": 1}')"#, r#"INSERT INTO t (id, doc) VALUES (1, '[1, 2]'), (2, '{}')"#, "SELECT 1 FROM t WHERE name = 'x'"] {
+            assert!(!names_a_type(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_string_compared_with_a_column_is_parsed_when_jsonb_reads_it_otherwise_than_as_written() {
+        for sql in ["SELECT 1 FROM t WHERE doc = '1e2'", "SELECT 1 FROM t WHERE '1e2' = doc", "SELECT 1 FROM t WHERE doc IN ('x', ' 100 ')",
+            "SELECT CASE doc WHEN '1e2' THEN 1 END FROM t", "SELECT 1 FROM t WHERE doc IS DISTINCT FROM ' 1'"] {
+            assert!(names_a_type(sql), "{sql}");
+        }
+        // (a canonical scalar compares as written, and a string that isn't JSON is not read)
+        for sql in ["SELECT 1 FROM t WHERE doc = 'x'", "SELECT 1 FROM t WHERE doc = '100'", r#"SELECT 1 FROM t WHERE doc = '"x"'"#,
+            "SELECT 1 FROM t WHERE name = 'it''s'", "INSERT INTO t VALUES (1, '1e2')"] {
+            assert!(!names_a_type(sql), "{sql}");
+        }
     }
 }

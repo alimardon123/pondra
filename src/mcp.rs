@@ -7,7 +7,6 @@
 //! back share one session, so a `write` of `BEGIN` is a transaction the next calls are in, until
 //! `COMMIT`, `ROLLBACK`, or `DELETE /mcp` with the id (`txn.rs`, `temp.rs`).
 use crate::statement::{App, Session};
-use crate::store::Lake;
 use anyhow::Result;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -15,7 +14,6 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use serde_json::{json, Value};
-use std::sync::Arc;
 
 /// MCP's route, `/mcp`, which every node's port serves (`statement::Routes`).
 pub static MCP: crate::registry::BuiltIn = crate::registry::BuiltIn {
@@ -64,7 +62,7 @@ pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::aut
         }
         "ping" => json!({}),
         "tools/list" => {
-            let all = [tools().as_array().cloned().unwrap_or_default(), crate::find::mcp_tools(), procedures(&app, &who.scope).await].concat();
+            let all = [tools().as_array().cloned().unwrap_or_default(), crate::statement::tools_listed(), procedures(&app, &who.scope).await].concat();
             json!({"tools": all})
         }
         "tools/call" => match crate::statement::in_session(session, call(&app, &who, params)).await {
@@ -246,20 +244,20 @@ async fn call(app: &App, who: &crate::auth::Principal, params: &Value) -> Result
         "write" => write(app, who, arg("sql"), params["arguments"]["job"].as_str()).await,
         "page" => page(app, arg("pages"), params["arguments"]["from"].as_u64().unwrap_or(0) as usize),
         "changes" => changes(app, who, arg("table"), params["arguments"]["after"].as_u64()).await,
-        "questions" => questions(app, who, params["arguments"]["object"].as_str()).await,
-        name if crate::find::is_tool(name) => match crate::find::mcp_sql(name, &params["arguments"]) {
-            // (`measures` answers the query it wrote beside its rows, for the agent to read and to run changed;
-            // `rows_behind` the call it ran)
-            Ok(sql) => query_shown(app, who, &sql, matches!(name, "measures" | "rows_behind")).await,
+        // (a tool another part of the node adds, `statement::Tools`: the catalog's, `find.rs`)
+        name if crate::statement::is_tool(name) => match crate::statement::ask_tool(app, &who.scope, name, &params["arguments"]).await {
+            // (a query, run as the query tool runs one; `shown`: the query in its answer too, as `measures` and `rows_behind` give it)
+            Ok(crate::statement::Asked::Query { sql, shown }) => query_shown(app, who, &sql, shown).await,
+            // (rows it read itself, answered as a query's rows are: the questions tool's)
+            Ok(crate::statement::Asked::Rows(rows)) => crate::answer::agent_answer(&[rows], &|b| crate::pages::keep(&app.lake, b), &[]),
             Err(e) => Err(e),
         },
         other => {
             let Some(name) = procedure(app, other).await else {
                 return Err(json!({"code": -32602, "message": format!("no tool {other}"), "data": {"sqlstate": "42883"}}));
             };
-            let given = params["arguments"].as_object().into_iter().flatten().map(|(k, v)| Ok(format!("{k} => {}", crate::routines::literal(v)?))).collect::<Result<Vec<_>>>();
-            match given {
-                Ok(given) => called(app, who, &format!("CALL {name}({})", given.join(", ")), None).await,
+            match crate::statement::call_sql(&name, &params["arguments"]) {
+                Ok(sql) => called(app, who, &sql, None).await,
                 Err(e) => Err(e),
             }
         }
@@ -284,11 +282,10 @@ async fn call(app: &App, who: &crate::auth::Principal, params: &Value) -> Result
 /// Each stored procedure is a tool too, its parameters the tool's (ADR-023): what a lake's owner
 /// wrote for a job becomes something an agent can do, with the agent's token's rights. Described as `scope` is shown them.
 async fn procedures(app: &App, scope: &crate::auth::Scope) -> Vec<Value> {
-    let Ok(all) = crate::routines::listed(&app.lake).await else { return vec![] };
+    let Ok(all) = crate::statement::procedures(app).await else { return vec![] };
     // (what COMMENT ON PROCEDURE says of it; else its body's first line, if a comment, to a caller who may see its code:
     // a user with grants isn't shown a routine's body, so not its first line either)
-    let notes: std::collections::HashMap<String, String> =
-        app.lake.cat.scan::<String>("cm/routine/", "cm/routine0").await.unwrap_or_default().into_iter().map(|(k, v)| (k["cm/routine/".len()..].to_string(), v)).collect();
+    let notes = crate::objects::comments(&app.lake, "routine").await.unwrap_or_default();
     let code = scope.shows_code();
     let kind = |t: Option<&str>| match t.unwrap_or_default().split('(').next().unwrap_or_default().to_uppercase().as_str() {
         "BIGINT" | "INT" | "INTEGER" | "SMALLINT" | "TINYINT" => "integer",
@@ -296,7 +293,7 @@ async fn procedures(app: &App, scope: &crate::auth::Scope) -> Vec<Value> {
         "BOOLEAN" | "BOOL" => "boolean",
         _ => "string",
     };
-    let mut out: Vec<Value> = all.iter().filter(|(_, r)| r.kind == crate::expander::Kind::Procedure).map(|(name, r)| {
+    let mut out: Vec<Value> = all.iter().map(|(name, r)| {
         let props: serde_json::Map<String, Value> = r.params.iter().map(|p| (p.name.clone(), json!({"type": kind(p.ty.as_deref()), "description": p.ty}))).collect();
         let required: Vec<&str> = r.params.iter().filter(|p| p.default.is_none()).map(|p| p.name.as_str()).collect();
         let first = || r.body.lines().map(str::trim).find(|l| !l.is_empty()).filter(|l| l.starts_with("--") || l.starts_with('#')).map(|l| l.trim_start_matches(['-', '#', ' ']).to_string());
@@ -312,29 +309,16 @@ async fn procedures(app: &App, scope: &crate::auth::Scope) -> Vec<Value> {
     out
 }
 
-/// The questions tool: the verified questions, all or one object's, read from their objects' entries (`find::questions`:
-/// no view planned, 12-02 audit M4), answered as a query's rows are.
-async fn questions(app: &App, who: &crate::auth::Principal, object: Option<&str>) -> Result<String> {
-    let rows = crate::find::questions(&app.lake, &who.scope, object).await?;
-    crate::answer::agent_answer(&[rows], &|b| crate::pages::keep(&app.lake, b), &[])
-}
-
 /// A procedure's name as a tool's (letters, digits, `_`, `-`; not one of the four).
 fn tool(name: &str) -> String {
     let t = name.replace('.', "__");
-    if ["list_tables", "query", "page", "write", "changes"].contains(&t.as_str()) || crate::find::is_tool(&t) { format!("call_{t}") } else { t }
+    if ["list_tables", "query", "page", "write", "changes"].contains(&t.as_str()) || crate::statement::is_tool(&t) { format!("call_{t}") } else { t }
 }
 
 /// The procedure a tool stands for.
 async fn procedure(app: &App, t: &str) -> Option<String> {
-    let all = crate::routines::listed(&app.lake).await.ok()?;
-    all.iter().find(|(n, r)| r.kind == crate::expander::Kind::Procedure && tool(n) == t).map(|(n, _)| n.clone())
-}
-
-/// This lake and the attached ones, with the prefix their tables go by.
-fn lakes(app: &App) -> Vec<(String, Arc<Lake>)> {
-    let attached = app.lake.attached.read().unwrap().iter().map(|(n, l)| (format!("{n}."), l.clone())).collect::<Vec<_>>();
-    [(String::new(), app.lake.clone())].into_iter().chain(attached).collect()
+    let all = crate::statement::procedures(app).await.ok()?;
+    all.into_iter().find(|(n, _)| tool(n) == t).map(|(n, _)| n)
 }
 
 /// The tables and views `scope` may read, here and in the attached lakes (`list_tables`): the catalog's one listing
@@ -424,7 +408,7 @@ async fn query_shown(app: &App, who: &crate::auth::Principal, sql: &str, shown: 
     // (its rows, kept nowhere: no results cache for a tool's answer, and none streamed; written as an agent reads them once
     // what it printed is known)
     let ran = async { crate::statement::whole(crate::statement::run(app, req, how, who, crate::answer::Takes::Rows).await?).await };
-    let (out, heard) = crate::routines::with_notices(crate::auth::reading(ran)).await; // (nothing it runs moves a sequence: a view's nextval neither)
+    let (out, heard) = crate::statement::with_notices(crate::auth::reading(ran)).await; // (nothing it runs moves a sequence: a view's nextval neither)
     let mut with = said(&heard); // (a cut answer's WARNING among them, `answer::cut_said`)
     if shown {
         with.insert(0, ("sql", json!(sql)));
@@ -464,7 +448,7 @@ fn done(mut v: Value, with: Vec<(&str, Value)>) -> Value {
 /// The write tool's SQL, run as POST /sql runs it (`run`): one statement or several, a
 /// transaction's BEGIN … COMMIT in its session, and `job`, so a retry is applied once.
 async fn write(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>) -> Result<String> {
-    let (out, heard) = crate::routines::with_notices(run(app, who, sql, job.map(String::from))).await;
+    let (out, heard) = crate::statement::with_notices(run(app, who, sql, job.map(String::from))).await;
     answer(app, out, heard)
 }
 
@@ -474,7 +458,7 @@ async fn write(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&
 async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<String>) -> Result<crate::answer::Whole> {
     // A transaction word alone, with no session, has nothing to hold it: refused by name. Several statements in one call
     // (BEGIN; …; COMMIT) run as one script, in a session of their own (`statement::run`), so they are a transaction.
-    if Session::current().is_none() && crate::routines::split(sql).len() == 1 && crate::text::control(sql).is_some() {
+    if Session::current().is_none() && crate::statement::lone_transaction(sql) {
         return Err(crate::codes::coded("0A000", "a transaction needs a session: send initialize and keep the Mcp-Session-Id it gives"));
     }
     let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
@@ -489,7 +473,7 @@ async fn called(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<
     let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
     let how = crate::statement::How { job, spread: None, after: None, stale: None, read: None, placed: false };
     let who = crate::statement::Who::signed(who.clone(), who.role, false);
-    let (out, heard) = crate::routines::with_notices(crate::statement::run_rows(app, req, how, who)).await;
+    let (out, heard) = crate::statement::with_notices(crate::statement::run_rows(app, req, how, who)).await;
     answer(app, out, heard)
 }
 
@@ -503,17 +487,9 @@ fn answer(app: &App, whole: Result<crate::answer::Whole>, heard: Vec<crate::answ
     }
 }
 
-/// Rows committed after `after`, about `ROWS` of them (`follow::some`), and the position to ask from next.
+/// Rows committed after `after`, about `ROWS` of them, and the position to ask from next: the follow reader's, of the table
+/// as the agent names it (`follow::some_named`: whether it may follow it, and an attached lake's sign-in, before anything is read).
 async fn changes(app: &App, who: &crate::auth::Principal, table: &str, after: Option<u64>) -> Result<String> {
-    let found = lakes(app).into_iter().rev().find_map(|(p, l)| Some((table.strip_prefix(p.as_str())?.to_string(), p, l)));
-    let (name, prefix, lake) = found.ok_or_else(|| crate::codes::coded("42P01", format!("no table {table}")))?;
-    crate::follow::may(Some(who), table)?; // (a user's: every column of the rows, as `/watch` and Kafka need, before anything is read)
-    if !prefix.is_empty() {
-        crate::signin::across(&app.lake, &lake, prefix.trim_end_matches('.'), &who.scope).await?; // (an attached lake that signs in on its own: its own sign-in, as queries use)
-    }
-    if lake.cat.meta(&crate::store::table_key(&name)).await?.is_none() {
-        return Err(crate::codes::coded("42P01", format!("no table {table}")));
-    }
-    let (got, at) = crate::follow::some(&lake, &name, after, crate::follow::Kind::Changes, ROWS).await?;
+    let (got, at) = crate::follow::some_named(app, who, table, after, crate::follow::Kind::Changes, ROWS).await?;
     crate::answer::agent_cut(&got, usize::MAX, &[("position", json!(at))]) // (all of them, no budget: `position` is past every one)
 }
