@@ -1,9 +1,7 @@
 //! HTTP API. Every node ingests (`/append`), answers SQL and streams changes (`/watch`); metadata
 //! writes (tables, views, tasks, bulk inserts, tiering) go to the leader (followers forward them).
 use crate::statement::App;
-use crate::log::Ack;
-use crate::query::{latest_sql, raw};
-use crate::tasks::Task;
+use crate::writer::Ack;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -75,21 +73,7 @@ pub fn router(app: App) -> Router {
 /// `DELETE /functions/<name>` takes it away; `GET /functions` lists them. The name is a plain word, as an extension's
 /// function's (`text::plain`).
 async fn create_function(State(app): State<App>, Path(name): Path<String>, body: Bytes) -> Result<Json<Value>, E> {
-    if let Some(says) = crate::kept::function_named(&name) {
-        return Err(E(crate::codes::coded("0A000", says))); // (a name kept free for 1.1, as SQL refuses it: `kept.rs`)
-    }
-    // (one word, as an extension's function: `s.caption(x)` is a dot call, `caption(s, x)`, so a dotted name would never be
-    // called; 12-06 audit L13)
-    if !crate::text::plain(&name) {
-        return Err(E(crate::codes::coded("42602", format!("{name}: a function's name is lower-case letters, digits and _"))));
-    }
-    let udf: crate::udf::Udf = serde_json::from_slice(&body).map_err(|e| E(anyhow::anyhow!("{e}: {{\"flight\": \"http://host:port\", \"args\": [\"Binary\"], \"returns\": \"Utf8\"}}")))?;
-    for t in udf.args.iter().chain([&udf.returns]) {
-        crate::answer::dtype(t)?;
-    }
-    app.lake.cat.commit(vec![(crate::udf::key(&name), serde_json::to_vec(&udf)?)], &[]).await?;
-    crate::udf::forget(&app.lake);
-    Ok(Json(j!({"function": name})))
+    Ok(Json(crate::udf::define(&app.lake, &name, &body).await?))
 }
 
 async fn drop_function(State(app): State<App>, Path(name): Path<String>) -> Result<Json<Value>, E> {
@@ -105,22 +89,12 @@ async fn drop_function(State(app): State<App>, Path(name): Path<String>) -> Resu
 /// (`files::keep`, ADR-035 §8).
 async fn put_file(State(app): State<App>, Path(path): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap, body: Bytes) -> Result<Response, E> {
     let if_match = headers.get("if-match").and_then(|v| v.to_str().ok());
-    Ok(filed(crate::files::put(&app.lake, &path, if_match, body, &file_changer(who)?).await?))
-}
-
-/// Whoever changes the lake's files here (`PUT`, `POST ?restore`, `DELETE`), if it may: a write to the lake where no
-/// table is named (`rights::Action::Write`), refused as every write is at every door, to a READ ONLY role and to one
-/// whose writes go to its branch (WRITES TO BRANCH), since the files are the main database's (12-05 audit H1). The
-/// page's door runs as the lake's owner (`page::lake_principal`), whom it never refuses.
-fn file_changer(who: Option<axum::Extension<crate::auth::Principal>>) -> Result<crate::auth::Principal, E> {
-    let by = signed_of(who);
-    crate::rights::may(&by, crate::rights::Action::Write, crate::rights::Object::Lake).map_err(anyhow::Error::from)?;
-    Ok(by)
+    Ok(filed(crate::writer::put_file(&app.lake, &path, if_match, body, &signed_of(who)).await?))
 }
 
 /// A `Filed` as the node's HTTP answer: its status, its content type and, when it is the file's bytes, its version as
 /// `etag` (quoted) with `cache-control: no-store`.
-fn filed(f: crate::lake_files::Filed) -> Response {
+fn filed(f: crate::objects::Filed) -> Response {
     let status = StatusCode::from_u16(f.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     match f.etag {
         Some(version) => {
@@ -134,17 +108,17 @@ fn filed(f: crate::lake_files::Filed) -> Response {
 /// `GET /files/<path>`: that object's bytes, its version (`etag`, for `If-Match`) and a content
 /// type by its name. `?versions`: the versions it keeps, newest first; `?version=<id>`: one's bytes.
 async fn get_file(State(app): State<App>, Path(path): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Response, E> {
-    Ok(filed(crate::files::get(&app.lake, &path, &q).await?))
+    Ok(filed(crate::objects::file(&app.lake, &path, &q).await?))
 }
 
 /// `POST /files/<path>?restore=<id>`: that version made the file again (itself kept as the newest).
 async fn restore_file(State(app): State<App>, Path(path): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>, Query(q): Query<HashMap<String, String>>) -> Result<Response, E> {
-    Ok(filed(crate::files::restore(&app.lake, &path, &q, &file_changer(who)?).await?))
+    Ok(filed(crate::writer::restore_file(&app.lake, &path, &q, &signed_of(who)).await?))
 }
 
 /// `DELETE /files/<path>`: that object gone (a writer's, as `PUT`); its versions stay. A path no file is at: 404.
 async fn delete_file(State(app): State<App>, Path(path): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>) -> Result<Response, E> {
-    Ok(filed(crate::files::remove(&app.lake, &path, &file_changer(who)?.name).await?))
+    Ok(filed(crate::writer::remove_file(&app.lake, &path, &signed_of(who)).await?))
 }
 
 /// `GET /sessions/{id}/python`: the variables a session's Python holds, as the console's panel
@@ -202,15 +176,7 @@ async fn list_functions(State(app): State<App>) -> Result<Json<Value>, E> {
 /// `GET /routines`: every routine's name, parameters and result; its code only to whoever is shown code
 /// (a user granted some tables needs the first three to call one, never the body: S27).
 async fn routines_shown(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>) -> Result<Json<Value>, E> {
-    let all = crate::routines::listed(&app.lake).await?;
-    if scope_of(who).shows_code() {
-        return Ok(Json(j!(*all)));
-    }
-    let mut hidden = (*all).clone();
-    for r in hidden.values_mut() {
-        r.body.clear();
-    }
-    Ok(Json(j!(hidden)))
+    Ok(Json(crate::statement::routines_shown(&app, &scope_of(who)).await?))
 }
 
 /// A request is a use of the node until its answer has been sent (`idle.rs`: `--idle-exit`), but for the ones a cluster
@@ -380,7 +346,7 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
 }
 
 /// The queries the node may stop for memory (`oom.rs`): a client's query, which its client asks again
-/// or gives up on, and a joined page's staged INSERT (`insert_staged`), which its page sends again. Not
+/// or gives up on, and a joined page's staged INSERT (`writer::insert_staged`), which its page sends again. Not
 /// the cluster's own calls, the other bulk writes or a live query, which lives as long as its client.
 fn stoppable(path: &str, query: Option<&str>) -> bool {
     let staged = || path.starts_with("/insert/") && query.is_some_and(|q| q.split('&').any(|p| p == "staged=1"));
@@ -532,7 +498,7 @@ async fn append(State(app): State<App>, Path(name): Path<String>, Query(p): Quer
 async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap, body: Bytes) -> Result<Json<Ack>, E> {
     app.log()?; // (a read-only node refuses before anything is read)
     if !p.producer.is_empty() && p.seq == 0 {
-        return Err(E(anyhow::anyhow!(crate::log::SEQ_FROM_1))); // (0 is "nothing yet": its batch would be taken for a retry)
+        return Err(E(anyhow::anyhow!(crate::writer::SEQ_FROM_1))); // (0 is "nothing yet": its batch would be taken for a retry)
     }
     let name = &crate::writer::place(&app.lake, name).await?; // (an agent's `t` is its branch's: step 6 piece 6d-2)
     let writer = crate::writer::Writer::open_load(app, None, name).await?; // (the caller's rights first: `writer::may`)
@@ -546,163 +512,24 @@ async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap,
 #[derive(Deserialize)]
 struct InsertParams {
     job: String,
-    staged: Option<u8>, // (1: the body is the columns of rows a joined page staged, `insert_staged`; else it is SQL)
+    staged: Option<u8>, // (1: the body is the columns of rows a joined page staged, `writer::insert_staged`; else it is SQL)
 }
 
 /// Bulk `INSERT INTO name <body SQL>`: this node runs the query and writes the Parquet (no log);
 /// the leader records the files, together with `job` so a retried job is applied once. Creates
-/// the table if missing. With `staged=1` the body is the columns of a joined page's staged rows (`insert_staged`).
+/// the table if missing (`writer::insert_rows`). With `staged=1` the body is the columns of a joined page's staged rows
+/// (`writer::insert_staged`).
 async fn insert(State(app): State<App>, Path(name): Path<String>, Query(p): Query<InsertParams>, who: Option<axum::Extension<crate::auth::Principal>>, body: String) -> Result<Json<Value>, E> {
     let who = who.map_or_else(|| crate::auth::Principal::of(crate::auth::Role::None), |w| w.0);
     let rows = async {
         let placed = &crate::writer::place(&app.lake, &name).await?; // (as SQL and `/append` place it: an agent's `t` is its branch's, 12-06 audit L8)
         match p.staged {
-            Some(1) => insert_staged(&app, placed, &p.job, &body, &who).await,
-            _ => insert_rows(&app, placed, p, body, &who).await,
+            Some(1) => crate::writer::insert_staged(&app, placed, &p.job, &body, &who).await.map(Json).map_err(E),
+            _ => crate::writer::insert_rows(&app, placed, p.job, body, &who).await.map(Json).map_err(E),
         }
     };
     // (the audit log's line for the rows, with the words its caller was told: S23)
     crate::writer::audited(&app, &who, "/insert", &name, |e: &E| e.told(&who.scope), rows).await
-}
-
-async fn insert_rows(app: &App, name: &str, p: InsertParams, query: String, who: &crate::auth::Principal) -> Result<Json<Value>, E> {
-    ensure!(!app.members.reader(), "read-only node");
-    let scope = &who.scope;
-    // The name as SQL resolves it (`ddl::resolve`): a schema this lake doesn't have is refused, as CREATE TABLE refuses it,
-    // and `public.t` is `t`. Another database's table (an agent's branch's) is SQL's INSERT … SELECT, which that database's
-    // leader records, its job once (`write::on_node_as`, as a staged INSERT's). Taken as a name here, each made a table of
-    // this lake (12-06: `/insert/other.t` hid the database's `t` from SQL, `public.t` was a second `t`).
-    let name = &match crate::ddl::resolve(&app.lake, name).await? {
-        (Some(_), _) => {
-            let query = crate::routines::expand(&app.lake, &query, scope).await?; // (as SQL's text is, sent: its macros, its files)
-            return Ok(Json(insert_as(app, crate::write::Stmt::InsertInto(name.to_string(), vec![], query), p.job, false, who).await?));
-        }
-        (None, local) => local,
-    };
-    // A table there is: its writer, whose rights are a door's that takes rows whole (`writer::Ask::Files`: INSERT, refused
-    // under a filter on the rows its caller may insert). One it makes: CREATE TABLE's and INSERT's, and no writer yet, since
-    // it has no entry and so no rules.
-    let writer = match app.lake.table_meta_if(name).await? {
-        Some(_) => Some(crate::writer::Writer::open_files(app, None, name).await?), // (the rights before the rules)
-        None => {
-            let define = crate::rights::may_here(crate::rights::Action::Define, crate::rights::Object::Table(name)); // (making a table, as CREATE TABLE does)
-            if define.is_err() && !scope.whole() {
-                // (a user with grants who may not make it is told there is no such table, as of one it holds nothing on, so the
-                // code never tells a missing table from a hidden one: 11-08 audit M5)
-                return Err(crate::codes::coded("42P01", format!("no table {name}")).into());
-            }
-            define?;
-            crate::rights::may_here(crate::rights::Action::Insert, crate::rights::Object::Table(name))?; // (its INSERT grant, as SQL's)
-            None
-        }
-    };
-    let query = crate::routines::expand(&app.lake, &query, scope).await?;
-    // (a table that moved a column: the query's columns fill SQL's first ones, as an INSERT's do: `write::in_sql_order`)
-    let query = match writer.as_ref().map(|w| w.meta()) {
-        Some(m) if m.moved() => crate::write::whole_rows_of(&app.lake, name, m, &crate::write::filled(&app.lake, m, name, &query, scope).await?, &query, scope).await?,
-        _ => query,
-    };
-    let ctx = crate::query::session_for(&app.lake, &query, "", None, scope).await?;
-    let stamp = crate::write::stamp(&app.lake, name, Some(&app.to())).await?;
-    let files = match &writer {
-        Some(w) => w.stage(&ctx, &query, &p.job, stamp).await?,
-        None => crate::write::write_files(&app.lake, &ctx, name, &query, &p.job, stamp).await?,
-    };
-    match files {
-        Some(f) => Ok(Json(app.record_files(f).await?)),
-        None => Ok(Json(j!({"duplicate": true}))),
-    }
-}
-
-/// An INSERT `/insert` runs as SQL's statement (a staged page's rows, another database's table): its role's right to run
-/// it asked first, as SQL's door asks it (`rights::may_run`), then written as SQL writes it, `job` once (`write::on_node_as`).
-async fn insert_as(app: &App, stmt: crate::write::Stmt, job: String, files: bool, who: &crate::auth::Principal) -> anyhow::Result<Value> {
-    crate::rights::may_run(who.role, &stmt)?;
-    crate::write::on_node_as(app, stmt, Some(job), files, who).await
-}
-
-/// A joined page's rows, staged (`staged=1`): this node runs `INSERT INTO name (columns) SELECT c0 AS "a", … FROM` the files the
-/// page put in `stage/<slug>/<job>/` (`auth::page_creates`), as the signed-in user, through its own write (`write::on_node_as`):
-/// the table's types, NOT NULL, CHECK, keys, identity and defaults, the INSERT grant, the job's duplicate answer and the record
-/// are all this node's. The page's files are only a transport, so the node reads what they hold by position and checks it. The
-/// staged files are deleted once the INSERT has answered, whatever the answer, or was stopped, so a resend finds none and is
-/// answered by the job. `files` is how many the page staged: the node takes the INSERT only when exactly those are there, so a
-/// file lost on the way (or swept: `tier::collect_orphans`) is a refusal, never a quiet loss of its rows.
-async fn insert_staged(app: &App, name: &str, job: &str, body: &str, who: &crate::auth::Principal) -> Result<Json<Value>, E> {
-    #[derive(Deserialize)]
-    struct Staged { columns: Vec<String>, files: u64, #[serde(default)] placed: Option<u64> }
-    ensure!(!app.members.reader(), "read-only node");
-    let Some(slug) = crate::auth::slug(who) else { return Err(crate::codes::coded("42501", "a staged INSERT is a user's: its sign-in has no name to stage under").into()) };
-    if !crate::auth::staged_job(job) {
-        return Err(crate::codes::coded("22023", "a staged INSERT's job is letters, digits and hyphens, 64 at most").into()); // (invalid_parameter_value)
-    }
-    crate::rights::may_here(crate::rights::Action::Insert, crate::rights::Object::Table(name))?; // (its INSERT grant, as SQL's)
-    let Staged { columns, files, placed } = serde_json::from_str(body)?;
-    if files > crate::write::STAGED_FILES_MOST {
-        return Err(crate::codes::coded("54000", format!("a staged INSERT takes {} files at most, and this one says {files}", crate::write::STAGED_FILES_MOST)).into());
-    }
-    let dir = format!("stage/{slug}/{job}/");
-    let unstage = Unstage(Some((app.lake.clone(), dir.clone()))); // (whether it answers, fails or is stopped: the page's files are its transport only)
-    let there = staged_files(&app.lake, &dir).await?;
-    // (none there: a resend after its INSERT took them, which the job answers as a duplicate, or nothing to take)
-    // (compared in place: the count is the sender's, and a range collected from it was a vector as long as it says, which
-    // for 2^40 files asked for 8 TiB and aborted the node: 11-02 audit H2)
-    if !there.is_empty() && (there.len() as u64 != files || there.iter().enumerate().any(|(i, &n)| n != i as u64)) {
-        return Err(crate::codes::coded("55000", format!("the page staged {files} files for this INSERT and {} are here: it is sent again whole", there.len())).into());
-    }
-    // (a column it doesn't have, or names twice, is refused by `whole_rows` as any INSERT's is, before the files are read)
-    let picks: Vec<String> = columns.iter().enumerate().map(|(i, c)| format!("c{i} AS \"{}\"", c.replace('"', "\"\""))).collect();
-    let url = format!("{}/stage/{slug}/{job}/*.parquet", app.lake.url.trim_end_matches('/')).replace('\'', "''");
-    let stmt = crate::write::Stmt::InsertInto(name.to_string(), columns, format!("SELECT {} FROM '{url}'", picks.join(", ")));
-    // (the page's INSERT without a column list: the order it put the values by, which the leader checks, `log::placed_for`)
-    let placed = match (placed, crate::ddl::resolve(&app.lake, name).await) {
-        (Some(p), Ok((None, table))) => Some((table, p)),
-        _ => None,
-    };
-    let out = crate::log::placed_as(placed, insert_as(app, stmt, format!("staged:{slug}:{job}"), true, who)).await;
-    unstage.now().await; // (before the answer, so a resend of the same job stages afresh)
-    Ok(Json(out?))
-}
-
-/// The numbers of the staged files in `dir` (`<n>.parquet`, `auth::page_creates`), in order.
-async fn staged_files(lake: &crate::statement::Lake, dir: &str) -> anyhow::Result<Vec<u64>> {
-    use futures::TryStreamExt;
-    let listed = lake.store.list(Some(&object_store::path::Path::parse(dir)?)).try_collect::<Vec<_>>().await?;
-    let mut n: Vec<u64> = listed.iter().filter_map(|o| o.location.filename()?.strip_suffix(".parquet")?.parse().ok()).collect();
-    n.sort_unstable();
-    Ok(n)
-}
-
-/// A staged INSERT's folder, deleted once its INSERT has answered (`now`), or in the background when it was dropped unanswered (a
-/// stopped INSERT: `stoppable`). A failure is not the answer's, and the leader's orphan sweep takes what is left
-/// (`tier::collect_orphans`).
-struct Unstage(Option<(Arc<crate::statement::Lake>, String)>);
-
-impl Unstage {
-    async fn now(mut self) {
-        if let Some((lake, dir)) = self.0.take() {
-            unstage(&lake, &dir).await;
-        }
-    }
-}
-
-impl Drop for Unstage {
-    fn drop(&mut self) {
-        if let Some((lake, dir)) = self.0.take() {
-            let node = lake.node.clone();
-            node.tasks.spawn_node(crate::spawns::Vital::Stop, async move { unstage(&lake, &dir).await });
-        }
-    }
-}
-
-/// Deletes what is stored under `dir`.
-async fn unstage(lake: &crate::statement::Lake, dir: &str) {
-    use futures::TryStreamExt;
-    let Ok(at) = object_store::path::Path::parse(dir) else { return };
-    let Ok(listed) = lake.store.list(Some(&at)).try_collect::<Vec<_>>().await else { return };
-    for o in listed {
-        let _ = object_store::ObjectStoreExt::delete(&lake.store, &o.location).await;
-    }
 }
 
 /// Whom a request plans for: the principal its guard signed in (`guard`), or nobody when none did (it sees nothing).
@@ -713,10 +540,7 @@ pub(crate) fn signed_of(who: Option<axum::Extension<crate::auth::Principal>>) ->
 
 /// Body: `{"source": "events", "target": "per_user", "sql": "SELECT … FROM events …"}`.
 async fn create_task(State(app): State<App>, Path(name): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>, body: String) -> Result<Json<Value>, E> {
-    let mut task: Task = serde_json::from_str(&body)?;
-    let scope = scope_of(who);
-    task.sql = crate::routines::expand(&app.lake, &task.sql, &scope).await?;
-    crate::tasks::create(&app.lake, &name, &task, &scope).await?;
+    crate::writer::define_task(&app, &name, &body, &scope_of(who)).await?;
     Ok(Json(j!({"task": name})))
 }
 
@@ -724,24 +548,8 @@ async fn create_task(State(app): State<App>, Path(name): Path<String>, who: Opti
 /// FROM events GROUP BY user`: `CREATE MATERIALIZED VIEW … WITH (…)` in SQL, its options in the query
 /// string (`?refresh=full&lag=1%20minute`). A query that ends EMIT FINAL writes each group once, when
 /// it's over (`?lateness=10%20seconds`); the older window and session options are refused as SQL's are.
-async fn create_view(State(app): State<App>, Path(name): Path<String>, Query(mut options): Query<std::collections::BTreeMap<String, String>>, who: Option<axum::Extension<crate::auth::Principal>>, sql: String) -> Result<Json<Value>, E> {
-    crate::views::retired(&options)?; // (M16: each names the form that took its place)
-    let sql = match crate::once::final_query(&sql) {
-        Some(q) => {
-            options.insert("emit".into(), "final".into());
-            q
-        }
-        None => sql,
-    };
-    let by = signed_of(who);
-    let (text, sql) = (Some(sql.clone()), crate::routines::expand(&app.lake, &sql, &by.scope).await?); // (as they are now: ADR-023; as written, if it reads so: `authored.rs`)
-    let d = crate::ddl::Ddl::CreateMaterialized { name, sql, options, text };
-    let out = {
-        let _guard = app.lock.lock().await;
-        crate::ddl::apply(&app.lake, d.clone(), &by).await?
-    };
-    app.settle(&d).await?; // (once it's filled from the rows already there)
-    Ok(Json(out))
+async fn create_view(State(app): State<App>, Path(name): Path<String>, Query(options): Query<std::collections::BTreeMap<String, String>>, who: Option<axum::Extension<crate::auth::Principal>>, sql: String) -> Result<Json<Value>, E> {
+    Ok(Json(crate::writer::define_view(&app, name, options, sql, &signed_of(who)).await?))
 }
 
 /// Whether a request is the cluster's own (the nodes' key, an operator's token, or none on an open
@@ -761,44 +569,8 @@ pub(crate) fn cluster_call(app: &App, headers: &HeaderMap) -> bool {
 /// comma-separated, in the key's column order.
 async fn lookup(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Path((name, key)): Path<(String, String)>) -> Result<Response, E> {
     let who = signed_of(who);
-    crate::rights::may_here(crate::rights::Action::SelectAll, crate::rights::Object::Table(&name))?; // (a user's: the whole row)
-    let lake = &app.lake;
-    let meta = lake.table_meta(&name).await?;
-    ensure!(!meta.key.is_empty(), "{name} has no key: use /sql");
-    // (SQL's order, for a table that moved a column: as `SELECT *` lists them)
-    let in_order = |b: RecordBatch| meta.in_sql_order(&b);
-    if meta.merge.is_empty() && meta.ttl.is_none() && meta.order.is_none() {
-        let shown = crate::answer::schema_of(meta.columns().filter(|(c, _)| *c != "_deleted"))?; // (as `SELECT *` shows it)
-        let row = crate::serve::lookup(lake, &name, &meta, &key).await?.map(|r| crate::query::conform(&r, &shown)).transpose()?; // (by name: a row from before an ADD COLUMN lacks it)
-        let row = row.map(|r| meta.to_logical(&r).and_then(in_order)).transpose()?;
-        return Ok(([("content-type", "application/json")], crate::answer::json(&row)?).into_response());
-    }
-    let mut where_ = vec![];
-    for (col, val) in meta.key.iter().zip(key.split(',')) {
-        let text = meta.columns().any(|(c, t)| c == col && (t == "Utf8" || t == "LargeUtf8"));
-        ensure!(!val.contains('\''), "quote in key");
-        where_.push(match text {
-            true => format!("\"{col}\" = '{val}'"),
-            false => format!("\"{col}\" = {val}"),
-        });
-    }
-    let (ctx, where_) = (lake.session_with(1), where_.join(" AND "));
-    ctx.register_table("__raw", raw(lake, &ctx, &name, &meta, None, &who.scope).await?.into_view())?;
-    let cols = meta.columns().map(|(c, _)| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
-    let sql = match meta.merge.is_empty() {
-        // Upsert table: the newest version of the key wins (no window over the whole table).
-        true => format!("SELECT * FROM (SELECT {cols} FROM __raw WHERE {where_} ORDER BY {}\"_ord\" DESC LIMIT 1){}", meta.order.as_ref().map(|o| format!("\"{o}\" DESC NULLS LAST, ")).unwrap_or_default(), crate::query::live(&meta)),
-        // Merge table: combine that key's partial rows.
-        false if !meta.resets => format!("{} ", latest_sql(&meta, "__raw", false, false)).replace(" GROUP BY ", &format!(" WHERE {where_} GROUP BY ")),
-        // (one with markers, `_reset`: the key's rows, then combined as every read combines them)
-        false => {
-            ctx.register_table("__key", ctx.sql(&format!("SELECT * FROM __raw WHERE {where_}")).await?.into_view())?;
-            latest_sql(&meta, "__key", false, false)
-        }
-    };
-    let shown = |b: &RecordBatch| b.project(&(0..b.num_columns()).filter(|&i| b.schema().field(i).name() != "_deleted").collect::<Vec<_>>());
-    let batches = ctx.sql(&sql).await?.collect().await?.iter().map(|b| meta.to_logical(&shown(b)?).and_then(in_order)).collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(([("content-type", "application/json")], crate::answer::json(&batches)?).into_response())
+    let rows = crate::statement::key_row(&app.lake, &name, &key, &who.scope).await?;
+    Ok(([("content-type", "application/json")], crate::answer::json(&rows)?).into_response())
 }
 
 /// `POST /sql`: statements (SQL, or JSON with `$name` parameters, or that and tables of the
@@ -1022,16 +794,6 @@ fn ndjson(batches: &[RecordBatch]) -> anyhow::Result<Vec<u8>> { crate::answer::j
 async fn tier_now(State(app): State<App>) -> Result<Json<Value>, E> {
     Ok(Json(j!({"rows_tiered": app.tier_all(0).await?})))
 }
-
-/// `anyhow::ensure!` for handlers.
-macro_rules! ensure {
-    ($cond:expr, $($msg:tt)*) => {
-        if !$cond {
-            return Err(E(anyhow::anyhow!($($msg)*)));
-        }
-    };
-}
-use ensure;
 
 /// Any error becomes a response whose HTTP status follows its SQLSTATE: a client's bad request is a
 /// 4xx, a transient condition 503, a real fault 500 (`codes::http`). The message is the body and

@@ -20,6 +20,13 @@ SELECT concat([1], 'a')::text
 ----
 {1}a
 
+# A timestamp, a float or an interval in concat, alone or in a list, is written as a cast to text writes it (12-08 audit
+# M7: one writer; psql 16 answers the same text)
+query T
+SELECT concat('a', TIMESTAMP '2024-01-02 03:04:05.5', CAST(1.5e20 AS DOUBLE), true, [TIMESTAMP '2024-01-02 03:04:05.5'], [CAST('NaN' AS DOUBLE)], [INTERVAL '1 day 02:00:00'])
+----
+a2024-01-02 03:04:05.51.5e+20t{"2024-01-02 03:04:05.5"}{NaN}{"1 day 02:00:00"}
+
 query T
 SELECT list_sort(list_distinct([1, 1, NULL, -3, 1, 5]))::text
 ----

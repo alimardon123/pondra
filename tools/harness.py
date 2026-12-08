@@ -12340,10 +12340,11 @@ def renames():
     its new name; a stored view reads the table by name, and a rename carries it, so a view that
     reads the old name reads the table under its new one, unless a transaction's rename-and-replace
     takes the name (dbt's: the view reads the new table under the old name); a new table under the
-    old name gets a folder of its own. Refused by name: a name that is taken, a table a
-    task follows, or a table a materialized view would keep on its name ('name'). A materialized view is renamed in place (its rows
-    and its place in the flow stay), and a table a materialized view follows is renamed with it (the view is carried), with rows still
-    going in through the follower."""
+    old name gets a folder of its own. Refused by name: a name that is taken, or a table a materialized view or a streaming
+    task would keep on its name ('name'). A materialized view is renamed in place (its rows and its place in the flow stay), and a
+    table a materialized view follows is renamed with it (the view is carried), with rows still going in through the follower.
+    A streaming task whose source or target is the table is carried (it reads and writes the new name from the rename on), and
+    refused 55006 "in a moment" while it hasn't read the table's newest rows (the test retries it)."""
     import deltalake
     from pyiceberg.catalog import load_catalog
     lake = new_lake()
@@ -12405,11 +12406,23 @@ def renames():
         and bool(_raises_text(lambda: q("SELECT * FROM per_v")))
     # (a table a materialized view follows is renamed while rows go in through the follower: per_v2 is carried by the rename, and
     # it counts each row once, on both nodes, the same as the renamed table does)
+    # (a streaming task over events, made before it moves: the rename carries it, and its target counts each row once, on both nodes.
+    # A task that hasn't read events' newest rows refuses the rename "in a moment": the rename is retried)
+    call(A.port, "POST", "/tasks/ev_copy", json.dumps({"source": "events", "target": "ev_mirror", "sql": "SELECT id, v FROM events"}).encode())
+    def rename_in_a_moment():
+        for _ in range(20):
+            try:
+                return q("ALTER TABLE events RENAME TO events2")
+            except Exception as e:
+                if "in a moment" not in str(e):
+                    raise
+                time.sleep(0.2)
+        return q("ALTER TABLE events RENAME TO events2")
     stop = threading.Event()
     writer = threading.Thread(target=writes, daemon=True)
     writer.start()
     time.sleep(0.5)
-    q("ALTER TABLE events RENAME TO events2")
+    rename_in_a_moment()
     time.sleep(0.5)
     stop.set()
     writer.join(30)
@@ -12419,6 +12432,9 @@ def renames():
         and until(lambda: _try(lambda: sql(A.port + 1, "SELECT sum(n) AS n FROM per_v2")), total, 30) == total \
         and until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM events2")), total, 30) == total \
         and bool(_raises_text(lambda: q("SELECT * FROM events")))
+    checks["a streaming task over the renamed table is carried: its target counts each row once, on both nodes"] = \
+        until(lambda: _try(lambda: q("SELECT count(*) AS n FROM ev_mirror")), total, 30) == total \
+        and until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM ev_mirror")), total, 30) == total
     a.kill(); b.kill()
     ok = all(checks.values())
     print(json.dumps({"renames": checks, "ok": ok}, indent=1))
@@ -22060,17 +22076,18 @@ def objects():
         first == [{"n": 10}] and again == [{"n": 10, "s": 90}] and detached == [{"n": 11, "s": 1090}]
     # A session's settings and prepared statements; a script's own session
     s = f"objects-{uuid.uuid4().hex[:8]}"
-    http("SET TIME ZONE '+08:00'", s)
+    http("SET TIME ZONE 8", s)  # (hours east, as Postgres's SET reads a number; its '+08:00' is POSIX's, west, and refused here)
     zoned = http("SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t", s)[2]
     other = q("SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t")
     shown = http("SHOW datafusion.execution.time_zone", s)[2]
     http("RESET ALL", s)
     http("PREPARE big (BIGINT) AS SELECT id FROM orders WHERE amount > $1 ORDER BY id", s)
     executed = http("EXECUTE big (25)", s)[2]
-    script = q("SET TIME ZONE '+02:00'; SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t")
+    script = q("SET TIME ZONE 2; SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t")
     checks["SET, SHOW, RESET, PREPARE, EXECUTE: the session's; a script is a session of its own; an unknown dotted setting is 42704"] = zoned == [{"t": "2026-10-01T08:00:00+08:00"}] \
         and other == [{"t": "2026-10-01T00:00:00Z"}] and shown == [{"name": "datafusion.execution.time_zone", "value": "+08:00"}] \
-        and executed == [{"id": 3}, {"id": 4}] and script == [{"t": "2026-10-01T02:00:00+02:00"}] and http("SET aa.bb = 1", s)[1] == "42704"
+        and executed == [{"id": 3}, {"id": 4}] and script == [{"t": "2026-10-01T02:00:00+02:00"}] and http("SET aa.bb = 1", s)[1] == "42704" \
+        and http("SET TIME ZONE '+08:00'", s)[1] == "22023"
     spark = q("SELECT format_string('%s x %d', 'tea', 3) AS f, pmod(-7, 3) AS m, arrow_typeof(floor(CAST(1.5 AS DOUBLE))) AS fl")
     http("SET datafusion.sql_parser.dialect = 'spark'", s)
     floor_spark = http("SELECT arrow_typeof(floor(CAST(1.5 AS DOUBLE))) AS t, arrow_typeof(floor(1.5)) AS d", s)[2]  # (Spark's: a DOUBLE's floor a BIGINT, a DECIMAL's a DECIMAL of scale 0)

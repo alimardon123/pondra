@@ -11,15 +11,6 @@ branch -> extension  1
 budget -> log  2
 catalogs -> crypto  2
 clock -> wasm32  4
-cluster -> app  1
-cluster -> auth  1
-cluster -> format  2
-cluster -> log  1
-cluster -> members  1
-cluster -> replica  1
-cluster -> store  2
-cluster -> terms  1
-cluster -> write  1
 codes -> wasm32  2
 console -> tls  1
 copy -> crypto  1
@@ -38,7 +29,6 @@ engine -> pattern  1
 engine -> pg_bytea  1
 engine -> pg_json_make  1
 env -> wasm32  1
-ext -> budget  3
 ext -> catalogs  7
 ext -> crypto  8
 ext -> kafka_client  2
@@ -170,24 +160,11 @@ served -> auth  7
 served -> memory_lake  1
 served -> store  4
 server -> apply  5
-server -> ddl
-server -> files
-server -> kept
-server -> lake_files
-server -> log
-server -> once
 server -> python  9
-server -> query
-server -> rights
-server -> routines
-server -> serve
 server -> served  1
 server -> sso  3
-server -> tasks
 server -> tls  12
-server -> udf  6
-server -> views
-server -> write
+server -> udf  4
 service -> unsafe  2
 set -> extension  2
 shares -> crypto  1

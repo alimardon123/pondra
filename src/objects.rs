@@ -17,6 +17,11 @@ use crate::branch::{Bases, BASES};
 pub use crate::ddl::{column_sql_type, listed_for, schemas as schema_names, schemas_about};
 pub use crate::naming::lake_name;
 pub use crate::store::{About, TableMeta};
+/// A lake's own file as a door reads it (`files::get`: HTTP's `GET /files/<path>`, its bytes and version, the versions it
+/// keeps, or one of them), and what each `/files` request answers (`lake_files::Filed`). A door changes the files through
+/// the writer (`writer::put_file`, `restore_file`, `remove_file`).
+#[cfg(feature = "doors")]
+pub use crate::{files::get as file, lake_files::Filed};
 use crate::ddl::Ddl;
 use crate::rights::Scope;
 use crate::text::{join, split, PUBLIC};
