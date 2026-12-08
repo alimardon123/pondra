@@ -36,6 +36,54 @@ pub fn until(app: crate::app::App, who: Option<crate::auth::Principal>, operator
 /// (as `until`), and whom it last signed in.
 pub use crate::rights::followed;
 
+/// What a query reads, to know when its answer may move (`/live`): this lake's tables it names, itself and through its
+/// views (the session's temporary views too), and the attached lakes it names.
+pub struct Sources {
+    tables: Vec<String>,
+    others: Vec<String>,
+}
+
+/// The tables `sql` reads here (itself and through its views, the session's too) and the attached lakes it names.
+pub async fn sources(app: &crate::app::App, sql: &str, scope: &crate::rights::Scope) -> anyhow::Result<Sources> {
+    let temps = crate::temp::views(sql).into_iter().fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
+    let views = crate::query::stored_views(&app.lake, &temps, false, scope).await?;
+    let text = views.iter().fold(temps, |t, (_, s)| format!("{t} {s}"));
+    let tables = app.lake.cat.scan::<crate::store::TableMeta>("t/", "t0").await?.into_iter().map(|(k, _)| k[2..].to_string()).filter(|t| crate::text::mentions(&text, t)).collect();
+    let others = app.lake.attached.read().unwrap().iter().map(|(n, _)| n.clone()).filter(|n| crate::text::mentions(&text, n)).collect();
+    Ok(Sources { tables, others })
+}
+
+/// What `print` found: the print, the last commit it looked at, and the session's temporary tables' version then.
+pub struct Printed {
+    pub print: u64,
+    pub seen: u64,
+    pub temps: u64,
+}
+
+/// What a query's tables are now (`sources`): a print of their definitions and files, of the commits since `seen` that
+/// touched them, of the attached lakes' catalogs, and of `session`'s temporary tables. The same print, the same answer.
+pub async fn print(lake: &Lake, r: &Sources, seen: u64, session: Option<&str>) -> anyhow::Result<Printed> {
+    use std::hash::{Hash, Hasher};
+    let now = lake.visible();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for t in &r.tables {
+        lake.cat.get_raw(&crate::store::table_key(t)).await?.hash(&mut h);
+    }
+    let mut touched = false;
+    if now > seen {
+        for (_, seg) in lake.cat.segments(&crate::store::seg_key(seen + 1), &crate::store::seg_key(now + 1)).await? {
+            touched |= r.tables.iter().any(|t| seg.parts.contains_key(t) || seg.parts.contains_key(&crate::sys::deleted(t)));
+        }
+    }
+    (touched.then_some(now)).hash(&mut h); // (a commit to its tables: a new print)
+    for (name, other) in lake.attached.read().unwrap().iter().filter(|(n, _)| r.others.contains(n)) {
+        (name, other.cat.version()).hash(&mut h);
+    }
+    let temps = crate::temp::sessions(lake).map_or(0, |at| at.version(session));
+    temps.hash(&mut h);
+    Ok(Printed { print: h.finish(), seen: now, temps })
+}
+
 /// The rows of `table` committed after `after`, up to and with `upto`, as `kind` reads them.
 pub async fn read(lake: &Lake, table: &str, after: u64, upto: u64, kind: Kind) -> anyhow::Result<Vec<RecordBatch>> {
     match kind {

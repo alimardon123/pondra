@@ -7,7 +7,6 @@
 //! several on one connection, each line naming its query's `id` (a page's: a browser opens six
 //! connections to a host at most, and live answers each holding one left nothing for the rest).
 use crate::statement::App;
-use crate::store::{seg_key, TableMeta};
 use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
@@ -43,8 +42,7 @@ struct Watch {
     sql: String,
     /// Its context (`context.rs`): one statement, read again at each look, so its text is parsed once.
     context: std::sync::Arc<crate::context::Context>,
-    tables: Vec<String>,   // this lake's tables it reads (its own, and its views')
-    others: Vec<String>,   // attached lakes it reads
+    sources: crate::follow::Sources, // the tables and attached lakes it reads (`follow::sources`)
     seen: u64,             // the last commit looked at
     print: Option<u64>,    // what the tables were then (their definitions and files)
     answer: Option<u64>,   // the last answer sent
@@ -114,17 +112,14 @@ async fn watch(app: &App, who: &crate::auth::Principal, (current, follows): (&to
     let session = crate::temp::of(&app.lake, headers, &who.name)?;
     let context = crate::context::Context::new();
     crate::temp::SESSION.scope(crate::temp::named(&app.lake, session.clone()), crate::context::carried(context.clone(), async {
-        let mut req = match sql {
+        let req = match sql {
             Some(sql) => crate::statement::Request::read("", sql.as_bytes())?,
             None => crate::statement::Request::read(kind, body)?,
         };
-        crate::statement::in_its_language(crate::set::language(), &mut req)?; // (the session's, as `statement::run`)
-        anyhow::ensure!(req.tables.is_empty(), "a live query reads the lake: rows sent with it would never change");
         let who = who.clone();
-        let sql = crate::routines::prepare(&app.lake, &req.sql, &req.params, &req.views, &who.scope).await?;
-        anyhow::ensure!(crate::routines::split(&sql).len() == 1 && crate::write::parse(&sql).is_none(), "a live query is one query");
-        let (tables, others) = reads(app, &sql, &who.scope).await?;
-        anyhow::Ok(Watch { seen: app.lake.visible(), app: app.clone(), sql, context, tables, others, print: None, answer: None, next: Instant::now(), every, session, who, current: current.clone(), follows, temps: 0, tag, _open: Open::new() })
+        let sql = crate::statement::one_read(app, req, &who.scope).await?;
+        let sources = crate::follow::sources(app, &sql, &who.scope).await?;
+        anyhow::Ok(Watch { seen: app.lake.visible(), app: app.clone(), sql, context, sources, print: None, answer: None, next: Instant::now(), every, session, who, current: current.clone(), follows, temps: 0, tag, _open: Open::new() })
     }))
     .await
 }
@@ -146,8 +141,11 @@ fn lines(w: Watch) -> impl futures::Stream<Item = Vec<bytes::Bytes>> + Send {
                     continue;
                 }
             }
-            let print = match print(&mut w).await {
-                Ok(p) => p,
+            let print = match crate::follow::print(&w.app.lake, &w.sources, w.seen, w.session.as_deref()).await {
+                Ok(p) => {
+                    (w.seen, w.temps) = (p.seen, p.temps);
+                    p.print
+                }
                 Err(e) => return Some((vec![error(e, &w.tag, w.who.scope.shows_code())], None)),
             };
             if w.print == Some(print) {
@@ -166,7 +164,7 @@ fn lines(w: Watch) -> impl futures::Stream<Item = Vec<bytes::Bytes>> + Send {
                 false => w.who.clone(),
             };
             let scope = who.scope.clone();
-            let asked = answer(&w.app, &w.sql, &scope);
+            let asked = crate::statement::shared_json(&w.app, &w.sql, &scope);
             let answered = crate::temp::SESSION.scope(crate::temp::named(&w.app.lake, w.session.clone()), crate::auth::WHO.scope(who, crate::context::carried(w.context.clone(), asked))).await;
             let (rows, cut) = match answered {
                 Ok(r) => r,
@@ -189,70 +187,7 @@ fn sent(lines: impl futures::Stream<Item = Vec<bytes::Bytes>> + Send) -> impl fu
     lines.flat_map(|parts| futures::stream::iter(parts.into_iter().map(Ok::<_, std::io::Error>)))
 }
 
-/// The query's answer now, as `lines` sends it: its rows as JSON, and where MAX_ROWS cut them (`,"cut":n`, or none), as every
-/// door's answer is cut (11-22 audit M1). Screens asking the same text under the same grants (`Scope::key`) share one run and
-/// its bytes (review pick fapp1207/L1): 1,000 screens of one measure ran it 1,000 times a commit. They share it through the
-/// results cache, as /sql's answers are shared (`App::remembered`: made once for every screen asking at the same moment, and
-/// kept by what it read). An answer the cache keeps nothing of is run for its screen alone: one that `App::remembers` says
-/// moves without a commit (the clock, the session's temporary tables or settings, whoever asks), or one cut or too big to keep.
-pub(crate) async fn answer(app: &App, sql: &str, scope: &crate::auth::Scope) -> anyhow::Result<(bytes::Bytes, String)> {
-    let run = || async {
-        let batches = crate::app::answering(app.query(sql, None, scope)).await?;
-        let cut = batches.first().and_then(|b| crate::answer::cut_at(b.schema_ref())).map_or(String::new(), |n| format!(",\"cut\":{n}"));
-        let rows = crate::answer::render(&batches, None, &|rows| crate::pages::keep(&app.lake, rows))?;
-        let keep = (cut.is_empty() && !crate::statement::big(&batches)).then(|| rows.clone());
-        anyhow::Ok((keep, (rows, cut)))
-    };
-    let version = match scope.max_rows() {
-        Some(_) => None, // (a role's own cut: said each time it is asked, as /sql's)
-        None => app.remembers(sql, scope).await,
-    };
-    let Some(version) = version else { return Ok(run().await?.1) };
-    Ok(match app.remembered(format!("live|{}|{sql}", scope.key()), sql, version, None, scope, run).await? {
-        crate::app::Kept::Bytes(rows) => (rows, String::new()),
-        crate::app::Kept::Own(own) => own,
-    })
-}
-
 fn header(headers: &axum::http::HeaderMap) -> Option<String> { headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from) }
 
 /// A live query's error line, worded for its caller (`codes::told`): `shows`, whether it is shown code.
 fn error(e: anyhow::Error, tag: &str, shows: bool) -> bytes::Bytes { format!("{{{tag}\"error\":{}}}\n", serde_json::Value::from(crate::codes::told(&e, shows))).into() }
-
-/// The tables `sql` reads here (itself and through its views, the session's too) and the attached
-/// lakes it names.
-async fn reads(app: &App, sql: &str, scope: &crate::auth::Scope) -> anyhow::Result<(Vec<String>, Vec<String>)> {
-    let temps = crate::temp::views(sql).into_iter().fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
-    let views = crate::query::stored_views(&app.lake, &temps, false, scope).await?;
-    let text = views.iter().fold(temps, |t, (_, s)| format!("{t} {s}"));
-    let tables = app.lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().map(|(k, _)| k[2..].to_string()).filter(|t| crate::text::mentions(&text, t)).collect();
-    let others = app.lake.attached.read().unwrap().iter().map(|(n, _)| n.clone()).filter(|n| crate::text::mentions(&text, n)).collect();
-    Ok((tables, others))
-}
-
-/// What the query's tables are now: a print of their definitions and files, of the commits since
-/// the last look that touched them, of the attached lakes' catalogs, and of the session's
-/// temporary tables. The same print, the same answer.
-async fn print(w: &mut Watch) -> anyhow::Result<u64> {
-    use std::hash::{Hash, Hasher};
-    let lake = &w.app.lake;
-    let now = lake.visible();
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for t in &w.tables {
-        lake.cat.get_raw(&crate::store::table_key(t)).await?.hash(&mut h);
-    }
-    let mut touched = false;
-    if now > w.seen {
-        for (_, seg) in lake.cat.segments(&seg_key(w.seen + 1), &seg_key(now + 1)).await? {
-            touched |= w.tables.iter().any(|t| seg.parts.contains_key(t) || seg.parts.contains_key(&crate::sys::deleted(t)));
-        }
-    }
-    (touched.then_some(now)).hash(&mut h); // (a commit to its tables: a new print)
-    for (name, other) in lake.attached.read().unwrap().iter().filter(|(n, _)| w.others.contains(n)) {
-        (name, other.cat.version()).hash(&mut h);
-    }
-    w.temps = crate::temp::sessions(&w.app.lake).map_or(0, |at| at.version(w.session.as_deref()));
-    w.temps.hash(&mut h);
-    w.seen = now;
-    Ok(h.finish())
-}

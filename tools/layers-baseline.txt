@@ -126,15 +126,7 @@ kv -> fetch  1
 kv -> wasm32  6
 lake_files -> ext_names  1
 lib -> wasm32  2
-live -> app
-live -> pages
-live -> query
-live -> routines
-live -> set
-live -> store
-live -> sys
 live -> temp
-live -> write
 locks -> dial  2
 log -> adopt  1
 log -> constraints  3

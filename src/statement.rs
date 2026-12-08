@@ -885,6 +885,42 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
     crate::statement::run(&app, req, how, who, Takes::Format { format: p.format.as_deref(), rows: p.rows }).await
 }
 
+/// A read a door asks again and again (`/live`): its text in the session's language (as `run` reads it), its parameters
+/// bound and its macros expanded (`routines::prepare`); refused unless it is one query that writes nothing, and reads the
+/// lake rather than rows sent with it, which would never change.
+pub(crate) async fn one_read(app: &App, mut req: Request, scope: &crate::rights::Scope) -> Result<String> {
+    in_its_language(crate::set::language(), &mut req)?; // (the session's, as `run`)
+    anyhow::ensure!(req.tables.is_empty(), "a live query reads the lake: rows sent with it would never change");
+    let sql = routines::prepare(&app.lake, &req.sql, &req.params, &req.views, scope).await?;
+    anyhow::ensure!(routines::split(&sql).len() == 1 && crate::write::parse(&sql).is_none(), "a live query is one query");
+    Ok(sql)
+}
+
+/// A query's answer now, as /live sends it (`live::lines`): its rows as JSON, and where MAX_ROWS cut them (`,"cut":n`, or none), as every
+/// door's answer is cut (11-22 audit M1). Screens asking the same text under the same grants (`Scope::key`) share one run and
+/// its bytes (review pick fapp1207/L1): 1,000 screens of one measure ran it 1,000 times a commit. They share it through the
+/// results cache, as /sql's answers are shared (`App::remembered`: made once for every screen asking at the same moment, and
+/// kept by what it read). An answer the cache keeps nothing of is run for its screen alone: one that `App::remembers` says
+/// moves without a commit (the clock, the session's temporary tables or settings, whoever asks), or one cut or too big to keep.
+pub(crate) async fn shared_json(app: &App, sql: &str, scope: &crate::rights::Scope) -> anyhow::Result<(bytes::Bytes, String)> {
+    let run = || async {
+        let batches = crate::app::answering(app.query(sql, None, scope)).await?;
+        let cut = batches.first().and_then(|b| crate::answer::cut_at(b.schema_ref())).map_or(String::new(), |n| format!(",\"cut\":{n}"));
+        let rows = crate::answer::render(&batches, None, &|rows| crate::pages::keep(&app.lake, rows))?;
+        let keep = (cut.is_empty() && !big(&batches)).then(|| rows.clone());
+        anyhow::Ok((keep, (rows, cut)))
+    };
+    let version = match scope.max_rows() {
+        Some(_) => None, // (a role's own cut: said each time it is asked, as /sql's)
+        None => app.remembers(sql, scope).await,
+    };
+    let Some(version) = version else { return Ok(run().await?.1) };
+    Ok(match app.remembered(format!("live|{}|{sql}", scope.key()), sql, version, None, scope, run).await? {
+        Kept::Bytes(rows) => (rows, String::new()),
+        Kept::Own(own) => own,
+    })
+}
+
 /// Is an answer too big for the results cache to keep (`Results::BIGGEST` of Arrow), or past `PONDRA_STREAM_MB` when that
 /// is set lower, so it goes in pieces? (Written whole it would only wait for its last byte before its first: a 6 MB answer
 /// over Flight took 17% longer.)
