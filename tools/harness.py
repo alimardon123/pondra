@@ -12340,7 +12340,7 @@ def server():
     seen["filtered_changes"] = [at("hr", "UPDATE lake.notes SET text = 'changed'", ann), at("hr", "DELETE FROM lake.notes", ann), at("hr", "UPDATE lake.notes SET text = 'changed'", cy)]
     seen["notes_kept"] = at("lake", "SELECT text FROM notes WHERE text IN ('hi', 'changed')")
     checks["a change of another database's table under a grant here filtering its rows is refused (0A000), not carried out on every row there (UPDATE, DELETE; a SELECT filter too)"] = \
-        all("0A000" in str(r) and "isn't checked" in str(r) for r in seen["filtered_changes"]) and seen["notes_kept"] == [{"text": "hi"}]
+        all(str(r).startswith("ERROR 501") and "isn't checked" in str(r) for r in seen["filtered_changes"]) and seen["notes_kept"] == [{"text": "hi"}]
     at("sales", "CREATE USER sam PASSWORD 'sam-password-1' SUPERUSER")
     until(lambda: str(at("sales", "SELECT 1 AS x")).startswith("ERROR 401"), True, 15)
     seen["boss_locked"] = until(lambda: str(at("hr", "SELECT amount FROM sales.orders", boss)).startswith("ERROR"), True, 15) and at("hr", "SELECT amount FROM sales.orders", boss)
