@@ -60,6 +60,13 @@ SELECT 'a_b' LIKE 'a\_b', 'a\b' LIKE 'a\b'
 ----
 true false
 
+# LIKE … ESCAPE with a pattern from a column, read row by row as Postgres reads it (psql 16: t t f t t NULL)
+query BBBBBB
+SELECT a LIKE b ESCAPE '/', a ILIKE lower(b) ESCAPE '/', a NOT LIKE b ESCAPE '/', 'a%c' LIKE p ESCAPE '$', 'a\b' LIKE q ESCAPE '/', a LIKE NULL ESCAPE '/'
+FROM (VALUES ('%SystemDrive%/Users/John', '/%SystemDrive/%//Users%', 'a$%c', 'a\b')) t(a, b, p, q)
+----
+true true false true true NULL
+
 # substring from before the first character counts the positions before the text, as Postgres counts them
 query TT
 SELECT substring('abcdef', -1, 3), substr('abcdef', 0, 2)

@@ -1692,10 +1692,14 @@ def levenshtein(left, right, threshold=None):
 
 
 def _like(op, name, src, pattern, escape):
-    if escape is not None:  # (the node takes an ESCAPE only with the pattern written out, not a column)
-        raise NotImplementedError(f"{name}(s, pattern, escape): the node takes an escape only with the pattern written out; write the LIKE in spark.sql")
+    """`src LIKE pattern`, with `escape` (one character, or `lit` of one) as the pattern's escape where it is given."""
     s, p = _col(src), _col(pattern)
-    return Column(f"({s.sql} {op} {p.sql})", f"{name}({s._name}, {p._name})")
+    if escape is None:
+        return Column(f"({s.sql} {op} {p.sql})", f"{name}({s._name}, {p._name})")
+    e = escape if isinstance(escape, Column) else _lit(escape)
+    if not re.fullmatch(r"'([^']|'')'", e.sql):  # (SQL's ESCAPE is written out: one character)
+        raise NotImplementedError(f"{name}(s, pattern, escape): the escape is one character written out ('/' or lit('/')), not a column")
+    return Column(f"({s.sql} {op} {p.sql} ESCAPE {e.sql})", f"{name}({s._name}, {p._name}, {e._name})")
 
 
 def like(src, pattern, escapeChar=None):
@@ -2244,8 +2248,8 @@ def timestamp_millis(col):
 
 
 def timestamp_micros(col):
-    raise NotImplementedError("timestamp_micros: the node shows a timestamp's sub-second digits as six, where Spark trims them; "
-                              "write to_timestamp_micros in spark.sql")
+    x = _col(col)
+    return Column(f"spark_timestamp_micros({x.sql})", f"timestamp_micros({x._name})")
 
 
 def listagg(col, delimiter=None):

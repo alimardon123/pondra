@@ -1057,7 +1057,7 @@ fn interval(e: &Expr) -> Result<Option<Expr>> {
 /// The name Spark gives a column that is an expression: its printed form as Spark prints it, where sqlparser's differs. A
 /// string is its text, a decimal its digits without leading zeros, an interval's number quoted (`INTERVAL '2' MONTH`);
 /// `make_dt_interval`, `make_interval`, `try_make_interval` and `make_ym_interval` have the parts left out as 0
-/// (`make_dt_interval(2, 0, 0, 0.000000)`), and
+/// (`make_dt_interval(2, 0, 0, 0.000000)`), `percentile` has its default frequency (`percentile(x, 0.5, 1)`), and
 /// `from_csv` and `from_xml` are named by their text alone (`from_csv(26/08/2015)`).
 fn spark_name(e: &Expr) -> String {
     // (a cast of a column is named the column, as Spark's analyzer names it: `CAST(id AS STRING)` is `id`)
@@ -1112,6 +1112,10 @@ fn spark_name(e: &Expr) -> String {
                 // (`from_unixtime(x)` is named with Spark's default format, which the call does not give)
                 if name == "from_unixtime" && l.args.len() == 1 {
                     l.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(ast::Ident::new("yyyy-MM-dd HH:mm:ss")))));
+                }
+                // (`percentile(col, 0.5)` is named with its default frequency, 1: `percentile(col, 0.5, 1)`)
+                if name == "percentile" && l.args.len() == 2 {
+                    l.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(ast::Ident::new("1")))));
                 }
                 let (parts, seconds) = match name.as_str() {
                     "make_dt_interval" => (4, true),
@@ -1751,6 +1755,9 @@ mod tests {
         }
         let added = q("SELECT try_add(interval 1 year, interval 2 year) FROM t");
         assert!(added.contains("AS \"try_add(INTERVAL '1' YEAR, INTERVAL '2' YEAR)\""), "{added}");
+        // (percentile with its default frequency, as Spark names it; a frequency given is named as written)
+        let pct = q("SELECT percentile(x, 0.5), percentile(x, 0.5, 2) FROM t");
+        assert!(pct.contains("AS \"percentile(x, 0.5, 1)\"") && pct.contains("AS \"percentile(x, 0.5, 2)\""), "{pct}");
         assert_eq!(q("SELECT x FROM t"), "SELECT x FROM t");
     }
 

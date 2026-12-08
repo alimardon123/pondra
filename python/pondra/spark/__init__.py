@@ -1473,6 +1473,12 @@ class DataFrame:
         """A sort by position, as PySpark takes an int: 1 is the first column, -1 the first one descending."""
         return _col(self.columns[n - 1]) if n > 0 else _col(self.columns[-n - 1]).desc()
 
+    def _position(self, n):
+        """The column at a position from 1, as PySpark's groupBy takes an int."""
+        if n < 1:
+            raise IndexError(f"[INDEX_NOT_POSITIVE] Index must be positive, got '{n}'.")
+        return _col(self.columns[n - 1])
+
     def orderBy(self, *cols, ascending=True):
         cs = self._bound(_cols([self._ordinal(c) if isinstance(c, int) and not isinstance(c, bool) else c for c in cols]))
         asc = ascending if isinstance(ascending, (list, tuple)) else [ascending] * len(cs)
@@ -1818,7 +1824,8 @@ class DataFrame:
 
     # aggregations
     def groupBy(self, *cols):
-        keys = self._bound(_cols(cols))
+        """Grouped by columns, names, or positions as PySpark takes an int: 1 is the first column."""
+        keys = self._bound(_cols([self._position(c) if isinstance(c, int) and not isinstance(c, bool) else c for c in _flat(cols)]))
         windows = [k for k in keys if k.sql.startswith(_TIME_WINDOWS)]
         if len(windows) > 1:
             raise errors.AnalysisException("Multiple time/session window expressions would result in a cartesian product of rows, "

@@ -2186,7 +2186,8 @@ fn plain_decimal(s: &str) -> Result<Option<String>> {
 /// `x LIKE 'p' ESCAPE '/'` (ILIKE and NOT LIKE alike), rewritten to LIKE's own backslash escape: the
 /// pattern's `/%` becomes `\%`, and the ESCAPE goes. A pattern of literals joined by `||` is one
 /// literal (SQLAlchemy's `startswith` sends `$1::VARCHAR || '%'`, its value bound in place); any other
-/// pattern can't be rewritten, so it is refused. ESCAPE '\' is already LIKE's; ESCAPE '' turns escapes off.
+/// pattern (a column's) is rewritten row by row, `pondra_like_pattern(p, '/')`. ESCAPE '\' is already
+/// LIKE's; ESCAPE '' turns escapes off.
 fn like_escape(pattern: &mut Box<Expr>, escape: &mut Option<ValueWithSpan>) -> Result<()> {
     let esc = match escape.as_ref().map(|e| &e.value) {
         Some(Value::SingleQuotedString(c)) if c.as_str() != "\\" => c.clone(),
@@ -2200,10 +2201,10 @@ fn like_escape(pattern: &mut Box<Expr>, escape: &mut Option<ValueWithSpan>) -> R
     if let Some(p) = written(pattern) {
         **pattern = Expr::Value(Value::SingleQuotedString(p).into());
     }
-    let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(p), .. }) = pattern.as_mut() else {
-        return Err(crate::codes::coded("0A000", "LIKE … ESCAPE '/' with a pattern that isn't written out: use \\ as the escape character"));
-    };
-    *p = backslash_pattern(p, esc_char)?;
+    match pattern.as_mut() {
+        Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(p), .. }) => *p = backslash_pattern(p, esc_char)?,
+        p => *p = templated("pondra_like_pattern($_1, $_2)", &[p.clone(), Expr::Value(Value::SingleQuotedString(esc).into())]),
+    }
     *escape = None;
     Ok(())
 }
@@ -2221,7 +2222,7 @@ fn written(e: &Expr) -> Option<String> {
 
 /// A LIKE pattern written with `esc` as its escape, as one with backslash: `esc%` is a literal `%`,
 /// a literal `\` is `\\`, the rest as written.
-fn backslash_pattern(pattern: &str, esc: Option<char>) -> Result<String> {
+pub(crate) fn backslash_pattern(pattern: &str, esc: Option<char>) -> Result<String> {
     let mut out = String::new();
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
@@ -4956,6 +4957,12 @@ mod tests {
         assert_eq!(backslash_pattern("a\\b", Some('/')).unwrap(), "a\\\\b");
         assert_eq!(backslash_pattern("a\\b", None).unwrap(), "a\\\\b");
         assert!(backslash_pattern("a/", Some('/')).is_err());
+        // (a pattern that isn't written out, a column's, is rewritten row by row; ILIKE and NOT LIKE alike)
+        for (sql, want) in [("a LIKE b ESCAPE '/'", "a LIKE pondra_like_pattern(b, '/')"), ("a NOT ILIKE b ESCAPE '$'", "a NOT ILIKE pondra_like_pattern(b, '$')")] {
+            let mut e = expr(sql).unwrap();
+            expression(&mut e).unwrap();
+            assert_eq!(e.to_string(), want);
+        }
         // (Postgres's N'…' is a string; the gate sees it after a space or a bracket, and not inside a word or a string)
         let mut n = expr("N'gift'").unwrap();
         expression(&mut n).unwrap();
