@@ -3398,6 +3398,17 @@ mod tests {
             assert!(crate::facts::key_facts_in(&app.lake, "v").await.unwrap().is_some_and(|f| !f.is_empty()), "its key fact");
             assert_eq!(texts(run("SELECT on_name FROM pondra.grants WHERE grantee = 'r'").await.unwrap()), ["v"], "r's grant on it");
 
+            // (an inline setting the new one can't take refuses the replace while the old one stands; one it can take is put: 12-08 audit H3)
+            let e = run("CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT id, n AS n WITH (private = true) FROM t").await.expect_err("private is a measure's");
+            assert_eq!(crate::codes::of(&e), "42809", "{e:#}");
+            assert!(is_mv(&app).await, "refused: still the materialized view");
+            assert_eq!(texts(run("SELECT n FROM v ORDER BY id").await.unwrap()), ["10", "20"], "and its rows");
+            run("CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT id, n AS n WITH (label = 'Count') FROM t").await.expect("a setting it can take");
+            assert!(is_mv(&app).await, "replaced");
+            // (a fact the new query can't take refuses the replace while the old one stands: 12-08 audit H3)
+            assert!(run("CREATE OR REPLACE MATERIALIZED VIEW v (CONSTRAINT v_k PRIMARY KEY (nope) NOT ENFORCED) AS SELECT id, n FROM t").await.is_err());
+            assert!(is_mv(&app).await, "refused: still the materialized view");
+
             // (a materialized view made from v's name follows it: its replace refuses, and v stays)
             run("CREATE MATERIALIZED VIEW m2 AS SELECT * FROM v").await.unwrap();
             let e = run("CREATE OR REPLACE VIEW v AS SELECT id, n FROM t").await.expect_err("a follower refuses the replace");
