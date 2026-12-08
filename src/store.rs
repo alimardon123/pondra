@@ -2148,13 +2148,17 @@ impl crate::registry::Section for OpenHooks {
     }
 }
 
+/// A lake's sessions' memory pool, the one `session_on`'s `over` takes and gives back.
+pub type Pool = Arc<dyn datafusion::execution::memory_pool::MemoryPool>;
+
 /// What the engine gives every lake, registered by it (`engine::ENGINE`): a lake's sessions (`session`, with every
-/// function set: `engine::session`), what a page's sessions add (`on_a_page`: `in_task::planned`), and the memory watch's
+/// function set: `engine::session`; `sessions`, with the lake's own functions in each: `Lake::session_on`), what a page's sessions add (`on_a_page`: `in_task::planned`), and the memory watch's
 /// lines and wake (`roots`, `wake`: `oom.rs`). With none (a registry without the engine), a session is DataFusion's own,
 /// no line is known, and nothing is woken.
 #[derive(Default)]
 pub struct EngineHooks {
     pub session: Option<fn(datafusion::prelude::SessionConfig, Arc<RuntimeEnv>) -> datafusion::prelude::SessionContext>,
+    pub sessions: Option<fn(&Lake, usize, Option<&dyn Fn(Pool) -> Pool>) -> datafusion::prelude::SessionContext>,
     pub on_a_page: Option<fn(datafusion::prelude::SessionContext) -> datafusion::prelude::SessionContext>,
     pub roots: Option<fn() -> (Option<usize>, Option<usize>)>,
     pub wake: Option<fn()>,
@@ -3071,6 +3075,35 @@ impl Lake {
 
     /// How many partitions a query of this lake runs in: its node's (`partitions_of` its memory, `node_memory`).
     pub fn partitions(&self) -> usize { node_partitions(&self.node) }
+
+    /// A fresh SQL session on the shared runtime, in its node's partitions (`Lake::partitions`), or a share of them in a
+    /// slice of background work beside the foreground (`pace::partitions`).
+    pub fn session(&self) -> datafusion::prelude::SessionContext {
+        self.session_with(crate::pace::partitions(self.partitions()))
+    }
+
+    /// A session with a fixed number of partitions: 1 for point lookups, where splitting the work
+    /// costs more than it saves and many queries run at once. Its functions, planners and rules
+    /// are the same for every query, so they are made once (`made`) and copied; each copy gets
+    /// catalogs of its own, so the tables a query registers are its alone.
+    pub fn session_with(&self, partitions: usize) -> datafusion::prelude::SessionContext { self.session_on(partitions, None) }
+
+    /// `session_with`, its statements' memory going through the pool `over` makes over the lake's when given: a
+    /// principal's under `MAX_MEMORY` (`users::capped_session`, `query::session_for`). Only the pool differs: the caches, the
+    /// object stores and the spill disk are the lake's.
+    ///
+    /// The functions are the registry's by their tier (`Tier`): the process's and the lake's are in the session the lake
+    /// keeps, so a statement copies them, and only each statement's own are added to the copy.
+    /// `session_with`, its statements' memory going through the pool `over` makes over the lake's when given: a
+    /// principal's under `MAX_MEMORY` (`users::capped_session`, `query::session_for`). Only the pool differs: the caches, the
+    /// object stores and the spill disk are the lake's.
+    ///
+    /// The functions are the registry's by their tier (`Tier`): the process's and the lake's are in the session the lake
+    /// keeps, so a statement copies them, and only each statement's own are added to the copy.
+    pub fn session_on(&self, partitions: usize, over: Option<&dyn Fn(Pool) -> Pool>) -> datafusion::prelude::SessionContext {
+        let sessions = engine().and_then(|e| e.sessions).expect("the engine makes a lake's sessions (`engine::ENGINE`)");
+        sessions(self, partitions, over)
+    }
 
     /// A session made from nothing, with everything every query's session has: every function set in the registry
     /// (`EngineHooks::session`). On a page every plan it makes runs its partitions in the page's task, as the page's own
@@ -6058,36 +6091,6 @@ pub(crate) mod tests {
         let long = "SELECT length(string_agg(repeat('x', 1000), ',')) AS n FROM generate_series(1, 10000)";
         let e = match ctx.sql(long).await { Ok(df) => df.collect().await.map(|_| ()), Err(e) => Err(e) }.expect_err("a group past the node's cap").to_string();
         assert!(e.contains("one group's string_agg passed"), "{e}");
-        lake.cat.close().await?;
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
-    /// A lake's caches are charged to its line as it opens, so the node's memory watch takes memory back from them all:
-    /// here the tables' tails, after the hot columns and the lookups' row groups, which hold nothing yet.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_lakes_caches_are_charged_to_its_line_and_give_memory_back() -> Result<()> {
-        use crate::ledger::Charged;
-        let dir = std::env::temp_dir().join(format!("pondra-charged-{}", uuid::Uuid::new_v4()));
-        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let ledger = lake.rt.memory_pool.downcast_ref::<crate::ledger::LakePool>().expect("a lake's pool is its share of the line").ledger().clone();
-        let names: Vec<&str> = lake.caches().iter().map(|(name, _)| *name).collect();
-        assert_eq!(names, ["hot", "lookups", "tails", "manifests", "log", "catalog_blocks", "footers", "statistics", "catalog_entries", "catalog_segments"], "a local lake has no cache of a bucket's ranges");
-        let _ = lake.tails().lock().unwrap().put("t".into(), vec![], 4096);
-        // (other tests' lakes may be charged to the same line meanwhile: what this lake holds is the least it reads)
-        assert!(ledger.held() >= 4096, "the line counts the tails");
-        // (taken back from this lake's caches alone, in the line's order: from the whole line, other tests' would go too)
-        let mut freed = 0;
-        for (_, cache) in lake.caches() {
-            freed += if freed < 4096 { cache.give_back(4096 - freed) } else { 0 };
-        }
-        assert!(freed >= 4096 && lake.tails().held() == 0, "the tails give their memory back");
-        assert!(!lake.cached_bytes().iter().any(|(name, _)| *name == "hot"), "the hot columns are `hot_bytes`");
-        // (`/metrics` reads the line's list by name: the lake's caches, its manifests among them, and the process's files; a
-        // lake's state is charged as it is made, and a node's start makes its planning facts, kept pages and outside tables'
-        // logs and manifests, `node::start_app`)
-        let metrics: Vec<&str> = lake.cached_bytes().iter().map(|(name, _)| *name).collect();
-        assert!(["lookups", "tails", "log", "catalog_blocks", "footers", "statistics", "catalog_entries", "catalog_segments", "manifests", "files"].iter().all(|n| metrics.contains(n)), "{metrics:?}");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

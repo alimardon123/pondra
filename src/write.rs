@@ -1969,7 +1969,7 @@ async fn drop_orphans(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &A
     let named = datafusion::arrow::record_batch::RecordBatch::try_new(Arc::new(datafusion::arrow::datatypes::Schema::new(sql_names)), rows.columns().to_vec())?;
     let conformed = crate::rules::fit::conform(&named, &rules.schema)?;
     let mut more = crate::rules::Expected { counts: vec![(l.rule.clone(), n)], dropped: Some((conformed.clone(), vec![l.rule.clone(); n as usize])), wholes: vec![] };
-    rules.taken(&[conformed], crate::defaults::base(), &mut more)?;
+    crate::rules::taken(&rules, &[conformed], crate::defaults::base(), &mut more)?;
     w.checked.add(more)
 }
 
@@ -2155,7 +2155,7 @@ fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, name
     let shaped = refusals(rows).then(move |b| {
         let (lake, t, table, names, out, sink) = (lake.clone(), t.clone(), table.clone(), names.clone(), out.clone(), sink.clone());
         async move {
-            let rows = crate::rules::Rows::Named(b?, t.left_out(&names));
+            let rows = crate::rules::Rows::Named(b?, crate::rules::left_out(&t, &names));
             let shaped = crate::rules::shape(&t, &table, rows, crate::rules::How::Load, &crate::defaults::Node::at(&lake, at).spanning()).await.map_err(refused)?;
             let (rows, found) = shaped.into_parts();
             sink.add(found).map_err(refused)?;

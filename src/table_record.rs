@@ -288,3 +288,61 @@ pub struct Enum {
     pub of: Option<String>,
     pub labels: Vec<String>,
 }
+
+impl Constraint {
+    /// The same constraint with its columns named another way (stored names to SQL's, or back).
+    pub fn named(&self, n: &dyn Fn(&String) -> String) -> Constraint { Constraint { columns: self.columns.iter().map(n).collect(), ..self.clone() } }
+
+    /// As `CREATE TABLE` and `ALTER TABLE … ADD` write it: a link's ON VIOLATION after it (Keep, and a fact, say none).
+    pub fn sql(&self, ident: &dyn Fn(&str) -> String) -> String {
+        let on = match self.on {
+            Some(OnViolation::Drop) => " ON VIOLATION DROP ROW",
+            Some(OnViolation::Fail) => " ON VIOLATION FAIL",
+            _ => "",
+        };
+        format!("CONSTRAINT {} {}{on}", ident(&self.name), self.def(ident))
+    }
+
+    /// Without its name, as Postgres's `pg_get_constraintdef` writes it.
+    pub fn def(&self, ident: &dyn Fn(&str) -> String) -> String {
+        format!("{}{}", self.clause(ident), if self.enforced { "" } else { " NOT ENFORCED" })
+    }
+
+    /// The constraint's clause alone (its kind and columns, without NOT ENFORCED): a FOREIGN KEY's parent named part by part
+    /// through `ident`, and MATCH FULL after its key list, as `pg_get_constraintdef` writes it.
+    pub fn clause(&self, ident: &dyn Fn(&str) -> String) -> String {
+        let list = |c: &[String]| c.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ");
+        match self.kind {
+            Kind::Unique => format!("UNIQUE ({})", list(&self.columns)),
+            Kind::PrimaryKey => format!("PRIMARY KEY ({})", list(&self.columns)),
+            Kind::ForeignKey => {
+                let (t, c) = self.references.clone().unwrap_or_default();
+                let parent = t.split('.').map(|p| ident(p)).collect::<Vec<_>>().join(".");
+                let keys = if c.is_empty() { String::new() } else { format!("({})", list(&c)) };
+                format!("FOREIGN KEY ({}) REFERENCES {parent}{keys}{}", list(&self.columns), if self.full { " MATCH FULL" } else { "" })
+            }
+        }
+    }
+}
+
+#[cfg(feature = "lake")]
+impl Identity {
+    /// How `CREATE TABLE` says it.
+    pub fn sql(&self) -> String {
+        let options = crate::sequencer::options_sql(&self.declared);
+        format!("GENERATED {} AS IDENTITY{}", if self.always { "ALWAYS" } else { "BY DEFAULT" }, if options.is_empty() { String::new() } else { format!(" ({options})") })
+    }
+}
+
+#[cfg(feature = "lake")]
+impl Enum {
+    /// The column's type as SQL writes it: its type's name, or `ENUM('a', 'b')`.
+    pub fn sql(&self) -> String {
+        match &self.of {
+            Some(t) => crate::kinds::name_sql(t),
+            None => format!("ENUM({})", quoted(&self.labels)),
+        }
+    }
+}
+
+pub fn quoted(labels: &[String]) -> String { labels.iter().map(|l| format!("'{}'", l.replace('\'', "''"))).collect::<Vec<_>>().join(", ") }

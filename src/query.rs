@@ -78,7 +78,7 @@ async fn tail_segments(lake: &Lake, table: &str, after: u64, upto: Option<u64>, 
     let fetches: Vec<_> = segs.iter().map(|(n, seg)| async move {
         let mut rows: Vec<(RecordBatch, bool)> = lake.segment_rows(*n, seg, table).await?.iter().map(|b| (b.clone(), true)).collect();
         if filed {
-            rows.extend(lake.filed_rows(seg, table, false, 0, u64::MAX).await?.into_iter().map(|b| (b, false)));
+            rows.extend(filed_rows(lake, seg, table, false, 0, u64::MAX).await?.into_iter().map(|b| (b, false)));
         }
         anyhow::Ok(rows)
     }).collect();
@@ -188,7 +188,7 @@ async fn tail_rows(lake: &Lake, table: &str, after: u64, upto: Option<u64>, keye
         return Ok(vec![]); // (a slice of a spread query that reads no log)
     }
     let of = (after, format!("{keyed} {sys} {:?}", s.fields()));
-    let kept = lake.tails().lock().unwrap().get(table).and_then(|forms| forms.iter().find(|t| t.of == of).cloned());
+    let kept = tails_of(lake).lock().unwrap().get(table).and_then(|forms| forms.iter().find(|t| t.of == of).cloned());
     if let (Some(t), Some(u)) = (&kept, upto) {
         if u <= t.through {
             return Ok(t.upto(u));
@@ -200,7 +200,7 @@ async fn tail_rows(lake: &Lake, table: &str, after: u64, upto: Option<u64>, keye
     t.through = t.through.max(seen);
     let rows = t.upto(upto.unwrap_or(u64::MAX));
     if t.bytes <= TAILS {
-        keep(&mut lake.tails().lock().unwrap(), table, Arc::new(t));
+        keep(&mut tails_of(lake).lock().unwrap(), table, Arc::new(t));
     }
     Ok(rows)
 }
@@ -232,7 +232,7 @@ fn keep(c: &mut Tails, table: &str, t: Arc<Tail>) {
     }
 }
 
-/// Tables' tails as queries read them (`Lake::tails`): by table, one a form, each table charged its forms' bytes.
+/// Tables' tails as queries read them (`tails_of`): by table, one a form, each table charged its forms' bytes.
 pub type Tails = crate::ledger::ByteLru<String, Vec<Arc<Tail>>>;
 
 /// An empty `Tails`, holding at most `TAILS`.
@@ -249,10 +249,8 @@ impl crate::lake_state::LakeState for std::sync::Mutex<Tails> {
     fn cache(self: Arc<Self>) -> Option<Arc<dyn crate::ledger::Charged>> { Some(self) }
 }
 
-impl Lake {
-    /// This lake's tables' tails as queries read them (`Tails`).
-    pub fn tails(&self) -> Arc<std::sync::Mutex<Tails>> { self.state::<std::sync::Mutex<Tails>>().expect("the engine keeps a lake's tails (`engine::ENGINE`)") }
-}
+/// This lake's tables' tails as queries read them (`Tails`).
+pub fn tails_of(lake: &Lake) -> Arc<std::sync::Mutex<Tails>> { lake.state::<std::sync::Mutex<Tails>>().expect("the engine keeps a lake's tails (`engine::ENGINE`)") }
 
 /// All rows of a table (files ∪ tail up to `upto`); upsert tables carry `_ord` (0 for files).
 pub async fn raw(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<DataFrame> {
@@ -2726,40 +2724,38 @@ pub fn first_table(sql: &str) -> Result<String> {
 
 /// The rows a file commit gave or took, as the log's readers (feeds, CDC, Kafka) read them: worked out by a query of the
 /// commit's files, so the engine's, not the catalog's that keeps the lake.
-impl Lake {
-    /// Rows of `table` a file commit gives the log's readers (`Segment::files`): its files' rows as
-    /// they were then, with their system columns (stored names), from the `from`-th on and `rows`
-    /// of them at most; `removed`: the rows of the files it took out.
-    pub async fn filed_rows(&self, seg: &Segment, table: &str, removed: bool, from: u64, rows: u64) -> Result<Vec<RecordBatch>> {
-        let (Some(filed), Some(meta)) = (seg.files.get(table), self.cat.meta(&table_key(table)).await?) else { return Ok(vec![]) };
-        let meta = crate::sys::with_sys(&meta);
-        let schema = meta.schema()?;
-        let (ctx, end, mut at, mut out) = (self.session(), from.saturating_add(rows), 0u64, vec![]);
-        for f in if removed { &filed.removed } else { &filed.added } {
-            let (lo, hi) = (at.max(from), (at + f.rows).min(end));
-            if lo < hi {
-                out.extend(crate::lake_scan::file_rows(self, &ctx, f, &meta, &schema, crate::lake_scan::Pick::Range(lo - at, hi - at)).await?.collect().await?);
-            }
-            at += f.rows;
-            if at >= end {
-                break;
-            }
+/// Rows of `table` a file commit gives the log's readers (`Segment::files`): its files' rows as
+/// they were then, with their system columns (stored names), from the `from`-th on and `rows`
+/// of them at most; `removed`: the rows of the files it took out.
+pub async fn filed_rows(lake: &Lake, seg: &Segment, table: &str, removed: bool, from: u64, rows: u64) -> Result<Vec<RecordBatch>> {
+    let (Some(filed), Some(meta)) = (seg.files.get(table), lake.cat.meta(&table_key(table)).await?) else { return Ok(vec![]) };
+    let meta = crate::sys::with_sys(&meta);
+    let schema = meta.schema()?;
+    let (ctx, end, mut at, mut out) = (lake.session(), from.saturating_add(rows), 0u64, vec![]);
+    for f in if removed { &filed.removed } else { &filed.added } {
+        let (lo, hi) = (at.max(from), (at + f.rows).min(end));
+        if lo < hi {
+            out.extend(crate::lake_scan::file_rows(lake, &ctx, f, &meta, &schema, crate::lake_scan::Pick::Range(lo - at, hi - at)).await?.collect().await?);
         }
-        out.iter().map(|b| conform(b, &schema)).collect()
+        at += f.rows;
+        if at >= end {
+            break;
+        }
     }
+    out.iter().map(|b| conform(b, &schema)).collect()
+}
 
-    /// Rows of `table` a file commit deleted by position (`Filed::deleted`), with their system
-    /// columns (stored names): each file's rows at the places its new deletes name.
-    pub async fn deleted_rows(&self, seg: &Segment, table: &str) -> Result<Vec<RecordBatch>> {
-        let (Some(filed), Some(meta)) = (seg.files.get(table), self.cat.meta(&table_key(table)).await?) else { return Ok(vec![]) };
-        let meta = crate::sys::with_sys(&meta);
-        let schema = meta.schema()?;
-        let mut out = vec![];
-        for (f, deletes) in &filed.deleted {
-            out.extend(crate::adopt::rows_deleted(self, &meta, f, deletes, &schema).await?);
-        }
-        out.iter().map(|b| conform(b, &schema)).collect()
+/// Rows of `table` a file commit deleted by position (`Filed::deleted`), with their system
+/// columns (stored names): each file's rows at the places its new deletes name.
+pub async fn deleted_rows(lake: &Lake, seg: &Segment, table: &str) -> Result<Vec<RecordBatch>> {
+    let (Some(filed), Some(meta)) = (seg.files.get(table), lake.cat.meta(&table_key(table)).await?) else { return Ok(vec![]) };
+    let meta = crate::sys::with_sys(&meta);
+    let schema = meta.schema()?;
+    let mut out = vec![];
+    for (f, deletes) in &filed.deleted {
+        out.extend(crate::adopt::rows_deleted(lake, &meta, f, deletes, &schema).await?);
     }
+    out.iter().map(|b| conform(b, &schema)).collect()
 }
 
 #[cfg(test)]
