@@ -337,7 +337,7 @@ fn sorted_by(shown: &str, given: &[Expr]) -> Result<Expr> {
     let (i, j, k) = (format!("{z}i"), format!("{z}j"), format!("{z}k"));
     let elem = |x: &str| crate::expander::parse_expr(&format!("array_element({}, {x})", given[0]));
     let cmp = bound(&body, &[(params[0].clone(), elem(&j)?), (params[1].clone(), elem(&i)?)]);
-    let n = "range(1, cardinality($_1) + 1)";
+    let n = "range(1, CAST(cardinality($_1) AS BIGINT) + 1)"; // (a BIGINT: cardinality is unsigned, which range takes no sum of)
     let rank = format!("1 + cardinality(array_filter({n}, {j} -> ($_2 < 0 OR ({j} < {i} AND $_2 = 0))))");
     let (ranks, r) = (format!("array_transform({n}, {i} -> {rank})"), format!("{z}r"));
     // (the ranks worked out once, bound to `r` by a one-element array's transform: n² comparisons, not n³)
