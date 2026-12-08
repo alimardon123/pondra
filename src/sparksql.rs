@@ -1606,7 +1606,7 @@ mod tests {
         assert!(q("SELECT nvl(x, 1) FROM t").contains("coalesce(x, 1)"), "{}", q("SELECT nvl(x, 1) FROM t"));
         assert!(q("SELECT CAST(s AS STRING) AS t FROM t2").contains("spark_cast_text(s) AS t"), "{}", q("SELECT CAST(s AS STRING) AS t FROM t2"));
         let typed = q("SELECT typeof(1) AS a, try_add(2147483647, 1) AS b FROM t");
-        assert!(typed.contains("spark_typeof(CAST(pondra_truncate(1) AS INT)) AS a") && typed.contains("CAST(pondra_truncate(2147483647) AS INT)"), "{typed}");
+        assert!(typed.contains("spark_typeof(CAST(1 AS INT)) AS a") && typed.contains("CAST(2147483647 AS INT)"), "{typed}");
         let zip = q("SELECT arrays_zip(a, b) FROM t");
         assert!(zip.contains("arrays_zip(a, b)") && zip.contains("named_struct('a', __zipped['1'], 'b', __zipped['2'])"), "{zip}");
         let tuple = q("SELECT json_tuple(j, 'a', 'b') FROM t");
