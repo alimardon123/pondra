@@ -31,6 +31,11 @@ pub struct Principal {
     /// Asked at a door that reads only (MCP's query tool, a Flight ticket: `reading`), so nothing it runs moves a
     /// sequence, wherever the call is: in its text, a view's query or a macro's (`seq::may_move`).
     pub reads: bool,
+    /// The identity provider whose token signed it in, and the roles that token claimed (`users::of_token`, ADR-074): what
+    /// a session handed back for it names (`users::session_for`: Flight's handshake), so the token isn't checked twice.
+    /// None: signed in any other way, a session a provider's sign-in made included.
+    #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (read only by a door's handshake)
+    pub provider: Option<(String, Vec<String>)>,
 }
 
 impl Principal {
@@ -47,7 +52,7 @@ impl Principal {
             Role::None => crate::rights::Scope::nothing(),
             _ => crate::rights::Scope::everything(),
         };
-        Principal { name: name.into(), role, scope, door: "node", from: None, operator: false, epoch: 0, until: None, reads: false }.asking()
+        Principal { name: name.into(), role, scope, door: "node", from: None, operator: false, epoch: 0, until: None, reads: false, provider: None }.asking()
     }
 
     /// The same, its scope told whom it is for (`rights::Scope::asked_by`): its name, whether its role is admin, and
@@ -835,7 +840,7 @@ mod tests {
         use crate::log::{Flush, Part};
         let flush = |path: &str, table: Option<&str>| Flush {
             path: path.into(),
-            parts: table.map(|t| Part { table: t.into(), off: 0, len: 0, rows: 0, src: None, placed: None }).into_iter().collect(),
+            parts: table.map(|t| Part { table: t.into(), off: 0, len: 0, rows: 0, src: None, placed: None, rules: None }).into_iter().collect(),
             ..Default::default()
         };
         let mine = ["data/orders/a.parquet".to_string()];
@@ -860,7 +865,7 @@ mod tests {
     /// other key, a token's and a caller with no name are all refused.
     #[test]
     fn a_page_stages_only_its_own_files() {
-        let user = |name: &str| Principal { name: name.into(), role: Role::Admin, scope: crate::rights::Scope::everything(), door: "http", from: None, operator: false, epoch: 0, until: None, reads: false };
+        let user = |name: &str| Principal { name: name.into(), role: Role::Admin, scope: crate::rights::Scope::everything(), door: "http", from: None, operator: false, epoch: 0, until: None, reads: false, provider: None };
         assert_eq!(slug(&user("ali")).as_deref(), Some("616c69"), "a user's slug is its name in hex");
         assert!(slug(&Principal::token(Role::Admin)).is_none(), "a token has no slug");
         let long = format!("stage/616c69/{}/0.parquet", "j".repeat(65));

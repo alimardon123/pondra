@@ -192,7 +192,7 @@ mod tests {
 
 fn tools() -> Value {
     let args = |props: Value, required: &[&str]| json!({"type": "object", "properties": props, "required": required});
-    let sql = json!({"sql": {"type": "string"}});
+    let sql = json!({"sql": {"type": "string"}, "params": {"type": "object", "description": "values for the query's $name parameters, by name ($1's is \"1\"): null, true, 3, \"text\", a list, or {\"sql\": \"an expression\"}"}});
     json!([
         {"name": "list_tables", "annotations": {"readOnlyHint": true}, "inputSchema": args(json!({}), &[]),
          "description": "Every table and view, as SQL names it (schema.table in a schema other than public; attached lakes' as lake.table or lake.schema.table): \
@@ -240,14 +240,14 @@ async fn call(app: &App, who: &crate::auth::Principal, params: &Value) -> Result
     let arg = |k: &str| params["arguments"][k].as_str().unwrap_or_default();
     let out = match params["name"].as_str().unwrap_or_default() {
         "list_tables" => list(app, &who.scope).await.map(|v| v.to_string()),
-        "query" => query(app, who, arg("sql")).await,
+        "query" => query(app, who, arg("sql"), &params["arguments"]["params"]).await,
         "write" => write(app, who, arg("sql"), params["arguments"]["job"].as_str()).await,
         "page" => page(app, arg("pages"), params["arguments"]["from"].as_u64().unwrap_or(0) as usize),
         "changes" => changes(app, who, arg("table"), params["arguments"]["after"].as_u64()).await,
         // (a tool another part of the node adds, `statement::Tools`: the catalog's, `find.rs`)
         name if crate::statement::is_tool(name) => match crate::statement::ask_tool(app, &who.scope, name, &params["arguments"]).await {
             // (a query, run as the query tool runs one; `shown`: the query in its answer too, as `measures` and `rows_behind` give it)
-            Ok(crate::statement::Asked::Query { sql, shown }) => query_shown(app, who, &sql, shown).await,
+            Ok(crate::statement::Asked::Query { sql, shown }) => query_shown(app, who, &sql, &Value::Null, shown).await,
             // (rows it read itself, answered as a query's rows are: the questions tool's)
             Ok(crate::statement::Asked::Rows(rows)) => crate::answer::agent_answer(&[rows], &|b| crate::pages::keep(&app.lake, b), &[]),
             Err(e) => Err(e),
@@ -393,16 +393,17 @@ fn within(mut listed: Value, budget: usize) -> Value {
 
 /// A query's rows as JSON. Never a write (the write tool's, and BEGIN, COMMIT and ROLLBACK too). Run as every door runs a
 /// statement (`statement::run`): in a session it reads the transaction's snapshot and its own writes, and `$name`s are
-/// the session's variables; several statements run as a script.
-async fn query(app: &App, who: &crate::auth::Principal, sql: &str) -> Result<String> { query_shown(app, who, sql, false).await }
+/// the session's variables; several statements run as a script. `params`: values for its `$name`s, over the session's
+/// variables, as POST /sql takes them (one that isn't an object: none).
+async fn query(app: &App, who: &crate::auth::Principal, sql: &str, params: &Value) -> Result<String> { query_shown(app, who, sql, params, false).await }
 
 /// `query`, and with `shown`, the query itself in its answer (`sql`).
-async fn query_shown(app: &App, who: &crate::auth::Principal, sql: &str, shown: bool) -> Result<String> {
+async fn query_shown(app: &App, who: &crate::auth::Principal, sql: &str, params: &Value, shown: bool) -> Result<String> {
     if crate::statement::is_write(sql) {
         // (a read-only tool: Postgres's read_only_sql_transaction; one the door refuses by name gets its own refusal)
         return Err(crate::statement::refused(sql).unwrap_or_else(|| crate::codes::coded("25006", "this changes data or a transaction: use the write tool")));
     }
-    let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
+    let req = crate::statement::Request { sql: sql.to_string(), params: params.as_object().map(|o| o.clone().into_iter().collect()).unwrap_or_default(), ..Default::default() };
     let how = crate::statement::How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
     let who = crate::statement::Who::signed(who.clone(), who.role, false);
     // (its rows, kept nowhere: no results cache for a tool's answer, and none streamed; written as an agent reads them once

@@ -7,7 +7,7 @@
 //! `Lifecycle` every lake it opens is handed), the program's own path (`exe`) and the lead of a lake nobody leads
 //! (`lead_once`).
 //! The doors half is `node/run.rs`.
-use crate::{app, backup, branch, ddl, ext, feeds, format, learned, log, python, replica, runs, spmd, store, terms, users};
+use crate::{app, backup, branch, ddl, ext, format, learned, log, python, replica, runs, spmd, store, terms, users};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, Ordering::SeqCst}};
@@ -527,9 +527,6 @@ pub fn keep(app: &crate::app::App, s: &Start) {
             eprintln!("the lake's key for its nodes isn't readable here: with users and no --admin-token, this node can't call the others");
         });
     }
-    if app.members.is_leader() && !app.members.reader() && lives {
-        runs::schedule(app.clone()); // (tasks: the leader runs their ticks)
-    }
     if app.members.is_leader() && !app.members.reader() && lives && !backup::frozen(&lake) {
         // (a lake opened somewhere it didn't publish from — moved by SET LOCATION, or copied — publishes its
         // Iceberg tables here at once: `iceberg::Published::location`. Only then: the pass loads every
@@ -544,9 +541,6 @@ pub fn keep(app: &crate::app::App, s: &Start) {
                 eprintln!("publishing at start: {e:#}");
             }
         });
-    }
-    if lives && app.log.is_some() {
-        feeds::start(app.clone()); // (other clusters' topics feeding views: none, no work)
     }
     // Finished shuffles are forgotten here, and what they spilled deleted.
     if lives {
@@ -630,7 +624,7 @@ pub fn keep(app: &crate::app::App, s: &Start) {
         }
     }
     if lives {
-        crate::jobs::start(app, leader && app.log.is_some(), reader, Duration::from_millis(s.task_ms)); // (streaming tasks and the leader's views: `app::KINDS`)
+        crate::jobs::start(app, leader && app.log.is_some(), reader, Duration::from_millis(s.task_ms)); // (the node's background jobs: `app::KINDS`, and the extensions')
     }
     if lives {
         app.lake.node.serving.send_replace(true); // (the catalog's compactor and garbage collector start now: C5)
@@ -1996,7 +1990,7 @@ mod tests {
                     _ => std::sync::Arc::new(datafusion::arrow::array::StringArray::from(sql_rows.iter().map(|r| r.1).collect::<Vec<_>>())),
                 };
                 let batch = datafusion::arrow::record_batch::RecordBatch::try_new(schema, vec![std::sync::Arc::new(g), second]).unwrap();
-                Append { table: table.into(), src: Src { producer: format!("m18b2-{n}"), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, also: vec![] }
+                Append { table: table.into(), src: Src { producer: format!("m18b2-{n}"), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![] }
             };
             let outcome = |f: crate::log::Flush| {
                 let seq = seq.clone();
@@ -5722,6 +5716,52 @@ mod tests {
             assert_eq!(counts, j!([{"expectation": "big", "n": 1}, {"expectation": "t_a_check1", "n": 1}, {"expectation": "t_a_expect", "n": 1}]));
             let e = in_session(&app, "s", "CREATE TEMP TABLE tt (a INT, EXPECT (a > 0))").await.expect_err("a temporary table's");
             assert!(format!("{e:#}").contains("temporary table"), "{e:#}");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A row a node wrote before a link was added (checked against no rules: `Part::rules` of `Some(vec![])`) is refused by the
+    /// leader as stale, 40001, and never lands; the same row written through SQL is refused by the link (23503).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_checked_before_a_link_was_added_is_refused() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::record_batch::RecordBatch;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let json = |b: Vec<RecordBatch>| serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&b).unwrap()).unwrap();
+            let count = |sql: &'static str| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, sql, &scope).await.unwrap();
+                    json(app.query_front(&front, &[], Some("0"), &scope).await.unwrap())
+                }
+            };
+            run("CREATE TABLE p (id BIGINT UNIQUE NOT ENFORCED)").await.unwrap();
+            run("CREATE TABLE c (pid BIGINT)").await.unwrap();
+            run("ALTER TABLE c ADD CONSTRAINT k FOREIGN KEY (pid) REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL").await.unwrap();
+            // (a node that hadn't seen the ALTER: its orphan row checked against no rules)
+            let orphan = || {
+                let batch = RecordBatch::try_from_iter([("pid", std::sync::Arc::new(Int64Array::from(vec![9])) as ArrayRef)]).unwrap();
+                crate::log::Append { table: "c".into(), src: crate::log::Src { producer: "old-node".into(), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: Some(vec![]), also: vec![] }
+            };
+            let f = crate::log::pack(&app.lake, &[orphan()]).await.unwrap();
+            let ack = match app.seq.as_ref().expect("the leader's sequencer").submit(f).await.unwrap() {
+                crate::log::Outcome::Acks(a) => a[0],
+                _ => panic!("the sequencer answers the part"),
+            };
+            assert!(ack.stale && !ack.duplicate, "stale {} duplicate {}", ack.stale, ack.duplicate);
+            let e = crate::log::answer(&orphan(), ack).err().expect("refused to the writer");
+            let e = anyhow::Error::new(e);
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            assert!(format!("{e:#}").contains("its checks changed while its rows were written"), "{e:#}");
+            assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 0}]), "no orphan landed");
+            // (the same row through SQL, against the link)
+            let e = run("INSERT INTO c VALUES (9)").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 0}]));
             marks.abort();
         })
         .await
