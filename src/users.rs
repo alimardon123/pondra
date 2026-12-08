@@ -2413,8 +2413,17 @@ mod tests {
             let node = crate::query::session_for(&lake, sql, "", None, &crate::auth::Principal::node().scope).await?;
             assert!(!node.runtime_env().memory_pool.to_string().starts_with("max_memory("));
             assert_eq!(node.sql(sql).await?.collect().await?[0].num_rows(), 1, "the node's own: the lake's pool");
-            let held = lake.state::<Memory>()?.0.lock().unwrap().get("bot").map(|h| h.held());
-            assert_eq!(held, Some(0), "what its refused statement held, given back");
+            // (the refused plan's streams give their reservations back as their tasks end, which may be just after its error
+            // came back on another worker thread: a flake on CI, 12-08 run 48041085687, held 240. Waited for, a while at most)
+            drop(ctx);
+            let held = || lake.state::<Memory>().map(|m| m.0.lock().unwrap().get("bot").map(|h| h.held()));
+            for _ in 0..500 {
+                if held()? == Some(0) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(held()?, Some(0), "what its refused statement held, given back");
             anyhow::Ok(())
         })
         .await

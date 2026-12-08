@@ -1671,10 +1671,8 @@ def string_agg_distinct(col, delimiter=None):
 
 
 def _distinct_agg(label, col, delimiter):
-    """`string_agg_distinct` and `listagg_distinct`: the distinct values joined by `delimiter`, in their order. Bytes are
-    refused, as listagg refuses them: the node joins text."""
-    if isinstance(delimiter, (bytes, bytearray)) or (isinstance(delimiter, Column) and delimiter._name.startswith("X'")):
-        raise NotImplementedError(f"{label}_distinct(col, bytes): the node joins text, not bytes; write the bytes in spark.sql")
+    """`string_agg_distinct` and `listagg_distinct`: the distinct values joined by `delimiter`, in their order; bytes joined
+    by bytes are bytes."""
     x = _col(col)
     d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
     return Column(f"spark_listagg(DISTINCT {x.sql}, {d.sql} ORDER BY {x.sql})",
@@ -1692,10 +1690,14 @@ def levenshtein(left, right, threshold=None):
 
 
 def _like(op, name, src, pattern, escape):
-    if escape is not None:  # (the node takes an ESCAPE only with the pattern written out, not a column)
-        raise NotImplementedError(f"{name}(s, pattern, escape): the node takes an escape only with the pattern written out; write the LIKE in spark.sql")
+    """`src LIKE pattern`, with `escape` (one character, or `lit` of one) as the pattern's escape where it is given."""
     s, p = _col(src), _col(pattern)
-    return Column(f"({s.sql} {op} {p.sql})", f"{name}({s._name}, {p._name})")
+    if escape is None:
+        return Column(f"({s.sql} {op} {p.sql})", f"{name}({s._name}, {p._name})")
+    e = escape if isinstance(escape, Column) else _lit(escape)
+    if not re.fullmatch(r"'([^']|'')'", e.sql):  # (SQL's ESCAPE is written out: one character)
+        raise NotImplementedError(f"{name}(s, pattern, escape): the escape is one character written out ('/' or lit('/')), not a column")
+    return Column(f"({s.sql} {op} {p.sql} ESCAPE {e.sql})", f"{name}({s._name}, {p._name}, {e._name})")
 
 
 def like(src, pattern, escapeChar=None):
@@ -2244,22 +2246,20 @@ def timestamp_millis(col):
 
 
 def timestamp_micros(col):
-    raise NotImplementedError("timestamp_micros: the node shows a timestamp's sub-second digits as six, where Spark trims them; "
-                              "write to_timestamp_micros in spark.sql")
+    x = _col(col)
+    return Column(f"spark_timestamp_micros({x.sql})", f"timestamp_micros({x._name})")
 
 
 def listagg(col, delimiter=None):
-    """The values joined by `delimiter` (none: joined by nothing), NULLs left out, as string_agg. Bytes are refused: the
-    node joins text only."""
-    if isinstance(delimiter, (bytes, bytearray)) or (isinstance(delimiter, Column) and delimiter._name.startswith("X'")):
-        raise NotImplementedError("listagg(col, bytes): the node joins text, not bytes; write the bytes in spark.sql")
+    """The values joined by `delimiter` (none: joined by nothing), NULLs left out, as string_agg; bytes joined by bytes
+    are bytes."""
     x = _col(col)
     d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
     return Column(f"spark_listagg({x.sql}, {d.sql})", f"listagg({x._name}, {'NULL' if delimiter is None else _name_of(delimiter)})")
 
 
 def listagg_distinct(col, delimiter=None):
-    """As listagg, of the distinct values, in their order. Bytes are refused, as listagg refuses them."""
+    """As listagg, of the distinct values, in their order."""
     return _distinct_agg("listagg", col, delimiter)
 
 
