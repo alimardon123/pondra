@@ -536,7 +536,7 @@ pub fn keep(app: &crate::app::App, s: &Start) {
             if !crate::iceberg::elsewhere(&l).await {
                 return;
             }
-            let _lock = a.lock.lock().await; // (the lock tiering publishes under: `app::App::tier_all`)
+            let _lock = a.lock.lock().await; // (the lock tiering publishes under: `app::App::tier_step`)
             if let Err(e) = crate::delta::publish_all(&l).await {
                 eprintln!("publishing at start: {e:#}");
             }
@@ -562,7 +562,7 @@ pub fn keep(app: &crate::app::App, s: &Start) {
                 }
             }
         });
-        // (the tiering rounds are the job kinds `tiering` and `tiering backlog` (`app::KINDS`: `jobs::Wakes::Round`, the paces
+        // (the tiering rounds are the job kinds `tiering`, `tiering backlog` and `compaction` (`app::KINDS`: `jobs::Wakes::Round`, the paces
         // in `jobs::start`'s `Paces`))
         // Persist the catalog's memtable when it is due (`Catalog::checkpoint_due`: every five seconds when something
         // changed, every second under a load), so a restart (or a new leader, reader or `pondra sql`) replays only a few
@@ -4500,6 +4500,54 @@ mod tests {
             run(&[PER1]).await;
             let begins = app.lake.cat.meta(&crate::store::table_key("per1")).await.unwrap().unwrap().begins();
             assert!(end > 0 && begins >= end, "remade per1 begins at {begins}, before {end}");
+        })
+        .await
+    }
+
+    /// J3b: a tier step leaves a table being merged outside the lake's lock (`tier::BeingMerged`) to its next run where its
+    /// fold would let the merge go: a published upsert table's folds put positions in its older files (`Brief::shadows`,
+    /// `tier::Swap::fits`), and a purge changes a table's files. Another table's fold leaves a merge be: it is tiered as ever.
+    #[tokio::test]
+    async fn a_tier_step_leaves_a_table_being_merged_where_its_fold_would_let_the_merge_go() {
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move {
+                    crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            let meta = |t: &'static str| {
+                let lake = app.lake.clone();
+                async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap().unwrap() }
+            };
+            run("CREATE TABLE k (id BIGINT PRIMARY KEY, v BIGINT) WITH (publish = 'delta')").await;
+            run("CREATE TABLE a (id BIGINT)").await;
+            run("CREATE TABLE c (id BIGINT) WITH (publish = 'delta')").await;
+            run("INSERT INTO k VALUES (1, 1)").await;
+            run("INSERT INTO c VALUES (1), (2)").await;
+            app.tier_all(0).await.unwrap(); // (k's first fold: one generation, so its folds shadow from here on)
+            run("INSERT INTO k VALUES (2, 2)").await;
+            run("INSERT INTO a VALUES (1)").await;
+            run("DELETE FROM c WHERE id = 1").await;
+            run("INSERT INTO c VALUES (3)").await;
+            let names = (
+                crate::tier::BeingMerged::of(&app.lake, "k").unwrap(),
+                crate::tier::BeingMerged::of(&app.lake, "a").unwrap(),
+                crate::tier::BeingMerged::of(&app.lake, "c").unwrap(),
+            );
+            let (k, a) = (meta("k").await.tiered, meta("a").await.tiered);
+            let (c, purged, deleted) = (meta("c").await.tiered, meta("c").await.purged(), meta("c$deleted").await.tiered);
+            app.tier(0, true).await.unwrap();
+            assert_eq!(meta("k").await.tiered, k, "k's fold would let its merge go: left to the next step");
+            assert!(meta("a").await.tiered > a, "a's fold leaves its merge be: tiered");
+            assert_eq!((meta("c").await.tiered, meta("c").await.purged()), (c, purged), "c's purge would let its merge go: neither its fold nor its purge");
+            assert!(meta("c$deleted").await.tiered > deleted, "c's tombstones are tiered: they are no merge's");
+            app.tier(0, false).await.unwrap(); // (the names held: nothing is left out, a merge the step lets go goes again)
+            assert!(meta("k").await.tiered > k, "its merge over (or not held): tiered");
+            assert!(meta("c").await.purged() > purged, "and c's purge goes on");
+            drop(names);
         })
         .await
     }

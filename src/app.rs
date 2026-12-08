@@ -459,11 +459,15 @@ impl App {
         }
     }
 
-    /// The tier step (`tier_all`'s first): the tables with at least `min_rows` rows in the log (0: all of them) tiered,
-    /// the changed rows of those whose purge is due out of their files, and what changed published for other engines,
-    /// under one hold of the lake's lock. A backup tends its clones' pins instead (`backup::tend`). Returns the rows
-    /// tiered, and how long the tiering and purges took and then the publish, for `tier_all`'s slow line.
-    async fn tier_step(&self, min_rows: u64, failed: &mut Vec<String>) -> anyhow::Result<(u64, Duration, Duration)> {
+    /// The tier step (`tier_all`'s first; the job kinds `tiering` and `tiering backlog`): the tables with at least `min_rows`
+    /// rows in the log (0: all of them) tiered, the changed rows of those whose purge is due out of their files, and what
+    /// changed published for other engines, under one hold of the lake's lock: other engines see a row about 30 ms after
+    /// its ack (freshness.py). `leave`: a table being merged (`tier::being_merged`) is left to the next step where this one
+    /// would let its merge go: not purged, and not folded where its folds shadow its older files or its purge is due (the
+    /// paced `tiering` kind's). Without it (`tier_all`, the backlog kind) none is left out, and a merge it lets go goes
+    /// again. A backup tends its clones' pins instead (`backup::tend`). Returns the rows tiered, and how long the tiering
+    /// and purges took and then the publish, for the slow lines.
+    async fn tier_step(&self, min_rows: u64, leave: bool, failed: &mut Vec<String>) -> anyhow::Result<(u64, Duration, Duration)> {
         if crate::backup::frozen(&self.lake) {
             return crate::backup::tend(&self.lake).await.map(|_| (0, Duration::ZERO, Duration::ZERO)); // (its tables never change: only its clones' pins are kept)
         }
@@ -479,11 +483,19 @@ impl App {
             self.log_pass.lock().await.waiting(&self.lake, &tables, hwm).await?
         };
         let nodes = &self.workers();
+        let being = crate::tier::being_merged(&self.lake)?; // (read under the lock: a merge that swapped or was let go is out of it)
         let (busy, changed) = {
             let tables = self.tables.lock().await;
             // Up to 4 tables at once: on object storage each round is a few storage round trips, so
             // tables side by side finish in the time of one (memory stays bounded: ≤4M rows a job).
-            let busy: Vec<String> = backlog.iter().filter(|(t, rows)| **rows >= min_rows && tables.contains_key(*t)).map(|(t, _)| t.clone()).collect();
+            let mut busy: Vec<String> = backlog.iter().filter(|(t, rows)| **rows >= min_rows && tables.contains_key(*t)).map(|(t, _)| t.clone()).collect();
+            // (a table's tombstones go with it: its purge needs them tiered, whatever `min_rows`)
+            for t in busy.clone() {
+                let d = crate::sys::deleted(&t);
+                if backlog.get(&d).is_some_and(|rows| *rows > 0) && tables.contains_key(&d) && !busy.contains(&d) {
+                    busy.push(d);
+                }
+            }
             // (tables whose changed rows may wait in files: `tier::purge` says whether it's time. Those whose tombstones were
             // tiered since their last purge, or are this round; one whose purges settle (`tier::Brief::settles`), or whose
             // purged tombstones' files are past its retention while it has some (`kept_until`). Not every changed table every
@@ -496,7 +508,11 @@ impl App {
                     || b.settles.is_some_and(|at| now >= at + self.retain_ms)
                     || b.kept_until.is_some_and(|at| now >= at) && d.is_some_and(|d| d.inline + d.sealed > 0)
             };
-            let changed: Vec<String> = tables.iter().filter(|(t, b)| b.changed && due(t, b)).map(|(t, _)| t.clone()).collect();
+            let due_now: Vec<String> = tables.iter().filter(|(t, b)| b.changed && due(t, b)).map(|(t, _)| t.clone()).collect();
+            // (`leave`: a table being merged is left out where this step would let its merge go: its fold where its folds
+            // shadow its older files or its purge is due, and its purge always, here, unless its fold is this step's)
+            let busy: Vec<String> = busy.into_iter().filter(|t| !(leave && being.contains(t) && (tables.get(t).is_some_and(|b| b.shadows) || due_now.contains(t)))).collect();
+            let changed: Vec<String> = due_now.into_iter().filter(|t| !being.contains(t) || (!leave && busy.contains(t))).collect();
             (busy, changed)
         };
         if busy.is_empty() && changed.is_empty() {
@@ -554,9 +570,10 @@ impl App {
     /// Tier the tables with at least `min_rows` rows in the log (0: all of them), publish them
     /// for other engines, then merge and expire what everything has consumed (leader): the tier step, then the
     /// compaction step (`tier_step`, `compact_step`). A tier step that fails outright ends the round, as it always has.
+    /// Its tier step leaves no table out, and may let a merge in flight go: that merge goes again at the next compaction step.
     pub async fn tier_all(&self, min_rows: u64) -> anyhow::Result<u64> {
         let mut failed = vec![];
-        let (rows, tiered, publish) = self.tier_step(min_rows, &mut failed).await?;
+        let (rows, tiered, publish) = self.tier_step(min_rows, false, &mut failed).await?;
         let (merges, expire) = self.compact_step(&mut failed).await?;
         let total = tiered + publish + merges + expire;
         if total >= Duration::from_secs(5) {
@@ -565,6 +582,33 @@ impl App {
         }
         anyhow::ensure!(failed.is_empty(), "{}", failed.join("; "));
         Ok(rows)
+    }
+
+    /// The tier step alone, as the job kinds `tiering` (`leave`: the paced round's) and `tiering backlog` run it
+    /// (`tier_step`): its slow line at 5 s, and its failures named once it is done.
+    pub(crate) async fn tier(&self, min_rows: u64, leave: bool) -> anyhow::Result<u64> {
+        let mut failed = vec![];
+        let (rows, tiered, publish) = self.tier_step(min_rows, leave, &mut failed).await?;
+        let total = tiered + publish;
+        if total >= Duration::from_secs(5) {
+            // one line when it drags
+            eprintln!("slow tiering: {rows} rows in {total:?} (tables {tiered:?}, publish {publish:?})");
+        }
+        anyhow::ensure!(failed.is_empty(), "{}", failed.join("; "));
+        Ok(rows)
+    }
+
+    /// The compaction step alone, as the job kind `compaction` runs it (`compact_step`): its slow line at 5 s, and its
+    /// failures named once it is done.
+    pub(crate) async fn compact(&self) -> anyhow::Result<()> {
+        let mut failed = vec![];
+        let (merges, expire) = self.compact_step(&mut failed).await?;
+        if merges + expire >= Duration::from_secs(5) {
+            // one line when it drags
+            eprintln!("slow compaction: {:?} (merges {merges:?}, expire {expire:?})", merges + expire);
+        }
+        anyhow::ensure!(failed.is_empty(), "{}", failed.join("; "));
+        Ok(())
     }
 
     /// `CHECKPOINT`: every table's log into Parquet, and the catalog written down (the leader's
@@ -709,10 +753,14 @@ impl App {
     }
 }
 
+/// The job kind of the compaction step (`App::compact_step`), which the paced round asks for.
+const COMPACTION: &str = "compaction";
+
 /// The core's job kinds (`jobs::Kinds`, added by the engine; an extension adds its own, as kafka's feeds): streaming tasks
 /// on every node that writes, and the leader's: views filled from the rows already there, stream joins, views kept by
-/// key, the tasks' ticks, and windows emitted once; then tiering: the paced round and the million-row trigger
-/// (`App::tier_all`). A wake starts the due ones in this order.
+/// key, the tasks' ticks, and windows emitted once; then tiering: the paced round's and the million-row trigger's tier steps
+/// (`App::tier_step`), and compaction (`App::compact_step`: each second, and as the paced round asks). A wake starts the
+/// due ones in this order.
 pub(crate) static KINDS: &[crate::jobs::Kind] = &[
     crate::jobs::Kind { name: "streaming tasks", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", extension: "engine", backups: false, vital: false,
         run: |a| Box::pin(async move { crate::tasks::run_all(&a.lake, &*a.members, a.log()?).await }) },
@@ -726,13 +774,17 @@ pub(crate) static KINDS: &[crate::jobs::Kind] = &[
         run: |a| Box::pin(crate::runs::ticks(a)) },
     crate::jobs::Kind { name: "emission", wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "emission", extension: "engine", backups: false, vital: false,
         run: |a| Box::pin(async move { crate::views::emit_all(&a).await }) },
-    // (the paced round: as the node's loop ran it, a round a period from its start, and a panic stops the node; a backup
-    // tends its clones' pins in it: `backup::tend`, hourly)
+    // (the paced round's tier step: a round a period from its start, and a panic stops the node; a backup tends its
+    // clones' pins in it: `backup::tend`, hourly. Its merges follow: it asks for them)
     crate::jobs::Kind { name: "tiering", wakes: crate::jobs::Wakes::Round, on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: true, vital: true,
-        run: |a| Box::pin(async move { a.tier_all(0).await.map(|_| ()) }) },
+        run: |a| Box::pin(async move { let tiered = a.tier(0, true).await; crate::jobs::ask(&a.lake, COMPACTION); tiered.map(|_| ()) }) },
     // (a backup has no backlog: the paced kind tends its pins, as both loops did)
     crate::jobs::Kind { name: "tiering backlog", wakes: crate::jobs::Wakes::Every(std::time::Duration::from_secs(1)), on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: false, vital: true,
-        run: |a| Box::pin(async move { a.tier_all(1_000_000).await.map(|_| ()) }) },
+        run: |a| Box::pin(async move { a.tier(1_000_000, false).await.map(|_| ()) }) },
+    // (merges outside the lake's lock, then retention: each second, as the million-row trigger's round merged, and as the
+    // paced round asks; a panic stops the node, as the round's did)
+    crate::jobs::Kind { name: COMPACTION, wakes: crate::jobs::Wakes::Every(std::time::Duration::from_secs(1)), on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: false, vital: true,
+        run: |a| Box::pin(async move { a.compact().await }) },
 ];
 
 /// An answer `App::remembered` gives: the bytes another run kept (remembered, or shared by the

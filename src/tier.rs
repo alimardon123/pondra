@@ -189,11 +189,12 @@ fn behind(small: usize, generations: usize) -> bool { small >= 16 || generations
 /// `now_anyway` (`CHECKPOINT`): a keyed table that publishes is compacted whatever it holds, so
 /// other engines see its rows as they are now.
 ///
-/// `lock`: the lake's, when the caller doesn't hold it (a tiering round's, R1b). Then the merge or compaction runs outside
+/// `lock`: the lake's, when the caller doesn't hold it (a compaction step's, R1b). Then the merge or compaction runs outside
 /// it and takes it only to swap its files in (`Swap`), a keyed table's past with them (the versions it let go, into its
 /// history), so no commit waits for a big compaction; one whose files changed meanwhile (a purge, a CHECKPOINT's
 /// compaction) is let go, its files and history deleted, for a later round. A table with struct ids to check does all of
-/// it under the lock, as a caller that holds it does (None: CHECKPOINT's); a history is tidied under it (`tidy`).
+/// it under the lock, as a caller that holds it does (None: CHECKPOINT's); a history is tidied under it (`tidy`). While it
+/// merges so, the table is named (`BeingMerged`): a tier step leaves it be where it would let the merge go (`being_merged`).
 pub async fn maintain(lake: &Lake, table: &str, nodes: &[String], me: &str, now_anyway: bool, lock: Option<&crate::lake_lock::LakeLock>) -> Result<bool> {
     let Some(lock) = lock else { return tidy(lake, table, nodes, me, now_anyway, None).await };
     let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? else { return Ok(false) };
@@ -201,6 +202,7 @@ pub async fn maintain(lake: &Lake, table: &str, nodes: &[String], me: &str, now_
         let _guard = lock.lock().await;
         return tidy(lake, table, nodes, me, now_anyway, None).await;
     }
+    let _named = BeingMerged::of(lake, table)?; // (a tier step leaves it be where it would let the merge go: `being_merged`)
     let merged = merge(lake, table, &meta, nodes, me, now_anyway, false, &Default::default()).await?; // (outside the lock)
     let _guard = lock.lock().await;
     tidy(lake, table, nodes, me, now_anyway, Some(merged)).await
@@ -836,18 +838,43 @@ fn replace(meta: &mut TableMeta, old: &[DataFile], new: Vec<DataFile>) {
     meta.files.extend(new.into_iter().map(|f| DataFile { sketch: Default::default(), ..f })); // (rows the table's sketches already saw)
 }
 
-/// A lake's tiering rounds: where the next round of jobs starts, the floors seen lately, and the orphan sweep's progress.
+/// A lake's tiering rounds: where the next round of jobs starts, the floors seen lately, the orphan sweep's progress, and
+/// the tables merged outside the lake's lock now.
 #[derive(Default)]
 pub struct Rounds {
     next: AtomicUsize,
     floors: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>>,
     swept: std::sync::Mutex<(u64, std::collections::HashMap<String, u64>)>,
+    being_merged: std::sync::Mutex<std::collections::HashSet<String>>, // (`BeingMerged`)
 }
 
 impl crate::lake_state::LakeState for Rounds {
     const NAME: &'static str = "tier";
-    const ABOUT: &'static str = "its tiering rounds: the next node a job goes to, the floors of the last minutes, and what the orphan sweep looked at";
+    const ABOUT: &'static str = "its tiering rounds: the next node a job goes to, the floors of the last minutes, what the orphan sweep looked at, and the tables merged outside the lake's lock now";
     fn make() -> Self { Rounds::default() }
+}
+
+/// A table `maintain` merges outside the lake's lock (R1b), named in its lake's `Rounds` while this lives
+/// (`being_merged`). One compaction step merges at a time (`App::merging`), so a table has one at most.
+pub(crate) struct BeingMerged(std::sync::Arc<Rounds>, String);
+
+impl BeingMerged {
+    pub(crate) fn of(lake: &Lake, table: &str) -> Result<BeingMerged> {
+        let rounds = lake.state::<Rounds>()?;
+        rounds.being_merged.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(table.to_string());
+        Ok(BeingMerged(rounds, table.to_string()))
+    }
+}
+
+impl Drop for BeingMerged {
+    fn drop(&mut self) { self.0.being_merged.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.1); }
+}
+
+/// The tables `maintain` merges outside the lake's lock now (`BeingMerged`): a purge of one, or a fold of one whose
+/// folds shadow its older files (`Brief::shadows`), would change a file its merge read and let the merge go
+/// (`Swap::fits`), so a tier step leaves them to its next run (`App::tier_step`).
+pub fn being_merged(lake: &Lake) -> Result<std::collections::HashSet<String>> {
+    Ok(lake.state::<Rounds>()?.being_merged.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone())
 }
 
 /// Data work the leader deals out. It names its inputs exactly (the table as the leader sees
@@ -1255,14 +1282,17 @@ async fn caught_up(lake: &Lake, table: &str, after: u64, upto: u64, rows: u64) -
     Ok(())
 }
 
-/// What a tiering round needs of one table (`App::tier_all`), and its sizes, which `/metrics` adds up (`prometheus::render`),
-/// kept from round to round.
+/// What a tiering round needs of one table (`App::tier_step`, `App::compact_step`), and its sizes, which `/metrics` adds up
+/// (`prometheus::render`), kept from round to round.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Brief {
     /// The log segment it is tiered to (`TableMeta::tiered`): the oldest of them is where the round reads the log from.
     pub tiered: u64,
     /// Files to merge or seal: 8 or more, or one that is a tenth or more deleted rows (`maintain` rewrites them).
     pub untidy: bool,
+    /// Its folds put positions in its older files (`TableMeta::shadows`: an upsert table others read): a fold landing while
+    /// it merges outside the lake's lock lets the merge go (`being_merged`).
+    pub shadows: bool,
     /// An append table whose rows changed (`TableMeta::changed`): its changed rows may wait in its files, from the
     /// commits after `purged` (`purge` says whether it's time), and its purges settle (`tier::settle`): the first lets go
     /// once the second is `retain_ms` old (`settles`: the second's time), and `{t}$deleted`'s files the first covered go
@@ -1299,6 +1329,7 @@ impl Brief {
         Brief {
             tiered: m.tiered,
             untidy: m.files.len() >= 8 || heavy || unchecked(m) || history_untidy(m),
+            shadows: m.shadows,
             changed: m.changed && m.key.is_empty(),
             purged: m.purged(),
             settles: m.purges.get(1).map(|p| p.1),
@@ -2636,6 +2667,7 @@ mod tests {
             let (was, held) = (merged(), lock.lock().await); // (a commit holds the lock)
             let task = maintained(table);
             after(was).await; // (merged while the lock was held elsewhere)
+            assert!(being_merged(&lake)?.contains(table), "named while it merges outside the lock");
             match fold {
                 true => drop(add(table, 1).await?), // (a round's fold, meanwhile: a file more)
                 false => {
@@ -2647,6 +2679,7 @@ mod tests {
             }
             drop(held);
             let swapped = task.await??;
+            assert!(being_merged(&lake)?.is_empty(), "and no longer once it swapped or was let go");
             let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?.unwrap();
             match fold {
                 true => {
