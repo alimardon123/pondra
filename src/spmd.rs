@@ -466,7 +466,7 @@ pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, 
 /// table's checks did with their rows (`write::Checked::joined`: every share's went through the same checks). One
 /// failed, or they wrote different columns: nothing is committed, so the files the others wrote are deleted now, as a
 /// failed write's own are (`tier::Putting`), not left for the sweep a day later (12-02 audit L1).
-fn gathered(lake: &Lake, table: &str, shares: Vec<Result<crate::write::Written>>) -> Result<crate::write::Written> {
+pub(crate) fn gathered(lake: &Lake, table: &str, shares: Vec<Result<crate::write::Written>>) -> Result<crate::write::Written> {
     let (wrote, failed): (Vec<_>, Vec<_>) = shares.into_iter().partition(Result::is_ok);
     let mut wrote: Vec<crate::write::Written> = wrote.into_iter().flatten().collect();
     let refused = match failed.into_iter().find_map(Result::err) {
@@ -482,8 +482,7 @@ fn gathered(lake: &Lake, table: &str, shares: Vec<Result<crate::write::Written>>
         Ok(c) => c,
         Err(e) => {
             let gone: Vec<(String, u64)> = wrote.into_iter().flat_map(|w| w.files).map(|f| (f.path, f.bytes)).collect();
-            lake.hot().forget(&gone);
-            lake.delete_later(gone.into_iter().map(|(p, _)| p).collect());
+            crate::tier::let_files_go(lake, gone);
             return Err(e);
         }
     };

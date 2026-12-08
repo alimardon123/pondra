@@ -24,15 +24,19 @@ pub use crate::users::across;
 /// lets a password cross where only a token may (Flight's sign-in), as `Attempt::plain` asks it of one that signed in.
 #[cfg(feature = "doors")]
 pub use crate::users::is_token;
-/// A session for a user who signed in (`users::session`: `ps_…`, and when it ends), and the one an identity provider's
-/// sign-in makes, naming the provider (`users::session_of`, ADR-074 §5): what a door hands back to sign in with from then
-/// on (Flight's handshake).
+/// A session for a user who signed in (`users::session`: `ps_…`, and when it ends: `POST /login`'s), and the one a door
+/// hands back to whom its sign-in signed in, to sign in with from then on (`users::session_for`: Flight's handshake). One
+/// an identity provider's token signed in gets a session naming the provider (ADR-074 §5), the token not checked again.
 #[cfg(feature = "doors")]
-pub use crate::users::{session, session_of};
+pub use crate::users::{session, session_for};
 /// Has the lake been served with tokens (`users::signed`)? A node with none of its own then refuses a request that signs
 /// nothing in, saying so (HTTP's guard).
 #[cfg(feature = "doors")]
 pub use crate::users::signed;
+/// Does an identity provider sign users in here (`users::provided`; Err: its providers can't be read)? What MCP's 401 asks
+/// before it says where they are (HTTP's `challenge`, RFC 9728).
+#[cfg(feature = "doors")]
+pub use crate::users::provided;
 /// The principal a user signs in as (`users::principal`), as SCRAM's last message signs one in: what a change a node sends
 /// its leader for that user runs as (HTTP's `auth::AS_USER`).
 #[cfg(feature = "doors")]
