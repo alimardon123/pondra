@@ -28,7 +28,6 @@ cluster -> terms  1
 cluster -> write  1
 codes -> ext_names  1
 codes -> wasm32  2
-console -> temp
 console -> tls  1
 constraints -> dial  2
 copy -> crypto  1
