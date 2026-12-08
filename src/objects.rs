@@ -1097,6 +1097,65 @@ pub async fn comments(lake: &Lake, family: &str) -> Result<HashMap<String, Strin
 #[cfg(feature = "doors")]
 pub async fn table_entry(lake: &Lake, name: &str) -> Result<Option<Arc<TableMeta>>> { lake.cat.meta(&table_key(name)).await }
 
+/// A shared table's version as Delta, as the sharing door hands it out (`shared_version`): what the extension that
+/// reads Delta read it as (its `read_delta::Log`, as it keeps it: a request copies none of it). The door is another
+/// extension's, which names none of that one's code (`tools/layers.py`), so it reads the version through this.
+#[cfg(feature = "doors")]
+pub trait SharedVersion: Send + Sync {
+    /// Its number, as Delta's readers know it.
+    fn version(&self) -> i64;
+    /// Its `protocol` and `metaData` actions.
+    fn protocol(&self) -> &Value;
+    fn metadata(&self) -> &Value;
+    /// Its files, as their add actions, in no order.
+    fn live(&self) -> Vec<&Value>;
+    /// A file's key in the lake's store: its add action's `path`, unescaped, in the table's folder.
+    fn key(&self, add: &Value) -> String;
+}
+
+/// Why a shared table's version isn't handed out (`shared_version`): the door says each in its protocol's words.
+#[cfg(feature = "doors")]
+pub enum Unshared {
+    /// Its entry couldn't be read.
+    Failed(anyhow::Error),
+    /// No table of its name now.
+    Gone,
+    /// No version `v` of it to read, and why.
+    NoVersion(i64, anyhow::Error),
+    /// Its newest version can't be read now, and why: made from its record (true), or from the Delta log it publishes,
+    /// which may not have its newest rows yet (false).
+    Unavailable(bool, anyhow::Error),
+    /// Version `v` is of the table this one was made in place of (CREATE OR REPLACE), another table, which a share of
+    /// the one there now doesn't serve.
+    Replaced(i64),
+}
+
+/// The registry's section that says how a shared table's version is read (`shared_version`): the extension that reads
+/// Delta fills it (`read_delta::DELTA`), as an extension fills `Publishers`.
+#[cfg(feature = "doors")]
+#[derive(Default)]
+pub struct SharedReader(Option<for<'a> fn(&'a Lake, &'a str, Option<i64>) -> BoxFuture<'a, Result<Arc<dyn SharedVersion>, Unshared>>>);
+
+#[cfg(feature = "doors")]
+impl crate::registry::Section for SharedReader {
+    const NAME: &'static str = "shared versions";
+}
+
+#[cfg(feature = "doors")]
+impl SharedReader {
+    pub fn set(&mut self, read: for<'a> fn(&'a Lake, &'a str, Option<i64>) -> BoxFuture<'a, Result<Arc<dyn SharedVersion>, Unshared>>) { self.0 = Some(read) }
+}
+
+/// Shared `table` at `version` (its newest if none), as the sharing door hands it out: read by the extension that reads
+/// Delta (`read_delta::shared_version`), from the Delta log the table publishes, or made from its record.
+#[cfg(feature = "doors")]
+pub async fn shared_version(lake: &Lake, table: &str, version: Option<i64>) -> Result<Arc<dyn SharedVersion>, Unshared> {
+    match crate::registry::get().find::<SharedReader>().and_then(|r| r.0) {
+        Some(read) => read(lake, table, version).await,
+        None => Err(Unshared::Failed(anyhow::anyhow!("this build reads no Delta tables"))),
+    }
+}
+
 /// A (stored) view's columns as its query names them now, or None for no such view, planned for `scope` (the statement's
 /// asker). (Boxed: planning
 /// it expands SQL, which may show a SHOW CREATE, which comes back here.)

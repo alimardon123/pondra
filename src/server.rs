@@ -24,7 +24,7 @@ pub fn router(app: App) -> Router {
         .route("/functions/{name}", post(create_function).delete(drop_function))
         .route("/tier", post(tier_now))
         .route_layer(middleware::from_fn_with_state(app.clone(), to_leader));
-    Router::new()
+    let routes = Router::new()
         .merge(leader_only)
         .route("/append/{name}", post(append))
         .route("/insert/{name}", post(insert))
@@ -60,9 +60,10 @@ pub fn router(app: App) -> Router {
         .merge(crate::statement::door_routes(&app)) // (every door's own: the console, MCP, /live, sign-in, Iceberg REST, Delta Sharing; and the nodes' own and the node's probes, `peers.rs`)
         .layer(axum::extract::DefaultBodyLimit::max(1 << 30)) // batches up to 1 GiB
         .layer(middleware::from_fn_with_state(app.clone(), guard))
-        .layer(middleware::from_fn_with_state(app.clone(), used))
-        .layer(middleware::from_fn_with_state(Arc::new(crate::origins::ORIGINS.clone()), crate::origins::door)) // (outermost: a preflight is answered before guard, and guard's refusals carry the headers)
-        .with_state(app)
+        .layer(middleware::from_fn_with_state(app.clone(), used));
+    // (outermost, what the registry puts around every route: the CORS door for the origins the operator names, so a
+    // preflight is answered before guard, and guard's refusals carry the headers: `statement::Wraps`)
+    crate::statement::wrapped(routes).with_state(app)
 }
 
 /// `POST /functions/<name>`: a function this lake has, run by an Arrow Flight server of your own

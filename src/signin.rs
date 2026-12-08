@@ -259,7 +259,9 @@ impl Attempt<'_> {
 
     /// One this attempt signed in (`user`, its name), refused what it asked (`why`, what it is told: HTTP's guard, a route
     /// that needs more rights than its role's, or one of the nodes' own): audited, as every refusal is. Not paused: a
-    /// sign-in that worked is no guess.
+    /// sign-in that worked is no guess. A door whose callers aren't the lake's users audits its sign-in's refusals here
+    /// too, naming no user (`user` ""): Delta Sharing's recipients (`sharing.rs`, which pauses where a refusal answers
+    /// a guess).
     #[cfg(feature = "doors")]
     pub async fn denied(&self, user: &str, why: &str) { crate::audit::refused_by(self.app, user, self.door, self.from, self.client, &self.what, why).await }
 
