@@ -44,17 +44,16 @@ fetch base
 words base
 walk base
 spawns base
+store_wire base
 
 # platform
 budget platform
-cluster platform
 crypto platform
 dial platform
 jemalloc platform
 joined platform
 os platform
-served platform
-store_wire platform
+served_store platform
 tls platform
 
 # catalog: objects, commits, the log, files and their formats, the lake format
@@ -110,6 +109,7 @@ casts engine
 change engine
 chosen engine
 change_feed engine
+cluster engine
 follow engine
 constraints engine
 copy engine
@@ -133,6 +133,7 @@ redirect engine
 diff_steps engine
 divide engine
 div engine
+jobs engine
 letter_case engine
 radix engine
 duck_scalars engine
@@ -215,10 +216,12 @@ returning engine
 reuse engine
 routines engine
 rules engine
+rules_of_change engine
 runs engine
 script engine
 seq engine
 serve engine
+served engine
 set engine
 set_all engine
 join_filters engine
@@ -345,3 +348,4 @@ reset hosts
 service hosts
 shell hosts
 sync hosts
+served_tests hosts

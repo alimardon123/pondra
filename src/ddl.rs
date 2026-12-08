@@ -596,7 +596,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             let mut meant = None; // (what it and its columns mean, put on the new one: `about.rs`)
             if is_materialized(lake, &here).await? {
                 if let Ddl::CreateMaterialized { sql, options, .. } = &*then {
-                    crate::explain_view::plans(lake, &here, sql, options, &by.scope).await?; // (a query that can't be kept is refused while the view it would replace stands)
+                    crate::explain_view::plans(lake, &here, sql, options, &said, &by.scope).await?; // (a query that can't be kept, or an inline setting it can't take, is refused while the view it would replace stands)
                 }
                 meant = crate::about::before_replace(lake, &here).await?;
                 drop_view(lake, &name, true, Removal::Replaced).await?; // (refused, saying so, while another view follows it; replaced, not kept)
@@ -2058,8 +2058,9 @@ async fn to_files(lake: &Lake, tables: &[String]) -> Result<()> {
 /// `ALTER TABLE | VIEW name RENAME TO to` (ADR-030). A stored view's entry moves. A table's
 /// entries move in one commit — its own, its replaced rows' table, its Delta and Iceberg states —
 /// and its files stay where they are: the table keeps its folder (`TableMeta::folder`). Its rows
-/// still in the log go to files first, so none is left under the old name. Refused while a
-/// materialized view or a task follows the table. The plain views and the grants that name it follow
+/// still in the log go to files first, so none is left under the old name. A materialized view or a streaming task that follows
+/// the table is carried (`carried_readers`); refused while one would stay on the name or a view is still being filled. The
+/// plain views and the grants that name it follow
 /// the rename (`carried_readers`, `tables_renamed`), except where `stays` (`readers_follow`); a share
 /// hands out the renamed table, under the name it had there. A materialized view's rename is `rename_view`.
 async fn rename(lake: &Lake, name: &str, to: &str, stays: bool, binding: Option<Binding>) -> Result<Value> {
@@ -2090,9 +2091,9 @@ async fn rename(lake: &Lake, name: &str, to: &str, stays: bool, binding: Option<
     // whatever has the name, or are refused if nothing does. The materialized views that follow it
     // are carried in this commit (`carried_readers`), or refused.
     let _held = still(lake, &[name.clone(), crate::sys::deleted(&name)]).await?;
-    let (puts, gone, readers) = moved(lake, &renames, &[], &said, &staying).await?;
+    let (puts, gone, readers, producers) = moved(lake, &renames, &[], &said, &staying).await?;
     lake.cat.commit(puts, &gone).await?;
-    after_moved(lake, &renames);
+    after_moved(lake, &renames, &producers);
     let mut out = j!({"table": name, "renamed": to});
     if !readers.is_empty() {
         out["readers"] = j!(readers);
@@ -2101,10 +2102,12 @@ async fn rename(lake: &Lake, name: &str, to: &str, stays: bool, binding: Option<
 }
 
 /// The sequencer's side of a rename, after its commit and before its hold goes (`log::tables_renamed`, then `views::forget`, which
-/// makes the views it packs inline again under the names they have then).
-fn after_moved(lake: &Lake, renames: &[(&str, &str)]) {
+/// makes the views it packs inline again under the names they have then). `producers` are the marks a carried streaming task
+/// moved (`Carried::producers`): the sequencer forgets them, so it reads them again, or refuses the task's next run as stale.
+fn after_moved(lake: &Lake, renames: &[(&str, &str)], producers: &[String]) {
     let deleted = crate::sys::deleted;
     crate::log::tables_renamed(lake, renames.iter().flat_map(|(f, t)| [(f.to_string(), t.to_string()), (deleted(f), deleted(t))]));
+    crate::log::forget_producers(lake, producers.iter().cloned());
     crate::views::forget(lake);
 }
 
@@ -2112,8 +2115,9 @@ fn after_moved(lake: &Lake, renames: &[(&str, &str)]) {
 /// keeps its rows, files, state and place in its source's log under the new name, and goes on following. Its tables move as a
 /// table's do (`moved`: `$deleted`, folders, shares, grants), and so do its plain readers and the materialized views that follow
 /// it (`carried_readers`: each one's query rewritten, kept by key or made again as it was), and its indexes and comments (in the
-/// same commit, `followers`, as `index::follow` reads the view's table only). A streaming task that follows it, and one still
-/// being filled, are refused; one kept by key with changes still to run is carried, and works every key out on its next run.
+/// same commit, `followers`, as `index::follow` reads the view's table only). A streaming task that follows it is carried too, and
+/// so is one kept by key with changes still to run, which works every key out on its next run; refused are one still being
+/// filled, and a follower that would stay on the name (`binding = 'name'`).
 /// Its own keys move with it: its entry, its session bound (`w/`), and its producers' marks, which an emit, join or fill commit
 /// writes under (`views::producers`).
 /// Concurrency: a rerun, a version or a match re-checks `v/{view}` under the lake's lock, which this takes; an emit, join or
@@ -2150,7 +2154,7 @@ async fn rename_view(lake: &Lake, name: &str, to: &str, entry: &str, view: crate
     // (the RENAME's binding and `stays` hold for each of the view's tables, as the view's own name does)
     let said: Vec<(&str, Binding)> = said.first().map(|(_, b)| pairs.iter().map(|(o, _)| (o.as_str(), *b)).collect()).unwrap_or_default();
     let staying: Vec<&str> = if staying.is_empty() { vec![] } else { pairs.iter().map(|(o, _)| o.as_str()).collect() };
-    let (mut puts, mut gone, readers) = moved(lake, &renames, &[], &said, &staying).await?;
+    let (mut puts, mut gone, readers, producers) = moved(lake, &renames, &[], &said, &staying).await?;
     gone.push(crate::views::view_key(entry));
     puts.push((crate::views::view_key(&new_entry), json(&renamed)));
     if let Some(open) = lake.cat.get::<Value>(&crate::views::open_key(entry)).await? {
@@ -2171,7 +2175,7 @@ async fn rename_view(lake: &Lake, name: &str, to: &str, entry: &str, view: crate
     gone.extend(index_gone);
     lake.cat.commit(puts, &gone).await?;
     crate::log::forget_producers(lake, crate::views::producers(entry));
-    after_moved(lake, &renames);
+    after_moved(lake, &renames, &producers);
     drop(held);
     let mut out = j!({"view": name, "renamed": to});
     if !readers.is_empty() {
@@ -2239,9 +2243,9 @@ pub(crate) async fn names_kept(lake: &Lake) -> Result<()> {
 /// it reads its log rows after that, by name, and so do the log's readers, as the log before the end may hold rows another
 /// table wrote under its new name, already in that one's files (the name's owner before a swap by three renames, `a → t, b → a, t → b`, or a dropped
 /// table's). The links of each renamed table's children follow it too (`follow`), and the plain views and grants that name
-/// a renamed table follow it (`carried_readers`, `tables_renamed`) unless its name is `staying`; the labels of the views
-/// carried come back too.
-pub(crate) async fn moved(lake: &Lake, renames: &[(&str, &str)], dropped: &[&str], said: &[(&str, Binding)], staying: &[&str]) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>, Vec<String>)> {
+/// a renamed table follow it (`carried_readers`, `tables_renamed`) unless its name is `staying`; the labels of the readers
+/// carried come back too, and the producers of the streaming tasks carried (`Carried::producers`, for `after_moved`).
+pub(crate) async fn moved(lake: &Lake, renames: &[(&str, &str)], dropped: &[&str], said: &[(&str, Binding)], staying: &[&str]) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>, Vec<String>, Vec<String>)> {
     if !renames.is_empty() {
         names_kept(lake).await?; // (a rename, or a transaction's CREATE TABLE named at its COMMIT, takes a name)
     }
@@ -2273,7 +2277,7 @@ pub(crate) async fn moved(lake: &Lake, renames: &[(&str, &str)], dropped: &[&str
     puts.extend(crate::shares::tables_moved(lake, &moves).await?.0);
     let carried = carried_readers(lake, renames, said, staying, at).await?;
     puts.extend(carried.puts);
-    Ok((puts, gone, carried.labels))
+    Ok((puts, gone, carried.labels, carried.producers))
 }
 
 /// `m`'s links follow renames: each one whose parent is a renamed table (`renames`: from, to) names its `to`.
@@ -3155,10 +3159,12 @@ pub(crate) fn staying<'a>(renames: &[(&'a str, &'a str)], made: &[&str]) -> Vec<
     renames.iter().map(|(from, _)| *from).filter(|from| renames.iter().any(|(_, to)| to == from) || made.contains(from)).collect()
 }
 
-/// What `carried_readers` carries: the puts that rewrite the readers that follow the renames, and the labels of the views carried.
+/// What `carried_readers` carries: the puts that rewrite the readers that follow the renames, the labels of the readers carried,
+/// and the producers of the streaming tasks carried whose marks moved (`after_moved` has the sequencer forget them).
 pub(crate) struct Carried {
     pub puts: Vec<(String, Vec<u8>)>,
     pub labels: Vec<String>,
+    pub producers: Vec<String>,
 }
 
 /// The plain views (`q/`, not external) and the materialized views that follow the renames (`readers_follow`: each view's own
@@ -3167,9 +3173,13 @@ pub(crate) struct Carried {
 /// its authored text proved again); one kept by key with changes still to run on a table renamed here (`rerun::behind`, at `at`,
 /// the log's end the renames take) is carried too, marked `Rerun::renamed`, so its next run works every key out (`ran_before`): a
 /// node from before that doesn't know the mark is refused (`format::RENAMED`). A plain view is carried when it plans to the outputs
-/// it had. The grants on the renamed tables that follow come with them. Refused, first that applies: a streaming task that follows
-/// a rename; a materialized view that would stay on its name (`staying`), one still being filled (`views::unfilled`); then a reader
-/// that can't be rewritten (`renamed_by_views`). Scheduled tasks and functions stay on the name.
+/// it had. A streaming task is carried too (`Task::tables_renamed`): it reads and writes the new name from the rename on, and when
+/// its source is renamed, its marks move to the rename's end (`Carried::producers`), which needs it caught up (`tasks::caught_up`).
+/// The grants on the renamed tables that follow come with them. Refused, first that applies: a streaming task or a materialized
+/// view that would stay on its name (`binding = 'name'`, `staying`); one still being filled (`views::unfilled`); a streaming task
+/// whose source is renamed and hasn't read its newest rows within a second (`tasks::caught_up`; 55006: rename it again in a
+/// moment); then a reader that can't be
+/// rewritten (`renamed_by_views`). Scheduled tasks and functions stay on the name.
 pub(crate) async fn carried_readers(lake: &Lake, renames: &[(&str, &str)], said: &[(&str, Binding)], staying: &[&str], at: u64) -> Result<Carried> {
     let database = lake.cat.get::<Binding>(DEFAULT_KEY).await?;
     let follows = |reader: Option<Binding>, from: &str| readers_follow(reader, said.iter().find(|(f, _)| *f == from).map(|(_, b)| *b), database, staying.contains(&from));
@@ -3180,19 +3190,57 @@ pub(crate) async fn carried_readers(lake: &Lake, renames: &[(&str, &str)], said:
             reads.entry(key).or_default().push((from, to));
         }
     }
-    // (pass 1: the streaming tasks, and the materialized views, which are carried or refused here; the plain views are for pass 2)
-    let (mut tasks, mut stays, mut fills) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    // (pass 1: the streaming tasks and the materialized views, which are carried or refused here; the plain views are for pass 2)
+    let (mut stays, mut fills, mut reading) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
     let (mut refused, mut carried) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
-    let (mut puts, mut plain) = (vec![], vec![]);
+    let (mut puts, mut plain, mut producers) = (vec![], vec![], vec![]);
     let mut late = false; // (a view carried with changes still to run: the format it needs, below)
     for (key, of) in reads {
         // (an entry is never its own reader: a view's own key moves with it, as `rename_view` moves it)
         if renames.iter().any(|(from, _)| key == crate::views::view_key(from) || key == crate::views::view_key(&crate::once::open(from))) {
             continue;
         }
+        if !(key.starts_with("k/") || key.starts_with("v/")) {
+            if key.starts_with("q/") {
+                plain.push((key, of));
+            }
+            continue;
+        }
+        // (the names a reader takes and the texts it moves, built once for both kinds: the same as a plain view's)
+        let name_of = |w: &str| of.iter().find(|(f, _)| *f == w).map_or_else(|| w.to_string(), |(_, t)| t.to_string());
+        let to_of = |w: &str| local(lake, w).and_then(|n| of.iter().find(|(f, _)| *f == n).map(|(_, t)| t.to_string()));
+        let edit = |text: &str| crate::rules::alter::relations_renamed(text, &to_of);
         if key.starts_with("k/") {
-            tasks.insert(key);
-        } else if key.starts_with("v/") {
+            let Some(task) = lake.cat.get::<crate::tasks::Task>(&key).await? else { continue };
+            // (a task has no binding of its own: it follows a rename as its tables do)
+            if of.iter().any(|(from, _)| !follows(None, from)) {
+                stays.insert(key);
+                continue;
+            }
+            // (a task reads its source's rows by name from its marks: its source's rows not yet read would be missed under the new
+            // name, so it must be caught up first; the rename then moves its marks to `at`, and it reads the new name from there)
+            let source_renamed = of.iter().any(|(from, _)| *from == task.source);
+            if source_renamed && !crate::tasks::caught_up(lake, &key[2..], &task, at).await? {
+                reading.insert(key);
+                continue;
+            }
+            match task.tables_renamed(&edit, &name_of) {
+                Some(r) => {
+                    if source_renamed {
+                        for p in crate::tasks::producers(&key[2..], &r) {
+                            let done: u64 = lake.cat.get(&crate::store::producer_key(&p)).await?.unwrap_or(0);
+                            puts.push((crate::store::producer_key(&p), json(&done.max(at))));
+                            producers.push(p);
+                        }
+                    }
+                    puts.push((key.clone(), json(&r)));
+                    carried.insert(key);
+                }
+                None => {
+                    refused.insert(key);
+                }
+            }
+        } else {
             let entry = key[2..].to_string();
             let Some(v) = lake.cat.get::<crate::views::View>(&key).await? else { continue };
             if of.iter().any(|(from, _)| !follows(None, from)) {
@@ -3203,9 +3251,6 @@ pub(crate) async fn carried_readers(lake: &Lake, renames: &[(&str, &str)], said:
                 // (behind on a table renamed here: its changes are under the old name, so the rewritten view works every key out once)
                 let froms: Vec<&str> = of.iter().map(|(from, _)| *from).collect();
                 let behind = crate::rerun::behind(lake, &entry, &v, at, &froms).await?;
-                let name_of = |w: &str| of.iter().find(|(f, _)| *f == w).map_or_else(|| w.to_string(), |(_, t)| t.to_string());
-                let to_of = |w: &str| local(lake, w).and_then(|n| of.iter().find(|(f, _)| *f == n).map(|(_, t)| t.to_string()));
-                let edit = |text: &str| crate::rules::alter::relations_renamed(text, &to_of);
                 match v.tables_renamed(&edit, &name_of) {
                     Some(mut r) => {
                         // (its authored text moves with it, kept only where it still reads as the query)
@@ -3227,8 +3272,6 @@ pub(crate) async fn carried_readers(lake: &Lake, renames: &[(&str, &str)], said:
                     }
                 }
             }
-        } else if key.starts_with("q/") {
-            plain.push((key, of));
         }
     }
     // (pass 2: the plain views, each with the renames it follows)
@@ -3252,14 +3295,14 @@ pub(crate) async fn carried_readers(lake: &Lake, renames: &[(&str, &str)], said:
     // (a reader's label under its view's name: an EMIT FINAL view's entry is `{name}$open`, as `views::made_from` names it)
     let named_as = |set: &std::collections::BTreeSet<String>| labels(set).into_iter().map(|l| l.strip_suffix("$open").map_or_else(|| l.clone(), str::to_string)).collect::<Vec<_>>();
     let shown = |set: &std::collections::BTreeSet<String>| named_as(set).join(", ");
-    if !tasks.is_empty() {
-        return Err(crate::codes::coded("2BP01", format!("{renamed_names} is followed by {}: a task follows it by name, so drop it first", shown(&tasks))));
-    }
     if !stays.is_empty() {
         return Err(crate::codes::coded("2BP01", format!("{renamed_names} is followed by {}, which keep rows derived from it: they can't stay on its name (binding = 'name', or a RENAME inside a transaction): drop them first, or rename WITH (binding = 'object')", shown(&stays))));
     }
     if !fills.is_empty() {
         return Err(crate::codes::coded("55006", format!("{renamed_names} is followed by {}, still being filled from its rows: rename it once they're filled (pondra.flows says when)", shown(&fills))));
+    }
+    if !reading.is_empty() {
+        return Err(crate::codes::coded("55006", format!("{renamed_names} is followed by {}, still reading its newest rows: rename it again in a moment", shown(&reading))));
     }
     let mv_labels = named_as(&carried);
     let mut stars: std::collections::BTreeMap<&str, Vec<(String, String)>> = Default::default();
@@ -3293,7 +3336,7 @@ pub(crate) async fn carried_readers(lake: &Lake, renames: &[(&str, &str)], said:
     }
     let grants: Vec<(&str, &str)> = renames.iter().copied().filter(|(from, _)| follows(None, from)).collect();
     puts.extend(crate::users::tables_renamed(lake, &grants).await?);
-    Ok(Carried { puts, labels: named_as(&carried) })
+    Ok(Carried { puts, labels: named_as(&carried), producers })
 }
 
 /// `name`'s columns as a rename's readers plan them: a table's, or a view's outputs (`answer::type_name`).

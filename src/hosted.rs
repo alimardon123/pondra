@@ -24,12 +24,14 @@ pub static HOSTED: crate::registry::BuiltIn = crate::registry::BuiltIn {
         b.open = Some(bucket);
         #[cfg(feature = "doors")] // (a page reads no lake through a node's door: it joins the node instead)
         {
-            b.served = Some(|at| Arc::new(crate::served::Served::new(at)) as Store);
+            b.served = Some(|at| Arc::new(crate::served_store::Served::new(at)) as Store);
         }
         b.share = Some(crate::budget::share);
+        b.answered = Some(crate::budget::answered);
         b.reader = Some(|s| Arc::new(crate::bridge::Bridge(s)) as Arc<dyn object_store_df::ObjectStore>);
         r.section_mut::<crate::calls::Dials>().native = Some(crate::dial::native); // (HTTP between nodes, or a page's)
         r.section_mut::<crate::calls::Dials>().joined = Some(crate::dial::joined); // (a joined page's, to its node)
+        r.section_mut::<crate::calls::Dials>().who = Some(crate::format::headers); // (who calls: ADR-039)
         #[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))]
         {
             let a = r.section_mut::<crate::machine::Allocator>();
@@ -76,7 +78,7 @@ fn bucket(at: &At, params: Option<&BTreeMap<String, String>>) -> Result<Store> {
     Ok(match (params, at.scheme) {
         #[cfg(all(feature = "doors", any(test, feature = "sim")))]
         (None, "sim") => crate::sim::store::open(at)?, // (the sim's members' one bucket, each through its own faults)
-        (Some(_), _) => crate::ext::build(&url::Url::parse(at.root)?, params, crate::ext::For::Lake)?,
+        (Some(_), _) => crate::ext::build(&url::Url::parse(at.root)?, params, crate::ext::For::Lake(crate::net::StoreConnector(Arc::new(turns()))))?,
         (None, "s3") => Arc::new(crate::store::with_kms(AmazonS3Builder::from_env(), crate::store::sse_kms_from_env()).with_bucket_name(at.bucket).with_allow_http(true).with_config(AmazonS3ConfigKey::Client(idle), after).with_http_connector(turns()).build()?),
         (None, "gs") => Arc::new(GoogleCloudStorageBuilder::from_env().with_bucket_name(at.bucket).with_config(GoogleConfigKey::Client(idle), after).with_http_connector(turns()).build()?),
         (None, _) => Arc::new(MicrosoftAzureBuilder::from_env().with_url(at.root).with_config(AzureConfigKey::Client(idle), after).with_http_connector(turns()).build()?),
@@ -93,6 +95,7 @@ mod tests {
         assert!(b.open.is_some() && b.share.is_some() && b.reader.is_some());
         assert!(crate::registry::get().section::<crate::calls::Dials>().native.is_some(), "and a node's dial");
         assert!(crate::registry::get().section::<crate::calls::Dials>().joined.is_some(), "and a joined page's");
+        assert!(crate::registry::get().section::<crate::calls::Dials>().who.is_some(), "and who calls");
         #[cfg(feature = "doors")]
         assert!(b.served.is_some());
     }

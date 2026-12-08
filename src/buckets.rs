@@ -27,6 +27,9 @@ pub struct Buckets {
     pub served: Option<fn(&str) -> Store>,
     /// A branch's base in a bucket (ADR-047): its reads take a share of the bucket's turns, the base's own nodes first.
     pub share: Option<fn(&str)>,
+    /// When the bucket at a root (`s3://bucket`) last answered this node with anything but a server error (ms; 0: never):
+    /// `budget::answered`, which a leader's cut-off watch reads (`cluster.rs`).
+    pub answered: Option<fn(&str) -> u64>,
     /// How DataFusion reads a store of ours (a lake in memory): its object store's version is its own.
     pub reader: Option<fn(Store) -> Arc<dyn object_store_df::ObjectStore>>,
 }

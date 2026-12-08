@@ -1,6 +1,9 @@
 {
  "DataFrame.drop:5869": "the node names a join's second column name:1 (PySpark: name)",
  "functions.input_file_name:7212": "its setup fails here (AttributeError: '_Reader' object has no attribute 'text')",
+ "functions.make_ym_interval:24729": "a year-month interval: Arrow over the wire (pyarrow) has only month-day-nano, so the value comes back a calendar interval, shown as 2015 years; Spark SQL's text cast shows Spark's",
+ "functions.make_ym_interval:24740": "a year-month interval: Arrow over the wire (pyarrow) has only month-day-nano, so the value comes back a calendar interval, shown as 2015 years; Spark SQL's text cast shows Spark's",
+ "functions.make_ym_interval:24750": "a year-month interval: Arrow over the wire (pyarrow) has only month-day-nano, so the value comes back a calendar interval, shown as 2015 years; Spark SQL's text cast shows Spark's",
  "functions.string_agg:2056": "string_agg of bytes gives text here; PySpark's gives binary, and the node types the result by the call's input",
  "functions.udtf:26524": "spark.udtf.register isn't here, so test_udtf isn't registered: the SQL call of it fails on the node"
 }

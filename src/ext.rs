@@ -360,7 +360,7 @@ fn own_file(lake: &Lake, u: &str) -> bool {
 }
 
 /// Is `u` in the caller's own staged rows (`stage/<its slug>/`, `auth::page_creates`): the folder a joined page stages its
-/// INSERT's files in, which only its own user's staged INSERT reads (`server::insert_staged`)? Nobody else's slug is read, and
+/// INSERT's files in, which only its own user's staged INSERT reads (`writer::insert_staged`)? Nobody else's slug is read, and
 /// no `..` either. A caller with no slug reads none (`Scope::slug`).
 fn own_stage(lake: &Lake, u: &str, scope: &crate::rights::Scope) -> bool {
     let Some(me) = scope.slug() else { return false };
@@ -727,11 +727,11 @@ pub(crate) fn table_meta(found: crate::read_delta::Found) -> TableMeta {
 }
 
 /// Whom a store `build` makes is for.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone)]
 pub(crate) enum For {
     /// A lake's own bucket, read as `store::open_store` reads it: idle connections dropped, and every
-    /// request a turn of the bucket's budget (invariant 182).
-    Lake,
+    /// request through the connector the host gives, a turn of the bucket's budget (invariant 182).
+    Lake(crate::net::StoreConnector),
     /// Files outside the lakes, with an admin's secret, a catalog's, or the node's own credentials.
     Files,
     /// Files read with a temporary secret its maker brought: the public internet only (`net::Connector`).
@@ -761,8 +761,9 @@ pub(crate) fn build(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: Fo
 /// `build`, its client following redirects as its policy does, or none (`Net::unfollowed`: an extension's read, `store_following`).
 fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For, follow: bool) -> Result<Arc<dyn object_store::ObjectStore>> {
     use object_store::{aws::{AmazonS3Builder, AmazonS3ConfigKey}, azure::MicrosoftAzureBuilder, gcp::GoogleCloudStorageBuilder, http::HttpBuilder};
-    let lake = to == For::Lake;
-    let public = to == For::Public;
+    let turns = match &to { For::Lake(c) => Some(c.clone()), _ => None };
+    let lake = turns.is_some();
+    let public = matches!(to, For::Public);
     let get = |k: &str| p.and_then(|p| p.get(k)).cloned();
     // (an endpoint or host written as an address is refused here; a name, as it resolves)
     let reach = |u: &str| if public { crate::net::check(&url::Url::parse(u).with_context(|| format!("endpoint {u}"))?) } else { Ok(()) };
@@ -775,12 +776,11 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
     };
     let chain = p.is_none_or(lends_node);
     let bucket = url.host_str().context("no bucket in the URL")?.to_string();
-    let home = format!("{}://{bucket}", url.scheme());
     let s3 = |endpoint: Option<String>| -> Result<Arc<dyn object_store::ObjectStore>> {
         let mut b = if chain { AmazonS3Builder::from_env() } else { AmazonS3Builder::new().with_region(get("region").unwrap_or_else(|| "us-east-1".into())) };
         b = b.with_bucket_name(&bucket);
-        if lake {
-            b = b.with_config(AmazonS3ConfigKey::Client(object_store::ClientConfigKey::PoolIdleTimeout), "15s").with_http_connector(crate::budget::Budget::of(&home));
+        if let Some(turns) = &turns {
+            b = b.with_config(AmazonS3ConfigKey::Client(object_store::ClientConfigKey::PoolIdleTimeout), "15s").with_http_connector(turns.clone());
         }
         if let Some(e) = endpoint.or_else(|| get("endpoint")) {
             let e = if e.contains("://") { e } else if get("use_ssl").as_deref() == Some("false") { format!("http://{e}") } else { format!("https://{e}") };
@@ -822,9 +822,9 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
                 reach(&e)?;
                 b = b.with_config(K::Client(object_store::ClientConfigKey::AllowHttp), e.starts_with("http://").to_string()).with_base_url(&e);
             }
-            b = match lake {
-                true => b.with_config(K::Client(object_store::ClientConfigKey::PoolIdleTimeout), "15s").with_http_connector(crate::budget::Budget::of(&home)),
-                false => b.with_http_connector(connector(Default::default())),
+            b = match &turns {
+                Some(turns) => b.with_config(K::Client(object_store::ClientConfigKey::PoolIdleTimeout), "15s").with_http_connector(turns.clone()),
+                None => b.with_http_connector(connector(Default::default())),
             };
             Arc::new(b.build()?)
         }
@@ -850,9 +850,9 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
                     b = b.with_config(key, v);
                 }
             }
-            b = match lake {
-                true => b.with_config(K::Client(object_store::ClientConfigKey::PoolIdleTimeout), "15s").with_http_connector(crate::budget::Budget::of(&home)),
-                false => b.with_http_connector(connector(Default::default())),
+            b = match &turns {
+                Some(turns) => b.with_config(K::Client(object_store::ClientConfigKey::PoolIdleTimeout), "15s").with_http_connector(turns.clone()),
+                None => b.with_http_connector(connector(Default::default())),
             };
             Arc::new(b.build()?)
         }
