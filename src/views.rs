@@ -1266,7 +1266,7 @@ pub(crate) async fn unlooked(lake: &Lake, name: &str, v: &View) -> Result<Vec<(S
 /// A GROUP BY query whose answers need a last step, split (`finish.rs`): the query its table keeps,
 /// planned; how reads finish it, each column as the query types it; and whether it orders or cuts
 /// its answers (ORDER BY, LIMIT).
-async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionContext, sql: &str, plan: &LogicalPlan, scope: &crate::rights::Scope) -> Result<Option<(String, LogicalPlan, crate::finish::Finish, bool)>> {
+pub(crate) async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionContext, sql: &str, plan: &LogicalPlan, scope: &crate::rights::Scope) -> Result<Option<(String, LogicalPlan, crate::finish::Finish, bool)>> {
     use datafusion::arrow::datatypes::DataType;
     let names: Vec<String> = plan.schema().fields().iter().map(|f| f.name().clone()).collect();
     let aggregates = ctx.state().aggregate_functions().keys().cloned().collect();
@@ -3143,7 +3143,7 @@ fn negated(b: &RecordBatch, meta: &TableMeta) -> Result<RecordBatch> {
 
 /// For a GROUP BY query: its key columns and how each aggregate column merges. Only aggregates
 /// that combine from partial results qualify.
-fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Result<(Vec<String>, BTreeMap<String, String>)> {
     let (mut key, mut merge) = (vec![], BTreeMap::new());
     // (`up`: a GROUP BY view this one follows, whose partial rows only a rollup combines right)
     let rollup = |source: &str, m: &TableMeta| {
