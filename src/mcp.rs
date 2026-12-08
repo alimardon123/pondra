@@ -17,6 +17,13 @@ use axum::{Extension, Json};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// MCP's route, `/mcp`, which every node's port serves (`statement::Routes`).
+pub static MCP: crate::registry::BuiltIn = crate::registry::BuiltIn {
+    name: "mcp",
+    requires: &[],
+    register: |r| r.section_mut::<crate::statement::Routes>().add("mcp", || axum::Router::new().route("/mcp", axum::routing::post(handle).delete(end))),
+};
+
 const ROWS: usize = 1000; // about this many rows in a `changes` answer (a query's is cut by bytes: `answer::agent_answer`)
 
 pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::auth::Principal>, headers: HeaderMap, body: Bytes) -> Response {

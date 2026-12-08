@@ -20,6 +20,13 @@ fn conflict(message: String) -> Refusal { door(crate::iceberg::conflict(message)
 
 // ---------------------------------------------------------------- the REST catalog
 
+/// The Iceberg REST catalog's routes, which every node's port serves (`statement::Routes`, `rest`).
+pub static ICEBERG_REST: crate::registry::BuiltIn = crate::registry::BuiltIn {
+    name: "iceberg rest",
+    requires: &[],
+    register: |r| r.section_mut::<crate::statement::Routes>().add("iceberg rest", rest),
+};
+
 /// The Iceberg REST catalog API over what Pondra publishes: engines attach a node by URL —
 /// PyIceberg, DuckDB, Spark, Trino, Snowflake — instead of pointing at metadata files, and append
 /// to its tables (`update`, ADR-028). Namespace `default` is this lake's `public` schema, and each
@@ -27,7 +34,7 @@ fn conflict(message: String) -> Refusal { door(crate::iceberg::conflict(message)
 /// and `l.s` (`["l", "s"]`) for its others. Every table appears: one that publishes no Iceberg is served from its record
 /// (`iceberg::derived`, step 14d-4), and takes no commit. Tokens work
 /// as elsewhere (`Authorization: Bearer …`; a commit needs a writer's).
-pub fn rest() -> axum::Router<crate::statement::App> {
+fn rest() -> axum::Router<crate::statement::App> {
     use axum::routing::{get, post};
     let endpoints = ["GET /v1/{prefix}/namespaces", "POST /v1/{prefix}/namespaces", "GET /v1/{prefix}/namespaces/{namespace}", "HEAD /v1/{prefix}/namespaces/{namespace}", "DELETE /v1/{prefix}/namespaces/{namespace}",
         "GET /v1/{prefix}/namespaces/{namespace}/tables", "POST /v1/{prefix}/namespaces/{namespace}/tables", "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",

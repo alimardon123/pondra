@@ -34,7 +34,15 @@ pub fn set_endpoint(lake: &crate::store::Lake, addr: &str) {
     }
 }
 
-pub fn routes() -> Router<App> {
+/// The Delta Sharing server's routes, which every node's port serves (`statement::Routes`): recipients sign in there
+/// with their own tokens.
+pub static SHARING_DOOR: crate::registry::BuiltIn = crate::registry::BuiltIn {
+    name: "delta sharing",
+    requires: &[],
+    register: |r| r.section_mut::<crate::statement::Routes>().add("delta sharing", routes),
+};
+
+fn routes() -> Router<App> {
     let t = "/delta-sharing/shares/{share}/schemas/{schema}/tables/{table}";
     Router::new()
         .route("/delta-sharing/shares", get(list_shares))

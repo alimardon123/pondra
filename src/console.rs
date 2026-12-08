@@ -169,6 +169,20 @@ fn from_dir(name: &str) -> Option<Asset> {
     })
 }
 
+/// The console's routes, which every node's port serves (`statement::Routes`): its page at `/`, its files, and the
+/// settings it keeps beside them.
+pub static CONSOLE: crate::registry::BuiltIn = crate::registry::BuiltIn {
+    name: "console",
+    requires: &[],
+    register: |r| r.section_mut::<crate::statement::Routes>().add("console", || {
+        use axum::routing::get;
+        axum::Router::new()
+            .route("/", get(page))
+            .route("/console/settings", get(settings).put(save_settings))
+            .route("/console/{*file}", get(file))
+    }),
+};
+
 /// A node's console: its lake.
 pub async fn page(headers: HeaderMap) -> Response {
     static PAGE: LazyLock<Asset> = LazyLock::new(|| Asset::new(page_text(), "text/html; charset=utf-8"));

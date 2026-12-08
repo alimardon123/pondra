@@ -15,6 +15,13 @@ use serde::Deserialize;
 use std::time::Duration;
 use crate::clock::Instant;
 
+/// `/live`, which every node's port serves (`statement::Routes`).
+pub static LIVE: crate::registry::BuiltIn = crate::registry::BuiltIn {
+    name: "live",
+    requires: &[],
+    register: |r| r.section_mut::<crate::statement::Routes>().add("live", || axum::Router::new().route("/live", axum::routing::get(live).post(live))),
+};
+
 #[derive(Deserialize)]
 pub struct Params {
     sql: Option<String>,

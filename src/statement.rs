@@ -864,6 +864,38 @@ pub fn session_changes(app: &App) -> tokio::sync::watch::Receiver<u64> {
     temp::sessions(&app.lake).map_or_else(|| tokio::sync::watch::channel(0).1, |at| at.changes())
 }
 
+/// The HTTP routes the doors serve at a node's port, each added to the registry by the door that serves it (MCP's `/mcp`,
+/// the console's pages, Iceberg's REST catalog, …: step 13-10b). The node's router mounts them all beside its own
+/// (`server::router`), under one sign-in and one set of limits, so no door names another's routes.
+#[cfg(feature = "doors")]
+#[derive(Default)]
+pub struct Routes(Vec<(&'static str, fn() -> axum::Router<App>)>);
+
+#[cfg(feature = "doors")]
+impl Routes {
+    /// `door`'s routes (by its name, for what is said when two clash).
+    pub fn add(&mut self, door: &'static str, routes: fn() -> axum::Router<App>) { self.0.push((door, routes)); }
+}
+
+#[cfg(feature = "doors")]
+impl crate::registry::Section for Routes {
+    const NAME: &'static str = "routes";
+    fn check(&self, _: &crate::registry::Registry) -> Result<(), String> {
+        let mut seen = std::collections::BTreeSet::new();
+        match self.0.iter().find(|(door, _)| !seen.insert(*door)) {
+            Some((door, _)) => Err(format!("two doors are named {door}")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Every door's routes (`Routes`), as one router for the node's port to mount.
+#[cfg(feature = "doors")]
+pub fn door_routes() -> axum::Router<App> {
+    let all = crate::registry::get().find::<Routes>().map_or(&[][..], |r| &r.0[..]);
+    all.iter().fold(axum::Router::new(), |router, (_, routes)| router.merge(routes()))
+}
+
 /// `f` in `session` (its temporary tables, settings and transaction, `Session`), or as it is when there is none.
 pub async fn in_session<F: std::future::Future>(session: Option<Session>, f: F) -> F::Output {
     match session.and_then(|s| s.named()) {

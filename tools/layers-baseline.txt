@@ -225,7 +225,6 @@ server -> backup
 server -> branch
 server -> change
 server -> cluster  5
-server -> console  4
 server -> constraints
 server -> copy
 server -> ddl
@@ -234,7 +233,6 @@ server -> files
 server -> format
 server -> guard
 server -> iceberg  1
-server -> iceberg_rest  1
 server -> join_filters
 server -> json_rows
 server -> kafka  1
@@ -242,7 +240,6 @@ server -> kept
 server -> lake_files
 server -> locks
 server -> log
-server -> mcp  2
 server -> members
 server -> node_metrics
 server -> once
@@ -262,11 +259,9 @@ server -> routines
 server -> rules
 server -> serve
 server -> served  2
-server -> sharing  1
 server -> spill
 server -> spmd
 server -> sso  3
-server -> sso_flow  3
 server -> store
 server -> sys
 server -> tasks
