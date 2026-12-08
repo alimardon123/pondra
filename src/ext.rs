@@ -1686,7 +1686,7 @@ fn within(url: &str, scope: &str) -> bool {
     url.strip_prefix(scope).is_some_and(|rest| scope.ends_with('/') || rest.is_empty() || rest.starts_with(['/', '?', '#']))
 }
 
-/// A secret's values by its name, for a procedure's code (`server::secret`): its settings, and
+/// A secret's values by its name, for a procedure's code (`auth::lent_secret`): its settings, and
 /// `type` and `scope`.
 pub async fn reveal(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Result<BTreeMap<String, String>> {
     let (name, s) = list(lake).await?.into_iter().find(|(n, _)| n == name).with_context(|| format!("no secret {name} (CREATE SECRET {name} (TYPE generic, …))"))?;

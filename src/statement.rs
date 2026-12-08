@@ -799,6 +799,17 @@ pub(crate) fn owner(home: &crate::store::Lake, auth: &crate::auth::Auth, headers
 /// node meanwhile. Each door adds it (HTTP's `held_session`, a page's `lake_sql`).
 pub const HELD_SESSION: (&str, &str) = ("x-pondra-session", "held");
 
+/// What a node says to every request but the cluster's own while it leads but can't reach the bucket
+/// (`members::CUT_OFF_SAYS`, 57P03): it can't commit, and another node leads in a moment. A door that turns requests away
+/// before they run says it (HTTP's `guard`).
+#[cfg(feature = "doors")]
+pub use crate::members::CUT_OFF_SAYS;
+
+/// What a node that just started says while it still catches up with its leader (`store::CATCHING_UP`, 57P03): its catalog
+/// may not hold its leader's users yet, so a caller it can't sign in isn't let in as an open node's (HTTP's `guard`).
+#[cfg(feature = "doors")]
+pub use crate::store::CATCHING_UP;
+
 /// A statement the node stopped for memory fails its session's transaction, as an error does (`txn::failed`): the session is
 /// found as `sql` finds it, for the caller that asked. Each door that stops one calls it (HTTP's `guard`, a page's `lake_sql`).
 pub fn failed_for_memory(who: crate::auth::Principal, headers: &http::HeaderMap, lake: &crate::store::Lake) {
@@ -820,6 +831,11 @@ pub struct Session {
 impl Session {
     /// The session `id` names for `user`, on this node.
     pub fn of(app: &App, user: &str, id: &str) -> Session { Session { name: temp::id(user, id), at: temp::sessions(&app.lake) } }
+
+    /// Its name on this node (its user's and its id: `temp::id`), which what the session keeps beside its tables is kept
+    /// under (its Python's variables: HTTP's `/sessions/{id}/python`).
+    #[cfg(feature = "doors")]
+    pub fn name(&self) -> &str { &self.name }
 
     /// The session a request's headers name for `user` (`x-pondra-session`, or that of the caller whose procedure sent it),
     /// if any. A name that isn't one is refused, saying what one is (22023): never ignored, which would run the request in no session.
@@ -1063,6 +1079,11 @@ pub async fn in_session<F: std::future::Future>(session: Option<Session>, f: F) 
     }
 }
 
+/// `f`, now, in `session` (`in_session`, for what doesn't wait), or in none: what a door reads of a session as it answers
+/// (HTTP's agent page, in the answer budget its session sets).
+#[cfg(feature = "doors")]
+pub fn in_session_now<T>(session: Option<Session>, f: impl FnOnce() -> T) -> T { temp::SESSION.sync_scope(session.and_then(|s| s.named()), f) }
+
 /// A door's statement work (`f`, boxed where it is made: a statement's future is big), as a request's: in `session`
 /// (`in_session`), as its caller (`auth::carried`, which a spawned task would lose), and through `panics::work` on `node`,
 /// where a panic is its error and the node stays up, the memory watch (`oom.rs`) may stop it, and a long one moves to the
@@ -1083,6 +1104,32 @@ pub fn guarded_work<T: Send + 'static>(node: &crate::node_state::NodeState, sess
         }
         out
     }
+}
+
+/// A door's request (`f`: its handler's work, as its caller) under the node's guards, as HTTP's `guard` runs each: the
+/// work of a project's apply when `applying` (a Python procedure of an apply calls back with its lent token, and those
+/// calls are the apply's, as its statements are: `protect::APPLYING`); through `panics::work` when it is queries' work
+/// (`work`: on their runtime), where the memory watch (`oom.rs`) may stop it when it names who asked and its headers
+/// (`asked`), else through `panics::door`. A panic is its error, and the node stays up. One the node stopped for memory
+/// fails the transaction of the session its headers name (`failed_for_memory`). Err: the panic's or the stop's words.
+#[cfg(feature = "doors")]
+pub async fn guarded_request<T: Send + 'static>(lake: &crate::store::Lake, work: bool, applying: bool, asked: Option<(crate::auth::Principal, http::HeaderMap)>, f: impl std::future::Future<Output = T> + Send + 'static) -> std::result::Result<T, String> {
+    let f = async move {
+        match applying {
+            true => crate::protect::APPLYING.scope((), f).await,
+            false => f.await,
+        }
+    };
+    let out = match work {
+        true => crate::panics::work(&lake.node, asked.is_some(), f).await,
+        false => crate::panics::door(&lake.node, f).await,
+    };
+    if let (Err(m), Some((who, headers))) = (&out, asked) {
+        if m == crate::oom::OOM {
+            failed_for_memory(who, &headers, lake); // (the node stopped the statement: its transaction fails, as an error's does)
+        }
+    }
+    out
 }
 
 /// Runs `f` and collects the notices its statements say (`routines::with_notices`): a door that answers them beside its
@@ -1119,6 +1166,13 @@ pub struct Said {
     pub reply: anyhow::Result<crate::answer::Settled>,
     pub heard: Vec<crate::answer::Notice>,
     pub session: Option<String>,
+}
+
+#[cfg(feature = "doors")]
+impl Said {
+    /// Does its session hold anything on `lake`'s node now (`temp::Sessions::holds`: temporary tables, views, settings, a
+    /// transaction)? Its door then says so (`HELD_SESSION`), and the client keeps to this node meanwhile.
+    pub fn held(&self, lake: &crate::store::Lake) -> bool { self.session.as_deref().is_some_and(|s| temp::sessions(lake).is_some_and(|at| at.holds(s))) }
 }
 
 /// `f` in the scope a `/sql` request's statement runs in: its session's temporary tables, views and variables (`session`), and
