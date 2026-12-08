@@ -3102,7 +3102,7 @@ fn make_array(elem: Vec<Expr>) -> Expr {
 }
 
 /// A JSON path (`$.a.b[0]`, `$."a b"`, or a pointer `/a/0`) as json_get's keys.
-fn json_path(path: &str) -> Result<Vec<String>> {
+pub(crate) fn json_path(path: &str) -> Result<Vec<String>> {
     let mut keys = Vec::new();
     if let Some(p) = path.strip_prefix('/') {
         for k in p.split('/') {

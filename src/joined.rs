@@ -82,7 +82,7 @@ impl Joined {
             401 => E::Unauthenticated { path: path.to_string(), source: format!("{status}: {body}").into() },
             404 => E::NotFound { path: path.to_string(), source: format!("{status}: {body}").into() },
             403 => E::PermissionDenied { path: path.to_string(), source: format!("{status}: {body}").into() },
-            503 => E::Generic { store: "pondra", source: Box::new(crate::store_wire::Busy(format!("pondra://{} answered {status}: {body}", self.at()))) },
+            503 => E::Generic { store: "pondra", source: Box::new(crate::calls::Busy(format!("pondra://{} answered {status}: {body}", self.at()))) },
             _ => generic(self.at(), format!("answered {status}: {body}")),
         }
     }

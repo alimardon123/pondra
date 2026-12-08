@@ -1,0 +1,8 @@
++110_000
+
+Room above main again, on the owner's go-ahead in the thread (12-08 09:30 UTC, for #1437; his standing yes of 12-07
+21:41 UTC covers feature PRs that fit the wasm gate). Measured on CI at brotli 11 as web_check.mjs runs it: main's
+module at 03b68419 (run 48011949954) is 10,906,005 B, 26,567 B under the line of 10,932,572. #1437 (audit 12-08 M3 and
+L1: an extension's file read follows no redirect, its queries run in its caller's session) on that main (run
+48017226634) is 10,971,397 B for 2,649 more wasm bytes (67,399,757 B, under the wasm line): layout. +110,000 puts the
+line 136,567 B above main's module.

@@ -484,6 +484,11 @@ fn set(session: &str, variable: &str, value: String) -> Result<()> {
         return Err(crate::codes::coded(code, why));
     }
     let (n, value) = defaults_kept(n, value)?;
+    // (Postgres's time zone as its SET reads it, or Spark SQL's in a Spark session; DataFusion's own name keeps Arrow's)
+    let value = match n == "datafusion.execution.time_zone" && !variable.trim().to_lowercase().starts_with("datafusion.") {
+        true => crate::zones::setting(&value, language() == "spark")?,
+        false => value,
+    };
     if n.starts_with("datafusion.runtime.") {
         let how = |var| crate::settings::find(var).map(|s| s.how()).unwrap_or_default();
         return Err(crate::codes::coded("55P02", format!("{n} is the node's, not a session's: {} for its queries' memory; {} for where its spill files go", how("PONDRA_MEMORY_GB"), how("PONDRA_SPILL_DIR"))));

@@ -732,7 +732,7 @@ const ANSWERS: [&str; 6] = ["23505", "23514", "23502", "22P02", "42P01", "40001"
 /// with the SQLSTATE its `x-pondra-sqlstate` header carries (`server::E` writes it), so a client on
 /// this node sees exactly what a client on the leader sees.
 async fn send(node: &crate::node_state::NodeState, addr: &str, table: &str, src: &Src, batch: &RecordBatch, also: &[(String, RecordBatch)]) -> Result<Ack> {
-    let res = crate::dial::call(node, addr, crate::dial::Call::post("/cluster/checked", encode(table, src, batch, also)?)).await?;
+    let res = crate::calls::call(node, addr, crate::calls::Call::post("/cluster/checked", encode(table, src, batch, also)?)).await?;
     if res.ok() {
         return Ok(res.json().await?);
     }

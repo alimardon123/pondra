@@ -17,8 +17,8 @@ use std::sync::Arc;
 // ---------------------------------------------------------------- the formats
 //
 // Each format an answer is sent in is one entry: its name (`?format=`), its content type, how a piece of it is written
-// when it is sent in pieces, and how the whole answer is written. A door asks `format` for the entry by name; the
-// registry (redesign step 1f) takes the list over, so an extension adds a format by adding an entry.
+// when it is sent in pieces, and how the whole answer is written. A door asks `format` for the entry by name. The
+// built-in formats are `FORMATS`; an extension adds one to the registry's `Formats` (the Excel workbook, `xlsx.rs`).
 
 /// One answer format.
 pub struct Format {
@@ -34,7 +34,7 @@ pub struct Format {
 
 /// An answer's bytes from its parts: its schema, its rows and its status (`Answer`'s), and where a typed answer's rows
 /// are kept for its later pages.
-type Encode = fn(&SchemaRef, &[RecordBatch], &Status, Keep<'_>) -> Result<Vec<u8>>;
+pub type Encode = fn(&SchemaRef, &[RecordBatch], &Status, Keep<'_>) -> Result<Vec<u8>>;
 
 /// The formats, JSON first: an answer is JSON when no format is named, or one this build doesn't have.
 const FORMATS: &[Format] = &[
@@ -46,19 +46,44 @@ const FORMATS: &[Format] = &[
     Format { name: "tsv", content_type: "text/tab-separated-values; charset=utf-8", shape: Some(Shape::Csv(b'\t')), whole: |_, b, _, _| csv(b, b'\t') },
     Format { name: "ndjson", content_type: "application/x-ndjson", shape: Some(Shape::Lines), whole: |_, b, _, _| json_lines(b) },
     Format { name: "parquet", content_type: "application/vnd.apache.parquet", shape: None, whole: |_, b, _, _| parquet(b) },
-    Format { name: "xlsx", content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", shape: None, whole: |_, b, _, _| crate::xlsx::workbook(b) },
     Format { name: "agent", content_type: "application/json", shape: None, whole: |s, b, _, keep| agent_kept(s, b, agent_budget(), keep, &[]) },
 ];
 
+/// The formats extensions add (`add`), after the built-in ones (`FORMATS`).
+#[derive(Default)]
+pub struct Formats(Vec<Format>);
+
+impl crate::registry::Section for Formats {
+    const NAME: &'static str = "answer formats";
+
+    fn check(&self, _: &crate::registry::Registry) -> Result<(), String> {
+        let names: Vec<&str> = FORMATS.iter().chain(&self.0).map(|f| f.name).collect();
+        match names.iter().enumerate().find(|(i, n)| names[..*i].contains(n)) {
+            Some((_, n)) => Err(format!("two answer formats are named {n}")),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Formats {
+    /// A format rendered whole: its name (`?format=`), its content type and its bytes.
+    pub fn add(&mut self, name: &'static str, content_type: &'static str, whole: Encode) { self.0.push(Format { name, content_type, shape: None, whole }) }
+}
+
+/// Every format: the built-in ones, then the extensions' (`Formats`).
+fn all() -> impl Iterator<Item = &'static Format> {
+    FORMATS.iter().chain(crate::registry::get().find::<Formats>().map_or(&[][..], |f| &f.0[..]))
+}
+
 /// The format `name`s (`?format=`): its entry, JSON's when none is named or this build has none of that name.
 pub fn format(name: Option<&str>) -> &'static Format {
-    name.and_then(|n| FORMATS.iter().find(|f| f.name == n)).unwrap_or(&FORMATS[0])
+    name.and_then(|n| all().find(|f| f.name == n)).unwrap_or(&FORMATS[0])
 }
 
 pub fn content_type(format: Option<&str>) -> &'static str { self::format(format).content_type }
 
 /// Every format's name, as `?format=` and `pondra sql --format` take them.
-pub fn format_names() -> impl Iterator<Item = &'static str> { FORMATS.iter().map(|f| f.name) }
+pub fn format_names() -> impl Iterator<Item = &'static str> { all().map(|f| f.name) }
 
 /// The formats an answer can be sent in pieces of (the others are rendered whole).
 pub fn streams(format: Option<&str>) -> bool { self::format(format).shape.is_some() }
@@ -275,19 +300,18 @@ pub enum Part {
     End(Status),
 }
 
-/// A format entry's handle, which `Part::Encoded` names its bytes by: its place in the formats' list, as the registry's
-/// list will be when an extension adds formats.
+/// A format entry's handle, which `Part::Encoded` names its bytes by: its place in the formats' list (`all`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FormatId(u16);
 
 /// The handle of the format `name`s (`format`).
 pub fn format_id(name: Option<&str>) -> FormatId {
     // (by name: a `const` slice may be a copy of its own where each function uses it, so its entries' addresses differ)
-    FormatId(name.and_then(|n| FORMATS.iter().position(|f| f.name == n)).unwrap_or(0) as u16)
+    FormatId(name.and_then(|n| all().position(|f| f.name == n)).unwrap_or(0) as u16)
 }
 
 /// The format a handle names (JSON's for one this build doesn't have).
-pub fn format_of(id: FormatId) -> &'static Format { FORMATS.get(usize::from(id.0)).unwrap_or(&FORMATS[0]) }
+pub fn format_of(id: FormatId) -> &'static Format { all().nth(usize::from(id.0)).unwrap_or(&FORMATS[0]) }
 
 /// What an answer says once its rows are done: what a statement that isn't a query answers (`said`: a write's rows and
 /// job, a checkpoint's, a CALL's), which a door sends instead of rows (Postgres's command tag, HTTP's JSON).
@@ -1520,16 +1544,17 @@ mod tests {
 
     #[test]
     fn each_format_is_one_entry_and_json_is_the_default() {
-        let names: Vec<&str> = FORMATS.iter().map(|f| f.name).collect();
+        let names: Vec<&str> = all().map(|f| f.name).collect();
         assert!(names.iter().enumerate().all(|(i, n)| !names[..i].contains(n)), "a name twice: {names:?}");
+        assert!(names.contains(&"xlsx"), "an extension's format is one too: {names:?}");
         assert_eq!(format(None).name, "json");
         assert_eq!(format(Some("nope")).name, "json", "a format this build doesn't have is JSON, as before");
-        let streamed: Vec<&str> = FORMATS.iter().filter(|f| f.shape.is_some()).map(|f| f.name).collect();
+        let streamed: Vec<&str> = all().filter(|f| f.shape.is_some()).map(|f| f.name).collect();
         assert_eq!(streamed, ["json", "arrow", "csv", "tsv", "ndjson"]);
         assert_eq!(content_type(Some("typed")), "application/json");
         assert_eq!(content_type(Some("csv")), "text/csv; charset=utf-8");
         // (every format writes an answer with no rows, and one with rows)
-        for f in FORMATS {
+        for f in all() {
             render(&[], Some(f.name), &|_| None).unwrap_or_else(|e| panic!("{}: no rows: {e}", f.name));
             assert!(!render(&[sample(3)], Some(f.name), &|_| None).unwrap().is_empty(), "{}", f.name);
         }

@@ -241,7 +241,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of); // (a JSON or CSV answer shows it as text)
         r.section_mut::<crate::answer::Agent>().set(crate::set::agent_budget); // (`?format=agent`: the session's byte budget)
         let passes = r.section_mut::<crate::passes::Passes>();
-        for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::dialect_stmts::skip_locked_pass(), crate::diff::pass(), crate::past_names::pass(), crate::text::types_pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass()].into_iter().chain(crate::friendly::passes()) {
+        for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::dialect_stmts::skip_locked_pass(), crate::diff::pass(), crate::past_names::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass()].into_iter().chain(crate::friendly::passes()) {
             passes.add(p);
         }
         let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: `pondra.diff`, inline meaning's place, the expander, DuckDB's forms, a query wrapped whole keeping its order, a subquery AT (…))
@@ -250,6 +250,8 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         }
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "functions", columns: FUNCTION_COLUMNS, rows: crate::lists::Rows::Built(functions) });
         crate::node_metrics::register(r); // (the node's metrics, which /metrics and pondra.metrics walk)
+        #[cfg(feature = "lake")] // (how each kind of plan node takes a change, the aggregates that add up: `rules_of_change.rs`)
+        crate::rules_of_change::register(r);
         // (other databases' types and functions, refused by name where they are read: `friendly::spell`, `dialect_fns::call`)
         for n in crate::friendly::OTHER_TYPES.iter().chain(crate::dialect_fns::OURS) {
             r.section_mut::<crate::refusals::Refusals>().add_name(n);

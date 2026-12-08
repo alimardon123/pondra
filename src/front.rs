@@ -416,7 +416,7 @@ mod tests {
     fn a_tree_pass_runs_where_its_looks_find_something() {
         let passes = crate::passes::get();
         let mask = |names: &[&str]| passes.wants_mask(names).expect("Wants passes");
-        let (friendly, types, diff) = (mask(&["friendly.forms", "friendly.marked", "friendly.aliases", "friendly.methods"]), mask(&["text.names_a_type"]), mask(&["diff.diffs"]));
+        let (friendly, types, diff) = (mask(&["friendly.forms", "friendly.marked", "friendly.aliases", "friendly.methods"]), mask(&["pg_casts.names_a_type"]), mask(&["diff.diffs"]));
         // (DuckDB's max_by and ORDER BY ALL: friendly's, and no type, string or diff for the others)
         let mut w = passes.wants("SELECT g, max_by(s, id) AS last FROM t WHERE id > 3 GROUP BY g ORDER BY ALL");
         assert!(w.any().unwrap());

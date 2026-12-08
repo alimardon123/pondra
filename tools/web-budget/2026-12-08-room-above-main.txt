@@ -1,0 +1,8 @@
++110_000
+
+Room above main again, as the README keeps it (128 KB above main's module), on the owner's standing go-ahead (12-07 21:41
+UTC: a PR that fits the wasm gate may add this file). Measured on CI at brotli 11 as web_check.mjs runs it: main's module
+at 03b68419 (run 48011949954) is 10,906,005 B, 26,567 B under the line of 10,932,572. #1432 (the base floor: ext_spec.rs,
+answer formats in the registry, xlsx as an extension) alone on main is 10,974,914 B (train run 48016899284) for 2,546 wasm
+bytes above main's 67,397,108, a change of layout; it stays under the wasm line (67,659,252). +110,000 puts the line
+136,567 B above main's module.

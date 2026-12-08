@@ -215,3 +215,42 @@ DROP MATERIALIZED VIEW rr_gr
 
 statement ok
 DROP TABLE rr_g2
+
+# A view kept by key that hasn't run the table's last insert when the table is renamed works every key out on its next run
+# (ddl::carried_readers, Rerun::renamed): suspended, it runs for a REFRESH only, so the insert comes after its last run; the rename
+# carries it, and the REFRESH after shows the insert.
+statement ok
+CREATE TABLE rr_bk (v VARCHAR)
+
+statement ok
+INSERT INTO rr_bk VALUES ('a'), ('b')
+
+statement ok
+CREATE MATERIALIZED VIEW rr_bkm WITH (refresh = 'by key') AS SELECT v, count(*) AS n FROM rr_bk GROUP BY v
+
+statement ok
+ALTER MATERIALIZED VIEW rr_bkm SUSPEND
+
+statement ok
+REFRESH MATERIALIZED VIEW rr_bkm
+
+statement ok
+INSERT INTO rr_bk VALUES ('b')
+
+statement ok
+ALTER TABLE rr_bk RENAME TO rr_bk2
+
+statement ok
+REFRESH MATERIALIZED VIEW rr_bkm
+
+query TI
+SELECT v, n FROM rr_bkm ORDER BY v
+----
+a 1
+b 2
+
+statement ok
+DROP MATERIALIZED VIEW rr_bkm
+
+statement ok
+DROP TABLE rr_bk2

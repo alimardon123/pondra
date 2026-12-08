@@ -122,6 +122,7 @@ pub static POSTGRES: crate::registry::BuiltIn = crate::registry::BuiltIn {
             crate::pg_casts::register(&ctx);
             ctx
         });
+        r.section_mut::<crate::passes::Passes>().add(crate::pg_casts::types_pass()); // (whether a statement may name a type of one's own, a jsonb document or a JSON set function)
         r.section_mut::<crate::front::Trees>().add(crate::pg_casts::tree_pass()); // (its casts and JSON set functions in a statement's tree)
         r.section_mut::<crate::casts::CastReaders>().0.push(crate::casts::CastReader { takes: crate::pg_bytea::to_bytes, read: crate::pg_bytea::read }); // (a text cast to a bytea read as Postgres's, or DuckDB's where Postgres refuses it)
     },
