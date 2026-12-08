@@ -456,7 +456,7 @@ pub fn kept<B: axum::body::HttpBody>(body: B, used: Use) -> impl axum::body::Htt
 }
 
 /// The requests that aren't a use: the ones a cluster sends all the time (a follower's beat, its feed of the
-/// leader's commits, which a joined page's follow of it is, though: `server::feed`) and the health checks, which never
+/// leader's commits, which a joined page's follow of it is, though: `peers::feed`) and the health checks, which never
 /// stop while a node runs.
 pub fn background(path: &str) -> bool { matches!(path, "/cluster/beat" | "/cluster/log" | "/healthz" | "/ready" | "/stats" | "/metrics") }
 

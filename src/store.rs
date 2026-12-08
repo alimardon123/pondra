@@ -3679,7 +3679,7 @@ impl Delta {
     fn bytes(&self) -> usize { self.puts.iter().map(|(k, v)| k.len() + v.len()).sum() }
 
     /// The same change with only the puts and deletes `keep` names. The id stays, so a stream that filters
-    /// its changes shows no gap (`server::feed`, `objects::readable`).
+    /// its changes shows no gap (`peers::feed`, `objects::readable`).
     pub fn only(&self, keep: impl Fn(&str) -> bool) -> Delta {
         Delta { id: self.id, puts: self.puts.iter().filter(|(k, _)| keep(k)).cloned().collect(), deletes: self.deletes.iter().filter(|k| keep(k)).cloned().collect() }
     }

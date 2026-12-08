@@ -28,7 +28,6 @@ cluster -> terms  1
 cluster -> write  1
 codes -> ext_names  1
 codes -> wasm32  2
-console -> temp
 console -> tls  1
 constraints -> dial  2
 copy -> crypto  1
@@ -68,24 +67,18 @@ fetch -> wasm32  15
 files -> auth  4
 files -> ext  1
 find -> measures  1
-flight -> app
-flight -> ddl
 flight -> log
 flight -> oom
-flight -> pages
 flight -> panics
 flight -> path
 flight -> query
 flight -> returning
 flight -> rights
-flight -> routines
 flight -> rules
 flight -> seq
 flight -> sso  1
 flight -> store
-flight -> temp
 flight -> tls  4
-flight -> txn
 flight -> users
 flight -> write
 friendly -> pg_bytea  5
@@ -101,18 +94,12 @@ host -> pg_trace  1
 hot -> unsafe  3
 iceberg -> delta  9
 iceberg -> write_outside  1
-iceberg_rest -> app
 iceberg_rest -> ddl
-iceberg_rest -> ext
 iceberg_rest -> front
 iceberg_rest -> host
-iceberg_rest -> log
-iceberg_rest -> naming
 iceberg_rest -> replace
 iceberg_rest -> rights
-iceberg_rest -> routines
 iceberg_rest -> store
-iceberg_rest -> users
 iceberg_rest -> write
 inbox -> backup  1
 inbox -> write  1
@@ -135,16 +122,6 @@ kv -> fetch  1
 kv -> wasm32  6
 lake_files -> ext_names  1
 lib -> wasm32  2
-live -> app
-live -> pages
-live -> query
-live -> rights
-live -> routines
-live -> set
-live -> store
-live -> sys
-live -> temp
-live -> write
 locks -> dial  2
 log -> adopt  1
 log -> constraints  3
@@ -160,17 +137,10 @@ machine -> wasm32  2
 manifest -> branch  4
 manifest -> crypto  1
 manifest -> sys  1
-mcp -> app
-mcp -> ddl
 mcp -> expander
 mcp -> find
-mcp -> pages
-mcp -> rights
 mcp -> routines
 mcp -> store
-mcp -> temp
-mcp -> types
-mcp -> users
 memory_lake -> wasm32  10
 metrics -> jemalloc  1
 net -> wasm32  11
@@ -178,7 +148,7 @@ node -> wasm32  1
 objects -> authored  2
 objects -> branch  2
 objects -> constraints  1
-objects -> ddl  17
+objects -> ddl  15
 objects -> engine  1
 objects -> expander  2
 objects -> ext  2
@@ -247,62 +217,40 @@ serve -> pg_types  2
 served -> auth  7
 served -> memory_lake  1
 served -> store  4
-server -> app
 server -> apply  5
 server -> audit
-server -> backup
-server -> branch
-server -> change
-server -> cluster  5
-server -> console  4
-server -> constraints
-server -> copy
+server -> cluster  1
 server -> ddl
 server -> ext
 server -> files
 server -> format
-server -> guard
-server -> iceberg  1
-server -> iceberg_rest  1
-server -> join_filters
 server -> json_rows
-server -> kafka  1
 server -> kept
 server -> lake_files
 server -> locks
 server -> log
-server -> mcp  2
 server -> members
 server -> node_metrics
 server -> once
 server -> oom
 server -> origins  2
-server -> page_records
-server -> pages
 server -> panics
 server -> path
 server -> protect
 server -> python  10
 server -> query
-server -> readings
 server -> replica
 server -> rights
 server -> routines
 server -> rules
 server -> serve
-server -> served  2
-server -> sharing  1
-server -> spill
-server -> spmd
+server -> served  1
 server -> sso  3
-server -> sso_flow  3
 server -> store
 server -> sys
 server -> tasks
 server -> temp
-server -> tier
 server -> tls  12
-server -> txn
 server -> udf  6
 server -> users
 server -> views
@@ -311,15 +259,12 @@ service -> unsafe  2
 set -> extension  2
 shares -> crypto  1
 shares -> delta  2
-sharing -> app
 sharing -> audit
 sharing -> byte_range  1
 sharing -> ext
-sharing -> log
 sharing -> manifest
 sharing -> partition
 sharing -> read_delta  3
-sharing -> rights
 sharing -> store
 sharing -> tls  2
 sharing -> users

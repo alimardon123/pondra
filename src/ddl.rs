@@ -138,6 +138,11 @@ pub struct Listed {
     pub own: crate::store::About,
 }
 
+/// A listed column's type as SQL names it, for whoever writes SQL from the listing: as `SHOW CREATE` writes it
+/// (`types::shown`), so it reads back in a `CREATE TABLE` or a `CAST`: `BIGINT`, `VARCHAR(3)`, `DECIMAL(10, 2)`, `UUID`, an
+/// enum's type. `t`, the recorded type, for a column the table doesn't name (a system column).
+pub fn column_sql_type(m: &TableMeta, column: &str, t: &str) -> String { m.col(column).map_or_else(|| crate::objects::sql_type(t), crate::types::shown) }
+
 impl Listed {
     /// May the asker read column `c`?
     pub fn reads(&self, c: &str) -> bool { self.shown.as_ref().is_none_or(|s| s.contains(c)) }
@@ -258,6 +263,12 @@ pub async fn schemas(lake: &Lake) -> Result<Vec<String>> {
     let mut out = vec![PUBLIC.to_string()];
     out.extend(lake.cat.scan::<Schema>("ns/", "ns0").await?.into_iter().map(|(k, _)| k[3..].to_string()));
     Ok(out)
+}
+
+/// What each schema made here means (`ALTER SCHEMA s SET (instructions = …)`, `about.rs`), by its name: the schemas that
+/// say nothing are left out (public says nothing).
+pub async fn schemas_about(lake: &Lake) -> Result<Vec<(String, crate::store::About)>> {
+    Ok(lake.cat.scan::<Schema>("ns/", "ns0").await?.into_iter().filter(|(_, s)| !s.about.is_empty()).map(|(k, s)| (k[3..].to_string(), s.about)).collect())
 }
 
 pub async fn has_schema(lake: &Lake, s: &str) -> Result<bool> {

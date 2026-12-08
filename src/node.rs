@@ -1130,7 +1130,7 @@ mod tests {
             let screens = |sql: &'static str, scope: crate::rights::Scope, n: usize| {
                 let app = &app;
                 async move {
-                    let all = futures::future::join_all((0..n).map(|_| crate::chosen::recorded(crate::live::answer(app, sql, &scope)))).await;
+                    let all = futures::future::join_all((0..n).map(|_| crate::chosen::recorded(crate::statement::shared_json(app, sql, &scope)))).await;
                     let ran = all.iter().filter(|(_, chosen)| !chosen.iter().any(|c| c.starts_with("remembered"))).count();
                     let rows: Vec<bytes::Bytes> = all.into_iter().map(|(a, _)| a.unwrap_or_else(|e| panic!("{sql}: {e:#}")).0).collect();
                     // (a text that moves with the clock answers each screen at its own moment)
