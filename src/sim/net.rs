@@ -4,7 +4,7 @@
 //! link between two members can be cut both ways (a partition), and a member that is down answers nothing. Each call
 //! a member answers runs on a task of the sim's, which the member's kill ends, as its process's end would.
 use super::faults::{Faults, Op, Verdict};
-use crate::dial::{Call, Dial, Reply, Verb};
+use crate::calls::{Call, Dial, Reply, Verb};
 use anyhow::{anyhow, Result};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
@@ -89,7 +89,7 @@ impl Net {
     /// `req` from outside the cluster (the test's own) to member `to`, answered as a member's call is (`reach`): on a task
     /// its kill ends, so a killed member's requests change nothing more.
     pub async fn answer(&self, to: &str, req: http::Request<axum::body::Body>) -> Result<axum::response::Response> {
-        let none = |why: &str| crate::dial::no_answer(format!("{to}: {why} (the sim)"));
+        let none = |why: &str| crate::calls::no_answer(format!("{to}: {why} (the sim)"));
         let Some(door) = lock(&self.doors).get(to).cloned() else { return Err(none("no member answers there")) };
         let Some(router) = lock(&door.running).clone().map(|r| r.router) else { return Err(none("it is starting, or stopped")) };
         door.answered(router, req).await.map_err(|_| none("it went down while answering"))
@@ -100,14 +100,14 @@ impl Net {
     async fn call(&self, me: &str, node: &crate::node_state::NodeState, to: &str, c: Call) -> Result<Reply> {
         let Some(limit) = c.timeout else { return self.reach(me, node, to, c, None).await };
         let at = crate::clock::now() + limit;
-        let late = || crate::dial::no_answer(format!("{to}: no answer in {} s (the sim)", limit.as_secs_f64()));
+        let late = || crate::calls::no_answer(format!("{to}: no answer in {} s (the sim)", limit.as_secs_f64()));
         tokio::time::timeout_at(at, self.reach(me, node, to, c, Some(at))).await.unwrap_or_else(|_| Err(late()))
     }
 
     /// `call`'s way there and back: the caller's faults, the link, the called member's faults, its router on a task its
     /// kill ends, and its answer carried back (`carried`), its body ending by `deadline`.
     async fn reach(&self, me: &str, node: &crate::node_state::NodeState, to: &str, c: Call, deadline: Option<crate::clock::Instant>) -> Result<Reply> {
-        let none = |why: &str| crate::dial::no_answer(format!("{to}: {why} (the sim)"));
+        let none = |why: &str| crate::calls::no_answer(format!("{to}: {why} (the sim)"));
         let (mine, theirs) = {
             let doors = lock(&self.doors);
             (doors.get(me).cloned(), doors.get(to).cloned())
@@ -159,7 +159,7 @@ fn carried(
         let (theirs, mine, to) = (theirs.clone(), mine.clone(), to.clone());
         async move {
             let (mut body, mut up) = state?;
-            let broken = |why: &str| Some((Err(crate::dial::no_answer(format!("{to}: {why} (the sim)"))), None));
+            let broken = |why: &str| Some((Err(crate::calls::no_answer(format!("{to}: {why} (the sim)"))), None));
             let late = async {
                 match deadline {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -234,7 +234,7 @@ impl Dial for Dialer {
 
     fn call<'a>(&'a self, node: &'a crate::node_state::NodeState, to: &'a str, c: Call) -> BoxFuture<'a, Result<Reply>> { Box::pin(self.net.call(&self.me, node, to, c)) }
 
-    fn unreached(&self, e: &anyhow::Error) -> bool { crate::dial::is_no_answer(e) }
+    fn unreached(&self, e: &anyhow::Error) -> bool { crate::calls::is_no_answer(e) }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(PoisonError::into_inner) }
