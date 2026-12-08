@@ -1,7 +1,7 @@
 //! A call from one member to another, as lake code makes it (redesign §9: the trait is base's, a platform implements it):
 //! what is sent (`Call`), what comes back (`Reply`), and the `Dial` a node sends with (`NodeState::dial`). The dials
 //! themselves are the platform's: a node's HTTP (`cluster::Http`), a page's (`dial::Paged`, `dial::Joined`), the sim's
-//! (`sim::net`). Lake code calls `dial::call`.
+//! (`sim::net`). Lake code calls `calls::call`.
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use futures::future::BoxFuture;
@@ -154,3 +154,39 @@ pub fn native() -> std::sync::Arc<dyn Dial> {
     let native = crate::registry::get().section::<Dials>().native.expect("the hosts register a dial (`hosted`)");
     native()
 }
+
+/// The URL `to` is reached at, by node `node`'s dial.
+pub fn url(node: &crate::node_state::NodeState, to: &str) -> String { node.dial.url(to) }
+
+/// Sends `c` to `to` from node `node`, by its dial (see `Dial::call`).
+pub async fn call(node: &crate::node_state::NodeState, to: &str, c: Call) -> Result<Reply> { node.dial.call(node, to, c).await }
+
+/// Is `e` a call of node `node`'s that got no answer?
+pub fn unreached(node: &crate::node_state::NodeState, e: &anyhow::Error) -> bool { node.dial.unreached(e) }
+
+/// The error of a call that got no answer (`Dial::unreached` says so of it): the sim's (`sim::net`).
+#[cfg(all(feature = "doors", any(test, feature = "sim")))]
+pub(crate) fn no_answer(why: String) -> anyhow::Error { anyhow::Error::new(NoAnswer(why)) }
+
+/// Is `e` a call that got no answer (`no_answer`)?
+#[cfg(all(feature = "doors", any(test, feature = "sim")))]
+pub(crate) fn is_no_answer(e: &anyhow::Error) -> bool { e.downcast_ref::<NoAnswer>().is_some() }
+
+/// A call a page sent that got no answer: its send failed, or it ran past its time limit (`Paged::unreached`).
+#[derive(Debug)]
+pub(crate) struct NoAnswer(pub(crate) String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// The key node `node` calls the others with: `PONDRA_NODE_KEY` as set, else the lake's own, once known (`Calls`: the node's,
+/// not the process's, so the next node in a process (another lake) is never sent it).
+pub fn node_key(node: &crate::node_state::NodeState) -> Option<String> {
+    crate::env::get("PONDRA_NODE_KEY").or_else(|| node.calls.key.read().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// This node learned the lake's key for its nodes (`node.rs`).
+pub fn set_node_key(node: &crate::node_state::NodeState, k: String) { *node.calls.key.write().unwrap_or_else(|e| e.into_inner()) = Some(k); }
