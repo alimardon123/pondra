@@ -1499,7 +1499,7 @@ impl TableMeta {
 
     /// One of its constraints' clause under SQL's names (`Constraint::clause`): a link's rule's `check` (`to_rules`), and a
     /// FOREIGN KEY no write checks as `pondra.checks` lists it.
-    pub fn clause_of(&self, c: &crate::table_record::Constraint) -> String { c.named(&|s: &String| self.name_of(s).to_string()).clause(&crate::objects::ident) }
+    pub fn clause_of(&self, c: &crate::table_record::Constraint) -> String { c.named(&|s: &String| self.name_of(s).to_string()).clause(&crate::kinds::ident) }
 
     /// The rules of this entry, made once per parse and kept beside it: `Catalog::parsed` hands out one `Arc` per
     /// entry's bytes, so a write takes them with no lookup. An owned or changed entry calls `to_rules` instead.
@@ -6838,12 +6838,11 @@ pub(crate) mod tests {
                 })
                 .fold(f64::MAX, f64::min)
         };
-        let helpers: [(&str, fn(&TableMeta) -> usize); 11] = [
+        let helpers: [(&str, fn(&TableMeta) -> usize); 10] = [
             ("columns()", |m| m.columns().map(|(c, t)| c.len() + t.len()).sum()),
             ("described()", |m| m.described().columns().len()),
             ("schema()", |m| m.schema().unwrap().fields().len()),
             ("read_schema()", |m| m.read_schema().unwrap().fields().len()),
-            ("table_sql()", |m| crate::objects::table_sql("t", m).len()),
             ("logical()", |m| m.logical().columns().len()),
             ("to_rules()", |m| m.to_rules().unwrap().columns.len()),
             ("sql_columns()", |m| m.sql_columns().len()),

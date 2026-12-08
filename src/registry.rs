@@ -58,7 +58,7 @@ pub trait Extension: Sync {
 }
 
 /// An extension compiled into the binary: its name, what it builds on, and what it adds. Each built-in one is a
-/// `static` of this beside the code it adds (`objects::CATALOG`, `engine::ENGINE`, …).
+/// `static` of this beside the code it adds (`kinds::CATALOG`, `engine::ENGINE`, …).
 pub struct BuiltIn {
     pub name: &'static str,
     pub requires: &'static [&'static str],

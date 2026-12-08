@@ -73,7 +73,8 @@ lake_lock catalog
 log catalog
 manifest catalog
 members catalog
-objects catalog
+objects engine
+kinds catalog
 partition catalog
 records catalog
 replica catalog

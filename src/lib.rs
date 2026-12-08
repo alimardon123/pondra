@@ -302,6 +302,7 @@ mod table_record;
 #[cfg(feature = "lake")] pub mod members;
 #[cfg(feature = "lake")] pub mod node;
 #[cfg(feature = "lake")] mod objects;
+#[cfg(feature = "lake")] mod kinds; // (the catalog's kinds table: what each kind of object is, as the registry lists it)
 #[cfg(feature = "lake")] mod oom;
 #[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))] mod jemalloc;
 #[cfg(feature = "lake")] mod once;
@@ -410,7 +411,7 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &dialect_stmts::DIALECT_STMTS,
         &xlsx::XLSX,
         #[cfg(feature = "lake")]
-        &objects::CATALOG,
+        &kinds::CATALOG,
         #[cfg(feature = "lake")]
         &core_statements::CORE_STATEMENTS,
         #[cfg(feature = "lake")]
