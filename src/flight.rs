@@ -22,7 +22,6 @@
 use crate::auth::Role;
 use crate::statement::App;
 use crate::statement::{self, How, Session};
-use crate::store::table_key;
 use crate::tls::Peer;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
@@ -264,7 +263,7 @@ async fn sign_in(app: &App, credential: crate::auth::Credential, sent: bool, pee
     let from = peer.map(|p| p.addr);
     let plain = !peer.is_some_and(|p| p.may_send_password()) && !app.open().await;
     if let crate::auth::Credential::Password { user, password } = &credential {
-        if plain && !crate::users::is_token(&app.auth, user, password) {
+        if plain && !crate::signin::is_token(&app.auth, user, password) {
             return Err(said_no(crate::signin::Refusal { kind: crate::signin::Kind::Plain, words: crate::signin::PLAIN.into() }));
         }
     }
@@ -449,29 +448,20 @@ async fn answer(app: &App, sql: &str, who: crate::statement::Who) -> anyhow::Res
 /// A statement's work, boxed where it is made (`worked`).
 type Work<T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, Status>> + Send>>;
 
-/// A statement's work, as a request's: in the transaction the call names (`session`, its session: `in_txn`), as its
-/// caller (`auth::carried`, which a spawned task would lose), and through `panics::work`, where the memory
-/// watch (`oom.rs`) may stop a query that grew the node, and a long one moves to the queries' runtime
-/// (invariant 231). A statement the node stopped for memory fails its transaction, as on HTTP and Postgres.
+/// A statement's work, as a request's (`statement::guarded_work`): in the transaction the call names (`session`, its
+/// session: `in_txn`), as its caller, and through `panics::work`, where the memory watch (`oom.rs`) may stop a query that
+/// grew the node, and a long one moves to the queries' runtime (invariant 231). A statement the node stopped for memory
+/// fails its transaction, as on HTTP and Postgres.
 ///
 /// The work comes boxed ([`Work`]): a statement's future is hundreds of KB (`statement::run`'s), and held inline it was
 /// copied whole at each wrapper here and in `panics::work`, and again in each caller's future. A JSON command's
 /// GetFlightInfo of a script, on a node with a follower (its query planned for `spmd` too), took over 8 MB of one
 /// worker's stack in those copies and the node died of a stack overflow (CI, PR #1100; `harness.py flight`).
-async fn worked<T: Send + 'static>(w: Worded, lake: Arc<crate::store::Lake>, session: Option<Session>, f: Work<T>) -> Result<T, Status> {
+async fn worked<T: Send + 'static>(w: Worded, lake: Arc<crate::statement::Lake>, session: Option<Session>, f: Work<T>) -> Result<T, Status> {
     crate::pages::expire(&lake); // (every Flight call that runs work lets go of the held answers that expired, not only a script's)
-    let failing = session.clone();
-    let f = crate::auth::carried(statement::in_session(session, f));
-    match crate::panics::work(&lake.node, true, f).await {
+    match statement::guarded_work(&lake.node, session, f).await {
         Ok(out) => out,
-        Err(m) => {
-            if m == crate::oom::OOM {
-                if let Some(s) = failing {
-                    s.failed(&m);
-                }
-            }
-            Err(w.status(anyhow::anyhow!(m)))
-        }
+        Err(m) => Err(w.status(anyhow::anyhow!(m))), // (a panic's words, or a stop's, which failed its transaction)
     }
 }
 
@@ -479,7 +469,7 @@ async fn worked<T: Send + 'static>(w: Worded, lake: Arc<crate::store::Lake>, ses
 /// stream in pieces as its plan makes them) is `worked` as every statement is, and the answer is then its whole form
 /// (`rows_answer`, or `kept_bytes` for the bytes the results cache keeps) or its pieces, each sent the one way (`flown`). What it said before
 /// its first row is in the response's `x-pondra-notices` header, as HTTP's (`statement::notices`).
-async fn answered<F>(w: Worded, lake: Arc<crate::store::Lake>, session: Option<Session>, f: F) -> Result<Response<Out<FlightData>>, Status>
+async fn answered<F>(w: Worded, lake: Arc<crate::statement::Lake>, session: Option<Session>, f: F) -> Result<Response<Out<FlightData>>, Status>
 where
     F: std::future::Future<Output = anyhow::Result<crate::answer::Answer>> + Send + 'static,
 {
@@ -489,13 +479,11 @@ where
         // over, the rest runs aside: then those two go on it, as an HTTP request's do: its session here, who asked by `told`)
         let statement = Box::pin(statement::in_session(Session::current(), f));
         // (its error stays an error, its code with it, until the door says it, here or in the End: a 40001 at its commit
-        // reaches the client as 40001, which it retries: 11-30 audit L3)
-        Ok(match crate::query::told(&held, statement, true, statement::ended).await {
-            // (its messages are written as the client reads them, as the pieces' are)
-            (crate::query::Told::Done(done), said) => ((done.map_err(w.err())?, held.drain.carried()), said),
-            // (what it says after its first row goes with its End, which Flight's stream doesn't read until its final metadata carries it)
-            (crate::query::Told::Handed(h), said) => ((h, held.drain.carried()), said),
-        })
+        // reaches the client as 40001, which it retries: 11-30 audit L3. Its messages are written as the client reads them,
+        // as the pieces' are; what it says after its first row goes with its End, which Flight's stream doesn't read until
+        // its final metadata carries it)
+        let (answer, said) = statement::told_answer(&held, statement).await;
+        Ok(((answer.map_err(w.err())?, held.drain.carried()), said))
     }))
     .await?;
     let (answer, busy) = sent;
@@ -573,15 +561,9 @@ async fn write(app: &App, who: crate::statement::Who, sql: &str) -> Result<i64, 
     }
     let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
     let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
-    let (returning, w) = (crate::returning::of(sql).is_some(), Worded::of(&who.scope));
-    let got = statement::run(app, req, how, who, crate::answer::Takes::Rows).await.map_err(w.err())?;
-    let whole = statement::whole(got).await.map_err(w.err())?;
-    Ok(match whole.status.said {
-        Some(v) => v["rows"].as_i64().unwrap_or(0),
-        // (sent as an update, a write with RETURNING answers how many rows it wrote; a CALL's rows are its own)
-        None if returning => whole.rows.iter().map(|b| b.num_rows() as i64).sum(),
-        None => 0,
-    })
+    let w = Worded::of(&who.scope);
+    // (sent as an update, a write with RETURNING answers how many rows it wrote; a CALL's rows are its own: `run_count`)
+    statement::run_count(app, req, how, who).await.map_err(w.err())
 }
 
 /// BEGIN, COMMIT, ROLLBACK and SAVEPOINT in SQL are refused, with or without a transaction id: a
@@ -628,9 +610,7 @@ fn unhandle(handle: &[u8]) -> (Option<&[u8]>, &[u8]) {
 /// next batch (`writer.rs`), as it stops a COPY's next chunk and a Kafka client's next request. `who` is the call's caller.
 fn append(app: &App, who: crate::auth::Principal, table: String, producer: String, first: u64, batches: impl Stream<Item = Result<RecordBatch, Status>> + Send + 'static, again: Option<Again>) -> Result<Out<PutResult>, Status> {
     let log = app.log.clone().ok_or_else(|| refused("25006", "read-only node"))?;
-    if !producer.is_empty() && first == 0 {
-        return Err(refused("22023", crate::log::SEQ_FROM_1)); // (0 is "nothing yet": its batch would be taken for a retry)
-    }
+    crate::writer::first_seq(&producer, first).map_err(PLAIN.err())?; // (0 is "nothing yet": its batch would be taken for a retry)
     let (app, log2, table2) = (app.clone(), log.clone(), table.clone());
     let mut load = crate::writer::Load::new(&app, who.clone(), "Flight DoPut", &table); // (its line in the audit log, as its acks end)
     let mut who = Some(who); // (the caller, for its grants in the task below)
@@ -643,7 +623,7 @@ fn append(app: &App, who: crate::auth::Principal, table: String, producer: Strin
         let worded = |who: &Option<crate::auth::Principal>| who.as_ref().map_or(PLAIN, |w| Worded::of(&w.scope));
         let denied_as = |who: &Option<crate::auth::Principal>, e: anyhow::Error| worded(who).denied(e);
         // (a keyed table's rows replace their keys', and rows marked _deleted delete them: S11)
-        let opened = |who: Option<crate::auth::Principal>| crate::writer::Writer::open(&app, who, &table, crate::rules::How::Load, crate::writer::Ask::Load { deletes: false });
+        let opened = |who: Option<crate::auth::Principal>| crate::writer::Writer::open_load(&app, who, &table);
         let opened_or = |who: &Option<crate::auth::Principal>, w: Result<crate::writer::Writer, crate::writer::Refused>| match w {
             Ok(w) => Ok(w),
             Err(crate::writer::Refused::Rights(e)) => Err(denied_as(who, e)),
@@ -680,8 +660,7 @@ fn append(app: &App, who: crate::auth::Principal, table: String, producer: Strin
                     let given: Vec<String> = b.schema().fields().iter().map(|f| f.name().clone()).collect();
                     let left_out = writer.rules().left_out(&given);
                     let (seq, prev) = if producer.is_empty() { (0, None) } else { (first + i, (i > 0).then(|| first + i - 1)) };
-                    let src = crate::log::Src { producer: producer.clone(), seq, prev, door: true };
-                    writer.put(crate::rules::Rows::Named(b, left_out), src).await.map_err(|r| match r {
+                    writer.put_sent(b, left_out, producer.clone(), seq, prev).await.map_err(|r| match r {
                         crate::writer::Refused::Rights(e) => denied_as(&who, e),
                         r => worded(&who).status(anyhow::Error::from(r)),
                     })
@@ -746,7 +725,7 @@ impl Json {
 /// A table's log as Flight data, from segment `after`: each commit's rows (just `columns`), then
 /// a message with `{"after": N}`. Once `revoked` resolves (`rights::follow_until`), the stream ends with 28000.
 async fn log_stream(w: Worded, app: App, table: String, after: Option<u64>, columns: Option<Vec<String>>, follow: bool, revoked: impl std::future::Future<Output = ()> + Send + 'static) -> Result<Out<FlightData>, Status> {
-    let meta = app.lake.cat.meta(&table_key(&table)).await.map_err(w.err())?.ok_or_else(|| refused("42P01", format!("no table {table}")))?;
+    let meta = crate::objects::table_entry(&app.lake, &table).await.map_err(w.err())?.ok_or_else(|| refused("42P01", format!("no table {table}")))?;
     let full = crate::answer::schema(&meta.logical_columns()).map_err(w.err())?;
     let pick: Vec<usize> = match &columns {
         Some(cols) => cols.iter().map(|c| full.index_of(c).map_err(|_| refused("42703", format!("no column {c}")))).collect::<Result<_, _>>()?,
@@ -824,7 +803,7 @@ impl FlightSqlService for Sql {
         let open = self.0.open().await;
         // (a password set before #864 in a token's form is its user's, not a token: it gets a session, as any password does,
         // never itself back, which no later call would sign in with; 11-28 audit M1)
-        let a_token = password.starts_with("pt_") && crate::users::who_at(&self.0.lake, &self.0.auth, &crate::auth::Credential::Token(password.clone()), false).await.is_some();
+        let a_token = crate::signin::user_token(&self.0, &password).await;
         let token = match self.0.auth.token_role(&password) {
             // (a user's token is handed back as itself, which every call checks again: a session made from it
             // would outlive a DROP TOKEN and the token's own end by the session's hours, 11-06 audit H2)
@@ -834,8 +813,8 @@ impl FlightSqlService for Sql {
             },
             Role::None if !open => match caller(&req) {
                 who if who.role > Role::None => match crate::sso::check(&self.0.lake, &password).await {
-                    Some(Ok(c)) => crate::users::session_of(&self.0.lake, &c).await, // (a provider's: its session names it, ADR-074 §5)
-                    _ => crate::users::session(&self.0.lake, &who.name).await,
+                    Some(Ok(c)) => crate::signin::session_of(&self.0.lake, &c).await, // (a provider's: its session names it, ADR-074 §5)
+                    _ => crate::signin::session(&self.0.lake, &who.name).await,
                 }
                 .map_err(Worded::of(&who.scope).err())?
                 .0,
@@ -949,7 +928,7 @@ impl FlightSqlService for Sql {
         let who = caller(&req); // (its sign-in)
         let w = Worded::of(&who.scope);
         let mut batches = arrow_flight::decode::FlightRecordBatchStream::new_from_flight_data(req.into_inner().map_err(Into::into)).map_err(move |e| w.stream(e)).peekable();
-        let mut exists = self.0.lake.cat.meta(&table_key(&table)).await.map_err(w.err())?.is_some();
+        let mut exists = crate::objects::table_entry(&self.0.lake, &table).await.map_err(w.err())?.is_some();
         crate::writer::may(Some(&who), &crate::auth::catalog_name(&table), None, false).map_err(|e| {
             crate::writer::Load::refused(&self.0, who.clone(), "Flight DoPut", &table, &e); // (in the audit log, as every refusal at a door is)
             w.denied(e)
@@ -960,9 +939,8 @@ impl FlightSqlService for Sql {
         match (exists, IfThere::try_from(options.if_exists), IfNot::try_from(options.if_not_exist)) {
             (true, Ok(IfThere::Fail), _) => return Err(refused("42P07", format!("{table} exists (mode create): append to it, or replace it"))),
             (true, Ok(IfThere::Replace), _) => {
-                crate::rights::may(&who, crate::rights::Action::Define, crate::rights::Object::Table(&table)).map_err(|e| w.denied(e))?; // (replacing it)
-                let drop = crate::write::parse(&format!("DROP TABLE {}", crate::write::sql_name(&table))).ok_or_else(|| refused("XX000", "DROP TABLE"))?;
-                crate::write::on_node(&self.0, drop, None, &who).await.map_err(w.err())?;
+                crate::writer::may_define(&who, &table).map_err(|e| w.denied(e))?; // (replacing it)
+                crate::writer::drop_for_load(&self.0, &who, &table).await.map_err(w.err())?;
                 exists = false;
             }
             (false, _, Ok(IfNot::Fail)) => return Err(refused("42P01", format!("no table {table} (mode append): create it first, or use create_append"))),
@@ -970,13 +948,12 @@ impl FlightSqlService for Sql {
         }
         if !exists {
             // ADBC's create modes: a table from the stream's schema (strings as Utf8, times in µs).
-            crate::rights::may(&who, crate::rights::Action::Define, crate::rights::Object::Table(&table)).map_err(|e| w.denied(e))?; // (creating it)
+            crate::writer::may_define(&who, &table).map_err(|e| w.denied(e))?; // (creating it)
             let schema = match std::pin::Pin::new(&mut batches).peek().await {
                 Some(Ok(b)) => b.schema(),
                 _ => return Err(refused("22023", "no rows to take the table's columns from")),
             };
-            let columns: Vec<(String, String)> = schema.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect();
-            crate::write::define(&self.0, &table, &serde_json::json!(columns).to_string()).await.map_err(w.err())?;
+            crate::writer::define_for_load(&self.0, &table, &schema).await.map_err(w.err())?;
         }
         let mut acks = append(&self.0, who, table, String::new(), 0, batches, again)?;
         let mut rows = 0i64;
@@ -1002,7 +979,7 @@ impl FlightSqlService for Sql {
             _ => return Err(refused("22023", "DoPut to a path: [table] or [table, producer, first seq]")),
         };
         // (as its caller's path places it: an agent's `t` is its branch's, step 6 piece 6d-2)
-        let table = crate::auth::WHO.scope(who.clone(), crate::path::table(&self.0.lake, &table)).await.map_err(w.err())?;
+        let table = crate::auth::WHO.scope(who.clone(), crate::writer::place(&self.0.lake, &table)).await.map_err(w.err())?;
         crate::writer::may(Some(&who), &crate::auth::catalog_name(&table), None, false).map_err(|e| {
             crate::writer::Load::refused(&self.0, who.clone(), "Flight DoPut", &table, &e); // (in the audit log, as every refusal at a door is)
             w.denied(e)
@@ -1073,7 +1050,7 @@ impl FlightSqlService for Sql {
                 }
                 false => {
                     let named = o.named(&here);
-                    if let Ok(columns) = plan_schema(&self.0, &format!("SELECT * FROM {}", crate::write::sql_name(&named)), &scope).await {
+                    if let Ok(columns) = plan_schema(&self.0, &format!("SELECT * FROM {}", crate::text::sql_name(&named)), &scope).await {
                         let columns = Schema::new(columns.fields().iter().filter(|f| o.reads(f.name())).cloned().collect::<Vec<_>>());
                         b.append(&here, &o.schema, &o.name, "VIEW", &columns).map_err(w.err())?;
                     }
@@ -1120,7 +1097,7 @@ impl FlightService for Door {
             for o in crate::objects::listed_for(&app.lake, &who.scope).await.map_err(w.err())?.into_iter().filter(|o| o.lake == here && o.meta.is_some() && o.whole) {
                 let table = o.named(&here);
                 // (the schema its ticket streams, planned as DoGet runs it: a table's strings are Utf8View, not the table's Utf8)
-                let sql = format!("SELECT * FROM {}", crate::write::sql_name(&table));
+                let sql = format!("SELECT * FROM {}", crate::text::sql_name(&table));
                 let ticket = serde_json::json!({"sql": sql}).to_string();
                 let schema = plan_schema(app, &sql, &who.scope).await.map_err(w.err())?;
                 infos.push(Ok(FlightInfo::new().try_with_schema(&schema).map_err(w.err())?.with_endpoint(FlightEndpoint::new().with_ticket(Ticket::new(ticket))).with_descriptor(FlightDescriptor::new_path(vec![table]))));
@@ -1142,7 +1119,7 @@ impl FlightService for Door {
                 // (boxed, as each future below: one held inline would grow this call's, which is moved whole as it goes)
                 (Some(sql), _) => match Box::pin(statement::describe(app, sql, &who.scope)).await.map_err(w.err())? {
                     // (a query reads only unless it moves a sequence; the rest is checked as its ticket is, before it runs)
-                    statement::Described::Rows(schema) if !crate::seq::calls(sql) => schema.as_ref().clone(),
+                    statement::Described::Rows(schema) if !statement::moves_sequence(sql) => schema.as_ref().clone(),
                     described => {
                         reads_only(sql).map_err(w.err())?;
                         match described {
@@ -1156,7 +1133,7 @@ impl FlightService for Door {
                 (None, Some(table)) => {
                     // Its schema names every column: a user needs SELECT on all of them, as its log stream does (checked before the table is looked up, so an unreadable one isn't told apart).
                     crate::follow::may(Some(&who), table).map_err(|e| w.denied(e))?;
-                    let meta = app.lake.cat.meta(&table_key(table)).await.map_err(w.err())?.ok_or_else(|| refused("42P01", format!("no table {table}")))?;
+                    let meta = crate::objects::table_entry(&app.lake, table).await.map_err(w.err())?.ok_or_else(|| refused("42P01", format!("no table {table}")))?;
                     let full = crate::answer::schema(&meta.logical_columns()).map_err(w.err())?;
                     let order = meta.sql_order(); // (no columns asked: SQL's order, as the log stream sends them)
                     let pick = json.columns.as_ref().unwrap_or(&order).iter().filter_map(|c| full.index_of(c).ok()).collect::<Vec<_>>();
@@ -1339,17 +1316,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_answer_whose_statement_fails_after_its_rows_ends_with_its_code() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-flight-ended-{}", uuid::Uuid::new_v4()));
-        let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let lake = crate::statement::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         let ctx = datafusion::prelude::SessionContext::new();
         let plan = ctx.sql("SELECT v FROM generate_series(1, 3000000) AS g(v)").await?.create_physical_plan().await?; // (past `stream_bytes`)
         let task = ctx.task_ctx();
-        let statement = async move {
-            let armed = crate::query::arm(Some("arrow"));
-            let kept = crate::query::collect_or_send(plan, task).await?;
-            drop(armed);
-            anyhow::ensure!(kept.is_empty() && crate::query::handed().is_some(), "its rows went to the door in pieces");
-            Err::<crate::answer::Answer, _>(crate::codes::coded("40001", "the commit met another transaction's"))
-        };
+        let statement = crate::statement::handed_then_failed(plan, task, crate::codes::coded("40001", "the commit met another transaction's")); // (its rows go in pieces, then its commit fails)
         let sent = answered(PLAIN, lake.clone(), None, statement).await?.into_inner();
         let got: Vec<Result<FlightData, Status>> = sent.collect().await;
         let rows = got.iter().filter(|d| d.is_ok()).count();
