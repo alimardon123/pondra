@@ -1454,8 +1454,8 @@ class DataFrame:
         order = self._sort_after(cs)
         out = self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))
         if want and len(set(want)) < len(want):  # (two of one name, as PySpark keeps them: the node names the later `a_1`, shown as `a`)
-            try:
-                got = out._f.columns
+            try:  # (after a join, a later step names them by their tables, `l.name`, which the step's columns no longer have: refused)
+                got = [] if self._join else out._f.columns
             except Exception:  # (a list the node can't name apart: refused by name below)
                 got = []
             if len(got) != len(want) or any(g != w and not re.fullmatch(re.escape(w) + r"_\d+", g) for g, w in zip(got, want)):
