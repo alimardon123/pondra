@@ -43,8 +43,6 @@ pub fn router(app: App) -> Router {
         .route("/secrets/{name}", get(secret))
         .route("/login", post(login).layer(axum::extract::DefaultBodyLimit::max(64 << 10))) // (asked before any sign-in: a small body)
         .route("/whoami", get(whoami))
-        .route("/sso", get(|State(app): State<App>| async move { Json(crate::sso::listed(&app.lake).await) }))
-        .route("/.well-known/oauth-protected-resource", get(protected_resource))
         .route("/plan", post(apply))
         .route("/apply", post(apply))
         .route("/test", post(apply))
@@ -58,8 +56,7 @@ pub fn router(app: App) -> Router {
             }))
         }))
         .route("/objects", get(|State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>| async move { Ok::<_, E>(Json(crate::objects::listed(&app.lake, &scope_of(who)).await?)) }))
-        .nest_service("/store", crate::served::files_door(app.lake.store.clone())) // (a page's reads of the lake's files and log: an admin's sign-in, `Auth::needed`)
-        .merge(crate::statement::door_routes(&app)) // (every door's own: the console, MCP, /live, sign-in, Iceberg REST, Delta Sharing; and the nodes' own and the node's probes, `peers.rs`)
+        .merge(crate::statement::door_routes(&app)) // (every door's own: the console, MCP, /live, sign-in, Iceberg REST, Delta Sharing, the page's store; and the nodes' own and the node's probes, `peers.rs`)
         .layer(axum::extract::DefaultBodyLimit::max(1 << 30)) // batches up to 1 GiB
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .layer(middleware::from_fn_with_state(app.clone(), used));
@@ -360,25 +357,15 @@ fn queries(path: &str) -> bool {
 }
 
 /// A 401 for MCP says where its identity providers are (RFC 9728, as MCP's clients look for them):
-/// `WWW-Authenticate: Bearer resource_metadata="…/.well-known/oauth-protected-resource"`.
+/// `WWW-Authenticate: Bearer resource_metadata="…/.well-known/oauth-protected-resource"` (the SSO extension's route).
 async fn challenge(app: &App, path: &str, headers: &axum::http::HeaderMap, mut r: Response) -> Response {
-    if path.starts_with("/mcp") && crate::sso::all(&app.lake).await.is_ok_and(|p| !p.is_empty()) {
+    if path.starts_with("/mcp") && crate::signin::provided(&app.lake).await.unwrap_or(false) {
         let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or(app.members.me());
         if let Ok(v) = format!("Bearer resource_metadata=\"{}\"", crate::tls::url(&format!("{host}/.well-known/oauth-protected-resource"))).parse() {
             r.headers_mut().insert("www-authenticate", v);
         }
     }
     r
-}
-
-/// `GET /.well-known/oauth-protected-resource`: what MCP's clients read to sign in (RFC 9728): this
-/// node's MCP and the identity providers that sign its users in. 404 without one.
-async fn protected_resource(State(app): State<App>, headers: axum::http::HeaderMap) -> Response {
-    let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or(app.members.me()).to_string();
-    match crate::sso::resource(&app.lake, &crate::tls::url(&format!("{host}/mcp"))).await {
-        Some(v) => Json(v).into_response(),
-        None => (StatusCode::NOT_FOUND, "no identity provider signs users in here (CREATE IDENTITY PROVIDER)").into_response(),
-    }
 }
 
 /// `POST /login` `{"user", "password"}`: a session (`{"token": "ps_…", "until": ms}`) to send as

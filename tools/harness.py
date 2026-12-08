@@ -20080,6 +20080,9 @@ def begin():
                 return True
             time.sleep(0.1)
         return False
+    def counted(n):  # (the lake's table count once it is n, or as it is after 15 s: a follower's CREATE reaches the leader's count a moment after its answer)
+        settled(n)
+        return tables_now()
     for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
         d, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}8_{door}_{tag}"
         for n, made, values in (("y", "(id INT, v TEXT)", "(1, 'old')"), ("ex", "(id INT)", "(5)"), ("dm", "(id INT)", "(1)")):
@@ -20092,9 +20095,9 @@ def begin():
             n0 = tables_now()
             c.execute("BEGIN")
             c.execute(f"CREATE TABLE {t('m')} AS SELECT 1 AS id UNION ALL SELECT 2")
-            inside = (rows(c, t("m")), rows(o, t("m")), tables_now() - n0)
+            inside = (rows(c, t("m")), rows(o, t("m")), counted(n0 + 1) - n0)
             c.execute("COMMIT")
-            r["made"] = (inside, rows(o, t("m")), tables_now() - n0, notes == [])
+            r["made"] = (inside, rows(o, t("m")), counted(n0 + 1) - n0, notes == [])
             n0 = tables_now()
             c.execute("BEGIN")
             c.execute(f"CREATE TABLE {t('rb')} AS SELECT 1 AS id")
@@ -20186,7 +20189,7 @@ def begin():
             n0 = tables_now()
             c.execute("BEGIN")
             c.execute(f"CREATE TABLE {t('u')} (id bigserial PRIMARY KEY, name TEXT NOT NULL)")
-            inside = (rows(c, t("u")), rows(o, t("u")), tables_now() - n0)
+            inside = (rows(c, t("u")), rows(o, t("u")), counted(n0 + 1) - n0)
             c.execute("COMMIT")
             seen = rows(o, t("u"))
             o.execute(f"INSERT INTO {t('u')} (name) VALUES ('a')")

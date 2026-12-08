@@ -1970,6 +1970,7 @@ pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal)
         }
         return Err(crate::codes::coded("42P01", format!("no dropped table {name} is kept (pondra.dropped lists those that are)")));
     };
+    names_kept(lake).await?;
     let at = lake.visible();
     crate::delta::forget(lake, d.meta.folder(name)); // (its Delta log went with the drop: published again from version 0)
     let mut notes = vec![];
@@ -2007,6 +2008,7 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
     ensure!(!taken, "{name} exists already");
     ensure!(lake.cat.get::<TableMeta>(&table_key(&from)).await?.is_some(), "no table {from}");
     ensure!(!crate::sys::hidden(&from), "{from} is a hidden table");
+    names_kept(lake).await?;
     let deleted = crate::sys::deleted(&from);
     let _held = still(lake, &[from.clone(), deleted.clone()]).await?; // (every row before the clone is in it)
     let (at, now) = (lake.visible(), crate::log::now_ms());
@@ -2238,6 +2240,12 @@ pub(crate) async fn renamed_alone(lake: &Lake, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Asked before a table takes a name after it was made (`TableMeta::takes_name`): a node from before would drop the mark
+/// (`format::NAMED`), so it is refused by name while one runs.
+pub(crate) async fn names_kept(lake: &Lake) -> Result<()> {
+    crate::format::require(lake, crate::format::NAMED, "a table that takes a name after it was made").await.map_err(|e| crate::codes::coded("0A000", format!("{e:#}")))
+}
+
 /// Tables' renames (`from`, `to`) as one commit's puts and deletes, at once (`rename`) and at a transaction's COMMIT
 /// (`txn::write_changes`): each one's entries (`move_entry`), and each share changed once, for them and for the tables the
 /// commit drops (`dropped`); a share hands a renamed table out under the name it had. Their rows are in files and their
@@ -2248,6 +2256,9 @@ pub(crate) async fn renamed_alone(lake: &Lake, name: &str) -> Result<()> {
 /// a renamed table follow it (`carried_readers`, `tables_renamed`) unless its name is `staying`; the labels of the readers
 /// carried come back too, and the producers of the streaming tasks carried (`Carried::producers`, for `after_moved`).
 pub(crate) async fn moved(lake: &Lake, renames: &[(&str, &str)], dropped: &[&str], said: &[(&str, Binding)], staying: &[&str]) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>, Vec<String>, Vec<String>)> {
+    if !renames.is_empty() {
+        names_kept(lake).await?; // (a rename, or a transaction's CREATE TABLE named at its COMMIT, takes a name)
+    }
     let (mut puts, mut gone) = (vec![], vec![]);
     let at = lake.visible();
     for (from, to) in renames {
@@ -2396,6 +2407,7 @@ pub(crate) fn mark<'a>(metas: impl IntoIterator<Item = Option<&'a TableMeta>>) -
 /// table reads its log rows after its mark, by name, and the log between the two marks holds rows the
 /// other table wrote under this name, already in its files.
 async fn exchange(lake: &Lake, a: &str, b: &str) -> Result<()> {
+    names_kept(lake).await?;
     let (da, db) = (crate::sys::deleted(a), crate::sys::deleted(b));
     let (ea, eb) = (lake.cat.get::<TableMeta>(&table_key(a)).await?, lake.cat.get::<TableMeta>(&table_key(b)).await?);
     let (eda, edb) = (lake.cat.get::<TableMeta>(&table_key(&da)).await?, lake.cat.get::<TableMeta>(&table_key(&db)).await?);
@@ -4408,7 +4420,7 @@ mod tests {
         let fill = made.fill.clone().map(|f| crate::views::Fill { upto: Some(0), ..f }); // (as the sequencer sets it: `views::bound`)
         lake.cat.commit(vec![(crate::views::view_key("v"), json(&crate::views::View { fill, ..made }))], &[]).await?;
         let mover = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None }])));
-        let at_a_door = crate::auth::Principal { name: "mover".into(), role: crate::auth::Role::Read, scope: mover.clone(), door: "test", from: None, operator: false, epoch: 0, until: None, reads: false };
+        let at_a_door = crate::auth::Principal { name: "mover".into(), role: crate::auth::Role::Read, scope: mover.clone(), door: "test", from: None, operator: false, epoch: 0, until: None, reads: false, provider: None };
         let stmt = crate::write::parse("ALTER TABLE t ALTER COLUMN b FIRST").expect("an ALTER");
         let refused = crate::auth::WHO.scope(at_a_door.clone(), async { crate::rights::may_run(crate::auth::Role::Read, &stmt) }).await.expect_err("a SELECT-only mover is refused at a door");
         assert!(refused.to_string().contains("it needs an admin token, or a superuser"), "{refused}");

@@ -136,15 +136,10 @@ pub fn statements(text: &str) -> Result<Vec<ast::Statement>> {
     turned(text, None, false)
 }
 
-/// Spark SQL's statements as Pondra's, in the session's time zone `zone` (pondra.spark's `spark.sql`, `F.expr` and a
-/// filter's text send it where it isn't UTC: `spark_sql('…', 'America/Los_Angeles')`): text and parts are read in it,
-/// and an instant's fields, format and date are its wall-clock time there, as F's functions read them (`zones::before`).
-pub fn statements_in(text: &str, zone: &str) -> Result<Vec<ast::Statement>> {
-    statements_set(text, &[Some(zone)])
-}
-
 /// Spark SQL's statements as Pondra's, in the session's settings (`Language::settled`), each NULL where it isn't given: its
-/// time zone (`statements_in`), then its map key policy, `spark.sql.mapKeyDedupPolicy`: `EXCEPTION`, Spark's default, where
+/// time zone (pondra.spark's `spark.sql`, `F.expr` and a filter's text send it where it isn't UTC: `spark_sql('…',
+/// 'America/Los_Angeles')`; text and parts are read in it, and an instant's fields, format and date are its wall-clock
+/// time there, as F's functions read them: `zones::before`), then its map key policy, `spark.sql.mapKeyDedupPolicy`: `EXCEPTION`, Spark's default, where
 /// a map given a key twice raises, or `LAST_WIN`, where it keeps the key's first place and its last value (pondra.spark
 /// sends it where its session set it: `spark_sql('…', NULL, 'LAST_WIN')`; `MAP_BUILDERS`).
 pub fn statements_set(text: &str, settings: &[Option<&str>]) -> Result<Vec<ast::Statement>> {
@@ -386,7 +381,7 @@ impl Dialect for Spark {
 
 struct Turn<'a> {
     names: &'a HashMap<String, String>, // Spark's name (or alias) → the name its own version has here
-    zone: Option<&'a str>, // the session's time zone, where it was given (`statements_in`)
+    zone: Option<&'a str>, // the session's time zone, where it was given (`statements_set`)
     last_win: bool, // the session's map key policy is LAST_WIN (`statements_set`)
     as_written: u32, // inside a LATERAL subquery or a MERGE, whose equalities later passes read as written (`zones::before`)
 }
@@ -421,6 +416,18 @@ impl VisitorMut for Turn<'_> {
             windowed.iter().for_each(|name| quote_window(order, name)); // (`ORDER BY window.start`: the window column's field)
         }
         widen_values(&mut q.body);
+        // (a select's `(a, 1)` is Spark's struct, its fields named as `struct(a, 1)` names them, `a` and `col2`: DataFusion's tuple
+        // names them `c0`, `c1`, and takes names and literals alone, so `(DATE('2022-02-22'), 1)` was refused)
+        let _ = selects(&mut q.body, &mut |s| {
+            for item in s.projection.iter_mut() {
+                if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item {
+                    if let Expr::Tuple(values) = e {
+                        *e = rules::struct_of(values);
+                    }
+                }
+            }
+            Ok(())
+        });
         if let Err(e) = selects(&mut q.body, &mut json_tuples) {
             return ControlFlow::Break(e);
         }
@@ -1854,13 +1861,13 @@ mod tests {
             "SELECT unix_seconds(spark_timestamp('2016-04-08', 'UTC', 'yyyy-MM-dd')) AS u, spark_timestamp('2016-12-31 00:12:00', 'UTC') AS t");
     }
 
-    /// In a session's time zone (`statements_in`, `spark_sql('…', zone)`), Spark SQL reads text, parts and fields as F's
+    /// In a session's time zone (`statements_set`, `spark_sql('…', zone)`), Spark SQL reads text, parts and fields as F's
     /// functions write them (`zones::before`): text and a timestamp's literal and cast are read in it, a field, a format, a
     /// date and a cast to text of an instant read its wall-clock time there, date_trunc's fields are read back in it, and
     /// make_timestamp's parts are in it. A zone that is none is refused; without one, nothing reads a zone.
     #[test]
     fn a_session_zone_is_read_as_f_reads_it() {
-        let q = |s: &str| super::statements_in(s, "America/Los_Angeles").unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        let q = |s: &str| super::statements_set(s, &[Some("America/Los_Angeles")]).unwrap().iter().map(|s| s.to_string()).collect::<String>();
         let (z, w) = ("'America/Los_Angeles'", "spark_wall(ts, 'America/Los_Angeles')");
         assert_eq!(q("SELECT TIMESTAMP '2024-01-01 10:00:00' AS t, CAST(s AS TIMESTAMP) AS c, to_timestamp(s, 'yyyy-MM-dd') AS p, try_to_timestamp(s) AS r FROM t"),
             format!("SELECT spark_timestamp('2024-01-01 10:00:00', {z}) AS t, spark_timestamp(s, {z}) AS c, spark_timestamp(s, {z}, 'yyyy-MM-dd') AS p, \
@@ -1897,7 +1904,7 @@ mod tests {
         assert_eq!(q("SELECT * FROM t WHERE ts >= (SELECT max(ts) FROM u) AND d IN (SELECT d AS e FROM u) AND n IN (SELECT * FROM u) AND 5 < (SELECT 4)"),
             format!("SELECT * FROM t WHERE spark_zoned(ts, {z}) >= (SELECT spark_zoned(max(ts), {z}) FROM u) AND spark_zoned(d, {z}) IN (SELECT spark_zoned(d, {z}) AS e FROM u) \
                      AND n IN (SELECT * FROM u) AND 5 < (SELECT 4 AS \"4\")"));
-        assert!(super::statements_in("SELECT 1", "Mars/Olympus").unwrap_err().to_string().contains("'Mars/Olympus' isn't a time zone"));
+        assert!(super::statements_set("SELECT 1", &[Some("Mars/Olympus")]).unwrap_err().to_string().contains("'Mars/Olympus' isn't a time zone"));
         assert_eq!(super::statements("SELECT year(ts) AS y FROM t").unwrap()[0].to_string(), "SELECT spark_year(ts) AS y FROM t"); // (no zone: as it was)
     }
 
@@ -1907,7 +1914,7 @@ mod tests {
     /// (`spark_compared`, the column in the target's name in a MERGE). Without a zone, as written.
     #[test]
     fn a_session_zone_reads_what_a_write_gives() {
-        let q = |s: &str| super::statements_in(s, "America/Los_Angeles").unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        let q = |s: &str| super::statements_set(s, &[Some("America/Los_Angeles")]).unwrap().iter().map(|s| s.to_string()).collect::<String>();
         let z = "'America/Los_Angeles'";
         assert_eq!(q("INSERT INTO t VALUES (1, '2024-01-01 10:00:00'), (2, DEFAULT)"),
             format!("INSERT INTO t VALUES (spark_stored(1, {z}), spark_stored('2024-01-01 10:00:00', {z})), (spark_stored(2, {z}), spark_stored(DEFAULT, {z}))"));

@@ -3,6 +3,8 @@
 //! keeps its own pace in the job's runs (`Runs::own`) and says when a turn is due (`Turns::take`'s `ready`).
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -135,6 +137,151 @@ impl<P> Drop for Turn<P> {
     fn drop(&mut self) { self.end(|_| ()) }
 }
 
+/// How a kind of job is woken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wakes {
+    /// By a commit (the lake's `hwm`), and at most the node's `task_ms` apart without one (`start`'s `quiet`).
+    Commits,
+    /// Every this long.
+    Every(Duration),
+}
+
+/// Where a kind of job runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum On {
+    /// The node that leads the lake (it holds the sequencer).
+    Leader,
+    /// Every node that writes: not a reader.
+    Writers,
+}
+
+/// A run of a kind of job: its own future, on a clone of the node's `App`.
+pub(crate) type Run = fn(crate::app::App) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
+
+/// A kind of the node's background jobs: how it is woken, where it runs, and its run (`Kinds`, `start`).
+pub(crate) struct Kind {
+    /// Its name: its job's in `Turns`, and how its failures are logged ("{name}: {error}").
+    pub(crate) name: &'static str,
+    pub(crate) wakes: Wakes,
+    pub(crate) on: On,
+    /// The `/metrics` job its failures count under (`metrics::JOBS`).
+    pub(crate) counted: &'static str,
+    pub(crate) run: Run,
+    /// The extension that adds it.
+    pub(crate) extension: &'static str,
+}
+
+/// The registry's section of job kinds: each once, by name (`start` runs them).
+#[derive(Default)]
+pub(crate) struct Kinds(Vec<&'static Kind>);
+
+impl crate::registry::Section for Kinds {
+    const NAME: &'static str = "job kinds";
+
+    // (two kinds of one name would share one turn: the second would never run while the first does)
+    fn check(&self, _: &crate::registry::Registry) -> Result<(), String> {
+        for (i, k) in self.0.iter().enumerate() {
+            if let Some(o) = self.0[..i].iter().find(|o| o.name == k.name) {
+                return Err(format!("job kind {} is added twice ({} and {})", k.name, o.extension, k.extension));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Kinds {
+    /// One more kind.
+    pub(crate) fn add(&mut self, k: &'static Kind) { self.0.push(k) }
+    /// Every kind, in the order they were added (a wake starts the due ones in it).
+    pub(crate) fn all(&self) -> &[&'static Kind] { &self.0 }
+}
+
+/// Whether the node's jobs may run on its lake now: a backup's run none (ADR-070: its views and tasks follow nothing,
+/// its emissions are frozen).
+pub(crate) fn gated(lake: &crate::store::Lake) -> bool { crate::backup::frozen(lake) }
+
+/// The node's runner: one task that starts each kind of job when it is due (`Wakes`) and its turn is free (`Turns`, the
+/// job named by its kind), aside on the queries' runtime, for the kinds that run on this node (`On`: `leader`, `reader`
+/// as `node::keep` decides them). Woken by a commit or by the soonest due time; `quiet`: how long a `Commits` kind waits
+/// for a commit at most (the node's `task_ms`). A failure is noted (logged once while it repeats: "{kind}: {error}"),
+/// counted under the kind's `counted`, and backs the kind off.
+pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, quiet: Duration) {
+    let kinds: Vec<&'static Kind> = crate::registry::get().section::<Kinds>().all().iter().copied()
+        .filter(|k| match k.on { On::Leader => leader, On::Writers => !reader }).collect();
+    if kinds.is_empty() {
+        return;
+    }
+    let (app, turns, ended) = (app.clone(), Turns::<Due>::default(), Arc::new(tokio::sync::Notify::new()));
+    let node = app.lake.node.clone();
+    node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
+        let mut commits = app.lake.hwm.subscribe();
+        loop {
+            let now = crate::clock::now();
+            let held = gated(&app.lake); // (a backup runs none: looked at again after `quiet`)
+            for k in kinds.iter().copied().filter(|_| !held) {
+                // (its turn when it is due and its backoff is over; the start noted: no commit since, started now)
+                let ready = |r: &mut Runs<Due>| {
+                    let go = due(k.wakes, &r.own, now, quiet) && r.own.after.is_none_or(|t| t <= now);
+                    if go {
+                        (r.own.dirty, r.own.last) = (false, Some(now));
+                    }
+                    go
+                };
+                let Some(mut turn) = turns.take(k.name, k.name, std::mem::take, ready) else { continue };
+                let (a, ended) = (app.clone(), ended.clone());
+                app.lake.node.tasks.aside(crate::spawns::Node, async move {
+                    let out = (k.run)(a.clone()).await;
+                    if out.is_err() {
+                        a.lake.node.metrics.job_failed(k.counted);
+                    }
+                    turn.end(|r| {
+                        r.own.last = Some(crate::clock::now()); // (its next time counts from its end, as today's loops slept after each pass)
+                        r.failed.note(k.name, out.err().map(|e| format!("{e:#}")));
+                        r.own.after = (r.failed.failures > 0).then(|| crate::clock::now() + r.failed.backoff());
+                    });
+                    ended.notify_one(); // (the runner looks again: this kind may be due already)
+                });
+            }
+            // (the next wake: a commit, a run's end, or the soonest time a kind not running is due by)
+            let next = if held { None } else { kinds.iter().filter_map(|k| turns.with(k.name, |r| if r.running { None } else { next_due(k.wakes, &r.own, quiet) }).flatten()).min() };
+            let at = next.unwrap_or(now + quiet).max(now + Duration::from_millis(20));
+            tokio::select! {
+                changed = commits.changed() => match changed {
+                    Ok(()) => kinds.iter().filter(|k| k.wakes == Wakes::Commits).for_each(|k| turns.with_new(k.name, |r| r.own.dirty = true)),
+                    Err(_) => return, // (the lake closed)
+                },
+                () = ended.notified() => {}
+                () = tokio::time::sleep_until(at) => {}
+            }
+        }
+    });
+}
+
+/// A kind's pace in its runs (`Runs::own`): a commit since its last start (`dirty`), when its last run ended (set to its
+/// start while it runs, so a run isn't started twice), and the backoff.
+#[derive(Default)]
+pub(crate) struct Due {
+    dirty: bool,
+    last: Option<crate::clock::Instant>,
+    after: Option<crate::clock::Instant>,
+}
+
+/// Whether a kind woken by `wakes` is due at `now` (`d` its pace): never run; a `Commits` kind after a commit or `quiet`
+/// since its last run ended; an `Every` kind its period after its last run ended.
+fn due(wakes: Wakes, d: &Due, now: crate::clock::Instant, quiet: Duration) -> bool {
+    match (d.last, wakes) {
+        (None, _) => true,
+        (Some(last), Wakes::Commits) => d.dirty || now >= last + quiet,
+        (Some(last), Wakes::Every(p)) => now >= last + p,
+    }
+}
+
+/// When a kind woken by `wakes` is next due by time alone (`due`'s), or its backoff ends, whichever is later.
+fn next_due(wakes: Wakes, d: &Due, quiet: Duration) -> Option<crate::clock::Instant> {
+    let at = d.last.map(|last| last + match wakes { Wakes::Commits => quiet, Wakes::Every(p) => p })?;
+    Some(d.after.map_or(at, |a| a.max(at)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,5 +378,46 @@ mod tests {
         t.end(|s| s.failed.note("job j", Some("again".into())));
         drop(t);
         assert_eq!(turns.with("j", |r| r.failed.failures), Some(0), "ended once: a later end and the drop do nothing");
+    }
+
+    #[test]
+    fn a_kind_is_due_after_a_commit_or_its_time() {
+        let now = crate::clock::now();
+        let quiet = Duration::from_millis(1000);
+        let mut d = Due::default();
+        assert!(due(Wakes::Commits, &d, now, quiet), "never run: due");
+        d.last = Some(now);
+        assert!(!due(Wakes::Commits, &d, now, quiet), "clean since its last run: not due");
+        d.dirty = true;
+        assert!(due(Wakes::Commits, &d, now, quiet), "a commit since: due");
+        d.dirty = false;
+        d.last = Some(now - quiet);
+        assert!(due(Wakes::Commits, &d, now, quiet), "its time (quiet) since its last run: due");
+        let period = Duration::from_millis(500);
+        d.last = Some(now - Duration::from_millis(400));
+        assert!(!due(Wakes::Every(period), &d, now, quiet), "400 ms of 500: not due");
+        d.last = Some(now - period);
+        assert!(due(Wakes::Every(period), &d, now, quiet), "its period since its last run: due");
+    }
+
+    #[test]
+    fn next_due_waits_out_the_backoff() {
+        let now = crate::clock::now();
+        let d = Due { dirty: false, last: Some(now), after: Some(now + Duration::from_secs(2)) };
+        assert_eq!(next_due(Wakes::Every(Duration::from_millis(500)), &d, Duration::from_millis(50)), Some(now + Duration::from_secs(2)));
+        let never = Due::default();
+        assert_eq!(next_due(Wakes::Commits, &never, Duration::from_millis(50)), None, "never run: no time of its own");
+    }
+
+    #[test]
+    fn two_kinds_of_one_name_are_refused() {
+        use crate::registry::Section;
+        static K: Kind = Kind { name: "k", wakes: Wakes::Commits, on: On::Writers, counted: "tasks", run: |_| Box::pin(async { Ok(()) }), extension: "a" };
+        let mut kinds = Kinds::default();
+        kinds.add(&K);
+        assert!(kinds.check(&crate::registry::Registry::default()).is_ok(), "one kind of its name");
+        kinds.add(&K);
+        let err = kinds.check(&crate::registry::Registry::default()).expect_err("two of one name");
+        assert!(err.contains("job kind k is added twice"), "{err}");
     }
 }

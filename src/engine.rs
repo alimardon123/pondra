@@ -252,6 +252,8 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         crate::node_metrics::register(r); // (the node's metrics, which /metrics and pondra.metrics walk)
         #[cfg(feature = "lake")] // (how each kind of plan node takes a change, the aggregates that add up: `rules_of_change.rs`)
         crate::rules_of_change::register(r);
+        #[cfg(feature = "lake")] // (the node's background jobs: streaming tasks and the leader's views, `app::KINDS`)
+        crate::app::KINDS.iter().for_each(|k| r.section_mut::<crate::jobs::Kinds>().add(k));
         // (other databases' types and functions, refused by name where they are read: `friendly::spell`, `dialect_fns::call`)
         for n in crate::friendly::OTHER_TYPES.iter().chain(crate::dialect_fns::OURS) {
             r.section_mut::<crate::refusals::Refusals>().add_name(n);

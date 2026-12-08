@@ -64,7 +64,9 @@ use std::time::Duration;
 /// VIOLATION), which a node from before would write past (`LINKS`).
 /// 23: a materialized view kept by key that a RENAME carries with changes still to run (`Rerun::renamed`), which a node from before
 /// runs by key and so loses the changes made under the old name (`RENAMED`).
-pub const FORMAT: u32 = 23;
+/// 24: a table that took its name after it was made keeps when
+/// (`TableMeta::name_since`), which a node from before drops (`NAMED`).
+pub const FORMAT: u32 = 24;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -161,6 +163,12 @@ pub const LINKS: u32 = 22;
 /// is worked out once on the next run), which a node from before runs by key and drops the rename's mark when it writes the view's
 /// entry again, losing the changes made under the old name. A lake moves to it only by `require`, when such a view is carried.
 pub const RENAMED: u32 = 23;
+
+/// The format whose tables may keep when they took the name they have (`TableMeta::name_since`: a rename, a swap, a clone,
+/// an UNDROP, a branch's REFRESH, a transaction's CREATE TABLE named at its COMMIT), which a node from before drops when it
+/// writes the entry again, so the log's readers would read another table's rows under the name. A lake moves to it only by
+/// `require`, at the first such stamp.
+pub const NAMED: u32 = 24;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
