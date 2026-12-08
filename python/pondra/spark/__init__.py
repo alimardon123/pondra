@@ -1255,6 +1255,7 @@ class DataFrame:
         self._join = join  # (just joined: FROM clause, WHERE, SELECT — the aliases still in scope)
         self._lineage = {self._alias, *lineage}  # (the DataFrames joined into this one: `orders.o_orderkey` still means its column)
         self._names_shown = None  # (two columns of one name, as PySpark keeps them: the names they show, where the node's differ)
+        self._qualified = {}  # (a join's select: each column it kept by its table's name, `df_as1.name`, and the name it has now)
         self._observing = ()  # (the observations this DataFrame's rows owe: (Observation, its aggregates, the DataFrame it observes))
 
     def __repr__(self):
@@ -1303,8 +1304,8 @@ class DataFrame:
     def _step(self, select, where="", tail="", order=None, gone=False):
         """The next step (`_stepped`); a step that keeps every column (`*`: a filter, a sort, a limit) keeps the names they show."""
         out = self._stepped(select, where, tail, order, gone)
-        if self._names_shown and select.strip() == "*":
-            out._names_shown = self._names_shown
+        if select.strip() == "*":
+            out._names_shown, out._qualified = self._names_shown, self._qualified
         return out
 
     def _stepped(self, select, where="", tail="", order=None, gone=False):
@@ -1321,7 +1322,7 @@ class DataFrame:
             if sort and not order:
                 out._cut = (query, None, 0)  # (as `_sorted_by_gone` keeps it: a LIMIT after it goes on this sorted query)
             return out
-        select, where = _strip(select, self._alias), _strip(where, self._alias)
+        select, where = self._own(select), self._own(where)
         rel, (select, where) = self._correlated(select, where)
         build = lambda r: f"SELECT {select} FROM {r}" + (f" AS {rel}" if rel else "") + (f" WHERE {where}" if where else "")
         kept = self._sorted_by_gone(build) if gone and not tail else None
@@ -1358,6 +1359,16 @@ class DataFrame:
         out._cut = (query, limit, offset)
         return out
 
+    def _own(self, sql):
+        """A step's text over this frame's own columns: the frame's alias goes (`_strip`), and a column a join's select kept
+        answers to its table's name (`df_as1.name`, as PySpark resolves it) by the name it has now."""
+        sql = _strip(sql, self._alias)
+        if not self._qualified or not sql:
+            return sql
+        refs = "|".join(re.escape(r) for r in sorted(self._qualified, key=len, reverse=True))
+        return re.sub(rf"""('(?:[^']|'')*')|(?<![\w."])({refs})(?![\w"])""",
+                      lambda m: m.group(0) if m.group(1) is not None else _quote(self._qualified[m.group(2).lower()]), sql, flags=re.I)
+
     def _names(self):
         """The frame's column names, or none when the frame doesn't plan: its error comes when it runs, as it did before."""
         try:
@@ -1374,7 +1385,7 @@ class DataFrame:
 
     def _group_sql(self, c):
         """A grouping column as GROUP BY names it (a join keeps its alias)."""
-        return c.sql if self._join else _strip(c.sql, self._alias)
+        return c.sql if self._join else self._own(c.sql)
 
     def _sort_after(self, outs):
         """The sort a step keeps. `outs` are the step's columns (`*`: every column as it is). A sorted
@@ -1388,7 +1399,7 @@ class DataFrame:
         kept = []
         for sql, name in order:
             own = [c for c in explicit if c._name.lower() == name.lower()]
-            if own and _is_column(own[0].sql, name):
+            if own and _is_column(self._own(own[0].sql), name):
                 kept.append((sql, name))
             elif own and sql.lower().startswith(own[0].sql.lower() + " "):  # (the sorted column itself, as a join names it: `a.name`)
                 kept.append((_name_sql(name) + sql[len(own[0].sql):], name))
@@ -1398,7 +1409,7 @@ class DataFrame:
             elif any(c.sql == "*" for c in outs):
                 kept.append((sql, name))
             else:
-                moved = [c for c in explicit if _is_column(c.sql, name)]
+                moved = [c for c in explicit if _is_column(self._own(c.sql), name)]
                 if not moved:
                     return None
                 new_sql = _rekey(sql, name, moved[0]._name)
@@ -1471,10 +1482,15 @@ class DataFrame:
         generated = lambda c: [f.name for f in self._step(c.sql)._f.schema]
         want = _names_of(cs, self._names(), generated)
         order = self._sort_after(cs)
+        two = bool(want) and len(set(want)) < len(want)
+        if two and self._join and len(want) == len(cs):  # (just joined: the later of two names is named apart here, `name_1`)
+            cs = _apart(cs, want)
         out = self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))
-        if want and len(set(want)) < len(want):  # (two of one name, as PySpark keeps them: the node names the later `a_1`, shown as `a`)
-            try:  # (after a join, a later step names them by their tables, `l.name`, which the step's columns no longer have: refused)
-                got = [] if self._join else out._f.columns
+        if self._join:  # (a later step may still name a kept column by its table, `df_as1.name`, as PySpark resolves it)
+            out._qualified = {c.sql.lower(): c._name for c in cs if _QUALIFIED.fullmatch(c.sql)}
+        if two:  # (two of one name, as PySpark keeps them: the node names the later `a_1`, shown as `a`)
+            try:
+                got = out._f.columns
             except Exception:  # (a list the node can't name apart: refused by name below)
                 got = []
             if len(got) != len(want) or any(g != w and not re.fullmatch(re.escape(w) + r"_\d+", g) for g, w in zip(got, want)):
@@ -1494,8 +1510,8 @@ class DataFrame:
         for n in cols:
             two = [c for c in self.columns if c.lower() == n.lower()]
             if len(two) > 1:  # (PySpark sets both, under one name: the node keeps one column of a name)
-                raise NotImplementedError(f"withColumn({n!r}) over the columns {', '.join(two)}, which only case tells apart: PySpark sets "
-                                          "both, and the node keeps one column of a name; rename one of them first")
+                raise NotImplementedError(f"withColumn({n!r}) over the {len(two)} columns named {', '.join(two)}: PySpark sets "
+                                          "each, and the node keeps one column of a name; rename one of them first")
         made = [(have.get(n.lower(), n), v) for n, v in zip(cols, self._bound([_as_val(c) for c in cols.values()]))]  # (the column's name, its value)
         replace = [f"{v.sql} AS {_quote(n)}" for n, v in made if n.lower() in have]
         new = [f"{v.sql} AS {_quote(n)}" for n, v in made if n.lower() not in have]
@@ -1553,10 +1569,12 @@ class DataFrame:
             src, conds, sel = self._join
             conds = [*conds, c.sql]
             return self._carry(DataFrame(self.spark, self._f._with(f"SELECT {sel} FROM {src} WHERE {' AND '.join(conds)}", self._f._ctes), join=(src, conds, sel)))
-        cond = _strip(c.sql, self._alias)
+        cond = self._own(c.sql)
         rel, (cond,) = self._correlated(cond)
         frame = self._f._step(lambda r: f"SELECT * FROM {r} AS {rel} WHERE {cond}", self._f._kept()) if rel else self._f.filter(cond)
-        return self._new(_carrying(frame, cond))
+        out = self._new(_carrying(frame, cond))
+        out._names_shown, out._qualified = self._names_shown, self._qualified  # (every column kept, as it was named)
+        return out
 
     where = filter
 
@@ -1604,7 +1622,7 @@ class DataFrame:
             src, conds, sel = self._join
             query = f"SELECT {sel} FROM {src}" + (f" WHERE {' AND '.join(conds)}" if conds else "") + f" ORDER BY {', '.join(o for o, _ in order)}"
             return DataFrame(self.spark, self._f._with(query, self._f._ctes, order=order), join=self._join, lineage=self._lineage)
-        return self._step("*", order=[(_strip(o, self._alias), n) for o, n in order])
+        return self._step("*", order=[(self._own(o), n) for o, n in order])
 
     sort = orderBy
 
@@ -2196,6 +2214,22 @@ def _strip(sql, alias=None):
         return ""  # a bare qualifier (the alias or _d<n>) and its dot
 
     return re.sub(rf"""('(?:[^']|'')*')|"((?:[^"]|"")*)"(\.)?|\b(?:{names})\.""", cut, sql)
+
+
+_QUALIFIED = re.compile(r'(?:\w+|"(?:[^"]|"")+")\.(?:\w+|"(?:[^"]|"")+")')  # (a table's column: `df_as1.name`, `_d3."a b"`)
+
+
+def _apart(cs, want):
+    """`cs`, the later of two columns of one name each named the next free `name_1`, `name_2`…, as the node names them."""
+    taken, seen, out = {n.lower() for n in want}, set(), []
+    for c, n in zip(cs, want):
+        if n.lower() in seen:
+            n = next(f for f in (f"{n}_{k}" for k in itertools.count(1)) if f.lower() not in taken)
+            taken.add(n.lower())
+            c = Column(c.sql, n)
+        seen.add(n.lower())
+        out.append(c)
+    return out
 
 
 def _names_of(cs, columns, generated=None):
