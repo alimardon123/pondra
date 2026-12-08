@@ -595,7 +595,7 @@ fn knocked(audit: &Audit, client: Option<Option<std::net::IpAddr>>, now_ms: u64)
 
 /// A statement a joined page ran, as its node writes it (`page_records::record`, under the sign-in's name, as the door
 /// `page-reported`): its line when its class is written, and always when refused.
-#[cfg_attr(not(feature = "doors"), allow(dead_code))] // (the node's half: `server::records`)
+#[cfg_attr(not(feature = "doors"), allow(dead_code))] // (the node's half: `peers::records`)
 pub(crate) fn page_statement(app: &App, by: &Principal, class: &'static str, sql: &str, outcome: &'static str, message: Option<String>, ms: i64) {
     if kept(classes(), class, outcome) {
         log(app, Some(by), class, redacted(sql, class), outcome, message, Some(ms));
@@ -609,7 +609,7 @@ fn kept(list: &[String], class: &str, outcome: &str) -> bool {
 }
 
 /// A line the node writes as itself about a joined page's statements it did not record (`page_records::record`).
-#[cfg_attr(not(feature = "doors"), allow(dead_code))] // (the node's half: `server::records`)
+#[cfg_attr(not(feature = "doors"), allow(dead_code))] // (the node's half: `peers::records`)
 pub(crate) fn page_note(app: &App, message: String) {
     if on() {
         write(app, Line { at: crate::log::now_ms(), user: String::new(), door: "node", from: None, class: "access", statement: "page statements".into(), outcome: "refused", message: Some(message), ms: None });

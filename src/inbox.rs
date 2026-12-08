@@ -8,7 +8,7 @@
 use crate::log::Sequencer;
 use crate::store::{Lake, Store};
 use crate::write::{handle, Request};
-use anyhow::{bail, Result};
+use anyhow::Result;
 use futures::TryStreamExt;
 use object_store::{path::Path, ObjectStoreExt};
 use serde_json::{json, Value};
@@ -48,10 +48,7 @@ pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_s
                     // lake free, as DROP DATABASE of a branch just unpinned does)
                     let _ = tokio::time::timeout(Duration::from_secs(60), w).await;
                 }
-                return match answer.get("error") {
-                    Some(e) => bail!("the leader: {}", e.as_str().unwrap_or_default()),
-                    None => Ok(Some(answer["ok"].clone())),
-                };
+                return read(&answer).map(Some);
             }
             Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(e.into()),
@@ -95,6 +92,22 @@ pub fn serve(lake: Arc<Lake>, seq: Arc<Sequencer>, lock: Arc<crate::lake_lock::L
     });
 }
 
+/// The answer a leader leaves for a refused request: its words, and its SQLSTATE (`codes::of`), so the writer refuses its
+/// statement with the leader's code, as a refusal over HTTP keeps it (`write::post_as`): a CHECK's 23514, a conflict's 40001
+/// (which a client retries), not XX000.
+fn refused(e: &anyhow::Error) -> Value { json!({"error": format!("{e:#}"), "code": crate::codes::of(e)}) }
+
+/// What the writer makes of a leader's answer (`send`): its value, or its refusal under the leader's code (`codes::received`;
+/// a leader older than this one leaves none, and XX000 says nothing).
+fn read(answer: &Value) -> Result<Value> {
+    let Some(e) = answer.get("error") else { return Ok(answer["ok"].clone()) };
+    let words = format!("the leader: {}", e.as_str().unwrap_or_default());
+    Err(match answer["code"].as_str().and_then(crate::codes::received) {
+        Some(code) => crate::codes::coded(code, words),
+        None => anyhow::anyhow!(words),
+    })
+}
+
 /// Leader: record every request waiting in the inbox, and leave each its answer. `first_runs`: true only for the `pondra lead`
 /// a statement started for a new place (`write::led`): a backup's first run or a restore is taken only there (`backup::sent`).
 pub async fn drain(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLock, first_runs: bool) -> Result<()> {
@@ -127,10 +140,30 @@ pub async fn drain(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLo
         .await
         {
             Ok(v) => json!({"ok": v}),
-            Err(e) => json!({"error": format!("{e:#}")}),
+            Err(e) => refused(&e),
         };
         store.put(&Path::from(format!("inbox/{id}.out")), serde_json::to_vec(&answer)?.into()).await?;
         store.delete(&o.location).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_through_the_inbox_keeps_the_leaders_code() {
+        // (a guest's write through the bucket was refused XX000 whatever the leader said: a CHECK, a conflict to retry)
+        let check = crate::codes::coded("23514", "new row for relation \"t\" violates check constraint \"c\"");
+        let back = read(&refused(&check)).unwrap_err();
+        assert_eq!(crate::codes::of(&back), "23514");
+        assert!(format!("{back:#}").starts_with("the leader: new row for relation"), "{back:#}");
+        let conflict = crate::codes::coded("40001", "could not serialize access due to concurrent update");
+        assert_eq!(crate::codes::of(&read(&refused(&conflict)).unwrap_err()), "40001");
+        // (a leader older than this one leaves no code: the words are read as before)
+        let old = read(&json!({"error": "no table t"})).unwrap_err();
+        assert_eq!(format!("{old:#}"), "the leader: no table t");
+        assert_eq!(read(&json!({"ok": {"rows": 1}})).unwrap(), json!({"rows": 1}));
+    }
 }

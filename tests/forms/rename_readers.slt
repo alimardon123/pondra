@@ -126,8 +126,34 @@ b 2
 statement ok
 CREATE MATERIALIZED VIEW rr_mq3 AS SELECT v, sum(n) AS s FROM rr_mq2 GROUP BY v
 
+# A materialized view over it is carried by the rename (ddl::carried_readers): rr_mq3 reads rr_mq4, and an insert shows through both.
+# Kept on its name ('name' binding), the rename refuses, naming it.
 statement error 2BP01 rr_mq2 is followed by materialized view rr_mq3
+ALTER MATERIALIZED VIEW rr_mq2 RENAME TO rr_mq4 WITH (binding = 'name')
+
+statement ok
 ALTER MATERIALIZED VIEW rr_mq2 RENAME TO rr_mq4
+
+query TI
+SELECT v, s FROM rr_mq3 ORDER BY v
+----
+a 2
+b 2
+
+statement ok
+INSERT INTO rr_mt VALUES ('a')
+
+query TI
+SELECT v, s FROM rr_mq3 ORDER BY v
+----
+a 3
+b 2
+
+query TI
+SELECT v, n FROM rr_mq4 ORDER BY v
+----
+a 3
+b 2
 
 statement ok
 DROP MATERIALIZED VIEW rr_mq3
@@ -136,7 +162,56 @@ statement ok
 DROP VIEW rr_mp
 
 statement ok
-DROP MATERIALIZED VIEW rr_mq2
+DROP MATERIALIZED VIEW rr_mq4
 
 statement ok
 DROP TABLE rr_mt
+
+# A table a materialized view follows is renamed with it (ddl::carried_readers): a group-by view and a row-by-row one keep their rows and
+# go on following; a view that would stay on the name ('name' binding) refuses the rename, naming it.
+statement ok
+CREATE TABLE rr_g (v VARCHAR)
+
+statement ok
+INSERT INTO rr_g VALUES ('a'), ('b'), ('a')
+
+statement ok
+CREATE MATERIALIZED VIEW rr_gg AS SELECT v, count(*) AS n FROM rr_g GROUP BY v
+
+statement ok
+CREATE MATERIALIZED VIEW rr_gr AS SELECT v FROM rr_g
+
+statement ok
+ALTER TABLE rr_g RENAME TO rr_g2
+
+query TI
+SELECT v, n FROM rr_gg ORDER BY v
+----
+a 2
+b 1
+
+statement ok
+INSERT INTO rr_g2 VALUES ('b')
+
+query TI
+SELECT v, n FROM rr_gg ORDER BY v
+----
+a 2
+b 2
+
+query I
+SELECT count(*) FROM rr_gr
+----
+4
+
+statement error 2BP01 rr_g2 is followed by materialized view rr_gg
+ALTER TABLE rr_g2 RENAME TO rr_g3 WITH (binding = 'name')
+
+statement ok
+DROP MATERIALIZED VIEW rr_gg
+
+statement ok
+DROP MATERIALIZED VIEW rr_gr
+
+statement ok
+DROP TABLE rr_g2

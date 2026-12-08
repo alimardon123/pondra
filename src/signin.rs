@@ -17,6 +17,9 @@
 //! (`provider_refused`). A door keeps only its wire: OAUTHBEARER's error round, the browser's redirect. A connection or
 //! stream that outlives a change of who may do what signs in again here too (`again`, piece 5), with what it signed in with.
 use crate::app::App;
+/// May a request read or write the tables of another database attached here: refused when that one signs in on its own
+/// (`users::across`). Every door that reaches an attached lake asks it here.
+pub use crate::users::across;
 use crate::auth::{Credential, Principal};
 
 /// What a refusal costs, at every door.

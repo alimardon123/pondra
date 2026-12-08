@@ -982,7 +982,7 @@ pub struct TableMeta {
     /// refused (`past::table`); None for a table made before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<(u64, u64)>,
-    /// When it took the name it has, after it was made (a rename, a clone, an UNDROP: `takes_name`): the log's end then. The log
+    /// When it took the name it has, after it was made (a swap, a branch's REFRESH, a rename, a clone, an UNDROP: `takes_name`): the log's end then. The log
     /// below it holds, under this name, another table's rows (a dropped one's, or the old owner's of a swapped name), so its
     /// readers start after it (`begins`). None: it has the name it was made with. (A node from before this that writes the
     /// entry again drops it, and the log's readers start at `made` again, as they did.)
@@ -1074,6 +1074,12 @@ impl TableMeta {
     pub fn takes_name(&mut self, at: u64) {
         self.tiered = self.tiered.max(at);
         self.name_since = Some(at);
+    }
+
+    /// A new table, made at `at` (the log's end) and `ms`: it and its log readers (`begins`) start after `at`.
+    pub fn starts_at(&mut self, at: u64, ms: u64) {
+        self.tiered = at;
+        self.made = Some((at, ms));
     }
 
     /// Its columns as its rows are read and folded: a merge table with markers (`resets`) with `_reset` (`RESET`) last, as
@@ -3679,7 +3685,7 @@ impl Delta {
     fn bytes(&self) -> usize { self.puts.iter().map(|(k, v)| k.len() + v.len()).sum() }
 
     /// The same change with only the puts and deletes `keep` names. The id stays, so a stream that filters
-    /// its changes shows no gap (`server::feed`, `objects::readable`).
+    /// its changes shows no gap (`peers::feed`, `objects::readable`).
     pub fn only(&self, keep: impl Fn(&str) -> bool) -> Delta {
         Delta { id: self.id, puts: self.puts.iter().filter(|(k, _)| keep(k)).cloned().collect(), deletes: self.deletes.iter().filter(|k| keep(k)).cloned().collect() }
     }
