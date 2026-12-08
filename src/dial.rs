@@ -37,20 +37,23 @@ impl Dial for Paged {
 /// A joined page's dial: its node over `fetch`, with the page's own sign-in, and no other member. A page dials its node with it
 /// in either build (`write::stage_insert`, `page_records`): a node's own dial (`cluster::Http`) carries the nodes' key, which a
 /// page never holds.
-pub struct Joined<'a> {
+pub struct Joined {
     /// The node's origin, with no trailing `/` (`members::Joined::node`).
-    pub node: &'a str,
+    pub node: String,
     /// The `Authorization` its calls carry (`members::Joined::auth`).
-    pub auth: &'a str,
+    pub auth: String,
 }
 
-impl Dial for Joined<'_> {
+impl Dial for Joined {
     fn url(&self, to: &str) -> String { to.to_string() }
 
-    fn call<'a>(&'a self, _: &'a crate::node_state::NodeState, to: &'a str, c: Call) -> BoxFuture<'a, Result<Reply>> { Box::pin(page_call(self.node, self.auth, to, c)) }
+    fn call<'a>(&'a self, _: &'a crate::node_state::NodeState, to: &'a str, c: Call) -> BoxFuture<'a, Result<Reply>> { Box::pin(page_call(&self.node, &self.auth, to, c)) }
 
     fn unreached(&self, e: &anyhow::Error) -> bool { e.downcast_ref::<NoAnswer>().is_some() }
 }
+
+/// A joined page's dial to its node `node`, with its sign-in `auth` (`calls::Dials::joined`, which the hosts register).
+pub fn joined(node: &str, auth: &str) -> std::sync::Arc<dyn Dial> { std::sync::Arc::new(Joined { node: node.to_string(), auth: auth.to_string() }) }
 
 /// One call of a page to its joined node (`Joined::call`), as `cluster::send_call` sends a node's, except for the sign-in: the
 /// page's own, and no key or user of the nodes'. A refusal of the call is an error before anything is sent.
@@ -104,7 +107,7 @@ mod tests {
         assert_eq!(e.to_string(), "node-2:7000: this form reaches no other member");
         assert!(!Paged.unreached(&e));
 
-        let page = Joined { node: "https://n:7000", auth: "Bearer ps_test" };
+        let page = Joined { node: "https://n:7000".into(), auth: "Bearer ps_test".into() };
         let call = |to: &str, c: Call| rt.block_on(page.call(&node, to, c));
         let other = call("https://other:7000", Call::get("/cluster/visible")).err().expect("another member is refused");
         assert!(other.to_string().contains("reaches its node (https://n:7000) and no other member"), "{other:#}");
@@ -115,7 +118,7 @@ mod tests {
         let as_user = call("https://n:7000", Call::get("/x").as_user("someone".into())).err().expect("a user of the nodes' is refused");
         assert!(as_user.to_string().contains("own sign-in"), "{as_user:#}");
         // (a send to a port nothing listens on is no answer: `unreached`, which a member's retry relies on)
-        let gone_page = Joined { node: "http://127.0.0.1:1", auth: "Bearer ps_test" };
+        let gone_page = Joined { node: "http://127.0.0.1:1".into(), auth: "Bearer ps_test".into() };
         let gone = rt.block_on(gone_page.call(&node, "http://127.0.0.1:1", Call::get("/cluster/visible").timeout(Duration::from_secs(5)))).err().expect("no node answers");
         assert!(gone_page.unreached(&gone), "{gone:#}");
     }
