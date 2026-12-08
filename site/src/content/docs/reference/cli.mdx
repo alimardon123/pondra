@@ -225,19 +225,21 @@ used and stopped when idle (`PONDRA_DATABASE_IDLE_SECS`, 600). See
 pondra serve data --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
 ```
 
-These options apply to each database's node: `--pg`, the tokens (`--read-token`, `--write-token`,
+These options apply to each database's node: `--pg`, `--flight`, the tokens (`--read-token`, `--write-token`,
 `--admin-token`), the TLS files (to the server's own doors), `--python`, `--reader` (every database
 read-only), `--tier-secs`, `--memory-gb`, `--cache-dir`, `--cache-gb`, `--ack`, `--replicas`,
 `--fsync`, `--publish`, `--flush-ms`, `--task-ms`, `--retain-secs`, `--changelog-secs` and
 `--backlog`. Each database is a process of its own, so a value such as `--memory-gb` is for each
 database's node, not for all of them together.
 
-`--flight`, `--attach`, `--advertise` and `--attach-found` are refused, and the message names the
-flag. A Flight port speaks for one lake today. Routing it to many databases, by the database the
-client names, is not built yet. Serve such a lake on its own:
+A Flight call picks its database by its `database` header (gRPC metadata), as a Postgres client
+does by name; a call with none gets the default database. A Kafka client picks it by its sign-in.
+
+`--attach`, `--advertise` and `--attach-found` are refused, and the message names the flag: they
+belong to one lake. Serve such a lake on its own:
 
 ```bash norun
-pondra serve data/sales --flight 0.0.0.0:8815
+pondra serve data/sales --attach other=s3://my-bucket/other
 ```
 
 ## pondra sql

@@ -6,8 +6,8 @@
 //! A session: `initialize` gives the client an `Mcp-Session-Id`, and the tool calls that send it
 //! back share one session, so a `write` of `BEGIN` is a transaction the next calls are in, until
 //! `COMMIT`, `ROLLBACK`, or `DELETE /mcp` with the id (`txn.rs`, `temp.rs`).
-use crate::app::App;
-use crate::store::{Lake, TableMeta};
+use crate::statement::{App, Session};
+use crate::store::Lake;
 use anyhow::Result;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -17,6 +17,13 @@ use axum::{Extension, Json};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// MCP's route, `/mcp`, which every node's port serves (`statement::Routes`).
+pub static MCP: crate::registry::BuiltIn = crate::registry::BuiltIn {
+    name: "mcp",
+    requires: &[],
+    register: |r| r.section_mut::<crate::statement::Routes>().add("mcp", |_| axum::Router::new().route("/mcp", axum::routing::post(handle).delete(end))),
+};
+
 const ROWS: usize = 1000; // about this many rows in a `changes` answer (a query's is cut by bytes: `answer::agent_answer`)
 
 pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::auth::Principal>, headers: HeaderMap, body: Bytes) -> Response {
@@ -24,7 +31,7 @@ pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::aut
         return Json(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "not JSON"}})).into_response();
     };
     let Some(id) = req.get("id").cloned() else { return StatusCode::ACCEPTED.into_response() }; // a notification
-    let session = match named(&headers, &who.name) {
+    let session = match named(&app, &headers, &who.name) {
         Ok(session) => session,
         Err(refused) => return refused,
     };
@@ -33,20 +40,16 @@ pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::aut
     // the idle time, not ended): otherwise 404, and the client initializes again (the Streamable HTTP
     // spec). A request with no session header is stateless, as before.
     if let (Some(s), false) = (&session, method == "initialize") {
-        if !crate::temp::sessions(&app.lake).is_some_and(|at| at.live(s)) {
+        if !s.live() {
             return gone(&id);
         }
-        if let Some(at) = crate::temp::sessions(&app.lake) {
-            at.touch(s);
-        }
+        s.touch();
     }
     let mut minted = None; // (`initialize` gives the client its session)
     let result = match method {
         "initialize" => {
             let raw = format!("mcp-{}", uuid::Uuid::new_v4().simple());
-            if let Some(at) = crate::temp::sessions(&app.lake) {
-                let _ = at.with(&crate::temp::id(&who.name, &raw), false, |_| Ok(())); // (held from now: idle ends it, `reap`)
-            }
+            let _ = Session::of(&app, &who.name, &raw).open(); // (held from now: idle ends it, `temp::reap`)
             minted = Some(raw);
             // (then what the lake's owners wrote of it, `COMMENT ON DATABASE`: the domain an agent is about to read, A2)
             let mut instructions = INSTRUCTIONS.to_string();
@@ -64,7 +67,7 @@ pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::aut
             let all = [tools().as_array().cloned().unwrap_or_default(), crate::find::mcp_tools(), procedures(&app, &who.scope).await].concat();
             json!({"tools": all})
         }
-        "tools/call" => match crate::temp::SESSION.scope(crate::temp::named(&app.lake, session), call(&app, &who, params)).await {
+        "tools/call" => match crate::statement::in_session(session, call(&app, &who, params)).await {
             Ok(result) => result,
             Err(error) => return Json(json!({"jsonrpc": "2.0", "id": id, "error": error})).into_response(), // (no such tool: a protocol error)
         },
@@ -81,10 +84,10 @@ pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::aut
 /// 64 characters) that `initialize` gave. Any other value is a 400. Whether this node still holds
 /// it is `handle`'s check (404). Keyed by the user, as `/sessions/{id}` is, so another user's id is
 /// another session.
-fn named(headers: &HeaderMap, user: &str) -> Result<Option<String>, Response> {
+fn named(app: &App, headers: &HeaderMap, user: &str) -> Result<Option<Session>, Response> {
     let Some(h) = headers.get("mcp-session-id") else { return Ok(None) };
     match h.to_str().ok().filter(|id| valid(id)) {
-        Some(id) => Ok(Some(crate::temp::id(user, id))),
+        Some(id) => Ok(Some(Session::of(app, user, id))),
         None => Err(refused("Mcp-Session-Id: the id initialize gave (mcp- and letters and digits)")),
     }
 }
@@ -102,11 +105,9 @@ fn valid(id: &str) -> bool {
 /// `DELETE /mcp` with its `Mcp-Session-Id`: the session ends, its transaction rolled back and its
 /// temporary tables gone, as an MCP client does when it closes. One this node doesn't hold is 404.
 pub async fn end(State(app): State<App>, Extension(who): Extension<crate::auth::Principal>, headers: HeaderMap) -> Response {
-    match named(&headers, &who.name) {
-        Ok(Some(session)) if crate::temp::sessions(&app.lake).is_some_and(|at| at.live(&session)) => {
-            if let Some(at) = crate::temp::sessions(&app.lake) {
-                at.end(&session);
-            }
+    match named(&app, &headers, &who.name) {
+        Ok(Some(session)) if session.live() => {
+            session.end();
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(Some(_)) => gone(&Value::Null),
@@ -282,7 +283,7 @@ async fn call(app: &App, who: &crate::auth::Principal, params: &Value) -> Result
 
 /// Each stored procedure is a tool too, its parameters the tool's (ADR-023): what a lake's owner
 /// wrote for a job becomes something an agent can do, with the agent's token's rights. Described as `scope` is shown them.
-async fn procedures(app: &App, scope: &crate::rights::Scope) -> Vec<Value> {
+async fn procedures(app: &App, scope: &crate::auth::Scope) -> Vec<Value> {
     let Ok(all) = crate::routines::listed(&app.lake).await else { return vec![] };
     // (what COMMENT ON PROCEDURE says of it; else its body's first line, if a comment, to a caller who may see its code:
     // a user with grants isn't shown a routine's body, so not its first line either)
@@ -336,23 +337,19 @@ fn lakes(app: &App) -> Vec<(String, Arc<Lake>)> {
     [(String::new(), app.lake.clone())].into_iter().chain(attached).collect()
 }
 
-/// A column's type as SQL names it, for an agent that writes SQL: as `SHOW CREATE` writes it (`types::shown`), so it
-/// reads back in a `CREATE TABLE` or a `CAST`: `BIGINT`, `VARCHAR(3)`, `DECIMAL(10, 2)`, `UUID`, an enum's type.
-fn sql_type(m: &TableMeta, column: &str, t: &str) -> String { m.col(column).map_or_else(|| crate::objects::sql_type(t), crate::types::shown) }
-
 /// The tables and views `scope` may read, here and in the attached lakes (`list_tables`): the catalog's one listing
-/// (`ddl::listed_for`), which keeps to what it may read, and of a table granted in part to the columns granted.
-async fn list(app: &App, scope: &crate::rights::Scope) -> Result<Value> {
-    let here = crate::ddl::lake_name(&app.lake);
+/// (`objects::listed_for`), which keeps to what it may read, and of a table granted in part to the columns granted.
+async fn list(app: &App, scope: &crate::auth::Scope) -> Result<Value> {
+    let here = crate::objects::lake_name(&app.lake);
     let (mut tables, mut schemas) = (vec![], std::collections::HashSet::new());
-    for o in crate::ddl::listed_for(&app.lake, scope).await? {
+    for o in crate::objects::listed_for(&app.lake, scope).await? {
         if o.lake == here {
             schemas.insert(o.schema.clone());
         }
         let table = o.named(&here);
         // (a column with what it means, `about.rs`: its label, synonyms, format, unit and instructions beside its name, and
         // its tags under `tags` (`store::TAGS`) as they are kept, each with its value or null: given on purpose, S1-5b)
-        let meant = |mut column: Value, about: Option<&crate::store::About>| {
+        let meant = |mut column: Value, about: Option<&crate::objects::About>| {
             about.into_iter().flatten().for_each(|(k, v)| column[k] = v.clone());
             column
         };
@@ -367,17 +364,16 @@ async fn list(app: &App, scope: &crate::rights::Scope) -> Result<Value> {
             continue;
         };
         let kind = if !m.merge.is_empty() { "merge" } else if !m.key.is_empty() { "upsert" } else { "append" };
-        let columns: Vec<Value> = m.columns().filter(|(c, _)| *c != "_deleted" && o.reads(c)).map(|(c, t)| meant(json!({"name": c, "type": sql_type(m, c, t)}), m.col(c).and_then(|c| c.about.as_deref()))).collect();
+        let columns: Vec<Value> = m.columns().filter(|(c, _)| *c != "_deleted" && o.reads(c)).map(|(c, t)| meant(json!({"name": c, "type": crate::objects::column_sql_type(m, c, t)}), m.col(c).and_then(|c| c.about.as_deref()))).collect();
         // (a key it may not read all of: no kind, key or merge either, which would say there is one: `Listed::keyed`)
         tables.push(meant(json!({"table": table, "kind": o.keyed().then_some(kind), "key": o.key(), "merge": o.merge(), "columns": columns, "view": o.sql, "about": o.about}), Some(&o.own)));
     }
     // (what the schemas of the tables listed mean: their instructions are an agent's to read before it asks)
     let mut meant_schemas = vec![];
-    for (k, s) in app.lake.cat.scan::<crate::ddl::Schema>("ns/", "ns0").await? {
-        let name = &k["ns/".len()..];
-        if !s.about.is_empty() && schemas.contains(name) {
+    for (name, about) in crate::objects::schemas_about(&app.lake).await? {
+        if schemas.contains(&name) {
             let mut said = json!({"schema": name});
-            s.about.into_iter().for_each(|(k, v)| said[k] = v);
+            about.into_iter().for_each(|(k, v)| said[k] = v);
             meant_schemas.push(said);
         }
     }
@@ -422,9 +418,9 @@ async fn query_shown(app: &App, who: &crate::auth::Principal, sql: &str, shown: 
         // (a read-only tool: Postgres's read_only_sql_transaction; one the door refuses by name gets its own refusal)
         return Err(crate::statement::refused(sql).unwrap_or_else(|| crate::codes::coded("25006", "this changes data or a transaction: use the write tool")));
     }
-    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+    let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
     let how = crate::statement::How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
-    let who = crate::routines::Who::signed(who.clone(), who.role, false);
+    let who = crate::statement::Who::signed(who.clone(), who.role, false);
     // (its rows, kept nowhere: no results cache for a tool's answer, and none streamed; written as an agent reads them once
     // what it printed is known)
     let ran = async { crate::statement::whole(crate::statement::run(app, req, how, who, crate::answer::Takes::Rows).await?).await };
@@ -478,21 +474,21 @@ async fn write(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&
 async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<String>) -> Result<crate::answer::Whole> {
     // A transaction word alone, with no session, has nothing to hold it: refused by name. Several statements in one call
     // (BEGIN; …; COMMIT) run as one script, in a session of their own (`statement::run`), so they are a transaction.
-    if crate::temp::current().is_none() && crate::routines::split(sql).len() == 1 && crate::text::control(sql).is_some() {
+    if Session::current().is_none() && crate::routines::split(sql).len() == 1 && crate::text::control(sql).is_some() {
         return Err(crate::codes::coded("0A000", "a transaction needs a session: send initialize and keep the Mcp-Session-Id it gives"));
     }
-    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+    let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
     let how = crate::statement::How { job: job.as_deref(), spread: None, after: None, stale: None, read: None, placed: false };
-    let who = crate::routines::Who::signed(who.clone(), who.role, false);
+    let who = crate::statement::Who::signed(who.clone(), who.role, false);
     crate::statement::whole(crate::statement::run(app, req, how, who, crate::answer::Takes::Rows).await?).await
 }
 
 /// A procedure's answer, as a tool's: its rows or outcome, and what it printed (`notices`). Its `CALL` is the tool's own
 /// Pondra SQL, so no session's language reads it (`statement::run_rows`).
 async fn called(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>) -> Result<String> {
-    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+    let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
     let how = crate::statement::How { job, spread: None, after: None, stale: None, read: None, placed: false };
-    let who = crate::routines::Who::signed(who.clone(), who.role, false);
+    let who = crate::statement::Who::signed(who.clone(), who.role, false);
     let (out, heard) = crate::routines::with_notices(crate::statement::run_rows(app, req, how, who)).await;
     answer(app, out, heard)
 }
@@ -511,9 +507,9 @@ fn answer(app: &App, whole: Result<crate::answer::Whole>, heard: Vec<crate::answ
 async fn changes(app: &App, who: &crate::auth::Principal, table: &str, after: Option<u64>) -> Result<String> {
     let found = lakes(app).into_iter().rev().find_map(|(p, l)| Some((table.strip_prefix(p.as_str())?.to_string(), p, l)));
     let (name, prefix, lake) = found.ok_or_else(|| crate::codes::coded("42P01", format!("no table {table}")))?;
-    crate::rights::may(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(table))?; // (a user's: every column of the rows, as `/watch` and Kafka need, before anything is read)
+    crate::follow::may(Some(who), table)?; // (a user's: every column of the rows, as `/watch` and Kafka need, before anything is read)
     if !prefix.is_empty() {
-        crate::users::across(&app.lake, &lake, prefix.trim_end_matches('.'), &who.scope).await?; // (an attached lake that signs in on its own: its own sign-in, as queries use)
+        crate::signin::across(&app.lake, &lake, prefix.trim_end_matches('.'), &who.scope).await?; // (an attached lake that signs in on its own: its own sign-in, as queries use)
     }
     if lake.cat.meta(&crate::store::table_key(&name)).await?.is_none() {
         return Err(crate::codes::coded("42P01", format!("no table {table}")));

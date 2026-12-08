@@ -932,6 +932,35 @@ fn link_at(w: &Words, from: usize, k: usize) -> Result<LinkWords> {
     Ok(LinkWords { name, at, columns, on, clause: (k, end) })
 }
 
+/// An ALTER TABLE t ADD that adds a column (`ADD [COLUMN] [IF NOT EXISTS] c type …`, from token `k`), up to its change's
+/// end: a check in it that keeps or leaves out a row is refused by name (0A000), as a plain CHECK there is
+/// (`rules::alter::not_alone`), never a parse error. None for anything else, sqlparser's to read.
+fn added_alone(w: &Words, table: &str, mut k: usize) -> Result<Option<Listed>> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    if w.word(k) == "COLUMN" {
+        k += 1;
+    }
+    if w.word(k) == "IF" && w.word(k + 1) == "NOT" && w.word(k + 2) == "EXISTS" {
+        k += 3;
+    }
+    if matches!(w.word(k).as_str(), "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "FOREIGN") {
+        return Ok(None);
+    }
+    let column = k;
+    k += 1;
+    while k < w.len() && !w.is(k, Token::Comma) {
+        match rule_at(w, k)? {
+            Some(r) if r.on != crate::rules::OnViolation::Fail || r.said => {
+                return Err(crate::codes::coded("0A000", crate::rules::alter::not_alone(table, w.text(column, column), w.text(r.span.0, r.span.1))));
+            }
+            Some(r) => k = r.span.1 + 1,
+            None if w.is(k, Token::LParen) => k = w.close(k).map_or(w.len(), |c| c + 1),
+            None => k += 1,
+        }
+    }
+    Ok(None)
+}
+
 /// A CREATE TABLE's or an ALTER TABLE … ADD's checks that keep (`EXPECT (…)`) or leave out (`CHECK (…) ON VIOLATION DROP
 /// ROW`) a row, which sqlparser doesn't read: taken out of the text, from the table's list or a column's definition, and
 /// given back (`Listed`). None for every other statement, at the cost of a look at its head and one case-blind scan of its
@@ -982,7 +1011,7 @@ pub fn listed(sql: &str) -> Result<Option<Listed>> {
             let rest = format!("{}{}", &sql[..w.end(l.clause.0 - 1)], &sql[w.end(l.clause.1)..]);
             return Ok(Some(Listed::Text(rest, vec![], vec![(l.name.unwrap_or_default(), l.on)])));
         }
-        let Some(r) = rule_at(&w, i + 1)? else { return Ok(None) };
+        let Some(r) = rule_at(&w, i + 1)? else { return added_alone(&w, &table, i + 1) };
         if r.on == OnViolation::Fail && !r.said {
             return Ok(None); // (sqlparser's own: a plain ADD CHECK)
         }
@@ -1547,6 +1576,14 @@ mod tests {
         assert!(matches!(change("ALTER TABLE t ADD CHECK (a > 0)").1, Change::AddRule(e) if e == rule("", "a > 0", Fail)));
         assert_eq!(listed("ALTER TABLE t ADD CHECK (a > 0)").unwrap(), None, "sqlparser's own");
         assert!(listed("ALTER TABLE t ADD EXPECT (a > 0), ADD COLUMN b INT").is_err(), "one change, the last");
+        // (a column added with one: refused by name, as a plain CHECK there is, not a parse error)
+        for sql in ["ALTER TABLE s.t ADD COLUMN c INT EXPECT (c > 0)", "ALTER TABLE t ADD IF NOT EXISTS c INT NOT NULL CHECK (c > 0) ON VIOLATION DROP ROW", "ALTER TABLE t ADD COLUMN c INT CONSTRAINT p EXPECT (c > 0), ADD COLUMN d INT"] {
+            let e = listed(sql).expect_err(sql);
+            assert_eq!(crate::codes::of(&e), "0A000", "{sql}");
+            assert!(format!("{e:#}").contains("takes its type alone") && format!("{e:#}").contains(" c … "), "{sql}: {e:#}");
+        }
+        assert_eq!(listed("ALTER TABLE t ADD COLUMN c INT CHECK (c > 0)").unwrap(), None, "sqlparser's own, refused there");
+        assert_eq!(listed("ALTER TABLE t ADD COLUMN expect INT DEFAULT (1), ADD COLUMN d INT").unwrap(), None, "a column named expect");
     }
 
     /// The change one ALTER TABLE statement makes (`write::parse`'s), with its table as written.

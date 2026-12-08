@@ -4,7 +4,7 @@
 //! it works offline, and no request leaves the node.
 use axum::{http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}};
 use std::{collections::HashMap, sync::LazyLock};
-use crate::temp::settings_dir;
+use crate::env::settings_dir;
 
 /// The console's files (ADR-034): a page, its style sheet, its modules and its fonts, all built into
 /// the binary, their mark and colours from `brand/` (ADR-032). Extensions a node was given
@@ -168,6 +168,20 @@ fn from_dir(name: &str) -> Option<Asset> {
         _ => Asset::new(text, "text/html; charset=utf-8"),
     })
 }
+
+/// The console's routes, which every node's port serves (`statement::Routes`): its page at `/`, its files, and the
+/// settings it keeps beside them.
+pub static CONSOLE: crate::registry::BuiltIn = crate::registry::BuiltIn {
+    name: "console",
+    requires: &[],
+    register: |r| r.section_mut::<crate::statement::Routes>().add("console", |_| {
+        use axum::routing::get;
+        axum::Router::new()
+            .route("/", get(page))
+            .route("/console/settings", get(settings).put(save_settings))
+            .route("/console/{*file}", get(file))
+    }),
+};
 
 /// A node's console: its lake.
 pub async fn page(headers: HeaderMap) -> Response {

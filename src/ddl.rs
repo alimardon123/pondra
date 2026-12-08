@@ -138,6 +138,11 @@ pub struct Listed {
     pub own: crate::store::About,
 }
 
+/// A listed column's type as SQL names it, for whoever writes SQL from the listing: as `SHOW CREATE` writes it
+/// (`types::shown`), so it reads back in a `CREATE TABLE` or a `CAST`: `BIGINT`, `VARCHAR(3)`, `DECIMAL(10, 2)`, `UUID`, an
+/// enum's type. `t`, the recorded type, for a column the table doesn't name (a system column).
+pub fn column_sql_type(m: &TableMeta, column: &str, t: &str) -> String { m.col(column).map_or_else(|| crate::objects::sql_type(t), crate::types::shown) }
+
 impl Listed {
     /// May the asker read column `c`?
     pub fn reads(&self, c: &str) -> bool { self.shown.as_ref().is_none_or(|s| s.contains(c)) }
@@ -258,6 +263,12 @@ pub async fn schemas(lake: &Lake) -> Result<Vec<String>> {
     let mut out = vec![PUBLIC.to_string()];
     out.extend(lake.cat.scan::<Schema>("ns/", "ns0").await?.into_iter().map(|(k, _)| k[3..].to_string()));
     Ok(out)
+}
+
+/// What each schema made here means (`ALTER SCHEMA s SET (instructions = …)`, `about.rs`), by its name: the schemas that
+/// say nothing are left out (public says nothing).
+pub async fn schemas_about(lake: &Lake) -> Result<Vec<(String, crate::store::About)>> {
+    Ok(lake.cat.scan::<Schema>("ns/", "ns0").await?.into_iter().filter(|(_, s)| !s.about.is_empty()).map(|(k, s)| (k[3..].to_string(), s.about)).collect())
 }
 
 pub async fn has_schema(lake: &Lake, s: &str) -> Result<bool> {
@@ -1530,9 +1541,11 @@ pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: b
     droppable(lake, name, with).await?;
     let kept = keeps(name, meta, purge);
     let deleted = crate::sys::deleted(name);
-    let _held = match kept {
-        true => Some(still(lake, &[name.to_string(), deleted.clone()]).await?),
-        false => None,
+    // (kept or not: a rename or CREATE onto the name in the same commit takes it before the commit)
+    let _held = match (kept, lake.to.get()) {
+        (true, _) => Some(still(lake, &[name.to_string(), deleted.clone()]).await?),
+        (false, Some(crate::log::To::Local(seq))) => Some(seq.hold(&[name.to_string(), deleted.clone()]).await?),
+        (false, _) => None,
     };
     let meta = lake.cat.get::<TableMeta>(&table_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table {name}"))?; // (its rows in files now: the entry as it is)
     let (puts, from, _) = set_aside(lake, name, &meta, kept).await?;
@@ -2378,7 +2391,7 @@ async fn exchange(lake: &Lake, a: &str, b: &str) -> Result<()> {
         match from {
             Some(mut m) => {
                 m.folder = Some(m.folder(from_name).to_string());
-                m.tiered = mark;
+                m.takes_name(mark);
                 puts.push((table_key(to), json(&m)));
             }
             None => gone.push(table_key(to)), // (the other had no changed rows: none is left under this name)

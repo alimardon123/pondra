@@ -370,6 +370,100 @@ impl ScalarUDFImpl for CeilFloor {
     }
 }
 
+/// A DECIMAL's unscaled `v` at `s` places, rounded half up (a half goes away from zero) to `d` places, unscaled at `d`
+/// (0 <= d < s); None where it passes an i128.
+fn half_up_unscaled(v: i128, s: i64, d: i64) -> Option<i128> {
+    let f = 10i128.checked_pow(u32::try_from(s - d).ok()?)?;
+    let (q, r) = (v / f, v % f);
+    Some(if r.unsigned_abs() * 2 >= f.unsigned_abs() { q + v.signum() } else { q }) // (|r| < f, so twice it fits a u128)
+}
+
+/// The places a call rounds a DECIMAL to (`RoundDecimal`): its scale, a literal, or 0 where it gives none; None where `x`
+/// isn't a DECIMAL or the scale isn't a literal (the function it wraps answers).
+fn places(x: &DataType, given: bool, scale: Option<&ScalarValue>) -> Option<i64> {
+    let DataType::Decimal128(..) = x else { return None };
+    match given {
+        false => Some(0),
+        true => scale_of(scale).ok()?,
+    }
+}
+
+/// A DECIMAL's unscaled `v` at scale `s` rounded half up to `d` places, at the scale Spark's answer has (`bround_type`):
+/// `d` or more places keep it, fewer cut it, and a negative `d` rounds to tens, hundreds, … at scale 0.
+fn rounded_to(v: i128, s: i64, d: i64) -> Option<i128> {
+    match d {
+        d if d >= s => Some(v),
+        d if d >= 0 => half_up_unscaled(v, s, d),
+        d => half_up_unscaled(v, s, d)?.checked_mul(10i128.checked_pow(u32::try_from(-d).ok()?)?),
+    }
+}
+
+/// Spark's `round(x[, scale])` of a DECIMAL, as `spark_round`: rounded half up, and typed as Spark types it (`bround_type`:
+/// DECIMAL(p - s + d + 1, d) for 0 <= d < s, DECIMAL(p + 1, s) past its places, scale 0 for a negative `d`). Any other call
+/// is the function it wraps (`inner`), as it was.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct RoundDecimal {
+    inner: Arc<datafusion::logical_expr::ScalarUDF>,
+}
+
+impl RoundDecimal {
+    pub(super) fn new(inner: Arc<datafusion::logical_expr::ScalarUDF>) -> RoundDecimal {
+        RoundDecimal { inner }
+    }
+}
+
+impl ScalarUDFImpl for RoundDecimal {
+    fn name(&self) -> &str {
+        "spark_round"
+    }
+    fn signature(&self) -> &Signature {
+        self.inner.signature()
+    }
+    fn aliases(&self) -> &[String] {
+        self.inner.aliases()
+    }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        self.inner.coerce_types(types)
+    }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        self.inner.return_type(types)
+    }
+    fn simplify(&self, args: Vec<datafusion::logical_expr::Expr>, info: &datafusion::logical_expr::simplify::SimplifyContext) -> Result<datafusion::logical_expr::simplify::ExprSimplifyResult> {
+        self.inner.simplify(args, info)
+    }
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let typed = args.arg_fields.first().and_then(|f| {
+            let scale = args.scalar_arguments.get(1).copied().flatten();
+            places(f.data_type(), args.arg_fields.len() > 1, scale).map(|d| bround_type(f.data_type(), d))
+        });
+        match typed {
+            Some(t) => Ok(Arc::new(Field::new(self.name(), t, true))),
+            None => self.inner.return_field_from_args(args),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let scale = match args.args.get(1) {
+            Some(ColumnarValue::Scalar(v)) => Some(v),
+            _ => None,
+        };
+        let to_places = args.args.first().map(|x| x.data_type()).and_then(|t| places(&t, args.args.len() > 1, scale));
+        let Some(d) = to_places else { return self.inner.invoke_with_args(args) };
+        let n = args.number_rows;
+        let to = bround_type(&args.args[0].data_type(), d);
+        let x = args.args[0].to_array(n)?;
+        let (DataType::Decimal128(_, s), DataType::Decimal128(p2, s2)) = (x.data_type(), &to) else {
+            return exec_err!("round: a DECIMAL's answer is a DECIMAL");
+        };
+        let (from, limit) = (i64::from(*s), 10i128.pow(u32::from(*p2)));
+        let out = x.as_primitive::<Decimal128Type>().try_unary::<_, Decimal128Type, datafusion::arrow::error::ArrowError>(|v| {
+            rounded_to(v, from, d)
+                .filter(|r| r.unsigned_abs() < limit as u128)
+                .ok_or_else(|| datafusion::arrow::error::ArrowError::ComputeError(format!("round of a DECIMAL passes DECIMAL({p2}, {s2})")))
+        })?;
+        Ok(ColumnarValue::Array(Arc::new(out.with_precision_and_scale(*p2, *s2)?)))
+    }
+}
+
 /// The most places `format_number` writes: past them a call would only fill memory.
 const MOST_PLACES: i64 = 10_000;
 
@@ -426,7 +520,7 @@ fn format_decimal(v: i128, s: i64, places: i64) -> String {
 /// Spark's `format_number(x, d)` as `spark_format_number`: `x` as text with a comma between each three whole digits and `d`
 /// places, rounded HALF_EVEN, as Spark's `FormatNumber` writes it with Java's `DecimalFormat` (`#,###,##0.00` at 2):
 /// `format_number(1234567.891, 2)` is `1,234,567.89`. A negative `d` gives NULL, as Spark's does; text is read as a DOUBLE;
-/// a pattern (`format_number(x, '#.#')`) is refused by name.
+/// a pattern (`format_number(x, '#,##0.00')`) is DecimalFormat's, `pattern_format`.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkFormatNumber {
     signature: Signature,
@@ -459,7 +553,7 @@ impl ScalarUDFImpl for SparkFormatNumber {
         };
         match d {
             Null | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 => Ok(vec![x, Int64]),
-            Utf8 | LargeUtf8 | Utf8View => plan_err!("format_number(x, 'pattern'): a DecimalFormat pattern isn't read here; give the number of places, format_number(x, 2)"),
+            Utf8 | LargeUtf8 | Utf8View => Ok(vec![x, Utf8]), // (a DecimalFormat pattern, `pattern_format`)
             other => plan_err!("format_number(x, d): d is a whole number of places, not {}", super::functions::spark_type(other)),
         }
     }
@@ -470,6 +564,9 @@ impl ScalarUDFImpl for SparkFormatNumber {
         let n = args.number_rows;
         let x = args.args[0].to_array(n)?;
         let d = args.args[1].to_array(n)?;
+        if let DataType::Utf8 = d.data_type() {
+            return pattern_format(&x, d.as_string::<i32>(), n);
+        }
         let d = d.as_primitive::<Int64Type>();
         if let Some(most) = d.iter().flatten().find(|p| *p > MOST_PLACES) {
             return exec_err!("format_number(x, {most}): at most {MOST_PLACES} places");
@@ -496,6 +593,150 @@ impl ScalarUDFImpl for SparkFormatNumber {
         };
         Ok(ColumnarValue::Array(Arc::new(out)))
     }
+}
+
+/// `format_number(x, pattern)`: Java's DecimalFormat of `x`'s plain digits in each row's pattern, as Spark formats it.
+fn pattern_format(x: &ArrayRef, patterns: &StringArray, n: usize) -> Result<ColumnarValue> {
+    let out = (0..n)
+        .map(|i| -> Result<Option<String>> {
+            if x.is_null(i) || patterns.is_null(i) {
+                return Ok(None);
+            }
+            let pattern = Pattern::of(patterns.value(i)).map_err(|e| datafusion::common::DataFusionError::Execution(format!("format_number: {e}")))?;
+            Ok(Some(pattern.render(&plain(x, i, pattern.max_frac))))
+        })
+        .collect::<Result<StringArray>>()?;
+    Ok(ColumnarValue::Array(Arc::new(out)))
+}
+
+/// A number's plain digits (`-12.5`), a DOUBLE's rounded HALF_EVEN to `places` on its exact binary value, as `format_f64` does.
+fn plain(x: &ArrayRef, i: usize, places: usize) -> String {
+    match x.data_type() {
+        DataType::Float64 => plain_double(x.as_primitive::<Float64Type>().value(i), places),
+        DataType::Float32 => plain_double(f64::from(x.as_primitive::<Float32Type>().value(i)), places),
+        DataType::Decimal128(_, s) => {
+            let v = x.as_primitive::<Decimal128Type>().value(i);
+            format!("{}{}", if v < 0 { "-" } else { "" }, super::numformat::decimal_plain(v, *s))
+        }
+        _ => x.as_primitive::<Int64Type>().value(i).to_string(),
+    }
+}
+
+/// A DOUBLE's plain digits at `places` fraction digits; NaN and infinity as their words.
+fn plain_double(v: f64, places: usize) -> String {
+    if v.is_nan() { "NaN".into() } else if v.is_infinite() { if v > 0.0 { "∞".into() } else { "-∞".into() } } else { format!("{v:.places$}") }
+}
+
+/// A DecimalFormat pattern's digits: the `0`s before the point (least integer digits), the `0`s and `#`s after it (the most
+/// fraction digits, and the `0`s of them the least), and the digits after the last `,` before it (a group's size).
+struct Pattern {
+    min_int: usize,
+    min_frac: usize,
+    max_frac: usize,
+    group: usize,
+}
+
+impl Pattern {
+    fn of(p: &str) -> std::result::Result<Pattern, String> {
+        if let Some(c) = p.chars().find(|c| !matches!(c, '#' | '0' | ',' | '.')) {
+            return Err(format!("the pattern '{p}' has {c:?}: # 0 , and . are read here"));
+        }
+        if p.matches('.').count() > 1 || (p.is_empty()) {
+            return Err(format!("the pattern '{p}' isn't one: a point at most, and digits"));
+        }
+        let (int, frac) = p.split_once('.').unwrap_or((p, ""));
+        if frac.contains(',') {
+            return Err(format!("the pattern '{p}' groups its fraction: a , goes before the point"));
+        }
+        Ok(Pattern {
+            min_int: int.matches('0').count(),
+            min_frac: frac.matches('0').count(),
+            max_frac: frac.len(),
+            group: int.rfind(',').map_or(0, |at| int[at + 1..].len()),
+        })
+    }
+
+    /// `plain` (`-12332.123456`) as the pattern writes it: rounded HALF_EVEN to the most fraction digits, the fraction's zeros
+    /// past the least left out, the integer part padded to the least digits and grouped. A text that is no number (NaN, ∞)
+    /// is as it is.
+    fn render(&self, plain: &str) -> String {
+        if plain.chars().any(|c| !(c.is_ascii_digit() || c == '-' || c == '.')) {
+            return plain.to_string();
+        }
+        let (neg, body) = match plain.strip_prefix('-') {
+            Some(b) => (true, b),
+            None => (false, plain),
+        };
+        let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+        let (int, frac) = round_half_even(int, frac, self.max_frac);
+        let mut frac = frac;
+        while frac.len() > self.min_frac && frac.ends_with('0') {
+            frac.pop();
+        }
+        while frac.len() < self.min_frac {
+            frac.push('0');
+        }
+        let int = format!("{:0>width$}", int.trim_start_matches('0'), width = self.min_int);
+        let int = match self.group {
+            0 => int,
+            g => grouped_by(&int, g),
+        };
+        let mut out = String::new();
+        if neg {
+            out.push('-');
+        }
+        if int.is_empty() && frac.is_empty() {
+            out.push('0');
+        }
+        out.push_str(&int);
+        if !frac.is_empty() {
+            out.push('.');
+            out.push_str(&frac);
+        }
+        out
+    }
+}
+
+/// `int` and `frac` (digits) rounded HALF_EVEN to `places` fraction digits: the integer part with any carry, and the fraction.
+fn round_half_even(int: &str, frac: &str, places: usize) -> (String, String) {
+    if frac.len() <= places {
+        return (int.to_string(), frac.to_string());
+    }
+    let (keep, rest) = frac.split_at(places);
+    let last = keep.bytes().last().or(int.bytes().last()).unwrap_or(b'0'); // (the digit the rounding is to: its parity decides a tie)
+    let first = rest.as_bytes()[0];
+    let up = first > b'5' || (first == b'5' && (rest[1..].bytes().any(|b| b != b'0') || (last - b'0') % 2 == 1));
+    let mut digits: Vec<u8> = int.bytes().chain(keep.bytes()).collect();
+    if up {
+        let mut i = digits.len();
+        loop {
+            if i == 0 {
+                digits.insert(0, b'1');
+                break;
+            }
+            i -= 1;
+            if digits[i] == b'9' {
+                digits[i] = b'0';
+            } else {
+                digits[i] += 1;
+                break;
+            }
+        }
+    }
+    let at = digits.len() - places;
+    (String::from_utf8_lossy(&digits[..at]).into_owned(), String::from_utf8_lossy(&digits[at..]).into_owned())
+}
+
+/// Digits with a comma each `g` from the right, as a pattern's group.
+fn grouped_by(digits: &str, g: usize) -> String {
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % g == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Spark's `mode(x)` as `spark_mode`: the most frequent value of the group, NULLs passed over (NULL where there is none);
@@ -643,6 +884,39 @@ mod tests {
         assert_eq!(bround_type(&DataType::Decimal128(5, 3), 4), DataType::Decimal128(6, 3));
     }
 
+    /// `round` of a DECIMAL to fewer places is HALF_UP and typed DECIMAL(p - s + d + 1, d) (`round(2.5, 0)` is 3, DECIMAL(2,0));
+    /// the places it has, or none given, keep the DECIMAL as it was.
+    #[tokio::test]
+    async fn round_of_a_decimal_to_fewer_places_is_spark_s() -> anyhow::Result<()> {
+        let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
+        let batches = ctx
+            .sql("SELECT spark_round(CAST(2.5 AS DECIMAL(2, 1)), 0) AS a, spark_round(CAST(-2.5 AS DECIMAL(2, 1)), 0) AS b, spark_round(CAST(2.45 AS DECIMAL(3, 2)), 1) AS c, spark_round(CAST(2.5 AS DECIMAL(2, 1)), 1) AS d, spark_round(CAST(99.9 AS DECIMAL(3, 1)), -1) AS e, spark_round(CAST(2.5 AS DECIMAL(2, 1))) AS f")
+            .await?
+            .collect()
+            .await?;
+        let batch = &batches[0];
+        let want = [("3", DataType::Decimal128(2, 0)), ("-3", DataType::Decimal128(2, 0)), ("2.5", DataType::Decimal128(3, 1)), ("2.5", DataType::Decimal128(3, 1)), ("100", DataType::Decimal128(3, 0)), ("3", DataType::Decimal128(2, 0))];
+        for (i, (shown, ty)) in want.into_iter().enumerate() {
+            assert_eq!(datafusion::arrow::util::display::array_value_to_string(batch.column(i), 0)?, shown, "column {i}");
+            assert_eq!(batch.schema().field(i).data_type(), &ty, "column {i}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn half_up_and_the_places_a_decimal_rounds_to() {
+        assert_eq!(half_up_unscaled(25, 1, 0), Some(3));
+        assert_eq!(half_up_unscaled(-25, 1, 0), Some(-3)); // (a half goes away from zero)
+        assert_eq!(half_up_unscaled(24, 1, 0), Some(2));
+        assert_eq!(half_up_unscaled(245, 2, 1), Some(25));
+        let zero = ScalarValue::Int32(Some(0));
+        assert_eq!(places(&DataType::Decimal128(2, 1), true, Some(&zero)), Some(0));
+        assert_eq!(places(&DataType::Decimal128(2, 1), false, None), Some(0)); // (no places given: 0)
+        assert_eq!(places(&DataType::Decimal128(2, 1), true, None), None); // (a scale from a column: the function it wraps)
+        assert_eq!(places(&DataType::Int32, true, Some(&zero)), None);
+        assert_eq!((rounded_to(25, 1, 1), rounded_to(25, 1, 3), rounded_to(155, 1, -1), rounded_to(-155, 1, -1)), (Some(25), Some(25), Some(20), Some(-20)));
+    }
+
     #[test]
     fn ceil_and_floor_with_a_scale_are_spark_s() {
         // (ceil(3.1411, 3) is 3.142 and floor(3.1411, 3) 3.141, DECIMAL(5, 3); at -3 they are 1000 and 0, DECIMAL(4, 0))
@@ -661,6 +935,21 @@ mod tests {
         assert_eq!(rounded_f64(3.1411, -3, true), 1000.0);
         assert_eq!(rounded_f64(3.1411, -3, false), 0.0);
         assert_eq!(rounded_f64(-0.5, 0, true).to_bits(), 0.0f64.to_bits()); // (never -0)
+    }
+
+    #[test]
+    fn format_number_with_a_pattern_is_decimal_format_s() {
+        // (format_number(12332.123456, '##################.###') = '12332.123', PySpark's docstring's pattern)
+        let shown = |x: f64, p: &str| Pattern::of(p).unwrap().render(&plain_double(x, Pattern::of(p).unwrap().max_frac));
+        assert_eq!(shown(12332.123456, "##################.###"), "12332.123");
+        assert_eq!(shown(1234567.891, "#,##0.00"), "1,234,567.89");
+        assert_eq!(shown(0.125, "0.00"), "0.12"); // (exactly half: 2 is even)
+        assert_eq!(shown(12.5, "#,###"), "12"); // (HALF_EVEN)
+        assert_eq!(shown(13.5, "#,###"), "14");
+        assert_eq!(shown(-1234.5, "0.0"), "-1234.5");
+        assert_eq!(shown(f64::NAN, "0.00"), "NaN");
+        assert!(Pattern::of("0.0E0").is_err(), "an exponent isn't read here");
+        assert!(Pattern::of("#.#.#").is_err());
     }
 
     #[test]

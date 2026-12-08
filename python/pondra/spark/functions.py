@@ -500,8 +500,11 @@ def bround(c, scale=None):
 
 def format_number(col, d):
     """The number with `d` places, rounded half even, its whole part grouped by commas (`1,234,567.89`), as Spark's: text, a
-    NULL for a negative `d`. `spark_format_number` on the node."""
+    NULL for a negative `d`; or, with `d` a pattern (`'##################.###'`), as Java's DecimalFormat writes it (`#`, `0`,
+    `,` and `.`). `spark_format_number` on the node."""
     x = _col(col)
+    if isinstance(d, str):
+        return Column(f"spark_format_number({x.sql}, {_lit(d).sql})", f"format_number({x._name}, {d!r})")
     return Column(f"spark_format_number({x.sql}, {_lit(int(d)).sql})", f"format_number({x._name}, {int(d)})")
 
 
@@ -513,7 +516,7 @@ def round(c, scale=0):  # noqa: A001
     x = _col(c)
     scale = int(scale) if isinstance(scale, float) else scale
     s = _lit(scale) if isinstance(scale, int) else _arg(scale)
-    return Column(f"round({x.sql}, {s.sql})", f"round({x._name}, {_name_of(scale)})")
+    return Column(f"spark_round({x.sql}, {s.sql})", f"round({x._name}, {_name_of(scale)})")  # (Spark's: a DECIMAL to fewer places is its type, `round::RoundDecimal`)
 
 
 def sqrt(c):
@@ -1184,7 +1187,7 @@ def to_csv(col, options=None):
     """PySpark's to_csv, the node's `spark_to_csv` (Spark SQL's `to_csv` too): a struct's fields as one CSV line, as Spark's
     writer puts them: NULL is nothing, an empty text `""`, a text with the separator, a quote or a line break quoted (a quote
     in it `\\"`), a DOUBLE as Java prints it, an array, struct or map as `[1, 2, null]`, `{a, b}`, `{k -> v}`. The options
-    are Spark's: sep, ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace, nullValue."""
+    are Spark's: sep, ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace, nullValue, timestampFormat (a timestamp is written in it)."""
     x = _col(col)
     return Column(f"spark_to_csv({x.sql}{_options_map(options)})", f"to_csv({x._name})")
 
@@ -1509,10 +1512,11 @@ def get_json_object(json, path):
 
 
 def try_to_timestamp(c, fmt=None):
-    """The timestamp of a text, NULL when it isn't one (the ISO form; a format is not here)."""
-    if fmt is not None:
-        raise NotImplementedError("try_to_timestamp(s, format): a format isn't a try on the node; try_to_timestamp(s) reads ISO text, to_timestamp(s, format) raises")
+    """The timestamp of a text, NULL when it isn't one: the ISO form, or text in Spark's pattern `fmt` (as to_timestamp reads it)."""
     x = _col(c)
+    if fmt is not None:
+        pattern = fmt.sql if isinstance(fmt, Column) else _lit(fmt).sql
+        return Column(f"spark_try_timestamp({x.sql}, {_lit(_session_zone() or 'UTC').sql}, {pattern})", f"try_to_timestamp({x._name}, {fmt})")
     tried = f"TRY_CAST({x.sql} AS TIMESTAMP)"
     sql = tried if _session_zone() is None else f"(CASE WHEN {tried} IS NULL THEN NULL ELSE {_timestamp(x.sql)} END)"
     return Column(sql, f"try_to_timestamp({x._name})")
