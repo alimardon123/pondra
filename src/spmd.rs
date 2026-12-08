@@ -398,7 +398,7 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Op
 /// (12-01 audit M4).
 async fn ask<A: Serialize, R: serde::de::DeserializeOwned>(from: &NodeState, node: &str, what: &str, body: &A) -> Result<R> {
     while_answers(from, node, async {
-        let res = crate::dial::call(from, node, crate::dial::Call::json(format!("/cluster/{what}"), body)?).await?;
+        let res = crate::calls::call(from, node, crate::calls::Call::json(format!("/cluster/{what}"), body)?).await?;
         ensure!(res.ok(), "{node}: {}", res.text().await?);
         Ok(res.json::<R>().await?)
     })
@@ -809,7 +809,7 @@ async fn remote(node: &str, s: &Slice, here: &NodeState) -> Result<(String, Vec<
 
 /// `remote`'s step, asked of `node` and its reply read back.
 async fn ran_by(node: &str, s: &Slice, here: &NodeState) -> Result<(String, Vec<Spill>)> {
-    let res = crate::dial::call(here, node, crate::dial::Call::json("/cluster/stage", s)?).await?;
+    let res = crate::calls::call(here, node, crate::calls::Call::json("/cluster/stage", s)?).await?;
     if !res.ok() {
         // (the node's SQLSTATE is kept, as the leader's is for a follower's write: a step out of disk (53100) is told
         // apart from one that failed, and is not run again)
@@ -826,10 +826,10 @@ async fn ran_by(node: &str, s: &Slice, here: &NodeState) -> Result<(String, Vec<
 }
 
 /// A GET of `path` from member `host`, as node `here` (its take of a bucket, its drop of a shuffle, its probe of one gone).
-pub(crate) async fn get(here: &NodeState, host: &str, path: String) -> Result<crate::dial::Reply> { crate::dial::call(here, host, crate::dial::Call::get(path)).await }
+pub(crate) async fn get(here: &NodeState, host: &str, path: String) -> Result<crate::calls::Reply> { crate::calls::call(here, host, crate::calls::Call::get(path)).await }
 
 /// A `reply` read back onto node `here`'s disk (this one's), a piece at a time, counted into its counters.
-async fn read_reply(res: crate::dial::Reply, job: &str, name: &str, here: &NodeState) -> Result<(String, Vec<Spill>)> {
+async fn read_reply(res: crate::calls::Reply, job: &str, name: &str, here: &NodeState) -> Result<(String, Vec<Spill>)> {
     read_framed(res.stream(), job, name, here).await
 }
 

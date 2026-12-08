@@ -50,6 +50,12 @@ pub fn may(who: Option<&Principal>, table: &str, meta: Option<&TableMeta>, delet
     load(meta, deletes).try_for_each(|action| crate::rights::may_via(who, action, crate::rights::Object::Table(table), crate::rights::Via::Writer))
 }
 
+/// May `who` (None: the request being served's) commit another engine's files to `table`: an Iceberg engine's commit
+/// through the REST catalog (ADR-029), whose rows go in as the engine wrote them, unread. INSERT, as a door that hands over
+/// files asks it (`Ask::Files`, `Via::Door`), so a filter on the rows its caller may insert refuses it.
+#[cfg(feature = "doors")]
+pub fn may_commit(who: Option<&Principal>, table: &str) -> Result<()> { Ask::Files.asked(who, table, None, false) }
+
 /// What a load asks (`may`), in order: INSERT, then with the table's entry what its rows change (`rights::changing`).
 fn load(meta: Option<&TableMeta>, deletes: bool) -> impl Iterator<Item = crate::rights::Action> {
     let keyed = meta.map(|m| !m.key.is_empty());
