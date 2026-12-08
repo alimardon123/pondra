@@ -137,7 +137,6 @@ PROCESS = {
     "multiply.rs:MULTIPLY": "a function's definition (pondra_multiply), the same for every lake",
     "divide.rs:DIVIDE": "a function's definition (pondra_divide, Postgres's places), the same for every lake",
     "divide.rs:SPARK_DIVIDE": "a function's definition (spark_divide, Spark SQL's `/`), the same for every lake",
-    "runs.rs:WAKE": SIGNAL,
     "runs.rs:WRITTEN": SIGNAL,
     "app.rs:TURNS": SETTING + " (PONDRA_QUERIES, PONDRA_QUEUE_SECS; a stopped node's last queries give their turns back to it)",
     "service.rs:CONFIG": "the Windows service's file, set by its entry point once a process",

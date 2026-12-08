@@ -7,7 +7,7 @@
 //! `Lifecycle` every lake it opens is handed), the program's own path (`exe`) and the lead of a lake nobody leads
 //! (`lead_once`).
 //! The doors half is `node/run.rs`.
-use crate::{app, backup, branch, ddl, ext, feeds, format, learned, log, python, replica, runs, spmd, store, terms, users};
+use crate::{app, backup, branch, ddl, ext, format, learned, log, python, replica, runs, spmd, store, terms, users};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, Ordering::SeqCst}};
@@ -527,9 +527,6 @@ pub fn keep(app: &crate::app::App, s: &Start) {
             eprintln!("the lake's key for its nodes isn't readable here: with users and no --admin-token, this node can't call the others");
         });
     }
-    if app.members.is_leader() && !app.members.reader() && lives {
-        runs::schedule(app.clone()); // (tasks: the leader runs their ticks)
-    }
     if app.members.is_leader() && !app.members.reader() && lives && !backup::frozen(&lake) {
         // (a lake opened somewhere it didn't publish from — moved by SET LOCATION, or copied — publishes its
         // Iceberg tables here at once: `iceberg::Published::location`. Only then: the pass loads every
@@ -544,9 +541,6 @@ pub fn keep(app: &crate::app::App, s: &Start) {
                 eprintln!("publishing at start: {e:#}");
             }
         });
-    }
-    if lives && app.log.is_some() {
-        feeds::start(app.clone()); // (other clusters' topics feeding views: none, no work)
     }
     // Finished shuffles are forgotten here, and what they spilled deleted.
     if lives {
@@ -630,7 +624,7 @@ pub fn keep(app: &crate::app::App, s: &Start) {
         }
     }
     if lives {
-        crate::jobs::start(app, leader && app.log.is_some(), reader, Duration::from_millis(s.task_ms)); // (streaming tasks and the leader's views: `app::KINDS`)
+        crate::jobs::start(app, leader && app.log.is_some(), reader, Duration::from_millis(s.task_ms)); // (the node's background jobs: `app::KINDS`, and the extensions')
     }
     if lives {
         app.lake.node.serving.send_replace(true); // (the catalog's compactor and garbage collector start now: C5)
