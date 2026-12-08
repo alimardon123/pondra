@@ -1586,14 +1586,15 @@ fn kept_by(name: &str, view: &str, doing: &str) -> String {
     format!("{name} is {what}, so it can't be {doing}: {hint}")
 }
 
-/// The materialized views and tasks that read a table (`refusing_readers`, but not a stored view, which reads a table by name).
+/// The materialized views and tasks that read a table (`refusing_readers`, but not a stored view, which reads a table by name,
+/// nor a link, which follows a rename and which a swap or a replace keeps by name).
 pub(crate) async fn followed_by(lake: &Lake, name: &str) -> Result<Vec<String>> {
-    Ok(refusing_readers(lake, name).await?.into_iter().filter(|r| !r.starts_with("view ")).collect())
+    Ok(refusing_readers(lake, name).await?.into_iter().filter(|r| !r.starts_with("view ") && link_of(r).is_none()).collect())
 }
 
 /// Refused while a table has followers (`followed_by`). `why` says what the followers keep, as the refusal words it.
 pub(crate) async fn no_followers(lake: &Lake, name: &str, why: &str) -> Result<()> {
-    let followers: Vec<String> = followed_by(lake, name).await?.into_iter().filter(|r| link_of(r).is_none()).collect(); // (a link follows a rename; a swap or a replace keeps it by name)
+    let followers = followed_by(lake, name).await?;
     ensure!(followers.is_empty(), crate::codes::coded("2BP01", format!("{name} is followed by {}: {why}, so drop them first", followers.join(", "))));
     Ok(())
 }
