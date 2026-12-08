@@ -170,11 +170,12 @@ type Sent = (Line, Option<tokio::sync::oneshot::Sender<()>>);
 pub struct Kept {
     writer: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Sent>>,
     tasks: Mutex<Option<(u64, Arc<Vec<(String, Task)>>)>>,
+    ticking: crate::jobs::Turns<()>, // (by task, `task:{name}`: a tick running on this leader; never `retain`ed, as `of` is the name)
 }
 
 impl crate::lake_state::LakeState for Kept {
     const NAME: &'static str = "runs";
-    const ABOUT: &'static str = "its run log's writer, and its tasks as of the catalog's version they were read at";
+    const ABOUT: &'static str = "its run log's writer, its tasks as of the catalog's version they were read at, and each task's tick running on this leader";
     fn make() -> Self {
         Kept::default()
     }
@@ -711,7 +712,7 @@ pub async fn execute_task(lake: &Lake, name: &str, params: HashMap<String, serde
     let mut tick = Tick { at, params, asked: true, ..Default::default() };
     tick.owner = crate::ext::owner().then(|| signed(lake, &tick.what(&name))).flatten();
     lake.cat.commit(vec![(tick_key(&name), json(&tick))], &[]).await?;
-    WAKE.notify_one();
+    crate::jobs::ask(lake, TICKS);
     Ok(serde_json::json!({"task": name, "run": format!("task-{name}-{at}")}))
 }
 
@@ -840,61 +841,51 @@ pub(crate) async fn tasks(lake: &Lake) -> Result<Arc<Vec<(String, Task)>>> {
     Ok(all)
 }
 
-/// Wakes the scheduler at once: a task ended (what follows it may run), or `EXECUTE TASK` claimed
-/// a tick.
-static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// The job kind of the tasks' ticks (`app::KINDS`): on the leader, one look runs each task's tick that is due and not
+/// running here (`ticks`). Woken every 500 ms, by an `EXECUTE TASK` and by a tick's end (`jobs::ask`, `Ran`).
+pub(crate) const TICKS: &str = "task ticks";
 
-/// Leader: run the tasks as their ticks come, for as long as this node leads (a new leader is a
-/// new process). Nothing to do costs a look at the catalog's version twice a second.
-pub fn schedule(app: App) {
-    let node = app.lake.node.clone();
-    node.tasks.spawn_node(crate::spawns::Vital::Stop, async move { // (the node's own work; each tick, its task's: `run_tick`)
-        let running: Arc<Mutex<HashSet<String>>> = Default::default();
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                _ = WAKE.notified() => {}
-            }
-            if crate::backup::frozen(&app.lake) {
-                continue; // (a backup runs nothing: ADR-070)
-            }
-            let Ok(all) = tasks(&app.lake).await else { continue };
-            for (name, task) in all.iter() {
-                if running.lock().unwrap().contains(name) {
-                    continue; // (a tick still running: the next waits for it)
-                }
-                let tick = match due(&app, name, task).await {
-                    Ok(Some(t)) => t,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        eprintln!("task {name}: {e:#}");
-                        continue;
-                    }
-                };
-                let as_owner = tick.as_owner(&app.lake, name, task);
-                running.lock().unwrap().insert(name.clone());
-                let (app, name, task) = (app.clone(), name.clone(), task.clone());
-                let ran = Ran(running.clone(), name.clone()); // (let go even if the tick panics: else it never ran again here)
-                let n = app.lake.node.clone();
-                n.tasks.spawn_node(crate::spawns::Vital::Own, async move {
-                    // (as the task's owner, an asked run only when the owner asked: `Tick::as_owner`; the node's own work, which
-                    // no request asked for: `auth::as_node`)
-                    crate::ext::scope(as_owner, run_tick(&app, &name, &task, tick)).await;
-                    drop(ran);
-                });
-            }
+/// Leader: one look at the tasks: each one whose tick is due, and none running here, is run aside as its own job, for as
+/// long as this node leads (a new leader is a new process). The runner holds back a backup's look.
+pub(crate) async fn ticks(app: App) -> Result<()> {
+    let all = tasks(&app.lake).await?;
+    let kept = app.lake.state::<Kept>()?;
+    for (name, task) in all.iter() {
+        let job = format!("task:{name}");
+        if kept.ticking.with(&job, |r| r.running) == Some(true) {
+            continue; // (a tick still running: the next waits for it)
         }
-    });
+        let tick = match due(&app, name, task).await {
+            Ok(Some(t)) => t,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("task {name}: {e:#}");
+                continue;
+            }
+        };
+        let Some(turn) = kept.ticking.take(&job, name, |_| (), |_| true) else { continue }; // (None: it started meanwhile)
+        let as_owner = tick.as_owner(&app.lake, name, task);
+        let (app, name, task) = (app.clone(), name.clone(), task.clone());
+        let ran = Ran(turn, app.lake.clone()); // (let go even if the tick panics: else it never ran again here)
+        let n = app.lake.node.clone();
+        n.tasks.spawn_node(crate::spawns::Vital::Own, async move {
+            // (as the task's owner, an asked run only when the owner asked: `Tick::as_owner`; the node's own work, which
+            // no request asked for: `auth::as_node`)
+            crate::ext::scope(as_owner, run_tick(&app, &name, &task, tick)).await;
+            drop(ran);
+        });
+    }
+    Ok(())
 }
 
-/// A task's tick running on this leader: when it ends, however it ends, the task may run again
-/// and what follows it is looked at.
-struct Ran(Arc<Mutex<HashSet<String>>>, String);
+/// A task's tick running on this leader: when it ends, however it ends, the task may run again and what follows it is
+/// looked at (`jobs::ask`, once its turn is given back).
+struct Ran(crate::jobs::Turn<()>, Arc<Lake>);
 
 impl Drop for Ran {
     fn drop(&mut self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
-        WAKE.notify_one(); // (what follows it)
+        self.0.end(|_| ());
+        crate::jobs::ask(&self.1, TICKS); // (the look it causes sees the task free)
     }
 }
 

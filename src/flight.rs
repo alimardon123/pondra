@@ -938,12 +938,8 @@ impl FlightSqlService for Sql {
                 _ => return Err(refused("28P01", "wrong user name or password")),
             },
             Role::None if !open => match caller(&req) {
-                who if who.role > Role::None => match crate::sso::check(&self.0.lake, &password).await {
-                    Some(Ok(c)) => crate::signin::session_of(&self.0.lake, &c).await, // (a provider's: its session names it, ADR-074 §5)
-                    _ => crate::signin::session(&self.0.lake, &who.name).await,
-                }
-                .map_err(Worded::of(&who.scope).err())?
-                .0,
+                // (a provider's token's sign-in gets a session naming the provider, ADR-074 §5; anyone else's, their user's)
+                who if who.role > Role::None => crate::signin::session_for(&self.0.lake, &who).await.map_err(Worded::of(&who.scope).err())?.0,
                 _ => return Err(refused("28P01", "wrong user name or password")),
             },
             _ => password,

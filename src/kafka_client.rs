@@ -23,6 +23,8 @@ pub static KAFKA: crate::registry::BuiltIn = crate::registry::BuiltIn {
         #[cfg(feature = "doors")] // (the lake's own Kafka door: its consumer groups read the log, `pins`)
         r.section_mut::<crate::pins::Pins>().add(crate::kafka::readers());
         r.section_mut::<crate::lake_state::Registered>().add::<Clients>(); // (what a lake keeps for the clusters it reads, and for its own door)
+        r.section_mut::<crate::jobs::Kinds>().add(&crate::feeds::KIND); // (the feeds: one look at them, `feeds::look`)
+        r.section_mut::<crate::lake_state::Registered>().add::<crate::feeds::Feeding>(); // (the consumers a node runs for its feeds)
         #[cfg(feature = "doors")]
         r.section_mut::<crate::lake_state::Registered>().add::<crate::kafka::Brokers>();
         #[cfg(feature = "doors")]

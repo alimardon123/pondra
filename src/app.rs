@@ -686,9 +686,9 @@ impl App {
     }
 }
 
-/// The core's job kinds (`jobs::Kinds`, added by the engine): streaming tasks on every node that writes, and the
-/// leader's views: filled from the rows already there, stream joins, kept by key, and windows emitted once. A wake
-/// starts the due ones in this order.
+/// The core's job kinds (`jobs::Kinds`, added by the engine; an extension adds its own, as kafka's feeds): streaming tasks
+/// on every node that writes, and the leader's: views filled from the rows already there, stream joins, views kept by
+/// key, the tasks' ticks, and windows emitted once. A wake starts the due ones in this order.
 pub(crate) static KINDS: &[crate::jobs::Kind] = &[
     crate::jobs::Kind { name: "streaming tasks", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", extension: "engine",
         run: |a| Box::pin(async move { crate::tasks::run_all(&a.lake, &*a.members, a.log()?).await }) },
@@ -698,6 +698,8 @@ pub(crate) static KINDS: &[crate::jobs::Kind] = &[
         run: |a| Box::pin(async move { crate::views::join_all(&a.lake, a.log.as_ref().ok_or_else(|| anyhow::anyhow!("read-only node"))?).await }) },
     crate::jobs::Kind { name: "views kept by key", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine",
         run: |a| Box::pin(async move { match &a.seq { Some(seq) => crate::rerun::run_all(&a, seq).await, None => Ok(()) } }) },
+    crate::jobs::Kind { name: crate::runs::TICKS, wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "tasks", extension: "engine",
+        run: |a| Box::pin(crate::runs::ticks(a)) },
     crate::jobs::Kind { name: "emission", wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "emission", extension: "engine",
         run: |a| Box::pin(async move { crate::views::emit_all(&a).await }) },
 ];
