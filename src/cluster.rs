@@ -670,14 +670,16 @@ pub fn client(token: Option<String>, release: &str) -> reqwest::Client {
 /// own key for its nodes, known once the lake is open: the client is made again then). Kept on the node (`Calls`).
 pub fn http(node: &crate::node_state::NodeState) -> reqwest::Client { held(&node.calls.client, node.token(), |t| for_nodes(node.net.as_ref(), t, &node.release)) }
 
-/// The client `kept` holds if it was made with `token`, else one `make` makes with it now, kept.
-pub fn held(kept: &std::sync::Mutex<Option<(Option<String>, reqwest::Client)>>, token: Option<String>, make: impl FnOnce(Option<String>) -> reqwest::Client) -> reqwest::Client {
+/// The client `kept` holds if it was made with `token` and the certificate shown now (`tls::changes`), else one `make` makes
+/// with them now, kept.
+pub fn held(kept: &std::sync::Mutex<Option<(Option<String>, u64, reqwest::Client)>>, token: Option<String>, make: impl FnOnce(Option<String>) -> reqwest::Client) -> reqwest::Client {
     let mut kept = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((_, c)) = kept.as_ref().filter(|(t, _)| *t == token) {
+    let shown = crate::tls::changes();
+    if let Some((_, _, c)) = kept.as_ref().filter(|(t, s, _)| *t == token && *s == shown) {
         return c.clone();
     }
     let made = make(token.clone());
-    *kept = Some((token, made.clone()));
+    *kept = Some((token, shown, made.clone()));
     made
 }
 

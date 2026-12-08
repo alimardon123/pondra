@@ -1959,7 +1959,7 @@ pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal)
     let mut puts = vec![];
     for (t, meta) in [(name.to_string(), Some(d.meta)), (crate::sys::deleted(name), d.deleted)] {
         if let Some(mut meta) = meta {
-            meta.tiered = at;
+            meta.takes_name(at); // (the log under its name since it was dropped is another table's)
             puts.push((table_key(&t), json(&meta)));
         }
     }
@@ -1995,7 +1995,7 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
         m.shares.sort();
         m.shares.dedup();
         m.folder = free_folder(lake, &target).await?;
-        m.tiered = at;
+        m.takes_name(at); // (its log under the name starts now: t's `made` is before it)
         m.publish.clear();
         m.garbage.clear(); // (the source's to delete, not ours)
         m.garbage_deletes.clear();
@@ -2213,9 +2213,9 @@ pub(crate) async fn renamed_alone(lake: &Lake, name: &str) -> Result<()> {
 /// Tables' renames (`from`, `to`) as one commit's puts and deletes, at once (`rename`) and at a transaction's COMMIT
 /// (`txn::write_changes`): each one's entries (`move_entry`), and each share changed once, for them and for the tables the
 /// commit drops (`dropped`); a share hands a renamed table out under the name it had. Their rows are in files and their
-/// appends held (`still`) first. Each moved entry takes the log's end now as its `tiered` mark, as a clone's does: a table
-/// reads its log rows after its mark, by name, and the log before the end may hold rows another table wrote under its new
-/// name, already in that one's files (the name's owner before a swap by three renames, `a → t, b → a, t → b`, or a dropped
+/// appends held (`still`) first. Each moved entry takes its name at the log's end now (`TableMeta::takes_name`), as a clone's does:
+/// it reads its log rows after that, by name, and so do the log's readers, as the log before the end may hold rows another
+/// table wrote under its new name, already in that one's files (the name's owner before a swap by three renames, `a → t, b → a, t → b`, or a dropped
 /// table's). The links of each renamed table's children follow it too (`follow`), and the plain views and grants that name
 /// a renamed table follow it (`carried_readers`, `tables_renamed`) unless its name is `staying`; the labels of the views
 /// carried come back too.
@@ -2224,7 +2224,7 @@ pub(crate) async fn moved(lake: &Lake, renames: &[(&str, &str)], dropped: &[&str
     let at = lake.visible();
     for (from, to) in renames {
         let (p, g) = move_entry(lake, from, to, |m| {
-            m.tiered = m.tiered.max(at);
+            m.takes_name(at);
             follow(m, renames);
         })
         .await?;

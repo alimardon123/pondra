@@ -10,14 +10,16 @@ same way every round, so a drop is seen before a release rather than after.
 - **postgres**: key lookups, single-row inserts and TPC-H Q1 and Q6 against Postgres
   (`bench/vs_postgres.py`), on a Postgres this starts for the run.
 - **nexmark**: Nexmark's 20 queries as views over 2M events, all at once, answers checked against
-  DuckDB's (`bench/nexmark.py`; five queries over 2M bids before round 34, so `all_s` is new).
+  DuckDB's (`bench/nexmark.py`; five queries over 2M bids before round 34, so `all_s` is new), then
+  each alone on a node of its own (`alone_s`, B3: a query that got slower is seen even when the
+  total hides it).
 - **pgbench**: pgbench's own TPC-B script through the Postgres port, 1 and 4 clients, retried on
   40001; the balances must agree (`bench/pgbench.py`).
 
 Each run appends a row to `logs/gates/README.md` and its numbers to `logs/gates/history.jsonl`,
 with the details beside them, and compares itself with the latest measurement of each gate: fewer
-sqllogictest records passed, an answer that stopped matching, or a total more than 15% slower is a
-**drop**, and the command exits 1, unless `--explained` says why it is expected (an order SQL
+sqllogictest records passed, an answer that stopped matching, or a total (or a Nexmark query alone)
+more than 15% slower is a **drop**, and the command exits 1, unless `--explained` says why it is expected (an order SQL
 leaves open, a difference on purpose): then it is recorded with its reason.
 
 `--prepare` fetches what's missing: DataFusion's test files at the version Pondra builds on
@@ -105,11 +107,11 @@ def postgres(a, day):
 
 
 def nexmark(a, day):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "bench", "nexmark.py"), "--events", "2000000", "--engines", "pondra"], capture_output=True, text=True, timeout=3600,
-                       env={**os.environ, "PONDRA_BIN": a.bin})
+    r = subprocess.run([sys.executable, os.path.join(HERE, "bench", "nexmark.py"), "--events", "2000000", "--engines", "pondra", "--alone"], capture_output=True, text=True,
+                       timeout=7200, env={**os.environ, "PONDRA_BIN": a.bin})
     open(os.path.join(LOGS, f"{day}-nexmark.txt"), "w").write(r.stdout + r.stderr)
     got = json.loads(r.stdout.strip().splitlines()[-1])
-    return {"all_s": got["secs"], "events_per_s": got["events_per_s"], "answers": not got["wrong"] and not got["refused"]}
+    return {"all_s": got["secs"], "events_per_s": got["events_per_s"], "answers": not got["wrong"] and not got["refused"], "alone_s": got.get("alone_s", {})}
 
 
 def pgbench(a, day):
@@ -147,6 +149,10 @@ def drops(now, before):
     n, b = g(now, "nexmark", "all_s"), g(before, "nexmark", "all_s")
     if n and b and n > b * 1.15:
         out.append(f"Nexmark: {n} s, {b} s before")
+    alone, was = g(now, "nexmark", "alone_s") or {}, g(before, "nexmark", "alone_s") or {}
+    for q in sorted(alone.keys() & was.keys()):  # (and a quarter second, so a tenth of a second's jitter on a short one isn't a drop)
+        if alone[q] > was[q] * 1.15 and alone[q] - was[q] > 0.25:
+            out.append(f"Nexmark {q} alone: {alone[q]} s, {was[q]} s before")
     return out
 
 
@@ -159,6 +165,8 @@ def row(day, binary, r, note):
     files = cell(t, f"{t.get('files_s')} s")
     duck = cell(t, f"{t.get('duckdb_own_s')} s / {t.get('duckdb_files_s')} s")
     extra = [f"Nexmark's 20 queries over 2M events {n['all_s']} s, answers {'right' if n['answers'] else 'WRONG'}"] if n.get("all_s") else []
+    if n.get("alone_s"):
+        extra.append(f"each alone {sum(n['alone_s'].values()):.1f} s in all (`{day}-nexmark.txt`)")
     pb = r.get("pgbench", {})
     if pb.get("runs"):
         extra.append("pgbench " + ", ".join(f"{x['clients']}c {x['tps']:.0f} tps" for x in pb["runs"]) + f", balances {'right' if pb['balances_right'] else 'WRONG'}")

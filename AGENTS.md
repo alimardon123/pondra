@@ -88,7 +88,7 @@ src/      82,000 lines of Rust in 131 files, one per concern (see the table in R
           tabs.js (the tabs' and the panes' menus), live.js (live queries), share.js (sharing a
           table with another company)), xlsx.rs (a download as an Excel workbook); round 32 fresh.rs (a view's plan kept from one write to
           the next); round 33 format.rs (the lake's format, ADR-039), drain.rs (stopping without
-          dropping work), service.rs (`pondra service`: systemd, launchd, a Windows service;
+          dropping work), service.rs (`pondra server`: systemd, launchd, a Windows service;
           ADR-041), past.rs (a table's past: `AT (…)`, `RESTORE`, ADR-043; a view's, a subquery's and a CTE's, their tables' at one moment: invariant 482), attach_at.rs (a database as it was at a moment, `ATTACH shop AS nov1 AT (…)`: invariant 483), past_names.rs (its syntax, in every build) and history.rs (every
           statement a row of `pondra.history`, slow ones with plans and traces, ADR-048; requests.rs its bucket requests,
           invariant 484); round 34
@@ -186,7 +186,7 @@ tools/    harness.py, cluster.py (tests), open_check.py (Delta + Iceberg readers
           the packages, the notebook; old Linux in docker), bench/repeat.py (one query many times),
           cloud/gcp.sh, cloud/tpch_parts.sh, cloud/spark.sh and cloud/scale.py (VMs on Google Cloud,
           SF100 in parts, Spark beside, 1/3/6 nodes into scale.json), deploy_check.py (the image,
-          compose, the chart on kind, pondra service), ci_artifact.sh (a platform's packages from a
+          compose, the chart on kind, pondra server), ci_artifact.sh (a platform's packages from a
           commit's build run), distribute.py (Homebrew's formula, Scoop's and winget's manifests from
           a release), sign.py (macOS and Windows signing once the certificates are set),
           upgrade_check.py (every release's lake opens, formats, the drain, rolling upgrades),

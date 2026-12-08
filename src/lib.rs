@@ -257,6 +257,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod frugal;
 #[cfg(feature = "lake")] mod describe;
 #[cfg(feature = "lake")] mod find;
+#[cfg(feature = "lake")] mod envs;
 #[cfg(feature = "lake")] mod git;
 #[cfg(feature = "lake")] mod hot;
 #[cfg(feature = "lake")] mod index;

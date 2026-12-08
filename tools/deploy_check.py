@@ -15,7 +15,7 @@
 - **helm**: the chart on Kubernetes (kind in CI): three nodes and a reader on a bucket, guarded by
   the chart's own tokens; the leader's pod deleted, a rolling restart and an upgrade lose nothing
   and keep the keys; the chart with nothing set is one node that keeps its lake.
-- **service**: `pondra service` (systemd, launchd, Windows's service manager), as root: installed,
+- **service**: `pondra server` (systemd, launchd, Windows's service manager), as root: installed,
   it serves with the variables it was installed with; killed, it's started again; installed again,
   it moves to its new options; uninstalled, it's gone.
 
@@ -402,7 +402,7 @@ def python(a):
 
 
 def service(a):
-    """`pondra service` on this machine, as root (sudo; an Administrator on Windows): installed, it
+    """`pondra server` on this machine, as root (sudo; an Administrator on Windows): installed, it
     serves and keeps its rows; killed, its manager starts it again; installed again (stopped and
     started with new options), it serves on its new port; uninstalled, it's gone."""
     win, name, token = os.name == "nt", f"pondra-check-{os.getpid()}", "check-token"
@@ -410,25 +410,25 @@ def service(a):
     os.makedirs(os.path.dirname(lake), exist_ok=True)
     sudo = [*root(), "--preserve-env=PONDRA_ADMIN_TOKEN"] if root() else []
     env = {"PONDRA_ADMIN_TOKEN": token}
-    pondra = lambda *args, **kw: run(*sudo, os.path.abspath(a.bin), "service", *args, env=env, **kw)
+    pondra = lambda *args, **kw: run(*sudo, os.path.abspath(a.bin), "server", *args, env=env, **kw)
     first, second = free_port(), free_port()
     try:
         said = pondra("install", "--name", name, "--lake", lake, "--addr", f"127.0.0.1:{first}")
         info["installed"] = said
-        if not check("pondra service install: it serves", until(lambda: stats(first), 60), said + pondra("status", "--name", name, check=False)):
+        if not check("pondra server install: it serves", until(lambda: stats(first), 60), said + pondra("status", "--name", name, check=False)):
             return
         sql(first, "CREATE TABLE t (id BIGINT)", token=token)
         sql(first, "INSERT INTO t SELECT x FROM generate_series(1, 1000) AS g(x)", token=token)
         check("…with the variables it was installed with (a token)", count(first, token=token) == 1000 and count(first) is None)
         status = pondra("status", "--name", name)
         info["status"] = status
-        check("pondra service status: running, and the node leads", any(w in status for w in ("running", "Running")) and "leader of term" in status, status)
+        check("pondra server status: running, and the node leads", any(w in status for w in ("running", "Running")) and "leader of term" in status, status)
         killed = kill_node(name, first)
         check("killed, its manager starts it again, with its rows", killed and until(lambda: count(first, token=token) == 1000, 90), killed)
         pondra("install", "--name", name, "--lake", lake, "--addr", f"127.0.0.1:{second}")
         check("installed again with other options: stopped, started on its new port, with its rows", until(lambda: count(second, token=token) == 1000, 60) and not stats(first))
         pondra("uninstall", "--name", name)
-        check("pondra service uninstall: stopped and gone", until(lambda: not stats(second), 30) and "no service" in pondra("status", "--name", name, check=False, both=True))
+        check("pondra server uninstall: stopped and gone", until(lambda: not stats(second), 30) and "no service" in pondra("status", "--name", name, check=False, both=True))
     finally:
         pondra("uninstall", "--name", name, check=False)
 
@@ -460,7 +460,7 @@ if __name__ == "__main__":
     ap.add_argument("parts", nargs="*", help=f"any of {', '.join(PARTS)} (default: image compose)")
     ap.add_argument("--image", default="pondra:dev", help="the image to try")
     ap.add_argument("--python-image", default="pondra:dev-python", help="the image with Python (python)")
-    ap.add_argument("--bin", default=os.path.join(ROOT, "target", "release", "pondra"), help="the binary `pondra service` installs (service)")
+    ap.add_argument("--bin", default=os.path.join(ROOT, "target", "release", "pondra"), help="the binary `pondra server` installs (service)")
     ap.add_argument("--work", default=os.path.join(ROOT, "target", "deploy-check"), help="where service's lake goes (its user must be able to write there)")
     a = ap.parse_args()
     if unknown := set(a.parts) - set(PARTS):

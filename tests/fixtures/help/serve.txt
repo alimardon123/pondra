@@ -2,7 +2,7 @@ Serve a lake, or a folder of lakes as databases: `pondra serve lake`, `pondra se
 
 A lake: nodes started on the same lake form a cluster; the first leads (ingest, tiering, commits), the rest follow (SQL, task shards, writes forwarded to the leader) and take over if the leader dies. `--reader`: SQL only, never leads.
 
-A folder whose subfolders hold lakes: each is a database by its folder's name. Postgres clients pick one by name (`psql -d sales`), HTTP clients by `/db/sales/…`, and the console at `/` lists them. Each runs as a node of its own, started when first used and stopped when idle (PONDRA_DATABASE_IDLE_SECS, 600); `CREATE DATABASE` makes another.
+A folder whose subfolders hold lakes: each is a database by its folder's name. Postgres clients pick one by name (`psql -d sales`), HTTP clients by `/db/sales/…`, Kafka clients by their sign-in name (`sales/ann`) or OAUTHBEARER's `database=` extension, and the console at `/` lists them. Each runs as a node of its own, started when first used and stopped when idle (PONDRA_DATABASE_IDLE_SECS, 600); `CREATE DATABASE` makes another.
 
 Usage: pondra serve [OPTIONS] [PATH]
 
