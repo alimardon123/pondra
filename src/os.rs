@@ -89,8 +89,8 @@ fn page_size() -> usize {
 
 /// How this process's nodes reach the network (`net::Net`): each policy's client as `net::Clients` makes it, and the
 /// lake's nodes' through the lake's TLS, with this process's token (`node_state::process_token`) and who calls, kept in
-/// `cluster` (made again when the token or the certificate shown changes). A node's own calls take its own token, its lake's key when the process has
-/// none (`cluster::http(node)`, `NodeState::token`).
+/// `dial` (made again when the token or the certificate shown changes). A node's own calls take its own token, its lake's key when the process has
+/// none (`dial::http(node)`, `NodeState::token`).
 #[derive(Default)]
 pub struct Net {
     clients: crate::net::Clients,
@@ -100,7 +100,7 @@ pub struct Net {
 impl crate::net::Net for Net {
     fn client(&self, policy: crate::net::Policy) -> reqwest::Client {
         match policy {
-            crate::net::Policy::Cluster => crate::cluster::held(&self.cluster, crate::node_state::process_token(), |t| crate::cluster::for_nodes(self, t, crate::node_state::BUILD)),
+            crate::net::Policy::Cluster => crate::dial::held(&self.cluster, crate::node_state::process_token(), |t| crate::dial::for_nodes(self, t, crate::node_state::BUILD)),
             other => crate::net::Net::client(&self.clients, other),
         }
     }

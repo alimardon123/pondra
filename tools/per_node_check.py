@@ -36,7 +36,7 @@ trait, or a call of `visit_expressions`, `visit_expressions_mut`, `visit_relatio
 
 And every call between members goes through the calling node's dial (`dial::call`, `NodeState::dial`), so the sim's
 members reach each other in its process and none of their calls goes around it (redesign step 3, piece 3c): the nodes'
-HTTP client (`cluster::http`) is sent with in one place, `cluster::send_call` (the `Http` dial), and named nowhere else.
+HTTP client (`dial::http`) is sent with in one place, `dial::send_call` (the `Http` dial), and named nowhere else.
 
 Only the standard library; it reads the source, not a build.
 """
@@ -102,6 +102,7 @@ PROCESS = {
     "cipher.rs:INSTALLED": "the process's AES, installed once at its first node's start as its machine is: the platform's code, holding no state",
     "machine.rs:HOSTED": "what the process is: a library's, from its first open (ADR-061 §5)",
     "machine.rs:INSTALLED": "the process's machine, installed once by its host as its allocator is chosen once; a node holds it (`NodeState::machine`)",
+    "machine.rs:NONE": "the allocator of a process whose host registered none: a constant, no counts at all",
     "net.rs:INSTALLED": "the process's clients by policy, installed once by its host as its machine is; a node holds them (`NodeState::net`)",
     "net.rs:UNINSTALLED": "the clients of a process whose host installed none (`net::process`): only their keep-alive sockets",
     "scratch.rs:INSTALLED": "the process's spill space, installed once by its host as its machine is; a node holds it (`NodeState::scratch`)",
@@ -147,7 +148,8 @@ PROCESS = {
     "panics.rs:RUNNING": "the requests running in this process: its one memory watch stops the one that grew the process's memory, whatever its node (`oom.rs`), and a long one sends the ones after it to the process's queries' runtime",
     "vend.rs:MADE": "each bucket's URL signer, made from the process's environment's credentials (as `from_env` reads them): the same for any lake here",
     "memory_lake.rs:PROCESS": "the spill disk is the machine's: every lake in memory in this process counts its bytes on disk in one count (a lake that goes gives its bytes back in its drop)",
-    "oom.rs:POINTERS": "a thread's own allocation counters (jemalloc's), found once a thread: they belong to the thread, not to a node",
+    "jemalloc.rs:POINTERS": "a thread's own allocation counters (jemalloc's), found once a thread: they belong to the thread, not to a node",
+    "oom.rs:NET": "the process's allocator's thread counter (`machine::Allocator`), looked up once: the allocator is the process's, chosen once",
     "oom.rs:TRACER": "DataFusion's one join-set tracer for the process, set once: it reads the task-local of whichever request spawns",
     "sso.rs:KEYS": "each identity provider's published keys, by its issuer's url: public, and the same for any node here",
     "sso.rs:FETCHING": "one fetch at a time of an issuer's keys, by its url: the same for any node here",
@@ -421,11 +423,11 @@ def walks():
     return bad
 
 
-DIALED = re.compile(r"(?<!fn )(?<![\w:])http\((?:&|node\b)|\bcluster::http\(")
+DIALED = re.compile(r"(?<!fn )(?<![\w:])http\((?:&|node\b)|\bdial::http\(")
 
 
 def dialed():
-    """A call between members around the node's dial: the nodes' HTTP client used outside `cluster::send_call`."""
+    """A call between members around the node's dial: the nodes' HTTP client used outside `dial::send_call`."""
     bad = []
     for base, _, files in os.walk(SRC):
         for f in sorted(files):
@@ -434,8 +436,8 @@ def dialed():
             path = os.path.join(base, f)
             rel = os.path.relpath(path, SRC).replace(os.sep, "/")
             text = tests_cut(open(path, encoding="utf-8").read())
-            # (cluster.rs's own `send_call`, the `Http` dial, is the one place that sends with it)
-            allowed = range(*span(text, "async fn send_call(")) if rel == "cluster.rs" else range(0)
+            # (dial.rs's own `send_call`, the `Http` dial, is the one place that sends with it)
+            allowed = range(*span(text, "async fn send_call(")) if rel == "dial.rs" else range(0)
             for n, line in enumerate(text.split("\n"), 1):
                 if DIALED.search(line.split("//", 1)[0]) and n not in allowed:
                     bad.append(f"src/{rel}:{n}: a call between members goes through the node's dial (crate::dial::call), not the nodes' HTTP client: the sim's members reach each other only by their dial")

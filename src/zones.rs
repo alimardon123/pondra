@@ -81,6 +81,45 @@ fn zone_text(z: &str) -> Result<Zone> {
     z.parse::<Tz>().map(Zone::Named).map_err(|_| not_recognized(z))
 }
 
+/// A zone a session sets (`SET TIME ZONE`, `SET timezone`) as Postgres's SET reads it, in the text the session keeps
+/// (Arrow's): a number of hours (`5`, `-3.5`) is east of Greenwich (`+05:00`, `-03:30`); an offset written with a sign or
+/// after UTC or GMT is refused as AT TIME ZONE refuses one (Postgres reads `+05:00` west, POSIX's sign), but in Spark SQL
+/// (`spark`), whose `+05:00` is east as Arrow reads it. DEFAULT and LOCAL are UTC, the default, and a name is its own in
+/// any case (`america/new_york`). Anything else is refused in Postgres's words at the SET (12-08 audit L8), not at the
+/// next query.
+#[cfg(feature = "lake")]
+pub fn setting(z: &str, spark: bool) -> anyhow::Result<String> {
+    let t = z.trim();
+    if t.eq_ignore_ascii_case("default") || t.eq_ignore_ascii_case("local") {
+        return Ok("UTC".into());
+    }
+    let invalid = || crate::codes::coded("22023", format!("invalid value for parameter \"TimeZone\": \"{t}\""));
+    if let Some(hours) = t.parse::<f64>().ok().filter(|h| h.is_finite() && !spark) {
+        let secs = (hours * 3600.0).round() as i64;
+        if secs % 60 != 0 || secs.abs() >= 86_400 {
+            return Err(invalid());
+        }
+        let m = secs.abs() / 60;
+        return Ok(format!("{}{:02}:{:02}", if secs < 0 { '-' } else { '+' }, m / 60, m % 60));
+    }
+    match written_offset(t) {
+        Some(true) => return Ok("+00:00".into()),
+        Some(false) if !spark => {
+            let why = format!("a time zone written as an offset ('{t}') reads as west of Greenwich in Postgres (POSIX's sign) and east in ISO 8601's: name the zone ('Asia/Karachi'), or give its hours east (SET TIME ZONE 5)");
+            return Err(crate::codes::coded("22023", why));
+        }
+        _ => {}
+    }
+    if is_utc(Some(t)) {
+        return Ok(t.to_string());
+    }
+    if let Some(name) = chrono_tz::TZ_VARIANTS.iter().map(|z| z.name()).find(|n| n.eq_ignore_ascii_case(t)) {
+        return Ok(name.to_string());
+    }
+    // (Spark's offset, as Arrow reads it)
+    t.parse::<Tz>().map(|_| t.to_string()).map_err(|_| invalid())
+}
+
 /// An INTERVAL zone (its months, days and nanoseconds): a fixed offset of hours and minutes, east positive.
 fn interval_zone(parts: (i32, i32, i64)) -> Result<Zone> {
     match parts {
@@ -112,8 +151,9 @@ fn instant_of(us: i64, zone: Zone) -> Result<i64> {
                 LocalResult::Single(t) => t.offset().fix(),
                 LocalResult::Ambiguous(_, late) => late.offset().fix(),
                 LocalResult::None => {
-                    let before = naive.checked_sub_signed(TimeDelta::hours(3)).ok_or_else(out_of_range)?;
-                    tz.from_local_datetime(&before).earliest().ok_or_else(out_of_range)?.offset().fix()
+                    // (the offset two days before, as UTC reads it: past any gap a zone has had, Samoa's whole day in 2011 too)
+                    let before = naive.checked_sub_signed(TimeDelta::days(2)).ok_or_else(out_of_range)?;
+                    tz.offset_from_utc_datetime(&before).fix()
                 }
             }
         }
@@ -348,5 +388,25 @@ mod tests {
         assert!(zone_text("UTC+5").is_err() && zone_text("-3").is_err());
         assert!(matches!(zone_text("+00:00"), Ok(Zone::Fixed(0))) && matches!(zone_text("+00"), Ok(Zone::Fixed(0))));
         assert!(interval_zone((1, 0, 0)).err().unwrap().to_string().contains("holds hours and minutes only"));
+    }
+
+    #[test]
+    fn a_spring_gap_longer_than_hours_reads_with_the_offset_before() {
+        // (12-08 audit L8: Samoa skipped 2011-12-30; psql 16 reads its noon with -10, 2011-12-31 12:00:00+14; was 22008)
+        assert_eq!(instant("2011-12-30 12:00:00", "Pacific/Apia"), "2011-12-30 22:00:00");
+    }
+
+    #[cfg(feature = "lake")]
+    #[test]
+    fn a_zone_set_reads_as_postgres_set_reads_it() {
+        // (12-08 audit L8, psql 16: SET TIME ZONE 5 is +05, '-3.5' -03:30, '+05:00' and 'UTC+5' are -05 (POSIX's sign);
+        // a name in any case; LOCAL the default; a zone no name or number reads was taken and failed at the next query)
+        let set = |z: &str| setting(z, false).map_err(|e| format!("{} {e}", crate::codes::of(&e)));
+        assert_eq!((set("5"), set("-3.5"), set("+05"), set("0")), (Ok("+05:00".into()), Ok("-03:30".into()), Ok("+05:00".into()), Ok("+00:00".into())));
+        assert_eq!((set("utc"), set("america/new_york"), set("LOCAL"), set("UTC+0")), (Ok("UTC".into()), Ok("America/New_York".into()), Ok("UTC".into()), Ok("+00:00".into())));
+        assert!(set("+05:00").unwrap_err().starts_with("22023 a time zone written as an offset ('+05:00')"));
+        assert!(set("GMT-2").is_err() && set("5.51").is_err() && set("30").is_err());
+        assert_eq!(set("Mars/Base"), Err("22023 invalid value for parameter \"TimeZone\": \"Mars/Base\"".into()));
+        assert_eq!(setting("+05:00", true).ok(), Some("+05:00".into()), "Spark SQL's offset is east, as Arrow reads it");
     }
 }

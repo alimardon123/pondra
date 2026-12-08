@@ -662,7 +662,7 @@ impl App {
         }
         let tasks = async {
             // (a failing turn backs off as a node's view runs do, 1 s doubling to 30 s, and its error is logged once)
-            let mut failed = crate::views::Failures::default();
+            let mut failed = crate::jobs::Failures::default();
             loop {
                 failed.note("keeping views", self.keep_views().await.err().map(|e| format!("{e:#}")));
                 tokio::time::sleep(failed.backoff().max(std::time::Duration::from_millis(20))).await;

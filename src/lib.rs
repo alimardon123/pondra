@@ -70,6 +70,7 @@ mod kept;
 mod refusals;
 pub mod extension;
 pub mod ext_names;
+mod ext_spec;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its entries are the lake's extensions')
 mod table_formats;
 mod column_types;
@@ -216,6 +217,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod rerun;
 #[cfg(feature = "lake")] mod view_when;
 #[cfg(feature = "lake")] mod top;
+#[cfg(feature = "lake")] mod rules_of_change; // (how each kind of plan node takes a change, and a view's way from its plan: step 11, G1)
 #[cfg(feature = "lake")] mod versions; // (each key's versions from commits, or its first row: SCD types 2 and 0, M10b)
 #[cfg(feature = "lake")] mod replica;
 #[cfg(feature = "lake")] mod records; // (the catalog's record scheme: every prefix, and whose it is)
@@ -305,6 +307,7 @@ mod table_record;
 #[cfg(feature = "doors")] mod origins;
 #[cfg(feature = "lake")] mod metrics;
 #[cfg(feature = "lake")] mod pace; // (R1: one pacer for background work)
+#[cfg(feature = "lake")] mod jobs; // (J1: one turn and one backoff for background jobs)
 #[cfg(feature = "lake")] mod requests; // (the bucket requests a statement makes: `store::Counted` counts them)
 #[cfg(feature = "lake")] mod node_metrics;
 #[cfg(feature = "lake")] mod each_node; // (a list read now, `pondra.metrics`: every member's rows, rst1204/N1)
@@ -403,6 +406,7 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &settings::SETTINGS,
         &kept::KEPT,
         &dialect_stmts::DIALECT_STMTS,
+        &xlsx::XLSX,
         #[cfg(feature = "lake")]
         &objects::CATALOG,
         #[cfg(feature = "lake")]

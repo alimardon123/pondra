@@ -222,10 +222,7 @@ pub fn operator() -> bool { current().is_some_and(|p| p.operator) }
 /// Does node `node` take tokens? (Then nothing it serves is open, attached lakes included.)
 pub fn tokens_on(node: &crate::node_state::NodeState) -> bool { node.tokens.load(std::sync::atomic::Ordering::Relaxed) }
 
-/// The header that carries, with a change a node sends its leader, the user it is for: the leader
-/// runs it as that user, so its subqueries read with the user's grants, as where it came in. Only the
-/// cluster's own calls may say it (the nodes' key or the admin token, to `/cluster/*`), and it only narrows what they may do.
-pub const AS_USER: &str = "x-pondra-as";
+pub use crate::calls::AS_USER;
 
 /// The user the request being served is for, when its work goes on elsewhere (None: not a user's).
 pub fn as_user() -> Option<String> { current().filter(|p| !p.scope.whole()).map(|p| p.name) }
@@ -329,7 +326,7 @@ pub fn slug(p: &Principal) -> Option<String> { (!p.operator && !p.name.is_empty(
 /// An object a joined page may make in the lake (through its node's `/store`, once: `served::lake_files_only`): a file of its
 /// own staged rows, `stage/<slug>/<job>/<n>.parquet`, where `<slug>` is the caller's own (`slug`: another's is refused, and a
 /// caller with none stages nothing), `<job>` is `[A-Za-z0-9-]{1,64}` and `<n>` is at most six digits. The node's INSERT reads
-/// those files and then deletes them (`server::insert`).
+/// those files and then deletes them (`writer::insert_staged`).
 pub fn page_creates(key: &str) -> bool {
     let Some(me) = current().and_then(|p| slug(&p)) else { return false };
     let mut parts = key.split('/');
@@ -540,6 +537,20 @@ pub fn revealed(home: &crate::store::Lake, token: Option<&str>, values: impl Int
     let Some(l) = token.and_then(|t| all.get_mut(t)) else { return false };
     l.secrets.extend(values.into_iter().filter(|v| v.len() >= 4)); // (a port number or `true` isn't worth hiding, and would blank out too much)
     true
+}
+
+/// A secret's values (`CREATE SECRET`: `ext::reveal`, its settings and its `type` and `scope`) for the code of the Python
+/// procedure whose lent `token` asks (`pondra.secret(name)`), as `scope` sees it, and for nothing else: refused (42501)
+/// unless `token` is lent to a procedure while it runs. From then on its values are kept out of what that procedure says
+/// (`revealed`). HTTP's `GET /secrets/{name}`.
+#[cfg(feature = "doors")]
+pub async fn lent_secret(home: &crate::store::Lake, token: Option<&str>, name: &str, scope: &Scope) -> Result<std::collections::BTreeMap<String, String>> {
+    if lent(home, token).is_none() {
+        return Err(crate::codes::coded("42501", "only a procedure's code reads a secret: pondra.secret(name), in a Python procedure"));
+    }
+    let values = crate::ext::reveal(home, &name.to_lowercase(), scope).await?;
+    revealed(home, token, values.iter().filter(|(k, _)| *k != "type" && *k != "scope").map(|(_, v)| v.clone()));
+    Ok(values)
 }
 
 impl Lease {

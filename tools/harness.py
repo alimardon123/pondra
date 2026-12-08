@@ -22060,17 +22060,18 @@ def objects():
         first == [{"n": 10}] and again == [{"n": 10, "s": 90}] and detached == [{"n": 11, "s": 1090}]
     # A session's settings and prepared statements; a script's own session
     s = f"objects-{uuid.uuid4().hex[:8]}"
-    http("SET TIME ZONE '+08:00'", s)
+    http("SET TIME ZONE 8", s)  # (hours east, as Postgres's SET reads a number; its '+08:00' is POSIX's, west, and refused here)
     zoned = http("SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t", s)[2]
     other = q("SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t")
     shown = http("SHOW datafusion.execution.time_zone", s)[2]
     http("RESET ALL", s)
     http("PREPARE big (BIGINT) AS SELECT id FROM orders WHERE amount > $1 ORDER BY id", s)
     executed = http("EXECUTE big (25)", s)[2]
-    script = q("SET TIME ZONE '+02:00'; SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t")
+    script = q("SET TIME ZONE 2; SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t")
     checks["SET, SHOW, RESET, PREPARE, EXECUTE: the session's; a script is a session of its own; an unknown dotted setting is 42704"] = zoned == [{"t": "2026-10-01T08:00:00+08:00"}] \
         and other == [{"t": "2026-10-01T00:00:00Z"}] and shown == [{"name": "datafusion.execution.time_zone", "value": "+08:00"}] \
-        and executed == [{"id": 3}, {"id": 4}] and script == [{"t": "2026-10-01T02:00:00+02:00"}] and http("SET aa.bb = 1", s)[1] == "42704"
+        and executed == [{"id": 3}, {"id": 4}] and script == [{"t": "2026-10-01T02:00:00+02:00"}] and http("SET aa.bb = 1", s)[1] == "42704" \
+        and http("SET TIME ZONE '+08:00'", s)[1] == "22023"
     spark = q("SELECT format_string('%s x %d', 'tea', 3) AS f, pmod(-7, 3) AS m, arrow_typeof(floor(CAST(1.5 AS DOUBLE))) AS fl")
     http("SET datafusion.sql_parser.dialect = 'spark'", s)
     floor_spark = http("SELECT arrow_typeof(floor(CAST(1.5 AS DOUBLE))) AS t, arrow_typeof(floor(1.5)) AS d", s)[2]  # (Spark's: a DOUBLE's floor a BIGINT, a DECIMAL's a DECIMAL of scale 0)
@@ -24466,6 +24467,14 @@ def extensions():
         checks["an extension's statement asks read-only queries as its caller, on any node: a user's sees the rows its grant leaves, and a write is refused"] = \
             peeked(0) == [{"n": 200_000}] and peeked(2) == [{"n": 200_000}] and peeked(0, peeker) == [{"n": 3}] \
             and "38000" in wrote and "a statement's query reads" in wrote and q("SELECT count(*) AS n FROM notes") == [{"n": 200_000}]
+        # (audit 12-08 L1: its queries run in its caller's session, whose temporary tables they see; one that would change
+        # that session, a setting, is refused as a write is)
+        mine = {**signed, "x-pondra-session": "peek-own"}
+        q("CREATE TEMP TABLE peek_mine AS SELECT 7 AS n", headers=mine)
+        seen = pyarrow.ipc.open_stream(bytes.fromhex(q("PEEK WIDGETS SELECT n FROM peek_mine", headers=mine)[0]["ipc"])).read_all().to_pylist()
+        setting = refused("PEEK WIDGETS SET search_path = nowhere", headers=mine)
+        checks["an extension's statement asks its queries in its caller's session (its temporary table), and refuses one that sets something there (audit 12-08 L1)"] = \
+            seen == [{"n": 7}] and "38000" in setting and "a statement's query reads" in setting
         e = refused("UNINSTALL widgets")
         checks["UNINSTALL is refused while its kinds have objects, naming them (2BP01)"] = "2BP01" in e and "widget w1" in e
         q("DROP WIDGET w1", 2)
