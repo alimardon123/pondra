@@ -675,9 +675,9 @@ impl App {
     }
 }
 
-/// The core's job kinds, the node's background jobs (`jobs::Kinds`, added by the engine: `app::KINDS`, and the
-/// extensions'): streaming tasks on every node that writes, and the leader's views: filled from the rows already there,
-/// stream joins, kept by key, the tasks' ticks, and windows emitted once. A wake starts the due ones in this order.
+/// The core's job kinds (`jobs::Kinds`, added by the engine; an extension adds its own, as kafka's feeds): streaming tasks
+/// on every node that writes, and the leader's: views filled from the rows already there, stream joins, views kept by
+/// key, the tasks' ticks, and windows emitted once. A wake starts the due ones in this order.
 pub(crate) static KINDS: &[crate::jobs::Kind] = &[
     crate::jobs::Kind { name: "streaming tasks", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", extension: "engine",
         run: |a| Box::pin(async move { crate::tasks::run_all(&a.lake, &*a.members, a.log()?).await }) },

@@ -175,7 +175,7 @@ pub struct Kept {
 
 impl crate::lake_state::LakeState for Kept {
     const NAME: &'static str = "runs";
-    const ABOUT: &'static str = "its run log's writer, and its tasks as of the catalog's version they were read at, and each task's tick running on this leader";
+    const ABOUT: &'static str = "its run log's writer, its tasks as of the catalog's version they were read at, and each task's tick running on this leader";
     fn make() -> Self {
         Kept::default()
     }
@@ -842,7 +842,7 @@ pub(crate) async fn tasks(lake: &Lake) -> Result<Arc<Vec<(String, Task)>>> {
 }
 
 /// The job kind of the tasks' ticks (`app::KINDS`): on the leader, one look runs each task's tick that is due and not
-/// running here (`ticks`). Woken by a commit, an `EXECUTE TASK` (`jobs::ask`), or 500 ms, and by a tick's end (`Ran`).
+/// running here (`ticks`). Woken every 500 ms, by an `EXECUTE TASK` and by a tick's end (`jobs::ask`, `Ran`).
 pub(crate) const TICKS: &str = "task ticks";
 
 /// Leader: one look at the tasks: each one whose tick is due, and none running here, is run aside as its own job, for as

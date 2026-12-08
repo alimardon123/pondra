@@ -624,7 +624,7 @@ pub fn keep(app: &crate::app::App, s: &Start) {
         }
     }
     if lives {
-        crate::jobs::start(app, leader && app.log.is_some(), reader, Duration::from_millis(s.task_ms)); // (the node's background jobs (`app::KINDS`, and the extensions'))
+        crate::jobs::start(app, leader && app.log.is_some(), reader, Duration::from_millis(s.task_ms)); // (the node's background jobs: `app::KINDS`, and the extensions')
     }
     if lives {
         app.lake.node.serving.send_replace(true); // (the catalog's compactor and garbage collector start now: C5)

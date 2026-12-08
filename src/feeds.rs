@@ -118,7 +118,7 @@ pub(crate) async fn look(app: App) -> Result<()> {
         running.insert((view, p), app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
             if let Err(e) = shard(a, v.clone(), p, &node).await {
                 eprintln!("feed {v}[{p}]: {e:#}");
-                tokio::time::sleep(Duration::from_secs(2)).await; // (then the loop starts it again)
+                tokio::time::sleep(Duration::from_secs(2)).await; // (then the next look starts it again)
             }
         }));
     }
