@@ -15027,9 +15027,10 @@ def _lake_keys():
     as_(A.port, basic, "CREATE TABLE t (x BIGINT)")
     kept = until(lambda: stats(A.port).get("keys"), "sealed", 15)
     z = z_of(lake, k1)
+    # (the key in the clear as its record writes it, quotes and all: a sealed value is base64url, which can hold "pn_" by chance)
     info["made sealed"] = {"keys": kept, "format": stats(A.port).get("format"), "z/": z[:300]}
     checks["a lake made with a master key every node shares has its own keys sealed from its first write (format 3): nothing of them in the clear in its files"] = \
-        kept == "sealed" and stats(A.port).get("format") >= 3 and '"sealed"' in z and "pn_" not in z and not in_files(lake)
+        kept == "sealed" and stats(A.port).get("format") >= 3 and '"sealed"' in z and '"node":"pn_' not in z and not in_files(lake)
     # A follower with the same key opens them and writes through the leader; another key can't open them
     b = Node(lake, A.port + 1, env=k1).start()
     unsigned = as_(A.port + 1, None, "SELECT count(*) AS n FROM t")  # (its mirror may be seeded before the user was flushed: never open for that)
