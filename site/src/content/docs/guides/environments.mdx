@@ -180,7 +180,8 @@ pondra branch -d orders-by-channel       # its database, and its Git branch once
 - **A database is made when a command first needs it.** A branch, and test, start as a clone of prod
   (`[env.dev] clone` or `[env.test] clone` in [pondra.toml](/pondra/guides/projects/#pondratoml) names
   another); prod starts empty on its server. Test is then kept, with whatever QA adds to it; `--fresh`
-  makes a clone again from where it came from.
+  makes a clone again from where it came from. The console's `git_checkout` of a branch makes the
+  branch's database the same way ([Git folders](/pondra/guides/git/#branches)).
 - **A branch is its maker's.** `GRANT CLONE ON DATABASE prod TO developers` is all a developer needs to
   make one, and only its maker or an admin drops it. Its maker is its superuser, a user made here or
   someone [single sign-on](/pondra/guides/single-sign-on/) lets in with `USERS 'any'` (the grant then
