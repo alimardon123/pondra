@@ -944,7 +944,7 @@ struct Pace {
     running: bool,
     started: Option<Instant>,
     took: Duration,
-    failed: crate::views::Failures,
+    failed: crate::jobs::Failures,
     /// When a timed view last ran whatever changed.
     timed: Option<Instant>,
     /// The commit its last run that worked was as of, whether that run came early (its tables still
