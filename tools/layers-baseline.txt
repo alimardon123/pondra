@@ -8,7 +8,6 @@ auth -> crypto  2
 auth -> wasm32  2
 branch -> crypto  2
 branch -> extension  1
-budget -> log  2
 catalogs -> crypto  2
 clock -> wasm32  4
 codes -> wasm32  2
@@ -59,7 +58,6 @@ iceberg -> write_outside  1
 inbox -> backup  1
 inbox -> write  1
 jemalloc -> unsafe  4
-joined -> store  1
 kafka -> sso  1
 kafka -> tls  3
 kafka_client -> crypto  7
@@ -156,26 +154,16 @@ scan -> wasm32  2
 scratch -> unsafe  5
 serve -> pg_casts  1
 serve -> pg_types  2
-served -> auth  7
-served -> memory_lake  1
-served -> store  4
 server -> apply  5
-server -> files
-server -> kept
-server -> lake_files
-server -> origins
 server -> python  9
-server -> served  1
+server -> served
 server -> sso  3
 server -> tls  12
-server -> udf  6
+server -> udf  4
 service -> unsafe  2
 set -> extension  2
 shares -> crypto  1
 shares -> delta  1
-sharing -> audit
-sharing -> ext
-sharing -> read_delta  3
 sharing -> tls  2
 sharing_client -> read_delta  1
 spawns -> wasm32  8
@@ -185,7 +173,6 @@ sso_flow -> tls  1
 statement -> pg_catalog  1
 statement -> python  1
 store -> wasm32  15
-store_wire -> store  1
 terms -> wasm32  1
 types -> pg_casts  1
 udf -> wasm32  4

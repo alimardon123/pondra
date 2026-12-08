@@ -32,17 +32,27 @@ pub(crate) fn said(rows: &[(String, String)]) -> String {
 }
 
 /// Whether CREATE MATERIALIZED VIEW `name` of `sql`, with `options`, would be made: every check it makes, with nothing
-/// made (`tried`). A replace asks it before the view it replaces goes, so a query that can't be kept (a typo too) leaves
-/// that view as it was. A topic's feed is its own reader's (`feeds::create`), and isn't tried.
-pub(crate) async fn plans(lake: &Lake, name: &str, sql: &str, options: &std::collections::BTreeMap<String, String>, scope: &Scope) -> Result<()> {
+/// made (`tried`), and what its outputs say inline (`said`) on the entry it would have (`about::said_fits`). A replace asks
+/// it before the view it replaces goes, so a query that can't be kept (a typo too) leaves that view as it was. A topic's
+/// feed is its own reader's (`feeds::create`), and isn't tried.
+pub(crate) async fn plans(lake: &Lake, name: &str, sql: &str, options: &std::collections::BTreeMap<String, String>, said: &[crate::about::Change], scope: &Scope) -> Result<()> {
     if crate::views::topic(sql).is_some() {
         return Ok(());
     }
     let mut options = options.clone();
-    crate::about::said_apart(&mut options)?;
+    let (facts, _) = crate::about::said_apart(&mut options)?;
     crate::views::followable(sql)?;
     crate::facts::measures_checked(lake, sql).await?;
-    Box::pin(tried(lake, name, sql, crate::views::options(&options)?, scope)).await.map(|_| ())
+    let (scratch, puts) = Box::pin(tried(lake, name, sql, crate::views::options(&options)?, scope)).await?;
+    // (what its outputs say inline, on the entry it would have: refused now, not once the view it replaces is gone, 12-08 audit H3)
+    let key = table_key(&scratch);
+    let Some((_, entry)) = puts.iter().rev().find(|(k, _)| *k == key) else { return Ok(()) };
+    let entry: TableMeta = serde_json::from_slice(entry)?;
+    let expect: Vec<String> = [view_key(&scratch), view_key(&crate::once::open(&scratch))].iter()
+        .find_map(|k| puts.iter().rev().find(|(p, _)| p == k)).and_then(|(_, v)| serde_json::from_slice::<View>(v).ok())
+        .map(|v| v.expect.into_iter().map(|e| e.name).collect()).unwrap_or_default(); // (as `facts::expectation_names` reads them)
+    crate::facts::fits(name, entry.clone(), facts, &expect)?;
+    crate::about::said_fits(lake, name, entry, said).await
 }
 
 /// Makes view `name` of `sql` with `o` as CREATE would (`views::create`), every check it makes, while the catalog keeps
