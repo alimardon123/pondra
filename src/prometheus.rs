@@ -84,7 +84,7 @@ fn table_label(labels: &str) -> Option<&str> {
 }
 
 /// `GET /metrics/tables`: `render`'s table lines for each table, labelled `table` (as `/metrics` gave them before it
-/// gave the lake's totals), and what publishing each table in an open format keeps. One scrape is five lines a table,
+/// gave the lake's totals), and what publishing each table in an open format keeps. One scrape is six lines a table,
 /// so it is an endpoint of its own, scraped by whoever wants each table's numbers. They come from the same map
 /// (`tier::refresh`), except the published state, which reads each published table's record. A reader gets only the
 /// tables it may list (12-01 audit M10).

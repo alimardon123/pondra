@@ -226,6 +226,7 @@ async fn tidy(lake: &Lake, table: &str, nodes: &[String], me: &str, now_anyway: 
         Some(None) => false,
         None => match merge(lake, table, &meta, nodes, me, now_anyway, checking, &older).await? {
             Some(swap) => {
+                crate::metrics::add(&lake.node.metrics.merges_under_lock, 1);
                 swap.apply(&mut meta);
                 true
             }
@@ -283,15 +284,14 @@ impl Swap {
 
     /// Swaps it into `meta` if it still fits (`fits`), else lets it go (`let_go`): whether it did.
     async fn onto(self, lake: &Lake, meta: &mut TableMeta) -> bool {
-        let counted = |c: &std::sync::atomic::AtomicU64| crate::metrics::add(c, 1);
         match self.fits(meta) {
             true => {
-                counted(&lake.node.metrics.merges_swapped);
+                crate::metrics::add(&lake.node.metrics.merges_swapped, 1);
                 self.apply(meta);
                 true
             }
             false => {
-                counted(&lake.node.metrics.merges_let_go);
+                crate::metrics::add(&lake.node.metrics.merges_let_go, 1);
                 self.let_go(lake).await;
                 false
             }
