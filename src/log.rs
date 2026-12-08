@@ -359,7 +359,7 @@ impl To {
     }
 }
 
-/// The leader's answer to a flush, or the refusal of one that doesn't lead (421, `server::commit`): made before any
+/// The leader's answer to a flush, or the refusal of one that doesn't lead (421, `peers::commit`): made before any
 /// sequencer took it, so its writes are refused as never run (57P03), and their clients send them again, to this node once
 /// it follows the leader there is, or to another.
 fn led(addr: &str, r: dial::Reply) -> Result<dial::Reply> {
@@ -889,6 +889,9 @@ pub struct Kept {
     /// Producers whose progress left the catalog (a view dropped: `emit:`, `join:`, `fill:`): the lake's sequencer forgets
     /// what it remembered of them, so a view made again under the name starts over (`forget_producers`).
     forgotten: std::sync::Mutex<Vec<String>>,
+    /// Tables renamed (old, new) and their `$deleted` tables, since the sequencer's last commit: its written marks move with
+    /// them (`tables_renamed`).
+    renamed: std::sync::Mutex<Vec<(String, String)>>,
     /// A flush this lake's node sent its leader that the leader didn't take (the connection refused or closed: a drained
     /// leader's door is closing, and it steps down a moment later). Its follow loop (`cluster.rs`) asks it again at once, then
     /// every tenth of a second (`To::outcome`, `send`).
@@ -919,6 +922,10 @@ pub fn heard(kept: &Kept) -> Box<dyn Fn(usize) + Send + Sync> {
 }
 
 pub fn forget_producers(lake: &Lake, names: impl IntoIterator<Item = String>) { lake.log.forgotten.lock().unwrap().extend(names); }
+
+/// Tables renamed (old, new: a table's `$deleted` comes as a pair of its own), as the sequencer's next commit sees them
+/// (`renamed`).
+pub fn tables_renamed(lake: &Lake, pairs: impl IntoIterator<Item = (String, String)>) { lake.log.renamed.lock().unwrap().extend(pairs); }
 
 /// The family of expiry keys: `g/{due, 20 digits}/{producer}` → the seq that mark stood at when its
 /// commit kept it. Due its window (`store::kept_ms`), the mark goes if its producer's seq is still that
@@ -1175,6 +1182,15 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
     let (mut inline, mut inline_parts) = (vec![], BTreeMap::<String, Vec<(u64, u64, u64)>>::new()); // all inline flushes: one segment
     for p in std::mem::take(&mut *lake.log.forgotten.lock().unwrap()) {
         producers.forget(&p);
+    }
+    // (a table renamed: its written mark goes to its new name too, copied and not moved. A flush packed before the rename, for a
+    // view that now joins or follows the new name, must still be found stale (`since`), whichever of this and `views::forget` the
+    // sequencer sees first)
+    for (f, t) in std::mem::take(&mut *lake.log.renamed.lock().unwrap()) {
+        if let Some(&at) = written.tables.get(&f) {
+            let e = written.tables.entry(t).or_default();
+            *e = (*e).max(at);
+        }
     }
     let (mut owes, blocks) = (vec![], *block);
     for h in hooks() {

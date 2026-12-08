@@ -209,6 +209,50 @@ impl View {
     pub fn follows(&self, table: &str) -> bool {
         self.source == table || self.join.as_ref().is_some_and(|j| j.tables.iter().any(|t| t == table)) || self.rerun.as_ref().is_some_and(|r| r.joins.iter().any(|t| t == table)) || self.looks_up.iter().any(|t| t == table)
     }
+    /// This view with the names it reads moved (`name_of`) and the texts it writes edited (`edit`), for a RENAME of the tables it
+    /// follows (`ddl::carried_readers`): its source, its joins, its lookups and the tables a run by key or a full run reads; its
+    /// query as written and as it runs, its SHOW CREATE text, its EMIT FINAL window's HOP text, and a MATCH_RECOGNIZE's inner and
+    /// outer queries. None when `edit` can't move one of them. `authored` is the caller's to prove again, and `from` (the plain
+    /// views it was made from) is left as it is.
+    pub(crate) fn tables_renamed(&self, edit: &dyn Fn(&str) -> Option<String>, name_of: &dyn Fn(&str) -> String) -> Option<View> {
+        // (a text that isn't there stays absent; one that is, edited)
+        fn text(t: &Option<String>, edit: &dyn Fn(&str) -> Option<String>) -> Option<Option<String>> {
+            match t {
+                Some(t) => edit(t).map(Some),
+                None => Some(None),
+            }
+        }
+        // (a MATCH_RECOGNIZE's written query ends with its EMIT FINAL, which isn't SQL: it is taken off, edited, and put back)
+        let written = |w: &str| match w.strip_suffix("\nEMIT FINAL") {
+            Some(q) => edit(q).map(|q| format!("{q}\nEMIT FINAL")),
+            None => edit(w),
+        };
+        let names = |ts: &mut Vec<String>| ts.iter_mut().for_each(|t| *t = name_of(t.as_str()));
+        let mut v = self.clone();
+        v.source = name_of(&self.source);
+        if let Some(j) = v.join.as_mut() {
+            names(&mut j.tables);
+        }
+        names(&mut v.looks_up);
+        if let Some(r) = v.rerun.as_mut() {
+            names(&mut r.joins);
+            if let Some(f) = r.full.as_mut() {
+                names(&mut f.reads);
+            }
+        }
+        v.sql = edit(&self.sql)?;
+        v.written = text(&self.written, &written)?;
+        v.defined = text(&self.defined, edit)?;
+        if let Some(h) = v.once.as_mut().and_then(|o| o.hop.as_mut()) {
+            h.written = edit(&h.written)?;
+        }
+        if let Some(m) = v.matches.as_mut() {
+            m.inner = edit(&m.inner)?;
+            m.outer = text(&m.outer, edit)?;
+        }
+        Some(v)
+    }
+
     /// Are its rows derived as flushes are packed (`derive`)? Sessions are cut as they close,
     /// stream joins and views kept by key run once rows commit.
     pub fn inline(&self) -> bool { self.sessions.is_none() && self.join.is_none() && self.rerun.is_none() && self.matches.is_none() }
@@ -1089,7 +1133,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     } else {
         Default::default()
     };
-    let mut meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types: sql_types.clone(), ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.tiered = lake.visible(); entry.made = Some((lake.visible(), crate::log::now_ms())); entry.marks = Some(crate::log::new_marks()); entry.history = history; entry.finish = finish.clone(); entry.null_sums = null_sums(&plan); entry };
+    let mut meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types: sql_types.clone(), ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry.history = history; entry.finish = finish.clone(); entry.null_sums = null_sums(&plan); entry };
     meta.publish = meta.publish.iter().filter(|f| crate::outside::refused(&meta, f).is_none()).cloned().collect(); // (said by `ddl`: `outside::left_out`)
     if !expect.is_empty() {
         // (a whole-table rule's running totals follow a view whose rows only come and go: not one that replaces them)
@@ -1123,7 +1167,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     let mut deleted = None;
     if (rows && !looks_up.is_empty()) || (ids && upstream.as_ref().is_some_and(|u| by_source(u, &src))) {
         let mut d = TableMeta::with_list(crate::store::Stored::replaced(meta.list()));
-        (d.tiered, d.ids) = (lake.visible(), true);
+        d.starts_at(lake.visible(), crate::log::now_ms()); d.ids = true;
         (meta.changed, meta.past_from) = (true, meta.past_from.or(Some((0, 0))));
         deleted = Some((table_key(&crate::sys::deleted(name)), json(&d)));
     }
@@ -1142,7 +1186,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         e.time = event_time(&plan, &e.window).filter(|t| timestamp(&src, t));
         ensure!(e.time.is_some(), "emit: the window must be cut from a timestamp column of {source}: date_bin(INTERVAL '1 minute', ts) AS {}", e.window);
         let columns = meta.columns().filter(|(c, _)| *c != "_deleted").map(|(c, t)| (c.to_string(), t.to_string())).collect();
-        puts.push((table_key(&format!("{name}_final")), json(&{ let mut entry = TableMeta::made(crate::store::Made { columns, sql_types: sql_types.clone(), ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.tiered = lake.visible(); entry })));
+        puts.push((table_key(&format!("{name}_final")), json(&{ let mut entry = TableMeta::made(crate::store::Made { columns, sql_types: sql_types.clone(), ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry })));
     }
     if let Some(o) = &keep {
         // (`EMIT FINAL`: its groups kept here, as any GROUP BY view's; each once in `o.into`, made with it)
@@ -1159,7 +1203,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         let shown_names: Vec<String> = shown.iter().map(|(c, _)| c.clone()).collect();
         let mut sql_types = crate::write::query_types(lake, written, &shown_names, scope).await;
         sql_types.extend(crate::column_types::held_in(crate::query::run_schema(&ctx, &plan)?.fields()));
-        puts.push((table_key(&o.into), json(&{ let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.tiered = lake.visible(); entry })));
+        puts.push((table_key(&o.into), json(&{ let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry })));
         if lake.cat.get::<TableMeta>(&table_key(EXPECTED)).await?.is_none() && !puts.iter().any(|(k, _)| *k == table_key(EXPECTED)) {
             puts.push((table_key(EXPECTED), json(&expected_table(lake))));
         }
@@ -1440,7 +1484,7 @@ async fn create_sessions(lake: &Lake, name: &str, sql: &str, source: String, src
     let names: Vec<String> = columns.iter().map(|(c, _)| c.clone()).collect();
     let mut sql_types = crate::write::query_types(lake, &with, &names, scope).await;
     sql_types.extend(crate::column_types::held_in(out.fields()));
-    let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.tiered = lake.visible(); entry };
+    let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry };
     let view = View { source, sql: sql.into(), emit: None, sessions: Some(s), ids: false, join: None, fill: None, expect: vec![], once: None, written: None, rerun: None, matches: None, from, authored: None, looks_up: vec![], defined: None };
     lake.cat.commit(vec![(view_key(name), json(&view)), (table_key(name), json(&meta))], &[]).await
 }
@@ -2475,6 +2519,12 @@ pub struct Inline {
     pub joins: std::collections::HashMap<String, (String, Vec<String>)>, // a GROUP BY view's table -> its source, the tables it joins and their `$deleted`s (M18b)
 }
 
+/// Is a view still being filled from its source's rows (`fill`, no `fill:{entry}` mark yet)? A fill reads its source by name
+/// (`fill_all`), so a RENAME of that source would have it read under a name that's gone: `ddl::carried_readers` waits for it.
+pub(crate) async fn unfilled(lake: &Lake, entry: &str, v: &View) -> Result<bool> {
+    Ok(v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{entry}"))).await?.is_none())
+}
+
 pub fn forget(lake: &Lake) {
     if let Ok(k) = lake.state::<Kept>() {
         *k.inline.lock().unwrap() = None;
@@ -3173,7 +3223,7 @@ async fn create_join(lake: &Lake, name: &str, sql: &str, source: String, mut j: 
     let names: Vec<String> = columns.iter().map(|(c, _)| c.clone()).collect();
     let mut sql_types = crate::write::query_types(lake, sql, &names, scope).await;
     sql_types.extend(crate::column_types::held_in(planned.fields()));
-    let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.tiered = now; entry };
+    let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(now, crate::log::now_ms()); entry };
     let view = View { source, sql: sql.into(), emit: None, sessions: None, ids: false, join: Some(j), fill: None, expect: vec![], once: None, written, rerun: None, matches: None, from, authored: None, looks_up: vec![], defined: None };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (view_key(name), json(&view)), (producer_key(&format!("join:{name}")), json(&now))], &[]).await
 }
@@ -3742,5 +3792,33 @@ mod tests {
         let now: u64 = 1_000_000;
         let since = |part: &str, _: i64| if part == "b" { now - 7_000 } else { now };
         assert_eq!(least_of(&parts(&[("a", 100_000_000), ("b", 50_000_000)]), 0, Some(5), since, now), Some(57_000_000));
+    }
+
+    /// A RENAME of `src_t` moves every name a view reads and every text it writes (`tables_renamed`), each field set: its
+    /// source, joins, lookups, run's reads, query, as written, SHOW CREATE text and HOP window's text.
+    #[test]
+    fn tables_renamed_moves_every_name_and_text() {
+        let to = |w: &str| (w == "src_t").then(|| "src_u".to_string());
+        let edit = |text: &str| crate::rules::alter::relations_renamed(text, &to);
+        let name_of = |n: &str| if n == "src_t" { "src_u".to_string() } else { n.to_string() };
+        let sql = "SELECT k, sum(x) AS s FROM src_t GROUP BY k";
+        let v = View {
+            source: "src_t".into(), sql: sql.into(), emit: None, sessions: None, ids: false,
+            join: Some(Join { tables: vec!["src_t".into(), "cust".into()], time: vec![], within_secs: None }),
+            fill: Some(Fill { id: "f1".into(), upto: None }), expect: vec![],
+            once: Some(Once { into: "w".into(), column: "ts".into(), time: "ts".into(), bucket: "b".into(), lateness_secs: 0, idle_secs: None, hop: Some(Hop { slide_secs: 60, size_secs: 300, end: "e".into(), written: "SELECT k FROM src_t".into() }) }),
+            written: Some(sql.into()),
+            rerun: Some(crate::rerun::Rerun { id: "r1".into(), keys: vec![], full: Some(crate::rerun::Full { reads: vec!["src_t".into()], timed: false }), reason: String::new(), asked: false, lag_secs: None, moves: Default::default(), suspended: false, joins: vec!["src_t".into()], newest: None, versions: None, top: None }),
+            matches: None, from: vec![], authored: None, looks_up: vec!["src_t".into()], defined: Some(sql.into()),
+        };
+        let r = v.tables_renamed(&edit, &name_of).expect("every text is moved");
+        assert_eq!(r.source, "src_u");
+        assert_eq!(r.join.as_ref().unwrap().tables, ["src_u", "cust"]);
+        assert_eq!(r.looks_up, ["src_u"]);
+        let run = r.rerun.as_ref().unwrap();
+        assert_eq!((run.joins.clone(), run.full.as_ref().unwrap().reads.clone()), (vec!["src_u".to_string()], vec!["src_u".to_string()]));
+        for text in [&r.sql, r.written.as_ref().unwrap(), r.defined.as_ref().unwrap(), &r.once.as_ref().unwrap().hop.as_ref().unwrap().written] {
+            assert!(text.contains("src_u") && !text.contains("src_t"), "{text}");
+        }
     }
 }
