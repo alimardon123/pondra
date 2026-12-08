@@ -167,6 +167,12 @@ SQL's `CAST` rounds it, as Postgres and DuckDB do (2.7 is 3). A session in Spark
 `datafusion.sql_parser.dialect = 'spark'`) and `spark_sql('…')` truncate too, as Spark does: each cast to an integer
 arrives as a cast of `pondra_truncate(x)` (`sparksql.rs`).
 
+`spark_sql('…')` and `spark_expr('…')` take the session's settings after the text, NULL for one left as Spark's default:
+the time zone, then the map key policy (`spark_sql('…', 'America/Los_Angeles', 'LAST_WIN')`). Under Spark's default,
+`EXCEPTION`, a map given a key twice raises (`map_concat`, `map_from_arrays`, `map_from_entries`, `str_to_map`). Under
+`LAST_WIN`, the key keeps its first place and its last value. pondra.spark sends both from `spark.conf`
+(`spark.sql.session.timeZone`, `spark.sql.mapKeyDedupPolicy`).
+
 Writes and streams are the same verbs SQL has, so they keep SQL's guarantees (the leader
 records them; a job id makes a retry a no-op):
 
