@@ -1228,11 +1228,22 @@ _METHODS = frozenset(
 
 
 class Observation:
-    """PySpark's Observation: the metrics an action gathers (`df.observe`). Not here: compute the
-    aggregates as a query of their own (`df.agg(…)`)."""
+    """PySpark's Observation: the metrics of `df.observe(observation, *exprs)`. They are a query of their own, over the
+    DataFrame `observe` was called on, and the first action on that DataFrame (or one made from it) runs it."""
 
     def __init__(self, name=None):
-        raise NotImplementedError("Observation: metrics gathered during an action; compute them with a separate df.agg(...)")
+        if name is not None and (not isinstance(name, str) or not name.strip()):
+            raise ValueError("Observation: name should be a non-empty string")
+        self._name = name if name is not None else f"observation_{next(_ids)}"
+        self._observed = False  # (a DataFrame took it: an Observation is observed once)
+        self._metrics = None  # (the metrics, once an action has gathered them)
+
+    @property
+    def get(self):
+        """The metrics, by the aggregates' column names (`count`, `max(age)`): after an action on the observed DataFrame."""
+        if self._metrics is None:
+            raise RuntimeError(f"Observation {self._name!r} has no metrics yet: run an action on the observed DataFrame first")
+        return dict(self._metrics)
 
 
 class DataFrame:
@@ -1244,6 +1255,7 @@ class DataFrame:
         self._join = join  # (just joined: FROM clause, WHERE, SELECT — the aliases still in scope)
         self._lineage = {self._alias, *lineage}  # (the DataFrames joined into this one: `orders.o_orderkey` still means its column)
         self._names_shown = None  # (two columns of one name, as PySpark keeps them: the names they show, where the node's differ)
+        self._observing = ()  # (the observations this DataFrame's rows owe: (Observation, its aggregates, the DataFrame it observes))
 
     def __repr__(self):
         return f"DataFrame[{self._f.sql}]"
@@ -1281,7 +1293,12 @@ class DataFrame:
     def _new(self, frame):
         """The next DataFrame over `frame`; a name `alias()` gave it goes on with it, and the names of the DataFrames
         this one came from (`people.deptId` after `people.filter(…)`) still mean their columns in a join."""
-        return DataFrame(self.spark, frame, alias=self._alias if self._named else None, lineage=self._lineage)
+        return self._carry(DataFrame(self.spark, frame, alias=self._alias if self._named else None, lineage=self._lineage))
+
+    def _carry(self, out):
+        """`out`, with the observations this DataFrame still owes: every step passes them on, to the action that gathers them."""
+        out._observing = self._observing
+        return out
 
     def _step(self, select, where="", tail="", order=None, gone=False):
         """The next step (`_stepped`); a step that keeps every column (`*`: a filter, a sort, a limit) keeps the names they show."""
@@ -1535,7 +1552,7 @@ class DataFrame:
         if self._join:
             src, conds, sel = self._join
             conds = [*conds, c.sql]
-            return DataFrame(self.spark, self._f._with(f"SELECT {sel} FROM {src} WHERE {' AND '.join(conds)}", self._f._ctes), join=(src, conds, sel))
+            return self._carry(DataFrame(self.spark, self._f._with(f"SELECT {sel} FROM {src} WHERE {' AND '.join(conds)}", self._f._ctes), join=(src, conds, sel)))
         cond = _strip(c.sql, self._alias)
         rel, (cond,) = self._correlated(cond)
         frame = self._f._step(lambda r: f"SELECT * FROM {r} AS {rel} WHERE {cond}", self._f._kept()) if rel else self._f.filter(cond)
@@ -1881,7 +1898,7 @@ class DataFrame:
 
     # joins
     def alias(self, name):
-        return DataFrame(self.spark, self._f, alias=name, lineage=self._lineage)
+        return self._carry(DataFrame(self.spark, self._f, alias=name, lineage=self._lineage))
 
     def join(self, other, on=None, how="inner"):
         """PySpark's join: by column names (the keys once, first), or by a condition (every column of both)."""
@@ -1916,7 +1933,9 @@ class DataFrame:
         # (joined by a condition, the next step may still name `a.x`; joined by names, the keys are
         # one column each: the next step reads the join's answer)
         pending = (src, [], sel) if on is None or isinstance(on, Column) or (isinstance(on, list) and on and isinstance(on[0], Column)) else None
-        return DataFrame(self.spark, frame, join=pending, lineage=self._lineage | other._lineage)
+        out = DataFrame(self.spark, frame, join=pending, lineage=self._lineage | other._lineage)
+        out._observing = self._observing + other._observing  # (the observations of both sides: each gathers from its own frame)
+        return out
 
     def crossJoin(self, other):
         return self.join(other, how="cross")
@@ -1964,8 +1983,32 @@ class DataFrame:
     def agg(self, *exprs):
         return GroupedData(self, []).agg(*exprs)
 
+    def observe(self, observation, *exprs):
+        """PySpark's observe: the same rows, and `observation` gets the metrics `exprs` aggregate, when an action runs on
+        this DataFrame or one made from it. The metrics are a query of their own, over this DataFrame."""
+        if isinstance(observation, str):
+            raise NotImplementedError("observe(name, ...): the streaming listener's form is not here; use observe(Observation(...), ...)")
+        if not isinstance(observation, Observation):
+            raise TypeError("observe: the first argument is an Observation")
+        if not exprs or not all(isinstance(e, Column) for e in exprs):
+            raise ValueError("observe: exprs should be one or more aggregate Columns")
+        if observation._observed:
+            raise ValueError(f"Observation {observation._name!r} was already used with a DataFrame: an Observation is observed once")
+        observation._observed = True
+        out = self._new(self._f)
+        out._observing, out._names_shown = (*self._observing, (observation, exprs, self)), self._names_shown
+        return out
+
     # results
+    def _gather(self):
+        """The metrics of each observation this DataFrame owes, gathered once: a query of its own over the frame `observe` was called on."""
+        for observation, exprs, source in self._observing:
+            if observation._metrics is None:
+                row = source.agg(*exprs).collect()[0]
+                observation._metrics = dict(zip(row.__fields__, row))
+
     def toArrow(self):
+        self._gather()
         return self._shown().collect()
 
     def _shown(self):
@@ -2031,6 +2074,21 @@ class DataFrame:
 
     def explain(self, extended=False):
         print(self._settled().explain())
+
+    def inputFiles(self):
+        """The files this DataFrame's rows are read from, sorted: the node's `input_file_name()` over the rows. A frame no file
+        feeds (createDataFrame, range) has none: []. Where the node can't say which file a row came from (after an aggregate),
+        this refuses, as the node does; a frame read from files does not get a quiet wrong list."""
+        frame = self._settled()
+        try:
+            names = frame._step(lambda r: f"SELECT DISTINCT input_file_name() AS _file FROM {r}").to_arrow().column("_file").to_pylist()
+        except _client.PondraError as e:
+            if "source dependent" not in str(e):
+                raise
+            if "file_type=" in frame.explain():  # (the plan reads files: the node refuses the step after them)
+                raise NotImplementedError("inputFiles() is answered only for a DataFrame whose rows come straight from files") from None
+            return []  # (no file in the plan: createDataFrame, range)
+        return sorted(n for n in names if n is not None)
 
     def _settled(self):
         """The frame, a join made a step of its own (so its answer has every column)."""
@@ -2424,6 +2482,7 @@ class _Writer:
         return self
 
     def saveAsTable(self, name):
+        self.df._gather()
         f, con = _written(self.df._f), self.df.spark.con
         if self.parts:
             raise ValueError("saveAsTable with partitionBy: make the table with partition_by (CREATE TABLE … WITH (partition_by = '…'))")
@@ -2438,6 +2497,7 @@ class _Writer:
         return self.df._f.write_table(name, "overwrite" if self.how == "overwrite" else "create")  # (a new table: the frame's own types)
 
     def insertInto(self, name, overwrite=False):
+        self.df._gather()
         f = _written(self.df._f)
         if not overwrite:
             return f.write_table(name, "append")
@@ -2454,6 +2514,7 @@ class _Writer:
             f"WHEN NOT MATCHED THEN INSERT VALUES ({', '.join('_s.' + c for c in cols)}) WHEN NOT MATCHED BY SOURCE THEN DELETE", f._params, f._sent)
 
     def save(self, path=None, format=None, mode=None, partitionBy=None, **options):
+        self.df._gather()
         if format:
             self.format(format)
         if mode:

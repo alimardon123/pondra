@@ -223,6 +223,11 @@ The shim is a thin layer over `pondra.frame`: the same tree, PySpark's names and
     `limit`, `join`, `union`/`unionByName`, `distinct`, `dropDuplicates`, `na.fill/drop`,
     `collect`, `toPandas`, `toArrow`, `show`, `count`, `first`, `take`, `createOrReplaceTempView`,
     `cache` (a no-op: the lake is the cache), `explain`.
+    `observe(Observation(name), *aggs)`: the metrics are a query of their own, over the frame `observe` was
+    called on, and the first action on it (or on a frame made from it) runs that query; `Observation.get` raises
+    until then. The streaming listener's `observe("name", …)` form is refused. `inputFiles()`: the files the
+    rows are read from (the node's `input_file_name()`, sorted); a frame no file feeds (`createDataFrame`,
+    `range`) answers `[]`, and one past an aggregate raises.
   - `write`: `mode`, `saveAsTable`, `insertInto`.
   - `functions`: `col`, `lit`, `expr`, `when/otherwise`, arithmetic, `sum/avg/count/countDistinct/min/max/first/last`,
     `date_trunc/to_date/to_timestamp/year/month`, `concat/lower/upper/substring/regexp_replace`,
