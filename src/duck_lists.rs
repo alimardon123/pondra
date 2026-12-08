@@ -429,17 +429,20 @@ impl ScalarUDFImpl for Lists {
 }
 
 /// Postgres's concat over a row's arguments, as text and joined in order, a NULL one left out. A list is its array text
-/// (`{1,2}`, by `array_out`), a boolean is `t` or `f` as Postgres writes one, and anything else is its text.
+/// (`{1,2}`, by `casts::array_out`), a boolean is `t` or `f` as Postgres writes one, a timestamp, a time, a float or an
+/// interval as a cast to text writes it (`casts::leaf_texts`: `2024-01-02 03:04:05.5`, `1.5e+20`), and anything else is
+/// its text.
 fn joined(args: &[ColumnarValue], n: usize) -> Result<ArrayRef> {
     let arrays = args.iter().map(|a| a.to_array(n)).collect::<Result<Vec<_>>>()?;
     let texts = arrays
         .iter()
         .map(|a| match a.data_type() {
             t if listed(t) => Ok(a.clone()),
+            t if crate::casts::leaf_written(t) => crate::casts::leaf_texts(a),
             DataType::Boolean => Ok(Arc::new(a.as_boolean().iter().map(|b| b.map(|b| if b { "t" } else { "f" })).collect::<StringArray>()) as ArrayRef),
-            _ => cast(a, &DataType::Utf8),
+            _ => Ok(cast(a, &DataType::Utf8)?),
         })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>>>()?;
     let rows = (0..n)
         .map(|row| -> Result<Option<String>> {
             let mut out = String::new();
@@ -448,7 +451,7 @@ fn joined(args: &[ColumnarValue], n: usize) -> Result<ArrayRef> {
                     continue;
                 }
                 if listed(a.data_type()) {
-                    out.push_str(&array_out(&items_of(a, row))?);
+                    out.push_str(&crate::casts::array_out(&items_of(a, row))?);
                 } else {
                     out.push_str(text.as_string::<i32>().value(row));
                 }
@@ -475,7 +478,7 @@ fn without_nulls(a: &ArrayRef) -> Result<ArrayRef> {
 
 fn refused(code: &'static str, why: String) -> DataFusionError { crate::codes::for_datafusion(crate::codes::coded(code, why)) }
 
-// ---- Arrays out: a list value's text as Postgres's array_out writes it (`concat`, and `duck_json`'s `json_object`, read lists so) ----
+// ---- Arrays out: a list row's items, which `casts::array_out` writes as Postgres's array_out does (`concat`; `duck_json`'s `json_object` reads lists so too) ----
 
 /// The items of row `row` of a list column (a List, LargeList or FixedSizeList), as an array of their values.
 pub(crate) fn items_of(list: &ArrayRef, row: usize) -> ArrayRef {
@@ -486,52 +489,9 @@ pub(crate) fn items_of(list: &ArrayRef, row: usize) -> ArrayRef {
     }
 }
 
-/// The Postgres text of one array value whose items are `items` (a list row's values), as array_out writes it:
-/// `{a,"b c",NULL}`. A nested list's text is its own, unquoted.
-pub(crate) fn array_out(items: &ArrayRef) -> datafusion::common::Result<String> {
-    let mut parts = Vec::with_capacity(items.len());
-    for i in 0..items.len() {
-        parts.push(array_item(items, i)?);
-    }
-    Ok(format!("{{{}}}", parts.join(",")))
-}
-
-/// Item `i` of an array as array_out writes it: NULL unquoted, a nested list's text unquoted, a boolean as `t` or `f`,
-/// anything else by its text (quoted when it needs it, see `quote_array_item`).
-fn array_item(items: &ArrayRef, i: usize) -> datafusion::common::Result<String> {
-    if items.data_type().is_null() || items.is_null(i) {
-        return Ok("NULL".to_string());
-    }
-    let text = match items.data_type() {
-        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => return array_out(&items_of(items, i)),
-        DataType::Boolean => (if items.as_boolean().value(i) { "t" } else { "f" }).to_string(),
-        _ => cast(&items.slice(i, 1), &DataType::Utf8)?.as_string::<i32>().value(0).to_string(),
-    };
-    Ok(quote_array_item(text))
-}
-
-/// An item's text as it sits in an array: as it is when a bare word reads back the same, else in double quotes with
-/// each `"` and `\` inside preceded by `\`. Bare is not empty, not NULL (any case), and holds no quote, backslash, brace,
-/// comma or ASCII whitespace (vertical tab too).
-fn quote_array_item(text: String) -> String {
-    let special = |c: char| matches!(c, '"' | '\\' | '{' | '}' | ',') || c.is_ascii_whitespace() || c == '\x0B';
-    if !text.is_empty() && !text.eq_ignore_ascii_case("NULL") && !text.chars().any(special) {
-        return text;
-    }
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        if matches!(c, '"' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out.push('"');
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use super::array_out;
+    use crate::casts::array_out;
     use datafusion::arrow::array::{ArrayRef, BooleanArray, Float64Array, Int32Array, ListArray, StringArray};
     use datafusion::arrow::buffer::OffsetBuffer;
     use datafusion::arrow::datatypes::{Field, Int32Type};
@@ -549,6 +509,12 @@ mod tests {
         assert_eq!(array_out(&ints).unwrap(), "{1,-2}");
         let empty: ArrayRef = Arc::new(StringArray::from(Vec::<Option<&str>>::new()));
         assert_eq!(array_out(&empty).unwrap(), "{}");
+        // (12-08 audit M7: a leaf as a cast to text writes it, the one writer's, quoted as array_out quotes; psql 16:
+        // {1.5e+20,NaN,Infinity} and {"2024-01-02 03:04:05.5"}, where Arrow's text was 150000000000000000000, inf and a T)
+        let floats: ArrayRef = Arc::new(Float64Array::from(vec![1.5e20, f64::NAN, f64::INFINITY]));
+        assert_eq!(array_out(&floats).unwrap(), "{1.5e+20,NaN,Infinity}");
+        let stamps: ArrayRef = Arc::new(datafusion::arrow::array::TimestampMicrosecondArray::from(vec![1_704_164_645_500_000]));
+        assert_eq!(array_out(&stamps).unwrap(), r#"{"2024-01-02 03:04:05.5"}"#);
     }
 
     #[test]

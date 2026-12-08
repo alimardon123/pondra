@@ -672,7 +672,7 @@ one script's (statements sent together over HTTP).
 
 | Statement | Syntax |
 |---|---|
-| Set | `SET name = value`, `SET name TO value`, `SET TIME ZONE '+08:00'` |
+| Set | `SET name = value`, `SET name TO value`, `SET TIME ZONE 'Asia/Singapore'`. A time zone is a name, in any case, or hours east of Greenwich (`SET TIME ZONE 8`), as Postgres's SET reads a number; an offset written as text (`'+08:00'`) is refused, as Postgres reads it west of Greenwich (POSIX's sign), and so is a zone no name has, at the SET |
 | Show | `SHOW name`, `SHOW TIME ZONE`, `SHOW ALL` (every setting, with what each is now: [`pondra.settings`](/pondra/sql/system-tables/#settings)). `SHOW name` of a node's own setting is its value there (`SHOW cores`), and `SHOW threads` the threads a query runs on, as DuckDB names it |
 | Set back | `RESET name`, `RESET ALL` |
 | Use a schema or database | `USE s`, `USE db`, `USE db.s`; `USE DATABASE db`, `USE SCHEMA s` when a name is both |
@@ -778,7 +778,7 @@ one script's (statements sent together over HTTP).
   console tab, the Python or JavaScript client's connection, or one script's statements.
 
 ```sql
-SET TIME ZONE '+08:00';
+SET TIME ZONE 8;
 SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t;
 ```
 
