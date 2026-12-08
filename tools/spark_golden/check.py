@@ -16,7 +16,7 @@ A wrong one is known when wrong.json lists it (`api:line` -> why): it still runs
 on a wrong one that isn't listed, on equal falling below baseline.json's, and on more listed than baseline.json's
 `known`: the list only shrinks. `--update` raises equal and drops from wrong.json the listed ones no longer wrong.
 """
-import argparse, ast, builtins, contextlib, datetime, io, json, math, os, re, shutil, sys, tempfile, unicodedata
+import argparse, ast, builtins, contextlib, datetime, io, json, linecache, math, os, re, shutil, sys, tempfile, unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "python"))
@@ -234,6 +234,9 @@ def run(ex, ns, assigned=frozenset(), api=""):
     globals, where its own functions shadow the builtins (`filter`, `sum`): so does F's explicit definition of a name,
     for a functions example (`api` functions.…)."""
     tree = ast.fix_missing_locations(ToPondra().visit(ast.parse(ex["source"])))
+    # (doctest keeps each example's source where `inspect` finds it, so a function an example defines has its source: a udf's)
+    where = f"<doctest {api}[{ex['line']}]>"
+    linecache.cache[where] = (len(ex["source"]), None, ex["source"].splitlines(True), where)
     shadows = api.startswith("functions.")  # (DataFrame's doctests run in its own module, where the builtins are themselves)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
@@ -254,11 +257,11 @@ def run(ex, ns, assigned=frozenset(), api=""):
                 raise AssertionError("a table example that doesn't end in show()")
             if isinstance(last, ast.Try):  # (the frame is taken out of the try's body, and the try runs as it is)
                 last.body[-1] = ast.Assign(targets=[ast.Name("__frame__", ast.Store())], value=call.func.value)
-                exec(compile(ast.fix_missing_locations(ast.Module([last], [])), "<example>", "exec"), ns)
+                exec(compile(ast.fix_missing_locations(ast.Module([last], [])), where, "exec"), ns)
                 df = ns.pop("__frame__")
             else:
-                exec(compile(ast.Module(tree.body[:-1], []), "<example>", "exec"), ns)
-                df = eval(compile(ast.Expression(call.func.value), "<example>", "eval"), ns)
+                exec(compile(ast.Module(tree.body[:-1], []), where, "exec"), ns)
+                df = eval(compile(ast.Expression(call.func.value), where, "eval"), ns)
             given = dict(zip(("n", "truncate", "vertical"), map(ast.literal_eval, call.args)))
             given.update({k.arg: ast.literal_eval(k.value) for k in call.keywords})
             n, truncate = given.get("n", 20), given.get("truncate", True)
@@ -267,13 +270,13 @@ def run(ex, ns, assigned=frozenset(), api=""):
             return ("table", [str(c) for c in df.columns], [[cell(v, width) for v in r] for r in rows], truncate)  # (names are never cut)
         value = None
         if isinstance(last, ast.Expr):
-            exec(compile(ast.Module(tree.body[:-1], []), "<example>", "exec"), ns)
-            value = eval(compile(ast.Expression(last.value), "<example>", "eval"), ns)
+            exec(compile(ast.Module(tree.body[:-1], []), where, "exec"), ns)
+            value = eval(compile(ast.Expression(last.value), where, "eval"), ns)
         elif isinstance(last, (ast.With, ast.For, ast.If, ast.Try)):  # (doctest's "single" mode: a value inside it is printed too)
-            exec(compile(ast.Module(tree.body[:-1], []), "<example>", "exec"), ns)
-            exec(compile(ast.Interactive([last]), "<example>", "single"), ns)
+            exec(compile(ast.Module(tree.body[:-1], []), where, "exec"), ns)
+            exec(compile(ast.Interactive([last]), where, "single"), ns)
         else:
-            exec(compile(tree, "<example>", "exec"), ns)
+            exec(compile(tree, where, "exec"), ns)
     if value is None:
         return ("value", out.getvalue())
     return ("value", pyrepr(value))
