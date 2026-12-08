@@ -391,7 +391,8 @@ impl Found {
             let theirs = made.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
             anyhow::bail!(crate::codes::coded("42802", format!("[UDTF_ALIAS_NUMBER_MISMATCH] {kind} gives {} columns ({theirs}), and the alias names {}", made.len(), self.names.len())));
         }
-        // (a name the select has already: Spark keeps both columns, and a select here keeps one of each name)
+        // (a name the select has already: Spark keeps both columns, and a select here keeps one of each name, so the
+        // generator's gets the next free `a_1`, `a_2`…, as the friendly rules name a later `AS a`; pondra.spark shows `a`)
         let mut have = vec![];
         for other in &self.others {
             match other {
@@ -399,14 +400,16 @@ impl Found {
                 Err(of) => have.extend(front.ask(&format!("{}SELECT {of}*{} LIMIT 0", self.with, self.from)).await?.schema().fields().iter().map(|f| f.name().to_lowercase())),
             }
         }
-        let given = made.iter().enumerate().map(|(i, (n, _))| self.names.get(i).unwrap_or(n).to_lowercase());
-        let mut two = given.filter(|n| have.contains(n)).collect::<Vec<_>>();
-        if !two.is_empty() {
-            two.dedup();
-            anyhow::bail!(crate::codes::coded("0A000", format!("two columns named {}: a select keeps one column of each name, and Spark keeps both; alias one of them so the names differ", two.join(", "))));
-        }
-        made.into_iter().enumerate().map(|(i, (name, sql))| {
-            let name = self.names.get(i).cloned().unwrap_or(name);
+        let names: Vec<String> = made.iter().enumerate().map(|(i, (n, _))| self.names.get(i).unwrap_or(n).clone()).collect();
+        have.extend(names.iter().map(|n| n.to_lowercase()));
+        made.into_iter().zip(names).map(|((_, sql), name)| {
+            let name = if have.iter().filter(|h| **h == name.to_lowercase()).count() > 1 {
+                let fresh = (1..).map(|k| format!("{name}_{k}")).find(|n| !have.contains(&n.to_lowercase())).expect("a free name");
+                have.push(fresh.to_lowercase());
+                fresh
+            } else {
+                name
+            };
             Ok(ast::SelectItem::ExprWithAlias { expr: super::expr(&sql)?, alias: ast::Ident::with_quote('"', name) })
         }).collect()
     }
@@ -486,14 +489,15 @@ mod tests {
         // (in a WITH's table that a later one reads: its type planned over the tables before it, as pondra.spark's frames are)
         let got = text("WITH a AS (SELECT make_array(1, 2) AS xs), b AS (SELECT spark_generator('explode', make_array('v'), xs) FROM a), c AS (SELECT v FROM b) SELECT v FROM c").await?;
         assert!(got.contains(r#"b AS (SELECT unnest(xs) AS "v" FROM a)"#), "{got}");
+        // (a name the select has already: Spark keeps both columns, so the generator's is the next free one, `a_1`)
+        let got = text("SELECT *, spark_generator('inline', make_array(), s) FROM (SELECT [named_struct('a', 1, 'b', 2)] AS s, 1 AS a, 3 AS a_1) t").await?;
+        assert!(got.starts_with(r#"SELECT *, get_field(unnest(spark_generate(s, 'inline')), 'a') AS "a_2", get_field(unnest(spark_generate(s, 'inline')), 'b') AS "b" FROM"#), "{got}");
         for (sql, said) in [
             ("SELECT spark_generator('explode', make_array('a', 'b'), make_array(1))", "[UDTF_ALIAS_NUMBER_MISMATCH] explode gives 1 columns (col), and the alias names 2"),
             ("SELECT * FROM spark_sql('SELECT explode(array(1)), explode(array(2))')", "only one generator allowed per select clause but found 2"),
             ("SELECT spark_generator('explode', make_array(), 1)", "explode takes an array or a map, not Int64"),
             ("SELECT * FROM spark_sql('SELECT stack(0, 1)')", "stack(0, …): its rows are a number, at least 1"),
             ("SELECT * FROM spark_sql('SELECT stack(n, 1) FROM (SELECT 2 AS n) t')", "stack(n, …): its rows are a number, at least 1"),
-            // (a name the select has: Spark keeps both, a select here one)
-            ("SELECT *, spark_generator('inline', make_array(), s) FROM (SELECT [named_struct('a', 1)] AS s, 1 AS a) t", "two columns named a: a select keeps one column of each name"),
         ] {
             let e = text(sql).await.err().map(|e| format!("{e:#}")).unwrap_or_default();
             assert!(e.contains(said), "{sql}: {e}");

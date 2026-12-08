@@ -510,6 +510,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("wrong token") || has("password authentication failed") => "28P01",            // invalid_password
         _ if has("sql error: parsererror") || has("syntax error") || has("expected: ") && has("found: ") => "42601", // syntax_error
         _ if has("inconsistent data length across values list") => "42601", // (a VALUES whose rows differ in width: Postgres says syntax_error too)
+        _ if has("ambiguous reference to unqualified field") => "42702",                        // ambiguous_column (DataFusion's words: `age` that both sides of a join have)
         _ if has("no field named") || has("column") && has("not found") || has("no column ") || has("column \"") && has("\" of relation \"") && has("does not exist") => "42703", // undefined_column
         _ if has("constraint \"") && has("\" of relation \"") && has("does not exist") => "42704", // undefined_object (Postgres's code for a constraint that isn't there)
         _ if has("invalid function") || has("function") && (has("not found") || has("does not exist")) || has("no function ") => "42883", // undefined_function
@@ -828,6 +829,7 @@ mod tests {
         let of = |s: &str| super::of(&anyhow::anyhow!("{s}"));
         assert_eq!(of("Error during planning: table 'datafusion.public.nope' not found"), "42P01");
         assert_eq!(of("Schema error: No field named nope. Valid fields are t.a."), "42703");
+        assert_eq!(of("Schema error: Ambiguous reference to unqualified field age"), "42702");
         assert_eq!(of("SQL error: ParserError(\"Expected: an SQL statement, found: SELEC at Line: 1, Column: 1\")"), "42601");
         assert_eq!(of("SQL error: TokenizerError(\"Unterminated string literal at Line: 1, Column: 8\")"), "42601");
         assert_eq!(of("Inconsistent data length across values list: got 1 values in row 2 but expected 2"), "42601");
