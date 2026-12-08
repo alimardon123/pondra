@@ -308,13 +308,13 @@ fn higher(name: &str, given: &[Expr]) -> Result<Expr> {
     crate::expander::filled(&template.replace('Z', &z), &[given[0].clone(), body, other], crate::expander::grouped)
 }
 
-/// Spark's `aggregate(array, start, (acc, x) -> …[, acc -> …])` (`reduce`): `list_reduce` of the array by the merge from
-/// `start`, which the finishing lambda, when there is one, takes the answer of (its `acc` the fold's). NULL where the array is.
+/// Spark's `aggregate(array, start, (acc, x) -> …[, acc -> …])` (`reduce`): `spark_fold` of the array by the merge from
+/// `start` (`list_reduce`'s fold, its accumulator of `start`'s type), which the finishing lambda, when there is one, takes the answer of (its `acc` the fold's). NULL where the array is.
 fn aggregated(shown: &str, given: &[Expr]) -> Result<Expr> {
     anyhow::ensure!(given.len() == 3 || given.len() == 4, "{shown} takes an array, a start value, a merge ((acc, x) -> …) and a finish (acc -> …) if any");
     let (merge, body) = lambda_of(shown, &given[2])?;
     anyhow::ensure!(merge.len() == 2, "{shown}: its merge takes an accumulator and an element ((acc, x) -> …), not {} parameters", merge.len());
-    let fold = crate::expander::parse_expr(&format!("list_reduce({}, ({}, {}) -> ({body}), {})", given[0], merge[0], merge[1], given[1]))?;
+    let fold = crate::expander::parse_expr(&format!("spark_fold({}, ({}, {}) -> ({body}), {})", given[0], merge[0], merge[1], given[1]))?;
     let answer = match given.get(3) {
         None => fold,
         Some(finish) => {
@@ -488,9 +488,9 @@ mod tests {
     #[test]
     fn aggregate_is_a_fold_and_its_finish_is_applied_to_the_answer() {
         let fold = w("SELECT spark_aggregate(a, 0, (acc, x) -> acc + x) FROM t");
-        assert!(fold.contains("list_reduce(a, (acc, x) -> (acc + x), 0)"), "{fold}");
+        assert!(fold.contains("spark_fold(a, (acc, x) -> (acc + x), 0)"), "{fold}");
         let finished = w("SELECT spark_reduce(a, 0, (acc, x) -> acc + x, acc -> acc * 10) FROM t");
-        assert!(finished.contains("list_reduce(a, (acc, x) -> (acc + x), 0)") && finished.contains("* 10"), "{finished}");
+        assert!(finished.contains("spark_fold(a, (acc, x) -> (acc + x), 0)") && finished.contains("* 10"), "{finished}");
     }
 
     /// Spark's `percentile` of an array of percentiles is the array of each one's exact percentile of DOUBLEs (of numbers).

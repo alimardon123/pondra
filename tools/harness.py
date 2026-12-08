@@ -30999,7 +30999,7 @@ def sparksql():
         and gn["inline of structs"] == [["i", "a", "b"], [1, 1, "x"], [1, None, None], [2, None, None]] and gn["struct star"] == [["a", "b"], [1, "x"]] \
         and gn["empty map"] == [[{}, []], [1, {1: 2}], [2, {}], [{}]]
     # (the lambda functions as PySpark's docstrings: transform takes the index, exists and forall are three-valued over a NULL
-    # element, map_filter and zip_with walk their maps and arrays, a NULL array is NULL; aggregate is refused by name)
+    # element, map_filter and zip_with walk their maps and arrays, aggregate folds an array, a NULL array is NULL)
     lam = spark.createDataFrame([(1, [1, 2, 3, 4], [1, None], {"a": 10, "b": 20}), (2, None, [-1], {"a": 1})], ["k", "a", "n", "m"])  # (the node's VALUES
     # lists don't take a lambda over a column, so the frame is built from rows)
     got["lambdas"] = tried(lambda: {
@@ -31008,13 +31008,13 @@ def sparksql():
         "forall with NULL": [r[0] for r in lam.select(F.forall("n", lambda x: x > 0)).collect()],
         "map_filter": [dict(r[0]) for r in lam.select(F.map_filter("m", lambda k, v: v > 5)).collect()],
         "zip_with": [r[0] for r in lam.select(F.zip_with("a", "n", lambda x, y: x * y)).collect()],
-        "aggregate": tried(lambda: F.aggregate("a", F.lit(0), lambda acc, x: acc + x)),
+        "aggregate": [r[0] for r in lam.select(F.aggregate("a", F.lit(0), lambda acc, x: acc + x)).collect()],
     })
     gl = got["lambdas"]
-    checks["transform takes an element's index (a NULL array is NULL), exists and forall are NULL where a NULL element leaves the answer open, map_filter keeps the entries its function is true for, zip_with pads the shorter array with NULLs; aggregate is refused by name"] = \
+    checks["transform takes an element's index (a NULL array is NULL), exists and forall are NULL where a NULL element leaves the answer open, map_filter keeps the entries its function is true for, zip_with pads the shorter array with NULLs, aggregate folds an array"] = \
         isinstance(gl, dict) and gl["transform with index"] == [[1, -2, 3, -4], None] and gl["exists with NULL"] == [None, False] \
         and gl["forall with NULL"] == [None, False] and gl["map_filter"] == [{"a": 10, "b": 20}, {}] \
-        and gl["zip_with"] == [[1, None, None, None], None] and gl["aggregate"].startswith("error: ") and "no fold" in gl["aggregate"]
+        and gl["zip_with"] == [[1, None, None, None], None] and gl["aggregate"] == [10, None]
     # (months_between as PySpark's rules: a same-day or last-day pair is whole months, else the days and seconds over 31 days, rounded
     # to 8 digits unless roundOff is False; stack spreads the values over rows, and its columns take .alias; to_csv writes a struct
     # as Spark's writer does (NULL empty, a comma quoted, a quote escaped \", a DOUBLE as Java prints it), of a struct built in the call or a

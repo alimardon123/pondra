@@ -295,6 +295,16 @@ class Column:
             return Column(f"spark_subscript({self.sql}, {key})", f"{self._name}[{key}]")
         return Column(f"{self.sql}[{_literal(key)}]", f"{self._name}[{key}]")
 
+    def getField(self, name):
+        # (a struct's field, as PySpark names it: `s.a`)
+        return Column(f"{self.sql}[{_literal(name)}]", f"{self._name}.{name}")
+
+    def __getattr__(self, name):
+        # (PySpark's `c.field`, a struct's field; a name with `_` before it is Python's or this class's own, never a field)
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return self.getField(name)
+
 
 # A plain name a column reference names is marked until a step takes it (`_bound`): the frame's column is then the one
 # that name means, whatever its case (PySpark's names don't mind case; the node's do, for a name it finds unquoted).
