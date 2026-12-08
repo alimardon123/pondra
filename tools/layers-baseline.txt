@@ -195,25 +195,15 @@ served -> auth  7
 served -> memory_lake  1
 served -> store  4
 server -> apply  5
-server -> ddl
 server -> files
 server -> kept
 server -> lake_files
-server -> log
-server -> once
 server -> origins  2
 server -> python  9
-server -> query
-server -> rights
-server -> routines
-server -> serve
 server -> served  1
 server -> sso  3
-server -> tasks
 server -> tls  12
 server -> udf  6
-server -> views
-server -> write
 service -> unsafe  2
 set -> extension  2
 shares -> crypto  1

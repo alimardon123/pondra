@@ -1550,7 +1550,7 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
     // since, purged): it stays while that reader reads (`pins`, ADR-047).
     let pinned = crate::pins::held(lake).await?.map_or(0, |p| p.1) as i64;
     use object_store::path::Path;
-    // A joined page's staged files (`stage/<slug>/<job>/`, taken by their INSERT as it runs: `server::insert_staged`) go a job
+    // A joined page's staged files (`stage/<slug>/<job>/`, taken by their INSERT as it runs: `writer::insert_staged`) go a job
     // folder at a time, once its newest file is an hour old: a page that never sent its INSERT. Never a file at a time, so a long
     // staging loses no early file while its last ones are still coming (the INSERT also counts them: `insert_staged`).
     let mut jobs: std::collections::HashMap<String, (i64, Vec<Path>)> = Default::default();

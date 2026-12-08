@@ -3233,7 +3233,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    seen `ALTER COLUMN b FIRST` yet filled the old order. Its rows (`log::Part::placed`) and files (`write::Files`) carry
    `TableMeta::placed` (the stored columns in SQL's order: a move, an added or a dropped column changes it, a rename doesn't),
    and the leader refuses them with 40001 when the table's is another (`Ack::moved`, `write::record`): run again, by the new
-   order. A page's staged INSERT sends its own (`server::insert_staged`). Named columns carry none (11-03 audit M9).
+   order. A page's staged INSERT sends its own (`writer::insert_staged`). Named columns carry none (11-03 audit M9).
    `cargo test --lib store::tests::placed`; `harness.py colorder`
 
 477. **A subplan that appears more than once alike runs once** (`reuse.rs`). A query that names a CTE more than once

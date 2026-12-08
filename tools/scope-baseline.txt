@@ -34,7 +34,6 @@ node replica.rs 1
 node rerun.rs 4
 node rights.rs 2
 node runs.rs 7
-node server.rs 1
 node spmd.rs 2
 node store.rs 3
 node terms.rs 1
@@ -43,6 +42,7 @@ node txn.rs 1
 node users.rs 2
 node views.rs 10  # (views::taken: a window's or a session's run the leader hands a member is the node's own work there, as on the leader: `aside`)
 node write.rs 2  # (write::holds_rows: before a keyed table's SEQUENCE BY changes, the leader asks whether it has any row, granted or not, as constraints.rs's checks do)
+node writer.rs 1  # (`Unstage`: a staged INSERT stopped before it answered leaves its page's files to the node's own task, which deletes them)
 reads engine.rs 1
 reads git.rs 1
 reads iceberg.rs 1
@@ -55,11 +55,11 @@ reads rerun.rs 1  # (REFRESH MATERIALIZED VIEW: its run is asked with its caller
 reads routines.rs 4
 reads runs.rs 1
 reads seq.rs 1
-reads statement.rs 1
-reads server.rs 6
+reads statement.rs 2
+reads server.rs 1
 reads txn.rs 1
 reads workspace.rs 1
-reads writer.rs 1
+reads writer.rs 5
 whole apply.rs 1
 whole auth.rs 1
 whole server.rs 1

@@ -360,7 +360,7 @@ fn own_file(lake: &Lake, u: &str) -> bool {
 }
 
 /// Is `u` in the caller's own staged rows (`stage/<its slug>/`, `auth::page_creates`): the folder a joined page stages its
-/// INSERT's files in, which only its own user's staged INSERT reads (`server::insert_staged`)? Nobody else's slug is read, and
+/// INSERT's files in, which only its own user's staged INSERT reads (`writer::insert_staged`)? Nobody else's slug is read, and
 /// no `..` either. A caller with no slug reads none (`Scope::slug`).
 fn own_stage(lake: &Lake, u: &str, scope: &crate::rights::Scope) -> bool {
     let Some(me) = scope.slug() else { return false };
