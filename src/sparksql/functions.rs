@@ -86,6 +86,7 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkFromJson::new())); // (`json`: Spark's JSON, as its functions of the text)
     ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkToJson::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkSchemaOfJson::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkJsonText::new())); // (a JSON value's text as Spark's writer gives it: `json_tuple`, `get_json_object`)
     super::dates::MAKE_TIMESTAMPS.iter().for_each(|&(name, strict, zoned)| { ctx.register_udf(ScalarUDF::new_from_impl(super::dates::SparkMakeTimestamp::new(name, strict, zoned))); });
     super::zones::ZONES.iter().for_each(|&(name, way)| ctx.register_udf(ScalarUDF::new_from_impl(super::zones::SparkZone::new(name, way)))); // (spark_wall, spark_instant, spark_timestamp: the session's zone)
     ctx.register_udf(ScalarUDF::new_from_impl(super::timewindows::SparkWindows::new())); // (Spark's time windows: `timewindows`)
