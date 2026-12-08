@@ -234,7 +234,7 @@ pub fn of_type(v: datafusion::logical_expr::ColumnarValue, n: usize, t: &DataTyp
 
 /// `e` as the analyzer leaves it in a query over `schema`: DataFusion's rules and Pondra's (`optimize::analyzer_rules`),
 /// which planning an expression alone (`create_physical_expr`) doesn't run.
-fn analyzed(base: &SessionContext, e: datafusion::logical_expr::Expr, schema: &datafusion::common::DFSchema) -> datafusion::common::Result<datafusion::logical_expr::Expr> {
+pub(super) fn analyzed(base: &SessionContext, e: datafusion::logical_expr::Expr, schema: &datafusion::common::DFSchema) -> datafusion::common::Result<datafusion::logical_expr::Expr> {
     use datafusion::logical_expr::{EmptyRelation, LogicalPlan, Projection};
     use datafusion::optimizer::analyzer::Analyzer;
     static ANALYZER: std::sync::LazyLock<Analyzer> = std::sync::LazyLock::new(|| Analyzer::with_rules(crate::optimize::analyzer_rules()));
