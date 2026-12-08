@@ -14425,10 +14425,11 @@ def agent_branch():
         setup = [as_(boss, q) for q in [
             "CREATE TABLE t (x INT)", "INSERT INTO t VALUES (1)",
             "CREATE TABLE kt (k INT PRIMARY KEY, v TEXT)", "INSERT INTO kt VALUES (1, 'a')",
-            "CREATE TABLE hidden (x INT)",
+            "CREATE TABLE hidden (x INT)", "CREATE TABLE ft (x INT)",
             "CREATE ROLE agent WRITES TO BRANCH",
             f"CREATE USER bot PASSWORD '{PW}'", "GRANT agent TO bot",
             "GRANT SELECT, INSERT, UPDATE, DELETE ON t TO bot", "GRANT SELECT, INSERT, UPDATE, DELETE ON kt TO bot",
+            "GRANT SELECT ON ft TO bot", "GRANT INSERT ON ft TO bot WHERE x < 100", "GRANT UPDATE ON ft TO bot WHERE x < 100",
             f"CREATE USER eve PASSWORD '{PW}'"]]
         checks["as a superuser, t and kt are made with a row each, role agent WRITES TO BRANCH is made, bot holds agent with its grants on t and kt, and user eve is made"] = \
             all("ERROR" not in str(r) for r in setup)
@@ -14548,6 +14549,26 @@ def agent_branch():
             checks["after the row doors, main's t still reads {1}"] = xs(boss) == [1]
         except Exception as e:
             info["exceptions"].append(f"row doors: {e}"[:300])
+
+        # 8c: a filter on the rows it may insert holds on its branch too (step 6 piece 6d-2 C): its grants here are its grants
+        # there, so an INSERT's rows (SQL's, a query's, a row door's) are worked out here and each is checked, refused 42501 for
+        # a row it doesn't hold, as in main; a change of its branch's table under a filter is refused (0A000), since that
+        # database's leader carries it out, reading every row
+        try:
+            ins = [raw(bot, q) for q in ["INSERT INTO ft VALUES (5)", "INSERT INTO ft SELECT 7", "INSERT INTO ft VALUES (500)"]]
+            app = [raw(bot, body, path=f"/append/ft?producer=bot-ft&seq={i}") for i, body in [(1, '{"x": 9}\n'), (2, '{"x": 900}\n')]]
+            upd = raw(bot, "UPDATE ft SET x = 1")
+            info["branch_filters"] = {"insert": ins, "append": app, "update": upd}
+            checks["as bot under GRANT INSERT ON ft … WHERE x < 100, INSERT INTO ft VALUES (5) and INSERT INTO ft SELECT 7 land on its branch, and VALUES (500) is refused (403, 42501) naming the filter"] = \
+                ins[0][0] == 200 and ins[1][0] == 200 and ins[2][0] == 403 and "violates the filter" in ins[2][1]
+            checks["POST /append/ft as bot: x = 9 lands on its branch, x = 900 is refused naming the filter"] = \
+                app[0][0] == 200 and app[1][0] == 403 and "violates the filter" in app[1][1]
+            checks["as bot under GRANT UPDATE ON ft … WHERE x < 100, UPDATE ft is refused (501, 0A000): its branch's leader would read every row"] = \
+                upd[0] == 501 and "isn't checked" in upd[1]
+            checks["its branch's ft reads {5, 7, 9}, and main's ft stays empty"] = \
+                sorted(r["x"] for r in as_(bot, "SELECT x FROM ft")) == [5, 7, 9] and as_(boss, "SELECT count(*) AS n FROM ft") == [{"n": 0}]
+        except Exception as e:
+            info["exceptions"].append(f"branch filters: {e}"[:300])
 
         # 8b (12-06 audit L9): its own branch is listed to it, and its names are its branch's there, as SQL places them; a
         # superuser's stay this database's, the branch left out

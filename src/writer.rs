@@ -179,7 +179,9 @@ impl Writer {
         let ns = table.split('.').next().unwrap_or_default();
         crate::users::across(&app.lake, &other, ns, &scope).await.map_err(Refused::Rights)?;
         use crate::rights::Privilege::{Delete, Insert, Update};
-        if [Insert, Update, Delete].iter().any(|p| scope.rows_named(p, &name).is_some()) {
+        // (its own branch's table: INSERT's filter is its grant's here, checked as `shape` checks this database's)
+        let own = scope.own(&name).is_some();
+        if [Insert, Update, Delete].iter().any(|p| !(own && *p == Insert) && scope.rows_named(p, &name).is_some()) {
             return Err(Refused::Rights(crate::write::filtered_there(table)));
         }
         let meta = other.table_meta(&local).await.map_err(Refused::Table)?;
@@ -248,7 +250,8 @@ impl Writer {
         }
         // (the caller's, or the request's being served: a door's COPY between its messages holds its caller in hand)
         if let (Some(who), false) = (caller(self.who.as_ref()), matches!(self.how, How::Change)) {
-            crate::write::held(&self.app.lake, &name, shaped.rows(), &who.scope).await.map_err(Refused::Rights)?;
+            let checked = who.scope.own(&name).unwrap_or(name); // (its branch's table: its grants here, `Scope::own`)
+            crate::write::held(&self.app.lake, &checked, shaped.rows(), &who.scope).await.map_err(Refused::Rights)?;
         }
         Ok(shaped)
     }
