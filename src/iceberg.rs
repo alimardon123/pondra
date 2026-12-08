@@ -1214,6 +1214,33 @@ impl std::error::Error for Unserved {}
 /// (`sys::staged_for`), and one it serves (`unserved`). Its listing asks this, so the door uses no more than the catalog.
 pub(crate) fn served_from_record(name: &str, meta: &TableMeta) -> bool { crate::sys::staged_for(name).is_none() && unserved(meta).is_none() }
 
+/// The shown tables of `schema` that the catalog serves from their records (daily audit 12-06 M10). Each is read by its own
+/// key from the catalog's parsed entries (`Catalog::meta`, 16 at a time), so a listing reads the tables it shows, not the
+/// whole lake's. An entry that is missing, or doesn't read or parse, is left out: one bad entry doesn't fail the listing.
+/// The REST catalog's listing of a namespace (`iceberg_rest::tables`).
+#[cfg(feature = "doors")]
+pub(crate) async fn served_in(lake: &Lake, schema: &str, shown: &std::collections::HashSet<&str>) -> std::collections::BTreeSet<String> {
+    use futures::StreamExt;
+    let names: Vec<String> = shown.iter().map(|t| t.to_string()).collect(); // (owned, so the handler's future is Send: no borrowed name across an await)
+    futures::stream::iter(names)
+        .map(|t| async move {
+            let name = crate::text::join(schema, &t); // (the in-lake name: its record's key is `t/{name}`)
+            let meta = lake.cat.meta(&crate::store::table_key(&name)).await.ok().flatten()?;
+            served_from_record(&name, &meta).then_some(t)
+        })
+        .buffer_unordered(16)
+        .filter_map(std::future::ready)
+        .collect()
+        .await
+}
+
+/// The formats table `name` publishes, as its entry says (`publish`, joined by commas); its entry not read, Iceberg alone.
+/// A replace through the REST catalog keeps publishing them (`iceberg_rest::replaced`).
+#[cfg(feature = "doors")]
+pub(crate) async fn publishes(lake: &Lake, name: &str) -> String {
+    lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.ok().flatten().map_or_else(|| "iceberg".to_string(), |m| m.publish.join(","))
+}
+
 /// Why the REST catalog doesn't serve table `meta` from its record (`derived`), if it doesn't: what `publish = 'iceberg'`
 /// refuses (`delta::refused`); a keyed table, whose files hold rows later ones replace until they're merged (published, its
 /// versions are published merged); struct columns whose files wait to be checked for their fields' ids (`tier::unchecked`).
@@ -2580,6 +2607,17 @@ async fn incoming(lake: &Lake, meta: &TableMeta, files: &[DataFile]) -> Result<(
     Ok((ctx, format!("SELECT {} FROM __incoming", columns.join(", "))))
 }
 
+/// Other engines' commits, recorded as one by the leader of `lake` (`record`): this node's lake's through its own
+/// (`App::record_iceberg`), an attached lake's sent to that lake's leader (`write::send`). The REST catalog's commits
+/// (`iceberg_rest::commit`).
+#[cfg(feature = "doors")]
+pub(crate) async fn record_at(app: &crate::app::App, lake: &Arc<Lake>, commits: Vec<Commit>) -> Result<Value> {
+    match Arc::ptr_eq(lake, &app.lake) {
+        true => app.record_iceberg(commits).await,
+        false => crate::write::send(&lake.url, crate::write::Request::Iceberg(commits), &lake.node).await,
+    }
+}
+
 /// Leader, under the lake's lock: record other engines' commits (one table's, or a transaction's
 /// over several: all of them or none), once, if each table still stands as the writer read it, as
 /// one commit through the log (`adopt::file`): their files the tables' as written (or as copied
@@ -2687,6 +2725,22 @@ async fn up_to_date(lake: &Lake, table: &str, nodes: &[String], me: &str, retain
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A listing reads the shown tables of its schema by their own keys: `s.b` (not shown), `c` (another schema) and the
+    /// unparsable `s.bad` are left out, and the rest of the lake is not read.
+    #[cfg(feature = "doors")]
+    #[tokio::test]
+    async fn a_listing_reads_only_its_schema_s_shown_tables() {
+        let lake = crate::store::Lake::open(&format!("memory://listing-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let made = || crate::store::TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+        for name in ["s.a", "s.b", "c"] {
+            lake.cat.commit(vec![(crate::store::table_key(name), crate::store::json(&made()))], &[]).await.unwrap();
+        }
+        lake.cat.commit(vec![(crate::store::table_key("s.bad"), b"not a table entry".to_vec())], &[]).await.unwrap();
+        let shown: std::collections::HashSet<&str> = ["a", "bad"].into();
+        let served = super::served_in(&lake, "s", &shown).await;
+        assert_eq!(served, std::collections::BTreeSet::from(["a".to_string()]));
+    }
 
     /// A table renamed one column of, dropped another and moved a third: its stored places + 1 (`Column.id`).
     fn moved() -> TableMeta {
