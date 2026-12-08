@@ -27,7 +27,7 @@ use object_store::{
 };
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use url::Url;
@@ -371,19 +371,22 @@ struct Link { at: String, base: Url, client: HttpClient }
 /// A lake's store on the node at `host:port`, read and written through that node's door. Nothing is
 /// connected until the first request: a node's TLS and token are set after `open_store` runs.
 #[derive(Debug)]
-pub struct Served { at: String, made: OnceLock<Result<Link, String>> }
+pub struct Served { at: String, made: std::sync::Mutex<Option<(u64, Result<Link, String>)>> }
 
 impl Served {
-    pub fn new(host_port: &str) -> Served { Served { at: host_port.to_string(), made: OnceLock::new() } }
+    pub fn new(host_port: &str) -> Served { Served { at: host_port.to_string(), made: Default::default() } }
 
-    /// The door's link, made at the first request.
+    /// The door's link, made at the first request, and again when the node's certificate changes (`tls::changes`).
     fn link(&self) -> Result<Link, String> {
-        self.made
-            .get_or_init(|| {
-                let base = Url::parse(&crate::tls::url(&format!("{}/cluster/store", self.at))).map_err(|e| e.to_string())?;
-                Ok(Link { at: self.at.clone(), base, client: crate::budget::client(&format!("pondra://{}", self.at), crate::cluster::process_http()) })
-            })
-            .clone()
+        let shown = crate::tls::changes();
+        let mut made = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, link)) = made.as_ref().filter(|(s, _)| *s == shown) {
+            return link.clone();
+        }
+        let base = Url::parse(&crate::tls::url(&format!("{}/cluster/store", self.at))).map_err(|e| e.to_string());
+        let link = base.map(|base| Link { at: self.at.clone(), base, client: crate::budget::client(&format!("pondra://{}", self.at), crate::cluster::process_http()) });
+        *made = Some((shown, link.clone()));
+        link
     }
 
     fn link_of(&self) -> object_store::Result<Link> { self.link().map_err(|e| generic(&self.at, e)) }

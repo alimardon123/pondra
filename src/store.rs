@@ -982,6 +982,12 @@ pub struct TableMeta {
     /// refused (`past::table`); None for a table made before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<(u64, u64)>,
+    /// When it took the name it has, after it was made (a rename, a clone, an UNDROP: `takes_name`): the log's end then. The log
+    /// below it holds, under this name, another table's rows (a dropped one's, or the old owner's of a swapped name), so its
+    /// readers start after it (`begins`). None: it has the name it was made with. (A node from before this that writes the
+    /// entry again drops it, and the log's readers start at `made` again, as they did.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_since: Option<u64>,
     /// Its own name for its door producers' marks (`log::mark_name`), new with each table made, a clone too: a producer's
     /// sequence starts over in it. None: a table made before 12-01, whose producers' marks are the lake's, by name alone.
     /// (A node from before that writes the entry again drops it, and the table's producers go back to the lake's marks: in
@@ -1058,9 +1064,17 @@ impl TableMeta {
 
     /// The changes whose old rows are out of the table's files: reads skip their `{t}$deleted` rows.
     pub fn purged(&self) -> u64 { self.purges.last().map_or(0, |p| p.0) }
-    /// The log's last commit before the table was made: a segment at or below it that holds rows under this name holds
-    /// another table's (one this replaced, or a dropped one of the same name), so the log's readers start after it.
-    pub fn begins(&self) -> u64 { self.made.map_or(0, |(n, _)| n) }
+    /// The log's last commit before the table was made or took its name (`name_since`): a segment at or below it that holds rows
+    /// under this name holds another table's (one this replaced, a dropped one of the same name, the name's owner before a
+    /// rename), so the log's readers start after it. A renamed table's own rows before then are under its old name.
+    pub fn begins(&self) -> u64 { self.made.map_or(0, |(n, _)| n).max(self.name_since.unwrap_or(0)) }
+
+    /// The entry under a name it takes at `at`, the log's end, its rows before then all in files (a rename, a clone, an UNDROP):
+    /// it reads its log rows after `at` (`tiered`), and so do the log's readers (`begins`).
+    pub fn takes_name(&mut self, at: u64) {
+        self.tiered = self.tiered.max(at);
+        self.name_since = Some(at);
+    }
 
     /// Its columns as its rows are read and folded: a merge table with markers (`resets`) with `_reset` (`RESET`) last, as
     /// its log rows and files hold it (NULL on a row a marker didn't write).

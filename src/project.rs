@@ -7,10 +7,11 @@
 //! A token comes from `--token`, `PONDRA_TOKEN`, or `pondra login`'s (`~/.pondra/login.json`).
 
 use anyhow::{bail, ensure, Context, Result};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+pub(crate) use crate::envs::{clone_of, database, server_of, Toml};
+use crate::envs::{branch_db, declared, LOCAL};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -198,47 +199,11 @@ impl Where {
     }
 }
 
-#[derive(Deserialize, Default)]
-pub(crate) struct Toml {
-    #[serde(default)]
-    project: Section,
-    #[serde(default)]
-    pub(crate) env: BTreeMap<String, Env>,
-    #[serde(default)]
-    secrets: BTreeMap<String, String>, // a `$name` → `env:VARIABLE`, read on the applying machine
-}
-
-#[derive(Deserialize, Default)]
-struct Section {
-    #[serde(default)]
-    server: Option<String>, // the server the project's databases are on, unless an environment says
-}
-
-#[derive(Deserialize, Default, Clone)]
-pub(crate) struct Env {
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    lake: Option<String>,
-    #[serde(default)]
-    server: Option<String>, // the server this environment's database is on (ADR-058)
-    #[serde(default, alias = "base")]
-    clone: Option<String>, // made from this database when it isn't there (and by --fresh)
-    #[serde(default)]
-    pub(crate) protected: bool, // its objects change only by an apply: `pondra apply --watch` never applies here
-}
-
 pub(crate) fn read_toml(dir: &Path) -> Result<Toml> {
     match std::fs::read_to_string(dir.join("pondra.toml")) {
         Ok(t) => toml::from_str(&t).context("pondra.toml"),
         Err(_) => Ok(Toml::default()),
     }
-}
-
-/// A database's name as SQL takes it: `pr-123` and `feature/x` become `pr_123` and `feature_x`.
-pub(crate) fn database(name: &str) -> String {
-    let n: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
-    if n.starts_with(|c: char| c.is_ascii_digit()) { format!("_{n}") } else { n }
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -271,47 +236,6 @@ fn first_line(e: &anyhow::Error) -> String {
 }
 
 // ---------------------------------------------------------------- environments and branches
-
-/// Is `env` a branch: a name pondra.toml doesn't declare, or `dev` (whose section is every branch's).
-fn is_branch(toml: &Toml, env: &str) -> bool {
-    env == "dev" || !toml.env.contains_key(env)
-}
-
-/// The pondra.toml section that describes an environment's database: its own, or [env.dev] for a branch.
-fn section_of<'a>(toml: &'a Toml, env: &str) -> Option<&'a Env> {
-    toml.env.get(if is_branch(toml, env) { "dev" } else { env })
-}
-
-/// The database `env` is made from when it isn't there: its `clone`; a branch's is [env.dev]'s clone,
-/// else prod. None for a database of its own (prod), which an apply makes empty on its server.
-pub(crate) fn clone_of(toml: &Toml, env: &str) -> Option<String> {
-    let src = match is_branch(toml, env) {
-        true => toml.env.get("dev").and_then(|e| e.clone.clone()).unwrap_or_else(|| "prod".into()),
-        false => toml.env.get(env)?.clone.clone()?,
-    };
-    // (a database is not a clone of itself: an undeclared prod is its own database)
-    (database(env) != database(&src)).then_some(src)
-}
-
-/// The server `env`'s database is on, without a trailing slash: its own `server` (a branch's is
-/// [env.dev]'s), else the project's.
-pub(crate) fn server_of(toml: &Toml, env: &str) -> Option<String> {
-    section_of(toml, env).and_then(|e| e.server.clone()).or_else(|| toml.project.server.clone()).map(|s| s.trim_end_matches('/').to_string())
-}
-
-/// Is `db` the database of an environment pondra.toml declares? dev is every branch's section, not one.
-fn declared(toml: &Toml, db: &str) -> bool {
-    toml.env.keys().any(|e| e.as_str() != "dev" && database(e) == db)
-}
-
-/// The database a branch named `name` is. Refused when the name is no branch's: git's main lines, prod,
-/// and the environments pondra.toml declares.
-fn branch_db(toml: &Toml, name: &str) -> Result<String> {
-    let db = database(name);
-    ensure!(!matches!(db.as_str(), "main" | "master"), "{name} is git's main line, not a branch: git switch -c a-branch, then pondra branch a-branch");
-    ensure!(db != "prod" && db != LOCAL && !declared(toml, &db), "{name} is an environment in pondra.toml, not a branch: pondra apply {name}");
-    Ok(db)
-}
 
 /// Environments a save never applies to: prod (and git's main lines), and any pondra.toml protects.
 fn unwatched(toml: &Toml, env: &str) -> bool {
@@ -383,10 +307,6 @@ impl Node {
 
     pub(crate) async fn sql(&self, sql: &str) -> Result<Value> { self.post("/sql", json!({"sql": sql})).await }
 }
-
-/// This machine's own database: the lake in the project's `lake/` folder, which `pondra` opens as its shell
-/// there, unless `[env.local]` gives a lake, url or server. No server: `pondra apply local --watch` on a laptop.
-const LOCAL: &str = "local";
 
 /// The lake an environment's node is started for: `--lake`, or pondra.toml's `lake` unless a `--url` is given
 /// (for `local`, the project's `lake/`).
@@ -473,11 +393,10 @@ fn across(at: &Where, toml: &Toml, env: &str, src: &str) -> Option<String> {
 /// The answer has an `attached` key when the database was there already.
 async fn clone_db(at: &Where, toml: &Toml, env: &str, src: &str, fresh: bool) -> Result<Value> {
     let m = maker(at, toml, env, src).await?;
-    let (db, from) = (database(env), database(src));
     if fresh {
-        m.sql(&format!("DROP DATABASE IF EXISTS {db}")).await?;
+        m.sql(&format!("DROP DATABASE IF EXISTS {}", database(env))).await?;
     }
-    m.sql(&format!("CREATE DATABASE IF NOT EXISTS {db} CLONE {from}")).await
+    m.sql(&crate::envs::made_from(env, src)).await
 }
 
 /// Makes `env`'s database when it is a clone and isn't there (again first, with `fresh`). Returns the line
@@ -1380,6 +1299,7 @@ async fn diff(at: &Where, against: Option<String>) -> Result<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envs::is_branch;
 
     fn parse(text: &str) -> Toml {
         toml::from_str(text).unwrap()

@@ -1,4 +1,4 @@
-//! `pondra service`: a node this machine keeps running (ADR-041), started at boot and again if it
+//! `pondra server`: a node this machine keeps running (ADR-041), started at boot and again if it
 //! stops, stopped the way a node stops (SIGTERM; its standard input closing on Windows), so a
 //! leader hands its term on at once. Each OS's own manager does it: systemd, launchd, Windows's
 //! service manager. Nothing of ours runs besides the node but, on Windows, the small supervisor
@@ -6,7 +6,7 @@
 //!
 //! What the node runs with is one file, `services/<name>.json` (its `serve` options, folder and
 //! the PONDRA_*, AWS_*, AZURE_* and GOOGLE_* variables set when it was installed, readable by its
-//! user alone). The manager starts `pondra service run --config <file>`, which becomes `pondra
+//! user alone). The manager starts `pondra server run --config <file>`, which becomes `pondra
 //! serve …` (exec on Unix; a child it supervises on Windows), so a newer binary at the same path
 //! is what runs after a restart.
 use anyhow::{bail, ensure, Context, Result};
@@ -18,7 +18,7 @@ use std::process::Command as Run;
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Install it and start it: `pondra serve`'s options follow (default: `--lake ./lake`), e.g.
-    /// `pondra service install --lake s3://bucket/lake --addr 0.0.0.0:8080 --pg 0.0.0.0:5432`.
+    /// `pondra server install --lake s3://bucket/lake --addr 0.0.0.0:8080 --pg 0.0.0.0:5432`.
     /// With sudo (an Administrator on Windows) it runs at boot, as the user who called sudo;
     /// otherwise as you, from when you log in (and at boot where systemd lets it linger).
     #[command(disable_help_flag = true)]
@@ -61,8 +61,8 @@ fn install(name: &str, mut args: Vec<String>) -> Result<()> {
     ensure!(!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "a service's name is letters, digits, - and _");
     if args.iter().any(|a| a == "--help" || a == "-h") {
         let mut cli = crate::cli::command();
-        cli.build(); // (each command's usage named in full: `pondra service install`)
-        let service = cli.find_subcommand_mut("service").expect("service");
+        cli.build(); // (each command's usage named in full: `pondra server install`)
+        let service = cli.find_subcommand_mut("server").expect("server");
         service.find_subcommand_mut("install").expect("install").print_help()?;
         println!("\nThe node runs `pondra serve` with the options given after --name:\n");
         return Ok(cli.find_subcommand_mut("serve").expect("serve").print_help()?);
@@ -87,7 +87,7 @@ fn install(name: &str, mut args: Vec<String>) -> Result<()> {
     if !config.env.is_empty() {
         println!("  with {} (kept in {}, readable by the service's user alone)", config.env.keys().cloned().collect::<Vec<_>>().join(", "), file.display());
     }
-    println!("  `pondra service status --name {name}` says how it is; `pondra service uninstall --name {name}` removes it");
+    println!("  `pondra server status --name {name}` says how it is; `pondra server uninstall --name {name}` removes it");
     Ok(())
 }
 
@@ -127,13 +127,13 @@ async fn status(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `pondra service run --config FILE`, as the manager starts it: becomes the node. Called from
+/// `pondra server run --config FILE`, as the manager starts it: becomes the node. Called from
 /// `main` before anything else (Windows's dispatcher wants the main thread).
 pub fn run_from_manager() -> ! {
     let args: Vec<String> = std::env::args().collect();
     let file = args.iter().position(|a| a == "--config").and_then(|i| args.get(i + 1)).cloned().unwrap_or_default();
     let err = os::run(Path::new(&file)).err().unwrap_or_else(|| anyhow::anyhow!("stopped"));
-    eprintln!("pondra service run: {err:#}");
+    eprintln!("pondra server run: {err:#}");
     std::process::exit(1)
 }
 
@@ -173,7 +173,7 @@ fn installed(name: &str) -> Result<PathBuf> {
             _ => {}
         }
     }
-    bail!("no service named {name} here (`pondra service install --name {name} …` makes it)")
+    bail!("no service named {name} here (`pondra server install --name {name} …` makes it)")
 }
 
 /// The user a machine-wide service runs as on Unix: whoever called sudo (`SUDO_USER`), never root
@@ -244,10 +244,10 @@ mod os {
     pub fn install(name: &str, exe: &Path, file: &Path) -> Result<String> {
         let system = system();
         let path = unit(name, system)?;
-        let start = [exe.to_string_lossy().as_ref(), "service", "run", "--config", file.to_string_lossy().as_ref()].map(quoted).join(" ");
+        let start = [exe.to_string_lossy().as_ref(), "server", "run", "--config", file.to_string_lossy().as_ref()].map(quoted).join(" ");
         let user = sudo_user().filter(|_| system).map(|(u, ..)| format!("User={u}\n")).unwrap_or_default();
         let text = format!(
-            "# Made by `pondra service install` (ADR-041); `pondra service uninstall --name {name}` removes it.\n\
+            "# Made by `pondra server install` (ADR-041); `pondra server uninstall --name {name}` removes it.\n\
              [Unit]\nDescription=Pondra node ({name})\nDocumentation=https://alimardon123.github.io/pondra/guides/deploy/\n\
              After=network-online.target\nWants=network-online.target\n\n\
              [Service]\nExecStart={start}\n{user}Restart=always\nRestartSec=2\n\
@@ -341,7 +341,7 @@ mod os {
     pub fn install(name: &str, exe: &Path, file: &Path) -> Result<String> {
         let system = system();
         let (plist, domain, log) = places(name, system)?;
-        let program = [exe.to_string_lossy().as_ref(), "service", "run", "--config", file.to_string_lossy().as_ref()].map(|a| format!("<string>{}</string>", xml(a))).join("");
+        let program = [exe.to_string_lossy().as_ref(), "server", "run", "--config", file.to_string_lossy().as_ref()].map(|a| format!("<string>{}</string>", xml(a))).join("");
         let user = sudo_user().filter(|_| system);
         std::fs::create_dir_all(log.parent().expect("a folder"))?;
         std::fs::OpenOptions::new().create(true).append(true).open(&log)?;
@@ -350,7 +350,7 @@ mod os {
         }
         let text = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-             <!-- Made by `pondra service install` (ADR-041); `pondra service uninstall --name {name}` removes it. -->\n\
+             <!-- Made by `pondra server install` (ADR-041); `pondra server uninstall --name {name}` removes it. -->\n\
              <plist version=\"1.0\"><dict>\n<key>Label</key><string>{name}</string>\n<key>ProgramArguments</key><array>{program}</array>\n{}\
              <key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>2</integer>\n\
              <key>ExitTimeOut</key><integer>60</integer>\n<key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>65536</integer></dict>\n\
@@ -386,7 +386,7 @@ mod os {
         let field = |k: &str| text.lines().find_map(|l| l.trim().strip_prefix(&format!("{k} = "))).map(str::to_string);
         let state = match shown.status.success() {
             true => format!("{}{}, a launchd {}", field("state").unwrap_or_else(|| "loaded".into()), field("pid").map_or(String::new(), |p| format!(", pid {p}")), if system { "daemon" } else { "agent" }),
-            false => "installed, not loaded (`pondra service install` again loads it)".into(),
+            false => "installed, not loaded (`pondra server install` again loads it)".into(),
         };
         Ok((state, log.display().to_string()))
     }
@@ -438,7 +438,7 @@ mod os {
             start_type: ServiceStartType::AutoStart,
             error_control: ServiceErrorControl::Normal,
             executable_path: exe.to_path_buf(),
-            launch_arguments: ["service", "run", "--config"].into_iter().map(OsString::from).chain([file.as_os_str().to_owned()]).collect(),
+            launch_arguments: ["server", "run", "--config"].into_iter().map(OsString::from).chain([file.as_os_str().to_owned()]).collect(),
             dependencies: vec![],
             account_name: None, // (LocalSystem)
             account_password: None,
@@ -451,7 +451,7 @@ mod os {
             }
             Err(_) => manager.create_service(&info, ACCESS)?,
         };
-        service.set_description("A Pondra node (pondra service install). Its settings: services\\<name>.json in %ProgramData%\\pondra.")?;
+        service.set_description("A Pondra node (pondra server install). Its settings: services\\<name>.json in %ProgramData%\\pondra.")?;
         let restart = ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(5) };
         service.update_failure_actions(ServiceFailureActions { reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86400)), reboot_msg: None, command: None, actions: Some(vec![restart; 3]) })?;
         service.set_preshutdown_timeout(Duration::from_secs(60))?; // (Windows shutting down waits for the node to hand on)
@@ -477,7 +477,7 @@ mod os {
     pub fn run(file: &Path) -> Result<()> {
         let _ = CONFIG.set(file.to_path_buf());
         let name = file.file_stem().unwrap_or_default().to_owned();
-        windows_service::service_dispatcher::start(&name, service_main).context("this is for Windows's service manager (`pondra service install`); run `pondra serve …` yourself")
+        windows_service::service_dispatcher::start(&name, service_main).context("this is for Windows's service manager (`pondra server install`); run `pondra serve …` yourself")
     }
 
     fn from_dispatcher(_: Vec<OsString>) {
@@ -485,7 +485,7 @@ mod os {
         if let Err(e) = supervise(&file) {
             let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             if let Ok(log) = log_file(&name) {
-                let _ = std::fs::OpenOptions::new().create(true).append(true).open(log).and_then(|mut f| std::io::Write::write_all(&mut f, format!("pondra service: {e:#}\n").as_bytes()));
+                let _ = std::fs::OpenOptions::new().create(true).append(true).open(log).and_then(|mut f| std::io::Write::write_all(&mut f, format!("pondra server: {e:#}\n").as_bytes()));
             }
         }
     }
