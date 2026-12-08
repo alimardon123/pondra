@@ -68,6 +68,79 @@ def _typed(x, t):
     return _cast_sql(x, _type(t))
 
 
+def _nests(t):
+    """Whether a schema's type needs the Arrow path: a struct or a map, or a list of one or of an element `_typed` doesn't cast.
+    Text types (`"int"`, `"array<int>"`) keep the cast path."""
+    if isinstance(t, (types.StructType, types.MapType)):
+        return True
+    if isinstance(t, types.ArrayType):
+        e = t.elementType
+        return _nests(e) or isinstance(e, str) or e.simpleString().lower() not in _LIST_ITEMS
+    return False
+
+
+def _arrow_type(t):
+    """A PySpark type as pyarrow's: a struct of its fields (nullable as given), a list, a map, or a simple type by its name."""
+    import pyarrow as pa
+    if isinstance(t, types.StructType):
+        return pa.struct([pa.field(f.name, _arrow_type(f.dataType), f.nullable) for f in t.fields])
+    if isinstance(t, types.ArrayType):
+        return pa.list_(_arrow_type(t.elementType))
+    if isinstance(t, types.MapType):
+        return pa.map_(_arrow_type(t.keyType), _arrow_type(t.valueType))
+    key = t.lower() if isinstance(t, str) else t.simpleString().lower()  # (a text type's name, or the one a PySpark type writes)
+    if m := re.fullmatch(r"decimal(?:\((\d+),\s*(\d+)\))?", key):  # (Spark's bare decimal is (10, 0))
+        return pa.decimal128(int(m.group(1) or 10), int(m.group(2) or 0))
+    simple = {"int": pa.int32(), "integer": pa.int32(), "bigint": pa.int64(), "long": pa.int64(), "smallint": pa.int16(),
+              "short": pa.int16(), "tinyint": pa.int8(), "byte": pa.int8(), "double": pa.float64(), "float": pa.float32(),
+              "boolean": pa.bool_(), "bool": pa.bool_(), "string": pa.string(), "binary": pa.binary(), "date": pa.date32(),
+              "timestamp": pa.timestamp("us")}  # (no zone: the node's TIMESTAMP, as the cast path reads it back)
+    if key not in simple:
+        raise NotImplementedError(f"a {key} inside a nested schema isn't pondra.spark's yet: give it as a PySpark type")
+    return simple[key]
+
+
+def _arrow_value(v, t):
+    """A value of PySpark type `t` as pyarrow builds it: a struct from a Row or tuple (by position) or a dict (by name),
+    a map from a dict (or pairs), a list from a list, nested at any depth; a simple value as it is."""
+    if v is None:
+        return None
+    if isinstance(t, types.StructType):
+        if isinstance(v, dict):
+            return {f.name: _arrow_value(v.get(f.name), f.dataType) for f in t.fields}
+        return {f.name: _arrow_value(x, f.dataType) for f, x in zip(t.fields, v)}
+    if isinstance(t, types.ArrayType):
+        return [_arrow_value(x, t.elementType) for x in v]
+    if isinstance(t, types.MapType):
+        items = v.items() if isinstance(v, dict) else v
+        return [(_arrow_value(k, t.keyType), _arrow_value(x, t.valueType)) for k, x in items]
+    return v
+
+
+def _nested_frame(con, rows, names, kinds):
+    """Rows whose schema holds structs, maps or lists of them, as an Arrow table of the schema's types (a row is a
+    tuple, a Row or a dict; a value alone is a row of one column)."""
+    import pyarrow as pa
+    schema = pa.schema([pa.field(n, _arrow_type(t)) for n, t in zip(names, kinds)])
+    cells = []
+    for r in rows:
+        if isinstance(r, dict):
+            vals = [r.get(n) for n in names]
+        elif isinstance(r, (list, tuple)):
+            vals = list(r)
+        else:
+            vals = [r]
+        cells.append({n: _arrow_value(x, t) for n, t, x in zip(names, kinds, vals)})
+    if not cells:  # (a zero-row Arrow table loses its columns on the node: one row of NULLs, filtered out, keeps them and their types)
+        return con.from_arrow(pa.Table.from_pylist([{}], schema=schema)).filter("FALSE")
+    try:
+        table = pa.Table.from_pylist(cells, schema=schema)
+    except (pa.ArrowInvalid, pa.ArrowTypeError) as e:  # (PySpark converts some values to their field's type, e.g. an int under a string: not here yet)
+        raise NotImplementedError(f"a value in a nested schema isn't its field's type ({e}): pondra.spark doesn't convert it yet; "
+                                  "cast it in Python first") from e
+    return con.from_arrow(table)
+
+
 def _ticked(name):
     """A name in backticks, as PySpark writes a column whose name has dots: `a.b` is one column."""
     return len(name) > 2 and name[0] == name[-1] == "`"
@@ -655,6 +728,8 @@ class SparkSession:
         names, types = _schema(schema)
         if isinstance(data, collections.abc.Iterator):  # (zip(…), a generator: its rows, as PySpark reads them)
             data = list(data)
+        if types and any(_nests(t) for t in types) and isinstance(data, (list, tuple)):  # (structs, maps, lists of them: typed in Arrow)
+            return DataFrame(self, _nested_frame(self.con, data, names, types))
         empty = False
         if isinstance(data, (list, tuple)):
             rows = [r.asDict() if isinstance(r, Row) and r.__fields__ else r for r in data]
