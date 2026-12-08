@@ -1056,6 +1056,63 @@ mod tests {
         .await;
     }
 
+    /// Live screens asking the same text under the same grants share one run a commit (review pick fapp1207/L1): 50 asking
+    /// at once, one runs and the rest are given its bytes; asked again before a commit, none runs; after a commit to what it
+    /// reads, one. Each reader whose grants filter its rows runs once, and that reader's screens share its run (another
+    /// sign-in of it too); a text that moves with the clock runs for each screen.
+    #[cfg(feature = "doors")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_screens_asking_alike_share_one_run() {
+        use futures::TryStreamExt;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let answer = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None }).await;
+                    let _: Vec<bytes::Bytes> = answer.unwrap_or_else(|e| panic!("{sql}: {e:#}")).expect("an answer").encoded().try_collect().await.unwrap();
+                }
+            };
+            for sql in ["CREATE TABLE m (region TEXT, v BIGINT)", "INSERT INTO m VALUES ('eu', 1), ('us', 2)", "CREATE USER ann PASSWORD 'ann-password-1'", "CREATE USER bob PASSWORD 'bob-password-1'",
+                "CREATE USER cy PASSWORD 'cy-password-1'", "GRANT SELECT ON m TO ann WHERE region = 'eu'", "GRANT SELECT ON m TO bob WHERE region = 'us'", "GRANT SELECT ON m TO cy WHERE region = 'eu'"] {
+                run(sql).await;
+            }
+            // (n screens asking at once: their rows, and how many ran rather than being given a run's answer)
+            let screens = |sql: &'static str, scope: crate::rights::Scope, n: usize| {
+                let app = &app;
+                async move {
+                    let all = futures::future::join_all((0..n).map(|_| crate::chosen::recorded(crate::live::answer(app, sql, &scope)))).await;
+                    let ran = all.iter().filter(|(_, chosen)| !chosen.iter().any(|c| c.starts_with("remembered"))).count();
+                    let rows: Vec<bytes::Bytes> = all.into_iter().map(|(a, _)| a.unwrap_or_else(|e| panic!("{sql}: {e:#}")).0).collect();
+                    // (a text that moves with the clock answers each screen at its own moment)
+                    assert!(sql.contains("now()") || rows.windows(2).all(|w| w[0] == w[1]), "{sql}: every screen the same rows");
+                    (String::from_utf8_lossy(&rows[0]).into_owned(), ran)
+                }
+            };
+            const M: &str = "SELECT region, sum(v) AS v FROM m GROUP BY region ORDER BY region";
+            let whole = node.scope.clone();
+            let (rows, ran) = screens(M, whole.clone(), 50).await;
+            assert!(ran == 1 && rows.contains("\"us\""), "50 screens at once: one run ({ran}), {rows}");
+            assert_eq!(screens(M, whole.clone(), 50).await.1, 0, "asked again before a commit: no run");
+            run("INSERT INTO m VALUES ('eu', 5)").await;
+            let (rows, ran) = screens(M, whole.clone(), 50).await;
+            assert!(ran == 1 && rows.contains("6"), "after a commit to what it reads: one run ({ran}), {rows}");
+            let user = |name: &'static str| { let lake = app.lake.clone(); async move { crate::users::principal(&lake, name).await.unwrap().scope } };
+            let (ann, bob, cy) = (user("ann").await, user("bob").await, user("cy").await);
+            let (eu, ran) = screens(M, ann, 20).await;
+            assert!(ran == 1 && eu.contains("\"eu\"") && !eu.contains("\"us\""), "a reader whose grants filter its rows: its own run ({ran}), {eu}");
+            let (us, ran) = screens(M, bob, 20).await;
+            assert!(ran == 1 && us.contains("\"us\"") && !us.contains("\"eu\""), "another filter: another run ({ran}), {us}");
+            assert_eq!(screens(M, cy, 20).await, (eu.clone(), 1), "a reader whose grants are ann's: the same rows, a run of its own (a key holds its names)");
+            assert_eq!(screens(M, user("ann").await, 20).await, (eu, 0), "ann signed in again: ann's run");
+            assert_eq!(screens("SELECT count(*) AS n, now() AS at FROM m", whole, 5).await.1, 5, "a text that moves with the clock: a run each");
+        })
+        .await;
+    }
+
     /// What `reading` says a run read (sqlp1205/R1): the tables its statements read where they say them all, and None
     /// where they don't (a listing, the system's lists, `information_schema`, an unknown name, a table function, a table
     /// that ages out, a function the engine doesn't have, a SQL function of the lake's users): such an answer is kept by
@@ -4946,7 +5003,7 @@ mod tests {
         let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
         let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
         let run = crate::statement::run_rows(app, req, crate::statement::How::NONE, who);
-        crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await.map(|_| ()).map_err(|e| anyhow::anyhow!("{sql}: {e:#}"))
+        crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await.map(|_| ()).map_err(|e| e.context(sql.to_string()))
     }
 
     /// The run of each row left out (`pondra$rejects`' `run`), in the order `findings` reads them.
@@ -5331,6 +5388,544 @@ mod tests {
             assert_eq!(crate::codes::of(&e), "40001", "refused as a conflict: {e:#}");
             let (rows, _, _) = findings(&app, "t").await;
             assert_eq!(rows, j!([]), "the table holds no rows");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// Step 9 T4-2a: a table's FOREIGN KEY said NOT ENFORCED is a link, read from its words: checked on each write (counted, or
+    /// left out with ON VIOLATION DROP ROW), kept with an id that CREATE OR ALTER keeps and SHOW CREATE writes back, and
+    /// refused by name where a temporary table takes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_is_made_checked_and_shown_from_its_words() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let show = |sql: &'static str| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap();
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            let entry = |name: &str| {
+                let (lake, name) = (app.lake.clone(), name.to_string());
+                async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(&name)).await.unwrap().unwrap() }
+            };
+            run("CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT)").await.unwrap();
+            run("INSERT INTO customers VALUES (1, 'a')").await.unwrap();
+            run("CREATE TABLE shops (id INT, CONSTRAINT shops_pkey PRIMARY KEY (id) NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO shops VALUES (1)").await.unwrap();
+            let orders = "CREATE TABLE orders (a BIGINT, customer BIGINT REFERENCES customers NOT ENFORCED, shop INT, CONSTRAINT has_shop FOREIGN KEY (shop) REFERENCES public.shops (id) NOT ENFORCED ON VIOLATION DROP ROW)";
+            run(orders).await.unwrap();
+            assert!(crate::format::of(&app.lake.cat).await.unwrap().format >= crate::format::LINKS, "the lake moved to LINKS");
+            let meta = entry("orders").await;
+            let find = |m: &crate::store::TableMeta, name: &str| m.constraints.iter().find(|c| c.name == name).cloned().unwrap_or_else(|| panic!("{name}"));
+            let (customer, shop) = (find(&meta, "orders_customer_fkey"), find(&meta, "has_shop"));
+            assert_eq!((customer.on, customer.references.clone()), (Some(crate::rules::OnViolation::Keep), Some(("customers".to_string(), vec!["id".to_string()]))));
+            assert_eq!((shop.on, shop.references.clone()), (Some(crate::rules::OnViolation::Drop), Some(("shops".to_string(), vec!["id".to_string()]))));
+            assert!(!customer.id.is_empty() && !shop.id.is_empty() && customer.id != shop.id, "each link is given an id");
+            run("INSERT INTO orders VALUES (1, 1, 1), (2, 9, 1), (3, NULL, 9)").await.unwrap();
+            let (rows, counts, _) = findings(&app, "orders").await;
+            assert_eq!(rows, serde_json::json!([{"a": 1}, {"a": 2}]), "the row whose shop is no shop's is left out; a row with no customer passes");
+            assert_eq!(counts, serde_json::json!([{"expectation": "has_shop", "n": 1}, {"expectation": "orders_customer_fkey", "n": 1}]));
+            let shown = show("SHOW CREATE TABLE orders").await;
+            assert!(shown.contains("CONSTRAINT has_shop FOREIGN KEY (shop) REFERENCES shops(id) NOT ENFORCED ON VIOLATION DROP ROW"), "{shown}");
+            assert_eq!(shown.matches("ON VIOLATION").count(), 1, "{shown}");
+            // (said again the same, the ids stay)
+            run(&orders.replacen("CREATE TABLE", "CREATE OR ALTER TABLE", 1)).await.unwrap();
+            let again = entry("orders").await;
+            assert_eq!((find(&again, "orders_customer_fkey").id, find(&again, "has_shop").id), (customer.id.clone(), shop.id.clone()));
+            // (the row with customer 9 is already there: a FAIL link refuses to be added over it)
+            let e = run("ALTER TABLE orders ADD CONSTRAINT o_c FOREIGN KEY (customer) REFERENCES customers (id) NOT ENFORCED ON VIOLATION FAIL").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            assert!(format!("{e:#}").contains("1 row already there has a key no row of \"customers\" holds"), "{e:#}");
+            run("DELETE FROM orders WHERE customer = 9").await.unwrap();
+            run("ALTER TABLE orders ADD CONSTRAINT o_c FOREIGN KEY (customer) REFERENCES customers (id) NOT ENFORCED ON VIOLATION FAIL").await.unwrap();
+            let e = run("INSERT INTO orders VALUES (4, 42, 1)").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            assert!(format!("{e:#}").contains("violates foreign key constraint \"o_c\""), "{e:#}");
+            let shown = show("SHOW CREATE TABLE orders").await;
+            assert!(shown.contains("CONSTRAINT o_c FOREIGN KEY (customer) REFERENCES customers(id) NOT ENFORCED ON VIOLATION FAIL"), "{shown}");
+            // (dropped and added again, it counts from 0: a new id)
+            run("ALTER TABLE orders DROP CONSTRAINT has_shop").await.unwrap();
+            run("ALTER TABLE orders ADD CONSTRAINT has_shop FOREIGN KEY (shop) REFERENCES shops (id) NOT ENFORCED ON VIOLATION DROP ROW").await.unwrap();
+            assert_ne!(find(&entry("orders").await, "has_shop").id, shop.id, "a new id");
+            let temp = in_session(&app, "tmp", "CREATE TEMP TABLE tt (c BIGINT REFERENCES customers (id) NOT ENFORCED ON VIOLATION FAIL)").await.unwrap_err();
+            assert!(format!("{temp:#}").contains("a temporary table's FOREIGN KEY isn't checked"), "{temp:#}");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// Step 9 T4-2b: a MATCH FULL link breaks on a key part NULL (counted, or refused by its words), `pondra.checks` lists the
+    /// links and, as 'unchecked', a FOREIGN KEY made before links (not a materialized view's), and a link's rejects give its
+    /// clause as their reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn links_show_in_checks_and_rejects_and_an_old_key_is_unchecked() {
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let json = |b: Vec<datafusion::arrow::array::RecordBatch>| serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&b).unwrap()).unwrap();
+            run("CREATE TABLE customers (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO customers VALUES (1)").await.unwrap();
+            run("CREATE TABLE spots (x INT, y INT, PRIMARY KEY (x, y) NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO spots VALUES (1, 1)").await.unwrap();
+            run("CREATE TABLE orders (a BIGINT, customer BIGINT REFERENCES customers NOT ENFORCED ON VIOLATION DROP ROW, x INT, y INT, CONSTRAINT at_spot FOREIGN KEY (x, y) REFERENCES spots MATCH FULL NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO orders VALUES (1, 1, 1, 1), (2, 9, 1, 1), (3, 1, 1, NULL), (4, 1, NULL, NULL), (5, NULL, 7, 7)").await.unwrap();
+            let (rows, counts, _) = findings(&app, "orders").await;
+            assert_eq!(rows, j!([{"a": 1}, {"a": 3}, {"a": 4}, {"a": 5}]), "a key part NULL breaks at_spot, an all-NULL key passes; the row with no such customer is left out");
+            assert_eq!(counts, j!([{"expectation": "at_spot", "n": 2}, {"expectation": "orders_customer_fkey", "n": 1}]));
+
+            // (a FOREIGN KEY made before links: by hand, as an older release left it: no `on`, no id)
+            run("CREATE TABLE old (c BIGINT REFERENCES customers NOT ENFORCED)").await.unwrap();
+            let key = crate::store::table_key("old");
+            let mut old = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap();
+            old.constraints[0].on = None;
+            old.constraints[0].id = String::new();
+            app.lake.cat.commit(vec![(key, crate::store::json(&old))], &[]).await.unwrap();
+            run("INSERT INTO old VALUES (42)").await.unwrap();
+            run("CREATE MATERIALIZED VIEW mv (FOREIGN KEY (id) REFERENCES customers (id) NOT ENFORCED) AS SELECT id FROM customers").await.unwrap();
+
+            let shown = json(app.query("SELECT object, rule, condition, on_violation, failed_rows FROM pondra.checks WHERE object IN ('orders', 'old', 'mv') ORDER BY object, rule", None, &node.scope).await.unwrap());
+            let shown: Vec<serde_json::Value> = shown.as_array().unwrap().iter().map(|r| j!([r["object"], r["rule"], r["condition"], r["on_violation"], r.get("failed_rows").cloned().unwrap_or(serde_json::Value::Null)])).collect();
+            assert_eq!(
+                shown,
+                vec![
+                    j!(["old", "old_c_fkey", "FOREIGN KEY (c) REFERENCES customers(id)", "unchecked", null]),
+                    j!(["orders", "at_spot", "FOREIGN KEY (x, y) REFERENCES spots(x, y) MATCH FULL", "keep", 2]),
+                    j!(["orders", "orders_customer_fkey", "FOREIGN KEY (customer) REFERENCES customers(id)", "drop", 1]),
+                ],
+                "a materialized view's FOREIGN KEY is a fact, not listed"
+            );
+            let rejects = json(app.query("SELECT rule, reason FROM pondra.rejects WHERE object = 'orders'", None, &node.scope).await.unwrap());
+            assert_eq!(rejects, j!([{"rule": "orders_customer_fkey", "reason": "FOREIGN KEY (customer) REFERENCES customers(id)"}]), "a link's reject gives its clause");
+
+            // (rows (1, NULL) and (7, 7) break it: refused while they are there)
+            let e = run("ALTER TABLE orders ADD CONSTRAINT at_spot2 FOREIGN KEY (x, y) REFERENCES spots (x, y) MATCH FULL NOT ENFORCED ON VIOLATION FAIL").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            assert!(format!("{e:#}").contains("2 rows already there have a key no row of \"spots\" holds"), "{e:#}");
+            run("DELETE FROM orders WHERE a IN (3, 5)").await.unwrap();
+            run("ALTER TABLE orders ADD CONSTRAINT at_spot2 FOREIGN KEY (x, y) REFERENCES spots (x, y) MATCH FULL NOT ENFORCED ON VIOLATION FAIL").await.unwrap();
+            let e = run("INSERT INTO orders VALUES (6, 1, 1, NULL)").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            assert!(format!("{e:#}").contains("\"at_spot2\": MATCH FULL does not allow mixing of null and nonnull key values."), "{e:#}");
+            run("INSERT INTO orders VALUES (7, 1, NULL, NULL)").await.unwrap();
+            marks.abort();
+        })
+        .await
+    }
+
+    /// Step 9 T4-2c: a link added to a table with rows counts the rows already there that break it. FAIL refuses the ADD and keeps
+    /// nothing; Keep adds it and says how many break it (said once, by the node that ran it, never in its answer); a FAIL link
+    /// over rows that break none is added with no notice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_links_rows_already_there_are_counted_when_it_is_added() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            run("CREATE TABLE customers (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO customers VALUES (1), (2)").await.unwrap();
+            run("CREATE TABLE orders (id BIGINT, customer BIGINT)").await.unwrap();
+            run("INSERT INTO orders VALUES (1, 1), (2, 3), (3, NULL), (4, 3)").await.unwrap();
+            let e = run("ALTER TABLE orders ADD CONSTRAINT o_fk FOREIGN KEY (customer) REFERENCES customers NOT ENFORCED ON VIOLATION FAIL").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            assert!(format!("{e:#}").contains("2 rows already there have a key no row of \"customers\" holds"), "{e:#}");
+            let entry = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("orders")).await.unwrap().unwrap();
+            assert!(!entry.constraints.iter().any(|c| c.name == "o_fk"), "nothing kept");
+            run("INSERT INTO orders VALUES (5, 9)").await.unwrap(); // (nothing kept: no check)
+            let answer = run("ALTER TABLE orders ADD CONSTRAINT o_keep FOREIGN KEY (customer) REFERENCES customers NOT ENFORCED").await.unwrap();
+            assert_eq!(answer["notice"], serde_json::json!(crate::write::already_breaking("o_keep", "orders", 3)));
+            assert!(answer.get("link").is_none(), "the link is the node's, never in the answer");
+            run("DELETE FROM orders WHERE customer NOT IN (1, 2)").await.unwrap();
+            let answer = run("ALTER TABLE orders ADD CONSTRAINT o_fail FOREIGN KEY (customer) REFERENCES customers NOT ENFORCED ON VIOLATION FAIL").await.unwrap();
+            assert!(answer.get("notice").is_none(), "{answer}");
+            let e = run("INSERT INTO orders VALUES (6, 7)").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A FAIL link refuses an INSERT … SELECT as it refuses an INSERT VALUES: 23503, its words, nothing landed; and a one-row
+    /// INSERT's parent is found by a point lookup on its key (`constraints::held_now`), a NULL key held, as by a query.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fail_link_refuses_an_insert_select_with_its_code() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO p VALUES (1)").await.unwrap();
+            run("CREATE TABLE f (id BIGINT, pid BIGINT, CONSTRAINT fail_p FOREIGN KEY (pid) REFERENCES p NOT ENFORCED ON VIOLATION FAIL)").await.unwrap();
+            for sql in ["INSERT INTO f VALUES (1, 9)", "INSERT INTO f SELECT id, pid FROM (VALUES (1, 9), (2, 1)) AS v (id, pid)"] {
+                let e = run(sql).await.unwrap_err();
+                assert_eq!(crate::codes::of(&e), "23503", "{sql}: {e:?}");
+                assert!(format!("{e:#}").contains("violates foreign key constraint \"fail_p\""), "{sql}: {e:#}");
+            }
+            run("INSERT INTO f VALUES (3, 1), (4, NULL)").await.unwrap();
+            let n = app.query("SELECT count(*) AS n FROM f", None, &node.scope).await.unwrap();
+            let n: serde_json::Value = serde_json::from_slice(&crate::answer::json(&n).unwrap()).unwrap();
+            assert_eq!(n, serde_json::json!([{"n": 2}]), "only the held and the NULL rows landed");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// Step 9 T4-2c: `violations` counts a key fact's broken rows once, as the node reads them: a FOREIGN KEY's orphans (a NULL
+    /// key part is no orphan), MATCH FULL's partial NULLs, a view's own rows only, a self-reference, and None for the keys.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_facts_broken_rows_are_counted_once() {
+        use crate::constraints::{violations, Constraint, Kind};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let fk = |columns: &[&str], parent: &str, keys: &[&str], full: bool| Constraint {
+                name: "fk".into(),
+                kind: Kind::ForeignKey,
+                columns: columns.iter().map(|c| c.to_string()).collect(),
+                references: Some((parent.to_string(), keys.iter().map(|k| k.to_string()).collect())),
+                full,
+                enforced: false,
+                on: Some(crate::rules::OnViolation::Keep),
+                id: String::new(),
+            };
+            run("CREATE TABLE customers (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO customers VALUES (1), (2)").await.unwrap();
+            run("CREATE TABLE orders (id BIGINT, customer BIGINT)").await.unwrap();
+            run("INSERT INTO orders VALUES (1, 3), (2, 3), (3, NULL), (4, 1)").await.unwrap();
+            run("CREATE VIEW v AS SELECT * FROM orders WHERE id > 1").await.unwrap();
+            let customers = fk(&["customer"], "customers", &["id"], false);
+            assert_eq!(violations(&app.lake, "orders", &customers, app.lake.visible()).await.unwrap(), Some(2), "a NULL key is no orphan");
+            assert_eq!(violations(&app.lake, "v", &customers, app.lake.visible()).await.unwrap(), Some(1), "a view counts its own rows");
+
+            run("CREATE TABLE pp (a BIGINT, b BIGINT, PRIMARY KEY (a, b))").await.unwrap();
+            run("INSERT INTO pp VALUES (1, 1)").await.unwrap();
+            run("CREATE TABLE cc (x BIGINT, y BIGINT)").await.unwrap();
+            run("INSERT INTO cc VALUES (1, 1), (1, NULL), (NULL, NULL), (2, 2)").await.unwrap();
+            assert_eq!(violations(&app.lake, "cc", &fk(&["x", "y"], "pp", &["a", "b"], false), app.lake.visible()).await.unwrap(), Some(1), "MATCH SIMPLE");
+            assert_eq!(violations(&app.lake, "cc", &fk(&["x", "y"], "pp", &["a", "b"], true), app.lake.visible()).await.unwrap(), Some(2), "MATCH FULL");
+
+            run("CREATE TABLE emp (id BIGINT PRIMARY KEY, boss BIGINT)").await.unwrap();
+            run("INSERT INTO emp VALUES (1, NULL), (2, 1), (3, 9)").await.unwrap();
+            assert_eq!(violations(&app.lake, "emp", &fk(&["boss"], "emp", &["id"], false), app.lake.visible()).await.unwrap(), Some(1), "a self-reference");
+
+            let unique = Constraint { name: "u".into(), kind: Kind::Unique, columns: vec!["id".into()], references: None, full: false, enforced: true, on: None, id: String::new() };
+            let key = Constraint { kind: Kind::PrimaryKey, ..unique.clone() };
+            assert_eq!(violations(&app.lake, "customers", &unique, app.lake.visible()).await.unwrap(), None);
+            assert_eq!(violations(&app.lake, "customers", &key, app.lake.visible()).await.unwrap(), None);
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A link's parent is found by the leader when its table is made: one that isn't there, isn't a table, has no key, has no
+    /// such key or a key of another type is refused with Postgres's SQLSTATE, and nothing is kept for it. One that matches is
+    /// taken (a self-reference too). An ALTER TABLE naming a missing parent leaves the table's constraints as they were.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_links_parent_is_resolved_by_its_leader() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            run("CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT)").await.unwrap();
+            run("CREATE VIEW v AS SELECT 1 AS id").await.unwrap();
+            run("CREATE TABLE plain (id INT, code TEXT UNIQUE NOT ENFORCED)").await.unwrap();
+            for (sql, code) in [
+                ("CREATE TABLE c1 (x INT REFERENCES nowhere NOT ENFORCED)", "42P01"),
+                ("CREATE TABLE c2 (x INT REFERENCES v NOT ENFORCED)", "42809"),
+                ("CREATE TABLE c3 (x INT REFERENCES plain NOT ENFORCED)", "42704"),
+                ("CREATE TABLE c4 (x INT REFERENCES customers (nope) NOT ENFORCED)", "42703"),
+                ("CREATE TABLE c5 (x INT REFERENCES plain (id) NOT ENFORCED)", "42830"),
+                ("CREATE TABLE c6 (x INT, y INT, FOREIGN KEY (x, y) REFERENCES customers (id) NOT ENFORCED)", "42830"),
+                ("CREATE TABLE c7 (x TEXT REFERENCES customers NOT ENFORCED)", "42804"),
+            ] {
+                let e = run(sql).await.unwrap_err();
+                assert_eq!(crate::codes::of(&e), code, "{sql}: {e:#}");
+                let name = sql.split_whitespace().nth(2).unwrap();
+                assert!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().is_none(), "{name} is not made");
+            }
+            for sql in [
+                "CREATE TABLE c8 (x INT REFERENCES customers NOT ENFORCED)",
+                "CREATE TABLE c9 (x TEXT REFERENCES plain (code) NOT ENFORCED)",
+                "CREATE TABLE emp (id INT PRIMARY KEY, boss INT REFERENCES emp NOT ENFORCED)",
+            ] {
+                run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let e = run("ALTER TABLE c8 ADD CONSTRAINT bad FOREIGN KEY (x) REFERENCES nowhere (id) NOT ENFORCED").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
+            let c8 = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("c8")).await.unwrap().unwrap();
+            assert_eq!(c8.constraints.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["c8_x_fkey"]);
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A parent is held by its links (`ddl::labelled`): a DROP, or a DROP or TYPE of a column a link uses, is refused by name; a
+    /// DROP of a column no link uses runs; a self-reference holds nothing. The records say what a scan derives (kept or not).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parent_is_held_by_its_links() {
+        use crate::ddl::{records_under, DEPENDS};
+        crate::auth::as_node(async {
+            for keep in [false, true] {
+                let (app, marks) = lake_app().await;
+                let lake = app.lake.clone();
+                let node = crate::auth::Principal::node();
+                let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+                let query = |sql: &'static str| {
+                    let (app, node) = (app.clone(), node.clone());
+                    async move {
+                        let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                        let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                        let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
+                        anyhow::Ok(crate::statement::whole(ran).await?.rows)
+                    }
+                };
+                if keep {
+                    lake.cat.keep_records().await.unwrap();
+                }
+                run("CREATE TABLE customers (id BIGINT PRIMARY KEY, code INT UNIQUE NOT ENFORCED, name TEXT)").await.unwrap();
+                run("INSERT INTO customers VALUES (1, 5, 'x')").await.unwrap();
+                run("CREATE TABLE orders (a BIGINT, customer BIGINT REFERENCES customers NOT ENFORCED, code INT REFERENCES customers (code) NOT ENFORCED)").await.unwrap();
+                run("CREATE TABLE emp (a BIGINT, id BIGINT PRIMARY KEY, boss BIGINT REFERENCES emp NOT ENFORCED)").await.unwrap();
+                if keep {
+                    let (mut kept, mut scanned) = (records_under(&lake, &[DEPENDS.into()], true).await.unwrap(), records_under(&lake, &[DEPENDS.into()], false).await.unwrap());
+                    kept.sort();
+                    scanned.sort();
+                    assert_eq!(kept, scanned, "the records a scan derives");
+                }
+                let e = run("DROP TABLE customers").await.unwrap_err();
+                assert_eq!(crate::codes::of(&e), "2BP01", "keep {keep}: {e:#}");
+                assert_eq!(format!("{e:#}"), "customers is referenced by constraint orders_customer_fkey on table orders, constraint orders_code_fkey on table orders: DROP TABLE customers CASCADE drops them too, or drop them first", "keep {keep}");
+                for sql in ["ALTER TABLE customers DROP COLUMN code", "ALTER TABLE customers ALTER COLUMN code TYPE BIGINT"] {
+                    let e = run(sql).await.unwrap_err();
+                    assert_eq!(crate::codes::of(&e), "2BP01", "keep {keep}: {sql}: {e:#}");
+                    assert_eq!(format!("{e:#}"), "customers is used by constraint orders_code_fkey on table orders, which names its columns: drop it first", "keep {keep}: {sql}");
+                }
+                run("ALTER TABLE customers DROP COLUMN name").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let said = query("SELECT name, kind, reader, reader_kind, how FROM pondra.depends WHERE how = 'references' ORDER BY reader").await.unwrap();
+                assert_eq!(texts(said), ["customers table orders table references"], "keep {keep}: one row per child and parent");
+                run("TRUNCATE customers").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                run("DROP TABLE emp").await.unwrap_or_else(|e| panic!("keep {keep}: a self-reference holds nothing: {e:#}"));
+                marks.abort();
+            }
+        })
+        .await
+    }
+
+    /// A DROP … CASCADE takes a parent's links with the views that read it (`views_reading`: one step each, the child kept),
+    /// and UNDROP brings no link back with a parent: a child undropped after its parent went answers the notice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cascade_drops_a_parents_links_and_undrop_brings_none_back() {
+        crate::auth::as_node(async {
+            for keep in [false, true] {
+                let (app, marks) = lake_app().await;
+                let lake = app.lake.clone();
+                let node = crate::auth::Principal::node();
+                let make = |sql: &'static str| {
+                    let (app, node) = (app.clone(), node.clone());
+                    async move {
+                        let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                        crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    }
+                };
+                // (through `statement::run`, as a door runs it: CASCADE is taken apart there; EXPLAIN's rows are returned)
+                let run = |sql: &'static str| {
+                    let (app, node) = (app.clone(), node.clone());
+                    async move {
+                        let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                        let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                        let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
+                        anyhow::Ok(crate::statement::whole(ran).await?.rows)
+                    }
+                };
+                if keep {
+                    lake.cat.keep_records().await.unwrap();
+                }
+                make("CREATE TABLE customers (id BIGINT PRIMARY KEY)").await;
+                make("CREATE TABLE orders (a BIGINT, customer BIGINT REFERENCES customers NOT ENFORCED)").await;
+                make("CREATE VIEW v AS SELECT * FROM customers").await;
+                let plan = texts(run("EXPLAIN DROP TABLE customers CASCADE").await.unwrap());
+                assert_eq!(plan, ["drop DROP VIEW \"v\"", "drop ALTER TABLE \"orders\" DROP CONSTRAINT orders_customer_fkey", "drop DROP TABLE customers"], "keep {keep}");
+                run("DROP TABLE customers CASCADE").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let orders = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("orders")).await.unwrap().unwrap();
+                assert!(orders.constraints.is_empty(), "keep {keep}: orders keeps no constraint: {:?}", orders.constraints);
+                run("UNDROP TABLE customers").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                run("DROP TABLE customers").await.unwrap_or_else(|e| panic!("keep {keep}: no link came back: {e:#}"));
+
+                make("CREATE TABLE p2 (id BIGINT PRIMARY KEY)").await;
+                make("CREATE TABLE c2 (a BIGINT, x BIGINT REFERENCES p2 NOT ENFORCED)").await;
+                run("DROP TABLE c2").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                run("DROP TABLE p2").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let answer = crate::write::on_node(&app, crate::write::parse("UNDROP TABLE c2").unwrap(), None, &node).await.unwrap();
+                assert_eq!(answer["notice"], "c2's constraint c2_x_fkey references p2, which isn't there: no row holds its keys until a table p2 is made (or ALTER TABLE c2 DROP CONSTRAINT c2_x_fkey)", "keep {keep}");
+                run("INSERT INTO c2 VALUES (1, 1)").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                assert_eq!(texts(run("SELECT rule, failed_rows FROM pondra.checks WHERE rule = 'c2_x_fkey'").await.unwrap()), ["c2_x_fkey 1"], "keep {keep}: the row is an orphan, counted");
+                run("UNDROP TABLE p2").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let e = run("DROP TABLE p2").await.unwrap_err();
+                assert_eq!(crate::codes::of(&e), "2BP01", "keep {keep}: the link is back: {e:#}");
+
+                make("CREATE SCHEMA s").await;
+                make("CREATE TABLE s.p (id BIGINT PRIMARY KEY)").await;
+                make("CREATE TABLE s.c (x BIGINT REFERENCES s.p NOT ENFORCED)").await;
+                make("CREATE TABLE outside (x BIGINT REFERENCES s.p NOT ENFORCED)").await;
+                let e = crate::write::on_node(&app, crate::write::parse("DROP SCHEMA s CASCADE").unwrap(), None, &node).await.unwrap_err();
+                assert_eq!(format!("{e:#}"), "schema s is referenced by constraint outside_x_fkey on table outside: drop them first", "keep {keep}");
+                run("DROP SCHEMA s CASCADE").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let outside = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("outside")).await.unwrap().unwrap();
+                assert!(outside.constraints.is_empty(), "keep {keep}: outside keeps no constraint");
+                run("UNDROP SCHEMA s").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let e = run("DROP TABLE s.p").await.unwrap_err();
+                assert!(crate::codes::of(&e) == "2BP01" && format!("{e:#}").contains("constraint c_x_fkey on table s.c"), "keep {keep}: in-schema links came back: {e:#}");
+                marks.abort();
+            }
+        })
+        .await
+    }
+
+    /// A parent's renames carry its links (`moved`, `column_changed`'s RENAME, `replace`): a column's or the table's new name is the
+    /// one its links name, the links still count their rows after both, a CREATE OR REPLACE keeps the links its key columns
+    /// still have, and a self-reference follows its own renames.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parents_renames_carry_its_links() {
+        use crate::ddl::{records_under, DEPENDS};
+        let refer = |m: &crate::store::TableMeta, c: &str| m.constraints.iter().find(|x| x.name == c).and_then(|x| x.references.clone());
+        crate::auth::as_node(async {
+            for keep in [false, true] {
+                let (app, marks) = lake_app().await;
+                let lake = app.lake.clone();
+                let node = crate::auth::Principal::node();
+                let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+                let query = |sql: &'static str| {
+                    let (app, node) = (app.clone(), node.clone());
+                    async move {
+                        let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
+                        let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                        let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
+                        anyhow::Ok(crate::statement::whole(ran).await?.rows)
+                    }
+                };
+                if keep {
+                    lake.cat.keep_records().await.unwrap();
+                }
+                run("CREATE TABLE customers (id BIGINT PRIMARY KEY, code INT UNIQUE NOT ENFORCED, name TEXT)").await.unwrap();
+                run("INSERT INTO customers VALUES (1, 5, 'x')").await.unwrap();
+                run("CREATE TABLE orders (a BIGINT, customer BIGINT REFERENCES customers NOT ENFORCED, code INT REFERENCES customers (code) NOT ENFORCED)").await.unwrap();
+                run("CREATE TABLE emp (a BIGINT, id BIGINT PRIMARY KEY, boss BIGINT REFERENCES emp NOT ENFORCED)").await.unwrap();
+
+                run("ALTER TABLE customers RENAME COLUMN code TO ref").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let orders = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("orders")).await.unwrap().unwrap();
+                assert_eq!(refer(&orders, "orders_code_fkey"), Some(("customers".to_string(), vec!["ref".to_string()])), "keep {keep}: the link names the new column");
+
+                run("ALTER TABLE customers RENAME TO clients").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let orders = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("orders")).await.unwrap().unwrap();
+                assert_eq!(refer(&orders, "orders_code_fkey").map(|r| r.0), Some("clients".to_string()), "keep {keep}");
+                assert_eq!(refer(&orders, "orders_customer_fkey").map(|r| r.0), Some("clients".to_string()), "keep {keep}");
+                let said = query("SELECT name, kind, reader, reader_kind, how FROM pondra.depends WHERE how = 'references' ORDER BY reader").await.unwrap();
+                assert_eq!(texts(said), ["clients table orders table references"], "keep {keep}");
+                if keep {
+                    let (mut kept, mut scanned) = (records_under(&lake, &[DEPENDS.into()], true).await.unwrap(), records_under(&lake, &[DEPENDS.into()], false).await.unwrap());
+                    kept.sort();
+                    scanned.sort();
+                    assert_eq!(kept, scanned, "keep {keep}: the records a scan derives");
+                }
+
+                run("INSERT INTO orders VALUES (1, 1, 5), (2, 1, 9), (3, 2, 5)").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let counts = query("SELECT rule, failed_rows FROM pondra.checks WHERE rule LIKE 'orders_%' ORDER BY rule").await.unwrap();
+                assert_eq!(texts(counts), ["orders_code_fkey 1", "orders_customer_fkey 1"], "keep {keep}: still checked after both renames");
+
+                let e = run("DROP TABLE clients").await.unwrap_err();
+                assert_eq!(crate::codes::of(&e), "2BP01", "keep {keep}: {e:#}");
+                assert!(format!("{e:#}").starts_with("clients is referenced by constraint"), "keep {keep}: {e:#}");
+
+                let e = run("CREATE OR REPLACE TABLE clients (id BIGINT PRIMARY KEY)").await.unwrap_err();
+                assert_eq!(crate::codes::of(&e), "2BP01", "keep {keep}: {e:#}");
+                assert!(format!("{e:#}").contains("orders_code_fkey"), "keep {keep}: {e:#}");
+                run("CREATE OR REPLACE TABLE clients (id BIGINT PRIMARY KEY, ref INT UNIQUE NOT ENFORCED)").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let orders = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("orders")).await.unwrap().unwrap();
+                assert_eq!(refer(&orders, "orders_code_fkey"), Some(("clients".to_string(), vec!["ref".to_string()])), "keep {keep}: the replace keeps it");
+                assert_eq!(refer(&orders, "orders_customer_fkey"), Some(("clients".to_string(), vec!["id".to_string()])), "keep {keep}");
+
+                run("ALTER TABLE emp RENAME COLUMN id TO emp_id").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                run("ALTER TABLE emp RENAME TO staff").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let staff = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("staff")).await.unwrap().unwrap();
+                assert_eq!(refer(&staff, "emp_boss_fkey"), Some(("staff".to_string(), vec!["emp_id".to_string()])), "keep {keep}: a self-reference follows its renames");
+                run("INSERT INTO staff VALUES (1, 1, NULL), (2, 2, 1), (3, 3, 9)").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                let counts = query("SELECT rule, failed_rows FROM pondra.checks WHERE rule LIKE 'emp_%' ORDER BY rule").await.unwrap();
+                assert_eq!(texts(counts), ["emp_boss_fkey 1"], "keep {keep}");
+                run("DROP TABLE staff").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
+                marks.abort();
+            }
+        })
+        .await
+    }
+
+    /// A parent in a transaction (`txn::kept_ddl`, `write_changes`): a DROP of it while its child is there is refused by name, and
+    /// dropping both in one transaction goes through at COMMIT.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parent_in_a_transaction() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let make = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            make("CREATE TABLE customers (id BIGINT PRIMARY KEY)").await;
+            make("CREATE TABLE orders (a BIGINT, customer BIGINT REFERENCES customers NOT ENFORCED)").await;
+            in_session(&app, "t", "BEGIN").await.unwrap();
+            let e = in_session(&app, "t", "ALTER TABLE customers RENAME TO clients").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").ends_with("customers is referenced by constraint orders_customer_fkey on table orders: rename it outside a transaction, where the constraint follows it"), "{e:#}");
+            in_session(&app, "t", "ROLLBACK").await.unwrap();
+            in_session(&app, "t", "BEGIN").await.unwrap();
+            let e = in_session(&app, "t", "DROP TABLE customers").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "2BP01", "{e:#}");
+            in_session(&app, "t", "ROLLBACK").await.unwrap();
+            in_session(&app, "t", "BEGIN").await.unwrap();
+            in_session(&app, "t", "DROP TABLE orders").await.unwrap();
+            in_session(&app, "t", "DROP TABLE customers").await.unwrap();
+            in_session(&app, "t", "COMMIT").await.unwrap();
+            for name in ["customers", "orders"] {
+                assert!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().is_none(), "{name} is gone");
+            }
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A FOREIGN KEY made before links (a fact: `on` None) said again plainly by CREATE OR ALTER stays a fact; said with ON
+    /// VIOLATION it is refused (0A000), as it would change what the table does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fact_said_again_by_create_or_alter_stays_a_fact() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            run("CREATE TABLE customers (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("CREATE TABLE orders2 (id BIGINT PRIMARY KEY, customer BIGINT REFERENCES customers NOT ENFORCED)").await.unwrap();
+            // (a FOREIGN KEY as a node from before links kept it: its `on` none, its parent as written, no id)
+            let key = crate::store::table_key("orders2");
+            let mut meta = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap();
+            for c in meta.constraints.iter_mut().filter(|c| c.kind == crate::table_record::Kind::ForeignKey) {
+                (c.on, c.references, c.id) = (None, Some(("customers".into(), vec![])), String::new());
+            }
+            app.lake.cat.commit(vec![(key.clone(), crate::store::json(&meta))], &[]).await.unwrap();
+            run("CREATE OR ALTER TABLE orders2 (id BIGINT PRIMARY KEY, customer BIGINT REFERENCES customers NOT ENFORCED)").await.unwrap();
+            let after = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap();
+            assert!(after.constraints.iter().all(|c| c.on.is_none()), "{:?}", after.constraints);
+            let e = run("CREATE OR ALTER TABLE orders2 (id BIGINT PRIMARY KEY, customer BIGINT REFERENCES customers NOT ENFORCED ON VIOLATION FAIL)").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("was made before FOREIGN KEYs were checked"), "{e:#}");
             marks.abort();
         })
         .await

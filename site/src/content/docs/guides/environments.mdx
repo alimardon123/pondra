@@ -154,7 +154,7 @@ made.
   `ALTER TASK … RESUME`.
 - **Secrets stay with the base.** The one exception is the read-only key that a branch on another server
   keeps to read its base ([below](#production-on-a-server-of-its-own)). A view fed by a Kafka topic
-  arrives as a plain table: nothing in a branch reaches outside on its own.
+  arrives as a plain table: nothing in a branch reaches outside on its own. Made again there, its feed starts as a new one does, from its topic's `start`, never at the base's offsets.
 - **A branch is in its base's bucket, or on another server.** In the same bucket it reads the base's
   files and copies none of them. On another server it reads them with that read-only key.
 
@@ -191,8 +191,7 @@ pondra branch -d orders-by-channel       # its database, and its Git branch once
   Each project's CI is in [Continuous integration](/pondra/guides/projects/#continuous-integration).
 - **A branch's tasks wait to be resumed.** A task made in a branch or in test starts suspended, as the
   tasks it was cloned with do, so nothing in a branch reaches the outside on a schedule. `ALTER TASK name
-  RESUME` starts it. `EXECUTE TASK name` runs its graph once, the suspended tasks after it too:
-  `EXECUTE TASK nightly` runs nightly's graph once.
+  RESUME` starts it. `EXECUTE TASK name` runs that task once, and the tasks after it that are resumed.
 - **A branch reads prod's files gently.** Its reads of prod's objects get a quarter of a node's requests
   at prod's bucket, and halve when the bucket asks to slow down (`pondra_bucket_turns` in `/metrics`), so
   prod's own nodes keep most of it.

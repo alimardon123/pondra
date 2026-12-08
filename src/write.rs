@@ -182,7 +182,7 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
     let owner = crate::sys::staged_for(name.as_str()).unwrap_or(name.as_str()); // (a staged table takes its folder and sequences' names from the table it replaces)
     ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(name)).await?.is_none(), "{name} is a view");
     let mut kept: (Vec<(String, Vec<u8>)>, Vec<String>) = Default::default(); // (what reads it by position, kept reading it as it did: `shown_as_stored`)
-    let (columns, key, merge, publish, cluster, ttl, partition, order, not_null, mut defaults, properties, checks, mut expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off) = match serde_json::from_str(spec)? {
+    let (columns, key, merge, publish, cluster, ttl, partition, order, not_null, mut defaults, properties, checks, mut expect, retention, identity, mut constraints, enums, sql_types, made_by, shown, file_format, off) = match serde_json::from_str(spec)? {
         TableSpec::Columns(c) => (c, vec![], BTreeMap::new(), None, None, None, None, None, vec![], BTreeMap::new(), None, vec![], vec![], None, BTreeMap::new(), vec![], BTreeMap::new(), BTreeMap::new(), None, None, None, vec![]),
         TableSpec::Full { columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off } => (columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off),
     };
@@ -262,6 +262,15 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
         // in segments that aren't expired yet.)
         None => {
             crate::ddl::unclaimed(lake, owner).await?;
+            // (its FOREIGN KEYs' parents found, and each link its id, before anything is made for it: `constraints::link_to`)
+            let mut own = TableMeta::with_columns(columns.clone());
+            (own.key, own.constraints) = (key.clone(), constraints.clone());
+            for c in constraints.iter_mut() {
+                crate::constraints::link_to(lake, owner, &own, c).await.map_err(definition)?;
+            }
+            if constraints.iter().any(|c| c.on.is_some()) {
+                crate::constraints::links_format(lake).await?; // (an older node would write past them)
+            }
             // (a renamed table may still have this name's folder; a staged table's folder is its table's name, unless taken)
             // (a staged table replacing a live one takes that table's folder: its new files go beside the old one's (uuid
             // names), so the published copies stay where other engines read them)
@@ -408,7 +417,10 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
         return Ok(Def::Later(name.clone(), Box::new(meta), out)); // (written with its files: `in_one_commit`)
     }
     if fresh {
-        puts.extend(crate::views::checked_tables(lake, &meta.expect, meta.retention_secs, Some(&meta.to_rules()?.schema)).await?); // (where its checks' findings go: made with it)
+        // (where its checks' and links' findings go: made with it)
+        let rules = meta.to_rules()?;
+        let found: Vec<crate::rules::Expect> = meta.expect.iter().cloned().chain(rules.links.iter().map(|l| l.rule.clone())).collect();
+        puts.extend(crate::views::checked_tables(lake, &found, meta.retention_secs, Some(&rules.schema)).await?);
     }
     puts.push((table_key(name), json(&meta)));
     lake.cat.commit(puts, &[]).await?;
@@ -770,13 +782,27 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     // leave out a row (step 9 Q1a), which the parser doesn't take: carried on the parsed statement (`rules::create::carry`)
     use crate::rules::create::Listed;
     match crate::rules::create::listed(sql) {
-        Ok(Some(Listed::Text(rest, expect))) => {
+        Ok(Some(Listed::Text(rest, expect, links))) => {
             return Some(match parse(&rest) {
                 Some(Stmt::Create(mut c)) => {
-                    crate::rules::create::carry(&mut c, &expect);
+                    crate::rules::create::carry(&mut c, &expect, &links);
                     Stmt::Create(c)
                 }
-                Some(other) if expect.is_empty() => other, // (ALTER TABLE … ADD CHECK (…) ON VIOLATION FAIL: a plain CHECK)
+                // (ALTER TABLE … ADD … FOREIGN KEY … ON VIOLATION …: the one constraint the change adds, told what it does)
+                Some(Stmt::Ddl(mut d)) if expect.is_empty() && links.len() == 1 => {
+                    let one = match d.as_mut_slice() {
+                        [Ddl::Constraint { change: crate::constraints::Change::Add(k, _), .. }] if k.kind == crate::constraints::Kind::ForeignKey => {
+                            k.on = Some(links[0].1);
+                            true
+                        }
+                        _ => false,
+                    };
+                    match one {
+                        true => Stmt::Ddl(d),
+                        false => Stmt::Invalid("ALTER TABLE t ADD … ON VIOLATION …: a FOREIGN KEY said NOT ENFORCED".into()),
+                    }
+                }
+                Some(other) if expect.is_empty() && links.is_empty() => other, // (ALTER TABLE … ADD CHECK (…) ON VIOLATION FAIL: a plain CHECK)
                 Some(refused @ (Stmt::Invalid(_) | Stmt::Refused(..))) => refused,
                 _ => Stmt::Invalid("a table's EXPECT (…) and CHECK (…) ON VIOLATION DROP ROW are written in its CREATE TABLE t (…) list, or added by ALTER TABLE t ADD".into()), // (never dropped unread)
             });
@@ -935,7 +961,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             }
             [op @ (ast::AlterTableOperation::AddConstraint { .. } | ast::AlterTableOperation::DropConstraint { .. })] => match crate::constraints::change(op, &object(&a.name)) {
                 Some(Ok(change)) => Stmt::Ddl(vec![Ddl::Constraint { table: object(&a.name), change }]),
-                Some(Err(e)) => Stmt::Invalid(format!("{e:#}")),
+                Some(Err(e)) => Stmt::of_error(&e, format!("{e:#}")),
                 None => return None,
             },
             // (a list that says what the table means: its label, synonyms, … (`about.rs`), beside its options)
@@ -1144,6 +1170,9 @@ async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &cr
         // (asked here too: a leader from before would take the definition without them, and its writes past them)
         crate::format::require(from, crate::rules::whole::format(&d.expect), "a table's EXPECT or ON VIOLATION DROP ROW checks").await?;
     }
+    if !c.temporary && d.constraints.iter().any(|k| k.on.is_some()) {
+        crate::constraints::links_format(from).await?; // (asked here too: a leader from before would keep them unchecked)
+    }
     if d.keyed() && !columns.iter().any(|(c, _)| c == "_deleted") {
         columns.push(("_deleted".into(), "Boolean".into())); // (so DELETE works; writes leave it out)
     }
@@ -1159,7 +1188,7 @@ pub async fn drop_now(app: &crate::app::App, name: &str, purge: bool) -> Result<
         None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(crate::ddl::Ddl::DropTable { name: name.into(), if_exists: false, purge, made_by: None })).await,
         Some(_) => {
             let _guard = app.lock.lock().await;
-            crate::ddl::drop_table(&app.lake, name, false, purge, None).await
+            crate::ddl::drop_table(&app.lake, name, false, purge, None, &[]).await
         }
     }
 }
@@ -1847,7 +1876,7 @@ impl Files {
     /// when `meta`, the table now, has other checks than the ones its rows went through: one added, dropped or made again while
     /// they were written.
     pub(crate) fn findings(&self, meta: &TableMeta) -> Result<Vec<(String, RecordBatch)>> {
-        if !self.checked.applied.iter().eq(meta.expect.iter().map(|e| &e.id)) {
+        if !self.checked.applied.iter().map(String::as_str).eq(meta.rule_ids()) {
             return Err(crate::codes::coded("40001", format!("could not serialize the INSERT into {}: its checks changed while its rows were written. Run it again", self.table)));
         }
         let found = self.checked.found.as_ref().map(|f| f.expected()).transpose()?.unwrap_or_default();
@@ -1952,7 +1981,7 @@ pub async fn write_rows_as(lake: &Lake, ctx: &SessionContext, table: &str, meta:
     // (files of up to 4M rows, as a merge writes them: `maintain` leaves them alone)
     let mut files = crate::tier::write_streams_as(lake, table, meta.as_deref(), streams.collect::<Result<Vec<_>>>()?, 4_000_000, &key, partition.as_deref()).await?; // (the entry given)
     files.iter_mut().for_each(|f| f.spec = spec); // (split by the spec read with the table: `TableMeta::spec_of`)
-    let applied = rules.as_ref().map(|(t, _)| t.expect.iter().map(|e| e.id.clone()).collect()).unwrap_or_default();
+    let applied = rules.as_ref().map(|(t, _)| t.rule_ids().map(str::to_string).collect()).unwrap_or_default();
     Ok(Written { columns, files, checked: sink.checked(applied)? })
 }
 
@@ -3261,6 +3290,7 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
 /// it, said in a notice to a caller who reads the whole table, counted here, outside the lake's lock. They stay; the table's
 /// checks count the rows written from now on (`pondra.checks`).
 async fn breaking(lake: &Lake, out: &mut Value, scope: &crate::rights::Scope) -> Result<()> {
+    let link = out.as_object_mut().and_then(|o| o.remove("link")); // (this node's only: the caller's answer never has it)
     let Some(table) = out["table"].as_str() else { return Ok(()) };
     let (table, constraint) = (table.to_string(), out["constraint"].as_str().unwrap_or_default().to_string());
     if !(scope.whole() || scope.reads_all(&table)) {
@@ -3275,15 +3305,33 @@ async fn breaking(lake: &Lake, out: &mut Value, scope: &crate::rights::Scope) ->
         }
         return Ok(());
     }
+    if let Some(link) = link {
+        // (a FOREIGN KEY kept as a link: the rows whose key no parent row holds, counted as the node reads them)
+        let Ok(c) = serde_json::from_value::<crate::constraints::Constraint>(link) else { return Ok(()) };
+        let Some((parent, _)) = &c.references else { return Ok(()) };
+        if scope.whole() || scope.reads_all(parent) {
+            if let Ok(Some(n)) = crate::constraints::violations(lake, &table, &c, lake.visible()).await {
+                if n > 0 {
+                    out["notice"] = j!(already_breaking(&constraint, &table, n));
+                }
+            }
+        }
+        return Ok(()); // (an error gives no notice: the link is kept already, and a done statement never fails for its notice)
+    }
     let Some(cond) = out["breaking"].as_str() else { return Ok(()) };
     let sql = format!("SELECT count(*) AS n FROM {} WHERE {cond}", sql_name(&table));
-    let found = crate::engine::sql(&crate::constraints::every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await?;
-    let n = found.first().and_then(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().map(|a| a.value(0))).unwrap_or(0);
+    let n = crate::constraints::counted(lake, &sql, lake.visible()).await?;
     if n > 0 {
-        let rows = if n == 1 { "row" } else { "rows" };
-        out["notice"] = j!(format!("constraint \"{constraint}\" of relation \"{table}\": {n} {rows} already there break it; they stay, and the rows written from now on are checked"));
+        out["notice"] = j!(already_breaking(&constraint, &table, n));
     }
     Ok(())
+}
+
+/// The notice for rows already there that break a constraint kept with them (`breaking`): they stay, and the rows
+/// written from now on are checked.
+pub(crate) fn already_breaking(constraint: &str, table: &str, n: u64) -> String {
+    let rows = if n == 1 { "row" } else { "rows" };
+    format!("constraint \"{constraint}\" of relation \"{table}\": {n} {rows} already there break it; they stay, and the rows written from now on are checked")
 }
 
 /// One request of a statement, sent as `by_inbox` describes: to the lake it writes (an attached lake's leader, if the name is

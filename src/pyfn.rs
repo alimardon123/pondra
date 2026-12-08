@@ -165,7 +165,7 @@ impl AsyncScalarUDFImpl for Function {
         // (a function whose answers are kept is asked each distinct argument once, vectorized or not)
         let cache = self.routine.with.cache;
         let once = (self.routine.cacheable() && !self.routine.with.vectorized || cache.is_some()) && rows > 1;
-        let (arrays, back) = if once { distinct(arrays, rows)? } else { (arrays, None) };
+        let (arrays, back) = if once { crate::rules::links::distinct(arrays, rows)? } else { (arrays, None) };
         let asked = back.as_ref().map_or(rows, |(n, _)| *n);
         let go = async {
             // Answers kept from earlier calls, and the rows still to ask for.
@@ -222,29 +222,6 @@ impl AsyncScalarUDFImpl for Function {
         };
         Ok(ColumnarValue::Array(go.await.map_err(crate::codes::for_datafusion)?)) // (its SQLSTATE kept: a Python function's own error is 38000)
     }
-}
-
-/// The distinct rows of `arrays`, and for each row of theirs, which of those it is.
-fn distinct(arrays: Vec<ArrayRef>, rows: usize) -> datafusion::common::Result<(Vec<ArrayRef>, Option<(usize, datafusion::arrow::array::UInt32Array)>)> {
-    use datafusion::arrow::row::{RowConverter, SortField};
-    if arrays.is_empty() {
-        return Ok((arrays, Some((1, vec![0u32; rows].into())))); // (no arguments: one call)
-    }
-    let converted = RowConverter::new(arrays.iter().map(|a| SortField::new(a.data_type().clone())).collect())?.convert_columns(&arrays)?;
-    let (mut seen, mut firsts, mut which) = (HashMap::<&[u8], u32>::new(), vec![], Vec::with_capacity(rows));
-    for i in 0..rows {
-        let at = *seen.entry(converted.row(i).data()).or_insert_with(|| {
-            firsts.push(i as u32);
-            firsts.len() as u32 - 1
-        });
-        which.push(at);
-    }
-    if firsts.len() == rows {
-        return Ok((arrays, None)); // (all different: nothing to save)
-    }
-    let firsts = datafusion::arrow::array::UInt32Array::from(firsts);
-    let arrays = arrays.iter().map(|a| datafusion::arrow::compute::take(a, &firsts, None)).collect::<Result<Vec<_>, _>>()?;
-    Ok((arrays, Some((firsts.len(), which.into()))))
 }
 
 /// A Python table function, as DataFusion calls it: its arguments' values, then its rows.

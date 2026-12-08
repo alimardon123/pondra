@@ -65,12 +65,13 @@ static TYPES: &[&ConnectionType] = &[
     &ConnectionType { name: "pondra", holds: Holds::Files, options: &[URL, SECRET], schemes: &["pondra"], secret_types: &["pondra"], about: "the store another Pondra node serves: url = 'pondra://host:7070/folder'", open: None }, // (its files through a path come with the served store's reach: piece 5)
 ];
 
-/// A bucket's files: its store, signed with the secret's settings (none: the node's own credentials, which the admin who made
-/// the connection lends with it), under the folder its url names.
+/// A bucket's files: its store, signed with the secret's settings, under the folder its url names. With no secret it is
+/// read anonymously, a public bucket's, never with the node's own credentials: an admin lends those by naming a secret
+/// with PROVIDER credential_chain, which a clone never has (T2, `ext::lends_node`).
 fn bucket(url: &str, secret: Option<&BTreeMap<String, String>>) -> Result<std::sync::Arc<dyn object_store::ObjectStore>> {
     let u = url::Url::parse(url)?;
     let root = url::Url::parse(&format!("{}://{}", u.scheme(), u.host_str().unwrap_or_default()))?;
-    let store = crate::ext::build(&root, secret, crate::ext::For::Files)?;
+    let store = crate::ext::build(&root, Some(secret.unwrap_or(&BTreeMap::new())), crate::ext::For::Files)?;
     let folder = u.path().trim_matches('/');
     Ok(match folder.is_empty() {
         true => store,

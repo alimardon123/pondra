@@ -339,7 +339,7 @@ async fn credential(keys: &BTreeMap<String, String>) -> Result<AwsCredential> {
     if let (Some(k), Some(s)) = (keys.get("key_id"), keys.get("secret")) {
         return Ok(AwsCredential { key_id: k.clone(), secret_key: s.clone(), token: keys.get("session_token").cloned() });
     }
-    ensure!(keys.get("provider").map(String::as_str) == Some("credential_chain"), "the AWS catalog's secret has no KEY_ID and SECRET (or PROVIDER credential_chain)");
+    ensure!(crate::ext::lends_node(keys), "the AWS catalog's secret has no KEY_ID and SECRET (or PROVIDER credential_chain)");
     let s3 = object_store::aws::AmazonS3Builder::from_env().with_bucket_name("pondra").with_region(keys.get("region").cloned().unwrap_or_else(|| "us-east-1".into())).build()?;
     let c = s3.credentials().get_credential().await?; // (AwsCredential isn't Clone: its three fields are copied)
     Ok(AwsCredential { key_id: c.key_id.clone(), secret_key: c.secret_key.clone(), token: c.token.clone() })

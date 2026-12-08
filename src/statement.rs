@@ -884,7 +884,7 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
 /// Is an answer too big for the results cache to keep (`Results::BIGGEST` of Arrow), or past `PONDRA_STREAM_MB` when that
 /// is set lower, so it goes in pieces? (Written whole it would only wait for its last byte before its first: a 6 MB answer
 /// over Flight took 17% longer.)
-fn big(batches: &[RecordBatch]) -> bool {
+pub(crate) fn big(batches: &[RecordBatch]) -> bool {
     crate::query::answer_bytes(batches) > crate::app::Results::BIGGEST.min(crate::query::stream_bytes())
 }
 

@@ -984,6 +984,38 @@ const WALLS: &[(&str, &[usize], Option<usize>)] = &[
     ("add_months", &[0], None), ("next_day", &[0], None), ("months_between", &[0, 1], None), ("unix_date", &[0], None),
 ];
 
+/// A text literal where Spark's function reads a date or a timestamp (`WALLS`) is read as Spark's implicit cast reads it,
+/// as the door's `CAST` does (the turn's, before the call's parts are turned, so a session zone reads the text too): to a
+/// TIMESTAMP where the function takes one (`hour`, `date_format`, …), else to a DATE. `to_date`, `date` and `string` read
+/// their text themselves, so they are left as they are.
+pub(super) fn text_read(e: &mut ast::Expr) -> anyhow::Result<()> {
+    let ast::Expr::Function(f) = e else { return Ok(()) };
+    if f.name.0.len() != 1 || f.over.is_some() || f.filter.is_some() {
+        return Ok(());
+    }
+    let name = crate::text::object(&f.name);
+    let ast::FunctionArguments::List(list) = &mut f.args else { return Ok(()) };
+    if list.duplicate_treatment.is_some() || !list.clauses.is_empty() || matches!(name.as_str(), "to_date" | "date" | "string") {
+        return Ok(());
+    }
+    let Some((_, at, n)) = WALLS.iter().find(|(w, ..)| *w == name) else { return Ok(()) };
+    if n.is_some_and(|n| n != list.args.len()) {
+        return Ok(());
+    }
+    let kind = match name.as_str() {
+        "hour" | "minute" | "second" | "date_format" | "date_part" | "datepart" | "date_trunc" | "months_between" => "TIMESTAMP",
+        _ => "DATE",
+    };
+    for &i in at.iter() {
+        if let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x))) = list.args.get_mut(i) {
+            if matches!(x, ast::Expr::Value(v) if matches!(v.value, ast::Value::SingleQuotedString(_) | ast::Value::DoubleQuotedString(_))) {
+                *x = super::expr(&format!("CAST({x} AS {kind})"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A call of Spark's that reads the zone, as `before` says.
 fn function(f: &mut ast::Function, z: &str) -> anyhow::Result<Option<ast::Expr>> {
     let name = crate::text::object(&f.name);
