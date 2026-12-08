@@ -12168,8 +12168,9 @@ def renames():
     reads the old name reads the table under its new one, unless a transaction's rename-and-replace
     takes the name (dbt's: the view reads the new table under the old name); a new table under the
     old name gets a folder of its own. Refused by name: a name that is taken, a table a
-    materialized view or a task follows. A materialized view is renamed in place (its rows and its
-    place in the flow stay), with rows still going in through the follower."""
+    task follows, or a table a materialized view would keep on its name ('name'). A materialized view is renamed in place (its rows
+    and its place in the flow stay), and a table a materialized view follows is renamed with it (the view is carried), with rows still
+    going in through the follower."""
     import deltalake
     from pyiceberg.catalog import load_catalog
     lake = new_lake()
@@ -12199,19 +12200,22 @@ def renames():
     checks["ALTER VIEW … RENAME TO"] = q("SELECT id FROM recent_events") == [{"id": 10}] and bool(_raises_text(lambda: q("SELECT * FROM recent")))
     q("CREATE MATERIALIZED VIEW per_v AS SELECT v, count(*) AS n FROM events GROUP BY v")
     refused = {"a taken name": _raises_text(lambda: q("ALTER TABLE events RENAME TO events_old")),
-               "a table a materialized view follows": _raises_text(lambda: q("ALTER TABLE events RENAME TO events_new"))}
-    checks["refused by name: " + ", ".join(refused)] = "exists already" in refused["a taken name"] and "materialized view per_v" in refused["a table a materialized view follows"] \
+               "a table a materialized view keeps on its name": _raises_text(lambda: q("ALTER TABLE events RENAME TO events_new WITH (binding = 'name')"))}
+    checks["refused by name: " + ", ".join(refused)] = "exists already" in refused["a taken name"] and "materialized view per_v" in refused["a table a materialized view keeps on its name"] \
         and q("SELECT count(*) AS n FROM events") == [{"n": 1}]
     # (a materialized view is renamed in place while rows go in through the follower: each row is counted once, on both nodes,
     # and the old name is gone. Appends the rename holds are refused or wait, and are written or not, as the table says)
     stop = threading.Event()
     def writes():
+        # (into events, and once it has moved, into events2: a refused insert is retried there)
         i = 100
         while not stop.is_set():
-            try:
-                sql(A.port + 1, f"INSERT INTO events VALUES ({i}, 'w')")
-            except Exception:
-                pass  # (not written: refused while the table moves)
+            for t in ("events", "events2"):
+                try:
+                    sql(A.port + 1, f"INSERT INTO {t} VALUES ({i}, 'w')")
+                    break
+                except Exception:
+                    pass  # (not written: refused while the table moves)
             i += 1
             time.sleep(0.02)
     writer = threading.Thread(target=writes, daemon=True)
@@ -12226,6 +12230,22 @@ def renames():
         until(lambda: _try(lambda: q("SELECT sum(n) AS n FROM per_v2")), total, 30) == total \
         and until(lambda: _try(lambda: sql(A.port + 1, "SELECT sum(n) AS n FROM per_v2")), total, 30) == total \
         and bool(_raises_text(lambda: q("SELECT * FROM per_v")))
+    # (a table a materialized view follows is renamed while rows go in through the follower: per_v2 is carried by the rename, and
+    # it counts each row once, on both nodes, the same as the renamed table does)
+    stop = threading.Event()
+    writer = threading.Thread(target=writes, daemon=True)
+    writer.start()
+    time.sleep(0.5)
+    q("ALTER TABLE events RENAME TO events2")
+    time.sleep(0.5)
+    stop.set()
+    writer.join(30)
+    total = q("SELECT count(*) AS n FROM events2")
+    checks["a table renames while a materialized view follows it and rows go in: per_v2 is carried and counts each row once, on both nodes, and events is gone"] = \
+        until(lambda: _try(lambda: q("SELECT sum(n) AS n FROM per_v2")), total, 30) == total \
+        and until(lambda: _try(lambda: sql(A.port + 1, "SELECT sum(n) AS n FROM per_v2")), total, 30) == total \
+        and until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM events2")), total, 30) == total \
+        and bool(_raises_text(lambda: q("SELECT * FROM events")))
     a.kill(); b.kill()
     ok = all(checks.values())
     print(json.dumps({"renames": checks, "ok": ok}, indent=1))

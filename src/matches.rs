@@ -910,6 +910,28 @@ mod tests {
     use super::*;
     use crate::views::Refresh;
 
+    /// A MATCH_RECOGNIZE view's texts as `matches::create` makes them: its written query ends with EMIT FINAL, which is put back
+    /// after the edit, and its inner and outer queries are moved too.
+    #[test]
+    fn tables_renamed_moves_a_match_recognize_views_texts() {
+        let to = |w: &str| (w == "src_t").then(|| "src_u".to_string());
+        let edit = |text: &str| crate::rules::alter::relations_renamed(text, &to);
+        let name_of = |n: &str| if n == "src_t" { "src_u".to_string() } else { n.to_string() };
+        let sql = "SELECT * FROM src_t MATCH_RECOGNIZE (PARTITION BY k ORDER BY ts MEASURES A.ts AS t ONE ROW PER MATCH PATTERN (A) DEFINE A AS true)";
+        let v = crate::views::View {
+            source: "src_t".into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None,
+            written: Some(format!("{sql}\nEMIT FINAL")), rerun: None, from: vec![], authored: None, looks_up: vec![], defined: None,
+            matches: Some(Matches { id: "m1".into(), time: "ts".into(), lateness_secs: 0, idle_secs: None, look: 0, part: vec!["k".into()], within: false, inner: "SELECT * FROM (SELECT * FROM src_t) AS __mr_open".into(), outer: Some("SELECT * FROM __matches".into()) }),
+        };
+        let r = v.tables_renamed(&edit, &name_of).expect("a MATCH_RECOGNIZE view's texts are moved");
+        let written = r.written.as_deref().unwrap();
+        assert!(written.ends_with("\nEMIT FINAL") && written.contains("src_u") && !written.contains("src_t"), "{written}");
+        assert!(r.sql.contains("src_u") && !r.sql.contains("src_t"), "{}", r.sql);
+        let m = r.matches.as_ref().unwrap();
+        assert!(m.inner.contains("src_u") && !m.inner.contains("src_t"), "{}", m.inner);
+        assert_eq!(m.outer.as_deref(), Some("SELECT * FROM __matches"));
+    }
+
     const TICKER: &str = "SELECT * FROM ticks MATCH_RECOGNIZE (PARTITION BY symbol ORDER BY ts MEASURES strt.ts AS start_ts ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (strt down+ up+) DEFINE down AS down.price < PREV(down.price), up AS up.price > PREV(up.price)) AS m";
 
     async fn lake_with_ticks(dir: &std::path::Path) -> Result<Arc<Lake>> {

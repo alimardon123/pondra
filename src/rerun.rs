@@ -1360,6 +1360,20 @@ pub(crate) async fn whole(lake: &Lake, tables: &[String], d: u64) -> Result<bool
     Ok(true)
 }
 
+/// Is a view kept by key behind its changes at `at` (the log's end a RENAME takes): its last run (`done`, its producer's mark)
+/// is below `at` and a table it follows changed since? Its rename waits for a REFRESH then (`ddl::carried_readers`). The next
+/// piece runs every key first, instead.
+pub(crate) async fn behind(lake: &Lake, entry: &str, v: &View, at: u64) -> Result<bool> {
+    if v.rerun.is_none() {
+        return Ok(false);
+    }
+    let done: Option<u64> = lake.cat.get(&producer_key(&producer(entry))).await?;
+    if done.is_some_and(|d| d >= at) {
+        return Ok(false);
+    }
+    moved_since(lake, done.unwrap_or(0), at, &follows(v)).await
+}
+
 /// What a run as of `now` has to work out, from its last run's `done`: None when nothing (no run, no
 /// commit); else what commits (done, now] call for (`Work`).
 async fn to_run(lake: &Lake, v: &View, r: &Rerun, done: Option<u64>, now: u64, fresh: bool, due: bool) -> Result<Option<Work>> {
