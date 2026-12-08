@@ -109,3 +109,24 @@ query T
 SELECT [CAST('2024-01-02 03:04:05+00' AS TIMESTAMPTZ)]::text
 ----
 ['2024-01-02 03:04:05+00']
+
+# Text written into a TIMESTAMP or an INTERVAL column is read as a query's cast reads the same text (12-08 audit H1): a
+# zone after a TIMESTAMP's text dropped, the wall-clock time it writes; an INTERVAL's as Postgres reads it, '5' 5 seconds
+# and '1 day 02:00:00' the text Pondra writes (Arrow's cast stored 01:04:05, 5 months, and refused the clock form)
+
+statement ok
+CREATE TABLE written (ts TIMESTAMP, iv INTERVAL)
+
+statement ok
+INSERT INTO written VALUES ('2024-01-02 03:04:05+02', '5'), ('2024-01-02 10:00', '1 day 02:00:00')
+
+query TT
+SELECT CAST(ts AS VARCHAR), CAST(iv AS VARCHAR) FROM written ORDER BY ts
+----
+2024-01-02 03:04:05 00:00:05
+2024-01-02 10:00:00 1 day 02:00:00
+
+query I
+SELECT count(*) FROM written WHERE ts = '2024-01-02 03:04:05+02' AND iv = CAST('5' AS INTERVAL)
+----
+1

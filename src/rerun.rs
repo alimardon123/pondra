@@ -35,7 +35,7 @@ use datafusion::common::{Column, DFSchema, ScalarValue, TableReference};
 use datafusion::logical_expr::{Aggregate, Expr, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, Volatility};
 use datafusion::prelude::{cast, ident, lit, DataFrame, SessionContext};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use crate::clock::Instant;
 use std::time::Duration;
@@ -82,6 +82,11 @@ pub struct Rerun {
     /// the query for one (`added`). None: a view from before, which plans as it always did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top: Option<bool>,
+    /// The log's end at a RENAME of a table it follows that came while it had changes still to run (`ddl::carried_readers`): those
+    /// changes are in the log under the old name, which its runs don't read, so a run from a commit before it works every key out
+    /// (`ran_before`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<u64>,
 }
 
 /// A view of each key's newest row (SCD type 1, the default once a view has a key: M10a, approved 12-02 02:11): `(PRIMARY
@@ -643,18 +648,14 @@ fn group_keys(plan: &LogicalPlan) -> Vec<String> {
     }
 }
 
-/// What the rows alone can't keep: the first aggregate that needs every row of its group
-/// (`median`, a DISTINCT, an ordered `string_agg`, …), as "median() needs every row of a group".
+/// What the rows alone can't keep: the first aggregate that needs every row of its group (`median`, a DISTINCT, an
+/// ordered `string_agg`, …: `rules_of_change::ChangeRules::needs_every_row`), as "median() needs every row of a group".
 pub fn needs(plan: &LogicalPlan) -> Option<String> {
-    const KEPT: [&str; 15] = ["count", "sum", "min", "max", "avg", "stddev", "stddev_pop", "var", "var_pop", "variance", "bool_and", "bool_or", crate::finish::MOMENTS, crate::fvar::MEAN_PARTS, crate::fvar::VAR_PARTS];
+    let rules = crate::registry::get().section::<crate::rules_of_change::ChangeRules>();
     let mut found = None;
     let _ = plan.apply_with_subqueries(|node| {
         if let LogicalPlan::Aggregate(a) = node {
-            found = a.aggr_expr.iter().find_map(|e| match e.clone().unalias_nested().data {
-                Expr::AggregateFunction(a) if a.params.distinct => Some(format!("{}(DISTINCT …) needs every row of a group", a.func.name())),
-                Expr::AggregateFunction(a) if !KEPT.contains(&a.func.name()) || !a.params.order_by.is_empty() => Some(format!("{}() needs every row of a group", a.func.name())),
-                _ => None,
-            });
+            found = rules.needs_every_row(a);
         }
         Ok(if found.is_some() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
@@ -666,48 +667,7 @@ pub fn needs(plan: &LogicalPlan) -> Option<String> {
 /// or a subquery over it, or reading it twice. None: it is row by row (filters, projections and
 /// joins with other tables).
 pub fn across(plan: &LogicalPlan, source: &str) -> Option<String> {
-    let source = table_ref(source);
-    let reads = |p: &LogicalPlan| {
-        let mut found = false;
-        let _ = p.apply_with_subqueries(|n| {
-            found = matches!(n, LogicalPlan::TableScan(t) if t.table_name.resolved_eq(&source));
-            Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-        });
-        found
-    };
-    let mut scans = 0;
-    let _ = plan.apply_with_subqueries(|n| {
-        scans += matches!(n, LogicalPlan::TableScan(t) if t.table_name.resolved_eq(&source)) as usize;
-        Ok(TreeNodeRecursion::Continue)
-    });
-    if scans > 1 {
-        return Some(format!("it reads {source} twice"));
-    }
-    // (a GROUP BY at the top is the view's own, kept from the rows or by key: what is below it)
-    fn below(p: &LogicalPlan) -> Option<&LogicalPlan> {
-        match p {
-            LogicalPlan::Aggregate(a) => Some(&a.input),
-            LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::Sort(_) | LogicalPlan::Limit(_) => below(p.inputs()[0]),
-            _ => None,
-        }
-    }
-    let mut found = None;
-    let _ = below(plan).unwrap_or(plan).apply_with_subqueries(|n| {
-        let what = match n {
-            LogicalPlan::Sort(_) | LogicalPlan::Limit(_) => "ORDER BY or LIMIT",
-            LogicalPlan::Window(_) => "a window function",
-            LogicalPlan::Distinct(_) => "DISTINCT",
-            LogicalPlan::Aggregate(_) => "a GROUP BY under it",
-            LogicalPlan::Subquery(_) => "a subquery",
-            _ => return Ok(TreeNodeRecursion::Continue),
-        };
-        if reads(n) {
-            found = Some(format!("{what} over {source} looks across its rows"));
-            return Ok(TreeNodeRecursion::Stop);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    found
+    crate::rules_of_change::across(plan, &table_ref(source))
 }
 
 /// The query's own `GROUP BY`, under its projection and `HAVING`.
@@ -841,7 +801,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     columns.extend(versions.iter().flat_map(|v| v.columns())); // (a version's times, M10b)
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry };
     let top = Some(fitting_top(plan, full.is_some(), &keys, &joins).is_some());
-    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins, newest, versions, top };
+    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins, newest, versions, top, renamed: None };
     let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None, looks_up: vec![], defined };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (crate::views::view_key(name), json(&view))], &[]).await
 }
@@ -940,11 +900,7 @@ pub(crate) async fn read_through(lake: &Lake, sql: &str) -> Result<Option<ReadTh
 /// windows were still being emitted, and its answer then came four seconds after it.
 #[derive(Default)]
 struct Pace {
-    of: String, // (the run's view: its rerun's id, so a view made again starts afresh)
-    running: bool,
     started: Option<Instant>,
-    took: Duration,
-    failed: crate::views::Failures,
     /// When a timed view last ran whatever changed.
     timed: Option<Instant>,
     /// The commit its last run that worked was as of, whether that run came early (its tables still
@@ -970,7 +926,7 @@ const STILL: Duration = Duration::from_secs(1);
 /// while no view runs again).
 #[derive(Default)]
 pub struct Kept {
-    pace: Mutex<BTreeMap<String, Pace>>, // (by view)
+    pace: crate::jobs::Turns<Pace>, // (by view)
     changed: Mutex<Option<(u64, HashMap<String, (u64, u64)>)>>,
 }
 
@@ -986,8 +942,7 @@ impl crate::lake_state::LakeState for Kept {
 /// A view's turn to run, given back when the run ends (or panics). `due`: a timed view's time to
 /// run though nothing it reads here changed.
 struct Turn {
-    kept: Arc<Kept>,
-    view: String,
+    job: crate::jobs::Turn<Pace>,
     due: bool,
     waited: std::sync::atomic::AtomicU64, // µs: the run's waits (`waiting`), left out of what it took
     upto: std::sync::atomic::AtomicU64, // the commit the run is as of
@@ -997,11 +952,12 @@ struct Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        if let Some(p) = self.kept.pace.lock().unwrap().get_mut(&self.view) {
-            let waited = Duration::from_micros(self.waited.load(std::sync::atomic::Ordering::Relaxed));
-            (p.running, p.took) = (false, p.started.map_or(Duration::ZERO, |s| s.elapsed().saturating_sub(waited)));
-            p.ended = crate::log::now_ms();
-        }
+        let waited = Duration::from_micros(self.waited.load(std::sync::atomic::Ordering::Relaxed));
+        self.job.end(|runs| {
+            // (what it took, its waits left out; no failure noted: a panic's REFRESHes hear it stopped)
+            runs.took = runs.own.started.map_or(Duration::ZERO, |s| s.elapsed().saturating_sub(waited));
+            runs.own.ended = crate::log::now_ms();
+        });
     }
 }
 
@@ -1016,15 +972,16 @@ pub(crate) async fn waiting<T>(waited: &std::sync::atomic::AtomicU64, f: impl st
 impl Turn {
     /// How the run went: an error is logged when it is new, not at every try.
     fn ended(&self, r: &Result<()>) {
-        let mut pace = self.kept.pace.lock().unwrap();
-        let Some(p) = pace.get_mut(&self.view) else { return };
-        p.failed.note(&format!("materialized view {}", self.view), r.as_ref().err().map(|e| format!("{e:#}")));
-        if r.is_ok() {
-            p.upto = p.upto.max(self.upto.load(std::sync::atomic::Ordering::Relaxed));
-        }
-        for asked in std::mem::take(&mut *self.asked.lock().unwrap()) {
-            let _ = asked.send(r.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
-        }
+        let what = format!("materialized view {}", self.job.job());
+        self.job.with(|runs| {
+            runs.failed.note(&what, r.as_ref().err().map(|e| format!("{e:#}")));
+            if r.is_ok() {
+                runs.own.upto = runs.own.upto.max(self.upto.load(std::sync::atomic::Ordering::Relaxed));
+            }
+            for asked in std::mem::take(&mut *self.asked.lock().unwrap()) {
+                let _ = asked.send(r.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
+            }
+        });
     }
 }
 
@@ -1033,58 +990,51 @@ impl Turn {
 /// such a view has never run, so it runs now, filling it as CREATE waits for (`ddl::filled`), with every tick up to now.
 fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>, tick: Option<u64>, first: bool) -> Option<Turn> {
     let kept = lake.state::<Kept>().ok()?;
-    let mut pace = kept.pace.lock().unwrap();
-    let p = pace.entry(view.to_string()).or_default();
-    if p.of != r.id {
-        if p.running {
-            return None; // (the old view's run is still going: the new one waits for it to end)
+    let (mut due, mut took, mut asks) = (false, Duration::ZERO, Vec::new());
+    let job = kept.pace.take(view, &r.id, |p| Pace { asked: std::mem::take(&mut p.asked), ..Default::default() }, |runs| {
+        let p = &mut runs.own;
+        let least = Duration::from_secs(r.lag_secs.unwrap_or(0)).max(runs.failed.backoff());
+        let spaced = if r.full.is_some() { runs.took * 10 } else { runs.took * 2 }; // (from its start; a full run reads everything)
+        let since = p.started.map(|s| s.elapsed());
+        let paced = since.is_none_or(|s| s >= spaced.max(least));
+        let overtaken = |ms: u64| !p.early || ms <= p.ended; // (after an early run, a change made while it ran)
+        let still = changed.is_some_and(|(n, ms)| n > p.upto && crate::log::now_ms().saturating_sub(ms) >= STILL.as_millis() as u64 && overtaken(ms));
+        p.asked.retain(|a| !a.is_closed()); // (a REFRESH that stopped waiting asks nothing)
+        let asked = !p.asked.is_empty(); // (REFRESH: now, past its lag, its pace and its schedule)
+        let ticked = tick.filter(|&t| t > p.tick); // (a tick, or a run of the graph it follows, it hasn't moved for)
+        let moves = match r.moves.is_empty() {
+            _ if r.suspended => asked, // (held still: only a REFRESH runs it)
+            true => asked || paced || still && since.is_none_or(|s| s >= (runs.took * 2).max(least)),
+            false => asked || ticked.is_some() || first, // (then only: never as its tables change)
+        };
+        if !moves {
+            return false;
         }
-        *p = Pace { of: r.id.clone(), asked: std::mem::take(&mut p.asked), ..Default::default() };
-    }
-    let least = Duration::from_secs(r.lag_secs.unwrap_or(0)).max(p.failed.backoff());
-    let spaced = if r.full.is_some() { p.took * 10 } else { p.took * 2 }; // (from its start; a full run reads everything)
-    let since = p.started.map(|s| s.elapsed());
-    let paced = since.is_none_or(|s| s >= spaced.max(least));
-    let overtaken = |ms: u64| !p.early || ms <= p.ended; // (after an early run, a change made while it ran)
-    let still = changed.is_some_and(|(n, ms)| n > p.upto && crate::log::now_ms().saturating_sub(ms) >= STILL.as_millis() as u64 && overtaken(ms));
-    p.asked.retain(|a| !a.is_closed()); // (a REFRESH that stopped waiting asks nothing)
-    let asked = !p.asked.is_empty(); // (REFRESH: now, past its lag, its pace and its schedule)
-    let ticked = tick.filter(|&t| t > p.tick); // (a tick, or a run of the graph it follows, it hasn't moved for)
-    let moves = match r.moves.is_empty() {
-        _ if r.suspended => asked, // (held still: only a REFRESH runs it)
-        true => asked || paced || still && since.is_none_or(|s| s >= (p.took * 2).max(least)),
-        false => asked || ticked.is_some() || first, // (then only: never as its tables change)
-    };
-    if p.running || !moves {
-        return None;
-    }
-    p.early = !paced;
-    p.tick = match first {
-        true => tick.map_or(p.tick, |t| t.max(p.tick)), // (its first run reads every tick's rows there are now)
-        false => ticked.unwrap_or(p.tick),
-    };
-    let every = r.lag_secs.map_or(TIMED, Duration::from_secs);
-    let timely = match r.moves.is_empty() {
-        true => p.timed.is_none_or(|t| t.elapsed() >= every),
-        false => ticked.is_some(),
-    };
-    let due = r.full.as_ref().is_some_and(|f| f.timed) && (asked || timely);
-    (p.running, p.started) = (true, Some(Instant::now()));
-    if due {
-        p.timed = p.started;
-    }
-    let took = p.took;
-    let asked = Mutex::new(std::mem::take(&mut p.asked));
-    drop(pace);
-    Some(Turn { kept, view: view.to_string(), due, waited: Default::default(), upto: Default::default(), took, asked })
+        p.early = !paced;
+        p.tick = match first {
+            true => tick.map_or(p.tick, |t| t.max(p.tick)), // (its first run reads every tick's rows there are now)
+            false => ticked.unwrap_or(p.tick),
+        };
+        let every = r.lag_secs.map_or(TIMED, Duration::from_secs);
+        let timely = match r.moves.is_empty() {
+            true => p.timed.is_none_or(|t| t.elapsed() >= every),
+            false => ticked.is_some(),
+        };
+        due = r.full.as_ref().is_some_and(|f| f.timed) && (asked || timely);
+        p.started = Some(Instant::now());
+        if due {
+            p.timed = p.started;
+        }
+        (took, asks) = (runs.took, std::mem::take(&mut p.asked));
+        true
+    })?;
+    Some(Turn { job, due, waited: Default::default(), upto: Default::default(), took, asked: Mutex::new(asks) })
 }
 
 /// Why a view's runs keep failing on this node (two in a row), if they do: making it says so
 /// instead of waiting for a first run that won't come. `of`: the view's `identity`.
 pub fn failing(lake: &Lake, view: &str, of: &str) -> Option<String> {
-    let kept = lake.state::<Kept>().ok()?;
-    let pace = kept.pace.lock().unwrap();
-    pace.get(view).filter(|p| p.of == of).and_then(|p| p.failed.failing())
+    lake.state::<Kept>().ok()?.pace.failing(view, of)
 }
 
 /// Leader: start a run of every view that runs its query again whose turn it is, each in a task of
@@ -1098,7 +1048,7 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
     {
         // (a dropped view's pace goes too, before the early return below)
         let names: std::collections::HashSet<&str> = views.iter().map(|(name, _)| name.as_str()).collect();
-        kept.pace.lock().unwrap_or_else(|e| e.into_inner()).retain(|view, _| names.contains(view.as_str()));
+        kept.pace.retain(|view| names.contains(view));
     }
     if views.is_empty() {
         *kept.changed.lock().unwrap() = None;
@@ -1199,7 +1149,7 @@ pub async fn refresh_here(lake: &Lake, name: &str) -> Result<serde_json::Value> 
         return Ok(serde_json::json!({"view": name}));
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
-    lake.state::<Kept>()?.pace.lock().unwrap().entry(name.clone()).or_default().asked.push(tx);
+    lake.state::<Kept>()?.pace.with_new(&name, |runs| runs.own.asked.push(tx));
     match rx.await {
         Ok(Ok(())) => Ok(serde_json::json!({"view": name})),
         Ok(Err(why)) => bail!("REFRESH MATERIALIZED VIEW {name}: its run failed: {why}"),
@@ -1211,7 +1161,7 @@ pub async fn refresh_here(lake: &Lake, name: &str) -> Result<serde_json::Value> 
 /// here (made, or led here since), after the commit its last run was as of, so a tick that fell as the leader changed
 /// is run late rather than lost.
 async fn cron_tick(lake: &Lake, view: &str, cron: &str) -> Result<Option<u64>> {
-    let seen = lake.state::<Kept>()?.pace.lock().unwrap().get(view).map_or(0, |p| p.tick);
+    let seen = lake.state::<Kept>()?.pace.with(view, |runs| runs.own.tick).unwrap_or(0);
     let since = match seen {
         0 => match lake.cat.get::<u64>(&producer_key(&producer(view))).await? {
             Some(d) => lake.cat.segments(&seg_key(d), &seg_key(d + 1)).await?.first().map_or(0, |(_, s)| s.ts_ms),
@@ -1227,7 +1177,7 @@ async fn cron_tick(lake: &Lake, view: &str, cron: &str) -> Result<Option<u64>> {
 /// than: it moved for that run already. `runs::Tick` keeps no end time, so the run's start (`at`) is compared.
 async fn after_tick(lake: &Lake, view: &str, after: &[String]) -> Result<Option<u64>> {
     let Some(at) = crate::runs::ended_well(lake, after).await? else { return Ok(None) };
-    let seen = lake.state::<Kept>()?.pace.lock().unwrap().get(view).map_or(0, |p| p.tick);
+    let seen = lake.state::<Kept>()?.pace.with(view, |runs| runs.own.tick).unwrap_or(0);
     if seen == 0 {
         if let Some(d) = lake.cat.get::<u64>(&producer_key(&producer(view))).await? {
             let committed = lake.cat.segments(&seg_key(d), &seg_key(d + 1)).await?.first().map_or(0, |(_, s)| s.ts_ms);
@@ -1308,8 +1258,8 @@ pub(crate) async fn moved_since(lake: &Lake, after: u64, upto: u64, tables: &[St
 }
 
 /// One run: the groups commits (done, now] touched (or every row, run whole), worked out again as
-/// of `now`, in place of theirs. The first run works every group out, and so does one whose
-/// changes its source no longer holds whole (`past::kept_since`). `due`: a timed view runs though
+/// of `now`, in place of theirs. The first run works every group out, and so does one from before a rename it hasn't run since
+/// (`ran_before`), and one whose changes its source no longer holds whole (`past::kept_since`). `due`: a timed view runs though
 /// nothing changed here, and commits only if its answer did. A run with something new to read goes
 /// to a member of the cluster when one takes it (`views::placed`): the member works out what comes
 /// out different (`worked`), and only its commit is here (`commit_away`), so a busy view's reads and
@@ -1341,7 +1291,7 @@ pub(crate) static FROM_CHANGE: std::sync::Mutex<std::collections::BTreeSet<Strin
 
 /// What a run works out.
 enum Work {
-    /// Every group (a first run, a full run, or changes no longer whole).
+    /// Every group (a first run, a full run, changes no longer whole, or a run from before a rename it hasn't run since).
     Every,
     /// The keys commits touched (`touched`).
     Keys(Vec<RecordBatch>),
@@ -1360,10 +1310,10 @@ pub(crate) async fn whole(lake: &Lake, tables: &[String], d: u64) -> Result<bool
     Ok(true)
 }
 
-/// Is a view kept by key behind its changes at `at` (the log's end a RENAME takes): its last run (`done`, its producer's mark)
-/// is below `at` and a table it follows changed since? Its rename waits for a REFRESH then (`ddl::carried_readers`). The next
-/// piece runs every key first, instead.
-pub(crate) async fn behind(lake: &Lake, entry: &str, v: &View, at: u64) -> Result<bool> {
+/// Is a view kept by key behind its changes at `at` (the log's end a RENAME takes) in the tables it reads that `renamed` names
+/// (its old names): its last run (`done`, its producer's mark) is below `at` and one of those tables changed since? Such a view's
+/// rename is carried, and its rewritten view works every key out once (`ran_before`, `Rerun::renamed`).
+pub(crate) async fn behind(lake: &Lake, entry: &str, v: &View, at: u64, renamed: &[&str]) -> Result<bool> {
     if v.rerun.is_none() {
         return Ok(false);
     }
@@ -1371,12 +1321,25 @@ pub(crate) async fn behind(lake: &Lake, entry: &str, v: &View, at: u64) -> Resul
     if done.is_some_and(|d| d >= at) {
         return Ok(false);
     }
-    moved_since(lake, done.unwrap_or(0), at, &follows(v)).await
+    let tables: Vec<String> = follows(v).into_iter().filter(|t| renamed.contains(&t.as_str())).collect();
+    if tables.is_empty() {
+        return Ok(false);
+    }
+    moved_since(lake, done.unwrap_or(0), at, &tables).await
+}
+
+/// Is a run's last `done` before a RENAME it hasn't run since (`Rerun::renamed`)? Its changes then are under the old name, which
+/// it doesn't read, so it works every key out (`to_run`, `versions::run`). A first run (`done` None) works every key out anyway.
+pub(crate) fn ran_before(r: &Rerun, done: Option<u64>) -> bool {
+    r.renamed.is_some_and(|n| done.is_some_and(|d| d < n))
 }
 
 /// What a run as of `now` has to work out, from its last run's `done`: None when nothing (no run, no
 /// commit); else what commits (done, now] call for (`Work`).
 async fn to_run(lake: &Lake, v: &View, r: &Rerun, done: Option<u64>, now: u64, fresh: bool, due: bool) -> Result<Option<Work>> {
+    if ran_before(r, done) {
+        return Ok(Some(Work::Every)); // (its last run came before a rename it hasn't run since: its changes are under the old name)
+    }
     Ok(Some(match (done, &r.full) {
         (Some(d), Some(f)) if !fresh => {
             if !due && !moved_since(lake, d, now, &f.reads).await? {
@@ -2458,17 +2421,28 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_run_from_before_a_rename_it_hasnt_run_since_works_every_key_out() {
+        let r = |renamed: Option<u64>| Rerun { id: "r".into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), suspended: false, joins: vec![], newest: None, versions: None, top: None, renamed };
+        assert!(!ran_before(&r(None), None), "no rename, no first run");
+        assert!(!ran_before(&r(None), Some(5)), "no rename: its runs go by key as they did");
+        assert!(!ran_before(&r(Some(10)), None), "a first run works every key out anyway");
+        assert!(ran_before(&r(Some(10)), Some(5)), "its last run came before the rename");
+        assert!(!ran_before(&r(Some(10)), Some(10)), "a run from the rename's end has seen every change");
+        assert!(!ran_before(&r(Some(10)), Some(12)), "a run after the rename has seen it");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_view_made_again_under_its_name_starts_afresh() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-rerun-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), suspended: false, joins: vec![], newest: None, versions: None, top: None };
+        let made = |id: &str| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves: Moves::default(), suspended: false, joins: vec![], newest: None, versions: None, top: None, renamed: None };
         let (a, b) = (made("a"), made("b"));
         let t = turn(&lake, "v", &a, None, None, false).expect("a's first turn");
         assert!(turn(&lake, "v", &b, None, None, false).is_none(), "while a's run is going, b's waits for it to end");
         t.ended(&Err(anyhow::anyhow!("boom")));
         drop(t);
-        lake.state::<Kept>()?.pace.lock().unwrap().get_mut("v").expect("a's pace").started = None; // (past a's pace)
+        lake.state::<Kept>()?.pace.with("v", |runs| runs.own.started = None).expect("a's pace"); // (past a's pace)
         let t = turn(&lake, "v", &a, None, None, false).expect("a's next turn");
         t.ended(&Err(anyhow::anyhow!("boom")));
         drop(t);
@@ -2476,6 +2450,7 @@ mod tests {
         let t = turn(&lake, "v", &b, None, None, false).expect("b's first turn, with none of a's backoff");
         assert_eq!(failing(&lake, "v", "a"), None, "a is gone: its failures went with it");
         drop(t);
+        assert_eq!(lake.state::<Kept>()?.pace.with("v", |runs| (runs.running, runs.failed.failures)), Some((false, 0)), "dropped unfinished: freed, and no failure noted");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

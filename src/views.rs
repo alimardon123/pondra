@@ -1533,66 +1533,15 @@ fn event_time(plan: &LogicalPlan, window: &str) -> Option<String> {
     Some(c.name.clone())
 }
 
-/// How a view's runs have gone on this node: how many failed in a row, and the last one's error.
-#[derive(Default)]
-pub(crate) struct Failures {
-    pub(crate) failures: u32,
-    error: Option<String>,
-    /// When the failures in a row began.
-    since: Option<crate::clock::Instant>,
-}
-
-impl Failures {
-    /// A run ended: `error` None if it worked. `what` starts the log line ("emission of v", "materialized view v"); an
-    /// error is logged when it is new, not at every try.
-    pub(crate) fn note(&mut self, what: &str, error: Option<String>) {
-        match error {
-            None => (self.failures, self.error, self.since) = (0, None, None),
-            Some(e) => {
-                if self.error.as_ref() != Some(&e) {
-                    eprintln!("{what}: {e}");
-                }
-                (self.failures, self.error) = (self.failures + 1, Some(e));
-                self.since.get_or_insert_with(crate::clock::Instant::now);
-            }
-        }
-    }
-
-    /// Whether its runs have kept failing for longer than `hold` (two in a row at least).
-    pub(crate) fn failing_longer_than(&self, hold: std::time::Duration) -> bool {
-        self.failures >= 2 && self.since.is_some_and(|t| t.elapsed() > hold)
-    }
-
-    /// The last error, once two runs in a row failed (one may be passing).
-    pub(crate) fn failing(&self) -> Option<String> {
-        if self.failures >= 2 { self.error.clone() } else { None }
-    }
-
-    /// The pause before the next run: none, then 1 s doubling to 30 s.
-    pub(crate) fn backoff(&self) -> std::time::Duration {
-        if self.failures == 0 { std::time::Duration::ZERO } else { std::time::Duration::from_secs((1u64 << self.failures.min(6)).min(60) / 2) }
-    }
-}
-
-/// A background view's runs on this node: one at a time, the next not before `after` (its failures' backoff).
-#[derive(Default)]
-struct Runs {
-    of: String, // (the view these runs are for: its `identity`)
-    running: bool,
-    after: Option<crate::clock::Instant>, // (a page's clock too: std's Instant has none there)
-    failed: Failures,
-    took: std::time::Duration, // (its last run a member took: how long the next one there may take, `placed`)
-}
-
 /// What a lake's views keep (its state, `lake_state.rs`): each view's runs here (`turn`), the slots their background runs
 /// take (`slot`), its tables' newest event times (`newest_parts`, `watermark`), and its inline views as its sequencer holds
 /// flushes to them (`inline`).
 #[derive(Default)]
 pub struct Kept {
-    runs: std::sync::Mutex<std::collections::HashMap<String, Runs>>, // (by view)
+    runs: crate::jobs::Turns<Option<crate::clock::Instant>>, // (by view; its own: the next run not before, its failures' backoff, on a page's clock too)
     slots: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>>,
-    seen: std::sync::Mutex<std::collections::HashMap<String, (u64, BTreeMap<String, i64>)>>, // (by `table|time`)
-    since: std::sync::Mutex<std::collections::HashMap<String, (i64, u64)>>, // (by `table|time|part`)
+    seen: std::sync::Mutex<std::collections::HashMap<String, (u64, BTreeMap<String, i64>)>>, // (by `kept_as|time`)
+    since: std::sync::Mutex<std::collections::HashMap<String, (i64, u64)>>, // (by `kept_as|time|part`)
     inline: std::sync::Mutex<Option<std::sync::Arc<Inline>>>,
     bounded: std::sync::Mutex<Vec<String>>, // (the fills its sequencer set `upto` for)
     next: std::sync::atomic::AtomicUsize, // (the member the next run handed out goes to first: `placed`)
@@ -1607,79 +1556,64 @@ impl crate::lake_state::LakeState for Kept {
     }
 }
 
-/// A view's turn to run here, given back by `ended` when its run ends (or by `drop`, when it stops unfinished).
+/// A view's turn to run here (`jobs::Turn`), given back by `ended` as its run ends, or by `drop` when it stops unfinished,
+/// noted as a failure: either way its next run waits out its failures' backoff.
 struct Turn {
-    runs: std::sync::Arc<Kept>,
-    view: String,
-    of: String, // (which view of the name: a run that ends after its view was made again leaves the new one's be)
+    job: crate::jobs::Turn<Option<crate::clock::Instant>>,
     what: &'static str,
-    done: bool,
 }
 
 /// `view`'s turn to run in `kept` for the view `of` (`identity`), if it has none running and its backoff is over; the run is
 /// then its own. A view made again under the name has another identity: it starts afresh, once the old one's run has ended.
-fn turn_of(kept: &std::sync::Arc<Kept>, view: &str, of: &str, what: &'static str) -> Option<Turn> {
-    let mut runs = kept.runs.lock().unwrap();
-    let run = runs.entry(view.to_string()).or_default();
-    if run.of != of {
-        if run.running {
-            return None; // (the old view's run is still going: the new one waits for it to end)
-        }
-        *run = Runs { of: of.to_string(), ..Default::default() };
-    }
-    if run.running || run.after.is_some_and(|t| t > crate::clock::Instant::now()) {
-        return None;
-    }
-    run.running = true;
-    Some(Turn { runs: kept.clone(), view: view.to_string(), of: of.to_string(), what, done: false })
+fn turn_of(kept: &Kept, view: &str, of: &str, what: &'static str) -> Option<Turn> {
+    let job = kept.runs.take(view, of, |_| None, |run| !run.own.is_some_and(|t| t > crate::clock::Instant::now()))?;
+    Some(Turn { job, what })
 }
 
 /// The turn of view `view` on `lake` to run, as `turn_of`.
 fn turn(lake: &Lake, view: &str, of: &str, what: &'static str) -> Option<Turn> {
-    turn_of(&lake.state::<Kept>().ok()?, view, of, what)
+    let kept = lake.state::<Kept>().ok()?;
+    turn_of(&kept, view, of, what)
 }
 
 impl Kept {
-    /// Ends the run of `view` (the view `of`): its failures noted (`what` starts the log line), and the next run not before its backoff.
-    fn record(&self, view: &str, of: &str, what: &str, error: Option<String>) {
-        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner()); // (it runs in a Drop: a poisoned lock is used as it is)
-        let Some(run) = runs.get_mut(view).filter(|run| run.of == of) else { return }; // (the view was dropped, or made again, meanwhile: its runs are forgotten)
-        run.running = false;
-        run.failed.note(&format!("{what} {view}"), error);
-        run.after = (run.failed.failures > 0).then(|| crate::clock::Instant::now() + run.failed.backoff());
-    }
-
     /// How long `view`'s run on a member may take before the leader asks whether the member still beats, and tries it
     /// elsewhere if not (`placed`): twice its last there, at least 30 s. Up to `WAITS` of them while it beats.
     fn bound(&self, view: &str) -> std::time::Duration {
-        run_bound(self.runs.lock().unwrap().get(view).map(|run| run.took).unwrap_or_default())
+        run_bound(self.runs.with(view, |run| run.took).unwrap_or_default())
     }
 
     /// Why `view`'s runs keep failing, if they do (two in a row), for the view `of`.
     fn failing(&self, view: &str, of: &str) -> Option<String> {
-        self.runs.lock().unwrap().get(view).filter(|run| run.of == of).and_then(|run| run.failed.failing())
+        self.runs.failing(view, of)
     }
 }
 
 impl Turn {
     /// The run ended with `out`.
     fn ended(mut self, out: &Result<()>) {
-        self.done = true;
-        self.runs.record(&self.view, &self.of, self.what, out.as_ref().err().map(|e| format!("{e:#}")));
+        self.end(out.as_ref().err().map(|e| format!("{e:#}")));
+    }
+
+    /// Ends the run (once): `error` noted (None: it worked), and the next run not before its backoff.
+    fn end(&mut self, error: Option<String>) {
+        let what = format!("{} {}", self.what, self.job.job());
+        self.job.end(|run| {
+            run.failed.note(&what, error);
+            run.own = (run.failed.failures > 0).then(|| crate::clock::Instant::now() + run.failed.backoff());
+        });
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        if !self.done {
-            self.runs.record(&self.view, &self.of, self.what, Some("its run stopped unfinished (a panic, or its node stopped)".into()));
-        }
+        self.end(Some("its run stopped unfinished (a panic, or its node stopped)".into())); // (ended already: nothing)
     }
 }
 
 /// Whether `view`'s runs (as `failing`) have kept failing for longer than `hold`.
 fn failing_longer_than(lake: &Lake, view: &str, of: &str, hold: std::time::Duration) -> bool {
-    lake.state::<Kept>().is_ok_and(|k| k.runs.lock().unwrap().get(view).is_some_and(|run| run.of == of && run.failed.failing_longer_than(hold)))
+    lake.state::<Kept>().is_ok_and(|k| k.runs.failing_longer_than(view, of, hold))
 }
 
 /// How long a filling that keeps failing holds its keyed source's tiering back (`fill_end`): failures that pass, such as a
@@ -1705,7 +1639,7 @@ pub fn failing(lake: &Lake, view: &str, of: &str) -> Option<String> {
 fn forget_runs(lake: &Lake, views: &[(String, View)]) {
     let names: std::collections::HashSet<&str> = views.iter().map(|(k, _)| &k[2..]).collect();
     if let Ok(k) = lake.state::<Kept>() {
-        k.runs.lock().unwrap_or_else(|e| e.into_inner()).retain(|name, _| names.contains(name.as_str()));
+        k.runs.retain(|name| names.contains(name));
     }
 }
 
@@ -1910,9 +1844,7 @@ pub(crate) async fn placed(app: &crate::app::App, a: &Away, bound: std::time::Du
             Some(ran) => {
                 if let Some(ran) = ran? {
                     crate::metrics::add(&lake.node.metrics.view_runs_sent, 1);
-                    if let Some(run) = kept.runs.lock().unwrap().get_mut(&a.view) {
-                        run.took = began.elapsed();
-                    }
+                    kept.runs.with(&a.view, |run| run.took = began.elapsed());
                     return Ok(Some(ran));
                 }
             }
@@ -1977,15 +1909,21 @@ async fn due(lake: &Lake, view: &str, v: &View) -> Result<Option<(i64, u64)>> {
 /// rather than seeing its rows counted late; this is where that goes.
 fn part_of(_producer: Option<&str>) -> &'static str { "" }
 
+/// The name a table's watermark state is kept under (`Kept.seen`, `since`): its own `marks` (new with each table made, and kept by
+/// a RENAME), so a renamed table keeps its state and a table made under a dropped one's name starts afresh; its name for a table
+/// made before marks were kept.
+fn kept_as<'a>(meta: &'a TableMeta, table: &'a str) -> &'a str { meta.marks.as_deref().unwrap_or(table) }
+
 /// The newest event time of each part of `table` in `time` (`part_of`), in µs: what its files' ranges say, then each
 /// log row after them, read once (kept in memory per table; each part only grows, as a watermark does). Empty when the
-/// table has no time yet.
-async fn newest_parts(lake: &Lake, table: &str, time: &str) -> Result<BTreeMap<String, i64>> {
+/// table has no time yet. Also the prefix its state is kept under (`kept_as`), which `watermark` keys `since` by.
+async fn newest_parts(lake: &Lake, table: &str, time: &str) -> Result<(String, BTreeMap<String, i64>)> {
     use datafusion::arrow::{array::AsArray, compute::{cast, max}, datatypes::{DataType, TimeUnit, TimestampMicrosecondType}};
     use datafusion::common::ScalarValue;
     let kept = lake.state::<Kept>()?;
-    let key = format!("{table}|{time}");
     let meta: TableMeta = lake.cat.get(&table_key(table)).await?.with_context(|| format!("no table {table}"))?;
+    let id = kept_as(&meta, table).to_string();
+    let key = format!("{id}|{time}");
     let stored = meta.stored(time).unwrap_or(time).to_string(); // (files' ranges know it by its stored name: ADR-022)
     let upto = lake.visible();
     let (mut seen, mut parts) = kept.seen.lock().unwrap().get(&key).cloned().unwrap_or((0, BTreeMap::new()));
@@ -2020,7 +1958,7 @@ async fn newest_parts(lake: &Lake, table: &str, time: &str) -> Result<BTreeMap<S
     }
     let out = kept.1.clone();
     drop(known);
-    Ok(out)
+    Ok((id, out))
 }
 
 /// The least watermark over `parts` (`newest_parts`), in µs: each part's newest time less the lateness, and with `idle_secs`
@@ -2043,11 +1981,11 @@ fn least_of(parts: &BTreeMap<String, i64>, lateness_secs: u64, idle_secs: Option
 /// moved on by `idle` as above, and the least of them (`least_of`).
 pub(crate) async fn watermark(lake: &Lake, table: &str, time: &str, lateness_secs: u64, idle_secs: Option<u64>) -> Result<Option<i64>> {
     let kept = lake.state::<Kept>()?;
-    let parts = newest_parts(lake, table, time).await?;
+    let (id, parts) = newest_parts(lake, table, time).await?;
     let now = crate::log::now_ms();
     Ok(least_of(&parts, lateness_secs, idle_secs, |part, newest| {
         let mut seen = kept.since.lock().unwrap();
-        let e = seen.entry(format!("{table}|{time}|{part}")).or_insert((newest, now));
+        let e = seen.entry(format!("{id}|{time}|{part}")).or_insert((newest, now));
         if newest > e.0 {
             *e = (newest, now);
         }
@@ -3773,29 +3711,6 @@ mod tests {
         assert_eq!(query(Principal::of(Role::Admin)).as_deref(), Some("SELECT id FROM t WHERE region = 'EU'"));
     }
 
-    #[test]
-    fn failures_back_off_and_name_their_error_once_two_in_a_row_failed() {
-        let mut f = Failures::default();
-        assert_eq!(f.backoff(), std::time::Duration::ZERO);
-        for (n, secs) in [(1, 1), (2, 2), (6, 30), (20, 30)] {
-            f.failures = n;
-            assert_eq!(f.backoff(), std::time::Duration::from_secs(secs), "after {n} failures");
-        }
-        f.failures = 0;
-        f.note("emission of v", Some("boom".into()));
-        assert_eq!(f.failing(), None, "one failure is not yet failing");
-        f.note("emission of v", Some("boom".into()));
-        assert_eq!(f.failing().as_deref(), Some("boom"));
-        assert!(!f.failing_longer_than(FILL_HOLD), "two failures just now: a filling's source is still held");
-        f.since = crate::clock::Instant::now().checked_sub(FILL_HOLD + std::time::Duration::from_secs(1));
-        assert!(f.failing_longer_than(FILL_HOLD), "failing past the hold: held no longer");
-        f.note("emission of v", Some("boom".into()));
-        assert!(f.failing_longer_than(FILL_HOLD), "a failure in a row keeps when the failures began");
-        f.note("emission of v", None);
-        assert_eq!(f.failing(), None, "a run that works ends it");
-        assert!(!f.failing_longer_than(FILL_HOLD));
-    }
-
     #[tokio::test]
     async fn a_run_past_its_deadline_is_stopped_with_its_statement_flag_set() {
         let flag = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -3824,13 +3739,14 @@ mod tests {
         t.ended(&Err(anyhow::anyhow!("boom")));
         assert!(turn_of(&kept, key, "", "emission of").is_none(), "after a failure, its backoff");
         assert_eq!(kept.failing(key, ""), None, "one failure is not yet failing");
-        kept.runs.lock().unwrap().get_mut(key).unwrap().after = Some(crate::clock::Instant::now());
+        kept.runs.with(key, |run| run.own = Some(crate::clock::Instant::now())).unwrap();
         let t = turn_of(&kept, key, "", "emission of").expect("its backoff is over");
         t.ended(&Err(anyhow::anyhow!("boom")));
         assert_eq!(kept.failing(key, "").as_deref(), Some("boom"));
-        kept.runs.lock().unwrap().get_mut(key).unwrap().after = None;
+        kept.runs.with(key, |run| run.own = None).unwrap();
         drop(turn_of(&kept, key, "", "emission of").expect("a turn"));
-        assert!(kept.runs.lock().unwrap().get(key).is_some_and(|r| !r.running), "a turn dropped unfinished is given back");
+        assert_eq!(kept.runs.with(key, |r| r.running), Some(false), "a turn dropped unfinished is given back");
+        assert_eq!(kept.failing(key, "").as_deref(), Some("its run stopped unfinished (a panic, or its node stopped)"), "and noted as its failure");
     }
 
     #[test]
@@ -3853,7 +3769,7 @@ mod tests {
         let t = turn_of(&kept, key, "a", "emission of").expect("a's first turn");
         assert!(turn_of(&kept, key, "b", "emission of").is_none(), "while a's run is going, b's waits for it to end");
         t.ended(&Err(anyhow::anyhow!("boom")));
-        kept.runs.lock().unwrap().get_mut(key).unwrap().after = Some(crate::clock::Instant::now());
+        kept.runs.with(key, |run| run.own = Some(crate::clock::Instant::now())).unwrap();
         let t = turn_of(&kept, key, "a", "emission of").expect("a's backoff is over");
         t.ended(&Err(anyhow::anyhow!("boom")));
         assert_eq!(kept.failing(key, "a").as_deref(), Some("boom"));
@@ -3863,7 +3779,7 @@ mod tests {
         t.ended(&Ok(()));
         // (a's run still going as a is dropped and its runs forgotten (`forget_runs`), and b made: a's run ending leaves b's be)
         let old = turn_of(&kept, key, "a", "filling materialized view").expect("a's turn");
-        kept.runs.lock().unwrap().clear();
+        kept.runs.retain(|_| false);
         let new = turn_of(&kept, key, "b", "filling materialized view").expect("b's turn");
         old.ended(&Err(anyhow::anyhow!("a was dropped")));
         assert!(turn_of(&kept, key, "b", "filling materialized view").is_none(), "b's run is still going");
@@ -3898,7 +3814,7 @@ mod tests {
             fill: Some(Fill { id: "f1".into(), upto: None }), expect: vec![],
             once: Some(Once { into: "w".into(), column: "ts".into(), time: "ts".into(), bucket: "b".into(), lateness_secs: 0, idle_secs: None, hop: Some(Hop { slide_secs: 60, size_secs: 300, end: "e".into(), written: "SELECT k FROM src_t".into() }) }),
             written: Some(sql.into()),
-            rerun: Some(crate::rerun::Rerun { id: "r1".into(), keys: vec![], full: Some(crate::rerun::Full { reads: vec!["src_t".into()], timed: false }), reason: String::new(), asked: false, lag_secs: None, moves: Default::default(), suspended: false, joins: vec!["src_t".into()], newest: None, versions: None, top: None }),
+            rerun: Some(crate::rerun::Rerun { id: "r1".into(), keys: vec![], full: Some(crate::rerun::Full { reads: vec!["src_t".into()], timed: false }), reason: String::new(), asked: false, lag_secs: None, moves: Default::default(), suspended: false, joins: vec!["src_t".into()], newest: None, versions: None, top: None, renamed: None }),
             matches: None, from: vec![], authored: None, looks_up: vec!["src_t".into()], defined: Some(sql.into()),
         };
         let r = v.tables_renamed(&edit, &name_of).expect("every text is moved");

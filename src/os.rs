@@ -89,8 +89,8 @@ fn page_size() -> usize {
 
 /// How this process's nodes reach the network (`net::Net`): each policy's client as `net::Clients` makes it, and the
 /// lake's nodes' through the lake's TLS, with this process's token (`node_state::process_token`) and who calls, kept in
-/// `cluster` (made again when the token or the certificate shown changes). A node's own calls take its own token, its lake's key when the process has
-/// none (`cluster::http(node)`, `NodeState::token`).
+/// `dial` (made again when the token or the certificate shown changes). A node's own calls take its own token, its lake's key when the process has
+/// none (`dial::http(node)`, `NodeState::token`).
 #[derive(Default)]
 pub struct Net {
     clients: crate::net::Clients,
@@ -100,7 +100,7 @@ pub struct Net {
 impl crate::net::Net for Net {
     fn client(&self, policy: crate::net::Policy) -> reqwest::Client {
         match policy {
-            crate::net::Policy::Cluster => crate::cluster::held(&self.cluster, crate::node_state::process_token(), |t| crate::cluster::for_nodes(self, t, crate::node_state::BUILD)),
+            crate::net::Policy::Cluster => crate::dial::held(&self.cluster, crate::node_state::process_token(), |t| crate::dial::for_nodes(self, t, crate::node_state::BUILD)),
             other => crate::net::Net::client(&self.clients, other),
         }
     }
@@ -192,10 +192,10 @@ mod tests {
         in_child("os::tests::two_nodes_each_send_their_own_lakes_key", &[], |at| {
             Box::pin(async move {
                 let (a, b) = (crate::node_state::NodeState::unhosted(), crate::node_state::NodeState::unhosted());
-                crate::dial::set_node_key(&a, "lake-a-key".into());
-                crate::dial::set_node_key(&b, "lake-b-key".into());
+                crate::calls::set_node_key(&a, "lake-a-key".into());
+                crate::calls::set_node_key(&b, "lake-b-key".into());
                 for (node, sent) in [(&a, "Bearer lake-a-key"), (&b, "Bearer lake-b-key")] {
-                    let reply = crate::dial::call(node, &at, crate::dial::Call::get("/cluster/visible")).await.unwrap();
+                    let reply = crate::calls::call(node, &at, crate::calls::Call::get("/cluster/visible")).await.unwrap();
                     assert_eq!(reply.text().await.unwrap(), sent);
                 }
                 let process = crate::net::Net::client(&Net::default(), crate::net::Policy::Cluster);

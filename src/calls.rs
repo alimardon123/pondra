@@ -1,7 +1,7 @@
 //! A call from one member to another, as lake code makes it (redesign §9: the trait is base's, a platform implements it):
 //! what is sent (`Call`), what comes back (`Reply`), and the `Dial` a node sends with (`NodeState::dial`). The dials
-//! themselves are the platform's: a node's HTTP (`cluster::Http`), a page's (`dial::Paged`, `dial::Joined`), the sim's
-//! (`sim::net`). Lake code calls `dial::call`.
+//! themselves are the platform's: a node's HTTP (`dial::Http`), a page's (`dial::Paged`, `dial::Joined`), the sim's
+//! (`sim::net`). Lake code calls `calls::call`.
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use futures::future::BoxFuture;
@@ -18,6 +18,11 @@ pub enum Verb {
     Post,
     Delete,
 }
+
+/// The header that carries, with a change a node sends its leader, the user it is for: the leader
+/// runs it as that user, so its subqueries read with the user's grants, as where it came in. Only the
+/// cluster's own calls may say it (the nodes' key or the admin token, to `/cluster/*`), and it only narrows what they may do.
+pub const AS_USER: &str = "x-pondra-as";
 
 /// One request to a member: a path under its address, and what it carries.
 pub struct Call {
@@ -129,7 +134,7 @@ pub trait Dial: Send + Sync {
     /// The URL `to` is reached at: a "host:port" as members name themselves, or a URL with its scheme, as given.
     fn url(&self, to: &str) -> String;
 
-    /// Sends `call` to `to`, from node `node`, which signs it with its key (`cluster::http`). An error only when no answer came;
+    /// Sends `call` to `to`, from node `node`, which signs it with its key (`dial::http`). An error only when no answer came;
     /// a refusal is a `Reply`.
     fn call<'a>(&'a self, node: &'a crate::node_state::NodeState, to: &'a str, call: Call) -> BoxFuture<'a, Result<Reply>>;
 
@@ -143,6 +148,11 @@ pub trait Dial: Send + Sync {
 pub struct Dials {
     /// A node's: HTTP between nodes, or a page's, which reaches no other member, in a build with no doors.
     pub native: Option<fn() -> std::sync::Arc<dyn Dial>>,
+    /// A joined page's, to its node with the page's own sign-in (`dial::Joined`): never a node's, which carries the nodes' key.
+    pub joined: Option<fn(&str, &str) -> std::sync::Arc<dyn Dial>>,
+    /// What a member says of itself on every call to another (ADR-039, who calls): the release it runs and the newest lake
+    /// format it knows (`format::headers`, which the hosts register).
+    pub who: Option<fn(&str) -> [(&'static str, String); 2]>,
 }
 
 impl crate::registry::Section for Dials {
@@ -154,3 +164,63 @@ pub fn native() -> std::sync::Arc<dyn Dial> {
     let native = crate::registry::get().section::<Dials>().native.expect("the hosts register a dial (`hosted`)");
     native()
 }
+
+/// A joined page's dial to its node `node`, with the page's sign-in `auth` (`Dials::joined`): how a page calls its node
+/// (`write::stage_insert`, `page_records`), in either build.
+pub fn joined(node: &str, auth: &str) -> std::sync::Arc<dyn Dial> {
+    let joined = crate::registry::get().section::<Dials>().joined.expect("the hosts register a page's dial (`hosted`)");
+    joined(node, auth)
+}
+
+/// What a member running `release` says of itself on every call to another (`Dials::who`).
+pub fn who(release: &str) -> [(&'static str, String); 2] {
+    let who = crate::registry::get().section::<Dials>().who.expect("the hosts register who calls (`hosted`)");
+    who(release)
+}
+
+/// The URL `to` is reached at, by node `node`'s dial.
+pub fn url(node: &crate::node_state::NodeState, to: &str) -> String { node.dial.url(to) }
+
+/// Sends `c` to `to` from node `node`, by its dial (see `Dial::call`).
+pub async fn call(node: &crate::node_state::NodeState, to: &str, c: Call) -> Result<Reply> { node.dial.call(node, to, c).await }
+
+/// Is `e` a call of node `node`'s that got no answer?
+pub fn unreached(node: &crate::node_state::NodeState, e: &anyhow::Error) -> bool { node.dial.unreached(e) }
+
+/// The error of a call that got no answer (`Dial::unreached` says so of it): the sim's (`sim::net`).
+#[cfg(all(feature = "doors", any(test, feature = "sim")))]
+pub(crate) fn no_answer(why: String) -> anyhow::Error { anyhow::Error::new(NoAnswer(why)) }
+
+/// Is `e` a call that got no answer (`no_answer`)?
+#[cfg(all(feature = "doors", any(test, feature = "sim")))]
+pub(crate) fn is_no_answer(e: &anyhow::Error) -> bool { e.downcast_ref::<NoAnswer>().is_some() }
+
+/// A call a page sent that got no answer: its send failed, or it ran past its time limit (`Paged::unreached`).
+#[derive(Debug)]
+pub(crate) struct NoAnswer(pub(crate) String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// A member's door that answered 503 (`served::busy`: as many staged files as it takes at once), as the source of a generic store
+/// failure (`joined.rs`): its sender may send again after a moment (`write::stage_put`).
+#[derive(Debug)]
+pub struct Busy(pub String);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for Busy {}
+
+/// The key node `node` calls the others with: `PONDRA_NODE_KEY` as set, else the lake's own, once known (`Calls`: the node's,
+/// not the process's, so the next node in a process (another lake) is never sent it).
+pub fn node_key(node: &crate::node_state::NodeState) -> Option<String> {
+    crate::env::get("PONDRA_NODE_KEY").or_else(|| node.calls.key.read().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// This node learned the lake's key for its nodes (`node.rs`).
+pub fn set_node_key(node: &crate::node_state::NodeState, k: String) { *node.calls.key.write().unwrap_or_else(|e| e.into_inner()) = Some(k); }

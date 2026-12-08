@@ -19,7 +19,7 @@
 //!   a second or two (`listen`), and one that doesn't answer in `HEARD` is gone (`deaf`); but not a
 //!   replicating leader, whose followers hold acknowledged changes: its mark alone decides. A leader
 //!   killed and started again takes the next term: only its own restart takes its term back.
-use crate::dial::Call;
+use crate::calls::Call;
 use crate::log::now_ms;
 use crate::members::{self, Members};
 use crate::lifecycle::Guest;
@@ -250,7 +250,7 @@ impl Cluster {
             let mut cut = false;
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                let heard = marked.load(std::sync::atomic::Ordering::Relaxed).max(bucket.as_deref().map_or(0, crate::budget::answered));
+                let heard = marked.load(std::sync::atomic::Ordering::Relaxed).max(bucket.as_deref().map_or(0, |b| crate::buckets::get().answered.map_or(0, |answered| answered(b))));
                 if cut != (now_ms().saturating_sub(heard) > CUT_OFF.as_millis() as u64) {
                     cut = !cut;
                     self.cut_off.store(cut, std::sync::atomic::Ordering::Relaxed);
@@ -288,7 +288,7 @@ impl Cluster {
                 }
                 let beat = said().into_iter().fold(Call::post(format!("/cluster/beat?from={}", self.addr), bytes::Bytes::new()), |c, (k, v)| c.header(k, v));
                 let sent = Instant::now();
-                let answer = crate::dial::call(&self.node, &self.leader.addr, beat.timeout(Duration::from_secs(2))).await;
+                let answer = crate::calls::call(&self.node, &self.leader.addr, beat.timeout(Duration::from_secs(2))).await;
                 missed = !answer.as_ref().is_ok_and(|r| r.ok() || r.headers.contains_key(CUT_OFF_HEADER)); // (a leader cut off answers: its branch below keeps its pace)
                 // (refused at once: nothing listens at the leader's address. Answered with an error, or not in time: a
                 // process may be there, slow to reach)
@@ -316,7 +316,7 @@ impl Cluster {
                     continue;
                 }
                 reached = None;
-                match answer.and_then(crate::dial::Reply::checked) {
+                match answer.and_then(crate::calls::Reply::checked) {
                     Ok(r) => {
                         let releases = r.headers.get(crate::format::RELEASES_HEADER).and_then(|v| serde_json::from_slice(v.as_bytes()).ok());
                         let (term, nodes): (u64, Vec<String>) = r.json().await.unwrap_or_default();
@@ -377,7 +377,7 @@ impl Cluster {
                     if !now.is_empty() || told {
                         told = !now.is_empty();
                         let told = now.into_iter().fold(Call::post(format!("/cluster/said?from={}", self.addr), bytes::Bytes::new()), |c, (k, v)| c.header(k, v));
-                        let _ = crate::dial::call(&self.node, &self.leader.addr, told.timeout(Duration::from_secs(2))).await; // (missed: said again next second)
+                        let _ = crate::calls::call(&self.node, &self.leader.addr, told.timeout(Duration::from_secs(2))).await; // (missed: said again next second)
                     }
                     if down.load(std::sync::atomic::Ordering::Relaxed) && matches!(latest(&store).await, Ok(Some(t)) if t.n != self.leader.n) {
                         self.node.life.restart("another leads", &[]);
@@ -401,7 +401,7 @@ impl Cluster {
     async fn peer_sees_leader(&self) -> bool {
         let peers = self.view.lock().unwrap().clone(); // the last member list we were given
         for peer in peers.iter().filter(|p| **p != self.addr && **p != self.leader.addr) {
-            let ok = crate::dial::call(&self.node, peer, Call::get("/cluster/leader").timeout(Duration::from_secs(1))).await;
+            let ok = crate::calls::call(&self.node, peer, Call::get("/cluster/leader").timeout(Duration::from_secs(1))).await;
             if let Ok(r) = ok {
                 if r.json::<(u64, bool)>().await.is_ok_and(|(term, ok)| ok && term == self.leader.n) {
                     return true;
@@ -469,7 +469,7 @@ pub fn of(app: &crate::app::App) -> Option<&Cluster> { app.members.as_any().down
 
 /// Does term `t`'s leader answer from here, as its leader?
 async fn answers(t: &Term, node: &crate::node_state::NodeState) -> bool {
-    let r = crate::dial::call(node, &t.addr, Call::get("/cluster/leader").timeout(Duration::from_secs(2))).await;
+    let r = crate::calls::call(node, &t.addr, Call::get("/cluster/leader").timeout(Duration::from_secs(2))).await;
     match r {
         Ok(r) => r.json::<(u64, bool)>().await.is_ok_and(|(term, _)| term == t.n),
         Err(_) => false,
@@ -513,7 +513,7 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
         let ask = |path: String| {
             let (node, leader, lake) = (lake.node.clone(), leader.addr.clone(), lake.clone());
             async move {
-                let r = crate::dial::call(&node, &leader, Call::get(&path).timeout(Duration::from_secs(2))).await.map_err(|_| None)?;
+                let r = crate::calls::call(&node, &leader, Call::get(&path).timeout(Duration::from_secs(2))).await.map_err(|_| None)?;
                 if let status @ (401 | 403) = r.status {
                     refused(&lake, &leader, status, r.text().await.unwrap_or_default());
                     return Err(Some(status));
@@ -604,7 +604,7 @@ pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<R
         while to_ack.changed().await.is_ok() {
             let (term, first, upto) = *to_ack.borrow_and_update();
             let ack = Call::post(format!("/cluster/ack?from={me}&term={term}&first={first}&upto={upto}"), bytes::Bytes::new());
-            let _ = crate::dial::call(&node, &l, ack.timeout(Duration::from_secs(2))).await;
+            let _ = crate::calls::call(&node, &l, ack.timeout(Duration::from_secs(2))).await;
         }
     });
     // The stream is read by `members::follow`, which a joined page reads the same way. What is this node's alone (its replica
@@ -630,11 +630,11 @@ pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<R
     };
     let down_open = down.clone(); // (the stream's: `open` says it is up)
     let node_open = lake.node.clone();
-    let open = move || -> futures::future::BoxFuture<'static, std::result::Result<crate::dial::Reply, members::Open>> {
+    let open = move || -> futures::future::BoxFuture<'static, std::result::Result<crate::calls::Reply, members::Open>> {
         let (down, node, leader) = (down_open.clone(), node_open.clone(), leader.clone());
         Box::pin(async move {
             // (`published`: its reader asks the bucket only for what the leader says is there: `Kv::heard`)
-            match crate::dial::call(&node, &leader, Call::get("/cluster/log?published")).await.and_then(crate::dial::Reply::checked) {
+            match crate::calls::call(&node, &leader, Call::get("/cluster/log?published")).await.and_then(crate::calls::Reply::checked) {
                 Ok(r) => {
                     down.store(false, std::sync::atomic::Ordering::Relaxed);
                     Ok(r)
@@ -649,99 +649,6 @@ pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<R
         gone.upgrade().iter().for_each(|lake| lake.cat.heard(None));
     };
     lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, members::follow(Arc::downgrade(&lake), open, frame, down, true));
-}
-
-/// A client (a connection pool) for calls between nodes, sending `token` (none: unsigned), the `release` it says it runs, and who
-/// calls (ADR-039).
-pub fn client(token: Option<String>, release: &str) -> reqwest::Client {
-    let mut headers: reqwest::header::HeaderMap = token.iter().filter_map(|t| format!("Bearer {t}").parse().ok()).map(|v| (reqwest::header::AUTHORIZATION, v)).collect();
-    headers.extend(crate::format::headers(release).into_iter().filter_map(|(k, v)| Some((reqwest::header::HeaderName::from_static(k), v.parse().ok()?)))); // (who calls: ADR-039)
-    // (a member that is gone without refusing, its host blackholed, is passed in 5 s, not the system's ~2 min: a node's calls
-    // to its members treat a connect that times out as a member not reached, `Http::unreached`)
-    let client = |b: reqwest::ClientBuilder| crate::tls::client(b.connect_timeout(std::time::Duration::from_secs(5))).default_headers(headers.clone()).build(); // (HTTPS between nodes: `tls.rs`)
-    client(reqwest::Client::builder()).unwrap_or_else(|e| {
-        // (a minimal container image with no CA certificates: nodes talk plain HTTP anyway)
-        eprintln!("HTTPS calls out will fail: {e} (install the ca-certificates package)");
-        client(reqwest::Client::builder().tls_certs_only([])).expect("an HTTP client")
-    })
-}
-
-/// The client node `node` calls its lake's other nodes with: its token (`NodeState::token`: this process's, else its lake's
-/// own key for its nodes, known once the lake is open: the client is made again then). Kept on the node (`Calls`).
-pub fn http(node: &crate::node_state::NodeState) -> reqwest::Client { held(&node.calls.client, node.token(), |t| for_nodes(node.net.as_ref(), t, &node.release)) }
-
-/// The client `kept` holds if it was made with `token` and the certificate shown now (`tls::changes`), else one `make` makes
-/// with them now, kept.
-pub fn held(kept: &std::sync::Mutex<Option<(Option<String>, u64, reqwest::Client)>>, token: Option<String>, make: impl FnOnce(Option<String>) -> reqwest::Client) -> reqwest::Client {
-    let mut kept = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let shown = crate::tls::changes();
-    if let Some((_, _, c)) = kept.as_ref().filter(|(t, s, _)| *t == token && *s == shown) {
-        return c.clone();
-    }
-    let made = make(token.clone());
-    *kept = Some((token, shown, made.clone()));
-    made
-}
-
-/// A client for the lake's nodes signed with `token`, made by `net` (`net::Net::nodes`), else as a native host makes one
-/// (`client`): the calls between nodes go through the form's `Net` (audit 11-09 L5).
-pub fn for_nodes(net: &dyn crate::net::Net, token: Option<String>, release: &str) -> reqwest::Client { net.nodes(token.as_deref()).unwrap_or_else(|| client(token, release)) }
-
-/// A client with this process's own token (`node_state::process_token`) and no node's key, for a call no node makes: a store's
-/// door's (`served.rs`, whose link is made at its first request, before any lake's key is known).
-pub fn process_http() -> reqwest::Client { for_nodes(crate::net::process(), crate::node_state::process_token(), crate::node_state::BUILD) } // (no node makes it: this build's release)
-
-/// The node's dial: HTTP between nodes, signed by the calling node's token (`http`).
-pub struct Http;
-
-impl crate::dial::Dial for Http {
-    fn url(&self, to: &str) -> String {
-        if to.contains("://") { to.to_string() } else { crate::tls::url(to) }
-    }
-
-    fn call<'a>(&'a self, node: &'a crate::node_state::NodeState, to: &'a str, c: crate::dial::Call) -> futures::future::BoxFuture<'a, anyhow::Result<crate::dial::Reply>> {
-        Box::pin(send_call(node, crate::dial::Dial::url(self, to), c))
-    }
-
-    fn unreached(&self, e: &anyhow::Error) -> bool {
-        e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() || e.is_timeout())
-    }
-}
-
-/// One call over `http(node)`: the request as the node's own calls have always sent it, and the answer as a `Reply`.
-async fn send_call(node: &crate::node_state::NodeState, url: String, c: crate::dial::Call) -> anyhow::Result<crate::dial::Reply> {
-    use crate::dial::{Reply, Verb};
-    let verb = match c.verb {
-        Verb::Get => reqwest::Method::GET,
-        Verb::Post => reqwest::Method::POST,
-        Verb::Delete => reqwest::Method::DELETE,
-    };
-    let mut req = http(node).request(verb, format!("{url}{}", c.path));
-    if c.json {
-        req = req.header("content-type", "application/json");
-    }
-    if let Some(body) = c.body {
-        req = req.body(body);
-    }
-    if let Some(d) = c.timeout {
-        req = req.timeout(d);
-    }
-    if let Some(k) = c.bearer {
-        req = req.bearer_auth(k);
-    }
-    if let Some(user) = c.user {
-        req = req.header(crate::auth::AS_USER, user);
-    }
-    for (k, v) in c.headers {
-        req = req.header(k, v);
-    }
-    let res = req.send().await?;
-    let status = res.status().as_u16();
-    let sqlstate = res.headers().get("x-pondra-sqlstate").and_then(|v| v.to_str().ok()).map(str::to_string);
-    let failed = res.error_for_status_ref().err().map(anyhow::Error::from);
-    let headers = res.headers().clone();
-    let body = futures::TryStreamExt::map_err(res.bytes_stream(), anyhow::Error::from);
-    Ok(Reply::new(status, sqlstate, failed, futures::StreamExt::boxed(body)).with_headers(headers))
 }
 
 /// Is this node coming back to its own term `t` after its own restart (an exec, Windows' new process,
@@ -820,8 +727,6 @@ async fn still_there(store: &Store, leader: &Term, ear: &mut Option<Ear>, since:
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     /// A leader followers can't reach but that answers its bell keeps its term; one that answered once and then hung is
     /// passed about `HEARD` after its last answer, not at `THERE` (12-02 audit L2: one mark after the first ring kept it
     /// for 60 s).
@@ -858,52 +763,5 @@ mod tests {
             assert!(hung.elapsed() < Duration::from_secs(15), "a hung leader is passed in about HEARD, not THERE");
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-    }
-
-    /// A member whose host doesn't answer a connect (blackholed: here a listener whose queue is full, so the system drops
-    /// the next connect's SYN) is passed in seconds, as not reached, not after the system's ~2 min of SYN retries.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_member_that_never_answers_a_connect_is_passed_in_seconds() {
-        use std::time::Duration;
-        let s = tokio::net::TcpSocket::new_v4().unwrap();
-        s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let l = s.listen(1).unwrap();
-        let addr = l.local_addr().unwrap();
-        let mut held = vec![]; // (connected, never accepted: the queue fills, then a connect hangs)
-        while let Ok(c) = tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(addr)).await {
-            held.push(c.unwrap());
-            assert!(held.len() < 64, "the listener's queue never filled");
-        }
-        let t = std::time::Instant::now();
-        let call = super::client(None, "test").post(format!("http://{addr}/cluster/beat")).send();
-        let e = tokio::time::timeout(Duration::from_secs(20), call).await.expect("passed in seconds, not minutes").unwrap_err();
-        assert!(e.is_connect() || e.is_timeout(), "taken for a member not reached (`Http::unreached`): {e}");
-        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
-        drop((held, l));
-    }
-
-    /// A form's `Net` that makes the nodes' clients itself, counting each it makes and the token it was given.
-    #[derive(Default)]
-    struct Own(Mutex<Vec<Option<String>>>);
-
-    impl crate::net::Net for Own {
-        fn client(&self, _: crate::net::Policy) -> reqwest::Client { reqwest::Client::new() }
-        fn nodes(&self, token: Option<&str>) -> Option<reqwest::Client> {
-            self.0.lock().unwrap().push(token.map(str::to_string));
-            Some(reqwest::Client::new())
-        }
-    }
-
-    /// The calls between nodes go through the form's `Net` (audit 11-09 L5): it makes their client, signed with the node's
-    /// token, once a token, and again when the token changes.
-    #[test]
-    fn the_nodes_client_is_made_by_the_forms_net() {
-        let net = Own::default();
-        let kept = Mutex::new(None);
-        for token in ["the-lakes-key", "the-lakes-key", "an-admin-token"] {
-            super::held(&kept, Some(token.to_string()), |t| super::for_nodes(&net, t, crate::node_state::BUILD));
-        }
-        assert_eq!(*net.0.lock().unwrap(), [Some("the-lakes-key".to_string()), Some("an-admin-token".to_string())]);
     }
 }

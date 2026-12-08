@@ -735,6 +735,13 @@ pub(crate) fn refused(sql: &str) -> Option<anyhow::Error> {
     })
 }
 
+/// Changes the session it runs in, in any of `sql`'s statements: a setting (SET, RESET, USE, DISCARD, PREPARE…), a
+/// `$name`'s value or a cursor's statement. `is_write` lets each through, as a read door runs them in its own session; a
+/// statement's query (an extension's `request@1`) runs in its caller's, so it refuses them too (audit 12-08 L1's review).
+pub(crate) fn changes_session(sql: &str) -> bool {
+    routines::split(sql).iter().any(|one| crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some())
+}
+
 /// Step 2's inside, on a statement already expanded (`run` makes it, inside `audit::statement`, or in a transaction inside
 /// `routines::guarded`; the Postgres door's COPY TO, inside `pg::Backend::guarded`): the key lookup, the remembered answer
 /// or the run, on the front's `Expanded` (its text is the key and what is audited).

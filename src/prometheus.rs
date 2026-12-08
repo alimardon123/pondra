@@ -58,12 +58,13 @@ pub async fn render(app: &App, process: bool) -> anyhow::Result<String> {
     // its last look, and every table once a minute), so a scrape's reads follow what changed, not how many tables the
     // lake holds. The lake's totals here, so a lake of thousands of tables is still a few series; a line for each table
     // is `GET /metrics/tables` (`tables`).
-    let (count, [files, rows, bytes, entry]) = app.table_lines(false).await?;
+    let (count, [files, rows, bytes, entry, deleted]) = app.table_lines(false).await?;
     metric("tables", "gauge", "tables in the catalog", &one(count as f64));
     metric("table_files", "gauge", "Parquet files of the lake's tables: listed in the catalog entries, or in manifests (each table's: GET /metrics/tables)", &files);
     metric("table_rows", "gauge", "rows in the lake's tables' Parquet files", &rows);
     metric("table_bytes", "gauge", "bytes of the lake's tables' Parquet files", &bytes);
     metric("table_entry_bytes", "gauge", "size of the lake's tables' catalog entries (what every commit to one writes)", &entry);
+    metric("table_deleted_rows", "gauge", "rows of the lake's tables' files (those their entries list) deleted by position: a merge takes them out of a file a tenth deleted", &deleted);
     Ok(out)
 }
 
@@ -83,7 +84,7 @@ fn table_label(labels: &str) -> Option<&str> {
 }
 
 /// `GET /metrics/tables`: `render`'s table lines for each table, labelled `table` (as `/metrics` gave them before it
-/// gave the lake's totals), and what publishing each table in an open format keeps. One scrape is five lines a table,
+/// gave the lake's totals), and what publishing each table in an open format keeps. One scrape is six lines a table,
 /// so it is an endpoint of its own, scraped by whoever wants each table's numbers. They come from the same map
 /// (`tier::refresh`), except the published state, which reads each published table's record. A reader gets only the
 /// tables it may list (12-01 audit M10).
@@ -107,11 +108,12 @@ pub async fn tables(app: &App, scope: &crate::rights::Scope) -> anyhow::Result<S
             let _ = writeln!(out, "pondra_{name}{labels} {v}");
         }
     };
-    let (_, [files, rows, bytes, entry]) = app.table_lines(true).await?;
+    let (_, [files, rows, bytes, entry, deleted]) = app.table_lines(true).await?;
     metric("table_files", "Parquet files of each table: listed in the catalog entry, or in manifests", &files);
     metric("table_rows", "rows in each table's Parquet files", &rows);
     metric("table_bytes", "bytes of each table's Parquet files", &bytes);
     metric("table_entry_bytes", "size of each table's catalog entry (what every commit to it writes)", &entry);
+    metric("table_deleted_rows", "rows of each table's files (those its entry lists) deleted by position", &deleted);
     // (publishing names manifests, not files: ADR-012)
     let mut published = vec![];
     for (format, prefix) in [("delta", "x/"), ("iceberg", "i/")] {

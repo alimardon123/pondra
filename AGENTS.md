@@ -3406,8 +3406,10 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    round lets the lock go after its folds, purges and first publish; each table's merge reads its files as its entry
    named them and takes the lock only to swap them (`Swap::onto`): every file it read still there with the same record,
    and the table's key, columns, combining and publishing the same, or it is let go and its files deleted. So no commit
-   waits for a big compaction. One round's merges at a time (`App::merging`); CHECKPOINT, and a table with struct ids to
-   check or history to tidy, do it all under the lock. `cargo test --lib a_merge_runs_outside`
+   waits for a big compaction. A keyed table keeping its past merges so too, the versions it let go swapped into its
+   history with its files (its history tidied under the lock after), and a change to whether it keeps one lets the merge
+   go. One round's merges at a time (`App::merging`); CHECKPOINT, and a table with struct ids to check, do it all under
+   the lock. `cargo test --lib a_merge_runs_outside`, `a_keyed_tables_merge_beside_the_writes`
 490. **A view's rows read the tables it joins as of the commit they were packed as of** (`Flush::packed`, M18b2). A GROUP
    BY view that joins other tables (`View::looks_up`) derives an append's rows from them as its node has them; a flush
    packed before one of them was written since goes back to be packed again (`log::commit`, `Owes::joins`), and so does

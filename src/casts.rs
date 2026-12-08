@@ -455,7 +455,7 @@ fn nested(t: &DataType) -> bool {
 /// or `\` is quoted (`'a,b'`, its `'` and `\` after a `\`), and a struct's names always are. Any other value is written as
 /// Arrow writes it. A NULL list is NULL.
 pub fn nested_text(a: &ArrayRef) -> Result<ArrayRef> {
-    let writer = Writer::of(a.as_ref())?;
+    let writer = Writer::of(a.as_ref(), Style::Duck)?;
     let mut out = StringBuilder::with_capacity(a.len(), a.len() * 16);
     let mut s = String::new();
     for i in 0..a.len() {
@@ -470,13 +470,39 @@ pub fn nested_text(a: &ArrayRef) -> Result<ArrayRef> {
     Ok(Arc::new(out.finish()))
 }
 
+/// The text Postgres's array_out writes for an array whose items are `items` (a list row's values, `concat`'s): `{a,"b c",NULL}`.
+/// Its leaves are written as a cast writes them (`leaf`), but a float's infinities and NaN as Postgres writes them and a
+/// boolean `t` or `f`; an item is quoted as array_out quotes one (`array_quoted`). A nested list's text is its own,
+/// unquoted; a struct's or a map's is a cast's, quoted.
+pub(crate) fn array_out(items: &ArrayRef) -> Result<String> {
+    let writer = Writer::of(items.as_ref(), Style::Postgres)?;
+    let mut s = String::from("{");
+    for i in 0..items.len() {
+        if i > 0 {
+            s.push(',');
+        }
+        writer.write(i, &mut s)?;
+    }
+    s.push('}');
+    Ok(s)
+}
+
+/// Whose text a list is written in: DuckDB's (a cast's: `[1, NULL, 3]`), or Postgres's array_out (`concat`'s: `{1,NULL,3}`).
+#[derive(Clone, Copy, PartialEq)]
+enum Style {
+    Duck,
+    Postgres,
+}
+
 /// How a column's values are written, made once for the column: each list's items are at their offsets in one array of
 /// items, each struct's fields in one array a field, so each leaf array is read by one formatter. Its NULLs are the
-/// array's logical ones (a NULL literal's array, and a dictionary's NULL values, have no null buffer of their own).
+/// array's logical ones (a NULL literal's array, and a dictionary's NULL values, have no null buffer of their own). A
+/// struct's or a map's insides are DuckDB's in either style.
 struct Writer<'a> {
     array: &'a dyn Array,
     nulls: Option<datafusion::arrow::buffer::NullBuffer>,
     kind: Kind<'a>,
+    style: Style,
 }
 
 enum Kind<'a> {
@@ -487,18 +513,19 @@ enum Kind<'a> {
 }
 
 impl<'a> Writer<'a> {
-    fn of(a: &'a dyn Array) -> Result<Self> {
+    fn of(a: &'a dyn Array, style: Style) -> Result<Self> {
+        let duck = Style::Duck;
         let kind = match a.data_type() {
-            DataType::List(_) => Kind::List(Box::new(Writer::of(a.as_list::<i32>().values().as_ref())?)),
-            DataType::LargeList(_) => Kind::List(Box::new(Writer::of(a.as_list::<i64>().values().as_ref())?)),
-            DataType::FixedSizeList(..) => Kind::List(Box::new(Writer::of(a.as_fixed_size_list().values().as_ref())?)),
+            DataType::List(_) => Kind::List(Box::new(Writer::of(a.as_list::<i32>().values().as_ref(), style)?)),
+            DataType::LargeList(_) => Kind::List(Box::new(Writer::of(a.as_list::<i64>().values().as_ref(), style)?)),
+            DataType::FixedSizeList(..) => Kind::List(Box::new(Writer::of(a.as_fixed_size_list().values().as_ref(), style)?)),
             DataType::Struct(fields) => {
-                Kind::Struct(fields.iter().zip(a.as_struct().columns()).map(|(f, c)| Ok((f.name().as_str(), Writer::of(c.as_ref())?))).collect::<Result<_>>()?)
+                Kind::Struct(fields.iter().zip(a.as_struct().columns()).map(|(f, c)| Ok((f.name().as_str(), Writer::of(c.as_ref(), duck)?))).collect::<Result<_>>()?)
             }
-            DataType::Map(..) => Kind::Map(Box::new(Writer::of(a.as_map().keys().as_ref())?), Box::new(Writer::of(a.as_map().values().as_ref())?)),
+            DataType::Map(..) => Kind::Map(Box::new(Writer::of(a.as_map().keys().as_ref(), duck)?), Box::new(Writer::of(a.as_map().values().as_ref(), duck)?)),
             _ => Kind::Leaf(ArrayFormatter::try_new(a, &FormatOptions::default())?),
         };
-        Ok(Writer { array: a, nulls: a.logical_nulls(), kind })
+        Ok(Writer { array: a, nulls: a.logical_nulls(), kind, style })
     }
 
     /// Row `i`'s text, after what `s` holds.
@@ -507,6 +534,25 @@ impl<'a> Writer<'a> {
             s.push_str("NULL");
             return Ok(());
         }
+        let a = self.array;
+        if self.style == Style::Postgres {
+            match &self.kind {
+                Kind::Leaf(_) if a.data_type() == &DataType::Boolean => s.push(if a.as_boolean().value(i) { 't' } else { 'f' }),
+                Kind::Leaf(f) => array_quoted(&postgres_float(a, leaf(a, f, i)?), s),
+                Kind::Struct(_) | Kind::Map(..) => {
+                    let mut text = String::new();
+                    self.body(i, &mut text)?;
+                    array_quoted(&text, s);
+                }
+                Kind::List(_) => self.body(i, s)?,
+            }
+            return Ok(());
+        }
+        self.body(i, s)
+    }
+
+    /// Row `i`'s text, not NULL, as DuckDB writes it (a list's brackets and commas by the style).
+    fn body(&self, i: usize, s: &mut String) -> Result<()> {
         let a = self.array;
         match &self.kind {
             Kind::Leaf(f) => {
@@ -532,14 +578,18 @@ impl<'a> Writer<'a> {
                         (o[i] as usize, o[i + 1] as usize)
                     }
                 };
-                s.push('[');
+                let (open, between, close) = match self.style {
+                    Style::Duck => ('[', ", ", ']'),
+                    Style::Postgres => ('{', ",", '}'),
+                };
+                s.push(open);
                 for j in start..end {
                     if j > start {
-                        s.push_str(", ");
+                        s.push_str(between);
                     }
                     items.write(j, s)?;
                 }
-                s.push(']');
+                s.push(close);
             }
             Kind::Struct(fields) => {
                 s.push('{');
@@ -648,22 +698,47 @@ fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
 /// `inf`, `-inf` and `nan`, as a list's text here does). NULL stays NULL.
 pub fn leaf_texts(a: &ArrayRef) -> Result<ArrayRef> {
     let f = ArrayFormatter::try_new(a.as_ref(), &FormatOptions::default())?;
-    let float = matches!(a.data_type(), DataType::Float16 | DataType::Float32 | DataType::Float64);
     let mut out = StringBuilder::with_capacity(a.len(), a.len() * 24);
     for i in 0..a.len() {
         if a.is_null(i) {
             out.append_null();
             continue;
         }
-        let text = leaf(a.as_ref(), &f, i)?;
-        match (float, text.as_str()) {
-            (true, "inf") => out.append_value("Infinity"),
-            (true, "-inf") => out.append_value("-Infinity"),
-            (true, "nan") => out.append_value("NaN"),
-            _ => out.append_value(text),
-        }
+        out.append_value(postgres_float(a.as_ref(), leaf(a.as_ref(), &f, i)?));
     }
     Ok(Arc::new(out.finish()))
+}
+
+/// A leaf's text (`leaf`'s) with a float's infinities and NaN as Postgres writes them: `Infinity`, `-Infinity`, `NaN`.
+fn postgres_float(a: &dyn Array, text: String) -> String {
+    if !matches!(a.data_type(), DataType::Float16 | DataType::Float32 | DataType::Float64) {
+        return text;
+    }
+    match text.as_str() {
+        "inf" => "Infinity".into(),
+        "-inf" => "-Infinity".into(),
+        "nan" => "NaN".into(),
+        _ => text,
+    }
+}
+
+/// An item's text as it sits in Postgres's array text: as it is when a bare word reads back the same, else in double quotes
+/// with each `"` and `\` inside after a `\`. Bare is not empty, not NULL (any case), and holds no quote, backslash, brace,
+/// comma or ASCII white space (a vertical tab too).
+fn array_quoted(t: &str, s: &mut String) {
+    let special = |c: char| matches!(c, '"' | '\\' | '{' | '}' | ',') || c.is_ascii_whitespace() || c == '\x0B';
+    if !t.is_empty() && !t.eq_ignore_ascii_case("NULL") && !t.chars().any(special) {
+        s.push_str(t);
+        return;
+    }
+    s.push('"');
+    for c in t.chars() {
+        if matches!(c, '"' | '\\') {
+            s.push('\\');
+        }
+        s.push(c);
+    }
+    s.push('"');
 }
 
 /// Does a value's text inside a list, a struct or a map need quotes to be read back as itself (DuckDB's rule).
@@ -906,6 +981,11 @@ fn wall_cast(e: Expr, schema: &DFSchema, wall: &ScalarUDF) -> Result<Transformed
     }))
 }
 
+/// Whether a value of type `t` is written as text by `leaf_texts` (a timestamp, a time, a float or an interval), not by Arrow's cast.
+pub(crate) fn leaf_written(t: &DataType) -> bool {
+    matches!(t, DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Interval(_))
+}
+
 /// A cast to text of a timestamp, a time, a float or an interval as a cast of its `pondra_leaf_text`.
 fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let value = match &e {
@@ -913,8 +993,7 @@ fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         Expr::TryCast(c) if to_text(&e) => c.expr.as_ref(),
         _ => return Ok(Transformed::no(e)),
     };
-    let Ok(t) = value.get_type(schema) else { return Ok(Transformed::no(e)) };
-    if !matches!(t, DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Interval(_)) {
+    if !value.get_type(schema).is_ok_and(|t| leaf_written(&t)) {
         return Ok(Transformed::no(e));
     }
     let text = |v: Expr| Box::new(WHOLE[3].call(vec![v]));

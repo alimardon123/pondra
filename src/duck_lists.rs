@@ -17,7 +17,7 @@
 use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Int64Array, ListArray, MutableArrayData, StringArray};
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::{cast, filter, is_not_null};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
 use datafusion::common::{exec_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
@@ -50,6 +50,9 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(named(datafusion::functions::string::contains(), Kind::Contains, "contains", vec![]));
     ctx.register_udf(wrapped(datafusion::functions::string::repeat().as_ref().clone(), Kind::Repeated));
     ctx.register_udf(wrapped(datafusion::functions::string::to_hex().as_ref().clone(), Kind::Hex));
+    let unicode = [datafusion::functions::unicode::lpad(), datafusion::functions::unicode::rpad()];
+    let nested = [datafusion::functions_nested::repeat::array_repeat_udf(), datafusion::functions_nested::range::range_udf(), datafusion::functions_nested::range::gen_series_udf()];
+    unicode.into_iter().chain(nested).for_each(|f| { ctx.register_udf(wrapped(f.as_ref().clone(), Kind::Sized)); });
 }
 
 /// `inner` under `name` alone, answering as it does.
@@ -60,6 +63,9 @@ pub fn with_aliases(inner: Arc<ScalarUDF>, name: &str, aliases: Vec<String>) -> 
 
 /// `inner`'s answer as a BIGINT, under `name` alone (DuckDB's `instr`, over strpos).
 pub fn bigint(inner: Arc<ScalarUDF>, name: &str) -> ScalarUDF { named(inner, Kind::Big, name, vec![]) }
+
+/// `inner`, under its own names, refused past `MOST` before it builds its answer (Spark's `space` and `array_repeat`, `fits`).
+pub(crate) fn sized(inner: ScalarUDF) -> ScalarUDF { wrapped(inner, Kind::Sized) }
 
 /// `inner`, under its own names, counting a list's items where it is given one.
 pub fn or_items(inner: ScalarUDF) -> ScalarUDF { wrapped(inner, Kind::Items) }
@@ -105,6 +111,8 @@ enum Kind {
     Repeated,
     /// Each byte of a text (as UTF-8) or of bytes as two uppercase hex digits; a number's `inner`.
     Hex,
+    /// `inner`'s answer, refused past `MOST` before it is built (`fits`).
+    Sized,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -147,7 +155,7 @@ impl Lists {
             Kind::Contains => types.first().is_some_and(listed),
             Kind::Repeated => types.first().is_some_and(|t| listed(t) || matches!(t, DataType::Binary)),
             Kind::Hex => types.first().is_some_and(|t| texted(t) || matches!(t, DataType::Binary)),
-            Kind::NoNulls | Kind::Same => false,
+            Kind::NoNulls | Kind::Same | Kind::Sized => false,
         }
     }
     /// `inner`'s argument types for these types.
@@ -212,6 +220,7 @@ impl Lists {
         let size = size.as_primitive::<Int64Type>();
         let sizes: Int64Array = (0..n).map(|i| Some(if size.is_valid(i) { size.value(i) } else { 0 })).collect();
         args.args[1] = ColumnarValue::Array(Arc::new(sizes));
+        fits(&self.name, &args.args, n)?;
         self.inner.invoke_with_args(args)?.into_array(n)
     }
     /// `inner`'s answer as the type given (a position or a length, as DuckDB's INTEGER or BIGINT).
@@ -259,9 +268,8 @@ impl Lists {
         let l = cast(&a, &DataType::List(item(t).expect("a list")))?;
         let l = l.as_list::<i32>();
         let data = l.values().to_data();
-        let each = data.get_slice_memory_size().map_or(16, |b| b / data.len().max(1)).max(1); // (an item's bytes, about)
         for i in (0..n).filter(|&i| l.is_valid(i)) {
-            take(l.value_length(i) as usize * each, times(i).unwrap_or(0))?;
+            take(bytes_of(&l.value(i)) as usize, times(i).unwrap_or(0))?;
         }
         let mut out = MutableArrayData::new(vec![&data], true, 0);
         let mut offsets = vec![0i32];
@@ -280,12 +288,90 @@ impl Lists {
     }
 }
 
-/// The most a `repeat` of a list or bytes may build in one call, all its rows' answers together: 1 GB, Postgres's limit
-/// for one value. Its list offsets are 32 bits, which this keeps it well under.
-const MOST: u64 = 1 << 30;
+/// The most a function that builds its answer from a number it is given (`repeat`, `lpad`, `space`, `range`, …) may build
+/// in one call, all its rows' answers together: 1 GB, Postgres's limit for one value. Its list offsets are 32 bits, which
+/// this keeps it well under.
+pub(crate) const MOST: u64 = 1 << 30;
 
 fn too_large(name: &str) -> datafusion::error::DataFusionError {
-    crate::codes::for_datafusion(crate::codes::coded("54000", format!("{name}: the answer would take more than 1 GB (Postgres's limit for one value): repeat fewer times, or fewer rows at once")))
+    crate::codes::for_datafusion(crate::codes::coded("54000", format!("{name}: the answer would take more than 1 GB (Postgres's limit for one value): ask for less, or fewer rows at once")))
+}
+
+/// Refused (54000) where what `name` would build for these arguments comes to more than `MOST` bytes, all its rows
+/// together, worked out before anything is built: each answer is built whole in one call, which the memory watch can't
+/// stop (12-07 and 12-08 audits H2). A pad's text counts 4 bytes a character, as Postgres counts it; a row with a NULL
+/// argument builds nothing. A function this doesn't know passes.
+pub(crate) fn fits(name: &str, args: &[ColumnarValue], n: usize) -> Result<()> {
+    let n = if args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_))) { 1 } else { n }; // (built once for them all)
+    let a = args.iter().map(|a| a.to_array(n)).collect::<Result<Vec<_>>>()?;
+    let int = |i: usize| -> Result<Vec<i64>> { Ok(cast(&a[i], &DataType::Int64)?.as_primitive::<Int64Type>().iter().map(|v| v.unwrap_or(0).max(0)).collect()) };
+    let sizes: Vec<u64> = match name {
+        "lpad" | "rpad" | "spark_lpad" | "spark_rpad" => {
+            let width = if matches!(a[0].data_type(), DataType::Binary | DataType::LargeBinary | DataType::BinaryView) { 1 } else { 4 };
+            int(1)?.into_iter().map(|k| (k as u64).saturating_mul(width)).collect()
+        }
+        "space" => int(0)?.into_iter().map(|k| k as u64).collect(),
+        "repeat" if !listed(a[0].data_type()) => {
+            let bytes = cast(&datafusion::arrow::compute::kernels::length::length(&a[0])?, &DataType::Int64)?;
+            bytes.as_primitive::<Int64Type>().iter().zip(int(1)?).map(|(b, k)| (b.unwrap_or(0) as u64).saturating_mul(k as u64)).collect()
+        }
+        "array_repeat" | "spark_array_repeat" => int(1)?.into_iter().enumerate().map(|(i, k)| (bytes_of(&a[0].slice(i, 1)) + 8).saturating_mul(k as u64)).collect(), // (and an index of 8 bytes each, as it builds them)
+        "array_resize" => {
+            let width = item(a[0].data_type()).and_then(|f| f.data_type().primitive_width()).unwrap_or(8) as u64;
+            int(1)?.into_iter().map(|k| (k as u64).saturating_mul(width)).collect()
+        }
+        "range" | "generate_series" => steps(&a)?.into_iter().map(|k| k.saturating_mul(8)).collect(),
+        _ => return Ok(()),
+    };
+    let live = |r: &usize| a.iter().all(|x| !x.data_type().is_null() && x.is_valid(*r));
+    let mut total = 0u64;
+    for r in (0..n).filter(live) {
+        total = total.checked_add(sizes[r]).filter(|&t| t <= MOST).ok_or_else(|| too_large(name))?;
+    }
+    Ok(())
+}
+
+/// How many items each row's `range` or `generate_series` would give, at most: its span over its step, counting a step by
+/// an interval at its shortest (a month as 28 days, a day of a timestamp as 23 hours); none where the step is 0 or a whole
+/// number pointing away from the stop.
+fn steps(a: &[ArrayRef]) -> Result<Vec<u64>> {
+    let (start, stop) = match a { [stop] => (None, stop), [start, stop, ..] => (Some(start), stop), [] => return Ok(vec![]) };
+    let (day, unit) = match stop.data_type() {
+        DataType::Date32 | DataType::Date64 => (1i128, DataType::Date32),
+        DataType::Timestamp(_, tz) => (23 * 3_600_000_000_000, DataType::Timestamp(TimeUnit::Nanosecond, tz.clone())),
+        _ => (0, DataType::Int64),
+    };
+    let units = |x: &ArrayRef| -> Result<Vec<i128>> {
+        let x = cast(&cast(x, &unit)?, &DataType::Int64)?;
+        Ok(x.as_primitive::<Int64Type>().iter().map(|v| i128::from(v.unwrap_or(0))).collect())
+    };
+    let (from, to) = (start.map_or_else(|| Ok(vec![0; stop.len()]), units)?, units(stop)?);
+    let (step, signed) = match a.get(2) {
+        None => (vec![1; stop.len()], true),
+        Some(s) if matches!(s.data_type(), DataType::Interval(_)) => {
+            let s = cast(s, &DataType::Interval(IntervalUnit::MonthDayNano))?;
+            let shortest = |v: IntervalMonthDayNano| day * (28 * i128::from(v.months).abs() + i128::from(v.days).abs()) + if day > 1 { i128::from(v.nanoseconds).abs() } else { 0 };
+            (s.as_primitive::<IntervalMonthDayNanoType>().iter().map(|v| v.map_or(0, shortest)).collect(), false)
+        }
+        Some(s) => (units(s)?, true),
+    };
+    let count = |((f, t), s): ((i128, i128), i128)| match s {
+        0 => 0,
+        _ if signed && (t - f).signum() * s.signum() < 0 => 0,
+        _ => u64::try_from((t - f).abs() / s.abs() + 1).unwrap_or(u64::MAX),
+    };
+    Ok(from.into_iter().zip(to).zip(step).map(count).collect())
+}
+
+/// `a`'s own bytes, about: a list's offsets and the items its rows hold (counted the same way), else its buffers' slice.
+fn bytes_of(a: &ArrayRef) -> u64 {
+    let held = |s: i64, e: i64, values: &ArrayRef| 8 * a.len() as u64 + bytes_of(&values.slice(s as usize, (e - s) as usize));
+    match a.data_type() {
+        DataType::List(_) => { let l = a.as_list::<i32>(); held(l.value_offsets()[0].into(), l.value_offsets()[l.len()].into(), l.values()) }
+        DataType::LargeList(_) => { let l = a.as_list::<i64>(); held(l.value_offsets()[0], l.value_offsets()[l.len()], l.values()) }
+        DataType::FixedSizeList(..) => bytes_of(a.as_fixed_size_list().values()),
+        _ => a.to_data().get_slice_memory_size().map_or(16, |b| b as u64),
+    }
 }
 
 /// `text`'s n-th character for each row, counted from 1 (a negative n from the end, -1 the last): '' where n is 0 or past
@@ -419,6 +505,10 @@ impl ScalarUDFImpl for Lists {
                 Arc::new((0..l.len()).map(|i| l.is_valid(i).then(|| l.value_length(i) as i64)).collect::<Int64Array>())
             }
             Kind::Joined if self.ours(&types) => joined(&args.args, args.number_rows)?,
+            Kind::Sized | Kind::Repeated => {
+                fits(&self.name, &args.args, args.number_rows)?;
+                return self.inner.invoke_with_args(args);
+            }
             _ => return self.inner.invoke_with_args(args),
         };
         Ok(match one_row {
@@ -429,17 +519,20 @@ impl ScalarUDFImpl for Lists {
 }
 
 /// Postgres's concat over a row's arguments, as text and joined in order, a NULL one left out. A list is its array text
-/// (`{1,2}`, by `array_out`), a boolean is `t` or `f` as Postgres writes one, and anything else is its text.
+/// (`{1,2}`, by `casts::array_out`), a boolean is `t` or `f` as Postgres writes one, a timestamp, a time, a float or an
+/// interval as a cast to text writes it (`casts::leaf_texts`: `2024-01-02 03:04:05.5`, `1.5e+20`), and anything else is
+/// its text.
 fn joined(args: &[ColumnarValue], n: usize) -> Result<ArrayRef> {
     let arrays = args.iter().map(|a| a.to_array(n)).collect::<Result<Vec<_>>>()?;
     let texts = arrays
         .iter()
         .map(|a| match a.data_type() {
             t if listed(t) => Ok(a.clone()),
+            t if crate::casts::leaf_written(t) => crate::casts::leaf_texts(a),
             DataType::Boolean => Ok(Arc::new(a.as_boolean().iter().map(|b| b.map(|b| if b { "t" } else { "f" })).collect::<StringArray>()) as ArrayRef),
-            _ => cast(a, &DataType::Utf8),
+            _ => Ok(cast(a, &DataType::Utf8)?),
         })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>>>()?;
     let rows = (0..n)
         .map(|row| -> Result<Option<String>> {
             let mut out = String::new();
@@ -448,7 +541,7 @@ fn joined(args: &[ColumnarValue], n: usize) -> Result<ArrayRef> {
                     continue;
                 }
                 if listed(a.data_type()) {
-                    out.push_str(&array_out(&items_of(a, row))?);
+                    out.push_str(&crate::casts::array_out(&items_of(a, row))?);
                 } else {
                     out.push_str(text.as_string::<i32>().value(row));
                 }
@@ -475,7 +568,7 @@ fn without_nulls(a: &ArrayRef) -> Result<ArrayRef> {
 
 fn refused(code: &'static str, why: String) -> DataFusionError { crate::codes::for_datafusion(crate::codes::coded(code, why)) }
 
-// ---- Arrays out: a list value's text as Postgres's array_out writes it (`concat`, and `duck_json`'s `json_object`, read lists so) ----
+// ---- Arrays out: a list row's items, which `casts::array_out` writes as Postgres's array_out does (`concat`; `duck_json`'s `json_object` reads lists so too) ----
 
 /// The items of row `row` of a list column (a List, LargeList or FixedSizeList), as an array of their values.
 pub(crate) fn items_of(list: &ArrayRef, row: usize) -> ArrayRef {
@@ -486,52 +579,9 @@ pub(crate) fn items_of(list: &ArrayRef, row: usize) -> ArrayRef {
     }
 }
 
-/// The Postgres text of one array value whose items are `items` (a list row's values), as array_out writes it:
-/// `{a,"b c",NULL}`. A nested list's text is its own, unquoted.
-pub(crate) fn array_out(items: &ArrayRef) -> datafusion::common::Result<String> {
-    let mut parts = Vec::with_capacity(items.len());
-    for i in 0..items.len() {
-        parts.push(array_item(items, i)?);
-    }
-    Ok(format!("{{{}}}", parts.join(",")))
-}
-
-/// Item `i` of an array as array_out writes it: NULL unquoted, a nested list's text unquoted, a boolean as `t` or `f`,
-/// anything else by its text (quoted when it needs it, see `quote_array_item`).
-fn array_item(items: &ArrayRef, i: usize) -> datafusion::common::Result<String> {
-    if items.data_type().is_null() || items.is_null(i) {
-        return Ok("NULL".to_string());
-    }
-    let text = match items.data_type() {
-        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => return array_out(&items_of(items, i)),
-        DataType::Boolean => (if items.as_boolean().value(i) { "t" } else { "f" }).to_string(),
-        _ => cast(&items.slice(i, 1), &DataType::Utf8)?.as_string::<i32>().value(0).to_string(),
-    };
-    Ok(quote_array_item(text))
-}
-
-/// An item's text as it sits in an array: as it is when a bare word reads back the same, else in double quotes with
-/// each `"` and `\` inside preceded by `\`. Bare is not empty, not NULL (any case), and holds no quote, backslash, brace,
-/// comma or ASCII whitespace (vertical tab too).
-fn quote_array_item(text: String) -> String {
-    let special = |c: char| matches!(c, '"' | '\\' | '{' | '}' | ',') || c.is_ascii_whitespace() || c == '\x0B';
-    if !text.is_empty() && !text.eq_ignore_ascii_case("NULL") && !text.chars().any(special) {
-        return text;
-    }
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        if matches!(c, '"' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out.push('"');
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use super::array_out;
+    use crate::casts::array_out;
     use datafusion::arrow::array::{ArrayRef, BooleanArray, Float64Array, Int32Array, ListArray, StringArray};
     use datafusion::arrow::buffer::OffsetBuffer;
     use datafusion::arrow::datatypes::{Field, Int32Type};
@@ -549,6 +599,12 @@ mod tests {
         assert_eq!(array_out(&ints).unwrap(), "{1,-2}");
         let empty: ArrayRef = Arc::new(StringArray::from(Vec::<Option<&str>>::new()));
         assert_eq!(array_out(&empty).unwrap(), "{}");
+        // (12-08 audit M7: a leaf as a cast to text writes it, the one writer's, quoted as array_out quotes; psql 16:
+        // {1.5e+20,NaN,Infinity} and {"2024-01-02 03:04:05.5"}, where Arrow's text was 150000000000000000000, inf and a T)
+        let floats: ArrayRef = Arc::new(Float64Array::from(vec![1.5e20, f64::NAN, f64::INFINITY]));
+        assert_eq!(array_out(&floats).unwrap(), "{1.5e+20,NaN,Infinity}");
+        let stamps: ArrayRef = Arc::new(datafusion::arrow::array::TimestampMicrosecondArray::from(vec![1_704_164_645_500_000]));
+        assert_eq!(array_out(&stamps).unwrap(), r#"{"2024-01-02 03:04:05.5"}"#);
     }
 
     #[test]
@@ -658,6 +714,35 @@ mod tests {
         // (DuckDB 2.0's: [1, 2, 1, 2] for 2 times, [] for 0 or less, NULL for a NULL count; the bytes 2 times, a BLOB)
         let sql = "SELECT cardinality(repeat(make_array(1, 2), 2)), cardinality(repeat(make_array(1, 2), 0)), cardinality(repeat(make_array(1, 2), -1)), repeat(CAST(NULL AS INT[]), 2) IS NULL, repeat(make_array(1, 2), CAST(NULL AS INT)) IS NULL, octet_length(repeat(X'0102', 2)), arrow_typeof(repeat(X'0102', 2)), repeat('ab', 2)";
         assert_eq!(row(sql).await.unwrap(), ok(&["4", "0", "0", "true", "true", "4", "Binary", "abab"]));
+    }
+
+    #[tokio::test]
+    async fn what_is_built_from_a_number_is_refused_past_1_gb_before_it_is_built() {
+        // (1 GB all a call's rows together, as Postgres refuses lpad and repeat past it, 54000: a text pad counts 4 bytes a
+        // character; the 2,000 rows of 1 MB each are one call's)
+        // (one part, so the 2,000 rows below are one batch, one call: more parts would split them under the line; a count
+        // that is each row's own, as `g % 1` was folded to one 1 MB value built once)
+        let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(1), Arc::new(RuntimeEnv::default()));
+        for sql in [
+            "SELECT lpad('x', 300000000)",
+            "SELECT rpad('x', 5000000000000000000, 'ab')",
+            "SELECT repeat('ab', 600000000)",
+            "SELECT max(length(repeat('x', 1000000 + g))) FROM generate_series(1, 2000) AS s(g)",
+            "SELECT cardinality(repeat(make_array(1, 2), 100000000))",
+            "SELECT cardinality(array_repeat(1, 200000000))",
+            "SELECT cardinality(list_resize(make_array(1), 300000000))",
+            "SELECT cardinality(range(2000000000))",
+            "SELECT cardinality(generate_series(1, 2000000000, 1))",
+            "SELECT cardinality(range(TIMESTAMP '2000-01-01', TIMESTAMP '2001-01-01', INTERVAL '100 milliseconds'))",
+        ] {
+            let e = match crate::engine::sql(&ctx, sql).await { Ok(df) => df.collect().await.map(|_| ()).map_err(anyhow::Error::from), Err(e) => Err(e) };
+            let e = e.expect_err(sql);
+            assert_eq!(crate::codes::of(&e), "54000", "{sql}: {e:#}");
+            assert!(format!("{e:#}").contains("more than 1 GB"), "{sql}: {e:#}");
+        }
+        // (under it, the answers as before; a range pointing away from its stop is empty, whatever its span)
+        let sql = "SELECT lpad('x', 5, '*'), repeat('ab', 3), cardinality(array_repeat(1, 3)), cardinality(range(5)), cardinality(generate_series(1, 5)), cardinality(range(DATE '2024-01-01', DATE '2024-03-01', INTERVAL '1 month')), cardinality(range(0, -2000000000)), cardinality(list_resize(make_array(1), 3))";
+        assert_eq!(row(sql).await.unwrap(), ok(&["****x", "ababab", "3", "5", "5", "2", "0", "3"]));
     }
 
     #[tokio::test]
