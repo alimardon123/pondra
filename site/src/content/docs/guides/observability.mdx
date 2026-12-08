@@ -117,6 +117,20 @@ FROM pondra.history WHERE at > now() - INTERVAL '7 days'
 GROUP BY fingerprint ORDER BY requests DESC NULLS LAST LIMIT 5;
 ```
 
+Each statement also says where the bytes of the lake's files it read came from: `memory_bytes` (this node's
+memory), `ssd_bytes` (its SSD tier) and `bucket_bytes` (the bucket). `EXPLAIN ANALYZE` says them in a `Bytes read`
+row. The reads that went to the bucket most this week:
+
+```sql
+SELECT fingerprint, count(*) AS runs, sum(bucket_bytes) AS from_bucket, sum(ssd_bytes) AS from_ssd
+FROM pondra.history WHERE class = 'read' AND at > now() - INTERVAL '7 days'
+GROUP BY fingerprint ORDER BY from_bucket DESC NULLS LAST LIMIT 5;
+```
+
+One statement fills at most a quarter of the SSD tier with files it reads for the first time; past that it reads them
+from the bucket without keeping them, so a big one-off scan doesn't push out what every dashboard reads. A file read
+that way is kept the next time another statement reads it.
+
 ## Slow statements keep their plan
 
 A statement slower than `PONDRA_SLOW_MS` (1000 ms by default) keeps its plan in its row. The plan shows
