@@ -381,6 +381,11 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
             if ttl_off {
                 m.ttl = None;
             }
+            if (rettl || ttl_off || republish) && crate::tier::upsert(&m) {
+                // (a keyed table with a ttl, or published, keeps no past, and one whose ttl or publishing goes keeps one from
+                // its next round on, `tier::keeps_past`: until then, its merges would let versions go unkept)
+                m.past_from = None;
+            }
             if order_off {
                 m.order = None;
             }

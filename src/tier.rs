@@ -190,13 +190,14 @@ fn behind(small: usize, generations: usize) -> bool { small >= 16 || generations
 /// other engines see its rows as they are now.
 ///
 /// `lock`: the lake's, when the caller doesn't hold it (a tiering round's, R1b). Then the merge or compaction runs outside
-/// it and takes it only to swap its files in (`Swap`), so no commit waits for a big compaction; one whose files changed
-/// meanwhile (a purge, a CHECKPOINT's compaction) is let go, its files deleted, for a later round. A table with struct
-/// ids to check or history to tidy does all of it under the lock, as a caller that holds it does (None: CHECKPOINT's).
+/// it and takes it only to swap its files in (`Swap`), a keyed table's past with them (the versions it let go, into its
+/// history), so no commit waits for a big compaction; one whose files changed meanwhile (a purge, a CHECKPOINT's
+/// compaction) is let go, its files and history deleted, for a later round. A table with struct ids to check does all of
+/// it under the lock, as a caller that holds it does (None: CHECKPOINT's); a history is tidied under it (`tidy`).
 pub async fn maintain(lake: &Lake, table: &str, nodes: &[String], me: &str, now_anyway: bool, lock: Option<&crate::lake_lock::LakeLock>) -> Result<bool> {
     let Some(lock) = lock else { return tidy(lake, table, nodes, me, now_anyway, None).await };
     let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? else { return Ok(false) };
-    if unchecked(&meta) || !meta.versions.is_empty() {
+    if unchecked(&meta) {
         let _guard = lock.lock().await;
         return tidy(lake, table, nodes, me, now_anyway, None).await;
     }
@@ -263,10 +264,11 @@ struct Swap {
 }
 
 impl Swap {
-    /// What a table's files are read as by a merge, besides the files themselves: its key, columns, how its rows combine
-    /// and what reads it. A change to any while it merged lets the merge go.
+    /// What a table's files are read as by a merge, besides the files themselves: its key, columns, how its rows combine,
+    /// what reads it and whether it keeps its past (a merge keeping none lets versions go unkept). A change to any while it
+    /// merged lets the merge go.
     fn shape(m: &TableMeta) -> serde_json::Value {
-        serde_json::json!([m.key, m.merge, m.order, m.publish, m.shadows, m.columns().collect::<Vec<_>>()])
+        serde_json::json!([m.key, m.merge, m.order, m.publish, m.shadows, keeps_past(m), m.columns().collect::<Vec<_>>()])
     }
 
     /// Is `meta` still what it merged: every file it read there, its record as it was, and the table's shape the same?
@@ -522,7 +524,18 @@ fn let_go_history(meta: &mut TableMeta, now: u64) -> (u64, u64) {
     meta.versions = kept;
     let left = gone.iter().fold((0, 0), |(v, ms), f| (v.max(f.ord), ms.max(f.until)));
     meta.garbage.extend(gone.into_iter().map(|f| (f.path, now)));
+    past_after(meta, left);
     left
+}
+
+/// A table keeping its past has it whole only from after the versions that left it (`left`: the newest version and time
+/// they left it by), as a fold or `tidy_history` let them go: `AT` before that is refused, as an append table's past is
+/// past a purge (`past::kept_since`). A table keeping none keeps none: set, it would say the past is whole from there,
+/// across the versions let go while none was kept (12-01 audit H2).
+fn past_after(meta: &mut TableMeta, left: (u64, u64)) {
+    if let (Some((v, ms)), true) = (meta.past_from, left != (0, 0)) {
+        meta.past_from = Some((v.max(left.0), ms.max(left.1)));
+    }
 }
 
 /// The newest version and time (ms) that the versions in `files` that left the past before `from` (ms) left it by: the
@@ -586,12 +599,7 @@ async fn tidy_history(lake: &Lake, table: &str, meta: &mut TableMeta, nodes: &[S
         meta.garbage.extend(old.into_iter().map(|p| (p, now)));
         meta.versions.extend(merged);
     }
-    // (versions that left the past are no longer read as of a commit before they left it: `AT` before that is refused, as
-    // an append table's past is past a purge, `past::kept_since`. A table keeping none now keeps none: set, it would say
-    // the past is whole from there, across the versions let go while none was kept, 12-01 audit H2)
-    if let (Some((v, ms)), true) = (meta.past_from, left != (0, 0)) {
-        meta.past_from = Some((v.max(left.0), ms.max(left.1)));
-    }
+    past_after(meta, left);
     Ok(!runs.is_empty() || meta.versions.len() != before)
 }
 
@@ -2098,6 +2106,9 @@ mod tests {
         (meta.past_from, meta.versions) = (Some((3, 500)), old());
         tidy_history(&lake, "k", &mut meta, std::slice::from_ref(&me), &me).await?;
         assert_eq!(meta.past_from, Some((7, 1_000)), "one keeping its past keeps it from where the file's versions left it");
+        (meta.past_from, meta.versions) = (Some((3, 500)), old());
+        let_go_history(&mut meta, crate::log::now_ms());
+        assert_eq!(meta.past_from, Some((7, 1_000)), "and so when a fold lets the file go (`tier_table`)");
         // (and a keyed table with a ttl keeps none: AT refuses it, `past::readable`)
         meta.ttl = Some(("id".into(), 60));
         assert!(!keeps_past(&meta), "a ttl's table keeps no past");

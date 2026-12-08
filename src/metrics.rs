@@ -45,7 +45,7 @@ pub struct Metrics {
     pub readings_past_a_day: AtomicU64, // statements still reading a day on, which hold its lake's old files no longer (`readings::CAP`)
     pub merges_swapped: AtomicU64,  // merges and compactions run outside the lake's lock and swapped in (`tier::Swap::onto`)…
     pub merges_let_go: AtomicU64,   // …and let go, a file they read changed meanwhile: done again by a later round (step 11's gate, G1)…
-    pub merges_under_lock: AtomicU64, // …and merges run under the lock, writers waiting: a table with history to tidy or struct ids to check, a CHECKPOINT's
+    pub merges_under_lock: AtomicU64, // …and merges run under the lock, writers waiting: a table with struct ids to check, a CHECKPOINT's
     /// Background loops that fail without failing a request, by `JOBS`: counted here, so a stall that otherwise shows only
     /// on stderr is visible in `/metrics` and `/stats`.
     failed: [AtomicU64; JOBS.len()],

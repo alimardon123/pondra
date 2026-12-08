@@ -2121,6 +2121,7 @@ def upkeep():
         "the append table's rows deleted by position stay level, a quarter of its rows at most (a file a tenth deleted is merged)": level("ap_deleted", 0.25),
         "the log's untiered rows stay level (60,000 at most), and drain once the writer stops": level("untiered", 60000) and drained,
         "merges beside the writes keep landing to the end (more swapped in during the last third)": bool(mid) and bool(last) and max(last) > max(mid),
+        "none waits under the lake's lock, the keyed table's (keeping its past) none either": end["under_lock"] == 0,
     }
     peak = lambda k: max((s[k] for s in samples), default=0)
     said = (f"{len(samples)} samples over {secs:.0f} s, a round every {gap:g} s: files kv {peak('kv_files'):.0f} / ap {peak('ap_files'):.0f} at most, "
