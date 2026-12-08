@@ -795,7 +795,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
             };
             let foreign = c.kind == crate::constraints::Kind::ForeignKey;
             constraints.push(vec![o(constraint_oid(r, c)), s(c.name.clone()), o(ns(&r.schema)), s(kind), b(false), b(false), b(c.enforced), o(r.oid), o(0), o(index), o(0), o(to.map_or(0, |t| t.oid)),
-                s(if foreign { "a" } else { " " }), s(if foreign { "a" } else { " " }), s(if foreign { "s" } else { " " }), b(true), i4(0), b(true), i2s(&at_of(r, &c.columns)), if foreign { to_cols } else { n() }, n(), n(), n(), n(), n(), n(), b(c.enforced)]);
+                s(if foreign { "a" } else { " " }), s(if foreign { "a" } else { " " }), s(match (foreign, c.full) { (false, _) => " ", (true, true) => "f", (true, false) => "s" }), b(true), i4(0), b(true), i2s(&at_of(r, &c.columns)), if foreign { to_cols } else { n() }, n(), n(), n(), n(), n(), n(), b(c.enforced)]);
         }
     }
     add!("pg_index", &[("indexrelid", OID), ("indrelid", OID), ("indnatts", INT2), ("indnkeyatts", INT2), ("indisunique", BOOL), ("indnullsnotdistinct", BOOL), ("indisprimary", BOOL), ("indisexclusion", BOOL),
@@ -1040,7 +1040,7 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                         true if !t.key.is_empty() => Some((t.schema.clone(), format!("{}_pkey", t.name))),
                         _ => t.constraints.iter().find(|u| u.kind != Kind::ForeignKey && u.columns == to_cols).map(|u| (t.schema.clone(), u.name.clone())),
                     });
-                    referential.push(vec![db(), s(r.schema.clone()), s(c.name.clone()), unique.as_ref().map_or(n(), |_| db()), unique.as_ref().map_or(n(), |u| s(u.0.clone())), unique.map_or(n(), |u| s(u.1)), s("NONE"), s("NO ACTION"), s("NO ACTION")]);
+                    referential.push(vec![db(), s(r.schema.clone()), s(c.name.clone()), unique.as_ref().map_or(n(), |_| db()), unique.as_ref().map_or(n(), |u| s(u.0.clone())), unique.map_or(n(), |u| s(u.1)), s(if c.full { "FULL" } else { "NONE" }), s("NO ACTION"), s("NO ACTION")]);
                 }
                 _ => used.extend(c.columns.iter().map(|col| vec![db(), s(r.schema.clone()), s(r.name.clone()), s(col.clone()), db(), s(r.schema.clone()), s(c.name.clone())])),
             }

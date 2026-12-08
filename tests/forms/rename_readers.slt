@@ -90,3 +90,53 @@ DROP TABLE rr_s2
 
 statement ok
 DROP TABLE rr_s4
+
+# A materialized view is renamed in place (ddl::rename_view): it keeps its rows and goes on following, a plain view over it
+# follows the rename, and a materialized view over it refuses the rename (2BP01, naming it).
+statement ok
+CREATE TABLE rr_mt (v VARCHAR)
+
+statement ok
+INSERT INTO rr_mt VALUES ('a'), ('b'), ('a')
+
+statement ok
+CREATE MATERIALIZED VIEW rr_mq AS SELECT v, count(*) AS n FROM rr_mt GROUP BY v
+
+statement ok
+CREATE VIEW rr_mp AS SELECT * FROM rr_mq
+
+statement ok
+ALTER MATERIALIZED VIEW rr_mq RENAME TO rr_mq2
+
+query TI
+SELECT v, n FROM rr_mp ORDER BY v
+----
+a 2
+b 1
+
+statement ok
+INSERT INTO rr_mt VALUES ('b')
+
+query TI
+SELECT v, n FROM rr_mq2 ORDER BY v
+----
+a 2
+b 2
+
+statement ok
+CREATE MATERIALIZED VIEW rr_mq3 AS SELECT v, sum(n) AS s FROM rr_mq2 GROUP BY v
+
+statement error 2BP01 rr_mq2 is followed by materialized view rr_mq3
+ALTER MATERIALIZED VIEW rr_mq2 RENAME TO rr_mq4
+
+statement ok
+DROP MATERIALIZED VIEW rr_mq3
+
+statement ok
+DROP VIEW rr_mp
+
+statement ok
+DROP MATERIALIZED VIEW rr_mq2
+
+statement ok
+DROP TABLE rr_mt

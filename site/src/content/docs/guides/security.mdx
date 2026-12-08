@@ -384,6 +384,10 @@ print(ann.sql("SELECT id FROM regional ORDER BY id").rows())
   it, or the statement is refused (42501) and writes nothing, as Postgres's `WITH CHECK`. Such an INSERT's rows are
   worked out where it runs, to be checked. A load (COPY FROM STDIN, Flight, Kafka, an Iceberg engine's commit, the
   HTTP `/insert`) doesn't check them, so it is refused to that writer, naming SQL's INSERT.
+- Another database's table (`lake.notes`, attached or on the same server) is written by that database's leader, which
+  reads the rows an UPDATE, DELETE or MERGE changes as itself, where this database's grants aren't checked. So a
+  write of it under a grant here that filters its rows (its INSERT, UPDATE or DELETE filter, or for a change its
+  SELECT filter) is refused (`0A000`), and nothing is written: grant the writer in that database instead.
 - `REVOKE … WHERE condition` takes back the grant of that filter only; `REVOKE` without one, every grant of the
   privilege.
 - `CREATE POLICY` and `ALTER TABLE … ROW LEVEL SECURITY` are refused, naming this: a table no grant filters is read

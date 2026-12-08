@@ -215,6 +215,9 @@ ALTER TASK report SUSPEND;  ALTER TASK report RESUME;
   task, and so what follows it, doesn't run in the graph's scheduled runs. `EXECUTE TASK` runs its whole
   graph, suspended tasks too: a branch's tasks start suspended, so `EXECUTE TASK nightly` there runs
   nightly's graph once.
+  - **Amended 12-07 (wfc1203 T7, approved in the team-workflow design):** `EXECUTE TASK` runs the task it names,
+  suspended or not, and only the tasks after it that aren't suspended: a clone's or a restore's suspended tasks
+  never run because a run before them was asked for.
 - **Results** are kept with the task's last run (`pondra.tasks.last_result`): its `RETURN`, or the
   first value of its last query. `pondra.result('t')` is put in as that value, and is NULL when
   `t` gave none in this run.

@@ -213,13 +213,13 @@ async fn backup(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, database
             None => Box::pin(crate::write::send(&source.url, Request::Ddl(d), &lake.node)).await,
         }
     };
-    let first = ask(Ddl::Pin { lake: pin.clone(), ms: None, lease: false }).await.with_context(|| format!("pinning {}", source.url))?;
+    let first = ask(Ddl::Pin { lake: pin.clone(), ms: None, lease: false, release: None }).await.with_context(|| format!("pinning {}", source.url))?;
     let ms = first["ms"].as_u64();
     let renew = async {
         // (a pin whose lake isn't there is let go after an hour: `branch::sweep`)
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(20 * 60)).await;
-            if let Err(e) = ask(Ddl::Pin { lake: pin.clone(), ms, lease: false }).await {
+            if let Err(e) = ask(Ddl::Pin { lake: pin.clone(), ms, lease: false, release: None }).await {
                 eprintln!("renewing the pin {pin} in {}: {e:#}", source.url);
             }
         }
@@ -832,6 +832,6 @@ mod tests {
         assert_eq!(refused(unless(Ddl::Backup(run(true, false)))), "42501", "a first run, IF NOT EXISTS");
         assert_eq!(refused(Ddl::Replacing { name: "b".into(), then: Box::new(Ddl::Backup(run(false, true))) }), "42501", "a restore, OR REPLACE");
         assert!(sent(&Ddl::Backup(run(false, false))).is_ok(), "a later run of a backup");
-        assert!(sent(&Ddl::Pin { lake: "x".into(), ms: None, lease: false }).is_ok(), "another Ddl");
+        assert!(sent(&Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None }).is_ok(), "another Ddl");
     }
 }

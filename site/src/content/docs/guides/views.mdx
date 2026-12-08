@@ -208,7 +208,8 @@ only inserts is followed as an `INSERT`. `DROP MATERIALIZED VIEW name` first, or
 A view that runs its query again follows any change. To change a view's query,
 `CREATE OR REPLACE MATERIALIZED VIEW` makes it again from the rows already there. Its new query is
 tried first, as `EXPLAIN` tries it: one that can't be kept (a typo too) is refused, and the view stays
-as it was. A materialized view may follow another, in the same commit: see [Flows](/pondra/guides/flows/).
+as it was. `ALTER MATERIALIZED VIEW name RENAME TO new_name` renames it in place: its rows and place in its source's flow go with it.
+A materialized view may follow another, in the same commit: see [Flows](/pondra/guides/flows/).
 </Aside>
 
 ### See how it would be kept

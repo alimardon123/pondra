@@ -1,0 +1,11 @@
+package pondra:request@1.0.0;
+
+/// The caller's own SQL, asked from an extension's statement (ADR-075 §4a, step 15-4): a query run as the statement's caller,
+/// with the caller's rights and nothing more, read-only, answered as Arrow IPC stream bytes (its schema, then its batches).
+/// Only a part whose `describe` names statements imports it, and it answers only while the part carries one out: a
+/// function that needs a table's rows takes them as its arguments. A statement's writes go in its `{"sql": …}` answer.
+interface request {
+  /// The query's rows, or why not (a write, a table the caller may not read, a call outside a statement), in Pondra's words:
+  /// at most what is left of the call's memory, within its time.
+  query: func(sql: string) -> result<list<u8>, string>;
+}
