@@ -148,7 +148,11 @@ pub fn get() -> &'static Registry {
 mod built_in {
     use super::Extension;
     #[unsafe(no_mangle)]
-    fn pondra_built_in() -> &'static [&'static dyn Extension] { &[&crate::settings::SETTINGS] }
+    fn pondra_built_in() -> &'static [&'static dyn Extension] {
+        // (a static: a reference to a static isn't promoted out of a function's body)
+        static EXTENSIONS: &[&dyn Extension] = &[&crate::settings::SETTINGS];
+        EXTENSIONS
+    }
 }
 
 #[cfg(test)]
