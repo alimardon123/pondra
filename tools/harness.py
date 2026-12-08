@@ -10180,6 +10180,21 @@ def history():
             and [(r["outcome"], "statement timeout" in (r["error"] or "")) for r in timed_out] == [("failed", True)] \
             and [(r["outcome"], "statement timeout" in (r["error"] or "")) for r in idle] == [("failed", True)] and q("SELECT count(*) AS n FROM t WHERE k < 0")[0]["n"] == 1
         checks["a failed statement: failed, with its error"] = [(r["outcome"], "nope" in (r["error"] or "")) for r in failed] == [("failed", True)]
+        # pondra.lineage (step 12, G1): a statement that read t and wrote copy_t is an edge, by its user, beside the catalog's
+        # (a view over copy_t); "where does this number come from?" is a recursive query over it, back to t
+        q("CREATE TABLE copy_t (k BIGINT, v VARCHAR)")
+        q("INSERT INTO copy_t SELECT k, v FROM t WHERE k < 5 -- h-lineage")
+        q("CREATE VIEW top_k AS SELECT max(k) AS k FROM copy_t")
+        wrote = until("h-lineage")
+        edge = lambda: q("SELECT source_kind, target_kind, how, who, statements, version FROM pondra.lineage WHERE source = 't' AND target = 'copy_t'")
+        deadline = time.time() + 15
+        while not (got := edge()) and time.time() < deadline:
+            time.sleep(0.5)
+        up = q("WITH RECURSIVE up(name) AS (SELECT 'top_k' UNION SELECT l.source FROM pondra.lineage l JOIN up ON l.target = up.name) SELECT name FROM up ORDER BY name")
+        seen.update(lineage=got, lineage_up=up)
+        checks["pondra.lineage: an INSERT … SELECT is an edge from what it read to what it wrote, by its user; a recursive query over it finds where a view's number comes from"] = \
+            len(wrote) == 1 and [(r["source_kind"], r["target_kind"], r["how"], r["who"], r["statements"]) for r in got] == [("table", "table", "query", wrote[0]["user"], 1)] \
+            and got[0]["version"] is not None and [r["name"] for r in up] == ["copy_t", "t", "top_k"]
         try:  # (a client that stops waiting: its statement is dropped on the node, and kept as stopped)
             urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{A.port}/sql", b"SELECT sum(value) AS s FROM range(0, 4000000000) -- h-stopped", method="POST"), timeout=0.5)
         except OSError:

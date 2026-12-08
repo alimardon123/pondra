@@ -2329,7 +2329,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             ctx.register_catalog(ns.clone(), catalog);
         }
     }
-    let system_read = crate::runs::mentioned(&text) || !crate::lists::mentioned(&text).is_empty(); // (a system table: its rows are the node's, not the tables' entries)
+    let system_read = crate::runs::mentioned(&text) || !crate::lists::mentioned(&text).is_empty() || crate::lineage::mentioned(&text); // (a system table: its rows are the node's, not the tables' entries)
     if system_read && default.schema("pondra").is_none() {
         // (`pondra.runs`, `pondra.routines`, `pondra.tasks`, the lists; a lake's own schema called pondra is one made before 0.80, which wins as it did: 0.80 refuses a new one, 42939)
         use datafusion::catalog::SchemaProvider;
@@ -2351,17 +2351,27 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             };
             system.register_table("audit".into(), audit)?;
         }
-        if text.to_lowercase().contains("pondra.history") || text.to_lowercase().contains("pondra.learned") {
-            // (every statement's row: an admin's all, anyone else's their own: `history.rs`; what they learned, `learned.rs`)
-            let history = match lake.cat.meta(&crate::store::table_key(crate::history::TABLE)).await? {
-                Some(meta) => named(&ctx, table_view(lake, &ctx, crate::history::TABLE, &meta, named_sys, upto, scope).await?, &meta, false)?,
+        let lineage = crate::lineage::mentioned(&text);
+        if text.to_lowercase().contains("pondra.history") || text.to_lowercase().contains("pondra.learned") || lineage {
+            // (every statement's row: an admin's all, anyone else's their own: `history.rs`; what they learned, `learned.rs`;
+            // and the edges from what they read to what they wrote, with the catalog's and the measures': `lineage.rs`)
+            let kept = lake.cat.meta(&crate::store::table_key(crate::history::TABLE)).await?;
+            let history = match &kept {
+                Some(meta) => named(&ctx, table_view(lake, &ctx, crate::history::TABLE, meta, named_sys, upto, scope).await?, meta, false)?,
                 None => crate::history::empty()?,
             };
-            let history = crate::history::visible(&ctx, history, scope)?;
-            if text.to_lowercase().contains("pondra.learned") {
-                system.register_table("learned".into(), crate::learned::table(&ctx, history.clone()).await?)?;
+            let history = crate::history::visible(&ctx, history, scope);
+            if lineage {
+                // (a scope that names no one reads no statement: the catalog's and the measures' edges alone)
+                system.register_table("lineage".into(), crate::lineage::table(lake, &ctx, history.as_ref().ok().filter(|_| kept.is_some()).cloned(), scope).await?)?;
             }
-            system.register_table("history".into(), history)?;
+            if text.to_lowercase().contains("pondra.history") || text.to_lowercase().contains("pondra.learned") {
+                let history = history?;
+                if text.to_lowercase().contains("pondra.learned") {
+                    system.register_table("learned".into(), crate::learned::table(&ctx, history.clone()).await?)?;
+                }
+                system.register_table("history".into(), history)?;
+            }
         }
         if crate::find::names(&text, "pondra", "expectations") {
             // (its name until 12-02: the checks of tables too, later, so `pondra.checks`, M19)
