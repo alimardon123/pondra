@@ -12330,6 +12330,17 @@ def server():
     seen["dim_rows"] = at("lake", "SELECT count(*) AS n FROM dim")
     checks["a row door's rows into another database's table a GROUP BY view joins are refused by name (0A000), not committed around its view (12-06 audit H3)"] = \
         "GROUP BY views that join it" in seen["dim_append"] and seen["dim_rows"] == [{"n": 1}]
+    # (12-07: a change of another database's table is carried out by that database's leader, which reads the rows it changes
+    # as the node does, every row. Ann's UPDATE and DELETE under grants here filtering lake.notes' rows to none changed and
+    # deleted every row, and so did cy's UPDATE under a SELECT grant filtering them: refused by name now, as an INSERT is)
+    for q in ["GRANT UPDATE ON lake.notes TO ann WHERE text = 'none'", "GRANT DELETE ON lake.notes TO ann WHERE text = 'none'",
+              "CREATE USER cy PASSWORD 'cy-password-1'", "GRANT SELECT ON lake.notes TO cy WHERE text = 'none'", "GRANT UPDATE ON lake.notes TO cy"]:
+        at("hr", q, boss)
+    cy = "cy:cy-password-1"
+    seen["filtered_changes"] = [at("hr", "UPDATE lake.notes SET text = 'changed'", ann), at("hr", "DELETE FROM lake.notes", ann), at("hr", "UPDATE lake.notes SET text = 'changed'", cy)]
+    seen["notes_kept"] = at("lake", "SELECT text FROM notes WHERE text IN ('hi', 'changed')")
+    checks["a change of another database's table under a grant here filtering its rows is refused (0A000), not carried out on every row there (UPDATE, DELETE; a SELECT filter too)"] = \
+        all(str(r).startswith("ERROR 501") and "isn't checked" in str(r) for r in seen["filtered_changes"]) and seen["notes_kept"] == [{"text": "hi"}]
     at("sales", "CREATE USER sam PASSWORD 'sam-password-1' SUPERUSER")
     until(lambda: str(at("sales", "SELECT 1 AS x")).startswith("ERROR 401"), True, 15)
     seen["boss_locked"] = until(lambda: str(at("hr", "SELECT amount FROM sales.orders", boss)).startswith("ERROR"), True, 15) and at("hr", "SELECT amount FROM sales.orders", boss)
