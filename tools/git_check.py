@@ -131,7 +131,7 @@ def api_calls(port):
 
 
 def git_check(bin, work, port):
-    lake = os.path.join(work, "lake")
+    lake = os.path.join(work, "prod")  # (prod: what a branch's database is made from when pondra.toml names no other)
     fp = port + 1  # (the fake's port)
     fake = fake_github.start(fp, GH_TOKEN)
     repo_url, scope = f"http://127.0.0.1:{fp}/acme/sales", f"http://127.0.0.1:{fp}/acme"
@@ -143,6 +143,8 @@ def git_check(bin, work, port):
         c["refused without a git secret covering the repository"] = "no git secret covers" in refusal(lambda: q(f"CALL git_checkout('sales', repository => '{repo_url}', branch => 'main')"))
         c["git_status of a folder that isn't a Git folder is refused"] = "not a Git folder" in refusal(lambda: q("CALL git_status('nothere')"))
         q(f"CREATE SECRET ann_git (TYPE git, TOKEN '{GH_TOKEN}', SCOPE '{scope}')")
+        # (the branches' databases made beside this one: W24)
+        branches = lambda: sorted(r["name"] for r in rows(q("SELECT name FROM pondra.databases WHERE base IS NOT NULL")))
 
         out = q(f"CALL git_checkout('sales', repository => '{repo_url}', branch => 'main')")
         record = json.loads(text(n, "sales/.pondra-git.json"))
@@ -150,6 +152,7 @@ def git_check(bin, work, port):
         c["checkout: the branch's files and the record are in the workspace"] = (
             out.get("files") == 3 and text(n, "sales/pondra.toml") == PONDRA_TOML and text(n, "sales/objects/sales/orders.sql") == ORDERS
             and text(n, "sales/objects/sales/old.sql") == OLD and record["branch"] == "main" and record["commit"] == head)
+        c["main is git's main line: its checkout makes no database"] = out.get("database") is None and branches() == []
         c["git_status has no rows (CALL and pondra.git_status)"] = rows(q("CALL git_status('sales')")) == [] and rows(q("SELECT * FROM pondra.git_status('sales')")) == []
         c["CALL plan lists the project's tables"] = any("sales.orders" in json.dumps(r) for r in rows(q("CALL plan('files/sales')")))
 
@@ -195,6 +198,7 @@ def git_check(bin, work, port):
         out = q("CALL git_checkout('sales', branch => 'dev')")
         dev_at = fake_state(fp)["refs"].get("dev")
         c["a branch the repository lacks is made at the folder's commit"] = out.get("made") is True and dev_at == json.loads(before)["commit"]
+        c["W24: and its database, dev, made from prod as pondra branch makes it"] = out.get("database") == "dev" and branches() == ["dev"]
         c["local changes carry over to it"] = changes(q("CALL git_status('sales')")) == [("objects/sales/orders.sql", "modified")]
         put(n, "sales/objects/sales/dev_only.sql", DEV_ONLY)
         q("CALL git_commit('sales', 'A file only on dev', paths => ['objects/sales/dev_only.sql'])")
@@ -226,6 +230,15 @@ def git_check(bin, work, port):
         q("CALL git_checkout('sales', branch => 'main')")
         record = json.loads(text(n, "sales/.pondra-git.json"))
         c["from a tag back to its branch: the branch's newest files"] = record["branch"] == "main" and "tag" not in record and text(n, "sales/objects/sales/after.sql").startswith("SELECT 2")
+
+        # A branch whose database can't be made (W24): refused before anything moves, naming the statement
+        put(n, "sales/pondra.toml", PONDRA_TOML + '[env.dev]\nclone = "nowhere"\n', version(n, "sales/pondra.toml"))
+        before, refs = text(n, "sales/.pondra-git.json"), fake_state(fp)["refs"]
+        msg = refusal(lambda: q("CALL git_checkout('sales', branch => 'try-it')"))
+        c["W24: a branch whose database can't be made is refused, naming its statement, and nothing changed"] = (
+            "CREATE DATABASE IF NOT EXISTS try_it CLONE nowhere" in msg and text(n, "sales/.pondra-git.json") == before
+            and fake_state(fp)["refs"] == refs and branches() == ["dev"]) or msg
+        put(n, "sales/pondra.toml", PONDRA_TOML, version(n, "sales/pondra.toml"))
 
         q(f"CREATE SECRET other_git (TYPE git, TOKEN '{GH_TOKEN}', SCOPE 'http://127.0.0.1:{fp}/other')")
         q("CREATE SECRET far_git (TYPE git, TOKEN 'x', SCOPE 'http://127.0.0.1.example.com')")

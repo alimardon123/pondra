@@ -215,8 +215,9 @@ pondra serve s3://my-bucket/lake --addr 10.0.0.5:8080 \
 ### A folder of lakes
 
 `pondra serve data` serves every lake in the folder as a database, behind one HTTP port and one
-Postgres port. Postgres clients pick a database by name, HTTP clients add `/db/{name}` to the URL,
-and the console at `/` lists them all. Each database runs as a node of its own, started when first
+Postgres port, and a Kafka port with `--kafka`. Postgres clients pick a database by name, HTTP
+clients add `/db/{name}` to the URL, Kafka clients name theirs in their sign-in
+([Kafka](/pondra/guides/server/#kafka)), and the console at `/` lists them all. Each database runs as a node of its own, started when first
 used and stopped when idle (`PONDRA_DATABASE_IDLE_SECS`, 600). See
 [Many databases](/pondra/guides/server/).
 
@@ -231,10 +232,9 @@ read-only), `--tier-secs`, `--memory-gb`, `--cache-dir`, `--cache-gb`, `--ack`, 
 `--backlog`. Each database is a process of its own, so a value such as `--memory-gb` is for each
 database's node, not for all of them together.
 
-`--flight`, `--kafka`, `--attach`, `--advertise` and `--attach-found` are refused, and the message
-names the flag. A Flight or Kafka port speaks for one lake today. Routing them to many databases
-(Kafka by topic, such as `sales.orders`, and Flight by the database the client names) is not built
-yet. Serve such a lake on its own:
+`--flight`, `--attach`, `--advertise` and `--attach-found` are refused, and the message names the
+flag. A Flight port speaks for one lake today. Routing it to many databases, by the database the
+client names, is not built yet. Serve such a lake on its own:
 
 ```bash norun
 pondra serve data/sales --flight 0.0.0.0:8815

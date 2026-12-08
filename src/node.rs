@@ -4009,6 +4009,47 @@ mod tests {
         .await
     }
 
+    /// A table that takes a name after it was made (a rename, a clone, an UNDROP) starts its log's readers there too
+    /// (`TableMeta::name_since`): the change feed and the log's tail give none of the rows a dropped table, made later than it,
+    /// left under that name, nor another table's under the name an UNDROP gives back.
+    #[tokio::test]
+    async fn a_table_that_takes_a_name_reads_no_other_tables_log_under_it() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sqls: &[&str]| {
+                let (app, node, sqls) = (app.clone(), node.clone(), sqls.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+                async move {
+                    for sql in sqls {
+                        crate::write::on_node(&app, crate::write::parse(&sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    }
+                }
+            };
+            let ids = |b: Vec<datafusion::arrow::record_batch::RecordBatch>| b.iter().flat_map(|b| b.column_by_name("id").expect("id").as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<i64>>();
+            let log = |t: &'static str| {
+                let lake = app.lake.clone();
+                async move { (ids(crate::change::feed(&lake, t, 0, None).await.unwrap()), ids(crate::query::tail_of(&lake, t, 0, None, false, false, true).await.unwrap())) }
+            };
+            // a rename: t, made first, takes the name pay a dropped table logged rows under after t was made
+            run(&["CREATE TABLE t (id BIGINT)", "CREATE TABLE pay (id BIGINT)", "INSERT INTO pay VALUES (1)", "DROP TABLE pay", "INSERT INTO t VALUES (2)",
+                "ALTER TABLE t RENAME TO pay", "INSERT INTO pay VALUES (3)"]).await;
+            assert_eq!(log("pay").await, (vec![3], vec![3]), "the renamed table's feed and tail from 0: none of the dropped one's rows");
+            let b = app.query("SELECT id FROM pay ORDER BY id", Some("0"), &node.scope).await.unwrap();
+            assert_eq!(ids(b), [2, 3], "the renamed table reads its own rows");
+            // a clone: c, of a table made before a dropped c logged its rows
+            run(&["CREATE TABLE src (id BIGINT)", "CREATE TABLE c (id BIGINT)", "INSERT INTO c VALUES (5)", "DROP TABLE c", "INSERT INTO src VALUES (6)",
+                "CREATE TABLE c CLONE src", "INSERT INTO c VALUES (7)"]).await;
+            assert_eq!(log("c").await, (vec![7], vec![7]), "the clone's feed and tail from 0: none of the dropped c's rows");
+            // an UNDROP: u comes back where another table logged rows under its name while it was away
+            run(&["CREATE TABLE u (id BIGINT)", "DROP TABLE u", "CREATE TABLE u (id BIGINT)", "INSERT INTO u VALUES (8)", "ALTER TABLE u RENAME TO w",
+                "UNDROP TABLE u", "INSERT INTO u VALUES (9)"]).await;
+            assert_eq!(log("u").await, (vec![9], vec![9]), "the undropped table's feed and tail from 0: none of w's rows, logged as u's");
+        })
+        .await
+    }
+
     /// 11-30 audit M2: a table made in place of one that publishes Delta goes on in the same log, as Delta's own replace
     /// keeps its history, under a Delta table id of its own, by which a share knows the versions before for another
     /// table's (`sharing::log_of`). The same table keeps its id from version to version.
