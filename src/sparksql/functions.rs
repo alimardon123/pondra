@@ -1,7 +1,7 @@
 //! Spark's functions in every session (the `spark` extension's function set), beside the Spark SQL it reads
 //! (`sparksql.rs`, a language of the registry's).
 use datafusion::arrow::datatypes::{DataType, FieldRef};
-use datafusion::common::config::ConfigOptions;
+use datafusion::common::config::{ConfigOptions, MapKeyDedupPolicy};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion::arrow::array::{Array, ArrayRef, StringArray};
@@ -131,6 +131,16 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx
 }
 
+/// Spark's functions that build a map, which a key given twice makes raise, as Spark's default map key policy, EXCEPTION,
+/// does; each is also `last_win`'s, under the LAST_WIN policy (`sparksql::statements_set`).
+pub(crate) const MAP_BUILDERS: [&str; 3] = ["map_from_arrays", "map_from_entries", "str_to_map"];
+
+/// The name of a map builder (`MAP_BUILDERS`) that keeps a key given twice at its first place with its last value, as Spark's
+/// does under `spark.sql.mapKeyDedupPolicy` LAST_WIN: `spark_map_from_arrays_last_win`.
+pub(crate) fn last_win(builder: &str) -> String {
+    format!("spark_{builder}_last_win")
+}
+
 pub struct Spark {
     scalar: Vec<datafusion::logical_expr::ScalarUDF>,
     aggregate: Vec<datafusion::logical_expr::AggregateUDF>,
@@ -180,7 +190,9 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["from_json", "to_json", "schema_of_json"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `json`)
     names.extend([("to_number", "spark_to_number"), ("try_to_number", "spark_try_to_number"), ("to_char", "spark_to_char"), ("to_varchar", "spark_to_char")].map(|(n, s)| (n.to_string(), s.to_string()))); // (and these: `numformat`)
     Spark {
-        scalar: scalar.iter().map(|f| ScalarUDF::new_from_impl(Renamed { name: f.name().to_string(), inner: f.clone() })).collect(), // (as Spark 4 runs them: `Renamed`)
+        scalar: scalar.iter().map(|f| ScalarUDF::new_from_impl(Renamed { name: f.name().to_string(), inner: f.clone(), last_win: false }))
+            .chain(scalar.iter().filter(|f| MAP_BUILDERS.contains(&f.name())).map(|f| ScalarUDF::new_from_impl(Renamed { name: last_win(f.name()), inner: f.clone(), last_win: true })))
+            .collect(), // (as Spark 4 runs them: `Renamed`; and the map builders under LAST_WIN, `last_win`)
         aggregate: aggregate.map(|f| f.as_ref().clone()).collect(),
         shared: shared.iter().map(renamed).collect(),
         names,
@@ -196,13 +208,14 @@ fn spark_of(ctx: &SessionContext) -> Spark {
 struct Renamed {
     name: String,
     inner: Arc<ScalarUDF>,
+    last_win: bool, // (a map builder run under the LAST_WIN map key policy: `last_win`)
 }
 
 /// Spark's `size`, whose NULL `Renamed` keeps.
 const SIZE: &str = "size";
 
 fn renamed(f: &Arc<ScalarUDF>) -> ScalarUDF {
-    ScalarUDF::new_from_impl(Renamed { name: format!("spark_{}", f.name()), inner: f.clone() })
+    ScalarUDF::new_from_impl(Renamed { name: format!("spark_{}", f.name()), inner: f.clone(), last_win: false })
 }
 
 /// datafusion-spark's ANSI errors as Spark names them: an index past `elt`'s values is `[INVALID_ARRAY_INDEX]` and an
@@ -243,9 +256,11 @@ impl ScalarUDFImpl for Renamed {
         })
     }
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
-        if !args.config_options.execution.enable_ansi_mode {
+        let policy = if self.last_win { MapKeyDedupPolicy::LastWin } else { MapKeyDedupPolicy::Exception };
+        if !args.config_options.execution.enable_ansi_mode || args.config_options.spark.map_key_dedup_policy != policy {
             let mut ansi = args.config_options.as_ref().clone();
             ansi.execution.enable_ansi_mode = true;
+            ansi.spark.map_key_dedup_policy = policy; // (Spark's default, whatever the session's own setting, but under LAST_WIN)
             args.config_options = Arc::new(ansi);
         }
         if self.inner.name() != SIZE {
@@ -272,7 +287,7 @@ impl ScalarUDFImpl for Renamed {
     }
     fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
         let f = Arc::new(self.inner.inner().with_updated_config(config)?);
-        Some(ScalarUDF::new_from_impl(Renamed { name: self.name.clone(), inner: f }))
+        Some(ScalarUDF::new_from_impl(Renamed { name: self.name.clone(), inner: f, last_win: self.last_win }))
     }
     fn documentation(&self) -> Option<&Documentation> {
         self.inner.documentation()
@@ -1402,7 +1417,7 @@ mod tests {
         ctx.sql("CREATE TABLE dates AS SELECT * FROM (VALUES (DATE '2024-01-02', '2024-01-01 10:00:00')) AS v(d, s)").await?.collect().await?;
         let spark = |sql: &str, zone: Option<&str>| {
             let stmts = match zone {
-                Some(z) => crate::sparksql::statements_in(sql, z),
+                Some(z) => crate::sparksql::statements_set(sql, &[Some(z)]),
                 None => crate::sparksql::statements(sql),
             };
             stmts.unwrap().iter().map(|s| s.to_string()).collect::<String>()
@@ -1454,7 +1469,7 @@ mod tests {
         // (as pondra.spark collects spark.sql's query in its zone: a CTE of it, and the mark)
         let spark = |sql: &str, zone: Option<&str>| match zone {
             Some(z) => {
-                let read = crate::sparksql::statements_in(sql, z).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+                let read = crate::sparksql::statements_set(sql, &[Some(z)]).unwrap().iter().map(|s| s.to_string()).collect::<String>();
                 format!("WITH q AS ({read}) SELECT * FROM q WHERE spark_zoned(TRUE, '{z}')")
             }
             None => crate::sparksql::statements(sql).unwrap().iter().map(|s| s.to_string()).collect::<String>(),
@@ -1505,6 +1520,39 @@ mod tests {
         let refused = text_of(&ctx, "SELECT spark_sql_text('SELECT 1', 'Mars/Olympus')").await.err().map(|e| anyhow::anyhow!(e)).unwrap_or_else(|| anyhow::anyhow!(""));
         assert!(refused.to_string().contains("isn't a time zone"), "{refused}");
         assert_eq!(crate::codes::of(&refused), "22023", "a zone that isn't one");
+        // (and in the map key policy, a NULL zone left as it is: `statements_set`)
+        let last = text_of(&ctx, "SELECT spark_sql_text('INSERT INTO t SELECT map(1, ''a'', 1, ''b'')', NULL, 'LAST_WIN') AS t").await.unwrap();
+        assert!(last.contains("spark_map_from_arrays_last_win(make_array(1, 1), make_array('a', 'b'))"), "{last}");
+    }
+
+    /// Spark's map key policy (`sparksql::statements_set`): under EXCEPTION, its default, a map given a key twice raises
+    /// `[DUPLICATED_MAP_KEY]`, `map_concat`'s too (DuckDB's map_concat would keep the last value quietly); under LAST_WIN,
+    /// the key keeps its first place and its last value, as Spark's map builder does (PySpark 4.0.1's examples). NULL where a
+    /// map is; a policy that isn't one is 22023.
+    #[tokio::test]
+    async fn a_map_given_a_key_twice_raises_or_keeps_its_last_value() -> anyhow::Result<()> {
+        let ctx = super::add(datafusion::prelude::SessionContext::new());
+        let spark = |sql: &str, policy: &str| crate::sparksql::statements_set(sql, &[None, Some(policy)]).map(|s| s.iter().map(|s| s.to_string()).collect::<String>());
+        for (sql, last_win) in [
+            ("SELECT map(1, 'a', 1, 'b')", "{1: b}"),
+            ("SELECT map_concat(map(1, 'a', 2, 'b'), map(2, 'c', 3, 'd'))", "{1: a, 2: c, 3: d}"),
+            ("SELECT map_from_arrays(array(1, 2, 1), array('a', 'b', 'c'))", "{1: c, 2: b}"),
+            ("SELECT map_from_entries(array(struct(1, 'a'), struct(1, 'b')))", "{1: b}"),
+            ("SELECT str_to_map('a:1,b:2,a:3')", "{a: 3, b: 2}"),
+        ] {
+            let raised = text_of(&ctx, &spark(sql, "EXCEPTION")?).await.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(raised.contains("DUPLICATED_MAP_KEY") || raised.contains("map key must be unique"), "{sql}: {raised}");
+            assert_eq!(text_of(&ctx, &spark(sql, "last_win")?).await?, last_win, "{sql}");
+        }
+        for policy in ["EXCEPTION", "LAST_WIN"] {
+            assert_eq!(text_of(&ctx, &spark("SELECT map_concat(map(1, 'a'), map(2, 'b'))", policy)?).await?, "{1: a, 2: b}");
+            assert_eq!(text_of(&ctx, &spark("SELECT map_concat(map(1, 'a'), map())", policy)?).await?, "{1: a}");
+            assert_eq!(text_of(&ctx, &spark("SELECT map_concat(map(1, 'a'), CASE WHEN 1 = 0 THEN map(2, 'b') END)", policy)?).await?, "NULL");
+            assert_eq!(text_of(&ctx, &spark("SELECT map_concat(map(1, 'a'))", policy)?).await?, "{1: a}");
+        }
+        let refused = spark("SELECT 1", "FIRST_WIN").unwrap_err();
+        assert_eq!(crate::codes::of(&refused), "22023", "{refused}");
+        Ok(())
     }
 
     /// A Spark session's write reads text and a date given for a TIMESTAMP column in its zone (12-05 audit H3): values marked

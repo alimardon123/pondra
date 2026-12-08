@@ -15,9 +15,10 @@ pub struct Language {
     pub names: &'static [&'static str],
     /// Its text, read with its grammar and turned into Pondra's statements.
     pub parse: fn(&str) -> Result<Vec<Statement>>,
-    /// Its text as `parse` reads it, in a session's time zone (the second string of `spark_sql('…', 'America/Los_Angeles')`,
-    /// which pondra.spark sends where its session's zone isn't UTC): None, its text reads no zone.
-    pub zoned: Option<fn(&str, &str) -> Result<Vec<Statement>>>,
+    /// Its text as `parse` reads it, with the session's settings a host sends after it, in the language's order, NULL for
+    /// one not sent (Spark's: the time zone, then the map key policy, `spark_sql('…', 'America/Los_Angeles', 'LAST_WIN')`,
+    /// which pondra.spark sends where its session's differ from Spark's defaults): None, its text reads none.
+    pub settled: Option<fn(&str, &[Option<&str>]) -> Result<Vec<Statement>>>,
     /// The table function whose argument is a query in it, in lower case (`spark_sql`): None, it has none.
     pub inline: Option<&'static str>,
     /// The function whose argument is an expression in it, in lower case (`spark_expr`): None, it has none. A host that
@@ -126,13 +127,18 @@ struct Found {
     any: bool,
 }
 
-/// The string a language's function is given (`spark_sql('…')`, `spark_expr('…')`), and a second where there is one (the
-/// session's time zone, `Language::zoned`): None, anything else.
-fn the_text(args: &[FunctionArg]) -> Option<(&String, Option<&String>)> {
-    match args {
-        [a] => Some((a_string(a)?, None)),
-        [a, zone] => Some((a_string(a)?, Some(a_string(zone)?))),
-        _ => None,
+/// The string a language's function is given (`spark_sql('…')`, `spark_expr('…')`), and the session's settings after it
+/// where there are some (`Language::settled`), each a string or NULL: None, anything else.
+fn the_text(args: &[FunctionArg]) -> Option<(&String, Vec<Option<&str>>)> {
+    let (text, settings) = args.split_first()?;
+    Some((a_string(text)?, settings.iter().map(setting).collect::<Option<_>>()?))
+}
+
+/// A setting after a language's text: a string, or NULL for one not given (None: anything else).
+fn setting(a: &FunctionArg) -> Option<Option<&str>> {
+    match a {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v))) if matches!(v.value, ast::Value::Null) => Some(None),
+        a => a_string(a).map(|s| Some(s.as_str())),
     }
 }
 
@@ -146,21 +152,21 @@ fn a_string(a: &FunctionArg) -> Option<&String> {
     }
 }
 
-/// Text in language `l`, given to its function `f`, as Pondra's statements: in the session's time zone where one is given.
-fn read(l: &Language, f: &str, text: &str, zone: Option<&String>) -> Result<Vec<Statement>> {
-    match (zone, l.zoned) {
-        (None, _) => (l.parse)(text),
-        (Some(z), Some(zoned)) => zoned(text, z),
-        (Some(_), None) => anyhow::bail!("{f} takes one string: {} reads no time zone", l.name),
+/// Text in language `l`, given to its function `f`, as Pondra's statements: in the session's settings where some are given.
+fn read(l: &Language, f: &str, text: &str, settings: &[Option<&str>]) -> Result<Vec<Statement>> {
+    match (settings, l.settled) {
+        ([], _) => (l.parse)(text),
+        (settings, Some(settled)) => settled(text, settings),
+        (_, None) => anyhow::bail!("{f} takes one string: {} reads no session settings", l.name),
     }
 }
 
 /// An expression in language `l` (the argument of its expression function `f`), as Pondra's: read as the one item of a
 /// `SELECT` and turned as the language turns a query's, an alias dropped (its caller names the column). Anything more than
 /// one expression (a FROM, a second item) is refused, so the text can't reach past the expression it stands for.
-fn expression(l: &Language, f: &str, text: &str, zone: Option<&String>) -> Result<Expr> {
+fn expression(l: &Language, f: &str, text: &str, settings: &[Option<&str>]) -> Result<Expr> {
     let one = || anyhow::anyhow!("{f} takes one expression: {f}('a / 2')");
-    let mut stmts = read(l, f, &format!("SELECT {text}"), zone)?;
+    let mut stmts = read(l, f, &format!("SELECT {text}"), settings)?;
     let (1, Statement::Query(q)) = (stmts.len(), stmts.remove(0)) else { return Err(one()) };
     let SetExpr::Select(s) = q.body.as_ref() else { return Err(one()) };
     let [item] = &s.projection[..] else { return Err(one()) };
@@ -179,8 +185,8 @@ impl Found {
         let TableFactor::Table { name, args: Some(args), .. } = t else { return None };
         let f = crate::text::object(name);
         let l = self.languages.of_function(&f)?;
-        let Some((text, zone)) = the_text(&args.args) else { return Some(Err(anyhow::anyhow!("{f} takes the query as a string: {f}('SELECT …')"))) };
-        Some(read(l, &f, text, zone).and_then(|mut stmts| {
+        let Some((text, settings)) = the_text(&args.args) else { return Some(Err(anyhow::anyhow!("{f} takes the query as a string: {f}('SELECT …')"))) };
+        Some(read(l, &f, text, &settings).and_then(|mut stmts| {
             anyhow::ensure!(stmts.len() == 1, "{f} takes one query, not {}", stmts.len());
             match stmts.remove(0) {
                 Statement::Query(q) => Ok(*q),
@@ -238,8 +244,8 @@ impl VisitorMut for Found {
             ast::FunctionArguments::List(list) if list.duplicate_treatment.is_none() && list.clauses.is_empty() && call.over.is_none() && call.filter.is_none() => the_text(&list.args),
             _ => None,
         };
-        let Some((text, zone)) = text else { return ControlFlow::Break(anyhow::anyhow!("{f} takes the expression as a string: {f}('a / 2')")) };
-        match expression(l, &f, text, zone) {
+        let Some((text, settings)) = text else { return ControlFlow::Break(anyhow::anyhow!("{f} takes the expression as a string: {f}('a / 2')")) };
+        match expression(l, &f, text, &settings) {
             Ok(x) => {
                 *e = Expr::Nested(Box::new(x));
                 self.any = true;
@@ -273,10 +279,10 @@ mod tests {
 
     #[test]
     fn a_name_is_one_languages() {
-        static A: Language = Language { name: "a", names: &["b"], parse: none, zoned: None, inline: None, expr: None, about: "A" };
-        static B: Language = Language { name: "b", names: &[], parse: none, zoned: None, inline: None, expr: None, about: "B" };
-        static UPPER: Language = Language { name: "c", names: &["Dee"], parse: none, zoned: None, inline: None, expr: None, about: "C" };
-        static UNMARKED: Language = Language { name: "e", names: &[], parse: none, zoned: None, inline: Some("e_sql"), expr: None, about: "E" };
+        static A: Language = Language { name: "a", names: &["b"], parse: none, settled: None, inline: None, expr: None, about: "A" };
+        static B: Language = Language { name: "b", names: &[], parse: none, settled: None, inline: None, expr: None, about: "B" };
+        static UPPER: Language = Language { name: "c", names: &["Dee"], parse: none, settled: None, inline: None, expr: None, about: "C" };
+        static UNMARKED: Language = Language { name: "e", names: &[], parse: none, settled: None, inline: Some("e_sql"), expr: None, about: "E" };
         for (two, said) in [([&A, &B], "b: a language's name"), ([&A, &UPPER], "Dee: a language's name"), ([&A, &UNMARKED], "e's table function e_sql has no look")] {
             let built = std::panic::catch_unwind(|| {
                 static TWO: std::sync::Mutex<Vec<&'static Language>> = std::sync::Mutex::new(vec![]);
@@ -318,7 +324,7 @@ mod tests {
         assert_eq!(inline("SELECT 'spark_sql' AS a").unwrap(), "SELECT 'spark_sql' AS a");
         // (an expression in Spark SQL, where Pondra's statement has one: Spark's `/`, its double-quoted string, its alias dropped)
         assert_eq!(inline(r#"SELECT spark_expr('a / 2 AS h') AS h FROM t WHERE spark_expr('b = "x"')"#).unwrap(), "SELECT (spark_divide(a, 2)) AS h FROM t WHERE (b = 'x')");
-        // (and in the session's time zone, its second string: `sparksql::statements_in`)
+        // (and in the session's time zone, its second string: `sparksql::statements_set`)
         assert_eq!(inline("SELECT spark_expr('year(ts)', 'PST') AS y FROM spark_sql('SELECT ts FROM t WHERE ts > TIMESTAMP ''2024-01-01''', 'PST') s").unwrap(),
                    "SELECT (spark_year(spark_wall(ts, 'PST'))) AS y FROM (SELECT ts FROM t WHERE spark_compared(ts, spark_timestamp('2024-01-01', 'PST'), 'PST') > spark_timestamp('2024-01-01', 'PST')) s");
         // (a column compared with a timestamp is read in the zone if it is text or a date: `spark_compared`, gone once planned)
@@ -328,7 +334,8 @@ mod tests {
             ("SELECT * FROM spark_sql(1)", "spark_sql takes the query as a string: spark_sql('SELECT …')"),
             ("SELECT spark_expr(1)", "spark_expr takes the expression as a string"),
             ("SELECT spark_expr('a', 1)", "spark_expr takes the expression as a string"),
-            ("SELECT spark_expr('a', 'b', 'c')", "spark_expr takes the expression as a string"),
+            ("SELECT spark_expr('a', 'UTC', 'EXCEPTION', 'c')", "Spark SQL takes its text, then the session's time zone and map key policy"),
+            ("SELECT spark_expr('a', NULL, 'FIRST_WIN')", "the map key policy is EXCEPTION or LAST_WIN"),
             ("SELECT spark_expr('a FROM t')", "spark_expr takes one expression"),
             ("SELECT spark_expr('a, b')", "spark_expr takes one expression"),
         ] {
