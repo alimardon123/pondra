@@ -535,8 +535,9 @@ mod tests {
 
     /// A Spark SQL query's first value as its Spark text (`CAST(… AS STRING)` in the query): the interval answers as Spark writes them.
     async fn spark_text(ctx: &SessionContext, spark: &str) -> datafusion::common::Result<String> {
-        let sql = crate::sparksql::statements(spark).unwrap().iter().map(|s| s.to_string()).collect::<String>();
-        text_of(ctx, &sql).await
+        let mut stmts = crate::sparksql::statements(spark).unwrap();
+        super::super::rules::written(&mut stmts).unwrap(); // (the front's pass that writes Spark's rules out: `percentile`)
+        text_of(ctx, &stmts.iter().map(|s| s.to_string()).collect::<String>()).await
     }
 
     /// Spark's median, percentile and percentile_cont of intervals interpolate a year-month column's months toward zero and a

@@ -497,7 +497,9 @@ mod tests {
     #[tokio::test]
     async fn percentile_of_an_array_is_an_array_of_doubles() {
         let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
-        let sql = crate::sparksql::statements("SELECT percentile(col, array(0.25, 0.75)) AS p FROM VALUES (0), (5), (10) AS tab(col)").unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        let mut stmts = crate::sparksql::statements("SELECT percentile(col, array(0.25, 0.75)) AS p FROM VALUES (0), (5), (10) AS tab(col)").unwrap();
+        written(&mut stmts).unwrap();
+        let sql = stmts.iter().map(|s| s.to_string()).collect::<String>();
         let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
         assert!(matches!(batches[0].schema().field(0).data_type(), datafusion::arrow::datatypes::DataType::List(f) if f.data_type() == &datafusion::arrow::datatypes::DataType::Float64));
         assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(), "[2.5, 7.5]");
@@ -513,7 +515,9 @@ mod tests {
             ("SELECT array_sort(array('bc', 'ab', 'dc'), (x, y) -> case when x is null then -1 when y is null then 1 when x < y then 1 when x > y then -1 else 0 end) AS s", "[dc, bc, ab]"),
             ("SELECT array_sort(array(3, NULL, 1)) AS s", "[1, 3, NULL]"),
         ] {
-            let sql = crate::sparksql::statements(spark).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+            let mut stmts = crate::sparksql::statements(spark).unwrap();
+            written(&mut stmts).unwrap();
+            let sql = stmts.iter().map(|s| s.to_string()).collect::<String>();
             let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
             assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(), want, "{spark}");
         }

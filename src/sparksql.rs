@@ -1688,7 +1688,7 @@ mod tests {
         // (the look-alikes, a unit after the literal, read as they did)
         assert_eq!(q("SELECT INTERVAL '1' DAY AS i FROM t"), "SELECT INTERVAL '1' DAY AS i FROM t");
         assert_eq!(q("SELECT INTERVAL 1 DAY AS i FROM t"), "SELECT INTERVAL 1 DAY AS i FROM t");
-        assert_eq!(q("SELECT INTERVAL '1 2:03:04' DAY TO SECOND AS s FROM t"), "SELECT INTERVAL '1 days 2 hours 3 minutes 4 seconds' AS s FROM t");
+        assert_eq!(q("SELECT INTERVAL '1 2:03:04' DAY TO SECOND AS s FROM t"), "SELECT INTERVAL '1 days 2 hours 03 minutes 04 seconds' AS s FROM t");
         assert_eq!(q("SELECT INTERVAL '1' DAY + d AS i FROM t"), "SELECT spark_add(INTERVAL '1' DAY, d) AS i FROM t");
         // (json_tuple: a string field is its text, read as it was; any other value is Spark's writer's text)
         let tuple = q("SELECT json_tuple(j, 'a', 'b') FROM t");
@@ -1778,7 +1778,7 @@ mod tests {
             format!("SELECT spark_timestamp('2024-01-01 10:00:00', {z}) AS t, spark_timestamp(s, {z}) AS c, spark_timestamp(s, {z}, 'yyyy-MM-dd') AS p, \
                      (CASE WHEN TRY_CAST(s AS TIMESTAMP) IS NULL THEN NULL ELSE spark_timestamp(s, {z}) END) AS r FROM t"));
         assert_eq!(q("SELECT year(ts) AS y, CAST(ts AS DATE) AS d, string(ts) AS s, date_add(ts, 1) AS a, EXTRACT(DAY FROM ts) AS e, date_trunc('DAY', ts) AS r FROM t"),
-            format!("SELECT spark_year({w}) AS y, CAST({w} AS DATE) AS d, CAST({w} AS VARCHAR) AS s, date_add({w}, 1) AS a, spark_date_part('DAY', {w}) AS e, \
+            format!("SELECT spark_year({w}) AS y, CAST({w} AS DATE) AS d, CAST(spark_cast_text({w}) AS STRING) AS s, date_add({w}, 1) AS a, spark_date_part('DAY', {w}) AS e, \
                      spark_instant(spark_date_trunc('DAY', {w}), {z}, ts) AS r FROM t"));
         // (to a week or longer, its date's midnight: the earlier offset in an overlap, so no instant's to keep)
         assert_eq!(q("SELECT date_trunc('MONTH', ts) AS m FROM t"), format!("SELECT spark_instant(spark_date_trunc('MONTH', {w}), {z}) AS m FROM t"));
