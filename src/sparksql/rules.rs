@@ -18,6 +18,32 @@ pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
     ("spark_positive", &[(1, "$_1")]),
     ("spark_sign", &[(1, "signum(CAST($_1 AS DOUBLE))")]), // (a DOUBLE whatever it takes)
     ("spark_e", &[(0, "exp(1.0)")]),
+    // (Spark's functions of Pondra's own SQL: `levenshtein` past a threshold is -1, as pondra.spark's F writes it)
+    ("spark_levenshtein", &[(2, "levenshtein($_1, $_2)"), (3, "(CASE WHEN levenshtein($_1, $_2) > $_3 THEN -1 ELSE levenshtein($_1, $_2) END)")]),
+    // (the rank functions take no arguments: their window's ORDER BY is what they rank by, Spark ignores what is written)
+    ("spark_rank", &[(0, "rank()"), (1, "rank()")]),
+    ("spark_dense_rank", &[(0, "dense_rank()"), (1, "dense_rank()")]),
+    ("spark_percent_rank", &[(0, "percent_rank()"), (1, "percent_rank()")]),
+    ("spark_rint", &[(1, "rint(CAST($_1 AS DOUBLE))")]), // (of a DECIMAL, its DOUBLE)
+    // (`timestamp_seconds` with a fraction: its microseconds, a DECIMAL's exact)
+    ("spark_timestamp_seconds", &[(1, "to_timestamp_micros(CAST(($_1) * 1000000 AS BIGINT))")]),
+    ("spark_array_prepend", &[(2, "(CASE WHEN $_1 IS NULL THEN NULL ELSE array_prepend($_2, $_1) END)")]), // (Spark's order: the array, then the element)
+    // (`make_ym_interval`: make_interval's months, its years then months; `try_make_interval` is make_interval with the parts left out 0)
+    ("spark_make_ym_interval", &[(1, "make_interval($_1, 0, 0, 0, 0, 0, 0)"), (2, "make_interval($_1, $_2, 0, 0, 0, 0, 0)")]),
+    ("spark_try_make_interval", &[
+        (0, "make_interval(0, 0, 0, 0, 0, 0, 0)"), (1, "make_interval($_1, 0, 0, 0, 0, 0, 0)"), (2, "make_interval($_1, $_2, 0, 0, 0, 0, 0)"),
+        (3, "make_interval($_1, $_2, $_3, 0, 0, 0, 0)"), (4, "make_interval($_1, $_2, $_3, $_4, 0, 0, 0)"), (5, "make_interval($_1, $_2, $_3, $_4, $_5, 0, 0)"),
+        (6, "make_interval($_1, $_2, $_3, $_4, $_5, $_6, 0)"), (7, "make_interval($_1, $_2, $_3, $_4, $_5, $_6, $_7)"),
+    ]),
+    // (`split(x, regex[, limit])`: each match marked with U+0001 and the text cut there (text that holds U+0001 is refused,
+    // never cut in the wrong place); a limit above 0 keeps that many parts, the last the rest of the text (each match marked
+    // on both sides, the parts after the (n-1)th joined back), 0 or below every part. pondra.spark's F calls it too.)
+    ("spark_split", &[
+        (2, "CASE WHEN $_1 = '' THEN make_array('') ELSE string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'g'), chr(1)) END"),
+        (3, "CASE WHEN $_1 = '' THEN make_array('') WHEN $_3 <= 0 OR array_length(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'g'), chr(1))) <= $_3 THEN string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'g'), chr(1)) \
+             ELSE array_append(array_slice(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'g'), chr(1)), 1, $_3 - 1), \
+             array_to_string(array_slice(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), ('(' || $_2 || ')'), chr(1) || '$1' || chr(1), 'g'), chr(1)), 2 * $_3 - 1, CAST(array_length(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), ('(' || $_2 || ')'), chr(1) || '$1' || chr(1), 'g'), chr(1))) AS BIGINT)), '')) END"),
+    ]),
     // (ln of 1 + x alone loses a small x's digits: the log is scaled by x over the part of 1 + x that was kept; NULL at -1
     // and below)
     ("spark_log1p", &[(1, "CASE WHEN CAST($_1 AS DOUBLE) > -1 THEN (CASE WHEN 1 + CAST($_1 AS DOUBLE) = 1 THEN CAST($_1 AS DOUBLE) ELSE ln(1 + CAST($_1 AS DOUBLE)) * CAST($_1 AS DOUBLE) / ((1 + CAST($_1 AS DOUBLE)) - 1) END) END")]),
@@ -84,7 +110,7 @@ const ALSO: &[(&str, &str)] = &[
 /// Spark's higher-order functions, each a lambda over an array's elements (and their 0-based index), two arrays' (zip_with)
 /// or a map's entries, as Pondra's functions of one-parameter lambdas (`array_transform`, `array_filter`,
 /// `array_any_match`) over a zip or the map's entries (`higher`). NULL where an array or a map is.
-const HIGHER: &[&str] = &["spark_transform", "spark_filter", "spark_exists", "spark_forall", "spark_zip_with", "spark_map_filter", "spark_transform_keys", "spark_transform_values", "spark_map_zip_with"];
+const HIGHER: &[&str] = &["spark_transform", "spark_filter", "spark_exists", "spark_forall", "spark_zip_with", "spark_map_filter", "spark_transform_keys", "spark_transform_values", "spark_map_zip_with", "spark_aggregate", "spark_reduce"];
 
 /// Spark SQL's names of the rules (and their other names) → the call the turn writes.
 pub(crate) fn names() -> impl Iterator<Item = (String, String)> {
@@ -197,6 +223,9 @@ fn out(e: &Expr) -> Result<Option<Expr>> {
 /// the entry's key and value, in a one-parameter lambda of a name its body has none of (`fresh`).
 fn higher(name: &str, given: &[Expr]) -> Result<Expr> {
     let shown = name.trim_start_matches("spark_");
+    if matches!(name, "spark_aggregate" | "spark_reduce") {
+        return aggregated(shown, given);
+    }
     let takes = if matches!(name, "spark_zip_with" | "spark_map_zip_with") { 3 } else { 2 };
     anyhow::ensure!(given.len() == takes, "{shown} takes {takes} arguments, the last a function (x -> …), not {}", given.len());
     let (params, body) = lambda_of(shown, &given[takes - 1])?;
@@ -249,6 +278,24 @@ fn higher(name: &str, given: &[Expr]) -> Result<Expr> {
     let body = bound(&named(body), &params.iter().cloned().zip(values).collect::<Vec<_>>());
     let other = given.get(1).filter(|_| takes == 3).cloned().unwrap_or_else(|| given[0].clone());
     crate::expander::filled(&template.replace('Z', &z), &[given[0].clone(), body, other], crate::expander::grouped)
+}
+
+/// Spark's `aggregate(array, start, (acc, x) -> …[, acc -> …])` (`reduce`): `list_reduce` of the array by the merge from
+/// `start`, which the finishing lambda, when there is one, takes the answer of (its `acc` the fold's). NULL where the array is.
+fn aggregated(shown: &str, given: &[Expr]) -> Result<Expr> {
+    anyhow::ensure!(given.len() == 3 || given.len() == 4, "{shown} takes an array, a start value, a merge ((acc, x) -> …) and a finish (acc -> …) if any");
+    let (merge, body) = lambda_of(shown, &given[2])?;
+    anyhow::ensure!(merge.len() == 2, "{shown}: its merge takes an accumulator and an element ((acc, x) -> …), not {} parameters", merge.len());
+    let fold = crate::expander::parse_expr(&format!("list_reduce({}, ({}, {}) -> ({body}), {})", given[0], merge[0], merge[1], given[1]))?;
+    let answer = match given.get(3) {
+        None => fold,
+        Some(finish) => {
+            let (params, body) = lambda_of(shown, finish)?;
+            anyhow::ensure!(params.len() == 1, "{shown}: its finish takes the accumulator (acc -> …), not {} parameters", params.len());
+            bound(&body, &[(params[0].clone(), fold)])
+        }
+    };
+    crate::expander::parse_expr(&format!("CASE WHEN {} IS NULL THEN NULL ELSE ({answer}) END", given[0]))
 }
 
 /// A function argument as a lambda's parameters and body: Spark's grammar reads `x -> …` as one, Pondra's as JSON's arrow
@@ -326,6 +373,29 @@ mod tests {
         let mut stmts = crate::parsed::pondra(sql).unwrap();
         written(&mut stmts).unwrap();
         stmts.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; ")
+    }
+
+    #[test]
+    fn spark_s_answers_written_out_for_the_names_pondra_refuses() {
+        let fits = |sql: &str, part: &str| assert!(w(sql).contains(part), "{sql}: {}", w(sql));
+        fits("SELECT spark_levenshtein('kitten', 'sitting', 2) FROM t", "CASE WHEN levenshtein('kitten', 'sitting') > 2 THEN -1 ELSE levenshtein('kitten', 'sitting') END");
+        fits("SELECT spark_rank(b) OVER (PARTITION BY a ORDER BY b) FROM t", "rank() OVER (PARTITION BY a ORDER BY b)");
+        fits("SELECT spark_percent_rank(b) OVER (ORDER BY b) FROM t", "percent_rank() OVER (ORDER BY b)");
+        fits("SELECT spark_rint(12.3456) FROM t", "rint(CAST(12.3456 AS DOUBLE))");
+        fits("SELECT spark_timestamp_seconds(1230219000.123) FROM t", "to_timestamp_micros(CAST((1230219000.123) * 1000000 AS BIGINT))");
+        fits("SELECT spark_array_prepend(a, 'd') FROM t", "array_prepend('d', a)");
+        fits("SELECT spark_make_ym_interval(-1, 1) FROM t", "make_interval((-1), 1, 0, 0, 0, 0, 0)");
+        fits("SELECT spark_try_make_interval(100, null, 3) FROM t", "make_interval(100, NULL, 3, 0, 0, 0, 0)");
+        fits("SELECT spark_split('oneAtwoBthreeC', '[ABC]', 2) FROM t", "ELSE array_append(array_slice(");
+        fits("SELECT spark_split('oneAtwoBthreeC', '[ABC]', -1) FROM t", "WHEN (-1) <= 0 OR ");
+    }
+
+    #[test]
+    fn aggregate_is_a_fold_and_its_finish_is_applied_to_the_answer() {
+        let fold = w("SELECT spark_aggregate(a, 0, (acc, x) -> acc + x) FROM t");
+        assert!(fold.contains("list_reduce(a, (acc, x) -> (acc + x), 0)"), "{fold}");
+        let finished = w("SELECT spark_reduce(a, 0, (acc, x) -> acc + x, acc -> acc * 10) FROM t");
+        assert!(finished.contains("list_reduce(a, (acc, x) -> (acc + x), 0)") && finished.contains("* 10"), "{finished}");
     }
 
     #[test]

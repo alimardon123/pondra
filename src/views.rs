@@ -1444,7 +1444,7 @@ pub(crate) fn checked_rows(object: &str, id_of: &dyn Fn(&Expect) -> String, show
     ])?;
     let rejected = match &found.dropped {
         Some((rows, why)) => {
-            let reasons: Vec<(&str, String)> = why.iter().map(|e| (e.name.as_str(), format!("CHECK ({})", e.check))).collect();
+            let reasons: Vec<(&str, String)> = why.iter().map(|e| (e.name.as_str(), crate::rules::reason(e))).collect();
             let reasons: Vec<(&str, &str)> = reasons.iter().map(|(r, c)| (*r, c.as_str())).collect();
             Some(crate::rejects::keep(shown, owner, run, &reasons, rows)?)
         }
@@ -3410,7 +3410,8 @@ fn span(rows: &[RecordBatch], c: &str, within_secs: u64) -> Option<(i64, i64)> {
 /// its checks, and `error`: the last error of its runs on the node that runs them, once two
 /// in a row failed; NULL while they work) and `pondra.checks` (a row per check of each view: its object, rule,
 /// condition, on_violation and the rows that broke it: `counts`, the rows of `pondra$expectations`; `object`, so a
-/// table's checks can be listed there too). What a user may read only.
+/// table's checks can be listed there too). What a user may read only. A row per check of each view, and per check, link
+/// and FOREIGN KEY of each table (one no write checks: 'unchecked').
 pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Vec<(&'static str, std::sync::Arc<dyn datafusion::catalog::TableProvider>)>> {
     use datafusion::arrow::array::{Array, AsArray, Int64Array, StringArray};
     use datafusion::datasource::MemTable;
@@ -3469,8 +3470,9 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
     ])?;
     // (a check's row: its object, the check, and the rows that broke it, None to a caller who may not count them)
     let count = |id: &str, x: &Expect| failed.get(&(id.to_string(), x.name.clone())).copied().unwrap_or(0);
-    // (a check's row, last: does a whole-table rule hold, None for a check of rows or to a caller who may not read them all)
-    type Row = (String, Expect, Option<i64>, Option<bool>);
+    // (a check's row, last: does a whole-table rule hold, None for a check of rows or to a caller who may not read them all;
+    // last: the `on_violation` word (the rule's `on`, or 'unchecked'))
+    type Row = (String, Expect, Option<i64>, Option<bool>, &'static str);
     let mut all: Vec<Row> = vec![];
     for (n, v) in &views {
         for x in &v.expect {
@@ -3479,12 +3481,12 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
                 true => whole_holds(lake, n, x, upto, scope).await?,
                 false => None,
             };
-            all.push((n.to_string(), x.clone(), (counted(n, v) && !whole).then(|| count(&v.fill.as_ref().map_or(String::new(), |f| f.id.clone()), x)), holds));
+            all.push((n.to_string(), x.clone(), (counted(n, v) && !whole).then(|| count(&v.fill.as_ref().map_or(String::new(), |f| f.id.clone()), x)), holds, x.on.word()));
         }
     }
     // (a table's checks: those that must hold, which no row written breaks, then those that keep or leave out a row, each
     // counted under its own id, and its whole-table rules, which count no rows but hold or not)
-    let tables = lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().filter(|(_, m)| !m.expect.is_empty() || !m.checks.is_empty());
+    let tables = lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().filter(|(_, m)| !m.expect.is_empty() || !m.checks.is_empty() || m.constraints.iter().any(|c| c.kind == crate::constraints::Kind::ForeignKey));
     for (n, m) in tables.map(|(k, m)| (k.trim_start_matches("t/").to_string(), m)).filter(|(n, _)| !crate::sys::hidden(n) && scope.sees(crate::rights::Object::Table(n))) {
         let counts = scope.whole() || scope.reads_all(&n);
         let must = m.checks.iter().map(|(name, check)| (Expect { name: name.clone(), check: check.clone(), on: OnViolation::Fail, id: String::new() }, 0));
@@ -3494,7 +3496,21 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
                 true => whole_holds(lake, &n, &x, upto, scope).await?,
                 false => None,
             };
-            all.push((n.clone(), x, (counts && !whole).then_some(c), holds));
+            let on = x.on.word();
+            all.push((n.clone(), x, (counts && !whole).then_some(c), holds, on));
+        }
+        // (its links, each counted under its own id, its condition its clause: as a write sees them, `to_rules`)
+        if m.links().next().is_some() {
+            for x in m.to_rules()?.links.into_iter().map(|l| l.rule) {
+                let (c, on) = (count(&x.id, &x), x.on.word());
+                all.push((n.clone(), x, counts.then_some(c), None, on));
+            }
+        }
+        // (a FOREIGN KEY made before links (`on` None, Q1): 'unchecked', no count; a materialized view's are its facts,
+        // never checked by design, and not listed)
+        let unchecked: Vec<Expect> = m.constraints.iter().filter(|c| c.kind == crate::constraints::Kind::ForeignKey && c.on.is_none()).map(|c| Expect { name: c.name.clone(), check: m.clause_of(c), on: OnViolation::Keep, id: String::new() }).collect();
+        if !unchecked.is_empty() && !crate::facts::is_view(lake, &n).await? {
+            all.extend(unchecked.into_iter().map(|x| (n.clone(), x, None, None, "unchecked")));
         }
     }
     let e = |f: &dyn Fn(&Row) -> String| std::sync::Arc::new(all.iter().map(|x| Some(f(x))).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef;
@@ -3502,9 +3518,9 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
         ("object", e(&|(n, ..)| n.clone())),
         ("rule", e(&|(_, x, ..)| x.name.clone())),
         ("condition", std::sync::Arc::new(all.iter().map(|(_, x, ..)| code_for_caller(scope, || x.check.clone())).collect::<StringArray>()) as datafusion::arrow::array::ArrayRef),
-        ("on_violation", e(&|(_, x, ..)| x.on.word().to_string())),
-        ("failed_rows", std::sync::Arc::new(all.iter().map(|(_, _, n, _)| *n).collect::<Int64Array>())),
-        ("holds", std::sync::Arc::new(all.iter().map(|(.., h)| *h).collect::<datafusion::arrow::array::BooleanArray>())),
+        ("on_violation", e(&|(.., on)| on.to_string())),
+        ("failed_rows", std::sync::Arc::new(all.iter().map(|(_, _, n, ..)| *n).collect::<Int64Array>())),
+        ("holds", std::sync::Arc::new(all.iter().map(|(_, _, _, h, _)| *h).collect::<datafusion::arrow::array::BooleanArray>())),
     ])?;
     let mem = |b: RecordBatch| -> Result<std::sync::Arc<dyn datafusion::catalog::TableProvider>> { Ok(std::sync::Arc::new(MemTable::try_new(b.schema(), vec![vec![b]])?)) };
     Ok(vec![("flows", mem(flows)?), ("checks", mem(checks)?)])
