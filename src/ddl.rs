@@ -596,7 +596,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             let mut meant = None; // (what it and its columns mean, put on the new one: `about.rs`)
             if is_materialized(lake, &here).await? {
                 if let Ddl::CreateMaterialized { sql, options, .. } = &*then {
-                    crate::explain_view::plans(lake, &here, sql, options, &by.scope).await?; // (a query that can't be kept is refused while the view it would replace stands)
+                    crate::explain_view::plans(lake, &here, sql, options, &said, &by.scope).await?; // (a query that can't be kept, or an inline setting it can't take, is refused while the view it would replace stands)
                 }
                 meant = crate::about::before_replace(lake, &here).await?;
                 drop_view(lake, &name, true, Removal::Replaced).await?; // (refused, saying so, while another view follows it; replaced, not kept)
