@@ -1671,10 +1671,8 @@ def string_agg_distinct(col, delimiter=None):
 
 
 def _distinct_agg(label, col, delimiter):
-    """`string_agg_distinct` and `listagg_distinct`: the distinct values joined by `delimiter`, in their order. Bytes are
-    refused, as listagg refuses them: the node joins text."""
-    if isinstance(delimiter, (bytes, bytearray)) or (isinstance(delimiter, Column) and delimiter._name.startswith("X'")):
-        raise NotImplementedError(f"{label}_distinct(col, bytes): the node joins text, not bytes; write the bytes in spark.sql")
+    """`string_agg_distinct` and `listagg_distinct`: the distinct values joined by `delimiter`, in their order; bytes joined
+    by bytes are bytes."""
     x = _col(col)
     d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
     return Column(f"spark_listagg(DISTINCT {x.sql}, {d.sql} ORDER BY {x.sql})",
@@ -2253,17 +2251,15 @@ def timestamp_micros(col):
 
 
 def listagg(col, delimiter=None):
-    """The values joined by `delimiter` (none: joined by nothing), NULLs left out, as string_agg. Bytes are refused: the
-    node joins text only."""
-    if isinstance(delimiter, (bytes, bytearray)) or (isinstance(delimiter, Column) and delimiter._name.startswith("X'")):
-        raise NotImplementedError("listagg(col, bytes): the node joins text, not bytes; write the bytes in spark.sql")
+    """The values joined by `delimiter` (none: joined by nothing), NULLs left out, as string_agg; bytes joined by bytes
+    are bytes."""
     x = _col(col)
     d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
     return Column(f"spark_listagg({x.sql}, {d.sql})", f"listagg({x._name}, {'NULL' if delimiter is None else _name_of(delimiter)})")
 
 
 def listagg_distinct(col, delimiter=None):
-    """As listagg, of the distinct values, in their order. Bytes are refused, as listagg refuses them."""
+    """As listagg, of the distinct values, in their order."""
     return _distinct_agg("listagg", col, delimiter)
 
 
