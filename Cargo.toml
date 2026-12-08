@@ -1,6 +1,6 @@
 [package]
 name = "pondra"
-version = "0.34.0"
+version.workspace = true
 edition = "2021"
 description = "Pondra: a Streamhouse in one binary"
 license = "MIT OR Apache-2.0"
@@ -17,29 +17,61 @@ server = ["lake", "doors", "datafusion/compression"]
 # (designs/page-same-core.md §1). A page is to build it too: the deps here that a page can't build (SlateDB, moka,
 # aws-lc-rs, sysinfo, libc, tonic, tokio-rustls) go behind the platform layer, and `cargo check --no-default-features
 # --features lake` counts what is left.
-lake = ["dep:http", "dep:slatedb", "dep:slatedb-common", "dep:reqwest", "tokio/full", "dep:toml", "dep:serde_yaml", "dep:chrono-tz", "dep:postgres-types",
+lake = ["pondra-base/lake", "dep:http", "dep:slatedb", "dep:slatedb-common", "dep:reqwest", "tokio/full", "dep:toml", "dep:serde_yaml", "dep:chrono-tz", "dep:postgres-types",
         "dep:zstd", "dep:object_store", "dep:object_store_df", "dep:aws-lc-rs", "dep:sysinfo", "dep:libc", "dep:moka",
         "dep:arrow-flight", "dep:tonic", "dep:prost", "dep:tokio-rustls", "dep:rustls-platform-verifier",
         "dep:sha1", "dep:sha2", "dep:hmac", "dep:subtle", "dep:getrandom", "dep:wasmtime"]
 # What listens and how a node is run: the HTTP, Postgres, Kafka and Flight doors, the cluster's own calls, the command
 # line and the service. A module is `lake` unless it is one of these; what reaches outside to answer a statement (Python,
 # Git, another Kafka cluster, a function's Flight server) is lake, and on a page it is the platform's or refused by name.
-doors = ["lake", "dep:axum", "dep:clap", "dep:mimalloc", "dep:pgwire", "dep:windows-service", "dep:tikv-jemallocator", "dep:tikv-jemalloc-sys", "dep:tower", "dep:http-body-util", "dep:http-body", "dep:log"]
+doors = ["lake", "pondra-base/doors", "dep:axum", "dep:clap", "dep:mimalloc", "dep:pgwire", "dep:windows-service", "dep:tikv-jemallocator", "dep:tikv-jemalloc-sys", "dep:tower", "dep:http-body-util", "dep:http-body", "dep:log"]
 # jemalloc's heap profiling and statistics built in (Linux), for a soak whose nodes dump their
 # heaps: soak.yml's `binary: heap`, read by tools/heap_report.py. Off unless asked: a node built
 # with it profiles nothing until `_RJEM_MALLOC_CONF` says `prof:true`.
 heap-profile = ["tikv-jemallocator?/profiling", "tikv-jemallocator?/stats"]
 # The sim (redesign step 3): a test's cluster in one process, on tokio's paused time, which the core's wall clock follows
 # too (`clock.rs`). The library's own tests have it without asking (`cfg(test)`).
-sim = ["server"]
+sim = ["server", "pondra-base/sim"]
 # Vortex's file format, an entry beside Parquet's (`file_formats/vortex.rs`): a table's `WITH (file_format = 'vortex')`.
 # Off by default, and out of release builds, until its loads and wide scans' memory are closer to Parquet's (it adds
 # 34 MB and 93 crates: the spike, PR 882).
 vortex = ["lake", "dep:vortex-datafusion", "dep:vortex"]
 
 [workspace]
-members = ["capi", "launcher"] # (pondra_lib, the C ABI, and the launcher that loads it: `cargo build --workspace` builds them with the program, into one folder; a plain build at the root builds the program alone)
+members = ["base", "capi", "launcher"] # (pondra-base, the base floor: `base/`; pondra_lib, the C ABI, and the launcher that loads it: `cargo build --workspace` builds them with the program, into one folder; a plain build at the root builds the program alone)
+# (a plain `cargo test --lib` or `cargo build` at the root covers the base crate too: CI runs those, and the base floor's tests are part of them)
+default-members = [".", "base"]
 exclude = ["web"] # (the page form's module: a workspace of its own for wasm32, built by tools/web_build.sh)
+
+[workspace.package]
+version = "0.34.0"
+
+[workspace.dependencies]
+# (the dependencies the root crate and pondra-base both use, with one spec: each says `x.workspace = true`, and adds `optional = true` where it was optional)
+parquet = { version = "59", default-features = false, features = ["snap", "zstd", "lz4"] }
+datafusion = { version = "55", default-features = false, features = ["parquet", "sql", "nested_expressions", "datetime_expressions", "string_expressions", "unicode_expressions", "regex_expressions", "crypto_expressions", "encoding_expressions"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
+axum = { version = "0.8" }
+http-body-util = { version = "0.1" } # (a body capped at a size: Flight's calls before their caller signs in; already built for axum)
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] } # (raw_value: Delta's decimal statistics read as written, read_delta.rs; a node has it through axum, a page only through this)
+anyhow = "1"
+log = { version = "0.4" } # (SlateDB's error records, which the command says on stderr: `cli::main`; already in Cargo.lock)
+bytes = "1"
+uuid = { version = "1", features = ["v4", "v7"] } # (every form: the casts' functions, `pg_casts.rs`, make and check uuids on a page too)
+futures = "0.3"
+lru = "0.18"
+chrono = { version = "0.4", default-features = false } # (already built for object_store: ObjectMeta timestamps)
+url = "2"
+http = { version = "1" } # (an AWS catalog's requests signed by object_store's signer, which takes http's; already built for reqwest)
+regex = "1" # (COPY FROM: its NULL string; already built for arrow-csv)
+aho-corasick = "1" # (the front's one matcher over every pass's trigger, `passes.rs`; already built for regex)
+base64 = "0.22" # (Flight's basic-auth handshake; already built for object_store)
+object_store_df = { package = "object_store", version = "0.13", default-features = false }
+tokio = { version = "1", features = ["sync", "rt", "time", "test-util"] }
+object_store = { version = "0.14", features = ["aws", "gcp", "azure", "http"] } # (files outside the lake too: ADR-026)
+libc = { version = "0.2" } # (free disk space: statvfs)
+pondra-tokio-web = { path = "web/tokio" } # (a page's stand-in for tokio: sleeps, timeouts and tasks over the browser, `web/tokio`, named `tokio` in `lib.rs`)
 
 [lib]
 doctest = false # (the modules' docs are prose and SQL, not Rust examples)
@@ -49,46 +81,47 @@ name = "pondra"
 required-features = ["server"] # (the program is a node's command line)
 
 [dependencies]
-parquet = { version = "59", default-features = false, features = ["snap", "zstd", "lz4"] }
-datafusion = { version = "55", default-features = false, features = ["parquet", "sql", "nested_expressions", "datetime_expressions", "string_expressions", "unicode_expressions", "regex_expressions", "crypto_expressions", "encoding_expressions"] }
+pondra-base = { path = "base" } # (the base floor: columns, names, errors, settings, the registry map and the platform's traits; `src/lib.rs` re-exports its modules)
+parquet.workspace = true
+datafusion.workspace = true
 arrow-ipc = { version = "59", features = ["zstd", "lz4"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "stream"], optional = true }
-axum = { version = "0.8", optional = true }
+reqwest = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
 tower = { version = "0.5", default-features = false, features = ["util"], optional = true } # (a library's request handed to the router: `library.rs`; already built for axum)
-http-body-util = { version = "0.1", optional = true } # (a body capped at a size: Flight's calls before their caller signs in; already built for axum)
+http-body-util = { workspace = true, optional = true }
 http-body = { version = "1", optional = true } # (an answer in pieces ends with trailers, `server::pieces`; already built for axum)
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] } # (raw_value: Delta's decimal statistics read as written, read_delta.rs; a node has it through axum, a page only through this)
+serde.workspace = true
+serde_json.workspace = true
 jiter = "0.17" # (a JSON walk that reads only the bytes it needs: `pg_json.rs`; already in Cargo.lock through datafusion-functions-json)
-anyhow = "1"
-log = { version = "0.4", optional = true } # (SlateDB's error records, which the command says on stderr: `cli::main`; already in Cargo.lock)
+anyhow.workspace = true
+log = { workspace = true, optional = true }
 toml = { version = "0.8", default-features = false, features = ["parse"], optional = true } # pondra.toml (already built for slatedb's figment)
 serde_yaml = { version = "0.9", optional = true } # Apache Ossie's YAML (`ossie.rs`; already built for slatedb's figment)
-bytes = "1"
-uuid = { version = "1", features = ["v4", "v7"] } # (every form: the casts' functions, `pg_casts.rs`, make and check uuids on a page too)
+bytes.workspace = true
+uuid.workspace = true
 clap = { version = "4", features = ["derive", "string"], optional = true } # (`string`: flags named at run time, from the settings table)
-futures = "0.3"
+futures.workspace = true
 async-trait = "0.1"
-lru = "0.18"
+lru.workspace = true
 unicode-segmentation = "1.13" # (graphemes, `duck_names.rs`: already built for comfy-table's column widths)
-chrono = { version = "0.4", default-features = false } # (already built for object_store: ObjectMeta timestamps)
+chrono.workspace = true
 chrono-tz = { version = "0.10", default-features = false, optional = true } # (already built for arrow: time zones; tasks' cron schedules)
-url = "2"
+url.workspace = true
 unicode-normalization = "0.1" # (`strip_accents` and `nfc_normalize`, NFD and NFC: `duck_types.rs`; already built for idna through url)
 percent-encoding = "2" # (a page's `/files/…` names, decoded as the HTTP door's path is: `page.rs`'s `file_name`; already in Cargo.lock through url)
-http = { version = "1", optional = true } # (an AWS catalog's requests signed by object_store's signer, which takes http's; already built for reqwest)
+http = { workspace = true, optional = true }
 datafusion-functions-json = "0.55" # json_get(…), ->, ->> over JSON strings (Kafka raw values, semi-structured columns)
 datafusion-spark = "55.1" # Spark's functions DataFusion doesn't name itself (format_string, pmod, parse_url…): PySpark's vocabulary in SQL
-regex = "1" # (COPY FROM: its NULL string; already built for arrow-csv)
+regex.workspace = true
 libm = "0.2" # (DuckDB's gamma, lgamma and nextafter: `duck_math.rs`; already in Cargo.lock through a dependency)
 md-5 = "0.11" # (md5_number_lower and md5_number_upper: `duck_math.rs`; already built for DataFusion's md5)
 quick-xml = { version = "0.41", default-features = false } # (Spark's xpath functions read XML: sparksql/xpath.rs; already built for object_store's bucket listings)
-aho-corasick = "1" # (the front's one matcher over every pass's trigger, `passes.rs`; already built for regex)
+aho-corasick.workspace = true
 csv-core = "0.1.13" # (the CSV reader Arrow reads with: a COPY INTO refusal's line is found by reading the file as it does)
 postgres-types = { version = "0.2", optional = true } # (DECIMAL as NUMERIC over the Postgres protocol; already built for pgwire)
 pgwire = { version = "0.41", default-features = false, features = ["server-api-aws-lc-rs", "pg-type-chrono"], optional = true } # the Postgres wire protocol (psql, drivers, BI tools); TLS as sslmode=require asks
 prost = { version = "0.14", default-features = false, optional = true }
-base64 = "0.22" # (Flight's basic-auth handshake; already built for object_store)
+base64.workspace = true
 # Kafka record batches: their compression codecs and CRC (all already built for parquet, arrow and object_store)
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["frame"] }
@@ -97,7 +130,7 @@ strsim = "0.11" # (DuckDB's text distances, `duck_text.rs`: jaro, damerau_levens
 zstd = { version = "0.13", optional = true }
 crc-fast = "1.10"
 # S3 / R2 / MinIO. SlateDB and our own I/O use object_store 0.14; DataFusion 55 reads through 0.13.
-object_store_df = { package = "object_store", version = "0.13", default-features = false, optional = true }
+object_store_df = { workspace = true, optional = true }
 glob = "0.3" # (a URL's glob: DataFusion splits only paths'; already built for it)
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -105,10 +138,10 @@ glob = "0.3" # (a URL's glob: DataFusion splits only paths'; already built for i
 # pause time, which the core's clock follows (`clock.rs`): in every build, so a node and its tests share one tokio and one
 # build of what depends on it. Nothing pauses a node's time, and until something does, tokio's `Instant::now` is std's
 # after one atomic load.)
-tokio = { version = "1", features = ["sync", "rt", "time", "test-util"] }
+tokio.workspace = true
 # What a page can't build, though the lake names it: a page has its own catalog store (`kv`), seal and hashes (`crypto`),
 # memory reading and no gRPC or TLS sockets (designs/page-same-core.md §5). Each is still `lake`'s, in `[features]`.
-object_store = { version = "0.14", features = ["aws", "gcp", "azure", "http"], optional = true } # (files outside the lake too: ADR-026)
+object_store = { workspace = true, optional = true }
 # Vortex (designs/redesign/table-file-formats.md): a table's data files in Vortex's format, an entry beside Parquet's
 # (`file_formats/vortex.rs`). Only with the `vortex` feature.
 vortex-datafusion = { version = "0.93", optional = true }
@@ -128,7 +161,7 @@ sysinfo = { version = "0.35", default-features = false, features = ["system"], o
 # (a page's stand-in for tokio: sleeps, timeouts and tasks over the browser, `web/tokio`, named `tokio` in `lib.rs`: Cargo
 # refuses one name with two sources across targets)
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-pondra-tokio-web = { path = "web/tokio" }
+pondra-tokio-web.workspace = true
 object_store = { version = "0.14", default-features = false, features = ["aws-base", "gcp-base", "azure-base", "http-base", "reqwest"], optional = true } # (the bucket clients over the browser's fetch, without the TLS and aws-lc-rs a page can't build: their crypto is crypto.rs's)
 # (a page's crypto: crypto.rs's page bodies, RustCrypto and getrandom in a browser; a node's are aws-lc-rs)
 sha1 = { version = "0.11", optional = true }
@@ -138,7 +171,7 @@ subtle = { version = "2.6", optional = true }
 getrandom = { version = "0.3", optional = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = { version = "0.2", optional = true } # (free disk space: statvfs)
+libc = { workspace = true, optional = true }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 tikv-jemallocator = { version = "0.7", optional = true, features = ["background_threads", "disable_initial_exec_tls"] } # (the program's allocator on Linux: `main.rs`; its features as the library's, `capi/`, so one build makes both)
@@ -152,6 +185,7 @@ windows-service = { version = "0.8", optional = true } # (`pondra server` on Win
 
 # (the native tests build a page's crypto bodies, `crypto.rs`, to compare them with the node's: the same crates a page has)
 [dev-dependencies]
+pondra-base = { path = "base", features = ["testing"] } # (the cfg(test) the base floor has in the root crate's tests)
 sha1 = "0.11"
 sha2 = "0.11"
 hmac = "0.13"

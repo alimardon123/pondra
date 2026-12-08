@@ -2210,7 +2210,7 @@ pub struct Lake {
     pub hwm: watch::Sender<u64>, // the last committed segment this node knows of
     pub backlog: std::sync::atomic::AtomicU64, // leader: rows in the log not yet tiered (all tables)
     pub rt: Arc<RuntimeEnv>,         // shared by all queries: object store registry + Parquet metadata cache
-    tail: Arc<Mutex<Tail>>, // decoded log rows
+    tail: Arc<TailCell>, // decoded log rows
     kept: (Arc<Footers>, Arc<FileStatistics>), // DataFusion's caches of Parquet footers and of files' statistics (`rt`'s)
     pub disk: Option<Arc<crate::cache::Disk>>, // lakes on object storage: the local SSD tier
     pub(crate) manifests: Arc<crate::manifest::Kept>, // its tables' manifests and lists, decompressed (`manifest::object`)
@@ -2316,8 +2316,17 @@ struct Tail {
     bytes: usize,
 }
 
+/// `Tail` under its `Mutex`, newtyped so the charge can be implemented for it here: the orphan rule.
+#[derive(Default)]
+struct TailCell(Mutex<Tail>);
+
+impl std::ops::Deref for TailCell {
+    type Target = Mutex<Tail>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
 /// The log's decoded rows, which the log's readers need until their segments are tiered: kept, and counted.
-impl crate::ledger::Charged for Mutex<Tail> {
+impl crate::ledger::Charged for TailCell {
     fn held(&self) -> usize { self.lock().unwrap_or_else(std::sync::PoisonError::into_inner).bytes }
 }
 
@@ -3409,10 +3418,18 @@ impl<T> Parsed<T> {
 }
 
 /// The entries kept parsed give memory back when the node needs it, the least recently used first: each is parsed again.
-impl<T: Send + Sync> crate::ledger::Charged for Mutex<Parsed<T>> {
+/// `Parsed` under its `Mutex`, newtyped so the charge can be implemented for it here: the orphan rule.
+struct ParsedCell<T>(Mutex<Parsed<T>>);
+
+impl<T> std::ops::Deref for ParsedCell<T> {
+    type Target = Mutex<Parsed<T>>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl<T: Send + Sync> crate::ledger::Charged for ParsedCell<T> {
     fn held(&self) -> usize { self.lock().unwrap_or_else(std::sync::PoisonError::into_inner).by_key.bytes() }
 
-    fn give_back(&self, bytes: usize) -> usize { crate::ledger::give_back_from(self, |p| &mut p.by_key, bytes) }
+    fn give_back(&self, bytes: usize) -> usize { crate::ledger::give_back_from(&self.0, |p| &mut p.by_key, bytes) }
 
     fn gives_back(&self) -> bool { true }
 }
@@ -3555,8 +3572,8 @@ pub struct Catalog {
     rights_held: AtomicU64,       // follower: one that did, not readable here yet (after a gap, until our view passes `hold`: `release_rights`)
     rights_moved: watch::Sender<u64>, // `rights` as told once its commit is readable (`rights_changed`, `told_rights`)
     marks: Option<&'static crate::records::Rights>, // the prefixes that do, as the registry has them: read once, here
-    metas: Arc<Mutex<Parsed<TableMeta>>>, // tables' entries as parsed (`parsed`)
-    segs: Arc<Mutex<Parsed<Segment>>>,    // log segments' entries as parsed (`segments`)
+    metas: Arc<ParsedCell<TableMeta>>, // tables' entries as parsed (`parsed`)
+    segs: Arc<ParsedCell<Segment>>,    // log segments' entries as parsed (`segments`)
     pub frozen: AtomicBool,       // a backup (ADR-070): written only by its runs (`backup::may_write`)
     kept: AtomicBool,             // leader: each write keeps its catalog hooks' records (`keep_records`)
     whole: AtomicBool,            // and they are whole and durable, so a reader may take them for the entries (`records_kept`)
@@ -3981,7 +3998,7 @@ impl Catalog {
         let (feed, order) = (broadcast::channel(4096).0, tokio::sync::Mutex::new(1));
         let (last_n, view, pruned, pins, streamed, hold, mirror, flushed, committed, loud, rights, rights_held) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw))), segs: Arc::new(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.

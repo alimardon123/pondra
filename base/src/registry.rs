@@ -3,7 +3,7 @@
 //! A section is a typed table (`objects::Kinds`, …), defined by the module that reads it, so this
 //! module knows no section and depends on nothing. Every extension, ours built in or one installed,
 //! adds its entries through `Extension::register`, and no other list names them. The registry is
-//! built once, from the extensions the build has (`crate::built_in`), and read as a frozen snapshot
+//! built once, from the extensions the build has (the root crate's `built_in`, which the linker finds: `get`), and read as a frozen snapshot
 //! from then on: a hot path takes one atomic load and no lock.
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -129,10 +129,26 @@ impl Registry {
     }
 }
 
+/// The extensions this program is built with: the root crate's `built_in` (src/lib.rs), found by the linker, as base
+/// can't name the crate above it. A program with none, or two, fails to link, and `src/lib.rs` checks the signature
+/// against `Extensions` at compile time.
+pub type Extensions = fn() -> &'static [&'static dyn Extension];
+unsafe extern "Rust" {
+    safe fn pondra_built_in() -> &'static [&'static dyn Extension];
+}
+
 /// The registry of this build's extensions, built on first use and never changed after.
 pub fn get() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
-    REGISTRY.get_or_init(|| Registry::build(crate::built_in()))
+    REGISTRY.get_or_init(|| Registry::build(pondra_built_in()))
+}
+
+/// Base's own unit tests link no program: their extensions are base's own.
+#[cfg(test)]
+mod built_in {
+    use super::Extension;
+    #[unsafe(no_mangle)]
+    fn pondra_built_in() -> &'static [&'static dyn Extension] { &[&crate::settings::SETTINGS] }
 }
 
 #[cfg(test)]

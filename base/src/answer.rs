@@ -1094,7 +1094,7 @@ pub fn arrow_schema(schema: &Schema) -> Schema {
 fn sent_field(f: &Field) -> Field { Field::new(f.name(), sent_type(f.data_type()), f.is_nullable()).with_metadata(f.metadata().clone()) }
 
 /// A type as the encoder sends it (`sent_field`'s). It is also how the Postgres door types a column (`pg::pg_type`).
-pub(crate) fn sent_type(t: &DataType) -> DataType {
+pub fn sent_type(t: &DataType) -> DataType {
     match t {
         DataType::Dictionary(_, values) => sent_type(values),
         DataType::Utf8View => DataType::Utf8,

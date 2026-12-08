@@ -188,16 +188,16 @@ pub async fn call(node: &crate::node_state::NodeState, to: &str, c: Call) -> Res
 pub fn unreached(node: &crate::node_state::NodeState, e: &anyhow::Error) -> bool { node.dial.unreached(e) }
 
 /// The error of a call that got no answer (`Dial::unreached` says so of it): the sim's (`sim::net`).
-#[cfg(all(feature = "doors", any(test, feature = "sim")))]
+#[cfg(all(feature = "doors", any(test, feature = "testing", feature = "sim")))]
 pub(crate) fn no_answer(why: String) -> anyhow::Error { anyhow::Error::new(NoAnswer(why)) }
 
 /// Is `e` a call that got no answer (`no_answer`)?
-#[cfg(all(feature = "doors", any(test, feature = "sim")))]
+#[cfg(all(feature = "doors", any(test, feature = "testing", feature = "sim")))]
 pub(crate) fn is_no_answer(e: &anyhow::Error) -> bool { e.downcast_ref::<NoAnswer>().is_some() }
 
 /// A call a page sent that got no answer: its send failed, or it ran past its time limit (`Paged::unreached`).
 #[derive(Debug)]
-pub(crate) struct NoAnswer(pub(crate) String);
+pub struct NoAnswer(pub String);
 
 impl std::fmt::Display for NoAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }

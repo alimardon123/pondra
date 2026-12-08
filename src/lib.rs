@@ -10,27 +10,19 @@ extern crate pondra_tokio_web as tokio;
 // The parts every build has, a browser's too (feature `server` off): SQL's functions and
 // rewrites that need no lake.
 pub mod finish;
-pub mod env;
-// What a node's host does when the node must stop or start again, and what the code below it may ask of its form.
-pub mod lifecycle;
-pub mod machine;
-// The one clock: what time it is and how long since, which a test's paused time moves too (the sim, redesign step 3).
-pub mod clock;
-// AES for Spark SQL's aes_encrypt: a base word the platform installs at a node's start (`crypto::Aes`).
-mod cipher;
+pub use pondra_base::env;
+pub use pondra_base::lifecycle;
+pub use pondra_base::machine;
+pub use pondra_base::clock;
+use pondra_base::cipher;
 // The sim (redesign step 3): a cluster's members in one process, on a test's paused time, with faults placed on purpose.
 #[cfg(all(feature = "doors", any(test, feature = "sim")))] pub mod sim;
-// How a node's calls out reach the network: one client factory, with the policy named by whom a call goes to.
-#[cfg(feature = "lake")] pub mod net;
-// Space of this process's own on this machine's disk: the folders its spills go to.
-#[cfg(feature = "lake")] pub mod scratch;
-// The node as the code below the hosts sees it: its lifecycle, and what its stop waits for and refuses.
-pub mod node_state;
-// The one place a feature says what it adds (designs/redesign/redesign.md §6): `built_in` below lists the build's extensions.
-pub mod registry;
-pub mod settings;
-// A section read as a table: every `pondra.*` list the registry gives (`pondra.settings`, `pondra.kinds`, …).
-pub mod lists;
+#[cfg(feature = "lake")] pub use pondra_base::net;
+#[cfg(feature = "lake")] pub use pondra_base::scratch;
+pub use pondra_base::node_state;
+pub use pondra_base::registry;
+pub use pondra_base::settings;
+pub use pondra_base::lists;
 pub mod fsum;
 pub mod fvar;
 pub mod avg;
@@ -38,39 +30,27 @@ mod string_agg;
 pub mod casts;
 pub mod intervals;
 pub mod xlsx;
-pub mod answer;
+pub use pondra_base::answer;
 pub mod engine;
 pub mod in_task;
 #[cfg(feature = "lake")] pub mod page; // (a page is a member on the core's lake, one per module)
 pub mod request_body;
-pub mod text;
-// A statement's words as its reader takes them (`words.rs`).
-#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its readers are the lake's)
-mod words;
-// The memory ledger: the one byte-bounded cache every bounded cache of the node uses (`ByteLru`).
-#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its caches are the lake's)
-mod ledger;
-// How a node reaches lakes on other servers (`Reaches`, kept with the node): read as each store opens.
-pub mod reaches;
-// What an engine or an extension module keeps for one lake, by its type (invariant 301): `Lake::state`.
-#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a lake holds them)
-mod lake_state;
-// A table's columns as one list, each with its id (the redesign's step 1b).
-pub mod column;
-// A value made once beside what it is made from (a table entry's rules and column list).
-pub mod memo;
-// The one walk of the SQL tree (every module's walks go through it: `walk.rs`).
-mod walk;
-// Postgres's grouping where the generic dialect groups otherwise: JSON operators, IS DISTINCT FROM's right side.
-#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its text's readers are the lake's doors; the front's regroup is every form's)
-mod grouping;
+pub use pondra_base::text;
+use pondra_base::words;
+use pondra_base::ledger;
+pub use pondra_base::reaches;
+use pondra_base::lake_state;
+pub use pondra_base::column;
+pub use pondra_base::memo;
+use pondra_base::walk;
+use pondra_base::grouping;
 // The statements 1.1 brings, refused by name in every form (`page.rs` and the node read the same list).
 mod kept;
 // The statements refused by their words, each with what to write instead: the registry's refusals section.
 mod refusals;
 pub mod extension;
 pub mod ext_names;
-mod ext_spec;
+use pondra_base::ext_spec;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its entries are the lake's extensions')
 mod table_formats;
 mod column_types;
@@ -87,12 +67,12 @@ mod interval_text;
 mod letter_case;
 mod radix;
 mod sparksql;
-mod parsed;
-mod context;
-mod mentioned;
-mod languages;
-mod dialect;
-mod passes;
+use pondra_base::parsed;
+use pondra_base::context;
+use pondra_base::mentioned;
+use pondra_base::languages;
+use pondra_base::dialect;
+use pondra_base::passes;
 mod past_names;
 mod change_feed;
 mod diff;
@@ -101,10 +81,8 @@ mod diff_steps;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
 mod expander;
 mod front;
-#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
-mod codes;
-#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page's refusals call it; a node's statements and Python too)
-mod needs;
+use pondra_base::codes;
+use pondra_base::needs;
 mod dialect_fns;
 mod duck_json;
 mod duck_dates;
@@ -226,9 +204,9 @@ mod table_record;
 #[cfg(feature = "lake")] mod row_filter; // (a grant's filter on its rows: checked when set, filled in for its reader)
 #[cfg(feature = "lake")] mod row_scan; // (a table read under a grant's filter on its rows: `query::Guarded`'s scan)
 #[cfg(feature = "lake")] mod budget;
-#[cfg(feature = "lake")] mod buckets; // (what opens a lake's bucket: the hosts fill it, `hosted`)
+#[cfg(feature = "lake")] use pondra_base::buckets; // (what opens a lake's bucket: the hosts fill it, `hosted`)
 #[cfg(feature = "lake")] mod hosted;
-#[cfg(feature = "lake")] mod byte_range;
+#[cfg(feature = "lake")] use pondra_base::byte_range;
 #[cfg(feature = "lake")] mod cache;
 #[cfg(feature = "lake")] mod catalogs;
 #[cfg(feature = "lake")] mod change;
@@ -246,10 +224,10 @@ mod table_record;
 #[cfg(feature = "lake")] mod defaults;
 #[cfg(feature = "lake")] mod delta;
 #[cfg(feature = "lake")] mod outside; // (the formats a table is published in: Delta, Iceberg; step 14b)
-#[cfg(feature = "lake")] pub mod calls;
+#[cfg(feature = "lake")] pub use pondra_base::calls;
 #[cfg(feature = "lake")] pub mod dial;
 #[cfg(feature = "lake")] mod ext;
-#[cfg(feature = "lake")] mod fetch;
+#[cfg(feature = "lake")] use pondra_base::fetch;
 #[cfg(feature = "lake")] mod facts;
 #[cfg(feature = "lake")] mod feeds;
 #[cfg(feature = "lake")] mod files;
@@ -307,16 +285,16 @@ mod table_record;
 #[cfg(feature = "lake")] mod once;
 #[cfg(feature = "lake")] mod matches;
 #[cfg(feature = "doors")] mod origins;
-#[cfg(feature = "lake")] mod metrics;
-#[cfg(feature = "lake")] mod pace; // (R1: one pacer for background work)
+#[cfg(feature = "lake")] use pondra_base::metrics;
+#[cfg(feature = "lake")] use pondra_base::pace; // (R1: one pacer for background work)
 #[cfg(feature = "lake")] mod jobs; // (J1: one turn and one backoff for background jobs)
-#[cfg(feature = "lake")] mod requests; // (the bucket requests a statement makes: `store::Counted` counts them)
+#[cfg(feature = "lake")] use pondra_base::requests; // (the bucket requests a statement makes: `store::Counted` counts them)
 #[cfg(feature = "lake")] mod node_metrics;
 #[cfg(feature = "lake")] mod each_node; // (a list read now, `pondra.metrics`: every member's rows, rst1204/N1)
 #[cfg(feature = "doors")] pub mod library;
 #[cfg(feature = "lake")] mod pages;
 #[cfg(feature = "lake")] mod panics;
-#[cfg(feature = "lake")] mod spawns; // (what the node starts, every floor's: redesign step 5, piece 7)
+#[cfg(feature = "lake")] use pondra_base::spawns; // (what the node starts, every floor's: redesign step 5, piece 7)
 #[cfg(feature = "lake")] mod page_records; // (a joined page's own statements, written by its node: audit 11-01 M8)
 #[cfg(feature = "doors")] mod tls;
 #[cfg(feature = "lake")] mod txn;
@@ -366,7 +344,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod frozen; // (a backup takes writes from its runs alone: ADR-070)
 #[cfg(feature = "lake")] mod naming; // (what a lake and its objects may be called)
 #[cfg(feature = "lake")] mod pins;
-#[cfg(feature = "lake")] mod store_wire;
+#[cfg(feature = "lake")] use pondra_base::store_wire;
 #[cfg(feature = "doors")] mod sync;
 #[cfg(feature = "lake")] mod sys;
 #[cfg(feature = "lake")] mod signin;
@@ -461,3 +439,8 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
     ];
     BUILT_IN
 }
+
+/// What base's registry asks the linker for (`registry::Extensions`): this program's extensions.
+#[unsafe(no_mangle)]
+fn pondra_built_in() -> &'static [&'static dyn registry::Extension] { built_in() }
+const _: registry::Extensions = pondra_built_in;

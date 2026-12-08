@@ -1,0 +1,58 @@
+[package]
+name = "pondra-base"
+version.workspace = true
+edition = "2021"
+description = "Pondra's base floor: columns and types, names and text, errors, settings, answers, the memory ledger, the registry map and the platform's traits (redesign §4, step 16)"
+license = "MIT OR Apache-2.0"
+publish = false # (not on crates.io: the root crate, pondra, carries the base floor)
+
+[lib]
+name = "pondra_base"
+doctest = false # (the modules' docs are prose and SQL, not Rust examples)
+
+[features]
+# (the default is the lake: base's node_state holds the lake's metrics and pacer unconditionally, as the single crate did, so a
+# build without the lake never compiled; CI checks `--features lake`.)
+default = ["lake"]
+# What a node's base floor needs beyond the core: the lake's bucket clients and the libc calls (the root's `lake`).
+lake = ["tokio/full", "dep:http", "dep:reqwest", "dep:object_store", "dep:object_store_df", "dep:libc"] # (`tokio/full`: spawns.rs builds the multi-thread runtime)
+# The doors' deps the base floor uses (the root's `doors`).
+doors = ["lake", "dep:axum", "dep:http-body-util", "dep:log"]
+# The sim (redesign step 3): the root's `sim` gates base's `any(test, feature = "sim")` items.
+sim = []
+# On in the root crate's tests, the cfg(test) a single crate had: base is built as a dependency there, so `cfg(test)`
+# items outside `mod tests` are `any(test, feature = "testing")`.
+testing = []
+
+[dependencies]
+aho-corasick.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+datafusion.workspace = true
+futures.workspace = true
+lru.workspace = true
+parquet.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+uuid.workspace = true
+axum = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+object_store_df = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio.workspace = true
+object_store = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+pondra-tokio-web.workspace = true
+object_store = { version = "0.14", default-features = false, features = ["aws-base", "gcp-base", "azure-base", "http-base", "reqwest"], optional = true } # (the bucket clients over the browser's fetch, as the root's: `crypto.rs`'s bodies are a page's)
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, optional = true } # (free disk space: statvfs)

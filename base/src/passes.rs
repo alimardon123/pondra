@@ -44,7 +44,7 @@ pub enum Run {
 #[derive(Clone, Copy, Debug)]
 pub struct Parse {
     pub claims: &'static str,
-    #[cfg_attr(not(test), allow(dead_code))] // (read by its test: `dialect::tests`)
+    #[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))] // (read by its test: `dialect::tests`)
     pub reads: &'static [&'static str],
     pub hook: Hook,
 }
@@ -126,7 +126,7 @@ impl Passes {
     }
 
     /// The passes, in the order the front runs them.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn all(&self) -> &[Pass] {
         &self.all
     }
@@ -288,7 +288,7 @@ pub fn get() -> &'static Passes {
 
 /// Whether a pass whose trigger didn't fire is run anyway, and its having something to do refused (`missed`):
 /// `env::front_checked`.
-pub(crate) fn checked() -> bool { crate::env::front_checked() }
+pub fn checked() -> bool { crate::env::front_checked() }
 
 fn missed(p: &Pass, sql: &str) -> String {
     format!("passes: {} had something to do in a text its trigger missed (its words and marks are short of its look): {sql}", p.name)
@@ -384,7 +384,7 @@ fn follows(sql: &str, mut at: usize, rest: &[&str]) -> bool {
     true
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) mod tests {
     use super::*;
 
@@ -502,7 +502,8 @@ pub(crate) mod tests {
     /// The corpus, with the texts that start with these words too (`|backup|restore`).
     pub(crate) fn texts(more: &str) -> Vec<String> {
         use std::collections::BTreeSet;
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        // (the checkout: base is one crate of the workspace, its manifest dir is `base/`)
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the checkout");
         let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
         let files = |dir: &str, ext: &str| -> Vec<std::path::PathBuf> {
             let mut out = vec![];
@@ -528,7 +529,8 @@ pub(crate) mod tests {
                 out.insert(t);
             }
         };
-        for p in files("src", "rs").into_iter().chain([root.join("tools/harness.py")]) {
+        // (the root crate's sources and base's: the same corpus as before the cut)
+        for p in files("src", "rs").into_iter().chain(files("base/src", "rs")).chain([root.join("tools/harness.py")]) {
             for c in strings.captures_iter(&read(&p)) {
                 match (c.get(1).or(c.get(2)), c.get(3)) {
                     (Some(raw), _) => take(raw.as_str().to_string()),

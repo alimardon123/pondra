@@ -17,7 +17,7 @@ type Parsed = crate::context::Parsed;
 /// `sql` parsed as `Parser::parse_sql(&GenericDialect {}, sql)` parses it, the same statements or the same error, but
 /// for `signed`'s parentheses. Under the one-parse check (`checked`) each query is held to its print: it reads back as
 /// it means (`reads_back`).
-pub(crate) fn generic(sql: &str) -> Result<Vec<Statement>, ParserError> {
+pub fn generic(sql: &str) -> Result<Vec<Statement>, ParserError> {
     if sql.len() > LONGEST {
         return Parser::parse_sql(&GenericDialect {}, sql).map(signed_all);
     }
@@ -39,10 +39,10 @@ pub(crate) fn generic(sql: &str) -> Result<Vec<Statement>, ParserError> {
 /// SELECT id, - -k FROM t` kept its query as `SELECT id,`). Each parse of a text has it done (`generic`, `read`, a
 /// session's dialect's in `write::parse`, Spark's), so any print of a tree a text parsed to reads back as it means; and
 /// `text::sql`, for a tree built since. Whether any was.
-pub(crate) fn signed(s: &mut Statement) -> bool { signed_in(s) }
+pub fn signed(s: &mut Statement) -> bool { signed_in(s) }
 
 /// `signed` on any part of a tree: a grant's filter on its rows, kept as its print (`row_filter::kept`).
-pub(crate) fn signed_in<V: datafusion::sql::sqlparser::ast::VisitMut>(s: &mut V) -> bool {
+pub fn signed_in<V: datafusion::sql::sqlparser::ast::VisitMut>(s: &mut V) -> bool {
     let mut any = false;
     let _ = crate::walk::visit_expressions_mut(s, |e| {
         if let Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr } = e {
@@ -58,7 +58,7 @@ pub(crate) fn signed_in<V: datafusion::sql::sqlparser::ast::VisitMut>(s: &mut V)
 }
 
 /// `signed` on each statement.
-pub(crate) fn signed_all(mut stmts: Vec<Statement>) -> Vec<Statement> {
+pub fn signed_all(mut stmts: Vec<Statement>) -> Vec<Statement> {
     stmts.iter_mut().for_each(|s| {
         signed(s);
     });
@@ -81,7 +81,7 @@ pub(crate) fn reads_back(s: &Statement) -> bool {
 /// dialect's hooks (`dialect.rs`), which read only texts generic refuses. When both refuse, the error of the one that
 /// read further into the text (a typo inside a hook's form points there), generic's on a tie. Not kept: generic's own
 /// answer for the text is its refusal.
-pub(crate) fn read(sql: &str) -> Result<Vec<Statement>, ParserError> {
+pub fn read(sql: &str) -> Result<Vec<Statement>, ParserError> {
     let refused = match generic(sql) {
         Ok(stmts) => return Ok(stmts),
         Err(e) => e,
@@ -101,7 +101,7 @@ pub(crate) fn read(sql: &str) -> Result<Vec<Statement>, ParserError> {
 }
 
 /// Pondra's SQL, a language of the registry's (`languages.rs`): the core's, read as the front reads a statement (`pondra`).
-pub(crate) static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "pondra", names: &[], parse: statements, zoned: None, inline: None, expr: None, about: "Pondra's SQL" };
+pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "pondra", names: &[], parse: statements, zoned: None, inline: None, expr: None, about: "Pondra's SQL" };
 
 fn statements(sql: &str) -> anyhow::Result<Vec<Statement>> {
     Ok(pondra(sql)?)
@@ -109,7 +109,7 @@ fn statements(sql: &str) -> anyhow::Result<Vec<Statement>> {
 
 /// `sql` as Pondra's SQL: as `read` reads it, and DuckDB's FROM first with clauses after it (`FROM t WHERE …`) as
 /// `SELECT * FROM t WHERE …`; `read`'s error when neither reads it.
-pub(crate) fn pondra(sql: &str) -> Result<Vec<Statement>, ParserError> {
+pub fn pondra(sql: &str) -> Result<Vec<Statement>, ParserError> {
     read(sql).or_else(|e| match from_first(sql) {
         true => {
             let all = format!("SELECT * {sql}");
@@ -121,7 +121,7 @@ pub(crate) fn pondra(sql: &str) -> Result<Vec<Statement>, ParserError> {
 
 /// Whether `sql` begins with FROM (after any comments), which `pondra` reads as `SELECT * FROM …` where `read` can't:
 /// a place in that parse is then one in a longer text (E1, `codes::Places`).
-pub(crate) fn from_first(sql: &str) -> bool {
+pub fn from_first(sql: &str) -> bool {
     static LEADING_FROM: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*from\b").expect("a regex"));
     LEADING_FROM.is_match(sql)
@@ -142,7 +142,7 @@ fn reached(e: &ParserError) -> (u64, u64) {
 /// So a spot is said only in the caller's own text: never in one a text pass rewrote, a language translated or a
 /// script cut into statements (each statement's parse counts from its own start, the whole text's from the script's).
 /// Else `e` as it is. On an error's way out only, so no statement that runs pays for it.
-pub(crate) fn located(sql: &str, e: anyhow::Error) -> anyhow::Error {
+pub fn located(sql: &str, e: anyhow::Error) -> anyhow::Error {
     // (the parser's words without their place: `Expected: …, found: x` of `… at Line: 1, Column: 8`)
     fn unplaced(said: &str) -> Option<&str> {
         match said.rsplit_once(" at Line: ") {
@@ -168,7 +168,7 @@ pub(crate) fn located(sql: &str, e: anyhow::Error) -> anyhow::Error {
 
 /// `sql`'s parse when one of the statement's looks made it (`generic`), and None when none did: nothing is parsed here.
 /// The engine plans a query from it rather than parse the text again (`engine::planned`).
-pub(crate) fn already(sql: &str) -> Option<Parsed> { crate::context::already(sql) }
+pub fn already(sql: &str) -> Option<Parsed> { crate::context::already(sql) }
 
 /// `stmts` kept as `sql`'s parse, for a tree that `sql` is its text of (`text::text_kept`): a look or the engine that then
 /// asks for `sql`'s parse takes them, and the text is not parsed again. It parses back to the same statements (sqlparser's
@@ -188,7 +188,7 @@ pub(crate) fn keep(sql: &str, stmts: Vec<Statement>) {
 
 /// Whether the front's trees are checked against the parse of their text (`keep`, `engine::datafusions_parse`):
 /// `env::front_checked`.
-pub(crate) fn checked() -> bool { crate::env::front_checked() }
+pub fn checked() -> bool { crate::env::front_checked() }
 
 #[cfg(test)]
 mod tests {
@@ -255,7 +255,8 @@ mod tests {
     fn random_queries_print_as_they_mean() {
         let n = std::env::var("PONDRA_RANDOM_TEXTS").unwrap_or_else(|_| "3000".into());
         let seed = std::env::var("PONDRA_RANDOM_SEED").unwrap_or_else(|_| "1".into());
-        let out = std::process::Command::new("python3").args(["tools/random_sql.py", "--texts", &n, "--seed", &seed]).output().expect("python3 runs tools/random_sql.py");
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the checkout").join("tools/random_sql.py");
+        let out = std::process::Command::new("python3").arg(&script).args(["--texts", &n, "--seed", &seed]).output().expect("python3 runs tools/random_sql.py");
         assert!(out.status.success(), "random_sql.py --texts: {}", String::from_utf8_lossy(&out.stderr));
         let texts: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str(l).expect("a text a line, as JSON")).collect();
         assert_eq!(texts.len(), n.parse::<usize>().unwrap());

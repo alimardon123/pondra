@@ -48,7 +48,7 @@ pub fn expression(e: &str) -> Cow<'_, str> {
 
 /// Whether `sql` may hold something generic groups otherwise: a JSON operator, or `IS [NOT] DISTINCT FROM`. A look
 /// before anything is parsed, here and for the front (`front::expand`, which groups every form's and dialect's tree).
-pub(crate) fn wanted(sql: &str) -> bool {
+pub fn wanted(sql: &str) -> bool {
     const OPERATORS: [&str; 6] = ["->", "#>", "@>", "<@", "?", "#-"];
     OPERATORS.iter().any(|op| sql.contains(op)) || distinct_from(sql)
 }
@@ -61,7 +61,7 @@ fn regrouped(mut stmts: Vec<ast::Statement>) -> Option<String> { regroup(&mut st
 /// `regrouped` in place, on a tree whichever dialect read (the front's: generic's, or the fallback's for FROM first), or on a
 /// client's frame as it is inlined (`expander.rs`).
 /// Whether any was. (The walk visits an expression after its operands, so an inner one is regrouped first.)
-pub(crate) fn regroup<V: ast::VisitMut>(stmts: &mut V) -> bool {
+pub fn regroup<V: ast::VisitMut>(stmts: &mut V) -> bool {
     let mut moved = false;
     let _ = crate::walk::visit_expressions_mut(stmts, |e| {
         if is_json_op(e) {
@@ -75,7 +75,7 @@ pub(crate) fn regroup<V: ast::VisitMut>(stmts: &mut V) -> bool {
 }
 
 /// The front's look for `regroup` (`passes.rs`): a text that may hold what generic groups otherwise.
-pub(crate) fn pass() -> crate::passes::Pass {
+pub fn pass() -> crate::passes::Pass {
     use crate::passes::{Pass, Run};
     let marks: Vec<&'static [&'static str]> = vec![&["->"], &["#>"], &["@>"], &["<@"], &["?"], &["#-"]];
     Pass { name: "grouping.regroups", order: 85, words: vec!["distinct"], marks, run: Run::Wants(wanted) }

@@ -54,7 +54,7 @@ pub trait LakeState: Any + Send + Sync + Sized {
 /// A lake's state as the registry lists it.
 pub struct Entry {
     pub name: &'static str,
-    #[cfg_attr(not(test), allow(dead_code))] // (step 12's generated docs list every state with it)
+    #[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))] // (step 12's generated docs list every state with it)
     pub about: &'static str,
     id: TypeId,
     /// Made as its lake opens (`add_at_open`): how.
@@ -97,7 +97,7 @@ impl Registered {
     }
 
     /// Every state, as it was added.
-    #[cfg_attr(not(test), allow(dead_code))] // (step 12's generated docs read it)
+    #[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))] // (step 12's generated docs read it)
     pub fn all(&self) -> &[Entry] {
         &self.0
     }

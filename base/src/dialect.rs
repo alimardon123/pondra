@@ -20,7 +20,7 @@ pub(crate) struct Fallback {
 }
 
 /// `sql` parsed with the fallback dialect and this build's hooks, and the names of the hooks that read part of it.
-pub(crate) fn parse(sql: &str) -> (Result<Vec<Statement>, ParserError>, Vec<&'static str>) {
+pub fn parse(sql: &str) -> (Result<Vec<Statement>, ParserError>, Vec<&'static str>) {
     let d = Fallback { hooks: crate::passes::get().hooks().collect(), used: RefCell::new(vec![]) };
     let mut parsed = Parser::parse_sql(&d, sql);
     let used = d.used.into_inner();
@@ -129,7 +129,7 @@ mod tests {
     /// compared with; on an upgrade, compare `impl Dialect for GenericDialect` with the list, then change the version here.
     #[test]
     fn the_generic_list_is_sqlparsers_own() {
-        let lock = include_str!("../Cargo.lock");
+        let lock = include_str!("../../Cargo.lock");
         let version = lock.split("[[package]]").find_map(|p| p.contains("\nname = \"sqlparser\"\n").then(|| p.lines().find_map(|l| l.strip_prefix("version = "))).flatten());
         assert_eq!(version, Some("\"0.62.0\""), "a sqlparser of another version: compare GenericDialect's methods with `generic!`");
     }

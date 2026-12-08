@@ -303,7 +303,7 @@ impl Ledger {
     /// A ledger whose queries hold `line` at most, inside `whole` with the caches (`line` itself when the setting is the whole
     /// line), alone on a root of its own sizes: a test's. A spiller's grow the caches don't make room for is refused, and
     /// the operator spills.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn new(line: usize, whole: usize) -> Arc<Ledger> { Ledger::on(&Root::new(line, whole), line, whole) }
 
     /// A node's budget on `root`, as `new` takes its sizes: the node's lakes share it, and the root holds it to what the
@@ -318,7 +318,7 @@ impl Ledger {
     }
 
     /// The root this budget is on: the process's memory.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))]
     pub fn root(&self) -> &Arc<Root> { &self.root }
 
     /// A new lake's pool on this line.
