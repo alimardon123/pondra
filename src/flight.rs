@@ -28,14 +28,14 @@ use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
 use arrow_flight::sql::metadata::{SqlInfoData, SqlInfoDataBuilder};
 use arrow_flight::sql::server::{FlightSqlService, PeekableFlightDataStream};
-use arrow_flight::sql::{Any, ActionBeginTransactionRequest, ActionBeginTransactionResult, ActionEndTransactionRequest, CommandGetCatalogs, CommandGetDbSchemas, CommandGetSqlInfo, CommandGetTableTypes, CommandGetTables, CommandStatementIngest, CommandStatementQuery, CommandStatementUpdate, EndTransaction, ProstMessageExt, SqlInfo, SqlSupportedTransaction, TicketStatementQuery};
+use arrow_flight::sql::{Any, ActionBeginTransactionRequest, ActionBeginTransactionResult, ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest, ActionCreatePreparedStatementResult, ActionEndTransactionRequest, CommandGetCatalogs, CommandGetDbSchemas, CommandGetSqlInfo, CommandGetTableTypes, CommandGetTables, CommandPreparedStatementQuery, CommandPreparedStatementUpdate, CommandStatementIngest, CommandStatementQuery, CommandStatementUpdate, DoPutPreparedStatementResult, EndTransaction, ProstMessageExt, SqlInfo, SqlSupportedTransaction, TicketStatementQuery};
 use arrow_flight::{Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use futures::{Stream, StreamExt, TryStreamExt};
 use prost::Message;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use tonic::{Request, Response, Status, Streaming};
@@ -339,9 +339,9 @@ fn first_announced(batches: &[RecordBatch]) -> Schema { crate::answer::arrow_sch
 /// them), which carry their own schema and are sent as their messages are, never decoded; or, past `stream_bytes`
 /// collected (an EXPLAIN's, a script's), in pieces (`query::hand_out`). A statement that isn't a query answers one row
 /// of `rows` 0, as a CALL's answer is.
-async fn query(app: &App, sql: &str, who: crate::statement::Who) -> anyhow::Result<crate::answer::Answer> {
+async fn query(app: &App, sql: &str, params: Given, who: crate::statement::Who) -> anyhow::Result<crate::answer::Answer> {
     reads_only(sql)?;
-    let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
+    let req = crate::statement::Request { sql: sql.to_string(), params, ..Default::default() };
     let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
     let got = crate::auth::reading(statement::run(app, req, how, who, ARROW)).await?; // (nothing it runs moves a sequence: a view's nextval neither)
     let Some(answer) = got else { return Ok(crate::answer::Answer::rows(vec![])) }; // (its answer went to the stream in pieces: `answered` takes those)
@@ -400,12 +400,12 @@ async fn rows_of(got: Option<crate::answer::Answer>) -> anyhow::Result<Vec<Recor
 /// A script, a CALL or a write with RETURNING, as a statement's info: run now, as every door runs a statement, and its
 /// answer held for the ticket to read back once (`kept:`, `pages::hold`). The answer counts in the query memory while it
 /// is held. The info's schema is the answer's.
-async fn kept(app: &App, sql: &str, who: crate::statement::Who, txn: Option<Session>, descriptor: FlightDescriptor) -> Result<Response<FlightInfo>, Status> {
+async fn kept(app: &App, sql: &str, params: Given, who: crate::statement::Who, txn: Option<Session>, descriptor: FlightDescriptor) -> Result<Response<FlightInfo>, Status> {
     let pool = app.lake.rt.memory_pool.clone();
     let (app, sql, w) = (app.clone(), sql.to_string(), Worded::of(&who.scope));
     let lake = app.lake.clone(); // (the answer is kept in this lake: its ticket is read at this lake's doors)
     let batches = worked(w, lake.clone(), txn, Box::pin(async move {
-        let req = crate::statement::Request { sql, ..Default::default() };
+        let req = crate::statement::Request { sql, params, ..Default::default() };
         let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
         rows_of(statement::run(&app, req, how, who, crate::answer::Takes::Rows).await.map_err(w.err())?).await.map_err(w.err())
     }))
@@ -419,7 +419,7 @@ async fn kept(app: &App, sql: &str, who: crate::statement::Who, txn: Option<Sess
 /// The columns a table's `SELECT *` will answer with, for its flight's info: as `statement::describe` finds a query's,
 /// planned, not run.
 async fn plan_schema(app: &App, sql: &str, scope: &crate::auth::Scope) -> anyhow::Result<Schema> {
-    match statement::describe(app, sql, scope).await? {
+    match statement::describe(app, sql, None, scope).await? {
         statement::Described::Rows(schema) => Ok(schema.as_ref().clone()),
         _ => Err(crate::codes::coded("42809", "not a query")), // (a table's or view's `SELECT *` always is)
     }
@@ -442,7 +442,7 @@ async fn answer(app: &App, sql: &str, who: crate::statement::Who) -> anyhow::Res
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(datafusion::arrow::array::Int64Array::from(vec![n]))])?;
         return Ok(rows_answer(schema, vec![batch]));
     }
-    query(app, sql, who).await
+    query(app, sql, Given::new(), who).await
 }
 
 /// A statement's work, boxed where it is made (`worked`).
@@ -552,14 +552,15 @@ fn unlike(piece: &RecordBatch, schema: &Schema) -> Option<String> {
 }
 
 /// A write sent as SQL: a CREATE, INSERT, UPDATE, DELETE or ALTER (or a CALL). Returns the rows written. It runs as every
-/// door runs a statement (`statement::run`): its `$name`s bound from the session (a Flight transaction's `DECLARE $x` is
-/// one: audit 10-31 L9), its macros expanded, audited, checked against the caller's role.
-async fn write(app: &App, who: crate::statement::Who, sql: &str) -> Result<i64, Status> {
+/// door runs a statement (`statement::run`): its `$name`s bound from `params` (a prepared statement's values) and the
+/// session (a Flight transaction's `DECLARE $x` is one: audit 10-31 L9), its macros expanded, audited, checked against
+/// the caller's role.
+async fn write(app: &App, who: crate::statement::Who, sql: &str, params: Given) -> Result<i64, Status> {
     no_sql_transaction(sql)?;
     if !statement::is_write(sql) {
         return Err(refused("22023", "not a write statement"));
     }
-    let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
+    let req = crate::statement::Request { sql: sql.to_string(), params, ..Default::default() };
     let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
     let w = Worded::of(&who.scope);
     // (sent as an update, a write with RETURNING answers how many rows it wrote; a CALL's rows are its own: `run_count`)
@@ -600,6 +601,131 @@ fn unhandle(handle: &[u8]) -> (Option<&[u8]>, &[u8]) {
     match split {
         Some((id, sql)) => (Some(id), sql),
         None => (None, handle),
+    }
+}
+
+/// Values given to a statement by name (`$1`'s is "1"), as `POST /sql`'s `params` are: a prepared statement's are bound
+/// as that request's are, the one way (`statement::run`: typed in its plan where that answers alike, else into its text).
+type Given = std::collections::HashMap<String, serde_json::Value>;
+
+/// A prepared statement (CreatePreparedStatement), as its handle carries it whole: its text, the transaction it was
+/// prepared in, and the values a DoPut bound to it last (`do_put_prepared_statement_query`, which hands back a new handle,
+/// as the protocol allows a server that holds nothing). So none grows the node or outlives its client, and each use is
+/// signed in and checked again as its caller's, as a statement sent alone is (a handle names a transaction only as its
+/// caller's: `in_txn`). `rows`: the values of each row when a DoPut bound more than one (arrow-rs's client binds an
+/// update's rows as its query's, then sends the update alone), which an update runs once each and a query refuses.
+#[derive(Serialize, Deserialize)]
+struct Prepared {
+    sql: String,
+    txn: Option<String>,
+    params: Given,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rows: Vec<Given>,
+}
+
+/// The largest handle Pondra gives (`Prepared::handle`): a FlightInfo carries it twice (its descriptor's and its
+/// ticket's command), and a client reads 4 MB in one message unless told more.
+const HANDLE_MAX: usize = 1 << 20;
+
+/// The most rows of values one prepared update holds (`do_put_prepared_statement_update`): each runs as a statement.
+const ROWS_MAX: usize = 10_000;
+
+impl Prepared {
+    /// A handle read back. One Pondra didn't give is refused by name (26000), as an EXECUTE of no such statement is.
+    fn of(handle: &[u8]) -> Result<Prepared, Status> {
+        serde_json::from_slice(handle).map_err(|_| refused("26000", "no such prepared statement: its handle is the one CreatePreparedStatement gave, or the one its DoPut gave back"))
+    }
+
+    /// A handle read back for a query, which runs once: one with several rows of values bound is refused (an update runs
+    /// once for each).
+    fn query(handle: &[u8]) -> Result<Prepared, Status> {
+        match Prepared::of(handle)? {
+            p if p.rows.is_empty() => Ok(p),
+            _ => Err(refused("0A000", "a prepared query takes one row of values: execute it once for each row")),
+        }
+    }
+
+    /// Its handle: JSON, which `of` reads back. Past `HANDLE_MAX` it is refused (54000), never sent for a client to fail on.
+    fn handle(&self) -> Result<Bytes, Status> {
+        match serde_json::to_vec(self).unwrap_or_default() {
+            handle if handle.len() > HANDLE_MAX => Err(refused("54000", "a prepared statement's values travel in its handle, and these make it over 1 MB, twice in its FlightInfo (a client reads 4 MB in one message unless adbc.flight.sql.client_option.with_max_msg_size says more): bind fewer or smaller values, or load them as a table (ingest)")),
+            handle => Ok(handle.into()),
+        }
+    }
+
+    /// The transaction it runs in, as a call names one (`in_txn`).
+    fn txn(&self) -> Option<&[u8]> { self.txn.as_deref().map(str::as_bytes) }
+}
+
+/// The session of the transaction a prepared statement was made in (`in_txn`), its caller's. One that has ended since is
+/// refused by name: ADBC keeps a statement's handle across a COMMIT, and it must be prepared again in the transaction the
+/// client is in now (25P01, as a transaction that isn't open is).
+fn prepared_in(app: &App, user: &str, txn: Option<&[u8]>) -> Result<Option<Session>, Status> {
+    in_txn(app, user, txn).map_err(|_| refused("25P01", "this statement was prepared in a transaction that has ended: prepare it again"))
+}
+
+/// The rows a DoPut binds to a prepared statement, decoded; a schema with no rows after it is a batch of none, so its
+/// columns are seen (an update sent no rows binds none). A message with no data is passed over: arrow-rs's client sends
+/// its update's command alone, once it has bound its values (`PreparedStatement::execute_update`).
+fn bound(w: Worded, sent: impl Stream<Item = Result<FlightData, Status>> + Send + 'static) -> Out<RecordBatch> {
+    use arrow_flight::decode::{DecodedPayload, FlightDataDecoder};
+    let data = sent.try_filter(|d| futures::future::ready(!d.data_header.is_empty())).map_err(Into::into);
+    let batches = FlightDataDecoder::new(data).try_filter_map(|d| {
+        futures::future::ready(Ok(match d.payload {
+            DecodedPayload::Schema(schema) => Some(RecordBatch::new_empty(schema)),
+            DecodedPayload::RecordBatch(batch) => Some(batch),
+            DecodedPayload::None => None,
+        }))
+    });
+    Box::pin(batches.map_err(move |e| w.stream(e)))
+}
+
+/// The values of each row a DoPut binds (`bound`), read whole, at most `ROWS_MAX`, and whether it sent any columns.
+async fn rows_bound(w: Worded, sent: PeekableFlightDataStream) -> Result<(Vec<Given>, bool), Status> {
+    let (mut sent, mut rows, mut columns) = (bound(w, sent), vec![], false);
+    while let Some(b) = sent.next().await {
+        let b = b?;
+        columns |= b.num_columns() > 0;
+        if rows.len() + b.num_rows() > ROWS_MAX {
+            return Err(refused("54000", format!("a prepared statement takes at most {ROWS_MAX} rows of values at once: send them in parts, or load them as a table (ingest)")));
+        }
+        for at in 0..b.num_rows() {
+            rows.push(statement::arrow_params(&b, at).map_err(w.err())?);
+        }
+    }
+    Ok((rows, columns))
+}
+
+/// A statement's info, sent alone (`CommandStatementQuery`, `params` None) or prepared (`CommandPreparedStatementQuery`,
+/// `params` its values): what its answer will be, found without running it, as it will run (`statement::describe`, in the
+/// session it runs in, its values bound), and `ticket`, which runs a query. A CALL, a write with RETURNING or a script runs
+/// now (`kept`), and so does a write sent as a query (DB-API's `execute`); the ticket each gets reads back what it answered.
+async fn statement_info(app: &App, sql: &str, params: Option<Given>, txn: Option<&[u8]>, ticket: Vec<u8>, req: Request<FlightDescriptor>) -> Result<Response<FlightInfo>, Status> {
+    let role = allowed(app, &req, Role::Read)?;
+    no_sql_transaction(sql)?;
+    let who = crate::statement::Who::signed(caller(&req), role, false); // (planned for its sign-in)
+    let session = match params {
+        Some(_) => prepared_in(app, who.name(), txn)?,
+        None => in_txn(app, who.name(), txn)?,
+    };
+    let w = Worded::of(&who.scope);
+    // (what its answer will be, read in the language of the session it runs in, as its stream is: 11-13 audit L3; the
+    // ticket keeps the text as sent, which `statement::run` reads)
+    let described = statement::in_session(session.clone(), async { statement::describe(app, sql, params.as_ref(), &who.scope).await.map_err(w.err()) }).await?;
+    let params = params.unwrap_or_default();
+    match described {
+        // A CALL (or DO), a write with RETURNING, or a script (several statements can't be planned): run now, as every
+        // door runs one; the ticket reads back what it answered.
+        statement::Described::Runs => kept(app, sql, params, who, session, req.into_inner()).await,
+        statement::Described::Count => {
+            // A write sent as a query (DB-API's `execute`): done now; the ticket reads back the count.
+            let (app, sql) = (app.clone(), sql.to_string());
+            let rows = worked(w, app.lake.clone(), session, Box::pin(async move { write(&app, who, &sql, params).await })).await?;
+            let ticket = TicketStatementQuery { statement_handle: format!("rows:{rows}").into_bytes().into() };
+            info(w, &crate::answer::arrow_schema(&rows_schema()), ticket.as_any().encode_to_vec(), req.into_inner())
+        }
+        // A query: planned here, and run by its ticket.
+        statement::Described::Rows(schema) => info(w, &schema, ticket, req.into_inner()),
     }
 }
 
@@ -830,32 +956,15 @@ impl FlightSqlService for Sql {
     }
 
     async fn get_flight_info_statement(&self, q: CommandStatementQuery, req: Request<FlightDescriptor>) -> Result<Response<FlightInfo>, Status> {
-        let role = allowed(&self.0, &req, Role::Read)?;
-        no_sql_transaction(&q.query)?;
         let txn = q.transaction_id.as_deref(); // (the transaction the statement runs in, if it names one)
-        let who = crate::statement::Who::signed(caller(&req), role, false); // (planned for its sign-in)
-        let session = in_txn(&self.0, who.name(), txn)?;
-        let w = Worded::of(&who.scope);
-        // (what its answer will be, read in the language of the session it runs in, as its stream is: 11-13 audit L3; the
-        // ticket keeps the text as sent, which `statement::run` reads)
-        let described = statement::in_session(session.clone(), async { statement::describe(&self.0, &q.query, &who.scope).await.map_err(w.err()) }).await?;
-        match described {
-            // A CALL (or DO), a write with RETURNING, or a script (several statements can't be planned): run now, as every
-            // door runs one; the ticket reads back what it answered.
-            statement::Described::Runs => kept(&self.0, &q.query, who, session, req.into_inner()).await,
-            statement::Described::Count => {
-                // A write sent as a query (DB-API's `execute`): done now; the ticket reads back the count.
-                let (app, sql) = (self.0.clone(), q.query.clone());
-                let rows = worked(w, app.lake.clone(), session, Box::pin(async move { write(&app, who, &sql).await })).await?;
-                let ticket = TicketStatementQuery { statement_handle: format!("rows:{rows}").into_bytes().into() };
-                info(w, &crate::answer::arrow_schema(&rows_schema()), ticket.as_any().encode_to_vec(), req.into_inner())
-            }
-            // A query: planned here, and run by its ticket.
-            statement::Described::Rows(schema) => {
-                let ticket = TicketStatementQuery { statement_handle: handle(&q.query, txn).into() };
-                info(w, &schema, ticket.as_any().encode_to_vec(), req.into_inner())
-            }
-        }
+        let ticket = TicketStatementQuery { statement_handle: handle(&q.query, txn).into() }; // (a query's: `do_get_statement`)
+        statement_info(&self.0, &q.query, None, txn, ticket.as_any().encode_to_vec(), req).await
+    }
+
+    async fn get_flight_info_prepared_statement(&self, q: CommandPreparedStatementQuery, req: Request<FlightDescriptor>) -> Result<Response<FlightInfo>, Status> {
+        let Prepared { sql, txn, params, .. } = Prepared::query(&q.prepared_statement_handle)?;
+        // (a query's ticket is the command itself, its values in its handle: `do_get_prepared_statement`)
+        statement_info(&self.0, &sql, Some(params), txn.as_deref().map(str::as_bytes), q.as_any().encode_to_vec(), req).await
     }
 
     async fn do_get_statement(&self, t: TicketStatementQuery, req: Request<Ticket>) -> Result<Response<Out<FlightData>>, Status> {
@@ -867,6 +976,15 @@ impl FlightSqlService for Sql {
         let session = in_txn(&self.0, who.name(), txn)?;
         // (boxed: a statement's future is large, and each layer of `answered`'s and `worked`'s would copy it by value)
         answered(w, app.lake.clone(), session, Box::pin(async move { answer(&app, &sql, who).await })).await
+    }
+
+    async fn do_get_prepared_statement(&self, q: CommandPreparedStatementQuery, req: Request<Ticket>) -> Result<Response<Out<FlightData>>, Status> {
+        let role = allowed(&self.0, &req, Role::Read)?;
+        let (prepared, w) = (Prepared::query(&q.prepared_statement_handle)?, worded(&req));
+        let (app, who) = (self.0.clone(), crate::statement::Who::signed(caller(&req), role, false));
+        let session = prepared_in(&app, who.name(), prepared.txn())?;
+        // (run as a statement's ticket is, its values given with it)
+        answered(w, app.lake.clone(), session, Box::pin(async move { query(&app, &prepared.sql, prepared.params, who).await })).await
     }
 
     async fn do_action_begin_transaction(&self, _: ActionBeginTransactionRequest, req: Request<Action>) -> Result<ActionBeginTransactionResult, Status> {
@@ -911,7 +1029,65 @@ impl FlightSqlService for Sql {
         let (app, sql) = (self.0.clone(), cmd.query.clone());
         let who = crate::statement::Who::signed(caller(&req), role, false);
         let session = in_txn(&app, who.name(), cmd.transaction_id.as_deref())?;
-        worked(Worded::of(&who.scope), app.lake.clone(), session, Box::pin(async move { write(&app, who, &sql).await })).await
+        worked(Worded::of(&who.scope), app.lake.clone(), session, Box::pin(async move { write(&app, who, &sql, Given::new()).await })).await
+    }
+
+    async fn do_action_create_prepared_statement(&self, q: ActionCreatePreparedStatementRequest, req: Request<Action>) -> Result<ActionCreatePreparedStatementResult, Status> {
+        // (a statement that takes no values, no `$1`, isn't prepared: refused UNIMPLEMENTED, ADBC sends it as a statement, so
+        // a query without values keeps its one path, with no Close after it and no transaction kept in a handle across a
+        // COMMIT. Refused before the sign-in's check, as `Door` refuses an action it doesn't take)
+        if !statement::takes_values(&q.query) {
+            return Err(refused("0A000", "CreatePreparedStatement: a statement with no $1 isn't prepared; send it as a statement"));
+        }
+        allowed(&self.0, &req, Role::Read)?;
+        // (nothing is planned: its info plans it once its values are bound, as a statement's info does, and ADBC prepares
+        // every statement with values it is sent, so a plan here would be a second for each. Its schemas are left out, as
+        // the protocol allows)
+        let txn = q.transaction_id.map(|id| String::from_utf8_lossy(&id).into_owned());
+        let prepared = Prepared { sql: q.query, txn, params: Given::new(), rows: vec![] };
+        Ok(ActionCreatePreparedStatementResult { prepared_statement_handle: prepared.handle()?, ..Default::default() })
+    }
+
+    async fn do_action_close_prepared_statement(&self, _: ActionClosePreparedStatementRequest, req: Request<Action>) -> Result<(), Status> {
+        allowed(&self.0, &req, Role::Read).map(drop) // (nothing is held for it: its handle is all of it)
+    }
+
+    async fn do_put_prepared_statement_query(&self, q: CommandPreparedStatementQuery, req: Request<PeekableFlightDataStream>) -> Result<DoPutPreparedStatementResult, Status> {
+        allowed(&self.0, &req, Role::Read)?;
+        let (prepared, w) = (Prepared::of(&q.prepared_statement_handle)?, worded(&req));
+        let (mut rows, _) = rows_bound(w, req.into_inner()).await?;
+        // (one row is the values a query runs with; several are an update's, which runs once for each, and a query refuses
+        // them. They go back in a new handle, which the client sends with its next call: nothing is held here)
+        let prepared = match rows.len() {
+            0 | 1 => Prepared { params: rows.pop().unwrap_or_default(), rows, ..prepared },
+            _ => Prepared { params: Given::new(), rows, ..prepared },
+        };
+        Ok(DoPutPreparedStatementResult { prepared_statement_handle: Some(prepared.handle()?) })
+    }
+
+    async fn do_put_prepared_statement_update(&self, q: CommandPreparedStatementUpdate, req: Request<PeekableFlightDataStream>) -> Result<i64, Status> {
+        let role = allowed(&self.0, &req, Role::Write)?;
+        let (prepared, w) = (Prepared::of(&q.prepared_statement_handle)?, worded(&req));
+        let who = crate::statement::Who::signed(caller(&req), role, false);
+        let session = prepared_in(&self.0, who.name(), prepared.txn())?;
+        // (each row sent is one run of the write, as `executemany` asks, and a schema with no rows runs none; with no columns
+        // sent, the rows bound before (arrow-rs's client binds them first), else its one row of values. Read whole here,
+        // before the work, which runs aside from this call. With autocommit on, each row commits as it runs, as autocommit
+        // means; ADBC's DB-API starts with it off, and then the rows are its transaction's)
+        let rows = match rows_bound(w, req.into_inner()).await? {
+            (_, false) if prepared.rows.is_empty() => vec![prepared.params],
+            (_, false) => prepared.rows,
+            (rows, true) => rows,
+        };
+        let (app, sql) = (self.0.clone(), prepared.sql);
+        worked(w, app.lake.clone(), session, Box::pin(async move {
+            let mut written = 0;
+            for params in rows {
+                written += write(&app, who.clone(), &sql, params).await?;
+            }
+            Ok(written)
+        }))
+        .await
     }
 
     async fn do_put_statement_ingest(&self, cmd: CommandStatementIngest, req: Request<PeekableFlightDataStream>) -> Result<i64, Status> {
@@ -1064,9 +1240,11 @@ impl FlightSqlService for Sql {
 }
 
 /// The actions Pondra takes (`ListActions` lists exactly these). Any other is refused by name.
-const ACTIONS: [(&str, &str); 2] = [
+const ACTIONS: [(&str, &str); 4] = [
     ("BeginTransaction", "Begins a transaction: Request Message: ActionBeginTransactionRequest; Response Message: ActionBeginTransactionResult"),
     ("EndTransaction", "Commits or rolls back a transaction: Request Message: ActionEndTransactionRequest; Response Message: N/A"),
+    ("CreatePreparedStatement", "Prepares a statement, its values bound by DoPut: Request Message: ActionCreatePreparedStatementRequest; Response Message: ActionCreatePreparedStatementResult"),
+    ("ClosePreparedStatement", "Closes a prepared statement: Request Message: ActionClosePreparedStatementRequest; Response Message: N/A"),
 ];
 
 /// Plain Flight in front of Flight SQL: JSON tickets and commands are ours, the rest is Flight
@@ -1117,7 +1295,7 @@ impl FlightService for Door {
                 // What its ticket answers (`do_get`, `query`): it reads only, and is described as Flight SQL's statement is,
                 // in the session's language (`statement::describe`: 11-30 audit M5)
                 // (boxed, as each future below: one held inline would grow this call's, which is moved whole as it goes)
-                (Some(sql), _) => match Box::pin(statement::describe(app, sql, &who.scope)).await.map_err(w.err())? {
+                (Some(sql), _) => match Box::pin(statement::describe(app, sql, None, &who.scope)).await.map_err(w.err())? {
                     // (a query reads only unless it moves a sequence; the rest is checked as its ticket is, before it runs)
                     statement::Described::Rows(schema) if !statement::moves_sequence(sql) => schema.as_ref().clone(),
                     described => {
@@ -1126,7 +1304,7 @@ impl FlightService for Door {
                             statement::Described::Rows(schema) => schema.as_ref().clone(),
                             // several statements, a SET, a SHOW: known only by running it, so run now, read only, as Flight
                             // SQL's info runs one (`kept`); its info's ticket reads back that answer, and the JSON ticket isn't run again
-                            _ => return Box::pin(crate::auth::reading(kept(app, sql, crate::statement::Who::signed(who, role, false), None, req.into_inner()))).await,
+                            _ => return Box::pin(crate::auth::reading(kept(app, sql, Given::new(), crate::statement::Who::signed(who, role, false), None, req.into_inner()))).await,
                         }
                     }
                 },
@@ -1166,7 +1344,7 @@ impl FlightService for Door {
                 (Some(sql), _) => {
                     let app = app.clone();
                     let who = crate::statement::Who::signed(signed, role, false);
-                    answered(w, app.lake.clone(), None, Box::pin(async move { query(&app, &sql, who).await })).await
+                    answered(w, app.lake.clone(), None, Box::pin(async move { query(&app, &sql, Given::new(), who).await })).await
                 }
                 (None, Some(table)) => {
                     let name = crate::auth::catalog_name(&table);
@@ -1189,7 +1367,7 @@ impl FlightService for Door {
         // (refused here, before the protocol decodes the body: its own decoding answers a body it can't unpack INVALID_ARGUMENT)
         let action = req.get_ref().r#type.clone();
         if !ACTIONS.iter().any(|(name, _)| *name == action) {
-            return Err(refused("0A000", format!("DoAction {action}: Pondra doesn't take it (its actions: BeginTransaction, EndTransaction)")));
+            return Err(refused("0A000", format!("DoAction {action}: Pondra doesn't take it (its actions: {})", ACTIONS.map(|(name, _)| name).join(", "))));
         }
         let who = caller(&req);
         crate::auth::WHO.scope(who, async move { self.0.do_action(req).await }).await
@@ -1213,6 +1391,36 @@ mod tests {
     use futures::TryStreamExt;
 
     fn dictionary() -> DataType { DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)) }
+
+    /// A prepared statement's handle carries it whole (its text, its transaction, its values), so nothing is held for it:
+    /// read back, it is the statement it was made from. Any other bytes are refused by name (26000), never run as text; a
+    /// handle past 1 MB is never given (54000); and one with several rows of values is an update's, which a query refuses.
+    #[test]
+    fn a_prepared_statements_handle_carries_it_whole_and_any_other_is_refused() {
+        let code = |s: Status| s.metadata().get("x-pondra-sqlstate").and_then(|v| v.to_str().ok()).map(String::from);
+        let made = Prepared { sql: "SELECT $1".into(), txn: Some("fl-1".into()), params: Given::from([("1".to_string(), serde_json::json!(3))]), rows: vec![] };
+        let back = Prepared::query(&made.handle().expect("a handle")).expect("its own handle");
+        assert_eq!((back.sql.as_str(), back.txn(), &back.params, back.rows.len()), ("SELECT $1", Some(&b"fl-1"[..]), &made.params, 0));
+        assert_eq!(Prepared::of(b"SELECT 1").err().map(code), Some(Some("26000".into())), "not a handle");
+        let big = Prepared { params: Given::from([("1".to_string(), serde_json::json!("x".repeat(HANDLE_MAX)))]), ..back };
+        assert_eq!(big.handle().err().map(code), Some(Some("54000".into())));
+        let rows = Prepared { sql: "INSERT INTO t VALUES ($1)".into(), txn: None, params: Given::new(), rows: vec![made.params.clone(), made.params] };
+        let handle = rows.handle().expect("a handle");
+        assert_eq!(Prepared::of(&handle).expect("an update's").rows.len(), 2);
+        assert_eq!(Prepared::query(&handle).err().map(code), Some(Some("0A000".into())), "a query runs one row");
+    }
+
+    /// The values a DoPut binds to a prepared statement are read past a message with no data (arrow-rs's client sends its
+    /// update's command alone, once it has bound its values): only the schema's and the rows' messages are decoded, the
+    /// schema as a batch of no rows, so its columns are seen when no row follows (an update sent none runs none).
+    #[tokio::test]
+    async fn a_prepared_statements_values_are_read_past_a_message_with_no_data() {
+        let row = RecordBatch::try_from_iter([("0", Arc::new(datafusion::arrow::array::Int64Array::from(vec![3])) as ArrayRef)]).expect("a row");
+        let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new().build(futures::stream::iter([Ok(row.clone())])).try_collect().await.expect("encoded");
+        let sent = futures::stream::iter(std::iter::once(FlightData::default()).chain(encoded).map(Ok::<_, Status>));
+        let got: Vec<RecordBatch> = bound(PLAIN, sent).try_collect().await.expect("decoded");
+        assert_eq!(got, vec![RecordBatch::new_empty(row.schema()), row]);
+    }
 
     /// `rows` rows: an integer, and a text of about 40 bytes, so a batch of several pieces of Arrow.
     fn wide(rows: usize) -> RecordBatch {

@@ -8,6 +8,9 @@ use crate::routines::{self};
 /// What a door asks a statement with, and the node handle it asks: re-exported here so a door names the path's own input,
 /// not the modules behind it (step 13-10's gate, `tools/layers.py`).
 pub use crate::routines::{Request, Who};
+/// A row of Arrow values as a request's parameters (`routines::arrow_params`): a Flight SQL prepared statement's.
+#[cfg(feature = "doors")]
+pub use crate::routines::arrow_params;
 use crate::answer::Takes;
 pub use crate::app::App;
 /// The node's lake as a door is handed it (`App::lake`), and each lake attached to it (`Lake::attached`): a door that says
@@ -221,6 +224,12 @@ fn placeholders(sql: &str) -> Option<Vec<String>> {
     all.sort();
     Some(all)
 }
+
+/// Does `sql` take values by position (`$1`, `$2`: a placeholder of its own, outside its strings and comments)? A `$x` is a
+/// session's variable, which the session binds. Flight SQL prepares only a statement that does (CreatePreparedStatement):
+/// any other is sent as a statement, its one path.
+#[cfg(feature = "doors")]
+pub fn takes_values(sql: &str) -> bool { sql.contains('$') && placeholders(sql).is_some_and(|all| all.iter().any(|p| p[1..].starts_with(|c: char| c.is_ascii_digit()))) }
 
 /// One statement sent alone (`single_statement`), run as the script runner would run it but without it, its front
 /// expanded once (`front_of`): a transaction's word as it was sent, from its first word (`routines::one`); in a transaction, a key lookup ahead of the front (`point_in_txn`); a plain read through the plain
@@ -751,13 +760,19 @@ pub enum Described {
 /// prepared statement's Describe may). Phase 1 (the session's language), then for one plain statement the front and its
 /// class (`plain_of`) and its plan, refused as its run would be; nothing runs, and nothing is audited. It is read as a
 /// statement of its own (`context::scope`), as `run` reads one: what the front makes for its plan is kept there, so a
-/// `pondra.diff_steps` call is planned, not counted (11-30 audit M5).
-pub async fn describe(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<Described> {
-    crate::context::scope(describe_in(app, sql, scope)).await
+/// `pondra.diff_steps` call is planned, not counted (11-30 audit M5). `given`: a prepared statement's values for its
+/// `$name`s, bound into its text as the script runner binds them, so a value in a select list or a LIMIT is described as
+/// it runs, and one missing is refused in the words its run says (`routines::unbound`). None: a statement sent alone.
+pub async fn describe(app: &App, sql: &str, given: Option<&HashMap<String, serde_json::Value>>, scope: &crate::rights::Scope) -> Result<Described> {
+    crate::context::scope(describe_in(app, sql, given, scope)).await
 }
 
-async fn describe_in(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<Described> {
+async fn describe_in(app: &App, sql: &str, given: Option<&HashMap<String, serde_json::Value>>, scope: &crate::rights::Scope) -> Result<Described> {
     let read = as_pondra(sql)?;
+    let read = match given {
+        None => read,
+        Some(given) => Cow::Owned(routines::bind(&read, &crate::vars::values(given))?),
+    };
     if routines::runs_procedure(&read) || crate::returning::of(&read).is_some() {
         return Ok(Described::Runs);
     }
@@ -1476,6 +1491,19 @@ pub(crate) fn big(batches: &[RecordBatch]) -> bool {
 mod tests {
     use super::{in_its_language, in_language, spanned};
     use crate::codes::Places::{Lost, Sent, Tree};
+
+    /// A statement takes values by position only with a `$1` of its own (`takes_values`): not one in a string or a comment,
+    /// and not a session's `$x`. Flight SQL prepares only such a statement.
+    #[cfg(feature = "doors")]
+    #[test]
+    fn a_statement_takes_values_only_by_a_numbered_placeholder_of_its_own() {
+        for sql in ["SELECT $1", "SELECT * FROM t WHERE a = $x AND b > $2", "INSERT INTO t VALUES ($1, $2)"] {
+            assert!(super::takes_values(sql), "{sql}");
+        }
+        for sql in ["SELECT 1", "SELECT '$1'", "SELECT 1 -- $1", "SELECT $x"] {
+            assert!(!super::takes_values(sql), "{sql}");
+        }
+    }
 
     /// A request's parameters are bound typed in its plan (`typed_params`) only where that answers as binding them into
     /// the text does: one query, each `$name` it says sent, each placeholder a comparison's operand, each value a literal.
