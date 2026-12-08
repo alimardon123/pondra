@@ -127,6 +127,6 @@ SELECT CAST(ts AS VARCHAR), CAST(iv AS VARCHAR) FROM written ORDER BY ts
 2024-01-02 10:00:00 1 day 02:00:00
 
 query I
-SELECT count(*) FROM written WHERE ts = '2024-01-02 03:04:05+02' AND iv = '5'
+SELECT count(*) FROM written WHERE ts = '2024-01-02 03:04:05+02' AND iv = CAST('5' AS INTERVAL)
 ----
 1

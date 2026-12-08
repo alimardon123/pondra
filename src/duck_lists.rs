@@ -754,7 +754,8 @@ mod tests {
     async fn what_is_built_from_a_number_is_refused_past_1_gb_before_it_is_built() {
         // (1 GB all a call's rows together, as Postgres refuses lpad and repeat past it, 54000: a text pad counts 4 bytes a
         // character; the 2,000 rows of 1 MB each are one call's)
-        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        // (one part, so the 2,000 rows below are one batch, one call: more parts would split them under the line)
+        let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(1), Arc::new(RuntimeEnv::default()));
         for sql in [
             "SELECT lpad('x', 300000000)",
             "SELECT rpad('x', 5000000000000000000, 'ab')",
@@ -767,8 +768,8 @@ mod tests {
             "SELECT cardinality(generate_series(1, 2000000000, 1))",
             "SELECT cardinality(range(TIMESTAMP '2000-01-01', TIMESTAMP '2001-01-01', INTERVAL '100 milliseconds'))",
         ] {
-            let e = match crate::engine::sql(&ctx, sql).await { Ok(df) => df.collect().await.map(|_| ()), Err(e) => Err(e) };
-            let e = anyhow::Error::from(e.expect_err(sql));
+            let e = match crate::engine::sql(&ctx, sql).await { Ok(df) => df.collect().await.map(|_| ()).map_err(anyhow::Error::from), Err(e) => Err(e) };
+            let e = e.expect_err(sql);
             assert_eq!(crate::codes::of(&e), "54000", "{sql}: {e:#}");
             assert!(format!("{e:#}").contains("more than 1 GB"), "{sql}: {e:#}");
         }
