@@ -1541,9 +1541,11 @@ pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: b
     droppable(lake, name, with).await?;
     let kept = keeps(name, meta, purge);
     let deleted = crate::sys::deleted(name);
-    let _held = match kept {
-        true => Some(still(lake, &[name.to_string(), deleted.clone()]).await?),
-        false => None,
+    // (kept or not: a rename or CREATE onto the name in the same commit takes it before the commit)
+    let _held = match (kept, lake.to.get()) {
+        (true, _) => Some(still(lake, &[name.to_string(), deleted.clone()]).await?),
+        (false, Some(crate::log::To::Local(seq))) => Some(seq.hold(&[name.to_string(), deleted.clone()]).await?),
+        (false, _) => None,
     };
     let meta = lake.cat.get::<TableMeta>(&table_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table {name}"))?; // (its rows in files now: the entry as it is)
     let (puts, from, _) = set_aside(lake, name, &meta, kept).await?;
@@ -2388,7 +2390,7 @@ async fn exchange(lake: &Lake, a: &str, b: &str) -> Result<()> {
         match from {
             Some(mut m) => {
                 m.folder = Some(m.folder(from_name).to_string());
-                m.tiered = mark;
+                m.takes_name(mark);
                 puts.push((table_key(to), json(&m)));
             }
             None => gone.push(table_key(to)), // (the other had no changed rows: none is left under this name)

@@ -4178,6 +4178,20 @@ mod tests {
             run(&["CREATE TABLE u (id BIGINT)", "DROP TABLE u", "CREATE TABLE u (id BIGINT)", "INSERT INTO u VALUES (8)", "ALTER TABLE u RENAME TO w",
                 "UNDROP TABLE u", "INSERT INTO u VALUES (9)"]).await;
             assert_eq!(log("u").await, (vec![9], vec![9]), "the undropped table's feed and tail from 0: none of w's rows, logged as u's");
+            // a swap: a and b trade names, each under the other's old name after its rows are in files
+            run(&["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)", "INSERT INTO a VALUES (10)", "INSERT INTO b VALUES (11)",
+                "ALTER TABLE a SWAP WITH b", "INSERT INTO a VALUES (12)", "INSERT INTO b VALUES (13)"]).await;
+            assert_eq!(log("a").await, (vec![12], vec![12]), "none of the old a's rows");
+            assert_eq!(log("b").await, (vec![13], vec![13]), "none of the old b's rows");
+            let b = app.query("SELECT id FROM a ORDER BY id", Some("0"), &node.scope).await.unwrap();
+            assert_eq!(ids(b), [11, 12], "a reads b's rows");
+            // EMIT FINAL: the view's table, made in the same log, begins at its own mark
+            const PER1: &str = "CREATE MATERIALIZED VIEW per1 AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, u, count(*) AS n FROM clicks GROUP BY 1, 2 EMIT FINAL";
+            run(&["CREATE TABLE clicks (u VARCHAR, ts TIMESTAMP)", PER1, "DROP MATERIALIZED VIEW per1"]).await;
+            let end = app.lake.visible();
+            run(&[PER1]).await;
+            let begins = app.lake.cat.meta(&crate::store::table_key("per1")).await.unwrap().unwrap().begins();
+            assert!(end > 0 && begins >= end, "remade per1 begins at {begins}, before {end}");
         })
         .await
     }
