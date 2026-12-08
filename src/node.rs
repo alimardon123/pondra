@@ -562,40 +562,8 @@ pub fn keep(app: &crate::app::App, s: &Start) {
                 }
             }
         });
-        // Tier as soon as new rows commit — other engines see them in the Delta log a moment
-        // later — but at most once every `tier_secs`, and at least every 5 × that (bulk
-        // inserts, compaction, retention). Only a loud commit wakes it (`store::quiet`): the
-        // statements' history commits every second while anyone queries, and the round each
-        // one woke set a pace that held the lake's next write back up to `tier_secs`
-        // (freshness.py: Delta and Iceberg 1 s after the ack instead of 30 ms). So did the
-        // round's own commit, so what it waits past is the version the round left. Each round runs on the queries'
-        // runtime (`Tasks::apart`): its sorts and merges keep cores busy, and the requests this one serves don't wait.
-        if s.tier_secs > 0.0 {
-            let (a, mut hwm, period) = (app.clone(), lake.hwm.subscribe(), Duration::from_secs_f64(s.tier_secs));
-            app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
-                loop {
-                    let (start, before) = (tokio::time::Instant::now(), *hwm.borrow_and_update());
-                    let round = { let a = a.clone(); async move { a.tier_all(0).await } };
-                    let failed = a.lake.node.tasks.apart(round).await.inspect_err(|e| eprintln!("background job failed: {e:#}")).is_err();
-                    // (rows that came while it ran may be loud ones it didn't take: they go at
-                    // the round's pace, as any commit did)
-                    let seen = (*hwm.borrow() == before).then(|| a.lake.cat.version()).flatten();
-                    tokio::time::sleep_until(start + period).await;
-                    // (right away if rows came meanwhile; a round that failed, say on a full
-                    // disk, is tried again then too, not only once more rows come)
-                    if !failed {
-                        let loud = async { while hwm.changed().await.is_ok() && seen.is_some() && a.lake.cat.version() == seen {} };
-                        let _ = tokio::time::timeout(period * 4, loud).await;
-                    }
-                }
-            });
-        }
-        // …and any table as soon as a million rows wait in the log (bounds memory and read cost).
-        let a = app.clone();
-        every(&app.lake.node, if s.tier_secs == 0.0 { Duration::ZERO } else { Duration::from_secs(1) }, move || {
-            let a = a.clone();
-            async move { a.lake.node.tasks.apart({ let a = a.clone(); async move { a.tier_all(1_000_000).await } }).await.map(|_| ()) }
-        });
+        // (the tiering rounds are the job kinds `tiering` and `tiering backlog` (`app::KINDS`: `jobs::Wakes::Round`, the paces
+        // in `jobs::start`'s `Paces`))
         // Persist the catalog's memtable when it is due (`Catalog::checkpoint_due`: every five seconds when something
         // changed, every second under a load), so a restart (or a new leader, reader or `pondra sql`) replays only a few
         // of the catalog's WAL files; and write its snapshot, for a `pondra sql` read to open from, a minute after the
@@ -624,7 +592,8 @@ pub fn keep(app: &crate::app::App, s: &Start) {
         }
     }
     if lives {
-        crate::jobs::start(app, leader && app.log.is_some(), reader, Duration::from_millis(s.task_ms)); // (the node's background jobs: `app::KINDS`, and the extensions')
+        // (the node's background jobs: `app::KINDS`, and the extensions'; the tiering rounds by `round`, as the node tiers by itself)
+        crate::jobs::start(app, leader && app.log.is_some(), reader, crate::jobs::Paces { quiet: Duration::from_millis(s.task_ms), round: (s.tier_secs > 0.0).then(|| Duration::from_secs_f64(s.tier_secs)) });
     }
     if lives {
         app.lake.node.serving.send_replace(true); // (the catalog's compactor and garbage collector start now: C5)
@@ -1782,7 +1751,7 @@ mod tests {
             run("CREATE MATERIALIZED VIEW cust (PRIMARY KEY (id)) AS SELECT c.id, c.name, a.city FROM customers c JOIN addresses a ON a.customer_id = c.id".into()).await;
             run("INSERT INTO addresses VALUES (2, 'rome')".into()).await; // (a row the view doesn't have yet: no runner has run since)
             lake.cat.frozen.store(true, std::sync::atomic::Ordering::Relaxed);
-            crate::jobs::start(&app, true, false, std::time::Duration::from_millis(50));
+            crate::jobs::start(&app, true, false, crate::jobs::Paces { quiet: std::time::Duration::from_millis(50), round: None });
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             assert!(!rows("SELECT id, city FROM cust ORDER BY id".into()).await.contains("rome"), "a backup runs no job");
             lake.cat.frozen.store(false, std::sync::atomic::Ordering::Relaxed);

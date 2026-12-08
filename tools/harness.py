@@ -2211,7 +2211,7 @@ def memory():
     levels off at 120–130 MB by the third, and mimalloc fails the memory check. Its own memory is
     RssAnon less what its bounded caches hold (`pondra_hot_bytes`, `pondra_cache_bytes`). And jemalloc
     keeps its pages off huge pages (`thp:never`, invariant 383), read from its own options at exit.
-    The threads are counted by runtime: its tiering rounds run on the queries' runtime (`Tasks::apart`),
+    The threads are counted by runtime: its tiering rounds run on the queries' runtime (`Tasks::aside`),
     so that one is made here too, though no query runs, and each keeps to the cap."""
     SECS_RUN = 240  # how long the producers run; the node's memory is sampled every 10 s meanwhile
     lake = new_lake()

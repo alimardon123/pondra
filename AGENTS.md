@@ -3655,7 +3655,7 @@ python3 tools/cluster.py failover --s3 --flag ack=replicated   # recovery of ack
 
 **A tiering failure is silent in the correctness tests** — reads stay correct, the log just stops
 draining — so it shows up as a throughput drop in `tools/bench/run.py live` (and as
-`background job failed:` on the leader's stderr), not as a test failure. `harness.py tiering`
+`tiering:` on the leader's stderr (once while it repeats) and `pondra_background_failures_total{job="tiering"}`), not as a test failure. `harness.py tiering`
 checks the log drains and the file count stays bounded; watch the live benchmark for the rest.
 
 **`failover` and `users` are the tests that catch read-consistency bugs.** `failover` fails about
