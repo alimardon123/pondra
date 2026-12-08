@@ -474,8 +474,8 @@ impl ScalarUDFImpl for SparkSchemaOfJson {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{Int32Array, Int32Type, StructArray, TimestampMicrosecondArray};
-    use datafusion::arrow::datatypes::TimestampMicrosecondType;
+    use datafusion::arrow::array::{Int32Array, StructArray, TimestampMicrosecondArray};
+    use datafusion::arrow::datatypes::{Int32Type, TimestampMicrosecondType};
 
     fn opts(pairs: &[(&str, &str)]) -> Options {
         Options::of(&pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>()).unwrap()
