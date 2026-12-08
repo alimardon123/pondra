@@ -68,9 +68,11 @@ impl Options {
     /// `advertise`, its path on the server. Its settings are the process's, with the server's address
     /// (`PONDRA_SERVER_URL`: where its DROP and UNDROP DATABASE go) and without `--idle-exit`'s, since the server stops it
     /// once idle.
-    pub(crate) fn database(dir: &str, advertise: String, folder: &str, start: Start, server: &str, host: crate::node::Host) -> Options {
+    /// `kafka` is the server's Kafka address, as clients are told it (`kafka::advertised`), if it serves Kafka: the node's
+    /// Kafka door takes the connections its server hands it, and binds no port of its own, as its Postgres door doesn't.
+    pub(crate) fn database(dir: &str, advertise: String, folder: &str, start: Start, server: &str, host: crate::node::Host, kafka: Option<String>) -> Options {
         let settings = crate::settings::Values::now().with("PONDRA_SERVER_URL", format!("http://{server}")).without("PONDRA_IDLE_EXIT_SECS");
-        Options { dir: dir.into(), listen: String::new(), advertise: Some(advertise), start, pg: None, kafka: None, kafka_advertise: None, flight: None,
+        Options { dir: dir.into(), listen: String::new(), advertise: Some(advertise), start, pg: None, kafka: None, kafka_advertise: kafka, flight: None,
                   attach: vec![], attach_found: Some(folder.into()), guest: None, settings, move_failed: None, host: Some(host), given: Default::default() }
     }
 }
@@ -165,6 +167,8 @@ pub struct Node {
     router: axum::Router,
     /// The Postgres door its host hands the connections to, for a node a host reaches in its process (`Options::database`).
     pg: Option<Arc<pg::Door>>,
+    /// The Kafka door, likewise: the connections whose sign-in names this node's database (`dbserver.rs`).
+    kafka: Option<Arc<kafka::Door>>,
     /// The key this node's own calls are signed with (`Auth::owner_key`): `ask` sends it as the owner.
     owner: Option<String>,
     /// A guest's App, for `finish`: what it drains and waits for before it stops.
@@ -371,8 +375,7 @@ impl Node {
             here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { pg::serve(a, pg_addr).await.map_err(|e| eprintln!("postgres protocol: {e:#}")) });
         }
         if let Some(kafka_addr) = kafka {
-            let port = kafka_addr.rsplit_once(':').map_or("9092", |(_, p)| p).to_string();
-            let advertise = kafka_advertise.unwrap_or_else(|| format!("{}:{port}", addr.rsplit_once(':').map_or("127.0.0.1", |(h, _)| h)));
+            let advertise = kafka::advertised(&kafka_addr, &addr, kafka_advertise.clone())?; // (the address clients are told: `--kafka-advertise`, else the host of `--addr` with this port; a database's node has no `kafka`)
             let a = app.clone();
             here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { kafka::serve(a, kafka_addr, advertise).await.map_err(|e| eprintln!("kafka protocol: {e:#}")) });
         }
@@ -422,6 +425,11 @@ impl Node {
             false => None,
         };
         let pg_door = routed.then(|| Arc::new(pg::Door::new(app.clone()))); // (its host hands it the connections: `Node::pg`)
+        // (likewise its Kafka door, when its server serves Kafka: `Options::database`; a Kafka door's address is the server's)
+        let kafka_door = match (routed, &kafka_advertise) {
+            (true, Some(a)) => Some(Arc::new(kafka::Door::new(app.clone(), a)?)),
+            _ => None,
+        };
         node::keep(&app, &start);
         let guest_app = (!lives).then(|| app.clone());
         let work = crate::idle::Work::of(&app);
@@ -449,7 +457,7 @@ impl Node {
                 door.drain.door_closed();
             });
         }
-        Ok(Node { held, served, router, pg: pg_door, owner, guest: guest_app, work })
+        Ok(Node { held, served, router, pg: pg_door, kafka: kafka_door, owner, guest: guest_app, work })
     }
 
     /// The node's state (`node_state.rs`): its lifecycle, its drain and its uses.
@@ -483,6 +491,9 @@ impl Node {
 
     /// The Postgres door its host hands connections to, for a node its host reaches in this process (`Options::database`).
     pub(crate) fn pg(&self) -> Option<Arc<pg::Door>> { self.pg.clone() }
+
+    /// The Kafka door its host hands connections to, for a node its host reaches in this process (`Options::database`).
+    pub(crate) fn kafka(&self) -> Option<Arc<kafka::Door>> { self.kafka.clone() }
 
     /// Until the HTTP door stops. An error ends the program, as it did when `serve` ran the door inline. A guest has
     /// no door: nothing ends this, and the program ends with its statement.

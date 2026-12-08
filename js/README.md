@@ -48,6 +48,10 @@ await db.close();
 const kept = connect("lake");                         // a folder or s3://bucket/prefix, kept after close()
 ```
 
+A project folder (its `pondra.toml`, and `objects/`, `migrations/`, `seeds/`, `tests/`) is planned and applied as
+`pondra apply` does: `await db.plan(folder)` gives the steps, and `await db.apply(folder, { test: true })` applies
+them and runs its tests. The folder is read from this machine, so it needs Node, Bun or Deno.
+
 A frame is a query written in JavaScript: each step is a CTE of the SQL the node runs, so the plan
 and the answer are the SQL's. Names are Polars' (`withColumns`, `groupBy`, `isNull`); nothing runs
 until it is awaited, or written with `writeTable`. `await db.view(name, query)` makes a view and resolves

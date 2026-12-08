@@ -327,6 +327,32 @@ sasl.mechanism=PLAIN
 sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="writer" password="<write token>";
 ```
 
+## On a database server
+
+On a folder of lakes, each database is a node of its own, and a client names its database in its
+sign-in. The sign-in's user name is split at its first
+`/`: `sales/ann` signs in as `ann` in `sales`, and a user name with no `/` signs in to the default
+database (`--default`, else `lake`, else the only one). Under SASL/OAUTHBEARER, the SASL extension
+`database=sales` names it, and none means the default. With no sign-in (a server open on 127.0.0.1),
+it is the default. Every connection of a client signs in the same way. A sign-in to a database that
+doesn't exist fails with 58 and says so; a database that is starting again closes the connection.
+The client settings are in [Kafka](/pondra/guides/kafka/#on-a-database-server).
+
+```properties
+# Java, PLAIN: the user name names the database
+sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="sales/ann" password="<ann's password>";
+
+# librdkafka, PLAIN
+sasl.username=sales/ann
+
+# Java, OAUTHBEARER: the extension, in the JAAS options
+sasl.jaas.config=org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required extension_database="sales";
+
+# librdkafka, OAUTHBEARER
+sasl.oauthbearer.method=oidc
+sasl.oauthbearer.extensions=database=sales
+```
+
 ## Other clusters
 
 To read another Kafka cluster's topics as tables, or write a query's rows to one, Pondra is the

@@ -3,8 +3,9 @@
 
 It keeps repositories in memory and answers the git-data, refs and pulls routes a Git folder uses
 (ADR-060; the table is in the shared spec). Blob ids are git's, so they match what Pondra computes.
-Test-only routes, not GitHub's: /_test/push makes a commit "by someone else", /_test/state shows
-what a repository holds, /_test/requests lists every request as it was sent.
+Test-only routes, not GitHub's: /_test/push makes a commit "by someone else", /_test/tag tags a branch's
+commit (an annotated tag, which names a tag object, as `git tag -a` makes), /_test/state shows what a repository
+holds, /_test/requests lists every request as it was sent.
 
   python3 tools/fake_github.py --port 9990 --token secret-token   # serves until killed
   python3 tools/fake_github.py --selftest                        # checks the routes, then exits
@@ -71,7 +72,7 @@ class Store:
     def seed(self, name):
         """The repository, with branch main and one commit holding two files."""
         repo = self.repos[name] = {"default_branch": "main", "blobs": {}, "trees": {},
-                                   "commits": {}, "refs": {}, "pulls": []}
+                                   "commits": {}, "refs": {}, "tags": {}, "tag_objects": {}, "pulls": []}
         files = {"pondra.toml": '[project]\nname = "sales"\n',
                  "objects/sales/orders.sql": "CREATE TABLE sales.orders (id BIGINT, amount DOUBLE);\n"}
         tree = self.put_tree(repo, {p: self.put_blob(repo, t.encode()) for p, t in files.items()})
@@ -126,6 +127,25 @@ def get_repo(st, m, body, query):
 
 def get_ref(st, m, body, query):
     return 200, ref_json(m.group(2), found(st.repo(m.group(1))["refs"], m.group(2)))
+
+
+def get_tag_ref(st, m, body, query):
+    tag = found(st.repo(m.group(1))["tags"], m.group(2))
+    return 200, {"ref": f"refs/tags/{m.group(2)}", "object": {"sha": tag, "type": "tag"}}
+
+
+def get_tag_object(st, m, body, query):
+    commit = found(st.repo(m.group(1))["tag_objects"], m.group(2))
+    return 200, {"sha": m.group(2), "object": {"sha": commit, "type": "commit"}}
+
+
+def test_tag(st, m, body, query):
+    """An annotated tag of a branch's commit."""
+    repo = st.repo(body["repo"])
+    commit = found(repo["refs"], body["branch"])
+    obj = hashlib.sha1(f"tag {body['tag']} {commit} {next(st.counter)}".encode()).hexdigest()
+    repo["tag_objects"][obj], repo["tags"][body["tag"]] = commit, obj
+    return 200, {"tag": body["tag"], "commit": commit}
 
 
 def get_commit(st, m, body, query):
@@ -244,6 +264,8 @@ API = r"/api/v3/repos/([^/]+/[^/]+)"
 ROUTES = [
     ("GET", API, get_repo),
     ("GET", API + r"/git/ref/heads/(.+)", get_ref),
+    ("GET", API + r"/git/ref/tags/(.+)", get_tag_ref),
+    ("GET", API + r"/git/tags/([0-9a-f]+)", get_tag_object),
     ("GET", API + r"/git/commits/([0-9a-f]+)", get_commit),
     ("GET", API + r"/git/trees/([0-9a-f]+)", get_tree),
     ("GET", API + r"/git/blobs/([0-9a-f]+)", get_blob),
@@ -254,6 +276,7 @@ ROUTES = [
     ("PATCH", API + r"/git/refs/heads/(.+)", patch_ref),
     ("POST", API + r"/pulls", post_pull),
     ("POST", "/_test/push", test_push),
+    ("POST", "/_test/tag", test_tag),
     ("GET", "/_test/state", test_state),
     ("GET", "/_test/requests", test_requests),
 ]
