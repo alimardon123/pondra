@@ -94,6 +94,30 @@ SELECT CAST(CAST(TIMESTAMPTZ '2024-03-10 12:00:00+00' AS TIMESTAMP) AS VARCHAR)
 ----
 2024-03-10 08:00:00
 
+# SET reads a zone as Postgres's SET reads it (12-08 audit L8, psql 16): a number is hours east, a name in any case; an
+# offset written out ('+05:00' is POSIX's, west, in Postgres) and a zone no name reads are refused at the SET
+statement ok
+SET TIME ZONE 5
+
+query T
+SELECT CAST(CAST(TIMESTAMPTZ '2024-03-10 12:00:00+00' AS TIMESTAMP) AS VARCHAR)
+----
+2024-03-10 17:00:00
+
+statement ok
+SET TIME ZONE 'america/new_york'
+
+query T
+SELECT CAST(CAST(TIMESTAMPTZ '2024-03-10 12:00:00+00' AS TIMESTAMP) AS VARCHAR)
+----
+2024-03-10 08:00:00
+
+statement error 22023
+SET TIME ZONE '+05:00'
+
+statement error 22023
+SET TIME ZONE 'Mars/Base'
+
 statement ok
 SET TIME ZONE 'UTC'
 
