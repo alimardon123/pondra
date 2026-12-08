@@ -82,8 +82,8 @@ statement error 23514
 INSERT INTO pu VALUES (9, 'bad', 1) ON CONFLICT (k) DO NOTHING
 
 # A SET that DataFusion can't plan over the two rows goes the planned way: an unqualified column both rows have is
-# ambiguous (Postgres: 42702; Pondra's code, as it always gave it: XX000), and now() in a SET (the planned way too) gives its text.
-statement error XX000 Ambiguous
+# ambiguous (42702, as Postgres gives it), and now() in a SET (the planned way too) gives its text.
+statement error 42702 Ambiguous
 INSERT INTO pu (k, v) VALUES (1, 'u') ON CONFLICT (k) DO UPDATE SET n = n + 1
 
 statement count 1
