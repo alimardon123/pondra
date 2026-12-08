@@ -223,6 +223,11 @@ The shim is a thin layer over `pondra.frame`: the same tree, PySpark's names and
     `limit`, `join`, `union`/`unionByName`, `distinct`, `dropDuplicates`, `na.fill/drop`,
     `collect`, `toPandas`, `toArrow`, `show`, `count`, `first`, `take`, `createOrReplaceTempView`,
     `cache` (a no-op: the lake is the cache), `explain`.
+    `observe(Observation(name), *aggs)`: the metrics are a query of their own, over the frame `observe` was
+    called on, and the first action on it (or on a frame made from it) runs that query; `Observation.get` raises
+    until then. The streaming listener's `observe("name", …)` form is refused. `inputFiles()`: the files the
+    rows are read from (the node's `input_file_name()`, sorted); a frame no file feeds (`createDataFrame`,
+    `range`) answers `[]`, and one past an aggregate raises.
   - `write`: `mode`, `saveAsTable`, `insertInto`.
   - `functions`: `col`, `lit`, `expr`, `when/otherwise`, arithmetic, `sum/avg/count/countDistinct/min/max/first/last`,
     `date_trunc/to_date/to_timestamp/year/month`, `concat/lower/upper/substring/regexp_replace`,
@@ -233,9 +238,9 @@ The shim is a thin layer over `pondra.frame`: the same tree, PySpark's names and
   - Spark's integer division, which gives a double;
   - column names that match regardless of case.
 - **What it doesn't cover** raises `NotImplementedError` naming the method and the way around it
-  (usually `spark.sql`), never a silently different answer. RDDs, UDFs in Python on the nodes
-  and Structured Streaming's `readStream` are outside it. Streaming goes through materialized views
-  instead.
+  (usually `spark.sql`), never a silently different answer. RDDs and Structured Streaming's
+  `readStream` are outside it (streaming goes through materialized views instead); Python udfs and
+  udtfs run on the nodes (below).
 - **`createOrReplaceTempView`** keeps the frame in the session (client side), expanded as a CTE
   in later `spark.sql` text, as Spark scopes temp views to the session.
 
@@ -411,3 +416,9 @@ db.call("weekly", date.today(), wait=False).wait()           # started, then wai
   `@F.pandas_udf("double")` (pandas Series in and out, once a batch), and `spark.udf.register(name,
   f, returnType)` (then `spark.sql("SELECT name(…)")`). Each is a lake function, made when first
   used; `spark_check.py`'s four UDF pipelines compare them with PySpark 4.0.1.
+- **PySpark's table functions** (`F.udtf`, `spark.udtf.register`): a class whose `eval` yields rows, as
+  `@F.udtf(returnType="c1: int, c2: int")`; `PlusOne(F.lit(1))` is a DataFrame of its rows, run on the
+  nodes as `CREATE FUNCTION … RETURNS TABLE … LANGUAGE python`. Its arguments are values (literals, or
+  expressions of them), not a table's columns; its columns are `returnType`'s, or a static `analyze`'s.
+  `spark.udtf.register(name, f)` makes it a SQL function (`SELECT * FROM name(…)`): it needs a
+  `returnType`, and its `eval` takes positional parameters (no `*args`, keyword-only or `**kwargs`).

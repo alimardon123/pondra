@@ -9,7 +9,7 @@ A DataFrame is a `pondra.Frame`: one SQL statement, run by the node. Where PySpa
 differs from SQL's, the SQL says PySpark's: ascending sorts put nulls first, `/` divides as
 doubles, columns are named as PySpark names them (`sum(amount)`, `count(1)`). What isn't here
 raises `NotImplementedError` with the way round it (usually `spark.sql`), never a different answer:
-RDDs, Python UDFs on the nodes, and Structured Streaming (a materialized view does that).
+RDDs, and Structured Streaming (a materialized view does that). Python udfs and udtfs run on the nodes.
 """
 import collections.abc
 import copy
@@ -23,6 +23,7 @@ import weakref
 from .. import client as _client
 from ..frame import Frame, _literal, _quote, _cast_sql, _table_name, sql_expr, trailing_order
 from . import errors, types
+from .udtf import AnalyzeArgument
 
 _ids = itertools.count(1)
 _SIMPLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
@@ -768,7 +769,8 @@ class SparkSession:
 
     @property
     def udtf(self):
-        raise NotImplementedError("spark.udtf.register: Python table functions aren't on the node; write a SQL table function, or a udf (F.udf) for each row")
+        """`spark.udtf.register(name, f)`: a Python table function for SQL (`SELECT * FROM name(…)`)."""
+        return _UDTFs(self)
 
     @property
     def read(self):
@@ -791,6 +793,114 @@ class _UDFs:
         u = UserDefinedFunction(u.func, returnType or u.returnType, name=name, pandas=u.pandas)
         u._make(self.spark.con)
         return u
+
+
+class _UDTFs:
+    def __init__(self, spark):
+        self.spark = spark
+
+    def register(self, name, f):
+        """PySpark's `spark.udtf.register`: a table function (a `udtf`, or its class) as the lake's function `name`, for
+        `spark.sql`. It needs its schema, a returnType, since SQL's RETURNS TABLE has one; its `eval` takes positional
+        parameters, by their own names (no `*args`, keyword-only or `**kwargs`). The function, for frames."""
+        u = f if isinstance(f, UserDefinedTableFunction) else UserDefinedTableFunction(f)
+        if u.returnType is None:
+            raise NotImplementedError(f"spark.udtf.register({name!r}, …): a table function registered for SQL needs a returnType: "
+                                      "its columns are the lake function's RETURNS TABLE, and an analyze's depend on each call's arguments")
+        params = list(inspect.signature(u.cls.eval).parameters.values())[1:]  # (without self)
+        if any(p.kind in (p.VAR_POSITIONAL, p.KEYWORD_ONLY, p.VAR_KEYWORD) for p in params):
+            raise NotImplementedError(f"spark.udtf.register({name!r}, …): eval's *args, keyword-only and **kwargs parameters can't be "
+                                      "the SQL function's; give eval its positional parameters, or call the table function from frames")
+        names, types_ = _schema(u.returnType)
+        body = _client._module_of(u.cls) + "\n" + _udtf_entry(u.cls.__name__, [p.name for p in params], {})
+        self.spark.con.create_function(name, body, params={p.name: "ANY" for p in params}, returns={n: _type(t) for n, t in zip(names, types_)},
+                                       entry="udtf_entry")
+        return u
+
+
+class UserDefinedTableFunction:
+    """PySpark's UDTF (`F.udtf`): a class whose `eval` yields the rows of each call. A call (values as arguments) is a
+    DataFrame of those rows, answered by the node as a table function (`CREATE FUNCTION … RETURNS TABLE … LANGUAGE python`),
+    made the first time a call of that shape is made. Its columns are `returnType`'s, or those of its static `analyze`."""
+
+    def __init__(self, cls, returnType=None):
+        if returnType is None and not hasattr(cls, "analyze"):
+            raise TypeError(f"{cls.__name__}: a table function needs a returnType, or a static analyze that answers its schema")
+        self.cls, self.returnType, self.deterministic = cls, returnType, False
+        self.__name__ = cls.__name__
+
+    def asDeterministic(self):
+        """PySpark's flag, kept on the function (the node's table function doesn't use it)."""
+        self.deterministic = True
+        return self
+
+    def __call__(self, *args, **named):
+        import hashlib
+        spark = SparkSession._active
+        con = spark.con if spark else _client.current()
+        if any(isinstance(v, DataFrame) for v in [*args, *named.values()]):
+            raise NotImplementedError(f"{self.__name__}(…) with a DataFrame: a table argument (df.asTable()) isn't here; "
+                                      "a table function's arguments are values")
+        cols = [_as_val(a) for a in args]
+        kws = {k: _as_val(v) for k, v in named.items()}
+        planned = {id(c): _udtf_value(c, con) for c in [*cols, *kws.values()]}  # (each planned as a value, its frame and Spark type)
+        # the eval's parameters: a named argument that names a positional one goes in its place, the rest go to eval as keywords
+        sig = inspect.signature(self.cls.eval)
+        params = list(sig.parameters.values())[1:]  # (without self)
+        positional = [p.name for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        pos = list(cols)
+        for k in sorted((k for k in kws if k in positional), key=positional.index):
+            i = positional.index(k)
+            if i < len(pos):
+                raise TypeError(f"{self.__name__}() got multiple values for argument '{k}'")
+            if i > len(pos):
+                raise TypeError(f"{self.__name__}() is missing the argument '{positional[len(pos)]}'")
+            pos.append(kws[k])
+        extra = {k: v for k, v in kws.items() if k not in positional}  # (the keywords eval takes)
+        sig.bind(None, *pos, **extra)  # (Python's own check of the call's shape: a missing or unknown argument is its TypeError)
+        if self.returnType is None:  # (the columns are analyze's, given the call's arguments as the analyze sees them)
+            def arg(c):
+                frame, dtype = planned[id(c)]
+                return AnalyzeArgument(dataType=dtype, value=frame.rows()[0]["v"], isTable=False, isConstantExpression=True)
+            schema = self.cls.analyze(*[arg(c) for c in cols], **{k: arg(c) for k, c in kws.items()}).schema
+        else:
+            schema = self.returnType
+        names, types_ = _schema(schema)
+        keys = list(extra)
+        body = _client._module_of(self.cls) + "\n" + _udtf_entry(self.cls.__name__, [f"p{i + 1}" for i in range(len(pos))],
+                                                        {k: f"k{i + 1}" for i, k in enumerate(keys)})
+        name = "udtf_" + hashlib.sha1(f"{body}{list(zip(names, types_))!r}".encode()).hexdigest()[:10]  # (the class, the call's shape and its columns)
+        made = con.__dict__.setdefault("_udtfs", set())  # (made once per connection and shape)
+        if name not in made:
+            con.create_function(name, body, params={f"p{i + 1}": "ANY" for i in range(len(pos))} | {f"k{i + 1}": "ANY" for i in range(len(keys))},
+                                returns={n: _type(t) for n, t in zip(names, types_)}, entry="udtf_entry")
+            made.add(name)
+        argsql = ", ".join([c.sql for c in pos] + [kws[k].sql for k in keys])
+        frame = con.sql(f"SELECT * FROM {name}({argsql})")
+        return DataFrame(spark or SparkSession(con), frame)
+
+
+def _udtf_value(c, con):
+    """A table function's argument, planned as a value: `SELECT <its SQL>` on the connection, its frame and its Spark
+    type. A column (of a table) doesn't plan without its table, so it is refused: the arguments are values."""
+    try:
+        frame = con.sql(f"SELECT {c.sql} AS v")
+        return frame, _spark_type(frame.schema.field(0).type)
+    except Exception as e:  # (the planner's words say which part isn't a value)
+        raise NotImplementedError(f"a table function's arguments are values (literals, or expressions of them), and {c._name} isn't one "
+                                  f"({e}): a table's column in a call (Spark's lateral call, or TABLE(…)) isn't here; write the query in SQL") from e
+
+
+def _udtf_entry(cls_name, positional, keywords):
+    """The node's entry generator of a table function: a new instance's `eval` on the call's arguments (`positional`, then
+    `keywords`, a dict of keyword to parameter), then the rows of its `terminate`, if it has one."""
+    args = ", ".join(positional + [f"{k}={v}" for k, v in keywords.items()])
+    params = ", ".join(positional + list(keywords.values()))
+    return (f"def udtf_entry({params}):\n"
+            f"    obj = {cls_name}()\n"
+            f"    yield from obj.eval({args})\n"
+            f"    if hasattr(obj, 'terminate'):\n"
+            f"        yield from (obj.terminate() or ())\n")
 
 
 class UserDefinedFunction:
@@ -1228,11 +1338,22 @@ _METHODS = frozenset(
 
 
 class Observation:
-    """PySpark's Observation: the metrics an action gathers (`df.observe`). Not here: compute the
-    aggregates as a query of their own (`df.agg(…)`)."""
+    """PySpark's Observation: the metrics of `df.observe(observation, *exprs)`. They are a query of their own, over the
+    DataFrame `observe` was called on, and the first action on that DataFrame (or one made from it) runs it."""
 
     def __init__(self, name=None):
-        raise NotImplementedError("Observation: metrics gathered during an action; compute them with a separate df.agg(...)")
+        if name is not None and (not isinstance(name, str) or not name.strip()):
+            raise ValueError("Observation: name should be a non-empty string")
+        self._name = name if name is not None else f"observation_{next(_ids)}"
+        self._observed = False  # (a DataFrame took it: an Observation is observed once)
+        self._metrics = None  # (the metrics, once an action has gathered them)
+
+    @property
+    def get(self):
+        """The metrics, by the aggregates' column names (`count`, `max(age)`): after an action on the observed DataFrame."""
+        if self._metrics is None:
+            raise RuntimeError(f"Observation {self._name!r} has no metrics yet: run an action on the observed DataFrame first")
+        return dict(self._metrics)
 
 
 class DataFrame:
@@ -1244,6 +1365,8 @@ class DataFrame:
         self._join = join  # (just joined: FROM clause, WHERE, SELECT — the aliases still in scope)
         self._lineage = {self._alias, *lineage}  # (the DataFrames joined into this one: `orders.o_orderkey` still means its column)
         self._names_shown = None  # (two columns of one name, as PySpark keeps them: the names they show, where the node's differ)
+        self._qualified = {}  # (a join's select: each column it kept by its table's name, `df_as1.name`, and the name it has now)
+        self._observing = ()  # (the observations this DataFrame's rows owe: (Observation, its aggregates, the DataFrame it observes))
 
     def __repr__(self):
         return f"DataFrame[{self._f.sql}]"
@@ -1281,13 +1404,18 @@ class DataFrame:
     def _new(self, frame):
         """The next DataFrame over `frame`; a name `alias()` gave it goes on with it, and the names of the DataFrames
         this one came from (`people.deptId` after `people.filter(…)`) still mean their columns in a join."""
-        return DataFrame(self.spark, frame, alias=self._alias if self._named else None, lineage=self._lineage)
+        return self._carry(DataFrame(self.spark, frame, alias=self._alias if self._named else None, lineage=self._lineage))
+
+    def _carry(self, out):
+        """`out`, with the observations this DataFrame still owes: every step passes them on, to the action that gathers them."""
+        out._observing = self._observing
+        return out
 
     def _step(self, select, where="", tail="", order=None, gone=False):
         """The next step (`_stepped`); a step that keeps every column (`*`: a filter, a sort, a limit) keeps the names they show."""
         out = self._stepped(select, where, tail, order, gone)
-        if self._names_shown and select.strip() == "*":
-            out._names_shown = self._names_shown
+        if select.strip() == "*":
+            out._names_shown, out._qualified = self._names_shown, self._qualified
         return out
 
     def _stepped(self, select, where="", tail="", order=None, gone=False):
@@ -1298,9 +1426,13 @@ class DataFrame:
         if self._join and not select.startswith(("*", "DISTINCT")):
             src, conds, _ = self._join
             w = " AND ".join([*conds, *([where] if where else [])])
-            by = f" ORDER BY {', '.join(o for o, _ in order)}" if order else ""
-            return self._new(self._f._with(f"SELECT {select} FROM {src}" + (f" WHERE {w}" if w else "") + by + tail, self._f._ctes, order=order))
-        select, where = _strip(select, self._alias), _strip(where, self._alias)
+            sort = order or (self._f._order if gone and not tail else None)  # (the join's own sort, by a column the step leaves out)
+            query = f"SELECT {select} FROM {src}" + (f" WHERE {w}" if w else "") + (f" ORDER BY {', '.join(o for o, _ in sort)}" if sort else "")
+            out = self._new(self._f._with(query + tail, self._f._ctes, order=order))
+            if sort and not order:
+                out._cut = (query, None, 0)  # (as `_sorted_by_gone` keeps it: a LIMIT after it goes on this sorted query)
+            return out
+        select, where = self._own(select), self._own(where)
         rel, (select, where) = self._correlated(select, where)
         build = lambda r: f"SELECT {select} FROM {r}" + (f" AS {rel}" if rel else "") + (f" WHERE {where}" if where else "")
         kept = self._sorted_by_gone(build) if gone and not tail else None
@@ -1337,6 +1469,16 @@ class DataFrame:
         out._cut = (query, limit, offset)
         return out
 
+    def _own(self, sql):
+        """A step's text over this frame's own columns: the frame's alias goes (`_strip`), and a column a join's select kept
+        answers to its table's name (`df_as1.name`, as PySpark resolves it) by the name it has now."""
+        sql = _strip(sql, self._alias)
+        if not self._qualified or not sql:
+            return sql
+        refs = "|".join(re.escape(r) for r in sorted(self._qualified, key=len, reverse=True))
+        return re.sub(rf"""('(?:[^']|'')*')|(?<![\w."])({refs})(?![\w"])""",
+                      lambda m: m.group(0) if m.group(1) is not None else _quote(self._qualified[m.group(2).lower()]), sql, flags=re.I)
+
     def _names(self):
         """The frame's column names, or none when the frame doesn't plan: its error comes when it runs, as it did before."""
         try:
@@ -1353,7 +1495,7 @@ class DataFrame:
 
     def _group_sql(self, c):
         """A grouping column as GROUP BY names it (a join keeps its alias)."""
-        return c.sql if self._join else _strip(c.sql, self._alias)
+        return c.sql if self._join else self._own(c.sql)
 
     def _sort_after(self, outs):
         """The sort a step keeps. `outs` are the step's columns (`*`: every column as it is). A sorted
@@ -1367,15 +1509,17 @@ class DataFrame:
         kept = []
         for sql, name in order:
             own = [c for c in explicit if c._name.lower() == name.lower()]
-            if own and _is_column(own[0].sql, name):
+            if own and _is_column(self._own(own[0].sql), name):
                 kept.append((sql, name))
+            elif own and sql.lower().startswith(own[0].sql.lower() + " "):  # (the sorted column itself, as a join names it: `a.name`)
+                kept.append((_name_sql(name) + sql[len(own[0].sql):], name))
             elif own:
                 raise NotImplementedError(f"orderBy({name}), then a step that replaces {name}: sort after the replacement. "
                                           "PySpark sorts by the old values, which this step no longer has")
             elif any(c.sql == "*" for c in outs):
                 kept.append((sql, name))
             else:
-                moved = [c for c in explicit if _is_column(c.sql, name)]
+                moved = [c for c in explicit if _is_column(self._own(c.sql), name)]
                 if not moved:
                     return None
                 new_sql = _rekey(sql, name, moved[0]._name)
@@ -1448,10 +1592,15 @@ class DataFrame:
         generated = lambda c: [f.name for f in self._step(c.sql)._f.schema]
         want = _names_of(cs, self._names(), generated)
         order = self._sort_after(cs)
+        two = bool(want) and len(set(want)) < len(want)
+        if two and self._join and len(want) == len(cs):  # (just joined: the later of two names is named apart here, `name_1`)
+            cs = _apart(cs, want)
         out = self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))
-        if want and len(set(want)) < len(want):  # (two of one name, as PySpark keeps them: the node names the later `a_1`, shown as `a`)
-            try:  # (after a join, a later step names them by their tables, `l.name`, which the step's columns no longer have: refused)
-                got = [] if self._join else out._f.columns
+        if self._join:  # (a later step may still name a kept column by its table, `df_as1.name`, as PySpark resolves it)
+            out._qualified = {c.sql.lower(): c._name for c in cs if _QUALIFIED.fullmatch(c.sql)}
+        if two:  # (two of one name, as PySpark keeps them: the node names the later `a_1`, shown as `a`)
+            try:
+                got = out._f.columns
             except Exception:  # (a list the node can't name apart: refused by name below)
                 got = []
             if len(got) != len(want) or any(g != w and not re.fullmatch(re.escape(w) + r"_\d+", g) for g, w in zip(got, want)):
@@ -1471,8 +1620,8 @@ class DataFrame:
         for n in cols:
             two = [c for c in self.columns if c.lower() == n.lower()]
             if len(two) > 1:  # (PySpark sets both, under one name: the node keeps one column of a name)
-                raise NotImplementedError(f"withColumn({n!r}) over the columns {', '.join(two)}, which only case tells apart: PySpark sets "
-                                          "both, and the node keeps one column of a name; rename one of them first")
+                raise NotImplementedError(f"withColumn({n!r}) over the {len(two)} columns named {', '.join(two)}: PySpark sets "
+                                          "each, and the node keeps one column of a name; rename one of them first")
         made = [(have.get(n.lower(), n), v) for n, v in zip(cols, self._bound([_as_val(c) for c in cols.values()]))]  # (the column's name, its value)
         replace = [f"{v.sql} AS {_quote(n)}" for n, v in made if n.lower() in have]
         new = [f"{v.sql} AS {_quote(n)}" for n, v in made if n.lower() not in have]
@@ -1529,11 +1678,13 @@ class DataFrame:
         if self._join:
             src, conds, sel = self._join
             conds = [*conds, c.sql]
-            return DataFrame(self.spark, self._f._with(f"SELECT {sel} FROM {src} WHERE {' AND '.join(conds)}", self._f._ctes), join=(src, conds, sel))
-        cond = _strip(c.sql, self._alias)
+            return self._carry(DataFrame(self.spark, self._f._with(f"SELECT {sel} FROM {src} WHERE {' AND '.join(conds)}", self._f._ctes), join=(src, conds, sel)))
+        cond = self._own(c.sql)
         rel, (cond,) = self._correlated(cond)
         frame = self._f._step(lambda r: f"SELECT * FROM {r} AS {rel} WHERE {cond}", self._f._kept()) if rel else self._f.filter(cond)
-        return self._new(_carrying(frame, cond))
+        out = self._new(_carrying(frame, cond))
+        out._names_shown, out._qualified = self._names_shown, self._qualified  # (every column kept, as it was named)
+        return out
 
     where = filter
 
@@ -1577,7 +1728,11 @@ class DataFrame:
             if _SIMPLE.match(name) and name.lower() not in have:
                 raise NotImplementedError(f"orderBy({name}): no column {name} here, a select before this dropped it. "
                                           "Sort before the select, or keep the column in it")
-        return self._step("*", order=[(_strip(o, self._alias), n) for o, n in order])
+        if self._join:  # (just joined: the sort is the join's own, and the next step may still name `a.x`, as after a filter)
+            src, conds, sel = self._join
+            query = f"SELECT {sel} FROM {src}" + (f" WHERE {' AND '.join(conds)}" if conds else "") + f" ORDER BY {', '.join(o for o, _ in order)}"
+            return DataFrame(self.spark, self._f._with(query, self._f._ctes, order=order), join=self._join, lineage=self._lineage)
+        return self._step("*", order=[(self._own(o), n) for o, n in order])
 
     sort = orderBy
 
@@ -1871,7 +2026,7 @@ class DataFrame:
 
     # joins
     def alias(self, name):
-        return DataFrame(self.spark, self._f, alias=name, lineage=self._lineage)
+        return self._carry(DataFrame(self.spark, self._f, alias=name, lineage=self._lineage))
 
     def join(self, other, on=None, how="inner"):
         """PySpark's join: by column names (the keys once, first), or by a condition (every column of both)."""
@@ -1906,7 +2061,9 @@ class DataFrame:
         # (joined by a condition, the next step may still name `a.x`; joined by names, the keys are
         # one column each: the next step reads the join's answer)
         pending = (src, [], sel) if on is None or isinstance(on, Column) or (isinstance(on, list) and on and isinstance(on[0], Column)) else None
-        return DataFrame(self.spark, frame, join=pending, lineage=self._lineage | other._lineage)
+        out = DataFrame(self.spark, frame, join=pending, lineage=self._lineage | other._lineage)
+        out._observing = self._observing + other._observing  # (the observations of both sides: each gathers from its own frame)
+        return out
 
     def crossJoin(self, other):
         return self.join(other, how="cross")
@@ -1954,8 +2111,32 @@ class DataFrame:
     def agg(self, *exprs):
         return GroupedData(self, []).agg(*exprs)
 
+    def observe(self, observation, *exprs):
+        """PySpark's observe: the same rows, and `observation` gets the metrics `exprs` aggregate, when an action runs on
+        this DataFrame or one made from it. The metrics are a query of their own, over this DataFrame."""
+        if isinstance(observation, str):
+            raise NotImplementedError("observe(name, ...): the streaming listener's form is not here; use observe(Observation(...), ...)")
+        if not isinstance(observation, Observation):
+            raise TypeError("observe: the first argument is an Observation")
+        if not exprs or not all(isinstance(e, Column) for e in exprs):
+            raise ValueError("observe: exprs should be one or more aggregate Columns")
+        if observation._observed:
+            raise ValueError(f"Observation {observation._name!r} was already used with a DataFrame: an Observation is observed once")
+        observation._observed = True
+        out = self._new(self._f)
+        out._observing, out._names_shown = (*self._observing, (observation, exprs, self)), self._names_shown
+        return out
+
     # results
+    def _gather(self):
+        """The metrics of each observation this DataFrame owes, gathered once: a query of its own over the frame `observe` was called on."""
+        for observation, exprs, source in self._observing:
+            if observation._metrics is None:
+                row = source.agg(*exprs).collect()[0]
+                observation._metrics = dict(zip(row.__fields__, row))
+
     def toArrow(self):
+        self._gather()
         return self._shown().collect()
 
     def _shown(self):
@@ -1978,7 +2159,10 @@ class DataFrame:
         return frame._step(lambda r: f"SELECT {cols} FROM {r} WHERE spark_zoned(TRUE, {z})", frame._kept())
 
     def toPandas(self):
-        return self.toArrow().to_pandas()
+        t = self.toArrow().to_pandas()
+        if self._names_shown:  # (two columns of one name, as PySpark's pandas frame keeps them; show() prints these)
+            t.columns = list(self._names_shown)
+        return t
 
     def collect(self):
         t = self.toArrow()
@@ -2018,6 +2202,21 @@ class DataFrame:
 
     def explain(self, extended=False):
         print(self._settled().explain())
+
+    def inputFiles(self):
+        """The files this DataFrame's rows are read from, sorted: the node's `input_file_name()` over the rows. A frame no file
+        feeds (createDataFrame, range) has none: []. Where the node can't say which file a row came from (after an aggregate),
+        this refuses, as the node does; a frame read from files does not get a quiet wrong list."""
+        frame = self._settled()
+        try:
+            names = frame._step(lambda r: f"SELECT DISTINCT input_file_name() AS _file FROM {r}").to_arrow().column("_file").to_pylist()
+        except _client.PondraError as e:
+            if "source dependent" not in str(e):
+                raise
+            if "file_type=" in frame.explain():  # (the plan reads files: the node refuses the step after them)
+                raise NotImplementedError("inputFiles() is answered only for a DataFrame whose rows come straight from files") from None
+            return []  # (no file in the plan: createDataFrame, range)
+        return sorted(n for n in names if n is not None)
 
     def _settled(self):
         """The frame, a join made a step of its own (so its answer has every column)."""
@@ -2125,6 +2324,22 @@ def _strip(sql, alias=None):
         return ""  # a bare qualifier (the alias or _d<n>) and its dot
 
     return re.sub(rf"""('(?:[^']|'')*')|"((?:[^"]|"")*)"(\.)?|\b(?:{names})\.""", cut, sql)
+
+
+_QUALIFIED = re.compile(r'(?:\w+|"(?:[^"]|"")+")\.(?:\w+|"(?:[^"]|"")+")')  # (a table's column: `df_as1.name`, `_d3."a b"`)
+
+
+def _apart(cs, want):
+    """`cs`, the later of two columns of one name each named the next free `name_1`, `name_2`…, as the node names them."""
+    taken, seen, out = {n.lower() for n in want}, set(), []
+    for c, n in zip(cs, want):
+        if n.lower() in seen:
+            n = next(f for f in (f"{n}_{k}" for k in itertools.count(1)) if f.lower() not in taken)
+            taken.add(n.lower())
+            c = Column(c.sql, n)
+        seen.add(n.lower())
+        out.append(c)
+    return out
 
 
 def _names_of(cs, columns, generated=None):
@@ -2411,6 +2626,7 @@ class _Writer:
         return self
 
     def saveAsTable(self, name):
+        self.df._gather()
         f, con = _written(self.df._f), self.df.spark.con
         if self.parts:
             raise ValueError("saveAsTable with partitionBy: make the table with partition_by (CREATE TABLE … WITH (partition_by = '…'))")
@@ -2425,6 +2641,7 @@ class _Writer:
         return self.df._f.write_table(name, "overwrite" if self.how == "overwrite" else "create")  # (a new table: the frame's own types)
 
     def insertInto(self, name, overwrite=False):
+        self.df._gather()
         f = _written(self.df._f)
         if not overwrite:
             return f.write_table(name, "append")
@@ -2441,6 +2658,7 @@ class _Writer:
             f"WHEN NOT MATCHED THEN INSERT VALUES ({', '.join('_s.' + c for c in cols)}) WHEN NOT MATCHED BY SOURCE THEN DELETE", f._params, f._sent)
 
     def save(self, path=None, format=None, mode=None, partitionBy=None, **options):
+        self.df._gather()
         if format:
             self.format(format)
         if mode:
@@ -2469,7 +2687,8 @@ class _Writer:
         opts = [f"FORMAT {self.fmt}"] + [f"PARTITION_BY ({cols})"] * bool(self.parts) + [f"{k.upper()} {_literal(v)}" for k, v in given.items()]
         f = self.df._f
         try:
-            return self.df.spark.con._run(f"COPY ({f.sql}) TO {_literal(folder)} ({', '.join(opts)})", f._params, f._sent)
+            self.df.spark.con._run(f"COPY ({f.sql}) TO {_literal(folder)} ({', '.join(opts)})", f._params, f._sent)
+            return None  # (PySpark's writer answers nothing)
         except RuntimeError as e:
             if self.how == "ignore" and "holds files already" in str(e):
                 return None
