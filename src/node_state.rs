@@ -230,13 +230,13 @@ impl NodeState {
 
 /// How a node calls its lake's other nodes (`cluster::http`): the key they call each other with when no admin token is set
 /// (`users::node_key`, known once its lake is open: `dial::set_node_key`), and the client made with its token (`token`),
-/// made again when the token changes.
+/// made again when the token or the certificate shown changes (`cluster::held`).
 #[cfg(feature = "lake")]
 #[derive(Default)]
 pub struct Calls {
     pub(crate) key: std::sync::RwLock<Option<String>>,
     #[cfg(feature = "doors")]
-    pub(crate) client: Mutex<Option<(Option<String>, reqwest::Client)>>,
+    pub(crate) client: Mutex<Option<(Option<String>, u64, reqwest::Client)>>,
 }
 
 /// This process's own token for calls between nodes: `PONDRA_TOKEN` (a `pondra sql` writer's), else `PONDRA_ADMIN_TOKEN` (a

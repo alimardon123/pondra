@@ -11,6 +11,12 @@
 //! - **Mutual TLS between nodes**: with `PONDRA_TLS_CA`, a node shows its certificate when it calls
 //!   another, and a request signed with the nodes' key is taken only over a connection whose
 //!   certificate that authority signed (`server::guard`). Clients may show one too; none is asked.
+//! - **A renewed certificate is shown without a restart**: every door shows the certificate through one source
+//!   (`Shown`), which `set` replaces (the seam for a certificate Pondra fetches and renews itself, G1) and, where nodes
+//!   trust an authority (`PONDRA_TLS_CA`, which signs the renewed one too), `look` reads again from its files when
+//!   they change (certbot's renewal, a Kubernetes Secret mounted again), looking at most once a second, on a handshake. A node's calls to another show the new one
+//!   from then (`changes`: the clients kept are made again). Without an authority each node trusts the certificate it
+//!   shows, so a new one there takes a restart of every node.
 //! - **Behind your own proxy** (`PONDRA_TRUSTED_PROXIES`): a request from one of its addresses is
 //!   counted by the client it names in `X-Forwarded-For` (`Peer::client`), so one client's failed
 //!   sign-ins don't lock a user out for everyone behind it.
@@ -23,15 +29,113 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::rustls::{self, pki_types::pem::PemObject, pki_types::CertificateDer, pki_types::PrivateKeyDer, ServerConfig};
 
-/// The doors' TLS settings, read once (`init`).
+/// The doors' TLS settings, read once (`init`); the certificate they show can change (`Shown`).
 struct Tls {
     http: tokio_rustls::TlsAcceptor,
     flight: tokio_rustls::TlsAcceptor,
     other: tokio_rustls::TlsAcceptor, // (Kafka, Postgres)
-    pem: Vec<u8>,                     // the certificate, to trust when calling another node
     ca: Option<Vec<u8>>,              // PONDRA_TLS_CA
-    key: Vec<u8>,
     optional: bool,
+    shown: Arc<Shown>,
+}
+
+/// The certificate and key every door shows, which can change while the node runs (`set`, `look`): each handshake
+/// takes the one shown then, and a node's calls to another show it too (`client`). The files it is read from again
+/// when they change (none without an authority: `load`), their stamp when last read, and when they were looked at.
+#[derive(Debug)]
+struct Shown {
+    now: std::sync::RwLock<Now>,
+    files: Option<(String, String)>,
+    read: std::sync::Mutex<(Option<Stamp>, crate::clock::Instant)>,
+}
+
+/// Each certificate file's last change (since the Unix epoch) and length (a renewal within the clock's second still changes
+/// one).
+type Stamp = [(std::time::Duration, u64); 2];
+
+/// How often the files are looked at, at most (on a handshake, or a call out: `changes`).
+const LOOK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The certificate shown now: made for the doors, its PEM files for the calls out, and how many times it changed (a
+/// node's kept client is made again when it does: `cluster::held`).
+#[derive(Debug)]
+struct Now {
+    certified: Arc<rustls::sign::CertifiedKey>,
+    pem: Vec<u8>,
+    key: Vec<u8>,
+    changes: u64,
+}
+
+impl rustls::server::ResolvesServerCert for Shown {
+    fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.look();
+        Some(self.now.read().unwrap().certified.clone())
+    }
+}
+
+impl Shown {
+    /// The certificate files' stamp, when both can be read.
+    fn stamps(&self) -> Option<Stamp> {
+        let (cert, key) = self.files.as_ref()?;
+        let changed = |m: &std::fs::Metadata| m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
+        let at = |p: &str| std::fs::metadata(p).ok().map(|m| (changed(&m), m.len()));
+        Some([at(cert)?, at(key)?])
+    }
+
+    /// Reads the files again when they changed, at most once a `LOOK`, saying in the log what it found.
+    fn look(&self) {
+        if self.files.is_none() || self.read.lock().unwrap().1.elapsed() < LOOK {
+            return;
+        }
+        match self.reread() {
+            Ok(true) => eprintln!("TLS: the certificate changed: shown from the next connection"),
+            Ok(false) => {}
+            Err(e) => eprintln!("TLS: the certificate's files changed, but aren't a certificate and its key yet, so the one before is still shown: {e:#}"),
+        }
+    }
+
+    /// Reads the files again if either changed since they were last read, and shows what they hold from the next
+    /// handshake. Ok(true) when it changed. A pair that doesn't make a certificate and its key (a renewal half
+    /// written, a key that isn't the certificate's) is refused once, the one shown stays, and the files' next change
+    /// is read again (a renewal's second file, written after the first).
+    fn reread(&self) -> Result<bool> {
+        let stamps = self.stamps();
+        let mut read = self.read.lock().unwrap();
+        let before = std::mem::replace(&mut *read, (stamps, crate::clock::now())).0;
+        drop(read);
+        let (Some((cert, key)), Some(_)) = (&self.files, stamps) else { return Ok(false) };
+        if before == stamps {
+            return Ok(false);
+        }
+        let read = |p: &str| std::fs::read(p).with_context(|| format!("reading {p}"));
+        self.show(read(cert)?, read(key)?, cert, key)?;
+        Ok(true)
+    }
+
+    /// Shows `pem` and `key_pem` from the next handshake and call, when the key is the certificate's.
+    fn show(&self, pem: Vec<u8>, key_pem: Vec<u8>, cert: &str, key: &str) -> Result<()> {
+        let certified = Arc::new(certified(&pem, &key_pem, cert, key)?);
+        let mut now = self.now.write().unwrap();
+        *now = Now { certified, pem, key: key_pem, changes: now.changes + 1 };
+        Ok(())
+    }
+}
+
+/// A certificate chain and its private key, as PEM, made one for the doors to show; refused when the key isn't the
+/// certificate's. `cert` and `key` name them in what it says.
+fn certified(pem: &[u8], key_pem: &[u8], cert: &str, key: &str) -> Result<rustls::sign::CertifiedKey> {
+    let certs = CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>().with_context(|| format!("{cert}: not a PEM certificate"))?;
+    anyhow::ensure!(!certs.is_empty(), "{cert} holds no certificate");
+    let private = PrivateKeyDer::from_pem_slice(key_pem).with_context(|| format!("{key}: not a PEM private key"))?;
+    rustls::sign::CertifiedKey::from_der(certs, private, &rustls::crypto::aws_lc_rs::default_provider()).with_context(|| format!("{key} is not {cert}'s key"))
+}
+
+/// Shows `cert_pem` and `key_pem` at every door from the next handshake (G1: a certificate fetched and renewed while
+/// the node runs). Refused, and the one shown kept, when the key isn't the certificate's or TLS is off.
+#[allow(dead_code)] // (the seam: `pondra server init`'s renewals call it)
+pub fn set(cert_pem: &[u8], key_pem: &[u8]) -> Result<()> {
+    let t = tls().context("this node takes no TLS: start it with --tls-cert and --tls-key")?;
+    t.shown.show(cert_pem.to_vec(), key_pem.to_vec(), "the certificate", "the key")
 }
 
 static TLS: OnceLock<Option<Tls>> = OnceLock::new();
@@ -52,6 +156,14 @@ pub fn init() -> Result<()> {
 /// Does this node take TLS?
 pub fn on() -> bool { tls().is_some() }
 
+/// How many times the certificate shown changed since start (`set`, `look`): a client made before shows the one before.
+pub fn changes() -> u64 {
+    tls().map_or(0, |t| {
+        t.shown.look(); // (a renewal is taken up by the calls out too, though no one called this node since)
+        t.shown.now.read().unwrap().changes
+    })
+}
+
 /// `http://` or `https://`, for a call to another node.
 pub fn url(rest: &str) -> String { format!("{}://{rest}", if on() { "https" } else { "http" }) }
 
@@ -62,8 +174,13 @@ fn load() -> Result<Option<Tls>> {
     };
     let read = |p: &str| std::fs::read(p).with_context(|| format!("reading {p}"));
     let (pem, key_pem, ca) = (read(&cert)?, read(&key)?, crate::env::get("PONDRA_TLS_CA").map(|p| read(&p)).transpose()?);
-    let certs = CertificateDer::pem_slice_iter(&pem).collect::<Result<Vec<_>, _>>().with_context(|| format!("{cert}: not a PEM certificate"))?;
-    anyhow::ensure!(!certs.is_empty(), "{cert} holds no certificate");
+    let now = Now { certified: Arc::new(certified(&pem, &key_pem, &cert, &key)?), pem, key: key_pem, changes: 0 };
+    // (the files are read again when they change only where nodes trust an authority, which signs the renewed certificate
+    // too: without one, each node trusts the certificate it shows, and a node that took a new one first would be refused by
+    // the others until they did)
+    let shown = Shown { now: std::sync::RwLock::new(now), files: ca.is_some().then_some((cert, key)), read: std::sync::Mutex::new((None, crate::clock::now())) };
+    *shown.read.lock().unwrap() = (shown.stamps(), crate::clock::now()); // (as read now: `look` looks for a change from here)
+    let shown = Arc::new(shown);
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = |alpn: &[&[u8]]| -> Result<tokio_rustls::TlsAcceptor> {
         let builder = ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?;
@@ -77,22 +194,22 @@ fn load() -> Result<Option<Tls>> {
             }
             None => builder.with_no_client_auth(),
         };
-        let key = PrivateKeyDer::from_pem_slice(&key_pem).with_context(|| format!("{key}: not a PEM private key"))?;
-        let mut c = builder.with_single_cert(certs.clone(), key)?;
+        let mut c = builder.with_cert_resolver(shown.clone());
         c.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
         Ok(tokio_rustls::TlsAcceptor::from(Arc::new(c)))
     };
     let optional = crate::env::get("PONDRA_TLS").is_some_and(|v| v == "optional");
-    let tls = Tls { http: config(&[b"h2", b"http/1.1"])?, flight: config(&[b"h2"])?, other: config(&[])?, pem: pem.clone(), ca, key: key_pem, optional };
+    let tls = Tls { http: config(&[b"h2", b"http/1.1"])?, flight: config(&[b"h2"])?, other: config(&[])?, ca, optional, shown };
     Ok(Some(tls))
 }
 
-/// The client nodes call each other with, trusting the lake's certificate and showing it (mTLS).
+/// The client nodes call each other with, trusting the lake's certificate and showing the one shown now (mTLS).
 pub fn client(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     let Some(t) = tls() else { return b };
-    let roots = reqwest::Certificate::from_pem_bundle(t.ca.as_deref().unwrap_or(&t.pem)).unwrap_or_default();
+    let now = t.shown.now.read().unwrap();
+    let roots = reqwest::Certificate::from_pem_bundle(t.ca.as_deref().unwrap_or(&now.pem)).unwrap_or_default();
     let b = roots.into_iter().fold(b, |b, c| b.add_root_certificate(c));
-    match (&t.ca, reqwest::Identity::from_pem(&[t.pem.as_slice(), b"\n", t.key.as_slice()].concat())) {
+    match (&t.ca, reqwest::Identity::from_pem(&[now.pem.as_slice(), b"\n", now.key.as_slice()].concat())) {
         (Some(_), Ok(me)) => b.identity(me),
         _ => b,
     }
@@ -248,6 +365,80 @@ fn password_ok(secure: bool, local: bool, tls_set_up: bool) -> bool { secure || 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Two certificates for 127.0.0.1 and their keys, made for these tests alone (openssl, P-256, 100 years, CA:FALSE:
+    // rustls refuses an authority's certificate shown as a server's own): they guard nothing.
+    const A_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBvDCCAWKgAwIBAgIUUYKA8poYlFJRPwgN67YDNeVH5IIwCgYIKoZIzj0EAwIw\nGDEWMBQGA1UEAwwNcG9uZHJhIHRlc3QgYTAgFw0yNjEyMDcyMDU1MTNaGA8yMTI2\nMTExMzIwNTUxM1owGDEWMBQGA1UEAwwNcG9uZHJhIHRlc3QgYTBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABGz+NZW7FTseOKquqPlc1p3lFi99gHLs6HrHITSswT/T\nCTd8ree3CtpYNGXgpb3fmwFYQt2m1w92vKxOzXlzxxKjgYcwgYQwHQYDVR0OBBYE\nFPMedjUJjCtphJ4cq4MMnUEH6XXdMB8GA1UdIwQYMBaAFPMedjUJjCtphJ4cq4MM\nnUEH6XXdMA8GA1UdEQQIMAaHBH8AAAEwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8E\nBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwCgYIKoZIzj0EAwIDSAAwRQIhAJVC\nuriiXbpNhFkeQ7n25rz7JyhYt8+a6PgC7rIHoLf8AiBmLwkoIUXXI1jJfyS1a28k\nL0D6LKQqBLY+9s5wEoV4/g==\n-----END CERTIFICATE-----";
+    const A_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQ9COmKPSsr/SSp7/\nFlepjkjfkznB9fqqmQZzr0Ih5ryhRANCAARs/jWVuxU7Hjiqrqj5XNad5RYvfYBy\n7Oh6xyE0rME/0wk3fK3ntwraWDRl4KW935sBWELdptcPdrysTs15c8cS\n-----END PRIVATE KEY-----";
+    const B_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBvTCCAWKgAwIBAgIUfk/CMcBXhgZqFEpr+mmyrmrNrFswCgYIKoZIzj0EAwIw\nGDEWMBQGA1UEAwwNcG9uZHJhIHRlc3QgYjAgFw0yNjEyMDcyMDU1MTNaGA8yMTI2\nMTExMzIwNTUxM1owGDEWMBQGA1UEAwwNcG9uZHJhIHRlc3QgYjBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABBV/ZhIWBcIPtpCMN+KM9qDPBNJDbvoHTiFJy67oyN3x\n05OfV1Av8sz0dbCisjzLjwaIXL9wtnGQvhg2EpGM/L2jgYcwgYQwHQYDVR0OBBYE\nFAn8xaO+8ePunMoeJ+AXbuOuGkiiMB8GA1UdIwQYMBaAFAn8xaO+8ePunMoeJ+AX\nbuOuGkiiMA8GA1UdEQQIMAaHBH8AAAEwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8E\nBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwCgYIKoZIzj0EAwIDSQAwRgIhAN7I\n3xZepqIySkDr8K09MNdWKHU0bQgUj3FtkqKFULbcAiEA28svooATn7o+tmwY8R3c\nIKAuXgRe0DWPjKqYl2oeNSE=\n-----END CERTIFICATE-----";
+    const B_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgONL7qmlzpnqm8c4s\nF0b+SfMUJkq5YISYIbvNcwJyiEOhRANCAAQVf2YSFgXCD7aQjDfijPagzwTSQ276\nB04hScuu6Mjd8dOTn1dQL/LM9HWworI8y48GiFy/cLZxkL4YNhKRjPy9\n-----END PRIVATE KEY-----";
+
+    /// A renewed certificate is shown from the next handshake, through the acceptor the door already has (G1). Its
+    /// files rewritten, a look (`Shown::reread`) shows the new one, and a client that trusts only the new one connects;
+    /// files that haven't changed are not read again. A key that isn't the certificate's is refused, and the one shown
+    /// stays. `set` would show any pair the same way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_renewed_certificate_is_shown_without_a_restart() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-tls-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        let mut at = std::time::SystemTime::now();
+        let write = |c: &str, k: &str, when: std::time::SystemTime| -> Result<()> {
+            for (p, text) in [(&cert, c), (&key, k)] {
+                std::fs::write(p, text)?;
+                std::fs::File::options().write(true).open(p)?.set_modified(when)?; // (a change a look sees, however fine the clock)
+            }
+            Ok(())
+        };
+        write(A_PEM, A_KEY, at)?;
+        let files = (cert.to_string_lossy().into_owned(), key.to_string_lossy().into_owned());
+        let now = Now { certified: Arc::new(certified(A_PEM.as_bytes(), A_KEY.as_bytes(), "a", "a")?), pem: A_PEM.into(), key: A_KEY.into(), changes: 0 };
+        let shown = Arc::new(Shown { now: std::sync::RwLock::new(now), files: Some(files), read: std::sync::Mutex::new((None, crate::clock::now())) });
+        let calls = || { let now = shown.now.read().unwrap(); (now.pem.clone(), now.changes) }; // (what a node's calls out show)
+        *shown.read.lock().unwrap() = (shown.stamps(), crate::clock::now());
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server = ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?.with_no_client_auth().with_cert_resolver(shown.clone());
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move { let _ = acceptor.accept(tcp).await; });
+            }
+        });
+        // (does a client that trusts `pem` alone finish a handshake with the door?)
+        let trusts = |pem: &'static str| {
+            let provider = provider.clone();
+            async move {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add(CertificateDer::from_pem_slice(pem.as_bytes()).expect("a certificate")).expect("a root");
+                let config = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().expect("versions").with_root_certificates(roots).with_no_client_auth();
+                let tcp = TcpStream::connect(addr).await.expect("the door");
+                let name = rustls::pki_types::ServerName::try_from("127.0.0.1").expect("a name").to_owned();
+                tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, tcp).await.is_ok()
+            }
+        };
+        assert!(trusts(A_PEM).await && !trusts(B_PEM).await, "the certificate it started with is shown");
+        assert!(!shown.reread()?, "files that haven't changed aren't read again");
+
+        at += std::time::Duration::from_secs(2);
+        write(B_PEM, B_KEY, at)?;
+        assert!(shown.reread()?, "the renewed files are read");
+        assert!(trusts(B_PEM).await && !trusts(A_PEM).await, "and the renewed certificate is shown from the next handshake");
+        assert_eq!(calls(), (B_PEM.as_bytes().to_vec(), 1), "and by the node's calls out, made again");
+
+        at += std::time::Duration::from_secs(2);
+        write(A_PEM, B_KEY, at)?;
+        let refused = shown.reread().expect_err("a key that isn't the certificate's");
+        assert!(format!("{refused:#}").contains("is not"), "said: {refused:#}");
+        assert!(trusts(B_PEM).await, "the one shown stays");
+        assert_eq!(calls(), (B_PEM.as_bytes().to_vec(), 1), "for the calls out too");
+        assert!(!shown.reread()?, "and the refused pair isn't read again until it changes");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
 
     #[test]
     fn a_password_crosses_only_tls_this_machine_or_with_no_tls_set_up() {

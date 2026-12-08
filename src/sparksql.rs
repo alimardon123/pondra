@@ -1640,7 +1640,7 @@ mod tests {
         assert!(q("SELECT nvl(x, 1) FROM t").contains("coalesce(x, 1)"), "{}", q("SELECT nvl(x, 1) FROM t"));
         assert!(q("SELECT CAST(s AS STRING) AS t FROM t2").contains("CAST(spark_cast_text(s) AS STRING) AS t"), "{}", q("SELECT CAST(s AS STRING) AS t FROM t2"));
         // (TRY_ kept; a cast of a column with no alias is named the column, as Spark names it)
-        assert_eq!(q("SELECT TRY_CAST(b AS STRING), CAST(t2.s AS STRING) FROM t2"), "SELECT TRY_CAST(spark_cast_text(b) AS STRING) AS b, CAST(spark_cast_text(t2.s) AS STRING) AS s FROM t2");
+        assert_eq!(q("SELECT TRY_CAST(b AS STRING), CAST(t2.s AS STRING) FROM t2"), r#"SELECT TRY_CAST(spark_cast_text(b) AS STRING) AS "b", CAST(spark_cast_text(t2.s) AS STRING) AS "s" FROM t2"#);
         let typed = q("SELECT typeof(1) AS a, try_add(2147483647, 1) AS b FROM t");
         assert!(typed.contains("spark_typeof(CAST(1 AS INT)) AS a") && typed.contains("CAST(2147483647 AS INT)"), "{typed}");
         let zip = q("SELECT arrays_zip(a, b) FROM t");

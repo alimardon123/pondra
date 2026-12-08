@@ -2453,10 +2453,13 @@ pub(crate) fn filtered_there(table: &str) -> anyhow::Error {
 /// SQL's write whose rows a leader writes as the node does (another database's table, `there`, by its name here; or a change
 /// of this one's sent through the bucket, `by_inbox`): refused when a grant here filters the rows it asks for, since no filter
 /// is checked there. The privileges the statement asks; and SELECT's too for a change that leader carries out (`reads`: an
-/// UPDATE, DELETE or MERGE whose rows it reads there, every row, `change::for_leader`).
+/// UPDATE, DELETE or MERGE whose rows it reads there, every row, `change::for_leader`). An agent's INSERT into its own
+/// branch's table whose rows are worked out here (not `reads`) is checked here instead (`own_insert`), as this database's is.
 fn unfiltered_there(stmt: &Stmt, name: &str, there: bool, reads: bool, scope: &crate::rights::Scope) -> Result<()> {
-    let read = (reads && matches!(stmt, Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_))).then_some(crate::rights::Privilege::Select);
-    let mut asked = crate::rights::asks(stmt).1.into_iter().filter_map(|a| a.privilege()).chain(read);
+    use crate::rights::Privilege::{Insert, Select};
+    let read = (reads && matches!(stmt, Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_))).then_some(Select);
+    let here = !reads && there && scope.own(name).is_some(); // (its branch's: `own_insert` checks INSERT's filter)
+    let mut asked = crate::rights::asks(stmt).1.into_iter().filter_map(|a| a.privilege()).chain(read).filter(|p| !(here && *p == Insert));
     if !asked.any(|p| if there { scope.rows_named(&p, name) } else { scope.rows(&p, name) }.is_some()) {
         return Ok(());
     }
@@ -2464,6 +2467,14 @@ fn unfiltered_there(stmt: &Stmt, name: &str, there: bool, reads: bool, scope: &c
         true => filtered_there(name),
         false => crate::codes::coded("0A000", format!("{name}'s rows are changed by the lake's leader, which this node reaches through the bucket only, and a filter on them in a grant isn't checked there: change them on a node that reaches the leader")),
     })
+}
+
+/// An agent's INSERT into its own branch's table (`named`, by its name here: `b.t`) under a filter on the rows it may insert:
+/// the table's name in this database, whose grants on it are its grants there (`Scope::own`), so its rows are worked out here
+/// and each is checked (`held`), as this database's INSERT under one is (`run_listed`'s `held`). None for any other write.
+fn own_insert(stmt: &Stmt, named: Option<&str>, scope: &crate::rights::Scope) -> Option<String> {
+    let own = scope.own(named?).filter(|_| matches!(stmt, Stmt::Insert(..)))?;
+    scope.rows(&crate::rights::Privilege::Insert, &own).is_some().then_some(own)
 }
 
 /// A row door's batch into another database's table (an agent's branch: step 6 piece 6d-2), through that database's
@@ -3500,7 +3511,8 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
     }
     let stored = target.cat.meta(&table_key(table)).await?; // (as parsed once a version: `rules` is the memo)
     let meta = stored.as_ref().map(|m| m.logical_ref());
-    let log = meta.as_ref().is_some_and(|m| through_log(m, stmt));
+    let held_here = own_insert(stmt, named, scope); // (never written as files, kept as a file's row groups, or spread unread)
+    let log = meta.as_ref().is_some_and(|m| through_log(m, stmt)) || held_here.is_some();
     match (meta, stmt) {
         (Some(m), _) if log => {
             let sql = rows_sql(&m, stmt)?;
@@ -3508,6 +3520,9 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
             // (an INSERT's keys are looked at below, after `sent`, as before: `Load`)
             let how = if matches!(stmt, Stmt::Insert(..)) { crate::rules::How::Load } else { crate::rules::How::Change };
             let rows = rows_of(query, target, &rules, table, &sql, None, files, how, scope).await?; // (a DEFAULT's sequence is the attached lake's)
+            if let Some(own) = &held_here {
+                held(query, own, rows.rows(), scope).await?;
+            }
             if let Some(s) = stored.as_ref().filter(|s| matches!(stmt, Stmt::Insert(..)) && s.key_checked()) {
                 if sent(target, job).await? {
                     return Ok(None); // (a retry: `deliver` answers it as a duplicate)
