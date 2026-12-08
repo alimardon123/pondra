@@ -44,15 +44,24 @@ use tonic::{Request, Response, Status, Streaming};
 type Out<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
 pub async fn serve(app: App, addr: String) -> anyhow::Result<()> {
-    // (a message up to 1 GiB, as HTTP takes a batch, but only from a caller `Gate` has signed in)
-    let service = FlightServiceServer::new(Door(Sql(app.clone()))).max_decoding_message_size(1 << 30).max_encoding_message_size(1 << 30);
     let doors = crate::tls::Doors::bind(&addr, crate::tls::Door::Flight, &app.lake.node.tasks, crate::auth::Door).await?; // (TLS too: `tls.rs`)
     // (it closes with the HTTP door, gracefully: the answers being written go out whole, and the node's stop waits for its
     // connections to close, `Drain::serving`, as an answer's last messages may still be in one when its stream has ended)
     let (_serving, closing) = (app.lake.node.drain.serving(), app.lake.node.drain.closing());
-    tonic::transport::Server::builder().add_service(Gate { app, inner: service }).serve_with_incoming_shutdown(doors.stream(), closing).await?;
+    tonic::transport::Server::builder().add_service(door(app)).serve_with_incoming_shutdown(doors.stream(), closing).await?;
     Ok(())
 }
+
+/// The node's Flight service, its calls signed in by it (`Gate`): what its own port serves, and what a database server's
+/// port hands the calls naming this database to (`Options::database`, `dbserver::Flights`).
+pub(crate) fn door(app: App) -> Gate {
+    // (a message up to 1 GiB, as HTTP takes a batch, but only from a caller `Gate` has signed in)
+    let inner = FlightServiceServer::new(Door(Sql(app.clone()))).max_decoding_message_size(1 << 30).max_encoding_message_size(1 << 30);
+    Gate { app, inner }
+}
+
+/// The service's name, which a host's own Flight service answers under (`dbserver::Flights`).
+pub(crate) const NAME: &str = <FlightServiceServer<Door> as tonic::server::NamedService>::NAME;
 
 /// The calls a caller not signed in may make: the handshake that signs it in, and the list of actions.
 const UNSIGNED: [&str; 2] = ["/Handshake", "/ListActions"];
@@ -62,13 +71,13 @@ const UNSIGNED: [&str; 2] = ["/Handshake", "/ListActions"];
 /// were. A caller not signed in is refused at once, but for `UNSIGNED`, whose body may be 64 KB at
 /// most (as HTTP's `/login`); the principal rides with the call to `caller`.
 #[derive(Clone)]
-struct Gate {
+pub(crate) struct Gate {
     app: App,
     inner: FlightServiceServer<Door>,
 }
 
 impl tonic::server::NamedService for Gate {
-    const NAME: &'static str = <FlightServiceServer<Door> as tonic::server::NamedService>::NAME;
+    const NAME: &'static str = NAME;
 }
 
 impl tower::Service<http::Request<tonic::body::Body>> for Gate {
@@ -232,7 +241,7 @@ fn coded_stream<T: Send + 'static>(answer: Result<Response<Out<T>>, Status>) -> 
 
 /// A refusal with its SQLSTATE, as a gRPC status (`Worded::status`). Its words are Pondra's own, never an error's, so they
 /// are told alike to every caller (`PLAIN`).
-fn refused(code: &'static str, message: impl Into<String>) -> Status { PLAIN.status(crate::codes::coded(code, message)) }
+pub(crate) fn refused(code: &'static str, message: impl Into<String>) -> Status { PLAIN.status(crate::codes::coded(code, message)) }
 
 /// The caller's role (who it is: `Gate` signs it in); refused below `need`.
 fn allowed<T>(_: &App, req: &Request<T>, need: Role) -> Result<Role, Status> {
