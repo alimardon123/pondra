@@ -1,9 +1,7 @@
 //! The rules of change (step 11, G1; redesign.md's step-11 row): how each kind of plan node takes a change of its input,
 //! and which aggregates add up, in the registry (`ChangeRules`), so an extension's node or aggregate brings its own; and a
 //! view's way from a walk of its plan (`way`): kept from each change (row by row, or adding up), by key, or run whole,
-//! and why, in the words `pondra.flows.reason` says. G1a: only its tests ask `way`, which hold it to what `views::made`
-//! picks; G1b makes `made` ask it.
-#![cfg_attr(not(test), allow(dead_code))] // (G1a: `way` is its tests' until `views::made` asks it, G1b)
+//! and why, in the words `pondra.flows.reason` says. `views::made` asks `way`; its tests hold it to what made picks.
 use crate::registry::{Registry, Section};
 use crate::store::TableMeta; // (G1a-1b)
 use crate::views::View; // (G1a-1b)
@@ -91,7 +89,7 @@ impl ChangeRules {
     /// Aggregate `name`'s entry, if it adds up.
     pub fn aggregate(&self, name: &str) -> Option<&'static AggregateRule> { self.aggregates.iter().copied().find(|a| a.name == name) }
 
-    /// The first of an aggregate node's aggregates that needs every row of its group, as `rerun::needs` says it
+    /// The first of an aggregate node's aggregates that needs every row of its group, in a node's `why` words
     /// ("median() needs every row of a group"): one with DISTINCT or an ORDER BY, or with no entry here.
     pub fn needs_every_row(&self, a: &Aggregate) -> Option<String> {
         a.aggr_expr.iter().find_map(|e| match e.clone().unalias_nested().data {
@@ -109,7 +107,7 @@ pub fn register(r: &mut Registry) {
     AGGREGATES.iter().for_each(|a| rules.add_aggregate(a));
 }
 
-/// The core's node rules: every kind `kind` names. `words` are how `rerun::across` names a node that looks across its
+/// The core's node rules: every kind `kind` names. `words` are how `across` names a node that looks across its
 /// source's rows.
 static NODES: &[NodeRule] = &[
     NodeRule { kind: "scan", rule: Rule::OnChange, words: "FROM", extension: "engine" },
@@ -158,8 +156,8 @@ static AGGREGATES: &[AggregateRule] = &[
     AggregateRule { name: crate::fvar::VAR_PARTS, extension: "engine" },
 ];
 
-/// Each node of `plan`, top down, subqueries included (`apply_with_subqueries`, as `rerun::needs` and `rerun::across`
-/// walk), with its rule; `of` is the view's source, which `Node::reads` marks.
+/// Each node of `plan`, top down, subqueries included (`apply_with_subqueries`, as `across` walks), with its rule; `of`
+/// is the view's source, which `Node::reads` marks.
 fn walk(plan: &LogicalPlan, of: &TableReference) -> Vec<Node> {
     let rules = crate::registry::get().section::<ChangeRules>();
     let mut nodes = vec![];
@@ -197,8 +195,8 @@ fn ruled(n: &LogicalPlan, rules: &ChangeRules, of: &TableReference) -> Node {
     Node { rule: if why.is_some() { Rule::ByKey } else { rule }, why, words, reads: reads(n, of), kind }
 }
 
-/// What makes a view look across rows of its source `of` that each write's rows alone can't answer (`rerun::across`,
-/// which asks this): reading it twice, or below the view's own GROUP BY if it has one, the first node that reads it and
+/// What makes a view look across rows of its source `of` that each write's rows alone can't answer (`chosen` asks
+/// this): reading it twice, or below the view's own GROUP BY if it has one, the first node that reads it and
 /// whose rule isn't row by row or the join's ("a window function over o looks across its rows").
 pub fn across(plan: &LogicalPlan, of: &TableReference) -> Option<String> {
     let mut scans = 0;
@@ -212,7 +210,7 @@ pub fn across(plan: &LogicalPlan, of: &TableReference) -> Option<String> {
     walk(own_group_by(plan).unwrap_or(plan), of).into_iter().find(|n| n.reads && !matches!(n.rule, Rule::OnChange | Rule::Join)).map(|n| format!("{} over {of} looks across its rows", n.words))
 }
 
-/// Does `n` read table `of`: a scan of it, `n` or under it, subqueries included (`rerun::across`' test)?
+/// Does `n` read table `of`: a scan of it, `n` or under it, subqueries included (`across`' test)?
 fn reads(n: &LogicalPlan, of: &TableReference) -> bool {
     let mut found = false;
     let _ = n.apply_with_subqueries(|p| {
@@ -223,7 +221,7 @@ fn reads(n: &LogicalPlan, of: &TableReference) -> bool {
 }
 
 /// The rows under the view's own GROUP BY (under its SELECT, HAVING, ORDER BY and LIMIT); None without one
-/// (`rerun::across`' `below`, which G1b deletes).
+/// (`across`' `below`).
 fn own_group_by(p: &LogicalPlan) -> Option<&LogicalPlan> {
     match p {
         LogicalPlan::Aggregate(a) => Some(&a.input),
@@ -286,10 +284,10 @@ pub struct Source {
     pub kept: Result<(LogicalPlan, BTreeMap<String, String>), String>,
 }
 
-/// Which of made's checks picked a view's way (`Way::step`), so made (G1b) refuses an option in that check's own words.
+/// Which of made's checks picked a view's way (`Way::step`), so made refuses an option in that check's own words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Its source is worked out as it is read (a last step, history): `views::made`'s `only_whole`.
+    /// Its source is worked out as it is read (a last step, history): made's first check, of its source.
     Source,
     /// Its table can't keep its rows as they come (`Source::kept` is Err).
     Kept,
@@ -303,6 +301,7 @@ pub enum Step {
 #[derive(Debug)]
 pub struct Way {
     /// Each node of the plan its table keeps (its partial query's, when reads finish it), top down, subqueries included.
+    #[cfg_attr(not(test), allow(dead_code))] // (G1f prints the nodes: EXPLAIN and pondra.flows)
     pub nodes: Vec<Node>,
     /// The view's rule: OnChange or AddsUp (kept from each change, in its commit), ByKey or Whole (its query run again).
     pub view: Rule,
@@ -310,13 +309,14 @@ pub struct Way {
     pub reason: Option<String>,
     /// The check that picked it; None when kept from each change.
     pub step: Option<Step>,
-    /// That check's own words, as made's refusals start: `only_whole`'s why, `Source::kept`'s error whole, `across`'
+    /// That check's own words, as made's refusals start: the source check's why, `Source::kept`'s error whole, `across`'
     /// what, the replaced branch's `again`. None when kept from each change.
     pub cause: Option<String>,
 }
 
 impl Way {
     /// As `pondra.flows.refresh` says it.
+    #[cfg_attr(not(test), allow(dead_code))] // (the tests hold `way` to made's refresh word)
     pub fn refresh(&self) -> &'static str {
         match self.view {
             Rule::ByKey => "by key",
@@ -339,7 +339,8 @@ pub fn way(plan: &LogicalPlan, source: &Source) -> Way {
     Way { nodes, view, reason, step, cause }
 }
 
-/// `way`'s choice: the view's rule, why, the check that picked it and its words (`views::made`'s tree, in its words).
+/// `way`'s choice: the view's rule, why, the check that picked it and its words (made's checks, in made's order and words:
+/// made asks it).
 fn chosen(plan: &LogicalPlan, kept: &LogicalPlan, source: &Source, nodes: &[Node], of: &TableReference) -> (Rule, Option<String>, Option<Step>, Option<String>) {
     let name = source.name.as_str();
     let src = &source.meta;
@@ -391,11 +392,8 @@ fn chosen(plan: &LogicalPlan, kept: &LogicalPlan, source: &Source, nodes: &[Node
     }
     // (its rows are replaced as their groups are worked out again: what follows must take them back)
     if let Some(k) = &source.replaced_by {
-        let again = match k == &source.name {
-            true => format!("{name} runs its query again"),
-            false => format!("{name} follows {k}, which runs its query again"),
-        };
-        let ids = merge.is_empty() && crate::views::alone(kept, false) && source.upstream.as_ref().is_none_or(|u| u.ids || u.rerun.is_some() || crate::views::by_source(u, src));
+        let again = again(name, k);
+        let ids = crate::views::keeps_ids(kept, merge, source.upstream.as_ref(), src);
         let subtracts = !merge.is_empty() && crate::views::alone(kept, true) && merge.values().all(|f| ["sum", "count"].contains(&f.as_str()) || crate::finish::parts(f)) && merge.values().any(|f| f == "count");
         if !(ids || subtracts) {
             let why = format!("{again}, replacing its rows, and only a view row by row or of sums and counts takes them back");
@@ -406,6 +404,11 @@ fn chosen(plan: &LogicalPlan, kept: &LogicalPlan, source: &Source, nodes: &[Node
         }
     }
     (if merge.is_empty() { Rule::OnChange } else { Rule::AddsUp }, None, None, None)
+}
+
+/// Why a view of `source` gets replaced rows: it runs its query again, or follows `by`, which does (`Source::replaced_by`).
+pub fn again(source: &str, by: &str) -> String {
+    if by == source { format!("{source} runs its query again") } else { format!("{source} follows {by}, which runs its query again") }
 }
 
 #[cfg(test)]
@@ -445,7 +448,6 @@ mod tests {
         assert_eq!(shape(&p, &of), vec![s("projection", Rule::OnChange, true), s("aggregate", Rule::ByKey, true), s("filter", Rule::OnChange, true), s("scan", Rule::OnChange, true)]);
         let agg = walk(&p, &of).into_iter().find(|n| n.kind == "aggregate").unwrap();
         assert_eq!(agg.why.as_deref(), Some("median() needs every row of a group"));
-        assert_eq!(agg.why, crate::rerun::needs(&p)); // (rerun::needs reads the same table)
 
         let p = planned("SELECT id, sum(amount) OVER (PARTITION BY g) AS s FROM o ORDER BY id").await?;
         assert_eq!(shape(&p, &of)[0], s("sort", Rule::Whole, true));
@@ -461,7 +463,7 @@ mod tests {
         let p = planned("SELECT id, g FROM o DISTRIBUTE BY g").await?;
         assert_eq!(shape(&p, &of), vec![s("repartition", Rule::OnChange, true), s("projection", Rule::OnChange, true), s("scan", Rule::OnChange, true)]);
         assert_eq!(across(&p, &of), None);
-        assert_eq!(across(&planned("SELECT id, sum(amount) OVER (PARTITION BY g) AS s FROM o").await?, &of), Some("a window function over o looks across its rows".to_string())); // (with its ORDER BY, the sort above it is named first, as `rerun::across` always did)
+        assert_eq!(across(&planned("SELECT id, sum(amount) OVER (PARTITION BY g) AS s FROM o").await?, &of), Some("a window function over o looks across its rows".to_string())); // (with its ORDER BY, the sort above it is named first, as made's check always did)
         assert_eq!(across(&planned("SELECT id FROM o ORDER BY id LIMIT 3").await?, &of), Some("ORDER BY or LIMIT over o looks across its rows".to_string()));
         assert_eq!(across(&planned("SELECT id FROM o WHERE amount > (SELECT avg(amount) FROM o)").await?, &of), Some("it reads o twice".to_string()));
         assert_eq!(across(&planned("SELECT o.id, m.who FROM o JOIN m ON o.g = m.g").await?, &of), None);
@@ -477,7 +479,8 @@ mod tests {
     }
 
     /// What `views::made` reads before it decides, for a view's query as its CREATE carries it: the plan and the
-    /// `Source`, read as made reads them (G1b moves this beside `made`).
+    /// `Source`, read as made reads them (the test's own reading: a change to made's reads that `way` doesn't follow
+    /// shows here).
     async fn seen(lake: &Lake, sql: &str) -> Result<(LogicalPlan, Source)> {
         let node = crate::auth::Principal::node();
         let scope = &node.scope;
