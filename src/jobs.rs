@@ -139,6 +139,8 @@ pub(crate) enum Wakes {
     Commits,
     /// Every this long.
     Every(Duration),
+    /// By a commit, and at most this long apart without one (its own time, not `start`'s `quiet`).
+    CommitsOr(Duration),
 }
 
 /// Where a kind of job runs.
@@ -195,18 +197,46 @@ impl Kinds {
 /// its emissions are frozen).
 pub(crate) fn gated(lake: &crate::store::Lake) -> bool { crate::backup::frozen(lake) }
 
+/// The lake's job runner (`start`): each kind's turn and pace on this node, and what wakes its runner (a run's end, an ask).
+pub(crate) struct Runner {
+    turns: Turns<Due>,
+    wake: tokio::sync::Notify,
+}
+
+impl crate::lake_state::LakeState for Runner {
+    const NAME: &'static str = "job runner";
+    const ABOUT: &'static str = "each job kind's turn and pace on this node, and what wakes its runner (a run's end, an ask)";
+    fn make() -> Self { Runner { turns: Turns::default(), wake: tokio::sync::Notify::new() } }
+}
+
+/// Asks the runner to run `kind` at its next look, due or not (its backoff still holds): a mark made during a run survives
+/// to the look after its end (`take` never calls `ready` while a kind runs), and a wake with no one waiting keeps its permit.
+pub(crate) fn ask(lake: &crate::store::Lake, kind: &str) {
+    if let Ok(r) = lake.state::<Runner>() {
+        r.turns.with_new(kind, |t| t.own.dirty = true);
+        r.wake.notify_one();
+    }
+}
+
 /// The node's runner: one task that starts each kind of job when it is due (`Wakes`) and its turn is free (`Turns`, the
 /// job named by its kind), aside on the queries' runtime, for the kinds that run on this node (`On`: `leader`, `reader`
-/// as `node::keep` decides them). Woken by a commit or by the soonest due time; `quiet`: how long a `Commits` kind waits
-/// for a commit at most (the node's `task_ms`). A failure is noted (logged once while it repeats: "{kind}: {error}"),
+/// as `node::keep` decides them). Woken by a commit, an ask (`ask`) or the soonest due time; `quiet`: how long a `Commits`
+/// kind waits for a commit at most (the node's `task_ms`). A failure is noted (logged once while it repeats: "{kind}: {error}"),
 /// counted under the kind's `counted`, and backs the kind off.
 pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, quiet: Duration) {
+    let r = match app.lake.state::<Runner>() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("job kinds: {e:#}");
+            return;
+        }
+    };
     let kinds: Vec<&'static Kind> = crate::registry::get().section::<Kinds>().all().iter().copied()
         .filter(|k| match k.on { On::Leader => leader, On::Writers => !reader }).collect();
     if kinds.is_empty() {
         return;
     }
-    let (app, turns, ended) = (app.clone(), Turns::<Due>::default(), Arc::new(tokio::sync::Notify::new()));
+    let app = app.clone();
     let node = app.lake.node.clone();
     node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
         let mut commits = app.lake.hwm.subscribe();
@@ -215,37 +245,37 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, quiet: Du
             let held = gated(&app.lake); // (a backup runs none: looked at again after `quiet`)
             for k in kinds.iter().copied().filter(|_| !held) {
                 // (its turn when it is due and its backoff is over; the start noted: no commit since, started now)
-                let ready = |r: &mut Runs<Due>| {
-                    let go = due(k.wakes, &r.own, now, quiet) && r.own.after.is_none_or(|t| t <= now);
+                let ready = |x: &mut Runs<Due>| {
+                    let go = due(k.wakes, &x.own, now, quiet) && x.own.after.is_none_or(|t| t <= now);
                     if go {
-                        (r.own.dirty, r.own.last) = (false, Some(now));
+                        (x.own.dirty, x.own.last) = (false, Some(now));
                     }
                     go
                 };
-                let Some(mut turn) = turns.take(k.name, k.name, std::mem::take, ready) else { continue };
-                let (a, ended) = (app.clone(), ended.clone());
+                let Some(mut turn) = r.turns.take(k.name, k.name, std::mem::take, ready) else { continue };
+                let (a, r) = (app.clone(), r.clone());
                 app.lake.node.tasks.aside(crate::spawns::Node, async move {
                     let out = (k.run)(a.clone()).await;
                     if out.is_err() {
                         a.lake.node.metrics.job_failed(k.counted);
                     }
-                    turn.end(|r| {
-                        r.own.last = Some(crate::clock::now()); // (its next time counts from its end, as today's loops slept after each pass)
-                        r.failed.note(k.name, out.err().map(|e| format!("{e:#}")));
-                        r.own.after = (r.failed.failures > 0).then(|| crate::clock::now() + r.failed.backoff());
+                    turn.end(|x| {
+                        x.own.last = Some(crate::clock::now()); // (its next time counts from its end, as today's loops slept after each pass)
+                        x.failed.note(k.name, out.err().map(|e| format!("{e:#}")));
+                        x.own.after = (x.failed.failures > 0).then(|| crate::clock::now() + x.failed.backoff());
                     });
-                    ended.notify_one(); // (the runner looks again: this kind may be due already)
+                    r.wake.notify_one(); // (the runner looks again: this kind may be due already)
                 });
             }
             // (the next wake: a commit, a run's end, or the soonest time a kind not running is due by)
-            let next = if held { None } else { kinds.iter().filter_map(|k| turns.with(k.name, |r| if r.running { None } else { next_due(k.wakes, &r.own, quiet) }).flatten()).min() };
+            let next = if held { None } else { kinds.iter().filter_map(|k| r.turns.with(k.name, |x| if x.running { None } else { next_due(k.wakes, &x.own, quiet) }).flatten()).min() };
             let at = next.unwrap_or(now + quiet).max(now + Duration::from_millis(20));
             tokio::select! {
                 changed = commits.changed() => match changed {
-                    Ok(()) => kinds.iter().filter(|k| k.wakes == Wakes::Commits).for_each(|k| turns.with_new(k.name, |r| r.own.dirty = true)),
+                    Ok(()) => kinds.iter().filter(|k| matches!(k.wakes, Wakes::Commits | Wakes::CommitsOr(_))).for_each(|k| r.turns.with_new(k.name, |x| x.own.dirty = true)),
                     Err(_) => return, // (the lake closed)
                 },
-                () = ended.notified() => {}
+                () = r.wake.notified() => {}
                 () = tokio::time::sleep_until(at) => {}
             }
         }
@@ -261,19 +291,27 @@ pub(crate) struct Due {
     after: Option<crate::clock::Instant>,
 }
 
-/// Whether a kind woken by `wakes` is due at `now` (`d` its pace): never run; a `Commits` kind after a commit or `quiet`
-/// since its last run ended; an `Every` kind its period after its last run ended.
-fn due(wakes: Wakes, d: &Due, now: crate::clock::Instant, quiet: Duration) -> bool {
-    match (d.last, wakes) {
-        (None, _) => true,
-        (Some(last), Wakes::Commits) => d.dirty || now >= last + quiet,
-        (Some(last), Wakes::Every(p)) => now >= last + p,
+/// How long after its last run a kind woken by `wakes` is due by time alone: `quiet` for a `Commits` kind, its own for an
+/// `Every` or `CommitsOr` one.
+fn period(wakes: Wakes, quiet: Duration) -> Duration {
+    match wakes {
+        Wakes::Commits => quiet,
+        Wakes::Every(p) | Wakes::CommitsOr(p) => p,
     }
 }
 
-/// When a kind woken by `wakes` is next due by time alone (`due`'s), or its backoff ends, whichever is later.
+/// Whether a kind woken by `wakes` is due at `now` (`d` its pace): never run; dirty (a commit since its last run, for a
+/// `Commits` or `CommitsOr` kind, or an ask: any kind); else its `period` since its last run ended.
+fn due(wakes: Wakes, d: &Due, now: crate::clock::Instant, quiet: Duration) -> bool {
+    match d.last {
+        None => true,
+        Some(last) => d.dirty || now >= last + period(wakes, quiet),
+    }
+}
+
+/// When a kind woken by `wakes` is next due by time alone (`period`'s), or its backoff ends, whichever is later.
 fn next_due(wakes: Wakes, d: &Due, quiet: Duration) -> Option<crate::clock::Instant> {
-    let at = d.last.map(|last| last + match wakes { Wakes::Commits => quiet, Wakes::Every(p) => p })?;
+    let at = d.last.map(|last| last + period(wakes, quiet))?;
     Some(d.after.map_or(at, |a| a.max(at)))
 }
 
@@ -393,6 +431,14 @@ mod tests {
         assert!(!due(Wakes::Every(period), &d, now, quiet), "400 ms of 500: not due");
         d.last = Some(now - period);
         assert!(due(Wakes::Every(period), &d, now, quiet), "its period since its last run: due");
+        d.last = Some(now - Duration::from_millis(400));
+        assert!(!due(Wakes::CommitsOr(period), &d, now, quiet), "400 ms of 500, no commit: not due (quiet is not its time)");
+        d.dirty = true;
+        assert!(due(Wakes::CommitsOr(period), &d, now, quiet), "a commit since: due");
+        assert!(due(Wakes::Every(period), &d, now, quiet), "an ask (dirty) makes any kind due, within its period too");
+        d.dirty = false;
+        d.last = Some(now - period);
+        assert!(due(Wakes::CommitsOr(period), &d, now, quiet), "its period since its last run: due");
     }
 
     #[test]
@@ -400,6 +446,8 @@ mod tests {
         let now = crate::clock::now();
         let d = Due { dirty: false, last: Some(now), after: Some(now + Duration::from_secs(2)) };
         assert_eq!(next_due(Wakes::Every(Duration::from_millis(500)), &d, Duration::from_millis(50)), Some(now + Duration::from_secs(2)));
+        let d = Due { dirty: false, last: Some(now), after: None };
+        assert_eq!(next_due(Wakes::CommitsOr(Duration::from_secs(5)), &d, Duration::from_millis(50)), Some(now + Duration::from_secs(5)), "CommitsOr: its own time");
         let never = Due::default();
         assert_eq!(next_due(Wakes::Commits, &never, Duration::from_millis(50)), None, "never run: no time of its own");
     }
