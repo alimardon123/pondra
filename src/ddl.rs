@@ -1297,6 +1297,7 @@ async fn filled(lake: &Lake, name: &str) -> Result<()> {
     let open = crate::once::open(&name);
     let name = if lake.cat.get::<crate::views::View>(&crate::views::view_key(&open)).await?.is_some() { open } else { name }; // (EMIT FINAL's)
     let (filled, worked) = (crate::store::producer_key(&format!("fill:{name}")), crate::store::producer_key(&crate::rerun::producer(&name)));
+    let (began, mut told) = (crate::clock::now(), 30); // (a wait past 30 s says why, then at 60, 120, … s)
     for _ in 0..12_000 {
         let view = lake.cat.get::<crate::views::View>(&crate::views::view_key(&name)).await?;
         let Some(view) = view else { break };
@@ -1314,6 +1315,15 @@ async fn filled(lake: &Lake, name: &str) -> Result<()> {
         if let Some(e) = view.fill.as_ref().and_then(|_| crate::views::failing(lake, &name, crate::views::identity(&view))) {
             // (its filling is tried again, and changes of its source's rows wait for it: DROP it, or fix what it reads)
             bail!("{name} is made, but filling it from {}'s rows fails: {e}; changes of those rows wait until it is filled, or dropped", view.source);
+        }
+        if began.elapsed().as_secs() >= told {
+            let end = match view.fill.as_ref().map(|f| f.upto) {
+                Some(Some(u)) => format!("its filling ends at commit {u}"),
+                Some(None) => "its filling's end not set yet (the leader's next commit sets it)".into(),
+                None => "kept by key".into(),
+            };
+            eprintln!("{name} is made, but not ready after {told} s: waiting for {ready} ({end}); {}", crate::views::waits(lake, &name, crate::views::identity(&view)));
+            told *= 2;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
