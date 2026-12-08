@@ -36,13 +36,12 @@ copy -> write_outside  1
 crypto -> wasm32  4
 cursors -> pg_types  2
 ddl -> apply  1
-ddl -> delta  7
+ddl -> delta  6
 ddl -> dial  1
 ddl -> extension  3
 ddl -> feeds  9
 ddl -> matches  2
 ddl -> shares  7
-delta -> iceberg  3
 delta -> write_outside  1
 dial -> store  1
 dial -> users  1
@@ -96,11 +95,11 @@ iceberg -> delta  9
 iceberg -> write_outside  1
 inbox -> backup  1
 inbox -> write  1
-jemalloc -> unsafe  3
+jemalloc -> unsafe  4
 joined -> store  1
 kafka -> dial  5
 kafka -> sso  1
-kafka -> tls  5
+kafka -> tls  3
 kafka_client -> crypto  7
 kafka_client -> wasm32  2
 keep_load -> adopt  1
@@ -131,11 +130,10 @@ manifest -> branch  4
 manifest -> crypto  1
 manifest -> sys  1
 memory_lake -> wasm32  10
-metrics -> jemalloc  1
 net -> wasm32  11
 node -> wasm32  1
 objects -> authored  2
-objects -> branch  2
+objects -> branch  1
 objects -> constraints  1
 objects -> ddl  15
 objects -> engine  1
@@ -162,8 +160,6 @@ objects -> views  5
 objects -> write  4
 once -> matches  1
 once -> pattern  1
-oom -> jemalloc  2
-oom -> unsafe  1
 oom -> wasm32  5
 optimize -> wasm32  1
 os -> unsafe  3
@@ -180,7 +176,7 @@ python -> wasm32  14
 query -> matcher  1
 query -> pattern  1
 read_iceberg -> write_outside  1
-replace -> delta  7
+replace -> delta  6
 replace -> iceberg  1
 replica -> dial  3
 rerun -> matcher  1
@@ -247,7 +243,7 @@ server -> write
 service -> unsafe  2
 set -> extension  2
 shares -> crypto  1
-shares -> delta  2
+shares -> delta  1
 sharing -> audit
 sharing -> byte_range  1
 sharing -> ext
@@ -277,7 +273,6 @@ users -> shares  1
 users -> sso  11
 vars -> workspace  1
 vend -> crypto  1
-views -> delta  1
 views -> matches  4
 views -> measures  1
 views -> pattern  1
@@ -285,7 +280,7 @@ wasm -> unsafe  1
 with_writes -> pg_types  2
 workspace -> python  4
 write -> crypto  1
-write -> delta  5
+write -> delta  2
 write -> dial  13
 write -> extension  2
 write -> iceberg  2
