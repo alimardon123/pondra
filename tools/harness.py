@@ -12245,7 +12245,10 @@ def server():
     keeps its database's node running; another node joins a database's cluster through
     the server; the server killed and started again serves the same databases; each database signs
     in on its own (a grant in one covers none of the others, an open one opens nothing of another); the whole process's metrics
-    go to whoever runs the nodes, not to a database's superuser; `--flight` is refused, and a folder that holds other things than lakes isn't made one."""
+    go to whoever runs the nodes, not to a database's superuser; a Kafka port (`--kafka`) takes each connection to the database
+    its sign-in names (`hr/bob`; a name with no `/` the default, and a database that doesn't exist refused by name), and a
+    produce or a consume there is that database's table; `--flight` is refused, and a folder that holds other things than
+    lakes isn't made one."""
     import base64, psycopg
     folder = new_lake()  # (a folder of lakes, here)
     for name, q in [("sales", "CREATE TABLE orders AS SELECT 1 AS id, 10.5 AS amount UNION ALL SELECT 2, 20.0"),
@@ -12257,7 +12260,8 @@ def server():
         log = open(f"/tmp/pondra-{port}-server-{uuid.uuid4().hex[:6]}.stderr", "w")  # (its databases' nodes write here too: CI keeps it when a check fails)
         # (a database stops once its log is tiered, and a node's own records — the history, the audit log — commit
         # quietly, tiered at the latest every 4 × --tier-secs: 4 s here, not the default's 40)
-        p = subprocess.Popen([BIN, "serve", *(how or [folder]), "--addr", f"127.0.0.1:{port}", "--pg", f"127.0.0.1:{pg}", "--memory-gb", "1.5", "--tier-secs", "1"], env=env, stdout=subprocess.DEVNULL, stderr=log)
+        # (a Kafka port too, at port + 1: nothing else of this check listens there)
+        p = subprocess.Popen([BIN, "serve", *(how or [folder]), "--addr", f"127.0.0.1:{port}", "--pg", f"127.0.0.1:{pg}", "--kafka", f"127.0.0.1:{port + 1}", "--memory-gb", "1.5", "--tier-secs", "1"], env=env, stdout=subprocess.DEVNULL, stderr=log)
         until(lambda: _try(lambda: call(port, "GET", "/databases") is not None), True, 30)
         return p
     srv = start()
@@ -12442,6 +12446,39 @@ def server():
     tables_ned = _try(lambda: call(port + 3, "GET", "/metrics/tables", headers=ned).decode())
     checks["12-01 audit M10: GET /metrics/tables has pondra_table_rows{table=\"t\"} for a node's token, and for a user with no grant on t it has no line naming t"] = \
         tables_tk is True and isinstance(tables_ned, str) and "# HELP pondra_table_rows" in tables_ned and 'table="t"' not in tables_ned
+    # Kafka on this server (`--kafka`, in start()): a connection's sign-in names its database, `hr/bob` split at the first `/`;
+    # a user name with no `/` signs in to the default (`lake`, open here); a database that doesn't exist is refused by name.
+    # Last of the checks: an open Kafka client keeps its database's node running (librdkafka never closes an idle connection),
+    # which the idle checks above would have seen. Every client here is closed (flushed, or closed) before the server stops.
+    import confluent_kafka as ck
+    ksasl = lambda u, p: {"bootstrap.servers": f"127.0.0.1:{port + 1}", "security.protocol": "SASL_PLAINTEXT", "sasl.mechanisms": "PLAIN", "sasl.username": u, "sasl.password": p}
+    sql(port, "CREATE TABLE kin (id BIGINT, v VARCHAR)")  # (a topic is a table: new ones, so the checks above see none of them)
+    at("hr", "CREATE TABLE kin (id BIGINT, v VARCHAR)", boss)
+    at("hr", "GRANT SELECT, INSERT ON kin TO bob", boss)  # (named, so this check is about the sign-in, not about ALL TABLES)
+    open_p = ck.Producer({"bootstrap.servers": f"127.0.0.1:{port + 1}"})  # (no sign-in: the default database)
+    for i in range(3):
+        open_p.produce("kin", key=str(i), value=json.dumps({"id": i, "v": f"open{i}"}))
+    open_left = open_p.flush(30)
+    bob_p = ck.Producer(ksasl("hr/bob", "bob-password-1"))
+    bob_p.produce("kin", value=json.dumps({"id": 1, "v": "bob"}))
+    bob_left = bob_p.flush(30)
+    bob_c = ck.Consumer({**ksasl("hr/bob", "bob-password-1"), "group.id": f"kin-{uuid.uuid4().hex[:8]}", "auto.offset.reset": "earliest", "enable.auto.commit": False})
+    bob_c.subscribe(["kin"])
+    bob_read, deadline = [], time.time() + 60
+    while not bob_read and time.time() < deadline:
+        m = bob_c.poll(1.0)
+        if m is not None and m.error() is None:
+            bob_read.append(json.loads(m.value()))
+    bob_c.close()
+    # (the server's answers to a sign-in, by hand: librdkafka reports a refused one as a broker it can't reach)
+    right, wrong, missing = (kafka_sign_in(port + 1, u, p) for u, p in [("hr/bob", "bob-password-1"), ("hr/bob", "wrong"), ("nosuch/x", "x")])
+    seen["kafka"] = {"open_left": open_left, "bob_left": bob_left, "bob_read": bob_read, "right": right, "wrong": wrong, "missing": missing}
+    checks["Kafka on the server: no sign-in writes the default database's table (psql reads the three rows back)"] = \
+        open_left == 0 and pq("lake", "SELECT id, v FROM kin ORDER BY id") == [(0, "open0"), (1, "open1"), (2, "open2")]
+    checks["Kafka sign-in hr/bob writes hr's table, read back by a consumer with the same sign-in; hr holds that row only"] = \
+        bob_left == 0 and bob_read == [{"id": 1, "v": "bob"}] and at("hr", "SELECT id, v FROM kin ORDER BY id", boss) == [{"id": 1, "v": "bob"}]
+    checks["Kafka: the same name with a wrong password is refused; nosuch/x is refused, saying the database does not exist"] = \
+        right == (0, None) and wrong[0] == 58 and missing[0] == 58 and 'database "nosuch" does not exist' in (missing[1] or "")
     tokened.kill()
     refused = subprocess.run([BIN, "serve", folder, "--addr", f"127.0.0.1:{port + 5}", "--flight", "127.0.0.1:1"], capture_output=True, text=True, timeout=30)
     checks["--flight is refused by name (a Flight port is one lake's)"] = refused.returncode != 0 and "one lake" in refused.stderr
