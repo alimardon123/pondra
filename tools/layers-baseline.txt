@@ -69,7 +69,6 @@ files -> ext  1
 find -> measures  1
 flight -> log
 flight -> oom
-flight -> pages
 flight -> panics
 flight -> path
 flight -> query
@@ -140,7 +139,6 @@ manifest -> crypto  1
 manifest -> sys  1
 mcp -> expander
 mcp -> find
-mcp -> pages
 mcp -> routines
 mcp -> store
 memory_lake -> wasm32  10
@@ -246,7 +244,6 @@ server -> once
 server -> oom
 server -> origins  2
 server -> page_records
-server -> pages
 server -> panics
 server -> path
 server -> protect
