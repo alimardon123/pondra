@@ -53,7 +53,8 @@ def walk_src():
     """os.walk over src/ and then base/src/, as one tree of files: (dir, dirs, files)."""
     for top in (SRC, BASE_SRC):
         for base, dirs, files in os.walk(top):
-            yield base, dirs, [f for f in files if not (top == BASE_SRC and f == "lib.rs")]
+            # (built_tests.rs is the base floor's tests that read the whole build: `#[cfg(test)] mod built_tests` in lib.rs)
+            yield base, dirs, [f for f in files if not (top == BASE_SRC and f == "lib.rs") and not (top == SRC and f == "built_tests.rs")]
 
 
 def rel_of(path):
