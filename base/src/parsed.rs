@@ -10,7 +10,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// A longer text (a bulk INSERT's rows) is parsed each time it is asked for: keeping its tree would hold its rows twice.
-pub(crate) const LONGEST: usize = 64 << 10;
+pub const LONGEST: usize = 64 << 10;
 
 type Parsed = crate::context::Parsed;
 
@@ -68,7 +68,7 @@ pub fn signed_all(mut stmts: Vec<Statement>) -> Vec<Statement> {
 /// Whether `s` prints as a text that reads back as it means: one statement, `s` again (as `generic` parses it), or one
 /// that prints as the same text (a print sqlparser reads back to another tree of the same text). A print that a comment
 /// or a quote cut short reads back as less, or not at all.
-pub(crate) fn reads_back(s: &Statement) -> bool {
+pub fn reads_back(s: &Statement) -> bool {
     let printed = s.to_string();
     // (parsed here, not by `generic`: its check would ask this of the print again)
     match Parser::parse_sql(&GenericDialect {}, &printed).map(signed_all).as_deref() {
@@ -194,24 +194,6 @@ pub fn checked() -> bool { crate::env::front_checked() }
 mod tests {
     use super::*;
 
-    /// A parse error says where it stood in the text as sent: where that text's own parse stops with the same words, a
-    /// script's counted from its start; nowhere when the text as sent stops elsewhere, or parses.
-    #[test]
-    fn a_parse_error_says_where_it_stood_in_the_text_as_sent() {
-        let failed = |sql: &str| anyhow::Error::from(datafusion::error::DataFusionError::SQL(Box::new(generic(sql).unwrap_err()), None));
-        let at = |sent: &str, parsed: &str| crate::codes::at(&located(sent, failed(parsed)));
-        assert_eq!(at("SELEC 1", "SELEC 1"), Some(1));
-        assert_eq!(at("SELECT 1 FORM t", "SELECT 1 FORM t"), Some(15));
-        assert_eq!(at("SELECT 1;\nSELECT 2 3", "SELECT 2 3"), Some(20), "a script's second statement: from the script's start");
-        assert_eq!(at("SELECT (1", "SELECT (1"), Some(10), "the end");
-        assert_eq!(at("SELECT 1", "SELEC 1"), None, "the text as sent parses: the spot is in another text");
-        assert_eq!(at("SELECT (1", "SELEC 1"), None, "it stops elsewhere, in other words");
-        assert_eq!(crate::codes::at(&located("SELECT 1", anyhow::anyhow!("no table t"))), None, "not the parser's");
-        let twice = located("SELECT 1 FORM t", crate::codes::At::on(failed("SELEC 1"), 3));
-        assert_eq!(crate::codes::at(&twice), Some(3), "a spot said already stays");
-        assert_eq!(crate::codes::words(&located("SELEC 1", failed("SELEC 1"))), crate::codes::words(&failed("SELEC 1")), "in the same words");
-    }
-
     #[test]
     fn a_text_parses_as_sqlparser_parses_it_again_and_again() {
         for sql in ["SELECT a, b FROM t WHERE c = 'x'", "SELECT 1; SELECT 2", "SELECT FROM WHERE", "INSERT INTO t VALUES (1)"] {
@@ -228,24 +210,6 @@ mod tests {
         assert_eq!(generic("SELECT 0"), Parser::parse_sql(&GenericDialect {}, "SELECT 0"));
         let long = format!("SELECT '{}'", "x".repeat(LONGEST));
         assert_eq!(generic(&long), Parser::parse_sql(&GenericDialect {}, &long), "a text past LONGEST is parsed, not kept");
-    }
-
-    /// A minus before a minus (`- -k`) is printed `-(-k)`, not `--k`, a comment to the line's end, by every tree a text
-    /// parses to (the statements the core keeps as text: `write::tests::a_minus_before_a_minus_is_kept_as_it_means`).
-    #[test]
-    fn a_minus_before_a_minus_prints_as_it_means() {
-        let one = |sql: &str| generic(sql).unwrap().remove(0);
-        let q = one("SELECT - -k AS m, - - -1 AS n, 2 - -k AS o, -1 AS p, -k AS r FROM t");
-        assert_eq!(q.to_string(), "SELECT -(-k) AS m, -(-(-1)) AS n, 2 - -k AS o, -1 AS p, -k AS r FROM t");
-        assert!(reads_back(&q));
-        assert_eq!(generic(&q.to_string()).unwrap(), [q.clone()], "the print parses to the tree");
-        let plain = "SELECT -1 AS p, -k AS r, 2 - -k AS o FROM t WHERE x > -3";
-        assert_eq!(generic(plain), Parser::parse_sql(&GenericDialect {}, plain), "no minus before a minus: sqlparser's own tree");
-        // (sqlparser's own tree prints the comment: what the check holds a query to)
-        let raw = Parser::parse_sql(&GenericDialect {}, "SELECT 1 AS id, - -k AS m FROM t").unwrap();
-        assert!(raw[0].to_string().contains("--k") && !reads_back(&raw[0]), "{}", raw[0]);
-        // (the fallback dialect's hooks: a list comprehension is read as array_transform)
-        assert_eq!(read("SELECT [- -x FOR x IN [1, 2]] AS l").unwrap()[0].to_string(), "SELECT array_transform(([1, 2]), x -> (-(-x))) AS l");
     }
 
     /// The random queries' texts (`tools/random_sql.py --texts`, the nightly run's generator: its `(- -3)` was one) each

@@ -444,3 +444,6 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
 #[unsafe(no_mangle)]
 fn pondra_built_in() -> &'static [&'static dyn registry::Extension] { built_in() }
 const _: registry::Extensions = pondra_built_in;
+
+// The base floor's tests that read the whole build's registry (their floors fill it; base's own binary links none).
+#[cfg(test)] mod built_tests;

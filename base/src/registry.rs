@@ -146,13 +146,42 @@ pub fn get() -> &'static Registry {
 /// Base's own unit tests link no program: their extensions are base's own.
 #[cfg(test)]
 mod built_in {
-    use super::Extension;
+    use super::{BuiltIn, Extension};
+
     #[unsafe(no_mangle)]
     fn pondra_built_in() -> &'static [&'static dyn Extension] {
         // (a static: a reference to a static isn't promoted out of a function's body)
-        static EXTENSIONS: &[&dyn Extension] = &[&crate::settings::SETTINGS];
+        static EXTENSIONS: &[&dyn Extension] = &[
+            &crate::settings::SETTINGS,
+            #[cfg(feature = "lake")]
+            &DIALS,
+        ];
         EXTENSIONS
     }
+
+    /// Base's own tests run nodes that reach no other member: the hosts' dial (`dial.rs`) is a floor above.
+    #[cfg(feature = "lake")]
+    struct NoMembers;
+
+    #[cfg(feature = "lake")]
+    impl crate::calls::Dial for NoMembers {
+        fn url(&self, to: &str) -> String { to.to_string() }
+        fn call<'a>(&'a self, _node: &'a crate::node_state::NodeState, _to: &'a str, _call: crate::calls::Call) -> futures::future::BoxFuture<'a, anyhow::Result<crate::calls::Reply>> {
+            Box::pin(async { anyhow::bail!("base's own tests reach no other member") })
+        }
+        fn unreached(&self, _e: &anyhow::Error) -> bool { true }
+    }
+
+    #[cfg(feature = "lake")]
+    fn no_members() -> std::sync::Arc<dyn crate::calls::Dial> { std::sync::Arc::new(NoMembers) }
+
+    /// The node's dial section, as the hosts fill it, for base's tests: the members reach no other one (`no_members`).
+    #[cfg(feature = "lake")]
+    static DIALS: BuiltIn = BuiltIn {
+        name: "base_tests",
+        requires: &[],
+        register: |r| r.section_mut::<crate::calls::Dials>().native = Some(no_members),
+    };
 }
 
 #[cfg(test)]

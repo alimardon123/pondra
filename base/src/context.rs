@@ -77,7 +77,7 @@ pub fn carried<F: Future>(context: Arc<Context>, go: F) -> impl Future<Output = 
 
 /// `f` run as one statement, for a caller that isn't async (a test's look at a text).
 #[cfg(any(test, feature = "testing"))]
-pub(crate) fn sync_scope<R>(f: impl FnOnce() -> R) -> R { THIS.sync_scope(Context::within_current(), f) }
+pub fn sync_scope<R>(f: impl FnOnce() -> R) -> R { THIS.sync_scope(Context::within_current(), f) }
 
 /// The context of the statement this task runs, if one does.
 pub(crate) fn current() -> Option<Arc<Context>> { THIS.try_with(Arc::clone).ok() }

@@ -621,7 +621,7 @@ impl Values {
 
     /// These values, for a test's node.
     #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn of(values: &[(&'static str, &str)]) -> Values { Values(values.iter().map(|(k, v)| (*k, v.to_string())).collect()) }
+    pub fn of(values: &[(&'static str, &str)]) -> Values { Values(values.iter().map(|(k, v)| (*k, v.to_string())).collect()) }
 }
 
 /// What a Pondra process hands one it starts as its settings (`pondra serve --settings-stdin`, `pondra lead`): one JSON

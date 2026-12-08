@@ -87,6 +87,7 @@ impl Drop for Now {
 pub fn add(c: &AtomicU64, n: u64) { c.fetch_add(n, Relaxed); }
 
 #[cfg(any(test, feature = "testing"))]
+#[cfg_attr(not(test), allow(dead_code))] // (the root crate's tests read no counter here)
 fn get(c: &AtomicU64) -> u64 { c.load(Relaxed) }
 
 /// A label's value as the Prometheus text format writes it, between its quotes: a backslash, a double quote and a line

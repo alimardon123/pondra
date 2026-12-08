@@ -329,6 +329,7 @@ impl reqwest::dns::Resolve for Names {
 /// connection reached it. `test` is the calling test's whole name, which the child runs. In a child, since the proxy is
 /// named in the environment, which the other tests of this process share (#601).
 #[cfg(any(test, feature = "testing"))]
+#[cfg_attr(not(test), allow(dead_code))] // (read by base's own tests only)
 pub(crate) fn reaches_no_proxy(test: &str, asks: impl FnOnce()) {
     const CHILD: &str = "PONDRA_TEST_PROXY_CHILD";
     if std::env::var_os(CHILD).is_some() {
