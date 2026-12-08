@@ -39,9 +39,9 @@ natural the developer's day is. He chose separate servers.
      key and the sessions' signing key, in the clear today). So before a branch reads across
      servers, prod's keys are sealed by its master key (`PONDRA_SECRET_KEY`), as its secrets are
      (invariant 177): otherwise dev could sign in to prod as its nodes.
-   - Dev's nodes read prod's files with the read-only key, through their own SSD tier. Their writes
-     go to `acme-dev`. `pondra.diff` and REFRESH work as they do on one server.
-     *Not yet (12-07, N2):* a base in another bucket is read through the memory cache only (1 GB by default, `PONDRA_MEMORY_CACHE_MB`), not the SSD tier; step 5's SSD tier rework brings it there.
+   - Dev's nodes read prod's files with the read-only key, through their own SSD tier (one folder per
+     base on a machine, shared with prod's own nodes there: N2, #1411). Their writes go to `acme-dev`.
+     `pondra.diff` and REFRESH work as they do on one server.
    - A clone copies only tables that the token's principal may read whole on prod (ADR-047 §3, and
      `users::across` from #44). Prod's admin decides what dev may see by granting that principal,
      not by trusting dev.

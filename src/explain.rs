@@ -81,8 +81,9 @@ pub fn answered(batches: Vec<RecordBatch>) -> anyhow::Result<Vec<RecordBatch>> {
     }).collect()
 }
 
-/// An `EXPLAIN ANALYZE`'s answer with one more row: `Bucket requests`, the requests the query made of the lake's bucket
-/// on this node as it ran (`requests.rs`), reads, lists, writes and deletes. Any other EXPLAIN, and an answer not in
+/// An `EXPLAIN ANALYZE`'s answer with two more rows: `Bucket requests`, the requests the query made of the lake's bucket
+/// on this node as it ran (`requests.rs`), reads, lists, writes and deletes; and `Bytes read`, the bytes of the lake's
+/// files it read, by where they came from (memory, the SSD tier, the bucket). Any other EXPLAIN, and an answer not in
 /// DataFusion's two columns (Postgres's JSON), is as it was.
 pub fn with_requests(mut batches: Vec<RecordBatch>, sql: &str, counts: crate::requests::Counts) -> anyhow::Result<Vec<RecordBatch>> {
     let Some(schema) = batches.first().map(|b| b.schema()) else { return Ok(batches) };
@@ -92,7 +93,9 @@ pub fn with_requests(mut batches: Vec<RecordBatch>, sql: &str, counts: crate::re
         return Ok(batches);
     }
     let row = |t: &str| Arc::new(StringArray::from(vec![t.to_string()])) as ArrayRef;
-    batches.push(RecordBatch::try_new(schema, vec![row("Bucket requests"), row(&counts.said())])?);
+    for (what, said) in [("Bucket requests", counts.said()), ("Bytes read", counts.said_bytes())] {
+        batches.push(RecordBatch::try_new(schema.clone(), vec![row(what), row(&said)])?);
+    }
     Ok(batches)
 }
 
@@ -124,11 +127,12 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("plan_type", DataType::Utf8, false), Field::new("plan", DataType::Utf8, false)]));
         let plan = |t: &str| Arc::new(StringArray::from(vec![t])) as ArrayRef;
         let answer = || RecordBatch::try_new(schema.clone(), vec![plan("Plan with Metrics"), plan("ProjectionExec: …")]).unwrap();
-        let counts = crate::requests::Counts { reads: 3, lists: 1, writes: 0, deletes: 0 };
+        let counts = crate::requests::Counts { reads: 3, lists: 1, memory: 5, ssd: 6, bucket: 7, ..Default::default() };
         let told = with_requests(vec![answer()], "explain  analyze SELECT 1", counts)?;
-        assert_eq!(told.len(), 2);
-        let last = &told[1];
-        assert_eq!((last.column(0).as_string::<i32>().value(0), last.column(1).as_string::<i32>().value(0)), ("Bucket requests", "4 (reads=3, lists=1, writes=0, deletes=0)"));
+        assert_eq!(told.len(), 3);
+        let shown = |b: &RecordBatch| (b.column(0).as_string::<i32>().value(0).to_string(), b.column(1).as_string::<i32>().value(0).to_string());
+        assert_eq!(shown(&told[1]), ("Bucket requests".to_string(), "4 (reads=3, lists=1, writes=0, deletes=0)".to_string()));
+        assert_eq!(shown(&told[2]), ("Bytes read".to_string(), "18 (memory=5, ssd=6, bucket=7)".to_string()), "the bytes, by where they came from");
         assert_eq!(with_requests(vec![answer()], "EXPLAIN SELECT 1", counts)?.len(), 1, "a plain EXPLAIN ran nothing");
         let json = RecordBatch::try_new(Arc::new(Schema::new(vec![Field::new("QUERY PLAN", DataType::Utf8, false)])), vec![plan("[]")])?;
         assert_eq!(with_requests(vec![json], "EXPLAIN ANALYZE SELECT 1", counts)?.len(), 1, "another shape: as it was");

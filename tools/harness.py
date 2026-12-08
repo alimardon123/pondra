@@ -12168,7 +12168,8 @@ def renames():
     reads the old name reads the table under its new one, unless a transaction's rename-and-replace
     takes the name (dbt's: the view reads the new table under the old name); a new table under the
     old name gets a folder of its own. Refused by name: a name that is taken, a table a
-    materialized view or a task follows, a materialized view."""
+    materialized view or a task follows. A materialized view is renamed in place (its rows and its
+    place in the flow stay), with rows still going in through the follower."""
     import deltalake
     from pyiceberg.catalog import load_catalog
     lake = new_lake()
@@ -12198,10 +12199,33 @@ def renames():
     checks["ALTER VIEW … RENAME TO"] = q("SELECT id FROM recent_events") == [{"id": 10}] and bool(_raises_text(lambda: q("SELECT * FROM recent")))
     q("CREATE MATERIALIZED VIEW per_v AS SELECT v, count(*) AS n FROM events GROUP BY v")
     refused = {"a taken name": _raises_text(lambda: q("ALTER TABLE events RENAME TO events_old")),
-               "a table a materialized view follows": _raises_text(lambda: q("ALTER TABLE events RENAME TO events_new")),
-               "a materialized view": _raises_text(lambda: q("ALTER VIEW per_v RENAME TO per_v2"))}
+               "a table a materialized view follows": _raises_text(lambda: q("ALTER TABLE events RENAME TO events_new"))}
     checks["refused by name: " + ", ".join(refused)] = "exists already" in refused["a taken name"] and "materialized view per_v" in refused["a table a materialized view follows"] \
-        and "materialized view" in refused["a materialized view"] and q("SELECT count(*) AS n FROM events") == [{"n": 1}]
+        and q("SELECT count(*) AS n FROM events") == [{"n": 1}]
+    # (a materialized view is renamed in place while rows go in through the follower: each row is counted once, on both nodes,
+    # and the old name is gone. Appends the rename holds are refused or wait, and are written or not, as the table says)
+    stop = threading.Event()
+    def writes():
+        i = 100
+        while not stop.is_set():
+            try:
+                sql(A.port + 1, f"INSERT INTO events VALUES ({i}, 'w')")
+            except Exception:
+                pass  # (not written: refused while the table moves)
+            i += 1
+            time.sleep(0.02)
+    writer = threading.Thread(target=writes, daemon=True)
+    writer.start()
+    time.sleep(0.5)
+    q("ALTER VIEW per_v RENAME TO per_v2")
+    time.sleep(0.5)
+    stop.set()
+    writer.join(30)
+    total = q("SELECT count(*) AS n FROM events")
+    checks["a materialized view renames while rows go in through the follower: per_v2 counts each row once, on both nodes, and per_v is gone"] = \
+        until(lambda: _try(lambda: q("SELECT sum(n) AS n FROM per_v2")), total, 30) == total \
+        and until(lambda: _try(lambda: sql(A.port + 1, "SELECT sum(n) AS n FROM per_v2")), total, 30) == total \
+        and bool(_raises_text(lambda: q("SELECT * FROM per_v")))
     a.kill(); b.kill()
     ok = all(checks.values())
     print(json.dumps({"renames": checks, "ok": ok}, indent=1))
@@ -12221,7 +12245,10 @@ def server():
     keeps its database's node running; another node joins a database's cluster through
     the server; the server killed and started again serves the same databases; each database signs
     in on its own (a grant in one covers none of the others, an open one opens nothing of another); the whole process's metrics
-    go to whoever runs the nodes, not to a database's superuser; `--flight` is refused, and a folder that holds other things than lakes isn't made one."""
+    go to whoever runs the nodes, not to a database's superuser; a Kafka port (`--kafka`) takes each connection to the database
+    its sign-in names (`hr/bob`; a name with no `/` the default, and a database that doesn't exist refused by name), and a
+    produce or a consume there is that database's table; `--flight` is refused, and a folder that holds other things than
+    lakes isn't made one."""
     import base64, psycopg
     folder = new_lake()  # (a folder of lakes, here)
     for name, q in [("sales", "CREATE TABLE orders AS SELECT 1 AS id, 10.5 AS amount UNION ALL SELECT 2, 20.0"),
@@ -12233,7 +12260,8 @@ def server():
         log = open(f"/tmp/pondra-{port}-server-{uuid.uuid4().hex[:6]}.stderr", "w")  # (its databases' nodes write here too: CI keeps it when a check fails)
         # (a database stops once its log is tiered, and a node's own records — the history, the audit log — commit
         # quietly, tiered at the latest every 4 × --tier-secs: 4 s here, not the default's 40)
-        p = subprocess.Popen([BIN, "serve", *(how or [folder]), "--addr", f"127.0.0.1:{port}", "--pg", f"127.0.0.1:{pg}", "--memory-gb", "1.5", "--tier-secs", "1"], env=env, stdout=subprocess.DEVNULL, stderr=log)
+        # (a Kafka port too, at port + 1: nothing else of this check listens there)
+        p = subprocess.Popen([BIN, "serve", *(how or [folder]), "--addr", f"127.0.0.1:{port}", "--pg", f"127.0.0.1:{pg}", "--kafka", f"127.0.0.1:{port + 1}", "--memory-gb", "1.5", "--tier-secs", "1"], env=env, stdout=subprocess.DEVNULL, stderr=log)
         until(lambda: _try(lambda: call(port, "GET", "/databases") is not None), True, 30)
         return p
     srv = start()
@@ -12330,6 +12358,17 @@ def server():
     seen["dim_rows"] = at("lake", "SELECT count(*) AS n FROM dim")
     checks["a row door's rows into another database's table a GROUP BY view joins are refused by name (0A000), not committed around its view (12-06 audit H3)"] = \
         "GROUP BY views that join it" in seen["dim_append"] and seen["dim_rows"] == [{"n": 1}]
+    # (12-07: a change of another database's table is carried out by that database's leader, which reads the rows it changes
+    # as the node does, every row. Ann's UPDATE and DELETE under grants here filtering lake.notes' rows to none changed and
+    # deleted every row, and so did cy's UPDATE under a SELECT grant filtering them: refused by name now, as an INSERT is)
+    for q in ["GRANT UPDATE ON lake.notes TO ann WHERE text = 'none'", "GRANT DELETE ON lake.notes TO ann WHERE text = 'none'",
+              "CREATE USER cy PASSWORD 'cy-password-1'", "GRANT SELECT ON lake.notes TO cy WHERE text = 'none'", "GRANT UPDATE ON lake.notes TO cy"]:
+        at("hr", q, boss)
+    cy = "cy:cy-password-1"
+    seen["filtered_changes"] = [at("hr", "UPDATE lake.notes SET text = 'changed'", ann), at("hr", "DELETE FROM lake.notes", ann), at("hr", "UPDATE lake.notes SET text = 'changed'", cy)]
+    seen["notes_kept"] = at("lake", "SELECT text FROM notes WHERE text IN ('hi', 'changed')")
+    checks["a change of another database's table under a grant here filtering its rows is refused (0A000), not carried out on every row there (UPDATE, DELETE; a SELECT filter too)"] = \
+        all(str(r).startswith("ERROR 501") and "isn't checked" in str(r) for r in seen["filtered_changes"]) and seen["notes_kept"] == [{"text": "hi"}]
     at("sales", "CREATE USER sam PASSWORD 'sam-password-1' SUPERUSER")
     until(lambda: str(at("sales", "SELECT 1 AS x")).startswith("ERROR 401"), True, 15)
     seen["boss_locked"] = until(lambda: str(at("hr", "SELECT amount FROM sales.orders", boss)).startswith("ERROR"), True, 15) and at("hr", "SELECT amount FROM sales.orders", boss)
@@ -12407,6 +12446,39 @@ def server():
     tables_ned = _try(lambda: call(port + 3, "GET", "/metrics/tables", headers=ned).decode())
     checks["12-01 audit M10: GET /metrics/tables has pondra_table_rows{table=\"t\"} for a node's token, and for a user with no grant on t it has no line naming t"] = \
         tables_tk is True and isinstance(tables_ned, str) and "# HELP pondra_table_rows" in tables_ned and 'table="t"' not in tables_ned
+    # Kafka on this server (`--kafka`, in start()): a connection's sign-in names its database, `hr/bob` split at the first `/`;
+    # a user name with no `/` signs in to the default (`lake`, open here); a database that doesn't exist is refused by name.
+    # Last of the checks: an open Kafka client keeps its database's node running (librdkafka never closes an idle connection),
+    # which the idle checks above would have seen. Every client here is closed (flushed, or closed) before the server stops.
+    import confluent_kafka as ck
+    ksasl = lambda u, p: {"bootstrap.servers": f"127.0.0.1:{port + 1}", "security.protocol": "SASL_PLAINTEXT", "sasl.mechanisms": "PLAIN", "sasl.username": u, "sasl.password": p}
+    sql(port, "CREATE TABLE kin (id BIGINT, v VARCHAR)")  # (a topic is a table: new ones, so the checks above see none of them)
+    at("hr", "CREATE TABLE kin (id BIGINT, v VARCHAR)", boss)
+    at("hr", "GRANT SELECT, INSERT ON kin TO bob", boss)  # (named, so this check is about the sign-in, not about ALL TABLES)
+    open_p = ck.Producer({"bootstrap.servers": f"127.0.0.1:{port + 1}"})  # (no sign-in: the default database)
+    for i in range(3):
+        open_p.produce("kin", key=str(i), value=json.dumps({"id": i, "v": f"open{i}"}))
+    open_left = open_p.flush(30)
+    bob_p = ck.Producer(ksasl("hr/bob", "bob-password-1"))
+    bob_p.produce("kin", value=json.dumps({"id": 1, "v": "bob"}))
+    bob_left = bob_p.flush(30)
+    bob_c = ck.Consumer({**ksasl("hr/bob", "bob-password-1"), "group.id": f"kin-{uuid.uuid4().hex[:8]}", "auto.offset.reset": "earliest", "enable.auto.commit": False})
+    bob_c.subscribe(["kin"])
+    bob_read, deadline = [], time.time() + 60
+    while not bob_read and time.time() < deadline:
+        m = bob_c.poll(1.0)
+        if m is not None and m.error() is None:
+            bob_read.append(json.loads(m.value()))
+    bob_c.close()
+    # (the server's answers to a sign-in, by hand: librdkafka reports a refused one as a broker it can't reach)
+    right, wrong, missing = (kafka_sign_in(port + 1, u, p) for u, p in [("hr/bob", "bob-password-1"), ("hr/bob", "wrong"), ("nosuch/x", "x")])
+    seen["kafka"] = {"open_left": open_left, "bob_left": bob_left, "bob_read": bob_read, "right": right, "wrong": wrong, "missing": missing}
+    checks["Kafka on the server: no sign-in writes the default database's table (psql reads the three rows back)"] = \
+        open_left == 0 and pq("lake", "SELECT id, v FROM kin ORDER BY id") == [(0, "open0"), (1, "open1"), (2, "open2")]
+    checks["Kafka sign-in hr/bob writes hr's table, read back by a consumer with the same sign-in; hr holds that row only"] = \
+        bob_left == 0 and bob_read == [{"id": 1, "v": "bob"}] and at("hr", "SELECT id, v FROM kin ORDER BY id", boss) == [{"id": 1, "v": "bob"}]
+    checks["Kafka: the same name with a wrong password is refused; nosuch/x is refused, saying the database does not exist"] = \
+        right == (0, None) and wrong[0] == 58 and missing[0] == 58 and 'database "nosuch" does not exist' in (missing[1] or "")
     tokened.kill()
     refused = subprocess.run([BIN, "serve", folder, "--addr", f"127.0.0.1:{port + 5}", "--flight", "127.0.0.1:1"], capture_output=True, text=True, timeout=30)
     checks["--flight is refused by name (a Flight port is one lake's)"] = refused.returncode != 0 and "one lake" in refused.stderr
@@ -14434,10 +14506,11 @@ def agent_branch():
         setup = [as_(boss, q) for q in [
             "CREATE TABLE t (x INT)", "INSERT INTO t VALUES (1)",
             "CREATE TABLE kt (k INT PRIMARY KEY, v TEXT)", "INSERT INTO kt VALUES (1, 'a')",
-            "CREATE TABLE hidden (x INT)",
+            "CREATE TABLE hidden (x INT)", "CREATE TABLE ft (x INT)",
             "CREATE ROLE agent WRITES TO BRANCH",
             f"CREATE USER bot PASSWORD '{PW}'", "GRANT agent TO bot",
             "GRANT SELECT, INSERT, UPDATE, DELETE ON t TO bot", "GRANT SELECT, INSERT, UPDATE, DELETE ON kt TO bot",
+            "GRANT SELECT ON ft TO bot", "GRANT INSERT ON ft TO bot WHERE x < 100", "GRANT UPDATE ON ft TO bot WHERE x < 100",
             f"CREATE USER eve PASSWORD '{PW}'"]]
         checks["as a superuser, t and kt are made with a row each, role agent WRITES TO BRANCH is made, bot holds agent with its grants on t and kt, and user eve is made"] = \
             all("ERROR" not in str(r) for r in setup)
@@ -14557,6 +14630,26 @@ def agent_branch():
             checks["after the row doors, main's t still reads {1}"] = xs(boss) == [1]
         except Exception as e:
             info["exceptions"].append(f"row doors: {e}"[:300])
+
+        # 8c: a filter on the rows it may insert holds on its branch too (step 6 piece 6d-2 C): its grants here are its grants
+        # there, so an INSERT's rows (SQL's, a query's, a row door's) are worked out here and each is checked, refused 42501 for
+        # a row it doesn't hold, as in main; a change of its branch's table under a filter is refused (0A000), since that
+        # database's leader carries it out, reading every row
+        try:
+            ins = [raw(bot, q) for q in ["INSERT INTO ft VALUES (5)", "INSERT INTO ft SELECT 7", "INSERT INTO ft VALUES (500)"]]
+            app = [raw(bot, body, path=f"/append/ft?producer=bot-ft&seq={i}") for i, body in [(1, '{"x": 9}\n'), (2, '{"x": 900}\n')]]
+            upd = raw(bot, "UPDATE ft SET x = 1")
+            info["branch_filters"] = {"insert": ins, "append": app, "update": upd}
+            checks["as bot under GRANT INSERT ON ft … WHERE x < 100, INSERT INTO ft VALUES (5) and INSERT INTO ft SELECT 7 land on its branch, and VALUES (500) is refused (403, 42501) naming the filter"] = \
+                ins[0][0] == 200 and ins[1][0] == 200 and ins[2][0] == 403 and "violates the filter" in ins[2][1]
+            checks["POST /append/ft as bot: x = 9 lands on its branch, x = 900 is refused naming the filter"] = \
+                app[0][0] == 200 and app[1][0] == 403 and "violates the filter" in app[1][1]
+            checks["as bot under GRANT UPDATE ON ft … WHERE x < 100, UPDATE ft is refused (501, 0A000): its branch's leader would read every row"] = \
+                upd[0] == 501 and "isn't checked" in upd[1]
+            checks["its branch's ft reads {5, 7, 9}, and main's ft stays empty"] = \
+                sorted(r["x"] for r in as_(bot, "SELECT x FROM ft")) == [5, 7, 9] and as_(boss, "SELECT count(*) AS n FROM ft") == [{"n": 0}]
+        except Exception as e:
+            info["exceptions"].append(f"branch filters: {e}"[:300])
 
         # 8b (12-06 audit L9): its own branch is listed to it, and its names are its branch's there, as SQL places them; a
         # superuser's stay this database's, the branch left out
@@ -14955,9 +15048,10 @@ def _lake_keys():
     as_(A.port, basic, "CREATE TABLE t (x BIGINT)")
     kept = until(lambda: stats(A.port).get("keys"), "sealed", 15)
     z = z_of(lake, k1)
+    # (the key in the clear as its record writes it, quotes and all: a sealed value is base64url, which can hold "pn_" by chance)
     info["made sealed"] = {"keys": kept, "format": stats(A.port).get("format"), "z/": z[:300]}
     checks["a lake made with a master key every node shares has its own keys sealed from its first write (format 3): nothing of them in the clear in its files"] = \
-        kept == "sealed" and stats(A.port).get("format") >= 3 and '"sealed"' in z and "pn_" not in z and not in_files(lake)
+        kept == "sealed" and stats(A.port).get("format") >= 3 and '"sealed"' in z and '"node":"pn_' not in z and not in_files(lake)
     # A follower with the same key opens them and writes through the leader; another key can't open them
     b = Node(lake, A.port + 1, env=k1).start()
     unsigned = as_(A.port + 1, None, "SELECT count(*) AS n FROM t")  # (its mirror may be seeded before the user was flushed: never open for that)
@@ -15225,7 +15319,7 @@ def sealed():
 def safety():
     """Safe to share, the rest of it (round 29, ADR-035 §5): a panic in a request is answered as an
     error, the node kept up (HTTP, Postgres, a query's own tasks); TLS on every door (HTTPS,
-    Postgres's sslmode, Kafka's SSL, Flight's grpc+tls), plain connections only from this machine (under
+    Postgres's sslmode, Kafka's SSL, Flight's grpc+tls), a renewed certificate shown with no restart, plain connections only from this machine (under
     PONDRA_TLS=optional from anywhere, carrying a token, never a password: HTTP Basic, POST /login, Kafka),
     nodes calling each other over HTTPS, the nodes' key only with the authority's certificate
     (mutual TLS); the audit log (what's written by default, values hidden, refusals at every door,
@@ -15283,6 +15377,27 @@ def safety():
     }
     checks["HTTPS answers; plain HTTP only from this machine, refused from another saying why"] = said["https"] == (200, '[{"x":1}]') and said["plain here"] == (200, '[{"x":1}]') \
         and (not away or (said["https away"] == (200, '[{"x":1}]') and said["plain away"][0] == 403 and "takes TLS" in said["plain away"][1]))
+
+    # A renewal: a new certificate and key written over the old files are shown from the next handshake, with no restart.
+    # Files that aren't a certificate leave the one shown before, and the node keeps answering.
+    def shown():
+        with socket.create_connection(("127.0.0.1", P), timeout=10) as s, ssl.create_default_context(cafile=ca).wrap_socket(s, server_hostname="127.0.0.1") as t:
+            return t.getpeercert(binary_form=True)
+    before = shown()
+    renewed_key, renewed_csr, renewed = [os.path.join(here, n) for n in ("renewed.key", "renewed.csr", "renewed.pem")]
+    sh("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", renewed_key, "-out", renewed_csr, "-subj", "/CN=pondra node")
+    sh("openssl", "x509", "-req", "-in", renewed_csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial", "-out", renewed, "-days", "2", "-extfile", ext)
+    shutil.copy(renewed_key, key)
+    shutil.copy(renewed, crt)
+    time.sleep(1.2)  # (the files are looked at once a second at most)
+    after = shown()
+    open(crt, "w").write("not a certificate\n")
+    time.sleep(1.2)
+    torn = shown()
+    shutil.copy(renewed, crt)
+    info["renewal"] = {"changed": before != after, "torn kept the renewed": torn == after}
+    checks["a renewed certificate is shown without a restart; files torn mid-write leave the one shown before"] = \
+        before != after and after == ssl.PEM_cert_to_DER_cert(open(renewed).read()) and torn == after and http_(P, "/sql", b"SELECT 1 AS x", secure=True) == (200, '[{"x":1}]')
 
     # A browser page the user visits is kept off an open node by `auth::cross_site` at the guard
     # (its own test block is below, in `users`). Here we only check the settings endpoint's own
@@ -23946,7 +24061,8 @@ def extensions():
     its UNINSTALL refused while its objects remain. A part that reaches hosts is installed only when its INSTALL grants each
     (step 15-4), and its requests reach only those, over HTTPS, at public addresses; a session sets a part's settings under
     its name, and its calls read them; the secrets its INSTALL lends it are read as the lake keeps them, by any caller; and
-    it reads files only under the places its INSTALL grants, and of those only what its caller may read."""
+    it reads files only under the places its INSTALL grants, and of those only what its caller may read; a statement asks
+    read-only queries as its caller."""
     fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tests/fixtures/extensions/words-0.1.wasm")
     lake, owner_key = new_lake(), uuid.uuid4().hex
     cache = tempfile.mkdtemp(prefix="pondra-ext-cache-")
@@ -24113,11 +24229,12 @@ def extensions():
         # schema; the SQL it answers with runs as its caller.
         q(f"INSTALL widgets FROM '{fixtures}/widgets-0.1.wasm'")
         kinds = lambda: q("SELECT kind, statements FROM pondra.kinds WHERE kind = 'widget'", 1)
+        # (a kind's statements are those that name it: PEEK WIDGETS asks a query, it keeps no widget)
         checks["an installed extension's kind is in pondra.kinds, with its statements, on every node"] = \
             until(kinds, [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}], 15) == [{"kind": "widget", "statements": "CREATE WIDGET, DROP WIDGET, LOG WIDGET"}]
         listed = q("SELECT statement, extension, \"right\" FROM pondra.statements WHERE extension = 'widgets' ORDER BY 1", 2)
         checks["its statements are in pondra.statements, each needing what it names (run as its caller)"] = \
-            [(r["statement"], r["right"]) for r in listed] == [("CREATE WIDGET", "what it names"), ("DROP WIDGET", "what it names"), ("LOG WIDGET", "what it names")]
+            [(r["statement"], r["right"]) for r in listed] == [("CREATE WIDGET", "what it names"), ("DROP WIDGET", "what it names"), ("LOG WIDGET", "what it names"), ("PEEK WIDGETS", "what it names")]
         made, e = q("CREATE WIDGET w1 SIZE 3 COLOR red", 1), refused("CREATE WIDGET w2 SIZE big", 2)
         checks["CREATE WIDGET keeps a widget, asked of any node; one whose definition doesn't fit the kind's schema is refused (22023)"] = \
             "w1" in json.dumps(made) and "22023" in e and "widget w2: size: not an integer" in e
@@ -24134,6 +24251,16 @@ def extensions():
         checks["a reader's extension statement has a reader's rights: it keeps no object of the kind, and its SQL writes nothing (42501)"] = \
             "42501" in kept and "42501" in wrote and names() == [{"name": "w0"}, {"name": "w1"}]
         checks["an extension's statement runs on its own, not inside BEGIN … COMMIT (0A000)"] = "0A000" in refused("BEGIN; CREATE WIDGET w4 SIZE 1; COMMIT")
+        # (step 15-4, request@1: a statement asks read-only queries as its caller, whose grant's filter leaves its own rows)
+        import pyarrow.ipc
+        q("CREATE USER peeker PASSWORD 'peeker-password-1'")
+        q("GRANT SELECT ON notes TO peeker WHERE id < 3")
+        peeker = {"authorization": "Bearer " + q("CREATE TOKEN peek FOR USER peeker")["token"]}
+        peeked = lambda i, headers=None: pyarrow.ipc.open_stream(bytes.fromhex(q("PEEK WIDGETS SELECT count(*) AS n FROM notes", i, headers=headers)[0]["ipc"])).read_all().to_pylist()
+        wrote = refused("PEEK WIDGETS DELETE FROM notes", 2)
+        checks["an extension's statement asks read-only queries as its caller, on any node: a user's sees the rows its grant leaves, and a write is refused"] = \
+            peeked(0) == [{"n": 200_000}] and peeked(2) == [{"n": 200_000}] and peeked(0, peeker) == [{"n": 3}] \
+            and "38000" in wrote and "a statement's query reads" in wrote and q("SELECT count(*) AS n FROM notes") == [{"n": 200_000}]
         e = refused("UNINSTALL widgets")
         checks["UNINSTALL is refused while its kinds have objects, naming them (2BP01)"] = "2BP01" in e and "widget w1" in e
         q("DROP WIDGET w1", 2)

@@ -89,12 +89,12 @@ fn page_size() -> usize {
 
 /// How this process's nodes reach the network (`net::Net`): each policy's client as `net::Clients` makes it, and the
 /// lake's nodes' through the lake's TLS, with this process's token (`node_state::process_token`) and who calls, kept in
-/// `cluster` (made again when the token changes). A node's own calls take its own token, its lake's key when the process has
+/// `cluster` (made again when the token or the certificate shown changes). A node's own calls take its own token, its lake's key when the process has
 /// none (`cluster::http(node)`, `NodeState::token`).
 #[derive(Default)]
 pub struct Net {
     clients: crate::net::Clients,
-    cluster: std::sync::Mutex<Option<(Option<String>, reqwest::Client)>>,
+    cluster: std::sync::Mutex<Option<(Option<String>, u64, reqwest::Client)>>,
 }
 
 impl crate::net::Net for Net {

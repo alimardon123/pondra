@@ -258,6 +258,7 @@ zones engine
 ai extensions:ai
 connect extensions:connections
 apply extensions:project
+envs extensions:project
 git extensions:project
 status extensions:project
 workspace extensions:project

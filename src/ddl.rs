@@ -1574,10 +1574,11 @@ pub(crate) async fn table_only(lake: &Lake, name: &str, doing: &str) -> Result<(
 }
 
 /// The refusal for a table that materialized view `view` keeps: `name` is the view's own table, or its `_final` part. A rename
-/// is said to be done by dropping the view and creating it under the new name; the other statements say `DROP MATERIALIZED VIEW`.
+/// of the view itself is `rename_view`; a part (`m_final`) is refused, and says to rename the view. The other statements say
+/// `DROP MATERIALIZED VIEW`.
 fn kept_by(name: &str, view: &str, doing: &str) -> String {
     let hint = match doing {
-        "renamed" => "DROP it, and CREATE it under the new name".to_string(),
+        "renamed" => format!("rename {view} (ALTER MATERIALIZED VIEW {view} RENAME TO …)"),
         _ => format!("DROP MATERIALIZED VIEW {view}"),
     };
     let what = match name == view {
@@ -2042,7 +2043,7 @@ async fn to_files(lake: &Lake, tables: &[String]) -> Result<()> {
 /// still in the log go to files first, so none is left under the old name. Refused while a
 /// materialized view or a task follows the table. The plain views and the grants that name it follow
 /// the rename (`carried_readers`, `tables_renamed`), except where `stays` (`readers_follow`); a share
-/// hands out the renamed table, under the name it had there.
+/// hands out the renamed table, under the name it had there. A materialized view's rename is `rename_view`.
 async fn rename(lake: &Lake, name: &str, to: &str, stays: bool, binding: Option<Binding>) -> Result<Value> {
     let (name, to) = rename_names(lake, name, to).await?;
     ensure!(!taken(lake, &to).await?, "{to} exists already");
@@ -2061,6 +2062,9 @@ async fn rename(lake: &Lake, name: &str, to: &str, stays: bool, binding: Option<
         }
         return Ok(out);
     }
+    if let Some((entry, view)) = materialized_entry(lake, &name).await? {
+        return rename_view(lake, &name, &to, &entry, view, &said, &staying).await;
+    }
     renamable(lake, &name).await?;
     // Its rows in the log go to files, so none is left under the old name; its changed rows' old
     // versions (`{name}$deleted`) too, or they would show again. Appends wait meanwhile, then go to
@@ -2069,6 +2073,77 @@ async fn rename(lake: &Lake, name: &str, to: &str, stays: bool, binding: Option<
     let (puts, gone, readers) = moved(lake, &renames, &[], &said, &staying).await?;
     lake.cat.commit(puts, &gone).await?;
     let mut out = j!({"table": name, "renamed": to});
+    if !readers.is_empty() {
+        out["readers"] = j!(readers);
+    }
+    Ok(out)
+}
+
+/// `ALTER MATERIALIZED VIEW name RENAME TO to` (`rename`, `entry` its entry: `name`, or `{name}$open` for EMIT FINAL). The view
+/// keeps its rows, files, state and place in its source's log under the new name, and goes on following. Its tables move as a
+/// table's do (`moved`: `$deleted`, folders, shares, grants), and so do its plain readers and its indexes and comments (in the
+/// same commit, `followers`, as `index::follow` reads the view's table only). Its own keys move with it: its entry, its session
+/// bound (`w/`), and its producers' marks, which an emit, join or fill commit writes under (`views::producers`).
+/// Concurrency: a rerun, a version or a match re-checks `v/{view}` under the lake's lock, which this takes; an emit, join or
+/// session run commits under its producer mark, which moves (its expected mark is gone), and an append to a table that is gone is
+/// refused. Its tables are held (`still`) until the entries have moved, and a source's flush that derives rows for them goes back
+/// to be sent again (`log`, step 1).
+async fn rename_view(lake: &Lake, name: &str, to: &str, entry: &str, view: crate::views::View, said: &[(&str, Binding)], staying: &[&str]) -> Result<Value> {
+    let tables = view_tables(entry, &view);
+    // (a follower keeps rows derived from it by name, whatever its binding: a RENAME at once in a transaction sets `stays`, so
+    // `carried_readers` alone doesn't refuse them)
+    let mut refused = view_followers(lake, entry, name, &tables[1]).await?;
+    refused.retain(|r| !r.starts_with("view "));
+    ensure!(refused.is_empty(), crate::codes::coded("2BP01", format!("{name} is followed by {}: they follow it by name, so drop them first", refused.join(", "))));
+    ensure!(view.fill.is_none() || lake.cat.get::<u64>(&crate::store::producer_key(&format!("fill:{entry}"))).await?.is_some(),
+        crate::codes::coded("55006", format!("{name} is still being filled from its source's rows: rename it once it's filled (pondra.flows says when)")));
+    let new_entry = match entry == name {
+        true => to.to_string(),
+        false => crate::once::open(to), // (EMIT FINAL's entry)
+    };
+    let mut renamed = view.clone();
+    if let Some(once) = renamed.once.as_mut() {
+        once.into = to.to_string();
+    }
+    let new_tables = view_tables(&new_entry, &renamed);
+    // (every name the view's tables take must be free, even one the old view doesn't have: a user's `{to}_final` would otherwise
+    // become part of the view, and a DROP of it would delete it)
+    for new in new_tables.iter().flat_map(|t| [t.clone(), crate::sys::deleted(t)]) {
+        ensure!(!taken(lake, &new).await?, "{name}'s rename would take {new}, which exists already");
+        unclaimed(lake, &new).await?;
+    }
+    let mut pairs: Vec<(String, String)> = vec![];
+    for (old, new) in tables.iter().zip(new_tables) {
+        if lake.cat.get::<TableMeta>(&table_key(old)).await?.is_some() {
+            pairs.push((old.clone(), new));
+        }
+    }
+    let held = still(lake, &pairs.iter().flat_map(|(old, _)| [old.clone(), crate::sys::deleted(old)]).collect::<Vec<_>>()).await?;
+    let renames: Vec<(&str, &str)> = pairs.iter().map(|(old, new)| (old.as_str(), new.as_str())).collect();
+    let (mut puts, mut gone, readers) = moved(lake, &renames, &[], said, staying).await?;
+    gone.push(crate::views::view_key(entry));
+    puts.push((crate::views::view_key(&new_entry), json(&renamed)));
+    if let Some(open) = lake.cat.get::<Value>(&crate::views::open_key(entry)).await? {
+        gone.push(crate::views::open_key(entry));
+        puts.push((crate::views::open_key(&new_entry), json(&open)));
+    }
+    for (old, new) in crate::views::producers(entry).iter().zip(crate::views::producers(&new_entry)) {
+        if let Some(seq) = lake.cat.get::<u64>(&crate::store::producer_key(old)).await? {
+            gone.push(crate::store::producer_key(old));
+            puts.push((crate::store::producer_key(&new), json(&seq)));
+        }
+    }
+    // (the indexes and comments on the tables move in this commit too: `index::follow` reads only the table a RENAME answers,
+    // so the view's own answer would have it delete them)
+    let moves: Vec<(&str, Option<&str>)> = renames.iter().map(|(f, t)| (*f, Some(*t))).collect();
+    let (more, index_gone) = followers(lake, &moves, &[]).await?;
+    puts.extend(more);
+    gone.extend(index_gone);
+    lake.cat.commit(puts, &gone).await?;
+    crate::log::forget_producers(lake, crate::views::producers(entry));
+    crate::views::forget(lake);
+    drop(held);
+    let mut out = j!({"view": name, "renamed": to});
     if !readers.is_empty() {
         out["readers"] = j!(readers);
     }
@@ -2990,11 +3065,12 @@ pub const BINDING: crate::about::Key = crate::about::Key {
     later: None,
 };
 
-/// `ALTER TABLE t RENAME TO u WITH (binding = 'object' | 'name')` and `ALTER VIEW v RENAME TO w WITH (…)` (`readers_follow`): the
+/// `ALTER TABLE t RENAME TO u WITH (binding = 'object' | 'name')`, `ALTER VIEW v RENAME TO w WITH (…)` and `ALTER MATERIALIZED VIEW m
+/// RENAME TO n WITH (…)` (`readers_follow`): the
 /// RENAME's own setting, kept on its `Ddl::RenameTable`. Anything else in the WITH, or the option on another statement, is 42601.
 pub(crate) fn with_tail(sql: &str) -> Option<crate::write::Stmt> {
     use crate::write::Stmt;
-    static TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*(ALTER\s+(?:TABLE|VIEW)\b[^']*?)\s+WITH\s*\((.*)\)\s*;?\s*$").expect("a regex"));
+    static TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*(ALTER\s+(?:TABLE|(?:MATERIALIZED\s+)?VIEW)\b[^']*?)\s+WITH\s*\((.*)\)\s*;?\s*$").expect("a regex"));
     static SAID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*binding\s*=\s*'([^']*)'\s*$").expect("a regex"));
     let c = TAIL.captures(sql)?;
     let Some(word) = SAID.captures(&c[2]) else {
@@ -3049,6 +3125,10 @@ pub(crate) async fn carried_readers(lake: &Lake, renames: &[(&str, &str)], said:
     }
     let (mut views, mut refused) = (vec![], std::collections::BTreeSet::new());
     for (key, of) in reads {
+        // (an entry is never its own reader: a view's own key moves with it, as `rename_view` moves it)
+        if renames.iter().any(|(from, _)| key == crate::views::view_key(from) || key == crate::views::view_key(&crate::once::open(from))) {
+            continue;
+        }
         if !key.starts_with("q/") {
             if (key.starts_with("v/") || key.starts_with("k/")) && of.iter().any(|(from, _)| follows(None, from)) {
                 refused.insert(key);
@@ -3073,7 +3153,7 @@ pub(crate) async fn carried_readers(lake: &Lake, renames: &[(&str, &str)], said:
             }
         }
     }
-    let named: Vec<&str> = renames.iter().map(|(f, _)| *f).filter(|f| follows(None, f) || views.iter().any(|(_, _, m)| m.iter().any(|(g, _)| g == f))).collect();
+    let named: Vec<&str> = renames.iter().map(|(f, _)| *f).filter(|f| !crate::sys::hidden(f) && (follows(None, f) || views.iter().any(|(_, _, m)| m.iter().any(|(g, _)| g == f)))).collect();
     let (mut puts, mut carried) = (vec![], std::collections::BTreeSet::new());
     for (key, v, mine) in views {
         let to_of = |w: &str| local(lake, w).and_then(|n| mine.iter().find(|(f, _)| *f == n).map(|(_, t)| t.to_string()));
@@ -3100,7 +3180,8 @@ pub(crate) async fn carried_readers(lake: &Lake, renames: &[(&str, &str)], said:
 /// `name`'s columns as a rename's readers plan them: a table's, or a view's outputs (`answer::type_name`).
 async fn star_of(lake: &Lake, name: &str) -> Result<Vec<(String, String)>> {
     if let Some(m) = lake.cat.get::<TableMeta>(&table_key(name)).await? {
-        return Ok(m.star());
+        // (a view that works its answers out as it is read, avg or HAVING, stores partial columns: its outputs are the described ones)
+        return Ok(if m.finish.is_some() { m.described().star() } else { m.star() });
     }
     let v = lake.cat.get::<StoredView>(&query_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table or view {name}"))?;
     Ok(view_outputs(lake, &v.sql).await?.into_iter().map(|(n, t, _)| (n, crate::answer::type_name(&t))).collect())
@@ -3761,6 +3842,36 @@ pub(crate) enum Removal {
     Replaced,
 }
 
+/// A live materialized view `name`: its entry's name and its `View` (`v/{name}`, or for an EMIT FINAL view `{name}$open`, which
+/// its closed groups' table `name` is named after). None for neither.
+pub(crate) async fn materialized_entry(lake: &Lake, name: &str) -> Result<Option<(String, crate::views::View)>> {
+    for entry in [name.to_string(), crate::once::open(name)] {
+        if let Some(view) = lake.cat.get::<crate::views::View>(&crate::views::view_key(&entry)).await? {
+            return Ok(Some((entry, view)));
+        }
+    }
+    Ok(None)
+}
+
+/// The tables a materialized view keeps under its entry: the entry's table, the table its closed groups or windows are kept in
+/// (`once.into` for EMIT FINAL, else `{entry}_final`), and a MATCH_RECOGNIZE's held and resume tables. Each only if it has a
+/// `t/` entry. Not its `$deleted` tables: `move_entry` carries a table's `$deleted` itself.
+pub(crate) fn view_tables(entry: &str, view: &crate::views::View) -> Vec<String> {
+    let kept = view.once.as_ref().map_or(format!("{entry}_final"), |o| o.into.clone()); // (what it keeps once)
+    let mut tables = vec![entry.to_string(), kept];
+    tables.extend(view.matches.iter().flat_map(|_| crate::matches::tables(entry)));
+    tables
+}
+
+/// The followers of a materialized view's entry and of its kept table (`refusing_readers`), as labels: a materialized view
+/// reading it or a task, or a plain view. Its own label (`shown` and `entry`) is left out.
+async fn view_followers(lake: &Lake, entry: &str, shown: &str, kept: &str) -> Result<Vec<String>> {
+    let mut followers = refusing_readers(lake, entry).await?;
+    followers.extend(refusing_readers(lake, kept).await?);
+    followers.retain(|r| r != &format!("materialized view {entry}") && r != &format!("materialized view {shown}"));
+    Ok(followers)
+}
+
 /// `DROP VIEW` or `DROP MATERIALIZED VIEW`: a stored view, or a live one with its tables and state
 /// (and out of the shares that hand them out). Unless `Replaced`, its definition is kept to be undropped, and the kind it is
 /// kept as comes back with what it answers. A topic's view isn't kept: its offsets start over when it is made again.
@@ -3787,25 +3898,23 @@ async fn drop_view(lake: &Lake, name: &str, if_exists: bool, removal: Removal) -
         lake.cat.commit(kept, &[query_key(name)]).await?;
         return Ok((j!({"view": name, "dropped": true}), keep.then_some(kind)));
     }
-    let (shown, open) = (name, crate::once::open(name));
-    let once = lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await?.is_none() && lake.cat.get::<crate::views::View>(&crate::views::view_key(&open)).await?.is_some();
-    let name: &str = if once { &open } else { name }; // (EMIT FINAL's: its entry and partial rows)
-    let Some(view) = lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await? else {
+    let shown = name;
+    let Some((entry, view)) = materialized_entry(lake, name).await? else { // (EMIT FINAL's entry is `{name}$open`, with its partial rows)
         ensure!(if_exists, "no view {name}");
         return Ok((j!({"view": name, "dropped": false}), None));
     };
-    let kept = view.once.as_ref().map_or(format!("{name}_final"), |o| o.into.clone()); // (what it keeps once)
+    let name: &str = &entry;
+    let kept = view_tables(name, &view)[1].clone(); // (what it keeps once)
     // (what follows it by name would be left without rows: a flow is dropped from its end. A schema's DROP takes its
     // plain views with it, and a replace leaves them, as they did: only a user's DROP refuses for a plain view)
-    let mut followers = refusing_readers(lake, name).await?;
-    followers.extend(refusing_readers(lake, &kept).await?);
-    followers.retain(|r| (removal == Removal::User || !r.starts_with("view ")) && r != &format!("materialized view {name}") && r != &format!("materialized view {shown}"));
+    let mut followers = view_followers(lake, name, shown, &kept).await?;
+    followers.retain(|r| removal == Removal::User || !r.starts_with("view "));
     let cascade = (removal == Removal::User).then(|| format!("DROP MATERIALIZED VIEW {shown} CASCADE"));
     ensure!(followers.is_empty(), still_used(shown, "followed", &followers, cascade));
     let producers = crate::views::producers(name);
-    let mut gone: Vec<String> = [crate::views::view_key(name), format!("w/{name}")].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
-    let mut tables: Vec<String> = vec![name.to_string(), kept, crate::sys::deleted(name)];
-    tables.extend(view.matches.iter().flat_map(|_| crate::matches::tables(name))); // (a MATCH_RECOGNIZE's held and resume rows)
+    let mut gone: Vec<String> = [crate::views::view_key(name), crate::views::open_key(name)].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
+    let mut tables: Vec<String> = view_tables(name, &view);
+    tables.insert(2, crate::sys::deleted(name)); // (its table's old rows: after its kept table, before a MATCH_RECOGNIZE's)
     let mut copies = vec![];
     for table in &tables {
         if let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? {
@@ -3858,7 +3967,7 @@ async fn detach_view(lake: &Lake, name: &str) -> Result<Value> {
     ensure!(lake.cat.get::<TableMeta>(&table_key(&format!("{name}_final"))).await?.is_none(),
         "{name} keeps windows, and those still open would be left half counted: make a table of what it has (CREATE TABLE t AS SELECT * FROM {name}_final), then drop it");
     let producers = crate::views::producers(name);
-    let mut gone: Vec<String> = [crate::views::view_key(name), format!("w/{name}")].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
+    let mut gone: Vec<String> = [crate::views::view_key(name), crate::views::open_key(name)].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
     let view = lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await?.context("not a materialized view")?;
     if view.matches.is_some() {
         gone.extend(crate::matches::tables(name).iter().map(|t| table_key(t))); // (a MATCH_RECOGNIZE's held and resume rows: its table stays)
@@ -3917,6 +4026,7 @@ mod tests {
         };
         assert_eq!(rename("ALTER TABLE t RENAME TO u WITH (binding = 'name');"), Ok(Some(Binding::Name)));
         assert_eq!(rename("ALTER VIEW v RENAME TO w WITH (binding = 'object')"), Ok(Some(Binding::Object)));
+        assert_eq!(rename("ALTER MATERIALIZED VIEW m RENAME TO n WITH (binding = 'name')"), Ok(Some(Binding::Name)));
         assert_eq!(rename("ALTER TABLE t RENAME TO u"), Ok(None));
         assert_eq!(rename("ALTER TABLE t RENAME TO u WITH (binding = 'maybe')").unwrap_err().0, "22023");
         let (code, said) = rename("ALTER TABLE x RENAME TO y WITH (other = 1)").unwrap_err();

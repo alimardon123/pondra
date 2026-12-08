@@ -224,10 +224,25 @@ pub(crate) async fn counted(lake: &Lake, sql: &str, at: u64) -> Result<u64> {
 /// them by `Constraint::named`, a link's after `link_to` has them), counted as the node (`every_row`: every row, granted
 /// or not; a view's object reads the view's own rows). A FOREIGN KEY's: the rows whose key no row of its parent holds,
 /// a key with a NULL in it held (as a write's check holds it, `rules::links::check`), but with MATCH FULL only an
-/// all-NULL key held. None: not counted (yet: UNIQUE and PRIMARY KEY, L6's K1), never read as "0 rows".
+/// all-NULL key held. A UNIQUE's: the rows past each key's first, a key with a NULL in it passed over (it equals no
+/// other); a PRIMARY KEY's the same, and every row with a NULL in its key (the key says NOT NULL too). None: not counted
+/// (a fact with no columns), never read as "0 rows".
 pub async fn violations(lake: &Lake, object: &str, c: &Constraint, at: u64) -> Result<Option<u64>> {
     match c.kind {
-        Kind::Unique | Kind::PrimaryKey => Ok(None),
+        Kind::Unique | Kind::PrimaryKey => {
+            if c.columns.is_empty() {
+                return Ok(None);
+            }
+            let cols = c.columns.iter().map(|k| quoted(k)).collect::<Vec<_>>().join(", ");
+            let given = c.columns.iter().map(|k| format!("{} IS NOT NULL", quoted(k))).collect::<Vec<_>>().join(" AND ");
+            let t = crate::write::sql_name(object);
+            // (one pass: each key's rows, less its first; a PRIMARY KEY's keys with a NULL in them all theirs)
+            let sql = match c.kind {
+                Kind::PrimaryKey => format!("SELECT CAST(coalesce(sum(CASE WHEN g THEN n - 1 ELSE n END), 0) AS BIGINT) AS n FROM (SELECT {given} AS g, count(*) AS n FROM {t} GROUP BY {cols}) AS d"),
+                _ => format!("SELECT CAST(coalesce(sum(n - 1), 0) AS BIGINT) AS n FROM (SELECT count(*) AS n FROM {t} WHERE {given} GROUP BY {cols}) AS d"),
+            };
+            Ok(Some(counted(lake, &sql, at).await?))
+        }
         Kind::ForeignKey => {
             let Some((parent, keys)) = &c.references else { return Ok(None) };
             if keys.is_empty() || keys.len() != c.columns.len() {

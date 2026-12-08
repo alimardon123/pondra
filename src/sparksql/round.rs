@@ -426,7 +426,7 @@ fn format_decimal(v: i128, s: i64, places: i64) -> String {
 /// Spark's `format_number(x, d)` as `spark_format_number`: `x` as text with a comma between each three whole digits and `d`
 /// places, rounded HALF_EVEN, as Spark's `FormatNumber` writes it with Java's `DecimalFormat` (`#,###,##0.00` at 2):
 /// `format_number(1234567.891, 2)` is `1,234,567.89`. A negative `d` gives NULL, as Spark's does; text is read as a DOUBLE;
-/// a pattern (`format_number(x, '#.#')`) is refused by name.
+/// a pattern (`format_number(x, '#,##0.00')`) is DecimalFormat's, `pattern_format`.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkFormatNumber {
     signature: Signature,
@@ -459,7 +459,7 @@ impl ScalarUDFImpl for SparkFormatNumber {
         };
         match d {
             Null | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 => Ok(vec![x, Int64]),
-            Utf8 | LargeUtf8 | Utf8View => plan_err!("format_number(x, 'pattern'): a DecimalFormat pattern isn't read here; give the number of places, format_number(x, 2)"),
+            Utf8 | LargeUtf8 | Utf8View => Ok(vec![x, Utf8]), // (a DecimalFormat pattern, `pattern_format`)
             other => plan_err!("format_number(x, d): d is a whole number of places, not {}", super::functions::spark_type(other)),
         }
     }
@@ -470,6 +470,9 @@ impl ScalarUDFImpl for SparkFormatNumber {
         let n = args.number_rows;
         let x = args.args[0].to_array(n)?;
         let d = args.args[1].to_array(n)?;
+        if let DataType::Utf8 = d.data_type() {
+            return pattern_format(&x, d.as_string::<i32>(), n);
+        }
         let d = d.as_primitive::<Int64Type>();
         if let Some(most) = d.iter().flatten().find(|p| *p > MOST_PLACES) {
             return exec_err!("format_number(x, {most}): at most {MOST_PLACES} places");
@@ -496,6 +499,150 @@ impl ScalarUDFImpl for SparkFormatNumber {
         };
         Ok(ColumnarValue::Array(Arc::new(out)))
     }
+}
+
+/// `format_number(x, pattern)`: Java's DecimalFormat of `x`'s plain digits in each row's pattern, as Spark formats it.
+fn pattern_format(x: &ArrayRef, patterns: &StringArray, n: usize) -> Result<ColumnarValue> {
+    let out = (0..n)
+        .map(|i| -> Result<Option<String>> {
+            if x.is_null(i) || patterns.is_null(i) {
+                return Ok(None);
+            }
+            let pattern = Pattern::of(patterns.value(i)).map_err(|e| datafusion::common::DataFusionError::Execution(format!("format_number: {e}")))?;
+            Ok(Some(pattern.render(&plain(x, i, pattern.max_frac))))
+        })
+        .collect::<Result<StringArray>>()?;
+    Ok(ColumnarValue::Array(Arc::new(out)))
+}
+
+/// A number's plain digits (`-12.5`), a DOUBLE's rounded HALF_EVEN to `places` on its exact binary value, as `format_f64` does.
+fn plain(x: &ArrayRef, i: usize, places: usize) -> String {
+    match x.data_type() {
+        DataType::Float64 => plain_double(x.as_primitive::<Float64Type>().value(i), places),
+        DataType::Float32 => plain_double(f64::from(x.as_primitive::<Float32Type>().value(i)), places),
+        DataType::Decimal128(_, s) => {
+            let v = x.as_primitive::<Decimal128Type>().value(i);
+            format!("{}{}", if v < 0 { "-" } else { "" }, super::numformat::decimal_plain(v, *s))
+        }
+        _ => x.as_primitive::<Int64Type>().value(i).to_string(),
+    }
+}
+
+/// A DOUBLE's plain digits at `places` fraction digits; NaN and infinity as their words.
+fn plain_double(v: f64, places: usize) -> String {
+    if v.is_nan() { "NaN".into() } else if v.is_infinite() { if v > 0.0 { "∞".into() } else { "-∞".into() } } else { format!("{v:.places$}") }
+}
+
+/// A DecimalFormat pattern's digits: the `0`s before the point (least integer digits), the `0`s and `#`s after it (the most
+/// fraction digits, and the `0`s of them the least), and the digits after the last `,` before it (a group's size).
+struct Pattern {
+    min_int: usize,
+    min_frac: usize,
+    max_frac: usize,
+    group: usize,
+}
+
+impl Pattern {
+    fn of(p: &str) -> std::result::Result<Pattern, String> {
+        if let Some(c) = p.chars().find(|c| !matches!(c, '#' | '0' | ',' | '.')) {
+            return Err(format!("the pattern '{p}' has {c:?}: # 0 , and . are read here"));
+        }
+        if p.matches('.').count() > 1 || (p.is_empty()) {
+            return Err(format!("the pattern '{p}' isn't one: a point at most, and digits"));
+        }
+        let (int, frac) = p.split_once('.').unwrap_or((p, ""));
+        if frac.contains(',') {
+            return Err(format!("the pattern '{p}' groups its fraction: a , goes before the point"));
+        }
+        Ok(Pattern {
+            min_int: int.matches('0').count(),
+            min_frac: frac.matches('0').count(),
+            max_frac: frac.len(),
+            group: int.rfind(',').map_or(0, |at| int[at + 1..].len()),
+        })
+    }
+
+    /// `plain` (`-12332.123456`) as the pattern writes it: rounded HALF_EVEN to the most fraction digits, the fraction's zeros
+    /// past the least left out, the integer part padded to the least digits and grouped. A text that is no number (NaN, ∞)
+    /// is as it is.
+    fn render(&self, plain: &str) -> String {
+        if plain.chars().any(|c| !(c.is_ascii_digit() || c == '-' || c == '.')) {
+            return plain.to_string();
+        }
+        let (neg, body) = match plain.strip_prefix('-') {
+            Some(b) => (true, b),
+            None => (false, plain),
+        };
+        let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+        let (int, frac) = round_half_even(int, frac, self.max_frac);
+        let mut frac = frac;
+        while frac.len() > self.min_frac && frac.ends_with('0') {
+            frac.pop();
+        }
+        while frac.len() < self.min_frac {
+            frac.push('0');
+        }
+        let int = format!("{:0>width$}", int.trim_start_matches('0'), width = self.min_int);
+        let int = match self.group {
+            0 => int,
+            g => grouped_by(&int, g),
+        };
+        let mut out = String::new();
+        if neg {
+            out.push('-');
+        }
+        if int.is_empty() && frac.is_empty() {
+            out.push('0');
+        }
+        out.push_str(&int);
+        if !frac.is_empty() {
+            out.push('.');
+            out.push_str(&frac);
+        }
+        out
+    }
+}
+
+/// `int` and `frac` (digits) rounded HALF_EVEN to `places` fraction digits: the integer part with any carry, and the fraction.
+fn round_half_even(int: &str, frac: &str, places: usize) -> (String, String) {
+    if frac.len() <= places {
+        return (int.to_string(), frac.to_string());
+    }
+    let (keep, rest) = frac.split_at(places);
+    let last = keep.bytes().last().or(int.bytes().last()).unwrap_or(b'0'); // (the digit the rounding is to: its parity decides a tie)
+    let first = rest.as_bytes()[0];
+    let up = first > b'5' || (first == b'5' && (rest[1..].bytes().any(|b| b != b'0') || (last - b'0') % 2 == 1));
+    let mut digits: Vec<u8> = int.bytes().chain(keep.bytes()).collect();
+    if up {
+        let mut i = digits.len();
+        loop {
+            if i == 0 {
+                digits.insert(0, b'1');
+                break;
+            }
+            i -= 1;
+            if digits[i] == b'9' {
+                digits[i] = b'0';
+            } else {
+                digits[i] += 1;
+                break;
+            }
+        }
+    }
+    let at = digits.len() - places;
+    (String::from_utf8_lossy(&digits[..at]).into_owned(), String::from_utf8_lossy(&digits[at..]).into_owned())
+}
+
+/// Digits with a comma each `g` from the right, as a pattern's group.
+fn grouped_by(digits: &str, g: usize) -> String {
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % g == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Spark's `mode(x)` as `spark_mode`: the most frequent value of the group, NULLs passed over (NULL where there is none);
@@ -661,6 +808,21 @@ mod tests {
         assert_eq!(rounded_f64(3.1411, -3, true), 1000.0);
         assert_eq!(rounded_f64(3.1411, -3, false), 0.0);
         assert_eq!(rounded_f64(-0.5, 0, true).to_bits(), 0.0f64.to_bits()); // (never -0)
+    }
+
+    #[test]
+    fn format_number_with_a_pattern_is_decimal_format_s() {
+        // (format_number(12332.123456, '##################.###') = '12332.123', PySpark's docstring's pattern)
+        let shown = |x: f64, p: &str| Pattern::of(p).unwrap().render(&plain_double(x, Pattern::of(p).unwrap().max_frac));
+        assert_eq!(shown(12332.123456, "##################.###"), "12332.123");
+        assert_eq!(shown(1234567.891, "#,##0.00"), "1,234,567.89");
+        assert_eq!(shown(0.125, "0.00"), "0.12"); // (exactly half: 2 is even)
+        assert_eq!(shown(12.5, "#,###"), "12"); // (HALF_EVEN)
+        assert_eq!(shown(13.5, "#,###"), "14");
+        assert_eq!(shown(-1234.5, "0.0"), "-1234.5");
+        assert_eq!(shown(f64::NAN, "0.00"), "NaN");
+        assert!(Pattern::of("0.0E0").is_err(), "an exponent isn't read here");
+        assert!(Pattern::of("#.#.#").is_err());
     }
 
     #[test]

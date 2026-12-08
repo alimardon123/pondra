@@ -23,6 +23,8 @@ mod functions;
 mod generate;
 mod aes;
 mod hash;
+mod intervals;
+mod json;
 mod raise;
 mod sentences;
 mod moments;
@@ -489,7 +491,10 @@ impl VisitorMut for Turn<'_> {
             return ControlFlow::Continue(());
         }
         match (name.as_str(), n) {
+            // (Spark's whole-number literal is an INT where it fits one: an array of those is an ARRAY<INT>, and hash's)
+            ("array", _) if args.iter().all(|e| int_literal(e)) => int_literals(args),
             ("array", _) => widen(args),
+            ("hash", _) => int_literals(args),
             ("map", n) if n % 2 == 0 => {
                 let (keys, values): (Vec<_>, Vec<_>) = args.into_iter().enumerate().partition(|(i, _)| i % 2 == 0);
                 widen(keys.into_iter().map(|(_, k)| k).collect());
@@ -544,7 +549,7 @@ fn zone_read(e: &Expr, names: &HashMap<String, String>) -> bool {
     match e {
         Expr::Function(f) if f.name.0.len() == 1 => {
             let name = crate::text::object(&f.name);
-            matches!(name.as_str(), "unix_timestamp" | "to_unix_timestamp" | "to_timestamp_ntz" | "to_timestamp_ltz" | "convert_timezone") && !names.contains_key(&name)
+            matches!(name.as_str(), "unix_timestamp" | "to_unix_timestamp" | "to_timestamp_ntz" | "to_timestamp_ltz" | "try_to_timestamp" | "convert_timezone") && !names.contains_key(&name)
         }
         _ => false,
     }
@@ -627,9 +632,14 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
         Expr::UnaryOp { op: UnaryOperator::Minus, expr: x } if !number(x) => {
             Some(crate::text::function(&spark("negative").unwrap_or_else(|| "negative".into()), vec![bare(x)]))
         }
+        // (DIV of an interval literal: Spark's `div` of two intervals, `intervals::IntervalDiv`; a number's DIV is as it was)
+        Expr::BinaryOp { left, op: BinaryOperator::MyIntegerDivide, right } if matches!(bare(&**left), Expr::Interval(_)) || matches!(bare(&**right), Expr::Interval(_)) => {
+            Some(crate::text::function("spark_interval_div", vec![bare(left), bare(right)]))
+        }
         Expr::BinaryOp { left, op: BinaryOperator::MyIntegerDivide, right } => Some(expr(&format!("CAST(pondra_truncate(({left}) / ({right})) AS BIGINT)"))?), // (DIV: a whole number, toward zero: the cut first, as Pondra's cast would round)
         // (Spark's cast to an integer cuts a fraction toward zero; Pondra's would round it, so the cut goes in first)
-        Expr::Cast { kind, expr: x, data_type, array: false, format: None } if whole_number(data_type) => {
+        // (a whole number written out needs no cut: `CAST(10 AS INT)` stays as it is)
+        Expr::Cast { kind, expr: x, data_type, array: false, format: None } if whole_number(data_type) && !(self::kind(x) == Kind::Whole && x.to_string().parse::<i64>().is_ok()) => {
             let cast = match kind {
                 CastKind::TryCast | CastKind::SafeCast => "TRY_CAST",
                 _ => "CAST",
@@ -836,6 +846,22 @@ fn widen(values: Vec<&mut Expr>) {
     for e in values {
         if kind(e) == Kind::Decimal {
             *e = Expr::Cast { kind: CastKind::Cast, expr: Box::new(e.clone()), data_type: DataType::Double(ast::ExactNumberInfo::None), array: false, format: None };
+        }
+    }
+}
+
+/// A whole number without a suffix that fits an INT, as Spark's literal is one: Pondra's default is a BIGINT.
+fn int_literal(e: &Expr) -> bool {
+    kind(e) == Kind::Whole && e.to_string().parse::<i32>().is_ok()
+}
+
+/// Each of `values` that is an `int_literal` cast to an INT (Spark's type for it).
+fn int_literals(values: Vec<&mut Expr>) {
+    for e in values {
+        if int_literal(e) {
+            if let Ok(to) = expr(&format!("CAST({e} AS INT)")) {
+                *e = to;
+            }
         }
     }
 }
@@ -1050,7 +1076,7 @@ fn generators(s: &mut ast::Select) -> Result<()> {
         };
         let Expr::Function(f) = e else { continue };
         let args = match &f.args {
-            FunctionArguments::List(l) if f.name.0.len() == 1 && f.over.is_none() && l.duplicate_treatment.is_none() && l.clauses.is_empty() => l.args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            FunctionArguments::List(l) if f.name.0.len() == 1 && f.over.is_none() && l.duplicate_treatment.is_none() && l.clauses.is_empty() => l.args.iter().map(source_text).collect::<Vec<_>>(),
             _ => continue,
         };
         let kind = crate::text::object(&f.name);
@@ -1066,6 +1092,15 @@ fn generators(s: &mut ast::Select) -> Result<()> {
         *item = SelectItem::UnnamedExpr(expr(&format!("{}('{kind}', make_array({names}), {})", generate::MARKER, args.join(", ")))?);
     }
     Ok(())
+}
+
+/// A generator's argument as written, its source's: `collection => x` (explode, posexplode) and `input => x` (inline) are
+/// their one argument, as the positional form is.
+fn source_text(a: &FunctionArg) -> String {
+    match a {
+        FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. } if matches!(name.value.to_lowercase().as_str(), "collection" | "input") => e.to_string(),
+        a => a.to_string(),
+    }
 }
 
 /// Spark's time windows in a select (`timewindows`): `window(time, width[, slide[, start]])` or `session_window(time, gap)`,
@@ -1280,8 +1315,13 @@ mod tests {
         // (a select's generator: the marker its columns are written out from, by the source's type, `generate::MARKER`)
         assert_eq!(q("SELECT explode(xs) FROM t"), "SELECT spark_generator('explode', make_array(), xs) FROM t");
         assert_eq!(q("SELECT explode(m) AS (k, v), inline_outer(s) AS x FROM t"), "SELECT spark_generator('explode', make_array('k', 'v'), m), spark_generator('inline_outer', make_array('x'), s) FROM t");
+        // (the named source of a generator, `collection =>` or `input =>`, is its one argument: the positional form's marker)
+        assert_eq!(q("SELECT explode(collection => array(10, 20)), inline_outer(input => xs) FROM t"), "SELECT spark_generator('explode', make_array(), array(CAST(10 AS INT), CAST(20 AS INT))), spark_generator('inline_outer', make_array(), xs) FROM t");
         assert_eq!(q("SELECT 1e10 AS d, -2.5E-3 AS e, 2.5 AS m, 1e300 AS h FROM t"), "SELECT CAST('1e10' AS DOUBLE) AS d, -CAST('2.5E-3' AS DOUBLE) AS e, 2.5 AS m, CAST('1e300' AS DOUBLE) AS h FROM t"); // (a number's own `-` stays its own, a DOUBLE's written as a cast too)
         assert_eq!(q("SELECT MAP() AS m, map(1, 2) AS n FROM VALUES (map()) AS t(x)"), "SELECT map(make_array(), make_array()) AS m, map(1, 2) AS n FROM (VALUES (map(make_array(), make_array()))) AS t (x)"); // (an empty map)
+        // (try_to_timestamp: the text in a pattern is NULL where it reads as none, else as `try_to_timestamp(x)` reads it: TRY_CAST)
+        assert_eq!(q("SELECT try_to_timestamp('2016-12-31', 'yyyy-MM-dd') AS t, try_to_timestamp(s) AS u FROM t"),
+            "SELECT spark_try_timestamp('2016-12-31', 'UTC', 'yyyy-MM-dd') AS t, (CASE WHEN TRY_CAST(s AS TIMESTAMP) IS NULL THEN NULL ELSE spark_timestamp(s, 'UTC') END) AS u FROM t");
         assert_eq!(q("SELECT id FROM RANGE(10)"), "SELECT id FROM (SELECT value AS id FROM range(10)) AS range"); // (Spark's range: `id`)
         // (an array's [i] from 0, ANSI's error past its end: spark_subscript; a name in quotes, a struct's field, as it is)
         assert_eq!(q("SELECT a[0] AS x, a[1][i + 1] AS y, m['k'] AS z, s['f'].g AS w FROM t"),
@@ -1378,7 +1418,7 @@ mod tests {
     fn number_suffixes_are_casts() {
         let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
         assert_eq!(q("SELECT 0.5d AS a, 1F AS b, 1.5BD AS c, 2D AS e FROM t"), "SELECT CAST(0.5 AS DOUBLE) AS a, CAST(1 AS FLOAT) AS b, CAST(1.5 AS DECIMAL(2,1)) AS c, CAST(2 AS DOUBLE) AS e FROM t");
-        assert_eq!(q("SELECT 1Y AS y, 1S AS s FROM t"), "SELECT CAST(pondra_truncate(1) AS TINYINT) AS y, CAST(pondra_truncate(1) AS SMALLINT) AS s FROM t");
+        assert_eq!(q("SELECT 1Y AS y, 1S AS s FROM t"), "SELECT CAST(1 AS TINYINT) AS y, CAST(1 AS SMALLINT) AS s FROM t");
         assert_eq!(q("SELECT 1L AS l FROM t"), "SELECT CAST(1 AS BIGINT) AS l FROM t");
         assert_eq!(q("SELECT 1 d, 1 AS e FROM t"), "SELECT 1 AS d, 1 AS e FROM t");
     }
@@ -1421,6 +1461,23 @@ mod tests {
         assert_eq!(q("SELECT INTERVAL -'1-1' YEAR TO MONTH AS m FROM t"), "SELECT INTERVAL '-1 years -1 months' AS m FROM t");
         assert_eq!(q("SELECT INTERVAL '123 23:55:59.002001' DAY TO SECOND AS s FROM t"), "SELECT INTERVAL '123 days 23 hours 55 minutes 59.002001 seconds' AS s FROM t");
         assert!(q("SELECT sign(INTERVAL -'100' YEAR) AS s FROM t").contains("(INTERVAL '-100' YEAR) AS s FROM t"), "{}", q("SELECT sign(INTERVAL -'100' YEAR) AS s FROM t"));
+    }
+
+    /// Spark's interval functions at Spark SQL's door (`intervals.rs`): `date_part`, `datepart` and `extract` read an
+    /// interval's field as `spark_date_part`, `abs` and `sign` take it, `DIV` of an interval literal is `spark_interval_div`
+    /// (a number's DIV stays as it was), and `sequence` steps dates by the interval.
+    #[test]
+    fn spark_s_interval_functions_at_the_door() {
+        let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        let days = q("SELECT date_part('MINUTE', INTERVAL '123 23:55:59.002001' DAY TO SECOND) AS m, datepart('days', interval 5 days 3 hours 7 minutes) AS d FROM t");
+        assert!(days.contains("spark_date_part('MINUTE', INTERVAL '123 days 23 hours 55 minutes 59.002001 seconds') AS m"), "{days}");
+        assert!(days.contains("spark_date_part('days', INTERVAL '5 days 3 hours 7 minutes') AS d"), "{days}");
+        let extracted = q("SELECT extract(MONTH FROM INTERVAL '2021-11' YEAR TO MONTH) AS e FROM t");
+        assert!(extracted.contains("spark_date_part('MONTH', INTERVAL '2021 years 11 months') AS e"), "{extracted}");
+        assert!(q("SELECT abs(INTERVAL -'1-1' YEAR TO MONTH) AS a, signum(INTERVAL -'100' YEAR) AS s FROM t").contains("spark_abs(") );
+        assert!(q("SELECT signum(INTERVAL -'100' YEAR) AS s FROM t").contains("spark_sign("));
+        assert!(q("SELECT INTERVAL '1-1' YEAR TO MONTH div INTERVAL '-1' MONTH AS d FROM t").starts_with("SELECT spark_interval_div(INTERVAL '1 years 1 months', "));
+        assert!(q("SELECT sequence(to_date('2018-01-01'), to_date('2018-03-01'), interval 1 month) AS s FROM t").contains("spark_sequence("));
     }
 
     /// A column that is an expression is named as Spark names it, the alias the one a reference to it holds: a string as its
