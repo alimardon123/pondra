@@ -45,13 +45,18 @@ pub trait Net: Send + Sync {
 
     /// The client a node calls its lake's other nodes with (`Cluster`'s), signed with `token`: the node's own, its lake's key
     /// when the process has none (`NodeState::token`), which `client` can't know. A form that reaches the nodes its own way
-    /// answers it; None makes it as a native host does, through the lake's TLS (`cluster::client`; audit 11-09 L5).
+    /// answers it; None makes it as a native host does, through the lake's TLS (`dial::client`; audit 11-09 L5).
     fn nodes(&self, _token: Option<&str>) -> Option<reqwest::Client> { None }
 
     /// object_store's HTTP connector for a store reached by `policy`, `headers` sent with every request (an http secret's
     /// bearer token): a store a reader's own temporary secret makes is `Public`'s, any other the admin's (`Endpoint`).
     /// A lake's own bucket has the lake's budget instead (`budget::Budget`).
-    fn connector(&self, policy: Policy, headers: reqwest::header::HeaderMap) -> StoreConnector { StoreConnector(Arc::new(Connector { policy, headers })) }
+    fn connector(&self, policy: Policy, headers: reqwest::header::HeaderMap) -> StoreConnector { StoreConnector(Arc::new(Connector { policy, headers, follow: true })) }
+
+    /// `connector`'s, following no redirect: a 3xx with a `Location` is an error that names where it led. An extension's
+    /// file read goes through one (`ext::store_following`, audit 12-08 M3): its grant names the place it reads, not where
+    /// that place sends it, and the secret covering the URL would go along.
+    fn unfollowed(&self, policy: Policy, headers: reqwest::header::HeaderMap) -> StoreConnector { StoreConnector(Arc::new(Connector { policy, headers, follow: false })) }
 
     /// The store of a web origin (`https://host`, with no secret of its own) through the platform's own fetch, where it has
     /// one: a page's, whose browser's server may hide `Content-Range` and lists no folder (WebDAV's PROPFIND), where
@@ -74,29 +79,48 @@ impl HttpConnector for StoreConnector {
 /// this the node would fetch for them what only it can reach (the cloud's metadata address, its own network and ports).
 /// Any other policy's is object_store's own, from the store's options: the environment's proxy and the system's
 /// certificates, as `Endpoint`'s are (no store is this machine's or the nodes'). On a page `Public`'s is the page's
-/// fetch, which resolves names and follows redirects itself, under CORS.
+/// fetch, which resolves names and follows redirects itself, under CORS. A store that follows no redirect
+/// (`Net::unfollowed`, an extension's read of a web address) has its client made here whatever its policy, guarded only if `Public`'s.
 #[derive(Debug)]
 pub struct Connector {
     policy: Policy,
     headers: reqwest::header::HeaderMap,
+    /// Whether a redirect is followed as `policy` follows it; false makes the client here, following none (`own`).
+    follow: bool,
 }
 
 impl HttpConnector for Connector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        if self.policy != Policy::Public {
+        if self.policy != Policy::Public && self.follow {
             return object_store::client::ReqwestConnector::default().connect(options);
         }
-        let client = self.public(options).map_err(|e| object_store::Error::Generic { store: "outside", source: Box::new(e) })?;
+        let client = self.own(options).map_err(|e| object_store::Error::Generic { store: "outside", source: Box::new(e) })?;
         Ok(HttpClient::new(client))
     }
 }
 
 impl Connector {
-    /// `Public`'s store client (`connect`), plain HTTP too where the store's options allow it.
+    /// The store's client made here (`connect`): `Public`'s, guarded, and one that follows no redirect (`follow` false),
+    /// which answers each with an error naming where it led; plain HTTP too where the store's options allow it.
     #[cfg(not(target_arch = "wasm32"))]
-    fn public(&self, options: &ClientOptions) -> reqwest::Result<reqwest::Client> {
+    fn own(&self, options: &ClientOptions) -> reqwest::Result<reqwest::Client> {
         let http = options.get_config_value(&object_store::client::ClientConfigKey::AllowHttp).as_deref() == Some("true");
-        guarded(reqwest::Client::builder())
+        let b = match self.policy {
+            Policy::Public => guarded(reqwest::Client::builder()),
+            _ => reqwest::Client::builder(), // (an admin's store, reached as object_store's own client reaches it)
+        };
+        let b = match self.follow {
+            true => b,
+            false => b.redirect(reqwest::redirect::Policy::custom(|to| {
+                let mut at = to.url().clone(); // (its place, not its query or user: a presigned link's signature stays out of the error and the logs)
+                at.set_query(None);
+                at.set_fragment(None);
+                let _ = (at.set_username(""), at.set_password(None));
+                let why = format!("redirected to {at}: an extension's read of a web address follows no redirect (an admin grants the place it leads to, and the extension reads it there)");
+                to.error(why)
+            })),
+        };
+        b
             .user_agent(concat!("pondra/", env!("CARGO_PKG_VERSION")))
             .default_headers(self.headers.clone())
             .connect_timeout(std::time::Duration::from_secs(5)) // (object_store's own defaults)
@@ -108,7 +132,7 @@ impl Connector {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn public(&self, _: &ClientOptions) -> reqwest::Result<reqwest::Client> {
+    fn own(&self, _: &ClientOptions) -> reqwest::Result<reqwest::Client> {
         reqwest::Client::builder().user_agent(concat!("pondra/", env!("CARGO_PKG_VERSION"))).default_headers(self.headers.clone()).build()
     }
 }
@@ -350,8 +374,8 @@ mod tests {
     fn a_temporary_secrets_store_goes_through_no_proxy() {
         reaches_no_proxy("net::tests::a_temporary_secrets_store_goes_through_no_proxy", || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            let store = Connector { policy: Policy::Public, headers: Default::default() };
-            let asked = runtime.block_on(async { store.public(&ClientOptions::new().with_allow_http(true)).unwrap().get("http://nothing.invalid/x.csv").send().await });
+            let store = Connector { policy: Policy::Public, headers: Default::default(), follow: true };
+            let asked = runtime.block_on(async { store.own(&ClientOptions::new().with_allow_http(true)).unwrap().get("http://nothing.invalid/x.csv").send().await });
             assert!(asked.is_err(), "nothing.invalid doesn't resolve");
         });
         assert!(Clients::new().connector(Policy::ENDPOINT, Default::default()).connect(&ClientOptions::new()).is_ok(), "an admin's store: object_store's own client");
