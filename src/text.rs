@@ -29,6 +29,11 @@ pub fn object(n: &ast::ObjectName) -> String {
 /// A name as SQL resolves it (`S` is `s`, `"S"` is `S`), as `nextval('…')`, `ALTER` and `DROP TYPE` give it.
 pub fn object_of(name: &str) -> String { parts(name).join(".") }
 
+/// A name in SQL, each part quoted as it is: `"t"`, `"schema"."t"`, `"lake"."schema"."t"`.
+pub fn sql_name(name: &str) -> String {
+    name.split('.').map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(".")
+}
+
 /// The table a staged name (`sys::staged`: a replace's `t$new-…`, a transaction's CREATE TABLE … AS) is for, if the name is one.
 pub fn staged_for(name: &str) -> Option<&str> {
     let (table, h) = name.rsplit_once("$new-")?;

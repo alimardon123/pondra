@@ -381,6 +381,11 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
             if ttl_off {
                 m.ttl = None;
             }
+            if (rettl || ttl_off || republish) && crate::tier::upsert(&m) {
+                // (a keyed table with a ttl, or published, keeps no past, and one whose ttl or publishing goes keeps one from
+                // its next round on, `tier::keeps_past`: until then, its merges would let versions go unkept)
+                m.past_from = None;
+            }
             if order_off {
                 m.order = None;
             }
@@ -660,10 +665,8 @@ pub fn cluster_names(e: &ast::Expr) -> Vec<String> {
     }
 }
 
-/// A name in SQL, each part quoted as it is: `"t"`, `"schema"."t"`, `"lake"."schema"."t"`.
-pub fn sql_name(name: &str) -> String {
-    name.split('.').map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(".")
-}
+/// A name in SQL, each part quoted as it is (`text::sql_name`: a name's text is text's, where a door names one too).
+pub use crate::text::sql_name;
 
 /// `d`, or with IF NOT EXISTS nothing when a `kind` of that name is there (`Ddl::Unless`).
 pub fn unless(if_not_exists: bool, name: &str, kind: &str, d: crate::ddl::Ddl) -> crate::ddl::Ddl {
