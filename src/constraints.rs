@@ -149,8 +149,11 @@ pub async fn key_check_over(lake: &Lake, table: &str, meta: &TableMeta, new: &Re
 /// DETAIL writes it.
 pub async fn held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch) -> Result<Option<String>> {
     if pointable(meta, keys.num_rows()) {
-        for i in 0..keys.num_rows() {
-            if point_held(lake, table, meta, keys, i).await? {
+        // (the lookups LOOKUPS at a time, in order: the first held is named, as one after another named it; 12-08 audit L6)
+        use futures::{StreamExt, TryStreamExt};
+        let mut each = futures::stream::iter(0..keys.num_rows()).map(|i| async move { Ok::<_, anyhow::Error>(point_held(lake, table, meta, keys, i).await?.then_some(i)) }).buffered(LOOKUPS);
+        while let Some(held) = each.try_next().await? {
+            if let Some(i) = held {
                 return Ok(Some(shown(keys.columns(), i)));
             }
         }
@@ -159,6 +162,10 @@ pub async fn held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch
     let found = holders(lake, table, keys, lake.visible(), " LIMIT 1").await?;
     Ok(found.iter().find(|b| b.num_rows() > 0).map(|b| shown(b.columns(), 0)))
 }
+
+/// Point lookups a key or link check runs at once (`held`, `held_now`), each a read of the log tail and of the files whose
+/// ranges hold its key: a write's keys, up to 1,000, no longer wait one after another (12-08 audit L6).
+const LOOKUPS: usize = 16;
 
 /// Can `rows` keys of `meta`'s table be looked up one by one (`serve::lookup_versioned`), each a point read of the log tail
 /// and the files whose key ranges hold it: a table with ids and no `order`, a key of types it reads back from text, and at
@@ -183,10 +190,13 @@ pub async fn held_now(lake: &Lake, table: &str, meta: &TableMeta, values: &Recor
         return held_of(lake, table, values, on, lake.visible()).await;
     }
     let keys = RecordBatch::try_from_iter(on.iter().map(|c| Ok((c.as_str(), values.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))?))).collect::<Result<Vec<_>>>()?)?;
-    let mut out = Vec::with_capacity(keys.num_rows());
-    for i in 0..keys.num_rows() {
-        out.push(keys.columns().iter().all(|c| c.is_valid(i)) && point_held(lake, table, meta, &keys, i).await?);
-    }
+    use futures::{StreamExt, TryStreamExt};
+    let keys = &keys;
+    let out: Vec<bool> = futures::stream::iter(0..keys.num_rows())
+        .map(|i| async move { Ok::<_, anyhow::Error>(keys.columns().iter().all(|c| c.is_valid(i)) && point_held(lake, table, meta, keys, i).await?) })
+        .buffered(LOOKUPS)
+        .try_collect()
+        .await?;
     Ok(datafusion::arrow::array::BooleanArray::from(out))
 }
 
@@ -397,6 +407,56 @@ pub(crate) async fn link_to(lake: &Lake, table: &str, own: &TableMeta, c: &mut C
     c.references = Some((parent, keys));
     if c.id.is_empty() {
         c.id = uuid::Uuid::new_v4().to_string(); // (dropped and added again, it counts from 0)
+    }
+    Ok(())
+}
+
+/// A FOREIGN KEY kept as a link (`on` set) reads every row of its parent (`rules::links`): its writes' refusals and counts,
+/// and ALTER … ADD's count of the rows already breaking it, tell which keys the parent holds. So its maker reads all of
+/// the parent, as Postgres asks REFERENCES on it (12-08 audit M1): refused 42501 otherwise, where the statement comes in
+/// (`may_reference_in`). One referencing its own table, or another database's (`link_to` refuses it), or a fact (`on`
+/// None, never read) asks nothing more.
+pub(crate) async fn may_reference(lake: &Lake, table: &str, c: &Constraint, scope: &crate::rights::Scope) -> Result<()> {
+    let Some((written, _)) = c.references.as_ref().filter(|_| c.kind == Kind::ForeignKey && c.on.is_some()) else { return Ok(()) };
+    if scope.whole() {
+        return Ok(());
+    }
+    let ((elsewhere, parent), (_, own)) = (crate::ddl::resolve(lake, written).await?, crate::ddl::resolve(lake, table).await?);
+    if elsewhere.is_some() || parent == own || scope.reads_all(&parent) {
+        return Ok(());
+    }
+    let short = parent.rsplit('.').next().unwrap_or(&parent);
+    Err(crate::codes::coded("42501", format!("permission denied for table {short}: a FOREIGN KEY reads every key it holds, so its maker reads all of it (SELECT on {short}, its rows and columns unfiltered)")))
+}
+
+/// Each FOREIGN KEY a statement adds, CREATE TABLE's and ALTER TABLE … ADD CONSTRAINT's, asked of its maker (`may_reference`);
+/// CREATE OR ALTER TABLE's, every link it names, kept or new. A CREATE whose constraints don't read is left to its own
+/// refusal, later.
+pub(crate) async fn may_reference_in(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::rights::Scope) -> Result<()> {
+    match stmt {
+        crate::write::Stmt::Create(c) => {
+            let table = crate::text::object(&c.name);
+            let Ok((_, links)) = crate::rules::create::carried(c) else { return Ok(()) };
+            let Ok(all) = crate::rules::create::constraints_of(c, &table, &links) else { return Ok(()) };
+            for k in &all {
+                may_reference(lake, &table, k, scope).await?;
+            }
+        }
+        crate::write::Stmt::Ddl(ds) => {
+            for d in ds {
+                match d {
+                    crate::ddl::Ddl::Constraint { table, change: Change::Add(k, _) } => may_reference(lake, table, k, scope).await?,
+                    // (CREATE OR ALTER TABLE: the table it says, as a CREATE TABLE, every link it names asked)
+                    crate::ddl::Ddl::Object(crate::objects::Op::OrAlterTable { sql, .. }) => {
+                        if let Some(made @ crate::write::Stmt::Create(_)) = crate::write::parse(sql) {
+                            Box::pin(may_reference_in(lake, &made, scope)).await?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -920,6 +980,42 @@ mod tests {
         let mut fact = Constraint { on: None, ..link("nowhere", &["x"], &[]) };
         link_to(&lake, "s.orders", &child, &mut fact).await?;
         assert_eq!((fact.references, fact.id.is_empty()), (Some(("nowhere".to_string(), vec![])), true));
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A FOREIGN KEY kept as a link reads every key its parent holds, so its maker reads all of the parent (12-08 audit M1,
+    /// Postgres's REFERENCES): refused 42501 to a scope that doesn't; a whole scope, a self-reference and a fact ask nothing.
+    #[tokio::test]
+    async fn a_link_asks_its_maker_to_read_all_of_its_parent() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let link = |to: &str, on: Option<crate::rules::OnViolation>| Constraint {
+            name: "c_fkey".into(),
+            kind: Kind::ForeignKey,
+            columns: vec!["x".into()],
+            references: Some((to.into(), vec![])),
+            enforced: false,
+            on,
+            full: false,
+            id: String::new(),
+        };
+        let (keep, none) = (Some(crate::rules::OnViolation::Keep), crate::rights::Scope::nothing());
+        let err = may_reference(&lake, "orders", &link("customers", keep), &none).await.expect_err("a scope that doesn't read the parent");
+        assert_eq!(crate::codes::of(&err), "42501", "{}", crate::codes::words(&err));
+        may_reference(&lake, "orders", &link("customers", keep), &crate::rights::Scope::everything()).await?;
+        may_reference(&lake, "emp", &link("emp", keep), &none).await?; // (its own table)
+        may_reference(&lake, "orders", &link("customers", None), &none).await?; // (a fact: never read)
+        // (where statements come in: CREATE OR ALTER TABLE's links are asked as CREATE TABLE's are)
+        let sql = "CREATE TABLE orders (x BIGINT, CONSTRAINT c_fkey FOREIGN KEY (x) REFERENCES customers (id) NOT ENFORCED ON VIOLATION FAIL)";
+        let or_alter = crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Object(crate::objects::Op::OrAlterTable { name: "orders".into(), sql: sql.into() })]);
+        let made = crate::write::parse(sql).expect("a statement");
+        assert!(matches!(made, crate::write::Stmt::Create(_)), "a CREATE TABLE");
+        for stmt in [made, or_alter] {
+            let err = may_reference_in(&lake, &stmt, &none).await.expect_err("a scope that doesn't read the parent");
+            assert_eq!(crate::codes::of(&err), "42501", "{}", crate::codes::words(&err));
+            may_reference_in(&lake, &stmt, &crate::rights::Scope::everything()).await?;
+        }
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())
