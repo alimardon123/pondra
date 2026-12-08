@@ -192,10 +192,10 @@ mod tests {
         in_child("os::tests::two_nodes_each_send_their_own_lakes_key", &[], |at| {
             Box::pin(async move {
                 let (a, b) = (crate::node_state::NodeState::unhosted(), crate::node_state::NodeState::unhosted());
-                crate::dial::set_node_key(&a, "lake-a-key".into());
-                crate::dial::set_node_key(&b, "lake-b-key".into());
+                crate::calls::set_node_key(&a, "lake-a-key".into());
+                crate::calls::set_node_key(&b, "lake-b-key".into());
                 for (node, sent) in [(&a, "Bearer lake-a-key"), (&b, "Bearer lake-b-key")] {
-                    let reply = crate::dial::call(node, &at, crate::dial::Call::get("/cluster/visible")).await.unwrap();
+                    let reply = crate::calls::call(node, &at, crate::calls::Call::get("/cluster/visible")).await.unwrap();
                     assert_eq!(reply.text().await.unwrap(), sent);
                 }
                 let process = crate::net::Net::client(&Net::default(), crate::net::Policy::Cluster);

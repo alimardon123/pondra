@@ -1,7 +1,7 @@
 //! HTTP API. Every node ingests (`/append`), answers SQL and streams changes (`/watch`); metadata
 //! writes (tables, views, tasks, bulk inserts, tiering) go to the leader (followers forward them).
 use crate::statement::App;
-use crate::log::{Ack, Src};
+use crate::log::Ack;
 use crate::query::{latest_sql, raw};
 use crate::tasks::Task;
 use axum::body::{Body, Bytes};
@@ -11,8 +11,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use datafusion::arrow::ipc::reader::StreamReader;
-use datafusion::arrow::{compute::concat_batches, record_batch::RecordBatch};
+use datafusion::arrow::record_batch::RecordBatch;
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json as j, Value};
@@ -36,7 +35,7 @@ pub fn router(app: App) -> Router {
         .route("/files/{*path}", put(put_file).get(get_file).delete(delete_file).post(restore_file))
         .route("/lookup/{name}/{key}", get(lookup))
         .route("/watch/{name}", get(watch))
-        .route("/sessions/{id}", axum::routing::delete(|State(app): State<App>, Path(id): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>| async move { Json(j!({"ended": crate::temp::sessions(&app.lake).is_some_and(|at| at.end(&crate::temp::id(&who.map(|w| w.0.name).unwrap_or_default(), &id)))})) }))
+        .route("/sessions/{id}", axum::routing::delete(|State(app): State<App>, Path(id): Path<String>, who: Option<axum::Extension<crate::auth::Principal>>| async move { Json(j!({"ended": crate::statement::Session::of(&app, &who.map(|w| w.0.name).unwrap_or_default(), &id).end()})) }))
         .route("/sessions/{id}/python", get(session_python).delete(session_python).post(session_python))
         .route("/python", get(list_pythons).put(choose_python))
         .route("/python/format", post(format_python))
@@ -44,9 +43,6 @@ pub fn router(app: App) -> Router {
         .route("/kinds", get(|| async { Json(crate::objects::kinds()) }))
         .route("/routines", get(routines_shown))
         .route("/secrets/{name}", get(secret))
-        .route("/stats", get(stats))
-        .route("/healthz", get(|| async { "ok" })) // (the process answers: a liveness probe)
-        .route("/ready", get(ready))
         .route("/login", post(login).layer(axum::extract::DefaultBodyLimit::max(64 << 10))) // (asked before any sign-in: a small body)
         .route("/whoami", get(whoami))
         .route("/sso", get(|State(app): State<App>| async move { Json(crate::sso::listed(&app.lake).await) }))
@@ -64,15 +60,8 @@ pub fn router(app: App) -> Router {
             }))
         }))
         .route("/objects", get(|State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>| async move { Ok::<_, E>(Json(crate::objects::listed(&app.lake, &scope_of(who)).await?)) }))
-        .route("/metrics", get(|State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>| async move {
-            let process = crate::node_metrics::sees_process(&app.lake, &scope_of(who)).await; // (the process's samples: whoever runs the nodes')
-            crate::prometheus::render(&app, process).await.map_err(E)
-        }))
-        .route("/metrics/tables", get(|State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>| async move {
-            crate::prometheus::tables(&app, &scope_of(who)).await.map_err(E)
-        }))
         .nest_service("/store", crate::served::files_door(app.lake.store.clone())) // (a page's reads of the lake's files and log: an admin's sign-in, `Auth::needed`)
-        .merge(crate::statement::door_routes(&app)) // (every door's own: the console, MCP, /live, sign-in, Iceberg REST, Delta Sharing; and the nodes' own, `peers.rs`)
+        .merge(crate::statement::door_routes(&app)) // (every door's own: the console, MCP, /live, sign-in, Iceberg REST, Delta Sharing; and the nodes' own and the node's probes, `peers.rs`)
         .layer(axum::extract::DefaultBodyLimit::max(1 << 30)) // batches up to 1 GiB
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .layer(middleware::from_fn_with_state(app.clone(), used))
@@ -161,7 +150,7 @@ async fn delete_file(State(app): State<App>, Path(path): Path<String>, who: Opti
 /// lists them (none, if it has none yet); `DELETE`: stop it (its variables go; the session's
 /// temporary tables stay), as a notebook's kernel is restarted. An admin's, as Python is.
 async fn session_python(State(app): State<App>, method: axum::http::Method, Path(id): Path<String>, role: axum::Extension<crate::auth::Role>, who: Option<axum::Extension<crate::auth::Principal>>) -> Result<Json<Value>, E> {
-    let id = crate::temp::id(&who.map(|w| w.0.name).unwrap_or_default(), &id); // (as the client's requests name it: its user's)
+    let id = crate::statement::Session::of(&app, &who.map(|w| w.0.name).unwrap_or_default(), &id).name().to_string(); // (as the client's requests name it: its user's)
     if *role < crate::auth::Role::Admin {
         return Err(E(crate::codes::coded("42501", "a session's Python is an admin's, as DO is")));
     }
@@ -255,7 +244,7 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
     if app.members.cut_off() && !crate::node_state::still_taken(path) {
         // (a leader that can't reach the bucket can't commit, and its reads may already be stale:
         // another node leads soon. The cluster's own calls and the health checks still go through.)
-        return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")], crate::members::CUT_OFF_SAYS).into_response();
+        return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")], crate::statement::CUT_OFF_SAYS).into_response();
     }
     let header = req.headers().get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
     let credential = crate::auth::Credential::of_headers(req.headers()); // (read alike at every door: `auth::Credential`)
@@ -272,7 +261,7 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
         if pn && !peer.may_be_node() {
             return (StatusCode::UNAUTHORIZED, "the nodes' key is taken only with a certificate the nodes' authority signed (PONDRA_TLS_CA)").into_response();
         }
-        if pn && !app.auth.admin_set() && !crate::users::nodes_key(false, crate::ext::shared_master(), vouched) {
+        if pn && !app.auth.admin_set() && !crate::signin::nodes_key_taken(vouched) {
             return (StatusCode::UNAUTHORIZED, "the lake's keys are in the clear in its bucket, so the nodes' key is taken only from this machine, not through a proxy, or with a certificate the nodes' authority signed (PONDRA_TLS_CA): to run nodes on other machines, give every node --admin-token (or PONDRA_SECRET_KEY)").into_response();
         }
     }
@@ -285,14 +274,14 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
         let who = crate::auth::Principal { scope: crate::auth::Scope::everything(), ..crate::auth::Principal::of(crate::auth::Role::None) }.at("http", from);
         req.extensions_mut().insert(who.role);
         req.extensions_mut().insert(who.clone()); // (`ddl`'s asker, as for any sign-in: whole, so `branch::pin` takes its renewal as no CLONE grant's)
-        return match crate::panics::door(&app.lake.node, crate::auth::WHO.scope(who, next.run(req))).await {
+        return match crate::statement::guarded_request(&app.lake, false, false, None, crate::auth::WHO.scope(who, next.run(req))).await {
             Ok(r) => told_to(true, r), // (a whole scope is shown code)
             Err(m) => E(anyhow::anyhow!(m)).into_response(),
         };
     }
     if req.uri().path().starts_with("/delta-sharing/") {
         // (a recipient's token or a file's signed link, which the door checks: never a user's sign-in)
-        return match crate::panics::door(&app.lake.node, next.run(req)).await {
+        return match crate::statement::guarded_request(&app.lake, false, false, None, next.run(req)).await {
             Ok(r) => r,
             Err(m) => E(anyhow::anyhow!(m)).into_response(),
         };
@@ -320,7 +309,7 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
         None if starting && needed == crate::auth::Role::None => crate::auth::Principal::of(crate::auth::Role::None), // (a probe while it catches up: answered, never held)
         // (still catching up after 10 s: its catalog may lack its leader's users, so nobody it can't sign in is let in as an
         // open node's caller: asked again in a moment, as a table it doesn't hold yet is, `Lake::table_meta_if`)
-        None if !*app.lake.caught.borrow() => return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")], crate::store::CATCHING_UP).into_response(),
+        None if !*app.lake.caught.borrow() => return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")], crate::statement::CATCHING_UP).into_response(),
         None if app.open().await => match crate::auth::cross_site(req.headers(), req.method(), from, app.members.me()) {
             Some(why) => return (StatusCode::FORBIDDEN, why).into_response(), // (a browser's page from elsewhere: `auth::cross_site`)
             None => {
@@ -338,14 +327,14 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
     if who.role < needed && !cloning {
         return match who.role {
             crate::auth::Role::None if header.is_none() && app.auth.owned() => (StatusCode::UNAUTHORIZED, "this node answers only the program that started it (the shell, connect()): open the console from the link it printed, or start the node with --admin-token to connect other tools").into_response(),
-            crate::auth::Role::None if header.is_none() && !app.auth.on() && crate::users::signed(&app.lake).await => (StatusCode::UNAUTHORIZED, "this lake has been served with tokens: start the node with them (--admin-token, --write-token, --read-token), or sign in as a user").into_response(),
+            crate::auth::Role::None if header.is_none() && !app.auth.on() && crate::signin::signed(&app.lake).await => (StatusCode::UNAUTHORIZED, "this lake has been served with tokens: start the node with them (--admin-token, --write-token, --read-token), or sign in as a user").into_response(),
             crate::auth::Role::None => challenge(&app, req.uri().path(), req.headers(), (StatusCode::UNAUTHORIZED, "sign in: a token, or a user's name and password").into_response()).await,
             _ => {
                 let why = match pin {
                     true => "a pin needs CLONE on this database or a schema of it (GRANT CLONE ON DATABASE … TO …)",
                     false => "this needs more rights than this token's or user's",
                 };
-                crate::audit::refused_by(&app, &who.name, "http", from, client, &format!("{} {}", req.method(), req.uri().path()), why).await;
+                attempt.denied(&who.name, why).await;
                 (StatusCode::FORBIDDEN, why).into_response()
             }
         };
@@ -356,7 +345,7 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
     // tables, acks and beats). Checked before `AS_USER`, which makes a node's call its user's)
     if req.uri().path().starts_with("/cluster/") && !(who.operator || open) && !crate::auth::Auth::users_reach(req.uri().path()) {
         let why = "this route is the nodes' own: a user's sign-in, a superuser's too, reaches the cluster's routes only for a branch's pin";
-        crate::audit::refused_by(&app, &who.name, "http", from, client, &format!("{} {}", req.method(), req.uri().path()), why).await; // (audited, as every refusal is)
+        attempt.denied(&who.name, why).await; // (audited, as every refusal is)
         return (StatusCode::FORBIDDEN, why).into_response();
     }
     // (a change a node sends its leader for a user runs as that user: `auth::AS_USER`. Only from the nodes (their key, the
@@ -365,10 +354,10 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
     // the node it came through: door `node`, from the node's address)
     let by_node = who.operator && who.role == crate::auth::Role::Admin && req.uri().path().starts_with("/cluster/");
     let who = match req.headers().get(crate::auth::AS_USER).and_then(|v| v.to_str().ok()) {
-        Some(user) if by_node => match crate::users::principal(&app.lake, user).await {
+        Some(user) if by_node => match crate::signin::principal(&app.lake, user).await {
             Ok(p) if p.role > who.role => crate::auth::Principal { role: who.role, ..p.at("node", from) },
             Ok(p) => p.at("node", from),
-            Err(e) => return (StatusCode::FORBIDDEN, crate::ext::said(&e)).into_response(),
+            Err(e) => return (StatusCode::FORBIDDEN, crate::codes::said(&e)).into_response(),
         },
         _ => who,
     };
@@ -382,20 +371,10 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
     let applying = crate::auth::lent_applying(&app.lake, token);
     let shows_code = who.scope.shows_code(); // (an error's full words, or the words without its quoted lines: `told_to`)
     let run = crate::auth::WHO.scope(who, next.run(req));
-    let run = async move {
-        match applying {
-            true => crate::protect::APPLYING.scope((), run).await,
-            false => run.await,
-        }
-    };
-    match if heavy { crate::panics::work(&app.lake.node, stoppable, run).await } else { crate::panics::door(&app.lake.node, run).await } {
+    // (a statement the node stopped for memory fails its session's transaction, as an error's does: `guarded_request`)
+    match crate::statement::guarded_request(&app.lake, heavy, applying, asked, run).await {
         Ok(r) => told_to(shows_code, r),
-        Err(m) => {
-            if let (true, Some((who, headers))) = (m == crate::oom::OOM, asked) {
-                crate::statement::failed_for_memory(who, &headers, &app.lake); // (the node stopped the statement: its transaction fails, as an error's does)
-            }
-            E(anyhow::anyhow!(m)).into_response() // (and the node stays up)
-        }
+        Err(m) => E(anyhow::anyhow!(m)).into_response(), // (and the node stays up)
     }
 }
 
@@ -451,7 +430,7 @@ async fn login(State(app): State<App>, axum::extract::ConnectInfo(peer): axum::e
             _ => (StatusCode::UNAUTHORIZED, r.words).into_response(),
         };
     }
-    match crate::users::session(&app.lake, user).await {
+    match crate::signin::session(&app.lake, user).await {
         Ok((token, until)) => Json(j!({"token": token, "until": until, "user": user})).into_response(),
         Err(e) => E(e).into_response(),
     }
@@ -530,17 +509,7 @@ fn caller(headers: &HeaderMap) -> (bool, Option<String>) {
 /// Body: a table's definition (see `write::TableSpec`): `[["user","Utf8"],…]`, or
 /// `{"columns": [...], "key": ["user"], "merge": {...}, "publish": [...], "cluster_by": [...]}`.
 async fn create_table(State(app): State<App>, Path(name): Path<String>, headers: HeaderMap, body: String) -> Result<Json<Value>, E> {
-    // (a hidden table is Pondra's own; a replace's staged table is made here by the node its statement runs on, a follower too
-    // (`replace::replacing_with`), under the name its job gives it (`sys::staged`), and by no other)
-    let staged = crate::sys::staged_for(&name).is_some_and(|t| serde_json::from_str::<Value>(&body).ok().and_then(|s| s["made_by"].as_str().map(|job| crate::sys::staged(t, job) == name)).unwrap_or(false));
-    if crate::sys::hidden(&name) && !staged {
-        return Err(E(anyhow::anyhow!("{name} is written by Pondra alone")));
-    }
-    if !cluster_call(&app, &headers) {
-        crate::protect::check_table(&app.lake, &name).await?; // (it may add columns to a project's table)
-    }
-    let _guard = app.lock.lock().await;
-    Ok(Json(crate::write::create_table(&app.lake, &name, &body).await?))
+    Ok(Json(crate::writer::define_table(&app, &name, &body, cluster_call(&app, &headers)).await?))
 }
 
 #[derive(Deserialize)]
@@ -555,10 +524,8 @@ struct AppendParams {
 /// Body: NDJSON rows, or an Arrow IPC stream (content-type application/vnd.apache.arrow.stream).
 async fn append(State(app): State<App>, Path(name): Path<String>, Query(p): Query<AppendParams>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap, body: Bytes) -> Result<Json<Ack>, E> {
     let who = who.map_or_else(|| crate::auth::Principal::of(crate::auth::Role::None), |w| w.0);
-    let (start, scope) = (crate::clock::Instant::now(), who.scope.clone());
-    let (out, unseen) = crate::rights::noting(append_rows(&app, &name, p, headers, body)).await;
-    crate::audit::rows(&app, &who, "/append", &name, out.as_ref().err().map(|e| e.told(&scope)), unseen, start.elapsed()); // (the audit log's line for the rows: S23)
-    out
+    // (the audit log's line for the rows, with the words its caller was told: S23)
+    crate::writer::audited(&app, &who, "/append", &name, |e: &E| e.told(&who.scope), append_rows(&app, &name, p, headers, body)).await
 }
 
 async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap, body: Bytes) -> Result<Json<Ack>, E> {
@@ -566,34 +533,12 @@ async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap,
     if !p.producer.is_empty() && p.seq == 0 {
         return Err(E(anyhow::anyhow!(crate::log::SEQ_FROM_1))); // (0 is "nothing yet": its batch would be taken for a retry)
     }
-    let name = &crate::path::table(&app.lake, name).await?; // (an agent's `t` is its branch's: step 6 piece 6d-2)
-    let writer = crate::writer::Writer::open(app, None, name, crate::rules::How::Load, crate::writer::Ask::Load { deletes: false }).await?; // (the caller's rights first: `writer::may`)
-    let (meta, rules) = (writer.meta(), writer.rules());
-    let schema = rules.schema.clone(); // (rows come under SQL's names; the log keeps stored ones: ADR-022)
+    let name = &crate::writer::place(&app.lake, name).await?; // (an agent's `t` is its branch's: step 6 piece 6d-2)
+    let writer = crate::writer::Writer::open_load(app, None, name).await?; // (the caller's rights first: `writer::may`)
     let arrow = headers.get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"application/vnd.apache.arrow"));
-    let read = || -> anyhow::Result<_> {
-        Ok(if arrow {
-            // Columns by name, cast to the table's types (pandas, Polars and Arrow differ in string
-            // types); a column left out takes its DEFAULT, or is null (as in JSON), e.g. `_deleted`,
-            // or one added since.
-            let ipc = StreamReader::try_new(&body[..], None)?;
-            let given: Vec<String> = ipc.schema().fields().iter().map(|f| f.name().clone()).collect();
-            let ipc = ipc.collect::<Result<Vec<_>, _>>()?;
-            (ipc.iter().map(|b| crate::query::conform(b, &schema)).collect::<anyhow::Result<Vec<_>>>()?, Some(given))
-        } else {
-            (vec![crate::json_rows::from_json(&body, &schema)?], None) // (integers round as SQL writes them: invariant 293)
-        })
-    };
-    // (rows that can't be read as the table's are the sender's: 22P02, never the node's 500)
-    let (batches, given) = read().map_err(|e| crate::codes::coded("22P02", format!("the rows can't be read as {name}'s: {}", crate::ext::said(&e))))?;
-    let batch = concat_batches(&schema, &batches)?;
-    let left_out = match given {
-        Some(given) => rules.left_out(&given),
-        None if rules.fills() => crate::rules::LeftOut::PerRow(crate::rules::absent_keys(meta, &body)?), // (a JSON row without the key)
-        None => crate::rules::LeftOut::None,
-    };
+    let (batch, left_out) = writer.read_sent(&body, arrow)?; // (as the table's rows, or the sender's 22P02: `Writer::read_sent`)
     // (shaped, then the rights its rows ask: a keyed table's replace their keys', UPDATE too; marked _deleted, DELETE: S11)
-    let queued = writer.put(crate::rules::Rows::Named(batch, left_out), Src { producer: p.producer, seq: p.seq, prev: p.prev, door: true }).await?;
+    let queued = writer.put_sent(batch, left_out, p.producer, p.seq, p.prev).await?;
     Ok(Json(queued.ack.await?))
 }
 
@@ -608,17 +553,15 @@ struct InsertParams {
 /// the table if missing. With `staged=1` the body is the columns of a joined page's staged rows (`insert_staged`).
 async fn insert(State(app): State<App>, Path(name): Path<String>, Query(p): Query<InsertParams>, who: Option<axum::Extension<crate::auth::Principal>>, body: String) -> Result<Json<Value>, E> {
     let who = who.map_or_else(|| crate::auth::Principal::of(crate::auth::Role::None), |w| w.0);
-    let (start, scope) = (crate::clock::Instant::now(), who.scope.clone());
-    let (out, unseen) = crate::rights::noting(async {
-        let placed = &crate::path::table(&app.lake, &name).await?; // (as SQL and `/append` place it: an agent's `t` is its branch's, 12-06 audit L8)
+    let rows = async {
+        let placed = &crate::writer::place(&app.lake, &name).await?; // (as SQL and `/append` place it: an agent's `t` is its branch's, 12-06 audit L8)
         match p.staged {
             Some(1) => insert_staged(&app, placed, &p.job, &body, &who).await,
             _ => insert_rows(&app, placed, p, body, &who).await,
         }
-    })
-    .await;
-    crate::audit::rows(&app, &who, "/insert", &name, out.as_ref().err().map(|e| e.told(&scope)), unseen, start.elapsed()); // (the audit log's line for the rows: S23)
-    out
+    };
+    // (the audit log's line for the rows, with the words its caller was told: S23)
+    crate::writer::audited(&app, &who, "/insert", &name, |e: &E| e.told(&who.scope), rows).await
 }
 
 async fn insert_rows(app: &App, name: &str, p: InsertParams, query: String, who: &crate::auth::Principal) -> Result<Json<Value>, E> {
@@ -639,7 +582,7 @@ async fn insert_rows(app: &App, name: &str, p: InsertParams, query: String, who:
     // under a filter on the rows its caller may insert). One it makes: CREATE TABLE's and INSERT's, and no writer yet, since
     // it has no entry and so no rules.
     let writer = match app.lake.table_meta_if(name).await? {
-        Some(_) => Some(crate::writer::Writer::open(app, None, name, crate::rules::How::Load, crate::writer::Ask::Files).await?), // (the rights before the rules)
+        Some(_) => Some(crate::writer::Writer::open_files(app, None, name).await?), // (the rights before the rules)
         None => {
             let define = crate::rights::may_here(crate::rights::Action::Define, crate::rights::Object::Table(name)); // (making a table, as CREATE TABLE does)
             if define.is_err() && !scope.whole() {
@@ -721,7 +664,7 @@ async fn insert_staged(app: &App, name: &str, job: &str, body: &str, who: &crate
 }
 
 /// The numbers of the staged files in `dir` (`<n>.parquet`, `auth::page_creates`), in order.
-async fn staged_files(lake: &crate::store::Lake, dir: &str) -> anyhow::Result<Vec<u64>> {
+async fn staged_files(lake: &crate::statement::Lake, dir: &str) -> anyhow::Result<Vec<u64>> {
     use futures::TryStreamExt;
     let listed = lake.store.list(Some(&object_store::path::Path::parse(dir)?)).try_collect::<Vec<_>>().await?;
     let mut n: Vec<u64> = listed.iter().filter_map(|o| o.location.filename()?.strip_suffix(".parquet")?.parse().ok()).collect();
@@ -732,7 +675,7 @@ async fn staged_files(lake: &crate::store::Lake, dir: &str) -> anyhow::Result<Ve
 /// A staged INSERT's folder, deleted once its INSERT has answered (`now`), or in the background when it was dropped unanswered (a
 /// stopped INSERT: `stoppable`). A failure is not the answer's, and the leader's orphan sweep takes what is left
 /// (`tier::collect_orphans`).
-struct Unstage(Option<(Arc<crate::store::Lake>, String)>);
+struct Unstage(Option<(Arc<crate::statement::Lake>, String)>);
 
 impl Unstage {
     async fn now(mut self) {
@@ -752,7 +695,7 @@ impl Drop for Unstage {
 }
 
 /// Deletes what is stored under `dir`.
-async fn unstage(lake: &crate::store::Lake, dir: &str) {
+async fn unstage(lake: &crate::statement::Lake, dir: &str) {
     use futures::TryStreamExt;
     let Ok(at) = object_store::path::Path::parse(dir) else { return };
     let Ok(listed) = lake.store.list(Some(&at)).try_collect::<Vec<_>>().await else { return };
@@ -864,14 +807,15 @@ async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams
     let format = p.format.clone(); // (an answer handed to the door in pieces is sent in this format)
     let trailers = takes_trailers(&headers); // (and ends with trailers that say how it ended, when the client takes them)
     let node = app.lake.node.clone(); // (an answer in pieces is in flight until its last piece is read: `pieces`)
-    let sessions = crate::temp::sessions(&app.lake); // (the node's: whether the session holds anything here, `held_session`)
+    let lake = app.lake.clone(); // (the node's: whether the session holds anything here, `held_session`)
     let said = crate::statement::sql(app, p, role.0, who.0, headers, body).await;
+    let held = said.held(&lake); // (asked before its reply is taken apart below)
     let mut r = match said.reply {
         Ok(crate::answer::Settled::Said(v)) => Json(v).into_response(),
         Ok(r) => respond(r, format.as_deref(), &node, trailers),
         Err(e) => E::from(e).into_response(),
     };
-    r = held_session(r, said.session.as_deref(), sessions.as_deref());
+    r = held_session(r, held);
     if let Some(h) = crate::statement::notices(&said.heard).and_then(|t| axum::http::HeaderValue::from_str(&t).ok()) {
         r.headers_mut().insert("x-pondra-notices", h);
     }
@@ -881,9 +825,9 @@ async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams
     r
 }
 
-/// The header that keeps a client to this node while its session holds temporary tables (`temp::Sessions::holds`).
-fn held_session(mut r: Response, session: Option<&str>, at: Option<&crate::temp::Sessions>) -> Response {
-    if session.is_some_and(|s| at.is_some_and(|at| at.holds(s))) {
+/// The header that keeps a client to this node while its session holds temporary tables (`statement::Said::held`).
+fn held_session(mut r: Response, held: bool) -> Response {
+    if held {
         let (name, value) = crate::statement::HELD_SESSION;
         r.headers_mut().insert(name, axum::http::HeaderValue::from_static(value)); // (a client keeps to this node meanwhile)
     }
@@ -896,13 +840,7 @@ fn held_session(mut r: Response, session: Option<&str>, at: Option<&crate::temp:
 async fn secret(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Path(name): Path<String>, headers: axum::http::HeaderMap) -> Result<Json<Value>, E> {
     let who = signed_of(who);
     let credential = crate::auth::Credential::of_headers(&headers);
-    let token = credential.token();
-    if crate::auth::lent(&app.lake, token).is_none() {
-        return Err(E(crate::codes::coded("42501", "only a procedure's code reads a secret: pondra.secret(name), in a Python procedure")));
-    }
-    let values = crate::ext::reveal(&app.lake, &name.to_lowercase(), &who.scope).await?;
-    crate::auth::revealed(&app.lake, token, values.iter().filter(|(k, _)| *k != "type" && *k != "scope").map(|(_, v)| v.clone()));
-    Ok(Json(j!(values)))
+    Ok(Json(j!(crate::auth::lent_secret(&app.lake, credential.token(), &name, &who.scope).await?)))
 }
 
 /// `POST /plan`, `/apply`, `/test`, `/status`, `/capture`: a project's files planned here, applied, its tests run,
@@ -1010,11 +948,11 @@ async fn page(State(app): State<App>, Path(id): Path<String>, Query(q): Query<Ha
         // (an agent's next page, from its `next`: within the budget, `next` again while rows are left; `answer::agent_page`)
         // (in the budget of the session it names, `agent_answer_bytes`, as its first page was)
         Some("agent") => {
-            let session = match crate::temp::of(&app.lake, &headers, &crate::auth::name()) {
-                Ok(s) => crate::temp::named(&app.lake, s),
+            let session = match crate::statement::Session::of_headers(&app, &headers, &crate::auth::name()) {
+                Ok(s) => s,
                 Err(e) => return E(e).into_response(),
             };
-            let budget = crate::temp::SESSION.sync_scope(session, crate::answer::agent_budget);
+            let budget = crate::statement::in_session_now(session, crate::answer::agent_budget);
             crate::pages::page(&app.lake, &id, 0, usize::MAX).map(|b| crate::answer::agent_page(&b, from, &id, budget).map(bytes::Bytes::from))
         }
         Some(f) => crate::pages::page(&app.lake, &id, 0, usize::MAX).map(|b| crate::answer::render(&b, Some(f), &|rows| crate::pages::keep(&app.lake, rows))),
@@ -1040,7 +978,7 @@ struct WatchParams {
 /// `?changes=true`, its changes: UPDATE's and DELETE's too, with the rows' system columns.
 async fn watch(State(app): State<App>, Path(name): Path<String>, Query(p): Query<WatchParams>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap) -> Response {
     if let Err(e) = crate::follow::may(None, &name) {
-        return (StatusCode::FORBIDDEN, crate::ext::said(&e)).into_response(); // (a user's: the whole rows)
+        return (StatusCode::FORBIDDEN, crate::codes::said(&e)).into_response(); // (a user's: the whole rows)
     }
     let (operator, header) = caller(&headers);
     let revoked = crate::follow::until(app.clone(), who.map(|w| w.0), operator, header, &name);
@@ -1073,7 +1011,7 @@ async fn watch(State(app): State<App>, Path(name): Path<String>, Query(p): Query
 
 /// A table's rows (`tail`'s, the change feed's) with its columns in SQL's order (`TableMeta::sql_order`), the system
 /// columns where they are; as they are for a table that never moved a column.
-async fn sql_ordered(lake: &crate::store::Lake, table: &str, batches: Vec<RecordBatch>) -> anyhow::Result<Vec<RecordBatch>> {
+async fn sql_ordered(lake: &crate::statement::Lake, table: &str, batches: Vec<RecordBatch>) -> anyhow::Result<Vec<RecordBatch>> {
     let Some(meta) = lake.table_meta_if(table).await?.filter(|m| m.moved()) else { return Ok(batches) };
     batches.iter().map(|b| meta.in_sql_order(b)).collect()
 }
@@ -1082,58 +1020,6 @@ fn ndjson(batches: &[RecordBatch]) -> anyhow::Result<Vec<u8>> { crate::answer::j
 
 async fn tier_now(State(app): State<App>) -> Result<Json<Value>, E> {
     Ok(Json(j!({"rows_tiered": app.tier_all(0).await?})))
-}
-
-/// `GET /ready`: 200 once this node answers as it should (it holds what its leader had: invariant
-/// 197), 503 while it catches up or drains (`drain.rs`): a load balancer's readiness probe.
-async fn ready(State(app): State<App>) -> Response {
-    match (app.lake.node.drain.draining(), *app.lake.caught.borrow()) {
-        (true, _) => (StatusCode::SERVICE_UNAVAILABLE, "stopping").into_response(),
-        (_, false) => (StatusCode::SERVICE_UNAVAILABLE, "catching up with the leader").into_response(),
-        _ if app.members.cut_off() => (StatusCode::SERVICE_UNAVAILABLE, "can't reach the bucket: another node leads").into_response(),
-        _ => "ready".into_response(),
-    }
-}
-
-async fn stats(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, headers: axum::http::HeaderMap) -> Json<Value> {
-    let members = &app.members;
-    let role = if members.reader() { "reader" } else if app.seq.is_some() { "leader" } else { "follower" };
-    let mut s = j!({"lake": crate::ddl::lake_name(&app.lake), "role": role, "leader": members.leader().addr, "term": members.leader().n, "nodes": members.nodes(),
-                    "hwm": *app.lake.hwm.borrow(), "shard_runs": app.lake.state::<crate::tasks::Kept>().map_or(0, |k| k.shard_runs.load(std::sync::atomic::Ordering::Relaxed)), "python_workers": crate::python::workers(&app.lake),
-                    "live_queries": crate::live::OPEN.load(std::sync::atomic::Ordering::Relaxed)});
-    s["version"] = j!(crate::format::VERSION);
-    s["owner"] = j!(crate::statement::owner(&app.lake, &app.auth, &headers)); // (asked with its key: is this the node the asker started? `local()` on a port another node holds)
-    s["format"] = j!(crate::format::of(&app.lake.cat).await.map(|f| f.format).unwrap_or_default()); // (the lake's: ADR-039)
-    s["keys"] = j!(crate::users::kept(&app.lake).await); // (the lake's own keys: sealed by its master key, or in the clear)
-    // Background jobs that failed, by kind: a rising count is a stall (tiering, publishing, …) that
-    // otherwise shows only on this node's stderr.
-    s["background_failures"] = j!(app.lake.node.metrics.failures().into_iter().filter(|(_, n)| *n > 0).collect::<std::collections::BTreeMap<_, _>>());
-    s["signed"] = j!(crate::users::signed(&app.lake).await); // (served with tokens once: a node without them answers no one unsigned)
-    s["move_failed"] = j!(app.lake.node.move_failed.get()); // (a move that failed: the lake stays in memory, and why)
-    let (ack, copies) = (crate::replica::Ack::given(), app.lake.log.copies());
-    s["ack"] = j!({"mode": ack.word(), "copies": copies, "promise": ack.promise(copies)}); // (what an ack promises now: `SHOW ack`)
-    if let (true, Some(node)) = (members.is_leader(), crate::cluster::of(&app)) {
-        s["releases"] = j!(node.releases()); // (each live node's: a rolling upgrade's progress)
-    }
-    s["row_locks"] = j!(crate::locks::count(&app.lake)); // (ADR-067 §3: the row locks this lake's leader holds now)
-    if let Some(seq) = &app.seq {
-        s["untiered_rows"] = j!(app.lake.backlog.load(std::sync::atomic::Ordering::Relaxed));
-        let mut ms = seq.commit_ms.lock().unwrap().clone();
-        ms.sort_by(f64::total_cmp);
-        let pct = |p: f64| ms.get(((ms.len() as f64 * p) as usize).min(ms.len().saturating_sub(1))).copied();
-        s["commits"] = j!(ms.len());
-        s["commit_ms_p50"] = j!(pct(0.5));
-        s["commit_ms_p95"] = j!(pct(0.95));
-    }
-    if who.is_none_or(|w| w.0.role == crate::auth::Role::None) {
-        // (the cluster's names and addresses are a signed-in caller's; the rest is a probe's)
-        if let Some(o) = s.as_object_mut() {
-            for k in ["lake", "leader", "nodes", "releases"] {
-                o.remove(k);
-            }
-        }
-    }
-    Json(s)
 }
 
 /// `anyhow::ensure!` for handlers.
@@ -1158,8 +1044,8 @@ impl E {
     fn told(&self, scope: &crate::auth::Scope) -> String { crate::codes::told(&self.0, scope.shows_code()) }
 }
 impl std::fmt::Display for E {
-    // (as told a client not shown code: `ext::said`)
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", crate::ext::said(&self.0)) }
+    // (as told a client not shown code: `codes::said`)
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", crate::codes::said(&self.0)) }
 }
 impl IntoResponse for E {
     fn into_response(self) -> Response {

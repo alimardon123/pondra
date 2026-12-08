@@ -25,7 +25,8 @@ use datafusion::logical_expr::sort_properties::ExprProperties;
 use datafusion::logical_expr::statistics::Distribution;
 use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr_common::datum::apply;
-use datafusion::physical_expr::expressions::{BinaryExpr, NegativeExpr};
+use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, NegativeExpr};
+use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_expr::window::{PlainAggregateWindowExpr, StandardWindowExpr};
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -269,14 +270,29 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
         let g = x.group_expr();
         let groups = all(g.expr().iter().map(|(e, _)| e), &mut any)?;
         let groups = PhysicalGroupBy::new(groups.into_iter().zip(g.expr()).map(|(e, (_, n))| (e, n.clone())).collect(), g.null_expr().to_vec(), g.groups().to_vec(), g.has_grouping_set());
-        let filters = x.filter_expr().iter().map(|f| f.as_ref().map(|f| all([f], &mut any).map(|mut v| v.remove(0))).transpose()).collect::<Result<_>>()?;
+        let filters: Vec<Option<Arc<dyn PhysicalExpr>>> = x.filter_expr().iter().map(|f| f.as_ref().map(|f| all([f], &mut any).map(|mut v| v.remove(0))).transpose()).collect::<Result<_>>()?;
         let aggregates = x
             .aggr_expr()
             .iter()
-            .map(|a| {
+            .zip(&filters)
+            .map(|(a, filter)| {
                 let mut here = false;
                 let parts = a.all_expressions();
-                let (args, order) = (all(&parts.args, &mut here)?, all(&parts.order_by_exprs, &mut here)?);
+                // (an argument is worked out for the rows the FILTER keeps only, as Postgres works it out: `sum(x * 2) FILTER
+                // (WHERE x < 10)` refuses no row it leaves out; a volatile FILTER is drawn for each row, so its arguments stay as they are)
+                let args = parts
+                    .args
+                    .iter()
+                    .map(|e| {
+                        let t = checked(e)?;
+                        here |= t.transformed;
+                        Ok(match filter {
+                            Some(f) if t.transformed && !is_volatile(f) => Arc::new(CaseExpr::try_new(None, vec![(Arc::clone(f), t.data)], None)?) as Arc<dyn PhysicalExpr>,
+                            _ => t.data,
+                        })
+                    })
+                    .collect::<Result<Exprs>>()?;
+                let order = all(&parts.order_by_exprs, &mut here)?;
                 any |= here;
                 Ok(match here.then(|| a.with_new_expressions(args, order)).flatten() {
                     Some(new) => Arc::new(new),
@@ -931,6 +947,33 @@ mod tests {
                 Ok(r) if r == [want] => {}
                 got => wrong.push(format!("{sql}: {got:?}, not {want}")),
             }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A plain aggregate's FILTER keeps a row it drops from refusing (audit M5): `sum(x * 2) FILTER (WHERE x < 10)` over
+    /// BIGINT's MAX and 3 answers 6 as Postgres does, where the MAX row's `x * 2` used to refuse; a kept row that overflows still
+    /// refuses (22003), and a `count(*)` FILTER and a GROUP BY one answer as before.
+    #[tokio::test]
+    async fn a_plain_aggregates_filter_keeps_a_dropped_row_from_refusing() {
+        let ctx = session();
+        let big = "(VALUES (9223372036854775807), (3)) v(x)";
+        let mut wrong = Vec::new(); // (every case's mismatch, at once)
+        for (sql, want) in [
+            (format!("SELECT sum(x * 2) FILTER (WHERE x < 10) FROM {big}"), "6"),
+            (format!("SELECT count(*) FILTER (WHERE x < 10) FROM {big}"), "1"),
+            ("SELECT k, sum(x * 2) FILTER (WHERE x < 10) FROM (VALUES (1, 9223372036854775807), (1, 3), (2, 4)) v(k, x) GROUP BY k ORDER BY k".to_string(), "1,6;2,8"),
+        ] {
+            match rows(&ctx, &sql).await {
+                Ok(r) if r.join(";") == want => {}
+                got => wrong.push(format!("{sql}: {got:?}, not {want}")),
+            }
+        }
+        // (a kept row's overflow still refuses)
+        let sql = format!("SELECT sum(x * 2) FILTER (WHERE x > 0) FROM {big}");
+        match rows(&ctx, &sql).await {
+            Err(e) if crate::codes::of(&e) == "22003" => {}
+            got => wrong.push(format!("{sql}: {got:?}, not 22003")),
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }

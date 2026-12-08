@@ -26,10 +26,14 @@ pub fn conform_with(b: &RecordBatch, s: &SchemaRef, mut made: impl FnMut(&str) -
 }
 
 /// A column as type `t`, or an error saying which value wouldn't go (never a quiet NULL): `casts::into`, which
-/// rounds a fraction going into an integer column as a cast does. Text meant as a timestamp gets its seconds first.
+/// rounds a fraction going into an integer column as a cast does. Text meant as a timestamp gets its seconds first, and is
+/// read as a query's cast reads it (12-08 audit H1): a TIMESTAMP's as the wall-clock time it writes, an INTERVAL's as
+/// Postgres reads it.
 pub fn strict(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
     Ok(match (c.data_type(), t) {
+        (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::Timestamp(_, None)) => crate::casts::into(&with_seconds(&local(c)?)?, t)?,
         (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::Timestamp(..)) => crate::casts::into(&with_seconds(c)?, t)?, // ('… 10:00')
+        (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::Interval(_)) => crate::casts::into(&intervals(c)?, t)?,
         (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::Binary | DataType::LargeBinary | DataType::BinaryView) => crate::casts::into(&bytea(c)?, t)?,
         (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) => crate::casts::into(&lists(c)?, t)?,
         _ => crate::casts::into(c, t)?,
@@ -83,6 +87,24 @@ fn bytea(c: &ArrayRef) -> Result<ArrayRef> {
     let bytes = text.as_string::<i32>().iter().map(|s| s.map(crate::pg_bytea::parse).transpose()).collect::<Result<Vec<_>, _>>();
     let bytes = bytes.map_err(|e| crate::codes::coded(e.code, e.message))?;
     Ok(Arc::new(BinaryArray::from_iter(bytes)) as ArrayRef)
+}
+
+/// Text meant as TIMESTAMPs with no zone, each the wall-clock time it writes, a zone after it dropped (`casts::local_text`),
+/// as a query's cast reads it (`casts::localized`): Arrow's cast read `… 03:04:05+02` as an instant, and wrote 01:04:05.
+fn local(c: &ArrayRef) -> Result<ArrayRef> {
+    use datafusion::arrow::array::StringArray;
+    let text = datafusion::arrow::compute::cast(c, &DataType::Utf8)?;
+    Ok(Arc::new(text.as_string::<i32>().iter().map(|s| s.map(crate::casts::local_text)).collect::<StringArray>()) as ArrayRef)
+}
+
+/// Text meant as INTERVALs, each read as Postgres reads it and written as the text Arrow's cast reads as the same interval
+/// (`interval_text::canonical`, as a query's cast reads it: `casts::intervaled`), else refused in Postgres's words (22007,
+/// 22015 past a field's range): Arrow's cast read `'5'` as 5 months, and refused `'1 day 02:00:00'`, the text Pondra writes.
+fn intervals(c: &ArrayRef) -> Result<ArrayRef> {
+    use datafusion::arrow::array::StringArray;
+    let text = datafusion::arrow::compute::cast(c, &DataType::Utf8)?;
+    let read = text.as_string::<i32>().iter().map(|s| s.map(crate::interval_text::canonical).transpose()).collect::<std::result::Result<StringArray, String>>();
+    read.map(|a| Arc::new(a) as ArrayRef).map_err(|why| crate::codes::coded(crate::interval_text::code(&why), why))
 }
 
 /// Text meant as timestamps, the ones without seconds given them (`seconds`).
@@ -234,7 +256,7 @@ pub fn of_type(v: datafusion::logical_expr::ColumnarValue, n: usize, t: &DataTyp
 
 /// `e` as the analyzer leaves it in a query over `schema`: DataFusion's rules and Pondra's (`optimize::analyzer_rules`),
 /// which planning an expression alone (`create_physical_expr`) doesn't run.
-fn analyzed(base: &SessionContext, e: datafusion::logical_expr::Expr, schema: &datafusion::common::DFSchema) -> datafusion::common::Result<datafusion::logical_expr::Expr> {
+pub(super) fn analyzed(base: &SessionContext, e: datafusion::logical_expr::Expr, schema: &datafusion::common::DFSchema) -> datafusion::common::Result<datafusion::logical_expr::Expr> {
     use datafusion::logical_expr::{EmptyRelation, LogicalPlan, Projection};
     use datafusion::optimizer::analyzer::Analyzer;
     static ANALYZER: std::sync::LazyLock<Analyzer> = std::sync::LazyLock::new(|| Analyzer::with_rules(crate::optimize::analyzer_rules()));
@@ -368,6 +390,24 @@ mod tests {
         // (refused as byteain refuses it: an odd hex digit 22023, a backslash before anything else 22P02)
         let said = |s: &str| crate::codes::of(&strict(&(Arc::new(StringArray::from(vec![s])) as ArrayRef), &DataType::Binary).unwrap_err()).to_string();
         assert_eq!((said("\\xf"), said("a\\qb")), ("22023".to_string(), "22P02".to_string()));
+    }
+
+    #[test]
+    fn text_into_a_timestamp_or_an_interval_column_is_read_as_a_query_reads_it() {
+        // (12-08 audit H1: a zone after a TIMESTAMP's text is dropped, as Postgres reads it; an INTERVAL's text is Postgres's,
+        // '5' 5 seconds and '1 day 02:00:00' the text Pondra writes, where Arrow's cast read 5 months and refused the clock)
+        use datafusion::arrow::datatypes::{IntervalMonthDayNano, IntervalUnit, TimeUnit};
+        let text = |xs: &[Option<&str>]| -> ArrayRef { Arc::new(StringArray::from(xs.to_vec())) };
+        let ts = strict(&text(&[Some("2024-01-02 03:04:05+02"), Some("2024-01-02 10:00"), None]), &DataType::Timestamp(TimeUnit::Microsecond, None)).unwrap();
+        let ts = ts.as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>();
+        let at = |h: i64, m: i64, s: i64| (1_704_153_600 + h * 3600 + m * 60 + s) * 1_000_000; // (2024-01-02 at h:m:s, in µs)
+        assert_eq!((ts.value(0), ts.value(1), ts.is_null(2)), (at(3, 4, 5), at(10, 0, 0), true));
+        let zoned = strict(&text(&[Some("2024-01-02 03:04:05+02")]), &DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()))).unwrap();
+        assert_eq!(zoned.as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>().value(0), at(1, 4, 5), "a TIMESTAMPTZ's is the instant");
+        let iv = strict(&text(&[Some("5"), Some("1 day 02:00:00"), None]), &DataType::Interval(IntervalUnit::MonthDayNano)).unwrap();
+        let iv = iv.as_primitive::<datafusion::arrow::datatypes::IntervalMonthDayNanoType>();
+        assert_eq!((iv.value(0), iv.value(1), iv.is_null(2)), (IntervalMonthDayNano::new(0, 0, 5_000_000_000), IntervalMonthDayNano::new(0, 1, 7_200_000_000_000), true));
+        assert_eq!(crate::codes::of(&strict(&text(&[Some("soon")]), &DataType::Interval(IntervalUnit::MonthDayNano)).unwrap_err()), "22007");
     }
 
     #[test]

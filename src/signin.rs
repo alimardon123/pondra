@@ -20,6 +20,30 @@ use crate::app::App;
 /// May a request read or write the tables of another database attached here: refused when that one signs in on its own
 /// (`users::across`). Every door that reaches an attached lake asks it here.
 pub use crate::users::across;
+/// Is a sign-in's password a token (`users::is_token`: a token's name, or a token's form)? What a door asks before it
+/// lets a password cross where only a token may (Flight's sign-in), as `Attempt::plain` asks it of one that signed in.
+#[cfg(feature = "doors")]
+pub use crate::users::is_token;
+/// A session for a user who signed in (`users::session`: `ps_…`, and when it ends), and the one an identity provider's
+/// sign-in makes, naming the provider (`users::session_of`, ADR-074 §5): what a door hands back to sign in with from then
+/// on (Flight's handshake).
+#[cfg(feature = "doors")]
+pub use crate::users::{session, session_of};
+/// Has the lake been served with tokens (`users::signed`)? A node with none of its own then refuses a request that signs
+/// nothing in, saying so (HTTP's guard).
+#[cfg(feature = "doors")]
+pub use crate::users::signed;
+/// The principal a user signs in as (`users::principal`), as SCRAM's last message signs one in: what a change a node sends
+/// its leader for that user runs as (HTTP's `auth::AS_USER`).
+#[cfg(feature = "doors")]
+pub use crate::users::principal;
+
+/// Does the lake's key for its nodes (`pn_`) sign a request in at a node with no admin token (`users::nodes_key`): always
+/// with a master key every node shares (`ext::shared_master`), which seals the lake's keys; else only from this machine or
+/// with a certificate the nodes' authority signed (`vouched`)? A door that takes the key refuses it otherwise, saying why
+/// (HTTP's guard).
+#[cfg(feature = "doors")]
+pub fn nodes_key_taken(vouched: bool) -> bool { crate::users::nodes_key(false, crate::ext::shared_master(), vouched) }
 use crate::auth::{Credential, Principal};
 
 /// What a refusal costs, at every door.
@@ -45,6 +69,14 @@ pub async fn again(app: &App, credential: &Credential) -> Result<Principal, Stri
         Ok(p) => Ok(placed(app, p).await),
         Err(why) => Err(why.unwrap_or_else(|| SIGNED_OUT.into())),
     }
+}
+
+/// Is `token` a user's own token (`pt_`) that signs its user in now (`users::who_at`: not counted, paused or audited)? A
+/// door that hands back a token to sign in with (Flight's handshake) hands such a one back as itself, which every call
+/// checks again: a session made from it would outlive a DROP TOKEN and the token's own end (11-06 audit H2).
+#[cfg(feature = "doors")]
+pub async fn user_token(app: &App, token: &str) -> bool {
+    token.starts_with("pt_") && crate::users::who_at(&app.lake, &app.auth, &Credential::Token(token.to_string()), false).await.is_some()
 }
 
 /// Signed in: a principal under WRITES TO BRANCH has its branch here before its first statement (`agent::ready`, step 6
@@ -220,6 +252,12 @@ impl Attempt<'_> {
         tokio::time::sleep(PAUSE).await;
         Refusal { kind: Kind::Token, words }
     }
+
+    /// One this attempt signed in (`user`, its name), refused what it asked (`why`, what it is told: HTTP's guard, a route
+    /// that needs more rights than its role's, or one of the nodes' own): audited, as every refusal is. Not paused: a
+    /// sign-in that worked is no guess.
+    #[cfg(feature = "doors")]
+    pub async fn denied(&self, user: &str, why: &str) { crate::audit::refused_by(self.app, user, self.door, self.from, self.client, &self.what, why).await }
 
     /// A credential that signed nobody in, refused: counted against its name from this address when it was checked as the
     /// name's password: any password, and a token's form too for a user who has one (`users::sign_in` tries it as theirs,
