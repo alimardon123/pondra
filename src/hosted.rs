@@ -66,7 +66,7 @@ fn bucket(at: &At, params: Option<&BTreeMap<String, String>>) -> Result<Store> {
     Ok(match (params, at.scheme) {
         #[cfg(all(feature = "doors", any(test, feature = "sim")))]
         (None, "sim") => crate::sim::store::open(at)?, // (the sim's members' one bucket, each through its own faults)
-        (Some(_), _) => crate::ext::build(&url::Url::parse(at.root)?, params, crate::ext::For::Lake)?,
+        (Some(_), _) => crate::ext::build(&url::Url::parse(at.root)?, params, crate::ext::For::Lake(crate::net::StoreConnector(Arc::new(turns()))))?,
         (None, "s3") => Arc::new(crate::store::with_kms(AmazonS3Builder::from_env(), crate::store::sse_kms_from_env()).with_bucket_name(at.bucket).with_allow_http(true).with_config(AmazonS3ConfigKey::Client(idle), after).with_http_connector(turns()).build()?),
         (None, "gs") => Arc::new(GoogleCloudStorageBuilder::from_env().with_bucket_name(at.bucket).with_config(GoogleConfigKey::Client(idle), after).with_http_connector(turns()).build()?),
         (None, _) => Arc::new(MicrosoftAzureBuilder::from_env().with_url(at.root).with_config(AzureConfigKey::Client(idle), after).with_http_connector(turns()).build()?),
