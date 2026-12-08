@@ -5934,6 +5934,50 @@ mod tests {
         .await
     }
 
+    /// A self-reference of a bulk INSERT … SELECT is checked over all the statement's rows, as Postgres checks a statement's
+    /// FOREIGN KEYs after it: a hierarchy whose parent row is in the next 8,192-row batch loads whole, and a row whose boss no
+    /// row holds is refused, counted or left out as its clause says (`write::settled`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_self_reference_of_a_bulk_insert_is_checked_over_all_its_rows() {
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let ask = |sql: &str| {
+                let (app, scope, sql) = (app.clone(), node.scope.clone(), sql.to_string());
+                async move { serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&app.query(&sql, None, &scope).await.unwrap()).unwrap()).unwrap() }
+            };
+            let hierarchy = |t: &str| format!("INSERT INTO {t} SELECT value AS id, CASE WHEN value < 20000 THEN value + 1 END AS boss FROM range(1, 20001)");
+            let bad = |t: &str| format!("INSERT INTO {t} SELECT value AS id, CASE WHEN value IN (20003, 20007, 20013) THEN 999999 ELSE 1 END AS boss FROM range(20001, 20014)");
+            for (table, clause) in [("emp_fail", " ON VIOLATION FAIL"), ("emp_keep", ""), ("emp_drop", " ON VIOLATION DROP ROW")] {
+                run(&format!("CREATE TABLE {table} (id BIGINT UNIQUE NOT ENFORCED, boss BIGINT, CONSTRAINT up FOREIGN KEY (boss) REFERENCES {table} (id) NOT ENFORCED{clause})")).await.unwrap();
+                assert_eq!(run(&hierarchy(table)).await.unwrap()["rows"], j!(20000), "{table}: the hierarchy's rows");
+                assert_eq!(ask(&format!("SELECT COALESCE(sum(failed_rows), 0) AS n FROM pondra.checks WHERE object = '{table}'")).await, j!([{"n": 0}]), "{table}: no row fails");
+                assert_eq!(ask(&format!("SELECT count(*) AS n FROM pondra.rejects WHERE object = '{table}'")).await, j!([{"n": 0}]), "{table}: nothing left out");
+            }
+
+            let e = run(&bad("emp_fail")).await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:?}");
+            assert!(format!("{e:#}").contains("violates foreign key constraint \"up\": Key (boss)=(999999) is not present in table \"emp_fail\""), "{e:#}");
+            assert_eq!(ask("SELECT count(*) AS n FROM emp_fail").await, j!([{"n": 20000}]), "refused: the 20,000 rows stay alone");
+
+            assert_eq!(run(&bad("emp_keep")).await.unwrap()["rows"], j!(13), "KEEP loads all 13");
+            assert_eq!(ask("SELECT COALESCE(sum(failed_rows), 0) AS n FROM pondra.checks WHERE object = 'emp_keep'").await, j!([{"n": 3}]), "and counts 3");
+
+            assert_eq!(run(&bad("emp_drop")).await.unwrap()["rows"], j!(10), "DROP ROW loads the 10 held or NULL");
+            assert_eq!(ask("SELECT count(*) AS n FROM emp_drop WHERE boss = 999999").await, j!([{"n": 0}]), "the 3 are left out");
+            assert_eq!(ask("SELECT count(_row_id) AS n FROM emp_drop WHERE id > 20000").await, j!([{"n": 10}]), "the kept rows keep their ids");
+            assert_eq!(
+                ask("SELECT rule, reason FROM pondra.rejects WHERE object = 'emp_drop' ORDER BY reason").await,
+                j!([{"rule": "up", "reason": "FOREIGN KEY (boss) REFERENCES emp_drop(id)"}, {"rule": "up", "reason": "FOREIGN KEY (boss) REFERENCES emp_drop(id)"}, {"rule": "up", "reason": "FOREIGN KEY (boss) REFERENCES emp_drop(id)"}]),
+                "the 3 rejects give the clause"
+            );
+            marks.abort();
+        })
+        .await
+    }
+
     /// Step 9 T4-2c: `violations` counts a key fact's broken rows once, as the node reads them: a FOREIGN KEY's orphans (a NULL
     /// key part is no orphan), MATCH FULL's partial NULLs, a view's own rows only, a self-reference; and a UNIQUE's and a PRIMARY KEY's
     /// duplicates (K1), with a PRIMARY KEY's NULL keys.

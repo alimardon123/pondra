@@ -20089,6 +20089,9 @@ def begin():
                 return True
             time.sleep(0.1)
         return False
+    def counted(n):  # (the lake's table count once it is n, or as it is after 15 s: a follower's CREATE reaches the leader's count a moment after its answer)
+        settled(n)
+        return tables_now()
     for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
         d, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}8_{door}_{tag}"
         for n, made, values in (("y", "(id INT, v TEXT)", "(1, 'old')"), ("ex", "(id INT)", "(5)"), ("dm", "(id INT)", "(1)")):
@@ -20101,9 +20104,9 @@ def begin():
             n0 = tables_now()
             c.execute("BEGIN")
             c.execute(f"CREATE TABLE {t('m')} AS SELECT 1 AS id UNION ALL SELECT 2")
-            inside = (rows(c, t("m")), rows(o, t("m")), tables_now() - n0)
+            inside = (rows(c, t("m")), rows(o, t("m")), counted(n0 + 1) - n0)
             c.execute("COMMIT")
-            r["made"] = (inside, rows(o, t("m")), tables_now() - n0, notes == [])
+            r["made"] = (inside, rows(o, t("m")), counted(n0 + 1) - n0, notes == [])
             n0 = tables_now()
             c.execute("BEGIN")
             c.execute(f"CREATE TABLE {t('rb')} AS SELECT 1 AS id")
@@ -20195,7 +20198,7 @@ def begin():
             n0 = tables_now()
             c.execute("BEGIN")
             c.execute(f"CREATE TABLE {t('u')} (id bigserial PRIMARY KEY, name TEXT NOT NULL)")
-            inside = (rows(c, t("u")), rows(o, t("u")), tables_now() - n0)
+            inside = (rows(c, t("u")), rows(o, t("u")), counted(n0 + 1) - n0)
             c.execute("COMMIT")
             seen = rows(o, t("u"))
             o.execute(f"INSERT INTO {t('u')} (name) VALUES ('a')")
@@ -22957,7 +22960,7 @@ def sqla():
     checks["INSERT … DEFAULT VALUES over Postgres: the identity goes on from the last row"] = \
         pg_state(conn, "INSERT INTO dv DEFAULT VALUES") is None and [r[0] for r in conn.execute("SELECT id FROM dv ORDER BY id").fetchall()] == [1, 2, 3]
 
-    # LIKE … ESCAPE '/': a/% is a literal %, a// a literal /; ILIKE and NOT LIKE alike; a pattern not written out refused
+    # LIKE … ESCAPE '/': a/% is a literal %, a// a literal /; ILIKE and NOT LIKE alike; a pattern from a column read row by row
     lk = q("SELECT 'a%b' LIKE 'a/%b' ESCAPE '/' AS t, 'axb' LIKE 'a/%b' ESCAPE '/' AS f, 'A%B' ILIKE 'a/%b' ESCAPE '/' AS ci, "
            "'a%b' NOT LIKE 'a/%b' ESCAPE '/' AS nl, 'a/b' LIKE 'a//b' ESCAPE '/' AS sl")[0]
     info["like"] = lk
@@ -22965,10 +22968,10 @@ def sqla():
         lk == {"t": True, "f": False, "ci": True, "nl": False, "sl": True}
     q("CREATE TABLE lk (p TEXT)")
     q("INSERT INTO lk VALUES ('a/%b')")
-    nonlit = err("SELECT count(*) AS n FROM lk WHERE 'a%b' LIKE p ESCAPE '/'")
-    info["like_column"] = nonlit[1:]
-    checks["LIKE … ESCAPE '/' with a pattern that isn't written out: refused 0A000, saying to use \\"] = \
-        nonlit[1] == "0A000" and "isn't written out" in nonlit[2]
+    by_row = q("SELECT count(*) FILTER (WHERE 'a%b' LIKE p ESCAPE '/') AS hit, count(*) FILTER (WHERE 'axb' LIKE p ESCAPE '/') AS miss FROM lk")[0]
+    info["like_column"] = by_row
+    checks["LIKE … ESCAPE '/' with a pattern from a column: read row by row, as Postgres reads it (/% a literal %)"] = \
+        by_row == {"hit": 1, "miss": 0}
     # SQLAlchemy's startswith (get_schema_names): a parameter joined to '%', its value bound in place, over Postgres too
     joined = q("SELECT 'pg_x' NOT LIKE 'pg/_' || '%' ESCAPE '/' AS a, 'pgxx' NOT LIKE CAST('pg/_' AS VARCHAR) || '%' ESCAPE '/' AS b")[0]
     bound = conn.execute("SELECT %s::VARCHAR || '%%' AS p, 'pg_toast' LIKE %s::VARCHAR || '%%' ESCAPE '/' AS m", ("pg/_", "pg/_")).fetchone()
