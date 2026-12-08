@@ -1087,7 +1087,8 @@ pub async fn comments(lake: &Lake, family: &str) -> Result<HashMap<String, Strin
 }
 
 /// Table `name`'s entry as the catalog holds it now, parsed (`Catalog::meta`), or None: read at once, as a request reads
-/// one (`Lake::table_meta_if` waits for a follower to catch up first). The Delta Sharing door reads a shared table's.
+/// one (`Lake::table_meta_if` waits for a follower to catch up first). The Delta Sharing door reads a shared table's, and
+/// Flight a table's it streams, describes or ingests into.
 #[cfg(feature = "doors")]
 pub async fn table_entry(lake: &Lake, name: &str) -> Result<Option<Arc<TableMeta>>> { lake.cat.meta(&table_key(name)).await }
 

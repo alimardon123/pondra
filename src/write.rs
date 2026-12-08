@@ -665,10 +665,8 @@ pub fn cluster_names(e: &ast::Expr) -> Vec<String> {
     }
 }
 
-/// A name in SQL, each part quoted as it is: `"t"`, `"schema"."t"`, `"lake"."schema"."t"`.
-pub fn sql_name(name: &str) -> String {
-    name.split('.').map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(".")
-}
+/// A name in SQL, each part quoted as it is (`text::sql_name`: a name's text is text's, where a door names one too).
+pub use crate::text::sql_name;
 
 /// `d`, or with IF NOT EXISTS nothing when a `kind` of that name is there (`Ddl::Unless`).
 pub fn unless(if_not_exists: bool, name: &str, kind: &str, d: crate::ddl::Ddl) -> crate::ddl::Ddl {

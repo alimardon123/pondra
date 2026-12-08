@@ -61,20 +61,8 @@ fetch -> wasm32  15
 files -> auth  4
 files -> ext  1
 find -> measures  1
-flight -> log
-flight -> oom
-flight -> panics
-flight -> path
-flight -> query
-flight -> returning
-flight -> rights
-flight -> rules
-flight -> seq
 flight -> sso  1
-flight -> store
 flight -> tls  4
-flight -> users
-flight -> write
 friendly -> pg_bytea  5
 front -> measures  3
 front -> pg_trace  1
