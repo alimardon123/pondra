@@ -2029,7 +2029,7 @@ impl Files {
     /// they were written.
     pub(crate) fn findings(&self, meta: &TableMeta) -> Result<Vec<(String, RecordBatch)>> {
         if !self.checked.applied.iter().map(String::as_str).eq(meta.rule_ids()) {
-            return Err(crate::codes::coded("40001", format!("could not serialize the INSERT into {}: its checks changed while its rows were written. Run it again", self.table)));
+            return Err(crate::codes::coded("40001", crate::log::stale(&self.table)));
         }
         let found = self.checked.found.as_ref().map(|f| f.expected()).transpose()?.unwrap_or_default();
         crate::views::table_checked(meta, &self.table, &format!("job:{}", self.job), &found)
@@ -2644,7 +2644,8 @@ pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta
     }
     let mark = (!src.producer.is_empty()).then(|| producer_key(&crate::log::mark_name(&src, meta)));
     let (ack, _) = tokio::sync::oneshot::channel();
-    let append = Append { table: table.into(), src, batch, ack, placed, also };
+    let rules = Some(meta.rule_ids().map(str::to_string).collect()); // (the entry its rows were shaped for, not `other`'s now: `Part::rules`)
+    let append = Append { table: table.into(), src, batch, ack, placed, rules, also };
     let out = deliver(&other.url, Some(Request::Flush(encode_flush(&pack(other, &[append]).await?)?.into())), "", false, &other.node).await?;
     match mark {
         Some(_) => seen_there(other, mark).await,
@@ -3699,7 +3700,8 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
                 (Some(s), false) => crate::views::table_checked(s, table, &src.producer, &found)?, // (its checks' findings, with its rows)
                 _ => found.unreached(table).map(|_| vec![])?,
             };
-            let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), also };
+            let rule_ids = Some(stored.as_ref().expect("a table").rule_ids().map(str::to_string).collect()); // (the rules its rows were checked against: `Part::rules`)
+            let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), rules: rule_ids, also };
             Ok(Some(Request::Flush(encode_flush(&pack(target, &[append]).await?)?.into())))
         }
         (_, Stmt::Insert(_, sql)) => {
@@ -3834,6 +3836,9 @@ fn summary(flush: bool, v: Value) -> Result<Value> {
     ensure!(!acks.iter().any(|a| a.refused), "the table has a UNIQUE constraint: it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader");
     ensure!(!acks.iter().any(|a| a.gone), "the table isn't there any more (renamed or dropped as this was sent)");
     ensure!(!acks.iter().any(|a| a.moved), crate::log::moved("its table")); // (`log::placed_for`)
+    if acks.iter().any(|a| a.stale) {
+        return Err(crate::codes::coded("40001", crate::log::stale("its table"))); // (`Part::rules`: its rows' checks are the table's no more)
+    }
     // (a door's batch whose producer's last seq there isn't its `prev`: sent again in order by its client, not taken as in)
     ensure!(!acks.iter().any(|a| a.conflict && !a.duplicate), "a batch came before the one its producer sent ahead of it: send them again in order");
     Ok(if acks.iter().all(|a| a.duplicate) { j!({"duplicate": true}) } else { j!({"committed": true}) })
@@ -4024,6 +4029,14 @@ mod section {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A log flush whose ack says its rows were checked against rules the table has no longer is 40001, so the writer runs it again.
+    #[test]
+    fn a_flush_answer_with_stale_rows_is_sent_again() {
+        let v = serde_json::to_value(Outcome::Acks(vec![crate::log::Ack { stale: true, ..Default::default() }])).unwrap();
+        let e = summary(true, v).expect_err("stale");
+        assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+    }
 
     /// `t (id, boss)` with one FOREIGN KEY `up` on `boss` to itself, checked as `on` says.
     async fn self_linked(lake: &Lake, on: crate::table_record::OnViolation) -> Result<()> {
