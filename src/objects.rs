@@ -1086,6 +1086,11 @@ pub async fn comments(lake: &Lake, family: &str) -> Result<HashMap<String, Strin
     Ok(lake.cat.scan::<String>(&from, &to).await?.into_iter().map(|(k, v)| (k[from.len()..].to_string(), v)).collect())
 }
 
+/// Table `name`'s entry as the catalog holds it now, parsed (`Catalog::meta`), or None: read at once, as a request reads
+/// one (`Lake::table_meta_if` waits for a follower to catch up first). The Delta Sharing door reads a shared table's.
+#[cfg(feature = "doors")]
+pub async fn table_entry(lake: &Lake, name: &str) -> Result<Option<Arc<TableMeta>>> { lake.cat.meta(&table_key(name)).await }
+
 /// A (stored) view's columns as its query names them now, or None for no such view, planned for `scope` (the statement's
 /// asker). (Boxed: planning
 /// it expands SQL, which may show a SHOW CREATE, which comes back here.)

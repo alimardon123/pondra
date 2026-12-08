@@ -18,7 +18,8 @@ pub enum Kind {
 
 /// May `who` (None: the request being served's) follow `table`: its rows come whole, so it needs SELECT on every column and
 /// every row of it (`Action::SelectAll`, as a filter on a grant's rows can't be kept on a stream of whole rows). One rule for
-/// every door that hands a table's rows on (`/watch`, Flight's table stream and its schema, MCP's `changes`), asked before
+/// every door that hands a table's rows on (`/watch`, Flight's table stream and its schema, MCP's `changes`) or its files
+/// whole (Iceberg REST's load, HEAD and scan planning: an engine reads them all), asked before
 /// anything is read, so a table it may not read isn't told apart from one that isn't there.
 pub fn may(who: Option<&crate::auth::Principal>, table: &str) -> anyhow::Result<()> {
     crate::rights::may_via(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(table), crate::rights::Via::Door)

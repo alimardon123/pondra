@@ -10,6 +10,10 @@ use crate::routines::{self};
 pub use crate::routines::{Request, Who};
 use crate::answer::Takes;
 pub use crate::app::App;
+/// The node's lake as a door is handed it (`App::lake`), and each lake attached to it (`Lake::attached`): a door that says
+/// which lake a name is in names the type from here (step 13-10's gate, `tools/layers.py`).
+#[cfg(feature = "doors")]
+pub use crate::store::Lake;
 use crate::app::Kept;
 use crate::temp;
 use anyhow::Result;
@@ -878,6 +882,56 @@ pub async fn procedures(app: &App) -> Result<Vec<(String, crate::expander::Routi
 pub fn call_sql(name: &str, args: &serde_json::Value) -> Result<String> {
     let given = args.as_object().into_iter().flatten().map(|(k, v)| Ok(format!("{k} => {}", routines::literal(v)?))).collect::<Result<Vec<_>>>()?;
     Ok(format!("CALL {name}({})", given.join(", ")))
+}
+
+/// The folder under `data/` that CREATE TABLE gives a new table `name` in `lake` now: its name's, or a free one beside it
+/// (`ddl::free_folder`). Where a door that stages a create tells its engine to write (Iceberg REST's `stage-create`), so the
+/// files it writes are where the table's go once it is made.
+#[cfg(feature = "doors")]
+pub async fn table_folder(lake: &crate::store::Lake, name: &str) -> Result<String> {
+    Ok(crate::ddl::free_folder(lake, name).await?.unwrap_or_else(|| name.to_string()))
+}
+
+/// `sql` as the host reads it for `scope` in `lake` (`front::expand`: RESTORE as the MERGE from the table AT (…) it is,
+/// `past.rs`): for a door that runs what a statement comes to (Iceberg REST's rollback of main, run as the caller).
+#[cfg(feature = "doors")]
+pub async fn expanded(lake: &crate::store::Lake, scope: &crate::rights::Scope, sql: &str) -> Result<String> {
+    crate::front::expand(&crate::host::Asking::of(lake, scope), sql, &HashMap::new()).await
+}
+
+/// `DROP TABLE IF EXISTS {target}` (`target` as SQL names it, so an attached lake's table too), as a statement drops the
+/// table it made (`write::made_drop`): purged, and only while it is the one job `job` made (`made_by`), run as `who`. What
+/// a door's staged create leaves when its commit is refused (Iceberg REST's `stage-create`: all or nothing, as a CREATE
+/// TABLE … AS SELECT). None: the text isn't one DROP TABLE, and nothing is run.
+#[cfg(feature = "doors")]
+pub async fn drop_made(app: &App, who: &crate::auth::Principal, target: &str, job: &str) -> Option<Result<serde_json::Value>> {
+    let Some(crate::write::Stmt::Ddl(mut ddl)) = crate::write::parse(&format!("DROP TABLE IF EXISTS {target}")) else { return None };
+    let [crate::ddl::Ddl::DropTable { purge, made_by, .. }] = ddl.as_mut_slice() else { return None };
+    (*purge, *made_by) = (true, Some(job.to_string()));
+    Some(crate::write::on_node_as(app, crate::write::Stmt::Ddl(ddl), None, false, who).await)
+}
+
+/// `sql`, a CREATE OR REPLACE TABLE of table `name` in `lake`, run as `who` with `job`: its new table is filled by `fill`
+/// (given the staged table's name; None from it: no rows) before it takes the old one's place in one commit
+/// (`replace::replacing_with`). For a door whose rows are another engine's files, which it commits itself (Iceberg REST's
+/// replace through the catalog). Its rights are asked first, as SQL asks a statement's (`rights::may_run`), and each of its
+/// steps runs as `who`'s statement would (`write::on_node_as`). None: `sql` isn't one CREATE TABLE, and nothing is asked.
+#[cfg(feature = "doors")]
+pub async fn replace_filled<G>(app: &App, who: &crate::auth::Principal, sql: &str, lake: &crate::store::Lake, name: &str, job: &str, fill: G) -> Option<Result<serde_json::Value>>
+where
+    G: FnOnce(String) -> futures::future::BoxFuture<'static, Option<Result<serde_json::Value>>>,
+{
+    use crate::write::Stmt;
+    let Some(Stmt::Create(c)) = crate::write::parse(sql) else { return None };
+    if let Err(e) = crate::rights::may_run(who.role, &Stmt::Create(c.clone())) {
+        return Some(Err(e));
+    }
+    let (app_, who_, job_) = (app.clone(), who.clone(), job.to_string());
+    let run = move |stmt: Stmt| -> futures::future::BoxFuture<'static, Result<serde_json::Value>> {
+        let (app, who, job) = (app_.clone(), who_.clone(), job_.clone());
+        Box::pin(async move { crate::write::on_node_as(&app, stmt, Some(job), false, &who).await })
+    };
+    Some(crate::replace::replacing_with(&run, lake, crate::replace::New::Create(&c), name, job, false, &mut |_: &str| {}, &who.scope, fill).await)
 }
 
 /// Every session's changes on this node, as they are counted (`Session::version`): a door that watches what a session

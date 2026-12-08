@@ -94,13 +94,6 @@ host -> pg_trace  1
 hot -> unsafe  3
 iceberg -> delta  9
 iceberg -> write_outside  1
-iceberg_rest -> ddl
-iceberg_rest -> front
-iceberg_rest -> host
-iceberg_rest -> replace
-iceberg_rest -> rights
-iceberg_rest -> store
-iceberg_rest -> write
 inbox -> backup  1
 inbox -> write  1
 jemalloc -> unsafe  3
@@ -258,12 +251,8 @@ shares -> delta  2
 sharing -> audit
 sharing -> byte_range  1
 sharing -> ext
-sharing -> manifest
-sharing -> partition
 sharing -> read_delta  3
-sharing -> store
 sharing -> tls  2
-sharing -> users
 sharing_client -> byte_range  1
 sharing_client -> fetch  4
 sharing_client -> read_delta  1
