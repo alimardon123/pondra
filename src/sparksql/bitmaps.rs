@@ -125,6 +125,13 @@ impl Accumulator for Bitmap {
 mod tests {
     use datafusion::prelude::SessionContext;
 
+    /// Spark's functions, and the casts Spark SQL's turn writes (`pondra_truncate` for a whole cast of a value).
+    fn session() -> SessionContext {
+        let ctx = super::super::functions::add(SessionContext::new());
+        crate::casts::register(&ctx);
+        ctx
+    }
+
     /// A Spark SQL query's first value as text (`NULL` where it is), or its error.
     async fn text_of(ctx: &SessionContext, spark: &str) -> datafusion::common::Result<String> {
         use datafusion::arrow::array::Array;
@@ -139,7 +146,7 @@ mod tests {
     /// Spark's examples: each position's bit in the bitmap, and the bitmaps ORed.
     #[tokio::test]
     async fn construct_and_or_aggregates_answer_as_spark_s_examples() {
-        let ctx = super::super::functions::add(SessionContext::new());
+        let ctx = session();
         let want = "SELECT substring(hex(bitmap_construct_agg(bitmap_bit_position(col))), 0, 6) AS s FROM VALUES (1), (2), (3) AS tab(col)";
         assert_eq!(text_of(&ctx, want).await.unwrap(), "070000");
         let want = "SELECT substring(hex(bitmap_or_agg(col)), 0, 6) AS s FROM VALUES (X '10'), (X '20'), (X '40') AS tab(col)";
@@ -149,7 +156,7 @@ mod tests {
     /// No rows make an all-zero bitmap (count 0, not NULL); a NULL row is passed over.
     #[tokio::test]
     async fn an_empty_input_is_an_empty_bitmap_and_a_null_row_is_passed_over() {
-        let ctx = super::super::functions::add(SessionContext::new());
+        let ctx = session();
         let empty = "SELECT CAST(bitmap_count(bitmap_construct_agg(col)) AS STRING) AS s FROM VALUES (CAST(1 AS BIGINT)) AS tab(col) WHERE col < 0";
         assert_eq!(text_of(&ctx, empty).await.unwrap(), "0");
         let null = "SELECT substring(hex(bitmap_construct_agg(col)), 0, 6) AS s FROM VALUES (CAST(NULL AS BIGINT)), (2) AS tab(col)";
@@ -161,7 +168,7 @@ mod tests {
     /// A position outside 0..32768 is refused, as Spark refuses it.
     #[tokio::test]
     async fn a_position_out_of_range_is_refused() {
-        let ctx = super::super::functions::add(SessionContext::new());
+        let ctx = session();
         for pos in ["32768", "-1"] {
             let sql = format!("SELECT bitmap_construct_agg(col) AS b FROM VALUES (CAST({pos} AS BIGINT)) AS tab(col)");
             let err = text_of(&ctx, &sql).await.unwrap_err().to_string();
