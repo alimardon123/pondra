@@ -3,7 +3,7 @@
 //! commit. They are no door's (step 13-10a): the node's port serves them beside the doors' (`statement::Routes`), under
 //! the one sign-in, which lets a user's reach none of them but a branch's pin (`server::guard`, `Auth::users_reach`).
 use crate::log::decode_flush;
-use crate::server::{cluster_call, error_response, nodes_own, scope_of, signed_of, to_leader, E};
+use crate::server::{cluster_call, error_response, scope_of, signed_of, to_leader, E};
 use crate::statement::App;
 use crate::store::*;
 use axum::body::{Body, Bytes};
@@ -257,6 +257,11 @@ async fn records(State(app): State<App>, headers: axum::http::HeaderMap, who: Op
     crate::page_records::record(&app, &who, batch).await;
     StatusCode::OK.into_response()
 }
+
+/// Is the request being served one of the nodes' own: their tokens, their key, the program that started this node
+/// (`auth::operator`), or anyone at an open node, as `guard` lets the cluster's routes through. A node that follows its
+/// leader on an open lake sends no token, and must get every key.
+async fn nodes_own(app: &App) -> bool { crate::auth::operator() || app.open().await }
 
 /// What a caller sees of one frame: a change with only the keys it may hold (`objects::readable`). The frame stays, so
 /// the ids run on without a gap.

@@ -359,7 +359,7 @@ impl To {
     }
 }
 
-/// The leader's answer to a flush, or the refusal of one that doesn't lead (421, `server::commit`): made before any
+/// The leader's answer to a flush, or the refusal of one that doesn't lead (421, `peers::commit`): made before any
 /// sequencer took it, so its writes are refused as never run (57P03), and their clients send them again, to this node once
 /// it follows the leader there is, or to another.
 fn led(addr: &str, r: dial::Reply) -> Result<dial::Reply> {
