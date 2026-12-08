@@ -132,7 +132,7 @@ pub fn held(kept: &std::sync::Mutex<Option<(Option<String>, u64, reqwest::Client
 pub fn for_nodes(net: &dyn crate::net::Net, token: Option<String>, release: &str) -> reqwest::Client { net.nodes(token.as_deref()).unwrap_or_else(|| client(token, release)) }
 
 /// A client with this process's own token (`node_state::process_token`) and no node's key, for a call no node makes: a store's
-/// door's (`served.rs`, whose link is made at its first request, before any lake's key is known).
+/// door's (`served_store.rs`, whose link is made at its first request, before any lake's key is known).
 #[cfg(feature = "doors")]
 pub fn process_http() -> reqwest::Client { for_nodes(crate::net::process(), crate::node_state::process_token(), crate::node_state::BUILD) } // (no node makes it: this build's release)
 
