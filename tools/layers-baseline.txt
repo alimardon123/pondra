@@ -16,15 +16,6 @@ cache -> bridge  10
 catalogs -> crypto  2
 catalogs -> fetch  1
 clock -> wasm32  4
-cluster -> app  1
-cluster -> auth  1
-cluster -> format  2
-cluster -> log  1
-cluster -> members  1
-cluster -> replica  1
-cluster -> store  2
-cluster -> terms  1
-cluster -> write  1
 codes -> ext_names  1
 codes -> wasm32  2
 console -> tls  1
@@ -196,7 +187,7 @@ served -> memory_lake  1
 served -> store  4
 server -> apply  5
 server -> audit
-server -> cluster  1
+server -> cluster
 server -> ddl
 server -> ext
 server -> files
