@@ -1,3 +1,5 @@
+//! The base floor's tests that read the whole build's registry: the passes, languages, answer formats and settings that
+//! the floors above base fill. Base's own test binary links no program, so they run in the program's (redesign step 16).
 
 mod answer {
     use crate::answer::*;
