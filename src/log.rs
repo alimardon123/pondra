@@ -621,7 +621,7 @@ pub(crate) fn placed_for(table: &str) -> Option<u64> {
 }
 
 /// `run` with the statement's `placed` (`write::in_sql_order`): an INSERT without a column list, or one a page put by its
-/// own order (`server::insert_staged`), whose order is kept.
+/// own order (`writer::insert_staged`), whose order is kept.
 pub(crate) async fn placed_as<T>(placed: Option<(String, u64)>, run: impl std::future::Future<Output = T>) -> T {
     match placed {
         Some(p) => PLACED.scope(p, run).await,

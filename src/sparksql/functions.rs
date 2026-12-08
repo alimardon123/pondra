@@ -57,8 +57,12 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::intervals::IntervalDiv::new())); // (Spark's `div` of two intervals, as the turn writes it: `intervals::IntervalDiv`)
     for name in ["spark_factorial", "space", "add_months", "date_add", "date_sub"] {
         if let Some(inner) = more.scalar.iter().chain(&more.shared).find(|f| f.name() == name) {
-            ctx.register_udf(ScalarUDF::new_from_impl(IntArg { inner: Arc::new(ScalarUDF::clone(inner)), signature: Signature::user_defined(Volatility::Immutable) }));
+            let inner = if name == "space" { crate::duck_lists::sized(ScalarUDF::clone(inner)) } else { ScalarUDF::clone(inner) }; // (its spaces held to 1 GB before they are built)
+            ctx.register_udf(ScalarUDF::new_from_impl(IntArg { inner: Arc::new(inner), signature: Signature::user_defined(Volatility::Immutable) }));
         }
+    }
+    if let Some(inner) = more.shared.iter().find(|f| f.name() == "spark_array_repeat") {
+        ctx.register_udf(crate::duck_lists::sized(ScalarUDF::clone(inner))); // (its lists held to 1 GB before they are built)
     }
     more.aggregate.iter().for_each(|f| { ctx.register_udaf(f.clone()); });
     ctx.register_udf(crate::divide::spark().as_ref().clone()); // (Spark SQL's `/`, as the turn writes it)

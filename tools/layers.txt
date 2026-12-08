@@ -133,6 +133,7 @@ redirect engine
 diff_steps engine
 divide engine
 div engine
+jobs engine
 letter_case engine
 radix engine
 duck_scalars engine
@@ -215,6 +216,7 @@ returning engine
 reuse engine
 routines engine
 rules engine
+rules_of_change engine
 runs engine
 script engine
 seq engine
