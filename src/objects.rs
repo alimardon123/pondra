@@ -14,7 +14,7 @@
 use crate::branch::{Bases, BASES};
 /// The catalog's one listing (step 13-1): every table and view of a lake and those attached to it, as a scope may see them,
 /// with the lake each is in and what each holds. A door serves it from here (step 13-10's gate, `tools/layers.py`).
-pub use crate::ddl::{listed_for, schemas as schema_names, schemas_about};
+pub use crate::ddl::{column_sql_type, listed_for, schemas as schema_names, schemas_about};
 pub use crate::naming::lake_name;
 pub use crate::store::{About, TableMeta};
 use crate::ddl::Ddl;

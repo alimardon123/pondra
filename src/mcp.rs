@@ -7,7 +7,6 @@
 //! back share one session, so a `write` of `BEGIN` is a transaction the next calls are in, until
 //! `COMMIT`, `ROLLBACK`, or `DELETE /mcp` with the id (`txn.rs`, `temp.rs`).
 use crate::statement::App;
-use crate::objects::TableMeta;
 use crate::store::Lake;
 use anyhow::Result;
 use axum::body::Bytes;
@@ -337,10 +336,6 @@ fn lakes(app: &App) -> Vec<(String, Arc<Lake>)> {
     [(String::new(), app.lake.clone())].into_iter().chain(attached).collect()
 }
 
-/// A column's type as SQL names it, for an agent that writes SQL: as `SHOW CREATE` writes it (`types::shown`), so it
-/// reads back in a `CREATE TABLE` or a `CAST`: `BIGINT`, `VARCHAR(3)`, `DECIMAL(10, 2)`, `UUID`, an enum's type.
-fn sql_type(m: &TableMeta, column: &str, t: &str) -> String { m.col(column).map_or_else(|| crate::objects::sql_type(t), crate::types::shown) }
-
 /// The tables and views `scope` may read, here and in the attached lakes (`list_tables`): the catalog's one listing
 /// (`objects::listed_for`), which keeps to what it may read, and of a table granted in part to the columns granted.
 async fn list(app: &App, scope: &crate::auth::Scope) -> Result<Value> {
@@ -368,7 +363,7 @@ async fn list(app: &App, scope: &crate::auth::Scope) -> Result<Value> {
             continue;
         };
         let kind = if !m.merge.is_empty() { "merge" } else if !m.key.is_empty() { "upsert" } else { "append" };
-        let columns: Vec<Value> = m.columns().filter(|(c, _)| *c != "_deleted" && o.reads(c)).map(|(c, t)| meant(json!({"name": c, "type": sql_type(m, c, t)}), m.col(c).and_then(|c| c.about.as_deref()))).collect();
+        let columns: Vec<Value> = m.columns().filter(|(c, _)| *c != "_deleted" && o.reads(c)).map(|(c, t)| meant(json!({"name": c, "type": crate::objects::column_sql_type(m, c, t)}), m.col(c).and_then(|c| c.about.as_deref()))).collect();
         // (a key it may not read all of: no kind, key or merge either, which would say there is one: `Listed::keyed`)
         tables.push(meant(json!({"table": table, "kind": o.keyed().then_some(kind), "key": o.key(), "merge": o.merge(), "columns": columns, "view": o.sql, "about": o.about}), Some(&o.own)));
     }
@@ -513,7 +508,7 @@ async fn changes(app: &App, who: &crate::auth::Principal, table: &str, after: Op
     let (name, prefix, lake) = found.ok_or_else(|| crate::codes::coded("42P01", format!("no table {table}")))?;
     crate::follow::may(Some(who), table)?; // (a user's: every column of the rows, as `/watch` and Kafka need, before anything is read)
     if !prefix.is_empty() {
-        crate::users::across(&app.lake, &lake, prefix.trim_end_matches('.'), &who.scope).await?; // (an attached lake that signs in on its own: its own sign-in, as queries use)
+        crate::signin::across(&app.lake, &lake, prefix.trim_end_matches('.'), &who.scope).await?; // (an attached lake that signs in on its own: its own sign-in, as queries use)
     }
     if lake.cat.meta(&crate::store::table_key(&name)).await?.is_none() {
         return Err(crate::codes::coded("42P01", format!("no table {table}")));

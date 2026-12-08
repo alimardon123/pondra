@@ -104,7 +104,6 @@ iceberg_rest -> host
 iceberg_rest -> replace
 iceberg_rest -> rights
 iceberg_rest -> store
-iceberg_rest -> users
 iceberg_rest -> write
 inbox -> backup  1
 inbox -> write  1
@@ -157,8 +156,6 @@ mcp -> pages
 mcp -> routines
 mcp -> store
 mcp -> temp
-mcp -> types
-mcp -> users
 memory_lake -> wasm32  10
 metrics -> jemalloc  1
 net -> wasm32  11
