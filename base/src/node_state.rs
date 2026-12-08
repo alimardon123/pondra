@@ -55,7 +55,7 @@ impl NodeState {
     pub(crate) fn reading(&self, lake: &str) -> Reading { let key = self.clock_key(lake); self.clocks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).copied().unwrap_or_default() }
 
     /// Changes what it read of the clock of the bucket `lake` is in (`terms::read_clock`), under the lock.
-    pub(crate) fn read_clock<R>(&self, lake: &str, change: impl FnOnce(&mut Reading) -> R) -> R { let key = self.clock_key(lake); change(self.clocks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key).or_default()) }
+    pub fn read_clock<R>(&self, lake: &str, change: impl FnOnce(&mut Reading) -> R) -> R { let key = self.clock_key(lake); change(self.clocks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key).or_default()) }
 
     /// The key what it reads of a lake's bucket's clock is kept under (`clocks`): the bucket (`bucket_of`) and the endpoint the
     /// lake is reached with (`reaches`), as two servers can each hold a bucket of one name.
@@ -96,11 +96,11 @@ impl At<'_> {
 
 /// What a node read of one bucket's clock (`terms::read_clock`, `NodeState::clocks`).
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub(crate) struct Reading {
+pub struct Reading {
     /// How far ahead of its machine's clock the bucket's is, in ms, once more than `terms::OFF_MS`; 0 until then.
-    pub(crate) ahead_ms: i64,
+    pub ahead_ms: i64,
     /// When it read it: it reads it again to judge a mark at most once a minute (`terms::read_bucket`).
-    pub(crate) at: Option<crate::clock::Instant>,
+    pub at: Option<crate::clock::Instant>,
 }
 
 /// The bucket a lake is in, by which a node keeps what it read of its clock: `scheme://bucket`, or "" for a folder on
@@ -142,7 +142,7 @@ pub struct NodeState {
     /// Where it stops on purpose, as its host gave (`Given::stops`: the sim's member), beside `PONDRA_CRASH`'s points.
     pub(crate) stops: Option<Stops>,
     /// Does all its work stay on the runtime it runs on (`Given::one_runtime`: the sim's member)?
-    pub(crate) one_runtime: bool,
+    pub one_runtime: bool,
     /// How far its machine's clock reads off (`Given::clock_off_ms`), in ms.
     clock_off_ms: i64,
     /// What it read of each bucket's clock (`Reading`), by the bucket and its endpoint (`clock_key`): a lake's catalog ticks, and its leases
@@ -169,11 +169,11 @@ pub struct NodeState {
     pub idle: Idle,
     /// Its budget of the process's memory (`ledger::Ledger` on the process's `ledger::Root`): the line its lakes' queries
     /// and caches share, made as its first lake opens (`store::lake_pool`).
-    pub(crate) line: std::sync::OnceLock<Arc<crate::ledger::Ledger>>,
+    pub line: std::sync::OnceLock<Arc<crate::ledger::Ledger>>,
     /// Its tiering jobs' slots, in MB of the data behind them: a quarter of its memory for queries (`tier::run_job`).
-    pub(crate) jobs: std::sync::OnceLock<tokio::sync::Semaphore>,
+    pub jobs: std::sync::OnceLock<tokio::sync::Semaphore>,
     /// When its background work may run, while its foreground runs (`pace::Pacer`: R1).
-    pub(crate) pacer: crate::pace::Pacer,
+    pub pacer: crate::pace::Pacer,
     /// A short id of its own, random, made with it: what tells its files in its process's space from another node's
     /// here, which would name them alike (a shuffle's folders: `spill::dir`).
     pub id: String,
@@ -236,7 +236,7 @@ impl NodeState {
 pub struct Calls {
     pub(crate) key: std::sync::RwLock<Option<String>>,
     #[cfg(feature = "doors")]
-    pub(crate) client: Mutex<Option<(Option<String>, u64, reqwest::Client)>>,
+    pub client: Mutex<Option<(Option<String>, u64, reqwest::Client)>>,
 }
 
 /// This process's own token for calls between nodes: `PONDRA_TOKEN` (a `pondra sql` writer's), else `PONDRA_ADMIN_TOKEN` (a
@@ -270,14 +270,14 @@ pub struct Drain {
     draining: AtomicBool,
     // (each request holds its own node's count: one that outlives its node's stop counts down that node's)
     in_flight: Arc<AtomicUsize>,
-    pub(crate) door: tokio::sync::watch::Sender<Door>,
+    pub door: tokio::sync::watch::Sender<Door>,
     #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (the doors' drain and idle exit read it: a page has neither)
-    pub(crate) started: Mutex<Option<tokio::time::Instant>>,
+    pub started: Mutex<Option<tokio::time::Instant>>,
     // (whether the HTTP door took a connection: only then may a client still be reading an answer's last bytes)
-    pub(crate) took: AtomicBool,
-    pub(crate) hurried: AtomicBool,
+    pub took: AtomicBool,
+    pub hurried: AtomicBool,
     // (the doors besides HTTP's that close with it, Flight's, counted while each serves)
-    pub(crate) others: Arc<AtomicUsize>,
+    pub others: Arc<AtomicUsize>,
 }
 
 impl Default for Drain {
@@ -292,11 +292,11 @@ impl Drain {
 
     /// The drain begins (`drain::drain`): no request counted from here on.
     #[cfg_attr(not(feature = "doors"), allow(dead_code))]
-    pub(crate) fn begin(&self) { self.draining.store(true, SeqCst) }
+    pub fn begin(&self) { self.draining.store(true, SeqCst) }
 
     /// The requests in flight now that came before the drain.
     #[cfg_attr(not(feature = "doors"), allow(dead_code))]
-    pub(crate) fn in_flight(&self) -> usize { self.in_flight.load(SeqCst) }
+    pub fn in_flight(&self) -> usize { self.in_flight.load(SeqCst) }
 
     /// Held by a request's work while it runs (`panics::door`): counted if it came before the drain.
     pub fn busy(&self) -> Busy {
@@ -384,7 +384,7 @@ pub struct Idle {
     uses: Arc<Uses>,
     /// Whether the wait for scheduled tasks was said (once a node).
     #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (the doors' drain and idle exit read it: a page has neither)
-    pub(crate) said: AtomicBool,
+    pub said: AtomicBool,
 }
 
 /// The uses open now, and when the last one began or ended: milliseconds since `born`, counted from 1 (0: none yet).
@@ -414,22 +414,22 @@ impl Idle {
 
     /// The uses open now.
     #[cfg_attr(not(feature = "doors"), allow(dead_code))]
-    pub(crate) fn using(&self) -> usize { self.uses.open.load(SeqCst) }
+    pub fn using(&self) -> usize { self.uses.open.load(SeqCst) }
 
     /// Milliseconds since the node's state was made, counted from 1: what [`Idle::last`] counts in.
     #[cfg_attr(not(feature = "doors"), allow(dead_code))]
-    pub(crate) fn now(&self) -> u64 { self.uses.now() }
+    pub fn now(&self) -> u64 { self.uses.now() }
 
     /// When the last use began or ended ([`Idle::now`]'s count); 0 until the first.
     #[cfg_attr(not(feature = "doors"), allow(dead_code))]
-    pub(crate) fn last(&self) -> u64 { self.uses.last.load(SeqCst) }
+    pub fn last(&self) -> u64 { self.uses.last.load(SeqCst) }
 }
 
 /// The lock files of the terms a node claimed (`terms::claim`), or took back after a restart (`cluster::relock`): each locked
 /// until the term is let go (`terms::release`), the node stops (`clear`), or the process ends, however it ends: the OS lets
 /// go at whichever comes first. Keyed by term number. (A node holds one claim per term number: one lake at a time.)
 #[derive(Default)]
-pub struct Claims(pub(crate) Mutex<std::collections::BTreeMap<u64, (std::path::PathBuf, std::fs::File)>>);
+pub struct Claims(pub Mutex<std::collections::BTreeMap<u64, (std::path::PathBuf, std::fs::File)>>);
 
 impl Claims {
     /// Let go of every claim's lock (the node stops). The files stay, for the next claimer to see it ended.

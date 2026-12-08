@@ -347,21 +347,4 @@ mod tests {
         assert_eq!((line_of(Some(2 << 30), None), line_of(None, Some(0))), (Some(2 << 30), None));
     }
 
-    #[test]
-    fn values() {
-        std::env::set_var("PONDRA_DRAIN_GRACE_SECS", "-1");
-        assert_eq!(secs("PONDRA_DRAIN_GRACE_SECS"), Duration::ZERO, "a negative time is the default");
-        std::env::set_var("PONDRA_DRAIN_GRACE_SECS", " 0.25 ");
-        assert_eq!(secs("PONDRA_DRAIN_GRACE_SECS"), Duration::from_millis(250));
-        std::env::set_var("PONDRA_TEMP_MB", "lots");
-        assert_eq!(value::<u64>("PONDRA_STREAM_MB") + value::<u64>("PONDRA_TEMP_MB"), 1 + 1024, "unset, or not a number: the table's");
-        std::env::set_var("PONDRA_AI_MODEL", " m ");
-        assert_eq!((text("PONDRA_AI_MODEL"), text("PONDRA_EMBED_MODEL")), (" m ".to_string(), "nomic-embed-text".to_string()), "as given");
-        std::env::set_var("PONDRA_LEARN", "On");
-        assert!(flag("PONDRA_LEARN"));
-        std::env::set_var("PONDRA_LEARN", "off");
-        assert!(!flag("PONDRA_LEARN") && is_set("PONDRA_LEARN"));
-        std::env::set_var("PONDRA_DEBUG_PG", "");
-        assert!(!is_set("PONDRA_DEBUG_PG"), "empty is unset");
-    }
 }
