@@ -1285,8 +1285,9 @@ def _json_ddl(t):
 
 
 def _json_schema(schema, name):
-    """The type of a from_json schema: a DDL string (`a INT`, or STRUCT<…>/ARRAY<…>), schema_of_json's answer of a literal, or
-    pondra's StructType or ArrayType. A column's values don't give a schema."""
+    """The type of a from_json schema, and its DDL text: a DDL string (`a INT`, or STRUCT<…>/ARRAY<…>/MAP<…>), schema_of_json's
+    answer of a literal, or pondra's StructType, ArrayType or MapType. A column's values don't give a schema. A top-level MAP is
+    ("map", text), which the node reads (`spark_from_json`); a struct or an array is its kind."""
     if isinstance(schema, Column):
         text = getattr(schema, "_json_schema", None)
     elif isinstance(schema, str):
@@ -1299,13 +1300,15 @@ def _json_schema(schema, name):
         raise NotImplementedError(f"{name}(col, schema): the schema is a DDL string (\"a INT\"), a StructType or ArrayType, or "
                                   "schema_of_json of a literal; a column's values don't give a schema")
     t = text.strip()
-    if t.upper().startswith(("STRUCT<", "ARRAY<", "MAP<")) and t.endswith(">"):
+    if t.upper().startswith("MAP<") and t.endswith(">"):
+        return ("map", t), t
+    if t.upper().startswith(("STRUCT<", "ARRAY<")) and t.endswith(">"):
         kind = _json_type(t, name, text)
     else:
         kind = ("struct", _json_fields(t, name, text))
     if kind[0] == "struct" and not kind[1]:
         raise NotImplementedError(f"{name}(col, schema): the schema has no fields")
-    return kind
+    return kind, t
 
 
 def _json_object_gate(x):
@@ -1347,16 +1350,32 @@ def _json_top(kind, x):
             f"array_transform(range(0, json_length({x})), {i} -> {_json_value(kind[1], x, i)}) END)")
 
 
+def _json_options_sql(options, name):
+    """The options as the node's `map('k', 'v', …)`: a str or a bool (true and false as 'true' and 'false') for each key."""
+    parts = []
+    for k, v in options.items():
+        if not isinstance(k, str):
+            raise NotImplementedError(f"{name}(…, options): an option's name is a str, not {k!r}")
+        if isinstance(v, bool):
+            v = "true" if v else "false"
+        if not isinstance(v, str):
+            raise NotImplementedError(f"{name}(…, options): the option {k!r} is a str or a bool, not {v!r}")
+        parts.append(f"{_lit(k).sql}, {_lit(v).sql}")
+    return f"map({', '.join(parts)})"
+
+
 def from_json(col, schema, options=None):
-    """PySpark's from_json: a JSON text read as the schema, a DDL string (`"a INT, b STRUCT<c: STRING>"`), a StructType or
-    ArrayType of pondra's types, or schema_of_json's answer. Each field is read as its type: INT, BIGINT, DOUBLE, BOOLEAN, STRING
+    """PySpark's from_json: a JSON text read as the schema, a DDL string (`"a INT, b STRUCT<c: STRING>"`), a StructType, ArrayType
+    or MapType of pondra's types, or schema_of_json's answer. Each field is read as its type: INT, BIGINT, DOUBLE, BOOLEAN, STRING
     (a number, true or false as its text), a nested STRUCT or ARRAY. A field that is missing or doesn't read as its type is NULL,
-    and a text that isn't an object gives NULL fields. A NULL or blank text is NULL. Options and MAP are refused by name."""
-    if options:
-        raise NotImplementedError("from_json(col, schema, options): the options aren't here (allowUnquotedFieldNames and the rest); "
-                                  "write the JSON in spark.sql")
-    kind = _json_schema(schema, "from_json")
+    and a text that isn't an object gives NULL fields. A NULL or blank text is NULL. A MAP of STRING keys reads an object, an ARRAY
+    reads an array (a text of the other shape is NULL). Options (allowUnquotedFieldNames, dateFormat, …) go to the node; the
+    others are refused there by name."""
+    kind, ddl = _json_schema(schema, "from_json")
     x = _col(col)
+    if options or kind[0] == "map":  # (the node reads a MAP, and the options; its answers are Spark's)
+        args = f"{x.sql}, {_lit(ddl).sql}" + (f", {_json_options_sql(options, 'from_json')}" if options else "")
+        return Column(f"spark_from_json({args})", f"from_json({x._name})")
     return Column(_json_top(kind, x.sql), f"from_json({x._name})")
 
 
@@ -1937,12 +1956,14 @@ def json_object_keys(json):
 
 
 def to_json(col, options=None):
-    if options is not None:
-        raise NotImplementedError("to_json(col, options): the options aren't here; write the JSON in spark.sql")
+    """PySpark's to_json: a struct, an array or a map as JSON text. Options (dateFormat, timestampFormat, timeZone) go to the node,
+    which writes a DATE in dateFormat (`yyyy-MM-dd` where none is given)."""
     x = _col(col)
     if x._name.startswith("parse_json("):  # (the node keeps the JSON text as written, where PySpark's variant is written compact)
         raise NotImplementedError("to_json(parse_json(…)): JSON is text here, and is kept as it is written (its spaces too); "
                                   "write the text itself, or spark.sql")
+    if options:
+        return Column(f"spark_to_json({x.sql}, {_json_options_sql(options, 'to_json')})", f"to_json({x._name})")
     return Column(f"to_json({x.sql})", f"to_json({x._name})")
 
 
