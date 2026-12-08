@@ -2143,10 +2143,12 @@ def upkeep():
 
 def upkeep_reads():
     """`upkeep`'s second check: a keyed table of seven generations and an append table of forty small files, each read by
-    key, by a filter on another column and whole, 21 times once warm (three reads, then the hot columns settled); then
-    one round compacts the keyed table (its eighth generation) and merges the append table's files, and they are read
-    again: no median slower than before (by 10%, or 5 ms, as `compacting`). Tiering only when asked (`tier_secs` 0), so
-    nothing merges while they load or are timed. The checks, and what each read took."""
+    key, by a filter on another column and whole, 41 times once warm (as a table read often is: 2,000 lookups of random
+    keys, three of each other read, then the hot columns settled); then one round compacts the keyed table (its eighth
+    generation) and merges the append table's files, and they are read again: no median slower than before by 20%, or 1 ms
+    (the lookups' 0.5 ms took 2.1 after compaction until a lookup kept the rows around the one it read in a block too big
+    to keep whole: `serve::SLAB`). Tiering only when asked (`tier_secs` 0), so nothing merges while they load or are
+    timed. The checks, and what each read took."""
     N, timed = 100_000, {}
     lake = new_lake()
     node = Node(lake, A.port, tier_secs=0).start()
@@ -2168,12 +2170,12 @@ def upkeep_reads():
     }
 
     def measure(when):
-        for text in kinds.values():
-            [q(text()) for _ in range(3)]
+        for kind, text in kinds.items():
+            [q(text()) for _ in range(2000 if kind == "pk by key" else 3)]
         hot_settled(A.port)  # (warm: the files' columns in memory, as a table read often has them)
         for kind, text in kinds.items():
             ms = []
-            for _ in range(21):
+            for _ in range(41):
                 t = time.time()
                 q(text())
                 ms.append((time.time() - t) * 1000)
@@ -2192,7 +2194,7 @@ def upkeep_reads():
     said = f"files pk {before[0]:.0f} -> {after[0]:.0f}, pa {before[1]:.0f} -> {after[1]:.0f}; " + ", ".join(f"{k} {timed[(k, 'before')]:.1f}/{timed[(k, 'after')]:.1f}" for k in kinds)
     return {
         "one big compaction and the merges ran (fewer files), and the tables read right after them": after[0] < before[0] and after[1] < before[1] and want,
-        "no read is slower after them: by key, by another column and whole, each median within 10% (or 5 ms) of before": all(timed[(k, "after")] <= max(1.1 * timed[(k, "before")], timed[(k, "before")] + 5) for k in kinds),
+        "no read is slower after them: by key, by another column and whole, each median within 20% (or 1 ms) of before": all(timed[(k, "after")] <= max(1.2 * timed[(k, "before")], timed[(k, "before")] + 1) for k in kinds),
     }, said
 
 

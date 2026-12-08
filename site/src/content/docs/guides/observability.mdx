@@ -228,6 +228,7 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 | `pondra_hot_loading_files` | gauge | files whose columns are being decoded into memory, or wait to be |
 | `pondra_memory_limit_bytes` | gauge | query memory limit (spills beyond it) |
 | `pondra_memory_reserved_bytes` | gauge | query memory in use |
+| `pondra_merges_total` | counter | merges and compactions by how they met the lake's writes: run outside its lock and `swapped` in, or `let_go` because a file they read changed meanwhile (a purge's deletes, another merge) and done again by a later round; or run `under_lock`, writers waiting (a table with history to tidy or struct ids to check, a CHECKPOINT's). A `let_go` that keeps rising is a table whose upkeep never lands |
 | `pondra_object_requests_total` | counter | requests this node made of its bucket, past the SSD tier: writes (a multipart upload's start, parts and end each one), lists, deletes and reads, as a bucket bills and rate-limits them |
 | `pondra_queries_running` | gauge | SQL queries running here now, each on one of PONDRA_QUERIES' turns |
 | `pondra_queries_stopped_for_memory_total` | counter | queries stopped (answered 53200) because the node was nearly out of memory (PONDRA_MEMORY_MAX_GB); a first try stopped and run again frugally is not counted, one that can't be run again is |
