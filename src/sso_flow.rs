@@ -10,7 +10,7 @@
 //! started.
 use crate::app::App;
 use crate::sso::Claimed;
-use crate::tls::Peer;
+use crate::tls::{self, Peer};
 use anyhow::{bail, ensure, Context, Result};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, State};
@@ -22,18 +22,34 @@ use serde_json::{json as j, Value};
 use std::collections::HashMap;
 use std::time::Duration;
 
-/// The browser's and the command line's way in, which every node's port serves (`statement::Routes`).
+/// The browser's and the command line's way in, and where a client reads which providers sign in here (`GET /sso`, MCP's
+/// RFC 9728 metadata), which every node's port serves (`statement::Routes`).
 pub static SSO_FLOW: crate::registry::BuiltIn = crate::registry::BuiltIn {
     name: "sso sign-in",
     requires: &[],
     register: |r| r.section_mut::<crate::statement::Routes>().add("sso sign-in", |_| {
         use axum::routing::{get, post};
         axum::Router::new()
+            .route("/sso", get(providers)) // (a sign-in page's buttons)
+            .route("/.well-known/oauth-protected-resource", get(protected_resource)) // (what MCP's clients read to sign in)
             .route("/sso/{provider}/start", get(start)) // (the browser's way in: ADR-074 §5)
             .route("/sso/callback", get(callback))
             .route("/sso/token", post(redeem).layer(axum::extract::DefaultBodyLimit::max(64 << 10)))
     }),
 };
+
+/// `GET /sso`: each provider's name, label and issuer, for a sign-in page's buttons (`sso::listed`: nothing secret).
+async fn providers(State(app): State<App>) -> Json<Value> { Json(crate::sso::listed(&app.lake).await) }
+
+/// `GET /.well-known/oauth-protected-resource`: what MCP's clients read to sign in (RFC 9728): this
+/// node's MCP and the identity providers that sign its users in. 404 without one.
+async fn protected_resource(State(app): State<App>, headers: HeaderMap) -> Response {
+    let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or(app.members.me()).to_string();
+    match crate::sso::resource(&app.lake, &tls::url(&format!("{host}/mcp"))).await {
+        Some(v) => Json(v).into_response(),
+        None => (StatusCode::NOT_FOUND, "no identity provider signs users in here (CREATE IDENTITY PROVIDER)").into_response(),
+    }
+}
 
 /// The cookie a flow rides in, from its start to its callback.
 const COOKIE: &str = "pondra_sso";

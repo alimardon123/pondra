@@ -43,8 +43,6 @@ pub fn router(app: App) -> Router {
         .route("/secrets/{name}", get(secret))
         .route("/login", post(login).layer(axum::extract::DefaultBodyLimit::max(64 << 10))) // (asked before any sign-in: a small body)
         .route("/whoami", get(whoami))
-        .route("/sso", get(|State(app): State<App>| async move { Json(crate::sso::listed(&app.lake).await) }))
-        .route("/.well-known/oauth-protected-resource", get(protected_resource))
         .route("/plan", post(apply))
         .route("/apply", post(apply))
         .route("/test", post(apply))
@@ -359,25 +357,15 @@ fn queries(path: &str) -> bool {
 }
 
 /// A 401 for MCP says where its identity providers are (RFC 9728, as MCP's clients look for them):
-/// `WWW-Authenticate: Bearer resource_metadata="…/.well-known/oauth-protected-resource"`.
+/// `WWW-Authenticate: Bearer resource_metadata="…/.well-known/oauth-protected-resource"` (the SSO extension's route).
 async fn challenge(app: &App, path: &str, headers: &axum::http::HeaderMap, mut r: Response) -> Response {
-    if path.starts_with("/mcp") && crate::sso::all(&app.lake).await.is_ok_and(|p| !p.is_empty()) {
+    if path.starts_with("/mcp") && crate::signin::provided(&app.lake).await.unwrap_or(false) {
         let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or(app.members.me());
         if let Ok(v) = format!("Bearer resource_metadata=\"{}\"", crate::tls::url(&format!("{host}/.well-known/oauth-protected-resource"))).parse() {
             r.headers_mut().insert("www-authenticate", v);
         }
     }
     r
-}
-
-/// `GET /.well-known/oauth-protected-resource`: what MCP's clients read to sign in (RFC 9728): this
-/// node's MCP and the identity providers that sign its users in. 404 without one.
-async fn protected_resource(State(app): State<App>, headers: axum::http::HeaderMap) -> Response {
-    let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or(app.members.me()).to_string();
-    match crate::sso::resource(&app.lake, &crate::tls::url(&format!("{host}/mcp"))).await {
-        Some(v) => Json(v).into_response(),
-        None => (StatusCode::NOT_FOUND, "no identity provider signs users in here (CREATE IDENTITY PROVIDER)").into_response(),
-    }
 }
 
 /// `POST /login` `{"user", "password"}`: a session (`{"token": "ps_…", "until": ms}`) to send as
