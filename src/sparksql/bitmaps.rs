@@ -161,7 +161,7 @@ mod tests {
         assert_eq!(text_of(&ctx, empty).await.unwrap(), "0");
         let null = "SELECT substring(hex(bitmap_construct_agg(col)), 0, 6) AS s FROM VALUES (CAST(NULL AS BIGINT)), (2) AS tab(col)";
         assert_eq!(text_of(&ctx, null).await.unwrap(), "040000");
-        let null = "SELECT substring(hex(bitmap_or_agg(col)), 0, 6) AS s FROM VALUES (X '10'), (CAST(NULL AS BINARY)), (X '20') AS tab(col)";
+        let null = "SELECT substring(hex(bitmap_or_agg(col)), 0, 6) AS s FROM VALUES (X '10'), (NULL), (X '20') AS tab(col)";
         assert_eq!(text_of(&ctx, null).await.unwrap(), "300000");
     }
 

@@ -164,7 +164,8 @@ impl HigherOrderUDFImpl for Reduce {
             let i = || -> Result<ArrayRef> { Ok(Arc::clone(&at)) };
             let params: [&dyn Fn() -> Result<ArrayRef>; 3] = [&a, &x, &i];
             let answer = lambda.evaluate(&params, |captured| Ok(take_arrays(captured, &of_rows, None)?))?.into_array(going.len())?;
-            acc = cast(&answer, &acc_type)?;
+            // (Spark's accumulator keeps the start's type: an answer that won't go into it is refused, never a quiet NULL)
+            acc = if self.spark { crate::casts::into(&answer, &acc_type)? } else { cast(&answer, &acc_type)? };
             rows = going.iter().map(|&p| rows[p]).collect();
             next = going.iter().map(|&p| next[p] + 1).collect();
             firsts = going.iter().map(|&p| firsts[p]).collect();
@@ -199,7 +200,7 @@ mod tests {
             ("SELECT list_reduce(CAST([] AS BIGINT[]), (a, b) -> a + b, 5)", vec!["5"]),
             ("SELECT list_reduce([7], (a, b) -> a + b)", vec!["7"]),
             // (Spark's: the accumulator of the start's type, here a struct over DOUBLE items)
-            ("SELECT spark_fold([20.0, 4.0], (a, x) -> named_struct('c', a['c'] + 1, 's', a['s'] + x), named_struct('c', 0, 's', 0.0))['s']", vec!["24.0"]),
+            ("SELECT spark_fold([20.0, 4.0], (a, x) -> named_struct('c', a['c'] + 1, 's', a['s'] + x), named_struct('c', 0, 's', CAST(0 AS DOUBLE)))['s']", vec!["24.0"]),
             ("SELECT list_reduce([[1], [2, 3]], (a, b) -> array_concat(a, b))", vec!["[1, 2, 3]"]),
             (
                 "SELECT list_reduce(l, (a, b) -> a * k + b) FROM (VALUES ([1, 2, 3], 10), (NULL, 1), ([4], 2), ([5, 6], 2)) v(l, k)",
@@ -214,6 +215,8 @@ mod tests {
         for (sql, said) in [
             ("SELECT list_reduce(CAST([] AS BIGINT[]), (a, b) -> a + b)", "an empty list has no answer"),
             ("SELECT list_reduce([1, 2], (a, b) -> named_struct('x', a))", "can't hold"),
+            // (Spark's accumulator keeps the start's type: an answer past it is refused, not a quiet NULL)
+            ("SELECT spark_fold([CAST(40000 AS BIGINT)], (a, x) -> a + x, CAST(0 AS SMALLINT))", "smallint out of range"),
         ] {
             let err = match crate::engine::sql(&ctx, sql).await {
                 Err(e) => format!("{e:#}"),
