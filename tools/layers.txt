@@ -339,6 +339,7 @@ memory hosts
 memory_lake catalog
 node hosts
 page hosts
+peers hosts
 project hosts
 reset hosts
 service hosts

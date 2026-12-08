@@ -52,7 +52,9 @@ impl Default for Start {
 /// why: the process is the host program's. Elsewhere (a guest, a command of the command line's) the process ends here
 /// with status 1, as a supervisor expects of a stop and with no core: what it made goes first (an exit runs no destructor).
 fn stop(why: String, host: Option<&Host>) {
-    eprintln!("stopping: {why}");
+    // (to the process's stderr itself, not `eprintln!`: a test binary keeps the macro's lines for the test that printed
+    // them, and an exit below drops them unsaid. CI's unit tests then ended with status 1 and no reason, 12-07)
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("stopping: {why}\n").as_bytes());
     match host {
         Some(h) if !h.events.is_closed() => drop(h.events.send(Event::Failed(why))),
         _ if hosted() => {}
@@ -231,7 +233,7 @@ impl crate::lifecycle::Lifecycle for PageLife {
 /// answer in the design).
 fn restart_with(guest: bool, claims: &crate::node_state::Claims, why: &str, carried: &[(&str, String)], host: Option<&Host>, node: Option<&crate::node_state::NodeState>) -> ! {
     if guest && crate::write::tries() >= 5 {
-        eprintln!("gave up after 5 restarts: {why}"); // (a guest that is sent back five times is a statement that fails: it says why)
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("gave up after 5 restarts: {why}\n").as_bytes()); // (a guest that is sent back five times is a statement that fails: it says why, past a test's capture as `stop`)
         crate::memory::leave();
         std::process::exit(1);
     }
@@ -1130,7 +1132,7 @@ mod tests {
             let screens = |sql: &'static str, scope: crate::rights::Scope, n: usize| {
                 let app = &app;
                 async move {
-                    let all = futures::future::join_all((0..n).map(|_| crate::chosen::recorded(crate::live::answer(app, sql, &scope)))).await;
+                    let all = futures::future::join_all((0..n).map(|_| crate::chosen::recorded(crate::statement::shared_json(app, sql, &scope)))).await;
                     let ran = all.iter().filter(|(_, chosen)| !chosen.iter().any(|c| c.starts_with("remembered"))).count();
                     let rows: Vec<bytes::Bytes> = all.into_iter().map(|(a, _)| a.unwrap_or_else(|e| panic!("{sql}: {e:#}")).0).collect();
                     // (a text that moves with the clock answers each screen at its own moment)
@@ -2972,8 +2974,8 @@ mod tests {
 
     /// `ALTER MATERIALIZED VIEW m RENAME TO n` (`ddl::rename_view`): the view keeps its rows and goes on following under the new
     /// name. Its plain readers, comment, index and dependency records follow it, and no catalog key names the old name. An avg view
-    /// (its answers worked out as read) renames too, and an EMIT FINAL view keeps each group once across the rename. Refused while a
-    /// materialized view follows it (in a transaction too), and under a taken name.
+    /// (its answers worked out as read) renames too, and an EMIT FINAL view keeps each group once across the rename. A materialized view
+    /// that follows it is carried; refused under a taken name, and when one would stay on its name (`binding = 'name'`, a transaction).
     #[tokio::test]
     async fn a_materialized_view_is_renamed_and_goes_on_following() {
         crate::auth::as_node(async {
@@ -3028,20 +3030,154 @@ mod tests {
             }
             assert_eq!(run_sql(&app, &node, "SELECT u FROM per2 ORDER BY u").await.unwrap(), "a\na\nb\nc", "each group once");
 
-            // (refused while a materialized view follows n, in a transaction too, and under a taken name)
+            // (a materialized view that follows n is carried by its rename: m2 reads x, and an insert shows through both. Refused while
+            // it would stay on n, by a 'name' binding, in a transaction too, and under a taken name)
             run_sql(&app, &node, "CREATE MATERIALIZED VIEW m2 AS SELECT v, sum(n) AS s FROM n GROUP BY v").await.unwrap();
-            let e = run_sql(&app, &node, "ALTER MATERIALIZED VIEW n RENAME TO x").await.expect_err("m2 follows n");
-            assert!(format!("{e:#}").contains("m2"), "{e:#}");
-            let e = run_sql(&app, &node, "ALTER MATERIALIZED VIEW n RENAME TO x WITH (binding = 'name')").await.expect_err("m2 follows n by name");
+            let e = run_sql(&app, &node, "ALTER MATERIALIZED VIEW n RENAME TO x WITH (binding = 'name')").await.expect_err("m2 would stay on n");
+            assert_eq!(crate::codes::of(&e), "2BP01");
             assert!(format!("{e:#}").contains("m2"), "{e:#}");
             let e = run_sql(&app, &node, "BEGIN; ALTER MATERIALIZED VIEW n RENAME TO x; COMMIT").await.expect_err("m2 follows n, in a transaction");
             assert!(format!("{e:#}").contains("m2"), "{e:#}");
             let _ = run_sql(&app, &node, "ROLLBACK").await;
             let e = run_sql(&app, &node, "ALTER MATERIALIZED VIEW n RENAME TO pv").await.expect_err("pv is taken");
             assert!(format!("{e:#}").contains("pv"), "{e:#}");
-            run_sql(&app, &node, "DROP MATERIALIZED VIEW m2").await.unwrap();
             run_sql(&app, &node, "ALTER MATERIALIZED VIEW n RENAME TO x").await.unwrap();
-            assert_eq!(run_sql(&app, &node, "SELECT v, n FROM x ORDER BY v").await.unwrap(), "a 2\nb 2\nc 1", "x has n's rows once m2 is gone");
+            assert_eq!(run_sql(&app, &node, "SELECT v, n FROM x ORDER BY v").await.unwrap(), "a 2\nb 2\nc 1", "x has n's rows");
+            assert_eq!(run_sql(&app, &node, "SELECT v, s FROM m2 ORDER BY v").await.unwrap(), "a 2\nb 2\nc 1", "m2 reads x");
+            run_sql(&app, &node, "INSERT INTO t VALUES ('a')").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT v, n FROM x ORDER BY v").await.unwrap(), "a 3\nb 2\nc 1", "an insert shows in x");
+            assert_eq!(run_sql(&app, &node, "SELECT v, s FROM m2 ORDER BY v").await.unwrap(), "a 3\nb 2\nc 1", "and through m2");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// Runs `views::join_all` until `sql` answers `want`: a stream join's pairs come when its leader joins them, and the test app
+    /// starts no loop of its own.
+    async fn join_until(app: &crate::app::App, node: &crate::auth::Principal, sql: &str, want: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            crate::views::join_all(&app.lake, app.log.as_ref().unwrap()).await.unwrap();
+            let got = run_sql(app, node, sql).await.unwrap();
+            if got == want {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "{sql}: {got:?}, not {want:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// No `v/` value names `old` any more: each materialized view's sources, joins and query (`rerun::follows`, `text::mentions`).
+    async fn views_name_no(app: &crate::app::App, old: &str) {
+        for (key, v) in app.lake.cat.scan::<crate::views::View>("v/", "v0").await.unwrap() {
+            assert!(!crate::rerun::follows(&v).iter().any(|t| t == old) && !crate::text::mentions(&v.sql, old), "{key} names {old}");
+        }
+    }
+
+    /// `ALTER TABLE t RENAME TO u` carries the materialized views that follow t (`ddl::rename`, `ddl::carried_readers`): each keeps its
+    /// rows and goes on following under the new name. A group-by view, a row-by-row view, a view that joins a second table, and a
+    /// stream join made before its rows are carried. Refused, naming them: a streaming task that follows t, a view that would stay
+    /// on the name (`binding = 'name'`, the database's default, a rename in a transaction), and one kept by key with changes it
+    /// hasn't run (REFRESH it first). A swap is still refused.
+    #[tokio::test]
+    async fn a_table_rename_carries_its_materialized_views() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let lake = app.lake.clone();
+            let here = crate::ddl::lake_name(&app.lake);
+            for sql in [
+                "CREATE TABLE src_t (v VARCHAR)", "INSERT INTO src_t VALUES ('a'), ('a'), ('b')",
+                "CREATE MATERIALIZED VIEW src_g AS SELECT v, count(*) AS n FROM src_t GROUP BY v",
+                "CREATE MATERIALIZED VIEW src_r AS SELECT v FROM src_t",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            // (a group-by view and a row-by-row one keep their rows, and an insert into the new name shows in both)
+            run_sql(&app, &node, "ALTER TABLE src_t RENAME TO src_u").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT v, n FROM src_g ORDER BY v").await.unwrap(), "a 2\nb 1", "src_g keeps its rows");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM src_r").await.unwrap(), "3", "src_r keeps its rows");
+            run_sql(&app, &node, "INSERT INTO src_u VALUES ('b')").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT v, n FROM src_g ORDER BY v").await.unwrap(), "a 2\nb 2", "an insert into src_u shows in src_g");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM src_r").await.unwrap(), "4", "and in src_r");
+            assert!(run_sql(&app, &node, "SELECT * FROM src_t").await.is_err(), "src_t is gone");
+            assert_eq!(run_sql(&app, &node, "SELECT name FROM pondra.depends WHERE reader = 'src_g'").await.unwrap(), "src_u", "pondra.depends names src_u");
+            views_name_no(&app, "src_t").await;
+
+            // (a group-by view that joins a second table: the joined table renames too, and a write to it still reworks the groups)
+            for sql in [
+                "CREATE TABLE src_c (id VARCHAR, city VARCHAR)", "INSERT INTO src_c VALUES ('c1', 'x'), ('c2', 'y')",
+                "CREATE TABLE src_o (cust VARCHAR, amt BIGINT)", "INSERT INTO src_o VALUES ('c1', 5), ('c2', 7)",
+                "CREATE MATERIALIZED VIEW src_j AS SELECT c.city, sum(o.amt) AS s FROM src_o o JOIN src_c c ON o.cust = c.id GROUP BY c.city",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            run_sql(&app, &node, "ALTER TABLE src_c RENAME TO src_d").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT city, s FROM src_j ORDER BY city").await.unwrap(), "x 5\ny 7", "src_j keeps its groups");
+            run_sql(&app, &node, "INSERT INTO src_o VALUES ('c3', 1)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO src_d VALUES ('c3', 'z')").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT city, s FROM src_j ORDER BY city").await.unwrap(), "x 5\ny 7\nz 1", "a write to src_d reworks the groups");
+            views_name_no(&app, "src_c").await;
+
+            // (a stream join made before its rows: one side renames, more rows come, and each pair comes once)
+            for sql in [
+                "CREATE TABLE src_ls (k VARCHAR, ts TIMESTAMP)", "CREATE TABLE src_rs (k VARCHAR, ts TIMESTAMP)",
+                "CREATE MATERIALIZED VIEW src_sj WITH (join = 'streams', time = 'ts', within_secs = 600) AS SELECT l.k, r.k AS rk FROM src_ls l JOIN src_rs r ON l.k = r.k AND r.ts BETWEEN l.ts AND l.ts + INTERVAL '10 minutes'",
+                "INSERT INTO src_ls VALUES ('a', '2026-01-01 10:00:00'), ('b', '2026-01-01 10:00:00')", "INSERT INTO src_rs VALUES ('a', '2026-01-01 10:01:00')",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            join_until(&app, &node, "SELECT count(*) AS n FROM src_sj", "1").await;
+            run_sql(&app, &node, "ALTER TABLE src_ls RENAME TO src_lt").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO src_lt VALUES ('c', '2026-01-01 10:02:00')").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO src_rs VALUES ('c', '2026-01-01 10:02:30'), ('b', '2026-01-01 10:01:00')").await.unwrap();
+            join_until(&app, &node, "SELECT k, rk FROM src_sj ORDER BY k", "a a\nb b\nc c").await;
+
+            // (refused, naming the followers: a view that would stay on the name, by its 'name' binding, by the database's default,
+            // and in a transaction; a streaming task; a view kept by key with changes it hasn't run)
+            for sql in ["CREATE TABLE src_w (v VARCHAR)", "CREATE MATERIALIZED VIEW src_wm AS SELECT v FROM src_w"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let e = run_sql(&app, &node, "ALTER TABLE src_w RENAME TO src_w2 WITH (binding = 'name')").await.expect_err("src_wm would stay on src_w");
+            assert_eq!(crate::codes::of(&e), "2BP01");
+            assert!(format!("{e:#}").contains("src_wm"), "{e:#}");
+            run_sql(&app, &node, &format!("ALTER DATABASE {here} SET (binding = 'name')")).await.unwrap();
+            for sql in ["CREATE TABLE src_dt (v VARCHAR)", "CREATE MATERIALIZED VIEW src_dm AS SELECT v FROM src_dt"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let e = run_sql(&app, &node, "ALTER TABLE src_dt RENAME TO src_dt2").await.expect_err("the database keeps src_dm on the name");
+            assert!(format!("{e:#}").contains("src_dm"), "{e:#}");
+            run_sql(&app, &node, &format!("ALTER DATABASE {here} RESET (binding)")).await.unwrap();
+            run_sql(&app, &node, "ALTER TABLE src_dt RENAME TO src_dt2").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE src_bt (v VARCHAR)").await.unwrap();
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW src_bm AS SELECT v FROM src_bt").await.unwrap();
+            let e = run_sql(&app, &node, "BEGIN; ALTER TABLE src_bt RENAME TO src_bt2; COMMIT").await.expect_err("src_bm would stay on src_bt");
+            assert!(format!("{e:#}").contains("src_bm"), "{e:#}");
+            let _ = run_sql(&app, &node, "ROLLBACK").await;
+            run_sql(&app, &node, "BEGIN; ALTER TABLE src_bt RENAME TO src_bt2 WITH (binding = 'object'); COMMIT").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO src_bt2 VALUES ('q')").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT v FROM src_bm").await.unwrap(), "q", "src_bm follows the rename in a transaction with 'object'");
+            run_sql(&app, &node, "CREATE TABLE src_sa (v VARCHAR)").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE src_sb (v VARCHAR)").await.unwrap();
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW src_sm AS SELECT v FROM src_sa").await.unwrap();
+            assert!(run_sql(&app, &node, "ALTER TABLE src_sa SWAP WITH src_sb").await.is_err(), "a swap is still refused");
+            run_sql(&app, &node, "CREATE TABLE src_tk (v VARCHAR)").await.unwrap();
+            crate::tasks::create(&lake, "feed_tk", &serde_json::from_value(serde_json::json!({"source": "src_tk", "target": "src_tk_out", "sql": "SELECT * FROM src_tk"})).unwrap(), &node.scope).await.unwrap();
+            let e = run_sql(&app, &node, "ALTER TABLE src_tk RENAME TO src_tk2").await.expect_err("a streaming task follows src_tk");
+            assert!(format!("{e:#}").contains("task feed_tk"), "{e:#}");
+            for sql in [
+                "CREATE TABLE src_rk (v VARCHAR)", "INSERT INTO src_rk VALUES ('a')",
+                "CREATE MATERIALIZED VIEW src_rkm WITH (refresh = 'by key') AS SELECT v, count(*) AS n FROM src_rk GROUP BY v",
+                "INSERT INTO src_rk VALUES ('a')",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let e = run_sql(&app, &node, "ALTER TABLE src_rk RENAME TO src_rk2").await.expect_err("src_rkm has changes it hasn't run");
+            assert_eq!(crate::codes::of(&e), "55006");
+            run_sql(&app, &node, "REFRESH MATERIALIZED VIEW src_rkm").await.unwrap();
+            run_sql(&app, &node, "ALTER TABLE src_rk RENAME TO src_rk2").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT v, n FROM src_rkm ORDER BY v").await.unwrap(), "a 2", "src_rkm is refreshed and follows src_rk2");
+            views_name_no(&app, "src_rk").await;
             marks.abort();
         })
         .await
@@ -4044,6 +4180,20 @@ mod tests {
             run(&["CREATE TABLE u (id BIGINT)", "DROP TABLE u", "CREATE TABLE u (id BIGINT)", "INSERT INTO u VALUES (8)", "ALTER TABLE u RENAME TO w",
                 "UNDROP TABLE u", "INSERT INTO u VALUES (9)"]).await;
             assert_eq!(log("u").await, (vec![9], vec![9]), "the undropped table's feed and tail from 0: none of w's rows, logged as u's");
+            // a swap: a and b trade names, each under the other's old name after its rows are in files
+            run(&["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)", "INSERT INTO a VALUES (10)", "INSERT INTO b VALUES (11)",
+                "ALTER TABLE a SWAP WITH b", "INSERT INTO a VALUES (12)", "INSERT INTO b VALUES (13)"]).await;
+            assert_eq!(log("a").await, (vec![12], vec![12]), "none of the old a's rows");
+            assert_eq!(log("b").await, (vec![13], vec![13]), "none of the old b's rows");
+            let b = app.query("SELECT id FROM a ORDER BY id", Some("0"), &node.scope).await.unwrap();
+            assert_eq!(ids(b), [11, 12], "a reads b's rows");
+            // EMIT FINAL: the view's table, made in the same log, begins at its own mark
+            const PER1: &str = "CREATE MATERIALIZED VIEW per1 AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, u, count(*) AS n FROM clicks GROUP BY 1, 2 EMIT FINAL";
+            run(&["CREATE TABLE clicks (u VARCHAR, ts TIMESTAMP)", PER1, "DROP MATERIALIZED VIEW per1"]).await;
+            let end = app.lake.visible();
+            run(&[PER1]).await;
+            let begins = app.lake.cat.meta(&crate::store::table_key("per1")).await.unwrap().unwrap().begins();
+            assert!(end > 0 && begins >= end, "remade per1 begins at {begins}, before {end}");
         })
         .await
     }

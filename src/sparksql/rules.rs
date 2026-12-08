@@ -29,6 +29,19 @@ pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
     // (`timestamp_seconds` with a fraction: its microseconds, a DECIMAL's exact)
     ("spark_timestamp_seconds", &[(1, "to_timestamp_micros(CAST(($_1) * 1000000 AS BIGINT))")]),
     ("spark_array_prepend", &[(2, "(CASE WHEN $_1 IS NULL THEN NULL ELSE array_prepend($_2, $_1) END)")]), // (Spark's order: the array, then the element)
+    // (a NULL array stays NULL; the element is appended to the others)
+    ("spark_array_append", &[(2, "(CASE WHEN $_1 IS NULL THEN NULL ELSE array_append($_1, $_2) END)")]),
+    // (the 1-based place of the element as a BIGINT, 0 where it isn't; NULL where the array or the element is)
+    ("spark_array_position", &[(2, "(CASE WHEN $_1 IS NULL OR $_2 IS NULL THEN NULL ELSE CAST(coalesce(array_position($_1, $_2), 0) AS BIGINT) END)")]),
+    // (every element equal to the one given goes, NULLs kept: DataFusion's array_remove drops the first only)
+    ("spark_array_remove", &[(2, "(CASE WHEN $_1 IS NULL THEN NULL ELSE array_remove_all($_1, $_2) END)")]),
+    // (the keys of a JSON object, in order; NULL where the text is no object)
+    ("spark_json_object_keys", &[(1, "(CASE WHEN json_valid($_1) THEN json_keys($_1) END)")]),
+    // (Spark's seconds since 1970 as text in its pattern, the default one; the wall-clock time in UTC, as a call with no zone reads it)
+    ("spark_from_unixtime", &[
+        (1, "date_format(to_timestamp_seconds(CAST($_1 AS BIGINT)), 'yyyy-MM-dd HH:mm:ss')"),
+        (2, "date_format(to_timestamp_seconds(CAST($_1 AS BIGINT)), $_2)"),
+    ]),
     // (`make_ym_interval`: make_interval's months, its years then months; `try_make_interval` is make_interval with the parts left out 0)
     ("spark_make_ym_interval", &[(1, "make_interval($_1, 0, 0, 0, 0, 0, 0)"), (2, "make_interval($_1, $_2, 0, 0, 0, 0, 0)")]),
     ("spark_try_make_interval", &[
@@ -390,6 +403,20 @@ mod tests {
         fits("SELECT spark_try_make_interval(100, null, 3) FROM t", "make_interval(100, NULL, 3, 0, 0, 0, 0)");
         fits("SELECT spark_split('oneAtwoBthreeC', '[ABC]', 2) FROM t", "ELSE array_append(array_slice(");
         fits("SELECT spark_split('oneAtwoBthreeC', '[ABC]', -1) FROM t", "WHEN (-1) <= 0 OR ");
+    }
+
+    /// Spark's answers for a NULL array, an absent element, every equal element, a JSON object's keys and the zone-less
+    /// `from_unixtime` (each rule's SQL, and a look-alike whose answer stays: a 2-argument array_position that finds it).
+    #[test]
+    fn spark_s_array_json_and_time_answers_are_written_out() {
+        let fits = |sql: &str, part: &str| assert!(w(sql).contains(part), "{sql}: {}", w(sql));
+        fits("SELECT spark_array_append(a, 2) FROM t", "CASE WHEN a IS NULL THEN NULL ELSE array_append(a, 2) END");
+        fits("SELECT spark_array_position(make_array(312, 773, 708, 708), 414) FROM t", "CAST(coalesce(array_position(make_array(312, 773, 708, 708), 414), 0) AS BIGINT)");
+        fits("SELECT spark_array_position(a, 2) FROM t", "array_position(a, 2)");
+        fits("SELECT spark_array_remove(a, 3) FROM t", "array_remove_all(a, 3)");
+        fits("SELECT spark_json_object_keys('{}') FROM t", "CASE WHEN json_valid('{}') THEN json_keys('{}') END");
+        fits("SELECT spark_from_unixtime(0) FROM t", "date_format(to_timestamp_seconds(CAST(0 AS BIGINT)), 'yyyy-MM-dd HH:mm:ss')");
+        fits("SELECT spark_from_unixtime(0, 'yyyy') FROM t", "date_format(to_timestamp_seconds(CAST(0 AS BIGINT)), 'yyyy')");
     }
 
     #[test]

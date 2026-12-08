@@ -839,7 +839,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     let ctx = crate::query::session_for(lake, sql, "", None, scope).await?; // (the table's columns are the types the query runs with)
     let (mut columns, sql_types) = table_columns(lake, sql, &ctx, plan, scope).await?;
     columns.extend(versions.iter().flat_map(|v| v.columns())); // (a version's times, M10b)
-    let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.tiered = lake.visible(); entry };
+    let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry };
     let top = Some(fitting_top(plan, full.is_some(), &keys, &joins).is_some());
     let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins, newest, versions, top };
     let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None, looks_up: vec![], defined };
@@ -1358,6 +1358,20 @@ pub(crate) async fn whole(lake: &Lake, tables: &[String], d: u64) -> Result<bool
         }
     }
     Ok(true)
+}
+
+/// Is a view kept by key behind its changes at `at` (the log's end a RENAME takes): its last run (`done`, its producer's mark)
+/// is below `at` and a table it follows changed since? Its rename waits for a REFRESH then (`ddl::carried_readers`). The next
+/// piece runs every key first, instead.
+pub(crate) async fn behind(lake: &Lake, entry: &str, v: &View, at: u64) -> Result<bool> {
+    if v.rerun.is_none() {
+        return Ok(false);
+    }
+    let done: Option<u64> = lake.cat.get(&producer_key(&producer(entry))).await?;
+    if done.is_some_and(|d| d >= at) {
+        return Ok(false);
+    }
+    moved_since(lake, done.unwrap_or(0), at, &follows(v)).await
 }
 
 /// What a run as of `now` has to work out, from its last run's `done`: None when nothing (no run, no

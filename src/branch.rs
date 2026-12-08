@@ -1116,7 +1116,7 @@ pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
     let loads: Vec<String> = metas.iter().map(|(t, m)| format!("ld/{}/", m.folder(t))).collect();
     let (mut puts, mut gone, now_ms) = (vec![], vec![], crate::log::now_ms());
     for (t, mut meta) in metas {
-        meta.tiered = mark;
+        meta.takes_name(mark);
         if let Some(old) = lake.cat.get::<TableMeta>(&table_key(&t)).await? {
             gone.extend(crate::rules::whole::gone(&old.expect, &meta.expect)); // (the totals of its own rules the base hasn't)
             // (its own files go after the retention period; its bases' are theirs)
