@@ -33,7 +33,7 @@ from .frame import all, count, first, last, len, max, mean, median, min, n_uniqu
 
 __version__ = "0.34.0"
 # all, len, max, min, open and sum stay out of __all__: a star import would shadow Python's own (pondra.sum and pondra.open still work).
-__all__ = ["connect", "current", "sql", "table", "read_parquet", "read_csv", "read_json", "read_delta", "read_iceberg", "call", "run", "secret", "parameters", "fn", "Pondra", "PondraError", "Result", "Run", "Frame", "Expr", "GroupBy", "col", "lit", "measure", "when",
+__all__ = ["connect", "current", "sql", "table", "read_parquet", "read_csv", "read_json", "read_delta", "read_iceberg", "call", "run", "plan", "apply", "secret", "parameters", "fn", "Pondra", "PondraError", "Result", "Run", "Frame", "Expr", "GroupBy", "col", "lit", "measure", "when",
            "sql_expr", "coalesce", "concat", "concat_str",
            "count", "first", "last", "mean", "median", "n_unique"]
 
@@ -88,6 +88,16 @@ def run(file, **params):
     """A file run on the current connection (`Pondra.run`): in a file the lake runs, another of
     its files, with these parameters."""
     return current().run(file, **params)
+
+
+def plan(folder, **options):
+    """A project folder's plan, on the current connection (`Pondra.plan`)."""
+    return current().plan(folder, **options)
+
+
+def apply(folder, **options):
+    """A project folder applied, on the current connection (`Pondra.apply`)."""
+    return current().apply(folder, **options)
 
 
 def secret(name):
