@@ -52,10 +52,11 @@ fn schema() -> Arc<Schema> {
 /// `pondra.lineage` as `scope` may read it: the catalog's edges, the measures', and the history's (`history`, the table
 /// `pondra.history` is for this scope, when the lake has one).
 pub(crate) async fn table(lake: &Lake, ctx: &datafusion::prelude::SessionContext, history: Option<Arc<dyn TableProvider>>, scope: &Scope) -> Result<Arc<dyn TableProvider>> {
-    let mut rows = catalog_edges(lake, scope).await?;
-    rows.extend(measure_edges(lake, scope).await?);
+    // (each part boxed: their futures hold DataFusion's plans and the catalog's walks, too big to nest in a query's)
+    let mut rows = Box::pin(catalog_edges(lake, scope)).await?;
+    rows.extend(Box::pin(measure_edges(lake, scope)).await?);
     if let Some(history) = history {
-        rows.extend(history_edges(lake, ctx, history, scope).await?);
+        rows.extend(Box::pin(history_edges(lake, ctx, history, scope)).await?);
     }
     let text = |f: &dyn Fn(&Edge) -> Option<&str>| Arc::new(rows.iter().map(f).collect::<StringArray>()) as ArrayRef;
     let int = |f: &dyn Fn(&Edge) -> Option<i64>| Arc::new(rows.iter().map(f).collect::<Int64Array>()) as ArrayRef;
@@ -137,8 +138,9 @@ async fn measure_edges(lake: &Lake, scope: &Scope) -> Result<Vec<Edge>> {
 }
 
 /// The history's edges: each statement that ended well, read an object and wrote a table, an edge per object read and table
-/// written and user (a table a statement both reads and writes, an UPDATE's, is no edge), with the last time, how many
-/// statements and the version the last one read at. Both ends as `scope` sees them (`ddl::seen_by`).
+/// written and user (a table a statement both reads and writes, an UPDATE's, is no edge; nor is a name this lake has no object
+/// of: a table function's, a dropped table's), with the last time, how many statements and the version the last one read at.
+/// Both ends as `scope` sees them (`ddl::seen_by`).
 async fn history_edges(lake: &Lake, ctx: &datafusion::prelude::SessionContext, history: Arc<dyn TableProvider>, scope: &Scope) -> Result<Vec<Edge>> {
     use datafusion::functions_aggregate::expr_fn::{count, max};
     use datafusion::prelude::{col, lit};
@@ -153,16 +155,20 @@ async fn history_edges(lake: &Lake, ctx: &datafusion::prelude::SessionContext, h
     let mut out = vec![];
     let mut kinds = std::collections::HashMap::new(); // (a name in many edges: looked up once)
     for b in df.collect().await? {
-        let text = |n: &str| b.column_by_name(n).expect("its columns").as_string::<i32>().clone();
-        let (reads, writes, user) = (text("reads"), text("writes"), text("user"));
-        let at = b.column_by_name("at").expect("at").as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>().clone();
-        let int = |n: &str| b.column_by_name(n).expect("its columns").as_primitive::<datafusion::arrow::datatypes::Int64Type>().clone();
-        let (statements, version) = (int("statements"), int("version"));
+        // (each column as the types below, whatever the plan made of it: a Utf8View after an unnest)
+        let column = |n: &str, t: &DataType| -> Result<ArrayRef> { Ok(datafusion::arrow::compute::cast(b.column_by_name(n).ok_or_else(|| anyhow::anyhow!("no column {n}"))?, t)?) };
+        let text = |n: &str| -> Result<StringArray> { Ok(column(n, &DataType::Utf8)?.as_string::<i32>().clone()) };
+        let int = |n: &str| -> Result<Int64Array> { Ok(column(n, &DataType::Int64)?.as_primitive::<datafusion::arrow::datatypes::Int64Type>().clone()) };
+        let (reads, writes, user) = (text("reads")?, text("writes")?, text("user")?);
+        let at = column("at", &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())))?.as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>().clone();
+        let (statements, version) = (int("statements")?, int("version")?);
         for i in 0..b.num_rows() {
             let (read, written) = (reads.value(i).to_string(), writes.value(i).to_string());
             let source_kind = kind_of(lake, &mut kinds, &read).await?;
             let target_kind = kind_of(lake, &mut kinds, &written).await?;
-            if !crate::ddl::seen_by(lake, scope, &read, source_kind) || !crate::ddl::seen_by(lake, scope, &written, target_kind) {
+            // (a name this lake has no object of, a table function's (`range`) or a dropped table's, is no end; another lake's is)
+            let known = |name: &str, kind: Option<&str>| kind.is_some() || crate::ddl::local(lake, name).is_none();
+            if !known(&read, source_kind) || !known(&written, target_kind) || !crate::ddl::seen_by(lake, scope, &read, source_kind) || !crate::ddl::seen_by(lake, scope, &written, target_kind) {
                 continue;
             }
             out.push(Edge {

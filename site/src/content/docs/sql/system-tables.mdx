@@ -1,6 +1,6 @@
 ---
 title: System columns and tables
-description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.depends, pondra.lineage, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
+description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.depends, pondra.lineage, pondra.usage, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -331,7 +331,8 @@ where it goes (`target`), with no store of its own:
 
 A row is shown where you may see both of its ends, as `pondra.depends` shows them. Statements are those
 `pondra.history` shows you: your own, or everyone's to a superuser, for as long as the history keeps them
-(`PONDRA_HISTORY_DAYS`, 7). A statement that read and wrote the same table, an `UPDATE`, is no edge.
+(`PONDRA_HISTORY_DAYS`, 7). A statement that read and wrote the same table, an `UPDATE`, is no edge, nor is a
+name that is no object here: a table function such as `range`, or a table dropped since.
 
 Where a number in a dashboard comes from, back to the tables:
 
@@ -342,6 +343,26 @@ WITH RECURSIVE up(name) AS (
   SELECT l.source FROM pondra.lineage l JOIN up ON l.target = up.name WHERE l.how <> 'measure'
 )
 SELECT name FROM up;
+```
+
+## How much each object is used
+
+`pondra.usage` has a row per table and view you may read, counted from the statements in `pondra.history`:
+which are read most, by whom, and which nobody uses (a row of zeros).
+
+| Column | Meaning |
+|---|---|
+| `name`, `kind` | the table or view, as `pondra.tables` lists it (`t`, `s.t`; another lake's `lake.s.t`), and its kind |
+| `reads`, `readers` | how many queries and writes read it (not DDL: a `CREATE VIEW` that names it is no use), and how many users ran them |
+| `last_read` | when the last of them ran, or null |
+| `top_readers` | the users who read it most, with their statements: `ann (412), etl (31)` (five at most) |
+| `writes`, `last_write` | how many statements wrote rows into it (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE TABLE … AS`), and when the last ran |
+
+The counts are of the statements `pondra.history` shows you: everyone's to a superuser, your own to anyone
+else, over the history kept (`PONDRA_HISTORY_DAYS`, 7). A statement that failed counts for nothing.
+
+```sql
+SELECT name, kind FROM pondra.usage WHERE reads = 0 AND writes = 0 ORDER BY name;  -- what nobody used this week
 ```
 
 ## Parts and finding things

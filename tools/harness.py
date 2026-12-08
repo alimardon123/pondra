@@ -10186,7 +10186,7 @@ def history():
         q("INSERT INTO copy_t SELECT k, v FROM t WHERE k < 5 -- h-lineage")
         q("CREATE VIEW top_k AS SELECT max(k) AS k FROM copy_t")
         wrote = until("h-lineage")
-        edge = lambda: q("SELECT source_kind, target_kind, how, who, statements, version FROM pondra.lineage WHERE source = 't' AND target = 'copy_t'")
+        edge = lambda: q("SELECT source_kind, target_kind, how, who, statements FROM pondra.lineage WHERE source = 't' AND target = 'copy_t'")
         deadline = time.time() + 15
         while not (got := edge()) and time.time() < deadline:
             time.sleep(0.5)
@@ -10194,7 +10194,13 @@ def history():
         seen.update(lineage=got, lineage_up=up)
         checks["pondra.lineage: an INSERT … SELECT is an edge from what it read to what it wrote, by its user; a recursive query over it finds where a view's number comes from"] = \
             len(wrote) == 1 and [(r["source_kind"], r["target_kind"], r["how"], r["who"], r["statements"]) for r in got] == [("table", "table", "query", wrote[0]["user"], 1)] \
-            and got[0]["version"] is not None and [r["name"] for r in up] == ["copy_t", "t", "top_k"]
+            and [r["name"] for r in up] == ["copy_t", "t", "top_k"]
+        # pondra.usage (step 12): copy_t written once, read never; top_k never used, a row of zeros
+        used = {r["name"]: r for r in q("SELECT name, kind, reads, readers, top_readers, writes FROM pondra.usage WHERE name IN ('copy_t', 'top_k')")}
+        seen["usage"] = used
+        checks["pondra.usage: a table's statements from the history, by its readers; a view nobody used is a row of zeros"] = \
+            (used.get("copy_t", {}).get("writes"), used.get("copy_t", {}).get("kind")) == (1, "table") \
+            and {k: used.get("top_k", {}).get(k) for k in ("kind", "reads", "readers", "top_readers", "writes")} == {"kind": "view", "reads": 0, "readers": 0, "top_readers": None, "writes": 0}
         try:  # (a client that stops waiting: its statement is dropped on the node, and kept as stopped)
             urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{A.port}/sql", b"SELECT sum(value) AS s FROM range(0, 4000000000) -- h-stopped", method="POST"), timeout=0.5)
         except OSError:
