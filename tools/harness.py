@@ -4346,7 +4346,7 @@ def refreshed():
             moved == [[{"n": 0}], [{"n": 0}], [{"n": 3}], [{"n": 3}]]
             and moves == {"after_load": "AFTER load_more", "at_minute": "SCHEDULE 'cron * * * * * UTC'", "hourly": "SCHEDULE '1 hour'", "clock": "SCHEDULE '1 second'"}
             and "AFTER load_more AS" in shown_moves[0] and "SCHEDULE 'cron * * * * * UTC' AS" in shown_moves[1] and "SCHEDULE '1 second' AS" in shown_moves[2]
-            and "load_more is waited for by task after_load" in kept_task,
+            and "load_more is waited for by materialized view after_load" in kept_task,
         "SUSPEND holds a view still, REFRESH still runs it, RESUME lets it move; pondra.flows says suspended; one kept in each commit refused (501), no such view 404, an unknown word 400":
             held_rows == [[{"n": 3}], [{"suspended": True}], [{"n": 4}], [{"n": 4}], [{"n": 5}], [{"suspended": False}], [501, 404, 400]],
         "refused by name: a schedule on a view kept in each commit, AFTER no task, SCHEDULE and AFTER both, a schedule that isn't one, AFTER two tasks on two schedules (as CREATE TASK says it)":
@@ -4376,6 +4376,7 @@ def refreshed():
         print(json.dumps({"made": made, "inserted": inserted, "changed": changed, "before": before, "after": after, "first": first, "listed": listed,
                           "shown": shown, "refused": refused, "asked_now": asked_now, "moved": moved, "moves": moves, "shown_moves": shown_moves,
                           "kept_task": kept_task, "moves_refused": moves_refused, "held": held_rows, "burst_s": burst, "first_runs": first_runs}, indent=1, default=str)[-12000:])
+        sys.exit(1)  # (`all` counts a section that ends so as failed: without it, a false check here passed CI)
     return "views run whole again: ORDER BY/LIMIT, windows, DISTINCT, subqueries, joins, now(): == ad hoc, changes, restart, three nodes"
 
 
