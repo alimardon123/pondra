@@ -165,9 +165,6 @@ service -> unsafe  2
 set -> extension  2
 shares -> crypto  1
 shares -> delta  1
-sharing -> audit
-sharing -> ext
-sharing -> read_delta  3
 sharing -> tls  2
 sharing_client -> read_delta  1
 spawns -> wasm32  8

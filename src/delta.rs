@@ -33,7 +33,8 @@ const HISTORY: u64 = 100; // versions of the log kept (the files older ones name
 /// 14e-3c; `x/{table}` before): the version of ours whose files it published (`stamps::newest`), the Delta table id and
 /// the table it stands for (`made`: one made in place of it, CREATE OR REPLACE, goes on in the same log under an id of its
 /// own, as Delta's own replace keeps its history, so a reader knows the versions before for another table's,
-/// `sharing::log_of`), its schema (a hash: `said`) and protocol, and whether its files may carry deletion vectors.
+/// `read_delta::shared_version`), its schema (a hash: `said`) and protocol, and whether its files may carry deletion
+/// vectors.
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 struct Said {
     c: u64,
