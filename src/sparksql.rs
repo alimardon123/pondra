@@ -898,8 +898,8 @@ fn widen(values: Vec<&mut Expr>) {
     }
 }
 
-/// The SQL for a minus over a suffixed number's cast (`number_suffix`'s `CAST(128 AS TINYINT)`): the cast of the negative
-/// number, `CAST(-128 AS TINYINT)`.
+/// The SQL for a minus over a suffixed number's cast (`number_suffix`'s `CAST(128 AS TINYINT)`, or `1L`, which the tokenizer
+/// reads as a long number and `post_visit_expr` casts later): the cast of the negative number, `CAST(-128 AS TINYINT)`.
 fn folded_minus(x: &Expr) -> Option<String> {
     let digits = |e: &Expr| match e {
         Expr::Value(v) => match &v.value {
@@ -910,6 +910,10 @@ fn folded_minus(x: &Expr) -> Option<String> {
     };
     match x {
         Expr::Cast { expr: inner, data_type, array: false, format: None, .. } if whole_number(data_type) => Some(format!("CAST(-{} AS {data_type})", digits(&**inner)?)),
+        Expr::Value(v) => match &v.value {
+            ast::Value::Number(n, true) if n.bytes().all(|b| b.is_ascii_digit()) => Some(format!("CAST(-{n} AS BIGINT)")),
+            _ => None,
+        },
         _ => None,
     }
 }
