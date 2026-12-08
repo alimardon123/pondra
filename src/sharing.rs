@@ -11,7 +11,7 @@
 //! client reads it); one with deletion vectors or renamed columns only to a client that reads
 //! Delta's (`responseformat=delta`): never handed out as files that would show deleted rows.
 use crate::byte_range;
-use crate::read_delta::Log;
+use crate::objects::SharedVersion;
 use crate::statement::App;
 use crate::shares::{Share, Shared};
 use crate::sharing_client::endpoint;
@@ -85,8 +85,10 @@ impl FromRequestParts<App> for Caller {
     async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, Response> {
         let from = parts.extensions.get::<axum::extract::ConnectInfo<crate::tls::Peer>>().map(|c| c.0.addr);
         let credential = crate::auth::Credential::of_headers(&parts.headers); // (read alike at every door: `auth::Credential`)
+        // (a refusal here is audited by sign-in, as at every door, naming no user: a recipient is none of the lake's)
+        let attempt = crate::signin::Attempt { what: format!("{} {}", parts.method, parts.uri.path()), ..crate::signin::Attempt::at(app, "sharing", from) };
         if let Some(why) = credential.malformed() {
-            crate::audit::refused(app, "", "sharing", from, &format!("{} {}", parts.method, parts.uri.path()), &why).await;
+            attempt.denied("", &why).await;
             return Err(Fail(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED", why).into_response());
         }
         let found = match credential.token() {
@@ -94,7 +96,7 @@ impl FromRequestParts<App> for Caller {
             None => None,
         };
         let Some((name, _)) = found else {
-            crate::audit::refused(app, "", "sharing", from, &format!("{} {}", parts.method, parts.uri.path()), "no recipient's token, or one that ended").await;
+            attempt.denied("", "no recipient's token, or one that ended").await;
             tokio::time::sleep(std::time::Duration::from_millis(400)).await; // (a guess costs time)
             return Err(Fail(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED", "a recipient's token, as its profile gives it (bearerToken), or a new one: ask the provider to rotate it".into()).into_response());
         };
@@ -115,12 +117,10 @@ impl Caller {
         let s = self.share(share)?;
         s.tables.iter().find(|t| t.schema.eq_ignore_ascii_case(schema) && t.name.eq_ignore_ascii_case(table)).ok_or_else(|| missing(format!("no table {schema}.{table} in share {share}")))
     }
-    /// Its request, in `pondra.audit` (`note`: what it was answered).
-    fn audit<T>(&self, app: &App, what: &str, r: &Result<T, Fail>, note: impl Fn(&T) -> String) {
-        match r {
-            Ok(v) => crate::audit::shared(app, &self.name, self.from, what, "ok", Some(note(v)).filter(|n| !n.is_empty())),
-            Err(Fail(code, _, m)) => crate::audit::shared(app, &self.name, self.from, what, if code.is_client_error() { "refused" } else { "failed" }, Some(m.clone())),
-        }
+    /// Its request (`work`), as the sharing extension audits every one (`shares::audited`, in `pondra.audit`; `note`:
+    /// what it was answered). An error that is the client's is a refusal.
+    async fn audited<T>(&self, app: &App, what: &str, note: impl FnOnce(&T) -> String, work: impl std::future::Future<Output = Result<T, Fail>>) -> Result<T, Fail> {
+        crate::shares::audited(app, &self.name, self.from, what, note, |f: &Fail| (f.0.is_client_error(), f.2.clone()), work).await
     }
 }
 
@@ -140,13 +140,12 @@ fn page(items: Vec<Value>, q: &HashMap<String, String>) -> Value {
 
 async fn list_shares(State(app): State<App>, c: Caller, Query(q): Query<HashMap<String, String>>) -> Response {
     let items = c.shares.iter().map(|(n, s)| j!({"name": n, "id": s.id})).collect();
-    c.audit(&app, "list shares", &Ok::<_, Fail>(()), |_| String::new());
-    Json(page(items, &q)).into_response()
+    let r = c.audited(&app, "list shares", |_| String::new(), async { Ok::<_, Fail>(page(items, &q)) }).await;
+    r.map(Json).into_response()
 }
 
 async fn get_share(State(app): State<App>, c: Caller, Path(share): Path<String>) -> Response {
-    let r = c.share(&share).map(|s| j!({"share": {"name": share, "id": s.id}}));
-    c.audit(&app, &format!("get share {share}"), &r, |_| String::new());
+    let r = c.audited(&app, &format!("get share {share}"), |_| String::new(), async { c.share(&share).map(|s| j!({"share": {"name": share, "id": s.id}})) }).await;
     r.map(Json).into_response()
 }
 
@@ -155,63 +154,46 @@ fn tables_of(share: &str, s: &Share, schema: Option<&str>) -> Vec<Value> {
 }
 
 async fn list_schemas(State(app): State<App>, c: Caller, Path(share): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let r = c.share(&share).map(|s| {
-        let mut names: Vec<&str> = s.tables.iter().map(|t| t.schema.as_str()).collect();
-        names.sort_unstable();
-        names.dedup();
-        page(names.into_iter().map(|n| j!({"name": n, "share": share})).collect(), &q)
-    });
-    c.audit(&app, &format!("list schemas of {share}"), &r, |_| String::new());
+    let r = c.audited(&app, &format!("list schemas of {share}"), |_| String::new(), async {
+        c.share(&share).map(|s| {
+            let mut names: Vec<&str> = s.tables.iter().map(|t| t.schema.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            page(names.into_iter().map(|n| j!({"name": n, "share": share})).collect(), &q)
+        })
+    }).await;
     r.map(Json).into_response()
 }
 
 async fn list_tables(State(app): State<App>, c: Caller, Path((share, schema)): Path<(String, String)>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let r = c.share(&share).and_then(|s| {
-        let items = tables_of(&share, s, Some(&schema));
-        if items.is_empty() { Err(missing(format!("no schema {schema} in share {share}"))) } else { Ok(page(items, &q)) }
-    });
-    c.audit(&app, &format!("list tables of {share}.{schema}"), &r, |_| String::new());
+    let r = c.audited(&app, &format!("list tables of {share}.{schema}"), |_| String::new(), async {
+        c.share(&share).and_then(|s| {
+            let items = tables_of(&share, s, Some(&schema));
+            if items.is_empty() { Err(missing(format!("no schema {schema} in share {share}"))) } else { Ok(page(items, &q)) }
+        })
+    }).await;
     r.map(Json).into_response()
 }
 
 async fn all_tables(State(app): State<App>, c: Caller, Path(share): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let r = c.share(&share).map(|s| page(tables_of(&share, s, None), &q));
-    c.audit(&app, &format!("list tables of {share}"), &r, |_| String::new());
+    let r = c.audited(&app, &format!("list tables of {share}"), |_| String::new(), async { c.share(&share).map(|s| page(tables_of(&share, s, None), &q)) }).await;
     r.map(Json).into_response()
 }
 
 // ---------------------------------------------------------------- a table
 
-/// The table's folder and its Delta log at a version (the newest if none).
-async fn log_of(app: &App, t: &Shared, version: Option<i64>) -> Result<(String, Arc<Log>), Fail> {
-    let lake: &crate::statement::Lake = &app.lake;
-    // (a recipient is no one here: a share's tables are the lake's own, whose files its own store reads, no secret asked)
-    let reach = crate::ext::Asking { lake, scope: &crate::auth::Scope::nothing() };
-    let meta = crate::objects::table_entry(lake, &t.table).await.map_err(internal)?.ok_or_else(|| missing(format!("{}.{} is gone from the lake", t.schema, t.name)))?;
-    let folder = format!("data/{}", meta.folder(&t.table));
-    let root = format!("{}/{folder}", lake.url.trim_end_matches('/'));
-    // (a table that publishes no Delta log is served from its record as a recipient asks, nothing written: its newest
-    // version, or a past one its stamps tell, for a share WITH HISTORY)
-    let record = from_record(&meta).then_some((lake, t.table.as_str(), &*meta));
-    let at = |version: Option<i64>| {
-        let (reach, root) = (&reach, &root);
-        async move {
-            crate::read_delta::shared(reach, root, version, record).await.map_err(|e| match version {
-                Some(v) => invalid(format!("{}.{} has no version {v} to read: {}", t.schema, t.name, crate::codes::said(&e))),
-                None if record.is_some() => Fail(StatusCode::SERVICE_UNAVAILABLE, "TEMPORARILY_UNAVAILABLE", format!("{}.{} can't be handed out as Delta now: {}", t.schema, t.name, crate::codes::said(&e))),
-                None => Fail(StatusCode::SERVICE_UNAVAILABLE, "TEMPORARILY_UNAVAILABLE", format!("{}.{} isn't available to share yet; its newest rows are still being written to the open format, so try again shortly: {}", t.schema, t.name, crate::codes::said(&e))),
-            })
-        }
-    };
-    let log = at(version).await?;
-    // A version of another Delta table id than the newest's is of the table this one was made in place of (CREATE OR
-    // REPLACE: `delta::Said::made`), another table, which the share, granted on the one there now, doesn't serve.
-    if let Some(v) = version {
-        if log.metadata["id"] != at(None).await?.metadata["id"] {
-            return Err(invalid(format!("{}.{} has no version {v} to share: the table there now was made in place of another (CREATE OR REPLACE) since, and the versions before are that table's", t.schema, t.name)));
-        }
-    }
-    Ok((folder, log))
+/// The table at a version as Delta (the newest if none), as the path reads it (`objects::shared_version`), or why
+/// not, in the protocol's words.
+async fn log_of(app: &App, t: &Shared, version: Option<i64>) -> Result<Arc<dyn SharedVersion>, Fail> {
+    use crate::objects::Unshared;
+    crate::objects::shared_version(&app.lake, &t.table, version).await.map_err(|e| match e {
+        Unshared::Failed(e) => internal(e),
+        Unshared::Gone => missing(format!("{}.{} is gone from the lake", t.schema, t.name)),
+        Unshared::NoVersion(v, e) => invalid(format!("{}.{} has no version {v} to read: {}", t.schema, t.name, crate::codes::said(&e))),
+        Unshared::Unavailable(true, e) => Fail(StatusCode::SERVICE_UNAVAILABLE, "TEMPORARILY_UNAVAILABLE", format!("{}.{} can't be handed out as Delta now: {}", t.schema, t.name, crate::codes::said(&e))),
+        Unshared::Unavailable(false, e) => Fail(StatusCode::SERVICE_UNAVAILABLE, "TEMPORARILY_UNAVAILABLE", format!("{}.{} isn't available to share yet; its newest rows are still being written to the open format, so try again shortly: {}", t.schema, t.name, crate::codes::said(&e))),
+        Unshared::Replaced(v) => invalid(format!("{}.{} has no version {v} to share: the table there now was made in place of another (CREATE OR REPLACE) since, and the versions before are that table's", t.schema, t.name)),
+    })
 }
 
 /// Is a shared table served from its record (`read_delta::served`), not from a Delta log it publishes?
@@ -224,7 +206,7 @@ async fn times(app: &App, t: &Shared) -> Result<Vec<(i64, u64)>, Fail> {
     if from_record(&meta) {
         return Ok(match meta.moments.is_empty() {
             false => meta.moments.iter().map(|(c, ms)| (*c as i64, *ms)).collect(),
-            true => vec![(log_of(app, t, None).await?.1.version, meta.made.map_or(0, |m| m.1))],
+            true => vec![(log_of(app, t, None).await?.version(), meta.made.map_or(0, |m| m.1))],
         });
     }
     let dir = format!("data/{}/_delta_log/", meta.folder(&t.table));
@@ -252,8 +234,8 @@ async fn version_at(app: &App, t: &Shared, ts: &str, starting: bool) -> Result<i
 
 /// The form the answer takes: Parquet's when the table needs nothing of a Delta reader and the
 /// client reads it, Delta's when the client reads that; otherwise refused, never answered wrong.
-fn delta_form(c: &Caller, t: &Shared, log: &Log) -> Result<bool, Fail> {
-    let needs = log.protocol["minReaderVersion"].as_i64().unwrap_or(1) > 1;
+fn delta_form(c: &Caller, t: &Shared, log: &dyn SharedVersion) -> Result<bool, Fail> {
+    let needs = log.protocol()["minReaderVersion"].as_i64().unwrap_or(1) > 1;
     match (c.delta, c.parquet) {
         (true, false) => Ok(true),
         (true, true) => Ok(needs),
@@ -277,11 +259,11 @@ fn ndjson(h: HeaderMap, lines: &[Value]) -> Response {
 }
 
 /// The protocol and metadata lines, in the form chosen.
-fn head(log: &Log, delta: bool) -> [Value; 2] {
+fn head(log: &dyn SharedVersion, delta: bool) -> [Value; 2] {
     match delta {
-        true => [j!({"protocol": {"deltaProtocol": log.protocol}}), j!({"metaData": {"deltaMetadata": log.metadata, "version": log.version}})],
+        true => [j!({"protocol": {"deltaProtocol": log.protocol()}}), j!({"metaData": {"deltaMetadata": log.metadata(), "version": log.version()}})],
         false => {
-            let m = &log.metadata;
+            let m = log.metadata();
             let meta = j!({"id": m["id"], "format": {"provider": "parquet"}, "schemaString": m["schemaString"], "partitionColumns": m["partitionColumns"].as_array().cloned().unwrap_or_default(), "configuration": m["configuration"].as_object().cloned().unwrap_or_default()});
             [j!({"protocol": {"minReaderVersion": 1}}), j!({"metaData": meta})]
         }
@@ -289,15 +271,14 @@ fn head(log: &Log, delta: bool) -> [Value; 2] {
 }
 
 async fn version(State(app): State<App>, c: Caller, Path((share, schema, table)): Path<(String, String, String)>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let r: Result<i64, Fail> = async {
+    let r: Result<i64, Fail> = c.audited(&app, &format!("version of {share}.{schema}.{table}"), |v| format!("version {v}"), async {
         let t = c.table(&share, &schema, &table)?;
         match q.get("startingTimestamp") {
             Some(ts) if !t.history => Err(invalid(format!("{schema}.{table} is shared without its history (ALTER SHARE … ADD TABLE … WITH HISTORY): no version {ts}"))),
             Some(ts) => version_at(&app, t, ts, true).await,
-            None => Ok(log_of(&app, t, None).await?.1.version),
+            None => Ok(log_of(&app, t, None).await?.version()),
         }
-    }.await;
-    c.audit(&app, &format!("version of {share}.{schema}.{table}"), &r, |v| format!("version {v}"));
+    }).await;
     match r {
         Ok(v) => (headers(v, None), "").into_response(),
         Err(f) => f.into_response(),
@@ -305,15 +286,14 @@ async fn version(State(app): State<App>, c: Caller, Path((share, schema, table))
 }
 
 async fn metadata(State(app): State<App>, c: Caller, Path((share, schema, table)): Path<(String, String, String)>) -> Response {
-    let r: Result<(Arc<Log>, bool), Fail> = async {
+    let r: Result<(Arc<dyn SharedVersion>, bool), Fail> = c.audited(&app, &format!("metadata of {share}.{schema}.{table}"), |(l, _)| format!("version {}", l.version()), async {
         let t = c.table(&share, &schema, &table)?;
-        let (_, log) = log_of(&app, t, None).await?;
-        let delta = delta_form(&c, t, &log)?;
+        let log = log_of(&app, t, None).await?;
+        let delta = delta_form(&c, t, &*log)?;
         Ok((log, delta))
-    }.await;
-    c.audit(&app, &format!("metadata of {share}.{schema}.{table}"), &r, |(l, _)| format!("version {}", l.version));
+    }).await;
     match r {
-        Ok((log, delta)) => ndjson(headers(log.version, Some(delta)), &head(&log, delta)),
+        Ok((log, delta)) => ndjson(headers(log.version(), Some(delta)), &head(&*log, delta)),
         Err(f) => f.into_response(),
     }
 }
@@ -324,7 +304,7 @@ async fn metadata(State(app): State<App>, c: Caller, Path((share, schema, table)
 /// The protocol's hints are a best effort: the client filters the rows still. Its SQL `predicateHints` are left unread.
 async fn query(State(app): State<App>, c: Caller, Path((share, schema, table)): Path<(String, String, String)>, body: axum::body::Bytes) -> Response {
     let ask: Value = serde_json::from_slice(&body).unwrap_or_default();
-    let r: Result<(Arc<Log>, bool, Vec<Value>), Fail> = async {
+    let r: Result<(Arc<dyn SharedVersion>, bool, Vec<Value>), Fail> = c.audited(&app, &format!("query {share}.{schema}.{table}"), |(l, _, f)| format!("version {}: {} files", l.version(), f.len()), async {
         let t = c.table(&share, &schema, &table)?;
         let at = match (ask["version"].as_i64(), ask["timestamp"].as_str()) {
             (None, None) => None,
@@ -333,15 +313,14 @@ async fn query(State(app): State<App>, c: Caller, Path((share, schema, table)): 
             (None, Some(ts)) => Some(version_at(&app, t, ts, false).await?),
         };
         ensure_not(ask["startingVersion"].is_number() || ask["endingVersion"].is_number(), "startingVersion/endingVersion asks for a change stream, which this share doesn't serve; request a single version or timestamp instead")?;
-        let (folder, log) = log_of(&app, t, at).await?;
-        let delta = delta_form(&c, t, &log)?;
+        let log = log_of(&app, t, at).await?;
+        let delta = delta_form(&c, t, &*log)?;
         let hint = ask["jsonPredicateHints"].as_str().and_then(|h| serde_json::from_str::<Value>(h).ok());
-        let files = files(&app, &c, t, &folder, &log, delta, ask["limitHint"].as_u64(), hint.as_ref()).await?;
+        let files = files(&app, &c, t, &*log, delta, ask["limitHint"].as_u64(), hint.as_ref()).await?;
         Ok((log, delta, files))
-    }.await;
-    c.audit(&app, &format!("query {share}.{schema}.{table}"), &r, |(l, _, f)| format!("version {}: {} files", l.version, f.len()));
+    }).await;
     match r {
-        Ok((log, delta, files)) => ndjson(headers(log.version, Some(delta)), &[head(&log, delta).to_vec(), files].concat()),
+        Ok((log, delta, files)) => ndjson(headers(log.version(), Some(delta)), &[head(&*log, delta).to_vec(), files].concat()),
         Err(f) => f.into_response(),
     }
 }
@@ -349,22 +328,19 @@ async fn query(State(app): State<App>, c: Caller, Path((share, schema, table)): 
 fn ensure_not(bad: bool, why: &str) -> Result<(), Fail> { if bad { Err(invalid(why.into())) } else { Ok(()) } }
 
 async fn changes(State(app): State<App>, c: Caller, Path((share, schema, table)): Path<(String, String, String)>) -> Response {
-    let r: Result<String, Fail> = Err(Fail(StatusCode::BAD_REQUEST, "FEATURE_NOT_SUPPORTED", "this share serves table versions, not a change data feed; query a specific version (a table shared WITH HISTORY can be read at any past version)".into()));
-    c.audit(&app, &format!("changes of {share}.{schema}.{table}"), &r, |_| String::new());
+    let r: Result<String, Fail> = c.audited(&app, &format!("changes of {share}.{schema}.{table}"), |_| String::new(), async { Err(Fail(StatusCode::BAD_REQUEST, "FEATURE_NOT_SUPPORTED", "this share serves table versions, not a change data feed; query a specific version (a table shared WITH HISTORY can be read at any past version)".into())) }).await;
     r.into_response()
 }
 
 /// The version's files a recipient may have (a shared partition's only), each with its link.
-#[allow(clippy::too_many_arguments)]
-async fn files(app: &App, c: &Caller, t: &Shared, folder: &str, log: &Log, delta: bool, limit: Option<u64>, hint: Option<&Value>) -> Result<Vec<Value>, Fail> {
+async fn files(app: &App, c: &Caller, t: &Shared, log: &dyn SharedVersion, delta: bool, limit: Option<u64>, hint: Option<&Value>) -> Result<Vec<Value>, Fail> {
     let parts = if t.partitions.is_empty() { None } else { Some(crate::shares::file_partitions(&app.lake, &t.table).await.map_err(internal)?) };
-    let named = physical_names(&log.metadata);
-    let mut adds: Vec<&Value> = log.live().collect();
+    let named = physical_names(log.metadata());
+    let mut adds: Vec<&Value> = log.live();
     adds.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str())); // (one order, every time)
     let (mut keys, mut kept, mut rows) = (vec![], vec![], 0u64);
     for add in adds {
-        let rel = add["path"].as_str().unwrap_or_default();
-        let key = format!("{folder}/{}", crate::read_delta::unescape(rel));
+        let key = log.key(add);
         // (a file whose partition isn't known here is left out: never one the share doesn't hold)
         if parts.as_ref().is_some_and(|p| p.get(&key).is_none_or(|v| !t.partitions.contains(v))) {
             continue;

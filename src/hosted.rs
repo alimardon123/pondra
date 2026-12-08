@@ -24,7 +24,7 @@ pub static HOSTED: crate::registry::BuiltIn = crate::registry::BuiltIn {
         b.open = Some(bucket);
         #[cfg(feature = "doors")] // (a page reads no lake through a node's door: it joins the node instead)
         {
-            b.served = Some(|at| Arc::new(crate::served::Served::new(at)) as Store);
+            b.served = Some(|at| Arc::new(crate::served_store::Served::new(at)) as Store);
         }
         b.share = Some(crate::budget::share);
         b.answered = Some(crate::budget::answered);

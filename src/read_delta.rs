@@ -32,6 +32,8 @@ pub static DELTA: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::store::Published>().add("delta logs", crate::delta::delta_log); // (written, never read: `store::published`)
         r.section_mut::<crate::lake_state::Registered>().add::<Logs>();
         r.section_mut::<crate::lake_state::Registered>().add::<crate::delta::Publishing>(); // (its publishing's turn, and what it last published)
+        #[cfg(feature = "doors")] // (how the sharing door reads a shared table: `objects::shared_version`)
+        r.section_mut::<crate::objects::SharedReader>().set(shared_version);
     },
 };
 
@@ -135,7 +137,7 @@ impl Logs {
 }
 
 /// A table's version as Delta, made from its record when a reader asks, with no log written: what the share door serves
-/// (`sharing::log_of`). Its newest (`at` None) or the version as of commit `at`, a past one read from the stamps
+/// (`shared_version`). Its newest (`at` None) or the version as of commit `at`, a past one read from the stamps
 /// (`stamps::files_at`, its sealed files' own by `held_at`). A version's number is the commit that made it
 /// (`stamps::newest`), as an Iceberg table served from its record numbers its snapshot; before the record is stamped,
 /// a print of what it holds. A past version is listed with the table's columns now. Each is kept beside the logs
@@ -268,6 +270,58 @@ pub async fn shared(reach: &impl Reach, root: &str, version: Option<i64>, record
         }
         None => replay(reach, root, version).await,
     }
+}
+
+/// A shared table at `version` (its newest if none), as the sharing door hands it out (`objects::shared_version`): its
+/// entry read at once, then that version (`shared`), and for a past one the newest too. A past version of another Delta
+/// table id than the newest's is of the table this one was made in place of (CREATE OR REPLACE: `delta::Said::made`),
+/// another table, which the share, granted on the one there now, doesn't serve.
+#[cfg(feature = "doors")]
+fn shared_version<'a>(lake: &'a crate::store::Lake, table: &'a str, version: Option<i64>) -> futures::future::BoxFuture<'a, Result<Arc<dyn crate::objects::SharedVersion>, crate::objects::Unshared>> {
+    use crate::objects::Unshared;
+    Box::pin(async move {
+        // (a recipient is no one here: a share's tables are the lake's own, whose files its own store reads, no
+        // secret asked)
+        let reach = crate::ext::Asking { lake, scope: &crate::auth::Scope::nothing() };
+        let meta = crate::objects::table_entry(lake, table).await.map_err(Unshared::Failed)?.ok_or(Unshared::Gone)?;
+        let folder = format!("data/{}", meta.folder(table));
+        let root = format!("{}/{folder}", lake.url.trim_end_matches('/'));
+        // (a table that publishes no Delta log is served from its record as a recipient asks, nothing written: its
+        // newest version, or a past one its stamps tell, for a share WITH HISTORY)
+        let record = (!meta.publish.iter().any(|f| f == "delta")).then_some((lake, table, &*meta));
+        let at = |version: Option<i64>| {
+            let (reach, root) = (&reach, &root);
+            async move {
+                shared(reach, root, version, record).await.map_err(|e| match version {
+                    Some(v) => Unshared::NoVersion(v, e),
+                    None => Unshared::Unavailable(record.is_some(), e),
+                })
+            }
+        };
+        let log = at(version).await?;
+        if let Some(v) = version {
+            if log.metadata["id"] != at(None).await?.metadata["id"] {
+                return Err(Unshared::Replaced(v));
+            }
+        }
+        Ok(Arc::new(SharedLog { folder, log }) as Arc<dyn crate::objects::SharedVersion>)
+    })
+}
+
+/// A shared table's version (`shared_version`): its log, and the folder its files are in.
+#[cfg(feature = "doors")]
+struct SharedLog {
+    folder: String,
+    log: Arc<Log>,
+}
+
+#[cfg(feature = "doors")]
+impl crate::objects::SharedVersion for SharedLog {
+    fn version(&self) -> i64 { self.log.version }
+    fn protocol(&self) -> &Value { &self.log.protocol }
+    fn metadata(&self) -> &Value { &self.log.metadata }
+    fn live(&self) -> Vec<&Value> { self.log.live().collect() }
+    fn key(&self, add: &Value) -> String { format!("{}/{}", self.folder, unescape(add["path"].as_str().unwrap_or_default())) }
 }
 
 /// The log replayed to `version` (the newest there is if none): from the newest version already

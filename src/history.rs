@@ -263,7 +263,7 @@ fn plan_id(plan: &Arc<dyn ExecutionPlan>) -> String {
     }
     let mut text = String::new();
     shape(plan, &mut text);
-    format!("{:016x}", fnv(text.as_bytes()))
+    format!("{:016x}", crate::text::fnv(text.as_bytes()))
 }
 
 /// A statement's fingerprint and its shape. The fingerprint is the statement as the same statement asked again: its literals
@@ -289,13 +289,7 @@ fn prints(sql: &str) -> Option<(String, String)> {
         }
         words.push(word);
     }
-    Some((format!("{:016x}", fnv(words.join(" ").as_bytes())), shape.join(" ")))
-}
-
-/// FNV-1a: a hash that is the same in every build and on every machine, so fingerprints and plan
-/// ids group a lake's rows across releases.
-pub(crate) fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))
+    Some((format!("{:016x}", crate::text::fnv(words.join(" ").as_bytes())), shape.join(" ")))
 }
 
 fn learn() -> Duration {
