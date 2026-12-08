@@ -264,8 +264,8 @@ impl Node {
             // (a lake whose node is away, or not up yet: wait for it, as a follower waits for its leader; a guest waits 10 s at most)
             let at = at.trim_end_matches('/');
             match lives {
-                true => crate::served::wait_up(at).await,
-                false => tokio::time::timeout(Duration::from_secs(10), crate::served::wait_up(at)).await.map_err(|_| anyhow::anyhow!("{dir} doesn't answer: the node that serves it must be up"))?,
+                true => crate::served_store::wait_up(at).await,
+                false => tokio::time::timeout(Duration::from_secs(10), crate::served_store::wait_up(at)).await.map_err(|_| anyhow::anyhow!("{dir} doesn't answer: the node that serves it must be up"))?,
             }
         }
         // (a guest that writes can't lead a lake read through another server: refused by name, as `write::deliver` refuses it)

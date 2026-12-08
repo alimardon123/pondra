@@ -388,10 +388,13 @@ SELECT count(*) AS n FROM journeys;
   COMMIT`. Inside it, a view of `t` keeps reading the name, so it reads the new table (or
   `ALTER TABLE a SWAP WITH b` exchanges two tables in one step).
 - A materialized view that follows the table moves with it, as a plain view does. The rename is refused,
-  with the name, when the new name is taken, when a streaming task follows the table, when a materialized
-  view that follows it would stay on the name (`binding = 'name'`) or is still being filled, and when a view reads
+  with the name, when the new name is taken, when a materialized view or a streaming task that follows the table
+  would stay on the name (`binding = 'name'`), when a materialized view that follows it is still being filled, and when a view reads
   the name in a way the rename can't rewrite (an alias named as the new name). Drop or change those first. A view kept
-  by key with changes still to run is carried, and works every key out on its next run.
+  by key with changes still to run is carried, and works every key out on its next run. A streaming task that reads or
+  writes the table is carried too: it reads and writes the new name from the rename on, with no row read twice or missed.
+  If it reads the table, it must have read the table's newest rows first: the rename waits a moment for it (a second at
+  most, holding the table's writes), and is refused (`55006`, "rename it again in a moment") if it still hasn't. A task whose SQL joins a renamed table is not found by the rename, and breaks after it, as before.
 
 `ALTER VIEW old_name RENAME TO new_name` renames a stored view, and takes the same `WITH (binding = …)`.
 `ALTER MATERIALIZED VIEW old_name RENAME TO new_name` renames a materialized view in place, as

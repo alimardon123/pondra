@@ -12340,10 +12340,11 @@ def renames():
     its new name; a stored view reads the table by name, and a rename carries it, so a view that
     reads the old name reads the table under its new one, unless a transaction's rename-and-replace
     takes the name (dbt's: the view reads the new table under the old name); a new table under the
-    old name gets a folder of its own. Refused by name: a name that is taken, a table a
-    task follows, or a table a materialized view would keep on its name ('name'). A materialized view is renamed in place (its rows
-    and its place in the flow stay), and a table a materialized view follows is renamed with it (the view is carried), with rows still
-    going in through the follower."""
+    old name gets a folder of its own. Refused by name: a name that is taken, or a table a materialized view or a streaming
+    task would keep on its name ('name'). A materialized view is renamed in place (its rows and its place in the flow stay), and a
+    table a materialized view follows is renamed with it (the view is carried), with rows still going in through the follower.
+    A streaming task whose source or target is the table is carried (it reads and writes the new name from the rename on), and
+    refused 55006 "in a moment" while it hasn't read the table's newest rows (the test retries it)."""
     import deltalake
     from pyiceberg.catalog import load_catalog
     lake = new_lake()
@@ -12405,11 +12406,23 @@ def renames():
         and bool(_raises_text(lambda: q("SELECT * FROM per_v")))
     # (a table a materialized view follows is renamed while rows go in through the follower: per_v2 is carried by the rename, and
     # it counts each row once, on both nodes, the same as the renamed table does)
+    # (a streaming task over events, made before it moves: the rename carries it, and its target counts each row once, on both nodes.
+    # A task that hasn't read events' newest rows refuses the rename "in a moment": the rename is retried)
+    call(A.port, "POST", "/tasks/ev_copy", json.dumps({"source": "events", "target": "ev_mirror", "sql": "SELECT id, v FROM events"}).encode())
+    def rename_in_a_moment():
+        for _ in range(20):
+            try:
+                return q("ALTER TABLE events RENAME TO events2")
+            except Exception as e:
+                if "in a moment" not in str(e):
+                    raise
+                time.sleep(0.2)
+        return q("ALTER TABLE events RENAME TO events2")
     stop = threading.Event()
     writer = threading.Thread(target=writes, daemon=True)
     writer.start()
     time.sleep(0.5)
-    q("ALTER TABLE events RENAME TO events2")
+    rename_in_a_moment()
     time.sleep(0.5)
     stop.set()
     writer.join(30)
@@ -12419,6 +12432,9 @@ def renames():
         and until(lambda: _try(lambda: sql(A.port + 1, "SELECT sum(n) AS n FROM per_v2")), total, 30) == total \
         and until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM events2")), total, 30) == total \
         and bool(_raises_text(lambda: q("SELECT * FROM events")))
+    checks["a streaming task over the renamed table is carried: its target counts each row once, on both nodes"] = \
+        until(lambda: _try(lambda: q("SELECT count(*) AS n FROM ev_mirror")), total, 30) == total \
+        and until(lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS n FROM ev_mirror")), total, 30) == total
     a.kill(); b.kill()
     ok = all(checks.values())
     print(json.dumps({"renames": checks, "ok": ok}, indent=1))
@@ -31201,7 +31217,7 @@ def sparksql():
         and gn["inline of structs"] == [["i", "a", "b"], [1, 1, "x"], [1, None, None], [2, None, None]] and gn["struct star"] == [["a", "b"], [1, "x"]] \
         and gn["empty map"] == [[{}, []], [1, {1: 2}], [2, {}], [{}]]
     # (the lambda functions as PySpark's docstrings: transform takes the index, exists and forall are three-valued over a NULL
-    # element, map_filter and zip_with walk their maps and arrays, a NULL array is NULL; aggregate is refused by name)
+    # element, map_filter and zip_with walk their maps and arrays, aggregate folds an array, a NULL array is NULL)
     lam = spark.createDataFrame([(1, [1, 2, 3, 4], [1, None], {"a": 10, "b": 20}), (2, None, [-1], {"a": 1})], ["k", "a", "n", "m"])  # (the node's VALUES
     # lists don't take a lambda over a column, so the frame is built from rows)
     got["lambdas"] = tried(lambda: {
@@ -31210,13 +31226,13 @@ def sparksql():
         "forall with NULL": [r[0] for r in lam.select(F.forall("n", lambda x: x > 0)).collect()],
         "map_filter": [dict(r[0]) for r in lam.select(F.map_filter("m", lambda k, v: v > 5)).collect()],
         "zip_with": [r[0] for r in lam.select(F.zip_with("a", "n", lambda x, y: x * y)).collect()],
-        "aggregate": tried(lambda: F.aggregate("a", F.lit(0), lambda acc, x: acc + x)),
+        "aggregate": [r[0] for r in lam.select(F.aggregate("a", F.lit(0), lambda acc, x: acc + x)).collect()],
     })
     gl = got["lambdas"]
-    checks["transform takes an element's index (a NULL array is NULL), exists and forall are NULL where a NULL element leaves the answer open, map_filter keeps the entries its function is true for, zip_with pads the shorter array with NULLs; aggregate is refused by name"] = \
+    checks["transform takes an element's index (a NULL array is NULL), exists and forall are NULL where a NULL element leaves the answer open, map_filter keeps the entries its function is true for, zip_with pads the shorter array with NULLs, aggregate folds an array"] = \
         isinstance(gl, dict) and gl["transform with index"] == [[1, -2, 3, -4], None] and gl["exists with NULL"] == [None, False] \
         and gl["forall with NULL"] == [None, False] and gl["map_filter"] == [{"a": 10, "b": 20}, {}] \
-        and gl["zip_with"] == [[1, None, None, None], None] and gl["aggregate"].startswith("error: ") and "no fold" in gl["aggregate"]
+        and gl["zip_with"] == [[1, None, None, None], None] and gl["aggregate"] == [10, None]
     # (months_between as PySpark's rules: a same-day or last-day pair is whole months, else the days and seconds over 31 days, rounded
     # to 8 digits unless roundOff is False; stack spreads the values over rows, and its columns take .alias; to_csv writes a struct
     # as Spark's writer does (NULL empty, a comma quoted, a quote escaped \", a DOUBLE as Java prints it), of a struct built in the call or a

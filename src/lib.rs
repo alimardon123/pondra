@@ -283,6 +283,8 @@ mod table_record;
 #[cfg(feature = "lake")] mod locks;
 #[cfg(feature = "lake")] mod serve;
 #[cfg(feature = "doors")] mod served;
+#[cfg(feature = "doors")] mod served_store;
+#[cfg(all(feature = "doors", test))] mod served_tests;
 #[cfg(feature = "lake")] mod set;
 #[cfg(feature = "lake")] mod shares;
 #[cfg(feature = "doors")] mod sharing;
@@ -456,6 +458,8 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &iceberg_rest::ICEBERG_REST,
         #[cfg(feature = "doors")]
         &sharing::SHARING_DOOR,
+        #[cfg(feature = "doors")]
+        &origins::WEB_ORIGINS,
     ];
     BUILT_IN
 }

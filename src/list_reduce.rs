@@ -8,6 +8,9 @@
 //! answer is cast to it, as DuckDB casts it to its common type: one type whatever the lambda answers, so the lambda is
 //! planned once. A lambda whose answer can't be cast to it is refused when planned (DuckDB's "no common super type").
 //!
+//! Spark's `aggregate` (and `reduce`) is `spark_fold`, the same fold whose accumulator is of the starting value's type,
+//! whatever the items' (a struct of a count and a sum over DOUBLEs), as Spark's is (`sparksql::rules`).
+//!
 //! It runs a call of the lambda per position, over every list that still has an item there: the rows taking part
 //! shrink as their lists end, so a batch costs one call per item of its longest list, each over the lists that long.
 use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, Int64Array, UInt32Array};
@@ -22,18 +25,23 @@ use std::sync::Arc;
 
 /// Registers `list_reduce` (and its other names) in a session (`dialect_fns::register`).
 pub fn register(ctx: &datafusion::prelude::SessionContext) {
-    let reduce = Reduce { signature: HigherOrderSignature::user_defined(Volatility::Immutable), aliases: vec!["array_reduce".into(), "reduce".into()] };
+    let reduce = Reduce { signature: HigherOrderSignature::user_defined(Volatility::Immutable), aliases: vec!["array_reduce".into(), "reduce".into()], spark: false };
     ctx.register_higher_order_function(Arc::new(HigherOrderUDF::new_from_impl(reduce)));
+    let fold = Reduce { signature: HigherOrderSignature::user_defined(Volatility::Immutable), aliases: vec![], spark: true };
+    ctx.register_higher_order_function(Arc::new(HigherOrderUDF::new_from_impl(fold)));
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Reduce {
     signature: HigherOrderSignature,
     aliases: Vec<String>,
+    /// Spark's fold (`spark_fold`): the accumulator is of the starting value's type.
+    spark: bool,
 }
 
-/// The list's item, and the accumulator's type: the item's, or the type the item and the starting value share.
-fn types(list: &DataType, start: Option<&DataType>) -> Result<(FieldRef, DataType)> {
+/// The list's item, and the accumulator's type: the item's, or the type the item and the starting value share (Spark's:
+/// the starting value's).
+fn types(list: &DataType, start: Option<&DataType>, spark: bool) -> Result<(FieldRef, DataType)> {
     let item = match list {
         DataType::List(f) | DataType::LargeList(f) => Arc::clone(f),
         DataType::Null => Arc::new(Field::new_list_field(DataType::Null, true)),
@@ -41,7 +49,7 @@ fn types(list: &DataType, start: Option<&DataType>) -> Result<(FieldRef, DataTyp
     };
     let acc = match start {
         None | Some(DataType::Null) => item.data_type().clone(),
-        Some(t) if item.data_type() == &DataType::Null => t.clone(),
+        Some(t) if spark || item.data_type() == &DataType::Null => t.clone(),
         Some(t) => match type_union_resolution(&[item.data_type().clone(), t.clone()]) {
             Some(acc) => acc,
             None => return plan_err!("list_reduce starts from a {t}, which its list's items ({}) can't share a type with", item.data_type()),
@@ -61,7 +69,7 @@ fn values<V, L>(fields: &[ValueOrLambda<V, L>]) -> Result<(&V, Option<&V>)> {
 
 impl HigherOrderUDFImpl for Reduce {
     fn name(&self) -> &str {
-        "list_reduce"
+        if self.spark { "spark_fold" } else { "list_reduce" }
     }
 
     fn aliases(&self) -> &[String] {
@@ -80,19 +88,19 @@ impl HigherOrderUDFImpl for Reduce {
             Some(t) => t.clone(),
             None => return plan_err!("list_reduce takes a list"),
         };
-        let (_, acc) = types(&list, arg_types.get(1))?;
+        let (_, acc) = types(&list, arg_types.get(1), self.spark)?;
         Ok(if arg_types.len() > 1 { vec![list, acc] } else { vec![list] })
     }
 
     fn lambda_parameters(&self, _step: usize, fields: &[ValueOrLambda<FieldRef, Option<FieldRef>>]) -> Result<LambdaParametersProgress> {
         let (list, start) = values(fields)?;
-        let (item, acc) = types(list.data_type(), start.map(|s| s.data_type()))?;
+        let (item, acc) = types(list.data_type(), start.map(|s| s.data_type()), self.spark)?;
         Ok(LambdaParametersProgress::Complete(vec![vec![Arc::new(Field::new("acc", acc, true)), item, Arc::new(Field::new("i", DataType::Int64, false))]]))
     }
 
     fn return_field_from_args(&self, args: HigherOrderReturnFieldArgs) -> Result<FieldRef> {
         let (list, start) = values(args.arg_fields)?;
-        let (_, acc) = types(list.data_type(), start.map(|s| s.data_type()))?;
+        let (_, acc) = types(list.data_type(), start.map(|s| s.data_type()), self.spark)?;
         if let ValueOrLambda::Lambda(answer) = &args.arg_fields[1] {
             if !can_cast_types(answer.data_type(), &acc) {
                 return plan_err!("list_reduce's lambda answers a {}, which its accumulator ({acc}, its list's items' type) can't hold", answer.data_type());
@@ -156,7 +164,8 @@ impl HigherOrderUDFImpl for Reduce {
             let i = || -> Result<ArrayRef> { Ok(Arc::clone(&at)) };
             let params: [&dyn Fn() -> Result<ArrayRef>; 3] = [&a, &x, &i];
             let answer = lambda.evaluate(&params, |captured| Ok(take_arrays(captured, &of_rows, None)?))?.into_array(going.len())?;
-            acc = cast(&answer, &acc_type)?;
+            // (Spark's accumulator keeps the start's type: an answer that won't go into it is refused, never a quiet NULL)
+            acc = if self.spark { crate::casts::into(&answer, &acc_type)? } else { cast(&answer, &acc_type)? };
             rows = going.iter().map(|&p| rows[p]).collect();
             next = going.iter().map(|&p| next[p] + 1).collect();
             firsts = going.iter().map(|&p| firsts[p]).collect();
@@ -190,6 +199,8 @@ mod tests {
             ("SELECT list_reduce(CAST(NULL AS BIGINT[]), (a, b) -> a + b)", vec!["NULL"]),
             ("SELECT list_reduce(CAST([] AS BIGINT[]), (a, b) -> a + b, 5)", vec!["5"]),
             ("SELECT list_reduce([7], (a, b) -> a + b)", vec!["7"]),
+            // (Spark's: the accumulator of the start's type, here a struct over DOUBLE items)
+            ("SELECT spark_fold([20.0, 4.0], (a, x) -> named_struct('c', a['c'] + 1, 's', a['s'] + x), named_struct('c', 0, 's', CAST(0 AS DOUBLE)))['s']", vec!["24.0"]),
             ("SELECT list_reduce([[1], [2, 3]], (a, b) -> array_concat(a, b))", vec!["[1, 2, 3]"]),
             (
                 "SELECT list_reduce(l, (a, b) -> a * k + b) FROM (VALUES ([1, 2, 3], 10), (NULL, 1), ([4], 2), ([5, 6], 2)) v(l, k)",
@@ -204,6 +215,8 @@ mod tests {
         for (sql, said) in [
             ("SELECT list_reduce(CAST([] AS BIGINT[]), (a, b) -> a + b)", "an empty list has no answer"),
             ("SELECT list_reduce([1, 2], (a, b) -> named_struct('x', a))", "can't hold"),
+            // (Spark's accumulator keeps the start's type: an answer past it is refused, not a quiet NULL)
+            ("SELECT spark_fold([CAST(40000 AS BIGINT)], (a, x) -> a + x, CAST(0 AS SMALLINT))", "smallint out of range"),
         ] {
             let err = match crate::engine::sql(&ctx, sql).await {
                 Err(e) => format!("{e:#}"),

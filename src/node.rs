@@ -7,7 +7,7 @@
 //! `Lifecycle` every lake it opens is handed), the program's own path (`exe`) and the lead of a lake nobody leads
 //! (`lead_once`).
 //! The doors half is `node/run.rs`.
-use crate::{app, backup, branch, ddl, ext, feeds, format, learned, log, python, replica, runs, spmd, store, terms, users, views};
+use crate::{app, backup, branch, ddl, ext, feeds, format, learned, log, python, replica, runs, spmd, store, terms, users};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, Ordering::SeqCst}};
@@ -548,17 +548,6 @@ pub fn keep(app: &crate::app::App, s: &Start) {
     if lives && app.log.is_some() {
         feeds::start(app.clone()); // (other clusters' topics feeding views: none, no work)
     }
-    if let (true, Some(_), Some(_)) = (lives, &app.seq, &app.log) {
-        let a = app.clone(); // windows, sessions and matches past the watermark, emitted once (windows and sessions on any node: `views::placed`)
-        app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                if let Err(e) = views::emit_all(&a).await {
-                    eprintln!("emission: {e:#}");
-                }
-            }
-        });
-    }
     // Finished shuffles are forgotten here, and what they spilled deleted.
     if lives {
         let l = lake.clone();
@@ -640,18 +629,8 @@ pub fn keep(app: &crate::app::App, s: &Start) {
             every(&app.lake.node, Duration::from_millis(250), move || { let l = l.clone(); async move { l.refresh().await } });
         }
     }
-    if !reader && lives {
-        let (a, max_wait) = (app.clone(), Duration::from_millis(s.task_ms));
-        app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
-            let mut commits = a.lake.hwm.subscribe();
-            loop {
-                let _ = tokio::time::timeout(max_wait, commits.changed()).await; // new rows, or time's up
-                if let Err(e) = a.run_tasks().await {
-                    eprintln!("streaming tasks failed: {e:#}");
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-            }
-        });
+    if lives {
+        crate::jobs::start(app, leader && app.log.is_some(), reader, Duration::from_millis(s.task_ms)); // (streaming tasks and the leader's views: `app::KINDS`)
     }
     if lives {
         app.lake.node.serving.send_replace(true); // (the catalog's compactor and garbage collector start now: C5)
@@ -1773,6 +1752,56 @@ mod tests {
             for name in ["cust", "dim", "cur", "last"] {
                 run(format!("DROP MATERIALIZED VIEW {name}")).await;
             }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// The node's runner (`jobs::start`) runs each kind of job it is due: a view `cust` is kept by it, and a backup
+    /// (`frozen`) runs none, so a row written meanwhile is kept only once the lake is a lake again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_runner_runs_each_kind_and_a_backup_runs_none() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE customers (id BIGINT, name VARCHAR)".into()).await;
+            run("CREATE TABLE addresses (customer_id BIGINT, city VARCHAR)".into()).await;
+            run("INSERT INTO customers VALUES (1, 'ann'), (2, 'bo')".into()).await;
+            run("INSERT INTO addresses VALUES (1, 'oslo')".into()).await;
+            run("CREATE MATERIALIZED VIEW cust (PRIMARY KEY (id)) AS SELECT c.id, c.name, a.city FROM customers c JOIN addresses a ON a.customer_id = c.id".into()).await;
+            run("INSERT INTO addresses VALUES (2, 'rome')".into()).await; // (a row the view doesn't have yet: no runner has run since)
+            lake.cat.frozen.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::jobs::start(&app, true, false, std::time::Duration::from_millis(50));
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(!rows("SELECT id, city FROM cust ORDER BY id".into()).await.contains("rome"), "a backup runs no job");
+            lake.cat.frozen.store(false, std::sync::atomic::Ordering::Relaxed);
+            let mut kept = false;
+            for _ in 0..400 {
+                if rows("SELECT id, city FROM cust ORDER BY id".into()).await.contains("rome") {
+                    kept = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(kept, "the runner keeps the view once the lake is no backup: {}", rows("SELECT id, city FROM cust ORDER BY id".into()).await);
+            run("DROP MATERIALIZED VIEW cust".into()).await;
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })
@@ -2958,6 +2987,17 @@ mod tests {
         }
     }
 
+    /// Runs the streaming tasks (`App::run_tasks`, the leader's turn: the test app starts no loop) until `sql` answers `want`.
+    async fn tasks_until(app: &crate::app::App, node: &crate::auth::Principal, sql: &str, want: &str) {
+        for _ in 0..200 {
+            app.run_tasks().await.unwrap();
+            if run_sql(app, node, sql).await.unwrap() == want {
+                return;
+            }
+        }
+        panic!("{sql} never answered {want:?}: {:?}", run_sql(app, node, sql).await.unwrap());
+    }
+
     /// The catalog keys under `v/`, `t/`, `w/` and `p/` that name `old` (its `$open` and `_final` tables too).
     async fn keys_naming(app: &crate::app::App, old: &str) -> Vec<String> {
         let mut found = vec![];
@@ -3082,10 +3122,11 @@ mod tests {
 
     /// `ALTER TABLE t RENAME TO u` carries the materialized views that follow t (`ddl::rename`, `ddl::carried_readers`): each keeps its
     /// rows and goes on following under the new name. A group-by view, a row-by-row view, a view that joins a second table, and a
-    /// stream join made before its rows are carried. Refused, naming them: a streaming task that follows t, a view that would stay
+    /// stream join made before its rows are carried. A streaming task that follows t is carried too (`a_table_rename_carries_its_streaming_tasks`).
+    /// Refused, naming them: a view that would stay
     /// on the name (`binding = 'name'`, the database's default, a rename in a transaction). One kept by key with changes it hasn't
-    /// run, and a view of versions, are carried, marked so their next run works every key out (`Rerun::renamed`), and a node from
-    /// before that doesn't know the mark refuses the rename (format 22). A view behind only on a table that keeps its name is not
+    /// run, and a view of versions, are carried, marked so their next run works every key out (`Rerun::renamed`), and (a node from
+    /// before is refused a table's rename first, `format::NAMED`). A view behind only on a table that keeps its name is not
     /// marked. A swap is still refused.
     #[tokio::test]
     async fn a_table_rename_carries_its_materialized_views() {
@@ -3171,8 +3212,11 @@ mod tests {
             assert!(run_sql(&app, &node, "ALTER TABLE src_sa SWAP WITH src_sb").await.is_err(), "a swap is still refused");
             run_sql(&app, &node, "CREATE TABLE src_tk (v VARCHAR)").await.unwrap();
             crate::tasks::create(&lake, "feed_tk", &serde_json::from_value(serde_json::json!({"source": "src_tk", "target": "src_tk_out", "sql": "SELECT * FROM src_tk"})).unwrap(), &node.scope).await.unwrap();
-            let e = run_sql(&app, &node, "ALTER TABLE src_tk RENAME TO src_tk2").await.expect_err("a streaming task follows src_tk");
-            assert!(format!("{e:#}").contains("task feed_tk"), "{e:#}");
+            // (a streaming task that follows it is carried: it reads the new name, as `a_table_rename_carries_its_streaming_tasks` checks)
+            run_sql(&app, &node, "ALTER TABLE src_tk RENAME TO src_tk2").await.expect("feed_tk is carried, not refused");
+            let feed = lake.cat.get::<crate::tasks::Task>(&crate::tasks::task_key("feed_tk")).await.unwrap().unwrap();
+            assert_eq!(feed.source, "src_tk2");
+            assert_eq!(feed.sql, "SELECT * FROM src_tk2", "its sql names the new name");
             // (a view kept by key with changes it hasn't run, made as it is suspended, so the changes come after its last run: the
             // rename carries it, marked, and its next run works every key out, and the run after goes on by key)
             for sql in [
@@ -3183,12 +3227,6 @@ mod tests {
             ] {
                 run_sql(&app, &node, sql).await.unwrap();
             }
-            // (a node from before the mark is refused the rename, and it waits for one that knows it)
-            crate::format::as_if_a_node_knew(&lake, crate::format::RENAMED - 1);
-            let e = run_sql(&app, &node, "ALTER TABLE src_rk RENAME TO src_rk2").await.expect_err("a node from before the mark can't run src_rkm");
-            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
-            assert!(format!("{e:#}").contains("format 22"), "{e:#}");
-            crate::format::as_if_a_node_knew(&lake, crate::format::RENAMED);
             run_sql(&app, &node, "ALTER TABLE src_rk RENAME TO src_rk2").await.expect("src_rkm is carried, not refused");
             assert!(renamed_mark(&app, "src_rkm").await, "src_rkm has changes it hasn't run: the rename marks it");
             run_sql(&app, &node, "REFRESH MATERIALIZED VIEW src_rkm").await.unwrap();
@@ -3234,6 +3272,65 @@ mod tests {
             assert!(!renamed_mark(&app, "src_jm").await, "src_jm changed only on src_jc, which keeps its name");
             run_sql(&app, &node, "ALTER TABLE src_ub RENAME TO src_ub2").await.unwrap();
             assert!(!renamed_mark(&app, "src_ubm").await, "src_ubm is up to date");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// `ALTER TABLE t RENAME TO u` carries the streaming tasks that read or write t (`ddl::carried_readers`, `tasks::caught_up`): the
+    /// task goes on reading and writing the new name, with no row read twice or missed. A task whose source is renamed must have
+    /// read its newest rows (55006 until it has); a table made under a dropped table's name doesn't have that table's rows read; a
+    /// task on the name (`binding = 'name'`) refuses 2BP01.
+    #[tokio::test]
+    async fn a_table_rename_carries_its_streaming_tasks() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let lake = app.lake.clone();
+            let task = |source: &str, target: &str| serde_json::from_value::<crate::tasks::Task>(serde_json::json!({"source": source, "target": target, "sql": format!("SELECT * FROM {source}")})).unwrap();
+            run_sql(&app, &node, "CREATE TABLE ev (v VARCHAR)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ev VALUES ('a'), ('b')").await.unwrap();
+            crate::tasks::create(&lake, "copy", &task("ev", "ev_out"), &node.scope).await.unwrap();
+            tasks_until(&app, &node, "SELECT v FROM ev_out ORDER BY v", "a\nb").await;
+            // (1) the source is caught up, so it renames: its marks move to the rename's end, and it reads the new name from there
+            let before = lake.visible();
+            run_sql(&app, &node, "ALTER TABLE ev RENAME TO ev2").await.unwrap();
+            let moved = lake.cat.get::<crate::tasks::Task>(&crate::tasks::task_key("copy")).await.unwrap().unwrap();
+            assert_eq!((moved.source.as_str(), moved.sql.as_str()), ("ev2", "SELECT * FROM ev2"), "k/copy reads ev2");
+            let mark = lake.cat.get::<u64>(&crate::store::producer_key("task:copy")).await.unwrap().unwrap();
+            assert!(mark >= before, "its mark is the rename's end: {mark} >= {before}");
+            run_sql(&app, &node, "INSERT INTO ev2 VALUES ('c')").await.unwrap();
+            tasks_until(&app, &node, "SELECT v FROM ev_out ORDER BY v", "a\nb\nc").await;
+            // (2) the target alone renames, with a row of the source not yet read: its marks stay, so that row lands once in the new target
+            run_sql(&app, &node, "INSERT INTO ev2 VALUES ('d')").await.unwrap();
+            run_sql(&app, &node, "ALTER TABLE ev_out RENAME TO ev_out2").await.expect("a target alone renames");
+            tasks_until(&app, &node, "SELECT v FROM ev_out2 ORDER BY v", "a\nb\nc\nd").await;
+            run_sql(&app, &node, "INSERT INTO ev2 VALUES ('e')").await.unwrap();
+            tasks_until(&app, &node, "SELECT v FROM ev_out2 ORDER BY v", "a\nb\nc\nd\ne").await;
+            // (3) a table made under a dropped table's name: the dropped table's rows in the log under that name are not read
+            run_sql(&app, &node, "CREATE TABLE gone (v VARCHAR)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO gone VALUES ('x1'), ('x2'), ('x3'), ('x4'), ('x5')").await.unwrap();
+            run_sql(&app, &node, "DROP TABLE gone").await.unwrap();
+            run_sql(&app, &node, "ALTER TABLE ev2 RENAME TO gone").await.unwrap();
+            app.run_tasks().await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT v FROM ev_out2 ORDER BY v").await.unwrap(), "a\nb\nc\nd\ne", "no row of the dropped table is read");
+            run_sql(&app, &node, "INSERT INTO gone VALUES ('y')").await.unwrap();
+            tasks_until(&app, &node, "SELECT v FROM ev_out2 ORDER BY v", "a\nb\nc\nd\ne\ny").await;
+            // (4) behind: a row of the source not yet read refuses the rename (55006, naming the task); once read, it goes through
+            run_sql(&app, &node, "INSERT INTO gone VALUES ('z')").await.unwrap();
+            let e = run_sql(&app, &node, "ALTER TABLE gone RENAME TO ev3").await.expect_err("the task hasn't read gone's newest row");
+            assert_eq!(crate::codes::of(&e), "55006", "{e:#}");
+            assert!(format!("{e:#}").contains("task copy"), "{e:#}");
+            tasks_until(&app, &node, "SELECT v FROM ev_out2 ORDER BY v", "a\nb\nc\nd\ne\ny\nz").await;
+            run_sql(&app, &node, "ALTER TABLE gone RENAME TO ev3").await.expect("caught up now");
+            run_sql(&app, &node, "INSERT INTO ev3 VALUES ('w')").await.unwrap();
+            tasks_until(&app, &node, "SELECT v FROM ev_out2 ORDER BY v", "a\nb\nc\nd\ne\nw\ny\nz").await;
+            // (5) a task on the name refuses a rename that would leave it there
+            run_sql(&app, &node, "CREATE TABLE nm (v VARCHAR)").await.unwrap();
+            crate::tasks::create(&lake, "nametk", &task("nm", "nm_out"), &node.scope).await.unwrap();
+            let e = run_sql(&app, &node, "ALTER TABLE nm RENAME TO nm2 WITH (binding = 'name')").await.expect_err("nametk would stay on nm");
+            assert_eq!(crate::codes::of(&e), "2BP01", "{e:#}");
+            assert!(format!("{e:#}").contains("task nametk"), "{e:#}");
             marks.abort();
         })
         .await
@@ -3323,6 +3420,17 @@ mod tests {
             assert!(meta.output_about("n").is_some_and(|a| a.get("label") == Some(&serde_json::json!("Count"))), "its column's label");
             assert!(crate::facts::key_facts_in(&app.lake, "v").await.unwrap().is_some_and(|f| !f.is_empty()), "its key fact");
             assert_eq!(texts(run("SELECT on_name FROM pondra.grants WHERE grantee = 'r'").await.unwrap()), ["v"], "r's grant on it");
+
+            // (an inline setting the new one can't take refuses the replace while the old one stands; one it can take is put: 12-08 audit H3)
+            let e = run("CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT id, n AS n WITH (private = true) FROM t").await.expect_err("private is a measure's");
+            assert_eq!(crate::codes::of(&e), "42809", "{e:#}");
+            assert!(is_mv(&app).await, "refused: still the materialized view");
+            assert_eq!(texts(run("SELECT n FROM v ORDER BY id").await.unwrap()), ["10", "20"], "and its rows");
+            run("CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT id, n AS n WITH (label = 'Count') FROM t").await.expect("a setting it can take");
+            assert!(is_mv(&app).await, "replaced");
+            // (a fact the new query can't take refuses the replace while the old one stands: 12-08 audit H3)
+            assert!(run("CREATE OR REPLACE MATERIALIZED VIEW v (CONSTRAINT v_k PRIMARY KEY (nope) NOT ENFORCED) AS SELECT id, n FROM t").await.is_err());
+            assert!(is_mv(&app).await, "refused: still the materialized view");
 
             // (a materialized view made from v's name follows it: its replace refuses, and v stays)
             run("CREATE MATERIALIZED VIEW m2 AS SELECT * FROM v").await.unwrap();
@@ -3698,6 +3806,7 @@ mod tests {
             app.tier_all(0).await.unwrap();
             assert!(meta("k").await.past_from.is_some(), "every node knows the format: the past is kept from this round");
             assert_eq!(crate::format::of(&lake.cat).await.unwrap().format, crate::format::HISTORY);
+            crate::format::as_if_a_node_knew(&lake, crate::format::NAMED); // (a clone takes its name: format::NAMED)
             run("CREATE TABLE c CLONE k".into()).await;
             assert!(meta("c").await.past_from.is_none(), "a clone's past begins at its own first round");
         })
@@ -3806,6 +3915,29 @@ mod tests {
                 let view = lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await.unwrap().unwrap();
                 assert_eq!(view.rerun.unwrap().top, Some(fits), "{name}: whether a Top fits its run, as CREATE found it");
             }
+        })
+        .await
+    }
+
+    /// 12-08 audit L2: a table that takes a name after it was made keeps the mark (`TableMeta::takes_name`), which a node from
+    /// before drops when it writes the entry again, so the rename waits for every node to know format 24 (`NAMED`).
+    #[tokio::test]
+    async fn a_tables_new_name_waits_for_every_node_to_know_its_format() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let lake = app.lake.clone();
+            run_sql(&app, &node, "CREATE TABLE a (v VARCHAR)").await.unwrap();
+            crate::format::as_if_a_node_knew(&lake, crate::format::NAMED - 1);
+            let e = run_sql(&app, &node, "ALTER TABLE a RENAME TO b").await.expect_err("a node from before drops the mark");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("a table that takes a name after it was made"), "{e:#}");
+            assert!(lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("a")).await.unwrap().is_some(), "refused: a is still there");
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::NAMED, "and the lake stays where that node reads it");
+            crate::format::as_if_a_node_knew(&lake, crate::format::NAMED);
+            run_sql(&app, &node, "ALTER TABLE a RENAME TO b").await.expect("every node knows the format: the rename goes through");
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::NAMED, "and the format is NAMED's");
+            marks.abort();
         })
         .await
     }
@@ -4411,7 +4543,7 @@ mod tests {
 
     /// 11-30 audit M2: a table made in place of one that publishes Delta goes on in the same log, as Delta's own replace
     /// keeps its history, under a Delta table id of its own, by which a share knows the versions before for another
-    /// table's (`sharing::log_of`). The same table keeps its id from version to version.
+    /// table's (`read_delta::shared_version`). The same table keeps its id from version to version.
     #[tokio::test]
     async fn a_table_made_in_place_of_a_published_one_is_another_delta_table() {
         crate::auth::as_node(async {
