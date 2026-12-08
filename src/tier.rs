@@ -923,7 +923,7 @@ async fn deal(lake: &Lake, jobs: Vec<Job>, nodes: &[String], me: &str) -> Result
 /// live that is gone since, killed or no longer answering, until its lease runs out) or answers one of the statuses
 /// `passed` (it didn't take the job): the caller does it elsewhere.
 async fn on<T: serde::de::DeserializeOwned>(lake: &Lake, node: &str, job: &Job, passed: &[u16]) -> Result<Option<T>> {
-    match crate::dial::call(&lake.node, node, crate::dial::Call::json("/cluster/job", job)?).await {
+    match crate::calls::call(&lake.node, node, crate::calls::Call::json("/cluster/job", job)?).await {
         Err(e) if lake.node.dial.unreached(&e) => Ok(None),
         r => {
             let r = r?;

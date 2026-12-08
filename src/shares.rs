@@ -463,6 +463,30 @@ fn partitions_of(table: &str, meta: &TableMeta, asked: Vec<(String, String)>) ->
     asked.into_iter().map(|(c, v)| { ensure!(c == spec, "{table} is partitioned by {spec}, not {c}"); Ok(v) }).collect()
 }
 
+/// Every file of `table` (current, and replaced but kept), by key, with its value of the column a share's partitions are
+/// of (`partitions_of`): the sharing door hands out a shared partition's files alone (`sharing::files`).
+#[cfg(feature = "doors")]
+pub async fn file_partitions(lake: &Lake, table: &str) -> Result<std::collections::HashMap<String, String>> {
+    let meta = lake.cat.meta(&table_key(table)).await?.unwrap_or_default();
+    let mut all: Vec<crate::store::DataFile> = meta.files.iter().chain(&meta.replaced).cloned().collect();
+    for m in crate::manifest::list(lake, &meta).await? {
+        all.extend(crate::manifest::files(lake, &m).await?);
+    }
+    // (a share takes partitions of a table partitioned by one column, before any ALTER of its partition_by: `partitions_of`,
+    // so spec 0's; a file split by a later spec is in them by that column's value under its own, and left out if it has none)
+    let first = if meta.spec == 0 { meta.partition.clone() } else { meta.specs.get(&0).cloned() };
+    let column = first.and_then(|p| crate::partition::Spec::parse(&p).ok()).and_then(|s| match &s.fields[..] {
+        [f] if f.transform == crate::partition::Transform::Identity => Some(f.column.clone()),
+        _ => None,
+    });
+    Ok(all.into_iter().filter_map(|f| {
+        let spec = crate::partition::Spec::parse(meta.spec_of(&f)?).ok()?;
+        let i = spec.fields.iter().position(|s| s.transform == crate::partition::Transform::Identity && Some(&s.column) == column.as_ref())?;
+        let value = crate::partition::values(&f.part, spec.fields.len()).into_iter().nth(i)?;
+        Some((f.path, value))
+    }).collect())
+}
+
 /// A recipient's token (`pds_…`), and its hash, which is all that is kept.
 fn token() -> Result<(String, String)> {
     let mut secret = [0u8; 32];
