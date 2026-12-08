@@ -158,7 +158,6 @@ oom -> wasm32  5
 optimize -> wasm32  1
 os -> unsafe  3
 page -> wasm32  3
-page_records -> dial  2
 panics -> wasm32  3
 pg -> sso  3
 pg -> tls  6
@@ -271,14 +270,12 @@ with_writes -> pg_types  2
 workspace -> python  4
 write -> crypto  1
 write -> delta  2
-write -> dial  1
 write -> extension  2
 write -> iceberg  2
 write -> memory  1
 write -> pattern  1
 write -> pg_types  1
 write -> shares  1
-write -> store_wire  1
 write -> write_outside  2
 write_outside -> avro  3
 write_outside -> catalogs  1
