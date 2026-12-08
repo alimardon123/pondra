@@ -1038,10 +1038,31 @@ pub async fn reach(lake: &Lake, dir: &str, read_only: bool, endpoint: Option<&st
 /// on a hit: a place registered with none would hide a key a broader place was registered with.)
 pub async fn reach_place(lake: &Lake, dir: &str, scope: &crate::rights::Scope) -> Result<()> {
     let secrets = list(lake).await?;
-    if let Some(hit) = covering(&secrets, dir, scope) {
+    let hit = covering(&secrets, dir, scope);
+    not_lent(lake, dir, hit.is_some()).await?;
+    if let Some(hit) = hit {
         reach_by(&lake.node.reaches, Some(hit), &secrets, dir, false, None, scope)?;
     }
     Ok(())
+}
+
+/// A bucket no secret covers is opened with this server's own cloud identity (the environment's credentials), which a
+/// database made by CLONE never holds (T3): its maker is its superuser, and BACKUP, RESTORE, SET LOCATION, ATTACH and
+/// CREATE DATABASE … LOCATION would point that identity anywhere it reaches. There such a place needs a secret with its
+/// own keys whose SCOPE covers it (`covered`), unless it is beside this database, where CREATE DATABASE puts one, or the
+/// node's owner names it. A folder or a node's lake is the owner's alone (`owners_only`), not decided here.
+pub(crate) async fn not_lent(lake: &Lake, place: &str, covered: bool) -> Result<()> {
+    let bucket = matches!(crate::store::place(place), Ok(crate::store::Place::Bucket)); // (any other: refused or allowed where it is named)
+    if covered || !bucket || owner() || beside_here(&lake.url, place) || !crate::branch::is_clone(lake).await? {
+        return Ok(());
+    }
+    Err(crate::codes::coded("42501", format!("{place}: no secret here reaches it, and a database made by CLONE never uses this server's own cloud identity: CREATE SECRET … (its own keys: KEY_ID and SECRET, SERVICE_ACCOUNT_KEY, ACCOUNT_KEY or SAS_TOKEN; SCOPE '{place}')")))
+}
+
+/// Is `place` a database's folder beside the lake at `url` (`ddl::beside`), as CREATE DATABASE without LOCATION makes one?
+fn beside_here(url: &str, place: &str) -> bool {
+    let place = place.trim_end_matches('/');
+    place.rsplit_once('/').is_some_and(|(_, name)| !name.is_empty() && crate::ddl::beside(url, name) == place)
 }
 
 /// The bucket secrets covering `urls` (no temporary ones), for a branch to keep (`branch::make`). Whoever
@@ -2386,6 +2407,33 @@ mod tests {
             assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
         }
         create(&lake, "own", s3("s3://own", &[("key_id", "k"), ("secret", "s")]), false, false).await?; // (its own keys)
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A database made by CLONE never points the server's own cloud identity at a bucket (T3, 12-08 audit H4): BACKUP,
+    /// RESTORE and SET LOCATION's place (`reach_place`), and ATTACH's and CREATE DATABASE … LOCATION's (`branch::door`),
+    /// need a secret with its own keys whose SCOPE covers it there; a database that isn't a clone reaches one with the
+    /// environment's, as before. Beside the database, where CREATE DATABASE puts one, needs none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clone_names_no_bucket_its_secrets_dont_reach() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-clone-place-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let everything = crate::rights::Scope::everything();
+        reach_place(&lake, "s3://partner/backups/b1", &everything).await?; // (not a clone: the environment's, as before)
+        lake.cat.commit(vec![(crate::branch::BASES.to_string(), json(&crate::branch::Bases::default()))], &[]).await?; // (now a clone)
+        let e = reach_place(&lake, "s3://partner/backups/b1", &everything).await.expect_err("a bucket no secret reaches");
+        assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
+        assert!(format!("{e:#}").contains("never uses this server's own cloud identity"), "{e:#}");
+        let mut attach = crate::ddl::Ddl::Attach { name: "p".into(), dir: "s3://partner/lake".into(), read_only: true, endpoint: None };
+        let e = crate::branch::door(&lake, &mut attach, &crate::auth::Principal::node()).await.expect_err("ATTACH too");
+        assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
+        let s3: BTreeMap<String, String> = [("type", "s3"), ("scope", "s3://own"), ("key_id", "k"), ("secret", "s")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        create(&lake, "own", s3, false, false).await?; // (its own keys)
+        reach_place(&lake, "s3://own/backups/b1", &everything).await?;
+        assert!(beside_here("s3://srv/dbs/clone", "s3://srv/dbs/new") && beside_here("s3://srv/dbs/clone", "s3://srv/dbs/new/"));
+        assert!(!beside_here("s3://srv/dbs/clone", "s3://srv/other/new") && !beside_here("s3://srv/dbs/clone", "s3://srv/dbs/new/deeper"));
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

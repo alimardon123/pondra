@@ -5,6 +5,7 @@
 //!   (`pondra://`, `served.rs`); a branch's base's share of its bucket's turns; DataFusion's reader of a lake in memory
 //!   (`bridge.rs`).
 //! - The dial a node calls the others with (`calls::Dials`): HTTP between nodes, or a page's (`dial.rs`).
+//! - The process's allocator's counts and purge (`machine::Allocator`): jemalloc's on Linux with glibc (`jemalloc.rs`).
 use crate::buckets::{At, Store};
 use anyhow::Result;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
@@ -27,6 +28,13 @@ pub static HOSTED: crate::registry::BuiltIn = crate::registry::BuiltIn {
         b.share = Some(crate::budget::share);
         b.reader = Some(|s| Arc::new(crate::bridge::Bridge(s)) as Arc<dyn object_store_df::ObjectStore>);
         r.section_mut::<crate::calls::Dials>().native = Some(crate::dial::native); // (HTTP between nodes, or a page's)
+        #[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))]
+        {
+            let a = r.section_mut::<crate::machine::Allocator>();
+            a.thread_net = Some(crate::jemalloc::thread_net);
+            a.purge = Some(crate::jemalloc::purge);
+            a.stats = Some(crate::jemalloc::stats);
+        }
         let metrics = r.section_mut::<crate::node_metrics::Entries>();
         metrics.add(&TURNS);
         metrics.add(&TURNS_MOST);
