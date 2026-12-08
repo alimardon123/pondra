@@ -12281,7 +12281,10 @@ def server():
     keeps its database's node running; another node joins a database's cluster through
     the server; the server killed and started again serves the same databases; each database signs
     in on its own (a grant in one covers none of the others, an open one opens nothing of another); the whole process's metrics
-    go to whoever runs the nodes, not to a database's superuser; `--flight` is refused, and a folder that holds other things than lakes isn't made one."""
+    go to whoever runs the nodes, not to a database's superuser; a Kafka port (`--kafka`) takes each connection to the database
+    its sign-in names (`hr/bob`; a name with no `/` the default, and a database that doesn't exist refused by name), and a
+    produce or a consume there is that database's table; `--flight` is refused, and a folder that holds other things than
+    lakes isn't made one."""
     import base64, psycopg
     folder = new_lake()  # (a folder of lakes, here)
     for name, q in [("sales", "CREATE TABLE orders AS SELECT 1 AS id, 10.5 AS amount UNION ALL SELECT 2, 20.0"),
@@ -12293,7 +12296,8 @@ def server():
         log = open(f"/tmp/pondra-{port}-server-{uuid.uuid4().hex[:6]}.stderr", "w")  # (its databases' nodes write here too: CI keeps it when a check fails)
         # (a database stops once its log is tiered, and a node's own records — the history, the audit log — commit
         # quietly, tiered at the latest every 4 × --tier-secs: 4 s here, not the default's 40)
-        p = subprocess.Popen([BIN, "serve", *(how or [folder]), "--addr", f"127.0.0.1:{port}", "--pg", f"127.0.0.1:{pg}", "--memory-gb", "1.5", "--tier-secs", "1"], env=env, stdout=subprocess.DEVNULL, stderr=log)
+        # (a Kafka port too, at port + 1: nothing else of this check listens there)
+        p = subprocess.Popen([BIN, "serve", *(how or [folder]), "--addr", f"127.0.0.1:{port}", "--pg", f"127.0.0.1:{pg}", "--kafka", f"127.0.0.1:{port + 1}", "--memory-gb", "1.5", "--tier-secs", "1"], env=env, stdout=subprocess.DEVNULL, stderr=log)
         until(lambda: _try(lambda: call(port, "GET", "/databases") is not None), True, 30)
         return p
     srv = start()
@@ -12478,6 +12482,39 @@ def server():
     tables_ned = _try(lambda: call(port + 3, "GET", "/metrics/tables", headers=ned).decode())
     checks["12-01 audit M10: GET /metrics/tables has pondra_table_rows{table=\"t\"} for a node's token, and for a user with no grant on t it has no line naming t"] = \
         tables_tk is True and isinstance(tables_ned, str) and "# HELP pondra_table_rows" in tables_ned and 'table="t"' not in tables_ned
+    # Kafka on this server (`--kafka`, in start()): a connection's sign-in names its database, `hr/bob` split at the first `/`;
+    # a user name with no `/` signs in to the default (`lake`, open here); a database that doesn't exist is refused by name.
+    # Last of the checks: an open Kafka client keeps its database's node running (librdkafka never closes an idle connection),
+    # which the idle checks above would have seen. Every client here is closed (flushed, or closed) before the server stops.
+    import confluent_kafka as ck
+    ksasl = lambda u, p: {"bootstrap.servers": f"127.0.0.1:{port + 1}", "security.protocol": "SASL_PLAINTEXT", "sasl.mechanisms": "PLAIN", "sasl.username": u, "sasl.password": p}
+    sql(port, "CREATE TABLE kin (id BIGINT, v VARCHAR)")  # (a topic is a table: new ones, so the checks above see none of them)
+    at("hr", "CREATE TABLE kin (id BIGINT, v VARCHAR)", boss)
+    at("hr", "GRANT SELECT, INSERT ON kin TO bob", boss)  # (named, so this check is about the sign-in, not about ALL TABLES)
+    open_p = ck.Producer({"bootstrap.servers": f"127.0.0.1:{port + 1}"})  # (no sign-in: the default database)
+    for i in range(3):
+        open_p.produce("kin", key=str(i), value=json.dumps({"id": i, "v": f"open{i}"}))
+    open_left = open_p.flush(30)
+    bob_p = ck.Producer(ksasl("hr/bob", "bob-password-1"))
+    bob_p.produce("kin", value=json.dumps({"id": 1, "v": "bob"}))
+    bob_left = bob_p.flush(30)
+    bob_c = ck.Consumer({**ksasl("hr/bob", "bob-password-1"), "group.id": f"kin-{uuid.uuid4().hex[:8]}", "auto.offset.reset": "earliest", "enable.auto.commit": False})
+    bob_c.subscribe(["kin"])
+    bob_read, deadline = [], time.time() + 60
+    while not bob_read and time.time() < deadline:
+        m = bob_c.poll(1.0)
+        if m is not None and m.error() is None:
+            bob_read.append(json.loads(m.value()))
+    bob_c.close()
+    # (the server's answers to a sign-in, by hand: librdkafka reports a refused one as a broker it can't reach)
+    right, wrong, missing = (kafka_sign_in(port + 1, u, p) for u, p in [("hr/bob", "bob-password-1"), ("hr/bob", "wrong"), ("nosuch/x", "x")])
+    seen["kafka"] = {"open_left": open_left, "bob_left": bob_left, "bob_read": bob_read, "right": right, "wrong": wrong, "missing": missing}
+    checks["Kafka on the server: no sign-in writes the default database's table (psql reads the three rows back)"] = \
+        open_left == 0 and pq("lake", "SELECT id, v FROM kin ORDER BY id") == [(0, "open0"), (1, "open1"), (2, "open2")]
+    checks["Kafka sign-in hr/bob writes hr's table, read back by a consumer with the same sign-in; hr holds that row only"] = \
+        bob_left == 0 and bob_read == [{"id": 1, "v": "bob"}] and at("hr", "SELECT id, v FROM kin ORDER BY id", boss) == [{"id": 1, "v": "bob"}]
+    checks["Kafka: the same name with a wrong password is refused; nosuch/x is refused, saying the database does not exist"] = \
+        right == (0, None) and wrong[0] == 58 and missing[0] == 58 and 'database "nosuch" does not exist' in (missing[1] or "")
     tokened.kill()
     refused = subprocess.run([BIN, "serve", folder, "--addr", f"127.0.0.1:{port + 5}", "--flight", "127.0.0.1:1"], capture_output=True, text=True, timeout=30)
     checks["--flight is refused by name (a Flight port is one lake's)"] = refused.returncode != 0 and "one lake" in refused.stderr
@@ -14505,10 +14542,11 @@ def agent_branch():
         setup = [as_(boss, q) for q in [
             "CREATE TABLE t (x INT)", "INSERT INTO t VALUES (1)",
             "CREATE TABLE kt (k INT PRIMARY KEY, v TEXT)", "INSERT INTO kt VALUES (1, 'a')",
-            "CREATE TABLE hidden (x INT)",
+            "CREATE TABLE hidden (x INT)", "CREATE TABLE ft (x INT)",
             "CREATE ROLE agent WRITES TO BRANCH",
             f"CREATE USER bot PASSWORD '{PW}'", "GRANT agent TO bot",
             "GRANT SELECT, INSERT, UPDATE, DELETE ON t TO bot", "GRANT SELECT, INSERT, UPDATE, DELETE ON kt TO bot",
+            "GRANT SELECT ON ft TO bot", "GRANT INSERT ON ft TO bot WHERE x < 100", "GRANT UPDATE ON ft TO bot WHERE x < 100",
             f"CREATE USER eve PASSWORD '{PW}'"]]
         checks["as a superuser, t and kt are made with a row each, role agent WRITES TO BRANCH is made, bot holds agent with its grants on t and kt, and user eve is made"] = \
             all("ERROR" not in str(r) for r in setup)
@@ -14628,6 +14666,26 @@ def agent_branch():
             checks["after the row doors, main's t still reads {1}"] = xs(boss) == [1]
         except Exception as e:
             info["exceptions"].append(f"row doors: {e}"[:300])
+
+        # 8c: a filter on the rows it may insert holds on its branch too (step 6 piece 6d-2 C): its grants here are its grants
+        # there, so an INSERT's rows (SQL's, a query's, a row door's) are worked out here and each is checked, refused 42501 for
+        # a row it doesn't hold, as in main; a change of its branch's table under a filter is refused (0A000), since that
+        # database's leader carries it out, reading every row
+        try:
+            ins = [raw(bot, q) for q in ["INSERT INTO ft VALUES (5)", "INSERT INTO ft SELECT 7", "INSERT INTO ft VALUES (500)"]]
+            app = [raw(bot, body, path=f"/append/ft?producer=bot-ft&seq={i}") for i, body in [(1, '{"x": 9}\n'), (2, '{"x": 900}\n')]]
+            upd = raw(bot, "UPDATE ft SET x = 1")
+            info["branch_filters"] = {"insert": ins, "append": app, "update": upd}
+            checks["as bot under GRANT INSERT ON ft … WHERE x < 100, INSERT INTO ft VALUES (5) and INSERT INTO ft SELECT 7 land on its branch, and VALUES (500) is refused (403, 42501) naming the filter"] = \
+                ins[0][0] == 200 and ins[1][0] == 200 and ins[2][0] == 403 and "violates the filter" in ins[2][1]
+            checks["POST /append/ft as bot: x = 9 lands on its branch, x = 900 is refused naming the filter"] = \
+                app[0][0] == 200 and app[1][0] == 403 and "violates the filter" in app[1][1]
+            checks["as bot under GRANT UPDATE ON ft … WHERE x < 100, UPDATE ft is refused (501, 0A000): its branch's leader would read every row"] = \
+                upd[0] == 501 and "isn't checked" in upd[1]
+            checks["its branch's ft reads {5, 7, 9}, and main's ft stays empty"] = \
+                sorted(r["x"] for r in as_(bot, "SELECT x FROM ft")) == [5, 7, 9] and as_(boss, "SELECT count(*) AS n FROM ft") == [{"n": 0}]
+        except Exception as e:
+            info["exceptions"].append(f"branch filters: {e}"[:300])
 
         # 8b (12-06 audit L9): its own branch is listed to it, and its names are its branch's there, as SQL places them; a
         # superuser's stay this database's, the branch left out
@@ -15026,9 +15084,10 @@ def _lake_keys():
     as_(A.port, basic, "CREATE TABLE t (x BIGINT)")
     kept = until(lambda: stats(A.port).get("keys"), "sealed", 15)
     z = z_of(lake, k1)
+    # (the key in the clear as its record writes it, quotes and all: a sealed value is base64url, which can hold "pn_" by chance)
     info["made sealed"] = {"keys": kept, "format": stats(A.port).get("format"), "z/": z[:300]}
     checks["a lake made with a master key every node shares has its own keys sealed from its first write (format 3): nothing of them in the clear in its files"] = \
-        kept == "sealed" and stats(A.port).get("format") >= 3 and '"sealed"' in z and "pn_" not in z and not in_files(lake)
+        kept == "sealed" and stats(A.port).get("format") >= 3 and '"sealed"' in z and '"node":"pn_' not in z and not in_files(lake)
     # A follower with the same key opens them and writes through the leader; another key can't open them
     b = Node(lake, A.port + 1, env=k1).start()
     unsigned = as_(A.port + 1, None, "SELECT count(*) AS n FROM t")  # (its mirror may be seeded before the user was flushed: never open for that)
@@ -15296,7 +15355,7 @@ def sealed():
 def safety():
     """Safe to share, the rest of it (round 29, ADR-035 §5): a panic in a request is answered as an
     error, the node kept up (HTTP, Postgres, a query's own tasks); TLS on every door (HTTPS,
-    Postgres's sslmode, Kafka's SSL, Flight's grpc+tls), plain connections only from this machine (under
+    Postgres's sslmode, Kafka's SSL, Flight's grpc+tls), a renewed certificate shown with no restart, plain connections only from this machine (under
     PONDRA_TLS=optional from anywhere, carrying a token, never a password: HTTP Basic, POST /login, Kafka),
     nodes calling each other over HTTPS, the nodes' key only with the authority's certificate
     (mutual TLS); the audit log (what's written by default, values hidden, refusals at every door,
@@ -15354,6 +15413,27 @@ def safety():
     }
     checks["HTTPS answers; plain HTTP only from this machine, refused from another saying why"] = said["https"] == (200, '[{"x":1}]') and said["plain here"] == (200, '[{"x":1}]') \
         and (not away or (said["https away"] == (200, '[{"x":1}]') and said["plain away"][0] == 403 and "takes TLS" in said["plain away"][1]))
+
+    # A renewal: a new certificate and key written over the old files are shown from the next handshake, with no restart.
+    # Files that aren't a certificate leave the one shown before, and the node keeps answering.
+    def shown():
+        with socket.create_connection(("127.0.0.1", P), timeout=10) as s, ssl.create_default_context(cafile=ca).wrap_socket(s, server_hostname="127.0.0.1") as t:
+            return t.getpeercert(binary_form=True)
+    before = shown()
+    renewed_key, renewed_csr, renewed = [os.path.join(here, n) for n in ("renewed.key", "renewed.csr", "renewed.pem")]
+    sh("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", renewed_key, "-out", renewed_csr, "-subj", "/CN=pondra node")
+    sh("openssl", "x509", "-req", "-in", renewed_csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial", "-out", renewed, "-days", "2", "-extfile", ext)
+    shutil.copy(renewed_key, key)
+    shutil.copy(renewed, crt)
+    time.sleep(1.2)  # (the files are looked at once a second at most)
+    after = shown()
+    open(crt, "w").write("not a certificate\n")
+    time.sleep(1.2)
+    torn = shown()
+    shutil.copy(renewed, crt)
+    info["renewal"] = {"changed": before != after, "torn kept the renewed": torn == after}
+    checks["a renewed certificate is shown without a restart; files torn mid-write leave the one shown before"] = \
+        before != after and after == ssl.PEM_cert_to_DER_cert(open(renewed).read()) and torn == after and http_(P, "/sql", b"SELECT 1 AS x", secure=True) == (200, '[{"x":1}]')
 
     # A browser page the user visits is kept off an open node by `auth::cross_site` at the guard
     # (its own test block is below, in `users`). Here we only check the settings endpoint's own

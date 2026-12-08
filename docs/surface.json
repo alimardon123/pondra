@@ -134,8 +134,8 @@
    "--write-token",
    "PATH"
   ],
-  "pondra service": [],
-  "pondra service install": [
+  "pondra server": [],
+  "pondra server install": [
    "--ack",
    "--addr",
    "--admin-token",
@@ -171,10 +171,10 @@
    "--write-token",
    "PATH"
   ],
-  "pondra service status": [
+  "pondra server status": [
    "--name"
   ],
-  "pondra service uninstall": [
+  "pondra server uninstall": [
    "--name"
   ],
   "pondra sql": [

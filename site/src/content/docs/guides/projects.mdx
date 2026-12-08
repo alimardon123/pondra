@@ -63,6 +63,9 @@ id | project | status
  1 | shop    | ok
 ```
 
+A caller may say what the apply is (`kind`), its `tag`, its CI `run`, its `change` reference and, for an emergency, its
+`reason`; the record keeps them with the plan it applied.
+
 ## Sign in to a server
 
 `pondra login` keeps a token for each server that `pondra.toml` names, for every command after it.
@@ -200,7 +203,8 @@ A database keeps the environment its first apply names (`env`, or `dev` for a br
 A change made straight in a database (a `CREATE` in a SQL cell, psql, a BI tool) is not written into
 the files on its own: the files say what every database should be, and only you know which change made
 by hand should stay. `pondra status` lists what differs, as `git status` does, and `pondra capture`
-writes the chosen objects into the files.
+writes the chosen objects into the files. An apply that replaces a hand change keeps the statement it replaced in
+its record (`replaced`), so a hand version is never lost.
 
 Here a view is made by hand, and a column is added to a table, after the apply above:
 

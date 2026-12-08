@@ -590,7 +590,7 @@ def _routes():
 
 
 def _commands(args=()):
-    """`pondra`'s commands and their flags, from --help, every level down: {"pondra service install": {"--lake", …}}."""
+    """`pondra`'s commands and their flags, from --help, every level down: {"pondra server install": {"--lake", …}}."""
     text = subprocess.run([BIN, *args, "--help"], capture_output=True, text=True, timeout=30).stdout
     name = " ".join(["pondra", *args])
     out = {name: {f for f in re.findall(r"(?<![\w-])(--[a-z][a-z0-9-]*)", text.split("Options:")[-1]) if f not in ("--help", "--version")}}

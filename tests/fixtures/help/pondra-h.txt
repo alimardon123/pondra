@@ -5,7 +5,7 @@ Usage: pondra [LAKE]
 
 Commands:
   serve      Serve a lake, or a folder of lakes as databases: `pondra serve lake`, `pondra serve data`
-  service    Keep a node running on this machine: started at boot and again if it stops (systemd, launchd or Windows's service manager). `pondra service install --lake s3://bucket/lake`
+  server     Keep a node running on this machine: started at boot and again if it stops (systemd, launchd or Windows's service manager). `pondra server install --lake s3://bucket/lake`
   workspace  The lake's files kept in a folder of your own, for git and your editor: `pondra workspace pull ./ws` writes them there, `pondra workspace push ./ws` sends back what changed. A file changed on both sides is listed and left as it is
   init       Start a project in DIR (default: this folder): pondra.toml, objects/, migrations/, seeds/ and tests/. `pondra export` writes one from a database instead (pondra init shop)
   login      Keep a token for each server, for every command after. With no URL: the servers pondra.toml names (pondra login https://pondra.acme.com)
