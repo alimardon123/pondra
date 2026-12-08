@@ -156,3 +156,19 @@ query T
 SELECT arrow_typeof(sign(-3.70)) || ' ' || arrow_typeof(sign(3)) || ' ' || CAST(sign(-3.70) AS VARCHAR)
 ----
 Decimal128(1, 0) Float64 -1
+
+# Two columns of one name, as Postgres and DuckDB answer them (psql 16: a | a, 1 | 2); DataFusion refused the list
+query II
+SELECT 1 AS a, 2 AS a
+----
+1 2
+
+query III
+SELECT x, 1 AS x, x + 1 AS x FROM (VALUES (5)) t(x)
+----
+5 1 6
+
+query II
+SELECT * FROM (SELECT 1 AS a, 2 AS a) s
+----
+1 2

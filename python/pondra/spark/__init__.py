@@ -1247,6 +1247,7 @@ class DataFrame:
         self._named = alias is not None  # (a name `alias()` gave: the steps after it keep the name)
         self._join = join  # (just joined: FROM clause, WHERE, SELECT — the aliases still in scope)
         self._lineage = {self._alias, *lineage}  # (the DataFrames joined into this one: `orders.o_orderkey` still means its column)
+        self._names_shown = None  # (two columns of one name, as PySpark keeps them: the names they show, where the node's differ)
 
     def __repr__(self):
         return f"DataFrame[{self._f.sql}]"
@@ -1287,6 +1288,13 @@ class DataFrame:
         return DataFrame(self.spark, frame, alias=self._alias if self._named else None, lineage=self._lineage)
 
     def _step(self, select, where="", tail="", order=None, gone=False):
+        """The next step (`_stepped`); a step that keeps every column (`*`: a filter, a sort, a limit) keeps the names they show."""
+        out = self._stepped(select, where, tail, order, gone)
+        if self._names_shown and select.strip() == "*":
+            out._names_shown = self._names_shown
+        return out
+
+    def _stepped(self, select, where="", tail="", order=None, gone=False):
         """The next step: over the join's FROM if one was just made (its aliases in scope). Otherwise
         the columns are this frame's own, so the alias in their names goes (`_strip`). `gone`: the step leaves out a
         column the frame is sorted by, and its rows stay in that sort (`_sorted_by_gone`)."""
@@ -1383,7 +1391,7 @@ class DataFrame:
     # what it is
     @property
     def columns(self):
-        return self._f.columns
+        return self._names_shown or self._f.columns
 
     @property
     def dtypes(self):
@@ -1441,9 +1449,19 @@ class DataFrame:
     # columns
     def select(self, *cols):
         cs = self._expand(self._bound(_cols(cols)))
-        _distinct(cs, self._names(), lambda c: [f.name for f in self._step(c.sql)._f.schema])
+        generated = lambda c: [f.name for f in self._step(c.sql)._f.schema]
+        want = _names_of(cs, self._names(), generated)
         order = self._sort_after(cs)
-        return self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))
+        out = self._step(", ".join(_named(c) for c in cs), order=order, gone=order is None and bool(self._f._order))
+        if want and len(set(want)) < len(want):  # (two of one name, as PySpark keeps them: the node names the later `a_1`, shown as `a`)
+            try:
+                got = out._f.columns
+            except Exception:  # (a list the node can't name apart: refused by name below)
+                got = []
+            if len(got) != len(want) or any(g != w and not re.fullmatch(re.escape(w) + r"_\d+", g) for g, w in zip(got, want)):
+                _distinct(cs, self._names(), generated)
+            out._names_shown = want
+        return out
 
     def selectExpr(self, *exprs):
         from .functions import expr
@@ -1968,14 +1986,16 @@ class DataFrame:
 
     def collect(self):
         t = self.toArrow()
-        names = t.column_names
+        names = self._names_shown or t.column_names
         convert = [_converts(f.type) for f in t.schema]
         out = []
         for r in t.to_pylist():
             vals = list(r.values())
             if any(convert):
                 vals = [_py(v, f.type) if c else v for v, f, c in zip(vals, t.schema, convert)]
-            out.append(Row(**dict(zip(names, vals))) if len(set(names)) == len(names) else Row(*vals))
+            row = Row(*vals)
+            row.__fields__ = list(names)  # (two of one name kept, as PySpark's Row keeps them)
+            out.append(row)
         return out
 
     def count(self):
@@ -2111,10 +2131,9 @@ def _strip(sql, alias=None):
     return re.sub(rf"""('(?:[^']|'')*')|"((?:[^"]|"")*)"(\.)?|\b(?:{names})\.""", cut, sql)
 
 
-def _distinct(cs, columns, generated=None):
-    """A select's columns must have distinct names: the node refuses two of one name, which PySpark keeps (`columns`: the frame's,
-    for `*`). Whether two names are the same is found in the text, and a generator's names from the node (`generated`, beside
-    other columns); a `t.*` whose names aren't known isn't checked."""
+def _names_of(cs, columns, generated=None):
+    """A select's columns' names, as PySpark names them (`columns`: the frame's, for `*`; a generator's from the node,
+    `generated`, beside other columns); None where the node gives them (a `t.*`)."""
     out = []
     for c in cs:
         if c.sql == "*":
@@ -2122,9 +2141,16 @@ def _distinct(cs, columns, generated=None):
         elif c.sql.startswith("spark_generator(") and generated and len(cs) > 1:
             out += generated(c)
         elif c.sql.endswith(".*") or c.sql.startswith("spark_generator("):  # (names the node gives)
-            return
+            return None
         else:
             out.append(c._name)
+    return out
+
+
+def _distinct(cs, columns, generated=None):
+    """Columns that must have distinct names (an aggregate's, or a select the node can't name apart): two of one name, which
+    PySpark keeps, are refused. Whether two names are the same is found in the text (`_names_of`)."""
+    out = _names_of(cs, columns, generated) or []
     dup = sorted({n for n in out if out.count(n) > 1})
     if dup:
         raise NotImplementedError(f"two columns named {', '.join(dup)}: the node keeps one column of each name, and PySpark keeps both; "

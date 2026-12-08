@@ -236,9 +236,28 @@ fn wants_methods(sql: &str) -> bool {
     DOT_CALL.captures_iter(sql).any(|c| c.get(1).is_none_or(|w| !SCHEMAS.iter().any(|s| s.eq_ignore_ascii_case(w.as_str()))))
 }
 
-/// A select's alias read in its WHERE, or a DELETE's or UPDATE's table with one.
+/// A select's alias read in its WHERE, or a DELETE's or UPDATE's table with one, or a name a select's list gives twice.
 fn wants_aliases(sql: &str) -> bool {
-    alias_in_where(sql) || alias_after_table(sql) || alias_later_in_list(sql)
+    alias_in_where(sql) || alias_after_table(sql) || alias_later_in_list(sql) || alias_twice(sql)
+}
+
+/// Whether a name given with AS is given with AS again, or is a word before it in its select's list (`SELECT x, 1 AS x`):
+/// two columns that may be named alike (`distinct_aliases`).
+fn alias_twice(sql: &str) -> bool {
+    static AS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bas\s+("(?:[^"]|"")*"|[a-z_][a-z0-9_]*)"#).expect("a regex"));
+    static SELECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bselect\b").expect("a regex"));
+    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").expect("a regex"));
+    let mut given = HashSet::new();
+    AS.captures_iter(sql).any(|c| {
+        let (Some(all), Some(name)) = (c.get(0), c.get(1)) else { return false };
+        let quoted = name.as_str().starts_with('"');
+        let key = if quoted { name.as_str().to_string() } else { name.as_str().to_lowercase() };
+        if !given.insert(key) {
+            return true;
+        }
+        let from = SELECT.find_iter(&sql[..all.start()]).last().map_or(0, |s| s.end());
+        !quoted && WORD.find_iter(&sql[from..all.start()]).any(|w| w.as_str().eq_ignore_ascii_case(name.as_str()))
+    })
 }
 
 /// Whether a name given with AS is a word again after it, before the next FROM: a select's alias read by a later item.
@@ -1741,6 +1760,7 @@ impl VisitorMut for Friendly {
                 star_fields(s, &cols)?;
                 rename(s, &cols)?;
             }
+            distinct_aliases(s);
             sample(s)
         })())
     }
@@ -1822,6 +1842,41 @@ impl VisitorMut for Friendly {
 }
 
 fn or_break(r: Result<()>) -> ControlFlow<anyhow::Error> { r.map_or_else(ControlFlow::Break, ControlFlow::Continue) }
+
+/// Two items of a SELECT list named alike where one of them is named with AS (`SELECT 1 AS a, 2 AS a`, `SELECT x, 1 AS x`):
+/// Postgres and Spark answer both columns, where DataFusion refuses the list. The later one gets a name of its own, the
+/// next free `a_1`, `a_2`…, as DataFusion names a second bare `x` itself. The Postgres port still sends Postgres's names,
+/// read from the statement as written (`pg_names`); a reference to the name reads the first.
+fn distinct_aliases(s: &mut Select) {
+    let named = |id: &Ident| if id.quote_style.is_some() { id.value.clone() } else { id.value.to_lowercase() };
+    let names: Vec<Option<(String, bool)>> = s
+        .projection
+        .iter()
+        .map(|i| match i {
+            SelectItem::ExprWithAlias { alias, .. } => Some((named(alias), true)),
+            SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some((named(id), false)),
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ids)) => ids.last().map(|id| (named(id), false)),
+            _ => None,
+        })
+        .collect();
+    let mut taken: HashSet<String> = names.iter().flatten().map(|(n, _)| n.clone()).collect();
+    let mut seen: HashMap<String, bool> = HashMap::new(); // (each name so far: whether one of its items has an AS)
+    for (item, name) in s.projection.iter_mut().zip(names) {
+        let Some((name, aliased)) = name else { continue };
+        let Some(before) = seen.get_mut(&name) else {
+            seen.insert(name, aliased);
+            continue;
+        };
+        *before |= aliased;
+        if !*before {
+            continue; // (two bare columns: DataFusion names the second)
+        }
+        let (SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr)) = item else { continue };
+        let fresh = (1..).map(|k| format!("{name}_{k}")).find(|n| !taken.contains(n)).expect("a free name");
+        taken.insert(fresh.clone());
+        *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias: Ident::with_quote('"', fresh) };
+    }
+}
 
 /// `(SELECT …)` as a query is the query itself: Postgres takes both, and a view's query must be a
 /// SELECT. Only a query with nothing of its own around the parentheses (WITH, ORDER BY, LIMIT,
@@ -4812,6 +4867,28 @@ mod tests {
         assert_eq!(s.to_string(), "SELECT id + 1 AS y, y * 2 AS z FROM u"); // (u's y wins, as in DuckDB)
         assert!(!later_aliases(&select("SELECT id AS a, y FROM u ORDER BY a")));
         assert!(wants_aliases("SELECT id + 1 AS a, a * 10 AS b FROM u") && !wants_aliases("SELECT id AS a FROM u ORDER BY a"));
+    }
+
+    #[test]
+    fn two_items_named_alike_get_names_of_their_own() {
+        // (Postgres and Spark answer `SELECT 1 AS a, 2 AS a`, where DataFusion refuses it: the later one is `a_1`, the next
+        // free name; two bare columns are DataFusion's to name; a quoted name is its own)
+        let select = |sql: &str| match *query(sql).unwrap().body {
+            SetExpr::Select(s) => *s,
+            _ => unreachable!(),
+        };
+        let named = |sql: &str| {
+            let mut s = select(sql);
+            distinct_aliases(&mut s);
+            s.to_string()
+        };
+        assert_eq!(named("SELECT 1 AS a, 2 AS A, 3 AS a_1"), "SELECT 1 AS a, 2 AS \"a_2\", 3 AS a_1");
+        assert_eq!(named("SELECT x, 1 AS x FROM t"), "SELECT x, 1 AS \"x_1\" FROM t");
+        assert_eq!(named("SELECT 1 AS x, t.x FROM t"), "SELECT 1 AS x, t.x AS \"x_1\" FROM t");
+        assert_eq!(named("SELECT x, x, 1 AS \"X\" FROM t"), "SELECT x, x, 1 AS \"X\" FROM t");
+        assert_eq!(named("SELECT 1 AS \"S LIKE \\abc\", 2 AS \"S LIKE \\abc\""), "SELECT 1 AS \"S LIKE \\abc\", 2 AS \"S LIKE \\abc_1\"");
+        assert!(alias_twice("SELECT 1 AS a, 2 AS a") && alias_twice("SELECT x, 1 AS x FROM t") && alias_twice("SELECT 1 AS \"b c\", 2 AS \"b c\""));
+        assert!(!alias_twice("SELECT x AS a, y AS b FROM t") && !alias_twice("SELECT 1 AS a UNION SELECT y AS b FROM t"));
     }
 
     #[test]
