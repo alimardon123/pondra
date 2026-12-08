@@ -20,6 +20,13 @@ fn conflict(message: String) -> Refusal { door(crate::iceberg::conflict(message)
 
 // ---------------------------------------------------------------- the REST catalog
 
+/// The Iceberg REST catalog's routes, which every node's port serves (`statement::Routes`, `rest`).
+pub static ICEBERG_REST: crate::registry::BuiltIn = crate::registry::BuiltIn {
+    name: "iceberg rest",
+    requires: &[],
+    register: |r| r.section_mut::<crate::statement::Routes>().add("iceberg rest", rest),
+};
+
 /// The Iceberg REST catalog API over what Pondra publishes: engines attach a node by URL —
 /// PyIceberg, DuckDB, Spark, Trino, Snowflake — instead of pointing at metadata files, and append
 /// to its tables (`update`, ADR-028). Namespace `default` is this lake's `public` schema, and each
@@ -27,7 +34,7 @@ fn conflict(message: String) -> Refusal { door(crate::iceberg::conflict(message)
 /// and `l.s` (`["l", "s"]`) for its others. Every table appears: one that publishes no Iceberg is served from its record
 /// (`iceberg::derived`, step 14d-4), and takes no commit. Tokens work
 /// as elsewhere (`Authorization: Bearer …`; a commit needs a writer's).
-pub fn rest() -> axum::Router<crate::app::App> {
+fn rest(_: &crate::statement::App) -> axum::Router<crate::statement::App> {
     use axum::routing::{get, post};
     let endpoints = ["GET /v1/{prefix}/namespaces", "POST /v1/{prefix}/namespaces", "GET /v1/{prefix}/namespaces/{namespace}", "HEAD /v1/{prefix}/namespaces/{namespace}", "DELETE /v1/{prefix}/namespaces/{namespace}",
         "GET /v1/{prefix}/namespaces/{namespace}/tables", "POST /v1/{prefix}/namespaces/{namespace}/tables", "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
@@ -69,8 +76,8 @@ fn missing(what: &str, kind: &str) -> (axum::http::StatusCode, axum::Json<Value>
 }
 
 /// Every namespace: its parts, its lake, and the schema in it.
-async fn spaces(app: &crate::app::App) -> Vec<(Vec<String>, std::sync::Arc<Lake>, String)> {
-    use crate::ddl::schemas;
+async fn spaces(app: &crate::statement::App) -> Vec<(Vec<String>, std::sync::Arc<Lake>, String)> {
+    use crate::objects::schema_names as schemas;
     use crate::text::PUBLIC;
     let attached = app.lake.attached.read().unwrap().clone();
     let mut out = vec![];
@@ -91,11 +98,11 @@ async fn spaces(app: &crate::app::App) -> Vec<(Vec<String>, std::sync::Arc<Lake>
 /// A namespace from the URL (its parts joined by 0x1F, as the REST spec has it). An attached lake's
 /// only under its own sign-in (`users::across`), and not for a user granted some tables: an engine
 /// reads whole files, and only grants naming another database's tables count.
-async fn space(app: &crate::app::App, ns: &str, scope: &crate::rights::Scope) -> Result<(Vec<String>, std::sync::Arc<Lake>, String), (axum::http::StatusCode, axum::Json<Value>)> {
+async fn space(app: &crate::statement::App, ns: &str, scope: &crate::auth::Scope) -> Result<(Vec<String>, std::sync::Arc<Lake>, String), (axum::http::StatusCode, axum::Json<Value>)> {
     let parts: Vec<&str> = ns.split('\u{1f}').collect();
     let found = spaces(app).await.into_iter().find(|(p, _, _)| *p == parts).ok_or_else(|| missing(&format!("namespace {}", parts.join(".")), "NoSuchNamespaceException"))?;
     if !std::sync::Arc::ptr_eq(&found.1, &app.lake) {
-        crate::users::across(&app.lake, &found.1, &found.0[0], scope).await.map_err(|e| refused(403, "ForbiddenException", crate::ext::said(&e)))?;
+        crate::signin::across(&app.lake, &found.1, &found.0[0], scope).await.map_err(|e| refused(403, "ForbiddenException", crate::codes::said(&e)))?;
         if !scope.whole() {
             return Err(refused(403, "ForbiddenException", format!("permission denied: {} is another database: its tables are read through it (the database {})", found.0[0], found.0[0])));
         }
@@ -105,17 +112,17 @@ async fn space(app: &crate::app::App, ns: &str, scope: &crate::rights::Scope) ->
 
 /// The namespaces the caller may see: an attached lake's only as `space` would open them (under its own sign-in, and
 /// not for a user granted some tables), as SQL's listings (`ddl::listed_for`, S27).
-async fn namespaces(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>) -> axum::Json<Value> {
+async fn namespaces(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>) -> axum::Json<Value> {
     let mut seen = vec![];
     for (parts, lake, _) in spaces(&app).await {
-        if std::sync::Arc::ptr_eq(&lake, &app.lake) || (who.scope.whole() && crate::users::across(&app.lake, &lake, &parts[0], &who.scope).await.is_ok()) {
+        if std::sync::Arc::ptr_eq(&lake, &app.lake) || (who.scope.whole() && crate::signin::across(&app.lake, &lake, &parts[0], &who.scope).await.is_ok()) {
             seen.push(parts);
         }
     }
     axum::Json(json!({"namespaces": seen}))
 }
 
-async fn namespace(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path(ns): axum::extract::Path<String>) -> Reply {
+async fn namespace(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path(ns): axum::extract::Path<String>) -> Reply {
     let (parts, _, _) = space(&app, &ns, &who.scope).await?;
     Ok(axum::Json(json!({"namespace": parts, "properties": {}})))
 }
@@ -123,7 +130,7 @@ async fn namespace(axum::extract::State(app): axum::extract::State<crate::app::A
 /// `POST /v1/namespaces`: `CREATE SCHEMA`, run as the caller (DDL: an admin's), in this lake: an
 /// attached lake's schemas are made by its own nodes, as in SQL. Its properties are none but
 /// `owner` (Spark's, the caller as in SQL); another is refused by name, since a schema keeps none.
-async fn create_namespace(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, body: bytes::Bytes) -> Reply {
+async fn create_namespace(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, body: bytes::Bytes) -> Reply {
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the namespace: {e}")))?;
     let parts: Vec<String> = asked["namespace"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
     if let Some(p) = asked["properties"].as_object().and_then(|p| p.keys().find(|k| *k != "owner")) {
@@ -141,7 +148,7 @@ async fn create_namespace(axum::extract::State(app): axum::extract::State<crate:
 
 /// `DELETE /v1/namespaces/{ns}`: `DROP SCHEMA`, as the caller. One that holds anything is `409
 /// NamespaceNotEmptyException`, as the REST specification has it (`as_caller`).
-async fn drop_namespace(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path(ns): axum::extract::Path<String>) -> Result<axum::http::StatusCode, Refusal> {
+async fn drop_namespace(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path(ns): axum::extract::Path<String>) -> Result<axum::http::StatusCode, Refusal> {
     let (parts, lake, schema) = space(&app, &ns, &who.scope).await?;
     if !std::sync::Arc::ptr_eq(&lake, &app.lake) {
         return Err(bad(format!("namespace {} is {}'s, an attached database: its schemas are dropped by its own nodes", parts.join("."), parts[0])));
@@ -157,11 +164,11 @@ fn quoted(n: &str) -> String {
 /// The tables with Iceberg metadata published, and those the catalog serves from their records (`iceberg::unserved` names
 /// none of their columns or files: step 14d-4), of those the catalog's one listing gives the caller (`ddl::listed_for`, as
 /// SQL's, MCP's and `/objects` list them; S27: a name it isn't granted isn't shown).
-async fn tables(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path(ns): axum::extract::Path<String>) -> Reply {
+async fn tables(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path(ns): axum::extract::Path<String>) -> Reply {
     let (parts, lake, schema) = space(&app, &ns, &who.scope).await?;
     let published = lake.cat.scan::<Published>("i/", "i0").await.unwrap_or_default();
-    let catalog = if std::sync::Arc::ptr_eq(&lake, &app.lake) { crate::naming::lake_name(&app.lake) } else { parts[0].clone() };
-    let listed = crate::ddl::listed_for(&app.lake, &who.scope).await.map_err(|e| refused(500, "ServiceFailureException", crate::ext::said(&e)))?;
+    let catalog = if std::sync::Arc::ptr_eq(&lake, &app.lake) { crate::objects::lake_name(&app.lake) } else { parts[0].clone() };
+    let listed = crate::objects::listed_for(&app.lake, &who.scope).await.map_err(|e| refused(500, "ServiceFailureException", crate::codes::said(&e)))?;
     let shown: std::collections::HashSet<&str> = listed.iter().filter(|o| o.lake == catalog && o.schema == schema).map(|o| o.name.as_str()).collect();
     let served = served_in(&lake, &schema, &shown).await;
     let names: std::collections::BTreeSet<String> = published.iter().filter(|(_, p)| p.version > 0).map(|(k, _)| crate::text::split(&k[2..]))
@@ -189,7 +196,7 @@ async fn served_in(lake: &Lake, schema: &str, shown: &std::collections::HashSet<
 }
 
 /// A table's name as SQL says it, from its namespace (`spaces`).
-fn sql_name(app: &crate::app::App, parts: &[String], lake: &std::sync::Arc<Lake>, schema: &str, table: &str) -> String {
+fn sql_name(app: &crate::statement::App, parts: &[String], lake: &std::sync::Arc<Lake>, schema: &str, table: &str) -> String {
     let q = quoted;
     match (std::sync::Arc::ptr_eq(lake, &app.lake), schema == crate::text::PUBLIC) {
         (true, true) => q(table),
@@ -200,12 +207,12 @@ fn sql_name(app: &crate::app::App, parts: &[String], lake: &std::sync::Arc<Lake>
 
 /// A statement for the catalog's table changes, run as the caller (DDL: an admin's). `drops_namespace`: the namespace DELETE route, whose
 /// 2BP01 is a namespace that isn't empty.
-async fn as_caller(app: &crate::app::App, who: &crate::auth::Principal, sql: &str, doing: Doing) -> Result<(), Refusal> { as_job(app, who, sql, doing, None).await }
+async fn as_caller(app: &crate::statement::App, who: &crate::auth::Principal, sql: &str, doing: Doing) -> Result<(), Refusal> { as_job(app, who, sql, doing, None).await }
 
 /// …as a job: a table it makes is the job's (`made_by`).
-async fn as_job(app: &crate::app::App, who: &crate::auth::Principal, sql: &str, doing: Doing, job: Option<String>) -> Result<(), Refusal> {
-    let (shows, who) = (who.scope.shows_code(), crate::routines::Who::signed(who.clone(), who.role, false));
-    let (req, how) = (crate::routines::Request { sql: sql.to_string(), ..Default::default() }, crate::statement::How { job: job.as_deref(), ..crate::statement::How::NONE });
+async fn as_job(app: &crate::statement::App, who: &crate::auth::Principal, sql: &str, doing: Doing, job: Option<String>) -> Result<(), Refusal> {
+    let (shows, who) = (who.scope.shows_code(), crate::statement::Who::signed(who.clone(), who.role, false));
+    let (req, how) = (crate::statement::Request { sql: sql.to_string(), ..Default::default() }, crate::statement::How { job: job.as_deref(), ..crate::statement::How::NONE });
     Box::pin(crate::statement::run_rows(app, req, how, who)).await.map(|_| ()).map_err(|e| exception(crate::codes::of(&e), crate::codes::told(&e, shows), doing))
 }
 
@@ -259,11 +266,11 @@ fn undone(r: Refusal, what: &str) -> Refusal {
 /// day or hour), its write order as `cluster_by` (columns sorted ascending), published as Iceberg
 /// (and anything else its `publish` property names). The metadata answered is its first
 /// version's. What Pondra's tables can't be is refused by name.
-async fn create(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path(ns): axum::extract::Path<String>, body: bytes::Bytes) -> Reply {
+async fn create(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path(ns): axum::extract::Path<String>, body: bytes::Bytes) -> Reply {
     let (parts, lake, schema) = space(&app, &ns, &who.scope).await?;
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the table: {e}")))?;
     let table = asked["name"].as_str().filter(|n| !n.is_empty()).ok_or_else(|| bad("a table without its name".into()))?;
-    let sql = create_sql(&sql_name(&app, &parts, &lake, &schema, table), &asked).map_err(|e| bad(crate::ext::said(&e)))?;
+    let sql = create_sql(&sql_name(&app, &parts, &lake, &schema, table), &asked).map_err(|e| bad(crate::codes::said(&e)))?;
     let name = crate::text::join(&schema, table);
     if asked["stage-create"].as_bool().unwrap_or(false) {
         // (a table made with its first commit, Spark's CREATE TABLE … AS SELECT: nothing made yet, the table as it will be
@@ -271,7 +278,7 @@ async fn create(axum::extract::State(app): axum::extract::State<crate::app::App>
         if lake.table_meta_if(&name).await.ok().flatten().is_some() || loaded(&lake, &name).await.is_ok() {
             return Err(refused(409, "AlreadyExistsException", format!("table {}.{table} exists", ns.replace('\u{1f}', "."))));
         }
-        let folder = crate::ddl::free_folder(&lake, &name).await.map_err(|e| bad(crate::ext::said(&e)))?.unwrap_or_else(|| name.clone()); // (as CREATE TABLE picks it)
+        let folder = crate::ddl::free_folder(&lake, &name).await.map_err(|e| bad(crate::codes::said(&e)))?.unwrap_or_else(|| name.clone()); // (as CREATE TABLE picks it)
         return Ok(axum::Json(json!({"metadata": staged(&lake.full(&format!("data/{folder}")), &asked), "config": {}})));
     }
     as_caller(&app, &who, &sql, Doing::Other).await?;
@@ -315,7 +322,7 @@ fn staged(location: &str, asked: &Value) -> Value {
     }
     json!({
         "format-version": 2, "table-uuid": uuid::Uuid::new_v4().to_string(), "location": location,
-        "last-sequence-number": 0, "last-updated-ms": crate::log::now_ms(), "last-column-id": last,
+        "last-sequence-number": 0, "last-updated-ms": crate::clock::wall_ms(), "last-column-id": last,
         "current-schema-id": 0, "schemas": [{"type": "struct", "schema-id": 0, "fields": fields, "identifier-field-ids": keys}],
         "default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": spec}], "last-partition-id": 999 + spec.len() as i64,
         "default-sort-order-id": orders.len() - 1, "sort-orders": orders,
@@ -343,11 +350,11 @@ fn assigned(asked: &Value) -> Option<&str> { asked["updates"].as_array()?.iter()
 /// Pondra's CREATE TABLE from what the commit makes current, then the engine's files taken as an append's are (as they
 /// were written, when they fit the table: no copy). If they can't be, the table is dropped again, so the statement
 /// leaves nothing.
-async fn made(app: &crate::app::App, who: &crate::auth::Principal, target: &str, lake: &std::sync::Arc<Lake>, name: &str, table: &str, asked: &Value, retried: bool) -> Reply {
+async fn made(app: &crate::statement::App, who: &crate::auth::Principal, target: &str, lake: &std::sync::Arc<Lake>, name: &str, table: &str, asked: &Value, retried: bool) -> Reply {
     // (made as the job its uuid names, so the table keeps the uuid the engine was given, or a new one: `iceberg::publish`)
     let job = format!("{}{}", crate::iceberg::MADE, assigned(asked).map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string));
     if !retried {
-        let sql = create_sql(target, &staged_request(table, asked)).map_err(|e| bad(crate::ext::said(&e)))?;
+        let sql = create_sql(target, &staged_request(table, asked)).map_err(|e| bad(crate::codes::said(&e)))?;
         as_job(app, who, &sql, Doing::Commit, Some(job.clone())).await?;
     }
     let mut current = None;
@@ -436,16 +443,16 @@ fn aligned(schema: &Value) -> bool {
 /// one set aside as a drop does, so UNDROP brings it back. The table keeps its uuid. Of the commit's requirements only the
 /// uuid is checked: a replace sets everything else anew.
 #[allow(clippy::too_many_arguments)] // (the table as the door knows it, and the commit)
-async fn replaced(app: &crate::app::App, who: &crate::auth::Principal, target: &str, lake: &std::sync::Arc<Lake>, name: &str, table: &str, current: &Value, asked: &Value) -> Reply {
+async fn replaced(app: &crate::statement::App, who: &crate::auth::Principal, target: &str, lake: &std::sync::Arc<Lake>, name: &str, table: &str, current: &Value, asked: &Value) -> Reply {
     use crate::write::Stmt;
     let meta = &current["metadata"];
     let uuid: Vec<Value> = asked["requirements"].as_array().into_iter().flatten().filter(|r| r["type"] == "assert-table-uuid").cloned().collect();
     requirements(meta, &json!({"requirements": uuid})).map_err(door)?;
     let publish = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.ok().flatten().map_or_else(|| "iceberg".to_string(), |m| m.publish.join(","));
     let request = replacement(table, asked, meta, &publish);
-    let sql = create_sql(target, &request).map_err(|e| bad(crate::ext::said(&e)))?.replacen("CREATE TABLE", "CREATE OR REPLACE TABLE", 1);
+    let sql = create_sql(target, &request).map_err(|e| bad(crate::codes::said(&e)))?.replacen("CREATE TABLE", "CREATE OR REPLACE TABLE", 1);
     let Some(Stmt::Create(c)) = crate::write::parse(&sql) else { return Err(bad(format!("{sql}: not a CREATE OR REPLACE TABLE"))) };
-    crate::rights::may_run(who.role, &Stmt::Create(c.clone())).map_err(|e| exception(crate::codes::of(&e), crate::ext::said(&e), Doing::Commit))?;
+    crate::rights::may_run(who.role, &Stmt::Create(c.clone())).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
     let data: Vec<Value> = asked["updates"].as_array().into_iter().flatten().filter(|u| ["add-snapshot", "set-snapshot-ref"].contains(&u["action"].as_str().unwrap_or_default())).cloned().collect();
     let snapshot = data.iter().find(|u| u["action"] == "add-snapshot").map(|u| u["snapshot"].clone());
     let job = format!("iceberg-replace:{name}:{}", snapshot.as_ref().map_or_else(|| uuid::Uuid::new_v4().to_string(), |s| s["snapshot-id"].to_string()));
@@ -484,7 +491,7 @@ async fn replaced(app: &crate::app::App, who: &crate::auth::Principal, target: &
                 Ok(None) => undone(r, &format!("{name} is as it was")),
                 _ => r,
             },
-            None => exception(crate::codes::of(&e), crate::ext::said(&e), Doing::Commit),
+            None => exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit),
         });
     }
     published(lake, name, current, true).await
@@ -636,7 +643,7 @@ fn schema_sql(name: &str, meta: &Value, asked: &Value) -> Result<Vec<String>> {
 
 /// `DELETE /v1/namespaces/{ns}/tables/{table}`: `DROP TABLE`, its files with it (the catalog's
 /// `purgeRequested` or not: a Pondra table's files are its own).
-async fn drop_table(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>) -> Result<axum::http::StatusCode, Refusal> {
+async fn drop_table(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>) -> Result<axum::http::StatusCode, Refusal> {
     let (parts, lake, schema) = space(&app, &ns, &who.scope).await?;
     there(&lake, &crate::text::join(&schema, &table), &format!("{}.{table}", parts.join("."))).await?;
     as_caller(&app, &who, &format!("DROP TABLE {}", sql_name(&app, &parts, &lake, &schema, &table)), Doing::Other).await?;
@@ -644,7 +651,7 @@ async fn drop_table(axum::extract::State(app): axum::extract::State<crate::app::
 }
 
 /// `POST /v1/tables/rename`: `ALTER TABLE … RENAME TO`, within its lake and schema.
-async fn rename(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, body: bytes::Bytes) -> Result<axum::http::StatusCode, Refusal> {
+async fn rename(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, body: bytes::Bytes) -> Result<axum::http::StatusCode, Refusal> {
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the rename: {e}")))?;
     let ns = |v: &Value| v["namespace"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\u{1f}");
     let (from, to) = (&asked["source"], &asked["destination"]);
@@ -662,7 +669,7 @@ async fn rename(axum::extract::State(app): axum::extract::State<crate::app::App>
 /// A table: its current metadata file, and what it says, its snapshots reaching back to those a writer that lost a race
 /// may have started from (`iceberg::served`); a table served from its record, its versions before the current one too
 /// unless the client asks for its current one alone (`snapshots=refs`: a client's `snapshot-loading-mode`).
-async fn load(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Reply {
+async fn load(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Reply {
     // (no such table, when its namespace isn't one either: an engine then reads `t.files` as the
     // metadata table `files` of `t`, as Spark does)
     let no_table = || missing(&format!("table {}.{table}", ns.replace('\u{1f}', ".")), "NoSuchTableException");
@@ -676,7 +683,7 @@ async fn load(axum::extract::State(app): axum::extract::State<crate::app::App>, 
 
 /// `HEAD …/tables/{table}`: is there such a table, one the catalog serves? It writes nothing, as a load of a table served
 /// from its record does (its version's objects: `iceberg::derived`).
-async fn exists(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>) -> Result<axum::http::StatusCode, Refusal> {
+async fn exists(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>) -> Result<axum::http::StatusCode, Refusal> {
     let no_table = || missing(&format!("table {}.{table}", ns.replace('\u{1f}', ".")), "NoSuchTableException");
     let (_, lake, schema) = space(&app, &ns, &who.scope).await.map_err(|_| no_table())?;
     let name = crate::text::join(&schema, &table);
@@ -688,12 +695,12 @@ async fn exists(axum::extract::State(app): axum::extract::State<crate::app::App>
 /// May the caller read table `name` through this door? A user's right to all of it: an engine reads the whole files (one
 /// it doesn't know of is no such table, `Scope::knows`).
 fn may_read(name: &str) -> Result<(), Refusal> {
-    crate::rights::may_here(crate::rights::Action::SelectAll, crate::rights::Object::Table(name)).map_err(|e| exception(crate::codes::of(&e), crate::ext::said(&e), Doing::Other))
+    crate::rights::may_here(crate::rights::Action::SelectAll, crate::rights::Object::Table(name)).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Other))
 }
 
 /// `POST …/tables/{table}/plan`: a scan's files, from the catalog (`iceberg::plan`). /v1/config asks clients to plan on the
 /// server (`scan-planning-mode`), so one that can reads no manifest; a client's own setting turns it off.
-async fn plan(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, body: bytes::Bytes) -> Reply {
+async fn plan(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, body: bytes::Bytes) -> Reply {
     let (lake, name) = scanned(&app, &who, &ns, &table).await?;
     let asked: Value = match body.is_empty() {
         true => json!({}),
@@ -703,7 +710,7 @@ async fn plan(axum::extract::State(app): axum::extract::State<crate::app::App>, 
 }
 
 /// `POST …/tables/{table}/tasks`: a page of a big plan, by the token its answer gave (`iceberg::fetched`).
-async fn tasks(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, body: bytes::Bytes) -> Reply {
+async fn tasks(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, body: bytes::Bytes) -> Reply {
     let (lake, name) = scanned(&app, &who, &ns, &table).await?;
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the fetch: {e}")))?;
     let token = asked["plan-task"].as_str().ok_or_else(|| bad("a fetch of scan tasks names its plan-task".into()))?;
@@ -711,7 +718,7 @@ async fn tasks(axum::extract::State(app): axum::extract::State<crate::app::App>,
 }
 
 /// A table a scan is planned of: its lake and its name there, once the caller may read it whole (`may_read`).
-async fn scanned(app: &crate::app::App, who: &crate::auth::Principal, ns: &str, table: &str) -> Result<(std::sync::Arc<Lake>, String), Refusal> {
+async fn scanned(app: &crate::statement::App, who: &crate::auth::Principal, ns: &str, table: &str) -> Result<(std::sync::Arc<Lake>, String), Refusal> {
     let no_table = || missing(&format!("table {}.{table}", ns.replace('\u{1f}', ".")), "NoSuchTableException");
     let (_, lake, schema) = space(app, ns, &who.scope).await.map_err(|_| no_table())?;
     let name = crate::text::join(&schema, table);
@@ -729,10 +736,10 @@ async fn scanned(app: &crate::app::App, who: &crate::auth::Principal, ns: &str, 
 /// commit asserts and commits it through the log, the views and tasks that follow the table taking
 /// it as they take the log's rows, and the table's next version is published under the writer's
 /// snapshot id. Anything else is refused by name.
-async fn update(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, body: bytes::Bytes) -> Reply {
+async fn update(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, body: bytes::Bytes) -> Reply {
     let (parts, lake, schema) = space(&app, &ns, &who.scope).await?;
     let name = crate::text::join(&schema, &table);
-    crate::rights::may_here(crate::rights::Action::Insert, crate::rights::Object::Table(&name)).map_err(|e| exception(crate::codes::of(&e), crate::ext::said(&e), Doing::Commit))?;
+    crate::rights::may_here(crate::rights::Action::Insert, crate::rights::Object::Table(&name)).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the commit: {e}")))?;
     let creates = asked["requirements"].as_array().into_iter().flatten().any(|r| r["type"] == "assert-create");
     let current = match loaded(&lake, &name).await {
@@ -758,7 +765,7 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::app::App>
         let restore = format!("RESTORE TABLE {target} TO {back}");
         // (as the host reads it: RESTORE is a MERGE from the table AT (…), `past.rs`)
         let asking = crate::host::Asking::of(&lake, &who.scope);
-        let merge = crate::front::expand(&asking, &restore, &std::collections::HashMap::new()).await.map_err(|e| bad(crate::ext::said(&e)))?;
+        let merge = crate::front::expand(&asking, &restore, &std::collections::HashMap::new()).await.map_err(|e| bad(crate::codes::said(&e)))?;
         as_caller(&app, &who, &merge, Doing::Commit).await?;
         return published(&lake, &name, &current, true).await;
     }
@@ -768,7 +775,7 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::app::App>
         requirements(&current["metadata"], &asked).map_err(door)?;
         let target = sql_name(&app, &parts, &lake, &schema, &table);
         let mut sql = match updates.iter().any(|u| u["action"] == "add-schema") {
-            true => schema_sql(&target, &current["metadata"], &asked).map_err(|e| bad(crate::ext::said(&e)))?,
+            true => schema_sql(&target, &current["metadata"], &asked).map_err(|e| bad(crate::codes::said(&e)))?,
             false => vec![],
         };
         sql.extend(properties_sql(&target, &updates));
@@ -793,13 +800,13 @@ async fn published(lake: &Lake, name: &str, current: &Value, changed: bool) -> R
             _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
         }
     }
-    loaded(lake, name).await.map(axum::Json).map_err(|e| bad(crate::ext::said(&e)))
+    loaded(lake, name).await.map(axum::Json).map_err(|e| bad(crate::codes::said(&e)))
 }
 
 /// `POST /v1/transactions/commit`: another engine's changes to several tables of a database, as
 /// one commit (ADR-029 §7): all of them, or none. Each is taken as a table's own commit is
 /// (`update`); a schema change goes on its own.
-async fn transaction(axum::extract::State(app): axum::extract::State<crate::app::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, body: bytes::Bytes) -> Result<axum::http::StatusCode, Refusal> {
+async fn transaction(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, body: bytes::Bytes) -> Result<axum::http::StatusCode, Refusal> {
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the transaction: {e}")))?;
     let (mut commits, mut at) = (vec![], None::<std::sync::Arc<Lake>>);
     for change in asked["table-changes"].as_array().into_iter().flatten() {
@@ -811,7 +818,7 @@ async fn transaction(axum::extract::State(app): axum::extract::State<crate::app:
         }
         let table = id["name"].as_str().unwrap_or_default();
         let name = crate::text::join(&schema, table);
-        crate::rights::may_here(crate::rights::Action::Insert, crate::rights::Object::Table(&name)).map_err(|e| exception(crate::codes::of(&e), crate::ext::said(&e), Doing::Commit))?;
+        crate::rights::may_here(crate::rights::Action::Insert, crate::rights::Object::Table(&name)).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
         let current = match loaded(&lake, &name).await {
             Ok(current) => current,
             Err(_) => return Err(unpublished(&lake, &name, &format!("{}.{table}", ns.join("."))).await),
@@ -830,14 +837,14 @@ async fn transaction(axum::extract::State(app): axum::extract::State<crate::app:
 
 /// Commits the leader records as one (`record`), sent to it; the rows written for them deleted if
 /// they are refused. The last table, as the catalog answers it.
-async fn commit(app: &crate::app::App, lake: &std::sync::Arc<Lake>, commits: Vec<Commit>) -> Result<Value, Refusal> {
+async fn commit(app: &crate::statement::App, lake: &std::sync::Arc<Lake>, commits: Vec<Commit>) -> Result<Value, Refusal> {
     let files: Vec<String> = commits.iter().flat_map(|c| c.written.iter().flat_map(|f| f.paths())).collect();
     let out = match std::sync::Arc::ptr_eq(lake, &app.lake) {
         true => app.record_iceberg(commits).await,
         false => crate::write::send(&lake.url, crate::write::Request::Iceberg(commits), &lake.node).await,
     };
     out.map_err(|e| {
-        let (raw, e) = (format!("{e:#}"), crate::ext::said(&e)); // (the words are matched raw, sent as said)
+        let (raw, e) = (format!("{e:#}"), crate::codes::said(&e)); // (the words are matched raw, sent as said)
         match (raw.contains(CONFLICT), raw.contains(REFUSED)) {
             (true, _) => {
                 let lake = lake.clone();

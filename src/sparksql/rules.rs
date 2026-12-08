@@ -337,8 +337,10 @@ fn sorted_by(shown: &str, given: &[Expr]) -> Result<Expr> {
     let (i, j, k) = (format!("{z}i"), format!("{z}j"), format!("{z}k"));
     let elem = |x: &str| crate::expander::parse_expr(&format!("array_element({}, {x})", given[0]));
     let cmp = bound(&body, &[(params[0].clone(), elem(&j)?), (params[1].clone(), elem(&i)?)]);
-    let n = "range(1, cardinality($_1) + 1)";
-    let rank = format!("1 + cardinality(array_filter({n}, {j} -> ($_2 < 0 OR ({j} < {i} AND $_2 = 0))))");
+    let n = "range(1, CAST(cardinality($_1) AS BIGINT) + 1)"; // (a BIGINT: cardinality is unsigned, which range takes no sum of)
+    // (each element's rank: 1 + the others that sort before it, an equal one before it by place; a BIGINT, as `array_position`
+    // takes it, where cardinality is unsigned)
+    let rank = format!("1 + CAST(cardinality(array_filter({n}, {j} -> ({j} <> {i} AND ($_2 < 0 OR ({j} < {i} AND $_2 = 0))))) AS BIGINT)");
     let (ranks, r) = (format!("array_transform({n}, {i} -> {rank})"), format!("{z}r"));
     // (the ranks worked out once, bound to `r` by a one-element array's transform: n² comparisons, not n³)
     crate::expander::filled(&format!("CASE WHEN $_1 IS NULL THEN NULL ELSE array_element(array_transform(make_array({ranks}), {r} -> array_transform({n}, {k} -> array_element($_1, array_position({r}, {k})))), 1) END"), &[given[0].clone(), cmp], crate::expander::grouped)
@@ -505,20 +507,22 @@ mod tests {
         assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(), "[2.5, 7.5]");
     }
 
-    /// Spark's `array_sort` with a comparator sorts by the comparator's answers (a NULL first, a descending one), each run
-    /// through Pondra's SQL; a one-argument `array_sort` is the ascending sort it was.
+    /// Spark's `array_sort` with a comparator sorts by the comparator's answers (a NULL first, a descending one, an element
+    /// never compared with itself), each run through Pondra's SQL (a node's session: its lambdas read the outer one's
+    /// parameter); a one-argument `array_sort` is the ascending sort it was.
     #[tokio::test]
     async fn array_sort_by_a_comparator_is_spark_s() {
-        let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
         for (spark, want) in [
             ("SELECT array_sort(array(5, 6, 1), (left, right) -> case when left < right then -1 when left > right then 1 else 0 end) AS s", "[1, 5, 6]"),
             ("SELECT array_sort(array('bc', 'ab', 'dc'), (x, y) -> case when x is null then -1 when y is null then 1 when x < y then 1 when x > y then -1 else 0 end) AS s", "[dc, bc, ab]"),
-            ("SELECT array_sort(array(3, NULL, 1)) AS s", "[1, 3, NULL]"),
+            ("SELECT array_sort(array(5, NULL, 1, 5), (x, y) -> case when x is null then -1 when y is null then 1 when x < y then -1 when x > y then 1 else 0 end) AS s", "[, 1, 5, 5]"),
+            ("SELECT array_sort(array(3, NULL, 1)) AS s", "[1, 3, ]"),
         ] {
             let mut stmts = crate::sparksql::statements(spark).unwrap();
             written(&mut stmts).unwrap();
             let sql = stmts.iter().map(|s| s.to_string()).collect::<String>();
-            let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+            let batches = crate::engine::sql(&ctx, &sql).await.unwrap().collect().await.unwrap();
             assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(), want, "{spark}");
         }
     }
