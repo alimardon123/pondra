@@ -12,6 +12,13 @@ use std::io::Write as _;
 /// Excel's rows at most, the header's among them.
 const MOST: usize = 1 << 20;
 
+/// The workbook as an answer's format (`?format=xlsx`, `answer::Formats`).
+pub static XLSX: crate::registry::BuiltIn = crate::registry::BuiltIn {
+    name: "xlsx",
+    requires: &[],
+    register: |r| r.section_mut::<crate::answer::Formats>().add("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", |_, b, _, _| workbook(b)),
+};
+
 pub fn workbook(batches: &[RecordBatch]) -> Result<Vec<u8>> {
     let n: usize = batches.iter().map(|b| b.num_rows()).sum();
     ensure!(n < MOST, "{n} rows: an Excel sheet holds at most {} (download CSV or Parquet instead)", MOST - 1);
