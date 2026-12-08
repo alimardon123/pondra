@@ -1396,9 +1396,12 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
     let new = match one(new, ids.clone())? {
         Some(n) if !shaped => {
             let rules = meta.rules()?;
-            match made_for.is_some_and(|t| crate::rules::Table::same(t, &rules)) {
-                true => Some(n),
-                false => Some(crate::rules::checked(&rules, table, n, true, crate::defaults::base())?), // (an UPDATE may not empty a NOT NULL column; jsonb in its own form)
+            match made_for {
+                Some(t) if crate::rules::Table::same(t, &rules) => Some(n),
+                // (rows shaped for other rules that keep or leave out a row: what they found is those rules'. Refused, as the
+                // log's stale rows are: the writer runs again, and is shaped for the table as it is then)
+                Some(t) if !t.rule_ids().eq(rules.rule_ids()) => return Err(crate::codes::coded("40001", crate::log::stale(table))),
+                _ => Some(crate::rules::checked(&rules, table, n, true, crate::defaults::base())?), // (an UPDATE may not empty a NOT NULL column; jsonb in its own form)
             }
         }
         n => n,
@@ -1409,7 +1412,7 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
     let inserted = new.as_ref().and_then(|n| Some(n.column_by_name(ROW_ID)?.null_count())).unwrap_or(0); // (new rows: no id yet)
     let src = |p: &str| Src { producer: format!("{producer}{p}"), seq: 1, prev: None, door: false };
     // (the table's rows a plain INSERT or a by-position MERGE put by its node's order carry it, for the leader: `log::placed_for`)
-    let append = |table: &str, batch: RecordBatch, src: Src| Append { table: table.into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: crate::log::placed_for(table), also: vec![] };
+    let append = |table: &str, batch: RecordBatch, src: Src| Append { table: table.into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: crate::log::placed_for(table), rules: None, also: vec![] };
     let mut pending = vec![];
     if meta.key.is_empty() {
         if old.is_some() {
@@ -1453,7 +1456,7 @@ pub(crate) fn carry(pending: &mut Vec<Append>, table: &str, meta: &TableMeta, pr
         None => {
             let src = Src { producer: producer.to_string(), seq: 1, prev: None, door: false };
             let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
-            pending.push(Append { table: table.into(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, also });
+            pending.push(Append { table: table.into(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also });
         }
     }
     Ok(())

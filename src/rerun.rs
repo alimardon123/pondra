@@ -1601,7 +1601,7 @@ pub(crate) async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str,
     let (mut pending, _) = crate::change::appends(lake, seq, view, meta, vec![old], vec![new], &producer, false, false, None).await?; // (a view's rows: upserts)
     if pending.is_empty() {
         // (nothing came out different: only its progress moves, both parts' together)
-        let empty = |table: String, s: SchemaRef| crate::log::Append { table, src: crate::log::Src { producer: String::new(), seq: 0, prev: None, door: false }, batch: RecordBatch::new_empty(s), ack: tokio::sync::oneshot::channel().0, placed: None, also: vec![] };
+        let empty = |table: String, s: SchemaRef| crate::log::Append { table, src: crate::log::Src { producer: String::new(), seq: 0, prev: None, door: false }, batch: RecordBatch::new_empty(s), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![] };
         let s = meta.schema()?;
         pending = vec![empty(view.to_string(), s.clone()), empty(crate::sys::deleted(view), s)];
     }

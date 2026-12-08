@@ -451,9 +451,10 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 puts.extend(crate::views::checked_tables(lake, &found, m.retention_secs, None).await?);
             }
             if c.on == Some(OnViolation::Fail) {
-                // (the rows already there are counted as the node reads them. Known window: a link is checked by the node that
-                // writes (`rules::links`), not refused by the leader for a stale entry as an enforced UNIQUE is (`checked`); a write
-                // that read the old entry and flushes after the block can land an orphan neither counted nor checked. Not fixed here.)
+                // (the rows already there are counted as the node reads them. A node that checked a write's rows against the old
+                // entry has its flush refused by the leader (`log`'s step 2, `Ack::stale`), and the rows are sent again, checked. This
+                // covers the rules that keep, leave out or count a row (EXPECT, links: `rule_ids`), not CHECK or NOT NULL. Still open:
+                // a follower's transaction COMMIT, and a `routed` table's rows (`constraints::queue`).)
                 puts.push((key.clone(), crate::store::json(&m)));
                 let found = async { kept_then_settled(lake, std::mem::take(&mut puts)).await?; violations(lake, table, &c, lake.visible()).await }.await;
                 if let Ok(None | Some(0)) = found {
@@ -707,7 +708,7 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
     }
     // (an empty batch still moves its producer's seq: `change::appends` has nothing to append for it)
     let mut pending = match batch.num_rows() {
-        0 => vec![Append { table: table.into(), src: src.clone(), batch: RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?), ack: tokio::sync::oneshot::channel().0, placed: None, also: vec![] }],
+        0 => vec![Append { table: table.into(), src: src.clone(), batch: RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![] }],
         _ => crate::change::appends(lake, seq, table, &meta, vec![], vec![batch], "", false, false, None).await?.0, // (a loader's rows: upserts)
     };
     let table_append = pending.first_mut().ok_or_else(|| anyhow::anyhow!("no rows for {table}"))?;
