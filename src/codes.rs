@@ -81,7 +81,7 @@ fn store_df(e: &object_store_df::Error) -> Option<Option<&'static str>> {
 }
 
 /// An error in words: its causes after it, each said once, DataFusion's and Arrow's labels taken off, and the files it
-/// names as SQL named them (`ext_names::readable`, the same at every door). A node leaves out more: `ext::said`.
+/// names as SQL named them (`ext_spec::readable`, the same at every door). A node leaves out more: `ext::said`.
 pub fn words(e: &anyhow::Error) -> String {
     let mut out = String::new();
     for c in e.chain().map(|c| c.to_string()) {
@@ -102,7 +102,7 @@ pub fn words(e: &anyhow::Error) -> String {
     }
     let out = SPILL_SAYS.iter().chain(POSTGRES_SAYS).fold(out, |out, (from, to)| out.replace(from, to));
     let out = dimensions(out);
-    crate::ext_names::readable(&out) // (DataFusion's words for spilling, in the setting Pondra asks for, and in Postgres's words; files as SQL named them)
+    crate::ext_spec::readable(&out) // (DataFusion's words for spilling, in the setting Pondra asks for, and in Postgres's words; files as SQL named them)
 }
 
 /// The SQL parser's error, which DataFusion says twice (`SQL error: ParserError("…")`, then its source's `sql parser
