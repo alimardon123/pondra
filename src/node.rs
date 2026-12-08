@@ -5382,10 +5382,15 @@ mod tests {
         ctx.register_table("expectations", expected).unwrap();
         let counts = ctx.sql(&format!("SELECT expectation, CAST(sum(failed) AS BIGINT) AS n FROM expectations WHERE view = '{view}' GROUP BY expectation ORDER BY expectation")).await.unwrap().collect().await.unwrap();
         let counts = json(counts);
-        let meta = std::sync::Arc::new(lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(crate::rejects::TABLE)).await.unwrap().unwrap());
-        let left_out = crate::query::table_view(lake, &ctx, crate::rejects::TABLE, &meta, false, None, scope).await.unwrap();
-        ctx.register_table("rejects", left_out).unwrap();
-        let rejects = json(ctx.sql("SELECT rule, \"row\" FROM rejects ORDER BY \"row\"").await.unwrap().collect().await.unwrap());
+        // (no rule has left a row out yet: no rejects table)
+        let rejects = match lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(crate::rejects::TABLE)).await.unwrap() {
+            Some(meta) => {
+                let left_out = crate::query::table_view(lake, &ctx, crate::rejects::TABLE, &std::sync::Arc::new(meta), false, None, scope).await.unwrap();
+                ctx.register_table("rejects", left_out).unwrap();
+                json(ctx.sql("SELECT rule, \"row\" FROM rejects ORDER BY \"row\"").await.unwrap().collect().await.unwrap())
+            }
+            None => serde_json::json!([]),
+        };
         (rows, counts, rejects)
     }
 
@@ -5762,6 +5767,129 @@ mod tests {
             let e = run("INSERT INTO c VALUES (9)").await.unwrap_err();
             assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
             assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 0}]));
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A table whose rows its leader checks (an enforced UNIQUE): a row a node checked before a link was added (rule ids
+    /// `Some(vec![])`) is refused 40001 by the leader's checked append and never lands; a row checked against the table's rules
+    /// now commits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_tables_row_checked_before_a_link_was_added_is_refused() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::record_batch::RecordBatch;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let json = |b: Vec<RecordBatch>| serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&b).unwrap()).unwrap();
+            let count = |sql: &'static str| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, sql, &scope).await.unwrap();
+                    json(app.query_front(&front, &[], Some("0"), &scope).await.unwrap())
+                }
+            };
+            run("CREATE TABLE p (id BIGINT UNIQUE NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO p VALUES (1)").await.unwrap();
+            run("CREATE TABLE c (id BIGINT UNIQUE, pid BIGINT)").await.unwrap(); // (an enforced UNIQUE: routed)
+            run("ALTER TABLE c ADD CONSTRAINT k FOREIGN KEY (pid) REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL").await.unwrap();
+            let rows = |id: i64, pid: i64| {
+                RecordBatch::try_from_iter([
+                    ("id", std::sync::Arc::new(Int64Array::from(vec![id])) as ArrayRef),
+                    ("pid", std::sync::Arc::new(Int64Array::from(vec![pid])) as ArrayRef),
+                ])
+                .unwrap()
+            };
+            let leader = |batch: RecordBatch, producer: &str, rules: Option<Vec<String>>| {
+                let src = crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false };
+                crate::constraints::leader(app.lake.clone(), app.seq.clone().expect("the leader's sequencer"), "c".into(), src, batch, vec![], rules)
+            };
+            // (a node that hadn't seen the ALTER: its orphan row checked against no rules)
+            let e = match leader(rows(1, 9), "old-node", Some(vec![])).await {
+                Ok(_) => panic!("refused: checked before the link"),
+                Err(e) => e,
+            };
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            assert!(format!("{e:#}").contains("its checks changed while its rows were written"), "{e:#}");
+            assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 0}]), "no orphan landed");
+            // (the same node, sent again checked against the table as it is now)
+            let ids: Vec<String> = app.lake.cat.meta(&crate::store::table_key("c")).await.unwrap().unwrap().rule_ids().map(str::to_string).collect();
+            leader(rows(2, 1), "new-node", Some(ids)).await.expect("a row checked against the table's rules commits");
+            assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 1}]));
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A transaction's rows that missed a link another session added while it ran are refused at COMMIT, 40001, and none lands:
+    /// from a session on the leader (the rules they were shaped for at hand) and from a follower's (its rows as IPC, the ids
+    /// of the rules they met alone: `Commit::met`); a follower's whose rows met the table's rules commits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_rows_that_missed_a_link_added_meanwhile_are_refused_at_commit() {
+        use base64::Engine;
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::record_batch::RecordBatch;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let json = |b: Vec<RecordBatch>| serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&b).unwrap()).unwrap();
+            let count = |sql: &'static str| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, sql, &scope).await.unwrap();
+                    json(app.query_front(&front, &[], Some("0"), &scope).await.unwrap())
+                }
+            };
+            run("CREATE TABLE p (id BIGINT UNIQUE NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO p VALUES (1)").await.unwrap();
+            run("CREATE TABLE c (pid BIGINT)").await.unwrap();
+            in_session(&app, "txn-1", "BEGIN").await.unwrap();
+            in_session(&app, "txn-1", "INSERT INTO c VALUES (9)").await.unwrap(); // (shaped for no rules)
+            run("ALTER TABLE c ADD CONSTRAINT k FOREIGN KEY (pid) REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL").await.unwrap();
+            let e = in_session(&app, "txn-1", "COMMIT").await.expect_err("its row missed the link");
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            assert!(format!("{e:#}").contains("its checks changed while its rows were written"), "{e:#}");
+            assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 0}]), "no orphan landed");
+            // (a follower's COMMIT, as it reaches the leader over HTTP)
+            let sent = |pid: i64, met: Vec<String>| -> crate::txn::Commit {
+                let batch = RecordBatch::try_from_iter([("pid", std::sync::Arc::new(Int64Array::from(vec![pid])) as ArrayRef)]).unwrap();
+                let rows = base64::engine::general_purpose::STANDARD.encode(crate::answer::ipc(&[batch]).unwrap());
+                serde_json::from_value(serde_json::json!({"id": format!("f{pid}"), "tables": [["c", rows, ""]], "met": {"c": met}})).unwrap()
+            };
+            let commit = |c: crate::txn::Commit| crate::txn::commit_here(&app.lake, app.seq.as_ref().expect("the leader's sequencer"), &app.lock, c);
+            let e = commit(sent(9, vec![])).await.expect_err("its row missed the link");
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 0}]), "no orphan landed");
+            let ids: Vec<String> = app.lake.cat.meta(&crate::store::table_key("c")).await.unwrap().unwrap().rule_ids().map(str::to_string).collect();
+            commit(sent(1, ids)).await.expect("its row met the link");
+            assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 1}]));
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A transaction's rows of a table it made with an EXPECT commit, though the leader makes the table again from its words
+    /// with new ids for its rules: the rows were shaped for the same rules. So do its rows of a table whose EXPECT it dropped
+    /// with its column after writing them. Neither is refused as stale (40001): only rows that missed a rule the table has are.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_rows_shaped_for_its_own_changes_to_a_tables_rules_commit() {
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            for sql in ["BEGIN", "CREATE TABLE t (a BIGINT, EXPECT (a < 100))", "INSERT INTO t VALUES (5), (500)", "COMMIT"] {
+                in_session(&app, "txn-1", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let (rows, counts, _) = findings(&app, "t").await;
+            assert_eq!(rows, j!([{"a": 5}, {"a": 500}]), "both rows kept");
+            assert_eq!(counts, j!([{"expectation": "t_a_expect", "n": 1}]), "500 counted");
+            in_session(&app, "s", "CREATE TABLE u (a BIGINT, b BIGINT, EXPECT (b < 100))").await.unwrap();
+            for sql in ["BEGIN", "INSERT INTO u VALUES (1, 500)", "ALTER TABLE u DROP COLUMN b", "COMMIT"] {
+                in_session(&app, "txn-2", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            assert_eq!(findings(&app, "u").await.0, j!([{"a": 1}]), "its row is in, without b");
             marks.abort();
         })
         .await
