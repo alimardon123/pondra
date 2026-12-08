@@ -1165,7 +1165,7 @@ impl FlightService for Door {
                 },
                 (None, Some(table)) => {
                     // Its schema names every column: a user needs SELECT on all of them, as its log stream does (checked before the table is looked up, so an unreadable one isn't told apart).
-                    crate::rights::may(&who, crate::rights::Action::SelectAll, crate::rights::Object::Table(table)).map_err(|e| w.denied(e))?;
+                    crate::follow::may(Some(&who), table).map_err(|e| w.denied(e))?;
                     let meta = app.lake.cat.meta(&table_key(table)).await.map_err(w.err())?.ok_or_else(|| refused("42P01", format!("no table {table}")))?;
                     let full = crate::answer::schema(&meta.logical_columns()).map_err(w.err())?;
                     let order = meta.sql_order(); // (no columns asked: SQL's order, as the log stream sends them)
@@ -1203,13 +1203,9 @@ impl FlightService for Door {
                 }
                 (None, Some(table)) => {
                     let name = crate::auth::catalog_name(&table);
-                    crate::rights::may(&signed, crate::rights::Action::SelectAll, crate::rights::Object::Table(&name)).map_err(|e| w.denied(e))?; // (a stream of rows: every column, as `/watch` needs)
-                    // (the rows come after this call's scope has ended: its sign-in is checked again, and the table's whole rows
-                    // with it, so a REVOKE, a DROP USER or a session's end stops them with its commit, as at `/watch`: 11-03 audit H1)
+                    crate::follow::may(Some(&signed), &name).map_err(|e| w.denied(e))?; // (a stream of rows: every column, as `/watch` needs)
                     let header = req.metadata().get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
-                    let revoked = crate::rights::follow_until(app.clone(), Some(signed), crate::auth::operator(), header, move |p| {
-                        crate::rights::may(p, crate::rights::Action::SelectAll, crate::rights::Object::Table(&name)).is_ok()
-                    });
+                    let revoked = crate::follow::until(app.clone(), Some(signed), crate::auth::operator(), header, &name);
                     Ok(Response::new(log_stream(w, app.clone(), table, json.after, json.columns, json.follow, revoked).await?))
                 }
                 _ => Err(refused("22023", "{\"sql\": …} or {\"table\": …}")),

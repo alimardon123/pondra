@@ -161,7 +161,6 @@ mcp -> ddl
 mcp -> expander
 mcp -> find
 mcp -> pages
-mcp -> rights
 mcp -> routines
 mcp -> store
 mcp -> temp

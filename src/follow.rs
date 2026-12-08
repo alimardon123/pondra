@@ -16,6 +16,22 @@ pub enum Kind {
     Changes,
 }
 
+/// May `who` (None: the request being served's) follow `table`: its rows come whole, so it needs SELECT on every column and
+/// every row of it (`Action::SelectAll`, as a filter on a grant's rows can't be kept on a stream of whole rows). One rule for
+/// every door that hands a table's rows on (`/watch`, Flight's table stream and its schema, MCP's `changes`), asked before
+/// anything is read, so a table it may not read isn't told apart from one that isn't there.
+pub fn may(who: Option<&crate::auth::Principal>, table: &str) -> anyhow::Result<()> {
+    crate::rights::may_via(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(table), crate::rights::Via::Door)
+}
+
+/// When `who`'s follow of `table` ends (`rights::follow_until`): at the commit that takes `may` away from it (a REVOKE, a
+/// DROP USER, a session's end), or its credential's end. Its rows come after its request's scope has ended, so its sign-in
+/// is checked again with each commit that moves the rights, the door's way (`header`, `operator`: 11-02 audit H3, 11-03 H1).
+pub fn until(app: crate::app::App, who: Option<crate::auth::Principal>, operator: bool, header: Option<String>, table: &str) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let table = table.to_string();
+    crate::rights::follow_until(app, who, operator, header, move |p| may(Some(p), &table).is_ok())
+}
+
 /// The rows of `table` committed after `after`, up to and with `upto`, as `kind` reads them.
 pub async fn read(lake: &Lake, table: &str, after: u64, upto: u64, kind: Kind) -> anyhow::Result<Vec<RecordBatch>> {
     match kind {

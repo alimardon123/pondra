@@ -1446,16 +1446,11 @@ struct WatchParams {
 /// New rows of a table as NDJSON, pushed the moment they commit (a view's rows included); with
 /// `?changes=true`, its changes: UPDATE's and DELETE's too, with the rows' system columns.
 async fn watch(State(app): State<App>, Path(name): Path<String>, Query(p): Query<WatchParams>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap) -> Response {
-    if let Err(e) = crate::rights::may_here(crate::rights::Action::SelectAll, crate::rights::Object::Table(&name)) {
+    if let Err(e) = crate::follow::may(None, &name) {
         return (StatusCode::FORBIDDEN, crate::ext::said(&e)).into_response(); // (a user's: the whole rows)
     }
-    // (the rows come after this request's scope has ended: its sign-in is checked again, and the table's whole rows with it, so
-    // a REVOKE, a DROP USER or a session's end stops them with its commit: 11-02 audit H3, 11-08 M7, `rights::follow_until`)
     let (operator, header) = caller(&headers);
-    let table = name.clone();
-    let revoked = crate::rights::follow_until(app.clone(), who.map(|w| w.0), operator, header, move |p| {
-        crate::rights::may(p, crate::rights::Action::SelectAll, crate::rights::Object::Table(&table)).is_ok()
-    });
+    let revoked = crate::follow::until(app.clone(), who.map(|w| w.0), operator, header, &name);
     let after = p.after.unwrap_or_else(|| app.lake.visible());
     let kind = if p.changes { crate::follow::Kind::Changes } else { crate::follow::Kind::Rows };
     let marks = p.marks;
