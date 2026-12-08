@@ -366,73 +366,27 @@ fn pending(last_stop: Option<Instant>, resident: usize, line: usize, now: Instan
     resident >= line && last_stop.is_some_and(|at| now.duration_since(at) < HOLD)
 }
 
-// The request's memory. Each thread of jemalloc keeps two counters, the bytes it has allocated and the
-// bytes it has freed (`thread.allocatedp`, `thread.deallocatedp`: no stats build needed). A poll of a future
-// runs on one thread, so the difference of the two counters across the poll is what that poll did, and a
-// request charged each poll's difference is charged its own memory, less what it gave back. jemalloc
-// is the node's allocator on Linux with glibc (`main.rs`); a program with another allocator, and every
-// other OS, has no counters: `thread_net` is then 0, and every request counts 0, so `pick` goes by age.
-#[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))]
-mod counters {
-    use std::cell::Cell;
-
-    thread_local! {
-        // This thread's two counters' addresses, read on its first poll (null where jemalloc has none).
-        static POINTERS: Cell<Option<(*const u64, *const u64)>> = const { Cell::new(None) };
-    }
-
-    // The address jemalloc keeps for the counter `name` (null where it keeps none).
-    fn address(name: &std::ffi::CStr) -> *const u64 {
-        crate::jemalloc::read(name).unwrap_or(std::ptr::null())
-    }
-
-    pub fn net() -> i64 {
-        let (allocated, freed) = POINTERS.with(|c| match c.get() {
-            Some(p) => p,
-            None => {
-                let p = (address(c"thread.allocatedp"), address(c"thread.deallocatedp"));
-                c.set(Some(p));
-                p
-            }
-        });
-        if allocated.is_null() || freed.is_null() {
-            return 0;
-        }
-        // SAFETY: both are this thread's own counters, which jemalloc keeps for the thread's life.
-        unsafe { (*allocated as i64).wrapping_sub(*freed as i64) }
-    }
-
-    // Every arena's free pages go back to the OS (4096 is `MALLCTL_ARENAS_ALL`); the command takes no value, and a
-    // failed purge leaves the pages where they were, so its return code is ignored.
-    pub fn purge() {
-        crate::jemalloc::write(c"arena.4096.purge", ());
-    }
-}
-
-/// Bytes this thread has allocated less the bytes it has freed (see above); 0 where there are no counters.
-#[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))]
+// The request's memory. The allocator counts, for each thread, the bytes it has allocated less the bytes it has freed
+// (`machine::Allocator`: jemalloc's thread counters). A poll of a future runs on one thread, so the difference of that
+// count across the poll is what that poll did, and a request charged each poll's difference is charged its own memory,
+// less what it gave back. jemalloc is the node's allocator on Linux with glibc (`main.rs`); a program with another
+// allocator, and every other OS, has no counters: `thread_net` is then 0, and every request counts 0, so `pick` goes by
+// age.
 fn thread_net() -> i64 {
-    counters::net()
-}
-
-/// Bytes this thread has allocated less the bytes it has freed; 0 where there are no counters.
-#[cfg(not(all(feature = "doors", target_os = "linux", target_env = "gnu")))]
-fn thread_net() -> i64 {
-    0
+    // (the allocator's counter, looked up once: this runs twice a poll)
+    static NET: std::sync::OnceLock<Option<fn() -> i64>> = std::sync::OnceLock::new();
+    NET.get_or_init(|| crate::machine::allocator().thread_net).map_or(0, |net| net())
 }
 
 /// Hands the allocator's free pages back to the OS now. jemalloc keeps freed pages about ten seconds (`main.rs`):
 /// purged, resident memory read after this says what the process holds, and the watch goes by that. Where jemalloc
 /// isn't the allocator (another OS, or a program embedding the library), there is nothing to purge, and a big free
 /// goes back at once.
-#[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))]
 fn purge() {
-    counters::purge()
+    if let Some(purge) = crate::machine::allocator().purge {
+        purge();
+    }
 }
-
-// (no jemalloc to purge here: see the version above)
-#[cfg(not(all(feature = "doors", target_os = "linux", target_env = "gnu")))]
-fn purge() {}
 
 // The tests run on jemalloc too, as the node does, so the meter has counters to read there.
 #[cfg(all(test, feature = "doors", target_os = "linux", target_env = "gnu"))]
