@@ -12247,8 +12247,8 @@ def server():
     in on its own (a grant in one covers none of the others, an open one opens nothing of another); the whole process's metrics
     go to whoever runs the nodes, not to a database's superuser; a Kafka port (`--kafka`) takes each connection to the database
     its sign-in names (`hr/bob`; a name with no `/` the default, and a database that doesn't exist refused by name), and a
-    produce or a consume there is that database's table; `--flight` is refused, and a folder that holds other things than
-    lakes isn't made one."""
+    produce or a consume there is that database's table; a Flight call goes to the database its `database` header names
+    (S4), and a folder that holds other things than lakes isn't made one."""
     import base64, psycopg
     folder = new_lake()  # (a folder of lakes, here)
     for name, q in [("sales", "CREATE TABLE orders AS SELECT 1 AS id, 10.5 AS amount UNION ALL SELECT 2, 20.0"),
@@ -12260,8 +12260,8 @@ def server():
         log = open(f"/tmp/pondra-{port}-server-{uuid.uuid4().hex[:6]}.stderr", "w")  # (its databases' nodes write here too: CI keeps it when a check fails)
         # (a database stops once its log is tiered, and a node's own records — the history, the audit log — commit
         # quietly, tiered at the latest every 4 × --tier-secs: 4 s here, not the default's 40)
-        # (a Kafka port too, at port + 1: nothing else of this check listens there)
-        p = subprocess.Popen([BIN, "serve", *(how or [folder]), "--addr", f"127.0.0.1:{port}", "--pg", f"127.0.0.1:{pg}", "--kafka", f"127.0.0.1:{port + 1}", "--memory-gb", "1.5", "--tier-secs", "1"], env=env, stdout=subprocess.DEVNULL, stderr=log)
+        # (a Kafka port too, at port + 1, and a Flight port at port + 11: nothing else of this check listens there)
+        p = subprocess.Popen([BIN, "serve", *(how or [folder]), "--addr", f"127.0.0.1:{port}", "--pg", f"127.0.0.1:{pg}", "--kafka", f"127.0.0.1:{port + 1}", "--flight", f"127.0.0.1:{port + 11}", "--memory-gb", "1.5", "--tier-secs", "1"], env=env, stdout=subprocess.DEVNULL, stderr=log)
         until(lambda: _try(lambda: call(port, "GET", "/databases") is not None), True, 30)
         return p
     srv = start()
@@ -12319,6 +12319,20 @@ def server():
     until(lambda: _try(lambda: sql(port, "SELECT 1")) is None, True, 10)
     srv = start(["--lakes", folder])  # (named so, nothing guessed: for services)
     checks["killed and started again, the server serves the same databases"] = sorted(running()) == ["hr", "lake", "sales"] and pq("sales", "SELECT count(*) FROM orders") == [(3,)]
+    # Flight on a folder of lakes (S4): a call's `database` header picks its database, as Postgres's startup message does;
+    # a call naming none gets the default one; one naming no database there is refused with Postgres's code.
+    import pyarrow.flight as fl
+    flight = fl.FlightClient(f"grpc://127.0.0.1:{port + 11}")
+    def flown(q, db=None):
+        try:
+            options = fl.FlightCallOptions(headers=[(b"database", db.encode())] if db else [])
+            return flight.do_get(fl.Ticket(json.dumps({"sql": q})), options).read_all().to_pylist()
+        except Exception as e:  # (pyarrow raises the gRPC status as its own error: its text carries the words)
+            return f"ERROR {e}"
+    nope = flown("SELECT 1 AS one", "nope")
+    checks["--flight: a call's database header picks its database, one with none gets the default, an unknown one is refused by name"] = \
+        flown("SELECT count(*) AS n FROM orders", "sales") == [{"n": 3}] and flown("SELECT text FROM notes") == [{"text": "hi"}] \
+        and flown("SELECT text FROM notes", "lake") == [{"text": "hi"}] and isinstance(nope, str) and 'database "nope" does not exist' in nope
     # Each database signs in on its own (the nodes attach each other): a grant in one covers none of
     # the others, and one nothing locks opens nothing of another.
     def at(db, q, who=None):
@@ -12480,8 +12494,6 @@ def server():
     checks["Kafka: the same name with a wrong password is refused; nosuch/x is refused, saying the database does not exist"] = \
         right == (0, None) and wrong[0] == 58 and missing[0] == 58 and 'database "nosuch" does not exist' in (missing[1] or "")
     tokened.kill()
-    refused = subprocess.run([BIN, "serve", folder, "--addr", f"127.0.0.1:{port + 5}", "--flight", "127.0.0.1:1"], capture_output=True, text=True, timeout=30)
-    checks["--flight is refused by name (a Flight port is one lake's)"] = refused.returncode != 0 and "one lake" in refused.stderr
     other = tempfile.mkdtemp(prefix="pondra-notalake-")
     open(os.path.join(other, "notes.txt"), "w").write("mine")
     kept = subprocess.run([BIN, "serve", other, "--addr", f"127.0.0.1:{port + 6}"], capture_output=True, text=True, timeout=30)
@@ -14506,10 +14518,11 @@ def agent_branch():
         setup = [as_(boss, q) for q in [
             "CREATE TABLE t (x INT)", "INSERT INTO t VALUES (1)",
             "CREATE TABLE kt (k INT PRIMARY KEY, v TEXT)", "INSERT INTO kt VALUES (1, 'a')",
-            "CREATE TABLE hidden (x INT)",
+            "CREATE TABLE hidden (x INT)", "CREATE TABLE ft (x INT)",
             "CREATE ROLE agent WRITES TO BRANCH",
             f"CREATE USER bot PASSWORD '{PW}'", "GRANT agent TO bot",
             "GRANT SELECT, INSERT, UPDATE, DELETE ON t TO bot", "GRANT SELECT, INSERT, UPDATE, DELETE ON kt TO bot",
+            "GRANT SELECT ON ft TO bot", "GRANT INSERT ON ft TO bot WHERE x < 100", "GRANT UPDATE ON ft TO bot WHERE x < 100",
             f"CREATE USER eve PASSWORD '{PW}'"]]
         checks["as a superuser, t and kt are made with a row each, role agent WRITES TO BRANCH is made, bot holds agent with its grants on t and kt, and user eve is made"] = \
             all("ERROR" not in str(r) for r in setup)
@@ -14629,6 +14642,26 @@ def agent_branch():
             checks["after the row doors, main's t still reads {1}"] = xs(boss) == [1]
         except Exception as e:
             info["exceptions"].append(f"row doors: {e}"[:300])
+
+        # 8c: a filter on the rows it may insert holds on its branch too (step 6 piece 6d-2 C): its grants here are its grants
+        # there, so an INSERT's rows (SQL's, a query's, a row door's) are worked out here and each is checked, refused 42501 for
+        # a row it doesn't hold, as in main; a change of its branch's table under a filter is refused (0A000), since that
+        # database's leader carries it out, reading every row
+        try:
+            ins = [raw(bot, q) for q in ["INSERT INTO ft VALUES (5)", "INSERT INTO ft SELECT 7", "INSERT INTO ft VALUES (500)"]]
+            app = [raw(bot, body, path=f"/append/ft?producer=bot-ft&seq={i}") for i, body in [(1, '{"x": 9}\n'), (2, '{"x": 900}\n')]]
+            upd = raw(bot, "UPDATE ft SET x = 1")
+            info["branch_filters"] = {"insert": ins, "append": app, "update": upd}
+            checks["as bot under GRANT INSERT ON ft … WHERE x < 100, INSERT INTO ft VALUES (5) and INSERT INTO ft SELECT 7 land on its branch, and VALUES (500) is refused (403, 42501) naming the filter"] = \
+                ins[0][0] == 200 and ins[1][0] == 200 and ins[2][0] == 403 and "violates the filter" in ins[2][1]
+            checks["POST /append/ft as bot: x = 9 lands on its branch, x = 900 is refused naming the filter"] = \
+                app[0][0] == 200 and app[1][0] == 403 and "violates the filter" in app[1][1]
+            checks["as bot under GRANT UPDATE ON ft … WHERE x < 100, UPDATE ft is refused (501, 0A000): its branch's leader would read every row"] = \
+                upd[0] == 501 and "isn't checked" in upd[1]
+            checks["its branch's ft reads {5, 7, 9}, and main's ft stays empty"] = \
+                sorted(r["x"] for r in as_(bot, "SELECT x FROM ft")) == [5, 7, 9] and as_(boss, "SELECT count(*) AS n FROM ft") == [{"n": 0}]
+        except Exception as e:
+            info["exceptions"].append(f"branch filters: {e}"[:300])
 
         # 8b (12-06 audit L9): its own branch is listed to it, and its names are its branch's there, as SQL places them; a
         # superuser's stay this database's, the branch left out
@@ -15027,9 +15060,10 @@ def _lake_keys():
     as_(A.port, basic, "CREATE TABLE t (x BIGINT)")
     kept = until(lambda: stats(A.port).get("keys"), "sealed", 15)
     z = z_of(lake, k1)
+    # (the key in the clear as its record writes it, quotes and all: a sealed value is base64url, which can hold "pn_" by chance)
     info["made sealed"] = {"keys": kept, "format": stats(A.port).get("format"), "z/": z[:300]}
     checks["a lake made with a master key every node shares has its own keys sealed from its first write (format 3): nothing of them in the clear in its files"] = \
-        kept == "sealed" and stats(A.port).get("format") >= 3 and '"sealed"' in z and "pn_" not in z and not in_files(lake)
+        kept == "sealed" and stats(A.port).get("format") >= 3 and '"sealed"' in z and '"node":"pn_' not in z and not in_files(lake)
     # A follower with the same key opens them and writes through the leader; another key can't open them
     b = Node(lake, A.port + 1, env=k1).start()
     unsigned = as_(A.port + 1, None, "SELECT count(*) AS n FROM t")  # (its mirror may be seeded before the user was flushed: never open for that)
@@ -15297,7 +15331,7 @@ def sealed():
 def safety():
     """Safe to share, the rest of it (round 29, ADR-035 §5): a panic in a request is answered as an
     error, the node kept up (HTTP, Postgres, a query's own tasks); TLS on every door (HTTPS,
-    Postgres's sslmode, Kafka's SSL, Flight's grpc+tls), plain connections only from this machine (under
+    Postgres's sslmode, Kafka's SSL, Flight's grpc+tls), a renewed certificate shown with no restart, plain connections only from this machine (under
     PONDRA_TLS=optional from anywhere, carrying a token, never a password: HTTP Basic, POST /login, Kafka),
     nodes calling each other over HTTPS, the nodes' key only with the authority's certificate
     (mutual TLS); the audit log (what's written by default, values hidden, refusals at every door,
@@ -15355,6 +15389,27 @@ def safety():
     }
     checks["HTTPS answers; plain HTTP only from this machine, refused from another saying why"] = said["https"] == (200, '[{"x":1}]') and said["plain here"] == (200, '[{"x":1}]') \
         and (not away or (said["https away"] == (200, '[{"x":1}]') and said["plain away"][0] == 403 and "takes TLS" in said["plain away"][1]))
+
+    # A renewal: a new certificate and key written over the old files are shown from the next handshake, with no restart.
+    # Files that aren't a certificate leave the one shown before, and the node keeps answering.
+    def shown():
+        with socket.create_connection(("127.0.0.1", P), timeout=10) as s, ssl.create_default_context(cafile=ca).wrap_socket(s, server_hostname="127.0.0.1") as t:
+            return t.getpeercert(binary_form=True)
+    before = shown()
+    renewed_key, renewed_csr, renewed = [os.path.join(here, n) for n in ("renewed.key", "renewed.csr", "renewed.pem")]
+    sh("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", renewed_key, "-out", renewed_csr, "-subj", "/CN=pondra node")
+    sh("openssl", "x509", "-req", "-in", renewed_csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial", "-out", renewed, "-days", "2", "-extfile", ext)
+    shutil.copy(renewed_key, key)
+    shutil.copy(renewed, crt)
+    time.sleep(1.2)  # (the files are looked at once a second at most)
+    after = shown()
+    open(crt, "w").write("not a certificate\n")
+    time.sleep(1.2)
+    torn = shown()
+    shutil.copy(renewed, crt)
+    info["renewal"] = {"changed": before != after, "torn kept the renewed": torn == after}
+    checks["a renewed certificate is shown without a restart; files torn mid-write leave the one shown before"] = \
+        before != after and after == ssl.PEM_cert_to_DER_cert(open(renewed).read()) and torn == after and http_(P, "/sql", b"SELECT 1 AS x", secure=True) == (200, '[{"x":1}]')
 
     # A browser page the user visits is kept off an open node by `auth::cross_site` at the guard
     # (its own test block is below, in `users`). Here we only check the settings endpoint's own

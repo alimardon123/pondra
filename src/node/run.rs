@@ -167,6 +167,8 @@ pub struct Node {
     router: axum::Router,
     /// The Postgres door its host hands the connections to, for a node a host reaches in its process (`Options::database`).
     pg: Option<Arc<pg::Door>>,
+    /// The Flight door its host hands the calls to, as `pg`.
+    flight: Option<flight::Gate>,
     /// The Kafka door, likewise: the connections whose sign-in names this node's database (`dbserver.rs`).
     kafka: Option<Arc<kafka::Door>>,
     /// The key this node's own calls are signed with (`Auth::owner_key`): `ask` sends it as the owner.
@@ -425,6 +427,7 @@ impl Node {
             false => None,
         };
         let pg_door = routed.then(|| Arc::new(pg::Door::new(app.clone()))); // (its host hands it the connections: `Node::pg`)
+        let flight_door = routed.then(|| flight::door(app.clone())); // (and the Flight calls naming it: `Node::flight`)
         // (likewise its Kafka door, when its server serves Kafka: `Options::database`; a Kafka door's address is the server's)
         let kafka_door = match (routed, &kafka_advertise) {
             (true, Some(a)) => Some(Arc::new(kafka::Door::new(app.clone(), a)?)),
@@ -457,7 +460,7 @@ impl Node {
                 door.drain.door_closed();
             });
         }
-        Ok(Node { held, served, router, pg: pg_door, kafka: kafka_door, owner, guest: guest_app, work })
+        Ok(Node { held, served, router, pg: pg_door, flight: flight_door, kafka: kafka_door, owner, guest: guest_app, work })
     }
 
     /// The node's state (`node_state.rs`): its lifecycle, its drain and its uses.
@@ -492,6 +495,8 @@ impl Node {
     /// The Postgres door its host hands connections to, for a node its host reaches in this process (`Options::database`).
     pub(crate) fn pg(&self) -> Option<Arc<pg::Door>> { self.pg.clone() }
 
+    /// The Flight door its host hands the calls naming this database to, as `pg`.
+    pub(crate) fn flight(&self) -> Option<flight::Gate> { self.flight.clone() }
     /// The Kafka door its host hands connections to, for a node its host reaches in this process (`Options::database`).
     pub(crate) fn kafka(&self) -> Option<Arc<kafka::Door>> { self.kafka.clone() }
 
@@ -629,7 +634,7 @@ pub(crate) fn exec_again(guest: bool, carried: &[(&str, String)]) -> ! {
     }
     #[cfg(not(unix))]
     if crate::env::is_set("PONDRA_SUPERVISED") {
-        std::process::exit(75); // (`pondra service`'s supervisor starts it again: one node, as exec keeps it elsewhere)
+        std::process::exit(75); // (`pondra server`'s supervisor starts it again: one node, as exec keeps it elsewhere)
     }
     #[cfg(not(unix))]
     match cmd.spawn() {
