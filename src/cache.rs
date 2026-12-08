@@ -125,7 +125,7 @@ impl Disk {
     }
 
     /// Takes `key` out of the index alone: its file is gone already (another node sharing the folder let it go).
-    pub fn forget(&self, key: &str) { drop(self.index.lock().unwrap().pop(key)); }
+    pub fn forget(&self, key: &str) { self.index.lock().unwrap().pop(key); }
 
     /// Keep an object (written atomically: a reader never sees half a file; the temporary name
     /// is unique, as two writers — or two nodes sharing the folder — may keep the same object).
