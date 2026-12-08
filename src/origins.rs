@@ -101,6 +101,20 @@ fn opens(origins: &Origins, origin: &str) -> bool {
     origins.listed.iter().any(|e| e.eq_ignore_ascii_case(origin))
 }
 
+/// The CORS door as the node's port wears it: around every route, outside the sign-in (`statement::Wraps`), so a
+/// preflight is answered before the guard, and the guard's refusals carry the headers. It adds the layer and reads no
+/// setting: the origins are read as the router is built (`around`), after `check` has passed.
+pub static WEB_ORIGINS: crate::registry::BuiltIn = crate::registry::BuiltIn {
+    name: "web origins",
+    requires: &[],
+    register: |r| r.section_mut::<crate::statement::Wraps>().add(around),
+};
+
+/// The node's routes inside `door`, for the origins its operator names (`ORIGINS`).
+fn around(routes: axum::Router<crate::statement::App>) -> axum::Router<crate::statement::App> {
+    routes.layer(axum::middleware::from_fn_with_state(Arc::new(ORIGINS.clone()), door))
+}
+
 /// The CORS door, the router's outermost layer. A listed page's request gets its answer with the headers that let the
 /// page read it, and its preflight is answered here, with no route run (a preflight carries no token). With no origin
 /// named, nothing is added to any answer. With some named, every answer gets `vary: origin`, so a cache never gives a

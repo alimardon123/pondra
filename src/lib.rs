@@ -458,6 +458,8 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &iceberg_rest::ICEBERG_REST,
         #[cfg(feature = "doors")]
         &sharing::SHARING_DOOR,
+        #[cfg(feature = "doors")]
+        &origins::WEB_ORIGINS,
     ];
     BUILT_IN
 }
