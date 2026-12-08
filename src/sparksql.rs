@@ -638,7 +638,8 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
         }
         Expr::BinaryOp { left, op: BinaryOperator::MyIntegerDivide, right } => Some(expr(&format!("CAST(pondra_truncate(({left}) / ({right})) AS BIGINT)"))?), // (DIV: a whole number, toward zero: the cut first, as Pondra's cast would round)
         // (Spark's cast to an integer cuts a fraction toward zero; Pondra's would round it, so the cut goes in first)
-        Expr::Cast { kind, expr: x, data_type, array: false, format: None } if whole_number(data_type) => {
+        // (a whole number written out needs no cut: `CAST(10 AS INT)` stays as it is)
+        Expr::Cast { kind, expr: x, data_type, array: false, format: None } if whole_number(data_type) && !(self::kind(x) == Kind::Whole && x.to_string().parse::<i64>().is_ok()) => {
             let cast = match kind {
                 CastKind::TryCast | CastKind::SafeCast => "TRY_CAST",
                 _ => "CAST",
@@ -1315,7 +1316,7 @@ mod tests {
         assert_eq!(q("SELECT explode(xs) FROM t"), "SELECT spark_generator('explode', make_array(), xs) FROM t");
         assert_eq!(q("SELECT explode(m) AS (k, v), inline_outer(s) AS x FROM t"), "SELECT spark_generator('explode', make_array('k', 'v'), m), spark_generator('inline_outer', make_array('x'), s) FROM t");
         // (the named source of a generator, `collection =>` or `input =>`, is its one argument: the positional form's marker)
-        assert_eq!(q("SELECT explode(collection => array(10, 20)), inline_outer(input => xs) FROM t"), "SELECT spark_generator('explode', make_array(), array(10, 20)), spark_generator('inline_outer', make_array(), xs) FROM t");
+        assert_eq!(q("SELECT explode(collection => array(10, 20)), inline_outer(input => xs) FROM t"), "SELECT spark_generator('explode', make_array(), array(CAST(10 AS INT), CAST(20 AS INT))), spark_generator('inline_outer', make_array(), xs) FROM t");
         assert_eq!(q("SELECT 1e10 AS d, -2.5E-3 AS e, 2.5 AS m, 1e300 AS h FROM t"), "SELECT CAST('1e10' AS DOUBLE) AS d, -CAST('2.5E-3' AS DOUBLE) AS e, 2.5 AS m, CAST('1e300' AS DOUBLE) AS h FROM t"); // (a number's own `-` stays its own, a DOUBLE's written as a cast too)
         assert_eq!(q("SELECT MAP() AS m, map(1, 2) AS n FROM VALUES (map()) AS t(x)"), "SELECT map(make_array(), make_array()) AS m, map(1, 2) AS n FROM (VALUES (map(make_array(), make_array()))) AS t (x)"); // (an empty map)
         // (try_to_timestamp: the text in a pattern is NULL where it reads as none, else as `try_to_timestamp(x)` reads it: TRY_CAST)
@@ -1417,7 +1418,7 @@ mod tests {
     fn number_suffixes_are_casts() {
         let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
         assert_eq!(q("SELECT 0.5d AS a, 1F AS b, 1.5BD AS c, 2D AS e FROM t"), "SELECT CAST(0.5 AS DOUBLE) AS a, CAST(1 AS FLOAT) AS b, CAST(1.5 AS DECIMAL(2,1)) AS c, CAST(2 AS DOUBLE) AS e FROM t");
-        assert_eq!(q("SELECT 1Y AS y, 1S AS s FROM t"), "SELECT CAST(pondra_truncate(1) AS TINYINT) AS y, CAST(pondra_truncate(1) AS SMALLINT) AS s FROM t");
+        assert_eq!(q("SELECT 1Y AS y, 1S AS s FROM t"), "SELECT CAST(1 AS TINYINT) AS y, CAST(1 AS SMALLINT) AS s FROM t");
         assert_eq!(q("SELECT 1L AS l FROM t"), "SELECT CAST(1 AS BIGINT) AS l FROM t");
         assert_eq!(q("SELECT 1 d, 1 AS e FROM t"), "SELECT 1 AS d, 1 AS e FROM t");
     }

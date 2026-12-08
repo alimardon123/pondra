@@ -623,6 +623,6 @@ mod tests {
                    "STRUCT<_c0: BIGINT, _c1: DECIMAL(20,0), _c2: DOUBLE, _c3: DOUBLE, _c4: DATE, _c5: TIMESTAMP, _c6: STRING>");
         assert_eq!(schema_of("NaN;1e3;1.;-Infinity;FALSE;1,000", &opts(&[("sep", ";")])), "STRUCT<_c0: DOUBLE, _c1: DOUBLE, _c2: DECIMAL(1,0), _c3: DOUBLE, _c4: BOOLEAN, _c5: DECIMAL(4,0)>");
         assert_eq!(whole_decimal(&"9".repeat(39)), None);
-        assert_eq!(schema_text("1", &[("nope".to_string(), "x".to_string())]).unwrap_err(), "the option nope isn't read here: sep, ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace, nullValue, nanValue, positiveInf, negativeInf and timeZone are");
+        assert_eq!(schema_text("1", &[("nope".to_string(), "x".to_string())]).unwrap_err(), "the option nope isn't read here: sep, ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace, nullValue, nanValue, positiveInf, negativeInf, timestampFormat and timeZone are");
     }
 }
