@@ -43,6 +43,8 @@ pub struct Metrics {
     pub wait_us: AtomicU64,        // time this node's steps waited for other nodes' buckets
     pub stopped_for_memory: AtomicU64, // queries the node stopped because it was nearly out of memory (`oom.rs`)
     pub readings_past_a_day: AtomicU64, // statements still reading a day on, which hold its lake's old files no longer (`readings::CAP`)
+    pub merges_swapped: AtomicU64,  // merges and compactions run outside the lake's lock and swapped in (`tier::Swap::onto`)…
+    pub merges_let_go: AtomicU64,   // …and let go, a file they read changed meanwhile: done again by a later round (step 11's gate, G1)
     /// Background loops that fail without failing a request, by `JOBS`: counted here, so a stall that otherwise shows only
     /// on stderr is visible in `/metrics` and `/stats`.
     failed: [AtomicU64; JOBS.len()],

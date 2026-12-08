@@ -283,12 +283,15 @@ impl Swap {
 
     /// Swaps it into `meta` if it still fits (`fits`), else lets it go (`let_go`): whether it did.
     async fn onto(self, lake: &Lake, meta: &mut TableMeta) -> bool {
+        let counted = |c: &std::sync::atomic::AtomicU64| crate::metrics::add(c, 1);
         match self.fits(meta) {
             true => {
+                counted(&lake.node.metrics.merges_swapped);
                 self.apply(meta);
                 true
             }
             false => {
+                counted(&lake.node.metrics.merges_let_go);
                 self.let_go(lake).await;
                 false
             }
@@ -1266,6 +1269,9 @@ pub struct Brief {
     /// The rows and bytes in all of them.
     pub rows: u64,
     pub bytes: u64,
+    /// Of the rows in the files its entry lists, those deleted by position (`DataFile::deleted`): a merge takes them out
+    /// of a file a tenth deleted (`mostly_deleted`), so under steady changes they stay bounded.
+    pub deleted: u64,
     /// The size of its entry: what every commit to it writes.
     pub entry: u64,
     /// When the oldest of its replaced files was let go (`TableMeta::garbage`, `garbage_deletes`): retention reads the
@@ -1293,6 +1299,7 @@ impl Brief {
             sealed,
             rows: rows + m.files.iter().map(|f| f.rows).sum::<u64>(),
             bytes: bytes + m.files.iter().map(|f| f.bytes).sum::<u64>(),
+            deleted: m.files.iter().map(|f| f.deleted).sum(),
             entry: json(m).len() as u64,
             garbage: m.garbage.iter().chain(&m.garbage_deletes).map(|(_, ts)| *ts).min(),
             shares: !m.shares.is_empty(),
@@ -1301,16 +1308,16 @@ impl Brief {
     }
 }
 
-/// The `/metrics` lines of the tables' files (inline, sealed), rows, bytes and entry bytes (`prometheus::render`): the lake's
-/// totals (`GET /metrics`), or a line for each table (`per_table`: `GET /metrics/tables`).
-pub fn metric_lines(tables: &Tables, per_table: bool) -> [Vec<(String, f64)>; 4] {
-    const LINES: [(usize, &str, fn(&Brief) -> u64); 5] =
-        [(0, "where=\"inline\"", |b| b.inline), (0, "where=\"sealed\"", |b| b.sealed), (1, "", |b| b.rows), (2, "", |b| b.bytes), (3, "", |b| b.entry)];
+/// The `/metrics` lines of the tables' files (inline, sealed), rows, bytes, entry bytes and rows deleted by position
+/// (`prometheus::render`): the lake's totals (`GET /metrics`), or a line for each table (`per_table`: `GET /metrics/tables`).
+pub fn metric_lines(tables: &Tables, per_table: bool) -> [Vec<(String, f64)>; 5] {
+    const LINES: [(usize, &str, fn(&Brief) -> u64); 6] =
+        [(0, "where=\"inline\"", |b| b.inline), (0, "where=\"sealed\"", |b| b.sealed), (1, "", |b| b.rows), (2, "", |b| b.bytes), (3, "", |b| b.entry), (4, "", |b| b.deleted)];
     let labels = |table: Option<&str>, more: &str| {
         let all: Vec<String> = table.map(|t| format!("table=\"{}\"", crate::metrics::label(t))).into_iter().chain((!more.is_empty()).then(|| more.to_string())).collect();
         if all.is_empty() { String::new() } else { format!("{{{}}}", all.join(",")) }
     };
-    let mut samples: [Vec<(String, f64)>; 4] = Default::default();
+    let mut samples: [Vec<(String, f64)>; 5] = Default::default();
     match per_table {
         true => tables.iter().for_each(|(t, b)| LINES.iter().for_each(|(i, more, get)| samples[*i].push((labels(Some(t.as_str()), more), get(b) as f64)))),
         false => LINES.iter().for_each(|(i, more, get)| samples[*i].push((labels(None, more), tables.values().map(get).sum::<u64>() as f64))),
@@ -2166,11 +2173,11 @@ mod tests {
     /// each table, in the same names.
     #[test]
     fn the_tables_lines_are_the_lakes_totals_or_one_for_each_table() {
-        let brief = |n: u64| Brief { inline: n, sealed: 10 * n, rows: 100 * n, bytes: 1000 * n, entry: 7 * n, ..Default::default() };
+        let brief = |n: u64| Brief { inline: n, sealed: 10 * n, rows: 100 * n, bytes: 1000 * n, entry: 7 * n, deleted: 3 * n, ..Default::default() };
         let tables: Tables = [("a".to_string(), brief(1)), ("b.c".to_string(), brief(2))].into();
-        let [files, rows, bytes, entry] = metric_lines(&tables, false);
+        let [files, rows, bytes, entry, deleted] = metric_lines(&tables, false);
         assert_eq!(files, [("{where=\"inline\"}".to_string(), 3.0), ("{where=\"sealed\"}".to_string(), 30.0)]);
-        assert_eq!((rows, bytes, entry), (vec![(String::new(), 300.0)], vec![(String::new(), 3000.0)], vec![(String::new(), 21.0)]));
+        assert_eq!((rows, bytes, entry, deleted), (vec![(String::new(), 300.0)], vec![(String::new(), 3000.0)], vec![(String::new(), 21.0)], vec![(String::new(), 9.0)]));
         let [files, rows, ..] = metric_lines(&tables, true);
         let line = |l: &str, v: f64| (l.to_string(), v);
         assert_eq!(files, [line("{table=\"a\",where=\"inline\"}", 1.0), line("{table=\"a\",where=\"sealed\"}", 10.0),
