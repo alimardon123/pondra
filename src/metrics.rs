@@ -43,6 +43,9 @@ pub struct Metrics {
     pub wait_us: AtomicU64,        // time this node's steps waited for other nodes' buckets
     pub stopped_for_memory: AtomicU64, // queries the node stopped because it was nearly out of memory (`oom.rs`)
     pub readings_past_a_day: AtomicU64, // statements still reading a day on, which hold its lake's old files no longer (`readings::CAP`)
+    pub merges_swapped: AtomicU64,  // merges and compactions run outside the lake's lock and swapped in (`tier::Swap::onto`)…
+    pub merges_let_go: AtomicU64,   // …and let go, a file they read changed meanwhile: done again by a later round (step 11's gate, G1)…
+    pub merges_under_lock: AtomicU64, // …and merges run under the lock, writers waiting: a table with struct ids to check, a CHECKPOINT's
     /// Background loops that fail without failing a request, by `JOBS`: counted here, so a stall that otherwise shows only
     /// on stderr is visible in `/metrics` and `/stats`.
     failed: [AtomicU64; JOBS.len()],
@@ -90,24 +93,9 @@ fn get(c: &AtomicU64) -> u64 { c.load(Relaxed) }
 /// break escaped. A table may be named any of them (`"a\"b"`), and one unescaped broke the whole scrape (11-08 audit L6).
 pub fn label(v: &str) -> String { v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n") }
 
-/// jemalloc's count of what it holds, when it keeps one (built with its statistics: the `heap-profile` build), and in
-/// every build its free pages not yet given back to the OS (`free`: dirty and muzzy, which the memory watch's purge
-/// hands back, `oom::purge`). Beside the process's resident memory it says whether the heap grew or pages were held,
-/// and how much of the process is outside jemalloc (C libraries' malloc, thread stacks): reviews/soak-heap-0fa48fb.md.
-#[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))]
-pub fn allocator() -> Vec<(&'static str, u64)> {
-    use crate::jemalloc::{read, write};
-    if !write(c"epoch", 1u64) {
-        return vec![]; // (its statistics are a snapshot, taken when the epoch moves)
-    }
-    // (counted in pages over every arena, 4096 being `MALLCTL_ARENAS_ALL`, with or without its statistics)
-    let pages = |name| read::<usize>(name);
-    let free = (|| Some(pages(c"arenas.page")? * (pages(c"stats.arenas.4096.pdirty")? + pages(c"stats.arenas.4096.pmuzzy")?)))();
-    [("allocated", c"stats.allocated"), ("active", c"stats.active"), ("resident", c"stats.resident"), ("metadata", c"stats.metadata"), ("retained", c"stats.retained")]
-        .into_iter().filter_map(|(k, name)| read::<usize>(name).map(|v| (k, v as u64))).chain(free.map(|b| ("free", b as u64))).collect()
-}
-#[cfg(all(feature = "doors", not(all(target_os = "linux", target_env = "gnu"))))]
-pub fn allocator() -> Vec<(&'static str, u64)> { vec![] }
+/// The allocator's count of what it holds, where it keeps one (`machine::Allocator`: jemalloc's, `jemalloc::stats`).
+#[cfg(feature = "doors")]
+pub fn allocator() -> Vec<(&'static str, u64)> { crate::machine::allocator().stats.map_or_else(Vec::new, |stats| stats()) }
 
 #[cfg(test)]
 mod tests {

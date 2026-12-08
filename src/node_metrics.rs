@@ -130,6 +130,10 @@ static CORE: &[Metric] = &[
     counter("background_seconds_total", "time its merges and compactions ran (`ran`), and the rest they owed after running beside its statements and writes (`rested`: later merges waited it out), by kind; see PONDRA_BACKGROUND_SHARE", |l| {
         l.node.pacer.times().into_iter().flat_map(|(kind, ran, rested)| [(vec![("kind", kind.to_string()), ("spent", "ran".to_string())], ran), (vec![("kind", kind.to_string()), ("spent", "rested".to_string())], rested)]).collect()
     }),
+    counter("merges_total", "merges and compactions by how they met the lake's writes: run outside its lock and `swapped` in, or `let_go` because a file they read changed meanwhile (a purge's deletes, another merge) and done again by a later round; or run `under_lock`, writers waiting (a table with struct ids to check, a CHECKPOINT's). A `let_go` that keeps rising is a table whose upkeep never lands", |l| {
+        let m = &l.node.metrics;
+        by("outcome", [("swapped", get(&m.merges_swapped)), ("let_go", get(&m.merges_let_go)), ("under_lock", get(&m.merges_under_lock))])
+    }),
     counter("background_failures_total", "background jobs (tiering, publishing, emission, tasks, checkpoints) that failed; a rising count is a stall to look at", |l| {
         by("job", l.node.metrics.failures().into_iter().map(|(k, n)| (k, n as f64)))
     }),
