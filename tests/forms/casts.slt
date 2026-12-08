@@ -107,3 +107,10 @@ SELECT octet_length('\xAA\xBB'::BLOB), TRY_CAST(x AS BLOB) IS NULL FROM (VALUES 
 
 statement error 22023 invalid hexadecimal digit: "Z"
 SELECT CAST(x AS BYTEA) FROM (VALUES ('\xZZ')) v(x)
+
+# string_agg over bytes answers bytes, as Postgres 16 answers it (psql: \x0142014202, \x012c02, bytea); it was text
+query TTT
+SELECT encode(string_agg(col, '\x42'::bytea ORDER BY col), 'hex'), encode(string_agg(DISTINCT col, ','::bytea ORDER BY col), 'hex'), pg_typeof(string_agg(col, ''::bytea))::text
+FROM (VALUES ('\x01'::bytea), ('\x02'::bytea), (NULL), ('\x01'::bytea)) t(col)
+----
+0142014202 012c02 bytea

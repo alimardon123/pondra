@@ -800,6 +800,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     crate::duck_dates::register(ctx);
     crate::duck_structs::register(ctx);
     ctx.register_udf(duck::bit_not()); // pondra_bit_not(x): Postgres's and DuckDB's `~x` (`friendly`)
+    ctx.register_udf(duck::like_pattern()); // pondra_like_pattern(p, esc): a column's LIKE pattern with its ESCAPE (`friendly`)
     crate::duck_math::register(ctx);
     crate::letter_case::register(ctx); // upper, lower and initcap: each letter on its own, as Postgres maps it
     ctx.register_udf(crate::div::udf()); // div(y, x): Postgres's whole quotient
@@ -868,6 +869,8 @@ mod duck {
     pub(super) fn histogram() -> AggregateUDF { AggregateUDF::from(Histogram(Signature::any(1, Volatility::Immutable))) }
 
     pub(super) fn bit_not() -> ScalarUDF { ScalarUDF::new_from_impl(BitNot(Signature::any(1, Volatility::Immutable))) }
+
+    pub(super) fn like_pattern() -> ScalarUDF { ScalarUDF::new_from_impl(LikePattern(Signature::any(2, Volatility::Immutable))) }
 
     pub(super) fn struct_insert() -> ScalarUDF { ScalarUDF::new_from_impl(StructInsert(Signature::variadic_any(Volatility::Immutable))) }
 
@@ -1482,6 +1485,37 @@ mod duck {
                 _ => Arc::new(Int64Array::new_null(a.len())), // (a NULL)
             };
             Ok(match x {
+                ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
+                ColumnarValue::Array(_) => ColumnarValue::Array(out),
+            })
+        }
+    }
+
+    /// `pondra_like_pattern(p, '/')`: each row's LIKE pattern, written with the escape `/`, as one with backslash, LIKE's own
+    /// (`friendly::backslash_pattern`): `x LIKE p ESCAPE '/'` where `p` isn't written out, a column's. '' turns escapes
+    /// off; a pattern ending in its escape is refused, as Postgres refuses it (22025). NULL is NULL.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct LikePattern(Signature);
+
+    impl ScalarUDFImpl for LikePattern {
+        fn name(&self) -> &str { "pondra_like_pattern" }
+        fn signature(&self) -> &Signature { &self.0 }
+        fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            let [p, ColumnarValue::Scalar(e)] = &args.args[..] else { return exec_err!("pondra_like_pattern takes a pattern and its escape, written out") };
+            let esc = match e.cast_to(&DataType::Utf8)? {
+                ScalarValue::Utf8(Some(e)) => e.chars().next(),
+                _ => None,
+            };
+            let a = datafusion::arrow::compute::cast(&p.to_array(args.number_rows)?, &DataType::Utf8)?;
+            let out: datafusion::arrow::array::StringArray = a
+                .as_string::<i32>()
+                .iter()
+                .map(|v| v.map(|s| crate::friendly::backslash_pattern(s, esc)).transpose())
+                .collect::<anyhow::Result<_>>()
+                .map_err(crate::codes::for_datafusion)?;
+            let out: ArrayRef = Arc::new(out);
+            Ok(match p {
                 ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
                 ColumnarValue::Array(_) => ColumnarValue::Array(out),
             })

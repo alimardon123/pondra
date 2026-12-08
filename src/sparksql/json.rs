@@ -1,8 +1,10 @@
 //! Spark's `from_json`, `to_json` and `schema_of_json`, as `spark_from_json`, `spark_to_json` and `spark_schema_of_json`
 //! (Pondra's own `to_json` and `from_json` are DuckDB's, and keep their names; Spark SQL's calls are these, through
 //! `Spark::names`). As Spark's `JacksonParser`, `JacksonGenerator` and `JsonInferSchema` do, with their defaults:
-//! - `from_json` reads the text as the schema says (a DDL string, a literal): a field that is missing or NULL, that is no
-//!   value of its type, or that is of another shape, is NULL; text that is no JSON object is a NULL row.
+//! - `from_json` reads the text as the schema says (a DDL string, a literal): a struct's field that is missing or NULL, that is
+//!   no value of its type, or that is of another shape, is NULL; a text that is no JSON object (no JSON at all, a number, an
+//!   array: a malformed record) is a struct of NULL fields, a blank text or JSON's `null` a NULL row. A MAP<STRING, T> reads an
+//!   object as a map from its keys to its values as T, and an ARRAY<T> an array's elements as T; anything else is a NULL row.
 //! - `to_json` writes a struct as an object, its NULL fields left out, an array as an array, and a map as an object of its
 //!   keys as text (a struct key as `[1]`, its fields in turn). A timestamp is in ISO form, or its `timestampFormat`.
 //! - `schema_of_json` infers a literal text's schema: whole numbers BIGINT, other numbers DOUBLE, text STRING, true and false
@@ -10,18 +12,23 @@
 //!   DOUBLE is DOUBLE; two other types that differ are STRING).
 //!
 //! The options: `timestampFormat` (a timestamp's pattern, Java's letters), `timeZone` (the zone of a timestamp that names
-//! none) and `allowNumericLeadingZeros` (`01` is read as 1); any other is refused by name.
+//! none), `allowNumericLeadingZeros` (`01` is read as 1), `allowUnquotedFieldNames` (`{a:1}` is read as `{"a":1}`) and
+//! `dateFormat` (a date's pattern, `yyyy-MM-dd` where none is given); any other is refused by name.
 use super::csv::java;
 use super::xml::{options_type, pairs_of, signature, text, timestamp_text, typed_null, Ddl};
 use datafusion::arrow::array::timezone::Tz;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Float32Type, Float64Type, TimeUnit, TimestampMicrosecondType};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, MapArray, StringArray, StructArray};
+use datafusion::arrow::buffer::OffsetBuffer;
+use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Float32Type, Float64Type, TimeUnit, TimestampMicrosecondType};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::scalar::ScalarStructBuilder;
 use datafusion::common::{exec_datafusion_err, exec_err, internal_err, plan_err, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature};
 use serde_json::Value;
 use std::sync::Arc;
+
+/// A day in microseconds.
+const MICROS_A_DAY: i64 = 86_400_000_000;
 
 /// The options these read and write, defaulted as Spark's `JSONOptions` are.
 #[derive(Debug, Clone, Default)]
@@ -32,6 +39,19 @@ struct Options {
     zone: Option<Tz>,
     /// `allowNumericLeadingZeros`: a number may have leading zeros.
     leading_zeros: bool,
+    /// `allowUnquotedFieldNames`: a field name may be written without its quotes.
+    unquoted_names: bool,
+    /// `dateFormat`, a chrono pattern: a DATE is read and written in it (`yyyy-MM-dd` where None).
+    date_pattern: Option<String>,
+}
+
+/// A true or false option's value, in any case.
+fn flag(k: &str, v: &str) -> std::result::Result<bool, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("the option {k} is true or false, not {v}")),
+    }
 }
 
 impl Options {
@@ -42,14 +62,10 @@ impl Options {
             match k.to_ascii_lowercase().as_str() {
                 "timestampformat" => o.pattern = Some(crate::dialect_fns::java_format(v).map_err(|e| format!("the option timestampFormat: {e}"))?),
                 "timezone" => o.zone = Some(super::zones::zone(v).map_err(|_| format!("the option timeZone is a zone, not {v}"))?),
-                "allownumericleadingzeros" => {
-                    o.leading_zeros = match v.to_ascii_lowercase().as_str() {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(format!("the option {k} is true or false, not {v}")),
-                    }
-                }
-                _ => return Err(format!("the option {k} isn't read here: timestampFormat, timeZone and allowNumericLeadingZeros are")),
+                "dateformat" => o.date_pattern = Some(crate::dialect_fns::java_format(v).map_err(|e| format!("the option dateFormat: {e}"))?),
+                "allownumericleadingzeros" => o.leading_zeros = flag(k, v)?,
+                "allowunquotedfieldnames" => o.unquoted_names = flag(k, v)?,
+                _ => return Err(format!("the option {k} isn't read here: timestampFormat, timeZone, allowNumericLeadingZeros, allowUnquotedFieldNames and dateFormat are")),
             }
         }
         Ok(o)
@@ -69,6 +85,54 @@ fn options(arg: Option<&ColumnarValue>, name: &str) -> Result<Options> {
         Some(_) => return exec_err!("{name}: the options are a literal map, as Spark's"),
     };
     Options::of(&pairs).map_err(|e| exec_datafusion_err!("{name}: {e}"))
+}
+
+/// A JSON text with each field name written without its quotes quoted (`{a:1, b_$: 2}` is `{"a":1, "b_$": 2}`), for
+/// `allowUnquotedFieldNames`. A name is a letter, `_` or `$` and then letters, digits, `_` or `$`, after `{` or `,` and before a
+/// `:`, outside a string; any other text is as it is (`[true, x]` keeps its words).
+fn with_quoted_names(doc: &str) -> String {
+    let mut out = String::with_capacity(doc.len() + 8);
+    let (mut quoted, mut escaped, mut prev) = (false, false, ' ');
+    let mut chars = doc.chars().peekable();
+    while let Some(c) = chars.next() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+            out.push(c);
+            continue;
+        }
+        if (c.is_ascii_alphabetic() || matches!(c, '_' | '$')) && matches!(prev, '{' | ',') {
+            let mut name = String::from(c);
+            while let Some(&d) = chars.peek().filter(|d| d.is_ascii_alphanumeric() || matches!(d, '_' | '$')) {
+                name.push(d);
+                chars.next();
+            }
+            let mut ahead = chars.clone();
+            while ahead.peek().is_some_and(|d| d.is_whitespace()) {
+                ahead.next();
+            }
+            if ahead.peek() == Some(&':') {
+                out.push_str(&format!("\"{name}\""));
+            } else {
+                out.push_str(&name);
+            }
+            prev = 'a';
+            continue;
+        }
+        if c == '"' {
+            quoted = true;
+        }
+        if !c.is_whitespace() {
+            prev = c;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// A JSON text with the leading zeros of its numbers taken off (`[01]` is `[1]`, `0.5` and `0` stay), for
@@ -131,11 +195,13 @@ fn read(o: &Options, v: &Value, t: &DataType) -> ScalarValue {
             let items = xs.iter().map(|x| read(o, x, e.data_type())).collect::<Vec<_>>();
             ScalarValue::List(ScalarValue::new_list_nullable(&items, e.data_type()))
         }
-        (DataType::Struct(_) | DataType::List(_), _) => typed_null(t),
+        (DataType::Map(entry, _), Value::Object(map)) => map_of(o, map, entry).unwrap_or_else(|| typed_null(t)),
+        (DataType::Struct(_) | DataType::List(_) | DataType::Map(..), _) => typed_null(t),
         (DataType::Utf8, Value::String(s)) => ScalarValue::Utf8(Some(s.clone())),
         (DataType::Utf8, x) => ScalarValue::Utf8(Some(x.to_string())),
         (DataType::Boolean, Value::Bool(b)) => ScalarValue::Boolean(Some(*b)),
         (DataType::Timestamp(..), Value::String(s)) => super::zones::field_timestamp(s, &o.tz(), o.pattern.as_deref()).unwrap_or_else(|| typed_null(t)),
+        (DataType::Date32, Value::String(s)) if o.date_pattern.is_some() => field_date(s, o.date_pattern.as_deref()).unwrap_or_else(|| typed_null(t)),
         (DataType::Float64, Value::Number(n)) => n.as_f64().map_or_else(|| typed_null(t), |x| ScalarValue::Float64(Some(x))),
         (DataType::Float32, Value::Number(n)) => n.as_f64().map_or_else(|| typed_null(t), |x| ScalarValue::Float32(Some(x as f32))),
         (t, Value::Number(n)) if t.is_integer() => n.as_i64().and_then(|i| ScalarValue::Int64(Some(i)).cast_to(t).ok()).unwrap_or_else(|| typed_null(t)),
@@ -146,16 +212,55 @@ fn read(o: &Options, v: &Value, t: &DataType) -> ScalarValue {
     }
 }
 
-/// Spark's `from_json` of one text as the struct of `fields`: NULL where it is no JSON object.
-fn from_one(o: &Options, doc: &str, fields: &Fields) -> ScalarValue {
-    let doc = if o.leading_zeros { without_leading_zeros(doc) } else { doc.to_string() };
-    match serde_json::from_str::<Value>(&doc) {
-        Ok(v @ Value::Object(_)) => read(o, &v, &DataType::Struct(fields.clone())),
-        _ => ScalarStructBuilder::new_null(fields.clone()),
+/// A DATE read from its text in `pattern` (a chrono pattern, `dateFormat`): its day in UTC, NULL where the text is no date in it.
+fn field_date(text: &str, pattern: Option<&str>) -> Option<ScalarValue> {
+    match super::zones::field_timestamp(text, &super::zones::utc(), pattern)? {
+        ScalarValue::TimestampMicrosecond(Some(us), _) => Some(ScalarValue::Date32(Some(us.div_euclid(MICROS_A_DAY) as i32))),
+        _ => None,
     }
 }
 
-/// Spark's `from_json(json, schema[, options])`: the schema a DDL string (`a INT, b DOUBLE`, `STRUCT<…>`) given as a literal.
+/// A JSON object read as a MAP of `entry` (its key and value fields): each key as its text, each value read as the value type.
+fn map_of(o: &Options, object: &serde_json::Map<String, Value>, entry: &FieldRef) -> Option<ScalarValue> {
+    let DataType::Struct(kv) = entry.data_type() else { return None };
+    let value_type = kv[1].data_type();
+    let keys = StringArray::from(object.keys().map(String::as_str).collect::<Vec<_>>());
+    let values = match object.values().map(|x| read(o, x, value_type)).collect::<Vec<_>>() {
+        xs if xs.is_empty() => datafusion::arrow::array::new_empty_array(value_type),
+        xs => ScalarValue::iter_to_array(xs).ok()?,
+    };
+    let entries = StructArray::try_new(kv.clone(), vec![Arc::new(keys) as ArrayRef, values], None).ok()?;
+    let map = MapArray::try_new(entry.clone(), OffsetBuffer::from_lengths([object.len()]), entries, None, false).ok()?;
+    Some(ScalarValue::Map(Arc::new(map)))
+}
+
+/// A NULL of `t`: a struct's NULL fields, and the type's NULL else.
+fn null_of(t: &DataType) -> ScalarValue {
+    match t {
+        DataType::Struct(fields) => ScalarStructBuilder::new_null(fields.clone()),
+        _ => typed_null(t),
+    }
+}
+
+/// Spark's `from_json` of one text as `t` (a struct, a MAP or an ARRAY), as its PERMISSIVE mode reads one: a blank text or
+/// JSON's `null` is NULL; a struct of anything but an object (text that is no JSON, a number, an array: a malformed record)
+/// is a struct of NULL fields, Spark's `{NULL}`; a MAP reads an object and an ARRAY an array, and anything else is NULL.
+fn from_one(o: &Options, doc: &str, t: &DataType) -> ScalarValue {
+    if doc.trim().is_empty() {
+        return null_of(t);
+    }
+    let doc = if o.unquoted_names { with_quoted_names(doc) } else { doc.to_string() };
+    let doc = if o.leading_zeros { without_leading_zeros(&doc) } else { doc };
+    match (t, serde_json::from_str::<Value>(&doc)) {
+        (_, Ok(Value::Null)) => null_of(t),
+        (DataType::Struct(_) | DataType::Map(..), Ok(v @ Value::Object(_))) | (DataType::List(_), Ok(v @ Value::Array(_))) => read(o, &v, t),
+        (DataType::Struct(_), _) => read(o, &Value::Object(Default::default()), t),
+        _ => null_of(t),
+    }
+}
+
+/// Spark's `from_json(json, schema[, options])`: the schema a DDL string given as a literal, a struct (`a INT, b DOUBLE`, `STRUCT<…>`),
+/// a `MAP<STRING, T>` or an `ARRAY<T>`.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkFromJson {
     signature: Signature,
@@ -190,16 +295,23 @@ impl ScalarUDFImpl for SparkFromJson {
             Some(Some(ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) | ScalarValue::Utf8View(Some(s)))) => s,
             _ => return plan_err!("from_json(json, schema): the schema is a literal, as Spark's: a DDL string (STRUCT<a: BIGINT>, or a BIGINT)"),
         };
-        let fields = Ddl::parse(ddl).map_err(|e| datafusion::error::DataFusionError::Plan(format!("from_json(json, schema): {e}")))?;
-        Ok(Arc::new(Field::new(self.name(), DataType::Struct(fields), true)))
+        let t = Ddl::top(ddl).map_err(|e| datafusion::error::DataFusionError::Plan(format!("from_json(json, schema): {e}")))?;
+        if let DataType::Map(entry, _) = &t {
+            if let DataType::Struct(kv) = entry.data_type() {
+                if kv[0].data_type() != &DataType::Utf8 {
+                    return plan_err!("from_json(json, schema): a MAP's key is a STRING, not {}", super::functions::spark_type(kv[0].data_type()));
+                }
+            }
+        }
+        Ok(Arc::new(Field::new(self.name(), t, true)))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let DataType::Struct(fields) = args.return_field.data_type().clone() else { return internal_err!("from_json gives a struct") };
+        let t = args.return_field.data_type().clone();
         let o = options(args.args.get(2), "from_json")?;
         let n = args.number_rows;
         let json = args.args[0].to_array(n)?;
         let json = json.as_string::<i32>();
-        let rows = (0..n).map(|r| if json.is_null(r) { ScalarStructBuilder::new_null(fields.clone()) } else { from_one(&o, json.value(r), &fields) }).collect::<Vec<_>>();
+        let rows = (0..n).map(|r| if json.is_null(r) { null_of(&t) } else { from_one(&o, json.value(r), &t) }).collect::<Vec<_>>();
         Ok(ColumnarValue::Array(ScalarValue::iter_to_array(rows)?))
     }
 }
@@ -237,7 +349,13 @@ fn scalar(o: &Options, a: &ArrayRef, r: usize) -> Result<String> {
         DataType::Boolean => a.as_boolean().value(r).to_string(),
         DataType::Float32 => java(a.as_primitive::<Float32Type>().value(r)),
         DataType::Float64 => java(a.as_primitive::<Float64Type>().value(r)),
-        DataType::Date32 => quoted(&array_value_to_string(a, r)?),
+        DataType::Date32 => match &o.date_pattern {
+            Some(p) => {
+                let micros = i64::from(a.as_primitive::<Date32Type>().value(r)) * MICROS_A_DAY;
+                quoted(&super::zones::pattern_text(micros, &super::zones::utc(), p).ok_or_else(|| exec_datafusion_err!("to_json: {micros} microseconds since 1970 is no date"))?)
+            }
+            None => quoted(&array_value_to_string(a, r)?),
+        },
         DataType::Timestamp(..) => {
             let micros = datafusion::arrow::compute::cast(a, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
             let micros = micros.as_primitive::<TimestampMicrosecondType>().value(r);
@@ -575,7 +693,7 @@ impl ScalarUDFImpl for SparkJsonText {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{Int32Array, StructArray, TimestampMicrosecondArray};
+    use datafusion::arrow::array::{Date32Array, Int32Array, StructArray, TimestampMicrosecondArray};
     use datafusion::arrow::datatypes::{Int32Type, TimestampMicrosecondType};
 
     fn opts(pairs: &[(&str, &str)]) -> Options {
@@ -599,19 +717,103 @@ mod tests {
         assert_eq!(without_leading_zeros(r#"[{"col":01}, 0, 0.5, "a,01", -00]"#), r#"[{"col":1}, 0, 0.5, "a,01", -0]"#);
     }
 
+    /// `from_json(doc, ddl[, options])` of one text, as a one-row array.
+    fn read_one(ddl: &str, doc: &str, pairs: &[(&str, &str)]) -> ArrayRef {
+        let t = Ddl::top(ddl).unwrap();
+        ScalarValue::iter_to_array(vec![from_one(&opts(pairs), doc, &t)]).unwrap()
+    }
+
+    /// A one-row array's value as `to_json` writes it (NULL fields left out, as Spark's writer does).
+    fn json_of(a: &ArrayRef) -> String {
+        let mut out = String::new();
+        write(&Options::default(), a, 0, &mut out).unwrap();
+        out
+    }
+
     #[test]
     fn from_json_reads_a_ddl_schema_and_a_timestamp_in_its_format() {
         let fields = Ddl::parse("a INT, b DOUBLE").unwrap();
         let row = |v: ScalarValue| ScalarValue::iter_to_array(vec![v]).unwrap();
-        let got = row(from_one(&Options::default(), r#"{"a":1, "b":0.8}"#, &fields));
+        let schema = DataType::Struct(fields.clone());
+        let got = row(from_one(&Options::default(), r#"{"a":1, "b":0.8}"#, &schema));
         assert_eq!(got.as_struct().column(0).as_primitive::<Int32Type>().value(0), 1);
         assert_eq!(got.as_struct().column(1).as_primitive::<Float64Type>().value(0), 0.8);
         // (from_json('{"time":"26/08/2015"}', 'time Timestamp', map('timestampFormat', 'dd/MM/yyyy')) is {2015-08-26 00:00:00})
-        let stamp = Ddl::parse("time Timestamp").unwrap();
+        let stamp = DataType::Struct(Ddl::parse("time Timestamp").unwrap());
         let day = row(from_one(&opts(&[("timestampFormat", "dd/MM/yyyy")]), r#"{"time":"26/08/2015"}"#, &stamp));
         assert_eq!(day.as_struct().column(0).as_primitive::<TimestampMicrosecondType>().value(0), 1_440_547_200_000_000);
-        // (text that is no object is a NULL row)
-        assert!(row(from_one(&Options::default(), "[1]", &fields)).as_struct().is_null(0));
+        // (text that is no object is a malformed record, a struct of NULL fields; a blank text or JSON's null is NULL)
+        for bad in ["[1]", "1", "{a:"] {
+            let got = row(from_one(&Options::default(), bad, &schema));
+            assert!(!got.is_null(0) && got.as_struct().column(0).is_null(0) && got.as_struct().column(1).is_null(0), "{bad}");
+        }
+        for none in ["", "  ", "null"] {
+            assert!(row(from_one(&Options::default(), none, &schema)).is_null(0), "{none:?}");
+        }
+    }
+
+    /// Spark's answers for the schemas the examples read: a MAP of text to INT, a MAP of a STRUCT, an ARRAY of INT and of a
+    /// STRUCT, and a text of the other shape under each of them (a NULL row).
+    #[test]
+    fn from_json_reads_a_map_and_an_array_as_spark_does() {
+        assert_eq!(json_of(&read_one("MAP<STRING,INT>", r#"{"a": 1}"#, &[])), r#"{"a":1}"#); // (from_json('{"a": 1}', 'MAP<STRING,INT>') is {a -> 1})
+        assert_eq!(json_of(&read_one("MAP<STRING, STRUCT<b: INT>>", r#"{"x": {"b": 2}, "y": {"b": 3}}"#, &[])), r#"{"x":{"b":2},"y":{"b":3}}"#);
+        assert_eq!(json_of(&read_one("MAP<STRING,INT>", "{}", &[])), "{}");
+        assert!(read_one("MAP<STRING,INT>", "[1]", &[]).is_null(0));
+        assert!(read_one("MAP<STRING,INT>", "{a:", &[]).is_null(0));
+        assert_eq!(json_of(&read_one("ARRAY<INT>", "[1, 2, 3]", &[])), "[1,2,3]");
+        assert_eq!(json_of(&read_one("ARRAY<STRUCT<a: INT>>", r#"[{"a": 1}]"#, &[])), r#"[{"a":1}]"#); // (Spark's {1} per element)
+        assert!(read_one("ARRAY<INT>", r#"{"a": 1}"#, &[]).is_null(0));
+        assert!(read_one("ARRAY<INT>", "1", &[]).is_null(0));
+    }
+
+    /// `allowUnquotedFieldNames`: a bare name after `{` or `,` reads as quoted, and without the option it is a malformed record
+    /// (a struct of NULL fields, Spark's `{NULL}`). Words of an array are as they are.
+    #[test]
+    fn from_json_reads_unquoted_field_names_when_the_option_says_so() {
+        assert_eq!(json_of(&read_one("a INT", "{a:123}", &[("allowUnquotedFieldNames", "true")])), "{\"a\":123}"); // (from_json('{a:123}', 'a INT', map('allowUnquotedFieldNames', 'true')) is {123})
+        let without = read_one("a INT", "{a:123}", &[]);
+        assert!(without.as_struct().column(0).is_null(0) && !without.as_struct().is_null(0)); // (Spark's {NULL})
+        assert_eq!(json_of(&read_one("b INT", "{ b : 2}", &[("ALLOWUNQUOTEDFIELDNAMES", "True")])), "{\"b\":2}");
+        assert_eq!(with_quoted_names("{a:1, b_$ : [true, x], \"c:d\": 2}"), r#"{"a":1, "b_$" : [true, x], "c:d": 2}"#);
+    }
+
+    /// `dateFormat`: a DATE is read from its text in the pattern, and written in it (to_json of a DATE, its default
+    /// `yyyy-MM-dd`). 2015-08-26 is day 16673, 2022-02-22 day 19045.
+    #[test]
+    fn dates_are_read_and_written_in_the_date_format() {
+        let got = read_one("d DATE", r#"{"d": "26/08/2015"}"#, &[("dateFormat", "dd/MM/yyyy")]);
+        assert_eq!(got.as_struct().column(0).as_primitive::<Date32Type>().value(0), 16673);
+        assert!(read_one("d DATE", r#"{"d": "2015-08-26"}"#, &[("dateFormat", "dd/MM/yyyy")]).as_struct().column(0).is_null(0));
+        let date = Arc::new(Date32Array::from(vec![19045])) as ArrayRef;
+        let ints = Arc::new(Int32Array::from(vec![1])) as ArrayRef;
+        let pair = StructArray::from(vec![(Arc::new(Field::new("col1", DataType::Date32, true)), date), (Arc::new(Field::new("col2", DataType::Int32, true)), ints)]);
+        let pair = Arc::new(pair) as ArrayRef;
+        let mut out = String::new();
+        write(&opts(&[("dateFormat", "yyyy/MM/dd")]), &pair, 0, &mut out).unwrap();
+        assert_eq!(out, r#"{"col1":"2022/02/22","col2":1}"#); // (to_json(named_struct('col1', DATE '2022-02-22', 'col2', 1), map('dateFormat', 'yyyy/MM/dd')))
+        let mut out = String::new();
+        write(&Options::default(), &pair, 0, &mut out).unwrap();
+        assert_eq!(out, r#"{"col1":"2022-02-22","col2":1}"#);
+    }
+
+    /// The options refused by name: an unknown one, and a `dateFormat` that is no pattern Java has.
+    #[test]
+    fn an_unknown_json_option_is_refused_by_name() {
+        let e = Options::of(&[("allowComments".to_string(), "true".to_string())]).err().unwrap();
+        assert!(e.contains("allowComments") && e.contains("allowUnquotedFieldNames") && e.contains("dateFormat"), "{e}");
+        assert!(Options::of(&[("allowUnquotedFieldNames".to_string(), "yes".to_string())]).is_err());
+    }
+
+    /// A MAP's key is a STRING: any other key type is refused by name when the query is planned.
+    #[tokio::test]
+    async fn a_map_key_other_than_string_is_refused() {
+        let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
+        let err = match ctx.sql("SELECT spark_from_json('{\"1\": 1}', 'MAP<INT, INT>')").await {
+            Err(e) => e.to_string(),
+            Ok(df) => df.collect().await.unwrap_err().to_string(),
+        };
+        assert!(err.contains("a MAP's key is a STRING, not"), "{err}");
     }
 
     #[test]

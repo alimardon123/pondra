@@ -153,9 +153,13 @@ async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, 
     if let Some(answer) = point_first(app, &req, &who, takes, how.placed).await? {
         return Ok(Ran::Plain(Some(answer)));
     }
-    if req.params.is_empty() && req.tables.is_empty() && req.views.is_empty() {
+    // (bound typed, a query runs here only, since the other members are sent its text: so only where it would run here
+    // anyway, `spread` "0" or a lake of one node; and where `point_first` looked its key up already, its names placed by
+    // the session's search path or no path to place them by)
+    let here = || (how.spread == Some("0") || app.members.nodes().len() < 2) && (how.placed || crate::path::current(&app.lake).is_none());
+    if let Some(params) = typed_params(&req, who.files).filter(|p| p.is_empty() || here()) {
         // (boxed: its 30 KB held inline was copied with every key lookup's future, which `point_first` answered)
-        if let Some(ran) = Box::pin(one_statement(app, &req.sql, &how, &who, takes, as_sent)).await? {
+        if let Some(ran) = Box::pin(one_statement(app, &req.sql, &params, &req.params, &how, &who, takes, as_sent)).await? {
             return Ok(ran);
         }
     }
@@ -186,14 +190,51 @@ async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, 
     Ok(Ran::Script(match block { true => routines::called(out), false => out }.whole().await?))
 }
 
+/// A request's parameters as `one_statement` binds them: typed, in the plan (`engine::bound`, phase 6), where that answers
+/// as the script runner's binding them into the text does (`routines::bind_as`): one query, each `$name` it says sent with
+/// it, each placeholder an operand of a comparison (`routines::binds_typed`), each value a literal (`routines::typed`); and
+/// nothing that reads the text as bound (a session's DataFusion settings, a transaction, a language's call, `getvariable`,
+/// the node's owner's files). None sent: none. None: the script runner's, as is a request with rows or frames of its own.
+fn typed_params(req: &Request, files: bool) -> Option<Vec<(String, datafusion::scalar::ScalarValue)>> {
+    if !req.tables.is_empty() || !req.views.is_empty() {
+        return None;
+    }
+    if req.params.is_empty() {
+        return Some(vec![]);
+    }
+    if files || crate::txn::open() || crate::set::any() || crate::languages::calls(&req.sql) || crate::vars::calls_getvariable(&req.sql) {
+        return None;
+    }
+    let sent = single_statement(&req.sql)?;
+    let query = ["select", "with", "values", "from"].contains(&crate::text::head(&sent).as_str());
+    if !query || crate::vars::names(&sent).iter().any(|n| !req.params.contains_key(n)) || !routines::binds_typed(&sent) {
+        return None;
+    }
+    req.params.iter().map(|(k, v)| Some((k.clone(), routines::typed(v)?))).collect()
+}
+
+/// `sql`'s placeholders (`$1`, `$name`; one in a string is none), sorted: the front left each one where it was when the
+/// statement it made has the same ones as the statement sent.
+fn placeholders(sql: &str) -> Option<Vec<String>> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    let mut all: Vec<String> = crate::text::tokens(sql)?.solid_refs().into_iter().filter_map(|t| if let Token::Placeholder(p) = t { Some(p.clone()) } else { None }).collect();
+    all.sort();
+    Some(all)
+}
+
 /// One statement sent alone (`single_statement`), run as the script runner would run it but without it, its front
 /// expanded once (`front_of`): a transaction's word as it was sent, from its first word (`routines::one`); in a transaction, a key lookup ahead of the front (`point_in_txn`); a plain read through the plain
 /// path, outside a transaction audited as sent with its remembered answer (`query`), in one as the transaction takes a
 /// statement (`routines::guarded`): a locking read's rows (`txn::locked_read`), else `query` (a transaction's reads
 /// run here: `App::here_only_for`); any other statement as a script's statement is, under its text as sent
 /// (`authored::sent`), by `routines::one`. None: several statements, or an extension's statement, which the script
-/// runner takes. A plan's error says where it stood in `sql` as the plain path says it (`spanned`, E1).
-async fn one_statement(app: &App, sql: &str, how: &How<'_>, who: &Who, takes: Takes<'_>, as_sent: bool) -> Result<Option<Ran>> {
+/// runner takes. A plan's error says where it stood in `sql` as the plain path says it (`spanned`, E1). `params`: the
+/// request's, typed (`typed_params`), bound in the plain path's plan; with any, a statement the front makes no plain read,
+/// or one answered from its text, is the script runner's too (None), which binds them into the text. So is one whose front
+/// moved a placeholder where its plan binds none (a MATCH_RECOGNIZE's DEFINE, read by the matcher as text). `sent_params`:
+/// the same values as sent, bound into the text its audit line and history keep, as the script runner's are.
+#[allow(clippy::too_many_arguments)]
+async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sent_params: &HashMap<String, serde_json::Value>, how: &How<'_>, who: &Who, takes: Takes<'_>, as_sent: bool) -> Result<Option<Ran>> {
     let Some(sent) = single_statement(sql) else { return Ok(None) };
     let job = || how.job.map(str::to_string);
     if crate::text::control(&sent).is_some() {
@@ -207,8 +248,16 @@ async fn one_statement(app: &App, sql: &str, how: &How<'_>, who: &Who, takes: Ta
             return Ok(Some(Ran::Plain(answer)));
         }
     }
-    let Some(one) = front_of(app, &sent, &who.scope).await? else { return Ok(None) };
+    let Some(one) = (match front_of(app, &sent, !params.is_empty(), &who.scope).await {
+        Err(_) if !params.is_empty() => None, // (said by the script runner, as it says it of the text bound)
+        one => one?,
+    }) else {
+        return Ok(None);
+    };
     let plain = plain_statement(&one.text);
+    if !params.is_empty() && (!plain || crate::app::postgres_catalog(&one.text) || !routines::binds_typed(&one.text) || placeholders(&one.text) != placeholders(&sent)) {
+        return Ok(None);
+    }
     crate::query::mark("classified");
     // (a place in its plan is one in the caller's text when no language read changed it, and the door and the front left
     // the text as it came, or changed only its tree: E1)
@@ -219,8 +268,16 @@ async fn one_statement(app: &App, sql: &str, how: &How<'_>, who: &Who, takes: Ta
     };
     if plain && !crate::txn::open() {
         crate::query::mark("request read and checked");
-        // (the audit log and history keep it as it was sent; `query` boxed where made, as each layer that takes a future holds it)
-        let answer = audit::statement(app, who.by.as_ref(), &sent, Box::pin(query(app, &one, how, who.files, &who.scope, takes))).await;
+        // (the audit log and history keep it as it was sent, any values sent with it bound into its text, as the script
+        // runner keeps them; `query` boxed where made, as each layer that takes a future holds it)
+        let said = match params.is_empty() {
+            true => Cow::Borrowed(sent.as_str()),
+            false => match routines::bind(&sent, sent_params) {
+                Ok(said) => Cow::Owned(said),
+                Err(_) => return Ok(None), // (said by the script runner, which binds it so)
+            },
+        };
+        let answer = audit::statement(app, who.by.as_ref(), &said, Box::pin(query_bound(app, &one, params, how, who.files, &who.scope, takes))).await;
         return answer.map(|a| Some(Ran::Plain(a))).map_err(place);
     }
     crate::dialect_stmts::refused(sql)?; // (as `routines::script` refuses another database's statement)
@@ -296,12 +353,12 @@ pub(crate) fn in_its_language(language: &str, req: &mut crate::routines::Request
 /// every language (`pondra_s_own`). None: Pondra's SQL throughout, or the cluster's own call (`auth::operator`), which is.
 /// A routine's or a task's body is read too (`carried`), and stored as Pondra's SQL: one body of several statements is refused.
 pub(crate) fn in_language(name: &str, sql: &str) -> Result<Option<String>> {
-    in_language_at(name, sql, None)
+    in_language_at(name, sql, &[])
 }
 
-/// `in_language`, in the time zone `zone` where one is given (a language that reads one: Spark's session zone, as
-/// `spark_sql_text('…', zone)` asks for it; 12-04 audit H3).
-pub(crate) fn in_language_at(name: &str, sql: &str, zone: Option<&str>) -> Result<Option<String>> {
+/// `in_language`, in the session's settings where some are given (a language that reads them, `Language::settled`: Spark's
+/// session zone and map key policy, as `spark_sql_text('…', zone, policy)` asks for them; 12-04 audit H3).
+pub(crate) fn in_language_at(name: &str, sql: &str, settings: &[Option<&str>]) -> Result<Option<String>> {
     let languages = crate::languages::get();
     let other = |name: &str| languages.named(name).filter(|l| !std::ptr::eq(*l, &crate::parsed::LANGUAGE));
     let mut language = other(name);
@@ -327,7 +384,7 @@ pub(crate) fn in_language_at(name: &str, sql: &str, zone: Option<&str>) -> Resul
                 continue;
             };
             match carried(one) {
-                Some(parts) => match read_parts(l, one, &parts, zone)? {
+                Some(parts) => match read_parts(l, one, &parts, settings)? {
                     Some(text) => {
                         read = true;
                         out.push(text);
@@ -346,7 +403,7 @@ pub(crate) fn in_language_at(name: &str, sql: &str, zone: Option<&str>) -> Resul
             continue;
         };
         read = true;
-        out.push(match parse(l, one, zone) {
+        out.push(match parse(l, one, settings) {
             Ok(stmts) => crate::text::text_kept(stmts),
             Err(e) if e.downcast_ref::<datafusion::sql::sqlparser::parser::ParserError>().is_some() => return Err(crate::codes::coded("42601", format!("{e:#}"))),
             Err(e) => return Err(e),
@@ -393,30 +450,30 @@ fn carried(one: &str) -> Option<Vec<Carried>> {
     Some(VALUE.find(s).map_or(vec![], |m| part(after(m), end, true)))
 }
 
-/// Text in language `l` as Pondra's statements: in `zone` where one is given and `l` reads one.
-fn parse(l: &crate::languages::Language, text: &str, zone: Option<&str>) -> Result<Vec<datafusion::sql::sqlparser::ast::Statement>> {
-    match zone.zip(l.zoned) {
-        Some((z, zoned)) => zoned(text, z),
-        None => (l.parse)(text),
+/// Text in language `l` as Pondra's statements: in the session's `settings` where some are given and `l` reads them.
+fn parse(l: &crate::languages::Language, text: &str, settings: &[Option<&str>]) -> Result<Vec<datafusion::sql::sqlparser::ast::Statement>> {
+    match l.settled {
+        Some(settled) if settings.iter().any(Option::is_some) => settled(text, settings),
+        _ => (l.parse)(text),
     }
 }
 
 /// One of Pondra's own statements, with the parts it carries (`carried`) read in `l` and spliced in place, last part first
 /// so the places before it stay put. None when nothing changed. A body of several statements is refused (0A000): it
 /// isn't read statement by statement.
-fn read_parts(l: &crate::languages::Language, one: &str, parts: &[Carried], zone: Option<&str>) -> Result<Option<String>> {
+fn read_parts(l: &crate::languages::Language, one: &str, parts: &[Carried], settings: &[Option<&str>]) -> Result<Option<String>> {
     let mut text = one.to_string();
     let mut changed = false;
     for part in parts.iter().rev() {
         let raw = &one[part.span.clone()];
         let inner = if part.quoted { raw.replace("''", "'") } else { raw.to_string() };
         let read = if part.expression {
-            read_carried(l, &inner, zone)?
+            read_carried(l, &inner, settings)?
         } else {
             if crate::script::is(&inner) || crate::routines::split(&inner).len() > 1 {
                 return Err(crate::codes::coded("0A000", format!("{a}: a body of several statements (BEGIN … END, IF, a loop) isn't read as {a}: write it in Pondra's SQL (SET language = 'pondra')", a = l.about)));
             }
-            in_language_at(l.name, &inner, zone)?.unwrap_or_else(|| inner.clone())
+            in_language_at(l.name, &inner, settings)?.unwrap_or_else(|| inner.clone())
         };
         let read = if part.quoted { read.replace('\'', "''") } else { read };
         if read != raw {
@@ -428,13 +485,13 @@ fn read_parts(l: &crate::languages::Language, one: &str, parts: &[Carried], zone
 }
 
 /// A value (`carried`, an expression) read with `l`'s parse, printed as Pondra's SQL: the one item of `SELECT value`.
-fn read_carried(l: &crate::languages::Language, text: &str, zone: Option<&str>) -> Result<String> {
+fn read_carried(l: &crate::languages::Language, text: &str, settings: &[Option<&str>]) -> Result<String> {
     use datafusion::sql::sqlparser::ast::{SelectItem, SetExpr, Statement};
     let refused = |e: anyhow::Error| match e.downcast_ref::<datafusion::sql::sqlparser::parser::ParserError>() {
         Some(_) => crate::codes::coded("42601", format!("{e:#}")),
         None => e,
     };
-    let stmts = parse(l, &format!("SELECT {text}"), zone).map_err(refused)?;
+    let stmts = parse(l, &format!("SELECT {text}"), settings).map_err(refused)?;
     let item = match &stmts[..] {
         [Statement::Query(q)] => match q.body.as_ref() {
             SetExpr::Select(s) if s.projection.len() == 1 => match &s.projection[0] {
@@ -549,7 +606,7 @@ async fn point_in_txn(app: &App, sent: &str, how: &How<'_>, who: &Who, takes: Ta
             Some(row) => Ok(Some(pointed(app, takes, row, "a key lookup")?)),
             // (its row changed since the snapshot: planned as the plain path plans it; boxed, as rare and large)
             None => Box::pin(async {
-                let one = front_of(app, sent, &who.scope).await?.unwrap_or_else(|| crate::front::Expanded::of_text(sent.to_string()));
+                let one = front_of(app, sent, false, &who.scope).await?.unwrap_or_else(|| crate::front::Expanded::of_text(sent.to_string()));
                 query(app, &one, how, who.files, &who.scope, takes).await
             }).await,
         }
@@ -655,21 +712,25 @@ pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, scope: &c
 /// change or a write, which `run` runs whole. Flight plans a query from the second half without running it.
 pub(crate) async fn plain_of(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<Option<(String, crate::front::Expanded)>> {
     let Some(sent) = single_statement(sql) else { return Ok(None) };
-    let Some(one) = front_of(app, &sent, scope).await? else { return Ok(None) };
+    let Some(one) = front_of(app, &sent, false, scope).await? else { return Ok(None) };
     let plain = plain_statement(&one.text);
     crate::query::mark("classified");
     Ok(plain.then_some((sent, one)))
 }
 
-/// `sent`, one statement (`single_statement`), as it runs: its `$name`s bound to the session's variables (`vars::bound`)
-/// and its front expanded (`routines::expand_front`), with where its places stand in `sent` (E1). None: an installed
+/// `sent`, one statement (`single_statement`), as it runs: its `$name`s bound to the session's variables (`vars::bound`;
+/// `typed`: the request's, which its plan binds, `typed_params`, so none here) and its front expanded
+/// (`routines::expand_front`), with where its places stand in `sent` (E1). None: an installed
 /// extension's statement, which `routines::one` carries out (never a query to plan).
-async fn front_of(app: &App, sent: &str, scope: &crate::rights::Scope) -> Result<Option<crate::front::Expanded>> {
+async fn front_of(app: &App, sent: &str, typed: bool, scope: &crate::rights::Scope) -> Result<Option<crate::front::Expanded>> {
     if crate::statements::claimed(&app.lake, sent).await? {
         return Ok(None);
     }
     crate::query::mark("one statement");
-    let bound = crate::vars::bound(sent)?;
+    let bound = match typed {
+        true => Cow::Borrowed(sent),
+        false => crate::vars::bound(sent)?,
+    };
     let mut one = routines::expand_front(&app.lake, &bound, scope).await?; // (`$name`: the session's variables)
     one.sent = one.sent.and(crate::codes::Places::of(&bound, sent)); // (a variable's value in its place: a place in the text is no longer the caller's)
     crate::query::mark("front");
@@ -746,6 +807,12 @@ pub(crate) fn changes_session(sql: &str) -> bool {
 /// `routines::guarded`; the Postgres door's COPY TO, inside `pg::Backend::guarded`): the key lookup, the remembered answer
 /// or the run, on the front's `Expanded` (its text is the key and what is audited).
 pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'_>, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
+    query_bound(app, front, &[], how, files, scope, takes).await
+}
+
+/// `query`, its placeholders bound to `params` in its plan (`App::query_front`); with any, never the remembered answer,
+/// which its text keys.
+async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::engine::Params, how: &How<'_>, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let one = front.text.as_str();
     if takes.takes_point() && !crate::temp::mentioned(one) {
         if let Some(l) = lookup(&app.lake, one, &HashMap::new(), scope).await? {
@@ -761,19 +828,19 @@ pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'
     // rights: a file here it reads is named in the statement as expanded, or in a view it reads, and
     // so never remembered.
     let remembered = match takes.kept_as() {
-        Some(_) if scope.max_rows().is_some() || crate::txn::open() => None, // (a cut answer says so each time it is asked: `answer::cut`; a transaction reads its own writes and snapshot)
+        Some(_) if !params.is_empty() || scope.max_rows().is_some() || crate::txn::open() => None, // (a cut answer says so each time it is asked: `answer::cut`; a transaction reads its own writes and snapshot)
         Some(kept) => app.remembers(one, scope).await.map(|version| (kept, version)),
         None => None,
     };
     let Some((kept, version)) = remembered else {
         crate::query::mark("answer kept?");
         let takes = match takes { Takes::KeptRows => Takes::Rows, takes => takes }; // (rows no cache keeps: never encoded)
-        return Ok(run_once(app, how, front, files, scope, takes).await?.1);
+        return Ok(run_once(app, how, front, params, files, scope, takes).await?.1);
     };
     // (a user granted some tables: kept under what it may read, `Scope::key`, so an answer made under other grants is never its)
     let key = format!("{kept}|{}|{}|{}|{one}", how.spread.unwrap_or(""), if files { "owner" } else { "" }, scope.key());
     let stale = how.stale.filter(|_| how.after.is_none()); // (read-your-writes wins)
-    Ok(match app.remembered(key, one, version, stale, scope, || run_once(app, how, front, files, scope, takes)).await? {
+    Ok(match app.remembered(key, one, version, stale, scope, || run_once(app, how, front, params, files, scope, takes)).await? {
         Kept::Bytes(body) => Some(takes.kept(body)?),
         Kept::Own(answer) => answer,
     })
@@ -785,7 +852,7 @@ fn empty() -> datafusion::arrow::datatypes::SchemaRef { Arc::new(datafusion::arr
 /// One run of the query, as `remembered` runs it for everyone asking at the same moment: the answer as its door takes
 /// it (inside the statement's audit), with the bytes to keep when it has them; None when the plan already handed the
 /// answer to the door.
-async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<(Option<Bytes>, Option<crate::answer::Answer>)> {
+async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, params: &crate::engine::Params, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<(Option<Bytes>, Option<crate::answer::Answer>)> {
     let batches = {
         // (an answer in a format that streams may be sent to the door from its plan, `query::collect_or_send`; an
         // EXPLAIN's is collected)
@@ -793,7 +860,7 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, file
         crate::app::answering(async {
             match files {
                 true => app.query_as(&crate::sys::planned(&front.text)?, Some("0"), true, scope).await, // (a file here: this node only)
-                false => app.query_front(front, &[], how.spread, scope).await, // (phase 6, step 8)
+                false => app.query_front(front, params, how.spread, scope).await, // (phase 6, step 8)
             }
         })
         .await?
@@ -1409,6 +1476,32 @@ pub(crate) fn big(batches: &[RecordBatch]) -> bool {
 mod tests {
     use super::{in_its_language, in_language, spanned};
     use crate::codes::Places::{Lost, Sent, Tree};
+
+    /// A request's parameters are bound typed in its plan (`typed_params`) only where that answers as binding them into
+    /// the text does: one query, each `$name` it says sent, each placeholder a comparison's operand, each value a literal.
+    /// Else the script runner binds them into the text (None). None sent: none to bind.
+    #[test]
+    fn parameters_are_bound_typed_only_where_they_answer_as_their_text_does() {
+        use serde_json::json;
+        let typed = |sql: &str, params: serde_json::Value, files: bool| {
+            let req = super::Request { sql: sql.into(), params: serde_json::from_value(params).unwrap(), ..Default::default() };
+            super::typed_params(&req, files).map(|p| p.len())
+        };
+        assert_eq!(typed("SELECT 1", json!({}), false), Some(0), "none sent");
+        assert_eq!(typed("SELECT * FROM t WHERE id = $id AND s IN ($a, $1)", json!({"id": 3, "a": "x", "1": null}), false), Some(3));
+        assert_eq!(typed("SELECT * FROM t WHERE id = $id", json!({"id": 3}), true), None, "the node's owner's: it may read files");
+        for (sql, params, why) in [
+            ("SELECT $id AS id", json!({"id": 3}), "in a select list: its column is named as written"),
+            ("SELECT * FROM t WHERE id = $id + 1", json!({"id": 3}), "an operand of arithmetic"),
+            ("SELECT * FROM t WHERE id = $id AND k = $k", json!({"id": 3}), "$k: a session's variable"),
+            ("SELECT * FROM t WHERE d = $d", json!({"d": {"sql": "DATE '2026-01-01'"}}), "an expression"),
+            ("SELECT * FROM t WHERE l = $l", json!({"l": [1, 2]}), "a list"),
+            ("SELECT * FROM t; SELECT * FROM t WHERE id = $id", json!({"id": 3}), "a script"),
+            ("DELETE FROM t WHERE id = $id", json!({"id": 3}), "a write"),
+        ] {
+            assert_eq!(typed(sql, params, false), None, "{why}");
+        }
+    }
 
     /// A plain statement's plan error says where it stood in the text sent, whether its spot comes as the plan's span or
     /// as the spot its door said in the text planned (`App::query_as`'s `At::within`, which hides the span): the CLI draws

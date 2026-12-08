@@ -7,7 +7,7 @@
 //! `Lifecycle` every lake it opens is handed), the program's own path (`exe`) and the lead of a lake nobody leads
 //! (`lead_once`).
 //! The doors half is `node/run.rs`.
-use crate::{app, backup, branch, ddl, ext, feeds, format, learned, log, python, replica, runs, spmd, store, terms, users};
+use crate::{app, backup, branch, ddl, ext, format, learned, log, python, replica, runs, spmd, store, terms, users};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, Ordering::SeqCst}};
@@ -527,9 +527,6 @@ pub fn keep(app: &crate::app::App, s: &Start) {
             eprintln!("the lake's key for its nodes isn't readable here: with users and no --admin-token, this node can't call the others");
         });
     }
-    if app.members.is_leader() && !app.members.reader() && lives {
-        runs::schedule(app.clone()); // (tasks: the leader runs their ticks)
-    }
     if app.members.is_leader() && !app.members.reader() && lives && !backup::frozen(&lake) {
         // (a lake opened somewhere it didn't publish from — moved by SET LOCATION, or copied — publishes its
         // Iceberg tables here at once: `iceberg::Published::location`. Only then: the pass loads every
@@ -544,9 +541,6 @@ pub fn keep(app: &crate::app::App, s: &Start) {
                 eprintln!("publishing at start: {e:#}");
             }
         });
-    }
-    if lives && app.log.is_some() {
-        feeds::start(app.clone()); // (other clusters' topics feeding views: none, no work)
     }
     // Finished shuffles are forgotten here, and what they spilled deleted.
     if lives {
@@ -630,7 +624,7 @@ pub fn keep(app: &crate::app::App, s: &Start) {
         }
     }
     if lives {
-        crate::jobs::start(app, leader && app.log.is_some(), reader, Duration::from_millis(s.task_ms)); // (streaming tasks and the leader's views: `app::KINDS`)
+        crate::jobs::start(app, leader && app.log.is_some(), reader, Duration::from_millis(s.task_ms)); // (the node's background jobs: `app::KINDS`, and the extensions')
     }
     if lives {
         app.lake.node.serving.send_replace(true); // (the catalog's compactor and garbage collector start now: C5)
@@ -2114,7 +2108,7 @@ mod tests {
                     _ => std::sync::Arc::new(datafusion::arrow::array::StringArray::from(sql_rows.iter().map(|r| r.1).collect::<Vec<_>>())),
                 };
                 let batch = datafusion::arrow::record_batch::RecordBatch::try_new(schema, vec![std::sync::Arc::new(g), second]).unwrap();
-                Append { table: table.into(), src: Src { producer: format!("m18b2-{n}"), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, also: vec![] }
+                Append { table: table.into(), src: Src { producer: format!("m18b2-{n}"), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![] }
             };
             let outcome = |f: crate::log::Flush| {
                 let seq = seq.clone();
@@ -5845,6 +5839,52 @@ mod tests {
         .await
     }
 
+    /// A row a node wrote before a link was added (checked against no rules: `Part::rules` of `Some(vec![])`) is refused by the
+    /// leader as stale, 40001, and never lands; the same row written through SQL is refused by the link (23503).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_checked_before_a_link_was_added_is_refused() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::record_batch::RecordBatch;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let json = |b: Vec<RecordBatch>| serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&b).unwrap()).unwrap();
+            let count = |sql: &'static str| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, sql, &scope).await.unwrap();
+                    json(app.query_front(&front, &[], Some("0"), &scope).await.unwrap())
+                }
+            };
+            run("CREATE TABLE p (id BIGINT UNIQUE NOT ENFORCED)").await.unwrap();
+            run("CREATE TABLE c (pid BIGINT)").await.unwrap();
+            run("ALTER TABLE c ADD CONSTRAINT k FOREIGN KEY (pid) REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL").await.unwrap();
+            // (a node that hadn't seen the ALTER: its orphan row checked against no rules)
+            let orphan = || {
+                let batch = RecordBatch::try_from_iter([("pid", std::sync::Arc::new(Int64Array::from(vec![9])) as ArrayRef)]).unwrap();
+                crate::log::Append { table: "c".into(), src: crate::log::Src { producer: "old-node".into(), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: Some(vec![]), also: vec![] }
+            };
+            let f = crate::log::pack(&app.lake, &[orphan()]).await.unwrap();
+            let ack = match app.seq.as_ref().expect("the leader's sequencer").submit(f).await.unwrap() {
+                crate::log::Outcome::Acks(a) => a[0],
+                _ => panic!("the sequencer answers the part"),
+            };
+            assert!(ack.stale && !ack.duplicate, "stale {} duplicate {}", ack.stale, ack.duplicate);
+            let e = crate::log::answer(&orphan(), ack).err().expect("refused to the writer");
+            let e = anyhow::Error::new(e);
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            assert!(format!("{e:#}").contains("its checks changed while its rows were written"), "{e:#}");
+            assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 0}]), "no orphan landed");
+            // (the same row through SQL, against the link)
+            let e = run("INSERT INTO c VALUES (9)").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 0}]));
+            marks.abort();
+        })
+        .await
+    }
+
     /// A bulk insert whose checks changed while its rows were written is refused, and the table holds no rows.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_bulk_insert_whose_checks_changed_meanwhile_is_refused() {
@@ -6047,6 +6087,50 @@ mod tests {
             let n = app.query("SELECT count(*) AS n FROM f", None, &node.scope).await.unwrap();
             let n: serde_json::Value = serde_json::from_slice(&crate::answer::json(&n).unwrap()).unwrap();
             assert_eq!(n, serde_json::json!([{"n": 2}]), "only the held and the NULL rows landed");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A self-reference of a bulk INSERT … SELECT is checked over all the statement's rows, as Postgres checks a statement's
+    /// FOREIGN KEYs after it: a hierarchy whose parent row is in the next 8,192-row batch loads whole, and a row whose boss no
+    /// row holds is refused, counted or left out as its clause says (`write::settled`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_self_reference_of_a_bulk_insert_is_checked_over_all_its_rows() {
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let ask = |sql: &str| {
+                let (app, scope, sql) = (app.clone(), node.scope.clone(), sql.to_string());
+                async move { serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&app.query(&sql, None, &scope).await.unwrap()).unwrap()).unwrap() }
+            };
+            let hierarchy = |t: &str| format!("INSERT INTO {t} SELECT value AS id, CASE WHEN value < 20000 THEN value + 1 END AS boss FROM range(1, 20001)");
+            let bad = |t: &str| format!("INSERT INTO {t} SELECT value AS id, CASE WHEN value IN (20003, 20007, 20013) THEN 999999 ELSE 1 END AS boss FROM range(20001, 20014)");
+            for (table, clause) in [("emp_fail", " ON VIOLATION FAIL"), ("emp_keep", ""), ("emp_drop", " ON VIOLATION DROP ROW")] {
+                run(&format!("CREATE TABLE {table} (id BIGINT UNIQUE NOT ENFORCED, boss BIGINT, CONSTRAINT up FOREIGN KEY (boss) REFERENCES {table} (id) NOT ENFORCED{clause})")).await.unwrap();
+                assert_eq!(run(&hierarchy(table)).await.unwrap()["rows"], j!(20000), "{table}: the hierarchy's rows");
+                assert_eq!(ask(&format!("SELECT COALESCE(sum(failed_rows), 0) AS n FROM pondra.checks WHERE object = '{table}'")).await, j!([{"n": 0}]), "{table}: no row fails");
+                assert_eq!(ask(&format!("SELECT count(*) AS n FROM pondra.rejects WHERE object = '{table}'")).await, j!([{"n": 0}]), "{table}: nothing left out");
+            }
+
+            let e = run(&bad("emp_fail")).await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:?}");
+            assert!(format!("{e:#}").contains("violates foreign key constraint \"up\": Key (boss)=(999999) is not present in table \"emp_fail\""), "{e:#}");
+            assert_eq!(ask("SELECT count(*) AS n FROM emp_fail").await, j!([{"n": 20000}]), "refused: the 20,000 rows stay alone");
+
+            assert_eq!(run(&bad("emp_keep")).await.unwrap()["rows"], j!(13), "KEEP loads all 13");
+            assert_eq!(ask("SELECT COALESCE(sum(failed_rows), 0) AS n FROM pondra.checks WHERE object = 'emp_keep'").await, j!([{"n": 3}]), "and counts 3");
+
+            assert_eq!(run(&bad("emp_drop")).await.unwrap()["rows"], j!(10), "DROP ROW loads the 10 held or NULL");
+            assert_eq!(ask("SELECT count(*) AS n FROM emp_drop WHERE boss = 999999").await, j!([{"n": 0}]), "the 3 are left out");
+            assert_eq!(ask("SELECT count(_row_id) AS n FROM emp_drop WHERE id > 20000").await, j!([{"n": 10}]), "the kept rows keep their ids");
+            assert_eq!(
+                ask("SELECT rule, reason FROM pondra.rejects WHERE object = 'emp_drop' ORDER BY reason").await,
+                j!([{"rule": "up", "reason": "FOREIGN KEY (boss) REFERENCES emp_drop(id)"}, {"rule": "up", "reason": "FOREIGN KEY (boss) REFERENCES emp_drop(id)"}, {"rule": "up", "reason": "FOREIGN KEY (boss) REFERENCES emp_drop(id)"}]),
+                "the 3 rejects give the clause"
+            );
             marks.abort();
         })
         .await

@@ -679,7 +679,7 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
     let sql = &crate::languages::inline(sql)?; // (a parameter of Spark SQL's is in its text: bound once it is Pondra's)
     let sql = &crate::past_names::syntax(sql); // (`t AT (VERSION => $v)`)
     let mut stmts = crate::parsed::read(sql)?; // (as the front reads it: `[x * $k FOR x IN l]`, `LAMBDA x: x * $k`)
-    let values = params.iter().map(|(k, v)| Ok((k.clone(), literal(v)?))).collect::<Result<HashMap<_, _>>>()?;
+    let values = params.iter().map(|(k, v)| Ok((k.clone(), literal(v).map_err(|e| unbound(&[format!("${k}")], Some(format!("{e:#}"))))?))).collect::<Result<HashMap<_, _>>>()?;
     let bound = |p: &str| numbered || p.trim_start_matches('$').starts_with(|c: char| c.is_alphabetic() || c == '_');
     named_as_written(&mut stmts, |e| {
         let mut uses = false;
@@ -721,11 +721,8 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
         }
         ControlFlow::<()>::Continue(())
     });
-    if let Some(first) = missing.first() {
-        let n = first.trim_start_matches('$');
-        let literal = |v: String| if v.parse::<f64>().is_ok() { v } else { format!("'{}'", v.replace('\'', "''")) };
-        let setting = crate::set::shown(n).map(|v| format!("; SET {n} = … made a setting, not a variable: ${n} = {} makes one", literal(v))).unwrap_or_default();
-        return Err(crate::codes::coded("42P02", format!("no value for {} (give it one, or declare it: DECLARE {first} = …{setting})", missing.join(", ")))); // (undefined_parameter)
+    if !missing.is_empty() {
+        return Err(unbound(&missing, None));
     }
     Ok(text(&stmts))
 }
@@ -781,6 +778,97 @@ pub fn literal(v: &Value) -> Result<Expr> {
 }
 
 fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
+
+/// The one refusal of a parameter that can't be bound, at every door and either way it is bound (into the text: `bind_as`;
+/// typed, in the plan: `engine::bound`): `names` given no value (42P02, with the DECLARE that would give the first one, or
+/// the SET that made a setting of it), or the first one's value, which `why` says can't be read as one (22P02).
+pub fn unbound(names: &[String], why: Option<String>) -> anyhow::Error {
+    let first = names.first().map(String::as_str).unwrap_or_default();
+    if let Some(why) = why {
+        return crate::codes::coded("22P02", format!("{first}: {why}")); // (invalid_text_representation)
+    }
+    let n = first.trim_start_matches('$');
+    if n.starts_with(|c: char| c.is_ascii_digit()) {
+        return crate::codes::coded("42P02", format!("no value for {} (give it one)", names.join(", "))); // (`$1`: the request's own, never declared)
+    }
+    let literal = |v: String| if v.parse::<f64>().is_ok() { v } else { quote(&v) };
+    let setting = crate::set::shown(n).map(|v| format!("; SET {n} = … made a setting, not a variable: ${n} = {} makes one", literal(v))).unwrap_or_default();
+    crate::codes::coded("42P02", format!("no value for {} (give it one, or declare it: DECLARE {first} = …{setting})", names.join(", "))) // (undefined_parameter)
+}
+
+/// A parameter's value bound typed (`engine::bound`): the constant its literal plans to (`literal`, `literals::constant`),
+/// so it is the same value bound typed or into the text. Null, a boolean, a number or a string; None for a list or
+/// `{"sql": …}`, and for a number with an exponent, which the front writes out in digits before planning
+/// (`friendly::past_decimal`: 1e40 is a Decimal256 in the text), so all three are bound into the text.
+pub fn typed(v: &Value) -> Option<datafusion::scalar::ScalarValue> {
+    match v {
+        Value::Array(_) | Value::Object(_) => None,
+        Value::Number(n) if n.to_string().contains(['e', 'E']) => None,
+        v => crate::literals::constant(literal(v).ok()?),
+    }
+}
+
+/// Whether each placeholder of `sql` (`$1`, `$name`) stands where its value bound typed answers as it does bound into the
+/// text: an operand of a comparison, a BETWEEN, an IN list or a LIKE with no ESCAPE (the front reads that one's pattern,
+/// `friendly::like_escape`), in parentheses or not. Never one in a select list (text binding names its column as written,
+/// `named_as_written`, and the planner types its comparisons: `column_types::sql::Compared`), a GROUP BY or an ORDER BY
+/// (matched to the select list as written). False with none, or for a text that doesn't parse.
+pub fn binds_typed(sql: &str) -> bool {
+    let Ok(stmts) = crate::parsed::pondra(sql) else { return false };
+    let mut placed = Placed { all: 0, operands: 0 };
+    let listed = stmts.iter().any(|s| crate::walk::visit(s, &mut placed).is_break());
+    !listed && placed.all > 0 && placed.all == placed.operands
+}
+
+/// `binds_typed`'s count: every placeholder, and those that are such an operand. It breaks at one in a select list, a
+/// GROUP BY or an ORDER BY.
+struct Placed {
+    all: usize,
+    operands: usize,
+}
+
+impl ast::Visitor for Placed {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<()> { crate::walk::visit_expressions(&q.order_by, found) }
+
+    fn pre_visit_select(&mut self, s: &ast::Select) -> ControlFlow<()> {
+        crate::walk::visit_expressions(&s.projection, found)?;
+        crate::walk::visit_expressions(&s.named_window, found)?; // (`WINDOW w AS (…)`: a select list's, its columns named as written)
+        crate::walk::visit_expressions(&s.group_by, found)
+    }
+
+    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+        use ast::BinaryOperator as B;
+        let operands: Vec<&Expr> = match e {
+            Expr::Value(v) => {
+                self.all += matches!(v.value, ast::Value::Placeholder(_)) as usize;
+                vec![]
+            }
+            Expr::BinaryOp { left, op: B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq, right } => vec![&**left, &**right],
+            Expr::Between { expr, low, high, .. } => vec![&**expr, &**low, &**high],
+            Expr::InList { expr, list, .. } => list.iter().chain([&**expr]).collect(),
+            Expr::Like { expr, pattern, escape_char: None, any: false, .. } | Expr::ILike { expr, pattern, escape_char: None, any: false, .. } => vec![&**expr, &**pattern],
+            _ => vec![],
+        };
+        self.operands += operands.into_iter().filter(|o| placeholder(o)).count();
+        ControlFlow::Continue(())
+    }
+}
+
+/// Is `e` a placeholder, in parentheses or not?
+fn placeholder(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(e) => placeholder(e),
+        Expr::Value(v) => matches!(v.value, ast::Value::Placeholder(_)),
+        _ => false,
+    }
+}
+
+/// Breaks at a placeholder (`Placed`).
+fn found(e: &Expr) -> ControlFlow<()> {
+    if placeholder(e) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+}
 
 /// Every SQL function call in `sql` replaced by its body (a function's own calls too, 16 deep at
 /// most), and every Python function's call made whole: its arguments in their places, defaults
@@ -1764,6 +1852,67 @@ mod tests {
     use super::*;
     use crate::expander::named_apart;
     use crate::text::args;
+
+    /// A parameter bound typed is the constant its literal plans to (`typed`), the value the same parameter bound into the
+    /// text is planned to, for each kind of JSON value: a number as DataFusion reads one (an integer, else a decimal as
+    /// written). A list and an expression are bound into the text.
+    #[test]
+    fn a_parameter_bound_typed_is_the_constant_its_literal_plans_to() {
+        use datafusion::scalar::ScalarValue as S;
+        assert_eq!(typed(&j!(3)), Some(S::Int64(Some(3))));
+        assert_eq!(typed(&j!(-3)), Some(S::Int64(Some(-3))));
+        assert_eq!(typed(&j!(u64::MAX)), Some(S::UInt64(Some(u64::MAX))));
+        assert_eq!(typed(&j!(1.5)), Some(S::Decimal128(Some(15), 2, 1)));
+        assert_eq!(typed(&j!("it's")), Some(S::Utf8(Some("it's".into()))));
+        assert_eq!(typed(&j!(true)), Some(S::Boolean(Some(true))));
+        assert_eq!(typed(&j!(null)), Some(S::Null));
+        assert_eq!(typed(&j!([1, 2])), None);
+        assert_eq!(typed(&j!({"sql": "1 + 1"})), None);
+        assert_eq!(typed(&j!(1e40)), None, "the front writes it out in digits first");
+    }
+
+    /// A placeholder binds typed only as an operand of a comparison, a BETWEEN, an IN list or a LIKE with no ESCAPE, in
+    /// parentheses or not; never in a select list, a GROUP BY or an ORDER BY, nor in arithmetic or a LIMIT (`binds_typed`).
+    #[test]
+    fn a_placeholder_binds_typed_only_as_a_comparisons_operand() {
+        for sql in [
+            "SELECT * FROM t WHERE a = $a AND $b < b AND c BETWEEN $c AND ($d)",
+            "SELECT * FROM t WHERE a IN ($1, $2) OR s NOT ILIKE $p",
+            "SELECT count(*) FROM t JOIN u ON t.k = u.k AND u.x <> $x GROUP BY t.k HAVING count(*) >= $n",
+        ] {
+            assert!(binds_typed(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT 1",
+            "SELECT $a",
+            "SELECT a = $a FROM t",
+            "SELECT * FROM t WHERE a = $a + 1",
+            "SELECT * FROM t LIMIT $n",
+            "SELECT * FROM t WHERE s LIKE $p ESCAPE '!'",
+            "SELECT * FROM t WHERE a = $a ORDER BY a = $a",
+            "SELECT a = 1 FROM t GROUP BY a = $a",
+            "SELECT * FROM t WHERE a IN (SELECT $a)",
+            "SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY a = $a)",
+        ] {
+            assert!(!binds_typed(sql), "{sql}");
+        }
+    }
+
+    /// A parameter that can't be bound is refused in one set of words at every door, bound into the text or typed
+    /// (`unbound`): one given no value says so (42P02), as text binding always has; one whose value can't be read says
+    /// which and why (22P02).
+    #[test]
+    fn a_parameter_that_cant_be_bound_is_refused_in_one_set_of_words() {
+        let missing = unbound(&["$a".into(), "$b".into()], None);
+        assert_eq!(crate::codes::of(&missing), "42P02");
+        assert!(missing.to_string().starts_with("no value for $a, $b (give it one, or declare it: DECLARE $a = …"), "{missing}");
+        let Err(text) = bind("SELECT $nope", &HashMap::new()) else { panic!("bound with no value") };
+        assert_eq!(text.to_string(), unbound(&["$nope".into()], None).to_string(), "text binding's words");
+        let Err(bad) = bind("SELECT $x", &HashMap::from([("x".to_string(), j!({"not": "sql"}))])) else { panic!("bound a value that is none") };
+        assert_eq!(crate::codes::of(&bad), "22P02");
+        assert!(bad.to_string().starts_with("$x: "), "{bad}");
+        assert_eq!(unbound(&["$1".into()], None).to_string(), "no value for $1 (give it one)", "a request's own, never declared");
+    }
 
     /// A session's search path is written in by the door (`path::door`), and the door keeps its print's parse, so the
     /// front and the engine read that tree and nothing parses the placed text again (11-30 audit M6): a query, a write,

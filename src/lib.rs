@@ -449,6 +449,8 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         #[cfg(feature = "doors")]
         &peers::PEERS,
         #[cfg(feature = "doors")]
+        &served::PAGE_STORE,
+        #[cfg(feature = "doors")]
         &mcp::MCP,
         #[cfg(feature = "doors")]
         &live::LIVE,

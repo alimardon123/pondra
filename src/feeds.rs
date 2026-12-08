@@ -61,70 +61,68 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, topic: &str, options: &s
     Ok(())
 }
 
-/// Every node: run this node's shards of every feed, starting and stopping them as feeds come
-/// and go and as nodes join and leave.
-pub fn start(app: App) {
-    let node = app.lake.node.clone();
-    node.tasks.spawn_node(crate::spawns::Vital::Stop, async move { // (the node's own work, its shards' too)
-        let mut running: HashMap<(String, i32), tokio::task::JoinHandle<()>> = HashMap::new();
-        let node = crate::auth::Principal::node().scope; // (whom its topics are read for)
-        let mut hwm = app.lake.hwm.subscribe();
-        loop {
-            let _ = tokio::time::timeout(Duration::from_secs(5), hwm.changed()).await; // (catalog changes, and now and then for nodes coming and going)
-            if crate::backup::frozen(&app.lake) {
-                continue; // (a backup reads no topic: ADR-070)
-            }
-            let feeds = match app.lake.cat.scan::<Feed>("fd/", "fd0").await {
-                Ok(f) => f,
-                Err(e) => {
-                    eprintln!("feeds: {e:#}");
-                    continue;
-                }
-            };
-            if feeds.is_empty() && running.is_empty() {
+/// The consumers this node runs, by (view, partition): each one's reader, until it is aborted (`look`).
+#[derive(Default)]
+pub struct Feeding(std::sync::Mutex<HashMap<(String, i32), tokio::task::JoinHandle<()>>>);
+
+impl crate::lake_state::LakeState for Feeding {
+    const NAME: &'static str = "feeds";
+    const ABOUT: &'static str = "the topic partitions this node reads into views, each one's reader";
+    fn make() -> Self { Feeding::default() }
+}
+
+/// The feeds' job kind (added by the `kafka` extension): on every node that writes, a look at the feeds when a commit
+/// comes, and at least every 5 s (`look`).
+pub(crate) const KIND: crate::jobs::Kind = crate::jobs::Kind { name: "feeds", wakes: crate::jobs::Wakes::CommitsOr(Duration::from_secs(5)), on: crate::jobs::On::Writers, counted: "tasks", extension: "kafka", run: |a| Box::pin(look(a)) };
+
+/// One look at the feeds (the runner's turn, every node: this node's shards of every feed run, and the others stopped, as
+/// feeds come and go and as nodes join and leave).
+pub(crate) async fn look(app: App) -> Result<()> {
+    let feeding = app.lake.state::<Feeding>()?;
+    let feeds = app.lake.cat.scan::<Feed>("fd/", "fd0").await?;
+    let node = crate::auth::Principal::node().scope; // (whom its topics are read for)
+    let mut wanted = std::collections::HashSet::new();
+    for (key, feed) in &feeds {
+        let view = key[3..].to_string();
+        let url = match crate::ext_names::spec(&feed.topic) {
+            Some(s) => s.urls[0].clone(),
+            None => continue,
+        };
+        let parts = match partitions(&app.lake, &url, &node).await {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("feed {view}: {e:#}");
                 continue;
             }
-            let mut wanted = std::collections::HashSet::new();
-            for (key, feed) in &feeds {
-                let view = key[3..].to_string();
-                let url = match crate::ext_names::spec(&feed.topic) {
-                    Some(s) => s.urls[0].clone(),
-                    None => continue,
-                };
-                let parts = match partitions(&app.lake, &url, &node).await {
-                    Ok(p) => p,
-                    Err(e) => {
-                        eprintln!("feed {view}: {e:#}");
-                        continue;
-                    }
-                };
-                for p in parts {
-                    if app.members.runs_shard(p as u32) {
-                        wanted.insert((view.clone(), p));
-                    }
-                }
-            }
-            running.retain(|k, h| {
-                let keep = wanted.contains(k) && !h.is_finished();
-                if !keep {
-                    h.abort();
-                }
-                keep
-            });
-            for (view, p) in wanted {
-                if running.contains_key(&(view.clone(), p)) {
-                    continue;
-                }
-                let (a, v, node) = (app.clone(), view.clone(), node.clone());
-                running.insert((view, p), app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
-                    if let Err(e) = shard(a, v.clone(), p, &node).await {
-                        eprintln!("feed {v}[{p}]: {e:#}");
-                        tokio::time::sleep(Duration::from_secs(2)).await; // (then the loop starts it again)
-                    }
-                }));
+        };
+        for p in parts {
+            if app.members.runs_shard(p as u32) {
+                wanted.insert((view.clone(), p));
             }
         }
+    }
+    // (the lock is taken once, after the awaits: no guard is held across one)
+    let mut running = feeding.0.lock().unwrap_or_else(|e| e.into_inner());
+    running.retain(|k, h| {
+        let keep = wanted.contains(k) && !h.is_finished();
+        if !keep {
+            h.abort();
+        }
+        keep
     });
+    for (view, p) in wanted {
+        if running.contains_key(&(view.clone(), p)) {
+            continue;
+        }
+        let (a, v, node) = (app.clone(), view.clone(), node.clone());
+        running.insert((view, p), app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
+            if let Err(e) = shard(a, v.clone(), p, &node).await {
+                eprintln!("feed {v}[{p}]: {e:#}");
+                tokio::time::sleep(Duration::from_secs(2)).await; // (then the next look starts it again)
+            }
+        }));
+    }
+    Ok(())
 }
 
 async fn partitions(lake: &Lake, url: &str, scope: &crate::rights::Scope) -> Result<Vec<i32>> {

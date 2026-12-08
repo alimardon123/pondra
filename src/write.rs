@@ -1793,23 +1793,29 @@ pub struct Checked {
 impl Checked {
     fn is_empty(&self) -> bool { self.applied.is_empty() && self.found.is_none() }
 
+    /// What more found in this write (`more`, as a check of its rows found it): added to what it found, the rows left out
+    /// together, and refused past `KEPT_OUT_BYTES` as `Sink` refuses them. Its checks are the same (`applied` is not changed).
+    pub(crate) fn add(&mut self, more: crate::rules::Expected) -> Result<()> {
+        let mut found = self.found.as_ref().map(|f| f.expected()).transpose()?.unwrap_or_default();
+        let bytes = found.dropped.as_ref().map_or(0, |(b, _)| b.get_array_memory_size()) + more.dropped.as_ref().map_or(0, |(b, _)| b.get_array_memory_size());
+        kept_out(bytes)?;
+        found.add(more)?;
+        self.found = (!found.is_empty()).then(|| crate::rules::Found::of(found)).transpose()?;
+        Ok(())
+    }
+
     /// The checks of several shares of one write (`spmd::gathered`): each share went through the same checks (else refused, as
     /// shares with different columns are), and what they found together.
     pub fn joined(all: Vec<Checked>) -> Result<Checked> {
         let mut all = all.into_iter();
-        let Some(first) = all.next() else { return Ok(Checked::default()) };
-        let mut found = first.found.as_ref().map(|f| f.expected()).transpose()?.unwrap_or_default();
-        let mut bytes = found.dropped.as_ref().map_or(0, |(b, _)| b.get_array_memory_size());
+        let Some(mut first) = all.next() else { return Ok(Checked::default()) };
         for c in all {
             ensure!(c.applied == first.applied, "nodes wrote with different checks: the table's changed while they wrote; run it again");
             if let Some(f) = c.found {
-                let more = f.expected()?;
-                bytes += more.dropped.as_ref().map_or(0, |(b, _)| b.get_array_memory_size());
-                kept_out(bytes)?;
-                found.add(more)?;
+                first.add(f.expected()?)?;
             }
         }
-        Ok(Checked { found: (!found.is_empty()).then(|| crate::rules::Found::of(found)).transpose()?, applied: first.applied })
+        Ok(first)
     }
 }
 
@@ -1822,6 +1828,149 @@ fn kept_out(bytes: usize) -> Result<()> {
         true => Err(crate::codes::coded("54000", "a bulk write keeps 64 MB of the rows its table's checks leave out: write the rows in parts, or fix them")),
         false => Ok(()),
     }
+}
+
+/// A bulk write's self-references, checked over all its rows once its files are written (`Host::spans`: `links::check` leaves
+/// them to here, as Postgres checks a statement's FOREIGN KEYs after the statement). A parent may be in another batch, or on
+/// another node (a spread write's share), so the rows are read back from the new files. A table with no self-reference, a
+/// write with no files, and a table not in the catalog yet (a CREATE TABLE … AS's: no constraints) are left as they are. On
+/// any error every file of the write is let go, the ones `settle` wrote too.
+pub(crate) async fn settled(lake: &Lake, table: &str, w: &mut Written) -> Result<()> {
+    let Some(meta) = lake.cat.meta(&table_key(table)).await? else { return Ok(()) };
+    let rules = meta.rules()?;
+    if w.files.is_empty() || !rules.self_linked(table) {
+        return Ok(());
+    }
+    let done = settle(lake, table, &meta, &rules, w).await;
+    if done.is_err() {
+        crate::tier::let_files_go(lake, w.files.drain(..).map(|f| (f.path, f.bytes)).collect());
+    }
+    done
+}
+
+/// `settled`'s work: each link to the table itself, in the table's order. Its rows with a key no parent in the write holds are
+/// asked of the committed table once per distinct tuple, as `links::check` asks; what it finds, by the link's clause, is
+/// refused (Fail), counted (Keep) or left out of the new files (Drop, `drop_orphans`).
+async fn settle(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &Arc<crate::rules::Table>, w: &mut Written) -> Result<()> {
+    use crate::rules::OnViolation;
+    use datafusion::arrow::array::Array;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::JoinType;
+    use datafusion::prelude::ident;
+    use futures::StreamExt;
+    let ctx = lake.session();
+    let live: Vec<(&str, &str, &str)> = meta.live().collect(); // (stored name, SQL name, type)
+    let stored = |n: &str| -> Result<String> { Ok(rules.column(n).ok_or_else(|| anyhow::anyhow!("no column {n}"))?.stored.clone()) };
+    for l in rules.links.iter().filter(|l| l.parent == table) {
+        // (the files hold stored names, one column once even when a link names it on both sides)
+        let mut read: Vec<(String, DataType)> = vec![];
+        for n in l.columns.iter().chain(&l.keys) {
+            let s = stored(n)?;
+            if !read.iter().any(|(x, _)| *x == s) {
+                read.push((s, rules.schema.field_with_name(n)?.data_type().clone()));
+            }
+        }
+        let schema = Arc::new(Schema::new(read.into_iter().map(|(s, t)| Field::new(s, t, true)).collect::<Vec<_>>()));
+        let files: Vec<&DataFile> = w.files.iter().collect();
+        let rows = crate::query::files_once(lake, &ctx, &files, meta, &schema).await?;
+        let (c_stored, k_stored) = (l.columns.iter().map(|n| stored(n)).collect::<Result<Vec<_>>>()?, l.keys.iter().map(|n| stored(n)).collect::<Result<Vec<_>>>()?);
+        let parents = rows.clone().select(k_stored.iter().enumerate().map(|(i, s)| ident(s).alias(format!("__k{i}"))))?.distinct()?;
+        let present = c_stored.iter().map(|s| ident(s).is_not_null()).reduce(|a, b| a.and(b)).expect("a link has columns");
+        let children = rows.filter(present)?.select(c_stored.iter().enumerate().map(|(i, s)| ident(s).alias(format!("__c{i}"))))?;
+        let (left, right): (Vec<String>, Vec<String>) = (0..l.columns.len()).map(|i| (format!("__c{i}"), format!("__k{i}"))).unzip();
+        let (left, right): (Vec<&str>, Vec<&str>) = (left.iter().map(String::as_str).collect(), right.iter().map(String::as_str).collect());
+        let mut stream = children.join(parents, JoinType::LeftAnti, &left, &right, None)?.execute_stream().await?;
+        let node = crate::defaults::Node::new(lake);
+        let (mut count, mut orphans) = (0i64, vec![]);
+        while let Some(b) = stream.next().await {
+            let b = b?;
+            let n = b.num_rows();
+            let arrays: Vec<datafusion::arrow::array::ArrayRef> = b.columns().to_vec();
+            let (distinct, back) = crate::rules::links::distinct(arrays.clone(), n)?;
+            let answer = crate::rules::Host::held(&node, &l.parent, &l.keys, crate::rules::links::named(&l.keys, distinct)?).await?;
+            let missing: Vec<bool> = (0..n).map(|j| {
+                let t = back.as_ref().map_or(j, |(_, which)| which.value(j) as usize);
+                !(answer.is_valid(t) && answer.value(t))
+            }).collect();
+            let Some(first) = missing.iter().position(|m| *m) else { continue };
+            match l.rule.on {
+                OnViolation::Fail => return Err(crate::rules::links::not_present(table, l, &crate::rules::keys::shown(&arrays, first))),
+                OnViolation::Keep => count += missing.iter().filter(|m| **m).count() as i64,
+                OnViolation::Drop => {
+                    let mask = datafusion::arrow::array::BooleanArray::from(missing);
+                    let picked = arrays.iter().map(|a| datafusion::arrow::compute::filter(a.as_ref(), &mask)).collect::<std::result::Result<Vec<_>, _>>()?;
+                    orphans.push(crate::rules::links::named(&(0..l.columns.len()).map(|i| format!("__o{i}")).collect::<Vec<_>>(), picked)?);
+                }
+            }
+        }
+        match l.rule.on {
+            OnViolation::Fail => {}
+            OnViolation::Keep if count > 0 => w.checked.add(crate::rules::Expected { counts: vec![(l.rule.clone(), count)], dropped: None, wholes: vec![] })?,
+            OnViolation::Keep => {}
+            OnViolation::Drop if !orphans.is_empty() => {
+                let all = datafusion::arrow::compute::concat_batches(&orphans[0].schema(), &orphans)?;
+                let (distinct, _) = crate::rules::links::distinct(all.columns().to_vec(), all.num_rows())?;
+                let names: Vec<String> = (0..l.columns.len()).map(|i| format!("__o{i}")).collect();
+                let orphan_rows = crate::rules::links::named(&names, distinct)?;
+                drop_orphans(lake, table, meta, rules, w, l, &live, &c_stored, orphan_rows).await?;
+            }
+            OnViolation::Drop => {}
+        }
+    }
+    Ok(())
+}
+
+/// Each of `w`'s files that holds a row of link `l`'s orphans (`orphans`: their distinct child tuples, named `__o{i}`, the
+/// link's columns' stored names `c_stored`) is written again without them, and the old file let go. The rows left out go to
+/// `w.checked` as the link's Drop found them: counted, with their SQL names, and taken back from the whole-table totals
+/// (`Table::taken`), which the write's rows added them to as their batches were decided.
+#[allow(clippy::too_many_arguments)]
+async fn drop_orphans(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &Arc<crate::rules::Table>, w: &mut Written, l: &crate::rules::Link, live: &[(&str, &str, &str)], c_stored: &[String], orphans: RecordBatch) -> Result<()> {
+    use datafusion::common::JoinType;
+    use datafusion::prelude::ident;
+    let ctx = lake.session();
+    let orphan_df = ctx.read_batch(orphans)?;
+    let left: Vec<&str> = c_stored.iter().map(String::as_str).collect();
+    let right: Vec<String> = (0..c_stored.len()).map(|i| format!("__o{i}")).collect();
+    let right: Vec<&str> = right.iter().map(String::as_str).collect();
+    let own: Vec<_> = live.iter().map(|(s, _, _)| ident(*s)).collect();
+    let mut left_out = vec![];
+    let mut i = 0;
+    while i < w.files.len() {
+        let f = w.files[i].clone();
+        let mut cols: Vec<(String, String)> = live.iter().map(|(s, _, t)| (s.to_string(), t.to_string())).collect();
+        if f.sys {
+            cols.extend(crate::sys::columns());
+        }
+        let schema = crate::answer::schema(&cols)?;
+        let df = crate::query::files_once(lake, &ctx, &[&f], meta, &schema).await?;
+        let gone = df.clone().join(orphan_df.clone(), JoinType::LeftSemi, &left, &right, None)?.select(own.clone())?.collect().await?;
+        if gone.iter().all(|b| b.num_rows() == 0) {
+            i += 1;
+            continue;
+        }
+        left_out.extend(gone);
+        let kept = df.join(orphan_df.clone(), JoinType::LeftAnti, &left, &right, None)?.execute_stream().await?;
+        // (the rewritten file keeps what the writer doesn't set and the file had: its spec, and its place in the table's order)
+        let written = crate::tier::write_streams_as(lake, table, Some(meta.as_ref()), [kept], 4_000_000, &meta.key, meta.partition.as_deref()).await?;
+        let replaced: Vec<DataFile> = written.into_iter().map(|nf| DataFile { spec: f.spec, ord: f.ord, whole: f.whole, until: f.until, ..nf }).collect();
+        let kept_files = replaced.len();
+        w.files.splice(i..i + 1, replaced);
+        crate::tier::let_files_go(lake, vec![(f.path, f.bytes)]);
+        i += kept_files;
+    }
+    let Some(first) = left_out.first() else { return Ok(()) };
+    let rows = datafusion::arrow::compute::concat_batches(&first.schema(), &left_out)?;
+    let n = rows.num_rows() as i64;
+    let sql_names: Vec<datafusion::arrow::datatypes::Field> = rows.schema().fields().iter().map(|f| {
+        let sql = live.iter().find(|(s, _, _)| *s == f.name()).map_or(f.name().as_str(), |(_, sql, _)| *sql);
+        datafusion::arrow::datatypes::Field::new(sql, f.data_type().clone(), f.is_nullable())
+    }).collect();
+    let named = datafusion::arrow::record_batch::RecordBatch::try_new(Arc::new(datafusion::arrow::datatypes::Schema::new(sql_names)), rows.columns().to_vec())?;
+    let conformed = crate::rules::fit::conform(&named, &rules.schema)?;
+    let mut more = crate::rules::Expected { counts: vec![(l.rule.clone(), n)], dropped: Some((conformed.clone(), vec![l.rule.clone(); n as usize])), wholes: vec![] };
+    rules.taken(&[conformed], crate::defaults::base(), &mut more)?;
+    w.checked.add(more)
 }
 
 /// What a bulk write's batches found, summed as each is shaped (`shaped_stream`), for one try of it: `frugally`'s second try
@@ -1880,7 +2029,7 @@ impl Files {
     /// they were written.
     pub(crate) fn findings(&self, meta: &TableMeta) -> Result<Vec<(String, RecordBatch)>> {
         if !self.checked.applied.iter().map(String::as_str).eq(meta.rule_ids()) {
-            return Err(crate::codes::coded("40001", format!("could not serialize the INSERT into {}: its checks changed while its rows were written. Run it again", self.table)));
+            return Err(crate::codes::coded("40001", crate::log::stale(&self.table)));
         }
         let found = self.checked.found.as_ref().map(|f| f.expected()).transpose()?.unwrap_or_default();
         crate::views::table_checked(meta, &self.table, &format!("job:{}", self.job), &found)
@@ -1906,7 +2055,7 @@ pub async fn write_files_as(lake: &Lake, ctx: &SessionContext, table: &str, meta
         return Ok(None);
     }
     // (out of memory, once more frugally: the first try's files are never recorded, and the orphan sweep takes them)
-    let Written { columns, files, checked } = crate::query::frugally(&lake.node, ctx, |ctx| {
+    let mut written = crate::query::frugally(&lake.node, ctx, |ctx| {
         let meta = meta.clone();
         async move {
             in_order(&ctx);
@@ -1917,6 +2066,8 @@ pub async fn write_files_as(lake: &Lake, ctx: &SessionContext, table: &str, meta
             }
         }
     }).await?;
+    settled(lake, table, &mut written).await?;
+    let Written { columns, files, checked } = written;
     Ok(Some(Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table), checked }))
 }
 
@@ -2005,7 +2156,7 @@ fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, name
         let (lake, t, table, names, out, sink) = (lake.clone(), t.clone(), table.clone(), names.clone(), out.clone(), sink.clone());
         async move {
             let rows = crate::rules::Rows::Named(b?, t.left_out(&names));
-            let shaped = crate::rules::shape(&t, &table, rows, crate::rules::How::Load, &crate::defaults::Node::at(&lake, at)).await.map_err(refused)?;
+            let shaped = crate::rules::shape(&t, &table, rows, crate::rules::How::Load, &crate::defaults::Node::at(&lake, at).spanning()).await.map_err(refused)?;
             let (rows, found) = shaped.into_parts();
             sink.add(found).map_err(refused)?;
             Ok(RecordBatch::try_new(out, rows.columns().to_vec())?)
@@ -2493,7 +2644,8 @@ pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta
     }
     let mark = (!src.producer.is_empty()).then(|| producer_key(&crate::log::mark_name(&src, meta)));
     let (ack, _) = tokio::sync::oneshot::channel();
-    let append = Append { table: table.into(), src, batch, ack, placed, also };
+    let rules = Some(meta.rule_ids().map(str::to_string).collect()); // (the entry its rows were shaped for, not `other`'s now: `Part::rules`)
+    let append = Append { table: table.into(), src, batch, ack, placed, rules, also };
     let out = deliver(&other.url, Some(Request::Flush(encode_flush(&pack(other, &[append]).await?)?.into())), "", false, &other.node).await?;
     match mark {
         Some(_) => seen_there(other, mark).await,
@@ -2693,6 +2845,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
         }
         s => s,
     };
+    crate::constraints::may_reference_in(lake, &stmt, &by.scope).await?; // (a FOREIGN KEY's maker reads all of its parent: 12-08 audit M1)
     if let Stmt::Ddl(ddls) = stmt {
         return ddl_listed(app, ddls, &job, files, by).await;
     }
@@ -3040,7 +3193,9 @@ fn attached_as(stmt: &Stmt) -> String { stmt.table().split('.').next().unwrap_or
 /// An INSERT's files written by every node at once (`spmd::insert`), when its query's rows split
 /// over them as they are; None: from here (`here`: a query that reads this machine's files, or a
 /// table not made yet). A spread that fails leaves what it wrote to the orphan sweep (no entry
-/// names those files), and this node writes it all.
+/// names those files), and this node writes it all. Its self-references are checked over all the
+/// nodes' rows (`settled`), once they are all written: an error from that is the INSERT's own, not
+/// a reason to write it from here.
 async fn everywhere(app: &crate::app::App, table: &str, query: &str, job: &str, stamp: Option<crate::log::Reserved>, to: &crate::log::To, here: bool, scope: &crate::rights::Scope) -> Result<Option<Option<Files>>> {
     let query = crate::sys::planned(query)?;
     if here || app.here_only_for(&query, scope).await {
@@ -3050,7 +3205,11 @@ async fn everywhere(app: &crate::app::App, table: &str, query: &str, job: &str, 
         return Ok(Some(None));
     }
     match crate::spmd::insert(&app.lake, &crate::spmd::Over::of(&*app.members), app.members.me(), &query, table, stamp.map(|r| (r, to)), None, scope).await {
-        Ok(Some(Written { columns, files, checked })) => Ok(Some(Some(Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table), checked }))),
+        Ok(Some(mut written)) => {
+            settled(&app.lake, table, &mut written).await?;
+            let Written { columns, files, checked } = written;
+            Ok(Some(Some(Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table), checked })))
+        }
         Ok(None) => Ok(None),
         Err(e) => {
             eprintln!("INSERT into {table} across the nodes failed, writing it from here: {e:#}");
@@ -3541,7 +3700,8 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
                 (Some(s), false) => crate::views::table_checked(s, table, &src.producer, &found)?, // (its checks' findings, with its rows)
                 _ => found.unreached(table).map(|_| vec![])?,
             };
-            let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), also };
+            let rule_ids = Some(stored.as_ref().expect("a table").rule_ids().map(str::to_string).collect()); // (the rules its rows were checked against: `Part::rules`)
+            let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), rules: rule_ids, also };
             Ok(Some(Request::Flush(encode_flush(&pack(target, &[append]).await?)?.into())))
         }
         (_, Stmt::Insert(_, sql)) => {
@@ -3676,6 +3836,9 @@ fn summary(flush: bool, v: Value) -> Result<Value> {
     ensure!(!acks.iter().any(|a| a.refused), "the table has a UNIQUE constraint: it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader");
     ensure!(!acks.iter().any(|a| a.gone), "the table isn't there any more (renamed or dropped as this was sent)");
     ensure!(!acks.iter().any(|a| a.moved), crate::log::moved("its table")); // (`log::placed_for`)
+    if acks.iter().any(|a| a.stale) {
+        return Err(crate::codes::coded("40001", crate::log::stale("its table"))); // (`Part::rules`: its rows' checks are the table's no more)
+    }
     // (a door's batch whose producer's last seq there isn't its `prev`: sent again in order by its client, not taken as in)
     ensure!(!acks.iter().any(|a| a.conflict && !a.duplicate), "a batch came before the one its producer sent ahead of it: send them again in order");
     Ok(if acks.iter().all(|a| a.duplicate) { j!({"duplicate": true}) } else { j!({"committed": true}) })
@@ -3866,6 +4029,75 @@ mod section {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A log flush whose ack says its rows were checked against rules the table has no longer is 40001, so the writer runs it again.
+    #[test]
+    fn a_flush_answer_with_stale_rows_is_sent_again() {
+        let v = serde_json::to_value(Outcome::Acks(vec![crate::log::Ack { stale: true, ..Default::default() }])).unwrap();
+        let e = summary(true, v).expect_err("stale");
+        assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+    }
+
+    /// `t (id, boss)` with one FOREIGN KEY `up` on `boss` to itself, checked as `on` says.
+    async fn self_linked(lake: &Lake, on: crate::table_record::OnViolation) -> Result<()> {
+        let key = table_key("t");
+        let mut m = lake.cat.get::<TableMeta>(&key).await?.context("no t")?;
+        let references = Some(("t".to_string(), vec!["id".to_string()]));
+        m.constraints = vec![crate::table_record::Constraint { name: "up".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["boss".into()], references, full: false, enforced: false, on: Some(on), id: "up1".into() }];
+        lake.cat.commit(vec![(key, json(&m))], &[]).await?;
+        Ok(())
+    }
+
+    /// `t`'s bulk write as two shares, gathered as `spmd` gathers them: the child 2 (boss 1), and with `orphan` the child 3 (boss
+    /// 9) too, in the first share; the parent 1 in the second.
+    async fn two_shares(lake: &Lake, orphan: bool) -> Result<Written> {
+        let ctx = lake.session();
+        let children = match orphan {
+            true => "SELECT CAST(2 AS BIGINT) AS id, CAST(1 AS BIGINT) AS boss UNION ALL SELECT CAST(3 AS BIGINT), CAST(9 AS BIGINT)",
+            false => "SELECT CAST(2 AS BIGINT) AS id, CAST(1 AS BIGINT) AS boss",
+        };
+        let first = write_rows(lake, &ctx, "t", ctx.sql(children).await?, None).await?;
+        let second = write_rows(lake, &ctx, "t", ctx.sql("SELECT CAST(1 AS BIGINT) AS id, CAST(NULL AS BIGINT) AS boss").await?, None).await?;
+        crate::spmd::gathered(lake, "t", vec![Ok(first), Ok(second)])
+    }
+
+    /// A bulk write's self-reference, once its shares are gathered and settled: a child whose parent is in the other share
+    /// passes; one whose parent no share holds is refused, counted, or left out of its file, as its clause says.
+    #[tokio::test]
+    async fn a_bulk_writes_self_reference_is_settled_over_its_shares() {
+        use crate::table_record::OnViolation;
+        let lake = Lake::open(&format!("memory://settled-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        create_table(&lake, "t", r#"{"columns": [["id", "Int64"], ["boss", "Int64"]]}"#).await.unwrap();
+        let rows = |w: &Written| w.files.iter().map(|f| f.rows).sum::<u64>();
+
+        self_linked(&lake, OnViolation::Fail).await.unwrap();
+        let mut w = two_shares(&lake, false).await.unwrap();
+        settled(&lake, "t", &mut w).await.unwrap();
+        assert_eq!(rows(&w), 2, "the child's parent is in the other share");
+        assert!(w.checked.found.is_none(), "nothing found");
+
+        let mut w = two_shares(&lake, true).await.unwrap();
+        let e = settled(&lake, "t", &mut w).await.err().expect("refused");
+        assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+        assert!(format!("{e:#}").contains("Key (boss)=(9) is not present in table \"t\""), "{e:#}");
+        assert!(w.files.is_empty(), "the write's files are let go");
+
+        self_linked(&lake, OnViolation::Keep).await.unwrap();
+        let mut w = two_shares(&lake, true).await.unwrap();
+        settled(&lake, "t", &mut w).await.unwrap();
+        assert_eq!(rows(&w), 3, "KEEP keeps every row");
+        let found = w.checked.found.as_ref().expect("counted").expected().unwrap();
+        assert_eq!(found.counts.iter().map(|(e, n)| (e.name.clone(), *n)).collect::<Vec<_>>(), [("up".to_string(), 1)]);
+
+        self_linked(&lake, OnViolation::Drop).await.unwrap();
+        let mut w = two_shares(&lake, true).await.unwrap();
+        settled(&lake, "t", &mut w).await.unwrap();
+        assert_eq!(rows(&w), 2, "the orphan's file is written again without the orphan");
+        let found = w.checked.found.as_ref().expect("left out").expected().unwrap();
+        let (dropped, why) = found.dropped.as_ref().expect("the row left out");
+        let id = dropped.column_by_name("id").unwrap().as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap();
+        assert_eq!((dropped.num_rows(), id.value(0), why.len()), (1, 3, 1));
+    }
 
     /// `file_format` names what a table's new files are written in, in any case: Parquet goes unsaid in its entry, and a
     /// format this build doesn't have is refused, naming the ones it has.

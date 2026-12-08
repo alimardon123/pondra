@@ -4,8 +4,13 @@
 //! key column passes (MATCH SIMPLE, Postgres's default); a MATCH FULL link (`Link::full`) breaks on a row whose key is part
 //! NULL, without asking its parent, and passes only an all-NULL one; and each link reads its parent once per write, through `Host::held`. Nothing
 //! here names a lake module: rules are in every build, a page's too.
+//!
+//! A self-reference of a statement's rows is checked over all of them, as Postgres checks it after the statement: a bulk
+//! write that spans batches (`Host::spans`) leaves it to `write::settled`. A door's stream (Kafka, `/append`, DoPut, a COPY
+//! past 32 MB outside a transaction, which commits chunk by chunk) is one write per batch, so there a parent comes in the same
+//! batch or before it.
 use super::keys;
-use super::{Expected, Host, OnViolation, Table};
+use super::{Expected, Host, Link, OnViolation, Table};
 use anyhow::{ensure, Result};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, UInt32Array};
 use datafusion::arrow::compute::{filter, filter_record_batch, take_record_batch};
@@ -36,8 +41,16 @@ pub(crate) fn distinct(arrays: Vec<ArrayRef>, rows: usize) -> datafusion::common
     Ok((arrays, Some((firsts.len(), which.into()))))
 }
 
+/// The 23503 refusal for a row whose key no parent holds: Postgres's words, `shown` the key's values as `keys::shown` makes them.
+pub(crate) fn not_present(name: &str, link: &Link, shown: &str) -> anyhow::Error {
+    anyhow::Error::new(crate::codes::Violation(
+        format!("insert or update on table \"{name}\" violates foreign key constraint \"{}\": Key ({})=({shown}) is not present in table \"{}\"", link.rule.name, link.columns.join(", "), link.parent),
+        "23503",
+    ))
+}
+
 /// The columns `names` (a link's keys, in the parent's names) hold, as one batch.
-fn named(names: &[String], columns: Vec<ArrayRef>) -> Result<RecordBatch> {
+pub(crate) fn named(names: &[String], columns: Vec<ArrayRef>) -> Result<RecordBatch> {
     let fields = names.iter().zip(&columns).map(|(n, c)| Field::new(n, c.data_type().clone(), true)).collect::<Vec<_>>();
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
@@ -53,7 +66,9 @@ fn named(names: &[String], columns: Vec<ArrayRef>) -> Result<RecordBatch> {
 ///    words it), Keep counts the bad rows, Drop counts them and leaves them out of `rows`, for the links after it too.
 ///
 /// A self-reference's row held only by a row of the same batch that this link then leaves out stays (there is no second
-/// pass). The errors come before a key given twice (`keys::once`), which Postgres raises first, since its FOREIGN KEY checks
+/// pass). A self-reference of a write that spans batches waits for `write::settled`, which checks it over all the write's
+/// rows after the table's other links, so a row that breaks both is counted or left out under the other link (only step 0
+/// is done here). The errors come before a key given twice (`keys::once`), which Postgres raises first, since its FOREIGN KEY checks
 /// run after the row: accepted.
 pub(crate) async fn check<H: Host>(t: &Table, name: &str, mut rows: RecordBatch, found: &mut Expected, host: &H) -> Result<RecordBatch> {
     for link in &t.links {
@@ -70,7 +85,9 @@ pub(crate) async fn check<H: Host>(t: &Table, name: &str, mut rows: RecordBatch,
                 "23503",
             )));
         }
-        let cand_rows: Vec<usize> = (0..n).filter(|&i| candidate[i]).collect();
+        // (a self-reference of a write that spans batches waits for `write::settled`: its parent may be in another batch)
+        let waits = host.spans() && link.parent == name;
+        let cand_rows: Vec<usize> = (0..n).filter(|&i| candidate[i] && !waits).collect();
         if !cand_rows.is_empty() {
             let asked = key_columns.iter().map(|c| filter(c.as_ref(), &BooleanArray::from(candidate.clone()))).collect::<Result<Vec<_>, _>>()?;
             let (tuples, back) = distinct(asked.clone(), cand_rows.len())?;
@@ -103,10 +120,7 @@ pub(crate) async fn check<H: Host>(t: &Table, name: &str, mut rows: RecordBatch,
                 }
             }
             if let (Some(first), OnViolation::Fail) = (first, link.rule.on) {
-                return Err(anyhow::Error::new(crate::codes::Violation(
-                    format!("insert or update on table \"{name}\" violates foreign key constraint \"{}\": Key ({})=({}) is not present in table \"{}\"", link.rule.name, link.columns.join(", "), keys::shown(&asked, first), link.parent),
-                    "23503",
-                )));
+                return Err(not_present(name, link, &keys::shown(&asked, first)));
             }
         }
         let broke = bad.iter().filter(|b| **b).count() as i64;
