@@ -708,9 +708,6 @@ fn lock_of(lake: &Arc<Lake>) -> Option<Arc<crate::lake_lock::LakeLock>> {
 /// committed the rows (`leader`), or refused them. The guard of `TURN` is taken when the future is first polled: a
 /// producer that awaits its batches in order (Flight, Kafka) sends them in order, one answered before the next goes.
 /// `also`: the rows its checks derived (`log::Append::also`), committed with it.
-/// `queue`, as the log hands it a routed write (`log::Checks::routed`).
-pub fn routed(lake: Arc<Lake>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>) -> Result<futures::future::BoxFuture<'static, Result<Ack>>> { Ok(Box::pin(queue(lake, table, src, batch, also)?)) }
-
 pub fn queue(lake: Arc<Lake>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>) -> Result<impl Future<Output = Result<Ack>> + use<>> {
     crate::metrics::add(&lake.node.metrics.rows_in, batch.num_rows() as u64);
     let to = lake.to.get().cloned().ok_or_else(|| anyhow::anyhow!("no leader for {table} yet"))?;
@@ -722,6 +719,9 @@ pub fn queue(lake: Arc<Lake>, table: String, src: Src, batch: RecordBatch, also:
         }
     })
 }
+
+/// `queue`, as the log hands it a routed write (`log::Checks::routed`).
+pub fn routed(lake: Arc<Lake>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>) -> Result<futures::future::BoxFuture<'static, Result<Ack>>> { Ok(Box::pin(queue(lake, table, src, batch, also)?)) }
 
 /// Leader: a checked append, under the lake's lock. The work runs in a task of its own, so a request
 /// that goes away mid-way still holds the lock until its commit is in: the next check then sees the

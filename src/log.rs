@@ -118,9 +118,9 @@ impl crate::registry::Section for Checks {
     const NAME: &'static str = "log checks";
 }
 
-/// The engine's checks, which this build has or doesn't.
-fn checks() -> Result<&'static Checks> {
-    crate::registry::get().find::<Checks>().ok_or_else(|| anyhow!("this build has no engine to check a write's rows with"))
+/// The engine's checks (`Checks`), or why there are none: a registry without the engine.
+fn checks<F>(which: fn(&Checks) -> Option<F>) -> Result<F> {
+    crate::registry::get().find::<Checks>().and_then(which).context("this build has no engine to check a write's rows with")
 }
 
 /// Who sent a batch: its producer and sequence number (and, optionally, the seq it expects to
@@ -509,12 +509,12 @@ impl Log {
                     Some(t) if t.expect != rules.expect || t.links != rules.links => return Err(crate::codes::coded("40001", format!("could not serialize the write into {table}: its checks changed while its rows were on their way. Send them again"))),
                     // (rows nothing shaped, as a door and a streaming task shape theirs: what checks that keep or leave out a row find has no commit to go with here)
                     None if rules.decides() => return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach this way of writing yet"))),
-                    _ => (checks()?.rows.context("this build has no engine to check a write's rows with")?)(&rules, &table, batch)?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
+                    _ => checks(|c| c.rows)?(&rules, &table, batch)?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
                 };
                 if routed(&m) {
                     // (an enforced UNIQUE: checked on the leader, `constraints.rs`; a table GROUP BY views join: their groups
                     // worked out again there, under the lake's lock, as an INSERT's are: M18b2)
-                    return Ok(Either::Right((checks()?.routed.context("this build has no engine to check a write's rows with")?)(self.lake.clone(), table, src, batch, also)?));
+                    return Ok(Either::Right(checks(|c| c.routed)?(self.lake.clone(), table, src, batch, also)?));
                 }
                 batch
             }

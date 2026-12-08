@@ -69,7 +69,6 @@ impl Table {
             false => LeftOut::None,
         }
     }
-
 }
 
 /// A write's rows as they come: by position (`INSERT INTO t VALUES …`), by name with the columns or rows that left a column
