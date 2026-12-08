@@ -324,7 +324,7 @@ mod tests {
         assert_eq!(inline("SELECT 'spark_sql' AS a").unwrap(), "SELECT 'spark_sql' AS a");
         // (an expression in Spark SQL, where Pondra's statement has one: Spark's `/`, its double-quoted string, its alias dropped)
         assert_eq!(inline(r#"SELECT spark_expr('a / 2 AS h') AS h FROM t WHERE spark_expr('b = "x"')"#).unwrap(), "SELECT (spark_divide(a, 2)) AS h FROM t WHERE (b = 'x')");
-        // (and in the session's time zone, its second string: `sparksql::statements_in`)
+        // (and in the session's time zone, its second string: `sparksql::statements_set`)
         assert_eq!(inline("SELECT spark_expr('year(ts)', 'PST') AS y FROM spark_sql('SELECT ts FROM t WHERE ts > TIMESTAMP ''2024-01-01''', 'PST') s").unwrap(),
                    "SELECT (spark_year(spark_wall(ts, 'PST'))) AS y FROM (SELECT ts FROM t WHERE spark_compared(ts, spark_timestamp('2024-01-01', 'PST'), 'PST') > spark_timestamp('2024-01-01', 'PST')) s");
         // (a column compared with a timestamp is read in the zone if it is text or a date: `spark_compared`, gone once planned)

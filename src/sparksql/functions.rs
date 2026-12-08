@@ -1417,7 +1417,7 @@ mod tests {
         ctx.sql("CREATE TABLE dates AS SELECT * FROM (VALUES (DATE '2024-01-02', '2024-01-01 10:00:00')) AS v(d, s)").await?.collect().await?;
         let spark = |sql: &str, zone: Option<&str>| {
             let stmts = match zone {
-                Some(z) => crate::sparksql::statements_in(sql, z),
+                Some(z) => crate::sparksql::statements_set(sql, &[Some(z)]),
                 None => crate::sparksql::statements(sql),
             };
             stmts.unwrap().iter().map(|s| s.to_string()).collect::<String>()
@@ -1469,7 +1469,7 @@ mod tests {
         // (as pondra.spark collects spark.sql's query in its zone: a CTE of it, and the mark)
         let spark = |sql: &str, zone: Option<&str>| match zone {
             Some(z) => {
-                let read = crate::sparksql::statements_in(sql, z).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+                let read = crate::sparksql::statements_set(sql, &[Some(z)]).unwrap().iter().map(|s| s.to_string()).collect::<String>();
                 format!("WITH q AS ({read}) SELECT * FROM q WHERE spark_zoned(TRUE, '{z}')")
             }
             None => crate::sparksql::statements(sql).unwrap().iter().map(|s| s.to_string()).collect::<String>(),
@@ -1547,7 +1547,7 @@ mod tests {
         for policy in ["EXCEPTION", "LAST_WIN"] {
             assert_eq!(text_of(&ctx, &spark("SELECT map_concat(map(1, 'a'), map(2, 'b'))", policy)?).await?, "{1: a, 2: b}");
             assert_eq!(text_of(&ctx, &spark("SELECT map_concat(map(1, 'a'), map())", policy)?).await?, "{1: a}");
-            assert_eq!(text_of(&ctx, &spark("SELECT map_concat(map(1, 'a'), CAST(NULL AS MAP<INT, STRING>))", policy)?).await?, "NULL");
+            assert_eq!(text_of(&ctx, &spark("SELECT map_concat(map(1, 'a'), CASE WHEN 1 = 0 THEN map(2, 'b') END)", policy)?).await?, "NULL");
             assert_eq!(text_of(&ctx, &spark("SELECT map_concat(map(1, 'a'))", policy)?).await?, "{1: a}");
         }
         let refused = spark("SELECT 1", "FIRST_WIN").unwrap_err();
