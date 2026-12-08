@@ -378,15 +378,29 @@ fn half_up_unscaled(v: i128, s: i64, d: i64) -> Option<i128> {
     Some(if r.unsigned_abs() * 2 >= f.unsigned_abs() { q + v.signum() } else { q }) // (|r| < f, so twice it fits a u128)
 }
 
-/// The places a call rounds a DECIMAL to, where it is a DECIMAL(p, s) rounded to d places with 0 <= d < s (`RoundDecimal`).
-fn fewer_places(x: &DataType, scale: Option<&ScalarValue>) -> Option<i64> {
-    let DataType::Decimal128(_, s) = x else { return None };
-    let d = scale_of(scale).ok()??;
-    (0..i64::from(*s)).contains(&d).then_some(d)
+/// The places a call rounds a DECIMAL to (`RoundDecimal`): its scale, a literal, or 0 where it gives none; None where `x`
+/// isn't a DECIMAL or the scale isn't a literal (the function it wraps answers).
+fn places(x: &DataType, given: bool, scale: Option<&ScalarValue>) -> Option<i64> {
+    let DataType::Decimal128(..) = x else { return None };
+    match given {
+        false => Some(0),
+        true => scale_of(scale).ok()?,
+    }
 }
 
-/// Spark's `round(x, scale)` of a DECIMAL to fewer places than it has, as `spark_round`: rounded half up, and typed as Spark
-/// types it (`bround_type`: DECIMAL(p - s + d + 1, d)). Any other call is the function it wraps (`inner`), as it was.
+/// A DECIMAL's unscaled `v` at scale `s` rounded half up to `d` places, at the scale Spark's answer has (`bround_type`):
+/// `d` or more places keep it, fewer cut it, and a negative `d` rounds to tens, hundreds, … at scale 0.
+fn rounded_to(v: i128, s: i64, d: i64) -> Option<i128> {
+    match d {
+        d if d >= s => Some(v),
+        d if d >= 0 => half_up_unscaled(v, s, d),
+        d => half_up_unscaled(v, s, d)?.checked_mul(10i128.checked_pow(u32::try_from(-d).ok()?)?),
+    }
+}
+
+/// Spark's `round(x[, scale])` of a DECIMAL, as `spark_round`: rounded half up, and typed as Spark types it (`bround_type`:
+/// DECIMAL(p - s + d + 1, d) for 0 <= d < s, DECIMAL(p + 1, s) past its places, scale 0 for a negative `d`). Any other call
+/// is the function it wraps (`inner`), as it was.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct RoundDecimal {
     inner: Arc<datafusion::logical_expr::ScalarUDF>,
@@ -420,7 +434,7 @@ impl ScalarUDFImpl for RoundDecimal {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let typed = args.arg_fields.first().and_then(|f| {
             let scale = args.scalar_arguments.get(1).copied().flatten();
-            fewer_places(f.data_type(), scale).map(|d| bround_type(f.data_type(), d))
+            places(f.data_type(), args.arg_fields.len() > 1, scale).map(|d| bround_type(f.data_type(), d))
         });
         match typed {
             Some(t) => Ok(Arc::new(Field::new(self.name(), t, true))),
@@ -432,8 +446,8 @@ impl ScalarUDFImpl for RoundDecimal {
             Some(ColumnarValue::Scalar(v)) => Some(v),
             _ => None,
         };
-        let places = args.args.first().map(|x| x.data_type()).and_then(|t| fewer_places(&t, scale));
-        let Some(d) = places else { return self.inner.invoke_with_args(args) };
+        let to_places = args.args.first().map(|x| x.data_type()).and_then(|t| places(&t, args.args.len() > 1, scale));
+        let Some(d) = to_places else { return self.inner.invoke_with_args(args) };
         let n = args.number_rows;
         let to = bround_type(&args.args[0].data_type(), d);
         let x = args.args[0].to_array(n)?;
@@ -442,7 +456,7 @@ impl ScalarUDFImpl for RoundDecimal {
         };
         let (from, limit) = (i64::from(*s), 10i128.pow(u32::from(*p2)));
         let out = x.as_primitive::<Decimal128Type>().try_unary::<_, Decimal128Type, datafusion::arrow::error::ArrowError>(|v| {
-            half_up_unscaled(v, from, d)
+            rounded_to(v, from, d)
                 .filter(|r| r.unsigned_abs() < limit as u128)
                 .ok_or_else(|| datafusion::arrow::error::ArrowError::ComputeError(format!("round of a DECIMAL passes DECIMAL({p2}, {s2})")))
         })?;
@@ -876,12 +890,12 @@ mod tests {
     async fn round_of_a_decimal_to_fewer_places_is_spark_s() -> anyhow::Result<()> {
         let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
         let batches = ctx
-            .sql("SELECT spark_round(CAST(2.5 AS DECIMAL(2, 1)), 0) AS a, spark_round(CAST(-2.5 AS DECIMAL(2, 1)), 0) AS b, spark_round(CAST(2.45 AS DECIMAL(3, 2)), 1) AS c, spark_round(CAST(2.5 AS DECIMAL(2, 1)), 1) AS d")
+            .sql("SELECT spark_round(CAST(2.5 AS DECIMAL(2, 1)), 0) AS a, spark_round(CAST(-2.5 AS DECIMAL(2, 1)), 0) AS b, spark_round(CAST(2.45 AS DECIMAL(3, 2)), 1) AS c, spark_round(CAST(2.5 AS DECIMAL(2, 1)), 1) AS d, spark_round(CAST(99.9 AS DECIMAL(3, 1)), -1) AS e, spark_round(CAST(2.5 AS DECIMAL(2, 1))) AS f")
             .await?
             .collect()
             .await?;
         let batch = &batches[0];
-        let want = [("3", DataType::Decimal128(2, 0)), ("-3", DataType::Decimal128(2, 0)), ("2.5", DataType::Decimal128(3, 1)), ("2.5", DataType::Decimal128(2, 1))];
+        let want = [("3", DataType::Decimal128(2, 0)), ("-3", DataType::Decimal128(2, 0)), ("2.5", DataType::Decimal128(3, 1)), ("2.5", DataType::Decimal128(3, 1)), ("100", DataType::Decimal128(3, 0)), ("3", DataType::Decimal128(2, 0))];
         for (i, (shown, ty)) in want.into_iter().enumerate() {
             assert_eq!(datafusion::arrow::util::display::array_value_to_string(batch.column(i), 0)?, shown, "column {i}");
             assert_eq!(batch.schema().field(i).data_type(), &ty, "column {i}");
@@ -896,10 +910,11 @@ mod tests {
         assert_eq!(half_up_unscaled(24, 1, 0), Some(2));
         assert_eq!(half_up_unscaled(245, 2, 1), Some(25));
         let zero = ScalarValue::Int32(Some(0));
-        assert_eq!(fewer_places(&DataType::Decimal128(2, 1), Some(&zero)), Some(0));
-        assert_eq!(fewer_places(&DataType::Decimal128(2, 1), None), None); // (no places given: as it was)
-        assert_eq!(fewer_places(&DataType::Decimal128(2, 1), Some(&ScalarValue::Int32(Some(1)))), None); // (as many places: nothing to round)
-        assert_eq!(fewer_places(&DataType::Int32, Some(&zero)), None);
+        assert_eq!(places(&DataType::Decimal128(2, 1), true, Some(&zero)), Some(0));
+        assert_eq!(places(&DataType::Decimal128(2, 1), false, None), Some(0)); // (no places given: 0)
+        assert_eq!(places(&DataType::Decimal128(2, 1), true, None), None); // (a scale from a column: the function it wraps)
+        assert_eq!(places(&DataType::Int32, true, Some(&zero)), None);
+        assert_eq!((rounded_to(25, 1, 1), rounded_to(25, 1, 3), rounded_to(155, 1, -1), rounded_to(-155, 1, -1)), (Some(25), Some(25), Some(20), Some(-20)));
     }
 
     #[test]

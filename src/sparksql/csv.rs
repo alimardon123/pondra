@@ -284,9 +284,10 @@ impl ScalarUDFImpl for SparkToCsv {
     }
 }
 
-/// Spark's `CAST(x AS STRING)` as `spark_cast_text`: a struct, an array or a map as Spark's cast writes it (`texts`, the writer
-/// `to_csv` uses: `{1, a}`, `[1, null]`, `{k -> v}`, a timestamp as `2015-08-26 00:00:00`). Any other type is a plain cast to
-/// text: `simplify` hands it back as one, so only a nested value is written here.
+/// Spark's `CAST(x AS STRING)` of a nested value, as `spark_cast_text` inside the cast (`CAST(spark_cast_text(x) AS
+/// STRING)`, the turn's): a struct, an array or a map is Spark's text (`texts`, the writer `to_csv` uses: `{1, a}`, `[1,
+/// null]`, `{k -> v}`, a timestamp as `2015-08-26 00:00:00`); anything else is `x` itself, which `simplify` hands back, so
+/// the cast around it is Pondra's own as before (its text casts, its name, its TRY_).
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkCastText {
     signature: Signature,
@@ -314,26 +315,25 @@ impl ScalarUDFImpl for SparkCastText {
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
         Ok(types.to_vec())
     }
-    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8)
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        Ok(if nested_text(&types[0]) { DataType::Utf8 } else { types[0].clone() })
     }
     fn simplify(&self, args: Vec<datafusion::logical_expr::Expr>, info: &datafusion::logical_expr::simplify::SimplifyContext) -> Result<datafusion::logical_expr::simplify::ExprSimplifyResult> {
         use datafusion::logical_expr::simplify::ExprSimplifyResult;
-        let plain = args.len() == 1 && info.get_data_type(&args[0]).is_ok_and(|t| !nested_text(&t));
-        if !plain {
-            return Ok(ExprSimplifyResult::Original(args));
+        match args.len() == 1 && info.get_data_type(&args[0]).is_ok_and(|t| !nested_text(&t)) {
+            true => Ok(ExprSimplifyResult::Simplified(args.into_iter().next().expect("one argument, checked above"))),
+            false => Ok(ExprSimplifyResult::Original(args)),
         }
-        let x = args.into_iter().next().map(|x| datafusion::logical_expr::cast(x, DataType::Utf8));
-        Ok(ExprSimplifyResult::Simplified(x.expect("one argument, checked above")))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let n = args.number_rows;
         let x = args.args[0].to_array(n)?;
         if !nested_text(x.data_type()) {
-            return Ok(ColumnarValue::Array(datafusion::arrow::compute::cast(&x, &DataType::Utf8)?));
+            return Ok(ColumnarValue::Array(x));
         }
-        let o = Options { pattern: Some("yyyy-MM-dd HH:mm:ss".into()), ..Options::default() }; // (a timestamp inside, as Spark's cast writes it)
-        let shown = texts(&x, &o)?;
+        // (a timestamp inside as Spark's cast writes it: Java's pattern read as the `timestampFormat` option is)
+        let pattern = crate::dialect_fns::java_format("yyyy-MM-dd HH:mm:ss").map_err(|e| datafusion::common::DataFusionError::Internal(e.to_string()))?;
+        let shown = texts(&x, &Options { pattern: Some(pattern), ..Options::default() })?;
         let out: StringArray = (0..n).map(|r| shown(r)).collect();
         Ok(ColumnarValue::Array(Arc::new(out)))
     }

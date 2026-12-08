@@ -117,6 +117,11 @@ impl IntervalAware {
     }
 }
 
+/// Whether a field's name, a text literal, is SECOND(S): a DECIMAL(8,6) of any argument.
+fn second(v: &ScalarValue) -> bool {
+    matches!(v, ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) | ScalarValue::Utf8View(Some(s)) if Part::named(s).is_ok_and(|p| p == Part::Second))
+}
+
 impl ScalarUDFImpl for IntervalAware {
     fn name(&self) -> &str {
         &self.name
@@ -160,6 +165,8 @@ impl ScalarUDFImpl for IntervalAware {
                 let dt = if Part::named(&text)? == Part::Second { DataType::Decimal128(8, 6) } else { DataType::Int32 };
                 Ok(Arc::new(Field::new(&self.name, dt, nullable)))
             }
+            // (a timestamp's SECOND too: `simplify` writes it as its seconds with their microseconds)
+            (Op::Field, false) if args.scalar_arguments.first().copied().flatten().is_some_and(second) => Ok(Arc::new(Field::new(&self.name, DataType::Decimal128(8, 6), nullable))),
             _ => match &self.inner {
                 Some(inner) => inner.return_field_from_args(args),
                 None => internal_err!("{}: no return field for this argument", self.name),
@@ -174,8 +181,8 @@ impl ScalarUDFImpl for IntervalAware {
         }
         // (a timestamp's or a time's SECOND is its seconds with their microseconds, a DECIMAL(8,6): DataFusion's microseconds
         // within the minute, over a million)
-        if let (Op::Field, [Expr::Literal(ScalarValue::Utf8(Some(part)), _), date]) = (self.op, &args[..]) {
-            if Part::named(part).is_ok_and(|p| p == Part::Second) {
+        if let (Op::Field, [Expr::Literal(part, _), date]) = (self.op, &args[..]) {
+            if second(part) {
                 let micros = datafusion::logical_expr::expr::ScalarFunction::new_udf(datafusion::functions::datetime::date_part(), vec![datafusion::logical_expr::lit("microsecond"), date.clone()]);
                 let seconds = datafusion::logical_expr::cast(Expr::ScalarFunction(micros), DataType::Float64) / datafusion::logical_expr::lit(1_000_000.0_f64);
                 return Ok(ExprSimplifyResult::Simplified(datafusion::logical_expr::cast(seconds, DataType::Decimal128(8, 6))));
