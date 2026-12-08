@@ -576,7 +576,7 @@ mod tests {
         assert_eq!(text_of(&ctx, "SELECT spark_percentile_cont(1.0) WITHIN GROUP (ORDER BY col) FROM VALUES (0.0), (10.0) AS tab(col)").await.unwrap(), "10.0");
         assert_eq!(text_of(&ctx, "SELECT max(m) FROM (SELECT g, spark_median(col) AS m FROM VALUES (1, 1.0), (1, 3.0), (2, 7.0) AS tab(g, col) GROUP BY g)").await.unwrap(), "7.0");
         for name in ["median", "percentile_cont"] {
-            assert_eq!(ctx.udaf(name).unwrap().name(), name, "{name}");
+            assert_eq!(ctx.state().aggregate_functions().get(name).unwrap().name(), name, "{name}");
         }
     }
 

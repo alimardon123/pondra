@@ -1697,7 +1697,7 @@ mod tests {
         assert_eq!(q("SELECT string(x) AS s, CAST(x AS VARCHAR(3)) AS v, TRY_CAST(x AS CHAR(2)) AS c FROM t"),
             "SELECT CAST(spark_cast_text(x) AS STRING) AS s, CAST(spark_cast_text(x) AS STRING) AS v, TRY_CAST(spark_cast_text(x) AS STRING) AS c FROM t");
         let named = q("SELECT string(x), CAST(x AS CHAR(2)) FROM t");
-        assert!(named.contains(r#"AS "string(x)""#) && named.contains("CAST(spark_cast_text(x) AS STRING) AS x"), "{named}");
+        assert!(named.contains(r#"AS "string(x)""#) && named.contains(r#"CAST(spark_cast_text(x) AS STRING) AS "x""#), "{named}");
         // (from_unixtime(x) is named with Spark's default format, which the call leaves out; a format given is named as written)
         let unix = q("SELECT from_unixtime(0), from_unixtime(0, 'yyyy') FROM t");
         assert!(unix.contains(r#"AS "from_unixtime(0, yyyy-MM-dd HH:mm:ss)""#) && unix.contains(r#"AS "from_unixtime(0, yyyy)""#), "{unix}");
