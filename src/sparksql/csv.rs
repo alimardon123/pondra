@@ -4,7 +4,8 @@
 //! comma between fields, `"` to quote one, `\` to escape a quote inside it.
 //!
 //! - `to_csv` writes as Spark's writer: a text trimmed of the white space around it, NULL as nothing (the `nullValue`), an
-//!   empty text as `""`, and an array, struct or map as Spark's cast to text writes it (`[1, null]`, `{2, Alice}`, `{a -> 1}`).
+//!   empty text as `""`, a timestamp in its `timestampFormat` (one is needed), and an array, struct or map as Spark's cast
+//!   to text writes it (`[1, null]`, `{2, Alice}`, `{a -> 1}`).
 //! - `from_csv` reads as Spark's reader, PERMISSIVE: a field that is empty, is the `nullValue`, doesn't read as its type, or
 //!   is past the line's end is NULL, and the others keep their values.
 //! - `schema_of_csv` types each field as Spark's `CSVInferSchema` does: the first of INT, BIGINT, DECIMAL(p,0) (a whole
@@ -37,11 +38,13 @@ struct Options {
     neg_inf: String,
     /// The `timeZone` option: wall-clock text read as TIMESTAMPs is in it (None: UTC).
     zone: Option<Tz>,
+    /// The `timestampFormat` option, a chrono pattern: a TIMESTAMP is read and written in it.
+    pattern: Option<String>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { sep: ",".into(), lead: None, trail: None, null_value: String::new(), nan: "NaN".into(), pos_inf: "Inf".into(), neg_inf: "-Inf".into(), zone: None }
+        Options { sep: ",".into(), lead: None, trail: None, null_value: String::new(), nan: "NaN".into(), pos_inf: "Inf".into(), neg_inf: "-Inf".into(), zone: None, pattern: None }
     }
 }
 
@@ -70,8 +73,9 @@ impl Options {
                 "positiveinf" => o.pos_inf = v.clone(),
                 "negativeinf" => o.neg_inf = v.clone(),
                 "timezone" => o.zone = Some(super::zones::zone(v).map_err(|_| format!("the option timeZone is a zone, not {v}"))?),
+                "timestampformat" => o.pattern = Some(crate::dialect_fns::java_format(v).map_err(|e| format!("the option timestampFormat: {e}"))?),
                 "mode" if v.eq_ignore_ascii_case("PERMISSIVE") => {}
-                _ => return Err(format!("the option {k} isn't read here: sep, ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace, nullValue, nanValue, positiveInf, negativeInf and timeZone are")),
+                _ => return Err(format!("the option {k} isn't read here: sep, ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace, nullValue, nanValue, positiveInf, negativeInf, timestampFormat and timeZone are")),
             }
         }
         Ok(o)
@@ -111,15 +115,15 @@ pub(super) fn java<F: std::fmt::Display + std::fmt::LowerExp + Into<f64> + Copy>
     format!("{}E{p}", dotted(m.to_string()))
 }
 
-/// The first type in `t` Spark's writer writes its own way, not matched here: a timestamp (in the session's zone), a
-/// binary, an interval.
+/// The first type in `t` Spark's writer writes its own way, not matched here: a binary, an interval. A timestamp is written
+/// in its `timestampFormat` (`texts` refuses one without it).
 fn unwritable(t: &DataType) -> Option<&DataType> {
     use DataType::*;
     match t {
         List(f) => unwritable(f.data_type()),
         Map(e, _) => unwritable(e.data_type()),
         Struct(fs) => fs.iter().find_map(|f| unwritable(f.data_type())),
-        Null | Boolean | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Float32 | Float64 | Decimal128(..) | Date32 | Utf8 | LargeUtf8 | Utf8View => None,
+        Null | Boolean | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Float32 | Float64 | Decimal128(..) | Date32 | Timestamp(..) | Utf8 | LargeUtf8 | Utf8View => None,
         t => Some(t),
     }
 }
@@ -132,8 +136,8 @@ fn inner(t: &Text<'_>, i: usize) -> String {
 }
 
 /// Each row's text of an array, as Spark's CSV writer has it (None where it is NULL; inside an array, a struct or a map,
-/// `null`).
-fn texts(a: &ArrayRef) -> Result<Text<'_>> {
+/// `null`); a timestamp in the options' `timestampFormat`.
+fn texts<'a>(a: &'a ArrayRef, o: &Options) -> Result<Text<'a>> {
     use datafusion::arrow::datatypes::*;
     macro_rules! shown {
         ($t:ty) => {{
@@ -183,20 +187,29 @@ fn texts(a: &ArrayRef) -> Result<Text<'_>> {
             let s = a.as_string_view();
             Box::new(move |r| s.is_valid(r).then(|| s.value(r).to_string()))
         }
+        DataType::Timestamp(..) => {
+            let Some(pattern) = o.pattern.clone() else {
+                return exec_err!("to_csv of a timestamp field: Spark writes it its own way; give it a timestampFormat, or cast it to text first");
+            };
+            let micros = datafusion::arrow::compute::cast(a, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
+            let p = micros.as_primitive::<TimestampMicrosecondType>().clone();
+            let tz = o.zone.unwrap_or_else(super::zones::utc);
+            Box::new(move |r| p.is_valid(r).then(|| super::zones::pattern_text(p.value(r), &tz, &pattern)).flatten())
+        }
         DataType::List(_) => {
             let l = a.as_list::<i32>();
-            let values = texts(l.values())?;
+            let values = texts(l.values(), o)?;
             let offsets = l.value_offsets();
             Box::new(move |r| l.is_valid(r).then(|| format!("[{}]", (offsets[r] as usize..offsets[r + 1] as usize).map(|i| inner(&values, i)).collect::<Vec<_>>().join(", "))))
         }
         DataType::Struct(_) => {
             let s = a.as_struct();
-            let fields = s.columns().iter().map(texts).collect::<Result<Vec<_>>>()?;
+            let fields = s.columns().iter().map(|c| texts(c, o)).collect::<Result<Vec<_>>>()?;
             Box::new(move |r| s.is_valid(r).then(|| format!("{{{}}}", fields.iter().map(|f| inner(f, r)).collect::<Vec<_>>().join(", "))))
         }
         DataType::Map(..) => {
             let m = a.as_map();
-            let (keys, values) = (texts(m.keys())?, texts(m.values())?);
+            let (keys, values) = (texts(m.keys(), o)?, texts(m.values(), o)?);
             let offsets = m.value_offsets();
             Box::new(move |r| {
                 m.is_valid(r).then(|| format!("{{{}}}", (offsets[r] as usize..offsets[r + 1] as usize).map(|i| format!("{} -> {}", inner(&keys, i), inner(&values, i))).collect::<Vec<_>>().join(", ")))
@@ -264,9 +277,64 @@ impl ScalarUDFImpl for SparkToCsv {
         let o = options(args.args.get(1), "to_csv")?;
         let row = args.args[0].to_array(n)?;
         let row = row.as_struct();
-        let fields = row.columns().iter().map(texts).collect::<Result<Vec<_>>>()?;
+        let fields = row.columns().iter().map(|c| texts(c, &o)).collect::<Result<Vec<_>>>()?;
         let line = |r: usize| fields.iter().map(|f| f(r).map_or_else(|| o.null_value.clone(), |t| field(&t, &o))).collect::<Vec<_>>().join(&o.sep);
         let out: StringArray = (0..n).map(|r| row.is_valid(r).then(|| line(r))).collect();
+        Ok(ColumnarValue::Array(Arc::new(out)))
+    }
+}
+
+/// Spark's `CAST(x AS STRING)` of a nested value, as `spark_cast_text` inside the cast (`CAST(spark_cast_text(x) AS
+/// STRING)`, the turn's): a struct, an array or a map is Spark's text (`texts`, the writer `to_csv` uses: `{1, a}`, `[1,
+/// null]`, `{k -> v}`, a timestamp as `2015-08-26 00:00:00`); anything else is `x` itself, which `simplify` hands back, so
+/// the cast around it is Pondra's own as before (its text casts, its name, its TRY_).
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SparkCastText {
+    signature: Signature,
+}
+
+impl SparkCastText {
+    pub(super) fn new() -> Self {
+        SparkCastText { signature: Signature::any(1, datafusion::logical_expr::Volatility::Immutable) }
+    }
+}
+
+/// Whether a type is one Spark's cast writes as text of its own (`SparkCastText`): a struct, an array or a map that
+/// `unwritable` takes.
+fn nested_text(t: &DataType) -> bool {
+    matches!(t, DataType::Struct(_) | DataType::List(_) | DataType::Map(..)) && unwritable(t).is_none()
+}
+
+impl ScalarUDFImpl for SparkCastText {
+    fn name(&self) -> &str {
+        "spark_cast_text"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        Ok(types.to_vec())
+    }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        Ok(if nested_text(&types[0]) { DataType::Utf8 } else { types[0].clone() })
+    }
+    fn simplify(&self, args: Vec<datafusion::logical_expr::Expr>, info: &datafusion::logical_expr::simplify::SimplifyContext) -> Result<datafusion::logical_expr::simplify::ExprSimplifyResult> {
+        use datafusion::logical_expr::simplify::ExprSimplifyResult;
+        match args.len() == 1 && info.get_data_type(&args[0]).is_ok_and(|t| !nested_text(&t)) {
+            true => Ok(ExprSimplifyResult::Simplified(args.into_iter().next().expect("one argument, checked above"))),
+            false => Ok(ExprSimplifyResult::Original(args)),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let n = args.number_rows;
+        let x = args.args[0].to_array(n)?;
+        if !nested_text(x.data_type()) {
+            return Ok(ColumnarValue::Array(x));
+        }
+        // (a timestamp inside as Spark's cast writes it: Java's pattern read as the `timestampFormat` option is)
+        let pattern = crate::dialect_fns::java_format("yyyy-MM-dd HH:mm:ss").map_err(|e| datafusion::common::DataFusionError::Internal(e.to_string()))?;
+        let shown = texts(&x, &Options { pattern: Some(pattern), ..Options::default() })?;
+        let out: StringArray = (0..n).map(|r| shown(r)).collect();
         Ok(ColumnarValue::Array(Arc::new(out)))
     }
 }
@@ -363,8 +431,8 @@ fn whole<T: std::str::FromStr>(text: &str) -> Option<T> {
 /// A field's value of type `t`: a typed NULL where there is none or it doesn't read as one (Spark's PERMISSIVE mode).
 fn value(cell: Option<&str>, t: &DataType, o: &Options) -> ScalarValue {
     let Some(c) = cell else { return typed_null(t) };
-    if let (DataType::Timestamp(..), Some(tz)) = (t, &o.zone) {
-        return super::zones::field_timestamp(c, tz).unwrap_or_else(|| typed_null(t));
+    if let (DataType::Timestamp(..), true) = (t, o.zone.is_some() || o.pattern.is_some()) {
+        return super::zones::field_timestamp(c, &o.zone.unwrap_or_else(super::zones::utc), o.pattern.as_deref()).unwrap_or_else(|| typed_null(t));
     }
     let v = match t {
         DataType::Utf8 => Some(ScalarValue::Utf8(Some(c.to_string()))),
@@ -546,6 +614,23 @@ mod tests {
         Options::of(&pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>()).unwrap()
     }
 
+    /// Spark's cast of a struct, an array or a map to text writes its values as `to_csv` does (`{2015-08-26 00:00:00}`,
+    /// `[1, null, 3]`, `{a -> 1}`); a number is the text it was, and a text as it is.
+    #[tokio::test]
+    async fn a_cast_of_a_nested_value_to_text_is_spark_s() {
+        let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
+        for (sql, want) in [
+            ("SELECT spark_cast_text(named_struct('time', TIMESTAMP '2015-08-26 00:00:00'))", "{2015-08-26 00:00:00}"),
+            ("SELECT spark_cast_text(make_array(1, NULL, 3))", "[1, null, 3]"),
+            ("SELECT spark_cast_text(map(make_array('a'), make_array(1)))", "{a -> 1}"),
+            ("SELECT spark_cast_text(CAST(1 AS INT))", "1"),
+            ("SELECT spark_cast_text('x')", "x"),
+        ] {
+            let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(), want, "{sql}");
+        }
+    }
+
     #[test]
     fn to_csv_writes_as_spark_s_writer() {
         assert_eq!([1.0, 1.5, 1e7, 1e10, 0.001, 1.0e-4, -2.5e-5, 123456.789].map(java), ["1.0", "1.5", "1.0E7", "1.0E10", "0.001", "1.0E-4", "-2.5E-5", "123456.789"]);
@@ -556,8 +641,11 @@ mod tests {
         assert_eq!(field(" a ", &opts(&[("ignoreLeadingWhiteSpace", "false")])), " a");
         // (nested values as Spark's cast to text writes them)
         let row = ScalarValue::List(ScalarValue::new_list_nullable(&[ScalarValue::Int32(Some(1)), ScalarValue::Int32(None)], &DataType::Int32)).to_array().unwrap();
-        assert_eq!(texts(&row).unwrap()(0).as_deref(), Some("[1, null]"));
-        assert!(unwritable(&DataType::Struct(vec![Field::new("t", DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None), true)].into())).is_some());
+        assert_eq!(texts(&row, &Options::default()).unwrap()(0).as_deref(), Some("[1, null]"));
+        // (a timestamp is written in its timestampFormat, which a writer with none refuses)
+        let stamp = ScalarValue::TimestampMicrosecond(Some(0), None).to_array().unwrap();
+        assert!(texts(&stamp, &Options::default()).is_err());
+        assert_eq!(texts(&stamp, &opts(&[("timestampFormat", "dd/MM/yyyy")])).unwrap()(0).as_deref(), Some("01/01/1970"));
         assert!(Options::of(&[("quoteAll".to_string(), "true".to_string())]).is_err() && Options::of(&[("sep".to_string(), String::new())]).is_err());
     }
 
@@ -589,6 +677,9 @@ mod tests {
         assert_eq!(value(Some("2024-01-01 10:00:00"), &ts, &opts(&[])), ScalarValue::TimestampMicrosecond(Some(micros("2024-01-01 10:00:00")), None));
         assert_eq!(value(Some("2024-01-01T10:00:00+02:00"), &ts, &zoned), ScalarValue::TimestampMicrosecond(Some(micros("2024-01-01 08:00:00")), None)); // (its own offset)
         assert_eq!(value(Some("x"), &ts, &zoned), ScalarValue::TimestampMicrosecond(None, None));
+        // (from_csv('26/08/2015', 'time Timestamp', map('timestampFormat', 'dd/MM/yyyy')) is {2015-08-26 00:00:00})
+        assert_eq!(value(Some("26/08/2015"), &ts, &opts(&[("timestampFormat", "dd/MM/yyyy")])), ScalarValue::TimestampMicrosecond(Some(micros("2015-08-26 00:00:00")), None));
+        assert_eq!(value(Some("26/08/2015"), &ts, &opts(&[("timestampFormat", "yyyy-MM-dd")])), ScalarValue::TimestampMicrosecond(None, None));
         assert!(Options::of(&[("timeZone".to_string(), "Mars/Olympus".to_string())]).unwrap_err().contains("the option timeZone is a zone, not Mars/Olympus"));
     }
 
@@ -604,6 +695,6 @@ mod tests {
                    "STRUCT<_c0: BIGINT, _c1: DECIMAL(20,0), _c2: DOUBLE, _c3: DOUBLE, _c4: DATE, _c5: TIMESTAMP, _c6: STRING>");
         assert_eq!(schema_of("NaN;1e3;1.;-Infinity;FALSE;1,000", &opts(&[("sep", ";")])), "STRUCT<_c0: DOUBLE, _c1: DOUBLE, _c2: DECIMAL(1,0), _c3: DOUBLE, _c4: BOOLEAN, _c5: DECIMAL(4,0)>");
         assert_eq!(whole_decimal(&"9".repeat(39)), None);
-        assert_eq!(schema_text("1", &[("nope".to_string(), "x".to_string())]).unwrap_err(), "the option nope isn't read here: sep, ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace, nullValue, nanValue, positiveInf, negativeInf and timeZone are");
+        assert_eq!(schema_text("1", &[("nope".to_string(), "x".to_string())]).unwrap_err(), "the option nope isn't read here: sep, ignoreLeadingWhiteSpace, ignoreTrailingWhiteSpace, nullValue, nanValue, positiveInf, negativeInf, timestampFormat and timeZone are");
     }
 }

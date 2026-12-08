@@ -267,9 +267,7 @@ fn located(l: &str) -> Result<String> {
 
 // ---------------------------------------------------------------- the table they make
 
-/// An error in words for a client not shown code (`codes::told`): a Python routine's quoted lines cut. A door that
-/// knows its caller and may answer a routine's error words it for that caller instead (`codes::told(e, scope.shows_code())`).
-pub fn said(e: &anyhow::Error) -> String { crate::codes::told(e, false) }
+pub use crate::codes::said;
 
 /// Does this table read files only the node's machine has: a path its owner gave, or a share's links (as its node got
 /// them)? Such a query stays on it. The lake's own files, which a reader's relative name reads (`for_caller`), every node

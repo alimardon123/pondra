@@ -10,6 +10,8 @@
 //! Every door (HTTP, Postgres, Kafka, Flight) works out a `Principal` and runs the request inside
 //! `WHO.scope(…)`, so one check (`rights::may`, the query's tables in `query.rs`) sees it.
 use anyhow::{bail, ensure, Result};
+/// What a principal may reach, as a door passes it along (step 13-10's gate: a door names it here, not in `rights`).
+pub use crate::rights::Scope;
 
 /// Who a request is: a name, the most it may do (`role`), and what it may see (`scope`: for a user who isn't a
 /// superuser, what it is granted; whole: everything its role allows).
@@ -460,8 +462,8 @@ impl Auth {
     /// The nodes' own routes (`/cluster/*`) a user's sign-in may reach, a superuser's too (`server::guard`): a branch's pin
     /// (`ddl` lets nothing else of a user's through), the leader's probe, where the node's Kafka door is (the console
     /// asks), and what a page that joined the cluster follows: the commit stream and the catalog, which answer a user only
-    /// the keys `objects::readable` allows (`server::feed`, `server::kv`), and where a superuser's joined page sends its own
-    /// statements' lines (`server::records`, `page_records`). The others carry the lake's keys or write what only the nodes write.
+    /// the keys `objects::readable` allows (`peers::feed`, `peers::kv`), and where a superuser's joined page sends its own
+    /// statements' lines (`peers::records`, `page_records`). The others carry the lake's keys or write what only the nodes write.
     pub fn users_reach(path: &str) -> bool { matches!(path, "/cluster/ddl" | "/cluster/leader" | "/cluster/kafka" | "/cluster/log" | "/cluster/kv" | "/cluster/records") }
 }
 

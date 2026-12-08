@@ -79,7 +79,7 @@ pub async fn door(lake: &Lake, mut stmt: Stmt, asker: &str) -> Result<Stmt> {
     Ok(stmt)
 }
 
-/// The same refusal for one statement sent straight to the cluster's door (`server::ddl`).
+/// The same refusal for one statement sent straight to the cluster's door (`peers::ddl`).
 pub async fn check_ddl(lake: &Lake, d: &Ddl) -> Result<()> {
     for t in ddl_touches(d) {
         check(lake, t).await?;

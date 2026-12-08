@@ -2770,6 +2770,9 @@ pub async fn locked_read(app: &crate::app::App, sql: &str, scope: &crate::rights
 /// The lock clause of a statement's one SELECT, if it has one. Refused by name: SKIP LOCKED (nothing skips a locked row: it
 /// is waited for, or refused at once with NOWAIT), and a lock clause in a subquery, a union or a write's query.
 fn lock_clause(stmt: &Statement) -> Result<Option<(&Query, &LockClause)>> {
+    if let Statement::Prepare { statement, .. } = stmt {
+        return lock_clause(statement).map(|_| None); // (a PREPARE runs nothing: its read is checked now, and locks at its EXECUTE, `routines::one_or_locked`)
+    }
     let mut count = Locking(0);
     let _ = crate::walk::visit(stmt, &mut count);
     if count.0 == 0 {
@@ -4203,6 +4206,9 @@ mod tests {
         let one = Parser::parse_sql(&GenericDialect {}, "SELECT k FROM t AS x WHERE a > 1 LIMIT 2 FOR UPDATE").expect("parses").pop().expect("one");
         let (q, _) = lock_clause(&one).expect("a lock").expect("it locks");
         assert_eq!(one_table(q).expect("one table").1.as_deref(), Some("x"), "the alias is what OF names");
+        assert!(lock("PREPARE s AS SELECT * FROM t WHERE a = $1 FOR UPDATE").expect("prepared").is_none(), "a PREPARE locks nothing: its EXECUTE does");
+        let skip = lock("PREPARE s AS SELECT * FROM t FOR UPDATE SKIP LOCKED");
+        assert!(skip.is_err_and(|e| crate::codes::of(&e) == "0A000"), "a prepared SKIP LOCKED is refused as it is prepared");
     }
 
     #[test]

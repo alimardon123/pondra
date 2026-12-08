@@ -12283,8 +12283,8 @@ def server():
     in on its own (a grant in one covers none of the others, an open one opens nothing of another); the whole process's metrics
     go to whoever runs the nodes, not to a database's superuser; a Kafka port (`--kafka`) takes each connection to the database
     its sign-in names (`hr/bob`; a name with no `/` the default, and a database that doesn't exist refused by name), and a
-    produce or a consume there is that database's table; `--flight` is refused, and a folder that holds other things than
-    lakes isn't made one."""
+    produce or a consume there is that database's table; a Flight call goes to the database its `database` header names
+    (S4), and a folder that holds other things than lakes isn't made one."""
     import base64, psycopg
     folder = new_lake()  # (a folder of lakes, here)
     for name, q in [("sales", "CREATE TABLE orders AS SELECT 1 AS id, 10.5 AS amount UNION ALL SELECT 2, 20.0"),
@@ -12296,8 +12296,8 @@ def server():
         log = open(f"/tmp/pondra-{port}-server-{uuid.uuid4().hex[:6]}.stderr", "w")  # (its databases' nodes write here too: CI keeps it when a check fails)
         # (a database stops once its log is tiered, and a node's own records — the history, the audit log — commit
         # quietly, tiered at the latest every 4 × --tier-secs: 4 s here, not the default's 40)
-        # (a Kafka port too, at port + 1: nothing else of this check listens there)
-        p = subprocess.Popen([BIN, "serve", *(how or [folder]), "--addr", f"127.0.0.1:{port}", "--pg", f"127.0.0.1:{pg}", "--kafka", f"127.0.0.1:{port + 1}", "--memory-gb", "1.5", "--tier-secs", "1"], env=env, stdout=subprocess.DEVNULL, stderr=log)
+        # (a Kafka port too, at port + 1, and a Flight port at port + 11: nothing else of this check listens there)
+        p = subprocess.Popen([BIN, "serve", *(how or [folder]), "--addr", f"127.0.0.1:{port}", "--pg", f"127.0.0.1:{pg}", "--kafka", f"127.0.0.1:{port + 1}", "--flight", f"127.0.0.1:{port + 11}", "--memory-gb", "1.5", "--tier-secs", "1"], env=env, stdout=subprocess.DEVNULL, stderr=log)
         until(lambda: _try(lambda: call(port, "GET", "/databases") is not None), True, 30)
         return p
     srv = start()
@@ -12355,6 +12355,20 @@ def server():
     until(lambda: _try(lambda: sql(port, "SELECT 1")) is None, True, 10)
     srv = start(["--lakes", folder])  # (named so, nothing guessed: for services)
     checks["killed and started again, the server serves the same databases"] = sorted(running()) == ["hr", "lake", "sales"] and pq("sales", "SELECT count(*) FROM orders") == [(3,)]
+    # Flight on a folder of lakes (S4): a call's `database` header picks its database, as Postgres's startup message does;
+    # a call naming none gets the default one; one naming no database there is refused with Postgres's code.
+    import pyarrow.flight as fl
+    flight = fl.FlightClient(f"grpc://127.0.0.1:{port + 11}")
+    def flown(q, db=None):
+        try:
+            options = fl.FlightCallOptions(headers=[(b"database", db.encode())] if db else [])
+            return flight.do_get(fl.Ticket(json.dumps({"sql": q})), options).read_all().to_pylist()
+        except Exception as e:  # (pyarrow raises the gRPC status as its own error: its text carries the words)
+            return f"ERROR {e}"
+    nope = flown("SELECT 1 AS one", "nope")
+    checks["--flight: a call's database header picks its database, one with none gets the default, an unknown one is refused by name"] = \
+        flown("SELECT count(*) AS n FROM orders", "sales") == [{"n": 3}] and flown("SELECT text FROM notes") == [{"text": "hi"}] \
+        and flown("SELECT text FROM notes", "lake") == [{"text": "hi"}] and isinstance(nope, str) and 'database "nope" does not exist' in nope
     # Each database signs in on its own (the nodes attach each other): a grant in one covers none of
     # the others, and one nothing locks opens nothing of another.
     def at(db, q, who=None):
@@ -12516,8 +12530,6 @@ def server():
     checks["Kafka: the same name with a wrong password is refused; nosuch/x is refused, saying the database does not exist"] = \
         right == (0, None) and wrong[0] == 58 and missing[0] == 58 and 'database "nosuch" does not exist' in (missing[1] or "")
     tokened.kill()
-    refused = subprocess.run([BIN, "serve", folder, "--addr", f"127.0.0.1:{port + 5}", "--flight", "127.0.0.1:1"], capture_output=True, text=True, timeout=30)
-    checks["--flight is refused by name (a Flight port is one lake's)"] = refused.returncode != 0 and "one lake" in refused.stderr
     other = tempfile.mkdtemp(prefix="pondra-notalake-")
     open(os.path.join(other, "notes.txt"), "w").write("mine")
     kept = subprocess.run([BIN, "serve", other, "--addr", f"127.0.0.1:{port + 6}"], capture_output=True, text=True, timeout=30)
@@ -19890,7 +19902,7 @@ def begin():
     t8 = {}
     tables_now = lambda: metrics_of(A.port).get("pondra_tables")
     def settled(n):  # (the hidden table goes after the answer: a moment)
-        for _ in range(50):
+        for _ in range(150):  # (15 s: a busy runner's follower took past 5)
             if tables_now() == n:
                 return True
             time.sleep(0.1)

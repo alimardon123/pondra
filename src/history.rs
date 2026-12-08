@@ -360,7 +360,7 @@ pub fn ended(app: &App, by: Option<&crate::auth::Principal>, class: &'static str
 
 /// A joined page's statement, as its node keeps it (`page_records::record`, under the sign-in's name): the row `ended`
 /// keeps, with no line in the node's log for a slow one, and counted against the rate limit whatever its outcome.
-#[cfg_attr(not(feature = "doors"), allow(dead_code))] // (the node's half: `server::records`)
+#[cfg_attr(not(feature = "doors"), allow(dead_code))] // (the node's half: `peers::records`)
 pub(crate) fn page_ended(app: &App, by: &crate::auth::Principal, class: &'static str, sql: &str, outcome: &'static str, error: Option<String>, took: Duration) {
     record(app, Some(by), class, sql, outcome, error, took, Note::default(), true)
 }

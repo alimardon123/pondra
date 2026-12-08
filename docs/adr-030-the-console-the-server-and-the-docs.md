@@ -60,8 +60,10 @@ curl host:8080/db/sales/sql -d 'SELECT 1'   # the same over HTTP; http://host:80
     Postgres does. It is refused while another process leads that lake.
 - **Other nodes can join a database's cluster.** Its node advertises `host:port/db/name`, and
   the server passes `/db/name/cluster/…` through.
-- **Flight and Kafka stay on single-lake nodes** (`pondra serve`), where a port means one lake.
-  The server refuses `--flight` and `--kafka` by name, and says so.
+- **Kafka and Flight are routed too** (S4, 12-08). A Kafka connection's sign-in names its database
+  (`sales/ann`, or OAUTHBEARER's `database=`), and a Flight call's `database` header names it, as
+  Postgres's startup message does; its node's Kafka or Flight door takes it. The Postgres, Kafka and
+  Flight listeners share one task.
 
 ### 2. The console at `/`
 

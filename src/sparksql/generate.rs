@@ -479,6 +479,9 @@ mod tests {
         assert_eq!(text("SELECT spark_generator('posexplode', make_array(), make_array(1, 2))").await?,
             r#"SELECT get_field(unnest(spark_generate(make_array(1, 2), 'posexplode')), 'pos') AS "pos", get_field(unnest(spark_generate(make_array(1, 2), 'posexplode')), 'col') AS "col""#);
         assert_eq!(text("SELECT spark_generator('explode', make_array('v'), make_array(1, 2))").await?, r#"SELECT unnest(make_array(1, 2)) AS "v""#);
+        // (Spark's named source, `explode(collection => …)`, is the positional one's generator: an array's element)
+        let got = text("SELECT * FROM spark_sql('SELECT explode(collection => array(10, 20))')").await?;
+        assert!(got.contains(r#"unnest(array(CAST(10 AS INT), CAST(20 AS INT))) AS "col""#), "{got}");
         assert_eq!(text("SELECT spark_generator('stack', make_array(), 2, 1, 2, 3)").await?, r#"SELECT unnest(make_array(1, 3)) AS "col0", unnest(make_array(2, NULL)) AS "col1""#);
         // (in a WITH's table that a later one reads: its type planned over the tables before it, as pondra.spark's frames are)
         let got = text("WITH a AS (SELECT make_array(1, 2) AS xs), b AS (SELECT spark_generator('explode', make_array('v'), xs) FROM a), c AS (SELECT v FROM b) SELECT v FROM c").await?;
