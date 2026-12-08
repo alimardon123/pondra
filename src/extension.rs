@@ -991,7 +991,7 @@ mod call {
                     return Err(coded("42501", format!("{url} is a path on the node's own disk, which an extension doesn't read")));
                 }
                 crate::ext::check_url(&lake, &url, &scope).await?;
-                crate::ext::store(&lake, &url, &scope).await
+                crate::ext::store_following(&lake, &url, &scope, false).await // (a web address's redirects unfollowed: its grant names this place, not where it sends the read, audit 12-08 M3)
             }
         }
     }
@@ -1002,26 +1002,32 @@ mod call {
         pub(super) app: crate::app::App,
         pub(super) who: crate::routines::Who,
         pub(super) runtime: tokio::runtime::Handle,
+        /// The caller's session, if its statement ran in one (`statement::Session::current`): its queries run in it, as the caller's own would.
+        pub(super) session: Option<crate::statement::Session>,
     }
 
     impl crate::wasm::Asks for Asker {
         fn query(&self, sql: String, until: crate::clock::Instant, room: usize) -> Result<Vec<u8>> {
-            if crate::statement::is_write(&sql) {
+            if crate::statement::is_write(&sql) || crate::statement::changes_session(&sql) { // (nor the caller's session: it runs in it)
                 return Err(crate::statement::refused(&sql).unwrap_or_else(|| coded("25006", "a statement's query reads: what it changes goes in its {\"sql\": …} answer, run as its caller")));
             }
             let (app, who) = (self.app.clone(), crate::routines::Who { role: crate::auth::Role::Read, ..self.who.clone() });
+            let session = self.session.clone();
             let asked = self.runtime.spawn(async move {
-                use futures::TryStreamExt;
-                let mut rows = Box::pin(crate::routines::deeper(&app, &sql, &who, None)).await?.batches();
-                let (mut batches, mut bytes) = (Vec::new(), 0);
-                while let Some(b) = rows.try_next().await? {
-                    bytes += b.get_array_memory_size();
-                    if bytes > room {
-                        return Err(coded("53200", format!("a statement's query answered more rows than its call has memory for ({} MB left)", room >> 20)));
+                // (in the caller's session: its time zone, search_path and temporary tables, as its own query would be: audit 12-08 L1)
+                crate::statement::in_session(session, async move {
+                    use futures::TryStreamExt;
+                    let mut rows = Box::pin(crate::routines::deeper(&app, &sql, &who, None)).await?.batches();
+                    let (mut batches, mut bytes) = (Vec::new(), 0);
+                    while let Some(b) = rows.try_next().await? {
+                        bytes += b.get_array_memory_size();
+                        if bytes > room {
+                            return Err(coded("53200", format!("a statement's query answered more rows than its call has memory for ({} MB left)", room >> 20)));
+                        }
+                        batches.push(b);
                     }
-                    batches.push(b);
-                }
-                crate::answer::ipc(&batches)
+                    crate::answer::ipc(&batches)
+                }).await
             });
             let stop = asked.abort_handle();
             let left = until.saturating_duration_since(crate::clock::now());
@@ -1654,7 +1660,7 @@ mod asked {
                 return Err(coded("54001", format!("{words}: statements an extension answered with, 16 deep (a loop?)")));
             }
             let part = call::Caller::of(&app.lake, part(&app.lake, name, r).await?, r, who.scope.clone());
-            let part = part.asked_by(Arc::new(call::Asker { app: app.clone(), who: who.clone(), runtime: tokio::runtime::Handle::current() }));
+            let part = part.asked_by(Arc::new(call::Asker { app: app.clone(), who: who.clone(), runtime: tokio::runtime::Handle::current(), session: crate::statement::Session::current() }));
             let (text, w) = (sql.to_string(), words.clone());
             let answer = tokio::task::spawn_blocking(move || part.statement(&w, &text, crate::wasm::Limits::now())).await??;
             answered(app, name, r, &words, sql, answer, who, job).await.map(|a| Some(a.kinded(crate::answer::Kind::new(words.clone()), None)))
