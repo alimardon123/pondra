@@ -122,7 +122,9 @@ every door (psql too).
   - **How a rename runs:** the leader first tiers the table, so no log row still names it. Then,
     under the lake's lock and in one commit, it moves the entry, the table's `$deleted`
     companion, its Delta and Iceberg state and its published name.
-  - **Refused** while a materialized view or a task follows the table, as a dropped column is.
+  - **Carried** (M14d-2): a materialized view or a streaming task that follows the table moves with it in the same commit;
+    a task whose source is renamed must have read the table's newest rows (its marks move to the rename's end). Refused
+    while one would stay on the name (`binding = 'name'`) or a view is still being filled.
     The plain views that read the table, and the grants on it, follow the rename in the same commit
     (M14b: `ddl::carried_readers`, `users::tables_renamed`), so a view reads the table under its new
     name. Inside one transaction, a name another table takes keeps its readers (dbt's

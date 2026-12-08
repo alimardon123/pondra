@@ -512,6 +512,23 @@ pub async fn recipient_of(lake: &Lake, token: &str) -> Result<Option<(String, Re
     Ok(recipients(lake).await?.into_iter().find(|(_, r)| r.hash == hash && r.expires_ms.is_none_or(|e| e > now)))
 }
 
+/// A recipient's request at the sharing door (`sharing.rs`), as the audit log keeps every one, refusals too
+/// (`audit::shared`): `work` run, then its line, `what` it asked and how it ended: ok, with what it was handed
+/// (`note`, none when empty), else refused (`told`'s true: the recipient asked for what it can't have) or failed, with
+/// the words it was told.
+#[cfg(feature = "doors")]
+pub async fn audited<T, E>(app: &crate::app::App, recipient: &str, from: Option<std::net::SocketAddr>, what: &str, note: impl FnOnce(&T) -> String, told: impl FnOnce(&E) -> (bool, String), work: impl std::future::Future<Output = Result<T, E>>) -> Result<T, E> {
+    let out = work.await;
+    match &out {
+        Ok(v) => crate::audit::shared(app, recipient, from, what, "ok", Some(note(v)).filter(|n| !n.is_empty())),
+        Err(e) => {
+            let (refused, words) = told(e);
+            crate::audit::shared(app, recipient, from, what, if refused { "refused" } else { "failed" }, Some(words));
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------- as tables
 
 /// `pondra.shares` (a row a table shared; a share with none, one with no table) and

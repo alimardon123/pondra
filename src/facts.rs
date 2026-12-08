@@ -346,13 +346,35 @@ struct Kept {
 
 async fn kept(lake: &Lake, view: &str) -> Result<Kept> {
     let meta: TableMeta = lake.cat.get(&table_key(view)).await?.ok_or_else(|| anyhow!("relation \"{view}\" does not exist"))?;
+    Ok(kept_of(meta))
+}
+
+fn kept_of(meta: TableMeta) -> Kept {
     let d = meta.described();
-    Ok(Kept {
+    Kept {
         columns: d.columns().map(|(n, _)| n.to_string()).filter(|n| !d.marker(n)).collect(),
         key: d.key.clone(),
         facts: d.constraints.clone(),
         meta,
-    })
+    }
+}
+
+/// `facts` added one by one to the facts already in `k`, as `materialized` adds them, over view `name` whose expectations
+/// are `expect`: the facts it then keeps, or the first one refused.
+fn fitted(name: &str, k: &Kept, facts: Vec<Constraint>, expect: &[String]) -> Result<Vec<Constraint>> {
+    let mut now = k.facts.clone();
+    for c in facts {
+        if let Some(next) = made(name, &now, &Change::Add(c, false), &k.columns, &k.key, expect)? {
+            now = next;
+        }
+    }
+    Ok(now)
+}
+
+/// Whether a materialized view about to be made with entry `meta` takes `facts` (`fitted`): a replace's trial asks it while
+/// the view it replaces stands (12-08 audit H3).
+pub(crate) fn fits(name: &str, meta: TableMeta, facts: Vec<Constraint>, expect: &[String]) -> Result<()> {
+    fitted(name, &kept_of(meta), facts, expect).map(|_| ())
 }
 
 /// Writes a materialized view's facts into its table's entry, under the stored names of their columns.
@@ -375,12 +397,8 @@ pub async fn materialized(lake: &Lake, name: &str, facts: Vec<Constraint>) -> Re
     }
     let mut k = kept(lake, name).await?;
     let expect = expectation_names(lake, name).await?; // (the view is made before this runs: its entry is there)
-    for c in facts {
-        if let Some(now) = made(name, &k.facts, &Change::Add(c, false), &k.columns, &k.key, &expect)? {
-            k.facts = now;
-        }
-    }
-    keep_in_table(&mut k.meta, k.facts);
+    let facts = fitted(name, &k, facts, &expect)?;
+    keep_in_table(&mut k.meta, facts);
     lake.cat.commit(vec![(table_key(name), json(&k.meta))], &[]).await?;
     Ok(())
 }

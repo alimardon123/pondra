@@ -1823,6 +1823,19 @@ pub(crate) fn cache_base() -> std::io::Result<std::path::PathBuf> {
     }
 }
 
+/// A lake's SSD tier folder under `base`: its URL made a folder name, with a hash of the URL so two URLs that read
+/// alike (`s3://b/a/b`, `s3://b/a_b`) never share one (12-08 audit L3). The folder a release before used (the name
+/// alone) is taken over once, so an upgrade keeps its files warm.
+fn tier_folder(base: &std::path::Path, url: &str) -> std::path::PathBuf {
+    let legacy = url.trim_start_matches("s3://").replace(['/', ':', '\\'], "_");
+    let dir = base.join(format!("{legacy}-{:016x}", crate::text::fnv(url.as_bytes())));
+    let old = base.join(&legacy);
+    if !dir.exists() && old.is_dir() {
+        let _ = std::fs::rename(&old, &dir); // (two nodes of this machine at once: one moves it, the other finds it moved)
+    }
+    dir
+}
+
 /// The local SSD tier for a lake on object storage (`serve --cache-dir/--cache-gb`, or env
 /// PONDRA_CACHE_DIR / PONDRA_CACHE_GB): under `cache_base`, sized to the disk's room, up to 80% of
 /// the disk (`cache::tier_most`), which spills and other files take back as they grow. PONDRA_CACHE_GB
@@ -1843,7 +1856,7 @@ fn disk_tier(url: &str, store: &Store, node: &Arc<NodeState>) -> Option<Arc<crat
     if cap == Some(0) {
         return None;
     }
-    let dir = dir.join(url.trim_start_matches("s3://").replace(['/', ':', '\\'], "_")); // one folder per lake
+    let dir = tier_folder(&dir, url); // one folder per lake
     let mut tiers = node.tiers.lock().unwrap();
     if let Some(open) = tiers.get(&dir).and_then(std::sync::Weak::upgrade).and_then(|t| t.downcast::<crate::cache::Disk>().ok()) {
         return Some(open); // (this node has it open already: another lake, or a branch's base, reads these files)
@@ -7303,5 +7316,29 @@ pub(crate) mod tests {
         let m = &node.metrics;
         let all = [&m.object_reads, &m.object_lists, &m.object_writes, &m.object_deletes].map(|c| c.load(Relaxed));
         assert_eq!(all, [3, 2, 5, 2], "the node's: the statement's and its own");
+    }
+
+    /// Two URLs that read alike get their own tier folders, and the same URL always the same one (12-08 audit L3).
+    #[test]
+    fn two_lakes_that_read_alike_get_their_own_tier_folders() {
+        let base = std::env::temp_dir().join(format!("pondra-tier-{}", uuid::Uuid::new_v4().simple()));
+        let a = tier_folder(&base, "s3://b/a/b");
+        let b = tier_folder(&base, "s3://b/a_b");
+        assert_ne!(a, b);
+        assert_eq!(a, tier_folder(&base, "s3://b/a/b"), "the same url, the same folder");
+        assert!(a.file_name().unwrap().to_string_lossy().starts_with("b_a_b-"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A folder a release before made under the name alone is taken over, with its files (12-08 audit L3).
+    #[test]
+    fn a_tier_folder_of_a_release_before_is_taken_over() {
+        let base = std::env::temp_dir().join(format!("pondra-tier-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(base.join("b_a_b")).unwrap();
+        std::fs::write(base.join("b_a_b").join("f"), b"x").unwrap();
+        let dir = tier_folder(&base, "s3://b/a/b");
+        assert!(dir.join("f").is_file(), "its files are in the new folder");
+        assert!(!base.join("b_a_b").exists(), "and the old one is gone");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

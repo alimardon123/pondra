@@ -9,8 +9,9 @@
 //! it (`txn`). A bulk write's rows go the other way, as files the leader records ([`Writer::stage`]): an INSERT … SELECT
 //! and `/insert` into a table there is. A transaction's COMMIT and an append table's changes follow
 //! (l3/step9-piece2-plan.md). HTTP's `/insert` is here whole (`insert_rows`, and a joined page's staged rows:
-//! `insert_staged`), and so are the definitions its leader takes (`define_table`, `define_task`, `define_view`): its door
-//! reads the request and calls them (step 13-10).
+//! `insert_staged`), and so are the definitions its leader takes (`define_table`, `define_task`, `define_view`) and its
+//! changes to the lake's files (`put_file`, `restore_file`, `remove_file`): its door reads the request and calls them
+//! (step 13-10).
 
 use crate::app::App;
 use crate::auth::Principal;
@@ -73,6 +74,31 @@ pub fn may_define(who: &Principal, table: &str) -> Result<()> { Ok(crate::rights
 /// to one whose writes go to its branch (WRITES TO BRANCH), since the files are the main database's (12-05 audit H1).
 #[cfg(feature = "doors")]
 pub fn may_change_files(who: &Principal) -> Result<()> { Ok(crate::rights::may(who, crate::rights::Action::Write, crate::rights::Object::Lake)?) }
+
+/// A file put in the lake at `path` by `who` (HTTP's `PUT /files/<path>`), once it may change the lake's files
+/// (`may_change_files`): `files::put`, which refuses a path that is there unless `if_match` names its version, and keeps
+/// each save as a version. (A page's door calls `files` itself, as the lake's owner: `page::lake_principal`.)
+#[cfg(feature = "doors")]
+pub async fn put_file(lake: &crate::store::Lake, path: &str, if_match: Option<&str>, body: bytes::Bytes, who: &Principal) -> Result<crate::lake_files::Filed> {
+    may_change_files(who)?;
+    crate::files::put(lake, path, if_match, body, who).await
+}
+
+/// One of the versions the file at `path` keeps, made the file again by `who` (HTTP's `POST /files/<path>?restore=<id>`),
+/// once it may change the lake's files: `files::restore`.
+#[cfg(feature = "doors")]
+pub async fn restore_file(lake: &crate::store::Lake, path: &str, q: &std::collections::HashMap<String, String>, who: &Principal) -> Result<crate::lake_files::Filed> {
+    may_change_files(who)?;
+    crate::files::restore(lake, path, q, who).await
+}
+
+/// The file at `path` deleted by `who` (HTTP's `DELETE /files/<path>`; its versions stay), once it may change the lake's
+/// files: `files::remove`.
+#[cfg(feature = "doors")]
+pub async fn remove_file(lake: &crate::store::Lake, path: &str, who: &Principal) -> Result<crate::lake_files::Filed> {
+    may_change_files(who)?;
+    crate::files::remove(lake, path, &who.name).await
+}
 
 /// Drops `table` as `who`, on this node (`write::on_node`), for a load that replaces it (ADBC's ingest, mode replace),
 /// once `may_define` said yes.

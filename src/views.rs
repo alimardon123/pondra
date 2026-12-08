@@ -1266,7 +1266,7 @@ pub(crate) async fn unlooked(lake: &Lake, name: &str, v: &View) -> Result<Vec<(S
 /// A GROUP BY query whose answers need a last step, split (`finish.rs`): the query its table keeps,
 /// planned; how reads finish it, each column as the query types it; and whether it orders or cuts
 /// its answers (ORDER BY, LIMIT).
-async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionContext, sql: &str, plan: &LogicalPlan, scope: &crate::rights::Scope) -> Result<Option<(String, LogicalPlan, crate::finish::Finish, bool)>> {
+pub(crate) async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionContext, sql: &str, plan: &LogicalPlan, scope: &crate::rights::Scope) -> Result<Option<(String, LogicalPlan, crate::finish::Finish, bool)>> {
     use datafusion::arrow::datatypes::DataType;
     let names: Vec<String> = plan.schema().fields().iter().map(|f| f.name().clone()).collect();
     let aggregates = ctx.state().aggregate_functions().keys().cloned().collect();
@@ -1545,6 +1545,7 @@ pub struct Kept {
     inline: std::sync::Mutex<Option<std::sync::Arc<Inline>>>,
     bounded: std::sync::Mutex<Vec<String>>, // (the fills its sequencer set `upto` for)
     next: std::sync::atomic::AtomicUsize, // (the member the next run handed out goes to first: `placed`)
+    passes: std::sync::Mutex<(Option<crate::clock::Instant>, Option<crate::clock::Instant>)>, // (when the leader's last filling pass began and ended: `fill_all`, for `waits`)
 }
 
 impl crate::lake_state::LakeState for Kept {
@@ -1626,6 +1627,22 @@ const FILL_HOLD: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// query, which may keep the old one's failures.
 pub(crate) fn identity(v: &View) -> &str {
     v.rerun.as_ref().map(|r| r.id.as_str()).or(v.matches.as_ref().map(|m| m.id.as_str())).or(v.fill.as_ref().map(|f| f.id.as_str())).unwrap_or(v.sql.as_str())
+}
+
+/// Why view `view` (the view `of`: its `identity`) isn't filled yet, as far as this node knows: when the leader's last
+/// filling pass began and ended (`fill_all`), and its turn (`ddl::filled` logs it when a CREATE waits long).
+pub(crate) fn waits(lake: &Lake, view: &str, of: &str) -> String {
+    let Ok(k) = lake.state::<Kept>() else { return "no views here".into() };
+    let ago = |t: Option<crate::clock::Instant>| t.map_or("never".to_string(), |t| format!("{} ms ago", t.elapsed().as_millis()));
+    let (began, ended) = *k.passes.lock().unwrap_or_else(|e| e.into_inner());
+    let run = k.runs.with(view, |r| match (r.of() == of, r.running) {
+        (false, true) => "the view dropped under its name still runs (it waits for that run to end)".to_string(),
+        (false, false) => "not started (only an old view's runs under its name)".to_string(),
+        (true, true) => "its filling runs".to_string(),
+        (true, false) if r.failed.failures > 0 => format!("{} failed in a row, backing off", r.failed.failures),
+        (true, false) => "its turn is free".to_string(),
+    });
+    format!("the leader's last filling pass began {}, ended {}; its run: {}", ago(began), ago(ended), run.unwrap_or_else(|| "none here yet".into()))
 }
 
 /// Why view `view`'s runs on `lake` keep failing, if they do: `pondra.flows`' `error`. `of`: the view's `identity`.
@@ -2688,6 +2705,19 @@ static FILL_PAUSE: std::sync::LazyLock<Option<std::time::Duration>> = std::sync:
 /// filling is a run in `pondra.runs` (`runs::Run::job`): the view its routine, `fill` its caller, `fill:{view}` its job,
 /// what it wrote its notice (rows, files, bytes), or its error.
 pub async fn fill_all(app: &crate::app::App) -> Result<()> {
+    let kept = app.lake.state::<Kept>().ok();
+    let mark = |i: usize| if let Some(k) = &kept {
+        let mut p = k.passes.lock().unwrap_or_else(|e| e.into_inner());
+        if i == 0 { p.0 = Some(crate::clock::now()) } else { p.1 = Some(crate::clock::now()) }
+    };
+    mark(0);
+    let out = fill_pass(app).await;
+    mark(1);
+    out
+}
+
+/// `fill_all`'s pass.
+async fn fill_pass(app: &crate::app::App) -> Result<()> {
     let (lake, lock) = (&app.lake, &app.lock);
     let (Some(seq), Some(log)) = (&app.seq, &app.log) else { return Ok(()) }; // (the leader's)
     let (mut waiting, mut ended) = (vec![], false);
@@ -3075,7 +3105,7 @@ fn negated(b: &RecordBatch, meta: &TableMeta) -> Result<RecordBatch> {
 
 /// For a GROUP BY query: its key columns and how each aggregate column merges. Only aggregates
 /// that combine from partial results qualify.
-fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Result<(Vec<String>, BTreeMap<String, String>)> {
     let (mut key, mut merge) = (vec![], BTreeMap::new());
     // (`up`: a GROUP BY view this one follows, whose partial rows only a rollup combines right)
     let rollup = |source: &str, m: &TableMeta| {
@@ -3728,6 +3758,15 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "stopped at its deadline, not when it would end");
         assert!(flag.lock().unwrap().as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)));
         assert!(bounded_by(std::time::Duration::ZERO, async { Ok(()) }).await.is_ok(), "0: no limit");
+    }
+
+    /// A view not filled yet says why: no pass of the leader's has begun or ended here, and no run of `v` is here yet.
+    #[tokio::test]
+    async fn a_view_not_filled_says_why() -> Result<()> {
+        let lake = Lake::open(&crate::memory_lake::place(":memory:"), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let said = waits(&lake, "v", "x");
+        assert!(said.contains("began never, ended never") && said.contains("its run: none here yet"), "{said}");
+        Ok(())
     }
 
     #[tokio::test]
