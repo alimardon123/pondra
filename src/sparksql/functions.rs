@@ -45,6 +45,9 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
             ctx.register_udf(ScalarUDF::new_from_impl(super::round::CeilFloor::new(name, up, Arc::new(ScalarUDF::clone(inner))))); // (with a scale too: `round::CeilFloor`, one argument as before)
         }
     }
+    if let Some(inner) = more.shared.iter().find(|f| f.name() == "spark_round") {
+        ctx.register_udf(ScalarUDF::new_from_impl(super::round::RoundDecimal::new(Arc::new(ScalarUDF::clone(inner))))); // (a DECIMAL rounded to fewer places is Spark's type: `round::RoundDecimal`)
+    }
     for (name, op) in [("spark_abs", super::intervals::Op::Abs), ("spark_date_part", super::intervals::Op::Field)] {
         if let Some(inner) = more.scalar.iter().chain(&more.shared).find(|f| f.name() == name) {
             ctx.register_udf(ScalarUDF::new_from_impl(super::intervals::IntervalAware::new(name, op, Some(Arc::new(ScalarUDF::clone(inner)))))); // (an interval's answer, else the function's: `intervals.rs`)
@@ -79,6 +82,7 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkToCsv::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkFromCsv::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkSchemaOfCsv::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkCastText::new())); // (a cast to text: a nested value as Spark writes it, `csv::SparkCastText`)
     ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkFromJson::new())); // (`json`: Spark's JSON, as its functions of the text)
     ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkToJson::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkSchemaOfJson::new()));
