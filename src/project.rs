@@ -807,7 +807,7 @@ fn secrets(toml: &Toml) -> Result<BTreeMap<String, String>> {
 
 /// pondra.toml's environment whose values a database takes: its own, else `[env.dev]`'s (a branch).
 fn section(toml: &Toml, env: &str) -> Option<String> {
-    if toml.env.contains_key(env) { Some(env.to_string()) } else { toml.env.contains_key("dev").then(|| "dev".to_string()) }
+    if toml.env.contains_key(env) { Some(env.to_string()) } else { toml.env.contains_key(crate::branch::BRANCH_ENV).then(|| crate::branch::BRANCH_ENV.to_string()) }
 }
 
 fn steps_text(steps: &[Value]) -> String {

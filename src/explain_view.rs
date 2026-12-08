@@ -31,6 +31,45 @@ pub(crate) fn said(rows: &[(String, String)]) -> String {
     format!("SELECT plan_type, plan FROM (VALUES {}) AS said(n, plan_type, plan) ORDER BY n", values.join(", "))
 }
 
+/// Whether CREATE MATERIALIZED VIEW `name` of `sql`, with `options`, would be made: every check it makes, with nothing
+/// made (`tried`). A replace asks it before the view it replaces goes, so a query that can't be kept (a typo too) leaves
+/// that view as it was. A topic's feed is its own reader's (`feeds::create`), and isn't tried.
+pub(crate) async fn plans(lake: &Lake, name: &str, sql: &str, options: &std::collections::BTreeMap<String, String>, scope: &Scope) -> Result<()> {
+    if crate::views::topic(sql).is_some() {
+        return Ok(());
+    }
+    let mut options = options.clone();
+    crate::about::said_apart(&mut options)?;
+    crate::views::followable(sql)?;
+    crate::facts::measures_checked(lake, sql).await?;
+    Box::pin(tried(lake, name, sql, crate::views::options(&options)?, scope)).await.map(|_| ())
+}
+
+/// Makes view `name` of `sql` with `o` as CREATE would (`views::create`), every check it makes, while the catalog keeps
+/// what it would write aside (`DRY`): those writes, and the name it was made under, one no one has when `name` is taken.
+/// A refusal names `name`.
+async fn tried(lake: &Lake, name: &str, sql: &str, o: crate::views::Options, scope: &Scope) -> Result<(String, Vec<(String, Vec<u8>)>)> {
+    let taken = lake.cat.get::<serde_json::Value>(&table_key(name)).await?.is_some() || lake.cat.get::<serde_json::Value>(&view_key(name)).await?.is_some()
+        || lake.cat.get::<serde_json::Value>(&view_key(&crate::once::open(name))).await?.is_some();
+    let scratch = match taken {
+        true => match name.rsplit_once('.') {
+            Some((schema, _)) => format!("{schema}.explained_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+            None => format!("explained_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+        },
+        false => name.to_string(),
+    };
+    let kept = Arc::new(Mutex::new(vec![]));
+    if let Err(e) = DRY.scope(kept.clone(), Box::pin(crate::views::create(lake, &scratch, sql, o, scope))).await {
+        let words = format!("{e:#}").replace(&scratch, name);
+        return Err(match e.chain().find_map(|c| c.downcast_ref::<Coded>()) {
+            Some(c) => coded(c.0, words),
+            None => anyhow::anyhow!(words),
+        });
+    }
+    let puts = std::mem::take(&mut *kept.lock().unwrap());
+    Ok((scratch, puts))
+}
+
 /// What `EXPLAIN [ANALYZE] <stmt>` says of the view `stmt` makes.
 async fn explained(lake: &Lake, stmt: &str, analyze: bool, scope: &Scope) -> Result<Vec<(String, String)>> {
     let made = match crate::write::parse(stmt) {
@@ -46,40 +85,19 @@ async fn explained(lake: &Lake, stmt: &str, analyze: bool, scope: &Scope) -> Res
     let Ddl::CreateMaterialized { name, sql, mut options, .. } = made else { return Err(coded("42601", SHAPE)) };
     let name = crate::ddl::new_name(lake, &name).await?;
     crate::about::said_apart(&mut options)?; // (its facts and its outputs' meaning say nothing of how it is kept)
-    let outside = crate::ext_names::names(&sql);
-    if let [topic] = &outside[..] {
-        if crate::ext_names::spec(topic).is_some_and(|s| s.format == "kafka") {
-            return Ok(vec![("kept".into(), "a topic's records, each once, as they arrive".into())]);
-        }
+    if crate::views::topic(&sql).is_some() {
+        return Ok(vec![("kept".into(), "a topic's records, each once, as they arrive".into())]);
     }
-    anyhow::ensure!(outside.is_empty(), "a materialized view follows the rows its tables take in, and files outside the lake take none: read them into a table (CREATE TABLE … AS, INSERT … SELECT) and follow that, or make a stored view (CREATE VIEW)");
-    anyhow::ensure!(!crate::seq::calls(&sql), "a materialized view can't call nextval or setval: its rows are worked out again as its tables change");
+    crate::views::followable(&sql)?;
     let mut o = crate::views::options(&options)?;
     let checks = o.expect.clone();
     if analyze {
         // (a FAIL check is counted here, not refused: how it is kept doesn't hang on it)
         o.expect.iter_mut().filter(|e| e.on == OnViolation::Fail).for_each(|e| e.on = OnViolation::Drop);
     }
-    // (made under a name no one has when its own is taken, and said with its own)
-    let taken = lake.cat.get::<serde_json::Value>(&table_key(&name)).await?.is_some() || lake.cat.get::<serde_json::Value>(&view_key(&name)).await?.is_some()
-        || lake.cat.get::<serde_json::Value>(&view_key(&crate::once::open(&name))).await?.is_some();
-    let scratch = match taken {
-        true => match name.rsplit_once('.') {
-            Some((schema, _)) => format!("{schema}.explained_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
-            None => format!("explained_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
-        },
-        false => name.clone(),
-    };
+    let (scratch, puts) = tried(lake, &name, &sql, o, scope).await?;
+    let taken = scratch != name;
     let said = |t: &str| t.replace(&scratch, &name);
-    let kept = Arc::new(Mutex::new(vec![]));
-    if let Err(e) = DRY.scope(kept.clone(), Box::pin(crate::views::create(lake, &scratch, &sql, o, scope))).await {
-        let words = said(&format!("{e:#}"));
-        return Err(match e.chain().find_map(|c| c.downcast_ref::<Coded>()) {
-            Some(c) => coded(c.0, words),
-            None => anyhow::anyhow!(words),
-        });
-    }
-    let puts = std::mem::take(&mut *kept.lock().unwrap());
     let entry = |key: &str| puts.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone());
     let (view_name, view) = [scratch.clone(), crate::once::open(&scratch)].into_iter()
         .find_map(|n| entry(&view_key(&n)).and_then(|v| serde_json::from_slice::<View>(&v).ok()).map(|v| (n, v)))

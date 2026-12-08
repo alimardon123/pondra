@@ -868,6 +868,16 @@ impl VisitorMut for Walk<'_> {
                 }
                 for col in c.columns.iter_mut() {
                     self.ty(&mut col.data_type);
+                    for o in col.options.iter_mut() {
+                        if let ast::ColumnOption::ForeignKey(f) = &mut o.option {
+                            self.name(&mut f.foreign_table, Fam::Relation, false); // (REFERENCES p: the parent is placed as a table's name is)
+                        }
+                    }
+                }
+                for k in c.constraints.iter_mut() {
+                    if let ast::TableConstraint::ForeignKey(f) = k {
+                        self.name(&mut f.foreign_table, Fam::Relation, false);
+                    }
                 }
                 if let Some(CreateTableLikeKind::Parenthesized(l) | CreateTableLikeKind::Plain(l)) = &mut c.like {
                     self.name(&mut l.name, Fam::Relation, false);
@@ -912,6 +922,11 @@ impl VisitorMut for Walk<'_> {
             }
             Statement::AlterTable(a) => {
                 self.name(&mut a.name, Fam::Relation, false);
+                for op in a.operations.iter_mut() {
+                    if let ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::ForeignKey(f), .. } = op {
+                        self.name(&mut f.foreign_table, Fam::Relation, false); // (ADD FOREIGN KEY … REFERENCES p: the parent is placed too)
+                    }
+                }
             }
             Statement::AlterView { name, .. } => {
                 self.name(name, Fam::Relation, false);
@@ -1161,6 +1176,11 @@ mod tests {
         assert!(rewrite(&crm, &none, "COMMENT ON COLUMN t.a IS 'x'").contains("crm.t.a"));
         assert!(rewrite(&crm, &none, "TRUNCATE TABLE t").contains("TRUNCATE TABLE crm.t"));
         assert!(rewrite(&crm, &none, "SHOW COLUMNS FROM t").contains("crm.t"), "SHOW COLUMNS names its table");
+        // (a FOREIGN KEY's parent is placed as a table's name is: under the path, where the path has it)
+        let has = world(&[(Fam::Relation, "lake", "crm.customers")], &[]);
+        assert!(rewrite(&crm, &has, "CREATE TABLE orders (c INT REFERENCES customers NOT ENFORCED)").contains("REFERENCES crm.customers"), "a column's parent");
+        assert!(rewrite(&crm, &has, "CREATE TABLE orders (c INT, FOREIGN KEY (c) REFERENCES customers (id) NOT ENFORCED)").contains("REFERENCES crm.customers"), "a table's parent");
+        assert!(rewrite(&crm, &has, "ALTER TABLE orders ADD FOREIGN KEY (c) REFERENCES customers (id) NOT ENFORCED").contains("REFERENCES crm.customers"), "ALTER's parent");
     }
 
     #[test]

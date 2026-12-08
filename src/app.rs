@@ -728,7 +728,8 @@ impl App {
 
     /// The answer under `key` at `version` (`remembers`): remembered, or made by `run`, once for
     /// everyone asking at the same moment. Each run covers everyone who arrived before it started, so
-    /// no one gets an answer older than the lake they arrived at. A run gives its own caller's answer
+    /// no one gets an answer older than the lake they arrived at; one that arrived during a run is given
+    /// what that run kept, where it holds at the version it arrived at. A run gives its own caller's answer
     /// and the bytes to keep and share, when it has them; one that leaves none (an error, or a big
     /// answer) leaves each caller it covered to run on its own. Its own caller takes its answer as it
     /// is: a door that takes rows never decodes the bytes its own run just encoded (`Takes::KeptRows`).
@@ -751,6 +752,13 @@ impl App {
             };
             crate::chosen::note(|| "remembered, from the run beside it".into());
             return Ok(Kept::Bytes(body.clone()));
+        }
+        // (a run that ended while this one waited for it may have kept an answer that holds at the version this one came
+        // at: as good as one kept before it came, so a crowd that arrives during a run, a commit's live screens, is answered
+        // by that run and doesn't run again: fapp1207/L1)
+        if let Some(body) = self.results.get(&key, version, stale, &self.lake.cat) {
+            crate::chosen::note(|| "remembered, from the run before it".into());
+            return Ok(Kept::Bytes(body));
         }
         (slot.0, slot.1) = (flight.0.load(std::sync::atomic::Ordering::Relaxed), None);
         let at = self.lake.cat.version(); // (read before what the run makes its answer from: `Catalog::seen` checks nothing newer)
