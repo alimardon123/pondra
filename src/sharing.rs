@@ -58,8 +58,8 @@ impl IntoResponse for Fail {
     fn into_response(self) -> Response { (self.0, Json(j!({"errorCode": self.1, "message": self.2}))).into_response() }
 }
 
-// (a client is told an error as every door words it: files by their SQL names, no routine's code, `ext::said`)
-fn internal(e: anyhow::Error) -> Fail { Fail(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", crate::ext::said(&e)) }
+// (a client is told an error as every door words it: files by their SQL names, no routine's code, `codes::said`)
+fn internal(e: anyhow::Error) -> Fail { Fail(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", crate::codes::said(&e)) }
 fn missing(what: String) -> Fail { Fail(StatusCode::NOT_FOUND, "RESOURCE_DOES_NOT_EXIST", what) }
 fn invalid(what: String) -> Fail { Fail(StatusCode::BAD_REQUEST, "INVALID_PARAMETER_VALUE", what) }
 
@@ -189,9 +189,9 @@ async fn log_of(app: &App, t: &Shared, version: Option<i64>) -> Result<(String, 
         let (reach, root) = (&reach, &root);
         async move {
             crate::read_delta::shared(reach, root, version, record).await.map_err(|e| match version {
-                Some(v) => invalid(format!("{}.{} has no version {v} to read: {}", t.schema, t.name, crate::ext::said(&e))),
-                None if record.is_some() => Fail(StatusCode::SERVICE_UNAVAILABLE, "TEMPORARILY_UNAVAILABLE", format!("{}.{} can't be handed out as Delta now: {}", t.schema, t.name, crate::ext::said(&e))),
-                None => Fail(StatusCode::SERVICE_UNAVAILABLE, "TEMPORARILY_UNAVAILABLE", format!("{}.{} isn't available to share yet; its newest rows are still being written to the open format, so try again shortly: {}", t.schema, t.name, crate::ext::said(&e))),
+                Some(v) => invalid(format!("{}.{} has no version {v} to read: {}", t.schema, t.name, crate::codes::said(&e))),
+                None if record.is_some() => Fail(StatusCode::SERVICE_UNAVAILABLE, "TEMPORARILY_UNAVAILABLE", format!("{}.{} can't be handed out as Delta now: {}", t.schema, t.name, crate::codes::said(&e))),
+                None => Fail(StatusCode::SERVICE_UNAVAILABLE, "TEMPORARILY_UNAVAILABLE", format!("{}.{} isn't available to share yet; its newest rows are still being written to the open format, so try again shortly: {}", t.schema, t.name, crate::codes::said(&e))),
             })
         }
     };
@@ -523,7 +523,7 @@ impl crate::lake_state::LakeState for Used {
 /// node: their reads are GETs on the lake's bucket that no node's request budget sees (principle 7).
 fn quota(lake: &crate::store::Lake, who: &str, n: usize) -> Result<(), Fail> {
     let most: usize = crate::env::value("PONDRA_SHARE_FILES_PER_MINUTE");
-    let minute = crate::log::now_ms() / 60_000;
+    let minute = crate::clock::wall_ms() / 60_000;
     let kept = lake.state::<Used>().map_err(internal)?;
     let mut used = kept.0.lock().unwrap();
     let e = used.entry(who.to_string()).or_insert((minute, 0));
@@ -543,7 +543,7 @@ fn quota(lake: &crate::store::Lake, who: &str, n: usize) -> Result<(), Fail> {
 async fn file(State(app): State<App>, method: axum::http::Method, Path(link): Path<String>, Query(q): Query<HashMap<String, String>>, h: HeaderMap) -> Response {
     let (key, _) = match crate::vend::opened(&app.lake, &link, q.get("sig").map_or("", String::as_str)).await {
         Ok(k) => k,
-        Err(e) => return Fail(StatusCode::FORBIDDEN, "PERMISSION_DENIED", crate::ext::said(&e)).into_response(),
+        Err(e) => return Fail(StatusCode::FORBIDDEN, "PERMISSION_DENIED", crate::codes::said(&e)).into_response(),
     };
     let path = object_store::path::Path::from(key.as_str());
     let size = match object_store::ObjectStoreExt::head(&app.lake.store, &path).await {

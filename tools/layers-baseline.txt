@@ -99,11 +99,8 @@ hot -> unsafe  3
 iceberg -> delta  9
 iceberg -> write_outside  1
 iceberg_rest -> ddl
-iceberg_rest -> ext
 iceberg_rest -> front
 iceberg_rest -> host
-iceberg_rest -> log
-iceberg_rest -> naming
 iceberg_rest -> replace
 iceberg_rest -> rights
 iceberg_rest -> store
@@ -133,7 +130,6 @@ lib -> wasm32  2
 live -> app
 live -> pages
 live -> query
-live -> rights
 live -> routines
 live -> set
 live -> store
@@ -305,7 +301,6 @@ shares -> delta  2
 sharing -> audit
 sharing -> byte_range  1
 sharing -> ext
-sharing -> log
 sharing -> manifest
 sharing -> partition
 sharing -> read_delta  3

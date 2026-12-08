@@ -32,6 +32,10 @@ pub fn until(app: crate::app::App, who: Option<crate::auth::Principal>, operator
     crate::rights::follow_until(app, who, operator, header, move |p| may(Some(p), &table).is_ok())
 }
 
+/// `rights::followed`, for a stream that answers as its caller asks it rather than a table's rows (`/live`): when it ends
+/// (as `until`), and whom it last signed in.
+pub use crate::rights::followed;
+
 /// The rows of `table` committed after `after`, up to and with `upto`, as `kind` reads them.
 pub async fn read(lake: &Lake, table: &str, after: u64, upto: u64, kind: Kind) -> anyhow::Result<Vec<RecordBatch>> {
     match kind {
