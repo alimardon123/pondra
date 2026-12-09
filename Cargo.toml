@@ -204,6 +204,13 @@ incremental = true
 [profile.release.package.pondra-base]
 codegen-units = 1
 
+# The root crate in four units, not 16: rustc copies each async body and closure, generic and drop glue into every unit
+# that uses it, and in 16 units 46% of the program's code was such copies (101.7 of 222.6 MB, measured 12-09). LLVM
+# compiles each copy, so four units build the crate about a fifth faster on two cores (1,257 s against ~1,550 s) and the
+# program is a quarter smaller (382.1 MB to 284.4 MB with every crate in four; the root's units are most of it).
+[profile.release.package.pondra]
+codegen-units = 4
+
 # Size-optimized build used for the binary-size / idle-memory measurements.
 [profile.dist]
 inherits = "release"
@@ -212,3 +219,7 @@ codegen-units = 1
 opt-level = 3
 incremental = false
 strip = true
+
+# (a package's own line in release is the dist's too unless the dist says otherwise: what ships stays in one unit)
+[profile.dist.package.pondra]
+codegen-units = 1
