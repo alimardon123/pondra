@@ -265,7 +265,7 @@ pub struct Ack {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub moved: bool, // rows put by the table's columns in another order than its own now (a move its node hadn't seen: `Part::placed`)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub stale: bool, // rows a node checked against rules the table no longer has (`Part::rules`)
+    pub stale: bool, // rows a node packed before the table's rules changed or views joined it (`Part::rules`, `TableMeta::looked_up`)
     #[serde(default)]
     pub row: u64, // where the rows start among the table's rows in `seg` (their `_ord`: `ord(seg, row)`)
     #[serde(default)]
@@ -690,10 +690,11 @@ pub fn moved(table: &str) -> String {
     format!("could not serialize the INSERT into {table}: its columns moved while it was written, so it fills them by an order that is gone. Run it again")
 }
 
-/// What the leader says of rows a node checked against rules the table no longer has (`Ack::stale`, `Part::rules`: an
-/// EXPECT or a FOREIGN KEY added, dropped or changed while they were written): 40001, so they are checked again, now.
+/// What the leader says of rows a node packed before their checks changed or views joined their table (`Ack::stale`,
+/// `Part::rules`: an EXPECT or a FOREIGN KEY added, dropped or changed while they were written; or a GROUP BY view that
+/// joined the table since): 40001, so they are written again, now.
 pub fn stale(table: &str) -> String {
-    format!("could not serialize the write into {table}: its checks changed while its rows were written. Run it again")
+    format!("could not serialize the write into {table}: its checks or the views that join it changed while its rows were written. Run it again")
 }
 
 /// Encode the producers' batches and their views' output into one flush.
@@ -837,7 +838,7 @@ impl Sequencer {
             let entries = lake.cat.scan_raw("t/", "t0").await?;
             let marks = entries.iter().map(|(k, v)| Ok((&k[2..], serde_json::from_slice::<Mark>(v)?.tiered))).collect::<Result<BTreeMap<&str, u64>>>()?;
             let from = marks.values().copied().min().unwrap_or(u64::MAX - 1);
-            let rows: u64 = crate::tier::waiting(&lake, from, None, |t| Some(marks.get(t).copied().unwrap_or(u64::MAX))).await?.values().sum();
+            let rows: u64 = waiting(&lake, from, None, |t| Some(marks.get(t).copied().unwrap_or(u64::MAX))).await?.values().sum();
             lake.backlog.fetch_add(rows, Ordering::Relaxed);
         }
         lake.node.trace("the log's backlog counted");
@@ -1328,7 +1329,9 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         // may not know of an ALTER TABLE … ADD CONSTRAINT a moment ago), and an INSERT without a column list's
         // only by the columns' order the table has (a node may not have seen a move: `Part::placed`). Rows that
         // a node checked against the rules that keep or leave out a row (EXPECT, FOREIGN KEY) are refused, as stale,
-        // when the table's rules are other ones now (`Part::rules`): the node that wrote them checks them again.
+        // when the table's rules are other ones now (`Part::rules`): the node that wrote them checks them again. Rows a node
+        // packed before views joined the table (it was not `looked_up` then) are stale too: sent again, they go through the
+        // leader's lock (`routed`), where the views see their groups.
         let (mut acks, mut bad, mut mine) = (vec![Ack::default(); f.parts.len()], vec![], HashMap::new());
         let mut metas = HashMap::new(); // (each written part's table, for its producer's mark: `mark_name`)
         // (a table this flush makes is its own entry: `defined`)
@@ -1341,6 +1344,7 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
             match meta {
                 None => acks[i].gone = true,
                 Some(m) if !f.checked && m.enforced() => acks[i].refused = true,
+                Some(m) if !f.checked && m.looked_up => acks[i].stale = true,
                 Some(m) if !f.checked && p.rules.as_ref().is_some_and(|r| !r.iter().map(String::as_str).eq(m.rule_ids())) => acks[i].stale = true,
                 Some(m) if p.placed.is_some_and(|placed| !m.places(placed)) => acks[i].moved = true,
                 Some(m) => {
@@ -1665,6 +1669,26 @@ pub fn now_ms() -> u64 { crate::clock::wall_ms() }
 
 /// Microseconds since the Unix epoch (`clock::wall_us`).
 pub fn now_us() -> u64 { crate::clock::wall_us() }
+
+/// Rows per table in log segments (after, upto] (`None`: to the end), from segment metadata only.
+pub async fn backlog(lake: &Lake, after: u64, upto: Option<u64>) -> Result<BTreeMap<String, u64>> {
+    waiting(lake, after, upto, |_| None).await
+}
+
+/// `backlog`, each table's from its own mark (`mark`: its `tiered`, the segment its files hold the log to): the rows
+/// still to tier. A table's rows at or below its mark are in its files already, so a table whose mark is above `after`
+/// isn't counted for them; one with no mark counts from `after`.
+pub async fn waiting(lake: &Lake, after: u64, upto: Option<u64>, mark: impl Fn(&str) -> Option<u64>) -> Result<BTreeMap<String, u64>> {
+    let mut rows = BTreeMap::new();
+    let end = upto.map_or("s0".to_string(), |u| seg_key(u + 1));
+    for (key, seg) in lake.cat.segments(&seg_key(after + 1), &end).await? {
+        let n = key[2..].parse::<u64>()?;
+        for (table, parts) in seg.parts.iter().filter(|(t, _)| mark(t).is_none_or(|m| n > m)) {
+            *rows.entry(table.clone()).or_default() += parts.iter().map(|p| p.2).sum::<u64>();
+        }
+    }
+    Ok(rows)
+}
 
 #[cfg(test)]
 mod tests {
@@ -2052,6 +2076,27 @@ mod tests {
         // the derived rows never commit without their append, whichever step refuses them)
         assert!(matches!(s.commit(pack(&lake, &[derived]).await?).await, Outcome::Retry(_)), "a flush with a derived part and a stale append goes back to be packed again");
         assert_eq!(mark(&lake, "derived").await, None);
+        done(lake, dir).await
+    }
+
+    /// A part for a table GROUP BY views joined after the node packed it (it was not `looked_up` then) is stale in an unchecked
+    /// flush and not committed; the same rows in the leader's checked flush commit.
+    #[tokio::test]
+    async fn a_part_packed_before_a_table_was_joined_is_stale() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let mut joined = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+        joined.looked_up = true;
+        lake.cat.commit(vec![(table_key("j"), json(&joined))], &[]).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        match s.commit(pack(&lake, &[one_row("j", "early", None)]).await?).await {
+            Outcome::Acks(a) => assert_eq!(a.iter().map(|a| a.stale).collect::<Vec<_>>(), [true]),
+            _ => panic!("a flush with a stale part is answered per part"),
+        }
+        assert_eq!(mark(&lake, "early").await, None, "the rows packed before the join are not committed");
+        let mut f = pack(&lake, &[one_row("j", "early", None)]).await?;
+        f.checked = true;
+        assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].stale), "the leader's checked flush commits");
+        assert_eq!(mark(&lake, "early").await, Some(1));
         done(lake, dir).await
     }
 

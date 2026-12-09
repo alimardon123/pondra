@@ -313,7 +313,7 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
         return as_written();
     }
     // (read as Pondra's SQL, the core's language, `parsed::pondra`: parsed once for the front's looks, a text generic refuses
-    // read with the fallback dialect's hooks, and DuckDB's `FROM t WHERE …` as `SELECT * FROM t WHERE …`)
+    // read with the fallback dialect's hooks, DuckDB's `FROM t WHERE …` among them)
     let mut stmts = match crate::parsed::pondra(sql) {
         Ok(stmts) => stmts,
         // (the fallback read further than generic did: its error, which DataFusion's parse of the text never gives)
@@ -321,7 +321,7 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
         Err(_) => return if expands { Ok(Expanded::of_text(sql.to_string())) } else { as_written() },
     };
     // (a tree only the fallback dialect read, or the FROM-first reading: printed, as nothing after the front reads the text)
-    let read_apart = crate::parsed::generic(sql).is_err();
+    let read_apart = crate::parsed::refuses(sql);
     // (a view's `sum(x) AS MEASURE revenue`, which the fallback dialect reads as an alias, ADR-065 §3: `measures::passes`)
     let measured = measured || (read_apart && crate::measures::marked(&stmts));
     // (Postgres's grouping where generic groups otherwise, `grouping.rs`: here, on the tree whichever dialect read, so a
@@ -352,12 +352,9 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     let text = crate::text::text_kept(stmts); // (kept as the printed text's parse: the engine plans from the tree, `parsed::keep`)
     let tree = crate::context::already(&text);
     // (the input's parse, changed as a tree: its nodes keep their places in the input, and a node a pass put in from
-    // another text (a view's, a macro's) its own text's, which `codes::checked` tells apart; DuckDB's FROM first, read as
-    // `SELECT * FROM …`, counts its places in another text)
-    let sent = match facts.read_apart && crate::parsed::from_first(sql) {
-        false => Places::of(sql, input).and(Places::Tree),
-        true => Places::Lost,
-    };
+    // another text (a view's, a macro's) its own text's, which `codes::checked` tells apart; a form a hook read from the
+    // statement's tokens, DuckDB's FROM first with a WHERE among them, keeps the places of the tokens it kept)
+    let sent = Places::of(sql, input).and(Places::Tree);
     Ok(Expanded { text, tree, sent })
 }
 
@@ -374,12 +371,12 @@ mod tests {
         let lake = crate::store::Lake::open(&format!("memory://sent-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
         let scope = crate::auth::Principal::node().scope;
         let (host, views) = (crate::host::Asking::of(&lake, &scope), HashMap::new());
-        // (FROM first with its SELECT, which the parse reads as written, and Spark's query put in, by tree passes: the
-        // caller's nodes keep their places, others' are checked by name; FROM first with none, read as `SELECT * FROM …`)
+        // (FROM first with its SELECT, which the parse reads as written, with none (a hook's, from the statement's tokens),
+        // and Spark's query put in, by tree passes: the caller's nodes keep their places, others' are checked by name)
         let cases = [
             ("SELECT 1 AS a", Places::Sent),
             ("FROM (VALUES (1)) AS v(a) SELECT a", Places::Tree),
-            ("FROM (VALUES (1)) AS v(a) WHERE a > 0", Places::Lost),
+            ("FROM (VALUES (1)) AS v(a) WHERE a > 0", Places::Tree),
             ("SELECT * FROM spark_sql('SELECT 1 AS a') AS s", Places::Tree),
         ];
         for (sql, sent) in cases {

@@ -10239,6 +10239,9 @@ def history():
         checks["HTTP: door, user, node, session, outcome, time and rows"] = (h.get("door"), h.get("outcome"), h.get("rows"), h.get("node"), h.get("class")) == ("http", "ok", 1, f"127.0.0.1:{A.port}", "read") \
             and str(h.get("session", "")).endswith("tab-0001") and h.get("ms") is not None and h.get("plan") is None and len(http) == 1
         checks["Postgres: its door, its rows"] = [(r["door"], r["outcome"], r["rows"]) for r in pgr] == [("postgres", "ok", 3)]
+        # the columns each query named (step 12, Q4: who reads a column), as table.column; count(*) names none, a failed one none
+        checks["a query's columns, as table.column: count(*) names none, a failed statement none"] = \
+            [r.get("columns") for r in pgr] == [["t.k"]] and h.get("columns") == [] and [r.get("columns") for r in failed] == [None]
         # A COPY FROM STDIN is a statement (step 10 piece 6, `audit::Held`): its row as it ends; past its statement_timeout,
         # stopped at it (57014), as Postgres stops one, even while its client sends nothing (`pg::stop_copy_at`), and written failed
         idle = []
@@ -10283,6 +10286,33 @@ def history():
         checks["pondra.usage: a table's statements from the history, by its readers; a view nobody used is a row of zeros"] = \
             (used.get("copy_t", {}).get("writes"), used.get("copy_t", {}).get("kind")) == (1, "table") \
             and {k: used.get("top_k", {}).get(k) for k in ("kind", "reads", "readers", "top_readers", "writes")} == {"kind": "view", "reads": 0, "readers": 0, "top_readers": None, "writes": 0}
+        # pondra.table_metrics (step 12, Q2): t's versions as its files tell them: six bulk INSERTs, each a file of its own,
+        # its rows only rising (nothing deleted), and each column's range in the files then
+        tm = q("SELECT version, change, rows, files FROM pondra.table_metrics WHERE table_name = 't' AND column_name IS NULL ORDER BY version")
+        k = q("SELECT max FROM pondra.table_metrics WHERE table_name = 't' AND column_name = 'k' ORDER BY version DESC LIMIT 1")
+        seen["table_metrics"] = dict(versions=tm, k=k)
+        checks["pondra.table_metrics: a table's versions as its files tell them, rows rising with each file written; a column's range"] = \
+            len(tm) >= 6 and [r["rows"] for r in tm] == sorted(r["rows"] for r in tm) and max(r["rows"] for r in tm) >= 60000 \
+            and all(r["change"] in ("write", "rewrite") for r in tm) and [r["max"] for r in k] == ["59999"]
+        # Q4 (step 12): in a protected database, a column the history saw read is neither dropped nor renamed (2BP01, naming
+        # who read it); one no one read goes; once a deprecated date on it has passed, it goes
+        db = (q("SELECT current_database() AS d") or [{}])[0].get("d")
+        q("CREATE TABLE q4 (x BIGINT, y BIGINT, z BIGINT)")
+        q("SELECT x FROM q4 WHERE y > 0 -- h-q4")
+        read_q4 = until("h-q4")
+        q(f"ALTER DATABASE {db} SET (protected = true)")
+        try:
+            dropped = _raises_text(lambda: q("ALTER TABLE q4 DROP COLUMN x"))
+            renamed = _raises_text(lambda: q("ALTER TABLE q4 RENAME COLUMN y TO y2"))
+            unread = _raises_text(lambda: q("ALTER TABLE q4 DROP COLUMN z"))
+            q("ALTER TABLE q4 ALTER COLUMN x SET TAG deprecated = '2000-01-01'")
+            passed = _raises_text(lambda: q("ALTER TABLE q4 DROP COLUMN x"))
+        finally:
+            q(f"ALTER DATABASE {db} SET (protected = false)")
+        seen["q4"] = dict(read=read_q4, dropped=dropped, renamed=renamed, unread=unread, passed=passed)
+        checks["Q4: in a protected database a column the history saw read is neither dropped nor renamed (2BP01, HTTP's 409, who read it named); one no one read goes; a passed deprecated date lets it go"] = \
+            [r.get("columns") for r in read_q4] == [["q4.x", "q4.y"]] and dropped.startswith("409:") and "x of q4 was read in the last 7 days by" in dropped \
+            and renamed.startswith("409:") and "y of q4 was read" in renamed and unread == "" and passed == ""
         try:  # (a client that stops waiting: its statement is dropped on the node, and kept as stopped)
             urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{A.port}/sql", b"SELECT sum(value) AS s FROM range(0, 4000000000) -- h-stopped", method="POST"), timeout=0.5)
         except OSError:
@@ -29998,8 +30028,8 @@ def measures():
     # 15h. SQL and agents read the tags (S1-5b): pondra.tags at both doors, a row a tag, an object's own with no column_name;
     # MCP's list_tables gives a table's, a view's, a column's and a schema's under `tags`, beside what it means
     q("ALTER TABLE tag_t ALTER COLUMN email SET (label = 'Email')")
-    tag_rows = q("SELECT kind, object, column_name, tag, value FROM pondra.tags WHERE object IN ('tag_t', 'tag_v', 'meant_s') ORDER BY object, column_name NULLS FIRST, tag")
-    _, pg_tag_rows = over_pg("SELECT object, column_name, tag, value FROM pondra.tags WHERE tag = 'pii' ORDER BY object")
+    tag_rows = q("SELECT kind, object, column_name, tag, value FROM pondra.tags WHERE object IN ('tag_t', 'tag_v', 'meant_s') AND NOT inherited ORDER BY object, column_name NULLS FIRST, tag")
+    _, pg_tag_rows = over_pg("SELECT object, column_name, tag, value FROM pondra.tags WHERE tag = 'pii' AND NOT inherited ORDER BY object")
     listed = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_tables", "arguments": {}}}).encode(),
                   headers={"content-type": "application/json"})
     listed = json.loads(listed["result"]["content"][0]["text"])
@@ -30019,6 +30049,21 @@ def measures():
         and told["tag_t"].get("tags") == {"certified": None} and told["tag_v"].get("tags") == {"deprecated": None} \
         and email == {"name": "email", "type": "VARCHAR", "label": "Email", "tags": {"domain": "sales", "pii": None}} \
         and (told_s or {}).get("tags") == {"certified": None}
+
+    # 15h2. tags follow the values (Q3): a view's column and a column an INSERT … SELECT filled take the tags of the column
+    # they come from, at both doors, `inherited` with its `source`; a tag the column sets itself wins (tag_v.email's pii)
+    q("CREATE TABLE tag_copy (id BIGINT, e TEXT)")
+    q("INSERT INTO tag_copy SELECT 1, email FROM tag_t")
+    taken = "SELECT object, column_name, tag, value, source FROM pondra.tags WHERE object IN ('tag_v', 'tag_copy') AND inherited ORDER BY object, column_name, tag"
+    taken_rows = q(taken)
+    _, pg_taken_rows = over_pg(taken)
+    info["tags_taken"] = [taken_rows, pg_taken_rows]
+    checks["tags follow the values: a view's and an INSERT … SELECT's columns take the tags of the columns they come from, inherited, with their source, at both doors; a tag a column sets itself wins"] = \
+        taken_rows == [{"object": "tag_copy", "column_name": "e", "tag": "domain", "value": "sales", "source": "tag_t.email"},
+                       {"object": "tag_copy", "column_name": "e", "tag": "pii", "source": "tag_t.email"},
+                       {"object": "tag_v", "column_name": "email", "tag": "domain", "value": "sales", "source": "tag_t.email"},
+                       {"object": "tag_v", "column_name": "region", "tag": "Geo", "value": "country", "source": "tag_t.region"}] \
+        and pg_taken_rows == [{**r, "value": r.get("value")} for r in taken_rows]
 
     # 15i. verified questions (S1-6): ADD QUESTION on a view and a schema at both doors, IF NOT EXISTS keeping the one there;
     # pondra.parts lists each (its words as its comment, its query as its definition) and find finds it by its words; SHOW
@@ -31973,6 +32018,43 @@ def sparksql():
             SparkSession._active = was
     got["session zone"] = tried(zoned)
     sz = got["session zone"]
+    # (text that names an offset is the instant it names in every session zone, UTC's where none is set as any other's, however
+    # a write, a cast or a comparison reads it, as Spark's: 12-09 audit H2)
+    def offsets():
+        import datetime
+        was, SparkSession._active = SparkSession._active, spark
+        out, o = {}, "2024-01-02 03:04:05+02:00"
+        try:
+            for zone in (None, "Europe/Paris"):
+                if zone:
+                    spark.conf.set("spark.sql.session.timeZone", zone)
+                spark.sql("DROP TABLE IF EXISTS zone_offsets")
+                spark.sql("CREATE TABLE zone_offsets (id INT, ts TIMESTAMP, s STRING)")
+                spark.sql(f"INSERT INTO zone_offsets VALUES (1, '{o}', '{o}')")
+                spark.sql("INSERT INTO zone_offsets SELECT 2, s, s FROM zone_offsets WHERE id = 1")
+                spark.sql("INSERT INTO zone_offsets SELECT 3, CAST(s AS TIMESTAMP), s FROM zone_offsets WHERE id = 1")
+                spark.createDataFrame([(4, o, o)], "id INT, x STRING, s STRING").write.insertInto("zone_offsets")
+                spark.sql(f"INSERT INTO zone_offsets VALUES (5, TIMESTAMP '{o}', '{o}')")
+                spark.sql(f"INSERT INTO zone_offsets VALUES (6, NULL, '{o}')")
+                spark.sql("UPDATE zone_offsets SET ts = s WHERE id = 6")
+                t = spark.table("zone_offsets")
+                aware = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone(datetime.timedelta(hours=2)))
+                out[zone or "UTC"] = {
+                    "written": [r[0] for r in spark.sql("SELECT unix_seconds(ts) FROM zone_offsets ORDER BY id").collect()],
+                    "cast": [r[0] for r in t.where("id = 1").select(F.unix_seconds(F.col("s").cast("timestamp"))).collect()],
+                    "compared": [t.filter(f"ts = '{o}'").count(), t.filter(F.col("ts") == o).count()],
+                    "aware": spark.range(1).select(F.unix_seconds(F.lit(aware))).collect()[0][0],
+                }
+                spark.conf.unset("spark.sql.session.timeZone")
+            return out
+        finally:
+            spark.sql("DROP TABLE IF EXISTS zone_offsets")
+            spark.conf.unset("spark.sql.session.timeZone")
+            SparkSession._active = was
+    got["offsets"] = tried(offsets)
+    so, one = got["offsets"], {"written": [1704157445] * 6, "cast": [1704157445], "compared": [6, 6], "aware": 1704157445}
+    checks["text that names an offset (2024-01-02 03:04:05+02:00) is the instant it names, 01:04:05 UTC, in a Spark session in UTC as in Paris: written by INSERT VALUES, INSERT SELECT, a cast, a DataFrame's insertInto, a TIMESTAMP literal and UPDATE's SET, cast by F, compared in a filter's text and by F, and a datetime with a tzinfo in F.lit (12-09 audit H2)"] = \
+        isinstance(so, dict) and so == {"UTC": one, "Europe/Paris": one}
     checks["in the session's time zone (America/Los_Angeles) to_timestamp reads text, make_timestamp its parts and unix_timestamp a pattern there, an instant's hour, day, format, date, date_trunc and row are its wall-clock time there, and its epoch seconds its own; 02:30 in the spring gap is 03:30, 01:30 in the autumn overlap the earlier, as Spark's"] = \
         isinstance(sz, dict) and sz["epoch"] == [1437584400, 1615717800, 1636273800] \
         and sz["rows"] == ["2015-07-22 10:00:00", "2021-03-14 03:30:00", "2021-11-07 01:30:00"] \

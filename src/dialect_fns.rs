@@ -811,6 +811,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     crate::tried::register(ctx); // pondra_try(NULL, __tried -> (x)): DuckDB's TRY(x), NULL where x fails
     crate::unnest_deep::register(ctx);
     crate::list_reduce::register(ctx); // list_reduce(l, (acc, x) -> …): a list folded by a lambda of two
+    crate::sort_by::register(ctx); // spark_sort_by(l, (left, right) -> …): a list merge-sorted by a comparator, its calls batched
     crate::duck_scalars::register(ctx);
     crate::duck_lists::register(ctx);
     crate::duck_misc::register(ctx);

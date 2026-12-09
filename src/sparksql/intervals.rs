@@ -379,13 +379,12 @@ impl AggregateUDFImpl for Percentile {
     }
 }
 
-/// What `Gathered` answers: the percentile of its values at `p` (`percentile_cont`'s, or 0.5 for `median`), or their mean
-/// (`try_avg`).
+/// What `Gathered` answers: the percentile of its values at `p` (`percentile_cont`'s, or 0.5 for `median`). `try_avg`'s mean
+/// keeps running sums instead (`IntervalMean`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Of {
     Percentile,
     Median,
-    Mean,
 }
 
 /// An interval column's values, kept whole (as a list of intervals in the state, and `p` for a percentile), answered as `Of`
@@ -440,25 +439,6 @@ impl Gathered {
         let (lo, hi) = (key(&self.values[pos.floor() as usize]) as f64, key(&self.values[pos.ceil() as usize]) as f64);
         Ok(ScalarValue::IntervalMonthDayNano(Some(made(day_time, (lo + (pos - pos.floor()) * (hi - lo)).trunc() as i128))))
     }
-
-    /// The mean, as Spark's average of intervals is: the months', or the day-time spans' in microseconds, sum divided by the
-    /// count and rounded half away from zero (Spark's `DivideYMInterval`, `DivideDTInterval`); NULL where the sum passes its
-    /// INT months or BIGINT microseconds (`try_avg`'s overflow).
-    fn mean(&self) -> Result<ScalarValue> {
-        if self.values.is_empty() {
-            return Ok(ScalarValue::IntervalMonthDayNano(None));
-        }
-        let day_time = self.day_time("an average")?;
-        let sum = match day_time {
-            true => self.values.iter().try_fold(0i64, |t, i| t.checked_add(i64::try_from(micros(i)).ok()?)).map(i128::from),
-            false => self.values.iter().try_fold(0i32, |m, i| m.checked_add(i.months)).map(i128::from),
-        };
-        let n = self.values.len() as i128;
-        Ok(ScalarValue::IntervalMonthDayNano(sum.map(|s| {
-            let (q, r) = (s / n, s % n);
-            made(day_time, if 2 * r.abs() >= n { q + s.signum() } else { q })
-        })))
-    }
 }
 
 /// An interval's day-time span in microseconds (its days and nanoseconds; its months are left out).
@@ -472,6 +452,97 @@ fn made(day_time: bool, v: i128) -> IntervalMonthDayNano {
     match day_time {
         true => IntervalMonthDayNano::new(0, (v / DAY) as i32, ((v % DAY) * 1000) as i64),
         false => IntervalMonthDayNano::new(v as i32, 0, 0),
+    }
+}
+
+/// `try_avg` of an interval column (12-09 audit M9): its running sums, not its values, so it holds four numbers whatever the
+/// rows, as Spark's does: the months' sum, the day-time spans' sum in microseconds, the count, and the kinds seen
+/// (`YEAR_MONTH`, `DAY_TIME`, `CALENDAR`: a calendar interval, or values of both kinds, are refused at the end, as
+/// `Gathered::day_time` refuses them). The mean is the sum divided by the count, rounded half away from zero (Spark's
+/// `DivideYMInterval`, `DivideDTInterval`); NULL where the sum passes INT months or BIGINT microseconds (`try_avg`'s overflow).
+#[derive(Debug, Default)]
+pub(super) struct IntervalMean {
+    months: i128,
+    micros: i128,
+    count: i64,
+    kinds: i32,
+}
+
+const YEAR_MONTH: i32 = 1;
+const DAY_TIME: i32 = 2;
+const CALENDAR: i32 = 4;
+
+impl IntervalMean {
+    fn add(&mut self, i: &IntervalMonthDayNano) {
+        self.kinds |= match (i.months != 0, i.days != 0 || i.nanoseconds != 0) {
+            (true, false) => YEAR_MONTH,
+            (false, true) => DAY_TIME,
+            (true, true) => CALENDAR,
+            (false, false) => 0,
+        };
+        self.months += i128::from(i.months);
+        self.micros += micros(i);
+        self.count += 1;
+    }
+}
+
+/// The state fields of `IntervalMean`: the two sums, the count and the kinds seen.
+pub(super) fn mean_fields(name: &str) -> Vec<FieldRef> {
+    vec![
+        Field::new(format_state_name(name, "months"), DataType::Decimal128(38, 0), true).into(),
+        Field::new(format_state_name(name, "micros"), DataType::Decimal128(38, 0), true).into(),
+        Field::new(format_state_name(name, "count"), DataType::Int64, true).into(),
+        Field::new(format_state_name(name, "kinds"), DataType::Int32, true).into(),
+    ]
+}
+
+impl Accumulator for IntervalMean {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        values[0].as_primitive::<IntervalMonthDayNanoType>().iter().flatten().for_each(|i| self.add(&i));
+        Ok(())
+    }
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        let (months, micros) = (states[0].as_primitive::<datafusion::arrow::datatypes::Decimal128Type>(), states[1].as_primitive::<datafusion::arrow::datatypes::Decimal128Type>());
+        let (count, kinds) = (states[2].as_primitive::<datafusion::arrow::datatypes::Int64Type>(), states[3].as_primitive::<datafusion::arrow::datatypes::Int32Type>());
+        for r in 0..states[0].len() {
+            self.months += if months.is_valid(r) { months.value(r) } else { 0 };
+            self.micros += if micros.is_valid(r) { micros.value(r) } else { 0 };
+            self.count += if count.is_valid(r) { count.value(r) } else { 0 };
+            self.kinds |= if kinds.is_valid(r) { kinds.value(r) } else { 0 };
+        }
+        Ok(())
+    }
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![
+            ScalarValue::Decimal128(Some(self.months), 38, 0),
+            ScalarValue::Decimal128(Some(self.micros), 38, 0),
+            ScalarValue::Int64(Some(self.count)),
+            ScalarValue::Int32(Some(self.kinds)),
+        ])
+    }
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        if self.count == 0 {
+            return Ok(ScalarValue::IntervalMonthDayNano(None));
+        }
+        if self.kinds & CALENDAR != 0 {
+            return exec_err!("[NOT_SUPPORTED] an average of a calendar interval (months with days or time) isn't matched: give the column year-month or day-time intervals");
+        }
+        if self.kinds == YEAR_MONTH | DAY_TIME {
+            return exec_err!("[NOT_SUPPORTED] an average of a column mixing year-month and day-time intervals isn't matched: give the column one kind");
+        }
+        let day_time = self.kinds & DAY_TIME != 0;
+        let sum = match day_time {
+            true => i64::try_from(self.micros).ok().map(i128::from),
+            false => i32::try_from(self.months).ok().map(i128::from),
+        };
+        let n = i128::from(self.count);
+        Ok(ScalarValue::IntervalMonthDayNano(sum.map(|s| {
+            let (q, r) = (s / n, s % n);
+            made(day_time, if 2 * r.abs() >= n { q + s.signum() } else { q })
+        })))
+    }
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self)
     }
 }
 
@@ -511,10 +582,7 @@ impl Accumulator for Gathered {
         Ok(out)
     }
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        match self.of {
-            Of::Mean => self.mean(),
-            Of::Percentile | Of::Median => self.percentile(),
-        }
+        self.percentile()
     }
     fn size(&self) -> usize {
         std::mem::size_of_val(self) + self.values.len() * std::mem::size_of::<IntervalMonthDayNano>()
@@ -523,6 +591,7 @@ impl Accumulator for Gathered {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use datafusion::prelude::SessionContext;
 
     /// A query's first value as text (`NULL` where it is), or its error.
@@ -579,6 +648,28 @@ mod tests {
         for name in ["median", "percentile_cont"] {
             assert_eq!(ctx.state().aggregate_functions().get(name).unwrap().name(), name, "{name}");
         }
+    }
+
+    /// try_avg of intervals keeps running sums whatever the rows (12-09 audit M9): its state is four numbers after 100,000
+    /// values, two states merged give what one accumulator of all the values gives, and a mixed column is still refused.
+    #[test]
+    fn an_interval_average_holds_sums_not_values() {
+        use datafusion::arrow::array::IntervalMonthDayNanoArray;
+        let day = |d: i32| IntervalMonthDayNano::new(0, d, 0);
+        let (mut a, mut b, mut whole) = (IntervalMean::default(), IntervalMean::default(), IntervalMean::default());
+        let firsts: ArrayRef = Arc::new(IntervalMonthDayNanoArray::from((0..100_000).map(|i| Some(day(i % 3))).collect::<Vec<_>>()));
+        let seconds: ArrayRef = Arc::new(IntervalMonthDayNanoArray::from(vec![Some(day(5)), None, Some(day(1))]));
+        a.update_batch(&[firsts.clone()]).unwrap();
+        b.update_batch(&[seconds.clone()]).unwrap();
+        whole.update_batch(&[firsts]).unwrap();
+        whole.update_batch(&[seconds]).unwrap();
+        assert_eq!(a.size(), std::mem::size_of::<IntervalMean>(), "(no value kept)");
+        let states: Vec<ArrayRef> = b.state().unwrap().into_iter().map(|v| v.to_array().unwrap()).collect();
+        a.merge_batch(&states).unwrap();
+        assert_eq!(a.evaluate().unwrap(), whole.evaluate().unwrap());
+        let mut mixed = IntervalMean::default();
+        mixed.update_batch(&[Arc::new(IntervalMonthDayNanoArray::from(vec![Some(IntervalMonthDayNano::new(1, 0, 0)), Some(day(1))])) as ArrayRef]).unwrap();
+        assert!(mixed.evaluate().unwrap_err().to_string().contains("mixing year-month and day-time"));
     }
 
     /// Spark's fields of an interval, by `date_part`, `datepart` and `extract`'s name (`spark_date_part`): the examples'

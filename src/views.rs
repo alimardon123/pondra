@@ -1122,15 +1122,10 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         }
         crate::format::require(lake, crate::rules::whole::format(&expect), "a view's EXPECT or ON VIOLATION DROP ROW checks").await?;
     }
-    // (the tables a GROUP BY view joins, or a row view over inner joins: a write to one works the groups, or the source
-    // rows, it touches out again, M18b, M18c)
-    let rows = meta.merge.is_empty() && match crate::rerun::shape(lake, &planned, &source, None, scope).await? {
-        Some(p) => crate::rules_of_change::plain_joins(&p, Some(&source)),
-        None => false,
-    };
-    // (a row view's checks test the rows a change works out again too, as they test its new ones: `derive`'s `by_source`)
-    let lookups = emit.is_none() && keep.is_none() && meta.history.is_none() && (expect.is_empty() || rows);
-    let looks_up = joined(lake, name, written, &source, &meta, lookups && !partial && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids), rows).await?;
+    // (the tables it looks up as writes arrive, once `way` keeps it from each change: a row view of joins and a GROUP BY
+    // view of any joins, M18b, M18c, F2. Never read before: a view run again may read what no plan of its tables holds)
+    let can = !partial && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids) && emit.is_none() && keep.is_none() && meta.history.is_none();
+    let (rows, looks_up) = looks_up_of(lake, Some(name), written, &planned, &source, &meta.merge, can, !expect.is_empty(), scope).await?;
     if !looks_up.is_empty() {
         crate::format::require(lake, crate::format::RESETS, "a view that joins tables").await?;
         meta.resets = !rows;
@@ -1191,19 +1186,33 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     lake.cat.commit(puts, &[]).await
 }
 
-/// The tables GROUP BY view `name` (its table `meta`, its query `sql`) joins besides its source, which it then follows too
-/// (`View::looks_up`, M18b), or a row view over inner joins (`rows`, M18c): each of this lake, not a view's, read whole (no
-/// partial rows, history or last step) and with row ids or a key, by which a write's old rows are matched. Else none, and
-/// the view looks them up as each write of its source arrives (ADR-059 §2): one with windows, EMIT FINAL or history
-/// (`plain`), over a source of partial rows, a row view over an outer join or a subquery, or one that reads anything else
-/// (a file, another lake's table).
+/// The tables view `name` (its query as written, `written`, as `planned` plans it, and the columns `merge` adds up) looks
+/// up as each write arrives (`View::looks_up`, M18b), with `rows`: whether it is a row view of joins (M18c,
+/// `rules_of_change::plain_joins`). Else none: `can` is false when something else stops it (a source of partial rows or
+/// worked out as it is read, a view kept by key, one of each key's newest row, a view without ids, windows, EMIT FINAL or
+/// history: never a view run again, whose query's shape this reads), and `checks` says it has EXPECT checks, which only a
+/// row view's rows can test. Each of this lake, not a view's, read whole (`followable_tables`).
 #[allow(clippy::too_many_arguments)]
-async fn joined(lake: &Lake, name: &str, sql: &str, source: &str, meta: &TableMeta, plain: bool, rows: bool) -> Result<Vec<String>> {
-    if (meta.merge.is_empty() && !rows) || !plain {
-        return Ok(vec![]);
+pub(crate) async fn looks_up_of(lake: &Lake, name: Option<&str>, written: &str, planned: &str, source: &str, merge: &BTreeMap<String, String>, can: bool, checks: bool, scope: &crate::rights::Scope) -> Result<(bool, Vec<String>)> {
+    if !can {
+        return Ok((false, vec![])); // (nor is its query's shape read: a source worked out as it is read has columns no table holds)
     }
+    let rows = merge.is_empty() && match crate::rerun::shape(lake, planned, source, None, scope).await? {
+        Some(p) => crate::rules_of_change::plain_joins(&p, Some(source)),
+        None => false,
+    };
+    if (merge.is_empty() && !rows) || (checks && !rows) {
+        return Ok((rows, vec![]));
+    }
+    Ok((rows, followable_tables(lake, written, source, name).await?))
+}
+
+/// The tables view `name` (its query `sql`) reads besides its source: each of this lake, not a view's, read whole (no
+/// partial rows, history or last step) and with row ids or a key, by which a write's old rows are matched. Else none (it
+/// reads anything else: a file, another lake's table, a view).
+pub(crate) async fn followable_tables(lake: &Lake, sql: &str, source: &str, name: Option<&str>) -> Result<Vec<String>> {
     let (read, elsewhere) = crate::rerun::reads(lake, sql, source).await?;
-    let mut joined: Vec<String> = read.into_iter().filter(|t| t != source && t != name).collect();
+    let mut joined: Vec<String> = read.into_iter().filter(|t| t != source && Some(t.as_str()) != name).collect();
     joined.sort();
     joined.dedup();
     if elsewhere {
@@ -2182,7 +2191,7 @@ pub(crate) async fn unfollowable(lake: &Lake, v: &View, meta: &TableMeta, append
         _ if v.rerun.is_some() => None, // (it works the groups a change touches out again)
         _ if !append => None,
         _ if !v.looks_up.is_empty() => None, // (a GROUP BY view of the tables it joins: the groups a change touches are worked out again, M18b)
-        _ if meta.merge.is_empty() && !v.ids => Some("isn't row by row over the table alone or its joins to it (a FULL JOIN, a subquery, …), or was made before Pondra could follow it: make it again"),
+        _ if meta.merge.is_empty() && !v.ids => Some("isn't row by row over the table alone or its joins to it (a subquery, …), or was made before Pondra could follow it: make it again"),
         _ if meta.merge.is_empty() => None,
         _ if !alone(&plan(lake, v).await?, true) => Some("reads other tables too"),
         _ => None, // (what it can't subtract, the change works out again in its commit: `subtracts`, `rework`)
