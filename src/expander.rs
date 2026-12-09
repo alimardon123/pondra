@@ -747,7 +747,7 @@ fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Stat
         let columns = columns(front, stmts, all).await?;
         for s in stmts.iter_mut() {
             if !matches!(s, Statement::CreateMacro { .. } | Statement::CreateFunction(_) | Statement::CreateView(ast::CreateView { materialized: false, .. })) {
-                if facts.sql.contains("pondra_at(") {
+                if crate::past_names::wanted(facts.sql) {
                     crate::past_names::ctes(s)?; // (a CTE read AT (…) as a subquery, before `pondra_at(c, …)` is read as a table here)
                 }
                 let mut expander = Expander { name: &facts.name, all, lake: &facts.routines.lake, views: facts.views, outside: &facts.outside, formats: &facts.formats, depth: 0, own: 0, columns: &columns, scopes: vec![] };

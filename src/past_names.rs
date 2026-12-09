@@ -6,7 +6,6 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use datafusion::sql::sqlparser::{ast, dialect::Dialect, keywords::{Keyword, RESERVED_FOR_TABLE_ALIAS}, parser::{Parser, ParserError}, tokenizer::Token};
 use pondra_base::dialect::{spliced, Piece, Rest};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 
 /// What a query asked for: a table, and when.
 #[derive(Serialize, Deserialize)]
@@ -32,6 +31,13 @@ impl Spec {
 
     /// Its table's name, `at:` and base64url of its JSON: what `of` reads.
     pub(crate) fn name(&self) -> Result<String> { Ok(format!("at:{}", B64.encode(serde_json::to_vec(self)?))) }
+}
+
+/// The text reads a table as it was: `pondra_at(…)` written, or a form the hook `at` reads (`t AT (VERSION => …)`, `AS OF`).
+/// The front's expander then runs, and `named` reads `pondra_at` as a table (`front.rs`, `expander.rs`).
+pub(crate) fn wanted(sql: &str) -> bool {
+    static FORMS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bAT\s*\(\s*(VERSION|TIMESTAMP|OFFSET)\s*=>|\b(VERSION|TIMESTAMP|SYSTEM_TIME)\s+AS\s+OF\b").expect("a regex"));
+    sql.contains("pondra_at(") || FORMS.is_match(sql)
 }
 
 /// The front's pass of this module (`passes.rs`): `t AT (…)` and other engines' `AS OF`, read by a hook of the fallback
@@ -401,7 +407,7 @@ fn queries<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::
         }
     }
     Box::pin(async move {
-        if !facts.sql.contains("pondra_at(") {
+        if !wanted(facts.sql) {
             return Ok(false);
         }
         let mut put = Put(false);
