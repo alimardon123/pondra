@@ -1337,7 +1337,7 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
     // `app::answering`. A FOR loop's query, a variable's and a writing WITH's reads never come here, and run whole)
     let answer = crate::app::answering(async {
         match who.files {
-            true => app.query_as(&crate::sys::planned(sql)?, Some("0"), true, &who.scope).await, // (a file here: this node only)
+            true => app.query_as(&crate::sys::planned(sql)?, None, Some("0"), true, &who.scope).await, // (a file here: this node only)
             false => app.query(sql, None, &who.scope).await,
         }
     });

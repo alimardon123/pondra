@@ -874,7 +874,11 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, para
         let _armed = takes.pieces().filter(|_| !crate::explain::asked(&front.text)).map(crate::query::arm);
         crate::app::answering(async {
             match files {
-                true => app.query_as(&crate::sys::planned(&front.text)?, Some("0"), true, scope).await, // (a file here: this node only)
+                true => {
+                    // (a file here: this node only; planned from its tree, rewritten as `query_front` rewrites it)
+                    let planned = crate::sys::planned_front(front, true)?;
+                    app.query_as(&planned.text, planned.tree.as_ref(), Some("0"), true, scope).await
+                }
                 false => app.query_front(front, params, how.spread, scope).await, // (phase 6, step 8)
             }
         })
