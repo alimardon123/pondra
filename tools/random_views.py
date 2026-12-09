@@ -32,8 +32,8 @@ SHAPES = [
     ("incremental", "SELECT o.id, o.amount, m.who FROM o LEFT JOIN m ON o.g = m.g WHERE o.amount > {x}"),  # (M18d: a LEFT JOIN to the source)
     ("incremental", "SELECT o.c, count(*) AS n, count(m.who) AS nw, sum(o.amount) AS s FROM o LEFT JOIN m ON o.g = m.g GROUP BY o.c"),  # (F2: outer joins' NULL-padded rows come and go)
     ("incremental", "SELECT m.who, count(*) AS n, sum(o.amount) AS s FROM o LEFT JOIN m ON o.g = m.g GROUP BY m.who"),
-    ("incremental", "SELECT m.g, m.who, count(o.id) AS n, max(o.amount) AS hi FROM o RIGHT JOIN m ON o.g = m.g GROUP BY m.g, m.who"),
-    ("incremental", "SELECT coalesce(o.g, m.g) AS g, count(o.id) AS n, count(m.who) AS nw, sum(o.amount) AS s FROM o FULL JOIN m ON o.g = m.g GROUP BY coalesce(o.g, m.g)"),
+    ("full", "SELECT m.g, m.who, count(o.id) AS n, max(o.amount) AS hi FROM o RIGHT JOIN m ON o.g = m.g GROUP BY m.g, m.who"),  # (groups without an o row: run whole)
+    ("full", "SELECT coalesce(o.g, m.g) AS g, count(o.id) AS n, count(m.who) AS nw, sum(o.amount) AS s FROM o FULL JOIN m ON o.g = m.g GROUP BY coalesce(o.g, m.g)"),
     ("full", "SELECT o.id, o.amount, m.who FROM o RIGHT JOIN m ON o.g = m.g"),  # (rows without an o row: run whole)
     ("full", "SELECT o.id, o.c, m.g AS mg, m.who FROM o FULL JOIN m ON o.g = m.g WHERE o.amount > {x} OR o.id IS NULL"),
     ("incremental", "SELECT DISTINCT g, c FROM o WHERE amount > {x}"),  # (M18c2: a GROUP BY of what it selects, with a count)

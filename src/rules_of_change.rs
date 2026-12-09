@@ -283,9 +283,7 @@ pub struct Source {
     pub replaced_by: Option<String>,
     /// The tables its windows join can be followed by key (`rerun::joins` is Ok).
     pub joins: bool,
-    /// The tables made follows as it joins them (`View::looks_up`, `views::looks_up_of`): a GROUP BY view whose source an outer
-    /// join pads with NULLs works its groups out from its source's writes too, as from a joined table's (F2), so its source is
-    /// among them then.
+    /// The tables made follows as it joins them (`View::looks_up`, `views::looks_up_of`).
     pub looks_up: Vec<String>,
     /// What the view's table keeps as rows come (`views::finished`, then `views::merges`): the plan it keeps (its partial
     /// query's, when reads finish it) and how each aggregate column merges; or why it can't, as made words it (a reason
@@ -353,18 +351,10 @@ pub fn way(plan: &LogicalPlan, source: &Source) -> Way {
     Way { nodes, view, reason, step, cause, note }
 }
 
-/// What of a view kept from each change isn't kept from each write's rows alone (`Way::note`): its source's writes work its
-/// groups out again when an outer join pads the source (the leader's lock, `views::looks_up_of`), and a table one join reads
-/// on both sides works the whole query out again. Joined with "; ".
+/// What of a view kept from each change isn't kept from each write's rows alone (`Way::note`): a table one join reads on
+/// both sides works the whole query out again. Joined with "; ".
 fn note(kept: &LogicalPlan, source: &Source) -> Option<String> {
-    let name = source.name.as_str();
-    let mut notes = vec![];
-    if let Some(words) = null_side(kept, name).filter(|_| source.looks_up.iter().any(|t| t == name)) {
-        notes.push(format!("a {words} gives rows without one of {name}'s rows, so {name}'s writes go through the leader's lock and work the groups they touch out again"));
-    }
-    for t in source.looks_up.iter().filter(|t| read_on_both_sides(kept, t)) {
-        notes.push(format!("{t} is read on both sides of a join, so a write to {t} works the whole query out again"));
-    }
+    let notes: Vec<String> = source.looks_up.iter().filter(|t| read_on_both_sides(kept, t)).map(|t| format!("{t} is read on both sides of a join, so a write to {t} works the whole query out again")).collect();
     (!notes.is_empty()).then(|| notes.join("; "))
 }
 
@@ -436,16 +426,14 @@ fn chosen(plan: &LogicalPlan, kept: &LogicalPlan, source: &Source, nodes: &[Node
         };
     }
     // (a row view keeps its rows by their source rows' ids (`views::by_source`): one an outer join pads for its source holds
-    // none; a GROUP BY view works its groups out again from its source's writes too, when it can follow it, `views::looks_up_of`)
+    // none. A GROUP BY view's padded groups come and go as its source's rows do, which each write's rows alone don't say:
+    // working its groups out again in each write's commit reads the source for them, which costs every small write more than
+    // running the whole query after a few (F2, measured 12-09: a RIGHT JOIN view over 2 M rows, 10-row INSERTs 70 ms
+    // against 2 ms, the view run whole current 1.1 s after 50 of them). Nor by key: a padded group's key isn't its source
+    // rows')
     if let Some(words) = null_side(kept, name) {
         let what = format!("a {words} gives rows without one of {name}'s rows");
-        if merge.is_empty() {
-            return whole(what.clone(), Step::Across, what);
-        }
-        if !source.looks_up.iter().any(|t| t == name) {
-            let what = format!("{what}, and {name} can't be followed as a table it joins (with windows, EMIT FINAL, history or checks, or beside a table Pondra can't follow as it joins it: a view, another lake's, or one without row ids or a key)");
-            return whole(what.clone(), Step::Across, what);
-        }
+        return whole(what.clone(), Step::Across, what);
     }
     // (its rows are replaced as their groups are worked out again: what follows must take them back)
     if let Some(k) = &source.replaced_by {
@@ -768,7 +756,7 @@ mod tests {
         // (made's own `can` and `checks`: the test shapes carry no options, so only what the lake says stops one)
         let can = !partial && meta.finish.is_none() && meta.history.is_none() && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids);
         let looks_up = match &kept {
-            Ok((kept, planned, merge)) => crate::views::looks_up_of(lake, None, &sql, planned, kept, &name, merge, can, false, scope).await?.1,
+            Ok((_, planned, merge)) => crate::views::looks_up_of(lake, None, &sql, planned, &name, merge, can, false, scope).await?.1,
             Err(_) => vec![],
         };
         let kept = kept.map(|(k, _, m)| (k, m));
@@ -852,15 +840,15 @@ mod tests {
             ("distributed", "SELECT id, g FROM o DISTRIBUTE BY g", "incremental", None),
             ("rec_const", "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT o.id, r.n FROM o JOIN r ON o.amount = r.n", "incremental", None),
             ("rec_twice", "WITH RECURSIVE r AS (SELECT id AS n FROM o UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT o.id FROM o JOIN r ON o.id = r.n", "full", w("it reads o twice")),
-            // (outer joins, F2: a row view whose rows may hold none of its source's runs whole; a GROUP BY view of any is kept)
+            // (outer joins, F2: a view whose source an outer join pads runs whole; one that keeps every source row is kept)
             ("rv_left_rows", "SELECT o.id, o.amount, m.who FROM o LEFT JOIN m ON o.g = m.g WHERE o.amount > 50", "incremental", None),
             ("rv_left_groups", "SELECT o.c, count(*) AS n, count(m.who) AS nw, sum(o.amount) AS s FROM o LEFT JOIN m ON o.g = m.g GROUP BY o.c", "incremental", None),
             ("rv_left_null_groups", "SELECT m.who, count(*) AS n, sum(o.amount) AS s FROM o LEFT JOIN m ON o.g = m.g GROUP BY m.who", "incremental", None),
-            ("rv_right_groups", "SELECT m.g, m.who, count(o.id) AS n, max(o.amount) AS hi FROM o RIGHT JOIN m ON o.g = m.g GROUP BY m.g, m.who", "incremental", None),
-            ("rv_full_groups", "SELECT coalesce(o.g, m.g) AS g, count(o.id) AS n, count(m.who) AS nw, sum(o.amount) AS s FROM o FULL JOIN m ON o.g = m.g GROUP BY coalesce(o.g, m.g)", "incremental", None),
+            ("rv_right_groups", "SELECT m.g, m.who, count(o.id) AS n, max(o.amount) AS hi FROM o RIGHT JOIN m ON o.g = m.g GROUP BY m.g, m.who", "full", w("a RIGHT JOIN gives rows without one of o's rows")),
+            ("rv_full_groups", "SELECT coalesce(o.g, m.g) AS g, count(o.id) AS n, count(m.who) AS nw, sum(o.amount) AS s FROM o FULL JOIN m ON o.g = m.g GROUP BY coalesce(o.g, m.g)", "full", w("a FULL JOIN gives rows without one of o's rows")),
             ("rv_right_rows", "SELECT o.id, o.amount, m.who FROM o RIGHT JOIN m ON o.g = m.g", "full", w("a RIGHT JOIN gives rows without one of o's rows")),
             ("rv_full_rows", "SELECT o.id, o.c, m.g AS mg, m.who FROM o FULL JOIN m ON o.g = m.g WHERE o.amount > 50 OR o.id IS NULL", "full", w("a FULL JOIN gives rows without one of o's rows")),
-            ("full_of_view", "SELECT coalesce(o.g, s.region) AS g, count(o.id) AS n FROM o FULL JOIN silver s ON o.g = s.region GROUP BY coalesce(o.g, s.region)", "full", w("a FULL JOIN gives rows without one of o's rows, and o can't be followed as a table it joins (with windows, EMIT FINAL, history or checks, or beside a table Pondra can't follow as it joins it: a view, another lake's, or one without row ids or a key)")),
+            ("full_of_view", "SELECT coalesce(o.g, s.region) AS g, count(o.id) AS n FROM o FULL JOIN silver s ON o.g = s.region GROUP BY coalesce(o.g, s.region)", "full", w("a FULL JOIN gives rows without one of o's rows")),
             ("twice", "SELECT m2.who, count(*) AS n FROM o JOIN m m1 ON o.g = m1.g JOIN m m2 ON m1.g = m2.g GROUP BY m2.who", "incremental", None),
         ];
         for (name, sql, refresh, reason) in shapes {
@@ -884,8 +872,7 @@ mod tests {
                 "med_top" => assert_eq!((got.step, got.cause.clone()), (Some(Step::Replaced), Some("med_o runs its query again".to_string()))),
                 "rv_full_rows" => assert_eq!((got.step, got.cause.clone()), (Some(Step::Across), Some("a FULL JOIN gives rows without one of o's rows".to_string()))),
                 // (the notes: what a view kept from each change works out again beyond its own write's rows)
-                "rv_right_groups" => assert_eq!(got.note.as_deref(), Some("a RIGHT JOIN gives rows without one of o's rows, so o's writes go through the leader's lock and work the groups they touch out again")),
-                "rv_full_groups" => assert_eq!(got.note.as_deref(), Some("a FULL JOIN gives rows without one of o's rows, so o's writes go through the leader's lock and work the groups they touch out again")),
+                "rv_left_null_groups" => assert_eq!(got.note, None),
                 "twice" => assert_eq!(got.note.as_deref(), Some("m is read on both sides of a join, so a write to m works the whole query out again")),
                 _ => {}
             }

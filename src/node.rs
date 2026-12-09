@@ -1765,11 +1765,12 @@ mod tests {
         let b = app.query_front(&front, &[], Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
         datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
     }
-    /// Each view equal to its query after `at`; `fr` is run again first (it is run whole, not kept).
+    /// Each view equal to its query after `at`; one that runs its query again is run first (no leader loop runs it here).
     async fn same(app: &crate::app::App, node: &crate::auth::Principal, views: &[(&str, &str, &str)], at: &str) {
         for (name, cols, query) in views {
-            if *name == "fr" {
-                run_sql(app, node, "REFRESH MATERIALIZED VIEW fr").await.unwrap();
+            let v: crate::views::View = app.lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+            if v.rerun.is_some() {
+                run_sql(app, node, &format!("REFRESH MATERIALIZED VIEW {name}")).await.unwrap();
             }
             let (got, want) = (answer(app, node, &format!("SELECT {cols} FROM {name} ORDER BY {cols}")).await, answer(app, node, &format!("SELECT * FROM ({query}) ORDER BY {cols}")).await);
             assert_eq!(got, want, "{name}, {at}");
@@ -1778,9 +1779,10 @@ mod tests {
 
     /// F2: outer joins kept from the change. Seeded random writes to all three tables (an UPDATE of `m` that unmatches a key,
     /// then one that matches it again, and a transaction that deletes from `m` and `n` together, among them) keep GROUP BY
-    /// views over LEFT, RIGHT and FULL joins (their NULL groups too) and a row view over a LEFT JOIN to its source equal to
-    /// their queries after every write and tiering round, none worked out whole; a row view with its source on a NULL side
-    /// (run whole), and views of a table joined twice (worked out whole in each write's commit), equal theirs too.
+    /// views over LEFT joins to their source (their NULL groups too) and a row view over a LEFT JOIN to its source equal to
+    /// their queries after every write and tiering round, none worked out whole; views with their source on a NULL side, of a
+    /// RIGHT or FULL join (run whole), and views of a table joined twice (worked out whole in each write's commit), equal
+    /// theirs too.
     #[tokio::test]
     async fn full_join_kept_from_the_change() {
         fn next(x: &mut u64) -> u64 {
@@ -1821,11 +1823,8 @@ mod tests {
                 run(format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
                 let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
                 match *name {
-                    "fr" => assert!(v.rerun.as_ref().is_some_and(|r| r.full.is_some()), "fr: a FULL JOIN's rows run whole"),
+                    "fr" | "fg" | "rg" => assert!(v.rerun.as_ref().is_some_and(|r| r.full.is_some()), "{name}: o on a NULL side runs whole"),
                     _ => assert!(v.inline() && !v.looks_up.is_empty(), "{name}: kept from each write, following the tables it joins"),
-                }
-                if matches!(*name, "fg" | "rg") {
-                    assert!(v.looks_up.contains(&"o".to_string()), "{name}: its source's writes are its joined tables'");
                 }
             }
             let mut x: u64 = 0x2545_F491_4F6C_DD1D;
@@ -1910,21 +1909,15 @@ mod tests {
             }
             // (none worked out whole, but the two of views of a table joined twice: `rerun::shape`, `plain_joins`)
             let whole = crate::rerun::WHOLE.lock().unwrap().clone();
-            for name in ["fg", "lw", "rg", "two", "lr"] {
+            for name in ["lw", "two", "lr"] {
                 assert!(!whole.contains(&format!("{}/{name}", lake.url)), "{name} was worked out whole: {whole:?}");
             }
             for name in ["tw", "tr"] {
                 assert!(whole.contains(&format!("{}/{name}", lake.url)), "{name} joins m twice: worked out whole");
             }
-            let looked_up = |t: &'static str| {
-                let lake = lake.clone();
-                async move { lake.cat.meta(&crate::store::table_key(t)).await.unwrap().unwrap().looked_up }
-            };
-            assert!(looked_up("o").await, "o is looked up while fg and rg follow it");
             for (name, ..) in views {
                 run(format!("DROP MATERIALIZED VIEW {name}")).await;
             }
-            assert!(!looked_up("o").await, "o: no view follows it now");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })
@@ -1933,8 +1926,8 @@ mod tests {
 
     /// F2 on tables the writes reach from both sides of an outer join: an append table and a keyed one, NULL keys on both
     /// sides, a key that goes 0 → n → 0 and n → 0 → n in one transaction, matches moved by keyed UPDATEs, and a table
-    /// read inside a nested join on the padded side. Each view equal to its query after every step and a tiering round,
-    /// none worked out whole.
+    /// read inside a nested join on the padded side. Each view equal to its query after every step and a tiering round; the
+    /// ones kept from the change (their source on no NULL side) never worked out whole, the others run whole.
     #[tokio::test]
     async fn outer_joins_of_an_append_and_a_keyed_table() {
         crate::auth::as_node(async {
@@ -1989,9 +1982,12 @@ mod tests {
             }
             app.tier_all(0).await.unwrap();
             same(&app, &node, &views, "after a tiering round").await;
-            // (none worked out whole: `rerun::WHOLE` names the views a write had to work out again)
+            // (the ones kept from the change never worked out whole: `rerun::WHOLE` names the views a write had to work out
+            // again; o2 is on a NULL side of fg, rg and nj, which run whole)
             let whole = crate::rerun::WHOLE.lock().unwrap().clone();
             for (name, ..) in views {
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert_eq!(v.rerun.is_some(), matches!(name, "fg" | "rg" | "nj"), "{name}: run whole when o2 is padded");
                 assert!(!whole.contains(&format!("{}/{name}", lake.url)), "{name} was worked out whole: {whole:?}");
             }
             for (name, ..) in views {

@@ -3427,11 +3427,12 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    their rows now take their place. A row view of it carries those ids on. A subquery keeps the lookup as each write
    arrives (ADR-059 §2). An outer join follows writes to either side (M18d, F2): the written rows' matches, and the other
    side's rows whose matches came or went, NULL-padded (`rules_of_change::delta`), several tables' writes taken one at a
-   time; a row view whose source an outer join pads with NULLs runs whole, and a GROUP BY view of one follows its source
-   as a joined table (its source's appends then take the leader's checked path and its lock, and each reworks the touched
-   groups; rows a node packed before a view joined its table are refused as stale, 40001, and sent again that way); the
-   write's table as it was and as it is is its written rows' scan swapped (`rules_of_change::reading`), the small side of
-   each join hashed; a table read on both sides of a join is worked out whole (`Way::note` says both). Whether a view's joins are plain is
+   time; a view whose source an outer join pads with NULLs runs whole (a GROUP BY one too: its padded groups come and go
+   with its source's rows, and working them out in each write's commit read the source for every small write: 70 ms
+   against 2 ms for a 10-row INSERT over 2 M rows); rows a node packed before a view joined its table are refused as stale, 40001, and sent
+   again through the leader's checked path; the write's table as it was and as it is is its written rows' scan swapped
+   (`rules_of_change::reading`), the small side of each join hashed; a table read on both sides of a join is worked out
+   whole (`Way::note` says so). Whether a view's joins are plain is
    read off its shape over empty tables (`rerun::shape`): a table's own plan, inlined, is never its view's. `SELECT DISTINCT …` with no GROUP BY is a GROUP BY of what it selects with a
    hidden `__count` (`finish::split`, M18c2), so a change subtracts as any count view's. Files committed into a table
    views join (`adopt::file`: `/cluster/files`, Iceberg REST) rework them in that commit too, under `views::LOCKED`, the
