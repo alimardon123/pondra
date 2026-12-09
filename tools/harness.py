@@ -2134,6 +2134,8 @@ def upkeep():
         print(f"upkeep: {name}: {'OK' if good else 'FAIL'}")
     print(f"upkeep: {said}; errors {errors[:3]}; unread {unread[:3]}")
     print(f"upkeep: reads before/after compaction (median ms): {read_said}")
+    if not checks["the log's untiered rows stay level (60,000 at most), and drain once the writer stops"]:  # (a rare CI failure: say what it saw)
+        print(f"upkeep: untiered by second: {[(round(s['t']), int(s['untiered'])) for s in samples]}; drained {drained}")
     if os.environ.get("UPKEEP_OUT"):
         with open(os.environ["UPKEEP_OUT"], "w") as f:
             json.dump({"checks": checks, "said": said, "reads": read_said, "samples": samples, "errors": errors[:20], "unread": unread[:20]}, f, indent=1)
@@ -24471,7 +24473,8 @@ def extensions():
         installed = installed[0] if isinstance(installed, list) and installed else installed
         checks["INSTALL keeps it, its version the file's own"] = isinstance(installed, dict) and installed.get("version") == "0.1"
         shown = q("SHOW EXTENSIONS")
-        checks["SHOW EXTENSIONS lists the built-ins, then words with its hash"] = [r["name"] for r in shown][-1] == "words" and shown[-1]["built_in"] is False and len(shown[-1]["sha256"] or "") == 64
+        checks["SHOW EXTENSIONS lists the built-ins, then words with its hash, unsigned"] = [r["name"] for r in shown][-1] == "words" and shown[-1]["built_in"] is False and len(shown[-1]["sha256"] or "") == 64 \
+            and q("SELECT signed_by IS NULL AS unsigned FROM extensions() WHERE name = 'words'") == [{"unsigned": True}]
         checks["every node has its functions at once"] = all(until(lambda i=i: q("SELECT word_count('a b c') AS n", i), [{"n": 3}], 15) for i in range(3))
         agg = "SELECT sum(word_count(body)) AS words, count(*) FILTER (WHERE shout(body) = upper(body)) AS same FROM notes"
         # (a program's own requests run on their node alone, so the spread is asked with a reader's token, as `outside` asks it)

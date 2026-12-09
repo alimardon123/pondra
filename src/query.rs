@@ -2000,9 +2000,10 @@ pub async fn session_for(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     session_reading(lake, sql, None, except, upto, false, scope).await
 }
 
-/// `session_for` a door's query (phase 6, step 8): what it names read from its parse in `parse`, handed down as a value
-/// (`App::query_front`), or, with none there, its text's, made once and left there for its plan (`engine::handed_query`).
-/// Nothing finds its parse by its text.
+/// `session_for` a door's query (phase 6, step 8), or a part of one spread over the nodes (`spmd::shared`): what it
+/// names read from its parse in `parse`, handed down as a value (`App::query_front`, or `spmd::Slice::tree` for a
+/// part), or, with none there, its text's, made once and left there for its plan (`engine::handed_query`). Nothing
+/// finds its parse by its text.
 pub async fn session_parsed(lake: &Lake, sql: &str, parse: &std::sync::OnceLock<crate::context::Parsed>, scope: &crate::rights::Scope) -> Result<SessionContext> {
     session_reading(lake, sql, Some(parse), "", None, false, scope).await
 }
