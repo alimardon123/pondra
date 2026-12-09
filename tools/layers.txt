@@ -192,7 +192,7 @@ usage engine
 read_by engine
 table_metrics engine
 lifted engine
-type_names engine
+type_names base
 literals engine
 locks engine
 median engine
@@ -321,7 +321,6 @@ pg_json_edit extensions:postgres
 pg_json_make extensions:postgres
 pg_json_sets extensions:postgres
 pg_names extensions:postgres
-pg_oids extensions:postgres
 pg_text extensions:postgres
 pg_trace extensions:postgres
 pg_types extensions:postgres
