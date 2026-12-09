@@ -29,12 +29,27 @@ static TYPES: &[RefusedName] = &[
 ];
 /// The function names kept free for 1.1, and what each says. 1.1 gives each its meaning without changing what anything
 /// meant, so none can be called, made (`CREATE FUNCTION`, `CREATE PROCEDURE`) or registered before then. `ai_agent`: a
-/// model that calls the lake's tools in a loop, called from a task (designs/ai-data-plan.md §9).
-static FUNCTIONS: &[RefusedName] = &[kept_name(
-    Named::Function,
-    "ai_agent",
-    "ai_agent(…): comes with models in 1.1; until then, a task calls ai_complete(…) on a SCHEDULE, and an agent outside works through the MCP server",
-)];
+/// model that calls the lake's tools in a loop, called from a task (designs/ai-data-plan.md §9). A build without Spark SQL
+/// (Cargo.toml's `spark`, a lean one) refuses its language's functions the same way, by name (`spark_absent`).
+static FUNCTIONS: &[RefusedName] = &[
+    kept_name(
+        Named::Function,
+        "ai_agent",
+        "ai_agent(…): comes with models in 1.1; until then, a task calls ai_complete(…) on a SCHEDULE, and an agent outside works through the MCP server",
+    ),
+    #[cfg(not(feature = "spark"))]
+    spark_absent("spark_sql", "spark_sql(…) runs Spark SQL, which this build leaves out (built without the spark feature): run it on a node that has it"),
+    #[cfg(not(feature = "spark"))]
+    spark_absent("spark_expr", "spark_expr(…) reads a Spark SQL expression, and this build leaves out Spark SQL (built without the spark feature)"),
+    #[cfg(not(feature = "spark"))]
+    spark_absent("spark_sql_text", "spark_sql_text(…) reads Spark SQL, which this build leaves out (built without the spark feature)"),
+];
+
+/// A function of Spark SQL's, refused by name where the build leaves Spark SQL out (`FUNCTIONS`).
+#[cfg(not(feature = "spark"))]
+const fn spark_absent(name: &'static str, says: &'static str) -> RefusedName {
+    RefusedName { kind: Named::Function, name, says, code: "0A000", extension: "spark" }
+}
 
 /// A name of this module's kept free, saying `says` (0A000).
 const fn kept_name(kind: Named, name: &'static str, says: &'static str) -> RefusedName {

@@ -197,6 +197,26 @@ pub struct Sessions {
 
 pub fn view_key(name: &str) -> String { format!("v/{name}") }
 
+/// The table a materialized view keeps beside its own, `entry` being its entry (`v/{entry}`): an EMIT FINAL view's groups
+/// (`Once::into`; its entry is `{into}$open`), or a window view's `{entry}_final` (`emit`: a view made with the options M16
+/// retired; `made` makes the table, `emit` appends to it). None for any other view: a table named `{entry}_final` beside one is
+/// a table of its own. Every place that asks which table a view keeps asks here (`ddl::view_tables`, `final_of`).
+pub(crate) fn kept_table(entry: &str, view: &View) -> Option<String> {
+    match (&view.once, &view.emit) {
+        (Some(o), _) => Some(o.into.clone()),
+        (None, Some(_)) => Some(format!("{entry}_final")),
+        (None, None) => None,
+    }
+}
+
+/// The window view whose `_final` table `table` is (`kept_table`), if one is. It is read from the view's record, never guessed
+/// from the name, so a user's `x_final` beside a plain view `x` belongs to no view.
+pub(crate) async fn final_of(lake: &Lake, table: &str) -> Result<Option<String>> {
+    let Some(owner) = table.strip_suffix("_final") else { return Ok(None) };
+    let kept = lake.cat.get::<View>(&view_key(owner)).await?.and_then(|v| kept_table(owner, &v));
+    Ok((kept.as_deref() == Some(table)).then(|| owner.to_string()))
+}
+
 impl View {
     /// Its name as it was given (an `EMIT FINAL` view's entry is `{name}$open`).
     pub fn shown<'a>(&'a self, name: &'a str) -> &'a str { self.once.as_ref().map_or(name, |o| o.into.as_str()) }

@@ -814,6 +814,7 @@ pub(crate) fn refused(sql: &str) -> Option<anyhow::Error> {
 /// Changes the session it runs in, in any of `sql`'s statements: a setting (SET, RESET, USE, DISCARD, PREPARE…), a
 /// `$name`'s value or a cursor's statement. `is_write` lets each through, as a read door runs them in its own session; a
 /// statement's query (an extension's `request@1`) runs in its caller's, so it refuses them too (audit 12-08 L1's review).
+#[cfg(feature = "wasm-host")]
 pub(crate) fn changes_session(sql: &str) -> bool {
     routines::split(sql).iter().any(|one| crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some())
 }
