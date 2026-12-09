@@ -2043,7 +2043,6 @@ mod tests {
             let (w, why) = ran(&lake, "med", done, now).await;
             assert!(matches!(w, Work::Keys(_)), "{why}");
             assert_eq!(why, pick(&c).1);
-            let three_why = pick(&c).1;
             // (the same three, in files now)
             app.tier_all(0).await.unwrap();
             assert_eq!(crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap(), (true, Change { wrote: 3, took: 0, tables: 7, view: 3, cut: false }), "in files now");
@@ -2060,7 +2059,6 @@ mod tests {
             let (w, why) = ran(&lake, "med", done, now).await;
             assert!(matches!(w, Work::Every), "{why}");
             assert_eq!(why, pick(&c).1);
-            let thirty_why = pick(&c).1;
             // (none of the thirty is 'c': they touch no key of `low`, whose WHERE may leave them out of every key)
             let d = mark(&lake, "low").await;
             let (_, l) = crate::rerun::sized(&lake, "low", &tables, d, now).await.unwrap();
@@ -2068,19 +2066,8 @@ mod tests {
             assert!(matches!(w, Work::Keys(_)), "{why}");
             assert_eq!(why, pick(&Change { cut: true, ..l }).1);
             caught_up("thirty rows").await;
-            // (G1d-2: each view.rerun run's record says why it went its way: the small change by key, the thirty rows whole)
-            let whys = "SELECT why FROM pondra.runs WHERE kind = 'view.rerun' AND routine = 'med' AND why IS NOT NULL ORDER BY started";
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            let mut got = vec![];
-            while std::time::Instant::now() < deadline {
-                got = run_log_texts(&app, whys).await.unwrap();
-                if got.len() >= 2 {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            }
-            let at = |want: &str| got.iter().position(|g| g.as_deref() == Some(want));
-            assert!(matches!((at(&three_why), at(&thirty_why)), (Some(a), Some(b)) if a < b), "{three_why} then {thirty_why}: {got:?}");
+            // (G1d-2: a view.rerun run's row says its pick (`recorded_why`), but a commit's runs fold into their minute's row, written
+            // when the minute is over: the asserts above, `to_run`'s pick as the run gets it, are what this test can see of it)
             for name in ["med", "low"] {
                 run(format!("DROP MATERIALIZED VIEW {name}")).await;
             }

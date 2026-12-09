@@ -1626,6 +1626,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_folded_minute_keeps_its_last_runs_why() {
+        let run = |at: u64, why: Option<&str>| Line {
+            id: new_id(), routine: "v".into(), caller: "view.rerun".into(), node: "n".into(), job: Some("rerun:v".into()), args: "{}".into(),
+            started: at, ended: Some(at + 5), status: "ok", notices: None, error: None, kind: Some("view.rerun".into()),
+            started_by: Some("commit 1".into()), attempt: None, parent: None, why: why.map(String::from),
+        };
+        let mut fold = Fold::new(run(120_000, Some("first")), Did::Ran);
+        fold.add(run(120_100, Some("last")), Did::Ran);
+        assert_eq!(fold.close().why.as_deref(), Some("last"), "the fold's row says its last run's why");
+        let mut fold = Fold::new(run(120_000, Some("first")), Did::Ran);
+        fold.add(run(120_100, None), Did::Ran);
+        assert_eq!(fold.close().why.as_deref(), Some("first"), "a run with no why keeps the one before");
+    }
+
+    #[test]
     fn the_fold_of_a_minute_closes_once_past_it() {
         let run = |at: u64, by: &str| Line {
             id: new_id(), routine: "v".into(), caller: "view.rerun".into(), node: "n".into(), job: Some("rerun:v".into()), args: "{}".into(),
