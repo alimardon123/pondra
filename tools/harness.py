@@ -10220,9 +10220,9 @@ def history():
         finally:
             q(f"ALTER DATABASE {db} SET (protected = false)")
         seen["q4"] = dict(read=read_q4, dropped=dropped, renamed=renamed, unread=unread, passed=passed)
-        checks["Q4: in a protected database a column the history saw read is neither dropped nor renamed (2BP01, who read it named); one no one read goes; a passed deprecated date lets it go"] = \
-            [r.get("columns") for r in read_q4] == [["q4.x", "q4.y"]] and "2BP01" in dropped and "x of q4 was read in the last 7 days by" in dropped \
-            and "2BP01" in renamed and "y of q4 was read" in renamed and unread == "" and passed == ""
+        checks["Q4: in a protected database a column the history saw read is neither dropped nor renamed (2BP01, HTTP's 409, who read it named); one no one read goes; a passed deprecated date lets it go"] = \
+            [r.get("columns") for r in read_q4] == [["q4.x", "q4.y"]] and dropped.startswith("409:") and "x of q4 was read in the last 7 days by" in dropped \
+            and renamed.startswith("409:") and "y of q4 was read" in renamed and unread == "" and passed == ""
         try:  # (a client that stops waiting: its statement is dropped on the node, and kept as stopped)
             urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{A.port}/sql", b"SELECT sum(value) AS s FROM range(0, 4000000000) -- h-stopped", method="POST"), timeout=0.5)
         except OSError:
