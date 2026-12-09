@@ -12,6 +12,7 @@ raises `NotImplementedError` with the way round it (usually `spark.sql`), never 
 RDDs, and Structured Streaming (a materialized view does that). Python udfs and udtfs run on the nodes.
 """
 import collections.abc
+import datetime
 import copy
 import inspect
 import itertools
@@ -286,13 +287,15 @@ class Column:
     def cast(self, t):
         # (Spark names a cast of a column or an alias after it, and any other's `CAST(x AS STRING)`)
         # (in a struct it is `colN` either way: a cast isn't a named value there)
-        # (in a session zone that isn't UTC, text or a date cast to a timestamp is read in it, and a timestamp cast to a date
-        # or text is its wall-clock time there: `functions._timestamp`, `_wall`)
+        # (text or a date cast to a timestamp is read in the session's zone, UTC's where it is unset, an offset it names kept
+        # (12-09 audit H2); in a zone that isn't UTC a timestamp cast to a date or text is its wall-clock time there:
+        # `functions._timestamp`, `_wall`)
         from . import functions as F
         sql_t, x = _type(t), self.sql
-        if F._session_zone() is not None and sql_t.split("(")[0] in ("TIMESTAMP", "DATE", "VARCHAR", "STRING", "TEXT"):
-            if sql_t == "TIMESTAMP":
-                return Column(F._timestamp(x), self._name if self._named else f"CAST({self._name} AS {_header_type(t)})")
+        plain = F._session_zone() is None and hasattr(self, "_literal_of") and isinstance(self._literal_of, str) and F._plain(self._literal_of)
+        if sql_t == "TIMESTAMP" and not plain:
+            return Column(F._timestamp(x), self._name if self._named else f"CAST({self._name} AS {_header_type(t)})")
+        if F._session_zone() is not None and sql_t.split("(")[0] in ("DATE", "VARCHAR", "STRING", "TEXT"):
             x = F._wall(x)
         return Column(_cast_sql(x, sql_t), self._name if self._named else f"CAST({self._name} AS {_header_type(t)})")
 
@@ -484,7 +487,13 @@ def _label(name):
 def _lit(v):
     if isinstance(v, Column):
         return v
-    c = Column(_literal(v), _value_name(v))
+    sql = _literal(v)
+    if isinstance(v, datetime.datetime) and v.tzinfo is not None:
+        # (an instant: its text with its offset, read as Spark reads it in any session zone; Pondra's TIMESTAMP literal is the
+        # wall-clock time it writes, its zone dropped: 12-09 audit H2)
+        from . import functions as F
+        sql = F._timestamp(_literal(v.isoformat(sep=" ")))
+    c = Column(sql, _value_name(v))
     c._literal_of = v  # (what it is a literal of: `_compared` reads whether it may be text or a date)
     return c
 
@@ -506,9 +515,9 @@ def _compared(x, other):
     z = F._session_zone()
     value = getattr(x, "_literal_of", _NO_VALUE)
     maybe = value is _NO_VALUE or isinstance(value, (str, datetime.date)) and not isinstance(value, datetime.datetime)
-    if z is None or not maybe or hasattr(other, "_literal_of"):
-        return x.sql
-    return f"spark_compared({x.sql}, {other.sql}, {_literal(z)})"
+    if not maybe or hasattr(other, "_literal_of") or z is None and value is not _NO_VALUE and F._plain(value):
+        return x.sql  # (in UTC, where it is unset, a literal Pondra reads as Spark does too: `functions._plain`)
+    return f"spark_compared({x.sql}, {other.sql}, {_literal(F._text_zone())})"
 
 
 def _value_name(v):
@@ -2740,12 +2749,11 @@ class DeltaTable:
 
 
 def _written(f):
-    """A frame's rows as a write into a table gives them, in the session's zone where it isn't UTC: each column marked with
-    it (`spark_stored`), so text or a date written into a TIMESTAMP column is wall-clock time there, as the node reads Spark
-    SQL's INSERT (12-05 audit H3)."""
+    """A frame's rows as a write into a table gives them, in the session's zone (UTC's where it is unset): each column marked
+    with it (`spark_stored`), so text or a date written into a TIMESTAMP column is wall-clock time there, an offset it names
+    kept, as the node reads Spark SQL's INSERT (12-05 audit H3, 12-09 H2)."""
     from . import functions as F
-    z = F._session_zone()
-    return f if z is None else f._step(lambda r: f"SELECT {F._stored('COLUMNS(*)')} FROM {r}")
+    return f._step(lambda r: f"SELECT {F._stored('COLUMNS(*)')} FROM {r}")
 
 
 def _as_sql(v):

@@ -422,6 +422,7 @@ pub enum Ddl {
     RunLog, // the run log's table (`pondra.runs`), made when a node first has a line for it
     AuditLog, // the audit log's (`pondra.audit`), the same way (`audit.rs`)
     HistoryLog, // the query history's (`pondra.history`, `history.rs`)
+    Fed { table: String, columns: std::collections::BTreeMap<String, crate::column_lineage::Sources> }, // what a write's columns come from (`column_lineage.rs`)
     Users(crate::users::Change), // CREATE USER and ROLE, GRANT, REVOKE, CREATE TOKEN (ADR-035: `users.rs`)
     Shares(crate::shares::Change), // CREATE SHARE and RECIPIENT, GRANT SELECT ON SHARE (ADR-046: `shares.rs`)
     Unless { name: String, kind: String, then: Box<Ddl> }, // CREATE … IF NOT EXISTS: nothing if a `kind` ("relation", "routine", "task") of that name is there
@@ -900,6 +901,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::RunLog => crate::runs::create_log(lake).await,
         Ddl::AuditLog => crate::audit::create_log(lake).await,
         Ddl::HistoryLog => crate::history::create_log(lake).await,
+        Ddl::Fed { table, columns } => crate::column_lineage::keep(lake, &table, columns).await,
         Ddl::Users(c) => crate::users::apply(lake, c).await,
         Ddl::Shares(c) => crate::shares::apply(lake, c).await,
         Ddl::AttachOutside { name, url, kind, options, connection } => {
@@ -2987,6 +2989,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
     if !carries && !readers.is_empty() {
         return Err(crate::rules::alter::used_by(name, &labelled(lake, &[name.to_string()], &columns, &readers).await?, drop));
     }
+    Box::pin(crate::read_by::check(lake, name, m, column, &change)).await?; // (and who the history saw read it: Q4, in a protected database)
     // (its own links, the ones naming its own table (a self-reference): a DROP or TYPE of one of their parent keys refuses as
     // another table's link does; their own columns go as any child's do, `constraints::without_column`)
     if matches!(change, Change::Drop { .. } | Change::Type(_)) {
