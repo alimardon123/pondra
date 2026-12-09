@@ -1,7 +1,7 @@
 # Uses that break the floors, as main has them (tools/layers.py --write-baseline): each edge and how many
 # `crate::` uses it has. Each redesign step removes some; nothing may add an edge or a use along one.
 adopt -> iceberg  5
-app -> delta  3
+app -> delta  2
 app -> iceberg  2
 app -> pg_catalog  3
 auth -> crypto  2
@@ -20,7 +20,7 @@ cursors -> pg_types  2
 ddl -> apply  1
 ddl -> delta  6
 ddl -> extension  3
-ddl -> feeds  9
+ddl -> feeds  7
 ddl -> matches  2
 ddl -> shares  7
 delta -> write_outside  1

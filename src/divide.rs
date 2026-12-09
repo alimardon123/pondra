@@ -17,9 +17,9 @@
 //! Each row is worked out in i64s or i128s, and in i256s where the scaled dividend doesn't fit, so every quotient is the
 //! exact one rounded: one past its precision is refused as a cast past it is (22003), a zero divisor as `/` refuses it
 //! (22012). `SAFE_DIVIDE` of two DECIMALs answers with the same type and digits, NULL for those two (`dialect_fns`).
-use datafusion::arrow::array::{new_null_array, ArrowNativeTypeOp, AsArray, Float64Array, PrimitiveArray};
+use datafusion::arrow::array::{new_null_array, ArrowNativeTypeOp, AsArray, PrimitiveArray};
 use datafusion::arrow::compute::{try_binary, try_unary};
-use datafusion::arrow::datatypes::{i256, DataType, Decimal128Type, DecimalType, Field, FieldRef, Float64Type};
+use datafusion::arrow::datatypes::{i256, DataType, Decimal128Type, DecimalType, Field, FieldRef};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
@@ -204,11 +204,13 @@ pub(crate) const SPARK_NAME: &str = "spark_divide";
 
 /// Spark SQL's `/` (above): two DECIMALs with Spark's places, as `pondra_divide` divides them; anything else as DOUBLEs. A
 /// zero divisor is refused (22012), as Spark's ANSI `/` refuses it, a DOUBLE's too.
+#[cfg(feature = "spark")]
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct SparkDivide {
     signature: Signature,
 }
 
+#[cfg(feature = "spark")]
 impl ScalarUDFImpl for SparkDivide {
     fn name(&self) -> &str {
         SPARK_NAME
@@ -254,14 +256,17 @@ impl ScalarUDFImpl for SparkDivide {
         }
         let double = |v: &ColumnarValue| -> Result<datafusion::arrow::array::ArrayRef> { Ok(datafusion::arrow::compute::cast(&v.to_array(args.number_rows)?, &DataType::Float64)?) };
         let (a, b) = (double(a)?, double(b)?);
+        use datafusion::arrow::{array::Float64Array, datatypes::Float64Type};
         let q: Float64Array = try_binary(a.as_primitive::<Float64Type>(), b.as_primitive::<Float64Type>(), |x, y| if y == 0.0 { Err(ArrowError::DivideByZero) } else { Ok(x / y) })?;
         Ok(ColumnarValue::Array(Arc::new(q)))
     }
 }
 
+#[cfg(feature = "spark")]
 static SPARK_DIVIDE: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(SparkDivide { signature: Signature::user_defined(Volatility::Immutable) })));
 
 /// Spark SQL's `/`, for the spark extension to register.
+#[cfg(feature = "spark")]
 pub(crate) fn spark() -> Arc<ScalarUDF> {
     SPARK_DIVIDE.clone()
 }
