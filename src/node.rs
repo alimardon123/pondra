@@ -4073,6 +4073,62 @@ mod tests {
         .await
     }
 
+    /// `pondra.health` (step 12) gives a table's facts a row each, as the tables that hold them show them: the table, its
+    /// newest write, each check with the rows that broke it, a column's tag; each broken check's next query runs and finds
+    /// the rows it names. A user who may not read the table sees none of its rows.
+    #[test]
+    fn health_lists_a_tables_facts_and_the_query_to_run_next() {
+        // (a debug build's write path and this test's frames pass a test thread's 8 MiB: `monitors_steps`)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(health_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn health_steps() {
+        use crate::users::{Access, Grant, On};
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let json = |b: Vec<datafusion::arrow::array::RecordBatch>| serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&b).unwrap()).unwrap();
+            crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped from here)
+            for sql in ["CREATE TABLE t (a BIGINT, b TEXT, CONSTRAINT small EXPECT (a < 100), CONSTRAINT positive CHECK (a > 0) ON VIOLATION DROP ROW)",
+                "INSERT INTO t VALUES (-1, 'x'), (5, 'y'), (500, 'z')", "ALTER TABLE t ALTER COLUMN b SET TAG pii", "CREATE TABLE u (x BIGINT)"] {
+                Box::pin(in_session(&app, "s", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            Box::pin(app.tier_all(0)).await.unwrap();
+            let health = "SELECT fact, column_name, name, detail, rows, ok, next_action FROM pondra.health WHERE table_name = 't' ORDER BY fact, name";
+            let shown = json(Box::pin(app.query(health, None, &node.scope)).await.unwrap());
+            let version = shown.as_array().unwrap().iter().find(|r| r["fact"] == "newest").map(|r| r["detail"].clone()).unwrap_or_default();
+            assert_eq!(shown, j!([
+                {"fact": "check", "name": "positive", "detail": "a > 0", "rows": 1, "ok": false, "next_action": "SELECT row, time FROM pondra.rejects WHERE object = 't' AND rule = 'positive'"},
+                {"fact": "check", "name": "small", "detail": "a < 100", "rows": 1, "ok": false, "next_action": "SELECT * FROM \"t\" WHERE NOT (a < 100)"},
+                {"fact": "newest", "name": "write", "detail": version, "rows": 2,
+                 "next_action": "SELECT version, at, change, rows FROM pondra.table_metrics WHERE table_name = 't' AND column_name IS NULL ORDER BY version DESC LIMIT 48"},
+                {"fact": "object", "name": "table", "rows": 2},
+                {"fact": "tag", "column_name": "b", "name": "pii"},
+            ]));
+            // (each next query runs, and finds what its fact says)
+            let next = |i: usize| shown[i]["next_action"].as_str().unwrap().to_string();
+            let rejected = json(Box::pin(app.query(&next(0), None, &node.scope)).await.unwrap());
+            assert!(rejected.as_array().unwrap().len() == 1 && rejected[0]["row"].as_str().unwrap().contains("-1"), "{rejected}");
+            assert_eq!(json(Box::pin(app.query(&next(1), None, &node.scope)).await.unwrap()), j!([{"a": 500, "b": "z"}]));
+            assert_eq!(json(Box::pin(app.query(&next(2), None, &node.scope)).await.unwrap()).as_array().unwrap().len(), 1);
+            // (a user granted u alone sees none of t's rows, and u's own)
+            let grants = std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("u".into()), columns: vec![], rows: None }]));
+            let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(grants), ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
+            let seen = json(Box::pin(app.query("SELECT table_name, fact FROM pondra.health WHERE table_name IN ('t', 'u') ORDER BY 1, 2", None, &ann.scope)).await.unwrap());
+            assert_eq!(seen, j!([{"table_name": "u", "fact": "object"}]));
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// The folder records the catalog keeps (`ddl::folder_hook`, step 5 piece 10c) say what every table says
     /// (`ddl::folder_users`) after each statement that moves a folder's use: a rename (the folder stays), a new table under
     /// the old name (`a__2`), a drop (kept), an undrop, a clone (a share), a clone's source dropped, a purge. A leader's start

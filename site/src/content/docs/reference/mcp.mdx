@@ -10,7 +10,7 @@ read [AI agents (MCP)](/pondra/guides/agents/).
 
 ## Tools
 
-`tools/list` gives eleven tools, and then one for each stored procedure.
+`tools/list` gives twelve tools, and then one for each stored procedure.
 
 | Tool | Arguments | Does |
 |---|---|---|
@@ -25,6 +25,7 @@ read [AI agents (MCP)](/pondra/guides/agents/).
 | `describe` | `name` | what a table, view or schema, or one part of one (`sales.revenue`), is, in one answer: its own row, then a row for each part, and for a view the tables it reads. Its rows are those of [`pondra.describe`](/pondra/sql/system-tables/#describing-a-name), so a measure's expression, its meaning, its estimates and its freshness come in one call. `name` is written as SQL writes it (`crm.sales`, or `sales.revenue` for a part). It runs `SELECT * FROM pondra.describe('name')` |
 | `measures` | `view`, `measures`, `by` (optional), `where` (optional), `order` (optional), `limit` (optional) | the rows of a view's measures, broken down by the columns in `by`. `view` is a table or view as SQL names it (`crm.sales`), `measures` a list of measure names (or one name), `by` a list of columns, `where` a condition as text, `order` a list such as `revenue DESC`, `limit` a number. The answer is the rows, in the format `query` gives them, and `sql`: the query it wrote. It is the query that `SELECT * FROM pondra.measures('crm.sales', ['revenue'], by => ['region'])` makes, and the same as the `MEASURE(…)` query written by hand ([measures](/pondra/guides/measures/#ask-for-measures-by-name)) |
 | `rows_behind` | `view` and `measure`, or `query` (with `measure` optional) in place of them, `cell` (optional), `where` (optional), `limit` (optional) | the rows one cell of a measure is made of, to check a number before quoting it: `cell` is the values of the columns it is broken down by (`{"region": "north"}`; none for the total), `where` a condition as text, `limit` a number (100 by default). `query` is a query that selects, filters, joins and groups, instead of a view, and its aggregate columns are the measures. Each row has `_measure`, the view's columns, the columns the measure reads, `_table`, `_row_id` and `_version`. The answer is the rows, in the format `query` gives them, and `sql`: the call it ran, the same as `SELECT * FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' AND day = '2026-01-04' LIMIT 100` (for a query, `WITH q AS (<the query>) SELECT * FROM pondra.rows_behind(q.revenue) WHERE region = 'north' LIMIT 100`) ([the rows behind a number](/pondra/guides/measures/#the-rows-behind-a-number)) |
+| `health` | `table` | what is known of a table or view now, before you trust its numbers: a row per fact (`object`, `newest`, `check`, `anomaly` or `tag`), each with `ok` and `next_action`, a query to run to look closer; the object's own rows first, then what is wrong, then what holds. They are the rows of [`pondra.health`](/pondra/sql/system-tables/#how-each-table-is-now), and the answer has `sql`, the query it ran. No rows: no table or view of that name the caller may read |
 
 `list_tables` names column types as `CAST` takes them (`BIGINT`, `VARCHAR`), as `DESCRIBE` does. `write` answers what the same
 statement answers over [HTTP](/pondra/reference/http/#run-sql): `{"rows": 1}` for an `INSERT`, or

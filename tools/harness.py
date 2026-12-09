@@ -2993,7 +2993,11 @@ def clients():
     tables = {t["table"] for t in tool("r-tok", "list_tables")["tables"]}
     wrote = tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1")
     feed = tool("r-tok", "changes", table="docs", after=0)
-    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find", "questions", "values", "describe", "measures", "rows_behind"] and {"users", "docs", "sales.orders"} <= tables \
+    health = tool("r-tok", "health", table="docs")
+    checks["MCP health: a table's facts, its own row first, with the query it ran"] = health is not None and health["rows"][0]["fact"] == "object" \
+        and health["rows"][0]["name"] == "table" and health["sql"].startswith("SELECT fact, column_name, name, detail, rows, at, ok, next_action FROM pondra.health WHERE table_name = 'docs'") \
+        and tool("r-tok", "health", table="no_such_table")["rows"] == []
+    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find", "questions", "values", "describe", "measures", "rows_behind", "health"] and {"users", "docs", "sales.orders"} <= tables \
         and tool("r-tok", "query", sql="SELECT count(*) AS n FROM docs")["rows"] == [{"n": 3}] and tool("r-tok", "write", sql="DELETE FROM docs") is None \
         and wrote == {"rows": 1} and tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1") == {"duplicate": True} \
         and len(feed["rows"]) == 5 and any(r.get("_deleted") for r in feed["rows"]) and feed["position"] > 0

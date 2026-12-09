@@ -1,6 +1,6 @@
 ---
 title: System columns and tables
-description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.depends, pondra.lineage, pondra.usage, pondra.table_metrics, pondra.anomalies, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
+description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.depends, pondra.lineage, pondra.usage, pondra.table_metrics, pondra.anomalies, pondra.health, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -422,6 +422,39 @@ Nothing is sent: an alert on `pondra.anomalies` sends what you want sent. You se
 
 ```sql
 SELECT table_name, kind, what FROM pondra.anomalies ORDER BY at DESC;  -- what looks unusual now
+```
+
+## How each table is now
+
+`pondra.health` puts what is known of each table and view now in one place, a row per fact, each with the query to
+run to look closer. It weighs nothing into one score: each fact says what it is. It reads the tables above, so you
+see the facts they show you.
+
+| `fact` | The row |
+|---|---|
+| `object` | the table or view: `name` its kind, `rows` the rows in its files (`pondra.tables`) |
+| `newest` | a table's newest version that added or took out rows: `name` the change, `detail` the version, `rows` its rows, `at` when (`pondra.table_metrics`) |
+| `check` | a rule: `name` the rule, `detail` its condition, `rows` the rows that broke it (`pondra.checks`) |
+| `anomaly` | what looks unusual now: `name` the kind, `detail` the finding, `at` the moment it is about (`pondra.anomalies`) |
+| `tag` | a tag of the object, or of its column: `name` the tag, `detail` its value (`pondra.tags`) |
+
+| Column | Meaning |
+|---|---|
+| `table_name`, `column_name` | the table or view, as `pondra.tables` lists it (`t`, `s.t`), and the column a fact is about (null for the object's own) |
+| `fact`, `name`, `detail`, `rows`, `at` | the fact, as above |
+| `ok` | false where the data breaks a rule (a check's rows, or a whole-table rule that doesn't hold) or looks unusual; true where a check holds; null for a fact that is neither |
+| `next_action` | a query to run next, or null: the rows a `DROP ROW` check left out (`pondra.rejects`), the rows that break an `EXPECT`, the table's or the column's versions, the rows holding a new NULL, what reads a table whose columns changed (`pondra.lineage`) |
+
+MCP's `health` tool gives one table's rows, its own first, then what is wrong, then what holds.
+
+```sql
+CREATE TABLE refund_log (id BIGINT, amount BIGINT, CONSTRAINT positive EXPECT (amount > 0));
+INSERT INTO refund_log VALUES (1, 50), (2, -5);
+SELECT fact, name, rows, ok, next_action FROM pondra.health WHERE table_name = 'refund_log' AND fact = 'check';
+```
+
+```text
+[{"fact":"check","name":"positive","rows":1,"ok":false,"next_action":"SELECT * FROM \"refund_log\" WHERE NOT (amount > 0)"}]
 ```
 
 ## Parts and finding things
