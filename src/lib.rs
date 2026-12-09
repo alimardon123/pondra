@@ -248,6 +248,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod learned;
 #[cfg(feature = "lake")] mod usage; // (`pondra.usage`: each table's and view's statements from the history, step 12)
 #[cfg(feature = "lake")] mod lineage; // (`pondra.lineage`: the edges the catalog, the history and the measures record, step 12)
+#[cfg(feature = "lake")] mod column_lineage; // (the columns each column's values come from: tags that follow the data, Q3)
 #[cfg(feature = "lake")] mod iceberg;
 #[cfg(feature = "doors")] mod iceberg_rest;
 #[cfg(feature = "lake")] mod inbox;

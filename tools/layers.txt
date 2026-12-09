@@ -186,6 +186,7 @@ late_rows engine
 layout engine
 learned engine
 lineage engine
+column_lineage engine
 usage engine
 lifted engine
 type_names engine

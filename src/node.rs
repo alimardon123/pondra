@@ -5633,6 +5633,84 @@ mod tests {
     }
 
     /// One statement of a session named `session`, run as a door runs it (`temp::named`); its error names the statement.
+    /// Q3 (step 12): a column's tags follow its values, into a view and a view of that, and into the tables an `INSERT …
+    /// SELECT`, a `CREATE TABLE … AS`, a task's statement and a `MERGE` fill, as `pondra.tags` shows them: `inherited`, with
+    /// the column the tag is set on. A count of a tagged column takes none, an object's own tags don't follow, and a tag
+    /// set on the column itself wins. A user who may read only the view sees its tag, the column it comes from unnamed.
+    #[test]
+    fn tags_follow_a_columns_values() {
+        // (a debug build's write path and this test's frames pass a test thread's 8 MiB: `monitors_steps`)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(tags_follow_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn tags_follow_steps() {
+        use crate::users::{Access, Grant, On};
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            crate::format::alone(&lake).await.unwrap(); // (tags are kept from format 6: `about::lists_kept`)
+            let node = crate::auth::Principal::node();
+            let json = |b: Vec<datafusion::arrow::array::RecordBatch>| serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&b).unwrap()).unwrap();
+            for sql in [
+                "CREATE TABLE people (id BIGINT, email TEXT, name TEXT)",
+                "INSERT INTO people VALUES (1, 'a@x.com', 'ann'), (2, 'b@x.com', 'bob')",
+                "ALTER TABLE people ALTER COLUMN email SET TAG pii = 'email'",
+                "ALTER TABLE people SET TAG domain = 'crm'",
+                "CREATE VIEW contacts AS SELECT id, lower(email) AS mail, name FROM people",
+                "CREATE VIEW mails AS SELECT mail FROM contacts",
+                "CREATE VIEW counted AS SELECT count(email) AS n FROM people",
+                "CREATE TABLE copy (id BIGINT, address TEXT)",
+                "INSERT INTO copy SELECT id, email FROM people",
+                "CREATE TABLE made AS SELECT name, email AS e FROM people",
+                "CREATE TABLE dim (id BIGINT PRIMARY KEY, email TEXT)",
+                "MERGE INTO dim USING people s ON dim.id = s.id WHEN NOT MATCHED THEN INSERT (id, email) VALUES (s.id, s.email)",
+                "CREATE TABLE own (id BIGINT, email TEXT)",
+                "ALTER TABLE own ALTER COLUMN email SET TAG pii = 'address'",
+                "INSERT INTO own SELECT id, email FROM people",
+                "CREATE TABLE archive (who TEXT, contact TEXT)",
+                "CREATE TASK nightly SCHEDULE 'cron 0 2 * * * UTC' AS INSERT INTO archive SELECT name, mail FROM contacts",
+                "EXECUTE TASK nightly",
+            ] {
+                Box::pin(in_session(&app, "s", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            // (the task runs as its tick does, aside: its rows, once there)
+            Box::pin(crate::runs::ticks(app.clone())).await.unwrap();
+            let archived = "SELECT count(*) AS n FROM archive";
+            for _ in 0..200 {
+                if json(Box::pin(app.query(archived, None, &node.scope)).await.unwrap())[0]["n"] == 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_eq!(json(Box::pin(app.query(archived, None, &node.scope)).await.unwrap()), j!([{"n": 2}]), "the task ran");
+            let tags = "SELECT object, column_name, tag, value, source FROM pondra.tags WHERE inherited ORDER BY object, column_name, tag";
+            assert_eq!(json(Box::pin(app.query(tags, None, &node.scope)).await.unwrap()), j!([
+                {"object": "archive", "column_name": "contact", "tag": "pii", "value": "email", "source": "people.email"},
+                {"object": "contacts", "column_name": "mail", "tag": "pii", "value": "email", "source": "people.email"},
+                {"object": "copy", "column_name": "address", "tag": "pii", "value": "email", "source": "people.email"},
+                {"object": "dim", "column_name": "email", "tag": "pii", "value": "email", "source": "people.email"},
+                {"object": "made", "column_name": "e", "tag": "pii", "value": "email", "source": "people.email"},
+                {"object": "mails", "column_name": "mail", "tag": "pii", "value": "email", "source": "people.email"},
+            ]), "a count (counted.n) takes none, nor do the names; own's email keeps its own pii; domain stays on people");
+            let own = "SELECT value, inherited FROM pondra.tags WHERE object = 'own' AND tag = 'pii'";
+            assert_eq!(json(Box::pin(app.query(own, None, &node.scope)).await.unwrap()), j!([{"value": "address", "inherited": false}]));
+            // (a user who may read the view alone: its tag, not where it is set)
+            let grants = std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("contacts".into()), columns: vec![], rows: None }]));
+            let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(grants), ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
+            let seen = "SELECT object, column_name, tag, source FROM pondra.tags WHERE inherited";
+            assert_eq!(json(Box::pin(app.query(seen, None, &ann.scope)).await.unwrap()), j!([{"object": "contacts", "column_name": "mail", "tag": "pii"}]));
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     async fn in_session(app: &crate::app::App, session: &str, sql: &str) -> anyhow::Result<()> {
         if let Some(at) = crate::temp::sessions(&app.lake) {
             at.with(session, false, |_| Ok(()))?; // (held as a session, as a door holds one)
